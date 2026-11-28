@@ -56,12 +56,22 @@ def read_context_constants(framework_jar):
 SERVICE_PUT = re.compile(r'(?<![\w$.])(?:this\s*\.\s*)?services\s*\.\s*put\s*\(')
 
 
+SERVICE_MUTATION = re.compile(
+    r'(?<![\w$.])(?:this\s*\.\s*)?services\s*\.\s*'
+    r'(putIfAbsent|putAll|compute|computeIfAbsent|computeIfPresent|merge|remove|replace|replaceAll|clear)\s*\(')
+
+
 def argument_end(code, start):
     """Index of the first top-level comma or closing parenthesis of a call's first argument."""
-    depth = 0
+    depth = angle = 0
     for i in range(start, len(code)):
         c = code[i]
-        if c in '([{':
+        if angle:
+            # Explicit generic type arguments (`Foo.<A, B>key(...)`) may contain commas.
+            angle += (c == '<') - (c == '>')
+        elif c == '<' and code[:i].rstrip().endswith('.'):
+            angle = 1
+        elif c in '([{':
             depth += 1
         elif c in ')]}':
             if not depth:
@@ -88,6 +98,9 @@ def registry_rows(path, text, context_constants, framework, ref):
     # Every raw `services.put(` must be parsed or be a registry owned by another object.
     raw = len(re.findall(r'(?<![\w$])services\s*\.\s*put\s*\(', code))
     foreign = len(re.findall(r'(?<![\w$])(?!this\s*\.)[\w$]+\s*\.\s*services\s*\.\s*put\s*\(', code))
+    mutations = SERVICE_MUTATION.findall(code)
+    if mutations:
+        raise ValueError(f'{path}: services.{mutations[0]}() mutates the registry outside the audited put form')
     unparsed = raw - foreign - len(puts)
     if unparsed:
         raise ValueError(f'{path}: {unparsed} services.put registration(s) could not be parsed')

@@ -615,12 +615,23 @@ class E2eRuntimeProvenanceWorkflowContract(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         text = (root / '.github/workflows/ci.yml').read_text(encoding='utf-8')
         script = (root / 'tests/windows/run-web3-query-component.ps1').read_text(encoding='utf-8')
-        base = '${{ runner.temp }}/web3-query-component-${{ github.run_id }}/'
-        self.assertIn('web3-query-component-$env:GITHUB_RUN_ID', script)
-        self.assertIn('logs-query-device', script)
-        for glob in ('*.log', 'logs/**', 'logs-query-device/**'):
-            self.assertIn(base + glob, text)
-        self.assertNotIn(base + 'logs-web3/**', text)
+        # Derive what the script writes: its root, files written directly under it,
+        # explicit GESHER_LOGS directories and the default `logs` next to ANDROID_DATA.
+        root_name = re.search(r'\$root = Join-Path \$env:RUNNER_TEMP "(web3-query-component-)\$env:GITHUB_RUN_ID"', script)
+        self.assertIsNotNone(root_name)
+        expected = set()
+        if re.search(r'Join-Path \$root "[^"]*\.log"|Join-Path \$root \'[^\']*\.log\'', script):
+            expected.add('*.log')
+        expected.update(m + '/**' for m in re.findall(r'\$env:GESHER_LOGS = NoDrive "\$root/([\w-]+)"', script))
+        data_dirs = re.findall(r'\$env:ANDROID_DATA = NoDrive "\$root/([\w-]+)"', script)
+        explicit_for = {re.sub(r'^logs', 'data', d) for d in re.findall(
+            r'\$env:GESHER_LOGS = NoDrive "\$root/([\w-]+)"', script)}
+        if any(d not in explicit_for for d in data_dirs):
+            expected.add('logs/**')   # Device.java: default logs directory next to ANDROID_DATA
+        self.assertGreaterEqual(len(expected), 3, expected)
+        uploaded = set(re.findall(
+            r'\$\{\{ runner\.temp \}\}/' + root_name[1] + r'\$\{\{ github\.run_id \}\}/(\S+)', text))
+        self.assertEqual(uploaded, expected)
 
     def test_package_job_captures_the_receipt_it_uploads(self):
         text = (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text(encoding='utf-8')

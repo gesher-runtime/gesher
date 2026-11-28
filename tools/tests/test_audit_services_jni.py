@@ -289,6 +289,24 @@ other.services.put("foreign", z);
         self.assertEqual([r['resolved_key'] for r in rows], [None, 'q'])
         self.assertEqual(rows[0]['binder_interface'], 'android.app.IActivityManager')
 
+    def test_registry_skips_explicit_generic_type_arguments_in_keys(self):
+        source = 'services.put(Foo.<String, Integer>key(1, 2), v);\nservices.put(a < b ? "x" : "y", v);\n'
+        ref = lambda path, text, offset: {'path': path, 'line': 1}
+        rows = audit.registry_rows('Services.java', source, {}, {}, ref)
+        self.assertEqual([r['key_expression'] for r in rows],
+                         ['Foo.<String, Integer>key(1, 2)', 'a < b ? "x" : "y"'])
+
+    def test_registry_mutation_other_than_put_fails(self):
+        ref = lambda path, text, offset: {'path': path, 'line': 1}
+        for call in ('putIfAbsent("a", v)', 'putAll(other)', 'compute("a", f)', 'computeIfAbsent("a", f)',
+                     'merge("a", v, f)', 'remove("a")', 'this.services.remove("a")'):
+            source = call if call.startswith('this.') else 'services.' + call
+            with self.assertRaisesRegex(ValueError, 'mutates the registry'):
+                audit.registry_rows('Services.java', source + ';', {}, {}, ref)
+        # Another object's registry and commented-out code are not this registry.
+        rows = audit.registry_rows('Services.java', 'other.services.remove("a");\n// services.remove("b");\n', {}, {}, ref)
+        self.assertEqual(rows, [])
+
     def test_unparsed_registration_fails_instead_of_disappearing(self):
         ref = lambda path, text, offset: {'path': path, 'line': 1}
         with self.assertRaisesRegex(ValueError, '1 services.put registration'):
