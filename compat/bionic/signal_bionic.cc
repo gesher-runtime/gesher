@@ -916,6 +916,11 @@ int TakeWaiting(ThreadState* self, uint64_t want, BionicSiginfo* info,
                 const std::chrono::steady_clock::time_point* deadline,
                 BionicSigaction* act = nullptr) {
   std::unique_lock<std::mutex> lock(S().mutex);
+  // Unblocked signals whose action this thread could not run when it looked
+  // (an SA_ONSTACK handler with an alternate stack, a translated SA_SIGINFO
+  // handler without guest code under way, a default stop). They stay pending
+  // for a delivery point that can run them and no longer end this wait.
+  uint64_t refused = 0;
   for (;;) {
     const uint64_t own = self->pending.Mask() & want;
     const uint64_t shared = S().process_pending.Mask() & want;
@@ -948,14 +953,16 @@ int TakeWaiting(ThreadState* self, uint64_t want, BionicSiginfo* info,
     // An ordinary signal which this thread did not block can interrupt a
     // sigwait, while a selected record takes priority. Claim the action and
     // record together, then release the lock before invoking the handler.
-    const uint64_t unblocked = act == nullptr ? ~self->mask.load(std::memory_order_relaxed) : 0;
+    uint64_t unblocked =
+        act == nullptr ? ~self->mask.load(std::memory_order_relaxed) & ~refused : 0;
     if (((self->pending.Mask() | S().process_pending.Mask()) & unblocked) != 0) {
       BionicSiginfo interruption;
       BionicSigaction handler;
       const int sig = TakeDeliverableLocked(self, unblocked, &interruption, &handler);
       if (sig < 0) {
-        self->waiting_for = 0;
-        return sig;
+        // Nothing was taken: every record pending in that set was refused.
+        refused |= (self->pending.Mask() | S().process_pending.Mask()) & unblocked;
+        unblocked &= ~refused;
       }
       if (sig > 0) {
         g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_relaxed);

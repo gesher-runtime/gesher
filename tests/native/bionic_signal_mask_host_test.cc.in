@@ -669,6 +669,38 @@ static void WaitInterrupts() {
             Sigtimedwait(&set, &info, &zero) == 64 && IsRecord(info, 64, 1007));
     }
   }
+
+  // A pending unblocked signal whose action this thread cannot run here stays
+  // pending and does not end the wait, for each refusal and on either queue.
+  for (int kind = 0; kind < 3; ++kind) for (bool process : {false, true}) {
+    variation = 10 + 2 * kind + process;
+    const int refused = kind == 2 ? 20 : 10;
+    const uint64_t value = 1100 + kind;
+    Reset(mask);
+    Queue(process, refused, value);
+    auto& action = S().actions[refused];
+    if (kind == 0) { action.handler = kTranslatedHandler; action.sa_flags = kSaSiginfo; }
+    if (kind == 1) { action.sa_flags = kSaOnstack; state.alt_stack.ss_flags = 0; }
+    if (kind == 2) action.handler = kSigDfl;
+    BionicSiginfo waited{};
+    errno = ERANGE;
+    check("a signal this thread cannot run does not end a timed wait",
+          Sigtimedwait(&set, &waited, &timeout) == -1 && errno == kEAGAIN && dispatched.empty());
+    check("which stays pending on its queue",
+          (process ? S().process_pending.Mask() : state.pending.Mask()) == Bit(refused));
+    std::thread producer([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      std::lock_guard<std::mutex> lock(S().mutex);
+      Queue(true, 64, 1200);
+      S().sent.notify_all();
+    });
+    int signal = -1;
+    const int rc = Sigwait(&set, &signal);
+    producer.join();
+    check("and the wait still returns the signal it asked for",
+          rc == 0 && signal == 64 && dispatched.empty() && state.waiting_for == 0);
+    CheckRetained(process, refused, value);
+  }
 }
 
 static std::mutex watchdog_mutex;
