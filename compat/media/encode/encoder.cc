@@ -28,7 +28,10 @@ const std::vector<EncoderInfo>& AvailableEncoders() {
     std::vector<EncoderInfo> all;
     const int mf_profiles = SoftVideoOnly() ? 0 : MfH264EncoderProfiles();
     if (mf_profiles != 0) {
-      all.push_back({"video/avc", "mf", true, mf_profiles | kAvcProfileBaseline});
+      // Baseline comes from the negotiated MFT, or from the built-in libavc fallback that
+      // VideoEncoder::Create uses when the MFT rejects it; nothing else is advertised.
+      const int baseline_fallback = kSoftAvcEncoder ? kAvcProfileBaseline : 0;
+      all.push_back({"video/avc", "mf", true, mf_profiles | baseline_fallback});
     } else if (kSoftAvcEncoder) {
       all.push_back({"video/avc", "soft", true, kAvcProfileBaseline});
     }
