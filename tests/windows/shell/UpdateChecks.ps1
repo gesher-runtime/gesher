@@ -114,7 +114,7 @@ $script:InstallerVersion = '0.2.0'
 function Get-GesherUpdateInstallerVersion([string] $Path) { $script:InstallerVersion }
 # WinVerifyTrust itself is exercised on real files by UpdateSignatureChecks.ps1.
 # Here the verdict is a fixture so that the policy decision is tested on every host.
-$script:Signature = [pscustomobject]@{ Status = 'Unsigned'; Code = 0x800B0100; Subject = $null; ChainThumbprints = @(); Timestamped = $false }
+$script:Signature = [pscustomobject]@{ Status = 'Unsigned'; Code = 0x800B0100; Subject = $null; ChainSha256 = @(); Timestamped = $false }
 $script:SignatureCalls = 0
 function Get-GesherUpdateSignature([string] $Path, [IO.FileStream] $Stream) {
     $script:SignatureCalls++
@@ -358,6 +358,7 @@ public static class GesherInstallerVersionFixture {}
     [IO.File]::WriteAllText($versionPath, "[Gesher]`nVersion=0.1.9`n")
     $script:InstallerVersion = '0.3.0'
     Assert-UpdateThrows { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Installer ProductVersion mismatch reached process launch'
+    Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Digest' 'A ProductVersion mismatch was not a provenance rejection'
     Assert-Update ($script:ProcessCalls -eq 1) 'Wrong-version installer was launched'
     $script:InstallerVersion = '0.2.0.526'
     Assert-UpdateThrows { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'A CI build installer was accepted as the release installer'
@@ -368,6 +369,7 @@ public static class GesherInstallerVersionFixture {}
     Assert-Update ($script:ProcessCalls -eq 1) 'Modified installer was launched'
     [IO.File]::WriteAllBytes($download.Path, $script:Payload[0..4])
     Assert-UpdateThrows { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Truncated installer passed the final integrity check'
+    Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Digest' 'A length mismatch at launch was not a provenance rejection'
     Assert-Update ($script:ProcessCalls -eq 1) 'Truncated installer was launched'
     [IO.File]::WriteAllBytes($download.Path, $script:Payload)
     $script:ProcessFailure = $true
@@ -381,46 +383,99 @@ public static class GesherInstallerVersionFixture {}
     Assert-Update ((Test-GesherUpdatePolicy $shipped) -and $shipped.SignatureRequired -eq $false -and
         @($shipped.Publishers).Count -eq 0 -and $shipped.RequireTimestamp) 'The shipped update publisher policy changed without updating docs/updates.md'
     $pinnedSubject = 'CN=Gesher Fixture Publisher, O=Gesher Fixture Publisher, L=Fixture City, C=IL'
-    $root = 'A' * 40
-    $trusted = [pscustomobject]@{ Status = 'Trusted'; Code = 0; Subject = 'c=IL, l=Fixture City, o=Gesher Fixture Publisher, cn=Gesher Fixture Publisher'
-        ChainThumbprints = @(('1' * 40), ('2' * 40), $root); Timestamped = $true }
+    $leaf = '1' * 64; $issuer = '2' * 64; $root = 'A' * 64
+    function New-Verdict([string] $Status = 'Trusted', [int] $Code = 0, [string] $Subject = 'c=IL, l=Fixture City, o=Gesher Fixture Publisher, cn=Gesher Fixture Publisher',
+        [string[]] $Chain = @($leaf, $issuer, $root), [bool] $Timestamped = $true) {
+        [pscustomobject]@{ Status = $Status; Code = $Code; Subject = $Subject; ChainSha256 = $Chain; Timestamped = $Timestamped }
+    }
+    function New-Policy([object[]] $Publishers) { [pscustomobject]@{ SignatureRequired = $true; RequireTimestamp = $true; Publishers = $Publishers } }
+    $trusted = New-Verdict
     $launches = $script:ProcessCalls
     # A signature that WinVerifyTrust rejects is never accepted, even before a pin exists.
-    foreach ($code in 0x800B0109, 0x800B010C, 0x80096010, 0x80092013, 0x800B0101) {
-        $script:Signature = [pscustomobject]@{ Status = 'Invalid'; Code = $code; Subject = $null; ChainThumbprints = @(); Timestamped = $false }
+    foreach ($code in 0x800B0109, 0x800B010C, 0x80096010, 0x800B0110, 0x800B0101) {
+        $script:Signature = New-Verdict -Status 'Invalid' -Code $code -Subject $null -Chain @() -Timestamped $false
         Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Signature' ('Invalid signature launched: 0x{0:X8}' -f $code)
+    }
+    # An unknown revocation status fails closed with its own reason.
+    foreach ($code in 0x80092013, 0x800B010E, 0x80092012) {
+        $script:Signature = New-Verdict -Status 'RevocationUnknown' -Code $code -Subject $null -Chain @() -Timestamped $false
+        Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Revocation' ('Unknown revocation status launched: 0x{0:X8}' -f $code)
     }
     Assert-Update ($script:ProcessCalls -eq $launches) 'An installer with an invalid signature was launched'
     $script:Signature = $trusted
     $process = Start-GesherUpdateInstaller -Download $download -InstallDirectory $install
     Assert-Update ($script:ProcessCalls -eq ++$launches) 'A trusted signature was refused while no publisher is pinned'
-    $script:Policy = [pscustomobject]@{ SignatureRequired = $true; RequireTimestamp = $true; Publishers = @(@{ Subject = $pinnedSubject; RootThumbprints = @($root) }) }
+    $script:Policy = New-Policy @(@{ Subject = $pinnedSubject; CertificateSha256 = @($root) })
     $process = Start-GesherUpdateInstaller -Download $download -InstallDirectory $install
     Assert-Update ($script:ProcessCalls -eq ++$launches) 'The pinned publisher (renewed certificate, same subject and root) was refused'
-    $script:Signature = [pscustomobject]@{ Status = 'Unsigned'; Code = 0x800B0100; Subject = $null; ChainThumbprints = @(); Timestamped = $false }
+    # The pin may name any issuer of the built chain: an alternate chain to
+    # another root still matches its pinned issuing CA.
+    $script:Policy = New-Policy @(@{ Subject = $pinnedSubject; CertificateSha256 = @(('C' * 64), $issuer) })
+    $script:Signature = New-Verdict -Chain @($leaf, $issuer, ('D' * 64))
+    $process = Start-GesherUpdateInstaller -Download $download -InstallDirectory $install
+    Assert-Update ($script:ProcessCalls -eq ++$launches) 'A pinned issuing CA in an alternate chain was refused'
+    $script:Signature = [pscustomobject]@{ Status = 'Unsigned'; Code = 0x800B0100; Subject = $null; ChainSha256 = @(); Timestamped = $false }
     Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Unsigned' 'Unsigned installer launched where a signature is required'
     Assert-Rejected { Receive-GesherUpdate -Release $release -DestinationDirectory $downloads } 'Unsigned' 'Unsigned installer downloaded where a signature is required'
     Assert-Update (@(Get-ChildItem -LiteralPath $downloads -Force).Count -eq 2) 'Rejected unsigned download was kept'
+    $script:Policy = New-Policy @(@{ Subject = $pinnedSubject; CertificateSha256 = @($root) })
     foreach ($signature in @(
-        [pscustomobject]@{ Status = 'Trusted'; Code = 0; Subject = 'CN=Gesher Fixture Publisher, O=Another Organization, L=Fixture City, C=IL'; ChainThumbprints = $trusted.ChainThumbprints; Timestamped = $true },
-        [pscustomobject]@{ Status = 'Trusted'; Code = 0; Subject = 'CN=Gesher Fixture Publisher'; ChainThumbprints = $trusted.ChainThumbprints; Timestamped = $true },
-        [pscustomobject]@{ Status = 'Trusted'; Code = 0; Subject = $trusted.Subject; ChainThumbprints = @(('1' * 40), ('B' * 40)); Timestamped = $true })) {
+        (New-Verdict -Subject 'CN=Gesher Fixture Publisher, O=Another Organization, L=Fixture City, C=IL'),
+        (New-Verdict -Subject 'CN=Gesher Fixture Publisher'),
+        (New-Verdict -Chain @($leaf, ('B' * 64))),
+        # The pin never matches the leaf itself: a leaf hash is not a CA pin.
+        (New-Verdict -Chain @($root, ('B' * 64))))) {
         $script:Signature = $signature
-        Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Publisher' "Foreign publisher launched: $($signature.Subject)"
+        Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Publisher' "Foreign publisher launched: $($signature.Subject) $($signature.ChainSha256 -join ',')"
     }
-    $script:Signature = [pscustomobject]@{ Status = 'Trusted'; Code = 0; Subject = $trusted.Subject; ChainThumbprints = $trusted.ChainThumbprints; Timestamped = $false }
+    # A missing or unverified timestamp (WinVerifyTrust result without a valid
+    # counter-signature) is not accepted for the pinned publisher.
+    $script:Signature = New-Verdict -Timestamped $false
     Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Signature' 'Untimestamped publisher signature launched'
     $script:Signature = $trusted
-    $script:Policy = [pscustomobject]@{ SignatureRequired = $true; RequireTimestamp = $true; Publishers = @() }
-    Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Publisher' 'A required signature without a pinned publisher admitted an installer'
-    $script:Policy = [pscustomobject]@{ SignatureRequired = $true; RequireTimestamp = $true; Publishers = @(@{ Subject = $pinnedSubject; RootThumbprints = @('not a thumbprint') }) }
-    Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Publisher' 'A malformed publisher pin admitted an installer'
+    foreach ($invalid in @(
+        (New-Policy @()),
+        (New-Policy @(@{ Subject = $pinnedSubject })),
+        (New-Policy @(@{ Subject = $pinnedSubject; CertificateSha256 = @() })),
+        (New-Policy @(@{ Subject = $pinnedSubject; CertificateSha256 = @('A' * 40) })),
+        (New-Policy @(@{ Subject = $pinnedSubject; CertificateSha256 = @('not a hash') })),
+        (New-Policy @(@{ Subject = ''; CertificateSha256 = @($root) })))) {
+        Assert-Update (-not (Test-GesherUpdatePolicy $invalid)) 'An unusable publisher policy was considered valid'
+        $script:Policy = $invalid
+        Assert-Rejected { Start-GesherUpdateInstaller -Download $download -InstallDirectory $install } 'Publisher' 'An unusable publisher policy admitted an installer'
+    }
     Assert-Update ($script:ProcessCalls -eq $launches) 'A rejected installer was launched'
     $script:Policy = $null
-    $script:Signature = [pscustomobject]@{ Status = 'Unsigned'; Code = 0x800B0100; Subject = $null; ChainThumbprints = @(); Timestamped = $false }
-    $wrapped = 'Exception calling "EndInvoke" with "1" argument(s): "Gesher update provenance check failed (Publisher): x"'
-    Assert-Update ((Get-GesherUpdateProvenanceReason $wrapped) -ceq 'Publisher') 'Provenance reason was lost across the runspace boundary'
+
+    # Unknown revocation while downloading: still rejected, but the digest-verified
+    # file is kept and handed back, so a retry starts it without downloading again.
+    $script:Signature = New-Verdict -Status 'RevocationUnknown' -Code 0x80092013 -Subject $null -Chain @() -Timestamped $false
+    $downloadsBefore = $script:DownloadCalls
+    $failure = $null
+    try { $null = Receive-GesherUpdate -Release $release -DestinationDirectory $downloads } catch { $failure = $_ }
+    Assert-Update ((Get-GesherUpdateProvenanceReason $failure) -ceq 'Revocation') 'Unknown revocation during download was not reported as such'
+    $staged = $failure.Exception.Data['GesherUpdateDownload']
+    Assert-Update ($staged -and (Test-Path -LiteralPath $staged.Path -PathType Leaf) -and $staged.Release.Sha256 -ceq $release.Sha256) 'The digest-verified download was not kept after an unknown revocation status'
+    Assert-Update ($script:DownloadCalls -eq $downloadsBefore + 1 -and $script:ProcessCalls -eq $launches) 'An unknown revocation status started the installer'
+    Assert-Rejected { Start-GesherUpdateInstaller -Download $staged -InstallDirectory $install } 'Revocation' 'A retry skipped the revocation check'
+    $script:Signature = [pscustomobject]@{ Status = 'Unsigned'; Code = 0x800B0100; Subject = $null; ChainSha256 = @(); Timestamped = $false }
+    $process = Start-GesherUpdateInstaller -Download $staged -InstallDirectory $install
+    Assert-Update ($script:ProcessCalls -eq ++$launches -and $script:DownloadCalls -eq $downloadsBefore + 1) 'The retry downloaded again or did not start the re-verified installer'
+    Remove-Item -LiteralPath $staged.Directory -Recurse -Force
+
+    # Reasons are structured data. Text that merely contains a reason token, for
+    # example a server-supplied subject or error message, is not a rejection.
+    $spoof = 'Gesher update provenance check failed (Publisher): x'
+    Assert-Update ($null -eq (Get-GesherUpdateProvenanceReason $spoof)) 'A reason was parsed from message text'
+    Assert-Update ($null -eq (Get-GesherUpdateProvenanceReason ([Exception]::new($spoof)))) 'An exception message spoofed a provenance reason'
+    $forged = [Exception]::new('x'); $forged.Data['GesherUpdateProvenance'] = 'Trusted'
+    Assert-Update ($null -eq (Get-GesherUpdateProvenanceReason $forged)) 'An unknown reason value was accepted'
+    $wrapped = [Management.Automation.MethodInvocationException]::new('Exception calling "EndInvoke"', (New-GesherUpdateProvenanceError 'Publisher' 'x'))
+    Assert-Update ((Get-GesherUpdateProvenanceReason $wrapped) -ceq 'Publisher') 'Provenance reason was lost inside a runspace exception'
+    try { throw (New-GesherUpdateProvenanceError 'Digest' 'x') } catch { $record = $_ }
+    Assert-Update ((Get-GesherUpdateProvenanceReason $record) -ceq 'Digest') 'Provenance reason was lost in an ErrorRecord'
     Assert-Update ($null -eq (Get-GesherUpdateProvenanceReason 'Connection reset')) 'An ordinary failure was reported as a provenance rejection'
+    Assert-UpdateThrows { New-GesherUpdateProvenanceError 'Other' 'x' } 'An unknown rejection reason could be created'
     $state = Join-Path $work 'update state'
     $preferences = Get-GesherUpdatePreferences -StateDirectory $state
     Assert-Update ($preferences.AutomaticChecks -is [bool] -and $preferences.AutomaticChecks) 'New installation did not enable automatic checks'

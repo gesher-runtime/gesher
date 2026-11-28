@@ -78,7 +78,7 @@ function Reset-PanelUpdateFixture {
         DownloadDelay = 100; DownloadFailure = $false
         ValidationDelay = 100; InstallFailure = $false; InstallDelay = 500
         InstallExitCode = 0; InstalledVersion = '0.2.0'
-        DownloadRejected = ''; InstallRejected = ''
+        DownloadRejected = ''; InstallRejected = ''; DownloadFailureText = ''
     }
     Save-FixtureConfiguration
     [IO.File]::WriteAllText((Join-Path $here 'gesher-version.ini'), "[Gesher]`nVersion=0.1.0`n")
@@ -107,11 +107,23 @@ function Receive-GesherUpdate($Release, $DestinationDirectory, [Threading.Cancel
         [IO.File]::WriteAllText($path, 'fixture bytes; never executed')
         Wait-Fixture $config.DownloadDelay $CancellationToken
         if ($config.DownloadFailure) { throw 'Fixture download failure' }
-        if ($config.DownloadRejected) { throw (New-GesherUpdateProvenanceError $config.DownloadRejected 'fixture rejection') }
+        if ($config.DownloadFailureText) { throw ([Exception]::new($config.DownloadFailureText)) }
+        if ($config.DownloadRejected) {
+            $rejection = New-GesherUpdateProvenanceError $config.DownloadRejected 'fixture rejection'
+            # As Receive-GesherUpdate does: an unknown revocation status keeps the
+            # digest-verified file and hands it back with the rejection.
+            if ($config.DownloadRejected -ceq 'Revocation') {
+                $rejection.Data['GesherUpdateDownload'] = [pscustomobject]@{ Path = $path; Directory = $directory; Release = $Release }
+                throw $rejection
+            }
+            throw $rejection
+        }
         [pscustomobject]@{ Path = $path; Directory = $directory; Release = $Release }
     } catch {
-        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $directory -Force -ErrorAction SilentlyContinue
+        if ((Get-GesherUpdateProvenanceReason $_) -cne 'Revocation') {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $directory -Force -ErrorAction SilentlyContinue
+        }
         throw
     }
 }
@@ -297,6 +309,35 @@ try {
         Assert-Update ($null -eq $script:UpdateState.Download -and -not (Test-Path $download.Path) -and $null -eq $script:UpdateState.Installer) "Rejected installer ($reason) was kept or started"
         Assert-Update ((Get-GesherInstalledVersion $here) -ceq '0.1.0') "Rejected installer ($reason) changed the installed version"
     }
+
+    # An unknown revocation status is rejected but keeps the digest-verified file
+    # for a retry, without prompting to install it.
+    Reset-PanelUpdateFixture; Prepare-AvailableUpdate
+    $script:Fixture.DownloadRejected = 'Revocation'; Save-FixtureConfiguration
+    Start-PanelUpdateDownload; Drain-Worker; Invoke-PanelUpdateTick
+    $kept = $script:UpdateState.Download
+    Assert-Update ($script:UpdateState.Phase -eq 'Ready' -and $script:UpdateState.StatusKey -ceq 'cp_update_rejected_revocation' -and $kept -and (Test-Path $kept.Path)) 'Unknown revocation during download discarded the verified file or was not reported'
+    Assert-Update ($script:Confirmations -eq 0 -and -not $script:UpdateState.PromptPending -and -not (Test-Path (Join-Path $here 'setup-started'))) 'Unknown revocation prompted or started installation'
+    Assert-Update ($updateStatusText.Text -ceq (Get-GesherText 'cp_update_rejected_revocation') -and $btnInstallUpdate.Visibility -eq 'Visible') 'Unknown revocation did not offer a retry with its localized reason'
+    $script:Fixture.DownloadRejected = ''; $script:Fixture.InstallRejected = 'Revocation'; Save-FixtureConfiguration
+    $script:ApproveInstall = $true
+    Start-PanelUpdateInstallation; Drain-Worker
+    Assert-Update ($script:UpdateState.Phase -eq 'Ready' -and $script:UpdateState.StatusKey -ceq 'cp_update_rejected_revocation' -and -not $script:IsBusy) 'Unknown revocation at install was not reported'
+    Assert-Update ([object]::ReferenceEquals($kept, $script:UpdateState.Download) -and (Test-Path $kept.Path) -and $null -eq $script:UpdateState.Installer) 'Unknown revocation at install discarded the verified file or started setup'
+    Assert-Update ((Get-GesherInstalledVersion $here) -ceq '0.1.0') 'Unknown revocation changed the installed version'
+    $script:Fixture.InstallRejected = ''; Save-FixtureConfiguration
+    Start-PanelUpdateInstallation; Drain-Installer
+    Assert-Update ($script:UpdateState.Phase -eq 'Completed' -and -not (Test-Path $kept.Directory)) 'The retry after an unknown revocation did not install the kept file'
+    Reset-PanelUpdateFixture; Prepare-AvailableUpdate
+    $script:Fixture.DownloadRejected = 'Revocation'; Save-FixtureConfiguration
+    Start-PanelUpdateDownload; $kept = $null; Close-PanelUpdates; Complete-PanelUpdateWorker -Wait
+    Assert-Update ($null -eq $script:UpdateState.Download -and @(Get-ChildItem -LiteralPath (Join-Path $script:UpdateDirectory 'downloads') -Force).Count -eq 0) 'Closing the panel kept a download rejected for unknown revocation'
+
+    # Text containing a reason token, such as a server message, is an ordinary failure.
+    Reset-PanelUpdateFixture; Prepare-AvailableUpdate
+    $script:Fixture.DownloadFailureText = 'HTTP 500: Gesher update provenance check failed (Revocation): spoofed'; Save-FixtureConfiguration
+    Start-PanelUpdateDownload; Drain-Worker
+    Assert-Update ($script:UpdateState.StatusKey -ceq 'cp_update_download_failed' -and $null -eq $script:UpdateState.Download) 'Message text was treated as a provenance rejection'
 
     Reset-PanelUpdateFixture; Prepare-DownloadedUpdate
     $script:Fixture.ValidationDelay = 1500; Save-FixtureConfiguration

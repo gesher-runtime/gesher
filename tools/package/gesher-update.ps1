@@ -58,23 +58,48 @@ function Get-GesherInstalledVersion([string] $InstallDirectory) {
     } catch { return $null }
 }
 
-# A rejected update is reported with one of these reasons. The message keeps the
-# reason token so that it survives the control panel's runspace boundary:
-#   Digest    - bytes differ from the release's published digests or checksums
-#   Signature - an Authenticode signature is present but fails WinVerifyTrust
-#   Publisher - a valid signature from a publisher other than the pinned one
-#   Unsigned  - no signature although the installed policy requires one
+# A rejected update carries one of these reasons as structured exception data
+# (Exception.Data['GesherUpdateProvenance']); the message is for people only and
+# is never parsed, because it can contain server-supplied text:
+#   Digest     - bytes, length or version differ from the release's published
+#                digests, checksum list or metadata
+#   Signature  - an Authenticode signature is present but fails WinVerifyTrust,
+#                or a pinned publisher's signature has no valid timestamp
+#   Revocation - the signature's revocation status could not be obtained
+#   Publisher  - a valid signature from a publisher other than the pinned one,
+#                or an unusable installed policy
+#   Unsigned   - no signature although the installed policy requires one
 function New-GesherUpdateProvenanceError([string] $Reason, [string] $Detail) {
+    if (@('Digest', 'Signature', 'Revocation', 'Publisher', 'Unsigned') -cnotcontains $Reason) { throw 'Unknown update rejection reason.' }
     $exception = [IO.InvalidDataException]::new("Gesher update provenance check failed ($Reason): $Detail")
     $exception.Data['GesherUpdateProvenance'] = $Reason
     return $exception
 }
 
+# Finds the provenance exception in an ErrorRecord or exception, including one
+# wrapped by a runspace (EndInvoke) or by PowerShell's own error records.
+function Get-GesherUpdateProvenanceException([object] $Failure) {
+    $pending = [Collections.Generic.Queue[object]]::new()
+    if ($null -ne $Failure) { $pending.Enqueue($Failure) }
+    for ($visited = 0; $pending.Count -and $visited -lt 32; $visited++) {
+        $item = $pending.Dequeue()
+        if ($item -is [Management.Automation.ErrorRecord]) {
+            if ($item.Exception) { $pending.Enqueue($item.Exception) }
+            continue
+        }
+        if ($item -isnot [Exception]) { continue }
+        $reason = $item.Data['GesherUpdateProvenance']
+        if ($reason -is [string] -and @('Digest', 'Signature', 'Revocation', 'Publisher', 'Unsigned') -ccontains $reason) { return $item }
+        if ($item -is [Management.Automation.IContainsErrorRecord] -and $item.ErrorRecord -and $item.ErrorRecord.Exception -and
+            -not [object]::ReferenceEquals($item.ErrorRecord.Exception, $item)) { $pending.Enqueue($item.ErrorRecord.Exception) }
+        if ($item.InnerException) { $pending.Enqueue($item.InnerException) }
+    }
+    return $null
+}
+
 function Get-GesherUpdateProvenanceReason([object] $Failure) {
-    if ($null -eq $Failure) { return $null }
-    $match = [regex]::Match([string]$Failure, 'Gesher update provenance check failed \((Digest|Signature|Publisher|Unsigned)\)',
-        [Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    if ($match.Success) { return $match.Groups[1].Value }
+    $exception = Get-GesherUpdateProvenanceException $Failure
+    if ($exception) { return [string]$exception.Data['GesherUpdateProvenance'] }
     return $null
 }
 
@@ -338,7 +363,7 @@ function Get-GesherUpdateInstallerVersion([string] $Path) {
 
 function Assert-GesherUpdateInstaller([string] $Path, [object] $Release, [IO.Stream] $Stream,
     [Threading.CancellationToken] $CancellationToken = [Threading.CancellationToken]::None) {
-    if ($Stream.Length -ne $Release.Size) { throw 'The installer length differs from the release metadata.' }
+    if ($Stream.Length -ne $Release.Size) { throw (New-GesherUpdateProvenanceError 'Digest' 'The installer length differs from the release metadata.') }
     $Stream.Position = 0
     $hash = [Security.Cryptography.SHA256]::Create()
     try {
@@ -353,7 +378,7 @@ function Assert-GesherUpdateInstaller([string] $Path, [object] $Release, [IO.Str
     } finally { $hash.Dispose() }
     if ($digest -cne $Release.Sha256) { throw (New-GesherUpdateProvenanceError 'Digest' 'The installer SHA-256 digest does not match the release.') }
     $productVersion = Get-GesherUpdateInstallerVersion -Path $Path
-    if ($productVersion -cne $Release.Version) { throw 'The installer product version does not match the release.' }
+    if ($productVersion -cne $Release.Version) { throw (New-GesherUpdateProvenanceError 'Digest' 'The installer product version does not match the release.') }
     $CancellationToken.ThrowIfCancellationRequested()
     Assert-GesherUpdatePublisher -Path $Path -Stream $Stream
 }
@@ -394,20 +419,24 @@ function Assert-GesherUpdateChecksums([object] $Release, [string] $Directory,
 # Update publisher policy. This is the policy of the installed Gesher, never of
 # the downloaded release, so a release cannot weaken the check that admits it.
 #
-# Official releases are not Authenticode-signed yet (docs/updates.md). Until
-# they are, SignatureRequired stays false and Publishers stays empty: an
-# unsigned installer is admitted only after the digest checks above, and an
-# installer that carries a signature must still pass WinVerifyTrust. When the
-# release workflow starts signing, a release first ships the publisher pin
-# (SignatureRequired still false, so unsigned older releases do not matter), and
-# the next release sets SignatureRequired; from then on an unsigned or foreign
-# installer is rejected.
+# Official releases are not Authenticode-signed yet (docs/updates.md), so
+# publisher verification is NOT enforced: SignatureRequired is false and no
+# publisher is pinned. The digest checks above are integrity checks against
+# metadata from the same release, not proof of who published it; an installer
+# that carries a signature must still pass WinVerifyTrust.
+#
+# The policy of release N is applied by the updater of release N-1, and N's
+# policy governs N+1. So the first signed release may ship its publisher pin
+# and SignatureRequired = $true together, provided every later release is
+# signed. A pin without SignatureRequired protects nothing: an attacker can
+# strip the signature.
 #
 # A publisher entry pins the signing certificate's subject distinguished name
 # (all RDNs, compared as a set, case-insensitive), which a CA keeps across
-# renewal of the same publisher's certificate, and optionally the SHA-1
-# thumbprints of acceptable chain roots. A leaf thumbprint is deliberately not
-# pinned: it changes on every renewal.
+# renewal of the same publisher's certificate, AND at least one SHA-256
+# certificate hash of an issuing CA or root (CertificateSha256), matched
+# against every non-leaf certificate of the chain Windows built. A leaf hash is
+# deliberately not pinned: it changes on every renewal.
 function Get-GesherUpdatePublisherPolicy {
     return [pscustomobject]@{
         SignatureRequired = $false
@@ -432,8 +461,11 @@ function Test-GesherUpdatePolicy([object] $Policy) {
     if ($Policy.SignatureRequired -isnot [bool] -or $Policy.RequireTimestamp -isnot [bool]) { return $false }
     foreach ($publisher in @($Policy.Publishers)) {
         if (-not (ConvertTo-GesherDistinguishedNameKey $publisher.Subject)) { return $false }
-        foreach ($root in @($publisher.RootThumbprints | Where-Object { $null -ne $_ })) {
-            if ($root -isnot [string] -or $root -cnotmatch '\A[0-9A-F]{40}\z') { return $false }
+        # A subject alone could be obtained from another CA: a CA pin is mandatory.
+        $pins = @($publisher.CertificateSha256 | Where-Object { $null -ne $_ })
+        if (-not $pins.Count) { return $false }
+        foreach ($pin in $pins) {
+            if ($pin -isnot [string] -or $pin -cnotmatch '\A[0-9A-F]{64}\z') { return $false }
         }
     }
     # A required signature with no expected publisher would admit nothing.
@@ -441,8 +473,10 @@ function Test-GesherUpdatePolicy([object] $Policy) {
 }
 
 # The Authenticode verdict for the exact open handle that is later executed.
-# Returns Status Unsigned, Invalid or Trusted, the WinVerifyTrust result, the
-# signer subject and chain thumbprints (leaf first) and whether it is timestamped.
+# Returns Status Unsigned, Invalid, RevocationUnknown or Trusted, the
+# WinVerifyTrust result, and for the primary signer only: its subject, the chain
+# (leaf first) as SHA-1 thumbprints and SHA-256 hashes, and whether it carries a
+# verified timestamp. Nested (secondary) signatures are never evaluated.
 function Get-GesherUpdateSignature([string] $Path, [IO.FileStream] $Stream) {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Gesher installers require Windows.' }
     Initialize-GesherUpdateAuthenticode
@@ -460,19 +494,23 @@ function Assert-GesherUpdatePublisher([string] $Path, [IO.Stream] $Stream) {
             return
         }
         'Trusted' { }
+        # Fail closed, but distinctly: the network or a filter may block the
+        # CRL/OCSP endpoints. There is no cached-revocation fallback.
+        'RevocationUnknown' { throw (New-GesherUpdateProvenanceError 'Revocation' "The revocation status of the installer's signature could not be checked ($code).") }
         default { throw (New-GesherUpdateProvenanceError 'Signature' "The installer's Authenticode signature is not trusted ($code).") }
     }
     $publishers = @($policy.Publishers)
-    # No pinned publisher yet: a trusted signature is checked but identifies no
-    # one in particular, so the release digests remain the deciding evidence.
+    # No pinned publisher yet: the signature is valid but identifies no one in
+    # particular. This is not publisher verification; only integrity was checked.
     if (-not $publishers.Count) { return }
     $subject = ConvertTo-GesherDistinguishedNameKey $signature.Subject
-    $chain = @($signature.ChainThumbprints)
-    $root = if ($chain.Count) { ([string]$chain[-1]).ToUpperInvariant() } else { $null }
+    # Issuers and root of the primary signer's chain (leaf excluded), as built by
+    # Windows; any of them may carry the pin, so alternate chains still match.
+    $issuers = @($signature.ChainSha256 | Select-Object -Skip 1 | ForEach-Object { ([string]$_).ToUpperInvariant() })
     foreach ($publisher in $publishers) {
         if ($subject -cne (ConvertTo-GesherDistinguishedNameKey $publisher.Subject)) { continue }
-        $roots = @($publisher.RootThumbprints | Where-Object { $null -ne $_ })
-        if ($roots.Count -and -not ($roots -ccontains $root)) { continue }
+        $pins = @($publisher.CertificateSha256 | Where-Object { $null -ne $_ })
+        if (-not @($pins | Where-Object { $issuers -ccontains $_ }).Count) { continue }
         if ($policy.RequireTimestamp -and -not $signature.Timestamped) {
             throw (New-GesherUpdateProvenanceError 'Signature' 'The publisher signature has no trusted timestamp.')
         }
@@ -495,7 +533,9 @@ namespace Gesher.Updates {
         public int Code;
         public string Subject;
         public string[] ChainThumbprints;
+        public string[] ChainSha256;
         public bool Timestamped;
+        public int TimestampError;
     }
 
     public static class Authenticode {
@@ -512,6 +552,13 @@ namespace Gesher.Updates {
         const int TRUST_E_NOSIGNATURE = unchecked((int)0x800B0100);
         const int TRUST_E_SUBJECT_FORM_UNKNOWN = unchecked((int)0x800B0003);
         const int TRUST_E_PROVIDER_UNKNOWN = unchecked((int)0x800B0001);
+        const int CRYPT_E_NO_REVOCATION_CHECK = unchecked((int)0x80092012);
+        const int CRYPT_E_REVOCATION_OFFLINE = unchecked((int)0x80092013);
+        const int CERT_E_REVOCATION_FAILURE = unchecked((int)0x800B010E);
+        // CERT_TRUST_* chain errors that make a timestamp authority's chain unusable:
+        // revoked, bad signature, wrong usage, untrusted root, cyclic, partial,
+        // explicitly distrusted. Expiry is judged by WinTrust at the timestamp time.
+        const uint TimestampChainFatal = 0x4 | 0x8 | 0x10 | 0x20 | 0x80 | 0x10000 | 0x4000000;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct WINTRUST_FILE_INFO {
@@ -603,6 +650,10 @@ namespace Gesher.Updates {
                     if (!unsigned) result.Code = lastError;
                     return result;
                 }
+                if (code == CRYPT_E_REVOCATION_OFFLINE || code == CERT_E_REVOCATION_FAILURE || code == CRYPT_E_NO_REVOCATION_CHECK) {
+                    result.Status = "RevocationUnknown";
+                    return result;
+                }
                 if (code != 0) { result.Status = "Invalid"; return result; }
                 IntPtr provider = WTHelperProvDataFromStateData(data.hWVTStateData);
                 IntPtr signerPointer = provider == IntPtr.Zero ? IntPtr.Zero : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
@@ -610,17 +661,35 @@ namespace Gesher.Updates {
                 var signer = (CRYPT_PROVIDER_SGNR)Marshal.PtrToStructure(signerPointer, typeof(CRYPT_PROVIDER_SGNR));
                 if (signer.csCertChain == 0) { result.Status = "Invalid"; return result; }
                 var thumbprints = new string[signer.csCertChain];
+                var hashes = new string[signer.csCertChain];
                 for (uint i = 0; i < signer.csCertChain; i++) {
                     IntPtr providerCert = WTHelperGetProvCertFromChain(signerPointer, i);
                     IntPtr context = providerCert == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(providerCert, IntPtr.Size);
                     if (context == IntPtr.Zero) { result.Status = "Invalid"; return result; }
                     using (var certificate = new X509Certificate2(context)) {
                         thumbprints[i] = certificate.Thumbprint.ToUpperInvariant();
+                        using (var sha256 = System.Security.Cryptography.SHA256.Create())
+                            hashes[i] = BitConverter.ToString(sha256.ComputeHash(certificate.RawData)).Replace("-", "");
                         if (i == 0) result.Subject = certificate.Subject;
                     }
                 }
                 result.ChainThumbprints = thumbprints;
-                result.Timestamped = signer.csCounterSigners > 0;
+                result.ChainSha256 = hashes;
+                // A counter-signature (Authenticode or RFC 3161 timestamp) counts
+                // only if WinTrust verified it and its chain is usable. WinTrust
+                // otherwise falls back to the current time while the signing
+                // certificate is still valid, so mere presence proves nothing.
+                result.TimestampError = -1;
+                if (signer.csCounterSigners > 0) {
+                    IntPtr counterPointer = WTHelperGetProvSignerFromChain(provider, 0, true, 0);
+                    if (counterPointer != IntPtr.Zero) {
+                        var counter = (CRYPT_PROVIDER_SGNR)Marshal.PtrToStructure(counterPointer, typeof(CRYPT_PROVIDER_SGNR));
+                        result.TimestampError = unchecked((int)counter.dwError);
+                        uint chainErrors = counter.pChainContext == IntPtr.Zero ? uint.MaxValue :
+                            unchecked((uint)Marshal.ReadInt32(counter.pChainContext, 4));
+                        result.Timestamped = counter.dwError == 0 && counter.csCertChain > 0 && (chainErrors & TimestampChainFatal) == 0;
+                    }
+                }
                 result.Status = "Trusted";
                 return result;
             } finally {
@@ -653,7 +722,22 @@ function Receive-GesherUpdate([object] $Release, [string] $DestinationDirectory,
         Invoke-GesherUpdateDownload -Uri $releaseInfo.DownloadUrl -Path $partial -ExpectedSize $releaseInfo.Size -CancellationToken $CancellationToken
         $CancellationToken.ThrowIfCancellationRequested()
         $installerStream = [IO.File]::Open($partial, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-        try { Assert-GesherUpdateInstaller -Path $partial -Release $releaseInfo -Stream $installerStream -CancellationToken $CancellationToken } finally { $installerStream.Dispose() }
+        $rejection = $null
+        try { Assert-GesherUpdateInstaller -Path $partial -Release $releaseInfo -Stream $installerStream -CancellationToken $CancellationToken }
+        catch { $rejection = $_.Exception }
+        finally { $installerStream.Dispose() }
+        if ($rejection) {
+            if ((Get-GesherUpdateProvenanceReason $rejection) -ceq 'Revocation') {
+                # Length, digest, checksum list and version already matched; only
+                # the revocation status was unavailable. Keep the staged file so a
+                # retry need not download it again. It is still rejected: starting
+                # it re-runs every check, revocation included.
+                [IO.File]::Move($partial, $path)
+                $completed = $true
+                $rejection.Data['GesherUpdateDownload'] = [pscustomobject]@{ Path = $path; Directory = $directory; Release = $releaseInfo }
+            }
+            throw $rejection
+        }
         $CancellationToken.ThrowIfCancellationRequested()
         [IO.File]::Move($partial, $path)
         $completed = $true
