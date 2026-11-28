@@ -1192,8 +1192,9 @@ public final class PackageManagerService extends IPackageManager.Default {
     /**
      * The device's system features (docs/e2e.md): a phone-sized window with a mouse
      * (touchscreen and faketouch, matching {@link com.gesher.app.DeviceProfile#configuration()},
-     * both orientations) whose launcher could host app widgets (apps reach
-     * AppWidgetManager only on devices with app_widgets, and phone apps assume it).
+     * both orientations). app_widgets is not declared: Gesher cannot yet discover widget
+     * providers or bind and update widgets, so apps see a device without App Widgets
+     * (AppWidgetManager is unavailable to them, as on such a device).
      * FEATURE_WIFI follows the real WLAN adapters (docs/wifi.md); no Wi-Fi Direct, Aware,
      * RTT or Passpoint feature is claimed. Sensors follow the ones SensorManager lists
      * ({@link #addSensorFeatures}). Telephony (docs/telephony.md) is there only when
