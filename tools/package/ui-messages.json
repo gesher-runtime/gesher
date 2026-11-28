@@ -1096,6 +1096,22 @@
       "en": "The update could not be downloaded or verified. Please try again.",
       "he": "לא ניתן להוריד או לאמת את העדכון. נסה שוב."
     },
+    "cp_update_rejected_digest": {
+      "en": "The downloaded update does not match the checksums published with the release, so it was not installed. Your installed version is unchanged.",
+      "he": "העדכון שהורד אינו תואם לסיכומי הביקורת שפורסמו עם הגרסה, ולכן לא הותקן. הגרסה המותקנת לא שונתה."
+    },
+    "cp_update_rejected_signature": {
+      "en": "Windows does not trust the downloaded update's digital signature (it may be damaged, revoked or expired), so the update was not installed. Your installed version is unchanged.",
+      "he": "Windows אינו סומך על החתימה הדיגיטלית של העדכון שהורד (ייתכן שהיא פגומה, מבוטלת או שפג תוקפה), ולכן העדכון לא הותקן. הגרסה המותקנת לא שונתה."
+    },
+    "cp_update_rejected_publisher": {
+      "en": "The downloaded update is not signed by Gesher's publisher, so it was not installed. Your installed version is unchanged.",
+      "he": "העדכון שהורד אינו חתום בידי המפרסם של גשר, ולכן לא הותקן. הגרסה המותקנת לא שונתה."
+    },
+    "cp_update_rejected_unsigned": {
+      "en": "The downloaded update is not digitally signed, and this version of Gesher accepts only signed updates, so it was not installed. Your installed version is unchanged.",
+      "he": "העדכון שהורד אינו חתום דיגיטלית, וגרסה זו של גשר מקבלת רק עדכונים חתומים, ולכן הוא לא הותקן. הגרסה המותקנת לא שונתה."
+    },
     "cp_update_download_ready": {
       "en": "Version ⁨{0}⁩ is ready to install.",
       "he": "גרסה ⁨{0}⁩ מוכנה להתקנה."

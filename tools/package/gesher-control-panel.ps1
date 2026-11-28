@@ -1575,6 +1575,18 @@ function Request-PanelUpdateCancellation {
     Update-PanelUpdateView
 }
 
+# A provenance rejection (gesher-update.ps1) names why the update was refused;
+# the installed version is untouched in every case.
+function Get-PanelUpdateRejectionKey([string] $reason) {
+    switch ($reason) {
+        'Digest' { 'cp_update_rejected_digest' }
+        'Signature' { 'cp_update_rejected_signature' }
+        'Publisher' { 'cp_update_rejected_publisher' }
+        'Unsigned' { 'cp_update_rejected_unsigned' }
+        default { 'cp_update_download_failed' }
+    }
+}
+
 function Complete-PanelUpdateWorker([switch] $Wait) {
     $state = $script:UpdateState
     $worker = $state.Worker
@@ -1597,13 +1609,16 @@ function Complete-PanelUpdateWorker([switch] $Wait) {
             $state.Phase = 'Installing'
             Set-PanelUpdateStatus 'cp_update_installing'
         } else {
-            if ($state.Closed -or $cancelled) {
+            $rejected = if ($cancelled) { $null } else { Get-GesherUpdateProvenanceReason $failure }
+            if ($state.Closed -or $cancelled -or $rejected) {
+                # A download that failed provenance verification is never kept for a retry.
                 Remove-PanelUpdateDownload $state.Download
                 $state.Download = $null
                 $state.Phase = 'Available'
             } else { $state.Phase = 'Ready' }
             Set-PanelInstallationBusy $false
             if ($cancelled) { Set-PanelUpdateStatus 'cp_update_cancelled' }
+            elseif ($rejected) { Set-PanelUpdateStatus (Get-PanelUpdateRejectionKey $rejected) @() ([string]$failure) }
             else { Set-PanelUpdateStatus 'cp_update_install_failed' @() ([string]$failure) }
         }
         Update-PanelUpdateView
@@ -1617,6 +1632,8 @@ function Complete-PanelUpdateWorker([switch] $Wait) {
         if ($cancelled -or $state.Closed) { Set-PanelUpdateStatus 'cp_update_cancelled' }
         else {
             $key = if ($worker.Operation -eq 'Check') { 'cp_update_check_failed' } else { 'cp_update_download_failed' }
+            $rejected = if ($worker.Operation -eq 'Download') { Get-GesherUpdateProvenanceReason $failure } else { $null }
+            if ($rejected) { $key = Get-PanelUpdateRejectionKey $rejected }
             Set-PanelUpdateStatus $key @() ([string]$failure)
         }
         Update-PanelUpdateView

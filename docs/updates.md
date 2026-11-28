@@ -40,8 +40,10 @@ The Android runtime (`compat/`), Java application/framework services (`app/`)
 and ARM64 translation keep their existing installation layout. Updates replace
 the complete runtime with the release installer, so binaries, boot images and
 framework files come from the same package. Maintainers must publish the installer
-that passed CI; the updater does not inspect CI attestations. This feature does not apply APK
-updates or update individual DLLs independently.
+that passed CI. The release pipeline produces no GitHub artifact attestation today,
+so the updater has none to check; it checks the release's published digests and
+the installer's Authenticode signature (see [Publisher verification](#publisher-verification)).
+This feature does not apply APK updates or update individual DLLs independently.
 
 ## Release contract
 
@@ -62,11 +64,71 @@ not establish a new baseline.
 
 The asset must have GitHub's
 [`digest` metadata](https://docs.github.com/en/rest/releases/assets), formatted as
-`sha256:` followed by 64 hexadecimal digits. The download's byte length,
-SHA-256 and Windows product version must match the selected release before the
-installer can start. An installer with missing verification metadata is not
-offered as an executable update. A checksum is an integrity check, not an
-Authenticode signature or a promise that an arbitrary release is bug-free.
+`sha256:` followed by 64 hexadecimal digits. The release must also carry exactly
+one `SHA256SUMS.txt` asset with its own digest (at most 1024 bytes); the CI package
+job writes it and the release publisher checks it against the tested installer.
+Before downloading the installer, the updater downloads that list, checks its
+length and GitHub digest, and requires it to name the installer exactly once with
+the installer's digest. The download's byte length, SHA-256 and Windows product
+version must match the selected release, and the publisher policy below must
+accept it, before the installer can start. An installer with missing verification
+metadata is not offered as an executable update. A checksum is an integrity
+check, not a promise that an arbitrary release is bug-free.
+
+### Publisher verification
+
+Every downloaded installer is checked with Windows `WinVerifyTrust`
+(`WINTRUST_ACTION_GENERIC_VERIFY_V2`, Authenticode policy including the
+code-signing usage) after the digest checks, both when the download completes
+and again immediately before Setup starts:
+
+- **The exact bytes that run.** The installer is opened read-only with read-only
+  sharing. The SHA-256, product version and `WinVerifyTrust` (given that open
+  handle, not only the path) are all checked through it, and it stays open until
+  `CreateProcess` has returned. While it is open, Windows refuses to modify,
+  replace, rename or delete the file or rename its directory, so the verified
+  file is the one that is executed.
+- **Chain and revocation.** The whole chain must reach a root trusted by
+  Windows. Revocation is checked online for every certificate in the chain
+  (`WTD_REVOKE_WHOLECHAIN`, `WTD_REVOCATION_CHECK_CHAIN`); when the revocation
+  status cannot be obtained, the signature is treated as invalid. MD2/MD4 are
+  refused.
+- **Timestamps.** Lifetime signing is not requested, so a signature with a
+  trusted timestamp stays valid after its certificate expires, and a signature
+  without one becomes invalid when the certificate expires. A signature that
+  matches a pinned publisher must be timestamped.
+- **Publisher identity.** A pinned publisher is the signing certificate's
+  subject distinguished name (every RDN, compared as a set, case-insensitively),
+  which stays the same when the same publisher renews its certificate, plus
+  optionally the SHA-1 thumbprints of acceptable chain roots. The leaf
+  thumbprint is not pinned because every renewal changes it.
+- **Whose policy.** The policy is part of the installed Gesher
+  (`Get-GesherUpdatePublisherPolicy` in `gesher-update.ps1`), never read from the
+  release being installed, so a release cannot weaken the check that admits it.
+
+What is enforced now, while official releases are not Authenticode-signed (the
+release workflow has no signing step):
+
+| Downloaded installer | Result |
+|---|---|
+| Unsigned (no embedded signature) | Accepted only after the digest and checksum checks. |
+| Signed, and `WinVerifyTrust` fails (tampered, untrusted root, revoked, expired without timestamp, revocation unknown) | Rejected. |
+| Signed and trusted | Accepted; no publisher is pinned yet, so the digests remain the deciding evidence. |
+
+Once releases are signed, a release first ships the publisher pin with
+`SignatureRequired` still off (so that older updaters can install it), and a
+following release turns `SignatureRequired` on. From then on an unsigned
+installer, a signature from any other publisher or root, and an untimestamped
+publisher signature are rejected. A policy that requires a signature without
+naming a publisher admits nothing.
+
+A rejected update is removed, Setup is never started and the installed version
+is left untouched. The control center names the reason in English or Hebrew:
+the published checksums do not match, Windows does not trust the signature, the
+signer is not Gesher's publisher, or the update is unsigned where a signature
+is required. The technical detail is in the status tooltip. Inno Setup's own
+extraction of its temporary setup program happens inside the verified
+installer and is not checked separately.
 
 Setup writes `gesher-version.ini` under the installation directory, using the
 same `AppVersion` as its Windows version information. A development checkout or
@@ -158,7 +220,14 @@ metadata alone cannot establish identity. App data is outside this operation.
 ## Verification
 
 `tests/windows/shell/UpdateChecks.ps1` exercises the production core with
-deterministic release/download/process boundaries. `ControlPanelUpdateChecks.ps1`
+deterministic release/download/process boundaries, including the checksum list
+and every publisher-policy outcome with a fixed `WinVerifyTrust` verdict.
+`UpdateSignatureChecks.ps1` runs the production `WinVerifyTrust` check on real
+Windows files: an unsigned PE, a trusted embedded Windows signature (pinned by
+subject and root, and refused under another subject or root), the same file with
+one byte changed, a self-signed signature, and the handle lock against writing,
+replacing, renaming and deleting. No official Gesher signature exists yet, so
+none is tested. `ControlPanelUpdateChecks.ps1`
 exercises the panel's update state and worker lifecycle. `RuntimeFileChecks.ps1`
 uses real temporary files to cover equal-size upgrades, unchanged launches,
 separate entry-point generations, retry and preservation of app data.
