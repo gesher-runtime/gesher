@@ -537,7 +537,11 @@ int LockWordTimed(Word* s, const LinuxTimespec* abstime, bool monotonic, bool sh
 
 int UnlockWord(Word* s, bool shared) {
   if (s->exchange(0, std::memory_order_release) == 1) return 0;
-  return WakePthreadWord(s, false, shared);
+  // The word is released: the unlock has happened whatever the wake reports,
+  // and a caller told otherwise would go on as if it still held the lock
+  // (pthread_cond_wait would return without it). Bionic ignores the wake too.
+  (void)WakePthreadWord(s, false, shared);
+  return 0;
 }
 
 // The part of lock/trylock/timedlock before taking the word: recursion and

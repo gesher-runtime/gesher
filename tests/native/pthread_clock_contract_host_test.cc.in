@@ -147,6 +147,15 @@ static void* clock_symbol(void*, const char* name) {
 static void test_clock_matrix() {
   using namespace gesher::bionic;
   auto a = pc_load();
+  {
+    // Android's layout of the opaque attribute word, which NDK code never
+    // sees but this runtime's own initializers rely on.
+    bionic_pthread_condattr_t layout = 0;
+    pthread_code::gesher_bionic_pthread_condattr_setclock(&layout, 1);
+    check("condattr keeps CLOCK_MONOTONIC in bit 1", layout == 2);
+    pthread_code::gesher_bionic_pthread_condattr_setpshared(&layout, 1);
+    check("condattr keeps process-shared in bit 0", layout == 3);
+  }
   fixed_clock = true;
   for (int attr = 0; attr <= 1; ++attr) {
     for (int explicit_clock = -1; explicit_clock <= 1; ++explicit_clock) {

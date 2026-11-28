@@ -207,7 +207,17 @@ long SharedWait(const gesher::SharedFutexMapping& mapping, volatile int* address
   const int opened = queue.Open(true);
   if (opened < 0) return errno = -opened, -1;
   gesher::SharedFutexWaiter shared;
-  if (int error = queue.Enqueue(address, expected, mask, &shared)) return errno = error, -1;
+  for (;;) {
+    const int error = queue.Enqueue(address, expected, mask, &shared);
+    if (error == 0) break;
+    if (error != ENOMEM) return errno = error, -1;
+    // Every slot of this word's queue belongs to a live waiter. Linux has no
+    // such limit, so this is not an error: wait for a slot. Each attempt
+    // compares the word again, so a changed value still ends the wait.
+    if (TakeInterrupt(cell)) return errno = EINTR, -1;
+    if (Remaining(deadline) == 0) return errno = ETIMEDOUT, -1;
+    Sleep(1);
+  }
 
   Waiter interrupt{address, mask, false};
   interrupt.event = shared.event;
