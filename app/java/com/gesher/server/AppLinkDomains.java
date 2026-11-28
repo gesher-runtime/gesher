@@ -90,9 +90,9 @@ public final class AppLinkDomains {
     }
 
     /**
-     * What {@code pkg} declares. The verified signer is read only when there is something
-     * to verify (it can read the APK); an unverifiable signer yields no signers, so none of
-     * the package's domains can be verified.
+     * What {@code pkg} declares. The verified signer is read only for a package with web
+     * domains, whose verification and selections it binds (it can read the APK); an
+     * unverifiable signer yields no signers, so none of the package's domains can be verified.
      */
     public static DomainVerifications.Declared declare(ApkPackage pkg) {
         List<ParsedActivity> activities = pkg.parsed.getActivities();
@@ -106,7 +106,7 @@ public final class AppLinkDomains {
             auto = needsVerification(activities) ? collectWebOnly(activities) : Set.of();
         }
         List<String> signers = new ArrayList<>();
-        if (!auto.isEmpty()) {
+        if (!web.isEmpty()) {
             Signature[] signatures = pkg.verifiedSignatures();
             if (signatures != null) {
                 for (Signature signature : signatures) signers.add(fingerprint(signature.toByteArray()));

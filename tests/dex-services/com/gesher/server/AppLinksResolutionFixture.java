@@ -167,7 +167,8 @@ public final class AppLinksResolutionFixture {
         check(declared.signers.equals(List.of(AppLinkDomains.fingerprint(new byte[]{1, 7, 7}))), "verified signer fingerprint");
         DomainVerifications.Declared plain = AppLinkDomains.declare(unverified);
         check(plain.autoVerifyDomains.isEmpty() && plain.webDomains.equals(Set.of(HOST, OTHER_HOST))
-                && plain.signers.isEmpty(), "web domains without autoVerify need no signer");
+                && plain.signers.equals(List.of(AppLinkDomains.fingerprint(new byte[]{2, 7, 7}))),
+                "web domains without autoVerify: collected, bound to the signer for selections");
         check(AppLinkDomains.declare(browser).webDomains.isEmpty(), "a browser declares no domain");
 
         // Without any engine or approval, a link goes to the browsers, never to an
