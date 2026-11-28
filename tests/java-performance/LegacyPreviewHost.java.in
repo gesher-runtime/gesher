@@ -61,6 +61,11 @@ public final class LegacyPreviewHost {
         if (s == null) throw new RuntimeException("unknown camera");
         return s;
     }
+    /** The production lookup's boundary: null once the session was retired by revocation. */
+    private static Session opened(Camera camera) {
+        Session s = session(camera);
+        return s.retired ? null : s;
+    }
     private static final class WindowsCamera {
         static final class Device {
             final String name = "host";
