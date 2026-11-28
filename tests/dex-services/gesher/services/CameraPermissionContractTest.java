@@ -317,7 +317,17 @@ public final class CameraPermissionContractTest {
             LegacyCamera.stopPreview(null);
             LegacyCamera.setHasPreviewCallback(null, false, false);
             LegacyCamera.addCallbackBuffer(null, new byte[16], 0x10);
-            LegacyCamera.check(null);
+            check(!LegacyCamera.enableShutterSound(null, true), "a disconnected camera cannot set the shutter sound");
+            failsAfterDisconnect(() -> LegacyCamera.setDisplayOrientation(null, 90), "set display orientation failed");
+            failsAfterDisconnect(() -> LegacyCamera.stopSmoothZoom(null), "stop smooth zoom failed");
+            failsAfterDisconnect(() -> LegacyCamera.stopFaceDetection(null), "stop face detection failed");
+            failsAfterDisconnect(() -> LegacyCamera.enableFocusMoveCallback(null, 1), "enable focus move callback failed");
+            failsAfterDisconnect(() -> LegacyCamera.startSmoothZoom(null, 1), "start smooth zoom failed");
+            failsAfterDisconnect(() -> LegacyCamera.startFaceDetection(null, 0), "start face detection failed");
+            ioFailsAfterDisconnect(() -> LegacyCamera.setPreviewTexture(null, null), "setPreviewTexture failed");
+            ioFailsAfterDisconnect(() -> LegacyCamera.setPreviewSurface(null, null), "setPreviewDisplay failed");
+            ioFailsAfterDisconnect(() -> LegacyCamera.setPreviewCallbackSurface(null, null),
+                    "setPreviewCallbackTarget failed");
             check(!LegacyCamera.previewEnabled(null), "a disconnected camera reports no preview");
             failsAfterDisconnect(() -> LegacyCamera.startPreview(null), "startPreview failed");
             failsAfterDisconnect(() -> LegacyCamera.takePicture(null, 0), "takePicture failed");
@@ -450,7 +460,79 @@ public final class CameraPermissionContractTest {
                 "the late query result does not revive the closed client");
     }
 
+    /**
+     * Revocation while a device open is in flight: camera access is finished only after the
+     * open has settled (and closed its device), for both the legacy camera and Camera2.
+     */
+    private static void revocationWaitsForOpen(CameraService service, CameraOps ops) throws Exception {
+        var sessions = (Map<?, ?>) field(LegacyCamera.class, "sSessions").get(null);
+        check(LegacyCamera.setup(null, new WeakReference<Camera>(null), 0) == 0, "legacy camera opens");
+        Object session = sessions.get(null);
+        synchronized (session) { field(session.getClass(), "opening").setInt(session, 1); }
+        Thread legacyRevocation = new Thread(() -> {
+            try {
+                ops.notifyMode(OWNER, AppOpsManager.MODE_IGNORED);
+            } catch (RemoteException e) {
+                throw new AssertionError(e);
+            }
+        }, "fixture-legacy-revoke");
+        legacyRevocation.start();
+        try {
+            legacyRevocation.join(300);
+            check(legacyRevocation.isAlive() && ops.watchers.size() == 1,
+                    "legacy camera access stays until the in-flight open settles");
+        } finally {
+            synchronized (session) {
+                field(session.getClass(), "opening").setInt(session, 0);
+                session.notifyAll();
+            }
+            legacyRevocation.join(5000);
+        }
+        check(!legacyRevocation.isAlive() && ops.watchers.isEmpty(), "legacy revocation completes after the open");
+        LegacyCamera.release(null);
+        ops.notifyMode(OWNER, AppOpsManager.MODE_ALLOWED);
+
+        ICameraDeviceUser device = camera2(service, source(OWNER));
+        var owners = (Map<?, ?>) field(CameraService.class, "mOpen").get(service);
+        Object owner = owners.get("0");
+        Object user = field(owner.getClass(), "user").get(owner);
+        Object lock = field(user.getClass(), "mLock").get(user);
+        synchronized (lock) { field(user.getClass(), "mOpening").setBoolean(user, true); }
+        Thread camera2Revocation = new Thread(() -> {
+            try {
+                ops.notifyMode(OWNER, AppOpsManager.MODE_IGNORED);
+            } catch (RemoteException e) {
+                throw new AssertionError(e);
+            }
+        }, "fixture-camera2-revoke");
+        camera2Revocation.start();
+        try {
+            camera2Revocation.join(300);
+            check(camera2Revocation.isAlive() && owners.get("0") == owner,
+                    "Camera2 access stays until the in-flight open settles");
+        } finally {
+            synchronized (lock) {
+                field(user.getClass(), "mOpening").setBoolean(user, false);
+                lock.notifyAll();
+            }
+            camera2Revocation.join(5000);
+        }
+        check(!camera2Revocation.isAlive() && owners.isEmpty() && ops.watchers.isEmpty(),
+                "Camera2 revocation completes after the open");
+        device.disconnect();
+        ops.notifyMode(OWNER, AppOpsManager.MODE_ALLOWED);
+    }
+
     private interface CameraCall { void run() throws Exception; }
+
+    private static void ioFailsAfterDisconnect(CameraCall call, String message) throws Exception {
+        try {
+            call.run();
+            throw new AssertionError(message + ": the disconnected camera accepted the call");
+        } catch (java.io.IOException expected) {
+            check(message.equals(expected.getMessage()), message + ": wrong failure " + expected);
+        }
+    }
 
     private static void failsAfterDisconnect(CameraCall call, String message) throws Exception {
         try {
@@ -557,6 +639,7 @@ public final class CameraPermissionContractTest {
             activeLegacy(packages, ops);
             closeAfterCapture(service, ops);
             revocationOutsideMonitor(service, ops);
+            revocationWaitsForOpen(service, ops);
             ICameraDeviceUser active = camera2(service, source(OWNER));
             packages.granted = false;
             denied(service, source(OWNER), "revoked caller cannot evict an existing owner");

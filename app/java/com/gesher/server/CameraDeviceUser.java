@@ -165,6 +165,8 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     private boolean mBusy;
     private boolean mIdleReported = true;
     private boolean mDisconnected;
+    /** A device open is in flight (guarded by mLock); a disconnect waits for it to settle. */
+    private boolean mOpening;
     /** endConfigure asks the capture thread to open the device at the session's size. */
     private boolean mOpenWanted;
     private Thread mThread;
@@ -502,6 +504,19 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
             flush();
             thread = mThread;
             mLock.notifyAll();
+            // An open already under way cannot be cancelled inside Media Foundation. Wait
+            // for it, so the device it opens is closed before camera access is finished.
+            long deadline = SystemClock.uptimeMillis() + 5_000;
+            while (mOpening && thread != Thread.currentThread()) {
+                long left = deadline - SystemClock.uptimeMillis();
+                if (left <= 0) break;
+                try {
+                    mLock.wait(left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
         mCallbackQueue.close();
         if (waitForCapture && thread != null && thread != Thread.currentThread()) {
@@ -778,12 +793,34 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
             throw new ServiceSpecificException(ICameraService.ERROR_DISABLED,
                     "camera access no longer allowed");
         }
-        WindowsCamera.Capture capture;
+        synchronized (mLock) {
+            if (mDisconnected) {
+                mService.captureFailedToOpen(mCameraId, this);
+                throw new ServiceSpecificException(ICameraService.ERROR_DISABLED, "camera disconnected");
+            }
+            mOpening = true;
+        }
+        WindowsCamera.Capture capture = null;
+        boolean disconnected;
         try {
             capture = CameraImageSource.open(mDevice.id, size.getWidth(), size.getHeight(), mSourceChoice);
         } catch (WindowsCamera.OpenException | RuntimeException | Error e) {
             mService.captureFailedToOpen(mCameraId, this);
             throw e;
+        } finally {
+            synchronized (mLock) {
+                disconnected = mDisconnected;
+            }
+            // A disconnect during the open: close the device before the disconnect proceeds.
+            if (disconnected && capture != null) capture.close();
+            synchronized (mLock) {
+                mOpening = false;
+                mLock.notifyAll();
+            }
+        }
+        if (disconnected) {
+            mService.captureFailedToOpen(mCameraId, this);
+            throw new ServiceSpecificException(ICameraService.ERROR_DISABLED, "camera disconnected");
         }
         mCapture = capture;
         mCaptureFor = size;

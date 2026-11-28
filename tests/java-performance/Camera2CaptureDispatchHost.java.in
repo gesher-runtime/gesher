@@ -21,6 +21,7 @@ public final class Camera2CaptureDispatchHost {
     private final Callbacks mCallbacks = new Callbacks();
     private WindowsCamera.Capture mCapture;
     private Size mCaptureFor;
+    private boolean mDisconnected, mOpening;
     private final CameraImageSource.Choice mSourceChoice = new CameraImageSource.Choice();
 
     private Frame next(CaptureTiming timing) { return frames.poll(); }

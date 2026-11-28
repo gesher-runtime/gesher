@@ -112,6 +112,8 @@ public final class LegacyCamera {
         Cleaner.Cleanable cleanup;
         volatile boolean retired;
         boolean openingPreview;
+        /** Device opens in flight; retire waits for them so their devices close first. */
+        int opening;
         boolean takingPicture;
         long previewGeneration;
         int sourceUsers;
@@ -339,8 +341,32 @@ public final class LegacyCamera {
                 stop(s, !disabled);
             }
         } finally {
+            awaitOpens(s);
             s.access.close();
             if (disabled) post(s, MSG_ERROR, Camera.CAMERA_ERROR_DISABLED, 0, null);
+        }
+    }
+
+    /**
+     * A device open cannot be cancelled inside Media Foundation. Wait (bounded) for opens in
+     * flight; each sees the retirement and closes its device before it finishes.
+     */
+    private static void awaitOpens(Session s) {
+        synchronized (s) {
+            long deadline = android.os.SystemClock.uptimeMillis() + 5_000;
+            while (s.opening > 0) {
+                long left = deadline - android.os.SystemClock.uptimeMillis();
+                if (left <= 0) {
+                    log("retire: a device open did not finish in time");
+                    return;
+                }
+                try {
+                    s.wait(left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
         }
     }
 
@@ -415,8 +441,9 @@ public final class LegacyCamera {
 
     // --- preview ------------------------------------------------------------------------
 
-    public static void setPreviewSurface(Camera camera, Surface surface) {
-        Session s = session(camera);
+    public static void setPreviewSurface(Camera camera, Surface surface) throws java.io.IOException {
+        Session s = opened(camera);
+        if (s == null) throw new java.io.IOException("setPreviewDisplay failed");
         synchronized (s) {
             releaseTextureSurface(s);
             s.previewSurface = surface;
@@ -425,8 +452,9 @@ public final class LegacyCamera {
 
     // Surfaces track (ADR 0056): a SurfaceTexture's producer Surface takes the frames, as
     // setPreviewDisplay's does (a TextureView shows them).
-    public static void setPreviewTexture(Camera camera, Object surfaceTexture) {
-        Session s = session(camera);
+    public static void setPreviewTexture(Camera camera, Object surfaceTexture) throws java.io.IOException {
+        Session s = opened(camera);
+        if (s == null) throw new java.io.IOException("setPreviewTexture failed");
         synchronized (s) {
             releaseTextureSurface(s);
             if (surfaceTexture instanceof android.graphics.SurfaceTexture) {
@@ -500,6 +528,7 @@ public final class LegacyCamera {
             size = size(s, "preview-size");
             if (!beginSource(s)) throw new RuntimeException("startPreview failed");
             s.openingPreview = true;
+            s.opening++;
             generation = s.previewGeneration;
         }
         WindowsCamera.Capture capture = null;
@@ -529,6 +558,8 @@ public final class LegacyCamera {
             } finally {
                 synchronized (s) {
                     s.openingPreview = false;
+                    s.opening--;
+                    s.notifyAll();
                     if (!started) finishSource(s);
                 }
             }
@@ -826,7 +857,11 @@ public final class LegacyCamera {
                 keepFocus = s.device.autofocus && s.focusLocked;
             }
             stop(s);
-            if (s.retired) return;
+            synchronized (s) {
+                if (s.retired) return;
+                s.opening++;
+            }
+            try {
             try (WindowsCamera.Capture c = open(s, picture)) {
                 if (c == null) {
                     postWhileOpen(s, MSG_ERROR, 1, null);
@@ -856,6 +891,13 @@ public final class LegacyCamera {
                     postWhileOpen(s, MSG_COMPRESSED_IMAGE, 0, jpeg);
                 }
             }
+            } finally {
+                // The still's device is closed (try-with-resources) before retire may proceed.
+                synchronized (s) {
+                    s.opening--;
+                    s.notifyAll();
+                }
+            }
         } finally {
             synchronized (s) {
                 s.picture = null;
@@ -874,13 +916,45 @@ public final class LegacyCamera {
     // --- what a fixed-focus camera without zoom or face detection answers --------------------
 
     public static void startSmoothZoom(Camera camera, int value) {
-        session(camera);
+        opened(camera);
         throw new RuntimeException("start smooth zoom failed");
     }
 
     public static void startFaceDetection(Camera camera, int type) {
-        session(camera);
+        opened(camera);
         throw new RuntimeException("start face detection failed");
+    }
+
+    // Commands Android's JNI sends to the camera service (sendCommand); an open camera has
+    // nothing to do for them, a disconnected one fails them as the service does.
+
+    public static void setDisplayOrientation(Camera camera, int degrees) {
+        session(camera, "set display orientation failed");
+    }
+
+    public static void stopSmoothZoom(Camera camera) {
+        session(camera, "stop smooth zoom failed");
+    }
+
+    public static void stopFaceDetection(Camera camera) {
+        session(camera, "stop face detection failed");
+    }
+
+    public static void enableFocusMoveCallback(Camera camera, int enable) {
+        session(camera, "enable focus move callback failed");
+    }
+
+    public static void setPreviewCallbackSurface(Camera camera, Surface surface) throws java.io.IOException {
+        if (opened(camera) == null) throw new java.io.IOException("setPreviewCallbackTarget failed");
+    }
+
+    /**
+     * Camera._enableShutterSound: true while open (the shutter sound is the app's to play
+     * here); false once disconnected. Android's JNI may also throw for a service error other
+     * than PERMISSION_DENIED; Gesher reports the refusal as false.
+     */
+    public static boolean enableShutterSound(Camera camera, boolean enabled) {
+        return opened(camera) != null;
     }
 
     public static void setAudioRestriction(Camera camera, int mode) {
@@ -895,15 +969,6 @@ public final class LegacyCamera {
         synchronized (s) {
             return s.audioRestriction;
         }
-    }
-
-    /**
-     * The natives' check for calls that do nothing on an open camera (display orientation,
-     * stopSmoothZoom, stopFaceDetection, focus-move callbacks, the callback surface and the
-     * shutter sound): only a released camera throws; a disconnected one ignores them.
-     */
-    public static void check(Camera camera) {
-        opened(camera);
     }
 
     /** Camera.lock(): nothing to lock in one process; fails once disconnected, as Android's. */
