@@ -598,9 +598,8 @@ public final class AppOpsService extends IAppOpsService.Default {
         verifyIncomingUid(uid); verifyReadableOp(code);
         if (device != 0) return new SyncNotedAppOp(MODE_IGNORED, code, tag, name);
         OpKey key = key(code, uid, name, tag, device);
-        AsyncNotedCallbacks callbacks = collect ? asyncWatch(key) : null;
         SyncNotedAppOp result = note(key, OP_FLAG_SELF, null);
-        if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(key, message, callbacks);
+        if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(key, message);
         return result;
     }
     private SyncNotedAppOp note(OpKey key, int flags, AppOpsManager.OpEventProxyInfo proxy) {
@@ -632,9 +631,8 @@ public final class AppOpsService extends IAppOpsService.Default {
             int mode = checkOperationForDevice(dependency, uid, name, tag, device);
             if (mode != MODE_ALLOWED) return result(mode, key);
         }
-        AsyncNotedCallbacks callbacks = collect ? asyncWatch(key) : null;
         SyncNotedAppOp result = start(token, key, startDefault, flags, chain);
-        if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(key, message, callbacks);
+        if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(key, message);
         return result;
     }
     private SyncNotedAppOp start(IBinder token, OpKey key, boolean startDefault, int flags, int chain) {
@@ -995,14 +993,13 @@ public final class AppOpsService extends IAppOpsService.Default {
         if (source.deviceId != 0 || receiver.deviceId != 0) return result(MODE_IGNORED, key(op, receiver));
         boolean trusted = trustedProxy(source, receiver);
         OpKey proxied = key(op, receiver);
-        AsyncNotedCallbacks callbacks = collect ? asyncWatch(proxied) : null;
         if (!(skip && trustedSkip(source))) {
             SyncNotedAppOp proxy = note(key(op, source), trusted ? OP_FLAG_TRUSTED_PROXY : OP_FLAG_UNTRUSTED_PROXY, null);
             if (proxy.getOpMode() != MODE_ALLOWED) return result(proxy.getOpMode(), proxied);
         }
         SyncNotedAppOp result = note(proxied, trusted ? OP_FLAG_TRUSTED_PROXIED : OP_FLAG_UNTRUSTED_PROXIED,
                 new AppOpsManager.OpEventProxyInfo(source.uid, source.packageName, attribution(packageFor(source.uid, source.packageName), source.attributionTag)));
-        if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(proxied, message, callbacks);
+        if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(proxied, message);
         return result;
     }
     @Override public SyncNotedAppOp startProxyOperation(IBinder token, int op, AttributionSource source,
@@ -1020,7 +1017,6 @@ public final class AppOpsService extends IAppOpsService.Default {
         AttributionSourceState receiver = chain.get(1);
         if (source.deviceId != 0 || receiver.deviceId != 0) return result(MODE_IGNORED, key(op, receiver));
         OpKey proxy = key(op, source), proxied = key(op, receiver);
-        AsyncNotedCallbacks callbacks = collect ? asyncWatch(proxied) : null;
         boolean omitProxy = skip && trustedSkip(source);
         refreshUidStates();
         int mode = proxied.device != 0 ? MODE_IGNORED : effective(op, proxied.uid, proxied.name);
@@ -1034,7 +1030,7 @@ public final class AppOpsService extends IAppOpsService.Default {
                 trustedProxy(source, receiver) ? OP_FLAG_TRUSTED_PROXIED : OP_FLAG_UNTRUSTED_PROXIED,
                 new AppOpsManager.OpEventProxyInfo(proxy.uid, proxy.name, proxy.tag));
         if (result.getOpMode() != MODE_ALLOWED && !omitProxy) finish(token, proxy);
-        if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(proxied, message, callbacks);
+        if (collect && result.getOpMode() == MODE_ALLOWED) collectAsync(proxied, message);
         return result;
     }
     @Override public void finishProxyOperation(IBinder token, int op, AttributionSource source, boolean skip) {
@@ -1239,21 +1235,31 @@ public final class AppOpsService extends IAppOpsService.Default {
         }
     }
 
-    private AsyncNotedCallbacks asyncWatch(OpKey key) {
-        synchronized (mLock) {
-            AsyncNotedCallbacks callbacks = mAsync.get(key.name);
-            return callbacks != null && isCurrentAsyncWatch(key, callbacks) ? callbacks : null;
-        }
-    }
+    /** AppOpsService.MAX_UNFORWARDED_OPS: the newest notes kept for a later observer. */
+    private static final int MAX_UNFORWARDED_ASYNC_OPS = 10;
 
-    private void collectAsync(OpKey key, String message, AsyncNotedCallbacks callbacks) {
+    /**
+     * AppOpsService.collectAsyncNotedOp. The note belongs to the installed package generation
+     * that made it. The observers are resolved when the note is delivered, so a watcher
+     * registered meanwhile receives it. A note no observer receives is kept, as on Android,
+     * until the package's next registration extracts it (AppOpsManager.setOnOpNotedCallback).
+     */
+    private void collectAsync(OpKey key, String message) {
         Objects.requireNonNull(message);
-        if (callbacks == null) return;
+        ApkPackage generation;
+        synchronized (mLock) { generation = packageFor(key.uid, key.name); }
+        if (generation == null) return;
         AsyncNotedAppOp event = new AsyncNotedAppOp(key.op, callers().callerUid(), key.tag,
                 message, System.currentTimeMillis());
         dispatch(() -> {
+            AsyncNotedCallbacks callbacks;
             synchronized (mLock) {
-                if (!isCurrentAsyncWatch(key, callbacks)) return;
+                if (packageFor(key.uid, key.name) != generation) return;
+                callbacks = mAsync.get(key.name);
+                if (callbacks == null || callbacks.owner != generation) {
+                    queueUnforwardedLocked(key.name, generation, event);
+                    return;
+                }
             }
             boolean sent = false;
             int size = callbacks.beginBroadcast();
@@ -1264,18 +1270,22 @@ public final class AppOpsService extends IAppOpsService.Default {
                 } catch (RemoteException dead) { }
             } finally { callbacks.finishBroadcast(); }
             if (!sent) synchronized (mLock) {
-                if (!isCurrentAsyncWatch(key, callbacks)) return;
-                ArrayDeque<AsyncNotedAppOp> queue =
-                        mUnforwarded.computeIfAbsent(key.name, ignored -> new ArrayDeque<>());
-                if (queue.size() == 10) queue.removeFirst();
-                queue.addLast(event);
+                if (packageFor(key.uid, key.name) == generation) {
+                    queueUnforwardedLocked(key.name, generation, event);
+                }
             }
         });
     }
 
-    // Caller holds mLock.
-    private boolean isCurrentAsyncWatch(OpKey key, AsyncNotedCallbacks callbacks) {
-        return mAsync.get(key.name) == callbacks && packageFor(key.uid, key.name) == callbacks.owner;
+    // Caller holds mLock. Another generation's backlog is never handed to this one.
+    private void queueUnforwardedLocked(String name, ApkPackage generation, AsyncNotedAppOp event) {
+        if (mAsyncOwners.get(name) != generation) {
+            mUnforwarded.remove(name);
+            mAsyncOwners.put(name, generation);
+        }
+        ArrayDeque<AsyncNotedAppOp> queue = mUnforwarded.computeIfAbsent(name, ignored -> new ArrayDeque<>());
+        if (queue.size() == MAX_UNFORWARDED_ASYNC_OPS) queue.removeFirst();
+        queue.addLast(event);
     }
 
     @Override public boolean shouldCollectNotes(int op) {
