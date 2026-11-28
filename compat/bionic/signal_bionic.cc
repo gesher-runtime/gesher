@@ -40,7 +40,9 @@
 //  - Not done: synchronous signals from faults (SIGSEGV, SIGBUS, SIGFPE,
 //    SIGILL, SIGTRAP) are not delivered to the .so's handlers: Windows
 //    exceptions in loaded code go to ART's handling and the loader's
-//    diagnostics. An active SA_ONSTACK delivery returns
+//    diagnostics. A plain SIGALRM handler (alarm/setitimer) runs on the
+//    shim's signal thread: it does not interrupt another thread blocked in
+//    read or poll with EINTR. An active SA_ONSTACK delivery returns
 //    ENOSYS without consuming a pending record; synchronous sigwait remains
 //    available regardless of that unused flag. SA_SIGINFO handlers get the
 //    record's siginfo and a ucontext with the thread's actual registers at the
@@ -1222,7 +1224,16 @@ int64_t BIONIC_SYSV AlarmSyscall(unsigned seconds) {
 
 unsigned BIONIC_SYSV Alarm(unsigned seconds) {
   const int64_t result = AlarmSyscall(seconds);
-  return result < 0 ? 0 : static_cast<unsigned>(result);
+  if (result < 0) {
+    // alarm() has no error return: 0 here also means "no earlier alarm". Say
+    // once that this one was not armed, so a silent watchdog can be diagnosed.
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) {
+      std::fprintf(stderr, "gesher signal: alarm(%u) was not armed (errno %d)\n", seconds, errno);
+    }
+    return 0;
+  }
+  return static_cast<unsigned>(result);
 }
 
 // sys_siglist / sys_signame (bionic exports both, 65 entries).

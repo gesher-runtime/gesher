@@ -7,10 +7,12 @@
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -146,6 +148,68 @@ static void Readiness() {
   Check("the drained pipe returns EOF", read(ends[0], &byte, 1) == 0);
   close(ep);
   close(ends[0]);
+}
+
+// A pipe's last writer closing is HUP without RDHUP (above). A connected
+// socket whose peer closes still reports the half-close bit, whichever way
+// the descriptor was made and whatever else was asked for.
+static void ExpectPeerClose(const char* name, int fd, uint32_t interest_events) {
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  epoll_event interest{};
+  interest.events = interest_events;
+  interest.data.u64 = 91;
+  epoll_event ready{};
+  const bool reported = ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, fd, &interest) == 0 &&
+      epoll_wait(ep, &ready, 1, 5000) == 1 && ready.data.u64 == 91 &&
+      (ready.events & EPOLLRDHUP) != 0;
+  Check(name, reported);
+  if (ep >= 0) close(ep);
+}
+
+static void SocketHalfClose() {
+  Phase("socket-peer-close-keeps-rdhup");
+  int pair[2] = {-1, -1};
+  Check("unix stream pair", socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  int alias = dup(pair[0]);
+  Check("unix stream alias", alias >= 0);
+  Check("close the unix peer", close(pair[1]) == 0);
+  ExpectPeerClose("unix stream pair reports RDHUP after its peer closes", pair[0],
+                  EPOLLIN | EPOLLRDHUP);
+  ExpectPeerClose("unix stream pair reports RDHUP without read interest", pair[0], EPOLLRDHUP);
+  ExpectPeerClose("a duplicate of the unix socket reports RDHUP", alias, EPOLLIN | EPOLLRDHUP);
+  close(alias);
+  close(pair[0]);
+
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t length = sizeof(address);
+  const bool listening = listener >= 0 &&
+      bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
+      listen(listener, 2) == 0 &&
+      getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0;
+  Check("loopback TCP listener", listening);
+  for (int closing = 0; listening && closing != 2; ++closing) {
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    const bool connected = client >= 0 &&
+        connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+    int accepted = connected ? accept(listener, nullptr, nullptr) : -1;
+    Check("loopback TCP connection", connected && accepted >= 0);
+    if (connected && accepted >= 0) {
+      // Each side in turn: the connecting and the accepted descriptor.
+      const int kept = closing == 0 ? accepted : client;
+      Check("close the TCP peer", close(closing == 0 ? client : accepted) == 0);
+      ExpectPeerClose(closing == 0 ? "accepted TCP socket reports RDHUP after its peer closes"
+                                   : "connected TCP socket reports RDHUP after its peer closes",
+                      kept, EPOLLIN | EPOLLRDHUP);
+      close(kept);
+    } else {
+      if (client >= 0) close(client);
+      if (accepted >= 0) close(accepted);
+    }
+  }
+  if (listener >= 0) close(listener);
 }
 
 static void Reopen() {
@@ -440,6 +504,7 @@ int main() {
 #endif
   Admission();
   Readiness();
+  SocketHalfClose();
   BlockingCompletion();
   Cancellation();
   DisabledCancellation();
