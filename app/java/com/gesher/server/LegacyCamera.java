@@ -196,7 +196,9 @@ public final class LegacyCamera {
                     s.frameInFlight = false;
                 }
             }
-            log("posting event " + what + " failed: " + e);
+            Throwable cause = e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null
+                    ? e.getCause() : e;
+            log("posting event " + what + " failed: " + cause);
         }
     }
 

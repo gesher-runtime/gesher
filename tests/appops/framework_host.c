@@ -42,3 +42,12 @@ JNIEXPORT void JNICALL Java_android_os_Process_setThreadPriorityNative(JNIEnv* e
 JNIEXPORT jint JNICALL Java_android_os_Process_getProcessGroup(JNIEnv* e, jclass c, jint p) { return 0; }
 JNIEXPORT void JNICALL Java_android_os_Binder_flushPendingCommands(JNIEnv* e, jclass c) {}
 JNIEXPORT jint JNICALL Java_android_os_Binder_getCallingWorkSourceUid(JNIEnv* e, jclass c) { return -1; }
+/* Tracing is disabled in the host fixture; message queues and handlers query it. */
+JNIEXPORT jboolean JNICALL Java_android_os_Trace_nativeIsTagEnabled(JNIEnv* env, jclass type, jlong tag) {
+    (void)env; (void)type; (void)tag;
+    return JNI_FALSE;
+}
+JNIEXPORT jlong JNICALL Java_android_os_Trace_nativeGetEnabledTags(JNIEnv* env, jclass type) {
+    (void)env; (void)type;
+    return 0;
+}
