@@ -297,6 +297,12 @@ public final class ServiceRebindContractTest {
             Method cleanup = services.getClass().getDeclaredMethod("cleanupDisabledPackageComponents", changeType);
             cleanup.setAccessible(true); cleanup.invoke(services, change);
         }
+        /** The enabled state is persisted for the package: return it to the manifest default. */
+        void restoreServiceEnabledState() throws Exception {
+            Method enabled = ApkPackage.class.getDeclaredMethod("setComponentEnabledState", String.class, int.class);
+            enabled.setAccessible(true);
+            enabled.invoke(owner, SERVICE.getClassName(), PackageManager.COMPONENT_ENABLED_STATE_DEFAULT);
+        }
         /** Replace the installed code, then let the service's next lifetime check see it. */
         @SuppressWarnings("unchecked")
         void replaceCodeAndReconsider() throws Exception {
@@ -682,27 +688,32 @@ public final class ServiceRebindContractTest {
             check(active.disconnected == 1 && active.died == 0,
                     "Binder death alone announced terminal invalidation");
         }
-        switch (cause) {
-            case "force-stop" -> h.forceStopBindings();
-            case "component-disabled" -> h.disableService();
-            case "stale-code" -> h.replaceCodeAndReconsider();
-            case "exit" -> {
-                set(h.process, "exiting", true);
-                h.restartProcess();
+        try {
+            switch (cause) {
+                case "force-stop" -> h.forceStopBindings();
+                case "component-disabled" -> h.disableService();
+                case "stale-code" -> h.replaceCodeAndReconsider();
+                case "exit" -> {
+                    set(h.process, "exiting", true);
+                    h.restartProcess();
+                }
+                default -> throw new IllegalArgumentException(cause);
             }
-            default -> throw new IllegalArgumentException(cause);
-        }
 
-        active.binderDied(old);
-        check(active.disconnected == 1 && active.died == 1 && active.nulls == 0,
-                "Terminal service death did not disconnect and invalidate a published binding");
-        check(pending.connected == 0 && pending.disconnected == 0 && pending.died == 1
-                        && pending.nulls == 0,
-                "Terminal service death fabricated an onBind result for a pending binding");
-        h.unbindFrom(clientPid, active);
-        check(h.connections() == 1, "Unbind retained a terminal binding registration");
-        h.clientDied(clientRecord);
-        check(h.connections() == 0, "Client death retained a terminal binding registration");
+            active.binderDied(old);
+            check(active.disconnected == 1 && active.died == 1 && active.nulls == 0,
+                    "Terminal service death did not disconnect and invalidate a published binding");
+            check(pending.connected == 0 && pending.disconnected == 0 && pending.died == 1
+                            && pending.nulls == 0,
+                    "Terminal service death fabricated an onBind result for a pending binding");
+            h.unbindFrom(clientPid, active);
+            check(h.connections() == 1, "Unbind retained a terminal binding registration");
+            h.clientDied(clientRecord);
+            check(h.connections() == 0, "Client death retained a terminal binding registration");
+        } finally {
+            // The later cases install the same package and must find its service enabled.
+            if (cause.equals("component-disabled")) h.restoreServiceEnabledState();
+        }
     }
 
     public static int contracts(boolean realBinder, String scenario) throws Exception {
