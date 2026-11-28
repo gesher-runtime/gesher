@@ -334,11 +334,11 @@ int main() {
   Library stuck;
   Publish(stuck, nullptr, 0, nullptr);
   const size_t before_stuck = unmapped.size();
-  fail_unmap = true;
+  gesher::elf::fail_unmap = true;
   Check(Close(&stuck) && stuck.retired && stuck.base == stuck.image &&
         stuck.map_size == 4096 && unmapped.size() == before_stuck,
         "a failed unmap keeps the range accounted to the retired library");
-  fail_unmap = false;
+  gesher::elf::fail_unmap = false;
 
   // A collection waits for a load whose relocation transaction is open.
   Library deferred;
