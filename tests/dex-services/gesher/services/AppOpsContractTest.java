@@ -1878,7 +1878,7 @@ public final class AppOpsContractTest {
 
             // The app leaves the foreground; ActivityTaskManagerService reports the change.
             h.visible(false);
-            h.service.requestUidStateRefresh();
+            call(h.service, "requestUidStateRefresh", new Class<?>[0]);
             check(camera2Error.await(15, TimeUnit.SECONDS)
                             && camera2Code.get() == ICameraDeviceCallbacks.ERROR_CAMERA_DISABLED,
                     "Camera2 reports ERROR_CAMERA_DISABLED after the background transition, got " + camera2Code.get());
