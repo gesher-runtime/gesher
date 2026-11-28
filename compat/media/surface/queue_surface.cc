@@ -219,7 +219,8 @@ int QueueSurface::PostFrame(int width, int height, int stride, const uint32_t* p
     if (abandoned_) return -ENODEV;
     if (SingleBufferOccupied()) return -EAGAIN;
     f->number = ++frames_;
-    auto previous = std::exchange(latest_, std::move(f));
+    std::shared_ptr<const SurfaceFrame> previous = latest_;
+    latest_ = std::move(f);
     publication = {listener_, forwarding_listener_, forwarding_listener_ ? latest_ : nullptr,
                    nullptr};
     if (forwarding_listener_) {
@@ -355,7 +356,8 @@ QueueSurface::Publication QueueSurface::PublishLocked(std::optional<int64_t> tim
       : timestamp_ns_ == NATIVE_WINDOW_TIMESTAMP_AUTO
           ? systemTime(SYSTEM_TIME_MONOTONIC) : timestamp_ns_;
   f->number = ++frames_;
-  auto previous = std::exchange(latest_, std::move(f));
+  std::shared_ptr<const SurfaceFrame> previous = latest_;
+  latest_ = std::move(f);
   copy_site.Add(gesher::perf::Now() - start);
   if (!forwarding_listener_) return {listener_, nullptr, nullptr, nullptr};
   // A forwarded frame the remote consumer refuses (its single buffer is still
