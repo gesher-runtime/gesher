@@ -303,9 +303,40 @@ static void on_vsync(const AChoreographerFrameCallbackData* d, void* data) {
       consistent ? "consistent" : "NOT consistent", (long long)step);
 }
 
+// Java's Display.getRefreshRate() for this Activity's window, through JNI.
+static float java_refresh_rate(struct engine* e) {
+  JavaVM* vm = e->app->activity->vm;
+  JNIEnv* env = NULL;
+  float rate = -1;
+  if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return rate;
+  jobject activity = e->app->activity->clazz;
+  jclass cls = (*env)->GetObjectClass(env, activity);
+  jmethodID wm = (*env)->GetMethodID(env, cls, "getWindowManager", "()Landroid/view/WindowManager;");
+  jobject manager = wm != NULL ? (*env)->CallObjectMethod(env, activity, wm) : NULL;
+  if (manager != NULL) {
+    jclass wmc = (*env)->GetObjectClass(env, manager);
+    jmethodID dd = (*env)->GetMethodID(env, wmc, "getDefaultDisplay", "()Landroid/view/Display;");
+    jobject display = dd != NULL ? (*env)->CallObjectMethod(env, manager, dd) : NULL;
+    if (display != NULL) {
+      jclass dc = (*env)->GetObjectClass(env, display);
+      jmethodID rr = (*env)->GetMethodID(env, dc, "getRefreshRate", "()F");
+      if (rr != NULL) rate = (*env)->CallFloatMethod(env, display, rr);
+    }
+  }
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    rate = -1;
+  }
+  (*vm)->DetachCurrentThread(vm);
+  return rate;
+}
+
 static void on_refresh_rate(int64_t period, void* data) {
-  (void)data;
+  struct engine* e = data;
   LOG("choreographer: refresh rate callback, vsync period %lld ns", (long long)period);
+  // The same window's Java Display must report the same monitor's rate.
+  float rate = java_refresh_rate(e);
+  LOG("display: Java Display.getRefreshRate %.4f Hz, NDK period %.4f Hz", rate, 1e9 / (double)period);
 }
 
 // --- ANativeWindow_lock --------------------------------------------------------------------------

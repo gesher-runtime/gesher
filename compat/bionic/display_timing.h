@@ -24,6 +24,14 @@
 
 namespace gesher::bionic {
 
+// The single source of refresh periods (Windows only; display_timing.cc): the rate
+// Windows reports for a monitor (HMONITOR), for the monitor showing a window
+// (HWND), and for the monitor showing a process's window (Windows process id; the
+// system server answers for the calling app process this way).
+int64_t PeriodForMonitor(void* monitor);
+int64_t PeriodForWindow(void* window);
+int64_t PeriodForProcess(uint32_t process);
+
 // Where a period came from (for diagnostics and tests).
 enum class RefreshSource { kDefault = 0, kDisplayConfig = 1, kDisplaySettings = 2 };
 
@@ -64,7 +72,7 @@ class VblankCadence {
 int64_t NextOnGrid(int64_t anchor, int64_t period, int64_t now);
 
 struct VsyncEvent {
-  int64_t time;    // CLOCK_MONOTONIC nanoseconds of the vertical blank
+  int64_t time;    // CLOCK_MONOTONIC nanoseconds of the vertical blank (never in the future)
   int64_t id;      // increasing per vsync
   int64_t period;  // the monitor's refresh period at that vsync
   bool vblank;     // the output's vertical blank (false: the timer on the period)
@@ -80,7 +88,11 @@ class VsyncReceiver {
 };
 
 // The process's vsync source. Receivers live as long as the process (each is a
-// thread's choreographer, which is never destroyed).
+// thread's choreographer, which is never destroyed). A display watcher thread
+// (a hidden window for WM_DISPLAYCHANGE and window events for this process's
+// windows) keeps the monitor, its period and the window's visibility current; the
+// vsync thread only waits for vertical blanks, and only while a frame is requested
+// and a window of this process is visible (not minimized or hidden).
 class VsyncSource {
  public:
   static VsyncSource& Get();

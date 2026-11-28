@@ -28,30 +28,52 @@ public final class DeviceProfile {
     public static int WIDTH = 400;
     public static int HEIGHT = 800;
     public static int DENSITY_DPI = 160;
-    /** Only when Windows reports no refresh rate for the monitor (compat/bionic/display_timing.h). */
+    /**
+     * Only when Windows reports no refresh rate at all for the monitor: a documented
+     * application-visible fallback (docs/decisions/0032-native-libs-native-activity.md).
+     */
     public static final float REFRESH_RATE = 60f;
     private static volatile boolean sDisplayTiming;
 
-    private static native long nativeRefreshPeriod();
+    private static native long nativeRefreshPeriodFor(int windowsProcessId);
+    private static native long nativeWaitDisplayChange(long seenGeneration, int timeoutMillis);
 
-    /**
-     * The refresh rate of the monitor showing this process's window (else the primary
-     * monitor), as Windows reports it, fractional rates included: the same source as
-     * AChoreographer's vsync (compat/bionic/display_timing.cc).
-     */
-    public static float refreshRate() {
+    private static boolean loadDisplayTiming() {
+        if (sDisplayTiming) return true;
         try {
-            if (!sDisplayTiming) {
-                System.loadLibrary("gesher_display");
-                sDisplayTiming = true;
-            }
-            long period = nativeRefreshPeriod();
-            if (period > 0) return (float) (1e9 / period);
+            System.loadLibrary("gesher_display");
+            sDisplayTiming = true;
         } catch (UnsatisfiedLinkError notGesher) {
             // A runtime without Gesher's display timing (host fixtures).
         }
+        return sDisplayTiming;
+    }
+
+    /**
+     * The refresh rate of the monitor showing the window of the process this display
+     * is described for, as Windows reports it, fractional rates included: the same
+     * source as that process's AChoreographer vsync (compat/bionic/display_timing.cc).
+     * In the system server it is the calling app process (a Binder caller's pid is its
+     * Windows process id); in an app process, its own window.
+     */
+    public static float refreshRate() {
+        if (loadDisplayTiming()) {
+            long period = nativeRefreshPeriodFor(android.os.Binder.getCallingPid());
+            if (period > 0) return (float) (1e9 / period);
+        }
         return REFRESH_RATE;
     }
+
+    /**
+     * Blocks until the refresh rate shown to some process's window may have changed
+     * (a window moved to another monitor, a mode change) or the timeout; returns the
+     * new generation. -1 without Gesher's display timing.
+     */
+    public static long waitDisplayChange(long seenGeneration, int timeoutMillis) {
+        if (!loadDisplayTiming()) return -1;
+        return nativeWaitDisplayChange(seenGeneration, timeoutMillis);
+    }
+
 
     static {
         String spec = System.getProperty("gesher.display");

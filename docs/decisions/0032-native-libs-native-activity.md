@@ -85,6 +85,24 @@ Option 2.
   timelines, one period apart: deadline at that vsync, presentation one refresh
   later) and the refresh rate callback (the current period once, then each
   change when the window moves to another monitor or the mode changes).
+  A display watcher thread per process (a hidden window for `WM_DISPLAYCHANGE`,
+  window events for Gesher windows, coalesced over 100 ms) keeps the monitor,
+  period and visibility current; the vsync thread only waits for vertical blanks,
+  and not while every window of the process is minimized or hidden. Frame times
+  are the compositor's vertical blank time (`DwmGetCompositionTimingInfo`) when the
+  wait returned from it, else the wake-up time; never in the future.
+  `NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION` (window and queue surfaces), the EGL
+  child-surface pacing and Java's `Display` (`DeviceProfile.refreshRate`, answered
+  in the system server for the calling app process's window, with a display change
+  sent to listeners when it changes) use the same source.
+  Under Remote Desktop Windows reports the remote session's rate (measured: 32 Hz,
+  vertical blanks about 31-35 ms apart): apps see that rate, not 60 Hz.
+  **Pending maintainer decision:** when Windows reports no rate at all, the period
+  is 16,666,667 ns (60 Hz), an application-visible fallback.
+  Java's `Choreographer` keeps running without vsync (`debug.choreographer.vsync=false`
+  with its frame delay): giving it the display's vsync needs a DisplayEventReceiver
+  on this source, a separate change. Fully occluded (but not minimized) windows
+  still receive vsync.
 - **Registration**: `register_gesher_native_activity` is one row of
   libandroid_runtime's table (compat/framework/android_runtime.cc); the
   libandroid entries go into the bionic shim's table from static initializers.

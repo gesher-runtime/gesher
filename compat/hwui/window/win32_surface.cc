@@ -12,6 +12,7 @@
 #include <system/window.h>
 
 #include "gesher_window.h"
+#include "../../bionic/display_refresh_hook.h"
 
 namespace gesher {
 
@@ -477,7 +478,11 @@ int Win32Surface::perform(int operation, va_list args) {
       return 0;
     }
     case NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION:
-      *va_arg(args, int64_t*) = 16666667;  // 60 Hz
+      {
+        // The monitor showing this window, from the one display timing source.
+        int64_t period = gesher::RefreshPeriodFor(window_ != nullptr ? window_->hwnd() : nullptr);
+        *va_arg(args, int64_t*) = period > 0 ? period : 16666667;
+      }
       return 0;
     case NATIVE_WINDOW_GET_NEXT_FRAME_ID:
       *va_arg(args, uint64_t*) = frames_ + 1;

@@ -76,6 +76,51 @@ public final class ApplicationDisplay {
         synchronized (CALLBACKS) {
             CALLBACKS.unregister(callback);
             CALLBACKS.register(callback, Long.valueOf(mask));
+            if (!sRefreshWatcher) {
+                sRefreshWatcher = true;
+                Thread watcher = new Thread(ApplicationDisplay::watchRefreshRate, "Gesher-DisplayRefresh");
+                watcher.setDaemon(true);
+                watcher.start();
+            }
+        }
+    }
+
+    private static boolean sRefreshWatcher;
+
+    /**
+     * The refresh rate is the window's monitor's (DeviceProfile.refreshRate): when a
+     * window moves to a monitor with another rate, or a mode changes, listeners hear
+     * a display change, as DisplayManagerService reports a mode change. Blocks on
+     * Windows' display and window events; it does not poll.
+     */
+    private static void watchRefreshRate() {
+        long seen = DeviceProfile.waitDisplayChange(0, 0);
+        if (seen < 0) return;  // no display timing in this runtime
+        for (;;) {
+            long next = DeviceProfile.waitDisplayChange(seen, 60_000);
+            if (next == seen) continue;
+            seen = next;
+            broadcast();
+        }
+    }
+
+    private static void broadcast() {
+        synchronized (CALLBACKS) {
+            int count = CALLBACKS.beginBroadcast();
+            try {
+                for (int i = 0; i < count; i++) {
+                    long mask = ((Long) CALLBACKS.getBroadcastCookie(i)).longValue();
+                    if ((mask & DisplayManagerGlobal.INTERNAL_EVENT_FLAG_DISPLAY_BASIC_CHANGED) == 0) continue;
+                    try {
+                        CALLBACKS.getBroadcastItem(i).onDisplayEvent(Display.DEFAULT_DISPLAY,
+                                DisplayManagerGlobal.EVENT_DISPLAY_BASIC_CHANGED);
+                    } catch (RemoteException ignored) {
+                        // RemoteCallbackList removes the dead process.
+                    }
+                }
+            } finally {
+                CALLBACKS.finishBroadcast();
+            }
         }
     }
 

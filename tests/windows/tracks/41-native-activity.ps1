@@ -188,6 +188,13 @@ function NativeActivityDisplayTiming([string] $Text) {
   if ($average.Success -and [double]$average.Groups[1].Value -lt 0.9 * $period / 1e6) {
     "choreographer frames $($average.Groups[1].Value) ms apart, faster than the display's period"
   }
+  # Java's Display for the same window (in device mode answered by the system server
+  # for this app process) reports the same monitor's rate as the NDK callback.
+  $java = [regex]::Match($Text, 'display: Java Display.getRefreshRate ([\d.-]+) Hz, NDK period ([\d.]+) Hz')
+  if (-not $java.Success) { 'no Java Display refresh rate reported' }
+  elseif ([Math]::Abs([double]$java.Groups[1].Value - [double]$java.Groups[2].Value) -gt 0.01 * [double]$java.Groups[2].Value) {
+    "Java Display.getRefreshRate $($java.Groups[1].Value) Hz differs from the NDK's $($java.Groups[2].Value) Hz"
+  }
   $timelines = [regex]::Match($Text, 'timelines consistent \((\d+) ns apart\)')
   if ($timelines.Success -and [Math]::Abs([double]$timelines.Groups[1].Value - $period) -gt 1) {
     "frame timelines $($timelines.Groups[1].Value) ns apart, not one refresh period"
