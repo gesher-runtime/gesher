@@ -729,7 +729,7 @@ PIPE_POLL_ERROR_REPLACEMENTS = (
 # This is source identity only and qualifies no native or Windows execution.
 NATIVE_P0_PATCH='tools/net-tcp-priority/qualified/native-p0-source.patch'
 NATIVE_P0_RECEIPT='tools/net-tcp-priority/qualified/native-p0-source.json'
-NATIVE_P0_RECEIPT_SHA256='d10efc59aa7030dcd81ba04cc0d35d6a688ac3410d8a8a7c8181ac6a7e5c68da'
+NATIVE_P0_RECEIPT_SHA256='cd5a1421df82be7a8c7a25b0e85a37820de235ce7e18a5b3b994bbe2c6ae58f8'
 NATIVE_P0_PATHS=[
  'compat/binder/binderd.cc',
  'compat/bionic/extra_bionic.cc',
@@ -740,6 +740,7 @@ NATIVE_P0_PATHS=[
  'compat/posix/src/binder_wire.h',
  'compat/posix/src/mman.cc',
  'compat/posix/src/ofd.cc',
+ 'compat/posix/src/ofd_internal.h',
  'compat/posix/src/pipe_io.cc',
  'compat/posix/src/pipe_io.h',
  'compat/posix/src/socket.cc',

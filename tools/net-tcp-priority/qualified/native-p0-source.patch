@@ -513,8 +513,22 @@ index c1495ced56217f9f42564fad8ef1e3823b89f04d..03b4e65282beaebf76c0d664020da368
  int InitializeInheritedFileDescriptions() {
    const auto* owner = Owner();
    return owner ? owner->initialize() : -1;
+diff --git a/compat/posix/src/ofd_internal.h b/compat/posix/src/ofd_internal.h
+index 11cdeb5b6fc599397dfe2533820a1817ffa32b40..d25b0c15c47f749a9ed112db650d32ce61d2f30a 100644
+--- a/compat/posix/src/ofd_internal.h
++++ b/compat/posix/src/ofd_internal.h
+@@ -39,6 +39,9 @@ struct OpenFileDescription {
+   std::atomic<Shared*> shared{nullptr};
+   HANDLE mapping = nullptr;
+   HANDLE pipe_mutex = nullptr;
++  // F_GETPIPE_SZ (pipe_io.cc): the pipe's allocation as the kernel reported
++  // it, 0 until first read. It never changes; later queries need no admission.
++  std::atomic<int> pipe_capacity{0};
+   std::mutex mutex;
+   std::shared_ptr<RevocableFileGroup> revocation;
+   // A FIFO description's process-local view of its ring (fifo.cc), created
 diff --git a/compat/posix/src/pipe_io.cc b/compat/posix/src/pipe_io.cc
-index 2c5158fbd5577830cda53b87779812b0d47c9783..a21566bcb39e352b55f8db15ba0696c48d7d0ef2 100644
+index 2c5158fbd5577830cda53b87779812b0d47c9783..83b7780df931b49a4ba370aaf0035e76a9f005a6 100644
 --- a/compat/posix/src/pipe_io.cc
 +++ b/compat/posix/src/pipe_io.cc
 @@ -11,6 +11,7 @@
@@ -553,19 +567,31 @@ index 2c5158fbd5577830cda53b87779812b0d47c9783..a21566bcb39e352b55f8db15ba0696c4
      }
    }
   private:
-@@ -520,6 +530,18 @@ int PollPipeHandle(const DescriptorSnapshotPtr& snapshot, short events, short* r
+@@ -520,6 +530,30 @@ int PollPipeHandle(const DescriptorSnapshotPtr& snapshot, short events, short* r
    return 0;
  }
  
 +int PipeCapacity(const DescriptorSnapshotPtr& snapshot) {
 +  if (snapshot->kind == DescriptorKind::kFifo) return FifoCapacity(snapshot);
++  auto& description = *snapshot->description;
++  // The allocation is fixed when the pipe is created. One real query serves
++  // the description from then on, so a query never fails or waits because
++  // another thread is blocked in a read or write on it.
++  if (const int known = description.pipe_capacity.load(std::memory_order_relaxed); known > 0) {
++    return known;
++  }
++  // The first query takes its turn: on this file object the kernel would hold
++  // it behind a blocked transfer anyway. It transfers nothing itself.
 +  PipeAdmission admission;
-+  if (admission.Acquire(snapshot, false) < 0) return -1;
++  if (admission.Acquire(snapshot, true) < 0) return -1;
 +  FILE_PIPE_LOCAL_INFORMATION info{};
 +  if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
 +  // Created pipes send from client to server only. The inbound allocation
 +  // is the capacity even when current write quota is reserved by a reader.
 +  if (info.InboundQuota > INT_MAX) return errno = EOVERFLOW, -1;
++  if (info.InboundQuota != 0) {
++    description.pipe_capacity.store(static_cast<int>(info.InboundQuota), std::memory_order_relaxed);
++  }
 +  return static_cast<int>(info.InboundQuota);
 +}
 +
@@ -899,7 +925,7 @@ index b8b760f2ea143a6574be3392521f61679311e8a7..52d3cdf197782a30de8c39f0f27ac87a
  bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec = false);
  // A sender's deposit whose message was not sent: discarded, if still queued.
 diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
-index 98cee968ade5684fa24086ecec4b725d93d5cb63..ce635343925b4cba447fcadc7cc5ec8900895374 100644
+index 98cee968ade5684fa24086ecec4b725d93d5cb63..3b5b90c2ee6bbd365e4f4dfcfff954578396c0e5 100644
 --- a/compat/posix/src/system.cc
 +++ b/compat/posix/src/system.cc
 @@ -355,7 +355,7 @@ int ioctl(int fd, unsigned long request, ...) {
@@ -911,7 +937,16 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..ce635343925b4cba447fcadc7cc5ec89
        return 0;
      }
      int result;
-@@ -488,6 +488,9 @@ int fcntl(int fd, int cmd, ...) {
+@@ -465,6 +465,8 @@ int fcntl(int fd, int cmd, ...) {
+           return FD_CLOEXEC;  // sockets are never inherited (winsock.cc)
+         case F_SETFD:
+           return 0;
++        case F_GETPIPE_SZ:
++          return errno = EBADF, -1;  // Linux: not a pipe (a socket handle is a pipe to Win32)
+         default:
+           break;  // F_DUPFD and the rest below
+       }
+@@ -488,6 +490,9 @@ int fcntl(int fd, int cmd, ...) {
            return gesher::FailWithLastError();
          }
          return 0;
@@ -921,7 +956,7 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..ce635343925b4cba447fcadc7cc5ec89
        case F_GETFL:
        case F_SETFL:
          status_snapshot = gesher::CaptureDescriptor(fd);
-@@ -509,6 +512,7 @@ int fcntl(int fd, int cmd, ...) {
+@@ -509,6 +514,7 @@ int fcntl(int fd, int cmd, ...) {
    }
    // The snapshot retains the selected object and description across concurrent
    // close/dup2. Native mode operations must not hold the publication lock.
@@ -929,7 +964,7 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..ce635343925b4cba447fcadc7cc5ec89
    return cmd == F_GETFL ? gesher::FileDescriptionFlags(status_snapshot)
                         : gesher::SetFileDescriptionFlags(status_snapshot, arg);
  }
-@@ -767,6 +771,17 @@ bool FileWriteVector(int fd, const iovec* iov, int iovcnt, bool positioned,
+@@ -767,6 +773,17 @@ bool FileWriteVector(int fd, const iovec* iov, int iovcnt, bool positioned,
  
  ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
    if (BadVector(fd, iovcnt)) return -1;
@@ -947,7 +982,7 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..ce635343925b4cba447fcadc7cc5ec89
    ssize_t total = 0;
    if (SocketIo(fd, iov, iovcnt, false, &total)) return total;
    for (int i = 0; i < iovcnt; ++i) {
-@@ -820,19 +835,33 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
+@@ -820,19 +837,33 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
  }
  
  ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {

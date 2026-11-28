@@ -10,6 +10,7 @@
     "compat/posix/src/binder_wire.h": "2ebecdafba377c08f6ca2c71604bdfd5ee7fd794169ba1da61e782342a22dae6",
     "compat/posix/src/mman.cc": "6a3b28d8a3e8a35dccf77e9c07e34390d3a0c35cd6fa4a8dd66a76d8228dc559",
     "compat/posix/src/ofd.cc": "d2073d20f63fa22d1fc249cd9aa064df5a2aebafdd02aa34d7b6e3c99f631a6f",
+    "compat/posix/src/ofd_internal.h": "b189ee2fb9170b888cec090804ef5c4d8e53732447cbb3d3d9379bfcbc30f67e",
     "compat/posix/src/pipe_io.cc": "bfec6d5952ff21ebc8a29641338b0a6b5c021436bdf048001eab6eae457758a8",
     "compat/posix/src/pipe_io.h": "60cc9802b04fc60c80a90ffcc3628b3ba510404df8b2fe4ce222c95915d426d3",
     "compat/posix/src/socket.cc": "da35ed62c3daeb9172c9e3c213946a9f36fa87b0edc4adc373bc5c290856073e",
@@ -29,15 +30,16 @@
     "compat/posix/src/binder_wire.h": "3e9485c21d8a09d91b74183eef4ba37a76e1dc70ca8edc809afa5f1023001a89",
     "compat/posix/src/mman.cc": "a99c80af94017afa9db5e70a6b31b981df0f7a4579349040b60808a068bf43a3",
     "compat/posix/src/ofd.cc": "e75f583604aa9c11d17f0222502abf1b01fb260e72f5611abe22ce1b67d8504e",
-    "compat/posix/src/pipe_io.cc": "764c002b42dc3adc64f09bf4f197298c138b3901095398c796734533e87b2a15",
+    "compat/posix/src/ofd_internal.h": "c6c235c0dc05054bbb7b59b0f8fdb2e3671cdddb1bd23d45cd7836d8a2f528e2",
+    "compat/posix/src/pipe_io.cc": "4db99c720a83dbd5d7c0157039fe5f45a09b2543b22c478e71397e12e1e51b3f",
     "compat/posix/src/pipe_io.h": "66ccd3f8977cba0fbfbafc2a47c4720e4fc768a8ab1455a255b320213a632098",
     "compat/posix/src/socket.cc": "87a88ea1aa178020727e2fe0a147d639af86acd912db70e134ab10ca590da156",
     "compat/posix/src/socket_internal.h": "65d6f19ff2f3d8437f7d0d10f8294ab75dfd6a93e13064f9ab8a034330496165",
-    "compat/posix/src/system.cc": "f693c66ec4743c60bc0eb5af26340b99ede490bacb3ee5f63ca61abc14e76124",
+    "compat/posix/src/system.cc": "f1387adedf37eb3f5d238e0b0b4ab6a3c93c34bccc735f10448566aef82ea07f",
     "compat/posix/src/unistd.cc": "27ffe1ed98403f8a3f58dbf66bbaff9e650207ee8e60a82ef55a883ba6626c30",
     "compat/posix/src/unix_rights.cc": "db7d590067ac922863a4dca773653002516444ff3f4b8f4d4e7961451baf6501",
     "compat/posix/src/winsock.cc": "fd64b87e6f05d9ed6df31f0bc6e06777b384a1950ff133e15666fb544adc9f04"
   },
-  "patch_sha256": "66ac7bfafe1a80d80fd84d796dd3bed02cd5a6b7fbe1e00891aabf332645592f",
+  "patch_sha256": "5be09dcfce34f2f42e3db22dc19eb00c6b6d9105fbea89893c99016375f9f1b1",
   "native_runtime_approval": false
 }
