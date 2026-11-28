@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.content.res.CompatibilityInfo;
 import android.os.Binder;
@@ -168,13 +169,16 @@ public final class ServiceRebindContractTest {
         final IActivityManager am;
         AppThread thread = new AppThread();
         final Object atm;
+        final Object pm;
+        final ApkPackage owner;
         Object process;
         int pid = PID;
         @SuppressWarnings("unchecked")
         Harness() throws Exception {
             Class<?> pmType = type("PackageManagerService"), atmType = type("ActivityTaskManagerService");
             Class<?> processType = type("ActivityTaskManagerService$ProcessRecord");
-            Object pm = construct(pmType, new Class<?>[]{Collection.class}, List.of(code()));
+            owner = code();
+            pm = construct(pmType, new Class<?>[]{Collection.class}, List.of(owner));
             atm = construct(atmType, new Class<?>[]{pmType}, pm);
             Object implementation = construct(type("ActivityManagerService"), new Class<?>[]{atmType,
                     pmType, type("NotificationManagerService")}, atm, pm, null);
@@ -280,6 +284,27 @@ public final class ServiceRebindContractTest {
         void forceStopBindings() throws Exception {
             Method stop = services.getClass().getDeclaredMethod("stopPackage", String.class);
             stop.setAccessible(true); stop.invoke(services, OWNER);
+        }
+        /** The package manager's component-disable notification for this service. */
+        @SuppressWarnings("unchecked")
+        void disableService() throws Exception {
+            Method enabled = ApkPackage.class.getDeclaredMethod("setComponentEnabledState", String.class, int.class);
+            enabled.setAccessible(true);
+            enabled.invoke(owner, SERVICE.getClassName(), PackageManager.COMPONENT_ENABLED_STATE_DISABLED);
+            Class<?> changeType = type("PackageManagerService$EnabledChange");
+            Object change = construct(changeType, new Class<?>[]{ApkPackage.class}, owner);
+            ((List<String>) get(change, "components")).add(SERVICE.getClassName());
+            Method cleanup = services.getClass().getDeclaredMethod("cleanupDisabledPackageComponents", changeType);
+            cleanup.setAccessible(true); cleanup.invoke(services, change);
+        }
+        /** Replace the installed code, then let the service's next lifetime check see it. */
+        @SuppressWarnings("unchecked")
+        void replaceCodeAndReconsider() throws Exception {
+            Object record = ((Map<?, ?>) get(services, "mServices")).get(SERVICE);
+            check(record != null, "No running service record to reconsider");
+            ((Map<String, ApkPackage>) get(pm, "mPackages")).put(OWNER, code());
+            Method reconsider = services.getClass().getDeclaredMethod("maybeBringDown", record.getClass());
+            reconsider.setAccessible(true); reconsider.invoke(services, record);
         }
     }
 
@@ -640,7 +665,7 @@ public final class ServiceRebindContractTest {
         h.stop();
     }
 
-    private static void terminalProcessDeath(boolean forceStop, boolean binderDiedFirst) throws Exception {
+    private static void terminalProcessDeath(String cause, boolean binderDiedFirst) throws Exception {
         Harness h = new Harness();
         h.start();
         int clientPid = PID + 100;
@@ -657,11 +682,15 @@ public final class ServiceRebindContractTest {
             check(active.disconnected == 1 && active.died == 0,
                     "Binder death alone announced terminal invalidation");
         }
-        if (forceStop) {
-            h.forceStopBindings();
-        } else {
-            set(h.process, "exiting", true);
-            h.restartProcess();
+        switch (cause) {
+            case "force-stop" -> h.forceStopBindings();
+            case "component-disabled" -> h.disableService();
+            case "stale-code" -> h.replaceCodeAndReconsider();
+            case "exit" -> {
+                set(h.process, "exiting", true);
+                h.restartProcess();
+            }
+            default -> throw new IllegalArgumentException(cause);
         }
 
         active.binderDied(old);
@@ -696,9 +725,11 @@ public final class ServiceRebindContractTest {
         if (scenario.equals("all") || scenario.equals("restarted")) restarted();
         if (scenario.equals("all") || scenario.equals("process-death")) {
             recoveringProcessDeath();
-            terminalProcessDeath(false, false);
-            terminalProcessDeath(false, true);
-            terminalProcessDeath(true, false);
+            terminalProcessDeath("exit", false);
+            terminalProcessDeath("exit", true);
+            terminalProcessDeath("force-stop", false);
+            terminalProcessDeath("component-disabled", false);
+            terminalProcessDeath("stale-code", false);
         }
         check(checks > 0, "No service rebind scenario selected");
         System.out.println("Service rebinding contracts passed: " + checks
