@@ -467,6 +467,8 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, false);
   ws::Address address;
   if (ws::GetSockName(state.socket, &address) < 0) return -1;
+  // An unnamed AF_UNIX SOCK_SEQPACKET end (N44), not its loopback transport.
+  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
   FromAddress(address, addr, len);
   return 0;
 }
@@ -477,6 +479,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, true);
   ws::Address address;
   if (ws::GetPeerName(state.socket, &address) < 0) return -1;
+  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
   FromAddress(address, addr, len);
   return 0;
 }
@@ -587,7 +590,10 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   if (n >= 0 && addr != nullptr) {
     sockaddr_storage local = {};
     socklen_t actual = sizeof(local), capacity = 0;
-    FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
+    // A SOCK_SEQPACKET pair's unnamed peer contributes no source address
+    // (N44): a zero name length, the caller's bytes left untouched.
+    if (state.description->unix_seqpacket_pair.load()) actual = 0;
+    else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
     if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
     size_t copied = capacity < actual ? capacity : actual;
     if (!ws::CopyToUser(addr, &local, copied) ||
@@ -1215,11 +1221,13 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     return WriteInt(FromType(static_cast<ws::Type>(v)), value, len) ? 0 : -1;
   }
   if (level == SOL_SOCKET && name == SO_DOMAIN) {
+    if (state.description->unix_seqpacket_pair.load()) return WriteInt(AF_UNIX, value, len) ? 0 : -1;
     ws::Address address;
     if (ws::GetSockName(state.socket, &address) < 0) return -1;
     return WriteInt(FromFamily(address.family), value, len) ? 0 : -1;
   }
   if (level == SOL_SOCKET && name == SO_PROTOCOL) {
+    if (state.description->unix_seqpacket_pair.load()) return WriteInt(0, value, len) ? 0 : -1;
     if (ws::GetOption(state.socket, ws::Option::kType, &v) < 0) return -1;
     ws::Type type = static_cast<ws::Type>(v);
     int protocol = type == ws::Type::kStream ? IPPROTO_TCP

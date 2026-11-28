@@ -1763,7 +1763,7 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
                                dont_wait, result_flags);
   }
   if (description->unix_seqpacket_pair.load()) {
-    if (from != nullptr) *from = {Family::kUnix};
+    // The unnamed peer has no source address (socket.cc reports length 0).
     return RecvUnixSeqpacket(s, buffers, count, flags, description, dont_wait, result_flags,
                              credentials, rights);
   }

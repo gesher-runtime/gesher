@@ -1,5 +1,5 @@
 diff --git a/compat/posix/src/socket.cc b/compat/posix/src/socket.cc
-index 21249efe7..6cfc4bce7 100644
+index 21249efe7..8e614ea7a 100644
 --- a/compat/posix/src/socket.cc
 +++ b/compat/posix/src/socket.cc
 @@ -66,0 +67,19 @@ int RegisterNew(ws::Socket s, bool nonblocking) {
@@ -61,11 +61,22 @@ index 21249efe7..6cfc4bce7 100644
 @@ -377 +400 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
 -      if (ws_type == ws::Type::kStream &&
 +      if (ws_type == ws::Type::kStream && !seqpacket &&
-@@ -465,0 +489,3 @@ int shutdown(int fd, int how) {
+@@ -446,0 +470,2 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
++  // An unnamed AF_UNIX SOCK_SEQPACKET end (N44), not its loopback transport.
++  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
+@@ -456,0 +482 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
++  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
+@@ -465,0 +492,3 @@ int shutdown(int fd, int how) {
 +  if (state.description->unix_seqpacket_pair.load()) {
 +    return ws::UnixSeqpacketShutdown(state.socket, *state.description, how != SHUT_WR, how != SHUT_RD);
 +  }
-@@ -1023,0 +1050,16 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
+@@ -564 +593,4 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
+-    FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
++    // A SOCK_SEQPACKET pair's unnamed peer contributes no source address
++    // (N44): a zero name length, the caller's bytes left untouched.
++    if (state.description->unix_seqpacket_pair.load()) actual = 0;
++    else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
+@@ -1023,0 +1056,16 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
 +  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load()) {
 +    // A SOCK_SEQPACKET pair (N44) keeps a native buffer that holds a whole
 +    // record; the value is kept as Linux's sock_setsockopt keeps it: doubled,
@@ -82,22 +93,26 @@ index 21249efe7..6cfc4bce7 100644
 +    const int capped = v < 0 ? 0 : v > 212992 ? 212992 : v;
 +    return ws::SetOption(state.socket, ws::Option::kSndBuf, capped * 2 < 4608 ? 4608 : capped * 2);
 +  }
-@@ -1125,0 +1168,3 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
+@@ -1125,0 +1174,3 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
 +  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load()) {
 +    return WriteInt(state.description->seqpacket_rcvbuf.load(), value, len) ? 0 : -1;
 +  }
-@@ -1167,0 +1213 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
+@@ -1167,0 +1219 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
 +    if (state.description->unix_seqpacket_pair.load()) return WriteInt(SOCK_SEQPACKET, value, len) ? 0 : -1;
-@@ -1251,0 +1298,2 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
+@@ -1171,0 +1224 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
++    if (state.description->unix_seqpacket_pair.load()) return WriteInt(AF_UNIX, value, len) ? 0 : -1;
+@@ -1176,0 +1230 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
++    if (state.description->unix_seqpacket_pair.load()) return WriteInt(0, value, len) ? 0 : -1;
+@@ -1251,0 +1306,2 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
 +  // A SOCK_SEQPACKET end (N44) sets both formerly exclusive pair bits.
 +  if (d.unix_seqpacket_pair.load()) m |= kTransferUnixDatagram | kTransferUnixStream;
-@@ -1273 +1321,4 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
+@@ -1273 +1329,4 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
 -  int fd = RegisterNew(socket, (metadata & kTransferNonBlocking) != 0);
 +  const uint64_t seqpacket_bits = kTransferUnixDatagram | kTransferUnixStream;
 +  const bool seqpacket = (metadata & seqpacket_bits) == seqpacket_bits;
 +  int fd = seqpacket ? RegisterSeqpacket(socket, (metadata & kTransferNonBlocking) != 0)
 +                     : RegisterNew(socket, (metadata & kTransferNonBlocking) != 0);
-@@ -1279 +1330,2 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
+@@ -1279 +1338,2 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
 -    d.unix_stream_pair.store((metadata & kTransferUnixStream) != 0);
 +    d.unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
 +    d.unix_seqpacket_pair.store(seqpacket);
@@ -142,7 +157,7 @@ index 98cee968a..2e2ef7eb1 100644
 +      if (state.description->unix_seqpacket_pair.load())
 +        return gesher::ws::UnixSeqpacketAvailable(state.socket, *state.description, argp) != 0 ? -1 : 0;
 diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
-index 68f27ff23..c6773e675 100644
+index 68f27ff23..db74f954a 100644
 --- a/compat/posix/src/winsock.cc
 +++ b/compat/posix/src/winsock.cc
 @@ -1374,0 +1375,316 @@ ptrdiff_t RecvUnixDatagram(Socket s, Buffer* buffers, size_t count, int flags, A
@@ -469,7 +484,7 @@ index 68f27ff23..c6773e675 100644
 +  }
 @@ -1444,0 +1765,5 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
 +  if (description->unix_seqpacket_pair.load()) {
-+    if (from != nullptr) *from = {Family::kUnix};
++    // The unnamed peer has no source address (socket.cc reports length 0).
 +    return RecvUnixSeqpacket(s, buffers, count, flags, description, dont_wait, result_flags,
 +                             credentials, rights);
 +  }

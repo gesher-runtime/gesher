@@ -90,6 +90,34 @@ static void seqpacket_boundaries(void) {
   socklen_t len = sizeof(type);
   check("SO_TYPE is SOCK_SEQPACKET",
         getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_SEQPACKET);
+  int domain = 0;
+  len = sizeof(domain);
+  check("SO_DOMAIN is AF_UNIX", getsockopt(sv[0], SOL_SOCKET, SO_DOMAIN, &domain, &len) == 0 &&
+                                    domain == AF_UNIX);
+  int protocol = -1;
+  len = sizeof(protocol);
+  check("SO_PROTOCOL is 0", getsockopt(sv[0], SOL_SOCKET, SO_PROTOCOL, &protocol, &len) == 0 &&
+                                protocol == 0);
+  struct sockaddr_storage name;
+  memset(&name, 0, sizeof(name));
+  socklen_t name_len = sizeof(name);
+  check("getsockname: an unnamed AF_UNIX socket",
+        getsockname(sv[0], (struct sockaddr*)&name, &name_len) == 0 && name.ss_family == AF_UNIX &&
+            name_len == sizeof(sa_family_t));
+  memset(&name, 0, sizeof(name));
+  name_len = sizeof(name);
+  check("getpeername: an unnamed AF_UNIX peer",
+        getpeername(sv[0], (struct sockaddr*)&name, &name_len) == 0 && name.ss_family == AF_UNIX &&
+            name_len == sizeof(sa_family_t));
+  {
+    char byte = 0;
+    memset(&name, 0x5a, sizeof(name));
+    name_len = sizeof(name);
+    check("recvfrom: the unnamed sender has no source address (length 0)",
+          send(sv[0], "n", 1, 0) == 1 &&
+              recvfrom(sv[1], &byte, 1, 0, (struct sockaddr*)&name, &name_len) == 1 && name_len == 0 &&
+              ((unsigned char*)&name)[0] == 0x5a);
+  }
 
   unsigned char data[1024], got[1024];
   int sent_ok = 1, read_ok = 1;
