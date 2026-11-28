@@ -36,15 +36,24 @@ foreach ($nsdFamily in $nsdFamilies) {
   New-Item -ItemType Directory -Force $nsdPeerControl | Out-Null
   $nsdPort = [string](20000 + (Get-Random -Maximum 20000))
   $nsdProcesses = @()
+  $nsdKiller = $null
   try {
     $nsdProcesses += Start-NsdProcess $nsdPython @((Join-Path $PSScriptRoot '../nsd/windows_peer.py'),
       '--control', $nsdPeerControl, '--type', $nsdPeerType, '--instance', $nsdPeerInstance,
       '--index', [string]$nsdFamily.Index, '--address', [string]$nsdFamily.Address,
       '--family', [string]$nsdFamily.Family)
-    foreach ($nsdMode in 'unregister', 'die') {
-      $nsdName = if ($nsdMode -eq 'die') { "$nsdRegName-d" } else { $nsdRegName }
+    foreach ($nsdMode in 'unregister', 'die', 'exit') {
+      $nsdName = switch ($nsdMode) { 'die' { "$nsdRegName-d" } 'exit' { "$nsdRegName-x" } default { $nsdRegName } }
       $nsdProcesses += Start-NsdProcess "$Dir/dalvikvm.exe" ($dvmContracts + @('gesher.services.NsdRegistrarFixture',
         $nsdRegType, $nsdName, $nsdPort, (NoDrive $nsdControl), $nsdMode))
+    }
+    # Client death as Gesher causes it (force-stop, uninstall): TerminateProcess on
+    # the registrar, when the test asks for it by creating 'die'.
+    $nsdKiller = Start-Job -ArgumentList (Join-Path $nsdControl 'die'), $nsdProcesses[2].Id -ScriptBlock {
+      param($file, $id)
+      $deadline = [DateTime]::UtcNow.AddSeconds(220)
+      while (-not (Test-Path $file) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+      if (Test-Path $file) { Stop-Process -Id $id -Force }
     }
     $nsdDeadline = [DateTime]::UtcNow.AddSeconds(15)
     while (-not (Test-Path (Join-Path $nsdPeerControl 'ready'))) {
@@ -52,13 +61,17 @@ foreach ($nsdFamily in $nsdFamilies) {
       if ([DateTime]::UtcNow -gt $nsdDeadline) { throw 'Independent NSD peer did not become ready' }
       Start-Sleep -Milliseconds 50
     }
-    CheckTimed "services: Windows DNS-SD IPv$($nsdFamily.Family) registration, cross-process resolve, subscriptions, conflict, client death and binary TXT" "$Dir/dalvikvm.exe" `
+    CheckTimed "services: Windows DNS-SD IPv$($nsdFamily.Family) registration, cross-process resolve, subscriptions, conflict, terminated and exited registrars, binary TXT" "$Dir/dalvikvm.exe" `
       ($dvmContracts + 'gesher.services.NsdLoopbackWindowsTest' + @($nsdRegType, $nsdRegName, $nsdPort,
-        (NoDrive $nsdControl), [string]$nsdAdapter.InterfaceIndex, $nsdPeerType, $nsdPeerInstance)) `
-      @('NsdLoopbackWindowsTest all passed:', 'nativeSockets=0', 'nativeRegistrations=0') 240 -Publish
-    $nsdDying = $nsdProcesses[2]
-    if (-not $nsdDying.WaitForExit(10000)) { throw 'The dying registrar did not exit' }
+        (NoDrive $nsdControl), [string]$nsdAdapter.InterfaceIndex, $nsdPeerType, $nsdPeerInstance,
+        [string]$nsdFamily.Family, [string]$nsdFamily.Address)) `
+      @('NsdLoopbackWindowsTest all passed:', 'nativeSockets=0', 'nativeRegistrations=0') 300 -Publish
+    foreach ($nsdEnded in @(@{ Process = $nsdProcesses[2]; Name = 'terminated' }, @{ Process = $nsdProcesses[3]; Name = 'exiting' })) {
+      if (-not $nsdEnded.Process.WaitForExit(10000)) { throw "The $($nsdEnded.Name) registrar did not end" }
+    }
+    if ($nsdProcesses[2].ExitCode -ne 1) { Write-Host "INFO  terminated registrar exit code $($nsdProcesses[2].ExitCode)" }
   } finally {
+    if ($null -ne $nsdKiller) { Stop-Job $nsdKiller -ErrorAction SilentlyContinue; Remove-Job $nsdKiller -Force -ErrorAction SilentlyContinue }
     foreach ($nsdProcess in $nsdProcesses) {
       if ($null -ne $nsdProcess) {
         if (-not $nsdProcess.HasExited) { $nsdProcess.Kill(); $nsdProcess.WaitForExit() }

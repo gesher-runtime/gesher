@@ -115,7 +115,31 @@ public final class NsdResolveTransportTest {
             events.add("open " + index + " " + family + " " + id);
             return id;
         }
-        public int send(long handle, byte[] packet) { sent.add(packet); return 0; }
+        /** When set, every query is answered on the socket that sent it (a QU responder). */
+        volatile byte[] answer;
+        final AtomicLong polls = new AtomicLong();
+        public int send(long handle, byte[] packet) {
+            sent.add(packet);
+            byte[] reply = answer;
+            if (reply != null) deliver(handle, reply);
+            return 0;
+        }
+        public int poll(long[] handles, int timeout) {
+            polls.incrementAndGet();
+            long deadline = System.nanoTime() + timeout * 1_000_000L;
+            do {
+                synchronized (inbound) {
+                    for (int i = 0; i < handles.length; i++) {
+                        ArrayDeque<byte[]> q = inbound.get(handles[i]);
+                        if (q != null && !q.isEmpty()) return i;
+                    }
+                }
+                try { Thread.sleep(1); } catch (InterruptedException e) { return -1; }
+            } while (System.nanoTime() < deadline);
+            return -1;
+        }
+        /** A new interface list is an address change. */
+        public long addressGeneration() { return System.identityHashCode(interfaces); }
         public byte[] receive(long handle, int timeout) {
             ArrayDeque<byte[]> q = inbound.get(handle);
             synchronized (inbound) { if (q != null && !q.isEmpty()) return q.poll(); }
@@ -189,6 +213,10 @@ public final class NsdResolveTransportTest {
                 MdnsMessage.labels(INSTANCE, "_gesher", "_tcp", "local"), 33)));
         check(Arrays.equals(Arrays.copyOfRange(packet, 12, 12 + OWNER.length), OWNER), "Query name is one instance label");
         check((packet[12 + OWNER.length + 2] & 0x80) == 0, "Multicast (QM) question");
+        byte[] qu = MdnsMessage.query(List.of(new MdnsMessage.Question(
+                MdnsMessage.labels(INSTANCE, "_gesher", "_tcp", "local"), 33)), true);
+        check((qu[12 + OWNER.length + 2] & 0x80) != 0 && qu[12 + OWNER.length + 3] == 1,
+                "Unicast-response (QU) question, class IN");
         check(MdnsMessage.sameName(MdnsMessage.labels("HOST", "Local"), MdnsMessage.labels("host", "local")),
                 "ASCII case folding");
         check(!MdnsMessage.sameName(MdnsMessage.labels("É"), MdnsMessage.labels("é")),
@@ -323,6 +351,46 @@ public final class NsdResolveTransportTest {
         check(quiet.log.isEmpty(), "Malformed and query packets ignored");
         w.stop();
         await(() -> quiet.count("stopped") == 1, "noisy stop");
+        // A one-shot resolution nobody answers ends with a failure, never a hang.
+        Transport silent = new Transport();
+        Events timed = new Events();
+        new WindowsNsdResolver.Worker(silent, INSTANCE, "_gesher._tcp", () -> new int[] {7}, true, timed,
+                () -> System.nanoTime() / 1_000_000L, System::currentTimeMillis, 300).start();
+        await(() -> timed.count("failed 0") == 1, "Unanswered resolution times out");
+        await(() -> silent.open() == 0, "Timed-out resolution closes its sockets");
+        check(WindowsNsdResolver.RESOLVE_TIMEOUT_MILLIS == 30_000, "Production resolve bound");
+        // Every question asks for a unicast answer; goodbyes are not heard, so silence
+        // to two SRV questions loses a subscribed service (RFC 6762 section 10.5).
+        Transport responder = new Transport();
+        responder.answer = complete(120, txt(BINARY));
+        Events poof = new Events();
+        WindowsNsdResolver.Worker p = worker(responder, false, poof, () -> new int[] {7});
+        await(() -> poof.count("updated") == 1, "Answered subscription");
+        boolean allQu = true;
+        synchronized (responder.sent) {
+            for (byte[] q : responder.sent) {
+                int at = 12 + OWNER.length;
+                if (q.length > at + 2 && Arrays.equals(Arrays.copyOfRange(q, 12, at), OWNER)) {
+                    allQu &= (q[at + 2] & 0x80) != 0;
+                }
+            }
+        }
+        check(allQu, "Questions carry the QU bit");
+        long before = responder.polls.get();
+        Thread.sleep(1000);
+        check(responder.polls.get() - before <= 6, "An idle subscription waits instead of spinning: "
+                + (responder.polls.get() - before) + " waits in 1 s");
+        responder.answer = null;
+        long silenceAt = System.nanoTime();
+        long deadline = System.nanoTime() + 20_000_000_000L;
+        while (poof.count("lost") == 0 && System.nanoTime() < deadline) Thread.sleep(20);
+        check(poof.count("lost") == 1, "Unanswered refresh questions lose the service");
+        long seconds = (System.nanoTime() - silenceAt) / 1_000_000_000L;
+        check(seconds <= WindowsNsdResolver.REFRESH_MILLIS / 1000 + 3, "Loss within a refresh period: " + seconds + " s");
+        responder.answer = complete(120, txt(BINARY));
+        await(() -> poof.count("updated") == 2, "Answered again after loss");
+        p.stop();
+        await(() -> poof.count("stopped") == 1, "poof stop");
     }
 
     // --- registration worker ---------------------------------------------------------
@@ -330,7 +398,7 @@ public final class NsdResolveTransportTest {
         final ArrayDeque<String[]> events = new ArrayDeque<>();
         final List<String> calls = Collections.synchronizedList(new ArrayList<>());
         volatile long registerResult = 5;
-        volatile int deregisterResult = 0;
+        volatile int deregisterResult = 9506;  // DNS_REQUEST_PENDING: a completion follows
         volatile String[] lastProperties;
         public synchronized long register(String instance, String host, int port, String[] keys, String[] values,
                 int index) {
@@ -433,6 +501,32 @@ public final class NsdResolveTransportTest {
         stuck.complete("d", 9701, "");
         await(() -> stuckEvents.log.contains("unregisterFailed 0"), "Failed deregistration reported once");
         check(!stuck.calls.contains("release"), "Storage Windows still owns is not released");
+
+        // DnsServiceDeRegister completing synchronously (ERROR_SUCCESS) is the completion.
+        Driver sync = new Driver();
+        sync.deregisterResult = 0;
+        RegEvents syncEvents = new RegEvents();
+        WindowsNsdRegistration.Worker syncWorker = register(sync, syncEvents);
+        await(() -> !sync.calls.isEmpty(), "sync register");
+        sync.complete("r", 0, "Printer._gesher._tcp.local");
+        await(() -> syncEvents.log.size() == 1, "sync registered");
+        syncWorker.unregister();
+        await(() -> syncEvents.log.contains("unregistered"), "Synchronous deregistration completes at once");
+        check(sync.calls.contains("release"), "Synchronously deregistered storage released");
+
+        // A deregistration Windows never completes ends, bounded, in unregisterFailed.
+        Driver lost = new Driver();
+        RegEvents lostEvents = new RegEvents();
+        WindowsNsdRegistration.Worker lostWorker = register(lost, lostEvents);
+        await(() -> !lost.calls.isEmpty(), "lost register");
+        lost.complete("r", 0, "Printer._gesher._tcp.local");
+        await(() -> lostEvents.log.size() == 1, "lost registered");
+        long unregisteredAt = System.nanoTime();
+        lostWorker.unregister();
+        long limit = System.nanoTime() + 20_000_000_000L;
+        while (!lostEvents.log.contains("unregisterFailed 0") && System.nanoTime() < limit) Thread.sleep(20);
+        check(lostEvents.log.contains("unregisterFailed 0"), "Missing deregistration completion is reported");
+        check(System.nanoTime() - unregisteredAt < 15_000_000_000L, "within the deregistration bound");
 
         Map<String, byte[]> attributes = new LinkedHashMap<>();
         attributes.put("flag", null);

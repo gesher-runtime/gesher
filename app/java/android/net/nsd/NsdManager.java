@@ -268,14 +268,15 @@ public final class NsdManager {
         NsdServiceInfo original = new NsdServiceInfo(serviceInfo);
         if ((flags & AdvertisingRequest.NSD_ADVERTISING_UPDATE_ONLY) != 0) {
             // Updates change advertised subtypes, which Windows' responder cannot
-            // publish. The existing registration stays as it is.
+            // publish. As AOSP on REGISTER_SERVICE_FAILED, the failure is terminal and
+            // retires the listener; the advertisement it can no longer reach is withdrawn.
             Operation existing;
             synchronized (mDiscoveries) { existing = mOperations.get(listener); }
             if (existing == null || existing.registration == null) {
                 throw new IllegalArgumentException("listener not registered");
             }
-            mServiceExecutor.execute(() -> existing.executor.execute(() ->
-                    listener.onRegistrationFailed(original, FAILURE_INTERNAL_ERROR)));
+            dispatch(listener, existing, true, () -> listener.onRegistrationFailed(original, FAILURE_INTERNAL_ERROR));
+            synchronized (mDiscoveries) { existing.stop(); }
             return;
         }
         Operation operation = new Operation(executor, original);
@@ -624,17 +625,18 @@ public final class NsdManager {
         NsdServiceInfo info = new NsdServiceInfo(result.name, type);
         info.setPort(result.port);
         info.setHostname(result.hostname);
-        // TXT strings: "key" (null value) or "key=bytes", bytes kept exactly. Keys are
-        // matched case-insensitively; the first non-null value of a key is kept.
-        java.util.TreeMap<String, byte[]> attributes = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        // TXT strings: "key" (null value) or "key=bytes", bytes kept exactly. As AOSP's
+        // MdnsServiceInfo (RFC 6763 section 6.4): keys are lower-cased and only the first
+        // occurrence of a key counts, a bare one included.
+        java.util.LinkedHashMap<String, byte[]> attributes = new java.util.LinkedHashMap<>();
         for (byte[] entry : MdnsMessage.txtStrings(result.txt)) {
             int split = -1;
             for (int i = 0; i < entry.length; i++) if (entry[i] == '=') { split = i; break; }
             String key = new String(entry, 0, split < 0 ? entry.length : split,
-                    java.nio.charset.StandardCharsets.UTF_8);
-            if (key.isEmpty()) continue;
+                    java.nio.charset.StandardCharsets.UTF_8).toLowerCase(java.util.Locale.ENGLISH);
+            if (key.isEmpty() || attributes.containsKey(key)) continue;
             byte[] value = split < 0 ? null : java.util.Arrays.copyOfRange(entry, split + 1, entry.length);
-            if (!attributes.containsKey(key) || attributes.get(key) == null) attributes.put(key, value);
+            attributes.put(key, value);
         }
         for (Map.Entry<String, byte[]> attribute : attributes.entrySet()) {
             try {

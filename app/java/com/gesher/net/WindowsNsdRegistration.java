@@ -130,7 +130,28 @@ public final class WindowsNsdRegistration {
             thread.start();
         }
 
-        @Override public void unregister() { unregister = true; }
+
+        /** How long a pending deregistration may take before it is reported as failed. */
+        static final int DEREGISTER_TIMEOUT_MILLIS = 10_000;
+        private static final int PENDING = 9506;  // DNS_REQUEST_PENDING
+        private final Object lock = new Object();
+        private long id;          // guarded by lock
+        private boolean cancelSent;  // guarded by lock
+
+        @Override public void unregister() {
+            long pending;
+            synchronized (lock) {
+                if (unregister) return;
+                unregister = true;
+                lock.notifyAll();
+                // A registration Windows has not completed yet is cancelled at once; its
+                // completion (ERROR_CANCELLED, or success if it had already finished)
+                // wakes the worker. No polling interval delays the unregistration.
+                pending = !registered && id > 0 && !cancelSent ? id : 0;
+                if (pending != 0) cancelSent = true;
+            }
+            if (pending != 0) driver.cancel(pending);
+        }
 
         private void terminal(java.util.function.Consumer<Callback> action) {
             Callback last = callback;
@@ -139,43 +160,50 @@ public final class WindowsNsdRegistration {
         }
 
         @Override public void run() {
-            long id;
+            long registration;
             String suffix = "." + request.type + ".local";
             try {
                 String host = driver.hostName();
                 if (host == null || host.isEmpty()) { terminal(c -> c.failed(0)); return; }
-                id = driver.register(request.name + suffix, host + ".local", request.port,
+                registration = driver.register(request.name + suffix, host + ".local", request.port,
                         request.keys, request.values, request.ifIndex);
             } catch (LinkageError | RuntimeException error) {
                 terminal(c -> c.failed(0));
                 return;
             }
-            if (id <= 0) { terminal(c -> c.failed(0)); return; }
-            registered = false;
-            boolean cancelSent = false;
+            if (registration <= 0) { terminal(c -> c.failed(0)); return; }
+            boolean cancelNow;
+            synchronized (lock) {
+                id = registration;
+                cancelNow = unregister && !cancelSent;
+                if (cancelNow) cancelSent = true;
+            }
+            if (cancelNow) driver.cancel(registration);
             try {
-                while (!registered) {
-                    if (unregister && !cancelSent) {
-                        cancelSent = true;
-                        // A pending registration is cancelled; Windows then completes it
-                        // with ERROR_CANCELLED, or with success if it had already finished.
-                        driver.cancel(id);
-                    }
-                    String[] event = driver.poll(id, 50);
+                for (;;) {
+                    // Blocks on the native completion event; the long timeout only bounds
+                    // a wait Windows never completes.
+                    String[] event = driver.poll(registration, 60_000);
                     if (event == null || !"r".equals(event[0])) continue;
                     int status = Integer.parseInt(event[1]);
-                    if (status == CANCELLED && cancelSent) {
-                        driver.release(id);
+                    boolean cancelled;
+                    synchronized (lock) { cancelled = cancelSent; }
+                    if (status == CANCELLED && cancelled) {
+                        driver.release(registration);
                         terminal(Callback::unregistered);
                         return;
                     }
                     if (status != 0) {
-                        driver.release(id);
+                        driver.release(registration);
                         terminal(c -> c.failed(0));
                         return;
                     }
-                    registered = true;
-                    if (!unregister) {
+                    boolean report;
+                    synchronized (lock) {
+                        registered = true;
+                        report = !unregister;
+                    }
+                    if (report) {
                         String full = event[2];
                         String selected = full;
                         if (full.length() > suffix.length()
@@ -186,22 +214,36 @@ public final class WindowsNsdRegistration {
                         Callback current = callback;
                         if (current != null) current.registered(name);
                     }
+                    break;
                 }
-                while (!unregister) {
-                    try { Thread.sleep(50); } catch (InterruptedException ignored) { /* explicit stop */ }
+                synchronized (lock) {
+                    while (!unregister) {
+                        try { lock.wait(); } catch (InterruptedException ignored) { /* explicit stop */ }
+                    }
                 }
-                int status = driver.deregister(id);
-                if (status != 0 && status != 9506) {
+                int status = driver.deregister(registration);
+                if (status == 0) {
+                    // Windows completed the deregistration synchronously.
+                    driver.release(registration);
+                    terminal(Callback::unregistered);
+                    return;
+                }
+                if (status != PENDING) {
                     // Windows still owns the registration; keep it until process exit.
                     terminal(c -> c.unregisterFailed(0));
                     return;
                 }
-                while (true) {
-                    String[] event = driver.poll(id, 1000);
+                long deadline = System.nanoTime() + DEREGISTER_TIMEOUT_MILLIS * 1_000_000L;
+                for (;;) {
+                    long remaining = (deadline - System.nanoTime()) / 1_000_000L;
+                    if (remaining <= 0) {
+                        terminal(c -> c.unregisterFailed(0));  // bounded, never a silent hang
+                        return;
+                    }
+                    String[] event = driver.poll(registration, (int) remaining);
                     if (event == null || !"d".equals(event[0])) continue;
-                    int result = Integer.parseInt(event[1]);
-                    if (result == 0) {
-                        driver.release(id);
+                    if (Integer.parseInt(event[1]) == 0) {
+                        driver.release(registration);
                         terminal(Callback::unregistered);
                     } else {
                         terminal(c -> c.unregisterFailed(0));
@@ -214,6 +256,6 @@ public final class WindowsNsdRegistration {
             }
         }
 
-        private boolean registered;
+        private volatile boolean registered;
     }
 }

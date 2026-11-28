@@ -102,6 +102,21 @@ public final class NsdLoopbackWindowsTest {
         public void onServiceUnregistered(NsdServiceInfo info) { events.add("unregistered"); }
     }
 
+    /** IPv4 before IPv6; a link-local IPv6 address carries the interface as its scope. */
+    private static void addressOrder(List<java.net.InetAddress> addresses, int ifIndex) {
+        boolean sawV6 = false;
+        for (java.net.InetAddress a : addresses) {
+            if (a instanceof java.net.Inet6Address) {
+                sawV6 = true;
+                java.net.Inet6Address v6 = (java.net.Inet6Address) a;
+                if (v6.isLinkLocalAddress()) check(v6.getScopeId() == ifIndex, "Link-local scope id " + a);
+                else check(v6.getScopeId() == 0, "Routable IPv6 is not scoped " + a);
+            } else {
+                check(!sawV6, "IPv4 addresses come before IPv6: " + addresses);
+            }
+        }
+    }
+
     private static NsdServiceInfo target(String name, String type, Network network) {
         NsdServiceInfo info = new NsdServiceInfo();
         info.setServiceName(name);
@@ -111,14 +126,17 @@ public final class NsdLoopbackWindowsTest {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 7) {
-            throw new IllegalArgumentException("regType regName regPort control interface peerType peerInstance");
+        if (args.length != 9) {
+            throw new IllegalArgumentException("regType regName regPort control interface peerType peerInstance family peerAddress");
         }
         System.loadLibrary("android_runtime");
         String regType = args[0], regName = args[1], peerType = args[5], peerInstance = args[6];
         int regPort = Integer.parseInt(args[2]);
         Path control = Path.of(args[3]);
-        Network network = new Network(100 + Integer.parseInt(args[4]));
+        int ifIndex = Integer.parseInt(args[4]);
+        Network network = new Network(100 + ifIndex);
+        int family = Integer.parseInt(args[7]);
+        java.net.InetAddress peerAddress = java.net.InetAddress.getByName(args[8].split("%")[0]);
         if (!regType.startsWith("_gr") || !peerType.startsWith("_gs")) throw new IllegalArgumentException("Owned types required");
         NsdManager manager = new NsdManager(null);
 
@@ -145,6 +163,8 @@ public final class NsdLoopbackWindowsTest {
         check(resolved.getAttributes().containsKey("flag") && resolved.getAttributes().get("flag") == null,
                 "Boolean TXT attribute");
         check(!resolved.getHostAddresses().isEmpty(), "Host addresses " + resolved.getHostAddresses());
+        addressOrder(resolved.getHostAddresses(), ifIndex);
+        System.out.println("Resolved Windows registration addresses: " + resolved.getHostAddresses());
         String computer = System.getenv("COMPUTERNAME");
         // The DNS host name; COMPUTERNAME is its NetBIOS form, cut to 15 characters.
         check(computer == null || resolved.getHostname().toUpperCase(java.util.Locale.ROOT)
@@ -176,7 +196,7 @@ public final class NsdLoopbackWindowsTest {
         // Unregistration in the other process ends the subscription.
         touch(control.resolve("stop-unregister"));
         await(() -> Files.exists(control.resolve("unregistered-unregister")), "registrar A unregistered", 15000);
-        await(() -> subscription.events.contains("lost"), "goodbye after unregistration", 10000);
+        await(() -> subscription.events.contains("lost"), "loss after unregistration (unanswered refresh)", 20000);
         manager.unregisterServiceInfoCallback(subscription);
         await(() -> subscription.events.contains("unregistered"), "subscription unregistered", 10000);
         int count = subscription.events.size();
@@ -188,9 +208,20 @@ public final class NsdLoopbackWindowsTest {
         manager.registerServiceInfoCallback(target(dying, regType, network), Runnable::run, death);
         await(() -> death.events.contains("updated"), "subscription to the dying registrar", 20000);
         touch(control.resolve("die"));
-        await(() -> death.events.contains("lost"), "service withdrawn after client death", 15000);
+        await(() -> death.events.contains("lost"), "service withdrawn after the registrar is terminated", 20000);
         manager.unregisterServiceInfoCallback(death);
         await(() -> death.events.contains("unregistered"), "death subscription unregistered", 10000);
+
+        // The registrar process ends without unregistering (Gesher's own exit).
+        await(() -> Files.exists(control.resolve("registered-exit")), "registrar C registered", 30000);
+        String exiting = read(control.resolve("registered-exit"));
+        Subscription exit = new Subscription();
+        manager.registerServiceInfoCallback(target(exiting, regType, network), Runnable::run, exit);
+        await(() -> exit.events.contains("updated"), "subscription to the exiting registrar", 20000);
+        touch(control.resolve("exit"));
+        await(() -> exit.events.contains("lost"), "service withdrawn after the registrar exits", 20000);
+        manager.unregisterServiceInfoCallback(exit);
+        await(() -> exit.events.contains("unregistered"), "exit subscription unregistered", 10000);
         check(subscription.events.size() == count, "No callback after unregistered");
 
         // Independent wire peer: binary TXT and goodbye.
@@ -205,12 +236,22 @@ public final class NsdLoopbackWindowsTest {
         check(Arrays.equals(binary.value.getAttributes().get("bin"), expected), "Binary TXT with NUL is byte-exact");
         check(binary.value.getServiceName().equals(peerInstance + "-long"), "Unicode, dot and backslash label");
         check(binary.value.getPort() > 0 && !binary.value.getHostAddresses().isEmpty(), "Peer endpoint");
+        List<java.net.InetAddress> peerAddresses = binary.value.getHostAddresses();
+        boolean found = false;
+        for (java.net.InetAddress a : peerAddresses) {
+            found |= Arrays.equals(a.getAddress(), peerAddress.getAddress());
+            check(family == 6 ? a instanceof java.net.Inet6Address : a instanceof java.net.Inet4Address,
+                    "IPv" + family + " peer address " + a);
+        }
+        check(found, "The peer's own address " + peerAddress + " in " + peerAddresses);
+        addressOrder(peerAddresses, ifIndex);
+        System.out.println("Resolved IPv" + family + " peer addresses: " + peerAddresses);
         Subscription peerSubscription = new Subscription();
         manager.registerServiceInfoCallback(target(peerInstance + "-long", longType, network), Runnable::run,
                 peerSubscription);
         await(() -> peerSubscription.events.contains("updated"), "peer subscription", 20000);
         peer(peerControl, "goodbye");
-        await(() -> peerSubscription.events.contains("lost"), "peer goodbye loses the service", 5000);
+        await(() -> peerSubscription.events.contains("lost"), "peer goodbye (then silence) loses the service", 20000);
         manager.unregisterServiceInfoCallback(peerSubscription);
         await(() -> peerSubscription.events.contains("unregistered"), "peer subscription unregistered", 10000);
         Resolve stopped = new Resolve();

@@ -161,7 +161,7 @@ public final class NsdResolveContractTest {
         check(r.scope.interfaces().length == 1 && r.scope.interfaces()[0] == 7, "Requested Network scopes the interface");
         expect(IllegalArgumentException.class, () -> manager.resolveService(target, app, resolve));
         byte[] binary = new byte[] {'b', 'i', 'n', '=', 'a', 0, (byte) 0xff};
-        r.callback.updated(result(txt(binary, b("flag"), b("empty="), b("Dup=first"), b("dup=second"),
+        r.callback.updated(result(txt(binary, b("flag"), b("flag=1"), b("Path=/x"), b("empty="), b("Dup=first"), b("dup=second"),
                 b("nul\u0001key=x"), b("=novalue"))));
         check(resolve.events.isEmpty(), "Asynchronous dispatch");
         service.drain(); app.drain();
@@ -173,9 +173,12 @@ public final class NsdResolveContractTest {
         check(Arrays.equals(v.getAttributes().get("bin"), new byte[] {'a', 0, (byte) 0xff}), "Binary TXT value exact");
         check(v.getAttributes().containsKey("flag") && v.getAttributes().get("flag") == null, "Boolean attribute null");
         check(v.getAttributes().get("empty") != null && v.getAttributes().get("empty").length == 0, "key= is empty");
-        check(v.getAttributes().size() == 4, "Duplicate, invalid and empty keys follow NsdService " + v.getAttributes().keySet());
-        byte[] dup = v.getAttributes().containsKey("Dup") ? v.getAttributes().get("Dup") : v.getAttributes().get("dup");
+        check(v.getAttributes().size() == 5, "Duplicate, invalid and empty keys follow NsdService " + v.getAttributes().keySet());
+        byte[] dup = v.getAttributes().get("dup");
         check(Arrays.equals(dup, b("first")), "First duplicate value kept");
+        check(Arrays.equals(v.getAttributes().get("path"), b("/x")) && !v.getAttributes().containsKey("Path"),
+                "Keys are lower-cased (Path=/x is path)");
+        check(v.getAttributes().get("flag") == null, "A bare first occurrence wins over a later flag=1");
         check(v.getHostAddresses().size() == 2 && v.getHost().equals(InetAddress.getByName("192.168.7.9")), "Addresses");
         check(v.getNetwork().equals(new Network(107)), "Actual network");
         check(v.getExpirationTime().getEpochSecond() == 1_700_000_123L, "SRV expiration, second precision");
@@ -270,6 +273,40 @@ public final class NsdResolveContractTest {
         lastRegistration().callback.failed(0);
         service.drain(); app.drain();
         check(reg.events.get(2).equals("failed 0") && reg.value.getPort() == 631, "Registration failure with the request");
+
+        // A subtype update cannot be published: terminal failure, listener retired,
+        // the advertisement withdrawn (AOSP REGISTER_SERVICE_FAILED).
+        Register updated = new Register();
+        manager.registerService(info("Upd", "_gesher._tcp", 7), 1, app, updated);
+        Registration updReg = lastRegistration();
+        updReg.callback.registered("Upd");
+        service.drain(); app.drain();
+        NsdServiceInfo withSubtype = info("Upd", "_gesher._tcp", 7);
+        withSubtype.setSubtypes(Set.of("_printer"));
+        manager.registerService(new AdvertisingRequest.Builder(withSubtype)
+                .setFlags(AdvertisingRequest.NSD_ADVERTISING_UPDATE_ONLY).build(), app, updated);
+        service.drain(); app.drain();
+        check(updated.events.equals(List.of("registered", "failed 0")), "Update failure is delivered once");
+        check(updReg.unregisters == 1, "The unreachable advertisement is withdrawn");
+        updReg.callback.unregistered(); service.drain(); app.drain();
+        check(updated.events.size() == 2, "Nothing after the terminal update failure");
+        expect(IllegalArgumentException.class, () -> manager.unregisterService(updated));
+
+        // NsdServiceInfo's 1300-byte attribute budget applies to resolved TXT.
+        Resolve big = new Resolve();
+        manager.resolveService(info("big", "_gesher._tcp", 0), app, big);
+        byte[][] entries = new byte[6][];
+        for (int n = 0; n < 6; n++) {
+            byte[] e = new byte[243];
+            Arrays.fill(e, (byte) 'v');
+            e[0] = 'k'; e[1] = (byte) ('0' + n); e[2] = '=';
+            entries[n] = e;
+        }
+        lastResolution().callback.updated(result(txt(entries)));
+        service.drain(); app.drain();
+        check(big.value.getAttributes().size() == 5 && !big.value.getAttributes().containsKey("k5"),
+                "Attributes past 1300 bytes are skipped as NsdService does");
+        check(big.value.getAttributes().get("k0").length == 240, "A 242-byte TXT entry is kept whole");
 
         // Requests Windows cannot publish exactly fail before reaching Windows.
         int count = registrations.size();

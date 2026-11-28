@@ -84,6 +84,14 @@ public final class MdnsMessage {
 
     /** Encodes a standard multicast query (ID 0, no flags, QU clear). */
     public static byte[] query(List<Question> questions) {
+        return query(questions, false);
+    }
+
+    /**
+     * Encodes a multicast query; with {@code unicastResponse} every question has the QU
+     * bit (RFC 6762 section 5.4): responders answer the querying socket directly.
+     */
+    public static byte[] query(List<Question> questions, boolean unicastResponse) {
         if (questions.isEmpty() || questions.size() > 0xffff) throw new IllegalArgumentException("questions");
         ByteArrayOutputStream out = new ByteArrayOutputStream(512);
         short16(out, 0); short16(out, 0); short16(out, questions.size());
@@ -91,7 +99,7 @@ public final class MdnsMessage {
         for (Question q : questions) {
             writeName(out, q.name);
             short16(out, q.type);
-            short16(out, CLASS_IN);
+            short16(out, unicastResponse ? CLASS_IN | 0x8000 : CLASS_IN);
         }
         return out.toByteArray();
     }

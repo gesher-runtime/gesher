@@ -99,6 +99,8 @@ public final class WindowsNsd {
             public int send(long handle, byte[] packet) { return nativeMdnsSend(handle, packet); }
             public byte[] receive(long handle, int timeout) { return nativeMdnsReceive(handle, timeout); }
             public void close(long handle) { nativeMdnsClose(handle); }
+            public int poll(long[] handles, int timeout) { return nativeMdnsPoll(handles, timeout); }
+            public long addressGeneration() { return nativeAddressGeneration(); }
         };
     }
 
@@ -132,6 +134,8 @@ public final class WindowsNsd {
     private static native byte[] nativeMdnsReceive(long handle, int timeoutMillis);
     private static native void nativeMdnsClose(long handle);
     private static native int nativeMdnsSockets();
+    private static native int nativeMdnsPoll(long[] handles, int timeoutMillis);
+    private static native long nativeAddressGeneration();
     private static native long nativeRegister(String instance, String host, int port, String[] keys,
             String[] values, int ifIndex);
     private static native String[] nativeRegisterPoll(long id, int timeoutMillis);

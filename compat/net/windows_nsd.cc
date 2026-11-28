@@ -422,11 +422,14 @@ jlongArray diagnostic_snapshot(JNIEnv* env, jclass) {
 }
 // --- mDNS sockets for resolution -------------------------------------------------
 // Windows' DNS-SD resolve API returns TXT strings as UTF-16, which cannot carry
-// Android's arbitrary TXT bytes. Resolution therefore reads the real responses on
-// UDP 5353, shared with Windows' own responder (SO_REUSEADDR; multicast datagrams
-// reach every member socket). A receive allowlist confines each socket to one
-// interface so a response is attributed to the interface that delivered it.
-// Each socket is used by exactly one Java worker thread.
+// Android's arbitrary TXT bytes. Resolution therefore reads real responses itself,
+// without listening on UDP 5353: each socket is bound to an ephemeral port, sends
+// its multicast questions with the QU bit (RFC 6762 section 5.4), and responders
+// answer it with unicast to that port. Windows Firewall admits a unicast response
+// to a multicast query from the same socket, so no inbound rule is involved, and
+// Windows' own responder keeps every datagram sent to port 5353. A receive
+// allowlist confines each socket to the interface it queries. Each socket is used
+// by exactly one Java worker thread.
 struct MdnsSocket {
   SOCKET socket;
   int family;
@@ -505,7 +508,10 @@ jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
   const int level = family == 4 ? IPPROTO_IP : IPPROTO_IPV6;
   BOOL yes = TRUE;
   DWORD one = 1, selected = static_cast<DWORD>(index), hops = 255;
-  if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes))) return fail();
+  // An ephemeral port of this socket alone: no other socket can take its unicast.
+  if (setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof(yes))) {
+    return fail();
+  }
   if (family == 6 &&
       setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&one), sizeof(one))) return fail();
   // IP_IFLIST and IPV6_IFLIST share their values; both take native DWORDs.
@@ -516,34 +522,22 @@ jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
   sockaddr_storage local{};
   int local_size;
   if (family == 4) {
-    auto* in = reinterpret_cast<sockaddr_in*>(&local);
-    in->sin_family = AF_INET;
-    in->sin_port = kMdnsPort;
+    reinterpret_cast<sockaddr_in*>(&local)->sin_family = AF_INET;
     local_size = sizeof(sockaddr_in);
   } else {
-    auto* in6 = reinterpret_cast<sockaddr_in6*>(&local);
-    in6->sin6_family = AF_INET6;
-    in6->sin6_port = kMdnsPort;
+    reinterpret_cast<sockaddr_in6*>(&local)->sin6_family = AF_INET6;
     local_size = sizeof(sockaddr_in6);
   }
   if (ws.bind(s, reinterpret_cast<sockaddr*>(&local), local_size)) return fail();
   if (family == 4) {
-    ip_mreq join{};
-    join.imr_multiaddr.s_addr = kMdnsGroup4;
-    join.imr_interface.s_addr = network_order(selected);  // an index in 0.0.0.0/8 selects the interface
-    DWORD out = network_order(selected);
-    if (setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof(join)) ||
-        setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&out), sizeof(out)) ||
+    DWORD out = network_order(selected);  // an index in 0.0.0.0/8 selects the interface
+    if (setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&out), sizeof(out)) ||
         setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&hops), sizeof(hops)) ||
         setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&one), sizeof(one))) {
       return fail();
     }
   } else {
-    ipv6_mreq join{};
-    memcpy(&join.ipv6mr_multiaddr, kMdnsGroup6, sizeof(kMdnsGroup6));
-    join.ipv6mr_interface = selected;
-    if (setsockopt(s, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof(join)) ||
-        setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_IF, reinterpret_cast<const char*>(&selected), sizeof(selected)) ||
+    if (setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_IF, reinterpret_cast<const char*>(&selected), sizeof(selected)) ||
         setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, reinterpret_cast<const char*>(&hops), sizeof(hops)) ||
         setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, reinterpret_cast<const char*>(&one), sizeof(one))) {
       return fail();
@@ -625,6 +619,52 @@ void mdns_close(JNIEnv*, jclass, jlong id) {
   }
   closesocket(s);
   WSACleanup();
+}
+
+// One wait over all of a worker's sockets: the index of a readable one, or -1.
+jint mdns_poll(JNIEnv* env, jclass, jlongArray handles, jint timeout) {
+  jsize count = handles ? env->GetArrayLength(handles) : 0;
+  if (count <= 0 || count > 256) return -1;
+  std::vector<jlong> ids(count);
+  env->GetLongArrayRegion(handles, 0, count, ids.data());
+  std::vector<WSAPOLLFD> polls;
+  std::vector<jint> positions;
+  for (jsize i = 0; i < count; ++i) {
+    MdnsSocket entry;
+    if (!lookup_socket(ids[i], &entry)) continue;
+    WSAPOLLFD poll{};
+    poll.fd = entry.socket;
+    poll.events = POLLRDNORM;
+    polls.push_back(poll);
+    positions.push_back(i);
+  }
+  if (polls.empty()) return -1;
+  if (WSAPoll(polls.data(), static_cast<ULONG>(polls.size()), timeout > 0 ? timeout : 0) <= 0) return -1;
+  for (size_t i = 0; i < polls.size(); ++i) {
+    if (polls[i].revents & (POLLRDNORM | POLLERR | POLLHUP)) return positions[i];
+  }
+  return -1;
+}
+
+// Increments whenever Windows reports an interface or unicast address change, so
+// workers re-read the interfaces only when they changed.
+std::atomic<int64_t>& address_generation() { static auto* value = new std::atomic<int64_t>(1); return *value; }
+void NETIOAPI_API_ on_interface_change(PVOID, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) {
+  ++address_generation();
+}
+void NETIOAPI_API_ on_address_change(PVOID, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE) {
+  ++address_generation();
+}
+jlong mdns_generation(JNIEnv*, jclass) {
+  // Process lifetime: registered once, never cancelled (no callback after unload).
+  static const bool registered = [] {
+    HANDLE interfaces = nullptr, addresses = nullptr;
+    bool ok = NotifyIpInterfaceChange(AF_UNSPEC, on_interface_change, nullptr, FALSE, &interfaces) == NO_ERROR;
+    ok &= NotifyUnicastIpAddressChange(AF_UNSPEC, on_address_change, nullptr, FALSE, &addresses) == NO_ERROR;
+    return ok;
+  }();
+  // Without notifications, report a new generation each call (re-read every time).
+  return registered ? address_generation().load() : ++address_generation();
 }
 
 jint mdns_count(JNIEnv*, jclass) {
@@ -837,11 +877,13 @@ jint service_deregister(JNIEnv*, jclass, jlong id) {
     op->deregister_request.pRegisterCompletionCallback = on_deregistered;
   }
   DWORD status = register_api().dereg(&op->deregister_request, nullptr);
-  if (status != DNS_REQUEST_PENDING && status != ERROR_SUCCESS) {
+  {
     std::lock_guard<std::mutex> guard(op->lock);
-    op->deregister_started = false;
+    if (status == ERROR_SUCCESS) op->deregister_done = true;  // completed synchronously
+    else if (status != DNS_REQUEST_PENDING) op->deregister_started = false;
   }
-  return static_cast<jint>(status == DNS_REQUEST_PENDING ? ERROR_SUCCESS : status);
+  // DNS_REQUEST_PENDING: a 'd' completion follows; ERROR_SUCCESS: already done.
+  return static_cast<jint>(status);
 }
 
 jboolean register_release(JNIEnv*, jclass, jlong id) {
@@ -876,6 +918,8 @@ const JNINativeMethod kMethods[] = {
   {"nativeMdnsReceive", "(JI)[B", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_receive)},
   {"nativeMdnsClose", "(J)V", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_close)},
   {"nativeMdnsSockets", "()I", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_count)},
+  {"nativeMdnsPoll", "([JI)I", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_poll)},
+  {"nativeAddressGeneration", "()J", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_generation)},
   {"nativeRegister", "(Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/String;[Ljava/lang/String;I)J",
    NATIVEHELPER_SYSV_JNI_ENTRY(service_register)},
   {"nativeRegisterPoll", "(JI)[Ljava/lang/String;", NATIVEHELPER_SYSV_JNI_ENTRY(register_poll)},

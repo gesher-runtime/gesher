@@ -10,7 +10,8 @@ import java.nio.file.Path;
 /**
  * Separate registering process for NsdLoopbackWindowsTest: registers an owned
  * service through the production NsdManager (Windows DnsServiceRegister), then
- * either unregisters when asked or exits abruptly without unregistering.
+ * unregisters when asked ("unregister"), exits without unregistering ("exit"), or
+ * waits to be terminated by the test track ("die").
  */
 public final class NsdRegistrarFixture {
     public static void main(String[] args) throws Exception {
@@ -36,9 +37,11 @@ public final class NsdRegistrarFixture {
         manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, Runnable::run, listener);
         long deadline = System.currentTimeMillis() + 170_000;
         while (System.currentTimeMillis() < deadline) {
-            if (mode.equals("die") && Files.exists(control.resolve("die"))) {
-                // Client death: the process ends without unregistering.
-                Runtime.getRuntime().halt(3);
+            // "die": the test track terminates this process (TerminateProcess, as Gesher's
+            // force-stop and uninstall do); it never unregisters by itself.
+            if (mode.equals("exit") && Files.exists(control.resolve("exit"))) {
+                // The process ends normally without unregistering.
+                System.exit(0);
             }
             if (mode.equals("unregister") && Files.exists(control.resolve("stop-" + mode))) {
                 manager.unregisterService(listener);

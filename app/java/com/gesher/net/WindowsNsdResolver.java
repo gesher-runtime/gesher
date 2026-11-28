@@ -20,10 +20,19 @@ import java.util.function.LongSupplier;
  *
  * <p>Windows' DNS-SD resolve API returns TXT data as UTF-16 strings, which cannot carry
  * Android's arbitrary TXT bytes (NUL, invalid UTF-8). This resolver therefore sends
- * standard multicast questions (SRV, TXT, then A/AAAA of the SRV target) from a
- * per-interface socket on UDP 5353 and decodes the responses itself, keeping TXT
- * RDATA byte-exact. A result is reported only from an unexpired SRV, an observed
- * TXT record and at least one address of the SRV target on the same interface.
+ * multicast questions (SRV, TXT, then A/AAAA of the SRV target) with the QU bit from
+ * a per-interface socket on an ephemeral port, receives the responders' unicast
+ * answers and decodes them itself, keeping TXT RDATA byte-exact. It never listens
+ * on UDP 5353: no inbound firewall rule is involved (Windows admits a unicast
+ * response to a multicast query) and Windows' own responder keeps port 5353. A
+ * result is reported only from an unexpired SRV, an observed TXT record and at
+ * least one address of the SRV target on the same interface.
+ *
+ * <p>Unsolicited announcements and goodbyes are multicast to port 5353, so a
+ * subscription re-queries at most every {@value #REFRESH_MILLIS} ms and treats two
+ * consecutive unanswered SRV questions as the service's loss (RFC 6762 section
+ * 10.5). One-shot resolution ends with a failure after {@value #RESOLVE_TIMEOUT_MILLIS} ms
+ * without a complete answer.
  *
  * <p>One worker thread owns the sockets and the record cache of a request. One-shot
  * resolution ends with its first complete result; a subscription reports every
@@ -43,7 +52,14 @@ public final class WindowsNsdResolver {
         /** One received response from source port 5353, or null after the timeout. */
         byte[] receive(long handle, int timeoutMillis);
         void close(long handle);
+        /** Waits until one of the sockets is readable: its position, or -1 after the timeout. */
+        int poll(long[] handles, int timeoutMillis);
+        /** Changes whenever Windows reports an interface or address change. */
+        long addressGeneration();
     }
+
+    public static final long RESOLVE_TIMEOUT_MILLIS = 30_000;
+    public static final long REFRESH_MILLIS = 10_000;
 
     public static final class Result {
         public final String name;
@@ -129,6 +145,8 @@ public final class WindowsNsdResolver {
         long nextQuery;
         long interval = 1000;
         byte[][] queriedTarget;
+        int unanswered;      // SRV questions sent since the last SRV answer
+        long lastSrvQuery;
         Link(int index, long generation) { this.index = index; this.generation = generation; }
     }
 
@@ -149,9 +167,18 @@ public final class WindowsNsdResolver {
         private int failure = -1;
         private boolean firstReconcile = true;
 
+        private final long resolveTimeout;
+        private final Object wake = new Object();
+
         /** Explicit seam for isolated fixtures; production uses {@link #factory()}. */
         public Worker(Transport transport, String name, String type, WindowsNsd.Scope scope, boolean once,
                 Callback callback, LongSupplier clock, LongSupplier wallClock) {
+            this(transport, name, type, scope, once, callback, clock, wallClock, RESOLVE_TIMEOUT_MILLIS);
+        }
+
+        public Worker(Transport transport, String name, String type, WindowsNsd.Scope scope, boolean once,
+                Callback callback, LongSupplier clock, LongSupplier wallClock, long resolveTimeout) {
+            this.resolveTimeout = resolveTimeout;
             this.transport = transport;
             this.scope = scope;
             this.once = once;
@@ -174,23 +201,41 @@ public final class WindowsNsdResolver {
             thread.start();
         }
 
-        @Override public void stop() { stop = true; }
+        @Override public void stop() {
+            stop = true;
+            synchronized (wake) { wake.notifyAll(); }
+        }
 
         @Override public void run() {
             try {
                 if (instance == null || instance[0].length > 63) {
                     failure = 0;
                 } else {
+                    final long started = clock.getAsLong();
                     long nextScan = 0;
+                    long generation = 0;
+                    boolean scanned = false;
                     while (!stop && failure < 0 && !resolved) {
                         long now = clock.getAsLong();
-                        if (now >= nextScan) {
+                        // Interfaces are re-read when Windows reports a change (and at most
+                        // every 30 s as a safety net), not on a fixed short period.
+                        long current = transport.addressGeneration();
+                        if (!scanned || current != generation || now >= nextScan) {
                             reconcile();
-                            nextScan = clock.getAsLong() + 1000;
+                            scanned = true;
+                            generation = current;
+                            nextScan = clock.getAsLong() + 30_000;
                             if (failure >= 0) break;
                         }
+                        if (once && now - started >= resolveTimeout) {
+                            failure = 0;  // bounded: never an endless wait without a callback
+                            break;
+                        }
                         query();
-                        if (!receive()) sleep();
+                        long deadline = Math.min(nextScan, once ? started + resolveTimeout : Long.MAX_VALUE);
+                        for (Link link : links.values()) deadline = Math.min(deadline, link.nextQuery);
+                        int wait = (int) Math.max(1, Math.min(500, deadline - clock.getAsLong()));
+                        receive(wait);
                         expire();
                         evaluate();
                     }
@@ -244,9 +289,9 @@ public final class WindowsNsdResolver {
                     links.put(index, link);
                 }
             }
-            // A request that cannot listen on any selected interface at its start is a
-            // real failure (port 5353 unavailable, permission, API); later interface
-            // churn is retried on the next scan instead.
+            // A request that cannot open a socket on any selected interface at its start
+            // is a real failure (permission, API); later interface churn is retried on
+            // the next change instead.
             if (firstReconcile && attempted > 0 && opened == 0) failure = 0;
             firstReconcile = false;
         }
@@ -257,8 +302,14 @@ public final class WindowsNsdResolver {
                 if (now < link.nextQuery) continue;
                 List<MdnsMessage.Question> questions = new ArrayList<>(4);
                 boolean complete = complete(link, now);
-                if (link.srv == null || link.srv.refreshAt() <= now + 1000) {
+                // A subscription keeps asking for the SRV record: an answer confirms the
+                // service, silence (POOF) reveals a goodbye this socket cannot hear.
+                if (link.srv == null || link.srv.refreshAt() <= now + 1000 || !once) {
                     questions.add(new MdnsMessage.Question(instance, MdnsMessage.TYPE_SRV));
+                    if (link.srv != null) {
+                        link.unanswered++;
+                        link.lastSrvQuery = now;
+                    }
                 }
                 if (link.txt == null || link.txt.refresh() <= now + 1000) {
                     questions.add(new MdnsMessage.Question(instance, MdnsMessage.TYPE_TXT));
@@ -280,10 +331,12 @@ public final class WindowsNsdResolver {
                     }
                 }
                 if (questions.isEmpty()) questions.add(new MdnsMessage.Question(instance, MdnsMessage.TYPE_SRV));
-                byte[] packet = MdnsMessage.query(questions);
+                byte[] packet = MdnsMessage.query(questions, true);
                 for (long handle : link.handles) if (handle > 0) transport.send(handle, packet);
-                if (complete) {
-                    link.nextQuery = Math.max(now + 1000, nextRefresh(link));
+                if (complete && link.unanswered > 0) {
+                    link.nextQuery = now + 1000;  // confirm a silence quickly
+                } else if (complete) {
+                    link.nextQuery = Math.max(now + 1000, Math.min(now + REFRESH_MILLIS, nextRefresh(link)));
                     link.interval = 1000;
                 } else {
                     link.nextQuery = now + link.interval;
@@ -300,25 +353,37 @@ public final class WindowsNsdResolver {
             return next;
         }
 
-        /** Returns true when at least one packet was processed. */
-        private boolean receive() {
-            boolean any = false;
-            int sockets = 0;
-            for (Link link : links.values()) for (long h : link.handles) if (h > 0) sockets++;
-            if (sockets == 0) return false;
-            int slice = Math.max(1, 40 / sockets);
-            for (Link link : new ArrayList<>(links.values())) {
-                for (long handle : link.handles) {
-                    if (handle <= 0) continue;
-                    byte[] packet = transport.receive(handle, slice);
-                    for (int n = 0; packet != null && n < 64; n++) {
-                        any = true;
-                        process(link, packet);
-                        packet = transport.receive(handle, 0);
-                    }
+        /**
+         * One wait over every socket of this request, until a datagram arrives or the
+         * next scheduled query; then drains what arrived. With no socket the worker
+         * sleeps until that time or until it is stopped.
+         */
+        private void receive(int timeout) {
+            List<Link> owners = new ArrayList<>();
+            List<Long> handles = new ArrayList<>();
+            for (Link link : links.values()) {
+                for (long h : link.handles) {
+                    if (h > 0) { owners.add(link); handles.add(h); }
                 }
             }
-            return any;
+            if (handles.isEmpty()) {
+                synchronized (wake) {
+                    if (!stop) {
+                        try { wake.wait(timeout); } catch (InterruptedException ignored) { /* stop is explicit */ }
+                    }
+                }
+                return;
+            }
+            long[] array = new long[handles.size()];
+            for (int i = 0; i < array.length; i++) array[i] = handles.get(i);
+            if (transport.poll(array, timeout) < 0) return;
+            for (int i = 0; i < array.length; i++) {
+                byte[] packet = transport.receive(array[i], 0);
+                for (int n = 0; packet != null && n < 64; n++) {
+                    process(owners.get(i), packet);
+                    packet = transport.receive(array[i], 0);
+                }
+            }
         }
 
         private void process(Link link, byte[] packet) {
@@ -335,8 +400,15 @@ public final class WindowsNsdResolver {
             for (MdnsMessage.Record r : records) {
                 long ttlMillis = r.ttl * 1000L;
                 if (r.type == MdnsMessage.TYPE_SRV && MdnsMessage.sameName(r.name, instance)) {
-                    if (r.ttl == 0) link.srv = null;
-                    else link.srv = new Srv(r.name, r.target, r.port, now, ttlMillis, wall);
+                    if (r.ttl == 0) {
+                        link.srv = null;
+                    } else {
+                        link.srv = new Srv(r.name, r.target, r.port, now, ttlMillis, wall);
+                        if (link.unanswered > 0) {
+                            link.unanswered = 0;
+                            link.nextQuery = link.lastSrvQuery + REFRESH_MILLIS;
+                        }
+                    }
                 } else if (r.type == MdnsMessage.TYPE_TXT && MdnsMessage.sameName(r.name, instance)) {
                     try {
                         MdnsMessage.txtStrings(r.rdata);
@@ -375,6 +447,13 @@ public final class WindowsNsdResolver {
         private void expire() {
             long now = clock.getAsLong();
             for (Link link : links.values()) {
+                // Two SRV questions a second apart without an answer: the service is gone
+                // (RFC 6762 section 10.5); its goodbye went to port 5353, not to us.
+                if (link.srv != null && link.unanswered >= 2 && now - link.lastSrvQuery >= 1000) {
+                    link.srv = null;
+                    link.txt = null;
+                    link.unanswered = 0;
+                }
                 if (link.srv != null && link.srv.expiry <= now) link.srv = null;
                 if (link.txt != null && link.txt.expiry() <= now) link.txt = null;
                 link.addresses.removeIf(a -> a.expiry() <= now);
@@ -438,10 +517,6 @@ public final class WindowsNsdResolver {
             reportedIndex = chosen.index;
             callback.updated(next);
             if (once) resolved = true;
-        }
-
-        private static void sleep() {
-            try { Thread.sleep(20); } catch (InterruptedException ignored) { /* stop is explicit */ }
         }
     }
 }

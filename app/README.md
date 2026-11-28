@@ -393,7 +393,7 @@ whether a permission is a health permission: none is). Apps reach one more:
 `android.net.nsd.NsdManager` and `NsdServiceInfo` (the Connectivity module's network
 service discovery, `servicediscovery`, registered by `ConnectivityFrameworkInitializer`).
 It runs on Windows' DNS-SD: discovery through `DnsStartMulticastQuery`; resolution
-and `registerServiceInfoCallback` from real mDNS responses read on UDP 5353 (TXT kept
+and `registerServiceInfoCallback` from real mDNS answers to QU questions, received unicast on an ephemeral port (TXT kept
 byte-exact); registration through Windows' own responder (`DnsServiceRegister`,
 which probes, renames on a conflict and withdraws the service when the process
 ends). A registration Windows cannot publish exactly (subtypes, a custom host or
