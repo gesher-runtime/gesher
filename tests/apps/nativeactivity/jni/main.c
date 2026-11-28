@@ -280,9 +280,27 @@ static void on_vsync(const AChoreographerFrameCallbackData* d, void* data) {
   int64_t frame = AChoreographerFrameCallbackData_getFrameTimeNanos(d);
   int64_t present = AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(d, i);
   int64_t deadline = AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(d, i);
+  // Every timeline: a later vsync id, deadline after the frame time and before
+  // its presentation, deadlines evenly one refresh period apart.
+  int consistent = n >= 1 && i < n;
+  int64_t step = 0;
+  for (size_t t = 0; consistent && t < n; t++) {
+    int64_t id = AChoreographerFrameCallbackData_getFrameTimelineVsyncId(d, t);
+    int64_t p = AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(d, t);
+    int64_t dl = AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(d, t);
+    if (!(dl > frame && p > dl)) consistent = 0;
+    if (t > 0) {
+      int64_t prev_dl = AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(d, t - 1);
+      int64_t prev_id = AChoreographerFrameCallbackData_getFrameTimelineVsyncId(d, t - 1);
+      if (id <= prev_id || dl <= prev_dl) consistent = 0;
+      if (t == 1) step = dl - prev_dl;
+      else if (dl - prev_dl != step) consistent = 0;
+    }
+  }
   LOG("choreographer: vsync callback, %zu frame timeline(s), presentation %s the frame time, "
-      "deadline %s",
-      n, present > frame ? "after" : "NOT after", deadline > frame ? "after it" : "NOT after it");
+      "deadline %s, timelines %s (%lld ns apart)",
+      n, present > frame ? "after" : "NOT after", deadline > frame ? "after it" : "NOT after it",
+      consistent ? "consistent" : "NOT consistent", (long long)step);
 }
 
 static void on_refresh_rate(int64_t period, void* data) {

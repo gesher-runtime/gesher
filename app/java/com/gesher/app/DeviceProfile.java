@@ -28,7 +28,30 @@ public final class DeviceProfile {
     public static int WIDTH = 400;
     public static int HEIGHT = 800;
     public static int DENSITY_DPI = 160;
+    /** Only when Windows reports no refresh rate for the monitor (compat/bionic/display_timing.h). */
     public static final float REFRESH_RATE = 60f;
+    private static volatile boolean sDisplayTiming;
+
+    private static native long nativeRefreshPeriod();
+
+    /**
+     * The refresh rate of the monitor showing this process's window (else the primary
+     * monitor), as Windows reports it, fractional rates included: the same source as
+     * AChoreographer's vsync (compat/bionic/display_timing.cc).
+     */
+    public static float refreshRate() {
+        try {
+            if (!sDisplayTiming) {
+                System.loadLibrary("gesher_display");
+                sDisplayTiming = true;
+            }
+            long period = nativeRefreshPeriod();
+            if (period > 0) return (float) (1e9 / period);
+        } catch (UnsatisfiedLinkError notGesher) {
+            // A runtime without Gesher's display timing (host fixtures).
+        }
+        return REFRESH_RATE;
+    }
 
     static {
         String spec = System.getProperty("gesher.display");
@@ -102,17 +125,18 @@ public final class DeviceProfile {
         di.largestNominalAppHeight = HEIGHT;
         di.rotation = Surface.ROTATION_0;
         di.installOrientation = Surface.ROTATION_0;
-        Display.Mode mode = new Display.Mode(1, WIDTH, HEIGHT, REFRESH_RATE);
+        float rate = refreshRate();
+        Display.Mode mode = new Display.Mode(1, WIDTH, HEIGHT, rate);
         di.modeId = mode.getModeId();
         di.defaultModeId = mode.getModeId();
         di.supportedModes = new Display.Mode[] {mode};
         di.appsSupportedModes = new Display.Mode[] {mode};
-        di.renderFrameRate = REFRESH_RATE;
-        di.supportedRefreshRates = new float[] {REFRESH_RATE};
+        di.renderFrameRate = rate;
+        di.supportedRefreshRates = new float[] {rate};
         di.logicalDensityDpi = DENSITY_DPI;
         di.physicalXDpi = DENSITY_DPI;
         di.physicalYDpi = DENSITY_DPI;
-        di.presentationDeadlineNanos = (long) (1_000_000_000L / REFRESH_RATE);
+        di.presentationDeadlineNanos = (long) (1_000_000_000L / rate);
         di.state = Display.STATE_ON;
         di.committedState = Display.STATE_ON;
         di.brightnessMinimum = 0f;

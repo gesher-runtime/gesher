@@ -70,15 +70,21 @@ Option 2.
   finished events go back to the Java `InputQueue` on the main thread's Looper.
   `AInputEvent_*`, `AKeyEvent_*`, `AMotionEvent_*` (with `fromJava`/`toJava`)
   read libinput's events as `native/android/input.cpp` does.
-- **AChoreographer** (`compat/bionic/choreographer.cc`): no compositor, so the
-  vsync is a 60 Hz clock on `CLOCK_MONOTONIC` (multiples of 16,666,667 ns).
+- **AChoreographer** (`compat/bionic/choreographer.cc`): the vsync is that of
+  the monitor showing the app's window (`compat/bionic/display_timing.cc`, #56
+  G07): the DXGI output's vertical blank, at the refresh rate Windows reports
+  (`QueryDisplayConfig`'s exact rate, else `EnumDisplaySettings`); without a
+  vertical blank to wait for (RDP, headless) a high-resolution timer on that
+  rate; 60 Hz only when Windows reports no rate. Frame times are
+  `CLOCK_MONOTONIC` times of the vertical blanks.
   A thread's choreographer is a `MessageHandler` on its Looper (the glue's
-  `ALooper_prepare`d thread, or Java's main Looper), woken with
-  `sendMessageAtTime` at the next vsync that has callbacks due; it runs them
-  there, so a library that polls its Looper (`ALooper_pollOnce`) gets them as on
-  Android. `postFrameCallback(64)`, the delayed forms, `postVsyncCallback` (one
-  frame timeline: presentation and deadline one period later) and the refresh
-  rate callback (told the 60 Hz period once).
+  `ALooper_prepare`d thread, or Java's main Looper); a vsync is requested only
+  while callbacks are due, and the vsync message runs them there, so a library
+  that polls its Looper (`ALooper_pollOnce`) gets them as on Android.
+  `postFrameCallback(64)`, the delayed forms, `postVsyncCallback` (three frame
+  timelines, one period apart: deadline at that vsync, presentation one refresh
+  later) and the refresh rate callback (the current period once, then each
+  change when the window moves to another monitor or the mode changes).
 - **Registration**: `register_gesher_native_activity` is one row of
   libandroid_runtime's table (compat/framework/android_runtime.cc); the
   libandroid entries go into the bionic shim's table from static initializers.
@@ -87,7 +93,10 @@ Option 2.
 - An APK with `android:hasCode="false"` whose Activity is
   `android.app.NativeActivity` runs, in a single process and on the device;
   NativeActivity subclasses in an app's dex work the same way.
-- The display is a fixed 60 Hz; frame times are not real presentation times.
+- AChoreographer follows the real monitor; its frame timelines' presentation
+  times are a model of the desktop compositor (one refresh after the deadline),
+  not measured presentation times. Java's `Display` reports the same monitor's
+  rate (`DeviceProfile.refreshRate`), read fresh with each display snapshot.
   The IME (`showSoftInput`) is whatever the window's InputMethodManager does
   (no soft keyboard on Windows).
 - NativeActivity asks for an RGB_565 window; Gesher's `Win32Surface` has 8-bit
