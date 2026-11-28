@@ -148,6 +148,25 @@ public final class CameraService extends ICameraService.Default {
                 "no camera device with id " + cameraId);
     }
 
+    /**
+     * Flat {@code [width0, height0, ...]} output sizes of {@code cameraId} for
+     * {@code android.media.CamcorderProfile} (compat/media/jni/camcorder_profile_jni.cc),
+     * or {@code null} when no camera has that id.
+     */
+    public static int[] camcorderProfileSizes(int cameraId) {
+        if (cameraId < 0) return null;
+        List<WindowsCamera.Device> devices = get().devices();
+        if (cameraId >= devices.size()) return null;
+        List<Size> sizes = devices.get(cameraId).sizes;
+        int[] out = new int[sizes.size() * 2];
+        for (int i = 0; i < sizes.size(); i++) {
+            Size s = sizes.get(i);
+            out[i * 2] = s.getWidth();
+            out[i * 2 + 1] = s.getHeight();
+        }
+        return out;
+    }
+
     // --- the device list -------------------------------------------------------------------
 
     @Override

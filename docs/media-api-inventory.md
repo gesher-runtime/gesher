@@ -42,19 +42,21 @@ implemented native-signature inventory for the pinned framework version.
 
 [media_jni_others.cc](../compat/media/jni/media_jni_others.cc) registers only
 reflection stand-ins for MediaSync, MediaHTTPConnection, MediaCrypto,
-MediaDrm, MediaDescrambler, MediaProfiles, JetPlayer, ResampleInputStream,
+MediaDrm, MediaDescrambler, JetPlayer, ResampleInputStream,
 MediaCodec.LinearBlock and MediaCodecInfo.CodecCapabilities. No functional
 claim is made for these families; MediaPlayer HTTP reads use Gesher's own
-WinHTTP source instead of MediaHTTPConnection.
+WinHTTP source instead of MediaHTTPConnection. CamcorderProfile
+([camcorder_profile_jni.cc](../compat/media/jni/camcorder_profile_jni.cc))
+derives MP4/H.264 (and AAC when available) profiles from `CameraService`'s
+real camera sizes; time-lapse and high-speed qualities are unsupported.
 
 [media_jni.cc](../compat/media/jni/media_jni.cc) registers only stand-ins for
 AudioEffect and Visualizer. [audio_system_jni.cc](../compat/media/jni/audio_system_jni.cc)
 does the same for AudioPortEventHandler, AudioVolumeGroup and ToneGenerator.
 Session2/media communication is an absent optional framework module, not an
 implemented zero stand-in. MediaStore is a separate placeholder with no
-media-provider queries/scanning/transcoding; CamcorderProfile lacks the
-MediaProfiles backend. Unsupported APIs outside these registered classes
-are not made available by this inventory.
+media-provider queries/scanning/transcoding. Unsupported APIs outside these
+registered classes are not made available by this inventory.
 
 ## NDK export baseline still open
 
