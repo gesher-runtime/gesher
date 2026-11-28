@@ -465,6 +465,8 @@ int fcntl(int fd, int cmd, ...) {
           return FD_CLOEXEC;  // sockets are never inherited (winsock.cc)
         case F_SETFD:
           return 0;
+        case F_GETPIPE_SZ:
+          return errno = EBADF, -1;  // Linux: not a pipe (a socket handle is a pipe to Win32)
         default:
           break;  // F_DUPFD and the rest below
       }

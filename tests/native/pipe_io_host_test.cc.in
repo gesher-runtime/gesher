@@ -231,6 +231,7 @@ namespace gesher {
 struct OpenFileDescription {
   Handle admission;
   HANDLE pipe_mutex = &admission;
+  std::atomic<int> pipe_capacity{0};
   int flags;
   bool known = true, owned = true;
   explicit OpenFileDescription(int value) : flags(value) { admission.kind = Kind::Mutex; }
@@ -503,6 +504,8 @@ int main() {
   Check("nonblocking writer does not confuse admission with backpressure", !finished.load());
   ready = -1;
   Check("contended control fails without ready or invalid bits", gesher::PollPipeHandle(w, POLLOUT, &ready) == -1 && errno == EOPNOTSUPP && ready == 0);
+  Check("a known capacity is answered while the endpoint is busy",
+        gesher::PipeCapacity(w) == capacity);
   Check("busy endpoint was never queried", queries.load() == old_queries);
   release.store(true); holder.join(); peer.join();
   Check("admitted nonblocking writer transfers a byte", transferred == 1 &&

@@ -244,6 +244,7 @@ struct OpenFileDescription {
   std::recursive_mutex mutex;
   NativeEvent native_mutex{-1, false, &mutex};
   HANDLE pipe_mutex = &native_mutex;
+  std::atomic<int> pipe_capacity{0};
   explicit OpenFileDescription(int descriptor) : fd(descriptor) {}
   bool OwnedPipe() const { struct stat info{}; return ::fstat(fd, &info) == 0 && S_ISFIFO(info.st_mode); }
   bool KnownPipeStatus() const { return ::fcntl(fd, F_GETFL) >= 0; }

@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/uio.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -140,6 +141,58 @@ static void Reopen() {
       close(alias); close(ends[0]); close(ends[1]);
     }
   }
+}
+
+static void* CapacityReader(void* opaque) {
+  char byte = 0;
+  return read(*static_cast<int*>(opaque), &byte, 1) == 1 ? opaque : nullptr;
+}
+static int queried_capacity;
+static void* CapacityQuery(void* opaque) {
+  queried_capacity = fcntl(*static_cast<int*>(opaque), F_GETPIPE_SZ);
+  return nullptr;
+}
+
+// F_GETPIPE_SZ never fails because another thread is blocked in a transfer on
+// the same description, and a socket is not a pipe.
+static void CapacityWhileBlocked() {
+  Phase("capacity-query-during-blocked-read");
+  for (bool known : {true, false}) {
+    int ends[2] = {-1, -1};
+    Check("blocking capacity pipe", pipe(ends) == 0);
+    const int writer_capacity = fcntl(ends[1], F_GETPIPE_SZ);
+    const int before = known ? fcntl(ends[0], F_GETPIPE_SZ) : writer_capacity;
+    Check("idle pipe reports its capacity", writer_capacity > 0 && before == writer_capacity);
+    pthread_t reader, query;
+    Check("capacity reader starts", pthread_create(&reader, nullptr, CapacityReader, &ends[0]) == 0);
+    AwaitActive(ends[0]);
+    queried_capacity = -2;
+    Check("capacity query starts", pthread_create(&query, nullptr, CapacityQuery, &ends[0]) == 0);
+    if (known) {
+      // Already read once: answered at once, under the blocked reader.
+      pthread_join(query, nullptr);
+      Check("a blocked reader does not fail a later capacity query", queried_capacity == before);
+      Check("release the capacity reader", write(ends[1], "c", 1) == 1);
+    } else {
+      // Never read before: the query may take its turn behind the reader, as
+      // the kernel orders operations on one file object. It must not fail.
+      Check("release the capacity reader", write(ends[1], "c", 1) == 1);
+      pthread_join(query, nullptr);
+      Check("a first capacity query during a blocked read still succeeds",
+            queried_capacity == before);
+    }
+    void* read_result = nullptr;
+    pthread_join(reader, &read_result);
+    Check("the blocked reader received its byte", read_result == &ends[0]);
+    close(ends[0]);
+    close(ends[1]);
+  }
+  int pair[2] = {-1, -1};
+  Check("capacity socket pair", socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  errno = 0;
+  Check("F_GETPIPE_SZ on a socket is EBADF", fcntl(pair[0], F_GETPIPE_SZ) == -1 && errno == EBADF);
+  close(pair[0]);
+  close(pair[1]);
 }
 
 static void Cancellation() {
@@ -386,6 +439,7 @@ int main() {
   Admission();
   BlockingCompletion();
   Cancellation();
+  CapacityWhileBlocked();
   DisabledCancellation();
   Reopen();
   std::printf("pipe kernel contracts: %d checks, %d failures\n", checks, failures);

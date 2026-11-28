@@ -532,13 +532,25 @@ int PollPipeHandle(const DescriptorSnapshotPtr& snapshot, short events, short* r
 
 int PipeCapacity(const DescriptorSnapshotPtr& snapshot) {
   if (snapshot->kind == DescriptorKind::kFifo) return FifoCapacity(snapshot);
+  auto& description = *snapshot->description;
+  // The allocation is fixed when the pipe is created. One real query serves
+  // the description from then on, so a query never fails or waits because
+  // another thread is blocked in a read or write on it.
+  if (const int known = description.pipe_capacity.load(std::memory_order_relaxed); known > 0) {
+    return known;
+  }
+  // The first query takes its turn: on this file object the kernel would hold
+  // it behind a blocked transfer anyway. It transfers nothing itself.
   PipeAdmission admission;
-  if (admission.Acquire(snapshot, false) < 0) return -1;
+  if (admission.Acquire(snapshot, true) < 0) return -1;
   FILE_PIPE_LOCAL_INFORMATION info{};
   if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
   // Created pipes send from client to server only. The inbound allocation
   // is the capacity even when current write quota is reserved by a reader.
   if (info.InboundQuota > INT_MAX) return errno = EOVERFLOW, -1;
+  if (info.InboundQuota != 0) {
+    description.pipe_capacity.store(static_cast<int>(info.InboundQuota), std::memory_order_relaxed);
+  }
   return static_cast<int>(info.InboundQuota);
 }
 
