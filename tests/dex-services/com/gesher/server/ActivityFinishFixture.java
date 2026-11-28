@@ -459,6 +459,67 @@ public final class ActivityFinishFixture {
         System.out.println("Activity finish URI grants passed: result data, ClipData, delegation and recipient lifetime");
     }
 
+    /**
+     * A result carrying URI grants publishes them under the package manager's monitor while
+     * an activity start holds that monitor and asks this service for the caller's process.
+     * Both orders used to be possible (ATMS -> mPm on finish, mPm -> ATMS on start).
+     */
+    private static void resultGrantLockOrder() throws Exception {
+        String authority = OWNER + ".files";
+        Uri data = Uri.parse("content://" + authority + "/concurrent");
+        int read = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        ApkPackage recipient = code("fixture.finish.recipient", null, UID + 1, null);
+        Harness h = new Harness(code(OWNER, null, UID, authority), recipient);
+        var uriGrants = h.atmType.getDeclaredMethod("uriGrants");
+        uriGrants.setAccessible(true);
+        UriGrants grants = (UriGrants) uriGrants.invoke(h.atm);
+        Object receiver = h.record(recipient, null, "Receiver", 81, "receiver", "STOPPED", null, null, -1);
+        ActivityTaskManagerService atm = (ActivityTaskManagerService) h.atm;
+        Intent parent = new Intent().setClassName(OWNER, OWNER + ".Parent").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        int rounds = 150;
+        for (int i = 0; i < rounds; i++) {
+            Object source = h.record("Caller", 82, "sender", "STOPPED", receiver, "concurrent", i);
+            java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+            Throwable[] failures = new Throwable[2];
+            boolean[] finished = new boolean[1];
+            Thread finisher = new Thread(() -> {
+                try {
+                    go.await();
+                    h.asApp(() -> finished[0] = h.controller.finishActivity(token(source), Activity.RESULT_OK,
+                            new Intent().setData(data).addFlags(read), 0));
+                } catch (Throwable failure) { failures[0] = failure; }
+            }, "fixture-result-finish");
+            Thread starter = new Thread(() -> {
+                try {
+                    go.await();
+                    h.asApp(() -> atm.startActivity(h.thread, OWNER, null, new Intent(parent), null, null,
+                            null, -1, 0, null, null));
+                } catch (Throwable failure) { failures[1] = failure; }
+            }, "fixture-start");
+            finisher.start();
+            starter.start();
+            go.countDown();
+            finisher.join(10_000);
+            starter.join(10_000);
+            if (finisher.isAlive() || starter.isAlive()) {
+                throw new AssertionError("Activity start and result finish deadlocked in round " + i);
+            }
+            if (failures[0] != null) throw new AssertionError("Result finish failed in round " + i, failures[0]);
+            if (failures[1] != null) throw new AssertionError("Activity start failed in round " + i, failures[1]);
+            if (!finished[0]) throw new AssertionError("Result finish was refused in round " + i);
+        }
+        check(((List<?>) get(receiver, "pendingResults")).size() == rounds
+                        && grants.canAccess(recipient, data, read, 0),
+                "Concurrent finishes lost a result or its URI grant");
+        long old = Binder.clearCallingIdentity();
+        try {
+            check(h.controller.finishActivity(token(receiver), Activity.RESULT_CANCELED, null, 0),
+                    "Could not remove the recipient record");
+        } finally { Binder.restoreCallingIdentity(old); }
+        check(!grants.canAccess(recipient, data, read, 0), "Result grants outlived the receiving record");
+        System.out.println("Activity finish URI grants and concurrent starts passed: " + rounds + " rounds");
+    }
+
     @SuppressWarnings("unchecked")
     private static void resumeResultRecovery() throws Exception {
         for (boolean replaceDuringFailure : List.of(false, true)) {
@@ -1482,7 +1543,10 @@ public final class ActivityFinishFixture {
     public static int run(boolean realBinder, String group) throws Exception {
         binder = realBinder; checks = 0;
         if (group.equals("all") || group.equals("task")) removeTask();
-        if (group.equals("all") || group.equals("uri")) activityResultUriGrants();
+        if (group.equals("all") || group.equals("uri")) {
+            activityResultUriGrants();
+            resultGrantLockOrder();
+        }
         if (group.equals("all") || group.equals("resume")) resumeResultRecovery();
         if (group.equals("all") || group.equals("affinity")) affinity();
         if (group.equals("all") || group.equals("sub")) subActivities();

@@ -110,6 +110,12 @@ import java.util.function.Consumer;
  * activity, service or provider client left is told to exit ({@code scheduleExit},
  * {@link #maybeExit}), as ActivityManager kills the process of a removed task or an empty
  * cached process.
+ *
+ * <p>Lock order: the package manager's monitor ({@code mPm}) before this service's monitor,
+ * and this monitor before the URI grant table ({@link UriGrants}). Code holding this monitor
+ * never takes {@code mPm}: package currency is read without it ({@link #activityCodeCurrent}),
+ * and anything that needs {@code mPm} (preparing or publishing URI grants, caller snapshots)
+ * runs before entering this monitor and is revoked afterwards if the commit is refused.
  */
 public final class ActivityTaskManagerService extends IActivityTaskManager.Default {
     @Override
@@ -469,6 +475,8 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         boolean stopWhenIdle;
         /** Results for it (ActivityResultItem), sent when it is resumed. */
         final List<ResultInfo> pendingResults = new ArrayList<>();
+        /** Owners of URI grants carried by results accepted for this record. */
+        final List<IBinder> resultGrantOwners = new java.util.concurrent.CopyOnWriteArrayList<>();
         /** A replacement launch waits for an outstanding resume's result dispatch. */
         boolean resumeDispatching;
         /** Intents delivered to a history record before its first client launch. */
@@ -4323,7 +4331,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     accountActivityFinished(r);
                     affectedTasks.add(r.taskId);
                     mActivities.remove(i);
-                    if (mAm != null && mAm.uriGrants() != null) mAm.uriGrants().revokeByOwner(r.token);
+                    revokeActivityGrants(r);
                 }
             }
             mPendingWork.removeIf(w -> w.launchGeneration == pending.exitGeneration);
@@ -4554,7 +4562,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 activity.finishing = true; activity.state = State.DESTROYED;
                 mExitStatus.unavailable(activity.launchGeneration);
                 accountActivityFinished(activity); mActivities.remove(activity);
-                if (mAm != null && mAm.uriGrants() != null) mAm.uriGrants().revokeByOwner(activity.token);
+                revokeActivityGrants(activity);
             }
             for (ProcessRecord p : mProcesses) {
                 if (packageName.equals(p.packageName)) {
@@ -5178,7 +5186,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     r.state = State.DESTROYED;
                     accountActivityFinished(r);
                     mActivities.remove(r);
-                    if (mAm != null && mAm.uriGrants() != null) mAm.uriGrants().revokeByOwner(r.token);
+                    revokeActivityGrants(r);
                     affectedTasks.add(r.taskId);
                     if (topOf(r.taskId) == null) {
                         mTaskOrder.remove(Integer.valueOf(r.taskId));
@@ -6200,6 +6208,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     private static final class PendingFinish {
         final ActivityRecord activity;
         final PreparedActivityResult result;
+        PublishedGrants grants;
         boolean deliverResult;
         Runnable accountCompletion;
 
@@ -6231,18 +6240,25 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 prepared.add(new PendingFinish(r, result));
             }
         }
+        // Publish URI grants before the lifecycle monitor (lock order: mPm, then this).
+        for (PendingFinish pending : prepared) {
+            if (pending.result != null && !selected.contains(pending.result.recipient)) {
+                pending.grants = publishActivityResultGrants(pending.activity, pending.result);
+            }
+        }
         List<PendingFinish> accepted = new ArrayList<>();
         Set<ActivityRecord> immediateResults = new java.util.LinkedHashSet<>();
+        try {
         synchronized (this) {
             if (isActivityRetired(source) || !allowedAtCommit.getAsBoolean()) return false;
             for (PendingFinish pending : prepared) {
                 ActivityRecord r = pending.activity;
                 if (isActivityRetired(r) || r.finishing) continue;
-                // The only result with data is the source's. Validate and
-                // publish it before marking any of the selected activities.
+                // The only result with data is the source's. Accept it, with its
+                // published grants, before marking any of the selected activities.
                 pending.deliverResult = pending.result != null
                         && !selected.contains(pending.result.recipient)
-                        && publishActivityResultGrantsLocked(r, pending.result);
+                        && acceptActivityResultLocked(r, pending.result, pending.grants);
                 accepted.add(pending);
             }
             for (PendingFinish pending : accepted) {
@@ -6261,6 +6277,11 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 }
             }
             if (!accepted.isEmpty()) notifyTaskStackChangedLocked();
+        }
+        } finally {
+            for (PendingFinish pending : prepared) {
+                if (!pending.deliverResult) revokeActivityResultGrants(pending.grants);
+            }
         }
         for (PendingFinish pending : accepted) {
             if (pending.accountCompletion != null) {
@@ -6324,18 +6345,56 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         }
     }
 
-    private boolean publishActivityResultGrantsLocked(ActivityRecord source, PreparedActivityResult result) {
-        if (result == null || source.resultTo != result.recipient || !activityCodeCurrent(source)
-                || isActivityRetired(result.recipient) || result.recipient.finishing) return false;
-        if (!result.grants.isEmpty()) {
-            synchronized (mPm) {
-                if (!activityCodeCurrent(source) || !activityCodeCurrent(result.recipient)) return false;
-                // The receiving record owns the whole batch, even when delivery
-                // waits for it to resume or attach to a replacement process.
-                mAm.uriGrants().publish(result.recipient.token, result.grants);
+    /** A result's published URI grants: {@code owner} null when none; {@code refused} when not published. */
+    private record PublishedGrants(IBinder owner, boolean refused) {
+        static final PublishedGrants NONE = new PublishedGrants(null, false);
+        static final PublishedGrants REFUSED = new PublishedGrants(null, true);
+    }
+
+    /**
+     * Called without this monitor. The batch gets its own owner, which the receiving record
+     * keeps once the result is accepted (revoked with the record), or which is revoked when
+     * the commit is refused ({@link #revokeActivityResultGrants}).
+     */
+    private PublishedGrants publishActivityResultGrants(ActivityRecord source, PreparedActivityResult result) {
+        if (result == null || result.grants.isEmpty()) return PublishedGrants.NONE;
+        IBinder owner = new Binder("Activity result URI grants");
+        synchronized (mPm) {
+            if (!activityCodeCurrent(source) || !activityCodeCurrent(result.recipient)) return PublishedGrants.REFUSED;
+            try {
+                mAm.uriGrants().publish(owner, result.grants);
+            } catch (SecurityException retired) {
+                SystemServer.log("Activity result URI grants refused: " + retired.getMessage());
+                return PublishedGrants.REFUSED;
             }
         }
+        return new PublishedGrants(owner, false);
+    }
+
+    /** Guarded by this; never takes mPm (package currency is read without it). */
+    private boolean acceptActivityResultLocked(ActivityRecord source, PreparedActivityResult result,
+            PublishedGrants grants) {
+        if (result == null || grants == null || grants.refused() || source.resultTo != result.recipient
+                || !activityCodeCurrent(source) || !activityCodeCurrent(result.recipient)
+                || isActivityRetired(result.recipient) || result.recipient.finishing) return false;
+        // The receiving record owns the whole batch, even when delivery
+        // waits for it to resume or attach to a replacement process.
+        if (grants.owner() != null) result.recipient.resultGrantOwners.add(grants.owner());
         return true;
+    }
+
+    private void revokeActivityResultGrants(PublishedGrants grants) {
+        if (grants != null && grants.owner() != null && mAm != null && mAm.uriGrants() != null) {
+            mAm.uriGrants().revokeByOwner(grants.owner());
+        }
+    }
+
+    /** The record's own grants and the grants of results it accepted. */
+    private void revokeActivityGrants(ActivityRecord r) {
+        if (mAm == null || mAm.uriGrants() == null) return;
+        if (r.token != null) mAm.uriGrants().revokeByOwner(r.token);
+        for (IBinder owner : r.resultGrantOwners) mAm.uriGrants().revokeByOwner(owner);
+        r.resultGrantOwners.clear();
     }
 
     private static void queueActivityResultLocked(ActivityRecord source, PreparedActivityResult result) {
@@ -6348,16 +6407,26 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     private boolean finish(ActivityRecord r, String reason, int resultCode, Intent resultData,
             boolean requireCurrentCode) {
         PreparedActivityResult result = prepareActivityResult(r, resultCode, resultData);
-        synchronized (this) {
-            if (!mActivities.contains(r) || r.state == State.DESTROYED
-                    || requireCurrentCode && !activityCodeCurrent(r)) return false;
-            if (r.finishing) return true;
-            if (publishActivityResultGrantsLocked(r, result)) queueActivityResultLocked(r, result);
-            r.finishing = true;
-            accountActivityFinished(r);
-            // The activity below may ask for another orientation (it gets the configuration
-            // as it resumes).
-            updateRotationLocked(r.taskId);
+        // Publish URI grants before the lifecycle monitor (lock order: mPm, then this).
+        PublishedGrants grants = publishActivityResultGrants(r, result);
+        boolean delivered = false;
+        try {
+            synchronized (this) {
+                if (!mActivities.contains(r) || r.state == State.DESTROYED
+                        || requireCurrentCode && !activityCodeCurrent(r)) return false;
+                if (r.finishing) return true;
+                if (acceptActivityResultLocked(r, result, grants)) {
+                    queueActivityResultLocked(r, result);
+                    delivered = true;
+                }
+                r.finishing = true;
+                accountActivityFinished(r);
+                // The activity below may ask for another orientation (it gets the configuration
+                // as it resumes).
+                updateRotationLocked(r.taskId);
+            }
+        } finally {
+            if (!delivered) revokeActivityResultGrants(grants);
         }
         SystemServer.log("finishing " + r.name() + " (" + reason + ")"
                 + (result != null ? ", result " + resultCode + " to " + result.recipient.name() : ""));
@@ -6585,9 +6654,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             notifyAll();
         }
         updateTopResumed();
-        if (r.token != null && mAm != null && mAm.uriGrants() != null) {
-            mAm.uriGrants().revokeByOwner(r.token);
-        }
+        revokeActivityGrants(r);
         for (ActivityRecord child : released) realStartActivity(child);
         realizeTaskHistory(r.taskId);
         maybeExit(check);
