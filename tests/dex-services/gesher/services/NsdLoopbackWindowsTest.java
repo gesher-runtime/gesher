@@ -146,8 +146,10 @@ public final class NsdLoopbackWindowsTest {
                 "Boolean TXT attribute");
         check(!resolved.getHostAddresses().isEmpty(), "Host addresses " + resolved.getHostAddresses());
         String computer = System.getenv("COMPUTERNAME");
-        check(computer == null || resolved.getHostname().equalsIgnoreCase(computer),
-                "Windows host name " + resolved.getHostname());
+        // The DNS host name; COMPUTERNAME is its NetBIOS form, cut to 15 characters.
+        check(computer == null || resolved.getHostname().toUpperCase(java.util.Locale.ROOT)
+                .startsWith(computer.toUpperCase(java.util.Locale.ROOT)),
+                "Windows host name " + resolved.getHostname() + " for " + computer);
         check(resolved.getNetwork().equals(network), "Resolved on the requested network");
 
         Subscription subscription = new Subscription();
