@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -535,6 +536,222 @@ static void seqpacket_rights(void) {
   close(sv[1]);
 }
 
+// After the peer's SHUT_WR this end reads 0 and may still answer; closing it
+// afterwards must end the connection cleanly (end of file, not a reset).
+static void seqpacket_half_close_exchange(void) {
+  char buf[64];
+  int sv[2];
+  check("exchange: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  check("A sends a request and shuts down writing",
+        send(sv[0], "request", 7, 0) == 7 && shutdown(sv[0], SHUT_WR) == 0);
+  check("B reads the request", recv(sv[1], buf, sizeof(buf), 0) == 7 && memcmp(buf, "request", 7) == 0);
+  check("then end of file", recv(sv[1], buf, sizeof(buf), 0) == 0);
+  int revents = seqpacket_revents(sv[1], POLLIN | POLLRDHUP, 0);
+  check("B stays readable with POLLRDHUP after reading it", (revents & POLLIN) && (revents & POLLRDHUP) &&
+                                                            !(revents & POLLHUP));
+  check("and still reads end of file", recv(sv[1], buf, sizeof(buf), 0) == 0);
+  check("B answers and closes", send(sv[1], "response", 8, 0) == 8 && close(sv[1]) == 0);
+  check("A reads the answer", recv(sv[0], buf, sizeof(buf), 0) == 8 && memcmp(buf, "response", 8) == 0);
+  errno = 0;
+  check("then end of file, not a reset", recv(sv[0], buf, sizeof(buf), 0) == 0);
+  close(sv[0]);
+
+  check("exchange SHUT_RDWR: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  check("A sends a request and shuts down both directions",
+        send(sv[0], "request", 7, 0) == 7 && shutdown(sv[0], SHUT_RDWR) == 0);
+  check("B reads the request, then end of file",
+        recv(sv[1], buf, sizeof(buf), 0) == 7 && recv(sv[1], buf, sizeof(buf), 0) == 0);
+  errno = 0;
+  check("B's answer is EPIPE", send(sv[1], "response", 8, MSG_NOSIGNAL) < 0 && errno == EPIPE);
+  check("B closes", close(sv[1]) == 0);
+  errno = 0;
+  check("A reads end of file, not a reset", recv(sv[0], buf, sizeof(buf), 0) == 0);
+  close(sv[0]);
+}
+
+static void seqpacket_readiness(void) {
+  char buf[64];
+  int sv[2];
+  check("readiness: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  struct epoll_event e, out[2];
+  memset(&e, 0, sizeof(e));
+  e.events = EPOLLIN | EPOLLRDHUP;
+  e.data.fd = sv[1];
+  check("epoll_ctl(EPOLLIN | EPOLLRDHUP)", ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &e) == 0);
+  check("no EPOLLRDHUP on an open pair", send(sv[0], "x", 1, 0) == 1 && epoll_wait(ep, out, 2, 1000) == 1 &&
+                                             (out[0].events & EPOLLIN) && !(out[0].events & EPOLLRDHUP));
+  check("drain", recv(sv[1], buf, sizeof(buf), 0) == 1);
+  check("the peer's SHUT_WR", shutdown(sv[0], SHUT_WR) == 0);
+  check("is EPOLLIN | EPOLLRDHUP", epoll_wait(ep, out, 2, 1000) == 1 && (out[0].events & EPOLLIN) &&
+                                       (out[0].events & EPOLLRDHUP) && !(out[0].events & EPOLLHUP));
+  close(ep);
+  close(sv[0]);
+  close(sv[1]);
+
+  check("SHUT_RD: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  check("an empty end is not readable", seqpacket_revents(sv[1], POLLIN | POLLRDHUP, 0) == 0);
+  check("its own shutdown(SHUT_RD)", shutdown(sv[1], SHUT_RD) == 0);
+  int revents = seqpacket_revents(sv[1], POLLIN | POLLRDHUP, 0);
+  check("makes it POLLIN | POLLRDHUP", (revents & POLLIN) && (revents & POLLRDHUP));
+  close(sv[0]);
+  close(sv[1]);
+
+  check("EPOLLET: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  ep = epoll_create1(EPOLL_CLOEXEC);
+  memset(&e, 0, sizeof(e));
+  e.events = EPOLLIN | EPOLLET;
+  e.data.fd = sv[1];
+  check("epoll_ctl(EPOLLIN | EPOLLET)", ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, sv[1], &e) == 0);
+  check("a record is one edge", send(sv[0], "1", 1, 0) == 1 && epoll_wait(ep, out, 2, 1000) == 1);
+  check("not reported again while unread", epoll_wait(ep, out, 2, 100) == 0);
+  check("another record is a new edge", send(sv[0], "2", 1, 0) == 1 && epoll_wait(ep, out, 2, 1000) == 1);
+  check("both records are queued", recv(sv[1], buf, sizeof(buf), 0) == 1 && buf[0] == '1' &&
+                                       recv(sv[1], buf, sizeof(buf), 0) == 1 && buf[0] == '2');
+  close(ep);
+  close(sv[0]);
+  close(sv[1]);
+
+  check("reset readiness: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  check("a record the peer never reads, then its close", send(sv[1], "u", 1, 0) == 1 && close(sv[0]) == 0);
+  revents = seqpacket_revents(sv[1], POLLIN, 1000);
+  check("POLLERR before the error is read", (revents & POLLERR) != 0);
+  errno = 0;
+  check("the read reports ECONNRESET", recv(sv[1], buf, sizeof(buf), 0) < 0 && errno == ECONNRESET);
+  revents = seqpacket_revents(sv[1], POLLIN, 0);
+  check("then no POLLERR, still POLLIN | POLLHUP", !(revents & POLLERR) && (revents & POLLIN) && (revents & POLLHUP));
+  close(sv[1]);
+
+  check("peek: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  check("a 10-byte record", send(sv[0], "0123456789", 10, 0) == 10);
+  struct iovec io = {buf, 4};
+  struct msghdr m;
+  memset(&m, 0, sizeof(m));
+  m.msg_iov = &io;
+  m.msg_iovlen = 1;
+  check("MSG_PEEK of a truncated record returns its head with MSG_TRUNC",
+        recvmsg(sv[1], &m, MSG_PEEK) == 4 && (m.msg_flags & MSG_TRUNC) && memcmp(buf, "0123", 4) == 0);
+  check("and leaves the whole record queued", recv(sv[1], buf, sizeof(buf), 0) == 10);
+  errno = 0;
+  check("MSG_OOB sends are EOPNOTSUPP", send(sv[0], "o", 1, MSG_OOB) < 0 && errno == EOPNOTSUPP);
+  errno = 0;
+  check("MSG_OOB reads are EOPNOTSUPP", recv(sv[1], buf, sizeof(buf), MSG_OOB) < 0 && errno == EOPNOTSUPP);
+  struct sockaddr_un elsewhere;
+  memset(&elsewhere, 0, sizeof(elsewhere));
+  elsewhere.sun_family = AF_UNIX;
+  strcpy(elsewhere.sun_path, "/nonexistent/gesher-seqpacket");
+  check("sendto ignores a destination on the connected pair",
+        sendto(sv[0], "a", 1, 0, (struct sockaddr*)&elsewhere, sizeof(elsewhere)) == 1 &&
+            recv(sv[1], buf, sizeof(buf), 0) == 1 && buf[0] == 'a');
+  close(sv[0]);
+  close(sv[1]);
+}
+
+// SO_SNDBUF bounds a record (Linux: SO_SNDBUF - 32) and what a writer queues.
+static void seqpacket_send_buffer(void) {
+  int sv[2];
+  check("send buffer: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  const int size = 32 * 1024;
+  int value = 0;
+  socklen_t len = sizeof(value);
+  check("SO_SNDBUF 32 KiB reads back as 64 KiB",
+        setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0 &&
+            getsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &value, &len) == 0 && value == 2 * size);
+  static unsigned char big[2 * 32 * 1024];
+  seqpacket_fill(big, 2 * size - 32, 3);
+  errno = 0;
+  check("a record of SO_SNDBUF - 31 bytes is EMSGSIZE",
+        send(sv[0], big, 2 * size - 31, 0) < 0 && errno == EMSGSIZE);
+  static unsigned char back[2 * 32 * 1024];
+  check("one of SO_SNDBUF - 32 bytes goes through whole",
+        send(sv[0], big, 2 * size - 32, 0) == 2 * size - 32 &&
+            recv(sv[1], back, sizeof(back), 0) == 2 * size - 32 && seqpacket_matches(back, 2 * size - 32, 3));
+  const int queued = seqpacket_fill_until_full(sv[0], 0, 256);
+  check("a full writer has queued no more payload than its SO_SNDBUF (plus one record)",
+        queued > 0 && (long)queued * 256 <= 2L * size + 4096);
+  check("and every record drains", queued > 0 && seqpacket_drain(sv[1], 0, queued, 256));
+  close(sv[0]);
+  close(sv[1]);
+}
+
+struct seqpacket_contender {
+  int fd, id, ok;
+};
+
+static void* seqpacket_contend(void* raw) {
+  struct seqpacket_contender* c = (struct seqpacket_contender*)raw;
+  unsigned char data[300];
+  c->ok = 1;
+  for (uint32_t i = 0; i < 200; ++i) {
+    data[0] = (unsigned char)c->id;
+    memcpy(data + 1, &i, sizeof(i));
+    seqpacket_fill(data + 8, sizeof(data) - 8, (uint32_t)c->id * 1000u + i);
+    if (send(c->fd, data, sizeof(data), MSG_NOSIGNAL) != (ssize_t)sizeof(data)) { c->ok = 0; break; }
+  }
+  return NULL;
+}
+
+// Several threads writing one end: every record arrives whole, each
+// writer's records in its order.
+static void seqpacket_contention(void) {
+  int sv[2];
+  check("contention: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
+  struct seqpacket_contender writers[4];
+  pthread_t threads[4];
+  int started = 1;
+  for (int i = 0; i < 4; ++i) {
+    writers[i].fd = sv[0];
+    writers[i].id = i;
+    writers[i].ok = 0;
+    if (pthread_create(&threads[i], NULL, seqpacket_contend, &writers[i]) != 0) started = 0;
+  }
+  check("four writers start", started);
+  uint32_t next[4] = {0, 0, 0, 0};
+  int whole = 1;
+  for (int n = 0; n < 800 && whole; ++n) {
+    unsigned char data[512];
+    const ssize_t got = recv(sv[1], data, sizeof(data), 0);
+    uint32_t seq = 0;
+    if (got == 300) memcpy(&seq, data + 1, sizeof(seq));
+    if (got != 300 || data[0] >= 4 || seq != next[data[0]] ||
+        !seqpacket_matches(data + 8, 292, (uint32_t)data[0] * 1000u + seq)) whole = 0;
+    else ++next[data[0]];
+  }
+  for (int i = 0; i < 4; ++i) pthread_join(threads[i], NULL);
+  check("800 records arrive whole, each writer's in order", whole &&
+                                                             writers[0].ok && writers[1].ok && writers[2].ok && writers[3].ok);
+  close(sv[0]);
+  close(sv[1]);
+}
+
+#ifdef SEQPACKET_FORK
+#include <sys/wait.h>
+// Two processes on one pair (the Linux reference forks; Gesher's x86-64 code
+// has no fork, see tests/windows/tracks/40-native-libs.ps1).
+static void seqpacket_two_processes(void) {
+  int sv[2];
+  check("processes: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
+  pid_t child = fork();
+  if (child == 0) {
+    close(sv[0]);
+    char buf[64];
+    int ok = recv(sv[1], buf, sizeof(buf), 0) == 4 && send(sv[1], "pong", 4, 0) == 4 &&
+             recv(sv[1], buf, sizeof(buf), 0) == 0;
+    _exit(ok ? 0 : 1);
+  }
+  char buf[64];
+  check("the parent pings the child", send(sv[0], "ping", 4, 0) == 4);
+  check("and reads its answer", recv(sv[0], buf, sizeof(buf), 0) == 4 && memcmp(buf, "pong", 4) == 0);
+  check("the parent's SHUT_WR is the child's end of file", shutdown(sv[0], SHUT_WR) == 0);
+  int status = 0;
+  check("the child saw it and exited cleanly", waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+                                                   WEXITSTATUS(status) == 0);
+  check("the child's exit is the parent's end of file", recv(sv[0], buf, sizeof(buf), 0) == 0);
+  close(sv[0]);
+  close(sv[1]);
+}
+#endif
+
 static void seqpacket_contract(void) {
   signal(SIGPIPE, SIG_IGN);
   seqpacket_boundaries();
@@ -544,4 +761,11 @@ static void seqpacket_contract(void) {
   seqpacket_close_and_shutdown();
   seqpacket_epoll();
   seqpacket_rights();
+  seqpacket_half_close_exchange();
+  seqpacket_readiness();
+  seqpacket_send_buffer();
+  seqpacket_contention();
+#ifdef SEQPACKET_FORK
+  seqpacket_two_processes();
+#endif
 }

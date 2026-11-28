@@ -28,6 +28,7 @@ static void check(const char* name, int ok) {
   if (!ok) ++failures;
 }
 static int seqpacket_rights_available(void) { return 1; }
+#define SEQPACKET_FORK 1
 #include "unix_seqpacket_contract.inc"
 int main(void) {
   seqpacket_contract();

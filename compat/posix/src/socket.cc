@@ -348,13 +348,21 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
         ws::GetSockName(a, &a_name) < 0) {
       return fail();
     }
-    ws::Address peer;
-    b = ws::Accept(listener, &peer);
-    if (b == ws::kInvalidSocket || (seqpacket && ws::ConfigureUnixSeqpacket(b) < 0)) return fail();
-    if (peer.data_len != a_name.data_len || memcmp(peer.data, a_name.data, peer.data_len) != 0) {
-      errno = ECONNABORTED;
-      return fail();
+    // Another local process can connect to the listener first: refuse such a
+    // connection and keep accepting until our own socket's arrives (bounded).
+    for (int attempt = 0;; ++attempt) {
+      ws::Address peer;
+      b = ws::Accept(listener, &peer);
+      if (b == ws::kInvalidSocket) return fail();
+      if (peer.data_len == a_name.data_len && memcmp(peer.data, a_name.data, peer.data_len) == 0) break;
+      ws::Close(b);
+      b = ws::kInvalidSocket;
+      if (attempt == 7) {
+        errno = ECONNABORTED;
+        return fail();
+      }
     }
+    if (seqpacket && ws::ConfigureUnixSeqpacket(b) < 0) return fail();
     ws::Close(listener);
     listener = ws::kInvalidSocket;
   } else {
@@ -533,6 +541,8 @@ ssize_t SendBuffers(int fd, ws::Buffer* buffers, size_t count, int flags,
     return gesher::NetlinkSend(*state.description->netlink, buffers, count, flags, addr,
                                static_cast<uint32_t>(addrlen));
   }
+  // A connected SOCK_SEQPACKET pair ignores a destination (unix_seqpacket_sendmsg).
+  if (state.description->unix_seqpacket_pair.load()) addr = nullptr;
   ws::Address to;
   if (addr != nullptr && (!ToAddress(addr, addrlen, &to) || !MapUnixPath(&to, false))) return -1;
   if (WouldBlock(state, flags, ws::kPollOut)) return -1;

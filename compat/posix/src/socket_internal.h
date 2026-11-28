@@ -69,6 +69,7 @@ inline constexpr int kPollOut = 4;
 inline constexpr int kPollErr = 8;
 inline constexpr int kPollHup = 16;
 inline constexpr int kPollNval = 32;
+inline constexpr int kPollRdHup = 64;  // POLLRDHUP (reported for AF_UNIX SOCK_SEQPACKET ends)
 
 enum class ConnectState { kInitial, kConnecting, kConnected, kFailed };
 enum class Provider { kOther, kNativeIpv4Tcp, kNativeIpv4Udp };
@@ -117,6 +118,13 @@ struct SocketDescription {
   // The peer reset the connection (closed with records unread): 1 until a
   // read reports ECONNRESET once, then 2 (reads return 0, writes EPIPE).
   std::atomic<int> seqpacket_reset{0};
+  // A read took the peer's end marker (its SHUT_WR): reads return 0 from now on.
+  std::atomic<bool> seqpacket_peer_write_shutdown{false};
+  // What Windows did not take of the last record sent (send mutex): it goes
+  // out before anything else, and the end is not writable meanwhile.
+  std::vector<char> seqpacket_tail;
+  size_t seqpacket_tail_at = 0;
+  std::atomic<bool> seqpacket_tail_pending{false};
   // SO_RCVBUF as the application set it; the native buffer stays large enough
   // for a whole record (winsock.cc's kSeqpacketNativeReceive).
   std::atomic<int> seqpacket_rcvbuf{212992};

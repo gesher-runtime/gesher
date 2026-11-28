@@ -219,8 +219,13 @@ Each phase is a PR with contract tests:
     makes an empty queue read 0;
   - a peer closed with records unread resets the connection: the next read
     is `ECONNRESET`, later reads 0 and writes `EPIPE`, as on Linux.
-  Differences from Linux: capacity is the native buffers', larger than
-  Linux's per-skb accounting; after a reset, records the closing end had
+  A read that reaches the end marker consumes it and remembers it (later
+  reads 0, `POLLRDHUP`), so closing afterwards is a FIN, not a reset; a
+  record Windows takes only in part (never observed) keeps its tail in the
+  description, sent before anything else, and the end is not writable
+  meanwhile. `EMSGSIZE` follows the current `SO_SNDBUF` (payload larger than
+  `SO_SNDBUF` - 32). Differences from Linux: capacity follows `SO_SNDBUF` in
+  payload bytes, where Linux also counts per-record overhead; after a reset, records the closing end had
   sent and the reader had not read are lost (Windows discards them with the
   reset; Linux delivers them after the error); `SHUT_RD` does not make the
   peer's writes fail; a write is not refused with a pending `ECONNRESET`

@@ -449,12 +449,17 @@ int BindInterface(Socket s, uint32_t ifindex) {
   return 0;
 }
 
+namespace {
+void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description);  // AF_UNIX SOCK_SEQPACKET (N44)
+}  // namespace
+
 int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool retain_failure) {
   if (description && description->netlink) {
     gesher::NetlinkClose(*description->netlink);
     return 0;
   }
   if (!description) return closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
+  if (description->unix_seqpacket_pair.load()) SeqpacketBeforeCloseImpl(s, *description);
   {
     std::lock_guard<std::mutex> lock(description->error_mutex);
     description->native_closing = true;
@@ -1376,6 +1381,8 @@ ptrdiff_t RecvUnixDatagram(Socket s, Buffer* buffers, size_t count, int flags, A
 // records, so they are reliable and ordered, a full peer blocks the sender
 // (or EAGAIN), and a closed peer ends the connection. Each record starts with
 // this header; a read takes exactly one record. Both ends are Gesher's.
+// Everything seqpacket-specific lives in this block (Seqpacket*/Record*
+// functions); the shared paths call into it.
 struct UnixRecordHeader {
   uint32_t magic;
   uint16_t version;
@@ -1393,17 +1400,19 @@ constexpr uint16_t kRecordVersion = 1;
 constexpr uint32_t kRecordData = 0, kRecordEnd = 1;
 constexpr size_t kRecordHeader = sizeof(UnixRecordHeader);
 constexpr size_t kRecordRightsHeader = kRecordHeader + 2 * sizeof(uint64_t);
-// The largest record: Linux limits one to the sender's SO_SNDBUF less 32
-// bytes, and SO_SNDBUF to 2 * wmem_max (425984 by default).
+// The largest record any SO_SNDBUF allows: Linux limits a record to the
+// sender's SO_SNDBUF less 32 bytes, and SO_SNDBUF to 2 * wmem_max (425984).
 constexpr size_t kSeqpacketMaxPayload = 425984 - 32;
-// The native receive buffer (TCP window) holds a whole record, so once a
+// The native receive buffer (TCP window) holds the largest record, so once a
 // record is at the head of the queue its remaining bytes arrive without the
-// reader: a read never has to keep part of a record.
+// reader: a read never has to keep part of a record. What a writer can queue
+// is bounded by its SO_SNDBUF (Windows' send buffer holds back the rest).
 constexpr int kSeqpacketNativeReceive = 512 * 1024;
 constexpr int kSeqpacketDefaultSend = 212992;  // Linux's wmem_default
-// How long a read waits for the rest of a record already at the head of the
-// queue (it is in flight on loopback; the sender's send took all of it).
-constexpr ULONGLONG kRecordTransitMs = 2000;
+// TryRecvRecord: the head record is queued only in part; its rest is in flight.
+constexpr ptrdiff_t kRecordIncomplete = -2;
+// Poll: a private revents bit for POLLRDHUP, translated to kPollRdHup.
+constexpr SHORT kSeqpacketRdHup = 0x4000;
 
 bool ValidRecord(const UnixRecordHeader& header) {
   const size_t size = header.descriptors != 0 ? kRecordRightsHeader : kRecordHeader;
@@ -1432,6 +1441,29 @@ int RecordSend(SOCKET s, const char* data, size_t len) {
   return static_cast<int>(sent);
 }
 
+// What is at the head of the receive queue. Peeks only: callable without the
+// receive mutex (poll), where it is a snapshot.
+enum class RecordHead { kEmpty, kEof, kReset, kPartial, kRecord, kEnd, kBroken, kError };
+RecordHead PeekHead(Socket s, UnixRecordHeader* header, size_t* total) {
+  char head[kRecordRightsHeader];
+  const int n = RecordRecv(s, head, sizeof(head), true);
+  if (n < 0) {
+    if (errno == EAGAIN) return RecordHead::kEmpty;
+    if (errno == ECONNRESET || errno == ECONNABORTED || errno == ENETRESET) return RecordHead::kReset;
+    return RecordHead::kError;
+  }
+  if (n == 0) return RecordHead::kEof;  // the peer closed, or shut both directions down
+  if (static_cast<size_t>(n) < kRecordHeader) return RecordHead::kPartial;
+  memcpy(header, head, kRecordHeader);
+  // Only Gesher writes this connection; anything else is a broken stream.
+  if (!ValidRecord(*header)) return RecordHead::kBroken;
+  if (header->kind == kRecordEnd) return RecordHead::kEnd;
+  *total = header->size + static_cast<size_t>(header->payload);
+  u_long queued = 0;
+  if (ioctlsocket(static_cast<SOCKET>(s), FIONREAD, &queued) != 0) return Fail(), RecordHead::kError;
+  return queued >= *total ? RecordHead::kRecord : RecordHead::kPartial;
+}
+
 // The peer reset the connection: ECONNRESET for the first read that sees it,
 // end of file afterwards (Linux reports the pending error once).
 ptrdiff_t SeqpacketReset(SocketDescription& description) {
@@ -1442,71 +1474,55 @@ ptrdiff_t SeqpacketReset(SocketDescription& description) {
   return 0;
 }
 
-// Waits (the receive mutex held) until `needed` bytes are queued: the rest of
-// a record at the head of the queue, which is already in flight.
-bool AwaitRecordBytes(Socket s, size_t needed) {
-  const ULONGLONG deadline = GetTickCount64() + kRecordTransitMs;
-  for (;;) {
-    u_long queued = 0;
-    if (ioctlsocket(static_cast<SOCKET>(s), FIONREAD, &queued) != 0) return Fail(), false;
-    if (queued >= needed) return true;
-    if (GetTickCount64() >= deadline) return errno = EAGAIN, false;
-    WSAPOLLFD fd = {static_cast<SOCKET>(s), POLLRDNORM, 0};
-    WSAPoll(&fd, 1, 1);
-    if (fd.revents & (POLLHUP | POLLERR)) {
-      // Nothing more arrives; what is queued is all there is.
-      if (ioctlsocket(static_cast<SOCKET>(s), FIONREAD, &queued) != 0) return Fail(), false;
-      if (queued >= needed) return true;
-      return errno = ECONNRESET, false;
-    }
-    if (fd.revents == 0) Sleep(0);
+// Takes the peer's end marker off the queue (the receive mutex held), so that
+// closing this end later never resets the connection over it.
+void ConsumeEndMarker(Socket s, SocketDescription& description) {
+  char marker[kRecordHeader];
+  if (RecordRecv(s, marker, sizeof(marker), false) == static_cast<int>(sizeof(marker))) {
+    description.seqpacket_peer_write_shutdown.store(true);
   }
 }
 
-// One attempt to read a whole record (the receive mutex held): its size, or
-// -1 with errno (EAGAIN when no record is queued).
+// One attempt to read a whole record (the receive and error mutexes held):
+// its size; -1 with errno (EAGAIN when no record is queued); or
+// kRecordIncomplete. Descriptors a reader without control data discards are
+// returned in `discard`, for the caller to release outside the locks.
 ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
                         SocketDescription& description, int* result_flags,
-                        UnixCredentials* credentials, RightsToken* rights) {
+                        UnixCredentials* credentials, RightsToken* rights, RightsToken* discard) {
   if (description.seqpacket_reset.load() != 0) return SeqpacketReset(description);
+  // After the peer's shutdown(SHUT_WR) nothing follows its marker.
+  if (description.seqpacket_peer_write_shutdown.load()) return 0;
   const bool peek = (flags & kMsgPeek) != 0;
-  char head[kRecordRightsHeader];
-  int n = RecordRecv(s, head, sizeof(head), true);
-  if (n < 0) {
-    if (errno == ECONNRESET || errno == ECONNABORTED || errno == ENETRESET) return SeqpacketReset(description);
-    return -1;
+  UnixRecordHeader header{};
+  size_t total = 0;
+  switch (PeekHead(s, &header, &total)) {
+    case RecordHead::kEmpty: return errno = EAGAIN, -1;
+    case RecordHead::kEof: return 0;
+    case RecordHead::kReset:
+    case RecordHead::kBroken: return SeqpacketReset(description);
+    case RecordHead::kError: return -1;
+    case RecordHead::kPartial: return kRecordIncomplete;
+    case RecordHead::kEnd:
+      if (!peek) ConsumeEndMarker(s, description);
+      return 0;
+    case RecordHead::kRecord: break;
   }
-  if (n == 0) return 0;  // the peer closed (or shut the connection down): end of file
-  if (static_cast<size_t>(n) < kRecordHeader) {
-    if (!AwaitRecordBytes(s, kRecordHeader)) {
-      return errno == ECONNRESET ? SeqpacketReset(description) : -1;
-    }
-    n = RecordRecv(s, head, sizeof(head), true);
-    if (n < 0) return -1;
-  }
-  UnixRecordHeader header;
-  memcpy(&header, head, kRecordHeader);
-  // Only Gesher writes this connection; anything else is a broken stream.
-  if (!ValidRecord(header)) return SeqpacketReset(description);
-  // The end marker stays queued: every later read returns 0 too.
-  if (header.kind == kRecordEnd) return 0;
-  const size_t total = header.size + static_cast<size_t>(header.payload);
-  if (!AwaitRecordBytes(s, total)) return errno == ECONNRESET ? SeqpacketReset(description) : -1;
   std::unique_ptr<char, decltype(&std::free)> record(static_cast<char*>(std::malloc(total)), &std::free);
   if (!record) return errno = ENOMEM, -1;
-  for (size_t at = 0; at < total;) {
-    const int got = RecordRecv(s, record.get() + at, total - at, peek);
-    if (got <= 0) {
-      // The whole record was queued and this thread holds the read mutex. A
-      // reader in another process holding the same end could take bytes here.
-      if (at == 0 && got < 0) return -1;
-      return errno = EIO, -1;
+  if (peek) {
+    const int got = RecordRecv(s, record.get(), total, true);
+    if (got < 0) return -1;
+    if (static_cast<size_t>(got) < total) return kRecordIncomplete;
+  } else {
+    // The whole record is queued and this thread holds the receive mutex.
+    for (size_t at = 0, tries = 0; at < total; ++tries) {
+      const int got = RecordRecv(s, record.get() + at, total - at, false);
+      if (got > 0) { at += static_cast<size_t>(got); continue; }
+      // Another process holding this end took bytes of the record.
+      if (got == 0 || errno != EAGAIN || tries > 1000) return SeqpacketReset(description);
+      Sleep(0);
     }
-    if (peek) {
-      if (static_cast<size_t>(got) < total) return errno = EAGAIN, -1;
-      break;
-    }
-    at += static_cast<size_t>(got);
   }
   RightsToken carried;
   if (header.descriptors != 0) {
@@ -1518,7 +1534,7 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
   // peek leaves the record, and them, in place.
   if (!peek) {
     if (rights != nullptr) *rights = carried;
-    else if (carried.count != 0) gesher::ClaimRights(carried, nullptr);
+    else *discard = carried;
   } else if (rights != nullptr) {
     *rights = {};
   }
@@ -1527,8 +1543,7 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
   for (size_t i = 0; i < count && copied < payload; ++i) {
     const size_t part = buffers[i].len < payload - copied ? buffers[i].len : payload - copied;
     if (!CopyToUser(buffers[i].data, record.get() + header.size + copied, part)) {
-      if (!peek && rights != nullptr && carried.count != 0) gesher::ClaimRights(carried, nullptr);
-      if (rights != nullptr) *rights = {};
+      if (!peek && rights != nullptr) { *discard = carried; *rights = {}; }
       return errno = EFAULT, -1;
     }
     copied += part;
@@ -1543,14 +1558,17 @@ void ReleaseSeqpacketCaller(void* raw) {
 }
 
 // Waits for readiness of a blocking seqpacket operation: 0 to retry, -1 with
-// errno (EAGAIN at the SO_RCVTIMEO/SO_SNDTIMEO deadline).
+// errno (EAGAIN at the SO_RCVTIMEO/SO_SNDTIMEO deadline). No lock is held.
 int AwaitSeqpacket(Socket s, int event, ULONGLONG deadline,
-                   const std::shared_ptr<SocketDescription>& description) {
-  int wait = 50;
+                   const std::shared_ptr<SocketDescription>& description, int wait = 50) {
   if (deadline != ~ULONGLONG{0}) {
     const int remaining = MillisUntil(deadline);
     if (remaining == 0) return errno = EAGAIN, -1;
     if (remaining < wait) wait = remaining;
+  }
+  if (event == 0) {
+    Sleep(static_cast<DWORD>(wait));
+    return 0;
   }
   PollEntry entry{s, event, 0, description};
   return Poll(&entry, 1, wait) < 0 ? -1 : 0;
@@ -1560,6 +1578,7 @@ ptrdiff_t RecvUnixSeqpacket(Socket s, Buffer* buffers, size_t count, int flags,
                             std::shared_ptr<SocketDescription>& description, bool dont_wait,
                             int* result_flags, UnixCredentials* credentials, RightsToken* rights) {
   if (rights != nullptr) *rights = {};
+  if ((flags & kMsgOob) != 0) return errno = EOPNOTSUPP, -1;  // as Linux's unix_seqpacket_recvmsg
   if (count > kMaxBuffers) return errno = EMSGSIZE, -1;
   const bool nonblocking = dont_wait || description->nonblocking.load();
   int timeout = 0;
@@ -1570,19 +1589,31 @@ ptrdiff_t RecvUnixSeqpacket(Socket s, Buffer* buffers, size_t count, int flags,
   pthread_cleanup_push(ReleaseSeqpacketCaller, &description);
   for (;;) {
     pthread_testcancel();
+    RightsToken discard;
     {
       std::lock_guard<std::mutex> lock(description->seqpacket_recv_mutex);
-      {
-        std::lock_guard<std::mutex> state(description->error_mutex);
-        if (description->native_closed || description->native_closing) {
-          result = -1; saved = EBADF;
-        } else {
-          result = TryRecvRecord(s, buffers, count, flags, *description, result_flags, credentials, rights);
-          saved = errno;
-        }
+      std::lock_guard<std::mutex> state(description->error_mutex);
+      if (description->native_closed || description->native_closing) {
+        result = -1; saved = EBADF;
+      } else {
+        result = TryRecvRecord(s, buffers, count, flags, *description, result_flags, credentials, rights,
+                               &discard);
+        saved = errno;
       }
     }
-    if (result >= 0 || saved != EAGAIN) break;
+    // An IPC round trip to the broker: never under the description's locks.
+    if (discard.count != 0) gesher::ClaimRights(discard, nullptr);
+    if (result >= 0) break;
+    if (result == kRecordIncomplete) {
+      // The rest of the head record is in flight: poll reports the socket
+      // readable only once it is whole, so a nonblocking reader gets EAGAIN.
+      result = -1;
+      saved = EAGAIN;
+      if (nonblocking) break;
+      if (AwaitSeqpacket(s, 0, deadline, description, 1) < 0) { saved = errno; break; }
+      continue;
+    }
+    if (saved != EAGAIN) break;
     // After shutdown(SHUT_RD) an empty queue reads as end of file.
     if (description->seqpacket_read_shutdown.load()) { result = 0; break; }
     if (nonblocking) break;
@@ -1600,14 +1631,42 @@ bool SeqpacketPeerGone(Socket s) {
   return WSAPoll(&fd, 1, 0) > 0 && (fd.revents & (POLLHUP | POLLERR)) != 0;
 }
 
-// Sends one whole record (the send mutex held): its bytes, or -1 with errno
-// (EAGAIN when the connection holds no more for now).
+void DropTail(SocketDescription& description) {
+  description.seqpacket_tail.clear();
+  description.seqpacket_tail_at = 0;
+  description.seqpacket_tail_pending.store(false);
+}
+
+// Sends what Windows did not take of the last record (the send mutex held):
+// 0 once nothing is pending, EAGAIN while some still is, EPIPE.
+int FlushTail(SOCKET s, SocketDescription& description) {
+  while (description.seqpacket_tail_at < description.seqpacket_tail.size()) {
+    const size_t at = description.seqpacket_tail_at;
+    const int sent = RecordSend(s, description.seqpacket_tail.data() + at, description.seqpacket_tail.size() - at);
+    if (sent == SOCKET_ERROR) {
+      if (WSAGetLastError() == WSAEWOULDBLOCK) return EAGAIN;
+      DropTail(description);
+      return EPIPE;
+    }
+    description.seqpacket_tail_at += static_cast<size_t>(sent);
+  }
+  DropTail(description);
+  return 0;
+}
+
+// Sends one whole record (the send and error mutexes held): its bytes, or -1
+// with errno (EAGAIN when the connection holds no more for now). Never waits.
 ptrdiff_t TrySendRecord(Socket s, const char* record, size_t total, SocketDescription& description) {
   if (description.seqpacket_write_shutdown.load()) return errno = EPIPE, -1;
-  if (description.seqpacket_reset.load() != 0 || SeqpacketPeerGone(s)) return errno = EPIPE, -1;
-  // Windows accepts a nonblocking send whole or not at all while its send
+  if (description.seqpacket_reset.load() != 0 || SeqpacketPeerGone(s)) {
+    DropTail(description);
+    return errno = EPIPE, -1;
+  }
+  // A committed record's tail goes first; until it is out the pair is full.
+  if (const int error = FlushTail(static_cast<SOCKET>(s), description)) return errno = error, -1;
+  // Windows takes a nonblocking send whole or not at all while its send
   // buffer is below SO_SNDBUF (a send may exceed it), so records stay whole.
-  int sent = RecordSend(static_cast<SOCKET>(s), record, total);
+  const int sent = RecordSend(static_cast<SOCKET>(s), record, total);
   if (sent == SOCKET_ERROR) {
     Fail();
     if (errno == ECONNRESET || errno == ECONNABORTED || errno == ENETRESET || errno == ENOTCONN) {
@@ -1615,18 +1674,13 @@ ptrdiff_t TrySendRecord(Socket s, const char* record, size_t total, SocketDescri
     }
     return -1;
   }
-  // Should Windows take part of it, the rest must follow before any other
-  // record: the record was committed.
-  for (size_t at = static_cast<size_t>(sent); at < total;) {
-    WSAPOLLFD fd = {static_cast<SOCKET>(s), POLLWRNORM, 0};
-    WSAPoll(&fd, 1, 50);
-    if (fd.revents & (POLLHUP | POLLERR)) return errno = EPIPE, -1;
-    sent = RecordSend(static_cast<SOCKET>(s), record + at, total - at);
-    if (sent == SOCKET_ERROR) {
-      if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
-      return errno = EPIPE, -1;
-    }
-    at += static_cast<size_t>(sent);
+  // Should Windows take part of it, the record is committed: its tail is kept
+  // and sent before anything else (FlushTail), and poll reports the end not
+  // writable until then. No lock is held while it waits.
+  if (static_cast<size_t>(sent) < total) {
+    description.seqpacket_tail.assign(record + sent, record + total);
+    description.seqpacket_tail_at = 0;
+    description.seqpacket_tail_pending.store(true);
   }
   return static_cast<ptrdiff_t>(total);
 }
@@ -1660,14 +1714,29 @@ ptrdiff_t SendRecord(Socket s, const char* record, size_t total,
   return result;
 }
 
-ptrdiff_t SendUnixSeqpacket(Socket s, const Buffer* buffers, size_t count,
+// The largest payload this end may send now: Linux's SO_SNDBUF - 32.
+size_t SeqpacketPayloadLimit(Socket s) {
+  int send_buffer = kSeqpacketDefaultSend, length = sizeof(send_buffer);
+  if (Api().getsockopt(static_cast<SOCKET>(s), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&send_buffer),
+                       &length) != 0 || send_buffer <= 32) {
+    return 0;
+  }
+  const size_t limit = static_cast<size_t>(send_buffer) - 32;
+  return limit < kSeqpacketMaxPayload ? limit : kSeqpacketMaxPayload;
+}
+
+ptrdiff_t SendUnixSeqpacket(Socket s, const Buffer* buffers, size_t count, int flags,
                             std::shared_ptr<SocketDescription>& description, bool dont_wait,
                             const RightsToken* rights) {
+  // As Linux's unix_seqpacket_sendmsg: no out-of-band data; a destination
+  // address on the connected pair is ignored (SendOwned does not pass it).
+  if ((flags & kMsgOob) != 0) return errno = EOPNOTSUPP, -1;
   const bool with_rights = rights != nullptr && rights->count != 0;
   const size_t header_size = with_rights ? kRecordRightsHeader : kRecordHeader;
+  const size_t limit = SeqpacketPayloadLimit(s);
   size_t total = 0;
   for (size_t i = 0; i < count; ++i) {
-    if (buffers[i].len > kSeqpacketMaxPayload - total) return errno = EMSGSIZE, -1;
+    if (buffers[i].len > limit - total) return errno = EMSGSIZE, -1;
     total += buffers[i].len;
   }
   std::unique_ptr<char, decltype(&std::free)> record(
@@ -1686,6 +1755,65 @@ ptrdiff_t SendUnixSeqpacket(Socket s, const Buffer* buffers, size_t count,
   }
   const ptrdiff_t sent = SendRecord(s, record.get(), at, description, dont_wait);
   return sent < 0 ? sent : static_cast<ptrdiff_t>(total);
+}
+
+// Poll's view of a seqpacket end (the description's error mutex held, no
+// other lock). Readable means a whole record, the peer's end marker, end of
+// file or a pending error; writable is false while a record's tail waits;
+// POLLRDHUP after the peer's SHUT_WR or close and after this end's SHUT_RD;
+// POLLERR only until the reset has been reported.
+SHORT SeqpacketPollAdjust(Socket s, SocketDescription& description, SHORT r, int events, bool* suppressed) {
+  if (description.seqpacket_tail_pending.load()) {
+    std::unique_lock<std::mutex> send(description.seqpacket_send_mutex, std::try_to_lock);
+    if (send.owns_lock()) FlushTail(static_cast<SOCKET>(s), description);
+    if (description.seqpacket_tail_pending.load()) r = static_cast<SHORT>(r & ~POLLWRNORM);
+  }
+  bool rdhup = description.seqpacket_read_shutdown.load() || description.seqpacket_peer_write_shutdown.load();
+  if (description.seqpacket_reset.load() == 2) {
+    r = static_cast<SHORT>((r & ~POLLERR) | POLLHUP | POLLRDNORM);
+    rdhup = true;
+  } else if (rdhup) {
+    r = static_cast<SHORT>(r | POLLRDNORM);
+  } else {
+    UnixRecordHeader header{};
+    size_t total = 0;
+    switch (PeekHead(s, &header, &total)) {
+      case RecordHead::kRecord: r = static_cast<SHORT>(r | POLLRDNORM); break;
+      case RecordHead::kEnd:
+      case RecordHead::kEof: r = static_cast<SHORT>(r | POLLRDNORM); rdhup = true; break;
+      case RecordHead::kReset:
+      case RecordHead::kBroken: r = static_cast<SHORT>(r | POLLERR | POLLHUP | POLLRDNORM); rdhup = true; break;
+      case RecordHead::kEmpty:
+      case RecordHead::kPartial:
+        if (r & POLLRDNORM) *suppressed = true;  // re-sampled until the record is whole
+        r = static_cast<SHORT>(r & ~POLLRDNORM);
+        break;
+      case RecordHead::kError: break;
+    }
+  }
+  if (rdhup) r = static_cast<SHORT>(r | kSeqpacketRdHup);
+  // Readable data nobody asked for must not make the native wait spin.
+  if ((r & POLLRDNORM) && !(events & kPollIn)) *suppressed = true;
+  return r;
+}
+
+// Before the last close of an end (no lock held): the peer's end marker is
+// taken off the queue, so that unread markers alone never make Windows reset
+// the connection, and a pending record tail gets a bounded chance to go out.
+void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
+  {
+    std::lock_guard<std::mutex> lock(description.seqpacket_send_mutex);
+    const ULONGLONG deadline = GetTickCount64() + 200;
+    while (description.seqpacket_tail_pending.load() &&
+           FlushTail(static_cast<SOCKET>(s), description) == EAGAIN && GetTickCount64() < deadline) {
+      WSAPOLLFD fd = {static_cast<SOCKET>(s), POLLWRNORM, 0};
+      WSAPoll(&fd, 1, 10);
+    }
+  }
+  std::lock_guard<std::mutex> lock(description.seqpacket_recv_mutex);
+  UnixRecordHeader header{};
+  size_t total = 0;
+  while (PeekHead(s, &header, &total) == RecordHead::kEnd) ConsumeEndMarker(s, description);
 }
 
 // SCM_RIGHTS on an AF_UNIX stream pair (ADR 0088): after `bytes` were read at
@@ -1734,8 +1862,8 @@ ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, co
     return gesher::NetlinkSend(*description->netlink, buffers, count, 0, nullptr, 0);
   }
   if (description->unix_seqpacket_pair.load()) {
-    if (to != nullptr) return errno = EISCONN, -1;
-    return SendUnixSeqpacket(s, buffers, count, description, dont_wait, rights);
+    // A destination address on the connected pair is ignored, as on Linux.
+    return SendUnixSeqpacket(s, buffers, count, flags, description, dont_wait, rights);
   }
   if (description->unix_datagram_pair.load()) {
     return SendUnixDatagram(s, buffers, count, flags, to, description, dont_wait, rights);
@@ -1839,7 +1967,15 @@ int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, b
     const UnixRecordHeader marker = {kRecordMagic, kRecordVersion, static_cast<uint16_t>(kRecordHeader),
                                      self.pid, self.uid, self.gid, 0, 0, kRecordEnd};
     const SOCKET native = static_cast<SOCKET>(s);
-    int sent = RecordSend(native, reinterpret_cast<const char*>(&marker), sizeof(marker));
+    int sent = SOCKET_ERROR;
+    if (FlushTail(native, description) == EAGAIN) {
+      // A record's tail still waits: the marker goes out right after it.
+      const char* bytes = reinterpret_cast<const char*>(&marker);
+      description.seqpacket_tail.insert(description.seqpacket_tail.end(), bytes, bytes + sizeof(marker));
+      sent = static_cast<int>(sizeof(marker));
+    } else {
+      sent = RecordSend(native, reinterpret_cast<const char*>(&marker), sizeof(marker));
+    }
     if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
       int previous = 0, length = sizeof(previous);
       if (Api().getsockopt(native, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&previous),
@@ -1859,7 +1995,14 @@ int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, b
       Api().shutdown(native, SD_SEND);
     }
   }
-  // Both directions: the peer's writes fail as after Linux's SHUT_RDWR.
+  // Both directions: the peer's writes fail as after Linux's SHUT_RDWR. A
+  // pending record tail (and the marker after it) gets a bounded chance first.
+  const ULONGLONG deadline = GetTickCount64() + 200;
+  while (read && description.seqpacket_tail_pending.load() &&
+         FlushTail(static_cast<SOCKET>(s), description) == EAGAIN && GetTickCount64() < deadline) {
+    WSAPOLLFD fd = {static_cast<SOCKET>(s), POLLWRNORM, 0};
+    WSAPoll(&fd, 1, 10);
+  }
   if (read) return Api().shutdown(static_cast<SOCKET>(s), SD_SEND) == 0 || WSAGetLastError() == WSAENOTCONN ? 0 : Fail();
   return 0;
 }
@@ -2249,6 +2392,8 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
       auto& description = *entries[i].description;
       std::lock_guard<std::mutex> lock(description.error_mutex);
       if (description.native_closed || description.native_closing) r = POLLNVAL;
+      else if (description.unix_seqpacket_pair.load())
+        r = SeqpacketPollAdjust(entries[i].socket, description, r, entries[i].events, &suppressed_datagram_read);
       else if (description.native_nonblocking_datagram && (r & POLLRDNORM)) {
         // A non-overlapped MSG_PEEK is supported here because registration
         // fixed native UDP mode permanently nonblocking. The short closure
@@ -2289,6 +2434,7 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
     if (r & POLLERR) out |= kPollErr;
     if (r & POLLHUP) out |= kPollHup;
     if (r & POLLNVAL) out |= kPollNval;
+    if ((r & kSeqpacketRdHup) && (entries[i].events & kPollRdHup)) out |= kPollRdHup;
     // At end of stream Linux reports the socket readable (read returns 0);
     // WSAPoll may report only POLLHUP.
     if ((out & kPollHup) != 0 && (entries[i].events & kPollIn) != 0) out |= kPollIn;
