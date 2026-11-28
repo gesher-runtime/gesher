@@ -282,6 +282,8 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         void childrenChanged() {
             if (!isClosed()) onChange(false);
         }
+
+        String parentId() { return parentId; }
     }
 
     private void watchDirectoryLocked(Path directory, DirectoryQueries queries) {
@@ -331,7 +333,7 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
                         if (mChildWatchKeys.isEmpty()) closeWatchServiceLocked();
                     }
                 }
-                dispatchChildrenChanged(snapshot);
+                dispatchChildrenChanged(snapshot, null);
             }
         } catch (ClosedWatchServiceException closed) {
             // The last watched directory was retired.
@@ -352,14 +354,22 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         List<ChildrenCursor> snapshot;
         synchronized (mChildQueries) {
             DirectoryQueries queries = mChildQueries.get(parentId);
-            if (queries == null || onlyUnwatched && queries.key != null && queries.key.isValid()) return;
-            snapshot = List.copyOf(queries.cursors);
+            // A live directory watch reports this change itself, to cursors and resolver alike.
+            if (queries != null && onlyUnwatched && queries.key != null && queries.key.isValid()) return;
+            snapshot = queries == null ? List.of() : List.copyOf(queries.cursors);
         }
-        dispatchChildrenChanged(snapshot);
+        dispatchChildrenChanged(snapshot, parentId);
     }
 
-    private void dispatchChildrenChanged(List<ChildrenCursor> snapshot) {
-        if (snapshot.isEmpty()) return;
+    /**
+     * Notifies the open child cursors directly, then every ContentResolver observer of the
+     * changed directories' child-documents URIs (DocumentsProvider's notifyChange contract).
+     */
+    private void dispatchChildrenChanged(List<ChildrenCursor> snapshot, String changedParent) {
+        Set<String> parents = new java.util.LinkedHashSet<>();
+        if (changedParent != null) parents.add(changedParent);
+        for (ChildrenCursor cursor : snapshot) parents.add(cursor.parentId());
+        if (parents.isEmpty()) return;
         long token = Binder.clearCallingIdentity();
         try {
             for (ChildrenCursor cursor : snapshot) {
@@ -368,6 +378,16 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
                 } catch (RuntimeException error) {
                     // Observer failure cannot undo a committed filesystem operation.
                     Log.w("DocumentsStorageProvider", "Document observer callback failed");
+                }
+            }
+            android.content.Context context = getContext();
+            android.content.ContentResolver resolver = context == null ? null : context.getContentResolver();
+            if (resolver == null) return;
+            for (String parent : parents) {
+                try {
+                    resolver.notifyChange(DocumentsContract.buildChildDocumentsUri(AUTHORITY, parent), null, 0);
+                } catch (RuntimeException error) {
+                    Log.w("DocumentsStorageProvider", "Document change notification failed");
                 }
             }
         } finally {

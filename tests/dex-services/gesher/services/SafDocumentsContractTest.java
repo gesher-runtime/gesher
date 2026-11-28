@@ -328,7 +328,8 @@ public final class SafDocumentsContractTest {
     /** Service locator boundary: policy, AppOps and URI grant checks use production classes. */
     static final class TestContext extends ContextWrapper{
         final Harness h;final AppOpsManager appOps;final PermissionCheckerManager checker;final PackageManager packages;
-        TestContext(Harness h)throws Exception{super(null);this.h=h;
+        final RecordingResolver resolver;
+        TestContext(Harness h)throws Exception{super(null);this.h=h;resolver=new RecordingResolver(this);
             IAppOpsService service=h.pm.appOps();
             field(AppOpsManager.class,"sService").set(null,service);
             appOps=(AppOpsManager)make(AppOpsManager.class,new Class<?>[]{Context.class,IAppOpsService.class},this,service);
@@ -344,8 +345,9 @@ public final class SafDocumentsContractTest {
         @Override public int getUserId(){return 0;}
         @Override public ApplicationInfo getApplicationInfo(){return new ApplicationInfo();}
         @Override public PackageManager getPackageManager(){return packages;}
-        // The provider dispatches its cursor observers directly. This fixture has no global resolver.
-        @Override public ContentResolver getContentResolver(){return null;}
+        // The provider dispatches its cursor observers directly and reports each change to the
+        // resolver; this fixture records those resolver notifications.
+        @Override public ContentResolver getContentResolver(){return resolver;}
         @Override public String getSystemServiceName(Class<?> c){return c==PermissionCheckerManager.class?Context.PERMISSION_CHECKER_SERVICE:c==AppOpsManager.class?Context.APP_OPS_SERVICE:null;}
         @Override public Object getSystemService(String n){return Context.APP_OPS_SERVICE.equals(n)?appOps:Context.PERMISSION_CHECKER_SERVICE.equals(n)?checker:null;}
         @Override public int checkPermission(String p,int pid,int uid){return h.pm.checkUidPermission(p,uid);}
@@ -463,6 +465,26 @@ public final class SafDocumentsContractTest {
         try(Cursor c=h.query(parent,new String[]{Document.COLUMN_FLAGS,Document.COLUMN_SIZE})){check(c.moveToFirst()&&(c.getInt(0)&Document.FLAG_DIR_SUPPORTS_CREATE)!=0,"Writable directory advertises create");check((c.getInt(0)&Document.FLAG_SUPPORTS_WRITE)==0&&c.isNull(1),"Directory has no regular-file write capability or invented size");}
         h.retire(owner);rejects(SecurityException.class,()->h.query(doc,null));h.grants.flush();
     }
+    /** The provider's ContentResolver: records notifyChange calls; it acquires no providers. */
+    static final class RecordingResolver extends ContentResolver {
+        final BlockingQueue<Uri> notified = new LinkedBlockingQueue<>();
+        RecordingResolver(Context context) { super(context); }
+        @Override public void notifyChange(Uri uri, ContentObserver observer, int flags) { notified.add(uri); }
+        @Override protected IContentProvider acquireProvider(Context c, String name) { return null; }
+        @Override protected IContentProvider acquireUnstableProvider(Context c, String name) { return null; }
+        @Override public boolean releaseProvider(IContentProvider provider) { return false; }
+        @Override public boolean releaseUnstableProvider(IContentProvider provider) { return false; }
+        @Override public void unstableProviderDied(IContentProvider provider) { }
+
+        void requireNotified(Uri expected, String operation) throws InterruptedException {
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+            for (Uri uri; (uri = notified.poll(Math.max(1, end - System.nanoTime()), TimeUnit.NANOSECONDS)) != null; ) {
+                if (expected.equals(uri)) { check(true, operation); return; }
+            }
+            throw new AssertionError(operation + " must notify ContentResolver observers of " + expected);
+        }
+    }
+
     private static final class ChildChanges extends ContentObserver {
         private final BlockingQueue<Boolean> changes = new LinkedBlockingQueue<>();
 
@@ -505,6 +527,8 @@ public final class SafDocumentsContractTest {
                     "Notification follows real creation");
             active.requireChange("createDocument");
             retired.requireChange("createDocument");
+            Uri resolverChildren = open.getNotificationUri();
+            h.context.resolver.requireNotified(resolverChildren, "createDocument");
             second.close();
             retired.changes.clear();
 
@@ -520,6 +544,7 @@ public final class SafDocumentsContractTest {
 
             h.operation(DocumentsContract.METHOD_DELETE_DOCUMENT, renamed, null);
             active.requireChange("deleteDocument");
+            h.context.resolver.requireNotified(resolverChildren, "deleteDocument");
             try (Cursor refresh = h.query(children, names)) {
                 check(refresh.getCount() == 0, "Requery observes completed deletion");
             }
@@ -557,6 +582,7 @@ public final class SafDocumentsContractTest {
                 // No provider mutation API is used, and the cursor client has only read access.
                 Files.createFile(added);
                 active.requireChange("external creation");
+                h.context.resolver.requireNotified(open.getNotificationUri(), "external creation");
                 retired.requireChange("external creation");
                 second.close();
                 retired.changes.clear();
