@@ -897,7 +897,8 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     }
 
     ClipboardImageProvider clipboardImages() {
-        return mAm.providers().clipboardImages();
+        ActivityManagerService am = mAm;
+        return am != null ? am.providers().clipboardImages() : null;
     }
 
     /** Resolves a native foreground observation to a current, authenticated application. */
@@ -6366,7 +6367,9 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     /** Select whether Up navigation should build its parent stack in another task. */
     boolean shouldUpRecreateTask(ActivityRecord activity, String destinationAffinity) {
         synchronized (this) {
-            if (destinationAffinity == null || isActivityRetired(activity) || activity.finishing) return false;
+            if (isActivityRetired(activity) || activity.finishing) return false;
+            // Task.shouldUpRecreateTaskLocked: a null destination affinity never matches a task.
+            if (destinationAffinity == null) return true;
             AppTaskRecord task = mAppTasks.get(activity.taskId);
             if (task == null || !task.available(mPm)) return false;
             int uid = activity.targetCode.uid();
@@ -6383,7 +6386,8 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     return !behind.matchesAffinity(uid, destinationAffinity);
                 }
             }
-            return true;
+            // As Android when no task is behind the document: finish into what is there.
+            return false;
         }
     }
 

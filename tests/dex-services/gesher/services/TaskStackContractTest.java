@@ -556,8 +556,10 @@ public final class TaskStackContractTest {
                 "document intoExisting did not clear to its existing root");
         document.acknowledge("activityPaused", docTop);
         check(document.thread.launches(docRoot) == 1, "Document root was not realized after foreground pause");
-        expectUpRecreation(document, docRoot, PKG, true,
-                "A document root with no preceding task must rebuild the parent stack");
+        // Task.shouldUpRecreateTaskLocked: with no task below the document, finishing it
+        // is what Up does; Android does not rebuild a parent stack.
+        expectUpRecreation(document, docRoot, PKG, false,
+                "A document root with no preceding task finishes instead of rebuilding");
         document.start(new Intent(doc).setData(android.net.Uri.parse("content://fixture/document/2")));
         check(document.api.getTasks(10, false, true, Display.DEFAULT_DISPLAY).size() == 2,
                 "Different document data reused the previous document task");
@@ -1701,7 +1703,8 @@ public final class TaskStackContractTest {
         expectUpRecreation(h, root, PKG, false, "Same-affinity Up must stay in an ordinary task");
         expectUpRecreation(h, root, PKG + ".other", true,
                 "A different destination affinity must rebuild the parent stack");
-        expectUpRecreation(h, root, null, false, "An affinity-less destination does not request recreation");
+        expectUpRecreation(h, root, null, true,
+                "An affinity-less destination never matches the task, so Up recreates it");
         expectUpRecreation(h, null, PKG + ".other", false, "An unknown token cannot recreate a task");
 
         Harness home = new Harness();
