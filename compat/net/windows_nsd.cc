@@ -419,7 +419,431 @@ jlongArray diagnostic_snapshot(JNIEnv* env, jclass) {
   if (out) env->SetLongArrayRegion(out, 0, 6, values);
   return out;
 }
+// --- mDNS sockets for resolution -------------------------------------------------
+// Windows' DNS-SD resolve API returns TXT strings as UTF-16, which cannot carry
+// Android's arbitrary TXT bytes. Resolution therefore reads the real responses on
+// UDP 5353, shared with Windows' own responder (SO_REUSEADDR; multicast datagrams
+// reach every member socket). A receive allowlist confines each socket to one
+// interface so a response is attributed to the interface that delivered it.
+// Each socket is used by exactly one Java worker thread.
+struct MdnsSocket {
+  SOCKET socket;
+  int family;
+  ULONG index;
+};
+struct MdnsSockets {
+  std::mutex lock;
+  std::map<uintptr_t, MdnsSocket> entries;
+  uintptr_t next_id = 1;
+};
+MdnsSockets& mdns_sockets() { static auto* value = new MdnsSockets; return *value; }
+constexpr size_t kMaxSockets = 512;
+
+bool lookup_socket(jlong id, MdnsSocket* out) {
+  std::lock_guard<std::mutex> guard(mdns_sockets().lock);
+  auto it = mdns_sockets().entries.find(static_cast<uintptr_t>(id));
+  if (it == mdns_sockets().entries.end()) return false;
+  *out = it->second;
+  return true;
+}
+
+jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
+  if (!internet(env)) return -ERROR_ACCESS_DENIED;
+  if (index <= 0 || (family != 4 && family != 6)) return -ERROR_INVALID_PARAMETER;
+  {
+    std::lock_guard<std::mutex> guard(mdns_sockets().lock);
+    if (mdns_sockets().entries.size() >= kMaxSockets) return -WSAEMFILE;
+  }
+  WSADATA data;
+  int started = WSAStartup(MAKEWORD(2, 2), &data);
+  if (started != 0) return -static_cast<jlong>(started);
+  SOCKET s = socket(family == 4 ? AF_INET : AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  if (s == INVALID_SOCKET) {
+    int error = WSAGetLastError();
+    WSACleanup();
+    return -static_cast<jlong>(error);
+  }
+  auto fail = [&]() -> jlong {
+    int error = WSAGetLastError();
+    closesocket(s);
+    WSACleanup();
+    return -static_cast<jlong>(error ? error : ERROR_GEN_FAILURE);
+  };
+  const int level = family == 4 ? IPPROTO_IP : IPPROTO_IPV6;
+  BOOL yes = TRUE;
+  DWORD one = 1, selected = static_cast<DWORD>(index), hops = 255;
+  if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes))) return fail();
+  if (family == 6 &&
+      setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&one), sizeof(one))) return fail();
+  // IP_IFLIST and IPV6_IFLIST share their values; both take native DWORDs.
+  if (setsockopt(s, level, IP_IFLIST, reinterpret_cast<const char*>(&one), sizeof(one)) ||
+      setsockopt(s, level, IP_ADD_IFLIST, reinterpret_cast<const char*>(&selected), sizeof(selected))) {
+    return fail();
+  }
+  sockaddr_storage local{};
+  int local_size;
+  if (family == 4) {
+    auto* in = reinterpret_cast<sockaddr_in*>(&local);
+    in->sin_family = AF_INET;
+    in->sin_port = htons(5353);
+    local_size = sizeof(sockaddr_in);
+  } else {
+    auto* in6 = reinterpret_cast<sockaddr_in6*>(&local);
+    in6->sin6_family = AF_INET6;
+    in6->sin6_port = htons(5353);
+    local_size = sizeof(sockaddr_in6);
+  }
+  if (bind(s, reinterpret_cast<sockaddr*>(&local), local_size)) return fail();
+  if (family == 4) {
+    ip_mreq join{};
+    inet_pton(AF_INET, "224.0.0.251", &join.imr_multiaddr);
+    join.imr_interface.s_addr = htonl(selected);  // an index in 0.0.0.0/8 selects the interface
+    DWORD out = htonl(selected);
+    if (setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof(join)) ||
+        setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&out), sizeof(out)) ||
+        setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&hops), sizeof(hops)) ||
+        setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char*>(&one), sizeof(one))) {
+      return fail();
+    }
+  } else {
+    ipv6_mreq join{};
+    inet_pton(AF_INET6, "ff02::fb", &join.ipv6mr_multiaddr);
+    join.ipv6mr_interface = selected;
+    if (setsockopt(s, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof(join)) ||
+        setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_IF, reinterpret_cast<const char*>(&selected), sizeof(selected)) ||
+        setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, reinterpret_cast<const char*>(&hops), sizeof(hops)) ||
+        setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, reinterpret_cast<const char*>(&one), sizeof(one))) {
+      return fail();
+    }
+  }
+  std::lock_guard<std::mutex> guard(mdns_sockets().lock);
+  uintptr_t id = mdns_sockets().next_id++;
+  mdns_sockets().entries.emplace(id, MdnsSocket{s, family, selected});
+  return static_cast<jlong>(id);
+}
+
+jint mdns_send(JNIEnv* env, jclass, jlong id, jbyteArray packet) {
+  MdnsSocket entry;
+  if (!packet || !lookup_socket(id, &entry)) return ERROR_INVALID_HANDLE;
+  jsize length = env->GetArrayLength(packet);
+  if (length <= 0 || length > 9000) return ERROR_INVALID_PARAMETER;
+  std::vector<char> bytes(length);
+  env->GetByteArrayRegion(packet, 0, length, reinterpret_cast<jbyte*>(bytes.data()));
+  sockaddr_storage to{};
+  int to_size;
+  if (entry.family == 4) {
+    auto* in = reinterpret_cast<sockaddr_in*>(&to);
+    in->sin_family = AF_INET;
+    in->sin_port = htons(5353);
+    inet_pton(AF_INET, "224.0.0.251", &in->sin_addr);
+    to_size = sizeof(sockaddr_in);
+  } else {
+    auto* in6 = reinterpret_cast<sockaddr_in6*>(&to);
+    in6->sin6_family = AF_INET6;
+    in6->sin6_port = htons(5353);
+    in6->sin6_scope_id = entry.index;
+    inet_pton(AF_INET6, "ff02::fb", &in6->sin6_addr);
+    to_size = sizeof(sockaddr_in6);
+  }
+  int sent = sendto(entry.socket, bytes.data(), length, 0, reinterpret_cast<sockaddr*>(&to), to_size);
+  return sent == length ? 0 : WSAGetLastError();
+}
+
+jbyteArray mdns_receive(JNIEnv* env, jclass, jlong id, jint timeout) {
+  MdnsSocket entry;
+  if (!lookup_socket(id, &entry)) return nullptr;
+  fd_set readable;
+  FD_ZERO(&readable);
+  FD_SET(entry.socket, &readable);
+  timeval wait{};
+  wait.tv_sec = timeout > 0 ? timeout / 1000 : 0;
+  wait.tv_usec = timeout > 0 ? (timeout % 1000) * 1000 : 0;
+  if (select(0, &readable, nullptr, nullptr, &wait) <= 0) return nullptr;
+  std::vector<char> buffer(9000);
+  sockaddr_storage from{};
+  int from_size = sizeof(from);
+  int received = recvfrom(entry.socket, buffer.data(), static_cast<int>(buffer.size()), 0,
+                          reinterpret_cast<sockaddr*>(&from), &from_size);
+  if (received <= 0) return nullptr;  // includes WSAEMSGSIZE: never parse a truncated message
+  // RFC 6762 section 6: multicast responses are sent from port 5353.
+  USHORT port = from.ss_family == AF_INET ? reinterpret_cast<sockaddr_in*>(&from)->sin_port
+                                          : reinterpret_cast<sockaddr_in6*>(&from)->sin6_port;
+  if (port != htons(5353)) return nullptr;
+  jbyteArray out = env->NewByteArray(received);
+  if (out) env->SetByteArrayRegion(out, 0, received, reinterpret_cast<const jbyte*>(buffer.data()));
+  return out;
+}
+
+void mdns_close(JNIEnv*, jclass, jlong id) {
+  SOCKET s;
+  {
+    std::lock_guard<std::mutex> guard(mdns_sockets().lock);
+    auto it = mdns_sockets().entries.find(static_cast<uintptr_t>(id));
+    if (it == mdns_sockets().entries.end()) return;
+    s = it->second.socket;
+    mdns_sockets().entries.erase(it);
+  }
+  closesocket(s);
+  WSACleanup();
+}
+
+jint mdns_count(JNIEnv*, jclass) {
+  std::lock_guard<std::mutex> guard(mdns_sockets().lock);
+  return static_cast<jint>(mdns_sockets().entries.size());
+}
+
+// --- Registration through Windows' DNS-SD responder -------------------------------
+using RegisterFn = DWORD(WINAPI*)(PDNS_SERVICE_REGISTER_REQUEST, PDNS_SERVICE_CANCEL);
+using RegisterCancelFn = DWORD(WINAPI*)(PDNS_SERVICE_CANCEL);
+using FreeInstanceFn = VOID(WINAPI*)(PDNS_SERVICE_INSTANCE);
+struct RegisterApi {
+  HMODULE dll = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  RegisterFn reg = dll ? reinterpret_cast<RegisterFn>(GetProcAddress(dll, "DnsServiceRegister")) : nullptr;
+  RegisterFn dereg = dll ? reinterpret_cast<RegisterFn>(GetProcAddress(dll, "DnsServiceDeRegister")) : nullptr;
+  RegisterCancelFn cancel =
+      dll ? reinterpret_cast<RegisterCancelFn>(GetProcAddress(dll, "DnsServiceRegisterCancel")) : nullptr;
+  FreeInstanceFn free_instance =
+      dll ? reinterpret_cast<FreeInstanceFn>(GetProcAddress(dll, "DnsServiceFreeInstance")) : nullptr;
+  bool supported() const { return reg && dereg && cancel && free_instance; }
+};
+RegisterApi& register_api() { static auto* value = new RegisterApi; return *value; }
+
+struct RegistrationEvent {
+  char kind;  // 'r' registration completion, 'd' deregistration completion
+  DWORD status;
+  std::wstring name;
+};
+// Owns every string and array the request points to. Windows may refer to them
+// until the completion callback, so an entry is freed only after Java has seen a
+// completion and released it; a request Windows never completed stays allocated.
+struct Registration {
+  std::mutex lock;
+  std::condition_variable changed;
+  std::deque<RegistrationEvent> events;
+  std::wstring instance, host, selected;
+  std::vector<std::wstring> keys, values;
+  std::vector<PWSTR> key_ptrs, value_ptrs;
+  DNS_SERVICE_INSTANCE service{};
+  DNS_SERVICE_INSTANCE deregister_service{};
+  DNS_SERVICE_REGISTER_REQUEST request{};
+  DNS_SERVICE_REGISTER_REQUEST deregister_request{};
+  DNS_SERVICE_CANCEL cancel{};
+  bool register_done = false;
+  bool registered = false;
+  bool deregister_started = false;
+  bool deregister_done = false;
+};
+struct Registrations {
+  std::mutex lock;
+  std::map<uintptr_t, std::shared_ptr<Registration>> entries;
+  uintptr_t next_id = 1;
+};
+Registrations& registrations() { static auto* value = new Registrations; return *value; }
+constexpr size_t kMaxRegistrations = 512;
+
+std::shared_ptr<Registration> find_registration(uintptr_t id) {
+  std::lock_guard<std::mutex> guard(registrations().lock);
+  auto it = registrations().entries.find(id);
+  return it == registrations().entries.end() ? nullptr : it->second;
+}
+
+void complete_registration(PVOID context, DWORD status, PDNS_SERVICE_INSTANCE instance, char kind) {
+  auto op = find_registration(reinterpret_cast<uintptr_t>(context));
+  if (op) {
+    std::lock_guard<std::mutex> guard(op->lock);
+    RegistrationEvent event{kind, status, {}};
+    if (kind == 'r') {
+      op->register_done = true;
+      if (status == ERROR_SUCCESS && instance && instance->pszInstanceName) {
+        op->selected = instance->pszInstanceName;
+        op->registered = true;
+      }
+      event.name = op->selected;
+    } else {
+      op->deregister_done = true;
+    }
+    op->events.push_back(std::move(event));
+    op->changed.notify_all();
+  }
+  if (instance) register_api().free_instance(instance);
+}
+void WINAPI on_registered(DWORD status, PVOID context, PDNS_SERVICE_INSTANCE instance) {
+  complete_registration(context, status, instance, 'r');
+}
+void WINAPI on_deregistered(DWORD status, PVOID context, PDNS_SERVICE_INSTANCE instance) {
+  complete_registration(context, status, instance, 'd');
+}
+
+std::wstring java_wstring(JNIEnv* env, jstring value) {
+  if (!value) return {};
+  const jchar* chars = env->GetStringChars(value, nullptr);
+  if (!chars) return {};
+  std::wstring out(reinterpret_cast<const wchar_t*>(chars), env->GetStringLength(value));
+  env->ReleaseStringChars(value, chars);
+  return out;
+}
+
+jlong service_register(JNIEnv* env, jclass, jstring instance, jstring host, jint port, jobjectArray keys,
+                       jobjectArray values, jint index) {
+  if (!internet(env)) return -ERROR_ACCESS_DENIED;
+  if (!register_api().supported()) return -ERROR_NOT_SUPPORTED;
+  if (!instance || !host || port <= 0 || port > 65535 || index < 0) return -ERROR_INVALID_PARAMETER;
+  jsize count = keys ? env->GetArrayLength(keys) : 0;
+  if ((values ? env->GetArrayLength(values) : 0) != count) return -ERROR_INVALID_PARAMETER;
+  auto op = std::make_shared<Registration>();
+  op->instance = java_wstring(env, instance);
+  op->host = java_wstring(env, host);
+  if (op->instance.empty() || op->host.empty() || op->instance.find(L'\0') != std::wstring::npos) {
+    return -ERROR_INVALID_PARAMETER;
+  }
+  op->keys.reserve(count);
+  op->values.reserve(count);
+  std::vector<bool> has_value(count);
+  for (jsize i = 0; i < count; i++) {
+    auto key = static_cast<jstring>(env->GetObjectArrayElement(keys, i));
+    auto value = static_cast<jstring>(env->GetObjectArrayElement(values, i));
+    op->keys.push_back(java_wstring(env, key));
+    has_value[i] = value != nullptr;
+    op->values.push_back(java_wstring(env, value));
+    if (key) env->DeleteLocalRef(key);
+    if (value) env->DeleteLocalRef(value);
+    if (op->keys.back().empty()) return -ERROR_INVALID_PARAMETER;
+  }
+  for (jsize i = 0; i < count; i++) {
+    op->key_ptrs.push_back(op->keys[i].data());
+    op->value_ptrs.push_back(has_value[i] ? op->values[i].data() : nullptr);
+  }
+  op->service.pszInstanceName = op->instance.data();
+  op->service.pszHostName = op->host.data();
+  op->service.wPort = static_cast<WORD>(port);
+  op->service.dwPropertyCount = static_cast<DWORD>(count);
+  op->service.keys = count ? op->key_ptrs.data() : nullptr;
+  op->service.values = count ? op->value_ptrs.data() : nullptr;
+  op->service.dwInterfaceIndex = static_cast<DWORD>(index);
+  uintptr_t id;
+  {
+    std::lock_guard<std::mutex> guard(registrations().lock);
+    if (registrations().entries.size() >= kMaxRegistrations) return -ERROR_TOO_MANY_CMDS;
+    id = registrations().next_id++;
+    registrations().entries.emplace(id, op);
+  }
+  op->request.Version = DNS_QUERY_REQUEST_VERSION1;
+  op->request.InterfaceIndex = static_cast<ULONG>(index);
+  op->request.pServiceInstance = &op->service;
+  op->request.pRegisterCompletionCallback = on_registered;
+  op->request.pQueryContext = reinterpret_cast<void*>(id);
+  DWORD status = register_api().reg(&op->request, &op->cancel);
+  if (status != DNS_REQUEST_PENDING) {
+    std::lock_guard<std::mutex> guard(registrations().lock);
+    registrations().entries.erase(id);
+    return -static_cast<jlong>(status ? status : ERROR_GEN_FAILURE);
+  }
+  return static_cast<jlong>(id);
+}
+
+jobjectArray register_poll(JNIEnv* env, jclass, jlong id, jint timeout) {
+  auto op = find_registration(static_cast<uintptr_t>(id));
+  if (!op) return nullptr;
+  RegistrationEvent event;
+  {
+    std::unique_lock<std::mutex> guard(op->lock);
+    if (op->events.empty()) {
+      op->changed.wait_for(guard, std::chrono::milliseconds(timeout < 0 ? 0 : timeout),
+                          [&] { return !op->events.empty(); });
+    }
+    if (op->events.empty()) return nullptr;
+    event = std::move(op->events.front());
+    op->events.pop_front();
+  }
+  jclass strings = env->FindClass("java/lang/String");
+  if (!strings) return nullptr;
+  jobjectArray out = env->NewObjectArray(3, strings, nullptr);
+  env->DeleteLocalRef(strings);
+  if (!out) return nullptr;
+  const std::wstring fields[] = {std::wstring(1, static_cast<wchar_t>(event.kind)),
+                                 std::to_wstring(event.status), event.name};
+  for (jsize i = 0; i < 3; i++) {
+    jstring value = env->NewString(reinterpret_cast<const jchar*>(fields[i].data()), fields[i].size());
+    if (!value) return nullptr;
+    env->SetObjectArrayElement(out, i, value);
+    env->DeleteLocalRef(value);
+  }
+  return out;
+}
+
+jint register_cancel(JNIEnv*, jclass, jlong id) {
+  auto op = find_registration(static_cast<uintptr_t>(id));
+  if (!op) return ERROR_INVALID_HANDLE;
+  {
+    std::lock_guard<std::mutex> guard(op->lock);
+    if (op->register_done) return ERROR_SUCCESS;
+  }
+  // The completion callback may run synchronously; never hold op->lock here.
+  return static_cast<jint>(register_api().cancel(&op->cancel));
+}
+
+jint service_deregister(JNIEnv*, jclass, jlong id) {
+  auto op = find_registration(static_cast<uintptr_t>(id));
+  if (!op) return ERROR_INVALID_HANDLE;
+  {
+    std::lock_guard<std::mutex> guard(op->lock);
+    if (!op->registered || op->deregister_started) return ERROR_INVALID_STATE;
+    op->deregister_started = true;
+    // Deregister the name Windows actually selected (it may have been renamed).
+    op->deregister_service = op->service;
+    op->deregister_service.pszInstanceName = op->selected.data();
+    op->deregister_request = op->request;
+    op->deregister_request.pServiceInstance = &op->deregister_service;
+    op->deregister_request.pRegisterCompletionCallback = on_deregistered;
+  }
+  DWORD status = register_api().dereg(&op->deregister_request, nullptr);
+  if (status != DNS_REQUEST_PENDING && status != ERROR_SUCCESS) {
+    std::lock_guard<std::mutex> guard(op->lock);
+    op->deregister_started = false;
+  }
+  return static_cast<jint>(status == DNS_REQUEST_PENDING ? ERROR_SUCCESS : status);
+}
+
+jboolean register_release(JNIEnv*, jclass, jlong id) {
+  std::lock_guard<std::mutex> registry_guard(registrations().lock);
+  auto it = registrations().entries.find(static_cast<uintptr_t>(id));
+  if (it == registrations().entries.end()) return true;
+  auto keep = it->second;
+  std::lock_guard<std::mutex> guard(keep->lock);
+  // Free only after Windows completed every request that refers to this storage.
+  bool idle = keep->register_done && (!keep->deregister_started || keep->deregister_done);
+  if (!idle) return false;
+  registrations().entries.erase(it);
+  return true;
+}
+
+jint registration_count(JNIEnv*, jclass) {
+  std::lock_guard<std::mutex> guard(registrations().lock);
+  return static_cast<jint>(registrations().entries.size());
+}
+
+jstring host_name(JNIEnv* env, jclass) {
+  if (!internet(env)) return nullptr;
+  wchar_t name[256];
+  DWORD size = 256;
+  if (!GetComputerNameExW(ComputerNameDnsHostname, name, &size) || size == 0) return nullptr;
+  return env->NewString(reinterpret_cast<const jchar*>(name), size);
+}
+
 const JNINativeMethod kMethods[] = {
+  {"nativeMdnsOpen", "(II)J", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_open)},
+  {"nativeMdnsSend", "(J[B)I", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_send)},
+  {"nativeMdnsReceive", "(JI)[B", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_receive)},
+  {"nativeMdnsClose", "(J)V", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_close)},
+  {"nativeMdnsSockets", "()I", NATIVEHELPER_SYSV_JNI_ENTRY(mdns_count)},
+  {"nativeRegister", "(Ljava/lang/String;Ljava/lang/String;I[Ljava/lang/String;[Ljava/lang/String;I)J",
+   NATIVEHELPER_SYSV_JNI_ENTRY(service_register)},
+  {"nativeRegisterPoll", "(JI)[Ljava/lang/String;", NATIVEHELPER_SYSV_JNI_ENTRY(register_poll)},
+  {"nativeRegisterCancel", "(J)I", NATIVEHELPER_SYSV_JNI_ENTRY(register_cancel)},
+  {"nativeDeregister", "(J)I", NATIVEHELPER_SYSV_JNI_ENTRY(service_deregister)},
+  {"nativeRegisterRelease", "(J)Z", NATIVEHELPER_SYSV_JNI_ENTRY(register_release)},
+  {"nativeRegistrations", "()I", NATIVEHELPER_SYSV_JNI_ENTRY(registration_count)},
+  {"nativeHostName", "()Ljava/lang/String;", NATIVEHELPER_SYSV_JNI_ENTRY(host_name)},
   {"nativeSupported", "()Z", NATIVEHELPER_SYSV_JNI_ENTRY(supported)},
   {"nativeInterfaces", "()[I", NATIVEHELPER_SYSV_JNI_ENTRY(interfaces)},
   {"nativeStart", "(Ljava/lang/String;I)J", NATIVEHELPER_SYSV_JNI_ENTRY(start)},
