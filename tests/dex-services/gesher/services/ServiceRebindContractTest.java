@@ -700,6 +700,16 @@ public final class ServiceRebindContractTest {
                 default -> throw new IllegalArgumentException(cause);
             }
 
+            if (cause.equals("stale-code")) {
+                // The fixture's clients belong to the replaced package too, whose processes an
+                // update retires; maybeBringDown must still stop the stale instance and drop
+                // its record so the new code starts a fresh one.
+                check(h.thread.stops == 1 && !((Map<?, ?>) get(h.services, "mServices")).containsKey(SERVICE),
+                        "Stale service code was not stopped and removed by maybeBringDown");
+                h.clientDied(clientRecord);
+                check(h.connections() == 0, "Client death retained a stale binding registration");
+                return;
+            }
             active.binderDied(old);
             check(active.disconnected == 1 && active.died == 1 && active.nulls == 0,
                     "Terminal service death did not disconnect and invalidate a published binding");
