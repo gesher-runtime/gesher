@@ -316,6 +316,20 @@ public final class ClipboardSecurityContractTest {
         h.asOwner(() -> h.api.setPrimaryClip(content, OWNER, null, 0, 0));
         h.as(h.privileged, () -> check(h.api.getPrimaryClip(PRIVILEGED, null, 0, 0) != null,
                 "A new URI clip could not be read after replacement"));
+        // Without the activity manager's grant ledger the URI clip cannot be released:
+        // the clear fails before Windows or the saved clip change.
+        Object activityManager = get(h.atm, "mAm");
+        int beforeFailedClear = h.nativeState.sequence;
+        set(h.atm, "mAm", null);
+        try {
+            h.asOwner(() -> rejects(NullPointerException.class,
+                    () -> h.api.clearPrimaryClip(OWNER, null, 0, 0)));
+        } finally {
+            set(h.atm, "mAm", activityManager);
+        }
+        check(h.nativeState.sequence == beforeFailedClear && get(h.service, "mClipUris") != null
+                        && grants.canAccess(h.privileged, item, read, 0),
+                "A failed clear changed Windows, the saved URI clip or its grants");
         h.asOwner(() -> h.api.clearPrimaryClip(OWNER, null, 0, 0));
         check(!grants.canAccess(h.privileged, item, read, 0)
                         && !grants.canAccess(h.privileged, data, read, 0),

@@ -294,10 +294,22 @@ public final class ClipboardService extends IClipboard.Default
         if (changed && notify) notifyListeners();
     }
 
+    /**
+     * Before an app write or clear touches Windows or the saved clip: the current clip's
+     * image and URI grants must be releasable, or nothing changes.
+     */
+    private void requireClipOwnersLocked() {
+        if (mOwnedImage != null) images();
+        if (mClipUris != null) uriGrants();
+    }
+
     private boolean replaceLocked(ClipData clip, String source, Uri image, ClipUris uris) {
         boolean changed = clip != null || mClip != null;
-        if (mOwnedImage != null) images().remove(mOwnedImage);
-        if (mClipUris != null) uriGrants().revokeByOwner(mClipUris.owner);
+        // Resolve both owners first: a missing one leaves the current clip and its grants intact.
+        ClipboardImageProvider images = mOwnedImage != null ? images() : null;
+        UriGrants grants = mClipUris != null ? uriGrants() : null;
+        if (images != null) images.remove(mOwnedImage);
+        if (grants != null) grants.revokeByOwner(mClipUris.owner);
         mOwnedImage = image;
         mClipUris = uris;
         mClip = clip;
@@ -480,6 +492,7 @@ public final class ClipboardService extends IClipboard.Default
         byte[] image = extractImage(saved);
         synchronized (mClipboardLock) {
             if (mClosed || !current(identity)) return;
+            requireClipOwnersLocked();
             int writtenSequence = mHost.available() ? mHost.write(windows[0], windows[1], image) : 0;
             replaceLocked(saved, source, null, clipUris);
             if (writtenSequence != 0) { mSequence = writtenSequence; mHaveSequence = true; }
@@ -506,6 +519,7 @@ public final class ClipboardService extends IClipboard.Default
         boolean changed;
         synchronized (mClipboardLock) {
             if (mClosed || !current(identity)) return;
+            requireClipOwnersLocked();
             int writtenSequence = mHost.available() ? mHost.clear() : 0;
             changed = replaceLocked(null, null, null, null);
             if (writtenSequence != 0) { mSequence = writtenSequence; mHaveSequence = true; }
