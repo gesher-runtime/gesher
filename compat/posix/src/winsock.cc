@@ -1637,6 +1637,14 @@ void DropTail(SocketDescription& description) {
   description.seqpacket_tail_pending.store(false);
 }
 
+// Queues `length` more bytes after a pending tail (the send mutex held).
+void AppendTail(SocketDescription& description, const void* data, size_t length) {
+  const size_t at = description.seqpacket_tail.size();
+  description.seqpacket_tail.resize(at + length);
+  memcpy(description.seqpacket_tail.data() + at, data, length);
+  description.seqpacket_tail_pending.store(true);
+}
+
 // Sends what Windows did not take of the last record (the send mutex held):
 // 0 once nothing is pending, EAGAIN while some still is, EPIPE.
 int FlushTail(SOCKET s, SocketDescription& description) {
@@ -1970,8 +1978,7 @@ int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, b
     int sent = SOCKET_ERROR;
     if (FlushTail(native, description) == EAGAIN) {
       // A record's tail still waits: the marker goes out right after it.
-      const char* bytes = reinterpret_cast<const char*>(&marker);
-      description.seqpacket_tail.insert(description.seqpacket_tail.end(), bytes, bytes + sizeof(marker));
+      AppendTail(description, &marker, sizeof(marker));
       sent = static_cast<int>(sizeof(marker));
     } else {
       sent = RecordSend(native, reinterpret_cast<const char*>(&marker), sizeof(marker));

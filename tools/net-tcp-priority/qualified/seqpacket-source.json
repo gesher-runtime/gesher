@@ -12,7 +12,7 @@
     "compat/posix/src/socket.cc": "ad28f2c223b840142ee241679b1a6789d3c52a63f5e928f39934f4c483c4a8a2",
     "compat/posix/src/socket_internal.h": "d39350c961218141aeb67006e958134085356ea7e7a3002114a9bceba3862763",
     "compat/posix/src/system.cc": "f1e14e0ac5635b2aaa32145f5bc0617413b063a44f766f173b32f55005dbbb52",
-    "compat/posix/src/winsock.cc": "91f14a0d8d1c036111189b6405a2920a69b6f195b0dedadd150849af15722ead"
+    "compat/posix/src/winsock.cc": "c767f43b810ea0a8ed3f7c78f1f5db2906f6e1002dbc97d786799793afeea655"
   },
-  "patch_sha256": "fbbbbe447f4497a5a719789359583af7362f83a8f7840ec0392f059adaf7e994"
+  "patch_sha256": "c509fa86bf326bd2b72bf3798ae855a255eb2e5d6906782838ff6f039e163f43"
 }
