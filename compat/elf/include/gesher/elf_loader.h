@@ -179,6 +179,13 @@ bool FindAddress(const void* addr, AddressInfo* info);
 using UnresolvedHandler = void (*)(const char* name);
 void SetUnresolvedHandler(UnresolvedHandler handler);
 
+// Called under the loader lock when a library's code is withdrawn (its last
+// close, or its reservation replaced): [base, base + size) names nothing from
+// now on, and another library, of either architecture, may be mapped there
+// next. For caches keyed by a code address. It must not call the loader.
+using UnloadObserver = void (*)(const void* base, size_t size);
+void SetUnloadObserver(UnloadObserver observer);
+
 // Per-thread setup: builds this thread's bionic TLS block and stores its
 // thread pointer in the TEB slot that the loaded code's rewritten %fs:0
 // accesses read (ADR 0014). Call on every thread that will enter loaded native

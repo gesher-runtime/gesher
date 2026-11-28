@@ -331,6 +331,12 @@ bool g_closes_pending = false;
 void CollectClosedGroups();
 void ReclaimRetiredImage(Library* library);
 UnresolvedHandler g_unresolved_handler = nullptr;
+std::atomic<UnloadObserver> g_unload_observer{nullptr};
+// Addresses whose library must stay resident (KeepResidentForAddress). Their
+// own lock: a registration never waits for the loader lock, which a
+// constructor may hold while it waits for the registering thread.
+std::mutex g_resident_mutex;
+std::vector<const void*> g_resident_addresses;  // under g_resident_mutex
 // dl_iterate_phdr callbacks running on this thread (ForEachLoaded): an unmap
 // from inside one does not wait for other callbacks.
 thread_local int t_callback_depth = 0;
@@ -2290,6 +2296,7 @@ Library* LoadCommon(const char* name, const char* path, const FileImage* file,
 }  // namespace
 
 void SetUnresolvedHandler(UnresolvedHandler handler) { g_unresolved_handler = handler; }
+void SetUnloadObserver(UnloadObserver observer) { g_unload_observer.store(observer); }
 
 int ForEachLoaded(const std::function<int(const PhdrInfo&)>& fn) {
   std::vector<std::pair<PhdrInfo, const Library*>> infos;
@@ -2572,6 +2579,11 @@ void RunFinalizers(Library* library) {
 // keep the registered TLS image and import diagnostics as before.
 void RetireLocked(Library* library) {
   library->retired = true;  // first: ForEachLoaded's snapshots check it
+  // No cache keyed by one of its code addresses may serve what is mapped
+  // there next (the JNI entry stubs: a recycled or other-architecture entry).
+  if (UnloadObserver observer = g_unload_observer.load()) {
+    observer(library->base, library->map_size);
+  }
   ++g_unload_count;
   auto& loaded = Loaded();
   loaded.erase(std::remove(loaded.begin(), loaded.end(), library), loaded.end());
@@ -2591,10 +2603,19 @@ void RetireLocked(Library* library) {
 }
 
 void ReclaimRetiredImage(Library* library) {
-  if (!library->reclaim_when_idle || library->in_callback.load() != 0) return;
+  // A finalizer may have pinned its own library (a thread_local destructor
+  // registered while it ran): the code stays mapped until that pin is released.
+  if (!library->reclaim_when_idle || library->in_callback.load() != 0 ||
+      library->lifetime_pins != 0) return;
   library->reclaim_when_idle = false;
+  if (munmap(library->base, library->map_size) != 0) {
+    // The pages are still there. Keep the record that describes them, so
+    // nothing takes the range for free, and say so.
+    std::fprintf(stderr, "gesher dl: %s: its image could not be unmapped (errno %d); it stays "
+                         "mapped\n", library->name.c_str(), errno);
+    return;
+  }
   ReleaseUnresolvedImports(library);
-  munmap(library->base, library->map_size);
   // Drop auxiliary allocations while preserving the opaque handle's identity
   // and names already returned by dladdr or an iteration snapshot.
   library->base = nullptr;
@@ -2607,6 +2628,27 @@ void ReclaimRetiredImage(Library* library) {
   library->load_notes = std::string();
 }
 
+Library* LibraryForAddressLocked(const void* address) {
+  const uintptr_t value = reinterpret_cast<uintptr_t>(address);
+  for (Library* lib : Loaded()) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(lib->base);
+    if (value >= base && value - base < lib->map_size) return lib;
+  }
+  return nullptr;
+}
+
+// Under the loader lock, before a collection decides what is live.
+void ApplyResidentAddressesLocked() {
+  std::vector<const void*> addresses;
+  {
+    std::lock_guard<std::mutex> lock(g_resident_mutex);
+    addresses.swap(g_resident_addresses);
+  }
+  for (const void* address : addresses) {
+    if (Library* owner = LibraryForAddressLocked(address)) owner->keep_resident = true;
+  }
+}
+
 // Only one collection runs under the recursive loader lock. Pending objects
 // can take new bindings while their IFUNCs call dlclose, so collection waits
 // until their complete relocation transaction has published or rolled back.
@@ -2614,6 +2656,7 @@ bool g_collecting_closes = false;
 void CollectClosedGroups() {
   if (!g_closes_pending || g_collecting_closes || !g_pending_scopes.empty()) return;
   g_collecting_closes = true;
+  ApplyResidentAddressesLocked();
   while (g_closes_pending) {
     g_closes_pending = false;
     std::set<Library*> live;
@@ -2655,15 +2698,6 @@ void CollectClosedGroups() {
   g_collecting_closes = false;
 }
 
-Library* LibraryForAddressLocked(const void* address) {
-  const uintptr_t value = reinterpret_cast<uintptr_t>(address);
-  for (Library* lib : Loaded()) {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(lib->base);
-    if (value >= base && value - base < lib->map_size) return lib;
-  }
-  return nullptr;
-}
-
 }  // namespace
 
 bool Close(Library* library) {
@@ -2689,14 +2723,24 @@ void ReleaseLifetimePin(Library* library) {
   if (library == nullptr) return;
   std::lock_guard<LoaderMutex> lock(g_mutex);
   if (--library->lifetime_pins == 0) {
+    // Already retired while pinned: only its image was waiting for this.
+    if (library->retired) {
+      ReclaimRetiredImage(library);
+      return;
+    }
     g_closes_pending = true;
     CollectClosedGroups();
   }
 }
 
 void KeepResidentForAddress(const void* address) {
-  std::lock_guard<LoaderMutex> lock(g_mutex);
-  if (Library* owner = LibraryForAddressLocked(address)) owner->keep_resident = true;
+  if (address == nullptr) return;
+  // Not the loader lock: atexit and atfork registrations come from any thread,
+  // including one a constructor is waiting for. The next collection applies it.
+  std::lock_guard<std::mutex> lock(g_resident_mutex);
+  if (g_resident_addresses.empty() || g_resident_addresses.back() != address) {
+    g_resident_addresses.push_back(address);
+  }
 }
 
 void ForgetReservedMappings(const void* addr, size_t length) {

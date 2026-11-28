@@ -1,11 +1,13 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <elf.h>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -32,6 +34,7 @@ namespace gesher::elf {
 // The fields the production close, retirement and reclamation code reads, with
 // the loader's own types. Nothing here is mapped: `base` only names the image.
 struct Library {
+  std::string name = "fixture";
   bool is_closed = false;
   bool is_closing = false;
   std::atomic<bool> retired{false};
@@ -63,6 +66,9 @@ struct Library {
   std::vector<uint8_t*> unresolved_pages;
   std::vector<const char*> unresolved_data_names;
   std::string load_notes;
+  // Fixture storage: the address range standing for the image, which `base`
+  // stops naming once the image is released.
+  uint8_t* image = nullptr;
   // Fixture symbol storage for the production global lookup.
   Elf64_Sym symbol{};
   const char* symbol_name = nullptr;
@@ -80,12 +86,18 @@ static std::vector<Library*>& RelocationGlobals() {
   return globals;
 }
 static uint64_t g_unload_count;
+using UnloadObserver = void (*)(const void* base, size_t size);
+static std::atomic<UnloadObserver> g_unload_observer{nullptr};
+static std::mutex g_resident_mutex;
+static std::vector<const void*> g_resident_addresses;
 static bool g_closes_pending;
 // No load is in progress here, so no relocation transaction defers a collection.
 static thread_local std::vector<int> g_pending_scopes;
 static void ReleaseUnresolvedImports(Library*) {}
 // The image's pages: record the release instead of unmapping test storage.
+static bool fail_unmap;
 static int munmap(void* address, size_t) {
+  if (fail_unmap) return errno = EINVAL, -1;
   unmapped.push_back(address);
   return 0;
 }
@@ -99,7 +111,7 @@ static const Elf64_Sym* FindDefinedSymbol(const Library* lib, const char* name, 
 static void* SymbolAddress(const Library* lib, const Elf64_Sym*) { return lib->symbol_address; }
 @LOOKUP_GLOBAL_LOCKED_IMPLEMENTATION@
 @LOOKUP_GLOBAL_IMPLEMENTATION@
-@COLLECTION_IMPLEMENTATION@
+namespace {  // closed inside the production text, before Close
 @CLOSE_IMPLEMENTATION@
 }
 using gesher::elf::Library;
@@ -121,6 +133,17 @@ static void SYSV Reentrant() {
   locked_during_finalization = LoaderMutex::HeldByThisThread();
   if (!entered) { entered = true; reentrant_refused = !Close(reentrant); }
 }
+static Library* self_pinning;
+static void SYSV PinsItself() {
+  // A thread_local destructor registered while the library's finalizer runs.
+  order++;
+  gesher::elf::RetainForAddress(self_pinning->base + 16);
+}
+struct Observed { const void* base; size_t size; bool still_mapped; };
+static std::vector<Observed> observed;
+static void ObserveUnload(const void* base, size_t size) {
+  observed.push_back({base, size, std::find(unmapped.begin(), unmapped.end(), base) == unmapped.end()});
+}
 static void SYSV Concurrent() {
   ++concurrent_calls;
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -131,6 +154,9 @@ static void Check(bool ok, const char* message) {
   ++checks;
 }
 static uint64_t next_order;
+// Disjoint address ranges, one per published library; never dereferenced.
+static uint8_t images[40][4096];
+static size_t next_image;
 // A loaded library whose constructors ran and which the application opened once.
 static void Publish(Library& library, Finalizer* array, size_t count, Finalizer fini,
                     bool arm64 = false) {
@@ -141,8 +167,9 @@ static void Publish(Library& library, Finalizer* array, size_t count, Finalizer 
   library.init_done = true;
   library.init_order = ++next_order;
   library.open_references = 1;
-  library.base = reinterpret_cast<uint8_t*>(&library);
-  library.map_size = 4096;
+  if (next_image == sizeof(images) / sizeof(images[0])) std::abort();
+  library.image = library.base = images[next_image++];
+  library.map_size = sizeof(images[0]);
   gesher::elf::Loaded().push_back(&library);
 }
 static bool Listed(const Library* library) {
@@ -163,7 +190,7 @@ int main() {
   Check(Close(&native) && order == 213, "reverse native array then DT_FINI at the last close");
   Check(native.retired && native.is_closed && !Listed(&native),
         "the closed library leaves the loaded list");
-  Check(unmapped == std::vector<void*>{&native} && native.base == nullptr,
+  Check(unmapped == std::vector<void*>{native.image} && native.base == nullptr,
         "its image is released once");
   Check(!Close(&native) && order == 213, "native finalizers run once");
 
@@ -256,5 +283,90 @@ int main() {
   Check(concurrent_calls.load() == 1 && accepted.load() == 1,
         "concurrent closes release one reference and claim finalizers once");
   Check(gesher::elf::g_unload_count == 10, "every unloaded library is counted once");
+
+  // The image of the library an iteration callback was reading goes when the
+  // callback ends, which is when production asks again.
+  iterated.in_callback = 0;
+  gesher::elf::ReclaimRetiredImage(&iterated);
+  Check(unmapped.back() == iterated.image && iterated.base == nullptr && !iterated.reclaim_when_idle,
+        "the image is released once the iteration callback has ended");
+
+  // A cache keyed by code addresses hears of every withdrawn range, while the
+  // image is still mapped and before anything else can be mapped there.
+  gesher::elf::g_unload_observer = ObserveUnload;
+  Library announced;
+  Publish(announced, nullptr, 0, nullptr);
+  const void* announced_base = announced.base;
+  Check(Close(&announced) && observed.size() == 1 && observed[0].base == announced_base &&
+        observed[0].size == 4096 && observed[0].still_mapped,
+        "the unload observer gets the withdrawn range before its image is released");
+  gesher::elf::g_unload_observer = nullptr;
+
+  // Lifetime pins through the production entry points.
+  order = 0;
+  Library destructor_owner;
+  Publish(destructor_owner, callbacks, 2, Three);
+  Check(gesher::elf::RetainForAddress(destructor_owner.base + 4095) == &destructor_owner &&
+        destructor_owner.lifetime_pins == 1 && gesher::elf::RetainForAddress(&order) == nullptr,
+        "an address is pinned to the library whose image holds it, and only that");
+  Check(Close(&destructor_owner) && order == 0 && Listed(&destructor_owner),
+        "a library with a pending thread_local destructor outlives its last handle");
+  gesher::elf::ReleaseLifetimePin(nullptr);
+  gesher::elf::ReleaseLifetimePin(&destructor_owner);
+  Check(order == 213 && destructor_owner.retired && unmapped.back() == destructor_owner.image,
+        "releasing the last pin finalizes and unloads it");
+
+  // A pin a finalizer takes on its own library, already chosen for unloading.
+  order = 0;
+  Library late_pin;
+  Publish(late_pin, nullptr, 0, PinsItself);
+  self_pinning = &late_pin;
+  const size_t before_late_pin = unmapped.size();
+  Check(Close(&late_pin) && order == 1 && late_pin.retired && !Listed(&late_pin),
+        "a library that pins itself in its finalizer is still finalized and retired");
+  Check(unmapped.size() == before_late_pin && late_pin.base != nullptr && late_pin.lifetime_pins == 1,
+        "but its code stays mapped for the pinned destructor");
+  gesher::elf::ReleaseLifetimePin(&late_pin);
+  Check(order == 1 && unmapped.back() == late_pin.image && late_pin.base == nullptr,
+        "and is released, without a second finalization, when the pin goes");
+
+  // An image that cannot be unmapped stays described by its record.
+  Library stuck;
+  Publish(stuck, nullptr, 0, nullptr);
+  const size_t before_stuck = unmapped.size();
+  fail_unmap = true;
+  Check(Close(&stuck) && stuck.retired && stuck.base == stuck.image &&
+        stuck.map_size == 4096 && unmapped.size() == before_stuck,
+        "a failed unmap keeps the range accounted to the retired library");
+  fail_unmap = false;
+
+  // A collection waits for a load whose relocation transaction is open.
+  Library deferred;
+  Publish(deferred, nullptr, 0, nullptr);
+  gesher::elf::g_pending_scopes.push_back(1);
+  Check(Close(&deferred) && !deferred.retired && Listed(&deferred),
+        "a close during a pending load releases the reference but collects nothing");
+  gesher::elf::g_pending_scopes.clear();
+  gesher::elf::CollectClosedGroups();
+  Check(deferred.retired && !Listed(&deferred), "the collection runs when the load has finished");
+
+  // A resident registration (atexit, atfork) never waits for the loader lock:
+  // a constructor may hold it while it waits for the registering thread.
+  Library registered;
+  Publish(registered, callbacks, 2, Three);
+  order = 0;
+  bool registered_in_time = false;
+  {
+    std::lock_guard<LoaderMutex> constructor(gesher::elf::g_mutex);
+    auto helper = std::async(std::launch::async, [&] {
+      gesher::elf::KeepResidentForAddress(registered.base + 8);
+      gesher::elf::KeepResidentForAddress(nullptr);
+    });
+    registered_in_time = helper.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    if (!registered_in_time) std::_Exit((std::fprintf(stderr, "FAIL registration deadlocked\n"), 1));
+  }
+  Check(registered_in_time, "a registration completes while another thread holds the loader lock");
+  Check(Close(&registered) && order == 0 && Listed(&registered) && registered.keep_resident,
+        "and the registered library stays resident after its last close");
   std::printf("ELF finalizer contracts all passed: %d checks\n", checks);
 }

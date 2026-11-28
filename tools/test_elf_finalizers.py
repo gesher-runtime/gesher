@@ -28,10 +28,10 @@ def main():
     template = (ROOT / "tests/native/elf_finalizers_host_test.cc.in").read_text()
     for placeholder, start, end in [
         ("@LOADER_MUTEX_IMPLEMENTATION@", "class LoaderMutex {", "LoaderMutex g_mutex;"),
-        ("@COLLECTION_IMPLEMENTATION@", "void RunFinalizers(Library* library) {",
-         "Library* LibraryForAddressLocked("),
-        ("@CLOSE_IMPLEMENTATION@", "bool Close(Library* library) {",
-         "Library* RetainForAddress("),
+        # Finalizers, retirement, reclamation, collection, Close, lifetime
+        # pins and resident registrations, to the end of that group.
+        ("@CLOSE_IMPLEMENTATION@", "void RunFinalizers(Library* library) {",
+         "void ForgetReservedMappings("),
         ("@LOOKUP_GLOBAL_LOCKED_IMPLEMENTATION@", "void* LookupGlobalLocked(const char* name,",
          "struct ResolvedSymbol {"),
         ("@LOOKUP_GLOBAL_IMPLEMENTATION@", "void* LookupGlobal(const char* name) {",

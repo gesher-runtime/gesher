@@ -343,6 +343,22 @@ void* OnLoadEntry(void* fn) {
   return stub;
 }
 
+// A library's code was withdrawn (the loader's unload observer, under its
+// lock). No stub may outlive the function address it was made for: the entry
+// a guest stub jumps to is recycled with the library's translation, and the
+// next library mapped there may be of the other architecture. The stub bytes
+// stay (ART may still hold a pointer it will never call again); only the
+// lookup forgets them.
+void ForgetCodeStubs(const void* base, size_t size) {
+  const uintptr_t first = reinterpret_cast<uintptr_t>(base);
+  std::lock_guard<std::mutex> lock(g_stub_mutex);
+  for (auto* stubs : {&g_native_stubs, &g_onload_stubs}) {
+    std::erase_if(*stubs, [first, size](const auto& entry) {
+      return reinterpret_cast<uintptr_t>(entry.first) - first < size;
+    });
+  }
+}
+
 // --- parameter types, for the va_list forms ------------------------------------
 
 // One character per parameter: Z B C S I J F D, or L for a reference.
@@ -1144,6 +1160,8 @@ int ElfClose(void* handle) {
 const gesher_elf_dlopen_ops kElfOps = {&ElfOpen, &ElfSym, &ElfClose};
 
 [[maybe_unused]] const bool g_registered = (gesher_set_elf_dlopen(&kElfOps), true);
+[[maybe_unused]] const bool g_unload_observed =
+    (gesher::elf::SetUnloadObserver(&ForgetCodeStubs), true);
 
 }  // namespace
 
