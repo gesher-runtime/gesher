@@ -386,7 +386,7 @@ public final class PackageManagerService extends IPackageManager.Default {
             synchronized (publicationLock) { }
             // Uninstalling revokes the package's domain verification and the user's choices.
             DomainVerifications verifications = mDomainVerifications;
-            if (verifications != null) verifications.packageRemoved(name);
+            if (verifications != null) verifications.packageRemoved(name, pkg);
             Intent removed = new Intent(Intent.ACTION_PACKAGE_REMOVED, Uri.fromParts("package", name, null))
                     .putExtra(Intent.EXTRA_UID, uid).putExtra(Intent.EXTRA_REPLACING, false)
                     .putExtra(Intent.EXTRA_DATA_REMOVED, true);

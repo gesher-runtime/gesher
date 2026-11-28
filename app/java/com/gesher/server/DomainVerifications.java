@@ -10,12 +10,11 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,6 +22,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -35,13 +35,20 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>State belongs to an exact installed package record. Until the record now installed
  * has been reconciled (declared domains and verified signer read), it has no approval, so
- * a replaced or newly booted package never borrows an earlier record's verification. A
- * signer change discards verification results and user selections; an update by the same
- * signer keeps them until re-verification answers. Uninstalling removes the record.
+ * a replaced or newly booted package never borrows an earlier record's verification. An
+ * update by the same signer, or by a signer its proof-of-rotation lineage continues, keeps
+ * results and user choices until re-verification answers; any other signer change discards
+ * them. Uninstalling removes the record.
+ *
+ * <p>Network work is shared fairly: a few workers take one domain at a time from a queue of
+ * packages, and each package has a time budget per round, so a package whose hosts never
+ * answer cannot keep other packages unverified.
  *
  * <p>Plain Java on purpose: the package and network boundaries are interfaces, so the
- * persistence and verification rules are host-testable. Never calls back into the package
- * manager while holding this object's monitor.
+ * persistence and verification rules are host-testable. Under this object's monitor it
+ * only reads the package manager's published record identity ({@link Packages#current},
+ * which takes no lock); it never enters the package manager's monitor, reads an APK or
+ * uses the network while holding it.
  */
 public final class DomainVerifications {
     // DomainVerificationState / DomainVerificationInfo values Gesher records.
@@ -54,6 +61,10 @@ public final class DomainVerifications {
     public static final int STATE_INVALID_RESPONSE = STATE_FIRST_VERIFIER_DEFINED + 1;
     /** The host could not be reached (network, name, TLS, timeout or server error); retried. */
     public static final int STATE_UNREACHABLE = STATE_FIRST_VERIFIER_DEFINED + 2;
+    /** Not requested: the domain is not a public DNS name Gesher can ask, or no verified signer. */
+    public static final int STATE_NOT_REQUESTED = STATE_FIRST_VERIFIER_DEFINED + 3;
+    /** Refused: the host's address is not a public internet address (loopback, private, local). */
+    public static final int STATE_NON_PUBLIC_ADDRESS = STATE_FIRST_VERIFIER_DEFINED + 4;
 
     // DomainVerificationManagerInternal approval levels, reduced to the ones Gesher grants.
     public static final int APPROVAL_NONE = 0;
@@ -69,6 +80,10 @@ public final class DomainVerifications {
     static final long[] RETRY_SECONDS = {60, 5 * 60, 30 * 60, 2 * 60 * 60, 6 * 60 * 60};
     /** At most this many domains of one package are verified (AOSP bounds collection too). */
     public static final int MAX_VERIFIED_DOMAINS = 256;
+    /** Network workers shared by every package. */
+    static final int WORKERS = 4;
+    /** Network time one package may use per round before the rest waits for its retry. */
+    static final long PACKAGE_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(90);
 
     private static final String MAGIC = "gesher-domain-verification 1";
     private static final long MAX_FILE_BYTES = 8L * 1024 * 1024;
@@ -80,13 +95,22 @@ public final class DomainVerifications {
         public final Set<String> webDomains;
         public final Set<String> autoVerifyDomains;
         public final List<String> signers;
+        /** Certificates of the verified proof-of-rotation lineage, including the current one. */
+        public final Set<String> lineage;
+
+        public Declared(Object code, long version, Collection<String> webDomains,
+                Collection<String> autoVerifyDomains, Collection<String> signers) {
+            this(code, version, webDomains, autoVerifyDomains, signers, List.of());
+        }
 
         /**
          * {@code code} identifies the installed package record (compared by reference);
-         * {@code signers} are SHA-256 certificate fingerprints, as asset links write them.
+         * {@code signers} and {@code lineage} are SHA-256 certificate fingerprints, as asset
+         * links write them.
          */
         public Declared(Object code, long version, Collection<String> webDomains,
-                Collection<String> autoVerifyDomains, Collection<String> signers) {
+                Collection<String> autoVerifyDomains, Collection<String> signers,
+                Collection<String> lineage) {
             this.code = java.util.Objects.requireNonNull(code);
             this.version = version;
             this.webDomains = Collections.unmodifiableSet(new TreeSet<>(webDomains));
@@ -94,12 +118,13 @@ public final class DomainVerifications {
             auto.retainAll(this.webDomains);
             this.autoVerifyDomains = Collections.unmodifiableSet(auto);
             this.signers = List.copyOf(new TreeSet<>(signers));
+            this.lineage = Collections.unmodifiableSet(new TreeSet<>(lineage));
         }
     }
 
     /** The package manager, as domain verification sees it. */
     public interface Packages {
-        /** The installed record's identity (compared by reference), or null if not installed. */
+        /** The installed record's identity (compared by reference), or null. Takes no lock. */
         Object current(String packageName);
         /** What the currently installed record declares, or null. May read the APK. */
         Declared declare(String packageName);
@@ -109,13 +134,18 @@ public final class DomainVerifications {
 
     /** Decides one domain for a package and its signers. */
     public interface Verifier {
-        /** One of STATE_SUCCESS, STATE_NOT_GRANTED, STATE_INVALID_RESPONSE, STATE_UNREACHABLE. */
+        /** STATE_SUCCESS or one of Gesher's verifier-defined states. */
         int verify(String domain, String packageName, List<String> signers);
     }
 
-    /** Runs verification work later; production uses one daemon thread. */
+    /** A scheduled task that can be withdrawn before it runs. */
+    public interface Cancellable {
+        void cancel();
+    }
+
+    /** Runs verification work later; production uses a small daemon pool. */
     public interface Scheduler {
-        void schedule(Runnable task, long delaySeconds);
+        Cancellable schedule(Runnable task, long delaySeconds);
     }
 
     private static final class Record {
@@ -130,7 +160,11 @@ public final class DomainVerifications {
         Object code; // the installed record the state was reconciled against
         long generation;
         final Set<String> pending = new TreeSet<>();
+        final Set<String> attempted = new TreeSet<>(); // this round
+        final Set<String> inFlight = new TreeSet<>();
+        long roundNanos;
         int retries;
+        Cancellable retry;
 
         Record(String packageName, UUID id) {
             this.packageName = packageName;
@@ -139,6 +173,20 @@ public final class DomainVerifications {
 
         boolean persistent() {
             return !states.isEmpty() || !selected.isEmpty() || !linkHandlingAllowed;
+        }
+
+        String next() {
+            for (String domain : pending) {
+                if (!attempted.contains(domain) && !inFlight.contains(domain)) return domain;
+            }
+            return null;
+        }
+
+        void cancelRetry() {
+            if (retry != null) {
+                retry.cancel();
+                retry = null;
+            }
         }
     }
 
@@ -154,7 +202,8 @@ public final class DomainVerifications {
     private final File mFile; // null: transient (standalone tools)
     private final Scheduler mScheduler;
     private final Map<String, Record> mRecords = new TreeMap<>(); // guarded by this
-    private final Set<String> mQueued = new LinkedHashSet<>(); // guarded by this
+    private final ArrayDeque<String> mReady = new ArrayDeque<>(); // guarded by this
+    private int mWorkers; // guarded by this
     private boolean mLoaded; // guarded by this
     private boolean mStarted; // guarded by this
 
@@ -165,14 +214,14 @@ public final class DomainVerifications {
         mScheduler = scheduler;
     }
 
-    /** One daemon thread for every package's verification, created on first use. */
+    /** A small daemon pool for every package's verification, created on first use. */
     public static Scheduler daemonScheduler() {
         return new Scheduler() {
             private ScheduledExecutorService mExecutor;
 
-            @Override public synchronized void schedule(Runnable task, long delaySeconds) {
+            @Override public synchronized Cancellable schedule(Runnable task, long delaySeconds) {
                 if (mExecutor == null) {
-                    ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, runnable -> {
+                    ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(WORKERS, runnable -> {
                         Thread thread = new Thread(runnable, "gesher-app-links");
                         thread.setDaemon(true);
                         return thread;
@@ -180,14 +229,18 @@ public final class DomainVerifications {
                     executor.setRemoveOnCancelPolicy(true);
                     mExecutor = executor;
                 }
-                mExecutor.schedule(task, delaySeconds, TimeUnit.SECONDS);
+                ScheduledFuture<?> future = mExecutor.schedule(task, delaySeconds, TimeUnit.SECONDS);
+                return () -> future.cancel(false);
             }
         };
     }
 
     // ---- Lifecycle -------------------------------------------------------------------
 
-    /** Loads the durable state and reconciles every installed package in the background. */
+    /**
+     * Loads the durable state, reconciles every installed package with its install record
+     * (so approvals that need no request apply at once) and only then queues network work.
+     */
     public void start() {
         Set<String> installed = new TreeSet<>(mPackages.installed());
         synchronized (this) {
@@ -196,29 +249,81 @@ public final class DomainVerifications {
             // Uninstalled while Gesher was not running (or before this state existed).
             if (mRecords.keySet().retainAll(installed)) persist();
         }
-        for (String name : installed) enqueue(name, 0);
+        for (String name : installed) {
+            try {
+                attach(name);
+            } catch (RuntimeException failure) {
+                System.err.println("gesher app-links: cannot read " + name + ": " + failure);
+            }
+        }
+        synchronized (this) {
+            for (String name : installed) {
+                Record record = mRecords.get(name);
+                if (record != null && !record.pending.isEmpty()) ready(name);
+            }
+        }
     }
 
-    /** A completed install or update: reconcile and verify the new record. */
+    /**
+     * A completed install or update: reconcile with the new record now (no network), drop
+     * any retry still waiting for the old record, and queue verification.
+     */
     public void packageChanged(String packageName) {
-        enqueue(packageName, 0);
+        Record record = attach(packageName);
+        synchronized (this) {
+            if (record == null || mRecords.get(packageName) != record) return;
+            record.cancelRetry();
+            if (!record.pending.isEmpty()) ready(packageName);
+        }
     }
 
-    /** A completed uninstall: the package's verification and user choices are revoked. */
-    public synchronized void packageRemoved(String packageName) {
+    /**
+     * A completed uninstall of {@code removed}: its verification and the user's choices are
+     * revoked, unless the record already belongs to a newer installation.
+     */
+    public synchronized void packageRemoved(String packageName, Object removed) {
         load();
-        if (mPackages.current(packageName) != null) return; // reinstalled meanwhile
-        if (mRecords.remove(packageName) != null) persist();
+        Record record = mRecords.get(packageName);
+        if (record == null) return;
+        Object now = mPackages.current(packageName);
+        if (now != null && record.code == now && record.code != removed) return;
+        record.cancelRetry();
+        mReady.remove(packageName);
+        mRecords.remove(packageName);
+        persist();
     }
 
-    private synchronized void enqueue(String packageName, long delaySeconds) {
-        // Background verification begins with start(); fixtures drive verify() directly.
-        if (!mStarted || mScheduler == null || !mQueued.add(packageName)) return;
-        try {
-            mScheduler.schedule(() -> run(packageName), delaySeconds);
-        } catch (RuntimeException failure) {
-            mQueued.remove(packageName);
-            System.err.println("gesher app-links: cannot schedule " + packageName + ": " + failure);
+    // Under this monitor: queue a package for a worker, starting workers up to WORKERS.
+    private void ready(String packageName) {
+        if (!mStarted || mScheduler == null) return;
+        if (!mReady.contains(packageName)) mReady.addLast(packageName);
+        while (mWorkers < WORKERS && mWorkers < mReady.size()) {
+            mWorkers++;
+            try {
+                mScheduler.schedule(this::work, 0);
+            } catch (RuntimeException failure) {
+                mWorkers--;
+                System.err.println("gesher app-links: cannot schedule verification: " + failure);
+                return;
+            }
+        }
+    }
+
+    private void work() {
+        while (true) {
+            String packageName;
+            synchronized (this) {
+                packageName = mReady.pollFirst();
+                if (packageName == null) {
+                    mWorkers--;
+                    return;
+                }
+            }
+            try {
+                step(packageName, true);
+            } catch (RuntimeException failure) {
+                System.err.println("gesher app-links: verification of " + packageName + " failed: " + failure);
+            }
         }
     }
 
@@ -241,6 +346,7 @@ public final class DomainVerifications {
             Record record = mRecords.get(packageName);
             if (now == null) {
                 if (record != null) {
+                    record.cancelRetry();
                     mRecords.remove(packageName);
                     persist();
                 }
@@ -259,16 +365,20 @@ public final class DomainVerifications {
         boolean first = record == null;
         boolean update = !first && (record.code != null || record.version != declared.version);
         if (first) record = new Record(packageName, UUID.randomUUID());
+        record.cancelRetry();
         if (!record.signers.equals(declared.signers)) {
-            // Another signer is another publisher: its predecessor's attestations and the
-            // user's choices for it do not carry over.
-            if (!first) {
+            // An empty earlier set recorded nothing signer-bound. A proof-of-rotation
+            // lineage that contains every earlier signer continues the same publisher.
+            boolean continuous = record.signers.isEmpty() || declared.lineage.containsAll(record.signers);
+            if (!continuous) {
+                // Another publisher: its predecessor's attestations and the user's choices
+                // for it do not carry over.
                 System.err.println("gesher app-links: " + packageName
-                        + " signer changed; domain verification and selections reset");
+                        + " signer changed; domain verification and choices reset");
+                record.states.clear();
+                record.selected.clear();
+                record.linkHandlingAllowed = true;
             }
-            record.states.clear();
-            record.selected.clear();
-            record.linkHandlingAllowed = true;
             update = true;
         }
         if (update) {
@@ -288,7 +398,10 @@ public final class DomainVerifications {
         record.code = declared.code;
         record.generation++;
         record.retries = 0;
+        record.roundNanos = 0;
         record.pending.clear();
+        record.attempted.clear();
+        record.inFlight.clear();
         for (Map.Entry<String, Integer> entry : record.states.entrySet()) {
             // A new or updated record re-verifies every domain; a booted one retries the
             // domains that were never verified.
@@ -297,6 +410,7 @@ public final class DomainVerifications {
         if (record.signers.isEmpty() && !record.pending.isEmpty()) {
             System.err.println("gesher app-links: " + packageName
                     + " has no verified signer; its domains cannot be verified");
+            for (String domain : record.pending) record.states.put(domain, STATE_NOT_REQUESTED);
             record.pending.clear();
         }
         mRecords.put(packageName, record);
@@ -304,70 +418,96 @@ public final class DomainVerifications {
 
     // ---- Verification ----------------------------------------------------------------
 
-    private void run(String packageName) {
-        synchronized (this) { mQueued.remove(packageName); }
-        try {
-            verify(packageName);
-        } catch (RuntimeException failure) {
-            System.err.println("gesher app-links: verification of " + packageName + " failed: " + failure);
-        }
+    private static boolean known(int state) {
+        return state == STATE_SUCCESS || state == STATE_NOT_GRANTED || state == STATE_INVALID_RESPONSE
+                || state == STATE_UNREACHABLE || state == STATE_NOT_REQUESTED
+                || state == STATE_NON_PUBLIC_ADDRESS;
     }
 
-    /** Reconciles the package and verifies its pending domains (the scheduler's task). */
-    public void verify(String packageName) {
+    /**
+     * Verifies one pending domain of the package. Returns whether this round has more to
+     * do; in queued mode the package goes back to the end of the queue instead.
+     */
+    private boolean step(String packageName, boolean queued) {
         Record record = attach(packageName);
-        if (record == null) return;
+        if (record == null) return false;
         long generation;
-        List<String> domains;
+        String domain;
         List<String> signers;
         synchronized (this) {
             generation = record.generation;
-            domains = new ArrayList<>(record.pending);
+            domain = record.next();
+            if (domain == null) {
+                if (record.inFlight.isEmpty()) finishRound(record);
+                return false;
+            }
+            record.inFlight.add(domain);
             signers = record.signers;
         }
-        if (domains.isEmpty()) return;
-        Map<String, Integer> results = new LinkedHashMap<>();
-        for (String domain : domains) {
-            int state;
-            try {
-                state = mVerifier.verify(domain, packageName, signers);
-            } catch (RuntimeException failure) {
-                System.err.println("gesher app-links: " + domain + " for " + packageName + ": " + failure);
-                state = STATE_UNREACHABLE;
-            }
-            if (state != STATE_SUCCESS && state != STATE_NOT_GRANTED
-                    && state != STATE_INVALID_RESPONSE) {
-                state = STATE_UNREACHABLE;
-            }
-            results.put(domain, state);
+        long started = System.nanoTime();
+        int state;
+        try {
+            state = mVerifier.verify(domain, packageName, signers);
+        } catch (RuntimeException failure) {
+            System.err.println("gesher app-links: " + domain + " for " + packageName + ": " + failure);
+            state = STATE_UNREACHABLE;
         }
-        boolean retry = false;
-        long delay = 0;
+        if (!known(state)) state = STATE_UNREACHABLE;
+        long spent = System.nanoTime() - started;
         synchronized (this) {
-            if (mRecords.get(packageName) != record || record.generation != generation) return;
-            for (Map.Entry<String, Integer> result : results.entrySet()) {
-                String domain = result.getKey();
-                Integer previous = record.states.get(domain);
-                if (previous == null) continue;
+            record.inFlight.remove(domain);
+            if (mRecords.get(packageName) != record || record.generation != generation) return false;
+            Integer previous = record.states.get(domain);
+            if (previous == null) {
                 record.pending.remove(domain);
-                if (result.getValue() == STATE_UNREACHABLE) {
-                    retry = true;
-                    record.pending.add(domain);
-                    // An unreachable host is no answer: a verification of this signer's
-                    // package stays until the host answers otherwise.
-                    if (previous == STATE_SUCCESS) continue;
-                }
-                record.states.put(domain, result.getValue());
-            }
-            if (retry && record.retries < RETRY_SECONDS.length) {
-                delay = RETRY_SECONDS[record.retries++];
             } else {
-                retry = false;
-                if (record.pending.isEmpty()) record.retries = 0;
+                record.attempted.add(domain);
+                if (state == STATE_UNREACHABLE) {
+                    // An unreachable host is no answer: a verification of this publisher's
+                    // package stays until the host answers otherwise.
+                    if (previous != STATE_SUCCESS) record.states.put(domain, state);
+                } else {
+                    record.pending.remove(domain);
+                    record.states.put(domain, state);
+                }
             }
+            record.roundNanos += spent;
+            boolean more = record.next() != null && record.roundNanos < PACKAGE_BUDGET_NANOS;
+            if (!more && record.inFlight.isEmpty()) finishRound(record);
             persist();
+            if (more && queued) ready(packageName);
+            return more;
         }
-        if (retry) enqueue(packageName, delay);
+    }
+
+    // Under this monitor: the round is over; what is still pending waits for a retry.
+    private void finishRound(Record record) {
+        record.attempted.clear();
+        record.roundNanos = 0;
+        record.cancelRetry();
+        if (record.pending.isEmpty()) {
+            record.retries = 0;
+            return;
+        }
+        if (!mStarted || mScheduler == null || record.retries >= RETRY_SECONDS.length) return;
+        long generation = record.generation;
+        String packageName = record.packageName;
+        try {
+            record.retry = mScheduler.schedule(() -> {
+                synchronized (this) {
+                    if (mRecords.get(packageName) != record || record.generation != generation) return;
+                    record.retry = null;
+                    ready(packageName);
+                }
+            }, RETRY_SECONDS[record.retries++]);
+        } catch (RuntimeException failure) {
+            System.err.println("gesher app-links: cannot schedule a retry for " + packageName + ": " + failure);
+        }
+    }
+
+    /** Reconciles the package and verifies this round's pending domains on this thread. */
+    public void verify(String packageName) {
+        while (step(packageName, false)) { }
     }
 
     // ---- Queries ---------------------------------------------------------------------

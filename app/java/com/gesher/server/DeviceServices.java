@@ -266,6 +266,28 @@ final class DeviceServices {
             throw new SecurityException("Caller " + uid + " is not allowed to " + operation);
         }
 
+        /** Whether the calling UID is {@code packageName}'s own (no existence lookup for others). */
+        private boolean ownPackage(String packageName) {
+            if (systemCaller()) return false;
+            String[] packages = mPackages.getPackagesForUid(Binder.getCallingUid());
+            return packages != null && java.util.Arrays.asList(packages).contains(packageName);
+        }
+
+        /**
+         * A permitted querent still sees only packages visible to it (AOSP's
+         * filterAppAccess): an invisible package answers as absent.
+         */
+        private void requireVisible(String packageName) {
+            if (systemCaller()) return;
+            String[] packages = mPackages.getPackagesForUid(Binder.getCallingUid());
+            if (packages != null) {
+                for (String caller : packages) {
+                    if (caller.equals(packageName) || mPackages.canSeeInstalledPackage(caller, packageName)) return;
+                }
+            }
+            throw unavailable(packageName);
+        }
+
         @Override public java.util.List<String> queryValidVerificationPackageNames() {
             enforce("query domain verification packages", AGENT);
             return new java.util.ArrayList<>(verifications().verifiablePackages());
@@ -273,6 +295,8 @@ final class DeviceServices {
 
         @Override public DomainVerificationInfo getDomainVerificationInfo(String packageName) {
             enforce("query domain verification info", AGENT, USER_SELECTION);
+            java.util.Objects.requireNonNull(packageName, "packageName");
+            requireVisible(packageName);
             requirePackage(packageName);
             DomainVerifications.Snapshot state = verifications().snapshot(packageName);
             if (state == null || state.verification().isEmpty()) return null;
@@ -283,11 +307,14 @@ final class DeviceServices {
         @Override public DomainVerificationUserState getDomainVerificationUserState(
                 String packageName, int userId) {
             requireUser(userId);
-            requirePackage(packageName);
-            ApkPackage target = mPackages.get(packageName);
-            if (target == null || target.uid() != Binder.getCallingUid()) {
+            java.util.Objects.requireNonNull(packageName, "packageName");
+            // The caller's own package, decided from its UID alone; anything else needs the
+            // permission before any lookup can tell whether the package exists.
+            if (!ownPackage(packageName)) {
                 enforce("query another package's domain verification state", USER_SELECTION);
+                requireVisible(packageName);
             }
+            requirePackage(packageName);
             DomainVerifications.Snapshot state = verifications().snapshot(packageName);
             if (state == null) return null;
             return new DomainVerificationUserState(state.id(), packageName, android.os.UserHandle.of(0),
@@ -339,6 +366,7 @@ final class DeviceServices {
             java.util.Objects.requireNonNull(packageName, "packageName");
             requireUser(userId);
             enforce("change link handling", USER_SELECTION);
+            requireVisible(packageName);
             // Only installed APKs have a record to hold the preference.
             if (!verifications().setLinkHandlingAllowed(packageName, allowed)) throw unavailable(packageName);
         }

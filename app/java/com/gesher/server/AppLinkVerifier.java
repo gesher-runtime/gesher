@@ -5,6 +5,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.IDN;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.Socket;
+import java.net.SocketException;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.CharacterCodingException;
@@ -15,6 +24,18 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Gesher's App Links verifier (docs/app-links.md): a domain of an {@code autoVerify} intent
@@ -22,11 +43,17 @@ import java.util.Set;
  * {@code delegate_permission/common.handle_all_urls} to the package and every certificate
  * it is signed with now (https://developer.android.com/training/app-links/verify-android-applinks,
  * https://developers.google.com/digital-asset-links/v1/getting-started). A wildcard domain
- * ({@code *.example.com}) is verified on its root, as Android's verifier does.
+ * ({@code *.example.com}) is verified on its root, as Android's verifier does; an
+ * internationalized name is requested by its ASCII (punycode) form.
  *
  * <p>HTTPS only, through the system server's network stack with Windows' proxy settings
  * and trusted roots (docs/network.md); no redirect is followed; the body is bounded in
- * size and the whole request in time. Every doubt is a failure, never a verification.
+ * size and the whole request, from name resolution to the last byte, in time by a watchdog
+ * that disconnects. Unlike Android's verifier, which runs on Google's servers, this one runs
+ * on the user's PC: it refuses hosts whose addresses are not public internet addresses
+ * (loopback, private, link-local, unique-local and similar), checking the address it
+ * actually connects to, so an installed app cannot make the system server probe the
+ * user's network. Every doubt is a failure, never a verification.
  */
 final class AppLinkVerifier implements DomainVerifications.Verifier {
     static final String RELATION = "delegate_permission/common.handle_all_urls";
@@ -40,20 +67,103 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
         HttpURLConnection open(URL url) throws IOException;
     }
 
+    /** Resolves a host name to its addresses. */
+    interface Resolver {
+        InetAddress[] resolve(String host) throws IOException;
+    }
+
+    /** Which addresses a statement list may be fetched from. */
+    interface AddressPolicy {
+        boolean allowed(InetAddress address);
+    }
+
     /** The host could not be reached or did not answer in time: retry later. */
     static final class Unreachable extends IOException {
         Unreachable(String message, Throwable cause) { super(message, cause); }
     }
 
+    /** The host's address is not one the system server may contact. */
+    static final class NonPublic extends IOException {
+        NonPublic(String message) { super(message); }
+    }
+
+    private static final class TooLarge extends IOException {
+        TooLarge() { super("too large"); }
+    }
+
+    private static ScheduledExecutorService sWatchdog;
+    private static ExecutorService sResolvers;
+
+    private static synchronized ScheduledExecutorService watchdog() {
+        if (sWatchdog == null) {
+            ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, runnable -> {
+                Thread thread = new Thread(runnable, "gesher-app-links-deadline");
+                thread.setDaemon(true);
+                return thread;
+            });
+            executor.setRemoveOnCancelPolicy(true);
+            sWatchdog = executor;
+        }
+        return sWatchdog;
+    }
+
+    private static synchronized ExecutorService resolvers() {
+        if (sResolvers == null) {
+            sResolvers = Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(runnable, "gesher-app-links-dns");
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+        return sResolvers;
+    }
+
     private final Connector mConnector;
+    private final Resolver mResolver;
+    private final AddressPolicy mPolicy;
+    private final long mTotalMs;
+    private final int mConnectMs, mReadMs;
 
     AppLinkVerifier() {
-        this(url -> (HttpURLConnection) url.openConnection());
+        this(url -> (HttpURLConnection) url.openConnection(), InetAddress::getAllByName,
+                AppLinkVerifier::isPublic, TOTAL_TIMEOUT_MS);
     }
 
     /** For tests only, which serve statement lists from a local HTTPS server. */
-    AppLinkVerifier(Connector connector) {
+    AppLinkVerifier(Connector connector, Resolver resolver, AddressPolicy policy, long totalMs) {
         mConnector = java.util.Objects.requireNonNull(connector);
+        mResolver = java.util.Objects.requireNonNull(resolver);
+        mPolicy = java.util.Objects.requireNonNull(policy);
+        mTotalMs = totalMs;
+        mConnectMs = (int) Math.min(CONNECT_TIMEOUT_MS, totalMs);
+        mReadMs = (int) Math.min(READ_TIMEOUT_MS, totalMs);
+    }
+
+    /** A public internet address: not loopback, private, link-local, unique-local or reserved. */
+    static boolean isPublic(InetAddress address) {
+        if (address == null || address.isAnyLocalAddress() || address.isLoopbackAddress()
+                || address.isLinkLocalAddress() || address.isSiteLocalAddress()
+                || address.isMulticastAddress()) {
+            return false;
+        }
+        byte[] b = address.getAddress();
+        if (address instanceof Inet4Address) {
+            int first = b[0] & 0xff, second = b[1] & 0xff;
+            return first != 0                                     // "this network"
+                    && !(first == 100 && (second & 0xc0) == 64)   // 100.64/10 shared (CGNAT)
+                    && !(first == 192 && second == 0 && (b[2] & 0xff) == 0) // 192.0.0/24
+                    && !(first == 198 && (second & 0xfe) == 18)   // 198.18/15 benchmarking
+                    && first < 240;                               // 240/4 reserved, broadcast
+        }
+        if (address instanceof Inet6Address) {
+            int first = b[0] & 0xff;
+            if ((first & 0xfe) == 0xfc) return false; // fc00::/7 unique local
+            if (first == 0x20 && (b[1] & 0xff) == 0x01 && (b[2] & 0xff) == 0x0d && (b[3] & 0xff) == 0xb8) {
+                return false; // 2001:db8::/32 documentation
+            }
+            return true;
+        }
+        return false;
     }
 
     /** A DNS host name of at least two labels (no IP literal, port, user or path). */
@@ -76,15 +186,35 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
         return !numeric;
     }
 
+    /**
+     * The name to request for a declared domain: the wildcard's root, without one trailing
+     * dot, in ASCII (IDNA punycode) and lower case; null when it is not a DNS host name.
+     */
+    static String requestHost(String domain) {
+        if (domain == null) return null;
+        String host = domain.startsWith("*.") ? domain.substring(2) : domain;
+        if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+        try {
+            host = IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES);
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+        host = host.toLowerCase(Locale.ROOT);
+        return validHost(host) ? host : null;
+    }
+
     @Override
     public int verify(String domain, String packageName, List<String> signers) {
-        String host = domain != null && domain.startsWith("*.") ? domain.substring(2) : domain;
-        if (!validHost(host) || packageName == null || signers == null || signers.isEmpty()) {
-            return DomainVerifications.STATE_INVALID_RESPONSE;
+        String host = requestHost(domain);
+        if (host == null || packageName == null || signers == null || signers.isEmpty()) {
+            return DomainVerifications.STATE_NOT_REQUESTED;
         }
         String statements;
         try {
-            statements = fetch(host.toLowerCase(Locale.ROOT));
+            statements = fetch(host);
+        } catch (NonPublic refused) {
+            System.err.println("gesher app-links: " + host + " refused: " + refused.getMessage());
+            return DomainVerifications.STATE_NON_PUBLIC_ADDRESS;
         } catch (Unreachable unreachable) {
             System.err.println("gesher app-links: " + host + " unreachable: " + unreachable.getMessage());
             return DomainVerifications.STATE_UNREACHABLE;
@@ -99,7 +229,8 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
 
     /**
      * Whether the statement list grants {@link #RELATION} to the package and all of
-     * {@code signers}; null when it is not a statement list.
+     * {@code signers}; null when it is not a statement list. {@code include} statements
+     * are not followed (docs/app-links.md).
      */
     static Boolean grants(String statements, String packageName, List<String> signers) {
         List<Object> list;
@@ -136,25 +267,150 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
         return status == 408 || status == 429 || status >= 500;
     }
 
+    private static long remaining(long deadline) {
+        return Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+    }
+
+    private InetAddress[] resolve(String host, long deadline) throws IOException {
+        Future<InetAddress[]> lookup = resolvers().submit(() -> mResolver.resolve(host));
+        try {
+            InetAddress[] addresses = lookup.get(remaining(deadline), TimeUnit.MILLISECONDS);
+            if (addresses == null || addresses.length == 0) throw new Unreachable("no address", null);
+            return addresses;
+        } catch (TimeoutException late) {
+            lookup.cancel(true);
+            throw new Unreachable("name resolution deadline", late);
+        } catch (ExecutionException failure) {
+            throw new Unreachable("name resolution: " + failure.getCause(), failure.getCause());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new Unreachable("interrupted", interrupted);
+        }
+    }
+
+    /** The addresses of the HTTP proxies the platform selects for {@code uri}. */
+    private static Set<InetAddress> proxies(URI uri) {
+        Set<InetAddress> result = new HashSet<>();
+        try {
+            ProxySelector selector = ProxySelector.getDefault();
+            if (selector == null) return result;
+            for (Proxy proxy : selector.select(uri)) {
+                if (proxy.type() == Proxy.Type.DIRECT || !(proxy.address() instanceof InetSocketAddress)) continue;
+                InetSocketAddress address = (InetSocketAddress) proxy.address();
+                if (address.getAddress() != null) {
+                    result.add(address.getAddress());
+                } else {
+                    for (InetAddress resolved : InetAddress.getAllByName(address.getHostString())) result.add(resolved);
+                }
+            }
+        } catch (IOException | RuntimeException unknown) {
+            // Without a known proxy, only a public direct address is accepted.
+        }
+        return result;
+    }
+
+    /**
+     * Checks the address each TLS connection actually reaches before the handshake: a
+     * public address, or the platform's configured proxy (which resolves the name itself).
+     * This also defeats a name that resolves differently at connection time.
+     */
+    private static final class Guard extends SSLSocketFactory {
+        private final SSLSocketFactory mDelegate;
+        private final AddressPolicy mPolicy;
+        private final Set<InetAddress> mProxies;
+
+        Guard(SSLSocketFactory delegate, AddressPolicy policy, Set<InetAddress> proxies) {
+            mDelegate = delegate;
+            mPolicy = policy;
+            mProxies = proxies;
+        }
+
+        private Socket check(Socket socket) throws IOException {
+            InetAddress address = socket.getInetAddress();
+            if (address == null || !(mPolicy.allowed(address) || mProxies.contains(address))) {
+                socket.close();
+                throw new NonPublic("connected to " + address);
+            }
+            return socket;
+        }
+
+        @Override public String[] getDefaultCipherSuites() { return mDelegate.getDefaultCipherSuites(); }
+        @Override public String[] getSupportedCipherSuites() { return mDelegate.getSupportedCipherSuites(); }
+
+        @Override public Socket createSocket() throws IOException {
+            // An unconnected TLS socket would connect where it cannot be checked; HTTP
+            // clients then connect a plain socket and layer TLS over it, which is checked.
+            // (SocketFactory's own "not implemented" form, which HTTP clients recognize.)
+            SocketException unsupported = new SocketException("Unconnected sockets not implemented");
+            unsupported.initCause(new UnsupportedOperationException());
+            throw unsupported;
+        }
+
+        @Override public Socket createSocket(Socket socket, String host, int port, boolean autoClose)
+                throws IOException {
+            InetAddress address = socket.getInetAddress();
+            if (address == null || !(mPolicy.allowed(address) || mProxies.contains(address))) {
+                if (autoClose) socket.close();
+                throw new NonPublic("connected to " + address);
+            }
+            return mDelegate.createSocket(socket, host, port, autoClose);
+        }
+
+        @Override public Socket createSocket(String host, int port) throws IOException {
+            return check(mDelegate.createSocket(host, port));
+        }
+
+        @Override public Socket createSocket(String host, int port, InetAddress local, int localPort)
+                throws IOException {
+            return check(mDelegate.createSocket(host, port, local, localPort));
+        }
+
+        @Override public Socket createSocket(InetAddress host, int port) throws IOException {
+            return check(mDelegate.createSocket(host, port));
+        }
+
+        @Override public Socket createSocket(InetAddress address, int port, InetAddress local, int localPort)
+                throws IOException {
+            return check(mDelegate.createSocket(address, port, local, localPort));
+        }
+    }
+
+    private static NonPublic nonPublic(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof NonPublic) return (NonPublic) cause;
+        }
+        return null;
+    }
+
     /** The body of the host's statement list; Unreachable for failures worth retrying. */
     String fetch(String host) throws IOException {
         if (!validHost(host)) throw new IOException("not a host name");
-        long deadline = System.nanoTime() + TOTAL_TIMEOUT_MS * 1_000_000L;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(mTotalMs);
+        URI uri = URI.create("https://" + host + "/.well-known/assetlinks.json");
+        // Refuse a name that only has non-public addresses before connecting at all.
+        boolean anyAllowed = false;
+        for (InetAddress address : resolve(host, deadline)) anyAllowed |= mPolicy.allowed(address);
+        Set<InetAddress> proxies = proxies(uri);
+        if (!anyAllowed && proxies.isEmpty()) throw new NonPublic(host + " has no public address");
         // The host is a validated name, so the URL can only be this host's well-known file.
-        URL url = URI.create("https://" + host + "/.well-known/assetlinks.json").toURL();
         HttpURLConnection connection;
         try {
-            connection = mConnector.open(url);
+            connection = mConnector.open(uri.toURL());
         } catch (IOException failure) {
             throw new Unreachable("open: " + failure, failure);
         }
+        AtomicBoolean expired = new AtomicBoolean();
+        ScheduledFuture<?> watchdog = watchdog().schedule(() -> {
+            expired.set(true);
+            connection.disconnect();
+        }, remaining(deadline), TimeUnit.MILLISECONDS);
         try {
-            if (!(connection instanceof javax.net.ssl.HttpsURLConnection)) {
-                throw new IOException("not an HTTPS connection");
-            }
+            if (!(connection instanceof HttpsURLConnection)) throw new IOException("not an HTTPS connection");
+            HttpsURLConnection https = (HttpsURLConnection) connection;
+            https.setSSLSocketFactory(new Guard(https.getSSLSocketFactory(), mPolicy, proxies));
             connection.setInstanceFollowRedirects(false);
-            connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            connection.setReadTimeout(READ_TIMEOUT_MS);
+            connection.setConnectTimeout(mConnectMs);
+            connection.setReadTimeout(mReadMs);
             connection.setUseCaches(false);
             connection.setRequestMethod("GET");
             connection.setRequestProperty("Accept", "application/json");
@@ -162,7 +418,9 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
             try {
                 status = connection.getResponseCode();
             } catch (IOException failure) {
-                throw new Unreachable("request: " + failure, failure);
+                NonPublic refused = nonPublic(failure);
+                if (refused != null) throw refused;
+                throw new Unreachable(expired.get() ? "deadline" : "request: " + failure, failure);
             }
             if (status != HttpURLConnection.HTTP_OK) {
                 if (transientStatus(status)) throw new Unreachable("HTTP " + status, null);
@@ -181,14 +439,16 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
                 while ((count = in.read(buffer)) > 0) {
                     if (body.size() + count > MAX_BYTES) throw new TooLarge();
                     body.write(buffer, 0, count);
-                    if (System.nanoTime() - deadline > 0) throw new Unreachable("deadline", null);
+                    if (expired.get()) throw new Unreachable("deadline", null);
                 }
             } catch (Unreachable | TooLarge failure) {
                 throw failure;
             } catch (IOException failure) {
-                throw new Unreachable("read: " + failure, failure);
+                throw new Unreachable(expired.get() ? "deadline" : "read: " + failure, failure);
             }
-            if (System.nanoTime() - deadline > 0) throw new Unreachable("deadline", null);
+            if (expired.get()) throw new Unreachable("deadline", null);
+            // No byte order mark: RFC 8259 forbids sending one and Android's verifier is
+            // not documented to accept one (docs/app-links.md).
             try {
                 return StandardCharsets.UTF_8.newDecoder()
                         .onMalformedInput(CodingErrorAction.REPORT)
@@ -197,12 +457,15 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
             } catch (CharacterCodingException malformed) {
                 throw new IOException("not UTF-8");
             }
+        } catch (IOException failure) {
+            if (failure instanceof NonPublic || failure instanceof Unreachable || failure instanceof TooLarge) {
+                throw failure;
+            }
+            if (expired.get()) throw new Unreachable("deadline", failure);
+            throw failure;
         } finally {
+            watchdog.cancel(false);
             connection.disconnect();
         }
-    }
-
-    private static final class TooLarge extends IOException {
-        TooLarge() { super("too large"); }
     }
 }

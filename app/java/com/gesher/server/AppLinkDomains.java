@@ -106,13 +106,26 @@ public final class AppLinkDomains {
             auto = needsVerification(activities) ? collectWebOnly(activities) : Set.of();
         }
         List<String> signers = new ArrayList<>();
+        List<String> lineage = new ArrayList<>();
         if (!web.isEmpty()) {
             Signature[] signatures = pkg.verifiedSignatures();
             if (signatures != null) {
                 for (Signature signature : signatures) signers.add(fingerprint(signature.toByteArray()));
+                // The verified proof-of-rotation lineage (APK Signature Scheme v3), which
+                // ApkPackage.updateContinuityFrom accepts as the same publisher.
+                Signature[] past;
+                try {
+                    past = pkg.verifiedSigningDetails().getPastSigningCertificates();
+                } catch (SecurityException invalidLineage) {
+                    past = null; // no continuity can be claimed from it
+                }
+                if (past != null) {
+                    for (Signature signature : past) lineage.add(fingerprint(signature.toByteArray()));
+                }
             }
         }
-        return new DomainVerifications.Declared(pkg, pkg.parsed.getLongVersionCode(), web, auto, signers);
+        return new DomainVerifications.Declared(pkg, pkg.parsed.getLongVersionCode(), web, auto,
+                signers, lineage);
     }
 
     private static Set<String> collectWebOnly(List<ParsedActivity> activities) {
@@ -150,9 +163,12 @@ public final class AppLinkDomains {
      * Narrows the activities an implicit web intent resolves to. For a domain verification
      * intent (an http/https VIEW link started or resolved as a default action), only the
      * packages with the highest approval for the host remain; with none approved, the
-     * browsers (filters that handle every web URI, among them the Windows default browser)
-     * do, and if there is no browser either, every candidate. Other intents are unchanged.
-     * Every browser is kept: Gesher has no default-browser role to choose one by.
+     * default browser does: the PC's own default browser ({@link BrowserPackageSupport}),
+     * unless a browser APK's filter has a higher priority, in which case every browser
+     * remains for the user to choose from (AOSP's default-browser rule). With no browser,
+     * every candidate remains. Other intents are unchanged. More than one remaining
+     * candidate is a choice for the user (ActivityTaskManagerService shows the chooser),
+     * never decided by iteration order.
      */
     static List<ResolveInfo> filter(Intent intent, long flags, List<ResolveInfo> candidates,
             DomainVerifications verifications) {
@@ -178,7 +194,31 @@ public final class AppLinkDomains {
             approved.add(candidate);
         }
         if (!approved.isEmpty()) return approved;
-        return browsers.isEmpty() ? candidates : browsers;
+        if (browsers.isEmpty()) return candidates;
+        // The default browser, if no other browser match has a higher priority.
+        ResolveInfo preferred = null;
+        int maxPriority = Integer.MIN_VALUE;
+        for (ResolveInfo browser : browsers) {
+            maxPriority = Math.max(maxPriority, browser.priority);
+            if (browser.activityInfo != null
+                    && BrowserPackageSupport.isBrowserPackage(browser.activityInfo.packageName)
+                    && (preferred == null || preferred.priority < browser.priority)) {
+                preferred = browser;
+            }
+        }
+        if (preferred != null && preferred.priority >= maxPriority) {
+            List<ResolveInfo> result = new ArrayList<>(1);
+            result.add(preferred);
+            return result;
+        }
+        return browsers;
+    }
+
+    /** Whether a start of {@code intent} is an App Links resolution (implicit, web, default). */
+    static boolean resolvesAsAppLink(Intent intent) {
+        return intent != null && intent.getComponent() == null && intent.getPackage() == null
+                && intent.getSelector() == null && isDomainVerificationIntent(intent,
+                        PackageManager.MATCH_DEFAULT_ONLY);
     }
 
     /** The production package boundary over the package manager's published records. */

@@ -42,7 +42,8 @@ import sun.misc.Unsafe;
  */
 public final class AppLinksResolutionFixture {
     private static final String VERIFIED = "fixture.links.verified", UNVERIFIED = "fixture.links.unverified",
-            BROWSER = "fixture.links.browser", HOST = "links.example", OTHER_HOST = "other.example";
+            BROWSER = "fixture.links.browser", HOST = "links.example", OTHER_HOST = "other.example",
+            WINDOWS = BrowserPackageSupport.PACKAGE;
     private static int checks;
     private static Unsafe unsafe;
 
@@ -137,7 +138,10 @@ public final class AppLinksResolutionFixture {
 
     private static final class Tasks implements DomainVerifications.Scheduler {
         final List<Runnable> tasks = new ArrayList<>();
-        @Override public void schedule(Runnable task, long delaySeconds) { tasks.add(task); }
+        @Override public DomainVerifications.Cancellable schedule(Runnable task, long delaySeconds) {
+            tasks.add(task);
+            return () -> tasks.remove(task);
+        }
         void run() { while (!tasks.isEmpty()) tasks.remove(0).run(); }
     }
 
@@ -173,15 +177,15 @@ public final class AppLinksResolutionFixture {
 
         // Without any engine or approval, a link goes to the browsers, never to an
         // unverified app; package-restricted and non-default queries are unchanged.
-        check(BROWSER.equals(resolved(pm, link(HOST))), "unapproved link resolves to the browser: " + resolved(pm, link(HOST)));
+        check(WINDOWS.equals(resolved(pm, link(HOST))), "unapproved link resolves to the PC's default browser, not an installed browser APK: " + resolved(pm, link(HOST)));
         check(queried(pm, link(HOST), PackageManager.MATCH_DEFAULT_ONLY)
-                        .equals(List.of(BROWSER, BrowserPackageSupport.PACKAGE)),
+                        .equals(List.of(BrowserPackageSupport.PACKAGE)),
                 "default-only query lists only browsers: " + queried(pm, link(HOST), PackageManager.MATCH_DEFAULT_ONLY));
         check(queried(pm, link(HOST), 0).containsAll(List.of(UNVERIFIED, VERIFIED, BROWSER)),
                 "a query without MATCH_DEFAULT_ONLY lists every handler");
         check(UNVERIFIED.equals(resolved(pm, link(HOST).setPackage(UNVERIFIED))), "explicit package resolves");
         Intent browsable = link(HOST).addCategory(Intent.CATEGORY_BROWSABLE);
-        check(queried(pm, browsable, PackageManager.MATCH_DEFAULT_ONLY).equals(List.of(BROWSER, BrowserPackageSupport.PACKAGE)),
+        check(queried(pm, browsable, PackageManager.MATCH_DEFAULT_ONLY).equals(List.of(BrowserPackageSupport.PACKAGE)),
                 "a BROWSABLE default link is a domain verification intent");
         check(queried(pm, browsable, 0).contains(UNVERIFIED), "a BROWSABLE link without MATCH_DEFAULT_ONLY is not");
 
@@ -196,14 +200,14 @@ public final class AppLinksResolutionFixture {
         }, file, tasks);
         field(PackageManagerService.class, pm, "mDomainVerifications", engine);
         engine.start();
-        check(BROWSER.equals(resolved(pm, link(HOST))), "nothing approved before verification runs");
+        check(WINDOWS.equals(resolved(pm, link(HOST))), "nothing approved before verification runs");
         tasks.run();
         check(requests.equals(List.of(VERIFIED + " " + HOST + " " + declared.signers)),
                 "only the autoVerify package was verified: " + requests);
         check(VERIFIED.equals(resolved(pm, link(HOST))), "verified link resolves to its app");
         check(queried(pm, link(HOST), PackageManager.MATCH_DEFAULT_ONLY).equals(List.of(VERIFIED)),
                 "only the verified handler is offered");
-        check(BROWSER.equals(resolved(pm, link(OTHER_HOST))), "another host still opens in the browser");
+        check(WINDOWS.equals(resolved(pm, link(OTHER_HOST))), "another host still opens in the browser");
 
         DomainVerificationManager manager = manager(service(pm, binder));
         DomainVerificationInfo info = manager.getDomainVerificationInfo(VERIFIED);
@@ -223,7 +227,7 @@ public final class AppLinksResolutionFixture {
 
         // The user's choices.
         manager.setDomainVerificationLinkHandlingAllowed(VERIFIED, false);
-        check(BROWSER.equals(resolved(pm, link(HOST))), "link handling off sends links to the browser");
+        check(WINDOWS.equals(resolved(pm, link(HOST))), "link handling off sends links to the browser");
         manager.setDomainVerificationLinkHandlingAllowed(VERIFIED, true);
         check(VERIFIED.equals(resolved(pm, link(HOST))), "link handling on again");
         UUID unverifiedId = manager.getDomainVerificationUserState(UNVERIFIED).getIdentifier();
@@ -236,7 +240,7 @@ public final class AppLinksResolutionFixture {
         check(UNVERIFIED.equals(resolved(pm, link(OTHER_HOST))), "selected domain resolves to the selected app");
         check(manager.getOwnersForDomain(OTHER_HOST).first().isOverrideable(), "selected owner is overrideable");
         check(manager.setDomainVerificationUserSelection(unverifiedId, Set.of(OTHER_HOST), false)
-                == DomainVerificationManager.STATUS_OK && BROWSER.equals(resolved(pm, link(OTHER_HOST))),
+                == DomainVerificationManager.STATUS_OK && WINDOWS.equals(resolved(pm, link(OTHER_HOST))),
                 "deselected domain returns to the browser");
 
         // A signer change: the replaced record is never approved, and the new signer is
@@ -245,11 +249,11 @@ public final class AppLinksResolutionFixture {
         ApkPackage resigned = apk(VERIFIED, 12101, (byte) 9, 2, web(true, HOST));
         installed.put(VERIFIED, resigned);
         publish(pm, installed);
-        check(BROWSER.equals(resolved(pm, link(HOST))), "replaced package has no approval before reconciliation");
+        check(WINDOWS.equals(resolved(pm, link(HOST))), "replaced package has no approval before reconciliation");
         verdicts.put(HOST, DomainVerifications.STATE_NOT_GRANTED);
         engine.packageChanged(VERIFIED);
         tasks.run();
-        check(BROWSER.equals(resolved(pm, link(HOST))), "new signer without a statement is not verified");
+        check(WINDOWS.equals(resolved(pm, link(HOST))), "new signer without a statement is not verified");
         info = manager.getDomainVerificationInfo(VERIFIED);
         check(info.getHostToStateMap().get(HOST) == DomainVerifications.STATE_NOT_GRANTED, "failure recorded honestly");
         check(!info.getIdentifier().equals(before), "update changes the domain set ID");
@@ -265,8 +269,8 @@ public final class AppLinksResolutionFixture {
         // Uninstall revokes.
         installed.remove(VERIFIED);
         publish(pm, installed);
-        engine.packageRemoved(VERIFIED);
-        check(BROWSER.equals(resolved(pm, link(HOST))), "uninstalled handler is gone");
+        engine.packageRemoved(VERIFIED, updated);
+        check(WINDOWS.equals(resolved(pm, link(HOST))), "uninstalled handler is gone");
         try {
             manager.getDomainVerificationUserState(VERIFIED);
             throw new AssertionError("uninstalled package kept its state");

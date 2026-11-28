@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URL;
@@ -96,7 +97,7 @@ public final class AppLinksContracts {
         String handle = AppLinkVerifier.RELATION;
         byte[] json;
         switch (host) {
-            case "ok.test", "wild.test" -> json = ("[" + statement(handle, PKG, A, B) + "]").getBytes(StandardCharsets.UTF_8);
+            case "ok.test", "wild.test", "xn--bcher-kva.test" -> json = ("[" + statement(handle, PKG, A, B) + "]").getBytes(StandardCharsets.UTF_8);
             case "split.test" -> json = ("[" + statement(handle, PKG, A) + "," + statement(handle, PKG, B) + "]")
                     .getBytes(StandardCharsets.UTF_8);
             case "only-a.test" -> json = ("[" + statement(handle, PKG, A) + "]").getBytes(StandardCharsets.UTF_8);
@@ -131,6 +132,7 @@ public final class AppLinksContracts {
                 return;
             }
             case "malformed.test" -> json = "[{".getBytes(StandardCharsets.UTF_8);
+            case "bom.test" -> json = ("\uFEFF[" + statement(handle, PKG, A, B) + "]").getBytes(StandardCharsets.UTF_8);
             case "slow.test" -> {
                 try { Thread.sleep(AppLinkVerifier.READ_TIMEOUT_MS + 2000L); }
                 catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
@@ -147,6 +149,55 @@ public final class AppLinksContracts {
     private static int hits(String host) {
         AtomicInteger count = HITS.get(host);
         return count == null ? 0 : count.get();
+    }
+
+    private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
+
+    private static AppLinkVerifier.Connector toServer(int port, SSLContext tls, List<String> requested) {
+        return url -> {
+            requested.add(url.toString());
+            HttpsURLConnection connection = (HttpsURLConnection) new URL("https", "127.0.0.1", port,
+                    "/" + url.getHost() + url.getPath()).openConnection();
+            connection.setSSLSocketFactory(tls.getSocketFactory());
+            return connection;
+        };
+    }
+
+    /** A TLS server that sends a status line and then one header byte every 300 ms, forever. */
+    private static ServerSocket dripping(SSLContext tls) throws IOException {
+        javax.net.ssl.SSLServerSocket socket = (javax.net.ssl.SSLServerSocket)
+                tls.getServerSocketFactory().createServerSocket(0, 8, LOOPBACK);
+        Thread acceptor = new Thread(() -> {
+            while (!socket.isClosed()) {
+                try {
+                    java.net.Socket client = socket.accept();
+                    Thread drip = new Thread(() -> {
+                        try (client) {
+                            InputStream in = client.getInputStream();
+                            byte[] request = new byte[4096];
+                            in.read(request);
+                            OutputStream out = client.getOutputStream();
+                            out.write("HTTP/1.1 200 OK\r\nX-Drip: ".getBytes(StandardCharsets.US_ASCII));
+                            out.flush();
+                            for (int i = 0; i < 400; i++) {
+                                Thread.sleep(300);
+                                out.write('a');
+                                out.flush();
+                            }
+                        } catch (Exception closed) {
+                            // The verifier's watchdog disconnected.
+                        }
+                    }, "drip-fixture");
+                    drip.setDaemon(true);
+                    drip.start();
+                } catch (IOException closed) {
+                    return;
+                }
+            }
+        }, "drip-acceptor");
+        acceptor.setDaemon(true);
+        acceptor.start();
+        return socket;
     }
 
     private static void verifier(File keystore, char[] password) throws Exception {
@@ -169,13 +220,10 @@ public final class AppLinksContracts {
         server.start();
         int port = server.getAddress().getPort();
         List<String> requested = new ArrayList<>();
-        AppLinkVerifier verifier = new AppLinkVerifier(url -> {
-            requested.add(url.toString());
-            HttpsURLConnection connection = (HttpsURLConnection) new URL("https", "127.0.0.1", port,
-                    "/" + url.getHost() + url.getPath()).openConnection();
-            connection.setSSLSocketFactory(tls.getSocketFactory());
-            return connection;
-        });
+        // The fixture server is on loopback: only this test's address policy admits it.
+        AppLinkVerifier.Resolver local = host -> new InetAddress[]{LOOPBACK};
+        AppLinkVerifier verifier = new AppLinkVerifier(toServer(port, tls, requested), local,
+                address -> address.isLoopbackAddress(), AppLinkVerifier.TOTAL_TIMEOUT_MS);
         try {
             List<String> both = List.of(A, B);
             equal(DomainVerifications.STATE_SUCCESS, verifier.verify("ok.test", PKG, both), "granted package and signers");
@@ -197,22 +245,81 @@ public final class AppLinksContracts {
             equal(DomainVerifications.STATE_INVALID_RESPONSE, verifier.verify("html.test", PKG, both), "non-JSON content type");
             equal(DomainVerifications.STATE_INVALID_RESPONSE, verifier.verify("big.test", PKG, both), "oversized statement list");
             equal(DomainVerifications.STATE_INVALID_RESPONSE, verifier.verify("malformed.test", PKG, both), "malformed JSON");
+            equal(DomainVerifications.STATE_INVALID_RESPONSE, verifier.verify("bom.test", PKG, both),
+                    "a byte order mark is not accepted (docs/app-links.md)");
             int wildHits = hits("wild.test");
             equal(DomainVerifications.STATE_SUCCESS, verifier.verify("*.wild.test", PKG, both), "wildcard verified on its root");
             equal(wildHits + 1, hits("wild.test"), "wildcard fetched the root's statement list");
+            equal(DomainVerifications.STATE_SUCCESS, verifier.verify("ok.test.", PKG, both), "one trailing dot is the same name");
+            equal(DomainVerifications.STATE_SUCCESS, verifier.verify("bücher.test", PKG, both),
+                    "an internationalized name is requested in punycode");
+            check(requested.get(requested.size() - 1).equals("https://xn--bcher-kva.test/.well-known/assetlinks.json"),
+                    "punycode request URL: " + requested.get(requested.size() - 1));
             long started = System.nanoTime();
             equal(DomainVerifications.STATE_UNREACHABLE, verifier.verify("slow.test", PKG, both), "read timeout is retried");
             check((System.nanoTime() - started) / 1_000_000L < AppLinkVerifier.READ_TIMEOUT_MS + 5000L, "read timeout bounded");
             int before = requested.size();
-            for (String invalid : List.of("127.0.0.1", "localhost", "a..test", "-a.test", "a.test.", "a_b.test",
-                    "user@ok.test", "ok.test:8443", "ok.test/path", "")) {
-                equal(DomainVerifications.STATE_INVALID_RESPONSE, verifier.verify(invalid, PKG, both), "invalid host " + invalid);
+            for (String invalid : List.of("127.0.0.1", "localhost", "a..test", "-a.test", "a.test..", "a_b.test",
+                    "user@ok.test", "ok.test:8443", "ok.test/path", "", "[::1]")) {
+                equal(DomainVerifications.STATE_NOT_REQUESTED, verifier.verify(invalid, PKG, both), "invalid host " + invalid);
             }
-            equal(DomainVerifications.STATE_INVALID_RESPONSE, verifier.verify("ok.test", PKG, List.of()), "no signer");
-            equal(before, requested.size(), "invalid input made no request");
+            equal(DomainVerifications.STATE_NOT_REQUESTED, verifier.verify("ok.test", PKG, List.of()), "no signer");
+            equal(before, requested.size(), "nothing was requested for them");
+
+            // Production address policy: a name of the user's own network is refused before
+            // connecting, and so is a connection that reaches one (DNS rebinding).
+            int hitsBefore = hits("ok.test");
+            AppLinkVerifier production = new AppLinkVerifier(toServer(port, tls, requested), local,
+                    AppLinkVerifier::isPublic, AppLinkVerifier.TOTAL_TIMEOUT_MS);
+            int requestsBefore = requested.size();
+            equal(DomainVerifications.STATE_NON_PUBLIC_ADDRESS, production.verify("ok.test", PKG, both),
+                    "loopback-only name refused");
+            equal(requestsBefore, requested.size(), "no connection was opened for it");
+            AppLinkVerifier rebinding = new AppLinkVerifier(toServer(port, tls, requested),
+                    host -> new InetAddress[]{InetAddress.getByAddress(host, new byte[]{93, (byte) 184, (byte) 215, 14})},
+                    AppLinkVerifier::isPublic, AppLinkVerifier.TOTAL_TIMEOUT_MS);
+            equal(DomainVerifications.STATE_NON_PUBLIC_ADDRESS, rebinding.verify("ok.test", PKG, both),
+                    "a connection that reaches loopback is refused before TLS");
+            equal(hitsBefore, hits("ok.test"), "the refused connection sent no request");
+            for (String address : List.of("127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1",
+                    "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "fe80::1", "fd00::1", "::")) {
+                check(!AppLinkVerifier.isPublic(InetAddress.getByName(address)), "non-public " + address);
+            }
+            for (String address : List.of("93.184.215.14", "8.8.8.8", "2606:4700:4700::1111")) {
+                check(AppLinkVerifier.isPublic(InetAddress.getByName(address)), "public " + address);
+            }
         } finally {
             server.stop(0);
         }
+
+        // The whole request is bounded: name resolution and dripped headers alike.
+        try (ServerSocket drip = dripping(tls)) {
+            AppLinkVerifier bounded = new AppLinkVerifier(url -> {
+                HttpsURLConnection connection = (HttpsURLConnection) new URL("https", "127.0.0.1",
+                        drip.getLocalPort(), url.getPath()).openConnection();
+                connection.setSSLSocketFactory(tls.getSocketFactory());
+                return connection;
+            }, local, address -> address.isLoopbackAddress(), 3000);
+            long started = System.nanoTime();
+            equal(DomainVerifications.STATE_UNREACHABLE, bounded.verify("drip.test", PKG, List.of(A)),
+                    "dripped headers hit the total deadline");
+            long elapsed = (System.nanoTime() - started) / 1_000_000L;
+            check(elapsed < 6000, "total deadline enforced by the watchdog: " + elapsed + " ms");
+        }
+        AppLinkVerifier slowName = new AppLinkVerifier(url -> {
+            throw new AssertionError("connected before the name resolved");
+        }, host -> {
+            try { Thread.sleep(20_000); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            return new InetAddress[]{LOOPBACK};
+        }, address -> true, 2000);
+        long started = System.nanoTime();
+        equal(DomainVerifications.STATE_UNREACHABLE, slowName.verify("dns.test", PKG, List.of(A)), "name resolution deadline");
+        check((System.nanoTime() - started) / 1_000_000L < 5000, "name resolution bounded");
+        AppLinkVerifier unknownName = new AppLinkVerifier(url -> {
+            throw new AssertionError("connected without an address");
+        }, host -> { throw new java.net.UnknownHostException(host); }, address -> true, 2000);
+        equal(DomainVerifications.STATE_UNREACHABLE, unknownName.verify("nx.test", PKG, List.of(A)), "unknown name is retried");
+
         int closed;
         try (ServerSocket socket = new ServerSocket(0)) { closed = socket.getLocalPort(); }
         AppLinkVerifier refused = new AppLinkVerifier(url -> {
@@ -220,14 +327,15 @@ public final class AppLinksContracts {
                     url.getPath()).openConnection();
             connection.setSSLSocketFactory(tls.getSocketFactory());
             return connection;
-        });
+        }, local, address -> address.isLoopbackAddress(), AppLinkVerifier.TOTAL_TIMEOUT_MS);
         equal(DomainVerifications.STATE_UNREACHABLE, refused.verify("ok.test", PKG, List.of(A)), "connection refused is retried");
         AppLinkVerifier plain = new AppLinkVerifier(url ->
-                (HttpURLConnection) new URL("http", "127.0.0.1", closed, url.getPath()).openConnection());
+                (HttpURLConnection) new URL("http", "127.0.0.1", closed, url.getPath()).openConnection(),
+                local, address -> true, AppLinkVerifier.TOTAL_TIMEOUT_MS);
         equal(DomainVerifications.STATE_INVALID_RESPONSE, plain.verify("ok.test", PKG, List.of(A)), "cleartext is never used");
         AppLinkVerifier untrusted = new AppLinkVerifier(url -> {
             throw new IOException("no route");
-        });
+        }, local, address -> true, AppLinkVerifier.TOTAL_TIMEOUT_MS);
         equal(DomainVerifications.STATE_UNREACHABLE, untrusted.verify("ok.test", PKG, List.of(A)), "connector failure is retried");
     }
 
@@ -237,8 +345,16 @@ public final class AppLinksContracts {
         final Map<String, DomainVerifications.Declared> installed = new LinkedHashMap<>();
         int declares;
 
-        void install(String name, long version, Set<String> web, Set<String> auto, String... signers) {
-            installed.put(name, new DomainVerifications.Declared(new Object(), version, web, auto, List.of(signers)));
+        Object install(String name, long version, Set<String> web, Set<String> auto, String... signers) {
+            return install(name, version, web, auto, List.of(), signers);
+        }
+
+        Object install(String name, long version, Set<String> web, Set<String> auto, List<String> lineage,
+                String... signers) {
+            DomainVerifications.Declared declared = new DomainVerifications.Declared(new Object(), version, web, auto,
+                    List.of(signers), lineage);
+            installed.put(name, declared);
+            return declared.code;
         }
 
         @Override public Object current(String name) {
@@ -258,7 +374,7 @@ public final class AppLinksContracts {
         final Map<String, Integer> results = new LinkedHashMap<>();
         final List<String> calls = new ArrayList<>();
 
-        @Override public int verify(String domain, String packageName, List<String> signers) {
+        @Override public synchronized int verify(String domain, String packageName, List<String> signers) {
             calls.add(packageName + " " + domain + " " + signers);
             Integer result = results.get(domain);
             if (result == null) throw new IllegalStateException("network failure fixture");
@@ -266,25 +382,57 @@ public final class AppLinksContracts {
         }
     }
 
+    /** Scheduled work runs when the test says; delays are recorded, not waited for. */
     private static final class Tasks implements DomainVerifications.Scheduler {
         final List<Runnable> tasks = new ArrayList<>();
         final List<Long> delays = new ArrayList<>();
 
-        @Override public void schedule(Runnable task, long delaySeconds) {
+        @Override public synchronized DomainVerifications.Cancellable schedule(Runnable task, long delaySeconds) {
             tasks.add(task);
             delays.add(delaySeconds);
+            return () -> {
+                synchronized (this) {
+                    int index = tasks.indexOf(task);
+                    if (index >= 0) {
+                        tasks.remove(index);
+                        delays.remove(index);
+                    }
+                }
+            };
+        }
+
+        synchronized Runnable next() {
+            if (tasks.isEmpty()) return null;
+            delays.remove(0);
+            return tasks.remove(0);
+        }
+
+        /** Runs immediate work only (delay 0), leaving retries waiting. */
+        int runReady() {
+            int count = 0;
+            while (true) {
+                Runnable task;
+                synchronized (this) {
+                    int index = delays.indexOf(0L);
+                    if (index < 0) return count;
+                    delays.remove(index);
+                    task = tasks.remove(index);
+                }
+                task.run();
+                count++;
+            }
         }
 
         int runAll() {
             int count = 0;
-            while (!tasks.isEmpty()) {
-                Runnable task = tasks.remove(0);
-                delays.remove(0);
+            for (Runnable task = next(); task != null && count < 1000; task = next()) {
                 task.run();
                 count++;
             }
             return count;
         }
+
+        synchronized boolean waitingRetry() { return delays.stream().anyMatch(delay -> delay > 0); }
     }
 
     private static void state(File work) throws Exception {
@@ -303,7 +451,7 @@ public final class AppLinksContracts {
         equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "example.com"), "nothing approved before state is loaded");
         dv.start();
         equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "example.com"), "nothing approved before verification");
-        equal(2, tasks.runAll(), "every installed package reconciled in the background");
+        tasks.runAll();
         equal(2, script.calls.size(), "both autoVerify domains verified, nothing for a package without them");
         check(script.calls.contains(PKG + " example.com [" + A + "]"), "verified with the package's signer");
         equal(DomainVerifications.APPROVAL_VERIFIED, dv.approval(PKG, "example.com"), "verified domain approved");
@@ -343,55 +491,81 @@ public final class AppLinksContracts {
         equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "plain.example.net"), "selected domain withdrawn by the user");
         check(!dv.setLinkHandlingAllowed("absent.package", true), "absent package has no preference");
 
-        // Restart: the durable state returns, bound to the reconciled installed record.
+        // Restart: the durable state returns and applies as soon as start() has re-checked
+        // the install record, before any network work.
         script.calls.clear();
         tasks.tasks.clear();
+        tasks.delays.clear();
         DomainVerifications restarted = new DomainVerifications(packages, script, file, tasks);
         restarted.start();
-        equal(DomainVerifications.APPROVAL_NONE, restarted.approval(PKG, "example.com"),
-                "restored state grants nothing before the installed record is reconciled");
-        tasks.runAll();
-        equal(List.of(PKG + " *.example.org [" + A + "]"), script.calls, "a boot retries only unverified domains");
+        equal(List.of(), script.calls, "start re-checks install records without a request");
         snapshot = restarted.snapshot(PKG);
         equal(id, snapshot.id(), "the same installation keeps its domain set ID");
         check(!snapshot.linkHandlingAllowed(), "link handling preference survives a restart");
         check(restarted.setLinkHandlingAllowed(PKG, true), "link handling allowed again");
-        equal(DomainVerifications.APPROVAL_VERIFIED, restarted.approval(PKG, "example.com"), "verification survives a restart");
+        equal(DomainVerifications.APPROVAL_VERIFIED, restarted.approval(PKG, "example.com"),
+                "restored verification applies immediately after start");
         equal(DomainVerifications.APPROVAL_SELECTION, restarted.approval(PKG, "plain.example.net"), "selection survives a restart");
+        tasks.runAll();
+        equal(List.of(PKG + " *.example.org [" + A + "]"), script.calls, "a boot retries only unverified domains");
         dv = restarted;
 
-        // Update by the same signer: no approval until the new record is reconciled; prior
-        // verification stays while the host is unreachable, then a definitive answer wins.
+        // Update by the same signer: no approval until the new record is reconciled, which
+        // packageChanged does at once; prior verification stays while the host is
+        // unreachable, then a definitive answer wins.
         packages.install(PKG, 2, web, auto, A);
         equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "example.com"), "a replaced record borrows nothing");
         script.calls.clear();
         script.results.remove("example.com");
         dv.packageChanged(PKG);
-        tasks.runAll();
-        // The scheduled retry runs immediately in this fixture; stop after the first round.
-        check(script.calls.size() >= 2, "update re-verifies every autoVerify domain");
+        equal(DomainVerifications.APPROVAL_VERIFIED, dv.approval(PKG, "example.com"),
+                "the update is reconciled synchronously, keeping the same signer's verification");
+        tasks.runReady();
+        check(script.calls.size() == 2, "update re-verifies every autoVerify domain: " + script.calls);
+        check(tasks.waitingRetry(), "an unreachable host waits for a retry");
         snapshot = dv.snapshot(PKG);
         check(!id.equals(snapshot.id()), "an update changes the domain set ID");
         id = snapshot.id();
         equal(DomainVerifications.APPROVAL_VERIFIED, dv.approval(PKG, "example.com"),
                 "unreachable host does not revoke the same signer's verification");
         equal(DomainVerifications.APPROVAL_SELECTION, dv.approval(PKG, "plain.example.net"), "selection kept across same-signer update");
+
+        // Another update while that retry waits is not dropped: the retry is withdrawn and
+        // the new record verified now.
         script.results.put("example.com", DomainVerifications.STATE_NOT_GRANTED);
         packages.install(PKG, 3, web, auto, A);
+        script.calls.clear();
         dv.packageChanged(PKG);
-        tasks.runAll();
+        check(!tasks.waitingRetry(), "the old record's waiting retry was withdrawn");
+        tasks.runReady();
+        check(script.calls.contains(PKG + " example.com [" + A + "]"), "the update was verified at once, not after the retry delay");
         equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "example.com"), "statement removed: verification revoked");
         equal(DomainVerifications.STATE_NOT_GRANTED, (int) dv.snapshot(PKG).verification().get("example.com"), "revocation recorded");
 
-        // Signer change: attestations and choices of the previous signer are discarded.
+        // A proof-of-rotation update (the new certificate's lineage contains the old one)
+        // continues the publisher: user choices stay and the domains are verified again.
         script.results.put("example.com", DomainVerifications.STATE_SUCCESS);
         packages.install(PKG, 4, web, auto, A);
         dv.packageChanged(PKG);
         tasks.runAll();
         equal(DomainVerifications.APPROVAL_VERIFIED, dv.approval(PKG, "example.com"), "re-verified after the statement returned");
+        check(dv.setLinkHandlingAllowed(PKG, false), "user turns link handling off");
+        script.calls.clear();
+        packages.install(PKG, 5, web, auto, List.of(A, B), B);
+        dv.packageChanged(PKG);
+        DomainVerifications.Snapshot rotated = dv.snapshot(PKG);
+        check(!rotated.linkHandlingAllowed(), "rotation keeps the user's link-handling choice");
+        equal(DomainVerifications.DOMAIN_STATE_SELECTED, (int) rotated.user().get("plain.example.net"), "rotation keeps selections");
+        equal(DomainVerifications.STATE_SUCCESS, (int) rotated.verification().get("example.com"),
+                "rotation keeps verification until the new signer is checked");
+        tasks.runAll();
+        check(script.calls.contains(PKG + " example.com [" + B + "]"), "rotated signer verified with its own certificate");
+        check(dv.setLinkHandlingAllowed(PKG, true), "link handling on again");
+
+        // A signer change without continuity: attestations and choices are discarded.
         script.results.remove("example.com");
         script.calls.clear();
-        packages.install(PKG, 5, web, auto, C);
+        packages.install(PKG, 6, web, auto, C);
         DomainVerifications.Snapshot changed = dv.snapshot(PKG);
         equal(DomainVerifications.STATE_NO_RESPONSE, (int) changed.verification().get("example.com"),
                 "new signer starts unverified");
@@ -404,34 +578,65 @@ public final class AppLinksContracts {
 
         // Retries are bounded.
         tasks.tasks.clear();
+        tasks.delays.clear();
+        script.calls.clear();
         DomainVerifications bounded = new DomainVerifications(packages, script, new File(work, "bounded"), tasks);
         bounded.start();
-        int rounds = 0;
-        while (!tasks.tasks.isEmpty() && rounds < 50) {
-            Runnable task = tasks.tasks.remove(0);
-            tasks.delays.remove(0);
-            task.run();
-            rounds++;
-        }
-        check(tasks.tasks.isEmpty() && rounds <= 2 + DomainVerifications.RETRY_SECONDS.length, "retries stop after the last delay");
+        tasks.runAll();
+        long attempts = script.calls.stream().filter(call -> call.contains(" example.com ")).count();
+        equal((long) (1 + DomainVerifications.RETRY_SECONDS.length), attempts, "one attempt and one per retry delay");
+        check(tasks.tasks.isEmpty(), "retries stop after the last delay");
 
-        // Uninstall revokes, durably.
+        // Fairness: a package whose hosts never answer cannot hold the others back. Each
+        // round takes one domain per package in turn.
+        FakePackages many = new FakePackages();
+        Set<String> slowHosts = new java.util.TreeSet<>();
+        for (int i = 0; i < 20; i++) slowHosts.add("h" + i + ".slow.example");
+        many.install("com.example.aaa.slow", 1, slowHosts, slowHosts, A);
+        many.install("com.example.zzz.fast", 1, Set.of("fast.example"), Set.of("fast.example"), B);
+        Script order = new Script();
+        order.results.put("fast.example", DomainVerifications.STATE_SUCCESS);
+        Tasks fairTasks = new Tasks();
+        DomainVerifications fair = new DomainVerifications(many, order, new File(work, "fair"), fairTasks);
+        fair.start();
+        fairTasks.runReady();
+        int fastIndex = order.calls.indexOf("com.example.zzz.fast fast.example [" + B + "]");
+        check(fastIndex >= 0 && fastIndex <= 1, "the second package was verified in the first turn: " + fastIndex);
+        equal(DomainVerifications.APPROVAL_VERIFIED, fair.approval("com.example.zzz.fast", "fast.example"),
+                "the fast package is approved");
+
+        // Uninstall revokes, durably; a stale removal never touches a newer installation.
+        Object installedCode = packages.current(PKG);
         packages.installed.remove(PKG);
-        dv.packageRemoved(PKG);
+        dv.packageRemoved(PKG, installedCode);
         equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "example.com"), "uninstalled package has no approval");
         check(dv.snapshot(PKG) == null, "uninstalled package has no state");
         check(!Files.readString(file.toPath()).contains(PKG + " "), "uninstall removed the durable record");
-        packages.install(PKG, 6, web, auto, A);
+        packages.install(PKG, 7, web, auto, A);
         script.results.put("example.com", DomainVerifications.STATE_SUCCESS);
         check(!id.equals(dv.snapshot(PKG).id()), "a reinstall is a new domain set");
         equal(DomainVerifications.STATE_NO_RESPONSE, (int) dv.snapshot(PKG).verification().get("example.com"),
                 "a reinstall starts unverified");
+        dv.verify(PKG);
+        equal(DomainVerifications.APPROVAL_VERIFIED, dv.approval(PKG, "example.com"), "reinstall verified");
+        Object reinstalled = packages.current(PKG);
+        dv.packageRemoved(PKG, new Object());
+        equal(DomainVerifications.APPROVAL_VERIFIED, dv.approval(PKG, "example.com"),
+                "a late removal event for an older installation keeps the current one");
+        // A fast uninstall and reinstall before reconciliation: the old state goes.
+        Object old = reinstalled;
+        packages.install(PKG, 8, web, auto, A);
+        dv.packageRemoved(PKG, old);
+        equal(DomainVerifications.STATE_NO_RESPONSE, (int) dv.snapshot(PKG).verification().get("example.com"),
+                "a fast reinstall does not inherit the removed installation's verification");
 
-        // No verified signer: nothing to ask the network.
+        // No verified signer: nothing to ask the network, recorded as not requested.
         packages.install("com.example.unsigned", 1, Set.of("unsigned.example"), Set.of("unsigned.example"));
         script.calls.clear();
         dv.verify("com.example.unsigned");
         equal(List.of(), script.calls, "no request without a verified signer");
+        equal(DomainVerifications.STATE_NOT_REQUESTED,
+                (int) dv.snapshot("com.example.unsigned").verification().get("unsigned.example"), "not requested state");
         equal(DomainVerifications.APPROVAL_NONE, dv.approval("com.example.unsigned", "unsigned.example"), "unsigned not approved");
 
         // Status written by a verifier must name declared autoVerify domains.
@@ -443,7 +648,6 @@ public final class AppLinksContracts {
         // Corrupt or foreign state grants nothing and is replaced on the next write.
         Files.writeString(file.toPath(), "gesher-domain-verification 1\npackage " + PKG + " not-a-uuid 1 1 -\n");
         DomainVerifications corrupt = new DomainVerifications(packages, script, file, new Tasks());
-        corrupt.start();
         equal(DomainVerifications.APPROVAL_NONE, corrupt.approval(PKG, "example.com"), "corrupt state approves nothing");
         corrupt.verify(PKG);
         equal(DomainVerifications.APPROVAL_VERIFIED, corrupt.approval(PKG, "example.com"), "verification after corrupt state");
