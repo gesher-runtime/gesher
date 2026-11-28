@@ -41,6 +41,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "arm64_perf_kernel.h"
@@ -222,6 +223,26 @@ static void test_atomics(void) {
   check("atomic_compare_exchange_strong",
         atomic_compare_exchange_strong(&g_counter, &expected, 1) && atomic_load(&g_counter) == 1);
 }
+
+// --- positioned vector syscalls through svc ------------------------------------------------
+// The fixture shared with the x86-64 guest: raw preadv/pwritev (69/70), their
+// full 64-bit offset, and libc's errno left alone by a failing svc.
+static long positioned_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  register long x8 __asm__("x8") = nr;
+  register long x0 __asm__("x0") = a0;
+  register long x1 __asm__("x1") = a1;
+  register long x2 __asm__("x2") = a2;
+  register long x3 __asm__("x3") = a3;
+  register long x4 __asm__("x4") = a4;
+  register long x5 __asm__("x5") = a5;
+  __asm__ volatile("svc #0" : "+r"(x0)
+                   : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                   : "memory");
+  return x0;
+}
+#define raw6 positioned_svc6
+#include "positioned_vector_syscall_test.inc"
+#undef raw6
 
 // --- va_list -----------------------------------------------------------------------------
 static int __attribute__((noinline)) fmt3(char* buf, size_t n, const char* fmt, ...) {
@@ -584,6 +605,7 @@ int gesher_selftest(const char* dir) {
   test_atomics();
   test_va_list();
   test_host_pointer();
+  test_positioned_vectors();
   test_written_code();
   test_rewritten_code();
   test_moved_code();
