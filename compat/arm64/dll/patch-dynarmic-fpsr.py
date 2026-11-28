@@ -388,6 +388,34 @@ SYSTEM_MRS_NEW = """    case SystemRegisterEncoding::CNTPCT_EL0:
         // HACK"""
 SYSTEM_REPLACEMENTS = [(SYSTEM_ENUM_OLD, SYSTEM_ENUM_NEW), (SYSTEM_MRS_OLD, SYSTEM_MRS_NEW)]
 
+# A cache invalidation finds the blocks to drop with the interval map's
+# equal_range of the invalidated range. Every block inside the range is
+# equivalent to that key, but libc++'s std::map::equal_range (the DLL is built
+# with llvm-mingw) returns at most one element for a unique-key container
+# (as its lower_bound and upper_bound of such a key do): one translation in
+# the range was dropped and the others kept running. A
+# guest that rewrote more than one function and flushed them as one range
+# (IC IVAU over a JIT buffer, a remapped library) went on running old code.
+RANGES = "src/dynarmic/backend/block_range_information.cpp"
+RANGES_SHA256 = "4adfd42cd46f9baee83712c7dbf232aa82ef2be38103eca9ba5953668fb71cd7"
+RANGES_MARKER = "Gesher: every block in the invalidated range."
+RANGES_OLD = """        auto pair = block_ranges.equal_range(invalidate_interval);
+        for (auto it = pair.first; it != pair.second; ++it) {
+"""
+RANGES_NEW = """        // Gesher: every block in the invalidated range. For a key that several
+        // elements overlap, libc++'s equal_range, lower_bound and upper_bound
+        // of a unique-key map all stop at one of them. A one-address key has
+        // at most one overlapping element, so its lower_bound is the first
+        // block that reaches into the range; the ones after it follow in
+        // address order.
+        const auto range_first = boost::icl::first(invalidate_interval);
+        const auto range_last = boost::icl::last(invalidate_interval);
+        const auto point = boost::icl::discrete_interval<ProgramCounterType>::closed(range_first, range_first);
+        for (auto it = block_ranges.lower_bound(point);
+             it != block_ranges.end() && boost::icl::first(it->first) <= range_last; ++it) {
+"""
+RANGES_REPLACEMENTS = [(RANGES_OLD, RANGES_NEW)]
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -410,6 +438,8 @@ def transform(data, relative=RELATIVE):
         marker, original_sha, replacements = MONITOR_MARKER, MONITOR_SHA256, MONITOR_REPLACEMENTS
     elif relative == SYSTEM:
         marker, original_sha, replacements = SYSTEM_MARKER, SYSTEM_SHA256, SYSTEM_REPLACEMENTS
+    elif relative == RANGES:
+        marker, original_sha, replacements = RANGES_MARKER, RANGES_SHA256, RANGES_REPLACEMENTS
     else:
         raise ValueError("unknown pinned source")
     text = data.decode("utf-8")
@@ -452,7 +482,8 @@ def main():
     for relative, original_sha in [(RELATIVE, ORIGINAL_SHA256), (EMITTER, EMITTER_SHA256),
                                    (DISPATCH, DISPATCH_SHA256), (CODE, CODE_SHA256),
                                    (EMIT, EMIT_SHA256), (MONITOR_H, MONITOR_H_SHA256),
-                                   (MONITOR, MONITOR_SHA256), (SYSTEM, SYSTEM_SHA256)]:
+                                   (MONITOR, MONITOR_SHA256), (SYSTEM, SYSTEM_SHA256),
+                                   (RANGES, RANGES_SHA256)]:
         path = Path(args.source_root) / relative
         data = path.read_bytes()
         patched = transform(data, relative)

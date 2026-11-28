@@ -1233,6 +1233,11 @@ class Env final : public A64::UserCallbacks {
     if (!InGuestCode(a)) return std::nullopt;
     // Before the read: an invalidation of this page from now on reaches the Jit.
     code_[depth_ - 1]->MarkTranslated(static_cast<uintptr_t>(a) & ~uintptr_t{0xFFF});
+    // Again, now that the page is recorded: a mapping call that took the page
+    // out of the regions before this point may have broadcast its range
+    // before the record existed, and would leave this translation behind.
+    // One that removes it after this point finds the record.
+    if (!InGuestCode(a)) return std::nullopt;
     uint32_t v;
     std::memcpy(&v, reinterpret_cast<void*>(a), 4);
     return v;
@@ -3028,7 +3033,10 @@ void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_
   if (!PageRange(to, to_size, &to_first, &to_end)) return;
   // A mapping keeps its protection when it moves: executable there,
   // executable here (one mapping, so its first page speaks for all of it).
-  const bool source_code = has_from && InGuestCode(from_first);
+  // An old size of 0 duplicates a shared mapping: nothing of the source
+  // changes, and its first page still says what the copy is.
+  const bool source_code =
+      from != nullptr && InGuestCode(reinterpret_cast<uintptr_t>(from) & ~uintptr_t{0xFFF});
   bool clean_source = false;
   {
     std::lock_guard<std::mutex> lock(g_clean_exec_mutex);

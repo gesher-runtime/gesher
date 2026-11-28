@@ -122,9 +122,15 @@ DWORD HostProtection(int prot) {
 extern "C" __attribute__((sysv_abi)) void* test_mmap(void* addr, size_t len, int prot, int flags,
                                                      int, int64_t) {
   if ((flags & kMapFixed) != 0) VirtualFree(addr, 0, MEM_RELEASE);
-  void* p = VirtualAlloc(addr, len, MEM_COMMIT | MEM_RESERVE, HostProtection(prot));
+  // The whole allocation is reserved, `len` of it committed: mremap can grow
+  // a shorter mapping in place.
+  void* p = VirtualAlloc(addr, kMapSize, MEM_RESERVE, PAGE_NOACCESS);
   if (p == nullptr && addr != nullptr && (flags & kMapFixed) == 0) {
-    p = VirtualAlloc(nullptr, len, MEM_COMMIT | MEM_RESERVE, HostProtection(prot));
+    p = VirtualAlloc(nullptr, kMapSize, MEM_RESERVE, PAGE_NOACCESS);
+  }
+  if (p != nullptr && VirtualAlloc(p, len, MEM_COMMIT, HostProtection(prot)) == nullptr) {
+    VirtualFree(p, 0, MEM_RELEASE);
+    p = nullptr;
   }
   if (p == nullptr) {
     g_test_errno = 12;  // ENOMEM
@@ -146,13 +152,23 @@ extern "C" __attribute__((sysv_abi)) int test_mprotect(void* addr, size_t len, i
 extern "C" __attribute__((sysv_abi)) void* test_mremap(void* addr, size_t old_size, size_t new_size,
                                                        int flags, void* target) {
   MEMORY_BASIC_INFORMATION info;
-  if ((flags & kMremapMayMove) == 0 || VirtualQuery(addr, &info, sizeof(info)) == 0) {
+  if (VirtualQuery(addr, &info, sizeof(info)) == 0) {
     g_test_errno = 22;
     return reinterpret_cast<void*>(-1);
   }
+  if ((flags & kMremapMayMove) == 0) {  // in place, within the allocation
+    if (new_size > kMapSize || new_size < old_size ||
+        VirtualAlloc(static_cast<uint8_t*>(addr) + old_size, new_size - old_size, MEM_COMMIT,
+                     info.Protect) == nullptr) {
+      g_test_errno = 12;
+      return reinterpret_cast<void*>(-1);
+    }
+    return addr;
+  }
   if ((flags & kMremapFixed) != 0) VirtualFree(target, 0, MEM_RELEASE);
-  void* p = VirtualAlloc((flags & kMremapFixed) != 0 ? target : nullptr, new_size,
-                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  void* p = VirtualAlloc((flags & kMremapFixed) != 0 ? target : nullptr, kMapSize, MEM_RESERVE,
+                         PAGE_NOACCESS);
+  if (p != nullptr) p = VirtualAlloc(p, new_size, MEM_COMMIT, PAGE_READWRITE);
   if (p == nullptr) {
     g_test_errno = 12;
     return reinterpret_cast<void*>(-1);
@@ -641,6 +657,7 @@ int main(int argc, char** argv) {
       returns(reserved, 1);
       Check("code runs before its pages become a reservation", api->call(reserved, nullptr, 0) == 1);
       protect(reserved, 0);
+      Check("pages the guest made PROT_NONE are not guest code", api->is_guest_code(reserved) == 0);
       DWORD old;
       RequireHarness(VirtualProtect(reserved, kMapSize, PAGE_READWRITE, &old) != 0,
                      "the loader maps a segment into the reservation");
@@ -727,6 +744,60 @@ int main(int argc, char** argv) {
             executable && api->call(moved, nullptr, 0) == 5);
       Check("the address a mapping moved from is no longer guest code",
             api->is_guest_code(code) == 0);
+    }
+
+    // 10f2. mprotect without PROT_EXEC makes code data (a call there is
+    //       SIGSEGV on a device); with it again, what is there now runs.
+    {
+      uint32_t* code = map(nullptr, rwx, 0);
+      returns(code, 1);
+      Check("code runs before the guest removes PROT_EXEC", api->call(code, nullptr, 0) == 1);
+      protect(code, rw);
+      Check("pages without PROT_EXEC are not guest code", api->is_guest_code(code) == 0);
+      returns(code, 2);
+      protect(code, 1 | kProtExec);
+      Check("code rewritten while not executable runs once it is again",
+            api->is_guest_code(code) == 1 && api->call(code, nullptr, 0) == 2);
+    }
+
+    // 10f3. An executable mapping grown in place by mremap: the new pages
+    //       are executable too.
+    {
+      constexpr size_t kHalf = kMapSize / 2;
+      uint64_t map_args[6] = {0, kHalf, static_cast<uint64_t>(rwx),
+                              static_cast<uint64_t>(kMapPrivate | kMapAnonymous), ~uint64_t{0}, 0};
+      auto* code = reinterpret_cast<uint32_t*>(api->call(guest_mmap, map_args, 6));
+      RequireHarness(code != reinterpret_cast<uint32_t*>(-1), "guest mmap of half an allocation");
+      returns(code, 3);
+      Check("code runs in the mapping before it grows", api->call(code, nullptr, 0) == 3);
+      uint64_t grow[5] = {reinterpret_cast<uint64_t>(code), kHalf, kMapSize, 0, 0};
+      RequireHarness(api->call(guest_mremap, grow, 5) == reinterpret_cast<uint64_t>(code),
+                     "guest mremap grew the mapping in place");
+      uint32_t* tail = code + kHalf / 4;
+      returns(tail, 4);
+      const bool executable = api->is_guest_code(tail) == 1;
+      Check("the pages an executable mapping grew by are guest code", executable);
+      Check("code in the grown part runs", executable && api->call(tail, nullptr, 0) == 4);
+    }
+
+    // 10f4. One invalidated range, several translated functions in it: all
+    //       of them are dropped, not the first one found.
+    {
+      uint32_t* code = map(nullptr, rwx, 0);
+      constexpr int kFunctions = 6;
+      constexpr size_t kStride = 0x400 / 4;  // 1 KiB apart, across two pages
+      bool ran = true;
+      for (int i = 0; i < kFunctions; ++i) returns(code + i * kStride, static_cast<uint16_t>(10 + i));
+      for (int i = 0; i < kFunctions; ++i) ran &= api->call(code + i * kStride, nullptr, 0) == 10u + i;
+      Check("several functions of one mapping run", ran);
+      for (int i = 0; i < kFunctions; ++i) returns(code + i * kStride, static_cast<uint16_t>(20 + i));
+      protect(code, 1 | kProtExec);  // written while writable: the whole range is dropped
+      int stale = 0;
+      for (int i = 0; i < kFunctions; ++i) stale += api->call(code + i * kStride, nullptr, 0) != 20u + i;
+      char detail[64];
+      std::snprintf(detail, sizeof(detail), "%d of %d still ran their old code", stale, kFunctions);
+      Check("every function in an invalidated range runs its new code", stale == 0,
+            stale == 0 ? "" : detail);
     }
 
     // 10g. One thread rewrites a function (store, IC IVAU, ISB) while others
