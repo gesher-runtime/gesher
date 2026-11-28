@@ -141,12 +141,31 @@ public final class LegacyCamera {
         static final Cleaner CLEANER = Cleaner.create();
     }
 
-    private static Session session(Camera camera) {
+    /**
+     * The open session, or null once the camera service disconnected it (revoked access,
+     * {@code CAMERA_ERROR_DISABLED}). Only a released camera throws here, as Android's JNI.
+     */
+    private static Session opened(Camera camera) {
         synchronized (sSessions) {
             Session s = sSessions.get(camera);
-            if (s == null || s.retired) throw new RuntimeException("Camera is disconnected");
-            return s;
+            if (s == null) throw new RuntimeException("Camera is being used after Camera.release() was called");
+            return s.retired ? null : s;
         }
+    }
+
+    /**
+     * The session for a call whose Android JNI fails on a disconnected camera: the call
+     * throws {@code failure}, as android.hardware.Camera does once its service connection
+     * is gone.
+     */
+    private static Session session(Camera camera, String failure) {
+        Session s = opened(camera);
+        if (s == null) throw new RuntimeException(failure);
+        return s;
+    }
+
+    private static Session session(Camera camera) {
+        return session(camera, "Camera is disconnected");
     }
 
     private static Method sPost;
@@ -326,7 +345,7 @@ public final class LegacyCamera {
     // --- parameters -----------------------------------------------------------------------
 
     public static String getParameters(Camera camera) {
-        Session s = session(camera);
+        Session s = session(camera, "getParameters failed (empty parameters)");
         StringBuilder b = new StringBuilder();
         synchronized (s) {
             for (Map.Entry<String, String> e : s.params.entrySet()) {
@@ -338,7 +357,7 @@ public final class LegacyCamera {
     }
 
     public static void setParameters(Camera camera, String flattened) {
-        Session s = session(camera);
+        Session s = session(camera, "setParameters failed");
         Map<String, String> p = new LinkedHashMap<>();
         for (String kv : flattened.split(";")) {
             int eq = kv.indexOf('=');
@@ -427,7 +446,8 @@ public final class LegacyCamera {
     }
 
     public static void setHasPreviewCallback(Camera camera, boolean installed, boolean manual) {
-        Session s = session(camera);
+        Session s = opened(camera);
+        if (s == null) return;  // nothing to deliver to after a disconnect
         synchronized (s) {
             if (s.callback != installed || s.manualBuffers != manual) ++s.callbackGeneration;
             s.callback = installed;
@@ -438,7 +458,8 @@ public final class LegacyCamera {
     }
 
     public static void addCallbackBuffer(Camera camera, byte[] buffer, int msgType) {
-        Session s = session(camera);
+        Session s = opened(camera);
+        if (s == null) return;  // no more frames after a disconnect
         if (msgType != MSG_PREVIEW_FRAME || buffer == null) return;  // no raw images
         synchronized (s) {
             s.buffers.add(buffer);
@@ -446,7 +467,8 @@ public final class LegacyCamera {
     }
 
     public static boolean previewEnabled(Camera camera) {
-        return session(camera).previewing;
+        Session s = opened(camera);
+        return s != null && s.previewing;
     }
 
     private static WindowsCamera.Capture open(Session s, Size size) {
@@ -460,7 +482,7 @@ public final class LegacyCamera {
     }
 
     public static void startPreview(Camera camera) {
-        Session s = session(camera);
+        Session s = session(camera, "startPreview failed");
         // The camera-or-image question (asked once) waits for the user: not under the
         // session's lock, which preview frames and the app's other calls take. A cancel
         // fails this start, as an unavailable camera does, and the app's next start asks again.
@@ -704,7 +726,9 @@ public final class LegacyCamera {
     }
 
     public static void stopPreview(Camera camera) {
-        stop(session(camera));
+        // Disconnecting already stopped the preview; stopping it again does nothing.
+        Session s = opened(camera);
+        if (s != null) stop(s);
     }
 
     private static void stop(Session s) {
@@ -746,7 +770,7 @@ public final class LegacyCamera {
     // --- pictures -------------------------------------------------------------------------
 
     public static void autoFocus(Camera camera) {
-        Session s = session(camera);
+        Session s = session(camera, "autoFocus failed");
         synchronized (s) {
             // A selected image has nothing to focus: success at once, as for fixed focus.
             if (s.device.autofocus && !s.sourceChoice.image() && CameraAutoFocus.isAutofocusMode(
@@ -764,7 +788,7 @@ public final class LegacyCamera {
     }
 
     public static void cancelAutoFocus(Camera camera) {
-        Session s = session(camera);
+        Session s = session(camera, "cancelAutoFocus failed");
         synchronized (s) {
             s.focusPending = false;
             if (s.device.autofocus) s.afTrigger = AF_TRIGGER_CANCEL;
@@ -772,7 +796,7 @@ public final class LegacyCamera {
     }
 
     public static void takePicture(Camera camera, int msgType) {
-        Session s = session(camera);
+        Session s = session(camera, "takePicture failed");
         Size picture = size(s, "picture-size");
         int quality = intParam(s, "jpeg-quality", 90);
         synchronized (s) {
@@ -871,9 +895,28 @@ public final class LegacyCamera {
         }
     }
 
-    /** Whether {@code camera} is open (the natives' check for the calls that do nothing). */
+    /**
+     * The natives' check for calls that do nothing on an open camera (display orientation,
+     * stopSmoothZoom, stopFaceDetection, focus-move callbacks, the callback surface and the
+     * shutter sound): only a released camera throws; a disconnected one ignores them.
+     */
     public static void check(Camera camera) {
-        session(camera);
+        opened(camera);
+    }
+
+    /** Camera.lock(): nothing to lock in one process; fails once disconnected, as Android's. */
+    public static void lock(Camera camera) {
+        session(camera, "lock failed");
+    }
+
+    /** Camera.unlock(): fails once disconnected, as Android's. */
+    public static void unlock(Camera camera) {
+        session(camera, "unlock failed");
+    }
+
+    /** Camera.reconnect(): fails with IOException once disconnected, as Android's. */
+    public static void reconnect(Camera camera) throws java.io.IOException {
+        if (opened(camera) == null) throw new java.io.IOException("reconnect failed");
     }
 
 }

@@ -134,8 +134,20 @@ public final class CameraPermissionContractTest {
             return modes.getOrDefault(name, AppOpsManager.MODE_ALLOWED);
         }
 
+        volatile CountDownLatch checkEntered, checkGate;
+
         @Override public int checkOperation(int op, int uid, String name) throws RemoteException {
             if (failCheck) throw new RemoteException("controlled AppOps check failure");
+            CountDownLatch gate = checkGate;
+            if (gate != null) {
+                checkGate = null;
+                checkEntered.countDown();
+                try {
+                    gate.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             return mode(op, uid, name);
         }
 
@@ -300,12 +312,29 @@ public final class CameraPermissionContractTest {
             ops.notifyMode(OWNER, AppOpsManager.MODE_IGNORED);
             check(ops.watchers.isEmpty() && ops.running.isEmpty() && preview.get(active) == null,
                     "revocation releases the legacy preview, operation and mode watcher");
+            // android.hardware.Camera after its service disconnected it: cleanup calls
+            // from onPause or an ErrorCallback are quiet, operations needing the camera fail.
+            LegacyCamera.stopPreview(null);
+            LegacyCamera.setHasPreviewCallback(null, false, false);
+            LegacyCamera.addCallbackBuffer(null, new byte[16], 0x10);
+            LegacyCamera.check(null);
+            check(!LegacyCamera.previewEnabled(null), "a disconnected camera reports no preview");
+            failsAfterDisconnect(() -> LegacyCamera.startPreview(null), "startPreview failed");
+            failsAfterDisconnect(() -> LegacyCamera.takePicture(null, 0), "takePicture failed");
+            failsAfterDisconnect(() -> LegacyCamera.autoFocus(null), "autoFocus failed");
+            failsAfterDisconnect(() -> LegacyCamera.getParameters(null),
+                    "getParameters failed (empty parameters)");
+            failsAfterDisconnect(() -> LegacyCamera.setParameters(null, "preview-size=320x240"),
+                    "setParameters failed");
+            failsAfterDisconnect(() -> LegacyCamera.lock(null), "lock failed");
+            failsAfterDisconnect(() -> LegacyCamera.unlock(null), "unlock failed");
             try {
-                LegacyCamera.startPreview(null);
-                throw new AssertionError("retired legacy client reopened the camera");
-            } catch (RuntimeException expected) {
-                check(true, "retired legacy client is disconnected");
+                LegacyCamera.reconnect(null);
+                throw new AssertionError("a disconnected camera reconnected");
+            } catch (java.io.IOException expected) {
+                check("reconnect failed".equals(expected.getMessage()), "reconnect fails with IOException");
             }
+            check(ops.watchers.isEmpty() && ops.running.isEmpty(), "quiet calls reopened nothing");
         } finally {
             LegacyCamera.release(null);
             ops.notifyMode(OWNER, AppOpsManager.MODE_ALLOWED);
@@ -340,6 +369,95 @@ public final class CameraPermissionContractTest {
         } finally {
             LegacyCamera.release(null);
             packages.granted = true;
+        }
+    }
+
+    /** An ordinary disconnect ends OP_CAMERA only after the capture thread has stopped. */
+    private static void closeAfterCapture(CameraService service, CameraOps ops) throws Exception {
+        ICameraDeviceUser device = camera2(service, source(OWNER));
+        Object owner = ((Map<?, ?>) field(CameraService.class, "mOpen").get(service)).get("0");
+        Object user = field(owner.getClass(), "user").get(owner);
+        Method start = CameraService.class.getDeclaredMethod("startCapture", String.class, user.getClass());
+        start.setAccessible(true);
+        check((boolean) start.invoke(service, "0", user) && ops.running.size() == 1,
+                "the capture holds OP_CAMERA");
+        CountDownLatch release = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean heldUntilExit = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread capture = new Thread(() -> {
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            heldUntilExit.set(ops.running.size() == 1);
+        }, "fixture-capture");
+        capture.start();
+        Object lock = field(user.getClass(), "mLock").get(user);
+        synchronized (lock) {
+            field(user.getClass(), "mThread").set(user, capture);
+        }
+        Thread closer = new Thread(() -> {
+            try {
+                device.disconnect();
+            } catch (RemoteException e) {
+                throw new AssertionError(e);
+            }
+        }, "fixture-close");
+        closer.start();
+        for (int i = 0; i < 2000 && closer.getState() != Thread.State.TIMED_WAITING; i++) Thread.sleep(1);
+        check(closer.getState() == Thread.State.TIMED_WAITING && ops.running.size() == 1,
+                "disconnect waits for the capture thread before finishing OP_CAMERA");
+        release.countDown();
+        closer.join(10_000);
+        check(!closer.isAlive() && heldUntilExit.get() && ops.running.isEmpty()
+                        && ((Map<?, ?>) field(CameraService.class, "mOpen").get(service)).isEmpty(),
+                "OP_CAMERA ends after the capture thread exits");
+    }
+
+    /** A slow AppOps query during a mode change does not block the client's own close. */
+    private static void revocationOutsideMonitor(CameraService service, CameraOps ops) throws Exception {
+        ICameraDeviceUser device = camera2(service, source(OWNER));
+        IAppOpsCallback watcher = ops.watchers.keySet().iterator().next();
+        ops.checkEntered = new CountDownLatch(1);
+        CountDownLatch gate = new CountDownLatch(1);
+        ops.checkGate = gate;
+        Thread change = new Thread(() -> {
+            try {
+                watcher.opChanged(AppOpsManager.OP_CAMERA, Process.myUid(), OWNER, "default:0");
+            } catch (RemoteException e) {
+                throw new AssertionError(e);
+            }
+        }, "fixture-mode-change");
+        change.start();
+        try {
+            check(ops.checkEntered.await(5, TimeUnit.SECONDS), "the mode change queries AppOps");
+            Thread closer = new Thread(() -> {
+                try {
+                    device.disconnect();
+                } catch (RemoteException e) {
+                    throw new AssertionError(e);
+                }
+            }, "fixture-close-during-query");
+            closer.start();
+            closer.join(3000);
+            check(!closer.isAlive() && ops.watchers.isEmpty(),
+                    "close completes while the revocation's AppOps query is outstanding");
+        } finally {
+            gate.countDown();
+            change.join(5000);
+        }
+        check(!change.isAlive() && ((Map<?, ?>) field(CameraService.class, "mOpen").get(service)).isEmpty(),
+                "the late query result does not revive the closed client");
+    }
+
+    private interface CameraCall { void run() throws Exception; }
+
+    private static void failsAfterDisconnect(CameraCall call, String message) throws Exception {
+        try {
+            call.run();
+            throw new AssertionError(message + ": the disconnected camera accepted the call");
+        } catch (RuntimeException expected) {
+            check(message.equals(expected.getMessage()), message + ": wrong failure " + expected);
         }
     }
 
@@ -437,6 +555,8 @@ public final class CameraPermissionContractTest {
             both(service, application, OWNER, true, "explicit runtime grant");
             activeCamera2(service, packages, ops);
             activeLegacy(packages, ops);
+            closeAfterCapture(service, ops);
+            revocationOutsideMonitor(service, ops);
             ICameraDeviceUser active = camera2(service, source(OWNER));
             packages.granted = false;
             denied(service, source(OWNER), "revoked caller cannot evict an existing owner");

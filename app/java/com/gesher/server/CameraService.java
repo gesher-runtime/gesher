@@ -712,9 +712,15 @@ public final class CameraService extends ICameraService.Default {
         }
 
         private void revoke(boolean authorityDied) {
+            synchronized (this) {
+                if (stopped || onRevoked == null) return;
+            }
+            // The permission and AppOps queries are remote: never hold this client's monitor
+            // across them, so close() and capture accounting are not blocked by a slow service.
+            if (!authorityDied && allowed()) return;
             Runnable notify;
             synchronized (this) {
-                if (stopped || onRevoked == null || (!authorityDied && allowed())) return;
+                if (stopped || onRevoked == null) return;
                 notify = onRevoked;
                 onRevoked = null;
             }

@@ -1006,11 +1006,24 @@ void LegacyCamera_release(JNIEnv* env, jobject thiz) {
   LegacyVoid(env, "release", "(" LEGACY_CAMERA ")V", thiz);
 }
 
-// unlock, lock, reconnect, stopSmoothZoom, stopFaceDetection, setDisplayOrientation,
-// enableFocusMoveCallback, setPreviewCallbackSurface: nothing to do for an open camera
-// (one process, no focus-move callbacks, frames are not rotated).
+// stopSmoothZoom, stopFaceDetection, setDisplayOrientation, enableFocusMoveCallback,
+// setPreviewCallbackSurface: nothing to do for an open camera (one process, no
+// focus-move callbacks, frames are not rotated); a disconnected camera ignores them too.
 void LegacyCamera_check(JNIEnv* env, jobject thiz) {
   LegacyVoid(env, "check", "(" LEGACY_CAMERA ")V", thiz);
+}
+
+// lock, unlock, reconnect: nothing to do while open; they fail once disconnected.
+void LegacyCamera_lock(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "lock", "(" LEGACY_CAMERA ")V", thiz);
+}
+
+void LegacyCamera_unlock(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "unlock", "(" LEGACY_CAMERA ")V", thiz);
+}
+
+void LegacyCamera_reconnect(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "reconnect", "(" LEGACY_CAMERA ")V", thiz);
 }
 
 void LegacyCamera_checkInt(JNIEnv* env, jobject thiz, jint) { LegacyCamera_check(env, thiz); }
@@ -1105,9 +1118,9 @@ const JNINativeMethod gLegacyCameraMethods[] = {
      "(Ljava/lang/Object;ILandroid/content/res/CameraCompatibilityInfo;ZLandroid/os/Parcel;I)I",
      GESHER_JNI(LegacyCamera_setup)},
     {"native_release", "()V", GESHER_JNI(LegacyCamera_release)},
-    {"unlock", "()V", GESHER_JNI(LegacyCamera_check)},
-    {"lock", "()V", GESHER_JNI(LegacyCamera_check)},
-    {"reconnect", "()V", GESHER_JNI(LegacyCamera_check)},
+    {"unlock", "()V", GESHER_JNI(LegacyCamera_unlock)},
+    {"lock", "()V", GESHER_JNI(LegacyCamera_lock)},
+    {"reconnect", "()V", GESHER_JNI(LegacyCamera_reconnect)},
     {"setPreviewSurface", "(Landroid/view/Surface;)V", GESHER_JNI(LegacyCamera_setPreviewSurface)},
     {"setPreviewTexture", "(Landroid/graphics/SurfaceTexture;)V",
      GESHER_JNI(LegacyCamera_setPreviewTexture)},

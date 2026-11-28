@@ -504,14 +504,15 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
             mLock.notifyAll();
         }
         mCallbackQueue.close();
-        mService.closed(mCameraId, this);
         if (waitForCapture && thread != null && thread != Thread.currentThread()) {
+            // Finish OP_CAMERA only after the capture thread has stopped using the camera.
             try {
                 thread.join(5000);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
         }
+        mService.closed(mCameraId, this);
         CameraService.log("disconnect " + mCameraId);
     }
 
