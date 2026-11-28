@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
@@ -447,6 +448,34 @@ bool lookup_socket(jlong id, MdnsSocket* out) {
   return true;
 }
 
+// gesher-base defines socket, bind, setsockopt, sendto, recvfrom, select and
+// inet_pton itself with Linux's types (compat/posix/src/socket.cc). An import
+// library member of a Winsock function of the same name defines both names and
+// would collide with those, so these sockets use the WSA* functions and look up
+// bind and setsockopt in ws2_32.dll, as compat/posix/src/winsock.cc does.
+struct MdnsWinsock {
+  decltype(&::bind) bind = nullptr;
+  decltype(&::setsockopt) setsockopt = nullptr;
+};
+const MdnsWinsock& winsock() {
+  static const MdnsWinsock api = [] {
+    MdnsWinsock a;
+    HMODULE ws2 = GetModuleHandleW(L"ws2_32.dll");
+    if (ws2 == nullptr) ws2 = LoadLibraryExW(L"ws2_32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (ws2 != nullptr) {
+      a.bind = reinterpret_cast<decltype(a.bind)>(reinterpret_cast<void*>(GetProcAddress(ws2, "bind")));
+      a.setsockopt = reinterpret_cast<decltype(a.setsockopt)>(
+          reinterpret_cast<void*>(GetProcAddress(ws2, "setsockopt")));
+    }
+    return a;
+  }();
+  return api;
+}
+constexpr USHORT kMdnsPort = 0xE914;  // 5353 in network byte order
+constexpr ULONG kMdnsGroup4 = 0xFB0000E0;  // 224.0.0.251 in network byte order
+constexpr unsigned char kMdnsGroup6[16] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb};
+ULONG network_order(ULONG value) { return __builtin_bswap32(value); }
+
 jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
   if (!internet(env)) return -ERROR_ACCESS_DENIED;
   if (index <= 0 || (family != 4 && family != 6)) return -ERROR_INVALID_PARAMETER;
@@ -454,10 +483,13 @@ jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
     std::lock_guard<std::mutex> guard(mdns_sockets().lock);
     if (mdns_sockets().entries.size() >= kMaxSockets) return -WSAEMFILE;
   }
+  const MdnsWinsock& ws = winsock();
+  if (ws.bind == nullptr || ws.setsockopt == nullptr) return -ERROR_NOT_SUPPORTED;
   WSADATA data;
   int started = WSAStartup(MAKEWORD(2, 2), &data);
   if (started != 0) return -static_cast<jlong>(started);
-  SOCKET s = socket(family == 4 ? AF_INET : AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  SOCKET s = WSASocketW(family == 4 ? AF_INET : AF_INET6, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                        WSA_FLAG_NO_HANDLE_INHERIT);
   if (s == INVALID_SOCKET) {
     int error = WSAGetLastError();
     WSACleanup();
@@ -469,6 +501,7 @@ jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
     WSACleanup();
     return -static_cast<jlong>(error ? error : ERROR_GEN_FAILURE);
   };
+  auto setsockopt = ws.setsockopt;
   const int level = family == 4 ? IPPROTO_IP : IPPROTO_IPV6;
   BOOL yes = TRUE;
   DWORD one = 1, selected = static_cast<DWORD>(index), hops = 255;
@@ -485,20 +518,20 @@ jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
   if (family == 4) {
     auto* in = reinterpret_cast<sockaddr_in*>(&local);
     in->sin_family = AF_INET;
-    in->sin_port = htons(5353);
+    in->sin_port = kMdnsPort;
     local_size = sizeof(sockaddr_in);
   } else {
     auto* in6 = reinterpret_cast<sockaddr_in6*>(&local);
     in6->sin6_family = AF_INET6;
-    in6->sin6_port = htons(5353);
+    in6->sin6_port = kMdnsPort;
     local_size = sizeof(sockaddr_in6);
   }
-  if (bind(s, reinterpret_cast<sockaddr*>(&local), local_size)) return fail();
+  if (ws.bind(s, reinterpret_cast<sockaddr*>(&local), local_size)) return fail();
   if (family == 4) {
     ip_mreq join{};
-    inet_pton(AF_INET, "224.0.0.251", &join.imr_multiaddr);
-    join.imr_interface.s_addr = htonl(selected);  // an index in 0.0.0.0/8 selects the interface
-    DWORD out = htonl(selected);
+    join.imr_multiaddr.s_addr = kMdnsGroup4;
+    join.imr_interface.s_addr = network_order(selected);  // an index in 0.0.0.0/8 selects the interface
+    DWORD out = network_order(selected);
     if (setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof(join)) ||
         setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&out), sizeof(out)) ||
         setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&hops), sizeof(hops)) ||
@@ -507,7 +540,7 @@ jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
     }
   } else {
     ipv6_mreq join{};
-    inet_pton(AF_INET6, "ff02::fb", &join.ipv6mr_multiaddr);
+    memcpy(&join.ipv6mr_multiaddr, kMdnsGroup6, sizeof(kMdnsGroup6));
     join.ipv6mr_interface = selected;
     if (setsockopt(s, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&join), sizeof(join)) ||
         setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_IF, reinterpret_cast<const char*>(&selected), sizeof(selected)) ||
@@ -534,43 +567,50 @@ jint mdns_send(JNIEnv* env, jclass, jlong id, jbyteArray packet) {
   if (entry.family == 4) {
     auto* in = reinterpret_cast<sockaddr_in*>(&to);
     in->sin_family = AF_INET;
-    in->sin_port = htons(5353);
-    inet_pton(AF_INET, "224.0.0.251", &in->sin_addr);
+    in->sin_port = kMdnsPort;
+    in->sin_addr.s_addr = kMdnsGroup4;
     to_size = sizeof(sockaddr_in);
   } else {
     auto* in6 = reinterpret_cast<sockaddr_in6*>(&to);
     in6->sin6_family = AF_INET6;
-    in6->sin6_port = htons(5353);
+    in6->sin6_port = kMdnsPort;
     in6->sin6_scope_id = entry.index;
-    inet_pton(AF_INET6, "ff02::fb", &in6->sin6_addr);
+    memcpy(&in6->sin6_addr, kMdnsGroup6, sizeof(kMdnsGroup6));
     to_size = sizeof(sockaddr_in6);
   }
-  int sent = sendto(entry.socket, bytes.data(), length, 0, reinterpret_cast<sockaddr*>(&to), to_size);
-  return sent == length ? 0 : WSAGetLastError();
+  WSABUF buffer{static_cast<ULONG>(length), bytes.data()};
+  DWORD sent = 0;
+  if (WSASendTo(entry.socket, &buffer, 1, &sent, 0, reinterpret_cast<sockaddr*>(&to), to_size, nullptr,
+                nullptr) != 0) {
+    return WSAGetLastError();
+  }
+  return sent == static_cast<DWORD>(length) ? 0 : ERROR_WRITE_FAULT;
 }
 
 jbyteArray mdns_receive(JNIEnv* env, jclass, jlong id, jint timeout) {
   MdnsSocket entry;
   if (!lookup_socket(id, &entry)) return nullptr;
-  fd_set readable;
-  FD_ZERO(&readable);
-  FD_SET(entry.socket, &readable);
-  timeval wait{};
-  wait.tv_sec = timeout > 0 ? timeout / 1000 : 0;
-  wait.tv_usec = timeout > 0 ? (timeout % 1000) * 1000 : 0;
-  if (select(0, &readable, nullptr, nullptr, &wait) <= 0) return nullptr;
-  std::vector<char> buffer(9000);
+  WSAPOLLFD poll{};
+  poll.fd = entry.socket;
+  poll.events = POLLRDNORM;
+  if (WSAPoll(&poll, 1, timeout > 0 ? timeout : 0) <= 0 || !(poll.revents & POLLRDNORM)) return nullptr;
+  std::vector<char> data(9000);
   sockaddr_storage from{};
   int from_size = sizeof(from);
-  int received = recvfrom(entry.socket, buffer.data(), static_cast<int>(buffer.size()), 0,
-                          reinterpret_cast<sockaddr*>(&from), &from_size);
-  if (received <= 0) return nullptr;  // includes WSAEMSGSIZE: never parse a truncated message
+  WSABUF buffer{static_cast<ULONG>(data.size()), data.data()};
+  DWORD received = 0, flags = 0;
+  if (WSARecvFrom(entry.socket, &buffer, 1, &received, &flags, reinterpret_cast<sockaddr*>(&from),
+                  &from_size, nullptr, nullptr) != 0) {
+    return nullptr;  // includes WSAEMSGSIZE: never parse a truncated message
+  }
+  if (received == 0) return nullptr;
   // RFC 6762 section 6: multicast responses are sent from port 5353.
   USHORT port = from.ss_family == AF_INET ? reinterpret_cast<sockaddr_in*>(&from)->sin_port
                                           : reinterpret_cast<sockaddr_in6*>(&from)->sin6_port;
-  if (port != htons(5353)) return nullptr;
-  jbyteArray out = env->NewByteArray(received);
-  if (out) env->SetByteArrayRegion(out, 0, received, reinterpret_cast<const jbyte*>(buffer.data()));
+  if (port != kMdnsPort) return nullptr;
+  const char* bytes_in = data.data();
+  jbyteArray out = env->NewByteArray(static_cast<jsize>(received));
+  if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(received), reinterpret_cast<const jbyte*>(bytes_in));
   return out;
 }
 
