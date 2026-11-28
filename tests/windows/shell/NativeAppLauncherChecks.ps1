@@ -12,10 +12,15 @@
 param(
     [Parameter(Mandatory = $true)][string] $AppPath,
     [string] $LauncherPath = '',
-    [string] $ScriptPath = (Join-Path $PSScriptRoot '../../../tools/package/gesher-app.ps1')
+    [string] $ScriptPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 started with -File leaves $PSScriptRoot empty in parameter defaults.
+if (-not $ScriptPath) {
+    $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $ScriptPath = Join-Path $here '../../../tools/package/gesher-app.ps1'
+}
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'gesher-app.exe checks require Windows.' }
 $AppPath = (Get-Item -LiteralPath $AppPath).FullName
 $script:checks = 0
