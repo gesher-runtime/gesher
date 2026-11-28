@@ -732,6 +732,43 @@ public final class AppOpsContractTest {
         requireAsync(replacement.messages.equals(List.of("new queued note")) && old.messages.isEmpty(),
                 "An async note scheduled for the old generation must not reach the replacement");
         h.service.stopWatchingAsyncNoted(NAME, replacement);
+
+        // A note from a new generation can be queued before the package-change callback
+        // retires the old generation's subscription list; the new generation must never
+        // attach to that list.
+        // State left by that race: the backlog owner is the current generation while the
+        // subscription list is still a replaced generation's (built with the service's own
+        // list class). Neither delivery nor a new registration may use that list.
+        ApkPackage current = h.pm.get(NAME);
+        ApkPackage retired = pkg(NAME, UID, (byte)7);
+        Class<?> listType = type("AppOpsService$AsyncNotedCallbacks");
+        java.lang.reflect.Constructor<?> listConstructor =
+                listType.getDeclaredConstructor(AppOpsService.class, ApkPackage.class);
+        listConstructor.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        android.os.RemoteCallbackList<IAppOpsAsyncNotedCallback> staleList =
+                (android.os.RemoteCallbackList<IAppOpsAsyncNotedCallback>) listConstructor.newInstance(h.service, retired);
+        AsyncWatcher before = new AsyncWatcher(), after = new AsyncWatcher();
+        staleList.register(before);
+        Object lock = get(h.service, "mLock");
+        synchronized (lock) {
+            @SuppressWarnings("unchecked") java.util.Map<String, Object> async = (java.util.Map<String, Object>) get(h.service, "mAsync");
+            @SuppressWarnings("unchecked") java.util.Map<String, ApkPackage> owners = (java.util.Map<String, ApkPackage>) get(h.service, "mAsyncOwners");
+            async.put(NAME, staleList);
+            owners.put(NAME, current);
+        }
+        asyncNote(h, "current generation with a stale list");
+        drain(h);
+        h.service.startWatchingAsyncNoted(NAME, after);
+        List<AsyncNotedAppOp> early = h.ops.extractAsyncOps(NAME);
+        asyncNote(h, "current generation after registration");
+        drain(h);
+        requireAsync(before.messages.isEmpty() && staleList.getRegisteredCallbackCount() == 0
+                        && after.messages.equals(List.of("current generation after registration"))
+                        && early != null && early.size() == 1
+                        && "current generation with a stale list".equals(early.get(0).getMessage()),
+                "The current generation used a replaced generation's async subscription list");
+        h.service.stopWatchingAsyncNoted(NAME, after);
         System.out.println("AppOps async watcher lifecycle contracts passed");
     }
 

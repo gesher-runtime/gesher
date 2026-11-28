@@ -918,6 +918,10 @@ public final class AppOpsService extends IAppOpsService.Default {
             ApkPackage asyncOwner = mAsyncOwners.get(name);
             if (asyncOwner != null && packageFor(asyncOwner.uid(), name) != asyncOwner) {
                 async = mAsync.remove(name); mAsyncOwners.remove(name); mUnforwarded.remove(name);
+            } else {
+                // The backlog may already belong to the new generation while the
+                // subscription list is still the old generation's.
+                async = removeStaleAsyncLocked(name, current != null ? current : asyncOwner);
             }
         }
         for (ModeWatcher watcher : modes) stopWatchingMode(watcher.callback);
@@ -1193,6 +1197,8 @@ public final class AppOpsService extends IAppOpsService.Default {
                     stale = mAsync.remove(name);
                     mUnforwarded.remove(name);
                     mAsyncOwners.put(name, owner);
+                } else {
+                    stale = removeStaleAsyncLocked(name, owner);
                 }
                 callbacks = mAsync.get(name);
             }
@@ -1253,14 +1259,15 @@ public final class AppOpsService extends IAppOpsService.Default {
                 message, System.currentTimeMillis());
         dispatch(() -> {
             AsyncNotedCallbacks callbacks;
+            AsyncNotedCallbacks stale;
             synchronized (mLock) {
                 if (packageFor(key.uid, key.name) != generation) return;
+                stale = removeStaleAsyncLocked(key.name, generation);
                 callbacks = mAsync.get(key.name);
-                if (callbacks == null || callbacks.owner != generation) {
-                    queueUnforwardedLocked(key.name, generation, event);
-                    return;
-                }
+                if (callbacks == null) queueUnforwardedLocked(key.name, generation, event);
             }
+            if (stale != null) stale.kill();
+            if (callbacks == null) return;
             boolean sent = false;
             int size = callbacks.beginBroadcast();
             try {
@@ -1275,6 +1282,17 @@ public final class AppOpsService extends IAppOpsService.Default {
                 }
             }
         });
+    }
+
+    /**
+     * Caller holds mLock. Removes a subscription list that belongs to another package
+     * generation than {@code owner}; the caller kills it outside the lock.
+     */
+    private AsyncNotedCallbacks removeStaleAsyncLocked(String name, ApkPackage owner) {
+        AsyncNotedCallbacks callbacks = mAsync.get(name);
+        if (callbacks == null || callbacks.owner == owner) return null;
+        mAsync.remove(name, callbacks);
+        return callbacks;
     }
 
     // Caller holds mLock. Another generation's backlog is never handed to this one.
