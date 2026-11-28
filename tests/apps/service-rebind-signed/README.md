@@ -42,3 +42,10 @@ connections, one normal disconnection, and the same client process.
 The Windows run used ART SHA-256
 `2ccdcda2ea088ee73c67fec9b78767e37455b60a6ef364a37c9af4ab623e0ef8`,
 a rebuilt Gesher app JAR and matching Binder daemons.
+
+## In CI
+
+The framework job builds this fixture with the CI framework resources and signs it
+with a disposable certificate. The package job runs `run-windows.ps1` against a copy
+of the installed runtime. `run-android.sh` needs an Android device or emulator; no CI
+job runs it, so the Android side is verified only when someone runs it by hand.

@@ -32,3 +32,10 @@ pwsh -NoProfile -File tests/apps/storage-migration-signed/run-windows.ps1 \`
 The fixture calls the public migration APIs with all database handles closed.
 Its results cover an unlocked profile and the app's own storage areas.
 [Android 16 ContextImpl migration](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-16.0.0_r4/core/java/android/app/ContextImpl.java#719)
+
+## In CI
+
+The framework job builds this fixture with the CI framework resources and signs it
+with a disposable certificate. The package job runs `run-windows.ps1` against a copy
+of the installed runtime. `run-android.sh` needs an Android device or emulator; no CI
+job runs it, so the Android side is verified only when someone runs it by hand.

@@ -34,3 +34,10 @@ pwsh -NoProfile -File tests/apps/activity-restore-signed/run-windows.ps1 `
 This covers an actual stopped activity, process death and pending result with
 a plain Bundle and view hierarchy. Locked-user behavior, disk-backed task
 history and AndroidX SavedStateHandle require separate fixtures.
+
+## In CI
+
+The framework job builds this fixture with the CI framework resources and signs it
+with a disposable certificate. The package job runs `run-windows.ps1` against a copy
+of the installed runtime. `run-android.sh` needs an Android device or emulator; no CI
+job runs it, so the Android side is verified only when someone runs it by hand.

@@ -35,3 +35,10 @@ pwsh -NoProfile -File tests/apps/activity-launch-reset-signed/run-windows.ps1 `
 ```
 
 [Android 16 launcher intent flags](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r4/services/core/java/com/android/server/pm/LauncherAppsService.java#2002)
+
+## In CI
+
+The framework job builds this fixture with the CI framework resources and signs it
+with a disposable certificate. The package job runs `run-windows.ps1` against a copy
+of the installed runtime. `run-android.sh` needs an Android device or emulator; no CI
+job runs it, so the Android side is verified only when someone runs it by hand.
