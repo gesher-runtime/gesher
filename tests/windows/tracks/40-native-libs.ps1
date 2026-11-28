@@ -167,6 +167,26 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
 } @('a read of the ten bytes gets no descriptor', 'the moved end reads the byte before it without a descriptor',
     'unix_rights: all passed', 'unix_rights: all passed (without a broker)', 'elf_load_test all passed')
 
+# AF_UNIX SOCK_SEQPACKET pairs (N44, tests/native/unix_seqpacket_contract.inc,
+# which the Linux reference also runs): reliable ordered records, EAGAIN and
+# blocking when the peer is full, end of file, EPIPE, ECONNRESET, half-close,
+# poll/epoll, and SCM_RIGHTS descriptors that live and die with their record
+# (through a binderd of the test's own, then without a broker).
+Check 'native libs: AF_UNIX SOCK_SEQPACKET records, backpressure, shutdown and descriptors from a .so' {
+  $device = 'seqpacket-' + [guid]::NewGuid().ToString('N')
+  $broker = Start-Process -FilePath "$Dir/binderd.exe" -ArgumentList $device -PassThru -WindowStyle Hidden
+  try {
+    Start-Sleep -Milliseconds 500
+    $env:GESHER_BINDER = $device
+    & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
+  } finally {
+    Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
+    Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
+  }
+  & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
+} @('unix_seqpacket: all passed (with a broker)', 'unix_seqpacket: all passed (without a broker)',
+    'elf_load_test all passed')
+
 # What getenv returned and what environ pointed at keep their bytes after the
 # variable is putenv()ed, setenv()ed or unsetenv()ed again, as bionic's
 # (mozglue's own getenv reads environ, and it caches one).

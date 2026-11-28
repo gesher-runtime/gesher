@@ -1,0 +1,16 @@
+{
+  "baseline": "788aab4859a5f4720f42029ceae72dd08754fa42",
+  "before_sha256": {
+    "compat/posix/src/socket.cc": "da35ed62c3daeb9172c9e3c213946a9f36fa87b0edc4adc373bc5c290856073e",
+    "compat/posix/src/socket_internal.h": "c700107e5b0db67da879ce51d43514de79f9bc73950cd82e581bf178210a74bf",
+    "compat/posix/src/system.cc": "1e5d11307de07c4bd12cb796cfc90c2aadac0ad723209d96c66272b885b6aae6",
+    "compat/posix/src/winsock.cc": "0af582cd4c7970f9fccdbfba5081d7f94a632dae68554c82e5e13886fbe73efa"
+  },
+  "after_sha256": {
+    "compat/posix/src/socket.cc": "91c99f89b4f294db6bf012f37374b6c009400c2421635f865922cf3e4a19e9cc",
+    "compat/posix/src/socket_internal.h": "06a837c05984085175fb1af6d2cb96d6906628ad756832244bea12e6567292f5",
+    "compat/posix/src/system.cc": "f1e14e0ac5635b2aaa32145f5bc0617413b063a44f766f173b32f55005dbbb52",
+    "compat/posix/src/winsock.cc": "85281d2331349a89826fc2aa924986eb69185652fd98fb3e0a0321cfd9c233bc"
+  },
+  "patch_sha256": "371bb755979de002bcd96815c532daad9ed3b2d8a1b735694e8b27a91ef7b24b"
+}

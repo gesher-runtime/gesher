@@ -725,8 +725,43 @@ PIPE_POLL_ERROR_REPLACEMENTS = (
 NETLINK_PATCH='tools/net-tcp-priority/qualified/netlink-source.patch'
 NETLINK_RECEIPT='tools/net-tcp-priority/qualified/netlink-source.json'
 NETLINK_RECEIPT_SHA256='585c1908cd44fb873cf65f24f70c8b78f68ae15e170aae3134e7e4ae5b152ed1'
+# AF_UNIX SOCK_SEQPACKET records (roadmap N44) extend the same socket files
+# after netlink. Reverse their exact delta first, so the netlink transition and
+# every earlier check run on the bytes they were qualified against. This is
+# source identity only; tests/native/unix_seqpacket_test.c runs the behaviour.
+SEQPACKET_PATCH='tools/net-tcp-priority/qualified/seqpacket-source.patch'
+SEQPACKET_RECEIPT='tools/net-tcp-priority/qualified/seqpacket-source.json'
+SEQPACKET_RECEIPT_SHA256='cb3567181807a42e4f0bce171c8e7706068fd8fd383049e7e924fd6f97bc384d'
+
+def preceding_seqpacket_sources():
+ raw=(ROOT/SEQPACKET_RECEIPT).read_bytes()
+ assert hashlib.sha256(raw).hexdigest()==SEQPACKET_RECEIPT_SHA256,SEQPACKET_RECEIPT
+ receipt=json.loads(raw)
+ patch=(ROOT/SEQPACKET_PATCH).read_bytes()
+ assert hashlib.sha256(patch).hexdigest()==receipt['patch_sha256'],SEQPACKET_PATCH
+ paths=sorted(receipt['after_sha256'])
+ assert paths==sorted(receipt['before_sha256'])
+ assert [line.decode().split(' b/',1)[1] for line in patch.splitlines() if line.startswith(b'diff --git ')]==paths
+ current={path:(ROOT/path).read_bytes() for path in paths}
+ with tempfile.TemporaryDirectory(prefix='gesher-seqpacket-qualification-') as temporary:
+  work=Path(temporary)
+  for path,source in current.items():
+   assert hashlib.sha256(source).hexdigest()==receipt['after_sha256'][path],path
+   (work/path).parent.mkdir(parents=True,exist_ok=True)
+   (work/path).write_bytes(source)
+  subprocess.run(['git','apply','--reverse','--unidiff-zero','--check','-'],input=patch,cwd=work,check=True,capture_output=True)
+  subprocess.run(['git','apply','--reverse','--unidiff-zero','-'],input=patch,cwd=work,check=True,capture_output=True)
+  before={path:(work/path).read_bytes() for path in paths}
+  for path,source in before.items():
+   assert hashlib.sha256(source).hexdigest()==receipt['before_sha256'][path],path
+   assert source==subprocess.check_output(['git','-C',str(ROOT),'show',receipt['baseline']+':'+path]),path
+  subprocess.run(['git','apply','--unidiff-zero','-'],input=patch,cwd=work,check=True,capture_output=True)
+  for path,source in current.items():
+   assert (work/path).read_bytes()==source,path
+ return before
 
 def preceding_netlink_sources():
+ seqpacket=preceding_seqpacket_sources()
  raw=(ROOT/NETLINK_RECEIPT).read_bytes()
  assert hashlib.sha256(raw).hexdigest()==NETLINK_RECEIPT_SHA256,NETLINK_RECEIPT
  receipt=json.loads(raw)
@@ -735,7 +770,7 @@ def preceding_netlink_sources():
  paths=sorted(receipt['after_sha256'])
  assert paths==sorted(receipt['before_sha256'])
  assert [line.decode().split(' b/',1)[1] for line in patch.splitlines() if line.startswith(b'diff --git ')]==paths
- current={path:(ROOT/path).read_bytes() for path in paths}
+ current={path:seqpacket[path] if path in seqpacket else (ROOT/path).read_bytes() for path in paths}
  with tempfile.TemporaryDirectory(prefix='gesher-netlink-qualification-') as temporary:
   work=Path(temporary)
   for path,source in current.items():
