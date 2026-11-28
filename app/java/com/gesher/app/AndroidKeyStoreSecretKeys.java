@@ -124,10 +124,8 @@ final class AndroidKeyStoreSecretKeys {
 
     static Authorization generated(String algorithm, int bits, KeyGenParameterSpec spec)
             throws InvalidAlgorithmParameterException {
-        if (spec.isStrongBoxBacked()) {
-            throw new android.security.keystore.StrongBoxUnavailableException(
-                    "Gesher has no StrongBox provider");
-        }
+        // A StrongBox request is refused by generateKey (StrongBoxUnavailableException), as
+        // Android's AndroidKeyStoreKeyGeneratorSpi; initialization accepts it.
         validateProtection(spec, spec.isCriticalToDeviceEncryption(), spec.getMaxUsageCount());
         if (spec.getNamespace() != NAMESPACE_APPLICATION || spec.getAttestationChallenge() != null
                 || spec.getAttestKeyAlias() != null || spec.getAlgorithmParameterSpec() != null) {
@@ -193,13 +191,13 @@ final class AndroidKeyStoreSecretKeys {
                             KeyProperties.BlockMode::fromKeymaster),
                     canonical(paddings, KeyProperties.EncryptionPadding::toKeymaster,
                             KeyProperties.EncryptionPadding::fromKeymaster),
-                    actualDigests, randomized, start, originationEnd, consumptionEnd);
+                    new String[0], actualDigests, randomized, start, originationEnd, consumptionEnd);
         } catch (IllegalArgumentException e) {
             throw new InvalidAlgorithmParameterException(e);
         }
     }
 
-    private static String[] canonical(String[] names, java.util.function.ToIntFunction<String> id,
+    static String[] canonical(String[] names, java.util.function.ToIntFunction<String> id,
             IntFunction<String> name) {
         String[] result = new String[names.length];
         for (int i = 0; i < result.length; i++) result[i] = name.apply(id.applyAsInt(names[i]));
@@ -213,6 +211,7 @@ final class AndroidKeyStoreSecretKeys {
         final int purposes;
         final String[] modes;
         final String[] paddings;
+        final String[] signaturePaddings;
         final String[] digests;
         final boolean randomized;
         final Date start;
@@ -220,14 +219,15 @@ final class AndroidKeyStoreSecretKeys {
         final Date consumptionEnd;
 
         Authorization(UUID id, int bits, int origin, int purposes, String[] modes,
-                String[] paddings, String[] digests, boolean randomized, Date start,
-                Date originationEnd, Date consumptionEnd) {
+                String[] paddings, String[] signaturePaddings, String[] digests, boolean randomized,
+                Date start, Date originationEnd, Date consumptionEnd) {
             this.id = id;
             this.bits = bits;
             this.origin = origin;
             this.purposes = purposes;
             this.modes = modes;
             this.paddings = paddings;
+            this.signaturePaddings = signaturePaddings;
             this.digests = digests;
             this.randomized = randomized;
             this.start = start;
@@ -236,26 +236,40 @@ final class AndroidKeyStoreSecretKeys {
         }
 
         Authorization forNewKey() {
-            return new Authorization(UUID.randomUUID(), bits, origin, purposes, modes, paddings,
-                    digests, randomized, start, originationEnd, consumptionEnd);
+            return withId(UUID.randomUUID());
         }
 
+        Authorization withId(UUID newId) {
+            return new Authorization(newId, bits, origin, purposes, modes, paddings,
+                    signaturePaddings, digests, randomized, start, originationEnd, consumptionEnd);
+        }
+
+        Authorization withBits(int keyBits) {
+            return new Authorization(id, keyBits, origin, purposes, modes, paddings,
+                    signaturePaddings, digests, randomized, start, originationEnd, consumptionEnd);
+        }
+
+        /**
+         * KeyMint's ACTIVE_DATETIME applies to every purpose, ORIGINATION_EXPIRE_DATETIME to
+         * encryption and signing, USAGE_EXPIRE_DATETIME to decryption and verification.
+         */
         void checkPurpose(int purpose) throws InvalidKeyException {
             if ((purposes & purpose) == 0) throw new InvalidKeyException("Unauthorized key purpose");
             Date now = new Date();
             if (start != null && now.before(start)) throw new KeyNotYetValidException();
-            Date end = purpose == PURPOSE_ENCRYPT || purpose == PURPOSE_SIGN
-                    ? originationEnd : consumptionEnd;
+            Date end = purpose == PURPOSE_ENCRYPT || purpose == PURPOSE_SIGN ? originationEnd
+                    : purpose == PURPOSE_DECRYPT || purpose == PURPOSE_VERIFY ? consumptionEnd : null;
             if (end != null && now.after(end)) throw new KeyExpiredException();
         }
 
         KeyInfo keyInfo(String alias) {
             return new KeyInfo(alias, false, origin, bits, start, originationEnd, consumptionEnd,
-                    purposes, paddings, new String[0], digests, modes, false, -1, 0,
+                    purposes, paddings, signaturePaddings, digests, modes, false, -1, 0,
                     false, false, false, false, false, false,
                     SECURITY_LEVEL_SOFTWARE, UNRESTRICTED_USAGE_COUNT);
         }
 
+        /** The current layout (store format GKS4), with signature paddings. */
         void write(DataOutputStream out) throws IOException {
             out.writeLong(id.getMostSignificantBits());
             out.writeLong(id.getLeastSignificantBits());
@@ -264,6 +278,7 @@ final class AndroidKeyStoreSecretKeys {
             out.writeInt(purposes);
             writeNames(out, modes);
             writeNames(out, paddings);
+            writeNames(out, signaturePaddings);
             writeNames(out, digests);
             out.writeBoolean(randomized);
             writeDate(out, start);
@@ -271,9 +286,14 @@ final class AndroidKeyStoreSecretKeys {
             writeDate(out, consumptionEnd);
         }
 
-        static Authorization read(DataInputStream in) throws IOException {
-            return new Authorization(new UUID(in.readLong(), in.readLong()), in.readInt(),
-                    in.readInt(), in.readInt(), readNames(in), readNames(in), readNames(in),
+        /** {@code withSignaturePaddings}: GKS4; earlier formats stored symmetric keys only. */
+        static Authorization read(DataInputStream in, boolean withSignaturePaddings) throws IOException {
+            UUID id = new UUID(in.readLong(), in.readLong());
+            int bits = in.readInt(), origin = in.readInt(), purposes = in.readInt();
+            String[] modes = readNames(in), paddings = readNames(in);
+            String[] signatures = withSignaturePaddings ? readNames(in) : new String[0];
+            String[] digests = readNames(in);
+            return new Authorization(id, bits, origin, purposes, modes, paddings, signatures, digests,
                     in.readBoolean(), readDate(in), readDate(in), readDate(in));
         }
 
@@ -321,7 +341,7 @@ final class AndroidKeyStoreSecretKeys {
         }
     }
 
-    private static boolean contains(String[] names, String wanted) {
+    static boolean contains(String[] names, String wanted) {
         for (String name : names) {
             if (name.equalsIgnoreCase(wanted)) return true;
         }
@@ -335,11 +355,21 @@ final class AndroidKeyStoreSecretKeys {
         return stored;
     }
 
-    private static boolean platformCrypto(Provider provider) {
-        // Never hand an app-supplied provider the underlying encoding.
-        return !(provider instanceof AndroidKeyStore)
-                && !(provider instanceof AndroidKeyStore.CryptoOperations)
-                && provider.getClass().getClassLoader() == Cipher.class.getClassLoader();
+    /** A platform provider: never hand an app-supplied provider the underlying key. */
+    static boolean platformCrypto(Provider provider) {
+        if (provider instanceof AndroidKeyStore || provider instanceof AndroidKeyStore.CryptoOperations) {
+            return false;
+        }
+        ClassLoader loader = provider.getClass().getClassLoader();
+        if (loader == null || loader == Cipher.class.getClassLoader()) return true;
+        // The runtime's own loaders above the application class path (a JDK's platform
+        // loader); never an application's.
+        ClassLoader system = ClassLoader.getSystemClassLoader();
+        for (ClassLoader parent = system == null ? null : system.getParent(); parent != null;
+                parent = parent.getParent()) {
+            if (parent == loader) return true;
+        }
+        return false;
     }
 
     public static final class Factory extends SecretKeyFactorySpi {

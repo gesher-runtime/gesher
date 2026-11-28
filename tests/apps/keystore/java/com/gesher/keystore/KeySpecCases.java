@@ -276,6 +276,75 @@ public final class KeySpecCases {
                     // A reused MAC must open a fresh authorized operation.
                 }
             });
+            checks.run("aes-strongbox-at-generation", () -> {
+                KeyGenerator generator = KeyGenerator.getInstance(AES, PROVIDER);
+                // Android accepts the request at init and refuses it when generating the key.
+                generator.init(aes("aes-strongbox", "GCM").setIsStrongBoxBacked(true).build());
+                if (context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)) return;
+                try {
+                    generator.generateKey();
+                    throw new AssertionError("published a software key for StrongBox");
+                } catch (StrongBoxUnavailableException expected) {
+                    require(!store.containsAlias(PREFIX + "aes-strongbox"), "stored a rejected key");
+                }
+            });
+            checks.run("rsa-signature-authorization", () -> {
+                java.security.KeyPair pair = pair("RSA", spec("rsa-sign", KeyProperties.PURPOSE_SIGN)
+                        .setKeySize(2048).setDigests(KeyProperties.DIGEST_SHA256)
+                        .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1).build());
+                require(pair.getPrivate().getEncoded() == null, "exported RSA private key material");
+                java.security.Signature signer = java.security.Signature.getInstance("SHA256withRSA");
+                signer.initSign(pair.getPrivate());
+                signer.update(MESSAGE);
+                byte[] signature = signer.sign();
+                java.security.Signature verifier = java.security.Signature.getInstance("SHA256withRSA");
+                verifier.initVerify(pair.getPublic());
+                verifier.update(MESSAGE);
+                require(verifier.verify(signature), "RSA signature does not verify");
+                rejectKey(InvalidKeyException.class, () -> java.security.Signature.getInstance("SHA512withRSA")
+                        .initSign(pair.getPrivate()));
+                rejectKey(InvalidKeyException.class, () -> java.security.Signature.getInstance("SHA256withRSA/PSS")
+                        .initSign(pair.getPrivate()));
+                rejectKey(InvalidKeyException.class, () -> Cipher.getInstance("RSA/ECB/PKCS1Padding")
+                        .init(Cipher.DECRYPT_MODE, pair.getPrivate()));
+                KeyInfo info = (KeyInfo) java.security.KeyFactory.getInstance("RSA", PROVIDER)
+                        .getKeySpec(pair.getPrivate(), KeyInfo.class);
+                require(info.getKeySize() == 2048 && info.getPurposes() == KeyProperties.PURPOSE_SIGN
+                                && Arrays.equals(info.getDigests(), new String[] {KeyProperties.DIGEST_SHA256}),
+                        "RSA KeyInfo differs from the spec");
+            });
+            checks.run("rsa-oaep-authorization", () -> {
+                java.security.KeyPair pair = pair("RSA", spec("rsa-oaep", ENCRYPT_DECRYPT).setKeySize(2048)
+                        .setDigests(KeyProperties.DIGEST_SHA256)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP).build());
+                Cipher encrypt = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+                encrypt.init(Cipher.ENCRYPT_MODE, pair.getPublic());
+                byte[] sealed = encrypt.doFinal(MESSAGE);
+                Cipher decrypt = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+                decrypt.init(Cipher.DECRYPT_MODE, pair.getPrivate());
+                require(Arrays.equals(MESSAGE, decrypt.doFinal(sealed)), "OAEP round trip");
+                rejectKey(InvalidKeyException.class, () -> Cipher.getInstance("RSA/ECB/PKCS1Padding")
+                        .init(Cipher.DECRYPT_MODE, pair.getPrivate()));
+            });
+            checks.run("ec-sign-and-agree-authorization", () -> {
+                java.security.KeyPair signing = pair("EC", spec("ec-sign", KeyProperties.PURPOSE_SIGN)
+                        .setDigests(KeyProperties.DIGEST_SHA256).build());
+                java.security.Signature signer = java.security.Signature.getInstance("SHA256withECDSA");
+                signer.initSign(signing.getPrivate());
+                signer.update(MESSAGE);
+                require(signer.sign().length > 0, "ECDSA signature");
+                rejectKey(InvalidKeyException.class, () -> java.security.Signature.getInstance("SHA384withECDSA")
+                        .initSign(signing.getPrivate()));
+                rejectKey(InvalidKeyException.class, () -> javax.crypto.KeyAgreement.getInstance("ECDH")
+                        .init(signing.getPrivate()));
+            });
+            checks.run("ec-expired-signing", () -> {
+                java.security.KeyPair expired = pair("EC", spec("ec-expired", KeyProperties.PURPOSE_SIGN)
+                        .setDigests(KeyProperties.DIGEST_SHA256)
+                        .setKeyValidityForOriginationEnd(new Date(System.currentTimeMillis() - 86_400_000L)).build());
+                rejectKey(KeyExpiredException.class, () -> java.security.Signature.getInstance("SHA256withECDSA")
+                        .initSign(expired.getPrivate()));
+            });
             checks.run("deleted-handle", () -> {
                 SecretKey key = generate(AES, aes("deleted", "GCM").build());
                 store.deleteEntry(PREFIX + "deleted");
@@ -336,6 +405,12 @@ public final class KeySpecCases {
     private static KeyGenParameterSpec.Builder aes(String suffix, String mode) {
         return spec(suffix, ENCRYPT_DECRYPT).setBlockModes(mode)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE);
+    }
+
+    private static java.security.KeyPair pair(String algorithm, KeyGenParameterSpec spec) throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance(algorithm, PROVIDER);
+        generator.initialize(spec);
+        return generator.generateKeyPair();
     }
 
     private static SecretKey generate(String algorithm, KeyGenParameterSpec spec) throws Exception {

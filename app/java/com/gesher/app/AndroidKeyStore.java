@@ -1,6 +1,7 @@
 package com.gesher.app;
 
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.security.keystore.KeyProtection;
 
 import com.gesher.app.AndroidKeyStoreSecretKeys.Authorization;
@@ -23,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.InvalidParameterException;
@@ -58,6 +60,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import java.util.TimeZone;
 import javax.crypto.KeyGeneratorSpi;
@@ -75,17 +78,23 @@ import javax.security.auth.x500.X500Principal;
  * "AndroidKeyStore not found" (ForgeRock's SecretKeyEncryptor, androidx.security, Tink).
  *
  * <p>This provider keeps the same API over software keys: KeyStore "AndroidKeyStore",
- * KeyGenerator AES and HmacSHA* and KeyPairGenerator RSA and EC, initialized with a
- * KeyGenParameterSpec (or the older KeyPairGeneratorSpec). New symmetric keys are
- * JCA handles. The provider checks their stored authorizations, then delegates the
- * requested AES or HMAC operation to the platform crypto provider. Older symmetric
- * keys have no saved authorizations. RSA and EC keys still use the platform JCA
- * provider directly and get a self-signed certificate.
+ * KeyGenerator AES and HmacSHA*, KeyPairGenerator RSA and EC (with a self-signed
+ * certificate) and KeyFactory RSA and EC, initialized with a KeyGenParameterSpec (or
+ * the older KeyPairGeneratorSpec) or imported with KeyProtection. Apps get opaque key
+ * handles: no encoding and no key material. Each Cipher, Mac, Signature and
+ * KeyAgreement initialization checks the key's stored authorization (purpose, digest,
+ * block mode, padding, validity), then runs the operation in a platform provider.
+ *
+ * <p>Symmetric keys stored by Gesher before authorizations existed (format GKS1) stay
+ * as they were: unrestricted, and returned as raw SecretKeySpec keys that expose their
+ * encoding, so ciphertext they protect stays readable. RSA and EC keys from those
+ * stores get Android's legacy authorization (every purpose, digest and padding) and
+ * become opaque handles. See docs/keystore.md.
  *
  * <p>The keys of an app are in its data directory ({@value #FILE}) without encryption
- * or a hardware or user-authentication binding. The handles keep raw symmetric keys
- * out of the public JCA encoding API. They are not an OS isolation boundary. Before
- * the app's Application exists, keys are kept in memory and written once it does.
+ * or a hardware or user-authentication binding. The handles keep raw keys out of the
+ * public JCA encoding API. They are not an OS isolation boundary. Before the app's
+ * Application exists, keys are kept in memory and written once it does.
  */
 public final class AndroidKeyStore extends Provider {
     static final String NAME = "AndroidKeyStore";
@@ -103,6 +112,7 @@ public final class AndroidKeyStore extends Provider {
         put("KeyPairGenerator.RSA", Rsa.class.getName());
         put("KeyPairGenerator.EC", Ec.class.getName());
         AndroidKeyStoreSecretKeys.registerFactories(this);
+        AndroidKeyStorePrivateKeys.registerFactories(this);
     }
 
     /** Handles opaque keys ahead of providers which probe their key encoding. */
@@ -110,6 +120,7 @@ public final class AndroidKeyStore extends Provider {
         public CryptoOperations() {
             super("AndroidKeyStoreBCWorkaround", 1.0, "Gesher's AndroidKeyStore operations");
             AndroidKeyStoreSecretKeys.registerOperations(this);
+            AndroidKeyStorePrivateKeys.registerOperations(this);
         }
     }
 
@@ -157,7 +168,8 @@ public final class AndroidKeyStore extends Provider {
     private static final int TRUSTED = 3;
     private static final int LEGACY_MAGIC = 0x474b5331;  // "GKS1"
     private static final int AUTH_MAGIC = 0x474b5332;  // "GKS2", optional symmetric authorization
-    private static final int MAGIC = 0x474b5333;  // "GKS3", persistent revision
+    private static final int REVISION_MAGIC = 0x474b5333;  // "GKS3", persistent revision
+    private static final int MAGIC = 0x474b5334;  // "GKS4", revision and every key's authorization
 
     /** One alias: a secret key, a private key and its chain, or a trusted certificate. */
     static final class Entry {
@@ -180,20 +192,33 @@ public final class AndroidKeyStore extends Provider {
         }
 
         Key appKey(String alias) {
-            return authorization == null ? key
-                    : new StoredKey(alias, authorization.id, key.getAlgorithm());
+            if (authorization == null) return key;  // a legacy symmetric key (format GKS1)
+            if (kind == PRIVATE) {
+                return AndroidKeyStorePrivateKeys.handle(alias, authorization.id, chain[0].getPublicKey());
+            }
+            return new StoredKey(alias, authorization.id, key.getAlgorithm());
         }
     }
 
     /** Every process of an app shares the same atomically published key snapshot. */
-    private static final class Store {
-        private record Snapshot(UUID revision, Map<String, Entry> entries) { }
+    static final class Store {
+        /**
+         * {@code modified} and {@code size}: the file's attributes when it was read, so an
+         * unchanged store is not opened again. {@code current}: written in format GKS4.
+         */
+        private record Snapshot(UUID revision, Map<String, Entry> entries, long modified, long size,
+                boolean current) { }
+
+        /** The store could not be parsed: its contents are not a key store this code can read. */
+        private static final class UnreadableStore extends IOException {
+            UnreadableStore(String message, Throwable cause) { super(message, cause); }
+        }
 
         private static Snapshot sSnapshot = empty();
         private static File sFile;
 
         private static Snapshot empty() {
-            return new Snapshot(null, new LinkedHashMap<>());
+            return new Snapshot(null, new LinkedHashMap<>(), -1, -1, true);
         }
 
         private static File file() {
@@ -206,26 +231,62 @@ public final class AndroidKeyStore extends Provider {
                 File file = file();
                 if (file == null) return;
                 if (sSnapshot.entries().isEmpty()) {
-                    sSnapshot = read(file, null);
+                    sSnapshot = load(file, null);
                 } else {
+                    Map<String, Entry> early = sSnapshot.entries();
                     sSnapshot = update(file, entries -> {
-                        entries.putAll(sSnapshot.entries());
+                        entries.putAll(early);
                         return true;
                     });
                 }
                 sFile = file;
             } else {
-                sSnapshot = read(sFile, sSnapshot);
+                sSnapshot = load(sFile, sSnapshot);
             }
         }
 
+        /**
+         * The current snapshot. KeyStoreSpi reads never throw: if the file cannot be read
+         * (I/O failure), the last snapshot this process read stays in use.
+         */
         private static Snapshot snapshot() {
             try {
                 sync();
-                return sSnapshot;
             } catch (KeyStoreException failure) {
-                throw new java.security.ProviderException("Cannot read AndroidKeyStore", failure);
+                android.util.Log.w("AndroidKeyStore", "Cannot read the key store; using the last snapshot",
+                        failure);
             }
+            return sSnapshot;
+        }
+
+        /**
+         * Reads the store. A store in an older format is rewritten as GKS4 under the lock, so
+         * it is parsed once instead of on every query. An unreadable store is moved aside.
+         */
+        private static Snapshot load(File file, Snapshot cached) throws KeyStoreException {
+            Snapshot read;
+            try {
+                read = read(file, cached);
+            } catch (UnreadableStore unreadable) {
+                return update(file, entries -> false);  // quarantines it under the lock
+            } catch (IOException failure) {
+                throw new KeyStoreException("Cannot read AndroidKeyStore", failure);
+            }
+            if (read.current()) return read;
+            try {
+                return update(file, entries -> true);
+            } catch (KeyStoreException failure) {
+                // The keys stay usable from the old format; the rewrite is retried later.
+                android.util.Log.w("AndroidKeyStore", "Cannot rewrite the key store in the current format",
+                        failure);
+                return read;
+            }
+        }
+
+        /** Test seam: use {@code file} as the store, as an app's data directory provides. */
+        static synchronized void useFileForTesting(File file) {
+            sFile = file;
+            sSnapshot = empty();
         }
 
         static synchronized Entry get(String alias) {
@@ -237,7 +298,7 @@ public final class AndroidKeyStore extends Provider {
         }
 
         static synchronized void put(String alias, Entry entry) throws KeyStoreException {
-            encode(entry);
+            java.util.Arrays.fill(encode(entry)[0], (byte) 0);
             if (sFile == null) sync();
             if (sFile == null) {
                 sSnapshot.entries().put(alias, entry);
@@ -263,69 +324,154 @@ public final class AndroidKeyStore extends Provider {
             File lock = new File(file.getPath() + ".lock");
             try (FileOutputStream stream = new FileOutputStream(lock, true);
                     FileLock ignored = stream.getChannel().lock()) {
+                // No writer is publishing while this process holds the lock: a temporary
+                // file left here is from a writer that died before publishing it.
+                sweepAbandonedTemporaries(file);
                 // Reload while holding the process-shared lock. The other writer may
                 // have changed entries since this process last read the store.
-                Snapshot current = read(file, null);
-                if (!change.test(current.entries())) return current;
-                Snapshot next = new Snapshot(UUID.randomUUID(), current.entries());
+                Snapshot current;
+                try {
+                    current = read(file, null);
+                } catch (UnreadableStore unreadable) {
+                    quarantine(file, unreadable);
+                    current = empty();
+                }
+                boolean changed = change.test(current.entries());
+                if (!changed && current.current()) return current;
+                Snapshot next = new Snapshot(UUID.randomUUID(), current.entries(), -1, -1, true);
+                if (!changed && next.entries().isEmpty() && !file.exists()) return next;
                 write(file, next);
-                return next;
+                return withAttributes(file, next);
             } catch (IOException failure) {
                 throw new KeyStoreException("Cannot update AndroidKeyStore", failure);
             }
         }
 
-        private static Snapshot read(File f, Snapshot cached) throws KeyStoreException {
-            try (DataInputStream in = new DataInputStream(new BufferedInputStream(
-                    Files.newInputStream(f.toPath())))) {
-                int magic = in.readInt();
-                if (magic != MAGIC && magic != AUTH_MAGIC && magic != LEGACY_MAGIC) {
-                    throw new IOException("not a Gesher key store");
-                }
-                UUID revision = magic == MAGIC ? new UUID(in.readLong(), in.readLong()) : null;
-                if (cached != null && revision != null && revision.equals(cached.revision())) return cached;
+        private static Snapshot withAttributes(File file, Snapshot snapshot) throws IOException {
+            BasicFileAttributes attributes = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+            return new Snapshot(snapshot.revision(), snapshot.entries(),
+                    attributes.lastModifiedTime().to(TimeUnit.NANOSECONDS), attributes.size(), true);
+        }
 
-                int n = in.readInt();
-                if (n < 0 || n > in.available()) throw new IOException("Invalid AndroidKeyStore entry count");
-                Map<String, Entry> out = new LinkedHashMap<>();
-                CertificateFactory x509 = null;
-                for (int i = 0; i < n; i++) {
-                    String alias = in.readUTF();
-                    int kind = in.readByte();
-                    Date created = new Date(in.readLong());
-                    String algorithm = in.readUTF();
-                    byte[] encoded = bytes(in);
-                    int count = in.readInt();
-                    if (count < 0 || count > in.available() / Integer.BYTES) {
-                        throw new IOException("Invalid AndroidKeyStore certificate count");
-                    }
-                    Certificate[] chain = new Certificate[count];
-                    for (int c = 0; c < chain.length; c++) {
-                        if (x509 == null) x509 = CertificateFactory.getInstance("X.509");
-                        chain[c] = x509.generateCertificate(new ByteArrayInputStream(bytes(in)));
-                    }
-                    Key key = null;
+        /**
+         * Called with the lock held. Keeps the unreadable bytes (key material is never
+         * deleted) under a new name, and lets the app continue with an empty store.
+         */
+        private static void quarantine(File file, IOException reason) throws IOException {
+            Path target = file.toPath().resolveSibling(FILE + ".unreadable-" + System.currentTimeMillis()
+                    + "-" + UUID.randomUUID());
+            Files.move(file.toPath(), target, StandardCopyOption.ATOMIC_MOVE);
+            android.util.Log.e("AndroidKeyStore", "Unreadable key store moved to " + target
+                    + "; continuing with an empty key store", reason);
+        }
+
+        /** Called with the lock held. */
+        private static void sweepAbandonedTemporaries(File file) {
+            File[] abandoned = file.getAbsoluteFile().getParentFile().listFiles(
+                    (dir, name) -> name.startsWith(FILE + "-") && name.endsWith(".tmp"));
+            if (abandoned == null) return;
+            for (File temporary : abandoned) {
+                try {
+                    Files.deleteIfExists(temporary.toPath());
+                } catch (IOException failure) {
+                    android.util.Log.w("AndroidKeyStore", "Cannot remove " + temporary, failure);
+                }
+            }
+        }
+
+        /**
+         * @throws UnreadableStore when the bytes are not a key store this code can parse;
+         *     other IOExceptions are I/O failures and leave the file alone.
+         */
+        private static Snapshot read(File f, Snapshot cached) throws IOException {
+            BasicFileAttributes attributes;
+            byte[] bytes;
+            try {
+                attributes = Files.readAttributes(f.toPath(), BasicFileAttributes.class);
+                long modified = attributes.lastModifiedTime().to(TimeUnit.NANOSECONDS);
+                // An unchanged file is not opened: publication replaces the whole file.
+                if (cached != null && cached.revision() != null && cached.modified() == modified
+                        && cached.size() == attributes.size()) {
+                    return cached;
+                }
+                bytes = Files.readAllBytes(f.toPath());
+            } catch (NoSuchFileException absent) {
+                return empty();
+            }
+            long modified = attributes.lastModifiedTime().to(TimeUnit.NANOSECONDS);
+            try {
+                return parse(bytes, cached, modified, bytes.length);
+            } catch (IOException | java.security.GeneralSecurityException | RuntimeException failure) {
+                // The bytes are in memory: every failure from here on is in their content.
+                throw new UnreadableStore("Cannot parse AndroidKeyStore", failure);
+            } finally {
+                java.util.Arrays.fill(bytes, (byte) 0);
+            }
+        }
+
+        private static Snapshot parse(byte[] bytes, Snapshot cached, long modified, long size)
+                throws IOException, java.security.GeneralSecurityException {
+            DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+            int magic = in.readInt();
+            if (magic != MAGIC && magic != REVISION_MAGIC && magic != AUTH_MAGIC && magic != LEGACY_MAGIC) {
+                throw new IOException("not a Gesher key store");
+            }
+            UUID revision = magic == MAGIC || magic == REVISION_MAGIC
+                    ? new UUID(in.readLong(), in.readLong()) : null;
+            if (cached != null && revision != null && revision.equals(cached.revision())) {
+                return new Snapshot(cached.revision(), cached.entries(), modified, size, cached.current());
+            }
+            int n = in.readInt();
+            if (n < 0 || n > in.available()) throw new IOException("Invalid AndroidKeyStore entry count");
+            Map<String, Entry> out = new LinkedHashMap<>();
+            CertificateFactory x509 = null;
+            for (int i = 0; i < n; i++) {
+                String alias = in.readUTF();
+                int kind = in.readByte();
+                Date created = new Date(in.readLong());
+                String algorithm = in.readUTF();
+                byte[] encoded = bytes(in);
+                int count = in.readInt();
+                if (count < 0 || count > in.available() / Integer.BYTES) {
+                    throw new IOException("Invalid AndroidKeyStore certificate count");
+                }
+                Certificate[] chain = new Certificate[count];
+                for (int c = 0; c < chain.length; c++) {
+                    if (x509 == null) x509 = CertificateFactory.getInstance("X.509");
+                    chain[c] = x509.generateCertificate(new ByteArrayInputStream(bytes(in)));
+                }
+                Key key = null;
+                try {
                     if (kind == SECRET) {
                         key = new SecretKeySpec(encoded, algorithm);
                     } else if (kind == PRIVATE) {
-                        key = KeyFactory.getInstance(algorithm)
+                        if (chain.length == 0) throw new IOException("A private key without its certificate");
+                        key = KeyFactory.getInstance(algorithm, other("KeyFactory", algorithm))
                                 .generatePrivate(new PKCS8EncodedKeySpec(encoded));
-                    } else if (kind != TRUSTED) {
+                    } else if (kind != TRUSTED || chain.length != 1) {
                         throw new IOException("Invalid AndroidKeyStore entry kind");
                     }
-                    Authorization authorization = null;
-                    if (magic != LEGACY_MAGIC && in.readBoolean()) {
-                        if (kind != SECRET) throw new IOException("Invalid symmetric authorization");
-                        authorization = Authorization.read(in);
-                    }
-                    out.put(alias, new Entry(kind, key, chain, created, authorization));
+                } finally {
+                    java.util.Arrays.fill(encoded, (byte) 0);
                 }
-                return new Snapshot(revision, out);
-            } catch (NoSuchFileException absent) {
-                return empty();
-            } catch (IOException | java.security.GeneralSecurityException | IllegalArgumentException failure) {
-                throw new KeyStoreException("Cannot load AndroidKeyStore", failure);
+                Authorization authorization = null;
+                if (magic != LEGACY_MAGIC && in.readBoolean()) {
+                    if (magic != MAGIC && kind != SECRET || kind == TRUSTED) {
+                        throw new IOException("Invalid AndroidKeyStore authorization");
+                    }
+                    authorization = Authorization.read(in, magic == MAGIC);
+                }
+                if (kind == PRIVATE && authorization == null) {
+                    // An RSA or EC key from a store without asymmetric authorizations:
+                    // Android's legacy authorization, under a stable identity.
+                    authorization = AndroidKeyStorePrivateKeys.unrestricted(algorithm,
+                            AndroidKeyStorePrivateKeys.bits(key), KeyProperties.ORIGIN_UNKNOWN,
+                            AndroidKeyStorePrivateKeys.legacyId(alias, created));
+                }
+                out.put(alias, new Entry(kind, key, chain, created, authorization));
             }
+            if (in.read() != -1) throw new IOException("Trailing bytes after the AndroidKeyStore entries");
+            return new Snapshot(revision, out, modified, size, magic == MAGIC);
         }
 
         private static void write(File file, Snapshot next) throws IOException, KeyStoreException {
@@ -345,7 +491,11 @@ public final class AndroidKeyStore extends Provider {
                         out.writeLong(entry.created.getTime());
                         out.writeUTF(entry.key != null ? entry.key.getAlgorithm() : "");
                         byte[][] parts = encode(entry);
-                        writeBytes(out, parts[0]);
+                        try {
+                            writeBytes(out, parts[0]);
+                        } finally {
+                            java.util.Arrays.fill(parts[0], (byte) 0);
+                        }
                         out.writeInt(parts.length - 1);
                         for (int i = 1; i < parts.length; i++) writeBytes(out, parts[i]);
                         out.writeBoolean(entry.authorization != null);
@@ -402,7 +552,17 @@ public final class AndroidKeyStore extends Provider {
 
     static Entry resolveSecret(StoredKey key) throws InvalidKeyException {
         Entry entry = Store.get(key.alias);
-        if (entry == null || entry.authorization == null || !entry.authorization.id.equals(key.id)) {
+        if (entry == null || entry.kind != SECRET || entry.authorization == null
+                || !entry.authorization.id.equals(key.id)) {
+            throw new InvalidKeyException("AndroidKeyStore key no longer exists");
+        }
+        return entry;
+    }
+
+    static Entry resolvePrivate(AndroidKeyStorePrivateKeys.Handle key) throws InvalidKeyException {
+        Entry entry = Store.get(key.alias);
+        if (entry == null || entry.kind != PRIVATE || entry.authorization == null
+                || !entry.authorization.id.equals(key.id)) {
             throw new InvalidKeyException("AndroidKeyStore key no longer exists");
         }
         return entry;
@@ -443,10 +603,7 @@ public final class AndroidKeyStore extends Provider {
             if (key instanceof SecretKey) {
                 importSecret(alias, (SecretKey) key, null);
             } else if (key instanceof PrivateKey) {
-                if (chain == null || chain.length == 0) {
-                    throw new KeyStoreException("a private key needs its certificate chain");
-                }
-                Store.put(alias, new Entry(PRIVATE, key, chain.clone(), new Date()));
+                importPrivate(alias, (PrivateKey) key, chain, null);
             } else {
                 throw new KeyStoreException("unsupported key: " + key.getClass().getName());
             }
@@ -538,7 +695,7 @@ public final class AndroidKeyStore extends Provider {
                 case SECRET:
                     return new KeyStore.SecretKeyEntry((SecretKey) e.appKey(alias));
                 case PRIVATE:
-                    return new KeyStore.PrivateKeyEntry((PrivateKey) e.key, e.chain.clone());
+                    return new KeyStore.PrivateKeyEntry((PrivateKey) e.appKey(alias), e.chain.clone());
                 default:
                     return new KeyStore.TrustedCertificateEntry(e.chain[0]);
             }
@@ -551,20 +708,65 @@ public final class AndroidKeyStore extends Provider {
             if (entry instanceof KeyStore.SecretKeyEntry) {
                 importSecret(alias, ((KeyStore.SecretKeyEntry) entry).getSecretKey(), param);
             } else if (entry instanceof KeyStore.PrivateKeyEntry) {
-                if (param instanceof KeyProtection protection) {
-                    try {
-                        AndroidKeyStoreSecretKeys.validateImportProtection(protection);
-                    } catch (InvalidAlgorithmParameterException failure) {
-                        throw new KeyStoreException(failure);
-                    }
-                }
                 KeyStore.PrivateKeyEntry p = (KeyStore.PrivateKeyEntry) entry;
-                engineSetKeyEntry(alias, p.getPrivateKey(), null, p.getCertificateChain());
+                importPrivate(alias, p.getPrivateKey(), p.getCertificateChain(), param);
             } else if (entry instanceof KeyStore.TrustedCertificateEntry) {
                 engineSetCertificateEntry(alias,
                         ((KeyStore.TrustedCertificateEntry) entry).getTrustedCertificate());
             } else {
                 throw new KeyStoreException("unsupported entry: " + entry);
+            }
+        }
+
+        /**
+         * An RSA or EC private key with its chain. KeyProtection authorizes it; without one
+         * it gets Android's legacy authorization. It is never returned in encoded form.
+         */
+        private static void importPrivate(String alias, PrivateKey key, Certificate[] chain,
+                KeyStore.ProtectionParameter param) throws KeyStoreException {
+            if (alias == null) throw new KeyStoreException("alias needed");
+            if (key instanceof AndroidKeyStorePrivateKeys.Handle handle) {
+                if (!alias.equals(handle.alias) || param != null) {
+                    throw new KeyStoreException("Cannot move or reauthorize an AndroidKeyStore key");
+                }
+                try {
+                    resolvePrivate(handle);
+                } catch (InvalidKeyException e) {
+                    throw new KeyStoreException(e);
+                }
+                return;
+            }
+            if (chain == null || chain.length == 0) {
+                throw new KeyStoreException("a private key needs its certificate chain");
+            }
+            if (param != null && !(param instanceof KeyProtection)) {
+                throw new KeyStoreException("Unsupported protection parameter " + param.getClass().getName());
+            }
+            String algorithm = key.getAlgorithm();
+            if (!KeyProperties.KEY_ALGORITHM_RSA.equalsIgnoreCase(algorithm)
+                    && !KeyProperties.KEY_ALGORITHM_EC.equalsIgnoreCase(algorithm)) {
+                throw new KeyStoreException("Unsupported private key algorithm " + algorithm);
+            }
+            byte[] encoded = key.getEncoded();
+            if (!"PKCS#8".equals(key.getFormat()) || encoded == null) {
+                throw new KeyStoreException("Expected a PKCS#8 private key");
+            }
+            try {
+                PrivateKey stored = KeyFactory.getInstance(algorithm, other("KeyFactory", algorithm))
+                        .generatePrivate(new PKCS8EncodedKeySpec(encoded));
+                if (!chain[0].getPublicKey().getAlgorithm().equalsIgnoreCase(stored.getAlgorithm())) {
+                    throw new KeyStoreException("The certificate does not match the private key");
+                }
+                int bits = AndroidKeyStorePrivateKeys.bits(stored);
+                Authorization authorization = param instanceof KeyProtection protection
+                        ? AndroidKeyStorePrivateKeys.imported(algorithm, protection).withBits(bits).forNewKey()
+                        : AndroidKeyStorePrivateKeys.unrestricted(algorithm, bits,
+                                KeyProperties.ORIGIN_IMPORTED, UUID.randomUUID());
+                Store.put(alias, new Entry(PRIVATE, stored, chain.clone(), new Date(), authorization));
+            } catch (java.security.GeneralSecurityException e) {
+                throw new KeyStoreException(e);
+            } finally {
+                java.util.Arrays.fill(encoded, (byte) 0);
             }
         }
 
@@ -601,6 +803,8 @@ public final class AndroidKeyStore extends Provider {
                         new Certificate[0], new Date(), authorization));
             } catch (InvalidAlgorithmParameterException e) {
                 throw new KeyStoreException(e);
+            } finally {
+                java.util.Arrays.fill(encoded, (byte) 0);
             }
         }
 
@@ -626,6 +830,7 @@ public final class AndroidKeyStore extends Provider {
         private String alias;
         private Authorization authorization;
         private SecureRandom random;
+        private boolean strongBox;
 
         SecretKeyGenerator(String algorithm, int defaultBits) {
             this.algorithm = algorithm;
@@ -659,6 +864,7 @@ public final class AndroidKeyStore extends Provider {
                 throw new InvalidAlgorithmParameterException("Unsupported key size: " + size);
             }
             authorization = AndroidKeyStoreSecretKeys.generated(algorithm, size, spec);
+            strongBox = spec.isStrongBoxBacked();
             alias = spec.getKeystoreAlias();
             this.random = random != null ? random : new SecureRandom();
         }
@@ -666,12 +872,21 @@ public final class AndroidKeyStore extends Provider {
         @Override
         protected SecretKey engineGenerateKey() {
             if (alias == null) throw new IllegalStateException("Not initialized");
+            if (strongBox) {
+                throw new android.security.keystore.StrongBoxUnavailableException(
+                        "Gesher has no StrongBox provider");
+            }
             // Repeated calls on an initialized generator must create distinct alias entries.
             Authorization policy = authorization.forNewKey();
             byte[] raw = new byte[policy.bits / 8];
             random.nextBytes(raw);
-            Entry entry = new Entry(SECRET, new SecretKeySpec(raw, algorithm),
-                    new Certificate[0], new Date(), policy);
+            Entry entry;
+            try {
+                entry = new Entry(SECRET, new SecretKeySpec(raw, algorithm),
+                        new Certificate[0], new Date(), policy);
+            } finally {
+                java.util.Arrays.fill(raw, (byte) 0);
+            }
             try {
                 Store.put(alias, entry);
             } catch (KeyStoreException e) {
@@ -735,6 +950,7 @@ public final class AndroidKeyStore extends Provider {
         private SecureRandom random;
         private boolean strongBox;
         private boolean attestation;
+        private Authorization authorization;  // null: Android's legacy authorization
 
         PairGenerator(String algorithm) {
             this.algorithm = algorithm;
@@ -755,6 +971,7 @@ public final class AndroidKeyStore extends Provider {
             alias = null;
             strongBox = false;
             attestation = false;
+            authorization = null;
             if (params instanceof android.security.keystore.KeyGenParameterSpec) {
                 android.security.keystore.KeyGenParameterSpec spec =
                         (android.security.keystore.KeyGenParameterSpec) params;
@@ -763,6 +980,7 @@ public final class AndroidKeyStore extends Provider {
                 if (spec.getNamespace() != android.security.keystore.KeyProperties.NAMESPACE_APPLICATION) {
                     throw new InvalidAlgorithmParameterException("Unsupported asymmetric key namespace");
                 }
+                Authorization requested = AndroidKeyStorePrivateKeys.generated(algorithm, spec);
                 strongBox = spec.isStrongBoxBacked();
                 attestation = spec.getAttestationChallenge() != null || spec.getAttestKeyAlias() != null;
                 alias = spec.getKeystoreAlias();
@@ -772,6 +990,7 @@ public final class AndroidKeyStore extends Provider {
                 serial = spec.getCertificateSerialNumber();
                 notBefore = spec.getCertificateNotBefore();
                 notAfter = spec.getCertificateNotAfter();
+                authorization = requested;
             } else if (params instanceof android.security.KeyPairGeneratorSpec) {
                 android.security.KeyPairGeneratorSpec spec =
                         (android.security.KeyPairGeneratorSpec) params;
@@ -825,9 +1044,16 @@ public final class AndroidKeyStore extends Provider {
                 g.initialize(keyGenParams(bits, keyParams), random);
                 KeyPair pair = g.generateKeyPair();
                 Certificate cert = selfSigned(pair);
+                int keyBits = AndroidKeyStorePrivateKeys.bits(pair.getPrivate());
+                Authorization policy = authorization != null
+                        ? authorization.withBits(keyBits).forNewKey()
+                        : AndroidKeyStorePrivateKeys.unrestricted(algorithm, keyBits,
+                                KeyProperties.ORIGIN_GENERATED, UUID.randomUUID());
                 Store.put(alias, new Entry(PRIVATE, pair.getPrivate(), new Certificate[] {cert},
-                        new Date()));
-                return pair;
+                        new Date(), policy));
+                // The app gets the public key and an opaque handle, never the private key.
+                return new KeyPair(pair.getPublic(),
+                        AndroidKeyStorePrivateKeys.handle(alias, policy.id, pair.getPublic()));
             } catch (java.security.GeneralSecurityException | IOException e) {
                 throw new java.security.ProviderException("Failed to generate key pair " + alias, e);
             }
