@@ -472,6 +472,36 @@ public final class ForegroundServiceAdmissionTest {
         bound.asApp(() -> check(bound.am.unbindService(connection), "Auto-create client can unbind"));
         check(bound.thread.crashes == 1, "Tearing down the bound instance reports the missed promotion");
 
+        // A bound instance that missed one deadline can still be promoted by a later
+        // startForegroundService() whose startForeground() arrives in time.
+        Harness rebound = new Harness(33, 0, BASE);
+        rebound.start(true);
+        Object missed = rebound.promotionDeadline();
+        IServiceConnection keeper = new IServiceConnection.Stub() {
+            @Override public void connected(ComponentName name, IBinder service, IBinderSession session,
+                    boolean dead) { }
+        };
+        rebound.asApp(() -> check(rebound.am.bindService(rebound.thread, null,
+                new Intent().setComponent(SERVICE), null, keeper, Context.BIND_AUTO_CREATE,
+                OWNER, 0) == 1, "Auto-create connection must keep the service instance"));
+        rebound.expire(missed);
+        check(rebound.promotionDeadline() == null && rebound.thread.crashes == 0,
+                "The missed deadline ends while the binding keeps the instance");
+        rebound.start(true);
+        Object fresh = rebound.promotionDeadline();
+        check(fresh != null && fresh != missed, "A later foreground start arms a fresh deadline");
+        rebound.promote(9, 0);
+        check((Integer) get(rebound.thread.service, "foregroundId") == 9
+                        && rebound.promotionDeadline() == null,
+                "A timely startForeground() after a later foreground start is admitted");
+        rebound.expire(fresh);
+        check(rebound.thread.crashes == 0, "The satisfied deadline cannot crash the process");
+        rebound.promote(0, 0);
+        rebound.stop();
+        rebound.asApp(() -> check(rebound.am.unbindService(keeper), "Auto-create client can unbind"));
+        check(rebound.thread.crashes == 1,
+                "Teardown still reports the earlier missed promotion exactly once");
+
         Harness stopped = new Harness(33, 0, BASE);
         stopped.start(true);
         Object beforeStop = stopped.promotionDeadline();

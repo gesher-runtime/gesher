@@ -5,7 +5,6 @@
 package com.gesher.server;
 
 import android.app.ActivityManager;
-import android.app.ForegroundServiceStartNotAllowedException;
 import android.app.IApplicationThread;
 import android.app.IServiceConnection;
 import android.app.Notification;
@@ -63,7 +62,10 @@ import java.util.function.Predicate;
  * <li>{@code startForeground}: {@code setServiceForeground} posts the notification to the
  *     notification manager ({@link NotificationManagerService}) after checking the declared
  *     types and foreground-service manifest permissions. A foreground start also has
- *     a deadline to call startForeground.
+ *     a deadline to call startForeground; each later foreground start owes, and arms,
+ *     its own deadline. Known gaps against Android: a missed deadline crashes the app
+ *     directly, without Android's preceding ANR stage, and there is no exemption for a
+ *     process under a debugger, because Gesher does not track debugger attachment.
  * </ul>
  *
  * <p>Unexpected process death restarts sticky/redelivery services and live auto-create
@@ -129,7 +131,11 @@ final class ActiveServices {
         int foregroundType;
         int foregroundCapabilities;
         boolean foregroundStartRequired;
-        boolean foregroundStartExpired;
+        /**
+         * A missed promotion deadline whose crash waits for teardown because an
+         * auto-create binding kept the instance alive. A later start does not cancel it.
+         */
+        boolean foregroundStartFailureOwed;
         ForegroundStartDeadline foregroundStartDeadline;
         boolean whileInUseAtStart;
         String foregroundChannelId;
@@ -396,8 +402,10 @@ final class ActiveServices {
                     || mPm.get(info.packageName) != target || mPm.isRemovalPending(info.packageName)) return null;
             r = record(info, target);
             r.startRequested = true;
+            // Each startForegroundService() owes its own startForeground(); a missed
+            // earlier deadline does not prevent a later start from being promoted.
             if (requireForeground && target.parsed.getTargetSdkVersion() >= Build.VERSION_CODES.O
-                    && r.foregroundId == 0 && !r.foregroundStartExpired) {
+                    && r.foregroundId == 0) {
                 r.foregroundStartRequired = true;
             } else {
                 completeForegroundStartLocked(r);
@@ -748,9 +756,6 @@ final class ActiveServices {
             if (r == null) return;
             captured = mPm.get(r.info.packageName);
             requireServiceOwner(r);
-            if (id != 0 && r.foregroundStartExpired) {
-                throw new ForegroundServiceStartNotAllowedException("Promotion deadline expired for " + r);
-            }
             if (id != 0 && notification == null) throw new IllegalArgumentException("Missing foreground notification");
             previous = r.foregroundId;
             int selectedType = id == 0 ? 0 : admitForegroundType(r, captured, foregroundServiceType);
@@ -1127,7 +1132,7 @@ final class ActiveServices {
                     || mServices.get(r.name) != r || !serviceCurrent(r)
                     || deadline.app.dead || deadline.app.exiting) return;
             cancelForegroundStartDeadlineLocked(r);
-            r.foregroundStartExpired = true;
+            r.foregroundStartRequired = false;
             r.startRequested = false;
             r.lastStartIntent = null;
             r.pendingStarts.clear();
@@ -1135,7 +1140,7 @@ final class ActiveServices {
             // An auto-create binding can keep the instance alive. Teardown will
             // report the failure when its last owner releases it.
             reportFailure = !r.hasAutoCreateConnections();
-            if (reportFailure) r.foregroundStartRequired = false;
+            if (!reportFailure) r.foregroundStartFailureOwed = true;
         }
         if (reportFailure) reportForegroundStartFailure(r, deadline.app);
         maybeBringDown(r);
@@ -1181,7 +1186,8 @@ final class ActiveServices {
             if (r.stopped || mServices.get(r.name) != r && !r.disabled) return;
             if (r.dispatchingBindings || r.bringingUp) return;
             r.stopped = true;
-            missingPromotion = r.foregroundStartRequired ? r.app : null;
+            missingPromotion = r.foregroundStartRequired || r.foregroundStartFailureOwed ? r.app : null;
+            r.foregroundStartFailureOwed = false;
             completeForegroundStartLocked(r);
             mServices.remove(r.name, r);
             resetBindingsLocked(r);
@@ -1386,7 +1392,7 @@ final class ActiveServices {
                     r.foregroundChannelId = null;
                 }
                 cancelForegroundStartDeadlineLocked(r);
-                r.foregroundStartExpired = false;
+                r.foregroundStartFailureOwed = false;
                 r.app = null;
                 r.created = false;
                 resetBindingsLocked(r);
