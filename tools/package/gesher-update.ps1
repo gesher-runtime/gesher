@@ -58,10 +58,6 @@ function Get-GesherInstalledVersion([string] $InstallDirectory) {
     } catch { return $null }
 }
 
-$script:GesherUpdateChecksumsName = 'SHA256SUMS.txt'
-# tools/ci/publish_release.py accepts at most 1024 bytes for this file.
-$script:GesherUpdateChecksumsLimit = 1024
-
 # A rejected update is reported with one of these reasons. The message keeps the
 # reason token so that it survives the control panel's runspace boundary:
 #   Digest    - bytes differ from the release's published digests or checksums
@@ -106,16 +102,16 @@ function Assert-GesherUpdateRelease([object] $Release) {
         ChecksumsUrl = $null; ChecksumsSize = $null; ChecksumsSha256 = $null
     }
     # The release's published SHA256SUMS.txt (written by CI and verified by the
-    # release publisher). Receive-GesherUpdate requires it; when present it must
+    # release publisher, which accepts at most 1024 bytes for it). Receive-GesherUpdate requires it; when present it must
     # be the official asset of the same tag.
     $hasChecksums = $Release.PSObject.Properties['ChecksumsUrl'] -and $null -ne $Release.ChecksumsUrl
     if ($hasChecksums) {
-        $checksumsUrl = "https://github.com/gesher-runtime/gesher/releases/download/$($Release.Tag)/$script:GesherUpdateChecksumsName"
+        $checksumsUrl = "https://github.com/gesher-runtime/gesher/releases/download/$($Release.Tag)/SHA256SUMS.txt"
         if ($Release.ChecksumsUrl -isnot [string] -or $Release.ChecksumsUrl -cne $checksumsUrl) {
             throw 'The release does not contain the expected official checksum list.'
         }
         if (($Release.ChecksumsSize -isnot [int] -and $Release.ChecksumsSize -isnot [long]) -or
-            $Release.ChecksumsSize -le 0 -or $Release.ChecksumsSize -gt $script:GesherUpdateChecksumsLimit) {
+            $Release.ChecksumsSize -le 0 -or $Release.ChecksumsSize -gt 1024) {
             throw 'Invalid Gesher checksum list size.'
         }
         if ($Release.ChecksumsSha256 -isnot [string] -or $Release.ChecksumsSha256 -cnotmatch '\A[0-9a-fA-F]{64}\z') {
@@ -145,7 +141,7 @@ function ConvertTo-GesherUpdateRelease([object] $Metadata) {
         $asset.digest -cnotmatch '\Asha256:[0-9a-fA-F]{64}\z') {
         throw 'The published Gesher installer is incomplete or has no SHA-256 digest.'
     }
-    $sums = @($Metadata.assets | Where-Object { $_.name -ceq $script:GesherUpdateChecksumsName })
+    $sums = @($Metadata.assets | Where-Object { $_.name -ceq 'SHA256SUMS.txt' })
     if ($sums.Count -ne 1) { throw 'The release must contain exactly one published checksum list.' }
     $sum = $sums[0]
     if ($sum.state -isnot [string] -or $sum.state -cne 'uploaded' -or $sum.digest -isnot [string] -or
@@ -370,7 +366,7 @@ function Assert-GesherUpdateChecksums([object] $Release, [string] $Directory,
     if (-not $Release.ChecksumsUrl) {
         throw (New-GesherUpdateProvenanceError 'Digest' 'The release has no published checksum list.')
     }
-    $path = Join-Path $Directory ($script:GesherUpdateChecksumsName + '.partial')
+    $path = Join-Path $Directory 'SHA256SUMS.txt.partial'
     try {
         Invoke-GesherUpdateDownload -Uri $Release.ChecksumsUrl -Path $path -ExpectedSize $Release.ChecksumsSize -CancellationToken $CancellationToken
         $CancellationToken.ThrowIfCancellationRequested()
