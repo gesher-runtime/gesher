@@ -44,7 +44,8 @@ def main() -> None:
                         str(ROOT / "tests/keystore/com/gesher/app/AndroidKeyStoreContractTest.java")], check=True)
         keys = work / "imports.p12"
         for alias, algorithm in (("rsa", ["-keyalg", "RSA", "-keysize", "2048"]),
-                                 ("ec", ["-keyalg", "EC", "-groupname", "secp256r1"])):
+                                 ("ec", ["-keyalg", "EC", "-groupname", "secp256r1"]),
+                                 ("dsa", ["-keyalg", "DSA", "-keysize", "2048"])):
             subprocess.run([str(args.java_home / "bin/keytool"), "-genkeypair", "-keystore", str(keys),
                             "-storetype", "PKCS12", "-storepass", "android", "-keypass", "android",
                             "-alias", alias, *algorithm, "-dname", "CN=Gesher keystore contract",

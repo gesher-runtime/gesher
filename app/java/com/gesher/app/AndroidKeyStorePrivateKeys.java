@@ -83,22 +83,36 @@ final class AndroidKeyStorePrivateKeys {
     /** A KeyGenParameterSpec's authorization for a new RSA or EC key pair. */
     static Authorization generated(String algorithm, KeyGenParameterSpec spec)
             throws InvalidAlgorithmParameterException {
-        return pair(algorithm, ORIGIN_GENERATED, spec.getPurposes(), spec.getBlockModes(),
+        return mgf1(spec.isMgf1DigestsSpecified() ? spec.getMgf1Digests() : null, pair(algorithm, ORIGIN_GENERATED, spec.getPurposes(), spec.getBlockModes(),
                 spec.getEncryptionPaddings(), spec.getSignaturePaddings(),
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
-                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd());
+                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd()));
+    }
+
+    private static Authorization mgf1(java.util.Set<String> digests, Authorization authorization)
+            throws InvalidAlgorithmParameterException {
+        if (digests == null || digests.isEmpty()) return authorization;
+        String[] names = digests.toArray(new String[0]);
+        try {
+            KeyProperties.Digest.allToKeymaster(names);
+        } catch (IllegalArgumentException e) {
+            throw new InvalidAlgorithmParameterException(e);
+        }
+        return authorization.withMgf1Digests(AndroidKeyStoreSecretKeys.canonical(names,
+                KeyProperties.Digest::toKeymaster, KeyProperties.Digest::fromKeymaster));
     }
 
     /** A KeyProtection's authorization for an imported RSA or EC private key. */
     static Authorization imported(String algorithm, KeyProtection spec)
             throws InvalidAlgorithmParameterException {
         AndroidKeyStoreSecretKeys.validateImportProtection(spec);
-        return pair(algorithm, ORIGIN_IMPORTED, spec.getPurposes(), spec.getBlockModes(),
+        return mgf1(spec.isMgf1DigestsSpecified() ? spec.getMgf1Digests() : null,
+                pair(algorithm, ORIGIN_IMPORTED, spec.getPurposes(), spec.getBlockModes(),
                 spec.getEncryptionPaddings(), spec.getSignaturePaddings(),
                 spec.isDigestsSpecified() ? spec.getDigests() : null,
                 spec.isRandomizedEncryptionRequired(), spec.getKeyValidityStart(),
-                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd());
+                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd()));
     }
 
     /**
@@ -109,7 +123,7 @@ final class AndroidKeyStorePrivateKeys {
     static Authorization unrestricted(String algorithm, int bits, int origin, UUID id) {
         boolean rsa = KEY_ALGORITHM_RSA.equalsIgnoreCase(algorithm);
         int purposes = rsa ? PURPOSE_ENCRYPT | PURPOSE_DECRYPT | PURPOSE_SIGN | PURPOSE_VERIFY
-                : PURPOSE_SIGN | PURPOSE_VERIFY | PURPOSE_AGREE_KEY;
+                : PURPOSE_SIGN | PURPOSE_VERIFY;  // Android's legacy EC keys predate key agreement
         String[] encryption = rsa ? new String[] {ENCRYPTION_PADDING_NONE, ENCRYPTION_PADDING_RSA_PKCS1,
                 ENCRYPTION_PADDING_RSA_OAEP} : new String[0];
         String[] signature = rsa ? new String[] {SIGNATURE_PADDING_RSA_PKCS1, SIGNATURE_PADDING_RSA_PSS}
@@ -279,6 +293,8 @@ final class AndroidKeyStorePrivateKeys {
         }
         for (int i = 0; i < RSA_CIPHERS.length; i++) {
             service(provider, "Cipher", RSA_CIPHERS[i], RSA_CIPHER_SPIS[i], RsaHandle.class);
+            // Android's provider also answers the Bouncy Castle "RSA/None/..." names.
+            provider.put("Alg.Alias.Cipher." + RSA_CIPHERS[i].replace("/ECB/", "/None/"), RSA_CIPHERS[i]);
         }
         service(provider, "KeyAgreement", "ECDH", Ecdh.class, EcHandle.class);
     }
@@ -383,8 +399,9 @@ final class AndroidKeyStorePrivateKeys {
         }
         @Override protected void engineSetParameter(AlgorithmParameterSpec params)
                 throws InvalidAlgorithmParameterException {
-            if (delegate == null) throw new InvalidAlgorithmParameterException("Not initialized");
-            delegate.setParameter(params);
+            // Android's keystore signatures take no parameters (PSS uses MGF1 with the
+            // signature digest and a salt of the digest's length).
+            throw new InvalidAlgorithmParameterException("Unsupported signature parameters: " + params);
         }
         @Override protected AlgorithmParameters engineGetParameters() {
             return delegate == null ? null : delegate.getParameters();
@@ -440,10 +457,13 @@ final class AndroidKeyStorePrivateKeys {
         }
 
         @Override protected void engineSetMode(String mode) throws NoSuchAlgorithmException {
-            if (!"ECB".equalsIgnoreCase(mode)) throw new NoSuchAlgorithmException(mode);
+            // "RSA/None/..." (the Bouncy Castle name) is the same single-block mode.
+            if (!"ECB".equalsIgnoreCase(mode) && !"NONE".equalsIgnoreCase(mode)) throw new NoSuchAlgorithmException(mode);
         }
         @Override protected void engineSetPadding(String name) throws NoSuchPaddingException {
-            if (!transformation.endsWith("/" + name)) throw new NoSuchPaddingException(name);
+            if (!transformation.toUpperCase(java.util.Locale.ROOT).endsWith("/" + name.toUpperCase(java.util.Locale.ROOT))) {
+                throw new NoSuchPaddingException(name);
+            }
         }
 
         private Cipher platform(int opmode, Key key, AlgorithmParameterSpec spec, AlgorithmParameters params,
@@ -475,8 +495,21 @@ final class AndroidKeyStorePrivateKeys {
                 return;
             }
             if (opmode != Cipher.DECRYPT_MODE && opmode != Cipher.UNWRAP_MODE) {
-                throw new InvalidKeyException("Encryption with an AndroidKeyStore RSA private key is"
-                        + " not supported; encrypt with its public key");
+                // A raw private-key operation, as Android's: signing with NoPadding or PKCS#1.
+                if (ENCRYPTION_PADDING_RSA_OAEP.equals(padding)) {
+                    throw new InvalidKeyException("OAEP encryption needs the public key");
+                }
+                AndroidKeyStore.Entry entry = authorize(handle, KEY_ALGORITHM_RSA, PURPOSE_SIGN);
+                Authorization policy = entry.authorization;
+                if (!AndroidKeyStoreSecretKeys.contains(policy.digests, DIGEST_NONE)) {
+                    throw new InvalidKeyException("Raw RSA signing needs the NONE digest");
+                }
+                boolean authorized = ENCRYPTION_PADDING_NONE.equals(padding)
+                        ? AndroidKeyStoreSecretKeys.contains(policy.paddings, ENCRYPTION_PADDING_NONE)
+                        : AndroidKeyStoreSecretKeys.contains(policy.signaturePaddings, SIGNATURE_PADDING_RSA_PKCS1);
+                if (!authorized) throw new InvalidKeyException("Unauthorized signature padding " + padding);
+                delegate = platform(opmode, entry.key, spec, params, random);
+                return;
             }
             AndroidKeyStore.Entry entry = authorize(handle, KEY_ALGORITHM_RSA, PURPOSE_DECRYPT);
             Authorization policy = entry.authorization;
@@ -484,19 +517,34 @@ final class AndroidKeyStorePrivateKeys {
                 throw new InvalidKeyException("Unauthorized encryption padding " + padding);
             }
             if (ENCRYPTION_PADDING_RSA_OAEP.equals(padding)) {
-                String digest = oaepDigest;
-                if (digest == null && spec instanceof OAEPParameterSpec oaep) digest = oaep.getDigestAlgorithm();
-                if (digest == null && params != null) {
+                OAEPParameterSpec oaep = spec instanceof OAEPParameterSpec given ? given : null;
+                if (oaep == null && params != null) {
                     try {
-                        digest = params.getParameterSpec(OAEPParameterSpec.class).getDigestAlgorithm();
+                        oaep = params.getParameterSpec(OAEPParameterSpec.class);
                     } catch (java.security.spec.InvalidParameterSpecException e) {
                         throw new InvalidAlgorithmParameterException(e);
                     }
                 }
-                if (digest == null) digest = DIGEST_SHA1;
+                if (oaep == null) {
+                    // Android's keystore default: MGF1 with SHA-1, whatever the platform's
+                    // provider would choose (Conscrypt uses the OAEP digest).
+                    oaep = new OAEPParameterSpec(oaepDigest != null ? oaepDigest : DIGEST_SHA1, "MGF1",
+                            java.security.spec.MGF1ParameterSpec.SHA1, javax.crypto.spec.PSource.PSpecified.DEFAULT);
+                }
+                String digest = oaep.getDigestAlgorithm();
                 if (!AndroidKeyStoreSecretKeys.contains(policy.digests, digest)) {
                     throw new InvalidKeyException("Unauthorized OAEP digest " + digest);
                 }
+                if (!(oaep.getMGFParameters() instanceof java.security.spec.MGF1ParameterSpec mgf1)) {
+                    throw new InvalidAlgorithmParameterException("Unsupported OAEP mask generation function");
+                }
+                String mgf1Digest = mgf1.getDigestAlgorithm();
+                if (!DIGEST_SHA1.equalsIgnoreCase(mgf1Digest)
+                        && !AndroidKeyStoreSecretKeys.contains(policy.mgf1Digests, mgf1Digest)) {
+                    throw new InvalidKeyException("Unauthorized OAEP MGF1 digest " + mgf1Digest);
+                }
+                delegate = platform(opmode, entry.key, oaep, null, random);
+                return;
             }
             delegate = platform(opmode, entry.key, spec, params, random);
         }

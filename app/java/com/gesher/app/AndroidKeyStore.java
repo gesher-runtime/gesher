@@ -178,10 +178,32 @@ public final class AndroidKeyStore extends Provider {
         final Certificate[] chain;   // PRIVATE: the key's chain; TRUSTED: the certificate
         final Date created;
         final Authorization authorization;
+        /**
+         * A stored private key this provider cannot use (an algorithm other than RSA or EC,
+         * accepted by older versions): kept byte for byte in the file and hidden from apps.
+         */
+        final byte[] preserved;
+        final String preservedAlgorithm;
 
         Entry(int kind, Key key, Certificate[] chain, Date created) {
             this(kind, key, chain, created, null);
         }
+
+        private Entry(Certificate[] chain, Date created, String algorithm, byte[] encoded) {
+            this.kind = PRIVATE;
+            this.key = null;
+            this.chain = chain;
+            this.created = created;
+            this.authorization = null;
+            this.preserved = encoded;
+            this.preservedAlgorithm = algorithm;
+        }
+
+        static Entry preserved(Certificate[] chain, Date created, String algorithm, byte[] encoded) {
+            return new Entry(chain, created, algorithm, encoded);
+        }
+
+        boolean hidden() { return preserved != null; }
 
         Entry(int kind, Key key, Certificate[] chain, Date created, Authorization authorization) {
             this.kind = kind;
@@ -189,6 +211,8 @@ public final class AndroidKeyStore extends Provider {
             this.chain = chain;
             this.created = created;
             this.authorization = authorization;
+            this.preserved = null;
+            this.preservedAlgorithm = null;
         }
 
         Key appKey(String alias) {
@@ -290,11 +314,16 @@ public final class AndroidKeyStore extends Provider {
         }
 
         static synchronized Entry get(String alias) {
-            return snapshot().entries().get(alias);
+            Entry entry = snapshot().entries().get(alias);
+            return entry == null || entry.hidden() ? null : entry;
         }
 
         static synchronized List<String> aliases() {
-            return new ArrayList<>(snapshot().entries().keySet());
+            List<String> aliases = new ArrayList<>();
+            for (Map.Entry<String, Entry> item : snapshot().entries().entrySet()) {
+                if (!item.getValue().hidden()) aliases.add(item.getKey());
+            }
+            return aliases;
         }
 
         static synchronized void put(String alias, Entry entry) throws KeyStoreException {
@@ -368,7 +397,8 @@ public final class AndroidKeyStore extends Provider {
         /** Called with the lock held. */
         private static void sweepAbandonedTemporaries(File file) {
             File[] abandoned = file.getAbsoluteFile().getParentFile().listFiles(
-                    (dir, name) -> name.startsWith(FILE + "-") && name.endsWith(".tmp"));
+                    (dir, name) -> name.startsWith(FILE + "-") && name.endsWith(".tmp")
+                            || name.equals(FILE + ".tmp"));  // the temporary name of format GKS1
             if (abandoned == null) return;
             for (File temporary : abandoned) {
                 try {
@@ -440,6 +470,18 @@ public final class AndroidKeyStore extends Provider {
                     if (x509 == null) x509 = CertificateFactory.getInstance("X.509");
                     chain[c] = x509.generateCertificate(new ByteArrayInputStream(bytes(in)));
                 }
+                if (kind == PRIVATE && !KeyProperties.KEY_ALGORITHM_RSA.equalsIgnoreCase(algorithm)
+                        && !KeyProperties.KEY_ALGORITHM_EC.equalsIgnoreCase(algorithm)) {
+                    // Older versions accepted any private key. Keep it unchanged in the file and
+                    // hide it, rather than losing every other key with it.
+                    if (magic != LEGACY_MAGIC && in.readBoolean()) {
+                        throw new IOException("Invalid AndroidKeyStore authorization");
+                    }
+                    android.util.Log.w("AndroidKeyStore", "Hiding unsupported " + algorithm
+                            + " private key entry " + alias + "; its bytes stay in the store");
+                    out.put(alias, Entry.preserved(chain, created, algorithm, encoded));
+                    continue;
+                }
                 Key key = null;
                 try {
                     if (kind == SECRET) {
@@ -489,7 +531,8 @@ public final class AndroidKeyStore extends Provider {
                         out.writeUTF(item.getKey());
                         out.writeByte(entry.kind);
                         out.writeLong(entry.created.getTime());
-                        out.writeUTF(entry.key != null ? entry.key.getAlgorithm() : "");
+                        out.writeUTF(entry.hidden() ? entry.preservedAlgorithm
+                                : entry.key != null ? entry.key.getAlgorithm() : "");
                         byte[][] parts = encode(entry);
                         try {
                             writeBytes(out, parts[0]);
@@ -519,7 +562,9 @@ public final class AndroidKeyStore extends Provider {
         private static byte[][] encode(Entry entry) throws KeyStoreException {
             byte[][] parts = new byte[1 + (entry.chain != null ? entry.chain.length : 0)][];
             parts[0] = new byte[0];
-            if (entry.key != null) {
+            if (entry.hidden()) {
+                parts[0] = entry.preserved.clone();
+            } else if (entry.key != null) {
                 parts[0] = entry.key.getEncoded();
                 if (parts[0] == null) {
                     throw new KeyStoreException("the key has no encoding: "
@@ -1089,7 +1134,8 @@ public final class AndroidKeyStore extends Provider {
         Provider[] all = Security.getProviders(type + "." + algorithm);
         if (all != null) {
             for (Provider p : all) {
-                if (!(p instanceof AndroidKeyStore)) return p;
+                // Raw key bytes go only to the platform's own providers, never an app's.
+                if (AndroidKeyStoreSecretKeys.platformCrypto(p)) return p;
             }
         }
         throw new NoSuchAlgorithmException(type + " " + algorithm + " not available");

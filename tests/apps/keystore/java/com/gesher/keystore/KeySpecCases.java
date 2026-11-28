@@ -317,8 +317,13 @@ public final class KeySpecCases {
                 java.security.KeyPair pair = pair("RSA", spec("rsa-oaep", ENCRYPT_DECRYPT).setKeySize(2048)
                         .setDigests(KeyProperties.DIGEST_SHA256)
                         .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP).build());
-                Cipher encrypt = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
-                encrypt.init(Cipher.ENCRYPT_MODE, pair.getPublic());
+                // Android's keystore uses MGF1 with SHA-1 for OAEP unless the key authorizes
+                // another MGF1 digest; the platform provider's own default may differ, so the
+                // public-key side states it explicitly.
+                Cipher encrypt = Cipher.getInstance("RSA/ECB/OAEPPadding");
+                encrypt.init(Cipher.ENCRYPT_MODE, pair.getPublic(), new javax.crypto.spec.OAEPParameterSpec(
+                        "SHA-256", "MGF1", java.security.spec.MGF1ParameterSpec.SHA1,
+                        javax.crypto.spec.PSource.PSpecified.DEFAULT));
                 byte[] sealed = encrypt.doFinal(MESSAGE);
                 Cipher decrypt = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
                 decrypt.init(Cipher.DECRYPT_MODE, pair.getPrivate());

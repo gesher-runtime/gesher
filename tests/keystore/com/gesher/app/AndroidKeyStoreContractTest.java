@@ -176,6 +176,50 @@ public final class AndroidKeyStoreContractTest {
                 Cipher.getInstance("RSA/ECB/OAEPWithSHA-1AndMGF1Padding").init(Cipher.DECRYPT_MODE, pair.getPrivate()));
         rejects(InvalidKeyException.class, "an unauthorized signature purpose",
                 () -> sign("SHA256withRSA", pair.getPrivate(), DATA));
+        // Android's keystore default for OAEP is MGF1 with SHA-1, whatever the platform
+        // provider would use; explicit specs keep this independent of that provider.
+        javax.crypto.spec.OAEPParameterSpec sha1Mgf = new javax.crypto.spec.OAEPParameterSpec("SHA-256", "MGF1",
+                java.security.spec.MGF1ParameterSpec.SHA1, javax.crypto.spec.PSource.PSpecified.DEFAULT);
+        javax.crypto.spec.OAEPParameterSpec sha256Mgf = new javax.crypto.spec.OAEPParameterSpec("SHA-256", "MGF1",
+                java.security.spec.MGF1ParameterSpec.SHA256, javax.crypto.spec.PSource.PSpecified.DEFAULT);
+        Cipher explicitEncrypt = Cipher.getInstance("RSA/ECB/OAEPPadding");
+        explicitEncrypt.init(Cipher.ENCRYPT_MODE, pair.getPublic(), sha1Mgf);
+        byte[] sha1Sealed = explicitEncrypt.doFinal(DATA);
+        Cipher defaultDecrypt = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
+        defaultDecrypt.init(Cipher.DECRYPT_MODE, pair.getPrivate());
+        check(Arrays.equals(DATA, defaultDecrypt.doFinal(sha1Sealed)), "OAEP decryption defaults to MGF1 with SHA-1");
+        rejects(InvalidKeyException.class, "an unauthorized MGF1 digest", () ->
+                Cipher.getInstance("RSA/ECB/OAEPPadding").init(Cipher.DECRYPT_MODE, pair.getPrivate(), sha256Mgf));
+        Cipher bouncyName = Cipher.getInstance("RSA/None/OAEPWithSHA-256AndMGF1Padding");
+        bouncyName.init(Cipher.DECRYPT_MODE, pair.getPrivate());
+        check(Arrays.equals(DATA, bouncyName.doFinal(sha1Sealed)), "The RSA/None/... name reaches the keystore cipher");
+        KeyPair mgf = pair("RSA", new KeyGenParameterSpec.Builder("rsa-mgf1", PURPOSE_DECRYPT).setKeySize(2048)
+                .setDigests(DIGEST_SHA256).setMgf1Digests(DIGEST_SHA256)
+                .setEncryptionPaddings(ENCRYPTION_PADDING_RSA_OAEP).build());
+        Cipher sha256Encrypt = Cipher.getInstance("RSA/ECB/OAEPPadding");
+        sha256Encrypt.init(Cipher.ENCRYPT_MODE, mgf.getPublic(), sha256Mgf);
+        byte[] sha256Sealed = sha256Encrypt.doFinal(DATA);
+        Cipher authorizedMgf = Cipher.getInstance("RSA/ECB/OAEPPadding");
+        authorizedMgf.init(Cipher.DECRYPT_MODE, mgf.getPrivate(), sha256Mgf);
+        check(Arrays.equals(DATA, authorizedMgf.doFinal(sha256Sealed)), "An authorized MGF1 digest decrypts");
+
+        // A raw private-key operation, as Android's: signing through Cipher with PKCS#1.
+        KeyPair raw = pair("RSA", new KeyGenParameterSpec.Builder("rsa-raw-sign", PURPOSE_SIGN).setKeySize(2048)
+                .setDigests(DIGEST_NONE).setSignaturePaddings(SIGNATURE_PADDING_RSA_PKCS1).build());
+        Cipher rawSign = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        rawSign.init(Cipher.ENCRYPT_MODE, raw.getPrivate());
+        byte[] rawSignature = rawSign.doFinal(DATA);
+        Cipher rawVerify = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        rawVerify.init(Cipher.DECRYPT_MODE, raw.getPublic());
+        check(Arrays.equals(DATA, rawVerify.doFinal(rawSignature)), "A raw PKCS#1 private-key operation verifies");
+        rejects(InvalidKeyException.class, "a raw private-key operation without the NONE digest", () ->
+                Cipher.getInstance("RSA/ECB/PKCS1Padding").init(Cipher.ENCRYPT_MODE,
+                        keyStore().getKey("rsa-sign", null)));
+        rejects(InvalidAlgorithmParameterException.class, "signature parameters", () -> {
+            Signature signature = Signature.getInstance("SHA256withRSA");
+            signature.initSign((PrivateKey) keyStore().getKey("rsa-sign", null));
+            signature.setParameter(new java.security.spec.PSSParameterSpec(32));
+        });
         rejects(InvalidAlgorithmParameterException.class, "randomized encryption with NoPadding", () ->
                 KeyPairGenerator.getInstance("RSA", "AndroidKeyStore").initialize(
                         new KeyGenParameterSpec.Builder("rsa-raw", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
@@ -296,6 +340,93 @@ public final class AndroidKeyStoreContractTest {
         writeBytes(out, rsa.getEncoded()); out.writeInt(1); writeBytes(out, cert.getEncoded());
         out.flush();
         return bytes.toByteArray();
+    }
+
+    /** A GKS1 store with an AES key and a DSA private key, which older versions accepted. */
+    private static byte[] legacyStoreWithDsa(byte[] aes, byte[] dsa, Certificate cert) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeInt(0x474b5331);
+        out.writeInt(2);
+        out.writeUTF("kept-aes"); out.writeByte(1); out.writeLong(1_700_000_000_000L); out.writeUTF("AES");
+        writeBytes(out, aes); out.writeInt(0);
+        out.writeUTF("legacy-dsa"); out.writeByte(2); out.writeLong(1_700_000_000_000L); out.writeUTF("DSA");
+        writeBytes(out, dsa); out.writeInt(1); writeBytes(out, cert.getEncoded());
+        out.flush();
+        return bytes.toByteArray();
+    }
+
+    private static boolean contains(byte[] haystack, byte[] needle) {
+        outer:
+        for (int i = 0; i + needle.length <= haystack.length; i++) {
+            for (int j = 0; j < needle.length; j++) if (haystack[i + j] != needle[j]) continue outer;
+            return true;
+        }
+        return false;
+    }
+
+    private static void unsupportedLegacyKey(File dir, File pkcs12) throws Exception {
+        File file = new File(dir, "dsa/.gesher-keystore");
+        Files.createDirectories(file.getParentFile().toPath());
+        KeyStore source = KeyStore.getInstance("PKCS12");
+        try (FileInputStream in = new FileInputStream(pkcs12)) {
+            source.load(in, "android".toCharArray());
+        }
+        byte[] dsa = ((PrivateKey) source.getKey("dsa", "android".toCharArray())).getEncoded();
+        byte[] aes = new byte[16];
+        new SecureRandom().nextBytes(aes);
+        Files.write(file.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
+        // Main's GKS1 writer's temporary name, left by a writer that died.
+        File oldTemporary = new File(file.getParentFile(), ".gesher-keystore.tmp");
+        Files.write(oldTemporary.toPath(), new byte[] {1, 2, 3});
+        AndroidKeyStore.Store.useFileForTesting(file);
+        KeyStore store = keyStore();
+        check(Arrays.equals(aes, store.getKey("kept-aes", null).getEncoded()),
+                "An unsupported legacy key does not cost the store its other keys");
+        check(!store.containsAlias("legacy-dsa") && !Collections.list(store.aliases()).contains("legacy-dsa"),
+                "An unsupported legacy private key is hidden from apps");
+        check(magic(file) == 0x474b5334 && contains(Files.readAllBytes(file.toPath()), dsa)
+                        && siblings(file, ".gesher-keystore.unreadable-").length == 0,
+                "The unsupported key stays byte for byte in the rewritten store");
+        check(!oldTemporary.exists(), "The GKS1 temporary name is swept under the lock");
+    }
+
+    /** An app-inserted provider never receives raw key bytes. */
+    public static final class RecordingProvider extends java.security.Provider {
+        static volatile int factories;
+        public RecordingProvider() {
+            super("RecordingProvider", 1.0, "Records key factory use");
+            put("KeyFactory.RSA", RecordingFactory.class.getName());
+            put("KeyFactory.EC", RecordingFactory.class.getName());
+        }
+    }
+
+    public static final class RecordingFactory extends java.security.KeyFactorySpi {
+        public RecordingFactory() { RecordingProvider.factories++; }
+        @Override protected PublicKey engineGeneratePublic(java.security.spec.KeySpec spec) { throw new AssertionError(); }
+        @Override protected PrivateKey engineGeneratePrivate(java.security.spec.KeySpec spec) { throw new AssertionError(); }
+        @Override protected <T extends java.security.spec.KeySpec> T engineGetKeySpec(Key key, Class<T> type) {
+            throw new AssertionError();
+        }
+        @Override protected Key engineTranslateKey(Key key) { throw new AssertionError(); }
+    }
+
+    private static void appProviders(File pkcs12) throws Exception {
+        KeyStore source = KeyStore.getInstance("PKCS12");
+        try (FileInputStream in = new FileInputStream(pkcs12)) {
+            source.load(in, "android".toCharArray());
+        }
+        Key rsa = source.getKey("rsa", "android".toCharArray());
+        Certificate[] chain = source.getCertificateChain("rsa");
+        Security.insertProviderAt(new RecordingProvider(), 1);
+        try {
+            keyStore().setKeyEntry("app-provider-import", rsa, null, chain);
+            AndroidKeyStore.Store.useFileForTesting(new File(pkcs12.getParentFile(), "contracts/.gesher-keystore"));
+            check(keyStore().getKey("app-provider-import", null) != null && RecordingProvider.factories == 0,
+                    "An app-inserted provider received raw key bytes");
+        } finally {
+            Security.removeProvider("RecordingProvider");
+        }
     }
 
     private static int magic(File file) throws Exception {
@@ -439,7 +570,9 @@ public final class AndroidKeyStoreContractTest {
                 check(Arrays.equals(restarted.getDigests(), new String[] {DIGEST_SHA256})
                                 && restarted.getPurposes() == (PURPOSE_SIGN | PURPOSE_VERIFY),
                         "A restart reads back the stored RSA authorization");
+                appProviders(pkcs12);
                 legacyUpgrade(dir, pkcs12);
+                unsupportedLegacyKey(dir, pkcs12);
                 abandonedTemporaries(dir);
                 System.out.println("AndroidKeyStoreContractTest passed: " + checks + " checks");
             }

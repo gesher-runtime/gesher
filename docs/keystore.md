@@ -33,8 +33,23 @@ attestation and StrongBox (`StrongBoxUnavailableException` from `generateKey` /
 `generateKeyPair`).
 
 A `KeyPairGeneratorSpec`, and a private key stored without `KeyProtection`, get
-Android's legacy authorization: every purpose, digest and padding the algorithm
-supports, without randomized encryption.
+Android's legacy authorization: every digest and padding the algorithm supports,
+without randomized encryption; encrypt, decrypt, sign and verify for RSA, sign and
+verify for EC. Whether Android's legacy EC authorization also allows key agreement
+was not confirmed against a device; Gesher does not grant it.
+
+RSA details, as Android's provider:
+
+- OAEP uses MGF1 with SHA-1 unless the app passes an `OAEPParameterSpec`; another
+  MGF1 digest needs the key's `setMgf1Digests` authorization. Gesher passes the full
+  spec to the platform provider, whose own default may differ (Conscrypt uses the
+  OAEP digest), so the result does not depend on it. A public-key encryption done
+  outside the keystore with a provider's default MGF1 digest can therefore fail to
+  decrypt, as on Android; pass the spec explicitly.
+- `Cipher` in encrypt mode with the private key is a raw signing operation
+  (NoPadding or PKCS#1): it needs the sign purpose and the NONE digest.
+- The Bouncy Castle names `RSA/None/...` are accepted.
+- `Signature.setParameter` is refused; PSS uses MGF1 with the signature digest.
 
 ## Keys from earlier Gesher versions
 
@@ -59,6 +74,8 @@ the current format when first read, under the store lock:
   writer removes it.
 - Readers compare the file's modification time and size with the version they read
   and do not open an unchanged file.
+- A stored private key of another algorithm (DSA, which older versions accepted)
+  is hidden from apps and kept unchanged in the file; the other keys stay usable.
 - A file that cannot be parsed is renamed to `.gesher-keystore.unreadable-<time>-<id>`
   (its bytes are kept) and the app continues with an empty store. KeyStore reads
   never throw for an unreadable or temporarily inaccessible store; an I/O failure

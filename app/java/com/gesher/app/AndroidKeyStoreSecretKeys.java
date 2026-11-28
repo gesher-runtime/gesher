@@ -213,6 +213,8 @@ final class AndroidKeyStoreSecretKeys {
         final String[] paddings;
         final String[] signaturePaddings;
         final String[] digests;
+        /** OAEP MGF1 digests beyond SHA-1, which every OAEP key allows (KeyGenParameterSpec, API 34). */
+        final String[] mgf1Digests;
         final boolean randomized;
         final Date start;
         final Date originationEnd;
@@ -221,6 +223,14 @@ final class AndroidKeyStoreSecretKeys {
         Authorization(UUID id, int bits, int origin, int purposes, String[] modes,
                 String[] paddings, String[] signaturePaddings, String[] digests, boolean randomized,
                 Date start, Date originationEnd, Date consumptionEnd) {
+            this(id, bits, origin, purposes, modes, paddings, signaturePaddings, digests, new String[0],
+                    randomized, start, originationEnd, consumptionEnd);
+        }
+
+        Authorization(UUID id, int bits, int origin, int purposes, String[] modes,
+                String[] paddings, String[] signaturePaddings, String[] digests, String[] mgf1Digests,
+                boolean randomized, Date start, Date originationEnd, Date consumptionEnd) {
+            this.mgf1Digests = mgf1Digests;
             this.id = id;
             this.bits = bits;
             this.origin = origin;
@@ -241,12 +251,17 @@ final class AndroidKeyStoreSecretKeys {
 
         Authorization withId(UUID newId) {
             return new Authorization(newId, bits, origin, purposes, modes, paddings,
-                    signaturePaddings, digests, randomized, start, originationEnd, consumptionEnd);
+                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd);
         }
 
         Authorization withBits(int keyBits) {
             return new Authorization(id, keyBits, origin, purposes, modes, paddings,
-                    signaturePaddings, digests, randomized, start, originationEnd, consumptionEnd);
+                    signaturePaddings, digests, mgf1Digests, randomized, start, originationEnd, consumptionEnd);
+        }
+
+        Authorization withMgf1Digests(String[] digests) {
+            return new Authorization(id, bits, origin, purposes, modes, paddings,
+                    signaturePaddings, this.digests, digests, randomized, start, originationEnd, consumptionEnd);
         }
 
         /**
@@ -280,6 +295,7 @@ final class AndroidKeyStoreSecretKeys {
             writeNames(out, paddings);
             writeNames(out, signaturePaddings);
             writeNames(out, digests);
+            writeNames(out, mgf1Digests);
             out.writeBoolean(randomized);
             writeDate(out, start);
             writeDate(out, originationEnd);
@@ -293,7 +309,8 @@ final class AndroidKeyStoreSecretKeys {
             String[] modes = readNames(in), paddings = readNames(in);
             String[] signatures = withSignaturePaddings ? readNames(in) : new String[0];
             String[] digests = readNames(in);
-            return new Authorization(id, bits, origin, purposes, modes, paddings, signatures, digests,
+            String[] mgf1 = withSignaturePaddings ? readNames(in) : new String[0];
+            return new Authorization(id, bits, origin, purposes, modes, paddings, signatures, digests, mgf1,
                     in.readBoolean(), readDate(in), readDate(in), readDate(in));
         }
 
