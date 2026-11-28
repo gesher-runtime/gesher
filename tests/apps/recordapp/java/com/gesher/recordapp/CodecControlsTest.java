@@ -52,9 +52,11 @@ final class CodecControlsTest {
         MediaCodec codec = MediaCodec.createEncoderByType("video/avc");
         try {
             CodecProfileLevel[] profiles = codec.getCodecInfo().getCapabilitiesForType("video/avc").profileLevels;
-            require(profiles.length == 1 && profiles[0].profile == CodecProfileLevel.AVCProfileBaseline
-                            && profiles[0].level == CodecProfileLevel.AVCLevel41,
-                    "forced software AVC must only advertise Baseline through Level 4.1");
+            require(profiles.length == 2 && profiles[0].profile == CodecProfileLevel.AVCProfileBaseline
+                            && profiles[0].level == CodecProfileLevel.AVCLevel41
+                            && profiles[1].profile == CodecProfileLevel.AVCProfileConstrainedBaseline
+                            && profiles[1].level == CodecProfileLevel.AVCLevel41,
+                    "forced software AVC must advertise Baseline and Constrained Baseline through Level 4.1");
             MediaFormat format = videoFormat(
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar, LOW, 0);
             format.setInteger(MediaFormat.KEY_LEVEL, CodecProfileLevel.AVCLevel31);
@@ -71,6 +73,9 @@ final class CodecControlsTest {
                     // The call leaves this codec idle and ready for a valid retry.
                 }
             }
+            format.setInteger(MediaFormat.KEY_PROFILE, CodecProfileLevel.AVCProfileConstrainedBaseline);
+            require(codec.getName().equals(list.findEncoderForFormat(format)),
+                    "Constrained Baseline encoder not selected");
             format.setInteger(MediaFormat.KEY_PROFILE, CodecProfileLevel.AVCProfileBaseline);
             require(codec.getName().equals(list.findEncoderForFormat(format)), "Baseline encoder not selected");
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);

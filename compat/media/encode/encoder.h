@@ -35,6 +35,9 @@ struct EncodedPacket {
 inline constexpr int kAvcProfileBaseline = 0x01;
 inline constexpr int kAvcProfileMain = 0x02;
 inline constexpr int kAvcProfileHigh = 0x08;
+// Constrained Baseline: Baseline without FMO, ASO or redundant slices, which neither
+// encoder produces, so a Baseline encoder serves it.
+inline constexpr int kAvcProfileConstrainedBaseline = 0x10000;
 inline constexpr int kAvcLevel41 = 0x1000;
 
 struct EncoderInfo {

@@ -54,7 +54,8 @@ int main(int argc, char** argv) {
   const EncoderInfo& avc = AvailableEncoders().front();
   assert(mf_profile_queries == (forced_soft ? 0 : 1));
   assert(avc.mime == "video/avc" && avc.backend == (soft ? "soft" : "mf"));
-  std::vector<std::pair<int, int>> expected = {{kAvcProfileBaseline, kAvcLevel41}};
+  std::vector<std::pair<int, int>> expected = {{kAvcProfileBaseline, kAvcLevel41},
+                                               {kAvcProfileConstrainedBaseline, kAvcLevel41}};
   for (int profile : {kAvcProfileMain, kAvcProfileHigh}) {
     if ((active_mf_profiles & profile) != 0) expected.emplace_back(profile, kAvcLevel41);
   }
@@ -62,7 +63,7 @@ int main(int argc, char** argv) {
   VideoEncoderParams video;
   video.width = 320;
   video.height = 240;
-  for (int profile : {-1, 3, 16, 0x10000, 0x80000}) {
+  for (int profile : {-1, 3, 16, 0x80000}) {
     video.profile = profile;
     error.clear();
     assert(!VideoEncoder::Create(avc.mime, video, &error) && !error.empty());
@@ -77,11 +78,12 @@ int main(int argc, char** argv) {
     assert(soft_video_created == 0);
   }
   assert(mf_video_created == expected_mf_attempts);
-  for (int profile : {0, kAvcProfileBaseline}) {
+  // Constrained Baseline requests are served as Baseline (CreateSoftAvcEncoder asserts it).
+  for (int profile : {0, kAvcProfileBaseline, kAvcProfileConstrainedBaseline}) {
     video.profile = profile;
     VideoEncoder::Create(avc.mime, video, &error);
   }
-  assert(mf_video_created == expected_mf_attempts + (soft ? 0 : 2) && soft_video_created == 2);
+  assert(mf_video_created == expected_mf_attempts + (soft ? 0 : 3) && soft_video_created == 3);
   std::cout << "Encoder selection: AAC roles and " << avc.backend
             << " AVC declarations, admission and fallback passed\n";
 }
