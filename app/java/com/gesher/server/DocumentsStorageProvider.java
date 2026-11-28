@@ -237,20 +237,51 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         return result;
     }
 
-    /** The directory's subscription and all cursors sharing it. Guarded by mChildQueries. */
+    /**
+     * The directory's subscription and all cursors sharing it. Guarded by mChildQueries.
+     * Cursors are held weakly: one an app never closes is collected, and its cleaner
+     * retires the subscription it kept.
+     */
     private final class DirectoryQueries {
-        final Set<ChildrenCursor> cursors = new HashSet<>();
+        final Set<ChildrenCursor> cursors = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
         WatchKey key;
+    }
+
+    private static final class CursorCleaner {
+        static final java.lang.ref.Cleaner CLEANER = java.lang.ref.Cleaner.create();
+    }
+
+    /** Retires a directory's subscription once no live cursor uses it. */
+    private void retireUnusedDirectory(String parentId) {
+        synchronized (mChildQueries) {
+            DirectoryQueries queries = mChildQueries.get(parentId);
+            if (queries == null || !queries.cursors.isEmpty()) return;
+            mChildQueries.remove(parentId);
+            if (queries.key != null) {
+                Set<DirectoryQueries> directories = mChildWatchKeys.get(queries.key);
+                if (directories != null) {
+                    directories.remove(queries);
+                    if (directories.isEmpty()) {
+                        mChildWatchKeys.remove(queries.key);
+                        queries.key.cancel();
+                    }
+                }
+                if (mChildWatchKeys.isEmpty()) closeWatchServiceLocked();
+            }
+        }
     }
 
     private final class ChildrenCursor extends MatrixCursor {
         private final String parentId;
+        private final java.lang.ref.Cleaner.Cleanable cleanup;
 
         ChildrenCursor(File parent, String[] projection) {
             super(projection);
             parentId = parent.getPath();
             Uri uri = DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentId);
-            // The directory subscription delivers changes directly to its active cursors.
+            // The directory subscription delivers each change directly to its active cursors.
+            // No self observer is registered, so the resolver notification for the same
+            // change (dispatchChildrenChanged) does not reach this cursor a second time.
             setNotificationUris(getContext().getContentResolver(), List.of(uri),
                     getContext().getUserId(), false);
             synchronized (mChildQueries) {
@@ -258,24 +289,16 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
                 queries.cursors.add(this);
                 if (queries.key == null) watchDirectoryLocked(parent.toPath(), queries);
             }
+            String directory = parentId;
+            cleanup = CursorCleaner.CLEANER.register(this, () -> retireUnusedDirectory(directory));
         }
 
         @Override public void close() {
             synchronized (mChildQueries) {
                 DirectoryQueries queries = mChildQueries.get(parentId);
-                if (queries != null && queries.cursors.remove(this) && queries.cursors.isEmpty()) {
-                    mChildQueries.remove(parentId);
-                    if (queries.key != null) {
-                        Set<DirectoryQueries> directories = mChildWatchKeys.get(queries.key);
-                        directories.remove(queries);
-                        if (directories.isEmpty()) {
-                            mChildWatchKeys.remove(queries.key);
-                            queries.key.cancel();
-                        }
-                        if (mChildWatchKeys.isEmpty()) closeWatchServiceLocked();
-                    }
-                }
+                if (queries != null) queries.cursors.remove(this);
             }
+            cleanup.clean();
             super.close();
         }
 

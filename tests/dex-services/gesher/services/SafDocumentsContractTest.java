@@ -526,6 +526,8 @@ public final class SafDocumentsContractTest {
             check(created != null && new File(DocumentsContract.getDocumentId(created)).isFile(),
                     "Notification follows real creation");
             active.requireChange("createDocument");
+            check(active.changes.poll(200, TimeUnit.MILLISECONDS) == null,
+                    "createDocument notified the open cursor more than once");
             retired.requireChange("createDocument");
             Uri resolverChildren = open.getNotificationUri();
             h.context.resolver.requireNotified(resolverChildren, "createDocument");
@@ -552,6 +554,34 @@ public final class SafDocumentsContractTest {
                     "Closed cursor does not receive later mutations");
             check(unrelatedChanges.changes.poll(100, TimeUnit.MILLISECONDS) == null,
                     "Sibling cursor does not receive another directory's changes");
+        } finally {
+            h.retire(owner);
+            h.grants.flush();
+        }
+    }
+
+    private static void openWithoutClosing(Harness h, Uri children) throws Exception {
+        Cursor forgotten = h.query(children, new String[]{Document.COLUMN_DISPLAY_NAME});
+        check(forgotten.getCount() == 0 && get(h.provider, "mChildWatchService") != null,
+                "An open child cursor watches its directory");
+    }
+
+    /** A child cursor the app never closes does not keep its directory watcher forever. */
+    private static void unclosedCursorRelease(File dir) throws Exception {
+        File root = Files.createDirectory(new File(dir, "unclosed-cursor").toPath()).toFile();
+        Uri tree = tree(root);
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, root.getCanonicalPath());
+        Harness h = new Harness(new File(dir, "unclosed-cursor-grants.xml"));
+        IBinder owner = new Binder();
+        h.owned(owner, tree, READ | PREFIX);
+        try {
+            openWithoutClosing(h, children);
+            for (int i = 0; i < 200 && get(h.provider, "mChildWatchService") != null; i++) {
+                System.gc();
+                Thread.sleep(25);
+            }
+            check(get(h.provider, "mChildWatchService") == null,
+                    "A collected, unclosed child cursor retired its directory watcher");
         } finally {
             h.retire(owner);
             h.grants.flush();
@@ -1562,7 +1592,7 @@ public final class SafDocumentsContractTest {
         fixtureMimeMap();
         nativeFiles=descriptors;field(Class.forName("com.gesher.app.locale.SystemLocale"),"sIs24Hour").set(null,Boolean.TRUE);
         File dir=Files.createTempDirectory("gesher-saf-production-").toFile().getCanonicalFile();
-        try{provider(dir);childNotifications(dir);externalChildNotifications(dir);persistence(dir);deletionLifecycle(dir);selection(dir);selectionCounts(dir);
+        try{provider(dir);childNotifications(dir);externalChildNotifications(dir);unclosedCursorRelease(dir);persistence(dir);deletionLifecycle(dir);selection(dir);selectionCounts(dir);
             localOnly(dir);failures(dir);actions(dir);pickImagesAndChooser(dir);lifecycle(dir);idleOwnership(dir);combinedNativeUi(dir);appTaskNativeUi(dir);
             if(nativeFiles){
                 check(nativeIncoming.get()>nativeOtherIncoming.get()&&nativeOtherIncoming.get()>0,
