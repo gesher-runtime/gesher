@@ -137,6 +137,25 @@ public final class Launcher {
     private static String sErrorFile;
 
     /**
+     * The launch intent, as a launcher makes it: MAIN/LAUNCHER for {@code requested}, or,
+     * without one, for the activity {@link #launchComponent} chooses (Google's MAIN/INFO
+     * "Google" entry, not its earlier "Voice Search" alias). With nothing to choose, the
+     * package alone, so the system server reports that nothing resolves.
+     */
+    public static Intent launchIntent(IPackageManager pm, String pkg, String requested)
+            throws android.os.RemoteException {
+        Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (requested != null) {
+            String cls = requested.startsWith(".") ? pkg + requested
+                    : requested.indexOf('.') < 0 ? pkg + "." + requested : requested;
+            return intent.setComponent(new ComponentName(pkg, cls));
+        }
+        ComponentName launch = launchComponent(pm, pkg);
+        return launch != null ? intent.setComponent(launch) : intent.setPackage(pkg);
+    }
+
+    /**
      * The activity PackageManager.getLaunchIntentForPackage starts: the first MAIN/INFO
      * match, else the first MAIN/LAUNCHER one; null when neither resolves.
      */
@@ -963,20 +982,8 @@ public final class Launcher {
             intent = AppShell.dynamicShortcutIntent(pkg, shortcutId, identity);
         }
         if (intent == null) {
-            intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            if (activity == null) {
-                // PackageManager.getLaunchIntentForPackage: an app's MAIN/INFO activity
-                // before its other launcher entries (Google's "Voice Search" alias).
-                ComponentName launch = launchComponent(IPackageManager.Stub.asInterface(
-                        ServiceManager.getService("package")), pkg);
-                if (launch != null) intent.setComponent(launch);
-                else intent.setPackage(pkg);
-            } else {
-                String cls = activity.startsWith(".") ? pkg + activity
-                        : activity.indexOf('.') < 0 ? pkg + "." + activity : activity;
-                intent.setComponent(new ComponentName(pkg, cls));
-            }
+            intent = launchIntent(IPackageManager.Stub.asInterface(
+                    ServiceManager.getService("package")), pkg, activity);
         } else {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }

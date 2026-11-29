@@ -867,7 +867,8 @@ public final class ApkPackage {
     }
 
     /**
-     * The Activity to launch: {@code requested}, or the one
+     * The Activity to launch: {@code requested}, or, for a package a launcher lists (one
+     * with an enabled MAIN/LAUNCHER activity), the one
      * PackageManager.getLaunchIntentForPackage chooses: the first enabled MAIN/INFO
      * activity, else the first enabled MAIN/LAUNCHER one.
      */
@@ -875,16 +876,13 @@ public final class ApkPackage {
         if (requested == null) {
             // A disabled launcher/alias can precede the app's active icon, and a secondary
             // launcher entry (Google's "Voice Search") can precede the app's INFO one. Use
-            // one installed-state metadata snapshot and preserve manifest order.
+            // one installed-state metadata snapshot and preserve manifest order. Only an
+            // enabled LAUNCHER entry makes the package launchable (ADR 0028).
             ActivityInfo[] activities = packageInfo(PackageManager.GET_ACTIVITIES).activities;
-            if (activities != null) {
-                for (List<String> names : List.of(mInfoActivities, mLauncherActivities)) {
-                    for (String name : names) {
-                        for (ActivityInfo activity : activities) {
-                            if (name.equals(activity.name)) return activity;
-                        }
-                    }
-                }
+            ActivityInfo launcher = first(mLauncherActivities, activities);
+            if (launcher != null) {
+                ActivityInfo info = first(mInfoActivities, activities);
+                return info != null ? info : launcher;
             }
             throw new IllegalStateException(apkPath + " has no enabled MAIN/LAUNCHER activity;"
                     + " name one with --activity");
@@ -895,6 +893,17 @@ public final class ApkPackage {
             throw new IllegalStateException(apkPath + " declares no activity " + name);
         }
         return a;
+    }
+
+    /** The first of {@code names}, in their order, among the enabled {@code activities}. */
+    private static ActivityInfo first(List<String> names, ActivityInfo[] activities) {
+        if (activities == null) return null;
+        for (String name : names) {
+            for (ActivityInfo activity : activities) {
+                if (name.equals(activity.name)) return activity;
+            }
+        }
+        return null;
     }
 
     private String qualify(String name) {

@@ -231,9 +231,15 @@ public final class ActivityOptionsContractTest {
 
         check(installed.launcherActivity(null).name.equals(search.getName()),
                 "An earlier LAUNCHER-only entry preceded the MAIN/INFO activity");
-        check(com.gesher.app.Launcher.launchComponent(service, name)
-                .equals(component(name, search.getName())),
-                "A package launch did not start the MAIN/INFO activity");
+        Intent launch = com.gesher.app.Launcher.launchIntent(service, name, null);
+        check(component(name, search.getName()).equals(launch.getComponent())
+                && Intent.ACTION_MAIN.equals(launch.getAction())
+                && launch.getCategories().size() == 1
+                && launch.hasCategory(Intent.CATEGORY_LAUNCHER),
+                "A package launch did not start the MAIN/INFO activity as a launcher does: " + launch);
+        check(component(name, voice.getName()).equals(
+                com.gesher.app.Launcher.launchIntent(service, name, ".VoiceSearchActivity").getComponent()),
+                "An explicit launch activity was replaced");
         check(installed.launcherActivity(".VoiceSearchActivity").name.equals(voice.getName()),
                 "Explicit launcher entry changed");
 
@@ -243,12 +249,24 @@ public final class ActivityOptionsContractTest {
         state.invoke(installed, search.getName(), PackageManager.COMPONENT_ENABLED_STATE_DISABLED);
         check(installed.launcherActivity(null).name.equals(voice.getName()),
                 "A disabled INFO activity hid the enabled launcher entry");
-        check(com.gesher.app.Launcher.launchComponent(service, name)
-                .equals(component(name, voice.getName())),
+        check(component(name, voice.getName()).equals(
+                com.gesher.app.Launcher.launchIntent(service, name, null).getComponent()),
                 "A package launch did not fall back to MAIN/LAUNCHER");
         state.invoke(installed, voice.getName(), PackageManager.COMPONENT_ENABLED_STATE_DISABLED);
-        check(com.gesher.app.Launcher.launchComponent(service, name) == null,
-                "A package with no enabled launch activity resolved one");
+        Intent none = com.gesher.app.Launcher.launchIntent(service, name, null);
+        check(none.getComponent() == null && name.equals(none.getPackage()),
+                "A package with no enabled launch activity resolved one: " + none);
+
+        // MAIN/INFO alone does not list a package (ADR 0028: launchers show LAUNCHER entries).
+        String infoOnly = "fixture.infoonly";
+        ParsedIntentInfoImpl detailsFilter = filter("info only", 0, false, Intent.ACTION_MAIN);
+        detailsFilter.getIntentFilter().addCategory(Intent.CATEGORY_INFO);
+        ApkPackage details = record(infoOnly, false, true, activity(infoOnly + ".Details", detailsFilter));
+        ApkPackage installedDetails = constructor.newInstance(details.apkPath, details.parsed);
+        try {
+            installedDetails.launcherActivity(null);
+            throw new AssertionError("A MAIN/INFO-only package became launcher-listed");
+        } catch (IllegalStateException expected) { checks++; }
     }
 
     private static void ordering() throws Exception {
