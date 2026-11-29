@@ -59,6 +59,9 @@ because `SIGCHLD` is ignored, is not counted, as on Linux.
 - `RUSAGE_CHILDREN` counts direct children only: a child's own reaped children
   are not added to it, because their usage cannot be read from the child once
   it has exited.
+- A child that calls `exec` loses the exec'd program's usage: the program runs
+  in a Windows process of its own (docs/exec.md), and only the reaped child's
+  process (the one that exec'd and waited for it) is counted.
 
 ## Tests
 

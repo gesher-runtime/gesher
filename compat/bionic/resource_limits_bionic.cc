@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <io.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -56,7 +57,6 @@ using CloseFn = int(BIONIC_SYSV*)(int);
 using RaiseFn = int(BIONIC_SYSV*)(int);
 using LseekFn = int64_t(BIONIC_SYSV*)(int, int64_t, int);
 using FcntlFn = int(BIONIC_SYSV*)(int, int, uint64_t);
-using OpenFn = int(BIONIC_SYSV*)(const char*, int, int);
 using WriteFn = int64_t(BIONIC_SYSV*)(int, const void*, size_t);
 using PwriteFn = int64_t(BIONIC_SYSV*)(int, const void*, size_t, int64_t);
 using WriteChkFn = int64_t(BIONIC_SYSV*)(int, const void*, size_t, size_t);
@@ -73,7 +73,6 @@ CloseFn g_close = nullptr;
 RaiseFn g_raise = nullptr;
 LseekFn g_lseek = nullptr;
 FcntlFn g_fcntl = nullptr;
-OpenFn g_open = nullptr;
 
 // --- RLIMIT_NOFILE ---
 
@@ -339,15 +338,16 @@ int BIONIC_SYSV FtruncateLimited(int fd, int64_t length) {
 
 int BIONIC_SYSV TruncateLimited(const char* path, int64_t length) {
   const rlim_t limit = FileSizeLimit();
-  if (limit != RLIM_INFINITY && length >= 0 && static_cast<uint64_t>(length) > limit && g_open != nullptr) {
+  if (limit != RLIM_INFINITY && length >= 0 && static_cast<uint64_t>(length) > limit && path != nullptr) {
+    // stat, not open: opening a FIFO would wait for a peer.
     const int saved = errno;
-    const int fd = g_open(path, 01 /* O_WRONLY */, 0);
-    if (fd >= 0) {
-      const bool allowed = GrowthAllowed(RegularFileHandle(fd), length);
-      CloseQuietly(fd);
-      if (!allowed) return errno = EFBIG, -1;
+    struct stat st;
+    const bool grows_regular = ::stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < length;
+    errno = saved;  // a path stat cannot read: truncate reports why
+    if (grows_regular) {
+      RaiseXfsz();
+      return errno = EFBIG, -1;
     }
-    errno = saved;  // a path that cannot be opened: truncate reports why
   }
   return g_truncate(path, length);
 }
@@ -389,7 +389,6 @@ void WrapResourceLimits(SymbolTable& t) {
   g_raise = Original<RaiseFn>(t, "raise");
   g_lseek = Original<LseekFn>(t, "lseek");
   g_fcntl = Original<FcntlFn>(t, "fcntl");
-  g_open = Original<OpenFn>(t, "open");
 
   // Each call that makes one new descriptor, with the lowest free number.
   static const char* const kNewFd[] = {

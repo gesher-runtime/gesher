@@ -217,6 +217,24 @@ static void test_fsize(const char* dir) {
   error = errno;
   checkf(n == -1 && error == EFBIG, "with SIGXFSZ ignored the write still fails with EFBIG (%lld, errno %lld)", n, error);
 
+  /* O_APPEND: the limit applies at the end of the file, wherever the offset is. */
+  char append_path[512];
+  snprintf(append_path, sizeof(append_path), "%s/fsize-append.bin", dir);
+  int afd = open(append_path, O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0600);
+  check(afd >= 0, "create the O_APPEND test file");
+  if (afd >= 0) {
+    n = write(afd, buffer, 4000);
+    ssize_t crossing = write(afd, buffer, 200);
+    errno = 0;
+    ssize_t past = write(afd, buffer, 10);
+    error = errno;
+    checkf(n == 4000 && crossing == 96, "O_APPEND writes stop at the limit (%lld, then %lld bytes)", n, crossing);
+    checkf(past == -1 && error == EFBIG, "an O_APPEND write at the limit fails with EFBIG (%lld, errno %lld)", past,
+           error);
+    close(afd);
+    unlink(append_path);
+  }
+
   check(setrlimit(RLIMIT_FSIZE, &saved) == 0, "restore RLIMIT_FSIZE");
   n = write(fd, buffer, 10);
   struct stat st;
@@ -226,6 +244,30 @@ static void test_fsize(const char* dir) {
   sigaction(SIGXFSZ, &old, NULL);
   close(fd);
   unlink(path);
+}
+
+/* --- hard limits --------------------------------------------------------------- */
+
+/* Without CAP_SYS_RESOURCE a lowered hard limit cannot be raised again
+ * (RLIMIT_RTTIME: nothing here runs with a realtime policy). */
+static void test_hard_limits(void) {
+  struct rlimit lowered = {1000000, 1000000};
+  check(setrlimit(RLIMIT_RTTIME, &lowered) == 0, "lower the RLIMIT_RTTIME hard limit");
+  struct rlimit raised = {1000000, 2000000};
+  errno = 0;
+  int r = setrlimit(RLIMIT_RTTIME, &raised);
+  int error = errno;
+  checkf(r == -1 && error == EPERM, "raising a hard limit fails with EPERM (%lld, errno %lld)", r, error);
+  struct rlimit inverted = {2000000, 1000000};
+  errno = 0;
+  r = setrlimit(RLIMIT_RTTIME, &inverted);
+  error = errno;
+  checkf(r == -1 && error == EINVAL, "a soft limit above the hard limit fails with EINVAL (%lld, errno %lld)", r,
+         error);
+  struct rlimit got;
+  getrlimit(RLIMIT_RTTIME, &got);
+  checkf(got.rlim_cur == 1000000 && got.rlim_max == 1000000, "the refused changes leave the limit (%lld/%lld)",
+         (long long)got.rlim_cur, (long long)got.rlim_max);
 }
 
 /* --- RLIMIT_AS / RLIMIT_DATA ------------------------------------------------- */
@@ -349,6 +391,7 @@ int main(int argc, char** argv) {
 #endif
   test_nofile(argv[2]);
   test_fsize(argv[2]);
+  test_hard_limits();
   test_memory(RLIMIT_AS, "RLIMIT_AS");
   test_memory(RLIMIT_DATA, "RLIMIT_DATA");
   test_children(argv[1]);

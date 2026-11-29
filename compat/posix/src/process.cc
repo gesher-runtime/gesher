@@ -318,19 +318,38 @@ namespace {
 
 constexpr int kLimits = 16;  // RLIMIT_NLIMITS
 
+// Linux's soft limits, as the lock-free reads see them before the table is
+// filled in (a reader racing the first fill sees these, never a 0).
+// RLIMIT_STACK's is the executable's stack reserve once filled in.
+constexpr uint64_t DefaultCurrent(int resource) {
+  return resource == RLIMIT_CORE || resource == RLIMIT_NICE || resource == RLIMIT_RTPRIO ? 0
+       : resource == RLIMIT_NOFILE    ? static_cast<uint64_t>(gesher::kDescriptorTableSize)
+       : resource == RLIMIT_MEMLOCK   ? 8 * 1024 * 1024
+       : resource == RLIMIT_SIGPENDING ? 63438
+       : resource == RLIMIT_MSGQUEUE  ? 819200
+                                      : RLIM_INFINITY;
+}
+
 struct ResourceOwner {
   std::mutex mutex;
-  bool ready = false;
+  // Set (release) once `limits` is filled in, under `mutex`.
+  std::atomic<bool> ready{false};
   struct rlimit limits[kLimits] = {};
   // rlim_cur of each, for the enforcing paths' lock-free reads.
-  std::atomic<uint64_t> current[kLimits] = {};
+  std::atomic<uint64_t> current[kLimits] = {
+      DefaultCurrent(0),  DefaultCurrent(1),  DefaultCurrent(2),  DefaultCurrent(3),
+      DefaultCurrent(4),  DefaultCurrent(5),  DefaultCurrent(6),  DefaultCurrent(7),
+      DefaultCurrent(8),  DefaultCurrent(9),  DefaultCurrent(10), DefaultCurrent(11),
+      DefaultCurrent(12), DefaultCurrent(13), DefaultCurrent(14), DefaultCurrent(15)};
   // Reaped children (RUSAGE_CHILDREN).
   gesher::ChildUsage children = {};
   // RLIMIT_AS / RLIMIT_DATA: the job this process is in once one was set.
   HANDLE memory_job = nullptr;
-  // RLIMIT_CPU: the watchdog and the event that wakes it when the limit changes.
+  // RLIMIT_CPU: the watchdog and the event that wakes it when the limit
+  // changes. The thread is started under `cpu_start`, never under `mutex`.
+  std::mutex cpu_start;
   HANDLE cpu_wake = nullptr;
-  bool cpu_watchdog = false;
+  std::atomic<bool> cpu_watchdog{false};
 };
 
 // Constant-initialized: modules loaded before the executable's static
@@ -368,7 +387,7 @@ void PublishLocked(ResourceOwner& owner, int resource) {
 }
 
 void InitLimitsLocked(ResourceOwner& owner) {
-  if (owner.ready) return;
+  if (owner.ready.load(std::memory_order_relaxed)) return;
   for (struct rlimit& l : owner.limits) l = {RLIM_INFINITY, RLIM_INFINITY};
   owner.limits[RLIMIT_STACK] = {MainStack(), RLIM_INFINITY};
   owner.limits[RLIMIT_CORE] = {0, RLIM_INFINITY};  // no core dumps
@@ -379,7 +398,7 @@ void InitLimitsLocked(ResourceOwner& owner) {
   owner.limits[RLIMIT_NICE] = {0, 0};
   owner.limits[RLIMIT_RTPRIO] = {0, 0};
   for (int resource = 0; resource < kLimits; ++resource) PublishLocked(owner, resource);
-  owner.ready = true;
+  owner.ready.store(true, std::memory_order_release);
 }
 
 // --- RLIMIT_AS / RLIMIT_DATA: a job's per-process committed-memory limit ---
@@ -494,26 +513,31 @@ DWORD WINAPI CpuWatchdog(void*) {
     }
     // CPU time grows by at most the number of processors per unit of real
     // time: sleep for that share of what is left, between 10 ms and 1 s.
-    SYSTEM_INFO system{};
-    GetSystemInfo(&system);
-    const uint64_t processors = std::max<DWORD>(system.dwNumberOfProcessors, 1);
+    const uint64_t processors = std::max<DWORD>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS), 1);
     const uint64_t left_ms = (next - cpu) / 10'000 / processors;
     WaitForSingleObject(wake, static_cast<DWORD>(std::clamp<uint64_t>(left_ms, 10, 1000)));
   }
 }
 
-// errno on failure.
-int ArmCpuWatchdogLocked(ResourceOwner& owner) {
-  if (owner.cpu_wake == nullptr) {
-    owner.cpu_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+// Starts the watchdog once; errno on failure. Called without `mutex` held:
+// the new thread takes it, and its start waits for the loader.
+int EnsureCpuWatchdog(ResourceOwner& owner) {
+  if (owner.cpu_watchdog.load(std::memory_order_acquire)) return 0;
+  std::lock_guard<std::mutex> start(owner.cpu_start);
+  if (owner.cpu_watchdog.load(std::memory_order_acquire)) return 0;
+  {
+    std::lock_guard<std::mutex> lock(owner.mutex);
+    if (owner.cpu_wake == nullptr) owner.cpu_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (owner.cpu_wake == nullptr) return gesher::ErrnoFromWin32(GetLastError());
   }
-  if (!owner.cpu_watchdog) {
-    if (!gesher::StartHelperThread(CpuWatchdog, nullptr, 64 * 1024)) return EAGAIN;
-    owner.cpu_watchdog = true;
-  }
-  SetEvent(owner.cpu_wake);
+  if (!gesher::StartHelperThread(CpuWatchdog, nullptr, 64 * 1024)) return EAGAIN;
+  owner.cpu_watchdog.store(true, std::memory_order_release);
   return 0;
+}
+
+// After RLIMIT_CPU changed: the watchdog looks again.
+void WakeCpuWatchdogLocked(ResourceOwner& owner) {
+  if (owner.cpu_wake != nullptr) SetEvent(owner.cpu_wake);
 }
 
 // Whether the caller's buffer can be written, as the kernel's copy_to_user
@@ -557,7 +581,7 @@ namespace gesher {
 rlim_t CurrentLimit(int resource) {
   if (resource < 0 || resource >= kLimits) return RLIM_INFINITY;
   ResourceOwner& owner = Resources();
-  if (!owner.ready) {
+  if (!owner.ready.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> lock(owner.mutex);
     InitLimitsLocked(owner);
   }
@@ -610,17 +634,20 @@ ChildUsage ReapedChildUsage() {
 // necessarily, its job; the limits it inherited are put in force again.
 void RearmResourceLimitsAfterFork() {
   ResourceOwner& owner = Resources();
-  std::lock_guard<std::mutex> lock(owner.mutex);
-  owner.children = {};
-  if (!owner.ready) return;
-  owner.memory_job = nullptr;
-  owner.cpu_wake = nullptr;
-  owner.cpu_watchdog = false;
-  int error = ApplyMemoryLimitLocked(owner, owner.limits[RLIMIT_AS].rlim_cur, owner.limits[RLIMIT_DATA].rlim_cur);
-  if (error == 0 && (owner.limits[RLIMIT_CPU].rlim_cur != RLIM_INFINITY ||
-                     owner.limits[RLIMIT_CPU].rlim_max != RLIM_INFINITY)) {
-    error = ArmCpuWatchdogLocked(owner);
+  int error = 0;
+  bool cpu_limited = false;
+  {
+    std::lock_guard<std::mutex> lock(owner.mutex);
+    owner.children = {};
+    if (!owner.ready.load(std::memory_order_relaxed)) return;
+    owner.memory_job = nullptr;
+    owner.cpu_wake = nullptr;
+    owner.cpu_watchdog.store(false, std::memory_order_relaxed);
+    error = ApplyMemoryLimitLocked(owner, owner.limits[RLIMIT_AS].rlim_cur, owner.limits[RLIMIT_DATA].rlim_cur);
+    cpu_limited = owner.limits[RLIMIT_CPU].rlim_cur != RLIM_INFINITY ||
+                  owner.limits[RLIMIT_CPU].rlim_max != RLIM_INFINITY;
   }
+  if (error == 0 && cpu_limited) error = EnsureCpuWatchdog(owner);
   if (error != 0) {
     std::fprintf(stderr, "gesher: forked child could not re-apply its resource limits (errno %d)\n", error);
   }
@@ -649,6 +676,10 @@ int setrlimit(int resource, const struct rlimit* rlim) {
   const struct rlimit wanted = *rlim;
   if (wanted.rlim_cur > wanted.rlim_max) return errno = EINVAL, -1;
   ResourceOwner& owner = Resources();
+  // A finite CPU limit needs the watchdog running first (started unlocked).
+  if (resource == RLIMIT_CPU && (wanted.rlim_cur != RLIM_INFINITY || wanted.rlim_max != RLIM_INFINITY)) {
+    if (int error = EnsureCpuWatchdog(owner); error != 0) return errno = error, -1;
+  }
   std::lock_guard<std::mutex> lock(owner.mutex);
   InitLimitsLocked(owner);
   // Raising a hard limit needs CAP_SYS_RESOURCE, which no process here has.
@@ -659,17 +690,9 @@ int setrlimit(int resource, const struct rlimit* rlim) {
     // A limit Windows does not take is not reported as set.
     if (int error = ApplyMemoryLimitLocked(owner, as, data); error != 0) return errno = error, -1;
   }
-  const struct rlimit previous = owner.limits[resource];
   owner.limits[resource] = wanted;
   PublishLocked(owner, resource);
-  if (resource == RLIMIT_CPU && (wanted.rlim_cur != RLIM_INFINITY || wanted.rlim_max != RLIM_INFINITY ||
-                                 owner.cpu_watchdog)) {
-    if (int error = ArmCpuWatchdogLocked(owner); error != 0) {
-      owner.limits[resource] = previous;
-      PublishLocked(owner, resource);
-      return errno = error, -1;
-    }
-  }
+  if (resource == RLIMIT_CPU) WakeCpuWatchdogLocked(owner);
   return 0;
 }
 
