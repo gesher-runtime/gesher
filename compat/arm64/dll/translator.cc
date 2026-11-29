@@ -1006,17 +1006,38 @@ bool FastmemEnabled() {
   return enabled;
 }
 
+// Advances when a page leaves g_host_pages (ApiUnbindHostFunction): each
+// thread's copies of the pages it found are then stale.
+std::atomic<uint64_t> g_host_pages_epoch{1};
+
 bool HostExecutable(uintptr_t addr) {
   uintptr_t page = addr & ~uintptr_t{0xFFF};
+  // Every guest call of a host pointer (a JNIEnv or GL function) comes here:
+  // a page this thread found already needs no lock (the shared lock of
+  // libc++'s shared_mutex is a mutex every calling thread shares).
+  constexpr size_t kCached = 16;
+  static thread_local uintptr_t cached[kCached] = {};
+  static thread_local uint64_t seen = 0;
+  const uint64_t epoch = g_host_pages_epoch.load(std::memory_order_acquire);
+  if (seen != epoch) {
+    for (uintptr_t& p : cached) p = 0;
+    seen = epoch;
+  }
+  uintptr_t& slot = cached[(page >> 12) % kCached];
+  if (slot == page && page != 0) return true;
   {
     std::shared_lock<std::shared_mutex> lock(g_host_pages_mutex);
     auto it = g_host_pages.find(page);
-    if (it != g_host_pages.end()) return it->second;
+    if (it != g_host_pages.end()) {
+      if (it->second) slot = page;
+      return it->second;
+    }
   }
   bool exec = HostExecutableUncached(addr);
   if (exec) {  // only positive answers: a page may be mapped later
     std::unique_lock<std::shared_mutex> lock(g_host_pages_mutex);
     g_host_pages[page] = true;
+    slot = page;
   }
   return exec;
 }
@@ -2962,6 +2983,7 @@ void ApiUnbindHostFunction(void* fn) {
   {
     std::unique_lock<std::shared_mutex> lock(g_host_pages_mutex);
     g_host_pages.erase(reinterpret_cast<uintptr_t>(fn) & ~uintptr_t{0xfff});
+    g_host_pages_epoch.fetch_add(1, std::memory_order_release);
   }
   // Live and pooled Jits may have translated the slot. Retire those copies
   // before their next dispatch, after all instruction writes are complete.
@@ -3157,18 +3179,34 @@ void GESHER_SYSV ForkChild() {
   g_fork_holds_all.store(false, std::memory_order_relaxed);
 }
 
+// The last few regions this thread matched, valid while g_regions_epoch
+// stays: a region only grows (AddRegion coalesces) until one is removed or
+// shortened, which advances the epoch. A few, not one: a thread translates
+// code of several regions in turn (a library, a JIT buffer, the trampolines),
+// and each miss is a lookup under g_regions_mutex, whose shared lock is a
+// mutex every thread shares (libc++'s shared_mutex).
 bool InGuestCode(uintptr_t addr) {
-  static thread_local CodeRegion last{0, 0};
+  constexpr size_t kCached = 4;
+  static thread_local CodeRegion cached[kCached] = {};
+  static thread_local size_t next_slot = 0;
   static thread_local uint64_t seen = 0;
   const uint64_t epoch = g_regions_epoch.load(std::memory_order_acquire);
-  if (seen == epoch && addr >= last.start && addr < last.end) return true;
+  if (seen == epoch) {
+    for (const CodeRegion& r : cached) {
+      if (addr >= r.start && addr < r.end) return true;
+    }
+  }
   CountHere<&ThreadCounters::region_lookups>();
   std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
-  last = {0, 0};
-  seen = g_regions_epoch.load(std::memory_order_relaxed);
+  const uint64_t now = g_regions_epoch.load(std::memory_order_relaxed);
+  if (seen != now) {
+    for (CodeRegion& r : cached) r = {0, 0};
+    seen = now;
+  }
   for (const CodeRegion& r : g_regions) {
     if (addr >= r.start && addr < r.end) {
-      last = r;
+      cached[next_slot] = r;
+      next_slot = (next_slot + 1) % kCached;
       return true;
     }
   }
