@@ -306,6 +306,26 @@ public final class AccountChooserTest {
                 && (Integer)fwdResponse.getClass().getField("mResultCode").get(fwdResponse)==0,
                 "Forwarded chooser delivered wrong requestCode/resultWho/resultCode");
         require(pending(tasks)==0,"Forwarded chooser leaked a reservation");
+        // A refused start (all 16 choosers pending) leaves the forwarded route with the
+        // trampoline, whose own finish then returns the result.
+        Object refused=make(recordType,new Class<?>[]{atm,ActivityInfo.class,Intent.class,int.class,int.class,String.class,recordType,String.class,int.class},
+                tasks,info,new Intent(),1,Binder.getCallingPid(),clientName,source,"fwd2",79);
+        set(refused,"app",process);
+        set(refused,"state",Enum.valueOf((Class)state,"PAUSED"));
+        ((List<Object>)get(tasks,"mActivities")).add(refused);
+        java.util.Map<Object,Object> choosers=(java.util.Map<Object,Object>)get(tasks,"mAccountChoosers");
+        List<Object> fillers=new java.util.ArrayList<>();
+        synchronized(tasks){ for(int i=0;i<16;i++){ Object k=new Binder(); fillers.add(k); choosers.put(k,new Object()); } }
+        boolean threw=false;
+        try {
+            ((android.app.IActivityTaskManager)tasks).startActivity(thread,clientName,null,
+                    conflict,null,(IBinder)get(refused,"token"),null,-1,0,null,null);
+        } catch(IllegalStateException expected){ threw=true; }
+        synchronized(tasks){ for(Object k:fillers) choosers.remove(k); }
+        require(threw,"Forwarded chooser started past the pending-chooser limit");
+        require(get(refused,"resultTo")==source && results.size()==2,
+                "Refused forwarded chooser took the trampoline's result route");
+        ((List<Object>)get(tasks,"mActivities")).remove(refused);
         ((List<Object>)get(tasks,"mActivities")).remove(trampoline);
         AtomicInteger continuation=new AtomicInteger(); set(source,"accountCompletion",(Runnable)continuation::incrementAndGet);
         method(atm,"accountActivityFinished",recordType).invoke(null,source);
