@@ -161,11 +161,15 @@ std::vector<uint64_t> ArtLayerBaseCandidates(uint64_t bridge);
 // Writes the image under `dir` (a directory named after its contents, the file
 // named libart.so, as /proc/self/maps then names it), reserves its load
 // address, loads it there with the ELF loader, its GOT bound to `targets` and
-// then made read-only, and sets Runtime::instance_. Once per process: later
-// calls return the same layer. nullptr with *error set on failure (a later
-// call may try again).
+// then made read-only, checks that what was mapped is this image (the
+// directory is shared by every app) and sets Runtime::instance_. `watch`, if
+// given, is called when loaded code makes the layer's code writable
+// (elf::WatchCodeWrites), installed before the layer is published. Once per
+// process: later calls return the same layer. nullptr with *error set on
+// failure: before the object is loaded a later call may try again; after it
+// (a check failed) the failure is final.
 const ArtLayer* LoadArtLayer(const std::string& dir, const ArtLayerTargets& targets,
-                             std::string* error);
+                             std::string* error, void (*watch)() = nullptr);
 // The layer, once loaded; else nullptr.
 const ArtLayer* LoadedArtLayer();
 

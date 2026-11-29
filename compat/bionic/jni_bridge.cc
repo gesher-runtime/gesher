@@ -1074,16 +1074,20 @@ const gesher::bionic::ArtLayer* LoadArtSymbolLayer() {
   return nullptr;  // the stand-in holds host x86-64 code
 #else
   if (ArtShimDisabled()) return nullptr;
-  if (const auto* layer = gesher::bionic::LoadedArtLayer()) return layer;
+  // EnsureArtSymbolLayer's own fast path: it returns the layer only once its
+  // code is watched for writes (an inline hook then arms ART's hooks).
   std::string message;
   const auto* layer =
       gesher::bionic::EnsureArtSymbolLayer(ArtShimDirectory(), &ArtLayerRealEnv, &message);
-  if (layer == nullptr) {
-    std::fprintf(stderr, "gesher art: no stand-in libart.so (ART symbol layer): %s\n",
-                 message.c_str());
-  } else {
-    std::fprintf(stderr, "gesher art: libart.so (ART symbol layer) at %p: %s\n",
-                 reinterpret_cast<void*>(layer->base), layer->path.c_str());
+  static std::atomic<bool> reported{false};
+  if (!reported.exchange(true)) {
+    if (layer == nullptr) {
+      std::fprintf(stderr, "gesher art: no stand-in libart.so (ART symbol layer): %s\n",
+                   message.c_str());
+    } else {
+      std::fprintf(stderr, "gesher art: libart.so (ART symbol layer) at %p: %s\n",
+                   reinterpret_cast<void*>(layer->base), layer->path.c_str());
+    }
   }
   return layer;
 #endif

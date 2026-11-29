@@ -640,6 +640,8 @@ namespace {
 
 ArtLayer g_layer;
 std::atomic<const ArtLayer*> g_loaded_layer{nullptr};
+// Why the loaded object failed its checks (then for good), under g_art_shim_mutex.
+std::string g_layer_failure;
 // The targets LoadArtLayer is binding on this thread, while it loads.
 thread_local const ArtLayerTargets* t_layer_targets = nullptr;
 
@@ -660,9 +662,13 @@ void* ResolveArtLayerImport(const char* name) {
 const ArtLayer* LoadedArtLayer() { return g_loaded_layer.load(std::memory_order_acquire); }
 
 const ArtLayer* LoadArtLayer(const std::string& dir, const ArtLayerTargets& targets,
-                             std::string* error) {
+                             std::string* error, void (*watch)()) {
   std::lock_guard<std::mutex> lock(g_art_shim_mutex);
   if (const ArtLayer* loaded = g_loaded_layer.load(std::memory_order_acquire)) return loaded;
+  if (!g_layer_failure.empty()) {
+    *error = g_layer_failure;
+    return nullptr;
+  }
   for (int f = 0; f < kArtLayerFunctionCount; ++f) {
     if (targets.functions[f] == nullptr) {
       *error = "no host function for " + ArtLayerImportName(f);
@@ -712,12 +718,27 @@ const ArtLayer* LoadArtLayer(const std::string& dir, const ArtLayerTargets& targ
     munmap(reservation, layout.size);
     return nullptr;
   }
+  // From here the object is loaded and cannot be unloaded (the ELF loader
+  // never unmaps): a check that fails now fails for the rest of the process,
+  // rather than a retry mapping a second libart.so.
+  auto fail = [&](const std::string& message) -> const ArtLayer* {
+    g_layer_failure = message;
+    *error = message;
+    return nullptr;
+  };
+  // The file lives in a directory every app shares: what was mapped must be
+  // the image this process built (another process could have replaced the
+  // file between WriteOnce's comparison and the mapping).
+  if (std::memcmp(reinterpret_cast<const void*>(base), image.data(), layout.text_end) != 0) {
+    return fail(path + " changed after it was written: not this process's image");
+  }
   ArtLayer& layer = g_layer;
   layer.base = base;
   layer.path = path;
   for (int f = 0; f < kArtLayerFunctionCount; ++f) {
     layer.functions[f] = reinterpret_cast<void*>(base + layout.function[f]);
-    std::memcpy(layer.pristine[f], layer.functions[f], kArtLayerPrologue);
+    // The first bytes as the image has them (not as read back from memory).
+    std::memcpy(layer.pristine[f], image.data() + layout.function[f], kArtLayerPrologue);
   }
   layer.load_class = reinterpret_cast<void*>(base + layout.load_class);
   layer.instance = reinterpret_cast<void*>(base + layout.instance);
@@ -727,15 +748,21 @@ const ArtLayer* LoadArtLayer(const std::string& dir, const ArtLayerTargets& targ
   // any other object's).
   if (elf::Lookup(lib, kArtLoadClassSymbol) != layer.load_class ||
       elf::Lookup(lib, kArtLayerSymbols[0].name) != layer.functions[0]) {
-    *error = path + " did not load at its reserved address";
-    return nullptr;
+    return fail(path + " did not load at its reserved address");
+  }
+  for (int f = 0; f < kArtLayerFunctionCount; ++f) {
+    void* bound = nullptr;
+    std::memcpy(&bound, reinterpret_cast<const void*>(base + layout.got + 8 * f), sizeof(bound));
+    if (bound != targets.functions[f]) return fail(path + "'s GOT is not bound to the layer");
   }
   std::memcpy(layer.instance, &targets.runtime, sizeof(targets.runtime));
   // The GOT is bound: read-only from now on, as RELRO makes it on a device.
   if (mprotect(reinterpret_cast<void*>(base + layout.got), kPage, PROT_READ) != 0) {
-    *error = "cannot make libart.so's GOT read-only: " + std::string(std::strerror(errno));
-    return nullptr;
+    return fail("cannot make libart.so's GOT read-only: " + std::string(std::strerror(errno)));
   }
+  // Writes to its code are watched before anyone can find the layer here, so
+  // no inline hook can precede the watch (ART's hooks arm on it).
+  if (watch != nullptr) elf::WatchCodeWrites(layer.text_begin, layer.text_end, watch);
   g_loaded_layer.store(&layer, std::memory_order_release);
   PruneArtShimDirectories(dir, name, kArtShimPruneAge);
   return &layer;

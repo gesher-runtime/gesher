@@ -147,7 +147,7 @@ void* Through(int function) {
     t_original &= ~bit;
     return nullptr;
   }
-  const ArtLayer* layer = g_layer.load(std::memory_order_acquire);
+  const ArtLayer* layer = LoadedArtLayer();
   if (layer == nullptr || !Hooked(layer, function)) return nullptr;
   EnterLoadedCode();
   return layer->functions[function];
@@ -339,10 +339,11 @@ const ArtLayer* EnsureArtSymbolLayer(const std::string& dir, ArtLayerRealEnv rea
   for (int f = 0; f < kArtLayerFunctionCount; ++f) targets.functions[f] = kTargets[f];
   targets.runtime = gesher_art_runtime_current();
   targets.bridge = reinterpret_cast<uint64_t>(gesher_art_layer_quick_to_interpreter_bridge());
-  const ArtLayer* layer = LoadArtLayer(dir, targets, error);
+  // The write watch is installed by LoadArtLayer before it publishes the layer:
+  // no inline hook can come before it.
+  const ArtLayer* layer = LoadArtLayer(dir, targets, error, &Arm);
   if (layer == nullptr) return nullptr;
   g_layer.store(layer, std::memory_order_release);
-  elf::WatchCodeWrites(layer->text_begin, layer->text_end, &Arm);
   return layer;
 }
 
