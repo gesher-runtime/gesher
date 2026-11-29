@@ -571,6 +571,8 @@ jobs:
         run: |
           python3 tools/check_standin_stubs.py
           python3 -m unittest discover -s tools/tests -p test_check_standin_stubs.py
+          python3 tools/check_jni_registrations.py
+          python3 -m unittest discover -s tools/tests -p test_check_jni_registrations.py
 
       - name: Compatibility inventory parser tests
         if: matrix.group == 'metadata'

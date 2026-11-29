@@ -49,6 +49,8 @@ class PreflightPlanTests(unittest.TestCase):
         self.assertEqual(plan.STEP_GROUPS[step["name"]], "metadata")
         self.assertIn("python3 tools/check_standin_stubs.py", step["run"])
         self.assertIn("-p test_check_standin_stubs.py", step["run"])
+        self.assertIn("python3 tools/check_jni_registrations.py", step["run"])
+        self.assertIn("-p test_check_jni_registrations.py", step["run"])
 
     def test_direct_script_mapping_and_unknown_fallback(self):
         self.assertEqual(plan.direct_script_groups(
