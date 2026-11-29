@@ -43,6 +43,7 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <gesher/tid.h>
 #include <dirent.h>
 
 #include <algorithm>
@@ -130,7 +131,7 @@ std::vector<int> OpenFds() {
 }
 
 // Enumerates live threads of this process. When `tids` is non-null, appends
-// each TID; otherwise counts them without allocating or sorting.
+// each Windows thread ID; otherwise counts them without allocating.
 // Uses NtGetNextThread so reading /proc/self/status or /proc/self/stat does
 // not snapshot every thread on the system via TH32CS_SNAPTHREAD.
 size_t EnumerateOwnThreads(std::vector<DWORD>* tids) {
@@ -195,24 +196,30 @@ size_t EnumerateOwnThreads(std::vector<DWORD>* tids) {
 
 size_t ThreadCount() { return EnumerateOwnThreads(nullptr); }
 
+// Linux TIDs of this process's live threads, ascending (the main thread's is
+// the process ID, gesher/tid.h).
 std::vector<DWORD> ThreadIds() {
   std::vector<DWORD> tids;
   EnumerateOwnThreads(&tids);
+  for (DWORD& tid : tids) tid = static_cast<DWORD>(LinuxTidFromWinTid(tid));
+  std::sort(tids.begin(), tids.end());
   return tids;
 }
 
 bool IsOwnThread(unsigned long tid) {
-  if (tid == GetCurrentThreadId()) return true;
+  const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(tid));
+  if (win_tid == 0) return false;
+  if (win_tid == GetCurrentThreadId()) return true;
   // A targeted task lookup must not enumerate every thread on the machine.
   // An exited thread can still have a handle and an owner, so also check its
   // signalled state. Holding this handle prevents reuse during both queries.
-  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, tid);
+  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, win_tid);
   if (thread == nullptr) {
     // A custom thread DACL may deny even limited queries. Keep the previous
     // directory-visibility contract for that uncommon case.
     if (GetLastError() != ERROR_ACCESS_DENIED) return false;
     const auto tids = ThreadIds();
-    return std::binary_search(tids.begin(), tids.end(), tid);
+    return std::binary_search(tids.begin(), tids.end(), static_cast<DWORD>(tid));
   }
   bool own = GetProcessIdOfThread(thread) == GetCurrentProcessId() &&
              WaitForSingleObject(thread, 0) == WAIT_TIMEOUT;
@@ -249,12 +256,13 @@ std::string ProcessComm() {
 }
 
 // A thread's name (prctl(PR_SET_NAME) sets it, misc.cc), or the process's.
-std::string ThreadComm(DWORD tid) {
+std::string ThreadComm(DWORD linux_tid) {
+  const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(linux_tid));
   using GetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
   static auto get = reinterpret_cast<GetThreadDescriptionFn>(
       reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
   std::string comm;
-  HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+  HANDLE h = win_tid != 0 ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, win_tid) : nullptr;
   if (h != nullptr && GetProcessIdOfThread(h) == GetCurrentProcessId() && get != nullptr) {
     PWSTR description = nullptr;
     if (SUCCEEDED(get(h, &description)) && description != nullptr) {
@@ -375,7 +383,9 @@ std::string Environ() {
 }
 
 // Linux's single-letter states: R for the calling thread, S for others.
-char ThreadState(DWORD tid) { return tid == GetCurrentThreadId() ? 'R' : 'S'; }
+char ThreadState(DWORD linux_tid) {
+  return WinTidFromLinuxTid(static_cast<pid_t>(linux_tid)) == GetCurrentThreadId() ? 'R' : 'S';
+}
 
 std::string Status(DWORD tid) {
   bool process = tid == 0;
@@ -428,7 +438,8 @@ std::string Stat(DWORD tid) {
   if (process) {
     GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
   } else {
-    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(tid));
+    HANDLE h = win_tid != 0 ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, win_tid) : nullptr;
     if (h != nullptr) {
       GetThreadTimes(h, &created, &exited, &kernel, &user);
       CloseHandle(h);
@@ -438,7 +449,9 @@ std::string Stat(DWORD tid) {
   PROCESS_MEMORY_COUNTERS counters = {};
   counters.cb = sizeof(counters);
   GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
-  int processor = tid == GetCurrentThreadId() ? static_cast<int>(GetCurrentProcessorNumber()) : 0;
+  int processor = !process && WinTidFromLinuxTid(static_cast<pid_t>(tid)) == GetCurrentThreadId()
+                      ? static_cast<int>(GetCurrentProcessorNumber())
+                      : 0;
   std::string comm = process ? ProcessComm() : ThreadComm(tid);
   return Format("%lu (%s) %c %d %lu %lu 0 -1 4194304 %lu 0 0 0 %llu %llu 0 0 20 0 %llu 0 %llu %llu "
                 "%llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 %d 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
