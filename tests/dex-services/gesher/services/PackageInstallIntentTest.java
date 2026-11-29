@@ -111,7 +111,8 @@ public final class PackageInstallIntentTest {
             byte certificate, boolean declares, android.content.pm.Signature[] signers) throws Exception {
         App app = new App(name, uid, pid);
         String[] permissions = declares
-                ? new String[]{android.Manifest.permission.REQUEST_INSTALL_PACKAGES} : new String[0];
+                ? new String[]{android.Manifest.permission.REQUEST_INSTALL_PACKAGES, android.Manifest.permission.INTERNET}
+                : new String[]{android.Manifest.permission.INTERNET};
         ApkPackage code = ClipboardFixture.pkg(name, uid, certificate, permissions);
         // The installer of record keeps the requester's verified signer snapshot: use real certificates.
         ClipboardFixture.set(code, "mVerifiedSignatures", signers);
@@ -293,7 +294,157 @@ public final class PackageInstallIntentTest {
                 .setComponent(INSTALL_START), APK, flags, 0) != null, "Explicit installer request not resolved");
     }
 
+    /**
+     * The actual read paths (UriGrants.installRead, ActivityManagerService.openInstallContent):
+     * the server-hosted Downloads provider is called with the requester's identity, so another
+     * app's my_downloads row is refused without being read; a granted URI of another app's
+     * provider is read; media without a grant is refused at startActivity.
+     */
+    private static void realReads(Object atm, Object am, PackageManagerService pm, Object service,
+            App requester, App victim, File apk, Map<Uri, File> provided, List<Uri> opened,
+            List<String> prompts, AtomicReference<Boolean> allow, List<Runnable> jobs, String pkg)
+            throws Exception {
+        // Again: services started meanwhile register their own stand-ins in the cache.
+        installServiceManager(pm, am);
+        Class<?> downloadsClass = Class.forName("com.gesher.server.DownloadProvider");
+        Method create = method(downloadsClass, "create", am.getClass(),
+                pm.getClass(), Class.forName("com.gesher.server.ConnectivityService"), File.class);
+        File state = Files.createTempDirectory("gesher-install-downloads-").toFile();
+        Object downloads = create.invoke(null, am, pm, null, state);
+        File files = (File) field(downloadsClass, "mFilesDir").get(downloads);
+        Object requests = field(downloadsClass, "mRequests").get(downloads);
+        android.database.sqlite.SQLiteDatabase db = (android.database.sqlite.SQLiteDatabase)
+                method(requests.getClass(), "database").invoke(requests);
+        long victimRow = download(db, files, apk, victim.uid, "victim.apk");
+        long ownRow = download(db, files, apk, requester.uid, "own.apk");
+        Uri foreign = Uri.parse("content://downloads/my_downloads/" + victimRow);
+        Uri own = Uri.parse("content://downloads/my_downloads/" + ownRow);
+        // The provider's own grants satisfy its path permission here (this fixture has no
+        // per-process permission service), even for the foreign row: only the provider's
+        // per-caller row filter can then refuse it, and only if it sees the requester.
+        Object grants = method(am.getClass(), "uriGrants").invoke(am);
+        Method providerGrant = method(grants.getClass(), "grantFromProvider",
+                Class.forName("com.gesher.server.ContentProviders$RegisteredProvider"), String.class,
+                Uri.class, int.class);
+        Object registration = field(downloadsClass, "registration").get(downloads);
+        for (Uri row : new Uri[]{foreign, own}) {
+            providerGrant.invoke(grants, registration, requester.name, row, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        }
+
+        // Another app's private download: the provider sees the requester, filters the row
+        // out, and nothing reaches consent (as system it would have read it: ACCESS_ALL).
+        allow.set(true);
+        prompts.clear();
+        int before = opened.size();
+        Object code = pm.get(pkg);
+        require(start(atm, requester, install(foreign, true), 41) == ActivityManager.START_SUCCESS,
+                "Foreign download install request did not start");
+        Object[] refused = awaitResult(atm, requester, 41, jobs);
+        require((int) refused[0] == Activity.RESULT_FIRST_USER && prompts.isEmpty()
+                && opened.size() == before && pm.get(pkg) == code && sessions(service).isEmpty(),
+                "Another app's download was read for the requester: " + describe(refused) + " " + prompts);
+
+        // The requester's own download installs through the same real provider path.
+        require(start(atm, requester, install(own, true), 42) == ActivityManager.START_SUCCESS,
+                "Own download install request did not start");
+        Object[] installed = awaitResult(atm, requester, 42, jobs);
+        require((int) installed[0] == Activity.RESULT_OK && opened.size() == before
+                && prompts.equals(List.of(requester.name + " " + pkg)),
+                "The requester's own download did not install: " + describe(installed) + " " + prompts);
+
+        // No media provider grant: refused before anything is read.
+        rejected(() -> start(atm, requester, install(Uri.parse("content://media/external/downloads/7"), true), 43),
+                SecurityException.class);
+        rejected(() -> start(atm, requester, install(Uri.parse("content://settings/system/x"), true), 43),
+                SecurityException.class);
+
+        // Another app's provider: readable only with a grant, exact or prefix.
+        Method newOwner = method(grants.getClass(), "newOwner");
+        Method grant = method(grants.getClass(), "grantFromOwner", IBinder.class, int.class,
+                String.class, Uri.class, int.class, int.class, int.class);
+        Uri granted = victim.file("granted.apk");
+        Uri prefixed = Uri.parse("content://" + victim.authority() + "/shared/");
+        Uri underPrefix = Uri.parse("content://" + victim.authority() + "/shared/nested.apk");
+        provided.put(granted, apk);
+        provided.put(underPrefix, apk);
+        rejected(() -> start(atm, requester, install(granted, true), 44), SecurityException.class);
+        grant.invoke(grants, newOwner.invoke(grants), victim.uid, requester.name, granted,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION, 0, 0);
+        grant.invoke(grants, newOwner.invoke(grants), victim.uid, requester.name, prefixed,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION, 0, 0);
+        allow.set(false);
+        int code45 = 45;
+        for (Uri uri : new Uri[]{granted, underPrefix}) {
+            prompts.clear();
+            int reads = opened.size();
+            require(start(atm, requester, install(uri, true), code45) == ActivityManager.START_SUCCESS,
+                    "Granted install request did not start: " + uri);
+            Object[] declined = awaitResult(atm, requester, code45, jobs);
+            require((int) declined[0] == Activity.RESULT_CANCELED && opened.size() == reads + 1
+                    && opened.get(reads).equals(uri) && prompts.size() == 1,
+                    "A granted URI was not read for the requester: " + uri + " " + describe(declined));
+            code45++;
+        }
+    }
+
+    /** The framework context the Downloads provider attaches needs these in-process services. */
+    @SuppressWarnings("unchecked")
+    private static void installServiceManager(PackageManagerService pm, Object am) throws Exception {
+        Field cacheField = android.os.ServiceManager.class.getDeclaredField("sCache");
+        cacheField.setAccessible(true);
+        Map<String, IBinder> cache = (Map<String, IBinder>) cacheField.get(null);
+        Field smField = android.os.ServiceManager.class.getDeclaredField("sServiceManager");
+        smField.setAccessible(true);
+        Map<String, IBinder> services = new LinkedHashMap<>();
+        services.put("package", com.gesher.server.StandIn.of(android.content.pm.IPackageManager.class, pm).asBinder());
+        services.put(android.content.Context.DISPLAY_SERVICE, com.gesher.server.StandIn.of(
+                android.hardware.display.IDisplayManager.class, new com.gesher.server.Services.DisplayManager()).asBinder());
+        services.put("permissionmgr", com.gesher.server.StandIn.of(
+                android.permission.IPermissionManager.class, pm.permissions()).asBinder());
+        services.put(android.content.Context.APP_OPS_SERVICE, com.gesher.server.StandIn.of(
+                com.android.internal.app.IAppOpsService.class, pm.appOps()).asBinder());
+        android.permission.IPermissionChecker checker = (android.permission.IPermissionChecker) construct(
+                Class.forName("com.gesher.server.AppOpsPermissionChecker"),
+                new Class<?>[]{PackageManagerService.class}, pm);
+        services.put(android.content.Context.PERMISSION_CHECKER_SERVICE, com.gesher.server.StandIn.of(
+                android.permission.IPermissionChecker.class, checker).asBinder());
+        services.put(android.content.Context.ACTIVITY_SERVICE, com.gesher.server.StandIn.of(
+                android.app.IActivityManager.class, (android.app.IActivityManager) am).asBinder());
+        Constructor<?> standIn = com.gesher.server.Services.ServiceManagerStandIn.class.getDeclaredConstructor(Map.class);
+        standIn.setAccessible(true);
+        android.os.IServiceManager manager = (android.os.IServiceManager) standIn.newInstance(services);
+        smField.set(null, com.gesher.server.StandIn.of(android.os.IServiceManager.class, manager).asInterface());
+        cache.putAll(services);
+        try {
+            android.content.pm.SystemFeaturesCache.setInstance(
+                    new android.content.pm.SystemFeaturesCache(pm.getSystemAvailableFeatures().getList()));
+        } catch (IllegalStateException alreadyInitialized) {
+            // Set once per process.
+        }
+    }
+
+    private static long download(android.database.sqlite.SQLiteDatabase db, File files, File apk,
+            int uid, String name) throws Exception {
+        File copy = new File(files, name);
+        Files.copy(apk.toPath(), copy.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        android.content.ContentValues row = new android.content.ContentValues();
+        row.put("uri", "http://fixture.invalid/" + name);
+        row.put("_data", copy.getCanonicalPath());
+        row.put("status", 200);
+        row.put("destination", 1); // DESTINATION_CACHE_PARTITION
+        row.put("uid", uid);
+        row.put("mimetype", APK);
+        row.put("total_bytes", copy.length());
+        row.put("current_bytes", copy.length());
+        long id = db.insert("downloads", null, row);
+        require(id > 0, "Download fixture row was not stored");
+        return id;
+    }
+
     public static void main(String[] args) throws Exception {
+        // The server-hosted Downloads provider attaches the framework settings context.
+        if (android.os.Looper.myLooper() == null) android.os.Looper.prepareMainLooper();
+        android.app.GesherSettingsContext.prepare();
         System.loadLibrary("android_runtime");
         AssetManager.createSystemAssetsInZygoteLocked(false, System.getenv("ANDROID_ROOT") + "/framework/framework-res.apk");
         File data = Files.createTempDirectory("gesher-install-intents-").toFile();
@@ -320,10 +471,16 @@ public final class PackageInstallIntentTest {
         Object atm = construct(atmClass, new Class<?>[]{pmClass}, pm);
         Class<?> notifications = Class.forName("com.gesher.server.NotificationManagerService");
         Class<?> amClass = Class.forName("com.gesher.server.ActivityManagerService");
-        construct(amClass, new Class<?>[]{atmClass, pmClass, notifications}, atm, pm,
+        Object am = construct(amClass, new Class<?>[]{atmClass, pmClass, notifications}, atm, pm,
                 construct(notifications, new Class<?>[0]));
         Object backend = construct(installerClass, new Class<?>[]{pmClass, atmClass, Map.class},
                 pm, atm, new LinkedHashMap<>());
+        // Before any framework client caches its service: the framework context of the
+        // server-hosted Downloads provider checks the caller's permissions through these.
+        installServiceManager(pm, am);
+        method(pm.permissions().getClass(), "attach", com.gesher.server.CallerIdentity.class)
+                .invoke(pm.permissions(), new com.gesher.server.CallerIdentity(pm,
+                        (com.gesher.server.ActivityTaskManagerService) atm));
 
         AtomicReference<String> caller = new AtomicReference<>("android");
         AtomicReference<Boolean> allow = new AtomicReference<>(false);
@@ -484,6 +641,8 @@ public final class PackageInstallIntentTest {
             code++;
         }
         require(sessions(service).isEmpty(), "A failed install request left its session");
+
+        realReads(atm, am, pm, service, requester, undeclared, apk, provided, opened, prompts, allow, jobs, pkg);
 
         // A PendingIntent installs as its verified creator, whoever sends it.
         prompts.clear();
