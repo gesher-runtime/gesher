@@ -44,4 +44,8 @@ bool SyncChildHelperWindowSize(HWND helper, ANativeWindow* window);
 // whose extent is not the window's size. Returns true if the size changed.
 bool SetChildHelperWindowSize(HWND helper, int width, int height);
 
+// The largest client size a helper window takes (WM_GETMINMAXINFO lifts the
+// default limit of about the desktop's size up to this).
+constexpr int kMaxChildHelperExtent = 16384;
+
 }  // namespace gesher::bionic

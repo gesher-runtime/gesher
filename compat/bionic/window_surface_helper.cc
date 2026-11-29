@@ -90,6 +90,15 @@ LRESULT CALLBACK HelperProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       return 0;
     case WM_ERASEBKGND:
       return 1;
+    case WM_GETMINMAXINFO: {
+      // Never shown: the helper takes the swap chain's size even when that is
+      // larger than the desktop (or smaller than a framed window's minimum).
+      auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+      info->ptMinTrackSize = {1, 1};
+      info->ptMaxTrackSize = {kMaxChildHelperExtent, kMaxChildHelperExtent};
+      info->ptMaxSize = {kMaxChildHelperExtent, kMaxChildHelperExtent};
+      return 0;
+    }
     default:
       return DefWindowProcW(hwnd, msg, wparam, lparam);
   }

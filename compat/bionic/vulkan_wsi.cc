@@ -810,6 +810,8 @@ VkResult BIONIC_SYSV WsiGetPhysicalDeviceSurfaceCapabilitiesKHR(
       props_fn(physical_device, &props);
       if (props.limits.maxImageDimension2D > 0) max_dimension = props.limits.maxImageDimension2D;
     }
+    // The helper window cannot grow beyond kMaxChildHelperExtent.
+    max_dimension = std::min(max_dimension, static_cast<uint32_t>(kMaxChildHelperExtent));
     surface_capabilities->maxImageExtent = {max_dimension, max_dimension};
   }
   ANativeWindow_release(window);
@@ -921,14 +923,20 @@ VkResult BIONIC_SYSV WsiCreateSwapchainKHR(VkDevice device,
     return VK_ERROR_INITIALIZATION_FAILED;
   }
   VkSwapchainCreateInfoKHR host_ci = *create_info;
-  bool transfer_src = false;
+  bool host_usable = false;
   if (auto get_caps = Host<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
           "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) {
     VkSurfaceCapabilitiesKHR caps = {};
-    transfer_src = get_caps(dev_entry.physical, create_info->surface, &caps) == VK_SUCCESS &&
+    host_usable = get_caps(dev_entry.physical, create_info->surface, &caps) == VK_SUCCESS &&
                    (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    // The host surface is the helper: if Windows did not give it the
+    // requested size, the host swap chain cannot take that extent.
+    if (host_usable && caps.currentExtent.width != UINT32_MAX &&
+        (caps.currentExtent.width != extent_w || caps.currentExtent.height != extent_h)) {
+      host_usable = false;
+    }
   }
-  if (!transfer_src) {
+  if (!host_usable) {
     ANativeWindow_release(surface_entry.window);
     return VK_ERROR_INITIALIZATION_FAILED;
   }
