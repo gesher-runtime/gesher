@@ -29,7 +29,7 @@ STUBS = {
 'android/util/Size.java': '''package android.util; public class Size {
  final int w,h; public Size(int w,int h){this.w=w;this.h=h;} public int getWidth(){return w;} public int getHeight(){return h;}
  public boolean equals(Object o){return o instanceof Size&&((Size)o).w==w&&((Size)o).h==h;} public int hashCode(){return w*31+h;} }''',
-'android/view/Surface.java': 'package android.view; public class Surface {}',
+'android/view/Surface.java': 'package android.view; public class Surface { public final int width, height; public Surface(){this(16,16);} public Surface(int width,int height){this.width=width;this.height=height;} }',
 'android/hardware/common/fmq/MQDescriptor.java': 'package android.hardware.common.fmq; public class MQDescriptor {}',
 'android/hardware/camera2/params/SessionConfiguration.java': '''package android.hardware.camera2.params; public class SessionConfiguration {
  public static final int SESSION_REGULAR=0; public int getSessionType(){return SESSION_REGULAR;}
@@ -47,7 +47,7 @@ STUBS = {
   public int getRotation(){return ROTATION_0;}
  }''',
 'android/hardware/camera2/utils/SurfaceUtils.java': '''package android.hardware.camera2.utils; import android.view.Surface; import android.util.Size;
- public class SurfaceUtils {public static int getSurfaceFormat(Surface s){return 0x23;} public static Size getSurfaceSize(Surface s){return new Size(16,16);} }''',
+ public class SurfaceUtils {public static int getSurfaceFormat(Surface s){return 0x23;} public static Size getSurfaceSize(Surface s){return new Size(s.width,s.height);} }''',
 'android/hardware/camera2/utils/SubmitInfo.java': '''package android.hardware.camera2.utils; public class SubmitInfo {
  final int id; final long last; public SubmitInfo(int id,long last){this.id=id;this.last=last;}
  public int getRequestId(){return id;} public long getLastFrameNumber(){return last;} }''',

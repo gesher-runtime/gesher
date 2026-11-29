@@ -372,10 +372,16 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                 throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
                         "unknown camera stream " + streamId);
             }
-            if (updated.format != stream.format || !updated.size.equals(stream.size)) {
+            // The stream keeps the format and size it was configured with. A shared
+            // non-BLOB output's surfaces may differ in size, so the new first surface
+            // is not compared with the old one; BLOB surfaces all match the stream's
+            // configured size, as its JPEG is encoded once at that size.
+            if (updated.format != stream.format
+                    || (stream.format == CameraService.HAL_BLOB && !updated.size.equals(stream.size))) {
                 throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
                         "cannot change the format or size of a configured camera output");
             }
+            updated = new Stream(updated.surfaces, stream.format, stream.size);
             for (Surface surface : stream.surfaces) {
                 if (!updated.surfaces.contains(surface) && hasPendingTarget(streamId, surface)) {
                     throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
