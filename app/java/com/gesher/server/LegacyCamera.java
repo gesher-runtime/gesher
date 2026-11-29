@@ -348,8 +348,10 @@ public final class LegacyCamera {
     }
 
     /**
-     * A device open cannot be cancelled inside Media Foundation. Wait (bounded) for opens in
-     * flight; each sees the retirement and closes its device before it finishes.
+     * A device open cannot be cancelled inside Media Foundation. Wait, at most 5 s, for opens
+     * in flight; each sees the retirement and closes its device before it finishes. Past the
+     * bound (a hung driver) the retirement proceeds and is logged; the late open still closes
+     * its device when it returns, but after camera access was finished.
      */
     private static void awaitOpens(Session s) {
         synchronized (s) {

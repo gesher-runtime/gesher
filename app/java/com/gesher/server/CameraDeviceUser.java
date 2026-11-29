@@ -493,6 +493,36 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         disconnect(ICameraDeviceCallbacks.ERROR_CAMERA_INVALID_ERROR, true);
     }
 
+    /** The bound on a disconnect's wait for a device open under way, as LegacyCamera's. */
+    private static final long DISCONNECT_OPEN_WAIT_MS = 5_000;
+
+    /**
+     * Called by a disconnect with mLock held. An open already under way cannot be cancelled
+     * inside Media Foundation: wait for it, at most {@code waitMs}, so the device it opens is
+     * closed before camera access is finished. Past the bound the disconnect proceeds (a hung
+     * driver must not hold the app's close); the open still sees mDisconnected and closes its
+     * device when it returns, but after camera access was finished. That case is logged and
+     * returns false.
+     */
+    private boolean awaitOpenLocked(Thread capture, long waitMs) {
+        long deadline = SystemClock.uptimeMillis() + waitMs;
+        while (mOpening && capture != Thread.currentThread()) {
+            long left = deadline - SystemClock.uptimeMillis();
+            if (left <= 0) {
+                CameraService.log("disconnect " + mCameraId + ": a device open did not finish in "
+                        + waitMs + " ms; it closes the device when it returns");
+                return false;
+            }
+            try {
+                mLock.wait(left);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void disconnect(int error, boolean waitForCapture) {
         Thread thread;
         synchronized (mLock) {
@@ -504,19 +534,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
             flush();
             thread = mThread;
             mLock.notifyAll();
-            // An open already under way cannot be cancelled inside Media Foundation. Wait
-            // for it, so the device it opens is closed before camera access is finished.
-            long deadline = SystemClock.uptimeMillis() + 5_000;
-            while (mOpening && thread != Thread.currentThread()) {
-                long left = deadline - SystemClock.uptimeMillis();
-                if (left <= 0) break;
-                try {
-                    mLock.wait(left);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
+            awaitOpenLocked(thread, DISCONNECT_OPEN_WAIT_MS);
         }
         mCallbackQueue.close();
         if (waitForCapture && thread != null && thread != Thread.currentThread()) {
