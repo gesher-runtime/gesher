@@ -373,11 +373,14 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     `Win32Surface` windows, or using a hidden helper window with staging-buffer
     readback into `ANativeWindow_lock`/`ANativeWindow_unlockAndPost` for child
     `ANativeWindow`s). A child surface offers only the host's 8-bit RGBA/BGRA
-    formats that readback can post, the swapchain sets the window's buffers to
-    RGBA_8888 when their format is not a 4-byte one (as Android's swapchain
-    sets the buffer format), and a frame that does not reach the window is
-    reported as `VK_ERROR_SURFACE_LOST_KHR`. Zero layers are exposed and only the default allocator
-    is supported; external memory and synchronization, custom allocation
+    formats that readback can post. As on Android, its swapchain may take any
+    extent from 1x1 up to the device's `maxImageDimension2D` (`currentExtent` is
+    the window's size): the swapchain sets the window's buffers to its extent,
+    which the consumer scales, and to RGBA_8888 when their format is not a
+    4-byte one, and the last swapchain of a window gives the buffers back their
+    own size. A frame that does not reach the window is reported as
+    `VK_ERROR_SURFACE_LOST_KHR`. Zero layers are exposed and only the default
+    allocator is supported; external memory and synchronization, custom allocation
     callbacks and framework `android.hardware.vulkan.*` feature flags remain
     outside this implementation. See
     [the focused contract](../tests/native/vulkan-core/README.md).

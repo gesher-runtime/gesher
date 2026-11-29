@@ -203,6 +203,13 @@ bool SyncChildHelperWindowSize(HWND helper, ANativeWindow* window) {
   int ww = 1;
   int wh = 1;
   WindowSize(window, &ww, &wh);
+  return SetChildHelperWindowSize(helper, ww, wh);
+}
+
+bool SetChildHelperWindowSize(HWND helper, int width, int height) {
+  if (helper == nullptr) return false;
+  const int ww = width < 1 ? 1 : width;
+  const int wh = height < 1 ? 1 : height;
   {
     std::lock_guard<std::mutex> lock(g_helper_mutex);
     auto it = Helpers().find(helper);

@@ -779,25 +779,41 @@ VkResult BIONIC_SYSV WsiGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice phys
 VkResult BIONIC_SYSV WsiGetPhysicalDeviceSurfaceCapabilitiesKHR(
     VkPhysicalDevice physical_device, VkSurfaceKHR surface,
     VkSurfaceCapabilitiesKHR* surface_capabilities) {
-  HWND helper = nullptr;
+  auto fn = Host<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+      "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+  if (fn == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   ANativeWindow* window = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_wsi_mutex);
     auto it = Surfaces().find(surface);
     if (it != Surfaces().end() && it->second.is_child) {
-      helper = it->second.hwnd;
       window = it->second.window;
       ANativeWindow_acquire(window);
     }
   }
-  if (helper != nullptr && window != nullptr) {
-    SyncChildHelperWindowSize(helper, window);
-    ANativeWindow_release(window);
+  const VkResult res = fn(physical_device, surface, surface_capabilities);
+  if (window == nullptr) return res;
+  if (res == VK_SUCCESS && surface_capabilities != nullptr) {
+    // As on Android, a child window's swap chain may take any extent: the
+    // window's buffers are sized to it (vkCreateSwapchainKHR) and its consumer
+    // scales them. The host surface is the hidden helper window, which is
+    // resized to the swap chain's extent, so its own min = max = current is not
+    // the window's limit. currentExtent is the window's own size.
+    int32_t ww = ANativeWindow_getWidth(window);
+    int32_t wh = ANativeWindow_getHeight(window);
+    surface_capabilities->currentExtent = {static_cast<uint32_t>(ww > 0 ? ww : 1),
+                                           static_cast<uint32_t>(wh > 0 ? wh : 1)};
+    surface_capabilities->minImageExtent = {1, 1};
+    uint32_t max_dimension = 4096;
+    if (auto props_fn = Host<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")) {
+      VkPhysicalDeviceProperties props = {};
+      props_fn(physical_device, &props);
+      if (props.limits.maxImageDimension2D > 0) max_dimension = props.limits.maxImageDimension2D;
+    }
+    surface_capabilities->maxImageExtent = {max_dimension, max_dimension};
   }
-  auto fn = Host<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
-      "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
-  return fn != nullptr ? fn(physical_device, surface, surface_capabilities)
-                       : VK_ERROR_INITIALIZATION_FAILED;
+  ANativeWindow_release(window);
+  return res;
 }
 
 VkResult BIONIC_SYSV WsiGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physical_device,
@@ -872,7 +888,16 @@ VkResult BIONIC_SYSV WsiCreateSwapchainKHR(VkDevice device,
     return create_sw(device, create_info, nullptr, swapchain);
   }
 
-  SyncChildHelperWindowSize(surface_entry.hwnd, surface_entry.window);
+  // The host swap chain renders into the hidden helper window, sized to the
+  // requested extent; the window's buffers take that size below.
+  const uint32_t extent_w = create_info->imageExtent.width;
+  const uint32_t extent_h = create_info->imageExtent.height;
+  if (extent_w == 0 || extent_h == 0 || extent_w > 0x7fffffffu || extent_h > 0x7fffffffu) {
+    ANativeWindow_release(surface_entry.window);
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  SetChildHelperWindowSize(surface_entry.hwnd, static_cast<int>(extent_w),
+                           static_cast<int>(extent_h));
 
   DeviceEntry dev_entry = {};
   bool has_dev = false;
@@ -915,13 +940,19 @@ VkResult BIONIC_SYSV WsiCreateSwapchainKHR(VkDevice device,
     return res;
   }
 
-  // As Android's swapchain does, the window's buffers take a format the frames
+  // As Android's swapchain does, the window's buffers take the swap chain's
+  // extent (the consumer scales them to the window) and a format the frames
   // can be written in (a SurfaceView defaults to RGB_565, which the readback
-  // cannot post); 0 x 0 keeps the window's own size.
-  const int32_t window_format = ANativeWindow_getFormat(surface_entry.window);
+  // cannot post). A window that refuses keeps its buffers; the readback then
+  // copies the part that fits.
+  int32_t window_format = ANativeWindow_getFormat(surface_entry.window);
   if (window_format != WINDOW_FORMAT_RGBA_8888 && window_format != WINDOW_FORMAT_RGBX_8888 &&
       window_format != kWindowFormatBgra8888) {
-    ANativeWindow_setBuffersGeometry(surface_entry.window, 0, 0, WINDOW_FORMAT_RGBA_8888);
+    window_format = WINDOW_FORMAT_RGBA_8888;
+  }
+  if (ANativeWindow_setBuffersGeometry(surface_entry.window, static_cast<int32_t>(extent_w),
+                                       static_cast<int32_t>(extent_h), window_format) != 0) {
+    ANativeWindow_setBuffersGeometry(surface_entry.window, 0, 0, window_format);
   }
 
   auto child = std::make_shared<ChildSwapchain>();
@@ -946,6 +977,7 @@ void BIONIC_SYSV WsiDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchai
   if (allocator != nullptr || swapchain == VK_NULL_HANDLE) return;
 
   std::shared_ptr<ChildSwapchain> child;
+  bool reset_window = true;
   {
     std::lock_guard<std::mutex> lock(g_wsi_mutex);
     auto it = ChildSwapchains().find(swapchain);
@@ -953,6 +985,20 @@ void BIONIC_SYSV WsiDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchai
       child = std::move(it->second);
       ChildSwapchains().erase(it);
     }
+    // The last swap chain of a window gives its buffers back their own size, as
+    // Android's disconnect does (a replacement made with oldSwapchain keeps its
+    // extent).
+    if (child != nullptr) {
+      for (const auto& entry : ChildSwapchains()) {
+        if (entry.second->window == child->window) {
+          reset_window = false;
+          break;
+        }
+      }
+    }
+  }
+  if (child != nullptr && reset_window) {
+    ANativeWindow_setBuffersGeometry(child->window, 0, 0, ANativeWindow_getFormat(child->window));
   }
   child.reset();
 

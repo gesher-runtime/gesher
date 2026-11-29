@@ -40,4 +40,8 @@ void DestroyChildHelperWindow(HWND helper);
 // Returns true if the size changed and SetWindowPos was called.
 bool SyncChildHelperWindowSize(HWND helper, ANativeWindow* window);
 
+// Resizes `helper` to `width` x `height` (clamped to >= 1), for a swap chain
+// whose extent is not the window's size. Returns true if the size changed.
+bool SetChildHelperWindowSize(HWND helper, int width, int height);
+
 }  // namespace gesher::bionic
