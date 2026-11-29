@@ -925,7 +925,7 @@ index b8b760f2ea143a6574be3392521f61679311e8a7..52d3cdf197782a30de8c39f0f27ac87a
  bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec = false);
  // A sender's deposit whose message was not sent: discarded, if still queued.
 diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
-index 98cee968ade5684fa24086ecec4b725d93d5cb63..3b5b90c2ee6bbd365e4f4dfcfff954578396c0e5 100644
+index 647dd17f7c0bdc5dcd57becc95324be38577820c..e044a0ee4e7d0c5667528ae5aa46f1e82a7ae4b9 100644
 --- a/compat/posix/src/system.cc
 +++ b/compat/posix/src/system.cc
 @@ -355,7 +355,7 @@ int ioctl(int fd, unsigned long request, ...) {
@@ -937,7 +937,7 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..3b5b90c2ee6bbd365e4f4dfcfff95457
        return 0;
      }
      int result;
-@@ -465,6 +465,8 @@ int fcntl(int fd, int cmd, ...) {
+@@ -474,6 +474,8 @@ int fcntl(int fd, int cmd, ...) {
            return FD_CLOEXEC;  // sockets are never inherited (winsock.cc)
          case F_SETFD:
            return 0;
@@ -946,7 +946,7 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..3b5b90c2ee6bbd365e4f4dfcfff95457
          default:
            break;  // F_DUPFD and the rest below
        }
-@@ -488,6 +490,9 @@ int fcntl(int fd, int cmd, ...) {
+@@ -497,6 +499,9 @@ int fcntl(int fd, int cmd, ...) {
            return gesher::FailWithLastError();
          }
          return 0;
@@ -956,7 +956,7 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..3b5b90c2ee6bbd365e4f4dfcfff95457
        case F_GETFL:
        case F_SETFL:
          status_snapshot = gesher::CaptureDescriptor(fd);
-@@ -509,6 +514,7 @@ int fcntl(int fd, int cmd, ...) {
+@@ -518,6 +523,7 @@ int fcntl(int fd, int cmd, ...) {
    }
    // The snapshot retains the selected object and description across concurrent
    // close/dup2. Native mode operations must not hold the publication lock.
@@ -964,7 +964,7 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..3b5b90c2ee6bbd365e4f4dfcfff95457
    return cmd == F_GETFL ? gesher::FileDescriptionFlags(status_snapshot)
                         : gesher::SetFileDescriptionFlags(status_snapshot, arg);
  }
-@@ -767,6 +773,17 @@ bool FileWriteVector(int fd, const iovec* iov, int iovcnt, bool positioned,
+@@ -776,6 +782,17 @@ bool FileWriteVector(int fd, const iovec* iov, int iovcnt, bool positioned,
  
  ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
    if (BadVector(fd, iovcnt)) return -1;
@@ -982,7 +982,7 @@ index 98cee968ade5684fa24086ecec4b725d93d5cb63..3b5b90c2ee6bbd365e4f4dfcfff95457
    ssize_t total = 0;
    if (SocketIo(fd, iov, iovcnt, false, &total)) return total;
    for (int i = 0; i < iovcnt; ++i) {
-@@ -820,19 +837,33 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
+@@ -829,19 +846,33 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
  }
  
  ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {

@@ -332,6 +332,9 @@ class Env final : public A64::UserCallbacks {
     RunGuest(jit);
     depth_ = previous_depth;
   }
+  // The guest stack is committed down to SP before a raw syscall; this
+  // fixture's stack is the host's own.
+  bool EnsureStackCommitted(uintptr_t, bool* = nullptr) { return true; }
   void CallHost(A64::Jit* jit, void* fn, int index, int pointer_variadic_fixed) {
     REQUIRE(!jit->running && t_guest_running == 0 && static_cast<bool>(host_call));
     host_call(jit, fn, index, pointer_variadic_fixed);
@@ -880,6 +883,13 @@ void TestUnmappedGuestCode() {
   AddGuestCode(page(5), kPage);
   GuestMappingMoved(page(5), kPage, page(4), kPage, false);
   REQUIRE(guest_code(5) && guest_code(4));
+
+  // A duplicate (mremap with an old size of 0) of code is code; the source stays.
+  GuestMappingMoved(page(5), 0, page(3), kPage, false);
+  REQUIRE(guest_code(5) && guest_code(3));
+  GuestCodeUnmapped(page(3), kPage);
+  GuestMappingMoved(page(0), 0, page(3), kPage, false);  // of data: data
+  REQUIRE(!guest_code(0) && !guest_code(3));
 
   // The translator's own pages are not the guest's to unmap.
   auto* trampoline = static_cast<uint32_t*>(BindHost(reinterpret_cast<void*>(&NestedHost), -1));
