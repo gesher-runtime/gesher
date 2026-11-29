@@ -44,7 +44,7 @@ public final class MdnsMessage {
         }
     }
 
-    /** One question: owner labels and type. Class IN, QM (multicast reply requested). */
+    /** One question: owner labels and type, class IN; the QU bit is set by {@link #query(List, boolean)}. */
     public static final class Question {
         final byte[][] name;
         final int type;

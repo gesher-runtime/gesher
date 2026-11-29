@@ -295,6 +295,9 @@ public final class NsdManager {
             WindowsNsdRegistration.Session session = mRegistrar.start(request,
                     new WindowsNsdRegistration.Callback() {
                         public void registered(String name) {
+                            // As AOSP r4 NsdService.onRegisterServiceSucceeded: the selected
+                            // name, a null type, and the request's hostname (always null here:
+                            // custom hostnames are not publishable through Windows).
                             NsdServiceInfo result = new NsdServiceInfo(name, null);
                             dispatch(listener, operation, false, () -> listener.onServiceRegistered(result));
                         }

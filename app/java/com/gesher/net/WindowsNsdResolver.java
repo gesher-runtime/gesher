@@ -280,7 +280,13 @@ public final class WindowsNsdResolver {
                 attempted++;
                 Link link = new Link(index, entry.getValue());
                 long v4 = transport.open(index, 4);
-                long v6 = transport.open(index, 6);
+                long v6;
+                try {
+                    v6 = transport.open(index, 6);
+                } catch (RuntimeException | Error error) {
+                    if (v4 > 0) transport.close(v4);  // never leak the IPv4 socket
+                    throw error;
+                }
                 link.handles[0] = Math.max(v4, 0);
                 link.handles[1] = Math.max(v6, 0);
                 if (v4 > 0 || v6 > 0) {
@@ -405,8 +411,13 @@ public final class WindowsNsdResolver {
                     } else {
                         link.srv = new Srv(r.name, r.target, r.port, now, ttlMillis, wall);
                         if (link.unanswered > 0) {
+                            // Confirmed: the next question is due at the earlier of the
+                            // refresh interval and 80% of the records' lifetimes (an answer
+                            // to an ephemeral port may carry a TTL of only 10 s).
                             link.unanswered = 0;
                             link.nextQuery = link.lastSrvQuery + REFRESH_MILLIS;
+                            if (link.txt != null) link.nextQuery = Math.min(link.nextQuery, nextRefresh(link));
+                            link.nextQuery = Math.max(link.nextQuery, now + 1000);
                         }
                     }
                 } else if (r.type == MdnsMessage.TYPE_TXT && MdnsMessage.sameName(r.name, instance)) {
@@ -454,6 +465,9 @@ public final class WindowsNsdResolver {
                     link.txt = null;
                     link.unanswered = 0;
                 }
+                // While a confirmation question is outstanding, POOF above decides: a
+                // record reaching its TTL then (one lost reply) is not a loss by itself.
+                if (link.srv != null && link.unanswered > 0) continue;
                 if (link.srv != null && link.srv.expiry <= now) link.srv = null;
                 if (link.txt != null && link.txt.expiry() <= now) link.txt = null;
                 link.addresses.removeIf(a -> a.expiry() <= now);

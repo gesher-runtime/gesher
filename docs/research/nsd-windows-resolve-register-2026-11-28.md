@@ -37,7 +37,7 @@ A request Windows cannot publish exactly fails with `FAILURE_INTERNAL_ERROR`
 before reaching Windows, never advertising something else: subtypes (including
 legacy subtype syntax and subtype updates), a custom hostname, host addresses or
 public key, a custom TTL, offload-only, a TXT value that is empty (`key=`), not
-UTF-8 or contains NUL, an instance name containing `.` or `\`, or a non-ASCII
+UTF-8 or contains NUL, an instance name containing `.` or `\` (Windows splits the instance name at every dot, even an escaped one, and would advertise a different name), or a non-ASCII
 name that is not lower case. Names longer than 63 UTF-8 bytes are cut at a code
 point, as Android does. `FLAG_SKIP_PROBING` is accepted; Windows still probes.
 
@@ -81,7 +81,7 @@ address set; TTL 0 removes a record.
 - `registerServiceInfoCallback`: every change (SRV, TXT, addresses, interface) is an
   `onServiceUpdated`; loss is `onServiceLost`; the service may return. Goodbyes and
   announcements are multicast to port 5353, which this socket does not hear, so the
-  subscription re-asks for the SRV record every 10 s (sooner when a record expires)
+  subscription re-asks for the SRV record every 10 s, or at 80% of a record's TTL when that is sooner (responders typically answer an ephemeral port with TTL 10 s, RFC 6762 section 6.7, so the question goes out at 8 s); while that confirmation is outstanding a record reaching its TTL is not dropped, so one lost reply is not a loss
   and treats two unanswered SRV questions a second apart as the service's loss
   (RFC 6762 section 10.5, POOF): a goodbye, an unregistration or a dead peer is
   reported within about 12 s instead of at once. A Network-bound request never falls

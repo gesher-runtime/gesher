@@ -529,6 +529,15 @@ jlong mdns_open(JNIEnv* env, jclass, jint index, jint family) {
     local_size = sizeof(sockaddr_in6);
   }
   if (ws.bind(s, reinterpret_cast<sockaddr*>(&local), local_size)) return fail();
+  // An ICMP port-unreachable must not turn into a socket error on later receives.
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+  {
+    BOOL report = FALSE;
+    DWORD returned = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &returned, nullptr, nullptr);
+  }
   if (family == 4) {
     DWORD out = network_order(selected);  // an index in 0.0.0.0/8 selects the interface
     if (setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&out), sizeof(out)) ||
@@ -639,11 +648,29 @@ jint mdns_poll(JNIEnv* env, jclass, jlongArray handles, jint timeout) {
     positions.push_back(i);
   }
   if (polls.empty()) return -1;
-  if (WSAPoll(polls.data(), static_cast<ULONG>(polls.size()), timeout > 0 ? timeout : 0) <= 0) return -1;
-  for (size_t i = 0; i < polls.size(); ++i) {
-    if (polls[i].revents & (POLLRDNORM | POLLERR | POLLHUP)) return positions[i];
+  // Only a datagram counts. A pending socket error (POLLERR/POLLHUP) is consumed
+  // here and the wait continues for the rest of the timeout, so an error can
+  // never make the worker spin.
+  const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout > 0 ? timeout : 0);
+  for (;;) {
+    const ULONGLONG now = GetTickCount64();
+    const int remaining = now >= deadline ? 0 : static_cast<int>(deadline - now);
+    for (auto& poll : polls) poll.revents = 0;
+    if (WSAPoll(polls.data(), static_cast<ULONG>(polls.size()), remaining) <= 0) return -1;
+    bool errors = false;
+    for (size_t i = 0; i < polls.size(); ++i) {
+      if (polls[i].revents & POLLRDNORM) return positions[i];
+      if (polls[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        errors = true;
+        char discard[1];
+        WSABUF buffer{sizeof(discard), discard};
+        DWORD received = 0, flags = 0;
+        WSARecvFrom(polls[i].fd, &buffer, 1, &received, &flags, nullptr, nullptr, nullptr, nullptr);
+        if (polls[i].revents & (POLLHUP | POLLNVAL)) polls[i].events = 0;  // never ready again
+      }
+    }
+    if (!errors || remaining == 0) return -1;
   }
-  return -1;
 }
 
 // Increments whenever Windows reports an interface or unicast address change, so

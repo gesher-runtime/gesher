@@ -118,9 +118,15 @@ public final class NsdResolveTransportTest {
         /** When set, every query is answered on the socket that sent it (a QU responder). */
         volatile byte[] answer;
         final AtomicLong polls = new AtomicLong();
+        /** Replies to drop (one per socket a question goes out on), as a lossy network. */
+        volatile int drop;
         public int send(long handle, byte[] packet) {
             sent.add(packet);
             byte[] reply = answer;
+            if (reply != null && drop > 0) {
+                drop--;
+                return 0;
+            }
             if (reply != null) deliver(handle, reply);
             return 0;
         }
@@ -391,6 +397,22 @@ public final class NsdResolveTransportTest {
         await(() -> poof.count("updated") == 2, "Answered again after loss");
         p.stop();
         await(() -> poof.count("stopped") == 1, "poof stop");
+        // Answers to an ephemeral port often carry TTL 10 s (RFC 6762 section 6.7). The
+        // refresh goes out at 80% of it, and one lost reply is confirmed by the next
+        // question before the record could be treated as expired: no false loss.
+        Transport lossy = new Transport();
+        lossy.answer = complete(10, txt(BINARY));
+        Events steady = new Events();
+        WindowsNsdResolver.Worker l = worker(lossy, false, steady, () -> new int[] {7});
+        await(() -> steady.count("updated") == 1, "10 s TTL subscription");
+        lossy.drop = 2;  // the next question's replies on both sockets are lost
+        long until = System.nanoTime() + 22_000_000_000L;
+        while (System.nanoTime() < until && steady.count("lost") == 0) Thread.sleep(50);
+        check(lossy.drop == 0, "A refresh question went out (and its reply was dropped)");
+        check(steady.count("lost") == 0 && steady.count("updated") == 1,
+                "One lost reply with a 10 s TTL is not a loss: " + steady.log);
+        l.stop();
+        await(() -> steady.count("stopped") == 1, "lossy stop");
     }
 
     // --- registration worker ---------------------------------------------------------
@@ -500,7 +522,7 @@ public final class NsdResolveTransportTest {
         await(() -> stuck.calls.contains("deregister"), "stuck deregister");
         stuck.complete("d", 9701, "");
         await(() -> stuckEvents.log.contains("unregisterFailed 0"), "Failed deregistration reported once");
-        check(!stuck.calls.contains("release"), "Storage Windows still owns is not released");
+        check(stuck.calls.contains("release"), "Storage released once Windows completed the failed request");
 
         // DnsServiceDeRegister completing synchronously (ERROR_SUCCESS) is the completion.
         Driver sync = new Driver();

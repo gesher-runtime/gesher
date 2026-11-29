@@ -229,7 +229,10 @@ public final class WindowsNsdRegistration {
                     return;
                 }
                 if (status != PENDING) {
-                    // Windows still owns the registration; keep it until process exit.
+                    // Windows refused the deregistration: no request refers to the
+                    // storage any more (native release checks); the advertisement itself
+                    // stays with Windows until this process exits.
+                    driver.release(registration);
                     terminal(c -> c.unregisterFailed(0));
                     return;
                 }
@@ -246,6 +249,7 @@ public final class WindowsNsdRegistration {
                         driver.release(registration);
                         terminal(Callback::unregistered);
                     } else {
+                        driver.release(registration);  // Windows completed the request
                         terminal(c -> c.unregisterFailed(0));
                     }
                     return;
