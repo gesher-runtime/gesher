@@ -86,7 +86,7 @@ Option 2.
   later) and the refresh rate callback (the current period once, then each
   change when the window moves to another monitor or the mode changes).
   A display watcher thread per process (a hidden window for `WM_DISPLAYCHANGE`,
-  window events of this process's own windows, coalesced over 100 ms; only the system server, which answers display queries for app processes from this cache, also follows other processes' windows through low-rate events) keeps the monitor,
+  window events of this process's own windows, coalesced over 100 ms; only the system server, which answers display queries for app processes from this cache, also follows other processes' windows through low-rate events, and checks an app window's monitor on each query, so a Win+Shift+Arrow/Snap move of another process's window reaches that app's display listeners at its next display query rather than at the move) keeps the monitor,
   period and visibility current; the vsync thread only waits for vertical blanks,
   and not while every window of the process is minimized (a window not shown yet still gets vsync). Frame times
   are the compositor's vertical blank time (`DwmGetCompositionTimingInfo`) when the

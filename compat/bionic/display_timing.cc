@@ -254,6 +254,8 @@ class DisplayWatcher {
   // (Win+Shift+Arrow, Snap, SetWindowPos produce only location changes), so each
   // call checks MonitorFromWindow on the cached window and re-reads the mode only
   // when the monitor changed; a detected change also tells the display listeners.
+  // Limit: such a move is noticed at the next query for that process, so its
+  // listeners hear about it then, not at the move itself.
   int64_t PeriodOf(DWORD process) {
     if (process == GetCurrentProcessId()) return Current().period;
     FollowOthers();
@@ -282,6 +284,8 @@ class DisplayWatcher {
     }
     std::lock_guard<std::mutex> l(lock_);
     cache_[process] = entry;
+    // A process without a visible window is not followed (no needless wake-ups).
+    if (entry.window == nullptr) return entry.period;
     auto it = shown_.find(process);
     if (it == shown_.end() || it->second != entry.period) {
       const bool changed = it != shown_.end();
@@ -380,6 +384,9 @@ class DisplayWatcher {
       before = state_;
       state_ = next;
       cache_ = std::move(windows);  // a display change or event re-reads every mode
+      // This process's own rate is always part of what listeners follow, so a
+      // single-process app's display listeners hear its window move to another rate.
+      shown[GetCurrentProcessId()] = next.period;
       if (shown != shown_ || !initialized_) {
         shown_ = std::move(shown);
         ++generation_;
