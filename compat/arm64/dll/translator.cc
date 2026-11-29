@@ -2714,8 +2714,7 @@ DWORD WINAPI ProfilerThread(void*) {
                    "    translator per second: code words read %llu (in %llu runs), access "
                    "faults %llu (acquire loads completed %llu), VirtualQuery %llu, locked region "
                    "lookups %llu, code-record updates %llu, invalidations sent %llu, received "
-                   "%llu (%llu pages), cache clears %llu
-",
+                   "%llu (%llu pages), cache clears %llu\n",
                    rate(h.delta[8]), rate(h.delta[9]), rate(h.delta[10]), rate(h.delta[11]),
                    rate(h.delta[12]), rate(h.delta[13]), rate(h.delta[14]), rate(h.delta[15]),
                    rate(h.delta[17]), rate(h.delta[18]), rate(h.delta[16]));
