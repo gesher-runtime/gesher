@@ -493,5 +493,11 @@ int main(int argc, char** argv) {
   else if (strcmp(argv[1], "overflow") == 0) overflow_case();
   else return 2;
   printf("altstack contract: %d failures\n", atomic_load(&failures));
-  return atomic_load(&failures) ? 1 : 0;
+  fflush(stdout);
+  // _exit, not a return: a translated ARM64 program that left a handler by
+  // siglongjmp still has that handler's host frames below it (the
+  // translator's entry from the host), and returning from main would resume
+  // them. That is a translator limit for any callback left by a jump, not
+  // part of this contract.
+  _exit(atomic_load(&failures) ? 1 : 0);
 }
