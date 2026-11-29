@@ -133,7 +133,10 @@ public final class NsdResolveContractTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // android.util.Log's natives (NsdServiceInfo logs large TXT): the host JVM
+        // gets a host library, ART the real libandroid_runtime.
         if (args.length > 0) System.load(args[0]);
+        else System.loadLibrary("android_runtime");
         Queue service = new Queue();
         Queue app = new Queue();
         Constructor<NsdManager> c = NsdManager.class.getDeclaredConstructor(Context.class, Executor.class,
