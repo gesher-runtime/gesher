@@ -18,6 +18,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
@@ -100,18 +101,24 @@ public final class ApkCode {
         if (LEASED.containsKey(name)) return;
         Path lockPath = root.resolve(name + ".lock");
         // A sweep may delete an empty lock file it locked exclusively. Reopen the path on
-        // every attempt and require it to still exist once the lock is held, so the lease
-        // is on the file a later sweep will find, not on one that was just removed.
+        // every attempt and require it to still name the opened file once the lock is held
+        // (same file identity where the file system reports one, else that it exists), so the
+        // lease is on the file a later sweep will find, not on one that was just removed.
         for (int attempt = 0; attempt < 200; attempt++) {
             FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE,
                     StandardOpenOption.READ, StandardOpenOption.WRITE);
-            FileLock lease = null;
             try {
-                lease = channel.tryLock(0, Long.MAX_VALUE, true);
-                if (lease != null && Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
-                    LEASED.put(name, channel);
-                    LEASES.put(name, lease);
-                    return;
+                Object openedKey = fileKey(lockPath);
+                FileLock lease = channel.tryLock(0, Long.MAX_VALUE, true);
+                if (lease != null) {
+                    Object heldKey = fileKey(lockPath);
+                    boolean same = openedKey != null ? openedKey.equals(heldKey)
+                            : Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS);
+                    if (same) {
+                        LEASED.put(name, channel);
+                        LEASES.put(name, lease);
+                        return;
+                    }
                 }
             } catch (IOException | RuntimeException failure) {
                 channel.close();
@@ -121,6 +128,14 @@ public final class ApkCode {
             sleep(25);
         }
         throw new IOException("APK snapshot is being removed: " + name);
+    }
+
+    private static Object fileKey(Path path) {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+        } catch (IOException missing) {
+            return null;
+        }
     }
 
     /** Copies the source (hashing the bytes copied) and publishes it under that digest. */
@@ -166,11 +181,10 @@ public final class ApkCode {
                     if (name.endsWith(".apk") && !LEASED.containsKey(name)) {
                         removeIfUnused(root, entry, name);
                     } else if (name.endsWith(".apk.lock")
-                            && !LEASED.containsKey(name.substring(0, name.length() - ".lock".length()))
-                            && !Files.exists(root.resolve(name.substring(0, name.length() - ".lock".length())),
-                                    LinkOption.NOFOLLOW_LINKS)
+                            && !LEASED.containsKey(copyOf(name))
+                            && !Files.exists(root.resolve(copyOf(name)), LinkOption.NOFOLLOW_LINKS)
                             && now - entry.toFile().lastModified() > STALE_TEMPORARY_MS) {
-                        removeStaleLock(root, entry, name.substring(0, name.length() - ".lock".length()));
+                        removeStaleLock(root, entry, copyOf(name));
                     } else if (name.startsWith(".publishing-") && name.endsWith(".tmp")
                             && now - entry.toFile().lastModified() > STALE_TEMPORARY_MS) {
                         Files.deleteIfExists(entry);
@@ -182,6 +196,11 @@ public final class ApkCode {
         } catch (IOException | RuntimeException unreadable) {
             // Cleanup is best effort and must not stop an app from starting.
         }
+    }
+
+    /** The copy a lock file named {@code <digest>.apk.lock} belongs to. */
+    private static String copyOf(String lockName) {
+        return lockName.substring(0, lockName.length() - ".lock".length());
     }
 
     /** An old empty lock file whose copy is gone, removed only while no process holds a lease. */

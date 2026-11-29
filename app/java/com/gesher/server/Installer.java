@@ -672,8 +672,22 @@ final class Installer {
         if (recorded != null) {
             ApkPackage parsed = ApkPackage.parseCodeDirectory(recorded.codePath);
             ContactsProviderSupport.checkPackageAdmission(parsed);
-            return unchanged(apk, recorded.packageName, parsed, recorded, null, restrictedAllowlist,
-                    authorize);
+            // Only path, size and time matched: verify the installed code against its recorded
+            // digest first. Corrupted code does not fail every launch; it falls through to the
+            // byte comparison below, which reinstalls it (or refuses) on what it compares.
+            boolean intact = true;
+            try {
+                if (repairCodeReadOnly(recorded, mCodeDigests)) writeRegistry();
+            } catch (SecurityException corrupted) {
+                intact = false;
+                SystemServer.log("install " + apk + ": " + corrupted.getMessage());
+            } catch (IOException cannotVerify) {
+                SystemServer.log("install " + apk + ": cannot verify the installed code now: " + cannotVerify);
+            }
+            if (intact) {
+                return unchanged(apk, recorded.packageName, parsed, recorded, null, restrictedAllowlist,
+                        authorize);
+            }
         }
         File tempDir = null;
         File pendingCode = null;
@@ -763,8 +777,15 @@ final class Installer {
                     && (sessionMetadata == null || sessionMetadata.matches(new File(old.codePath)))
                     && mPm.get(pkg) != null) {
                 if (confirmation == null) recordSource(original, pkg, old.codePath);
+                // A lone base keeps the installed splits without reading them: their bytes
+                // were not compared, so the existing digest must keep covering them.
+                String[] installedSplits = new File(old.codePath).list(
+                        (dir, name) -> name.startsWith("split_") && name.endsWith(".apk"));
+                boolean splitsUncompared = (incomingSplits == null || incomingSplits.length == 0)
+                        && installedSplits != null && installedSplits.length > 0;
                 return unchanged(apk, pkg, ApkPackage.parseCodeDirectory(old.codePath), old,
-                        installSource, restrictedAllowlist, authorize, explicitInstall);
+                        installSource, restrictedAllowlist, authorize, explicitInstall,
+                        !splitsUncompared);
             }
             int n = 1;
             if (old != null) {
@@ -990,6 +1011,9 @@ final class Installer {
             boolean digestRecorded = false;
             try {
                 digestRecorded = repairCodeReadOnly(old, mCodeDigests);
+            } catch (IOException cannotVerify) {
+                // Unreadable right now: the code is checked again at the next boot.
+                SystemServer.log("install " + pkg + ": cannot verify the installed code now: " + cannotVerify);
             } finally {
                 if (!digestRecorded && savedDigest != null) mCodeDigests.put(pkg, savedDigest);
             }
