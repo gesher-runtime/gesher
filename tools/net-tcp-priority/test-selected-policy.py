@@ -9,7 +9,9 @@ ROOT=Path(__file__).resolve().parents[2]
 # forward reconstruction and the predecessor at the transition's baseline on
 # main. A transition grants no runtime or supplier authorization.
 # - #683 maps only the main thread's Linux TID to the process ID.
+# - #692 counts and lists this process's threads without a system-wide snapshot.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
 )
 # Loading this module again (sibling policies import it) must not stack readers.
@@ -1564,6 +1566,7 @@ def transition_negative_controls():
   ('compat/posix/src/system_properties.cc',b'if (!ServedBuildProperty(key, value)) continue;',b'if (!ServedBuildProperty(key, value)) {}'),
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/procfs-perf-source.patch',b'@@',b'@x'),
   (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
   # The media P0 transition admits its exact reviewed delta only: a changed
