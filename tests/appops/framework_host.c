@@ -51,3 +51,9 @@ JNIEXPORT jlong JNICALL Java_android_os_Trace_nativeGetEnabledTags(JNIEnv* env, 
     (void)env; (void)type;
     return 0;
 }
+/* Perfetto tracing categories that MessageQueue registers; tracing is disabled here. */
+JNIEXPORT jlong JNICALL Java_android_os_PerfettoTrace_00024Category_native_1delete(JNIEnv* e, jclass c) { return (jlong)(uintptr_t)free; }
+JNIEXPORT jlong JNICALL Java_android_os_PerfettoTrace_00024Category_native_1init(JNIEnv* e, jclass c, jstring n, jstring t, jstring s) { return (jlong)(uintptr_t)calloc(1, 1); }
+JNIEXPORT jlong JNICALL Java_android_os_PerfettoTrace_00024Category_native_1get_1extra_1ptr(JNIEnv* e, jclass c, jlong p) { return 0; }
+JNIEXPORT void JNICALL Java_android_os_PerfettoTrace_00024Category_native_1register(JNIEnv* e, jclass c, jlong p) { }
+JNIEXPORT jboolean JNICALL Java_android_os_PerfettoTrace_00024Category_native_1is_1enabled(JNIEnv* e, jclass c, jlong p) { return JNI_FALSE; }
