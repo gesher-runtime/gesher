@@ -33,7 +33,14 @@ zero and print `NDK image reader: ... checks passed`.
 
 The `AImageReader` implementation provides CPU-readable RGBA_8888 via the
 native window's CPU lock/post path. `AImageReader_newWithUsage` accepts both
-CPU_READ_OFTEN and CPU_READ_RARELY for RGBA and YUV. Gesher preserves the chosen
+CPU_READ_OFTEN and CPU_READ_RARELY for RGBA and YUV, combined with
+GPU_SAMPLED_IMAGE for RGBA, and refuses usage bits the buffers cannot provide.
+As a BufferQueue reuses its slots, a released image's buffer is written again
+for a later frame of the same geometry (so per-buffer EGLImages stay valid);
+`onBufferRemoved` reports a buffer only when the producer geometry changes or
+more buffers exist than the reader's slots. A frame the reader refuses (while
+stalled removal callbacks hold too many buffers) does not stop later frames.
+The Windows media shard runs the JNI fixture in both guest ABIs. Gesher preserves the chosen
 usage in the producer's query and in the allocated hardware buffer. Android's
 allocator can combine the requested usage with the producer's requirements. The
 portable fixtures check CPU-readable buffers and real pixels, and the Windows

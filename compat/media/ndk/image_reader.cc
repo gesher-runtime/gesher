@@ -82,6 +82,13 @@ struct ReaderState {
   void* context = nullptr;
   BufferRemovedCallback removed_callback = nullptr;
   void* removed_context = nullptr;
+  // Released buffers, oldest first. As a BufferQueue reuses its slots, a new
+  // frame is written into one of these, so buffers (and the app's per-buffer
+  // EGLImages) repeat. A buffer leaves the reader, and onBufferRemoved hears
+  // of it, only when the producer geometry changes or more buffers exist than
+  // the reader's slots (maxImages plus the queued frames).
+  std::deque<std::unique_ptr<ImageFrame>> pool;
+  size_t pool_limit = 0;
   bool closed = false;
 };
 
@@ -169,13 +176,49 @@ void NotifyBufferRemoved(ReaderState& state, ImageFrame& frame) {
   state.changed.notify_all();
 }
 
+bool IsRgba(int32_t format) { return format != AIMAGE_FORMAT_YUV_420_888; }
+
+// Caller holds the reader mutex. A released frame's buffer returns to the pool.
+void Recycle(ReaderState& state, std::unique_ptr<ImageFrame> frame) {
+  if (!frame || !frame->storage || state.closed) return;
+  state.pool.push_back(std::move(frame));
+  while (state.pool.size() > state.pool_limit) {
+    NotifyBufferRemoved(state, *state.pool.front());
+    state.pool.pop_front();
+  }
+}
+
+// Caller holds the reader mutex. A pooled buffer for this format and size
+// that nothing but EGLImages still uses, or null. Buffers of another geometry
+// leave the reader.
+std::unique_ptr<ImageFrame> TakePooled(ReaderState& state, int32_t format, int32_t width,
+                                       int32_t height) {
+  std::unique_ptr<ImageFrame> found;
+  for (auto it = state.pool.begin(); it != state.pool.end();) {
+    ImageFrame& pooled = **it;
+    if (pooled.format != format || pooled.width != width || pooled.height != height) {
+      NotifyBufferRemoved(state, pooled);
+      it = state.pool.erase(it);
+    } else if (!found && (!IsRgba(format) || ahb::RgbaBufferReusable(pooled.storage.get()))) {
+      found = std::move(*it);
+      it = state.pool.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return found;
+}
+
 // Caller holds the reader mutex. The acquired images own separate buffers.
 int Enqueue(ReaderState& state, std::unique_ptr<ImageFrame> frame) {
   // A stalled removal callback retains its buffer. Stop accepting frames while
   // too many callbacks are queued so a producer cannot grow that memory alone.
-  if (state.events.size() >= 2 * kPendingFrames) return -EAGAIN;
+  if (state.events.size() >= 2 * kPendingFrames) {
+    Recycle(state, std::move(frame));
+    return -EAGAIN;
+  }
   if (state.pending.size() == kPendingFrames) {
-    NotifyBufferRemoved(state, *state.pending.front());
+    Recycle(state, std::move(state.pending.front()));
     state.pending.pop_front();
   }
   state.pending.push_back(std::move(frame));
@@ -195,12 +238,23 @@ int Publish(const std::weak_ptr<ReaderState>& weak, const SurfaceFrame& frame,
   const bool gpu_only = format == AIMAGE_FORMAT_PRIVATE;
   std::unique_ptr<ImageFrame> image;
   if (valid_size) {
-    const uint64_t cpu_usage = gpu_only ? AHARDWAREBUFFER_USAGE_CPU_READ_NEVER : usage;
-    auto* storage = static_cast<AHardwareBuffer*>(
-        ahb::AllocateRgbaBuffer(frame.width, frame.height, gpu_only, cpu_usage));
-    if (storage != nullptr) {
-      image = std::make_unique<ImageFrame>();
-      image->storage.reset(storage);
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (!state->closed) image = TakePooled(*state, format, frame.width, frame.height);
+    }
+    if (!image) {
+      const uint64_t cpu_usage =
+          gpu_only ? AHARDWAREBUFFER_USAGE_CPU_READ_NEVER : usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK;
+      const bool gpu_form = gpu_only || (usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) != 0;
+      auto* storage = static_cast<AHardwareBuffer*>(
+          ahb::AllocateRgbaBuffer(frame.width, frame.height, gpu_form, cpu_usage));
+      if (storage != nullptr) {
+        image = std::make_unique<ImageFrame>();
+        image->storage.reset(storage);
+      }
+    }
+    if (image) {
+      AHardwareBuffer* storage = image->storage.get();
       auto* pixels = ahb::RgbaBufferPixels(storage);
       std::memcpy(pixels, frame.pixels.data(), frame.pixels.size() * sizeof(uint32_t));
       ahb::MarkRgbaWritten(storage);
@@ -219,10 +273,12 @@ int Publish(const std::weak_ptr<ReaderState>& weak, const SurfaceFrame& frame,
 
   std::unique_lock<std::mutex> lock(state->mutex);
   // QueueSurface hands us each specific frame after releasing its producer
-  // lock. A later producer can finish copying before an earlier one.
-  state->changed.wait(lock, [&] { return state->closed || state->next_frame == frame.number; });
+  // lock. A later producer can finish copying before an earlier one. A frame
+  // this reader refuses is withdrawn by the queue, whose next frame then takes
+  // the same number again: never wait for a number already passed.
+  state->changed.wait(lock, [&] { return state->closed || state->next_frame >= frame.number; });
   if (state->closed) return -ENODEV;
-  ++state->next_frame;
+  state->next_frame = std::max(state->next_frame, frame.number + 1);
   state->changed.notify_all();
   if (!image) return valid_size ? -ENOMEM : -EINVAL;
   return Enqueue(*state, std::move(image));
@@ -235,7 +291,17 @@ ReaderWindow* YuvWindow(ANativeWindow* window) {
 
 int32_t ChromaSize(int32_t extent) { return extent / 2 + extent % 2; }
 
-std::unique_ptr<ImageFrame> NewYuvFrame(int width, int height, int64_t timestamp_ns, uint64_t usage) {
+std::unique_ptr<ImageFrame> NewYuvFrame(ReaderWindow& reader, int width, int height,
+                                        int64_t timestamp_ns) {
+  if (const auto state = reader.state.lock()) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->closed) return nullptr;
+    if (auto pooled = TakePooled(*state, AIMAGE_FORMAT_YUV_420_888, width, height)) {
+      pooled->timestamp_ns = timestamp_ns;
+      return pooled;
+    }
+  }
+  const uint64_t usage = reader.usage;
   auto image = std::make_unique<ImageFrame>();
   image->storage.reset(ahb::AllocateYuv420Buffer(width, height, usage, &image->planes));
   if (!image->storage) return nullptr;
@@ -272,7 +338,7 @@ std::optional<int> ReaderWindow::PostVideoFrame(const VideoFrame& frame, int64_t
 
   const int width = frame.visible_width(), height = frame.visible_height();
   if (!ValidSize(width, height)) return -EINVAL;
-  auto image = NewYuvFrame(width, height, timestamp_ns, usage);
+  auto image = NewYuvFrame(*this, width, height, timestamp_ns);
   if (image == nullptr) return -ENOMEM;
   const size_t y_offset = static_cast<size_t>(frame.crop_top) * frame.stride_y + frame.crop_left;
   const size_t c_offset =
@@ -306,7 +372,7 @@ std::optional<int> QueueNdkReaderCameraFrame(ANativeWindow* window, const uint8_
   if (size < y_bytes + y_bytes / 2) return -EINVAL;
 
   const int target_width = reader->width, target_height = reader->height;
-  auto image = NewYuvFrame(target_width, target_height, timestamp_ns, reader->usage);
+  auto image = NewYuvFrame(*reader, target_width, target_height, timestamp_ns);
   if (image == nullptr) return -ENOMEM;
   const auto* uv = nv12 + y_bytes;
   for (int plane = 0; plane < 3; ++plane) {
@@ -357,16 +423,29 @@ media_status_t BIONIC_SYSV NewWithUsage(int32_t width, int32_t height, int32_t f
   if (out == nullptr || !ValidSize(width, height) || max_images < 1 || max_images > kMaxImages) {
     return AMEDIA_ERROR_INVALID_PARAMETER;
   }
+  // Usage may combine the bits these buffers can provide; any other bit (or a
+  // CPU read frequency these buffers do not offer) is refused rather than
+  // reported as provided.
+  const uint64_t cpu_read = usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK;
+  const bool gpu_sampled = (usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) != 0;
+  const bool cpu_readable = cpu_read == AHARDWAREBUFFER_USAGE_CPU_READ_RARELY ||
+                            cpu_read == AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
   if (format == AIMAGE_FORMAT_PRIVATE) {
     if (usage != AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE ||
         !ahb::SupportsGpuRgbaBuffer(width, height)) {
       return AMEDIA_ERROR_INVALID_PARAMETER;
     }
-  } else if ((format != AIMAGE_FORMAT_RGBA_8888 && format != AIMAGE_FORMAT_YUV_420_888) ||
-             (usage != kDefaultUsage && usage != AHARDWAREBUFFER_USAGE_CPU_READ_RARELY)) {
+  } else if (format == AIMAGE_FORMAT_RGBA_8888) {
+    if ((usage & ~(AHARDWAREBUFFER_USAGE_CPU_READ_MASK |
+                   AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE)) != 0 || !cpu_readable ||
+        (gpu_sampled && !ahb::SupportsGpuRgbaBuffer(width, height))) {
+      return AMEDIA_ERROR_INVALID_PARAMETER;
+    }
+  } else if (format != AIMAGE_FORMAT_YUV_420_888 || usage != cpu_read || !cpu_readable) {
     return AMEDIA_ERROR_INVALID_PARAMETER;
   }
   auto state = std::make_shared<ReaderState>();
+  state->pool_limit = static_cast<size_t>(max_images) + kPendingFrames;
   auto window = android::sp<ReaderWindow>::make(width, height, format, usage, state);
   window->SetForwardingListener(
       [weak = std::weak_ptr<ReaderState>(state), format, usage](const SurfaceFrame& frame) {
@@ -389,6 +468,7 @@ void BIONIC_SYSV DeleteReader(AImageReader* reader) {
     std::lock_guard<std::mutex> lock(state->mutex);
     state->closed = true;
     state->pending.clear();
+    state->pool.clear();
     state->events.clear();
     for (AImage* image : state->acquired) image->frame.reset();
     state->acquired.clear();
@@ -432,7 +512,7 @@ media_status_t Acquire(AImageReader* reader, AImage** out, bool latest, int* fen
   if (!image) return AMEDIA_ERROR_UNKNOWN;
   if (latest && remaining >= 2) {
     while (state->pending.size() > 1) {
-      NotifyBufferRemoved(*state, *state->pending.front());
+      Recycle(*state, std::move(state->pending.front()));
       state->pending.pop_front();
     }
   }
@@ -541,7 +621,7 @@ void ReleaseImageFrame(void* opaque) {
   std::unique_ptr<DeferredImageRelease> release(static_cast<DeferredImageRelease*>(opaque));
   if (auto owner = release->owner.lock()) {
     std::lock_guard<std::mutex> lock(owner->mutex);
-    NotifyBufferRemoved(*owner, *release->frame);
+    Recycle(*owner, std::move(release->frame));
   }
 }
 
@@ -560,7 +640,13 @@ void BIONIC_SYSV DeleteImageAsync(AImage* image, int release_fence_fd) {
     std::lock_guard<std::mutex> lock(image->owner->mutex);
     image->owner->acquired.erase(image);
     frame = std::move(image->frame);
-    if (!fence && frame) NotifyBufferRemoved(*image->owner, *frame);
+  }
+  // The app's draws with an EGLImage of the buffer so far become its release
+  // fence before the buffer can be written again. Never under the reader mutex.
+  if (frame && frame->storage && IsRgba(frame->format)) ahb::NoteRgbaAppReleased(frame->storage.get());
+  if (!fence && frame) {
+    std::lock_guard<std::mutex> lock(image->owner->mutex);
+    Recycle(*image->owner, std::move(frame));
   }
   auto owner = std::weak_ptr<ReaderState>(image->owner);
   delete image;
@@ -635,11 +721,17 @@ media_status_t BIONIC_SYSV GetPlaneData(const AImage* image, int plane, uint8_t*
 
 media_status_t BIONIC_SYSV GetHardwareBuffer(const AImage* image, AHardwareBuffer** out) {
   if (image == nullptr || out == nullptr) return AMEDIA_ERROR_INVALID_PARAMETER;
-  std::lock_guard<std::mutex> lock(image->owner->mutex);
+  std::unique_lock<std::mutex> lock(image->owner->mutex);
   if (!image->frame) return AMEDIA_ERROR_INVALID_OBJECT;
   // Borrowed for the lifetime of this image. An explicit AHardwareBuffer_acquire
   // keeps the pixel storage independently of the image and reader.
   *out = image->frame->storage.get();
+  if (IsRgba(image->frame->format)) {
+    // A reused buffer's existing GPU form must show this frame's pixels.
+    AHardwareBuffer* storage = *out;
+    lock.unlock();
+    ahb::FlushRgbaToGpu(storage);
+  }
   return AMEDIA_OK;
 }
 

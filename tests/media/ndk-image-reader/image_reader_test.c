@@ -557,6 +557,111 @@ static int run_private_test(void) {
 }
 #endif
 
+struct RemovalCount {
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    int calls;
+    int blocked;  // while set, a removal callback waits (a stalled consumer)
+};
+
+static void count_removed(void* opaque, AImageReader* reader, AHardwareBuffer* buffer) {
+    (void)reader;
+    (void)buffer;
+    struct RemovalCount* count = opaque;
+    pthread_mutex_lock(&count->mutex);
+    ++count->calls;
+    while (count->blocked) pthread_cond_wait(&count->changed, &count->mutex);
+    pthread_mutex_unlock(&count->mutex);
+}
+
+// Android reuses a released BufferQueue slot for a later frame of the same
+// geometry; the buffer is not removed, so per-buffer EGLImages stay valid.
+static void expect_pooled_buffer(void) {
+    AImageReader* reader = NULL;
+    ANativeWindow* window = NULL;
+    struct RemovalCount count = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0};
+    AImageReader_BufferRemovedListener listener = {&count, count_removed};
+    CHECK(AImageReader_new(kWidth, kHeight, AIMAGE_FORMAT_RGBA_8888, 2, &reader) == AMEDIA_OK);
+    CHECK(AImageReader_getWindow(reader, &window) == AMEDIA_OK && window != NULL);
+    CHECK(AImageReader_setBufferRemovedListener(reader, &listener) == AMEDIA_OK);
+    AHardwareBuffer* previous = NULL;
+    int reused = 0;
+    for (uint32_t frame = 0; frame < 4; ++frame) {
+        const uint32_t color = 0xff200000u + (frame << 16);
+        post(window, color);
+        AImage* image = NULL;
+        CHECK(AImageReader_acquireNextImage(reader, &image) == AMEDIA_OK);
+        expect_image(image, color);
+        AHardwareBuffer* buffer = NULL;
+        CHECK(AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK && buffer != NULL);
+        reused += buffer == previous;
+        previous = buffer;
+        AImage_delete(image);
+    }
+#ifndef IMAGE_READER_STANDALONE
+    // Gesher writes each frame into the buffer released longest ago.
+    CHECK(reused == 3);
+#else
+    (void)reused;
+#endif
+    CHECK(AImageReader_setBufferRemovedListener(reader, NULL) == AMEDIA_OK);
+    pthread_mutex_lock(&count.mutex);
+    CHECK(count.calls == 0);
+    pthread_mutex_unlock(&count.mutex);
+    AImageReader_delete(reader);
+    puts("NDK image reader: pooled buffer reused");
+}
+
+static int post_status(ANativeWindow* window, uint32_t color, int width) {
+    if (ANativeWindow_setBuffersGeometry(window, width, kHeight, AIMAGE_FORMAT_RGBA_8888) != 0) return -1;
+    ANativeWindow_Buffer buffer = {0};
+    if (ANativeWindow_lock(window, &buffer, NULL) != 0) return -1;
+    for (int y = 0; y < buffer.height; ++y) {
+        uint32_t* row = (uint32_t*)buffer.bits + y * buffer.stride;
+        for (int x = 0; x < buffer.width; ++x) row[x] = pixel(color, x, y);
+    }
+    return ANativeWindow_unlockAndPost(window);
+}
+
+// A reader that refuses a frame (its stalled removal callbacks hold too many
+// buffers) must not wedge the producer: a later frame is still published.
+__attribute__((unused)) static void expect_refused_frame_recovers(void) {
+    AImageReader* reader = NULL;
+    ANativeWindow* window = NULL;
+    struct RemovalCount count = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 1};
+    AImageReader_BufferRemovedListener listener = {&count, count_removed};
+    CHECK(AImageReader_new(kWidth, kHeight, AIMAGE_FORMAT_RGBA_8888, 2, &reader) == AMEDIA_OK);
+    CHECK(AImageReader_getWindow(reader, &window) == AMEDIA_OK && window != NULL);
+    CHECK(AImageReader_setBufferRemovedListener(reader, &listener) == AMEDIA_OK);
+    int refused = 0;
+    // Alternating producer sizes retire pooled buffers of the other size.
+    for (int i = 0; i < 64 && refused == 0; ++i) {
+        refused = post_status(window, 0xff400000u, kWidth + 2 * (i % 2));
+    }
+    CHECK(refused == -EAGAIN);
+    pthread_mutex_lock(&count.mutex);
+    count.blocked = 0;
+    pthread_cond_broadcast(&count.changed);
+    pthread_mutex_unlock(&count.mutex);
+    const uint32_t color = 0xff5a0000u;
+    int status = -1;
+    for (int attempt = 0; attempt < 200 && status != 0; ++attempt) {
+        status = post_status(window, color, kWidth);
+        if (status == -EAGAIN) {
+            const struct timespec pause = {0, 10000000};
+            nanosleep(&pause, NULL);
+        }
+    }
+    CHECK(status == 0);
+    AImage* image = NULL;
+    CHECK(AImageReader_acquireLatestImage(reader, &image) == AMEDIA_OK);
+    expect_image(image, color);
+    AImage_delete(image);
+    CHECK(AImageReader_setBufferRemovedListener(reader, NULL) == AMEDIA_OK);
+    AImageReader_delete(reader);
+    puts("NDK image reader: refused frame recovered");
+}
+
 static int run_test(void) {
     checks = 0;
     void* library = dlopen("libmediandk.so", RTLD_NOW | RTLD_LOCAL);
@@ -651,6 +756,38 @@ static int run_test(void) {
 
     expect_listener();
     expect_removed_buffer();
+    expect_pooled_buffer();
+    {
+        // A combination of supported consumer usages is accepted.
+        AImageReader* combined = NULL;
+        ANativeWindow* combined_window = NULL;
+        CHECK(AImageReader_newWithUsage(kWidth, kHeight, AIMAGE_FORMAT_RGBA_8888,
+                                        AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                                            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+                                        2, &combined) == AMEDIA_OK);
+        CHECK(AImageReader_getWindow(combined, &combined_window) == AMEDIA_OK);
+        const uint32_t combined_color = 0xff6b0000u;
+        post(combined_window, combined_color);
+        AImage* combined_image = NULL;
+        CHECK(AImageReader_acquireNextImage(combined, &combined_image) == AMEDIA_OK);
+        expect_image(combined_image, combined_color);
+        AImage_delete(combined_image);
+        AImageReader_delete(combined);
+#ifndef IMAGE_READER_STANDALONE
+        // A usage bit these buffers cannot provide is refused, not reported.
+        combined = NULL;
+        CHECK(AImageReader_newWithUsage(kWidth, kHeight, AIMAGE_FORMAT_RGBA_8888,
+                                        AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                                            AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT,
+                                        2, &combined) == AMEDIA_ERROR_INVALID_PARAMETER &&
+              combined == NULL);
+#endif
+    }
+#ifndef IMAGE_READER_STANDALONE
+    // Gesher refuses frames while stalled removal callbacks hold buffers;
+    // Android's producer would block in dequeue instead.
+    expect_refused_frame_recovers();
+#endif
     printf("NDK image reader: %d checks passed\n", checks);
     return 0;
 }

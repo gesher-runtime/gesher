@@ -98,3 +98,22 @@ foreach ($codecAbi in @(@{ Name = 'x86_64'; Triple = 'x86_64' },
     @('NDK codec input encoded AVC picture:', 'NDK codec input Surface: all passed',
       'NDK codec persistent input Surface: all passed') 45 -Publish
 }
+
+# The NDK RGBA ImageReader through its public ANativeWindow producer: images,
+# maxImages, listeners, buffer removal, pooled buffers, and a refused frame
+# followed by a published one (tests/media/ndk-image-reader).
+$readerDir = Join-Path $codecHost 'media/ndk-image-reader'
+$readerDex = Join-Path $readerDir 'image-reader.dex'
+foreach ($readerAbi in @(@{ Name = 'x86_64'; Triple = 'x86_64' },
+                         @{ Name = 'arm64-v8a'; Triple = 'aarch64' })) {
+  $readerDll = Join-Path $readerDir "libimage-reader-$($readerAbi.Triple).so"
+  if (-not (Test-Path $readerDex) -or -not (Test-Path $readerDll)) {
+    Write-Host "FAIL  NDK image reader ($($readerAbi.Name)) fixture missing"
+    $script:failed++
+    continue
+  }
+  CheckTimed "NDK image reader ($($readerAbi.Name)): images, removal, pooled buffers and refused frames" "$Dir/dalvikvm.exe" `
+    ($codecVm + @('-cp', (NoDrive $readerDex), 'gesher.NdkImageReaderTest', (NoDrive $readerDll))) `
+    @('NDK image reader: pooled buffer reused', 'NDK image reader: refused frame recovered',
+      'checks passed') 45 -Publish
+}
