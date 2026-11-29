@@ -273,6 +273,40 @@ public final class AccountChooserTest {
         while(pending(tasks)!=0 && System.currentTimeMillis()<until) Thread.sleep(10);
         require(lifetimeChecks.get()==2 && results.size()==1,"Replaced client received a chooser result");
         require(pending(tasks)==0,"Replaced source leaked its chooser reservation");
+        // Trampoline forwarding (FLAG_ACTIVITY_FORWARD_RESULT, as microG's AccountPickerActivity
+        // does): the trampoline may finish while the chooser is open, and the chosen account
+        // goes directly to the original caller.
+        Object trampoline=make(recordType,new Class<?>[]{atm,ActivityInfo.class,Intent.class,int.class,int.class,String.class,recordType,String.class,int.class},
+                tasks,info,new Intent(),1,Binder.getCallingPid(),clientName,source,"fwd",77);
+        set(trampoline,"app",process);
+        set(trampoline,"state",Enum.valueOf((Class)state,"PAUSED"));
+        ((List<Object>)get(tasks,"mActivities")).add(trampoline);
+        IBinder trampolineToken=(IBinder)get(trampoline,"token");
+        Intent conflict=new Intent(request).addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT);
+        require(((android.app.IActivityTaskManager)tasks).startActivity(thread,clientName,null,
+                conflict,null,trampolineToken,null,78,0,null,null)==android.app.ActivityManager.START_FORWARD_AND_REQUEST_CONFLICT,
+                "Forwarded chooser accepted conflicting requestCode");
+        CountDownLatch fwdShown=new CountDownLatch(1),fwdRelease=new CountDownLatch(1);
+        Object fwdDialog=Proxy.newProxyInstance(dialogType.getClassLoader(),new Class<?>[]{dialogType},(p,m,a)->{
+            fwdShown.countDown(); fwdRelease.await(5,TimeUnit.SECONDS); return -1;
+        });
+        set(tasks,"mAccountDialog",fwdDialog);
+        require(((android.app.IActivityTaskManager)tasks).startActivity(thread,clientName,null,
+                conflict,null,trampolineToken,null,-1,0,null,null)==0,
+                "Forwarded chooser did not start");
+        require(fwdShown.await(5,TimeUnit.SECONDS),"Forwarded chooser blocked before dialog");
+        set(trampoline,"finishing",true);
+        fwdRelease.countDown();
+        until=System.currentTimeMillis()+5000;
+        while(results.size()<2 && System.currentTimeMillis()<until) Thread.sleep(10);
+        require(results.size()==2,"Forwarded chooser did not deliver result after trampoline finished");
+        Object fwdResponse=results.get(1);
+        require((Integer)fwdResponse.getClass().getField("mRequestCode").get(fwdResponse)==77
+                && "fwd".equals(fwdResponse.getClass().getField("mResultWho").get(fwdResponse))
+                && (Integer)fwdResponse.getClass().getField("mResultCode").get(fwdResponse)==0,
+                "Forwarded chooser delivered wrong requestCode/resultWho/resultCode");
+        require(pending(tasks)==0,"Forwarded chooser leaked a reservation");
+        ((List<Object>)get(tasks,"mActivities")).remove(trampoline);
         AtomicInteger continuation=new AtomicInteger(); set(source,"accountCompletion",(Runnable)continuation::incrementAndGet);
         method(atm,"accountActivityFinished",recordType).invoke(null,source);
         method(atm,"accountActivityFinished",recordType).invoke(null,source);
