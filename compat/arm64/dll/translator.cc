@@ -1413,7 +1413,12 @@ class Env final : public A64::UserCallbacks {
         conf.recompile_on_fastmem_failure = false;
       }
       // The outermost Jit runs almost all guest code; nested ones are short.
-      conf.code_cache_size = (jits_.empty() ? 32 : 8) * 1024 * 1024;
+      // The cache is reserved address space, committed as it fills (the
+      // dynarmic memory patch), so the size only bounds a thread's working
+      // set. When it fills, dynarmic drops the whole cache and the thread
+      // translates its hot code again: a WebView renderer thread runs over
+      // 200k distinct blocks (#687), which 32 MiB emptied every few seconds.
+      conf.code_cache_size = (jits_.empty() ? size_t{256} : size_t{8}) * 1024 * 1024;
       jits_.push_back(std::make_unique<A64::Jit>(conf));
       code_generations_.push_back(g_code_generation.load(std::memory_order_acquire));
       code_.push_back(std::make_unique<JitCode>(jits_.back().get(), &counters_));
