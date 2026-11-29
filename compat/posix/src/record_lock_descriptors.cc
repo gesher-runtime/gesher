@@ -402,6 +402,28 @@ struct WaitEvent {
   HANDLE value = nullptr;
   ~WaitEvent() { if (value) CloseHandle(value); }
 };
+// The waiter's named event (any authenticated user may signal it, as every
+// process's commit does): 0, or a Linux error.
+int CreateWaitEvent(const WaitingRequest& request, HANDLE* event) {
+  PSECURITY_DESCRIPTOR security = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &security, nullptr)) {
+    return WinError();
+  }
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
+  wchar_t name[128];
+  WaitEventName(request, name);
+  *event = CreateEventW(&attributes, TRUE, FALSE, name);
+  const DWORD create_error = GetLastError();
+  LocalFree(security);
+  if (!*event) return gesher::ErrnoFromWin32(create_error);
+  if (create_error == ERROR_ALREADY_EXISTS) {
+    CloseHandle(*event);
+    *event = nullptr;
+    return EEXIST;
+  }
+  return 0;
+}
 }  // namespace
 
 int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile long* interrupt,
@@ -433,22 +455,15 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
                                               2 * sizeof(uint64_t), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) error = EIO;
   if (!error && !(request.token_low || request.token_high)) error = EIO;
   if (error) return errno = error, -1;
-  PSECURITY_DESCRIPTOR security = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &security, nullptr)) {
-    return errno = WinError(), -1;
-  }
-  SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
-  wchar_t name[128];
-  WaitEventName(request, name);
   WaitEvent event;
-  event.value = CreateEventW(&attributes, TRUE, FALSE, name);
-  const DWORD create_error = GetLastError();
-  LocalFree(security);
-  if (!event.value) return errno = gesher::ErrnoFromWin32(create_error), -1;
-  if (create_error == ERROR_ALREADY_EXISTS) return errno = EEXIST, -1;
+  error = CreateWaitEvent(request, &event.value);
+  if (error) return errno = error, -1;
 
   bool registered = false, done = false;
+  // After an SA_RESTART restart the wait re-enters before the waiter that
+  // followed it (its arrival place), if that one is still queued.
+  bool reenter = false;
+  WaitingRequest successor{};
   ULONGLONG deferred_since = 0;  // since when an earlier waiter has held back a free range
   for (;;) {
     // The lock is tried first: a signal already pending does not fail a
@@ -477,6 +492,8 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
         request.requested = {prepared.file, owner, prepared.range, static_cast<Kind>(prepared.input.type),
                              prepared.ofd ? -1 : static_cast<int32_t>(owner.low)};
         size_t position = FindWait(*state, request);
+        // Not queued yet: the place it would take (its arrival place on re-entry).
+        if (!registered && reenter) position = FindWait(*state, successor);
         if (registered && position == state->wait_count) {
           // Pruned as unknown or lost: queue again at the end.
           if (state->wait_count == kWaitCapacity) error = ENOLCK;
@@ -503,8 +520,16 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
             error = EDEADLK;
             changed |= RemoveWait(state, request);
           } else if (!registered) {
-            if (state->wait_count == kWaitCapacity) error = ENOLCK;
-            else { state->waits[state->wait_count++] = request; registered = changed = true; }
+            if (state->wait_count == kWaitCapacity) {
+              error = ENOLCK;
+            } else {
+              const size_t at = position < state->wait_count ? position : state->wait_count;
+              for (size_t i = state->wait_count; i > at; --i) state->waits[i] = state->waits[i - 1];
+              state->waits[at] = request;
+              ++state->wait_count;
+              registered = changed = true;
+              reenter = false;
+            }
           }
         }
       }
@@ -538,14 +563,36 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
     for (;;) {
       const ULONGLONG now = GetTickCount64();
       const DWORD left = now >= until ? 0 : static_cast<DWORD>(until - now);
-      if (WaitForSingleObject(event.value, interrupt && left > 10 ? 10 : left) == WAIT_OBJECT_0) break;
+      const bool signalled = WaitForSingleObject(event.value, interrupt && left > 10 ? 10 : left) == WAIT_OBJECT_0;
+      // The flag is read after every wait, signalled or not: commits wake every
+      // waiter on the machine, so under steady lock traffic a wait that broke
+      // on its event first would never see a signal.
       if (interrupt && InterlockedExchange(interrupt, 0) != 0) { interrupted = true; break; }
-      if (GetTickCount64() >= until) break;
+      if (signalled || GetTickCount64() >= until) break;
     }
     if (interrupted) {
-      if (restart && restart(context)) continue;
-      error = EINTR;
-      break;
+      if (!restart) { error = EINTR; break; }
+      // Leave the queue and close the event before any handler runs: a
+      // handler may leave with siglongjmp and never come back here. The
+      // waiter that followed is remembered to re-enter at the same place.
+      if (registered) {
+        DescriptorGuard guard;
+        RegistryState* state = nullptr;
+        if (!local->registry.Begin(&state)) {
+          const size_t at = FindWait(*state, request);
+          reenter = at + 1 < state->wait_count;
+          if (reenter) successor = state->waits[at + 1];
+          if (RemoveWait(state, request)) local->registry.Commit();
+          local->registry.Unlock();
+        }
+        registered = false;
+      }
+      CloseHandle(event.value);
+      event.value = nullptr;
+      if (!restart(context)) { error = EINTR; break; }
+      error = CreateWaitEvent(request, &event.value);
+      if (error) break;
+      continue;  // the lock is tried again first
     }
   }
   if (registered && !done) {

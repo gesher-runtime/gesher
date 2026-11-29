@@ -66,8 +66,12 @@ int BlockingRecordLock(int fd, int command, void* lock) {
                                             cell != nullptr ? RestartRecordLockWait : nullptr, nullptr);
   const int error = errno;
   if (cell == nullptr) return errno = error, result;
+  // A request that arrived as the lock was taken (or before the first try,
+  // which takes a free lock without looking at it) has no wait left to end:
+  // clear it so the next interruptible wait does not fail spuriously. The
+  // signal itself stays queued and runs just below.
+  InterlockedExchange(&cell->requested, 0);
   DetachSignalInterrupt();
-  // A signal that arrived as the lock was taken still runs now.
   DeliverAfterInterrupt();
   return errno = error, result;
 }

@@ -212,6 +212,23 @@ static void lock_on_signal(int sig) {
   lock_handled = 1;
 }
 
+struct lock_late_signal {
+  int fd, other;
+  volatile int spinning;
+  int first, first_error, second, second_error;
+};
+static void* lock_late_signal_main(void* raw) {
+  struct lock_late_signal* s = (struct lock_late_signal*)raw;
+  __atomic_store_n(&s->spinning, 1, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&s->spinning, __ATOMIC_SEQ_CST) == 1) {
+  }
+  s->first = lock_range(s->fd, F_SETLKW, F_WRLCK, 0, 1);
+  s->first_error = errno;
+  s->second = lock_range(s->other, F_OFD_SETLKW, F_WRLCK, 2, 1);
+  s->second_error = errno;
+  return NULL;
+}
+
 static void lock_interrupt(void) {
   char path[64];
   int a = lock_open_fixture(path, sizeof(path));
@@ -275,21 +292,28 @@ static void lock_interrupt(void) {
   if (c >= 0) close(c);
   unlink(path);
 
-  // A signal already pending does not fail a request that is free now.
+  // A signal directed at a thread just before its F_SETLKW (on Gesher this
+  // leaves the thread's interrupt request set) does not fail a request that
+  // is free now; the handler runs, and a later wait is not failed by it.
   int d = lock_open_fixture(path, sizeof(path));
-  sigset_t block, previous;
-  sigemptyset(&block);
-  sigaddset(&block, SIGUSR1);
+  int e = open(path, O_RDWR);
   action.sa_flags = 0;
   sigaction(SIGUSR1, &action, NULL);
   lock_handled = 0;
-  check("pending signal: blocked and raised", d >= 0 && pthread_sigmask(SIG_BLOCK, &block, &previous) == 0 &&
-                                                 raise(SIGUSR1) == 0);
-  check("pending signal: a free F_SETLKW still succeeds", lock_range(d, F_SETLKW, F_WRLCK, 0, 1) == 0);
-  pthread_sigmask(SIG_SETMASK, &previous, NULL);
-  check("pending signal: the handler runs once unblocked", lock_handled);
+  struct lock_late_signal late = {d, e, 0, -2, 0, -2, 0};
+  check("late signal: two descriptions", d >= 0 && e >= 0);
+  check("late signal: a thread about to lock", pthread_create(&thread, NULL, lock_late_signal_main, &late) == 0);
+  while (!__atomic_load_n(&late.spinning, __ATOMIC_SEQ_CST)) lock_sleep_ms(1);
+  check("late signal: a signal directed at it first", pthread_kill(thread, SIGUSR1) == 0);
+  lock_sleep_ms(100);
+  __atomic_store_n(&late.spinning, 2, __ATOMIC_SEQ_CST);
+  pthread_join(thread, NULL);
+  check("late signal: its F_SETLKW on a free range still succeeds", late.first == 0);
+  check("late signal: the handler ran", lock_handled);
+  check("late signal: a later free F_OFD_SETLKW is not failed by the old signal", late.second == 0);
   signal(SIGUSR1, SIG_DFL);
   if (d >= 0) close(d);
+  if (e >= 0) close(e);
   unlink(path);
 }
 
