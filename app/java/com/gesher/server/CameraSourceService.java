@@ -375,7 +375,8 @@ public final class CameraSourceService extends Binder {
                     long size = image.getStatSize();
                     return new CameraImageSource.Selection(CameraImageSource.Selection.IMAGE,
                             read(in, size),
-                            CameraImageSource.Framing.of(scale, offsetX, offsetY));
+                            CameraImageSource.Framing.of(scale, offsetX, offsetY)
+                                    .withReference(frameWidth, frameHeight));
                 }
             } catch (SecurityException e) {
                 // Not an app the server knows, or no CAMERA grant: no question was asked, and

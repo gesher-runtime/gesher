@@ -46,6 +46,7 @@ public final class Bitmap {
     }
     public static Bitmap createBitmap(int width, int height, Config config) { return new Bitmap(width, height); }
     public static int transformed;
+    public static Bitmap createBitmap(Bitmap src, int x, int y, int w, int h) { return new Bitmap(w, h); }
     public static Bitmap createBitmap(Bitmap src, int x, int y, int w, int h, Matrix m, boolean filter) {
         transformed++;
         return m.quarterTurn ? new Bitmap(h, w) : new Bitmap(w, h);
@@ -60,19 +61,53 @@ public final class Bitmap {
 }
 ''',
     'android/graphics/BitmapFactory.java': '''package android.graphics;
-/** Any non-empty input decodes as a 320x240 image (the shim has no codecs). */
+/** Any non-empty input decodes as a boundsWidth x boundsHeight image (the shim has no codecs). */
 public final class BitmapFactory {
     public static int decodes;
+    public static volatile int boundsWidth = 320, boundsHeight = 240;
+    public static volatile long lastPixels;
     public static final class Options {
         public boolean inJustDecodeBounds;
         public int outWidth, outHeight, inSampleSize = 1;
     }
     public static Bitmap decodeByteArray(byte[] data, int offset, int length, Options opts) {
         if (length <= 0) return null;
-        if (opts != null && opts.inJustDecodeBounds) { opts.outWidth = 320; opts.outHeight = 240; return null; }
+        if (opts != null && opts.inJustDecodeBounds) { opts.outWidth = boundsWidth; opts.outHeight = boundsHeight; return null; }
         decodes++;
-        return new Bitmap(320, 240);
+        int s = opts != null ? Math.max(1, opts.inSampleSize) : 1;
+        int w = Math.max(1, boundsWidth / s), h = Math.max(1, boundsHeight / s);
+        lastPixels = (long) w * h;
+        return new Bitmap(w, h);
     }
+}
+''',
+    'android/graphics/Rect.java': '''package android.graphics;
+public final class Rect {
+    public final int left, top, right, bottom;
+    public Rect(int l, int t, int r, int b) { left = l; top = t; right = r; bottom = b; }
+}
+''',
+    'android/graphics/BitmapRegionDecoder.java': '''package android.graphics;
+/** Region decodes of the BitmapFactory shim's image; `unsupported` stands for BMP or GIF. */
+public final class BitmapRegionDecoder {
+    public static volatile boolean unsupported;
+    public static volatile Rect lastRect;
+    public static volatile int lastSample;
+    public static BitmapRegionDecoder newInstance(byte[] data, int offset, int length,
+            boolean shareable) throws java.io.IOException {
+        if (unsupported || length <= 0) throw new java.io.IOException("unsupported");
+        return new BitmapRegionDecoder();
+    }
+    public Bitmap decodeRegion(Rect rect, BitmapFactory.Options options) {
+        BitmapFactory.decodes++;
+        int s = Math.max(1, options.inSampleSize);
+        lastRect = rect;
+        lastSample = s;
+        int w = Math.max(1, (rect.right - rect.left) / s), h = Math.max(1, (rect.bottom - rect.top) / s);
+        BitmapFactory.lastPixels = (long) w * h;
+        return new Bitmap(w, h);
+    }
+    public void recycle() {}
 }
 ''',
     'android/graphics/Matrix.java': '''package android.graphics;

@@ -205,6 +205,8 @@ struct FramingDialogState {
   float offset_x = 0.0f;
   float offset_y = 0.0f;
 
+  int wheel_remainder = 0;  // a precision touchpad's sub-notch wheel deltas
+
   bool dragging = false;
   int drag_start_x = 0;
   int drag_start_y = 0;
@@ -216,12 +218,44 @@ struct FramingDialogState {
   bool init_failed = false;
 };
 
-RECT ComputeFrameViewport(int cw, int ch, const FramingDialogState* state) {
+float FrameAspect(const FramingDialogState* state) {
   float aspect = 4.0f / 3.0f;
   if (state && state->frame_width > 0 && state->frame_height > 0) {
     aspect = static_cast<float>(state->frame_width) / static_cast<float>(state->frame_height);
     aspect = std::max(0.4f, std::min(2.5f, aspect));
   }
+  return aspect;
+}
+
+// Limits the pan so the image never leaves the frame, as CameraImageSource.place does: a
+// zoomed-in image pans until its edge meets the frame's, a zoomed-out one until it
+// touches the frame's edge. Extents are in frames, from the image's and frame's aspects.
+void ClampPan(FramingDialogState* state) {
+  state->offset_x = ClampOffset(state->offset_x);
+  state->offset_y = ClampOffset(state->offset_y);
+  if (state->image.width == 0 || state->image.height == 0) return;
+  float image_aspect =
+      static_cast<float>(state->image.width) / static_cast<float>(state->image.height);
+  float frame_aspect = FrameAspect(state);
+  float zoom = static_cast<float>(state->zoom_pct) / 100.0f;
+  float extent_x = std::min(1.0f, image_aspect / frame_aspect) * zoom;
+  float extent_y = std::min(1.0f, frame_aspect / image_aspect) * zoom;
+  float limit_x = std::fabs(extent_x - 1.0f) * 0.5f;
+  float limit_y = std::fabs(extent_y - 1.0f) * 0.5f;
+  state->offset_x = std::max(-limit_x, std::min(limit_x, state->offset_x));
+  state->offset_y = std::max(-limit_y, std::min(limit_y, state->offset_y));
+}
+
+// Whole zoom steps from a wheel message, keeping a precision touchpad's smaller deltas.
+int WheelNotches(FramingDialogState* state, WPARAM wparam) {
+  state->wheel_remainder += GET_WHEEL_DELTA_WPARAM(wparam);
+  int notches = state->wheel_remainder / WHEEL_DELTA;
+  state->wheel_remainder -= notches * WHEEL_DELTA;
+  return notches;
+}
+
+RECT ComputeFrameViewport(int cw, int ch, const FramingDialogState* state) {
+  float aspect = FrameAspect(state);
   int fw = cw;
   int fh = static_cast<int>(std::lround(static_cast<float>(cw) / aspect));
   if (fh > ch) {
@@ -236,6 +270,7 @@ RECT ComputeFrameViewport(int cw, int ch, const FramingDialogState* state) {
 }
 
 void UpdateZoomUi(HWND dialog, FramingDialogState* state) {
+  ClampPan(state);  // zooming out narrows how far the image may be panned
   HWND slider = GetDlgItem(dialog, kIdZoomSlider);
   if (slider) {
     SendMessageW(slider, TBM_SETPOS, TRUE, state->zoom_pct);
@@ -392,8 +427,9 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         int fh = std::max<int>(1, frame.bottom - frame.top);
         int dx = GET_X_LPARAM(lparam) - state->drag_start_x;
         int dy = GET_Y_LPARAM(lparam) - state->drag_start_y;
-        state->offset_x = ClampOffset(state->drag_orig_ox + static_cast<float>(dx) / fw);
-        state->offset_y = ClampOffset(state->drag_orig_oy + static_cast<float>(dy) / fh);
+        state->offset_x = state->drag_orig_ox + static_cast<float>(dx) / fw;
+        state->offset_y = state->drag_orig_oy + static_cast<float>(dy) / fh;
+        ClampPan(state);
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;
@@ -406,8 +442,8 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
       return 0;
     case WM_MOUSEWHEEL:
       if (state) {
-        int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
-        AdjustZoom(GetParent(hwnd), state, notches * kZoomWheelStep);
+        int notches = WheelNotches(state, wparam);
+        if (notches != 0) AdjustZoom(GetParent(hwnd), state, notches * kZoomWheelStep);
       }
       return 0;
     default:
@@ -560,8 +596,8 @@ INT_PTR CALLBACK FramingDialogProc(HWND dialog, UINT msg, WPARAM wparam, LPARAM 
     return TRUE;
   }
   if (msg == WM_MOUSEWHEEL) {
-    int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
-    AdjustZoom(dialog, state, notches * kZoomWheelStep);
+    int notches = WheelNotches(state, wparam);
+    if (notches != 0) AdjustZoom(dialog, state, notches * kZoomWheelStep);
     return TRUE;
   }
   if (msg == WM_CLOSE) {
@@ -695,8 +731,9 @@ CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16s
   if (state.confirmed) {
     result.confirmed = true;
     result.scale = static_cast<float>(state.zoom_pct) / 100.0f;
-    result.offset_x = ClampOffset(state.offset_x);
-    result.offset_y = ClampOffset(state.offset_y);
+    ClampPan(&state);
+    result.offset_x = state.offset_x;
+    result.offset_y = state.offset_y;
   }
   return result;
 }
