@@ -49,7 +49,15 @@ RSA details, as Android's provider:
 - `Cipher` in encrypt mode with the private key is a raw signing operation
   (NoPadding or PKCS#1): it needs the sign purpose and the NONE digest.
 - The Bouncy Castle names `RSA/None/...` are accepted.
-- `Signature.setParameter` is refused; PSS uses MGF1 with the signature digest.
+- `Signature.setParameter` throws `UnsupportedOperationException` and the
+  deprecated `getParameter` returns null, as Android's; PSS uses MGF1 with the
+  signature digest.
+- Decryption accepts only an `OAEPParameterSpec` (or none) for OAEP, with the
+  default empty label, and no parameters for the other paddings.
+- A `Cipher` or `KeyAgreement` instance reused after `doFinal`/`generateSecret`
+  starts a new keystore operation, which is authorized again: a key past its
+  validity end or deleted meanwhile is refused (`ProviderException` from the
+  cipher, `IllegalStateException` from the agreement).
 
 ## Keys from earlier Gesher versions
 
@@ -76,6 +84,9 @@ the current format when first read, under the store lock:
   and do not open an unchanged file.
 - A stored private key of another algorithm (DSA, which older versions accepted)
   is hidden from apps and kept unchanged in the file; the other keys stay usable.
+  An app does not see the alias, so it may create or delete a key under it: before
+  the hidden entry is replaced or removed, its bytes are written, under the lock,
+  to a store file of its own, `.gesher-keystore.preserved-<time>-<id>`.
 - A file that cannot be parsed is renamed to `.gesher-keystore.unreadable-<time>-<id>`
   (its bytes are kept) and the app continues with an empty store. KeyStore reads
   never throw for an unreadable or temporarily inaccessible store; an I/O failure

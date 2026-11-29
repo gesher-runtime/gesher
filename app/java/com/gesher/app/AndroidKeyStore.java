@@ -333,7 +333,9 @@ public final class AndroidKeyStore extends Provider {
                 sSnapshot.entries().put(alias, entry);
                 return;
             }
-            sSnapshot = update(sFile, entries -> {
+            File file = sFile;
+            sSnapshot = update(file, entries -> {
+                preserveAsideIfHidden(file, alias, entries.get(alias));
                 entries.put(alias, entry);
                 return true;
             });
@@ -345,7 +347,31 @@ public final class AndroidKeyStore extends Provider {
                 sSnapshot.entries().remove(alias);
                 return;
             }
-            sSnapshot = update(sFile, entries -> entries.remove(alias) != null);
+            File file = sFile;
+            sSnapshot = update(file, entries -> {
+                preserveAsideIfHidden(file, alias, entries.get(alias));
+                return entries.remove(alias) != null;
+            });
+        }
+
+        /**
+         * Called with the lock held, before a hidden entry (a key this provider cannot use)
+         * is replaced or removed: its bytes go to a side store of their own, so key material
+         * is never deleted by an app that cannot see it.
+         */
+        private static void preserveAsideIfHidden(File file, String alias, Entry entry) {
+            if (entry == null || !entry.hidden()) return;
+            File side = new File(file.getAbsoluteFile().getParentFile(), FILE + ".preserved-"
+                    + System.currentTimeMillis() + "-" + UUID.randomUUID());
+            Map<String, Entry> kept = new LinkedHashMap<>();
+            kept.put(alias, entry);
+            try {
+                write(side, new Snapshot(UUID.randomUUID(), kept, -1, -1, true));
+            } catch (IOException | KeyStoreException failure) {
+                throw new java.io.UncheckedIOException(new IOException("Cannot keep hidden entry " + alias, failure));
+            }
+            android.util.Log.w("AndroidKeyStore", "Moved hidden entry " + alias + " to " + side
+                    + " before replacing it");
         }
 
         private static Snapshot update(File file, Predicate<Map<String, Entry>> change)
@@ -373,6 +399,8 @@ public final class AndroidKeyStore extends Provider {
                 return withAttributes(file, next);
             } catch (IOException failure) {
                 throw new KeyStoreException("Cannot update AndroidKeyStore", failure);
+            } catch (java.io.UncheckedIOException failure) {
+                throw new KeyStoreException("Cannot update AndroidKeyStore", failure.getCause());
             }
         }
 

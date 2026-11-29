@@ -399,9 +399,9 @@ final class AndroidKeyStorePrivateKeys {
         }
         @Override protected void engineSetParameter(AlgorithmParameterSpec params)
                 throws InvalidAlgorithmParameterException {
-            // Android's keystore signatures take no parameters (PSS uses MGF1 with the
-            // signature digest and a salt of the digest's length).
-            throw new InvalidAlgorithmParameterException("Unsupported signature parameters: " + params);
+            // As AndroidKeyStoreSignatureSpiBase: keystore signatures take no parameters (PSS
+            // uses MGF1 with the signature digest and a salt of the digest's length).
+            throw new UnsupportedOperationException();
         }
         @Override protected AlgorithmParameters engineGetParameters() {
             return delegate == null ? null : delegate.getParameters();
@@ -410,7 +410,7 @@ final class AndroidKeyStorePrivateKeys {
             throw new InvalidParameterException("Unsupported parameter " + param);
         }
         @Override @SuppressWarnings("deprecation") protected Object engineGetParameter(String param) {
-            throw new InvalidParameterException("Unsupported parameter " + param);
+            return null;
         }
     }
 
@@ -486,9 +486,16 @@ final class AndroidKeyStorePrivateKeys {
             throw new InvalidKeyException("No platform cipher for " + transformation);
         }
 
+        /** The keystore key of the current operation and its purpose; null for a public key. */
+        private Handle handle;
+        private int purpose;
+        private boolean finished;
+
         private void init(int opmode, Key key, AlgorithmParameterSpec spec, AlgorithmParameters params,
                 SecureRandom random) throws InvalidKeyException, InvalidAlgorithmParameterException {
             delegate = null;
+            handle = null;
+            finished = false;
             if (!(key instanceof Handle handle)) {
                 // Public-key encryption and wrapping are software operations, as on Android.
                 delegate = platform(opmode, key, spec, params, random);
@@ -509,6 +516,8 @@ final class AndroidKeyStorePrivateKeys {
                         : AndroidKeyStoreSecretKeys.contains(policy.signaturePaddings, SIGNATURE_PADDING_RSA_PKCS1);
                 if (!authorized) throw new InvalidKeyException("Unauthorized signature padding " + padding);
                 delegate = platform(opmode, entry.key, spec, params, random);
+                this.handle = handle;
+                purpose = PURPOSE_SIGN;
                 return;
             }
             AndroidKeyStore.Entry entry = authorize(handle, KEY_ALGORITHM_RSA, PURPOSE_DECRYPT);
@@ -517,6 +526,9 @@ final class AndroidKeyStorePrivateKeys {
                 throw new InvalidKeyException("Unauthorized encryption padding " + padding);
             }
             if (ENCRYPTION_PADDING_RSA_OAEP.equals(padding)) {
+                if (spec != null && !(spec instanceof OAEPParameterSpec)) {
+                    throw new InvalidAlgorithmParameterException("Unsupported OAEP parameters: " + spec);
+                }
                 OAEPParameterSpec oaep = spec instanceof OAEPParameterSpec given ? given : null;
                 if (oaep == null && params != null) {
                     try {
@@ -543,10 +555,22 @@ final class AndroidKeyStorePrivateKeys {
                         && !AndroidKeyStoreSecretKeys.contains(policy.mgf1Digests, mgf1Digest)) {
                     throw new InvalidKeyException("Unauthorized OAEP MGF1 digest " + mgf1Digest);
                 }
+                // KeyMint has no OAEP label: only the default (empty) encoding input.
+                if (!(oaep.getPSource() instanceof javax.crypto.spec.PSource.PSpecified label)
+                        || label.getValue().length != 0) {
+                    throw new InvalidAlgorithmParameterException("Unsupported OAEP label (PSource)");
+                }
                 delegate = platform(opmode, entry.key, oaep, null, random);
+                this.handle = handle;
+                purpose = PURPOSE_DECRYPT;
                 return;
             }
-            delegate = platform(opmode, entry.key, spec, params, random);
+            if (spec != null || params != null) {
+                throw new InvalidAlgorithmParameterException("Unexpected parameters for " + transformation);
+            }
+            delegate = platform(opmode, entry.key, null, null, random);
+            this.handle = handle;
+            purpose = PURPOSE_DECRYPT;
         }
 
         @Override protected void engineInit(int opmode, Key key, SecureRandom random) throws InvalidKeyException {
@@ -565,8 +589,17 @@ final class AndroidKeyStorePrivateKeys {
             init(opmode, key, null, params, random);
         }
 
+        /** A reused instance opens a new keystore operation: authorize it again. */
         private Cipher operation() {
             if (delegate == null) throw new IllegalStateException("Not initialized");
+            if (finished && handle != null) {
+                try {
+                    authorize(handle, KEY_ALGORITHM_RSA, purpose);
+                } catch (InvalidKeyException e) {
+                    throw new java.security.ProviderException(e);
+                }
+            }
+            finished = false;
             return delegate;
         }
 
@@ -585,19 +618,29 @@ final class AndroidKeyStorePrivateKeys {
         }
         @Override protected byte[] engineDoFinal(byte[] input, int offset, int len)
                 throws IllegalBlockSizeException, BadPaddingException {
-            return input == null ? operation().doFinal() : operation().doFinal(input, offset, len);
+            Cipher cipher = operation();
+            byte[] result = input == null ? cipher.doFinal() : cipher.doFinal(input, offset, len);
+            finished = true;
+            return result;
         }
         @Override protected int engineDoFinal(byte[] input, int offset, int len, byte[] output, int outOffset)
                 throws ShortBufferException, IllegalBlockSizeException, BadPaddingException {
-            return input == null ? operation().doFinal(output, outOffset)
-                    : operation().doFinal(input, offset, len, output, outOffset);
+            Cipher cipher = operation();
+            int written = input == null ? cipher.doFinal(output, outOffset)
+                    : cipher.doFinal(input, offset, len, output, outOffset);
+            finished = true;
+            return written;
         }
         @Override protected byte[] engineWrap(Key key) throws IllegalBlockSizeException, InvalidKeyException {
-            return operation().wrap(key);
+            byte[] result = operation().wrap(key);
+            finished = true;
+            return result;
         }
         @Override protected Key engineUnwrap(byte[] wrapped, String algorithm, int type)
                 throws InvalidKeyException, NoSuchAlgorithmException {
-            return operation().unwrap(wrapped, algorithm, type);
+            Key result = operation().unwrap(wrapped, algorithm, type);
+            finished = true;
+            return result;
         }
     }
 
@@ -614,6 +657,8 @@ final class AndroidKeyStorePrivateKeys {
 
     public static final class Ecdh extends KeyAgreementSpi {
         private KeyAgreement delegate;
+        private Handle handle;
+        private boolean finished;
 
         @Override protected void engineInit(Key key, SecureRandom random) throws InvalidKeyException {
             delegate = null;
@@ -625,6 +670,8 @@ final class AndroidKeyStorePrivateKeys {
                     KeyAgreement agreement = KeyAgreement.getInstance("ECDH", provider);
                     agreement.init(entry.key, random);
                     delegate = agreement;
+                    this.handle = handle;
+                    finished = false;
                     return;
                 } catch (NoSuchAlgorithmException | InvalidKeyException e) {
                     // Try the next platform provider.
@@ -639,8 +686,17 @@ final class AndroidKeyStorePrivateKeys {
             engineInit(key, random);
         }
 
+        /** A reused instance opens a new keystore operation: authorize it again. */
         private KeyAgreement operation() {
             if (delegate == null) throw new IllegalStateException("Not initialized");
+            if (finished) {
+                try {
+                    authorize(handle, KEY_ALGORITHM_EC, PURPOSE_AGREE_KEY);
+                } catch (InvalidKeyException e) {
+                    throw new IllegalStateException(e);
+                }
+                finished = false;
+            }
             return delegate;
         }
 
@@ -648,13 +704,21 @@ final class AndroidKeyStorePrivateKeys {
                 throws InvalidKeyException, IllegalStateException {
             return operation().doPhase(key, lastPhase);
         }
-        @Override protected byte[] engineGenerateSecret() { return operation().generateSecret(); }
+        @Override protected byte[] engineGenerateSecret() {
+            byte[] secret = operation().generateSecret();
+            finished = true;
+            return secret;
+        }
         @Override protected int engineGenerateSecret(byte[] secret, int offset) throws ShortBufferException {
-            return operation().generateSecret(secret, offset);
+            int written = operation().generateSecret(secret, offset);
+            finished = true;
+            return written;
         }
         @Override protected SecretKey engineGenerateSecret(String algorithm)
                 throws NoSuchAlgorithmException, InvalidKeyException {
-            return operation().generateSecret(algorithm);
+            SecretKey secret = operation().generateSecret(algorithm);
+            finished = true;
+            return secret;
         }
     }
 

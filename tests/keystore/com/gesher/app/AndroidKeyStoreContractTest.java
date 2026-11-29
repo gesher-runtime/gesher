@@ -164,12 +164,49 @@ public final class AndroidKeyStoreContractTest {
         KeyPair pair = pair("RSA", new KeyGenParameterSpec.Builder("rsa-crypt", PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
                 .setKeySize(2048).setDigests(DIGEST_SHA256).setEncryptionPaddings(ENCRYPTION_PADDING_RSA_OAEP)
                 .build());
-        Cipher encrypt = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
-        encrypt.init(Cipher.ENCRYPT_MODE, pair.getPublic());
+        // The public side states MGF1-SHA1, Android's keystore default, explicitly: a platform
+        // provider's own default (SunJCE's SHA-1, Conscrypt's OAEP digest) must not matter.
+        Cipher encrypt = Cipher.getInstance("RSA/ECB/OAEPPadding");
+        encrypt.init(Cipher.ENCRYPT_MODE, pair.getPublic(), new javax.crypto.spec.OAEPParameterSpec("SHA-256",
+                "MGF1", java.security.spec.MGF1ParameterSpec.SHA1, javax.crypto.spec.PSource.PSpecified.DEFAULT));
         byte[] ciphertext = encrypt.doFinal(DATA);
         Cipher decrypt = Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding");
         decrypt.init(Cipher.DECRYPT_MODE, pair.getPrivate());
         check(Arrays.equals(DATA, decrypt.doFinal(ciphertext)), "Authorized OAEP decryption round-trips");
+        rejects(InvalidAlgorithmParameterException.class, "non-OAEP parameters for OAEP", () ->
+                Cipher.getInstance("RSA/ECB/OAEPPadding").init(Cipher.DECRYPT_MODE, pair.getPrivate(),
+                        new javax.crypto.spec.IvParameterSpec(new byte[16])));
+        rejects(InvalidAlgorithmParameterException.class, "an OAEP label", () ->
+                Cipher.getInstance("RSA/ECB/OAEPPadding").init(Cipher.DECRYPT_MODE, pair.getPrivate(),
+                        new javax.crypto.spec.OAEPParameterSpec("SHA-256", "MGF1",
+                                java.security.spec.MGF1ParameterSpec.SHA1,
+                                new javax.crypto.spec.PSource.PSpecified(new byte[] {1}))));
+
+        // A reused cipher opens a new keystore operation and is authorized again.
+        Date consumptionEnd = new Date(System.currentTimeMillis() + 5000);
+        KeyPair expiring = pair("RSA", new KeyGenParameterSpec.Builder("rsa-expiring", PURPOSE_DECRYPT)
+                .setKeySize(2048).setEncryptionPaddings(ENCRYPTION_PADDING_RSA_PKCS1)
+                .setKeyValidityForConsumptionEnd(consumptionEnd).build());
+        Cipher sealer = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        sealer.init(Cipher.ENCRYPT_MODE, expiring.getPublic());
+        byte[] sealed = sealer.doFinal(DATA);
+        Cipher reused = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        reused.init(Cipher.DECRYPT_MODE, expiring.getPrivate());
+        check(Arrays.equals(DATA, reused.doFinal(sealed)), "The key decrypts while valid");
+        while (System.currentTimeMillis() <= consumptionEnd.getTime() + 100) Thread.sleep(100);
+        rejects(java.security.ProviderException.class, "a reused cipher after the consumption end",
+                () -> reused.doFinal(sealed));
+        KeyPair doomed = pair("RSA", new KeyGenParameterSpec.Builder("rsa-deleted", PURPOSE_DECRYPT)
+                .setKeySize(2048).setEncryptionPaddings(ENCRYPTION_PADDING_RSA_PKCS1).build());
+        Cipher doomedSealer = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        doomedSealer.init(Cipher.ENCRYPT_MODE, doomed.getPublic());
+        byte[] doomedSealed = doomedSealer.doFinal(DATA);
+        Cipher deleted = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        deleted.init(Cipher.DECRYPT_MODE, doomed.getPrivate());
+        check(Arrays.equals(DATA, deleted.doFinal(doomedSealed)), "The key decrypts before deletion");
+        keyStore().deleteEntry("rsa-deleted");
+        rejects(java.security.ProviderException.class, "a reused cipher after the key was deleted",
+                () -> deleted.doFinal(doomedSealed));
         rejects(InvalidKeyException.class, "an unauthorized encryption padding", () ->
                 Cipher.getInstance("RSA/ECB/PKCS1Padding").init(Cipher.DECRYPT_MODE, pair.getPrivate()));
         rejects(InvalidKeyException.class, "an unauthorized OAEP digest", () ->
@@ -215,7 +252,7 @@ public final class AndroidKeyStoreContractTest {
         rejects(InvalidKeyException.class, "a raw private-key operation without the NONE digest", () ->
                 Cipher.getInstance("RSA/ECB/PKCS1Padding").init(Cipher.ENCRYPT_MODE,
                         keyStore().getKey("rsa-sign", null)));
-        rejects(InvalidAlgorithmParameterException.class, "signature parameters", () -> {
+        rejects(UnsupportedOperationException.class, "signature parameters", () -> {
             Signature signature = Signature.getInstance("SHA256withRSA");
             signature.initSign((PrivateKey) keyStore().getKey("rsa-sign", null));
             signature.setParameter(new java.security.spec.PSSParameterSpec(32));
@@ -254,6 +291,9 @@ public final class AndroidKeyStoreContractTest {
         check(Arrays.equals(ours.generateSecret(), theirs.generateSecret()), "Authorized ECDH agrees");
         rejects(InvalidKeyException.class, "signing with an agreement key",
                 () -> sign("SHA256withECDSA", agreeing.getPrivate(), DATA));
+        keyStore().deleteEntry("ec-agree");
+        rejects(IllegalStateException.class, "a reused key agreement after the key was deleted",
+                () -> ours.doPhase(peer.getPublic(), true));
         rejects(InvalidAlgorithmParameterException.class, "an EC encryption purpose", () ->
                 KeyPairGenerator.getInstance("EC", "AndroidKeyStore").initialize(
                         new KeyGenParameterSpec.Builder("ec-crypt", PURPOSE_ENCRYPT).build()));
@@ -389,6 +429,27 @@ public final class AndroidKeyStoreContractTest {
                         && siblings(file, ".gesher-keystore.unreadable-").length == 0,
                 "The unsupported key stays byte for byte in the rewritten store");
         check(!oldTemporary.exists(), "The GKS1 temporary name is swept under the lock");
+
+        // An app that cannot see the hidden key creates one under the same alias: the hidden
+        // key's bytes move to a side store first instead of being lost.
+        KeyGenerator generator = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder("legacy-dsa", PURPOSE_ENCRYPT)
+                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build());
+        generator.generateKey();
+        File[] kept = siblings(file, ".gesher-keystore.preserved-");
+        check(store.containsAlias("legacy-dsa") && kept.length == 1 && contains(Files.readAllBytes(kept[0].toPath()), dsa)
+                        && !contains(Files.readAllBytes(file.toPath()), dsa),
+                "Replacing a hidden entry kept its key bytes in a side store");
+        // Deleting a hidden entry keeps its bytes the same way.
+        File other = new File(dir, "dsa-delete/.gesher-keystore");
+        Files.createDirectories(other.getParentFile().toPath());
+        Files.write(other.toPath(), legacyStoreWithDsa(aes, dsa, source.getCertificate("dsa")));
+        AndroidKeyStore.Store.useFileForTesting(other);
+        keyStore().deleteEntry("legacy-dsa");
+        File[] keptAfterDelete = siblings(other, ".gesher-keystore.preserved-");
+        check(keptAfterDelete.length == 1 && contains(Files.readAllBytes(keptAfterDelete[0].toPath()), dsa)
+                        && keyStore().containsAlias("kept-aes"),
+                "Deleting a hidden entry kept its key bytes in a side store");
     }
 
     /** An app-inserted provider never receives raw key bytes. */
