@@ -127,6 +127,9 @@ foreach ($a in $abis) {
       'egl_context_destroy: ok: destroying thread has another context current: thread B''s context C still draws',
       'egl_context_destroy: ok: eglTerminate on shared default display: thread A still draws green after thread B called eglTerminate',
       'egl_context_destroy: ok: eglTerminate on shared default display: thread B draws yellow after re-init',
+      'egl_context_destroy: ok: last eglTerminate: eglCreateContext is refused with EGL_NOT_INITIALIZED (0x3001)',
+      'egl_context_destroy: ok: last eglTerminate: context Y was destroyed by the last eglTerminate',
+      'egl_context_destroy: ok: last eglTerminate: the display draws after eglInitialize',
       'egl_context_destroy all passed')
 }
 
