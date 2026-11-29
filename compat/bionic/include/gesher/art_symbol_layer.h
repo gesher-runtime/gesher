@@ -10,7 +10,7 @@
 // as host objects by the caller's address (the caller's storage has the size
 // of its build of ART). Once loaded code makes the stand-in's code writable (an
 // inline hook), ART's hookable functions ask the dispatchers here first
-// (patches/art/0804): a function whose first bytes were changed is called
+// (patches/art/0805): a function whose first bytes were changed is called
 // through the stand-in, on a thread set up for loaded code, and its original
 // (the hook's trampoline back into the stand-in) reaches ART's own body.
 #pragma once

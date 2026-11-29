@@ -63,7 +63,7 @@ void PruneArtShimDirectories(const std::string& dir, const std::string& keep,
 // prologue (16 bytes of whole instructions) and a jump through its GOT slot to
 // a host function (compat/bionic/art_symbol_layer.cc) that does on Gesher's ART
 // what ART's function does on a device. ART calls the hookable ones through
-// their prologue once loaded code has patched one (patches/art/0804).
+// their prologue once loaded code has patched one (patches/art/0805).
 
 // What a symbol of the layer is.
 enum class ArtLayerKind : uint8_t {

@@ -1,6 +1,6 @@
 // dalvikvm runs this with the path of art_lsplant_test.so (tests/native/
 // art_lsplant_test.cc): ART's own dispatch through the ART symbol layer
-// (ADR 0098, patches/art/0804, compat/art/art_symbol_layer.cc). The library
+// (ADR 0098, patches/art/0805, compat/art/art_symbol_layer.cc). The library
 // finds the stand-in libart.so as an ART-hooking framework does and hooks
 // Class::SetStatus, ClassLinker::RegisterNative and UnregisterNative Dobby's
 // way; then this class makes ART call them: a class initialized, a native

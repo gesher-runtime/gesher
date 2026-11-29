@@ -290,7 +290,7 @@ Check 'native libs: the ART symbol layer an ART-hooking framework finds, calls a
     'PASS  DoCollection on an ART-only thread: the hook runs there (its thread_local works)',
     'art_symbol_layer_test all passed')
 
-# ADR 0098, ART's own side (patches/art/0804, compat/art/art_symbol_layer.cc):
+# ADR 0098, ART's own side (patches/art/0805, compat/art/art_symbol_layer.cc):
 # gesher.ArtLayerDispatchTest loads art_lsplant_test.so, which hooks the
 # stand-in's SetStatus, RegisterNative and UnregisterNative Dobby's way; then
 # ART's class initialization and RegisterNatives/UnregisterNatives reach the

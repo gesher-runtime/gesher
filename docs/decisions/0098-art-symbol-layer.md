@@ -7,7 +7,7 @@ Extends [0086](0086-packer-art-hooks.md), whose x86-64 stand-in libart.so it
 replaces. Code: `compat/bionic/art_shim.cc` (the image and its loading),
 `compat/bionic/art_symbol_layer.cc` (the host functions and ART's
 dispatchers), `compat/art/art_symbol_layer.cc` (ART's side),
-`patches/art/0804-art-symbol-layer-hooks.patch`, `compat/bionic/jni_bridge.cc`
+`patches/art/0805-art-symbol-layer-hooks.patch`, `compat/bionic/jni_bridge.cc`
 (activation), `compat/elf/fs_rewrite.cc` (the write watch),
 `compat/posix/src/procfs.cc` and `mman.cc` (maps fidelity).
 
@@ -179,7 +179,7 @@ The GOT targets (`compat/bionic/art_symbol_layer.cc`) call ART's side
 
 ### ART calls its hookable functions through the stand-in once it is patched
 
-`patches/art/0804` adds, at the start of the six functions, a check of
+`patches/art/0805` adds, at the start of the six functions, a check of
 `gesher_art_layer_hooks[i]` (null for every app until armed). When it is set,
 the dispatcher compares the stand-in function's first 16 bytes with the
 image's: unchanged, ART's body runs; changed (hooked), it sets the thread up

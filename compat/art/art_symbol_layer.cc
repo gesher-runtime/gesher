@@ -7,7 +7,7 @@
 // return plain values (pointers, integers, a host std::string), so the bionic
 // side needs no ART headers.
 //
-// gesher_art_layer_hooks (defined by patches/art/0804 in class_linker.cc,
+// gesher_art_layer_hooks (defined by patches/art/0805 in class_linker.cc,
 // indexed by gesher::bionic::ArtLayerFunction) are the hooks that patch adds
 // at the start of the functions frameworks hook: null until loaded code
 // patches the stand-in, then the bionic side's dispatchers, which call the
@@ -77,7 +77,7 @@ using art::ClassLinker;
 using art::Thread;
 
 // --- the hooked functions' originals --------------------------------------------
-// ART's own function, with the hook's arguments. Its hook in patches/art/0804
+// ART's own function, with the hook's arguments. Its hook in patches/art/0805
 // asks the dispatcher first, which lets this call through.
 
 extern "C" void gesher_art_layer_original_set_status(uint64_t h_this, uint8_t status, void* self) {

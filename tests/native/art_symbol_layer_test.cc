@@ -4,7 +4,7 @@
 //
 //   art_symbol_layer_test <art_lsplant_test.so> <scratch directory>
 //
-// ART's side (compat/art/art_symbol_layer.cc and patches/art/0804) is replaced
+// ART's side (compat/art/art_symbol_layer.cc and patches/art/0805) is replaced
 // here by fakes that record what they receive; this test plays ART:
 //   - /proc/self/maps shows a MAP_PRIVATE file mapping as "p", a MAP_SHARED one
 //     as "s", and the stand-in's code as "r-xp";
@@ -42,7 +42,7 @@
 
 #define SYSV __attribute__((sysv_abi))
 
-// ART defines these (patches/art/0804).
+// ART defines these (patches/art/0805).
 extern "C" {
 std::atomic<void*> gesher_art_layer_hooks[6];
 }
@@ -83,7 +83,7 @@ struct Recorded {
 } g_rec[32];
 
 // The dispatcher ART's patched function would ask first, from inside the
-// original (as patches/art/0804 does on entry); false lets ART's body run.
+// original (as patches/art/0805 does on entry); false lets ART's body run.
 template <typename F, typename... A>
 bool AskAgain(int hook, A... args) {
   void* d = gesher_art_layer_hooks[hook].load(std::memory_order_acquire);

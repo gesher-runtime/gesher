@@ -110,7 +110,7 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   packers above): LSPatch's and LSPosed's LSPlant, Pine or SandHook find it in
   `/proc/self/maps`, call the ART functions it exports (each does what ART's
   does, on Gesher's ART) and hook its hookable ones inline; once loaded code
-  patches it, ART calls those through it (`patches/art/0804`), so the hooks
+  patches it, ART calls those through it (`patches/art/0805`), so the hooks
   run as on a device. `/proc/self/maps` shows private file mappings as `p`.
 
 - **The ELF loader as `/system/bin/linker64`**
