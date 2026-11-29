@@ -437,6 +437,38 @@ public final class ActivityManagerService extends IActivityManager.Default {
         };
     }
 
+    /**
+     * The package installer's read of an install request's content URI (PackageInstallerService
+     * InstallRequest). The installer first checked that the requesting app can read this URI
+     * itself; the server identity only opens it, as Android's PackageInstaller reads with the
+     * requester's grant. The provider reference is released once the descriptor arrives.
+     */
+    android.content.res.AssetFileDescriptor openInstallContent(android.net.Uri uri) throws java.io.IOException {
+        if (!mCallers.isSystem()) throw new SecurityException("Install content requires server identity");
+        String authority = uri.getAuthority();
+        if (authority == null || android.content.ContentProvider.getUserIdFromAuthority(authority, 0) != 0) {
+            throw new java.io.FileNotFoundException("Only user 0 content is available");
+        }
+        ContentProviderHolder holder = mProviders.getContentProvider(null, "android",
+                android.content.ContentProvider.getAuthorityWithoutUserId(authority), true, true);
+        if (holder == null || holder.provider == null) {
+            throw new java.io.FileNotFoundException("No provider for install content");
+        }
+        try {
+            android.content.res.AssetFileDescriptor content = holder.provider.openAssetFile(
+                    new android.content.AttributionSource(android.os.Process.SYSTEM_UID, "android", null),
+                    uri, "r", null);
+            if (content == null) throw new java.io.FileNotFoundException("Provider returned no install content");
+            return content;
+        } catch (RemoteException died) {
+            throw new java.io.IOException("Install content provider unavailable", died);
+        } finally {
+            if (!holder.noReleaseNeeded && holder.connection != null) {
+                mProviders.removeContentProvider(holder.connection, true);
+            }
+        }
+    }
+
     @Override
     public ContentProviderHolder getContentProvider(IApplicationThread caller,
             String callingPackage, String name, int userId, boolean stable) {

@@ -535,7 +535,21 @@ validated. The installer app launches the returned confirmation intent. If its s
 requires a decision, the intent opens Install unknown apps and the server checks the
 source on close. The user confirms the specific APK on Windows, then the server checks
 authorization again before publishing package code. Trusted install sources keep their
-existing Windows confirmation. Exact alarms and full-screen intents have no switch.
+existing Windows confirmation.
+`ACTION_INSTALL_PACKAGE` and `ACTION_VIEW` of an APK `content://` URI (issue #695) resolve
+to the package installer (`android/com.gesher.server.InstallStart`, after any installed
+app's own handler) and follow the same path: the requesting app (its attached process, or
+a PendingIntent's verified creator) must declare `REQUEST_INSTALL_PACKAGES` (unless it
+targets SDK 25 or lower), otherwise it gets `RESULT_CANCELED`; it must be able to read the
+URI itself, otherwise `startActivity` throws `SecurityException`. The server copies the
+content (at most 1 GiB, five minutes) into a session the requester owns, so the requester
+is the install's initiator and installer of record, then opens Install unknown apps if
+needed and the Windows confirmation. With `EXTRA_RETURN_RESULT` the activity result
+follows the install itself: `RESULT_OK` with `EXTRA_INSTALL_RESULT` 1, `RESULT_FIRST_USER`
+with a legacy failure code (an unreadable, unsigned or invalid APK:
+`INSTALL_FAILED_INVALID_APK`), or `RESULT_CANCELED` when the user declines; without it the
+result is `RESULT_CANCELED`. `file://` and other schemes do not resolve, and uninstall
+intents are not handled. Tested by `PackageInstallIntentTest`. Exact alarms and full-screen intents have no switch.
 StorageStatsService honours the Usage access op as usage stats do, including when an
 ordinary standalone application hosts the service in its own process. Usage access and
 SettingsProvider writes are decided for the caller's current installation: a process
