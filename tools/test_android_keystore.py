@@ -38,7 +38,7 @@ def main() -> None:
         library = work / "libandroid_keystore_host.so"
         subprocess.run([cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-shared", "-fPIC",
                         "-I" + str(args.java_home / "include"), "-I" + str(args.java_home / "include/linux"),
-                        str(ROOT / "tests/package/framework_host.c"), "-o", str(library)], check=True)
+                        str(ROOT / "tests/component-caller/framework_host.c"), "-o", str(library)], check=True)
         subprocess.run([str(args.java_home / "bin/javac"), "-encoding", "UTF-8", "-cp", classpath,
                         "-d", str(classes),
                         str(ROOT / "tests/keystore/com/gesher/app/AndroidKeyStoreContractTest.java")], check=True)
