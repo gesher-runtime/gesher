@@ -498,6 +498,8 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
       RegistryState* state = nullptr;
       if (!error) error = local->registry.Begin(&state);
       if (error) break;
+      // What the authoritative registry holds if this transaction's commit fails.
+      const bool was_registered = registered;
       Pruned pruned{};
       PruneDeadOwners(state, &pruned);
       bool changed = pruned.references || pruned.process_locks || pruned.description_locks || pruned.waits;
@@ -558,6 +560,9 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
         CancelPending();
         if (!error) error = commit;
         done = false;
+        // Nothing was published: an entry queued before stays queued (the
+        // exit path retries its removal); one queued here never was.
+        registered = was_registered;
         if (allocated) { allocated->close_after_commit = true; ClosePrivate(allocated); }
       } else {
         // The lock is published; a failed private-anchor close is reported.
@@ -568,7 +573,7 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
       // between this reset and the wait below.
       if (!error && !done) ResetEvent(event.value);
       local->registry.Unlock();
-      if (error || done) { if (error) registered = false; break; }
+      if (error || done) { if (error && !commit) registered = false; break; }
     }
     // Wait without touching the registry: until a commit signals the event,
     // at most 250 ms (liveness: an owner that exited without unlocking, the
