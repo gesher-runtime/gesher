@@ -40,6 +40,7 @@
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -1492,8 +1493,10 @@ class Env final : public A64::UserCallbacks {
   // unconditionally (Appdome's loader in Clalit, #683). Each is one host
   // atomic operation; sequentially consistent covers every A/L ordering.
   // The exclusive monitor compares values (Cas above), so a store-exclusive
-  // after one of these fails as after any other thread's store, and a store
-  // is an event for WFE waiters, as a store-exclusive is.
+  // after one of these fails when the value changed, as after any other
+  // thread's plain store (an A-B-A pair, or a write of the value already
+  // there, leaves the reservation intact, which hardware would clear); a
+  // store is an event for WFE waiters, as a store-exclusive is.
   template <typename T>
   static T LseRmw(uint64_t a, uint32_t op, uint64_t operand) {
     T* p = reinterpret_cast<T*>(a);
@@ -1530,6 +1533,15 @@ class Env final : public A64::UserCallbacks {
     return old;
   }
 
+  // An access these instructions make must not cross a 16-byte boundary: Arm
+  // raises an alignment fault for one that does even with FEAT_LSE2 (without
+  // it, for any unaligned one), and Linux delivers SIGBUS BUS_ADRALN. On x86
+  // the host atomic would instead be a split lock, and a misaligned
+  // cmpxchg16b (CASP X) raises #GP, reported as a fault at address ~0.
+  [[noreturn]] static void LseAlignmentFault(uint64_t a) {
+    GuestCrash(kSigBus, 1, "BUS_ADRALN", a, "unaligned atomic access (LSE)");
+  }
+
   bool EmulateLse(uint64_t pc, uint32_t insn, A64::Jit* jit) {
     const uint32_t rs = (insn >> 16) & 0x1fu, rn = (insn >> 5) & 0x1fu, rt = insn & 0x1fu;
     const uint32_t size = insn >> 30;
@@ -1538,12 +1550,16 @@ class Env final : public A64::UserCallbacks {
       if (r != 31) jit->SetRegister(r, value);
     };
     const uint64_t a = rn == 31 ? jit->GetSP() : jit->GetRegister(rn);
+    auto check_alignment = [&](uint64_t bytes) {
+      if ((a & 15u) + bytes > 16) LseAlignmentFault(a);
+    };
     if ((insn & 0x3f200c00u) == 0x38200000u) {
       // LD<op>, ST<op> (Rt = XZR), SWP and LDAPR: size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt.
       const uint32_t o3 = (insn >> 15) & 1u, opc = (insn >> 12) & 7u;
       uint32_t op = opc;
       if (o3 != 0) {
         if (opc == 4 && rs == 31 && ((insn >> 22) & 3u) == 2u) {  // LDAPR (FEAT_LRCPC)
+          check_alignment(uint64_t{1} << size);
           uint64_t value = 0;
           switch (size) {
             case 0: value = __atomic_load_n(reinterpret_cast<uint8_t*>(a), __ATOMIC_ACQUIRE); break;
@@ -1558,6 +1574,7 @@ class Env final : public A64::UserCallbacks {
         if (opc != 0) return false;
         op = 8;  // SWP
       }
+      check_alignment(uint64_t{1} << size);
       uint64_t old = 0;
       switch (size) {
         case 0: old = LseRmw<uint8_t>(a, op, x(rs)); break;
@@ -1568,6 +1585,7 @@ class Env final : public A64::UserCallbacks {
       set(rt, old);
     } else if ((insn & 0x3fa07c00u) == 0x08a07c00u) {
       // CAS: size 001000 1 L 1 Rs o0 11111 Rn Rt; Rs gets the value read.
+      check_alignment(uint64_t{1} << size);
       uint64_t old = 0;
       switch (size) {
         case 0: old = LseCas<uint8_t>(a, x(rs), x(rt)); break;
@@ -1580,7 +1598,9 @@ class Env final : public A64::UserCallbacks {
       // CASP: 0 sz 001000 0 L 1 Rs o0 11111 Rn Rt; even register pairs, the
       // first one at the lower address. An odd register is UNDEFINED here.
       if ((rs & 1u) != 0 || (rt & 1u) != 0) return false;
-      if (((insn >> 30) & 1u) != 0) {
+      const bool pair64 = ((insn >> 30) & 1u) != 0;
+      check_alignment(pair64 ? 16 : 8);
+      if (pair64) {
         using U128 = unsigned __int128;
         U128 old = (static_cast<U128>(x(rs + 1)) << 64) | x(rs);
         const U128 value = (static_cast<U128>(x(rt + 1)) << 64) | x(rt);
@@ -2329,7 +2349,7 @@ void* MakeHostEntry(const void* fn) {
 }
 
 // --- acquire loads on read-only memory ---------------------------------------
-// dynarmic emits a fastmem acquire load (LDAR, LDARB, LDARH, LDAPR*, and the
+// dynarmic emits a fastmem acquire load (LDAR, LDARB, LDARH, and the
 // ordered 128-bit read) as a locked read-modify-write that leaves memory as it
 // was: `lock xadd [m], r` with r zeroed, or `lock cmpxchg16b [m]` with
 // rdx:rax = rcx:rbx = 0 (src/dynarmic/backend/x64/emit_x64_memory.h,
@@ -2339,7 +2359,8 @@ void* MakeHostEntry(const void* fn) {
 // the AArch64 load succeeds. CompleteOrderedLoad finishes such a load in the
 // handler: it reads the value, puts it where the instruction would, and
 // resumes after the instruction. Ordered stores are `xchg`, so the plain read
-// done here keeps the acquire/RCsc ordering the guest asked for.
+// done here keeps the acquire/RCsc ordering the guest asked for. (LDAPR is
+// not decoded by dynarmic; EmulateLse performs it as a plain acquire load.)
 enum class OrderedLoad {
   kNone,        // not one of dynarmic's ordered-load idioms
   kCompleted,   // done; resume after the instruction
@@ -3505,6 +3526,7 @@ void PrintGuestState() {
   const char* name = signo == kSigSegv ? "SIGSEGV"
                      : signo == kSigIll ? "SIGILL"
                      : signo == kSigTrap ? "SIGTRAP"
+                     : signo == kSigBus ? "SIGBUS"
                      : signo == kSigSys ? "SIGSYS"
                                        : "SIGABRT";
   std::fprintf(stderr,

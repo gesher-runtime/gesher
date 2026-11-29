@@ -126,6 +126,7 @@ void GESHER_SYSV ForkChild();
 // Linux signal numbers, for the crash report.
 constexpr int kSigIll = 4;
 constexpr int kSigTrap = 5;
+constexpr int kSigBus = 7;
 constexpr int kSigSegv = 11;
 constexpr int kSigSys = 31;
 
