@@ -529,7 +529,9 @@ public final class SafDocumentsContractTest {
             check(active.changes.poll(200, TimeUnit.MILLISECONDS) == null,
                     "createDocument notified the open cursor more than once");
             retired.requireChange("createDocument");
-            Uri resolverChildren = open.getNotificationUri();
+            // The provider's own child-documents URI: a cursor received across processes
+            // (native files) carries no notification URI of its own.
+            Uri resolverChildren = DocumentsContract.buildChildDocumentsUri(AUTH, selected.getCanonicalPath());
             h.context.resolver.requireNotified(resolverChildren, "createDocument");
             second.close();
             retired.changes.clear();
@@ -615,7 +617,8 @@ public final class SafDocumentsContractTest {
                 // No provider mutation API is used, and the cursor client has only read access.
                 Files.createFile(added);
                 active.requireChange("external creation");
-                h.context.resolver.requireNotified(open.getNotificationUri(), "external creation");
+                h.context.resolver.requireNotified(
+                        DocumentsContract.buildChildDocumentsUri(AUTH, selected.getCanonicalPath()), "external creation");
                 retired.requireChange("external creation");
                 second.close();
                 retired.changes.clear();
