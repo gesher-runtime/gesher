@@ -228,6 +228,11 @@ int UnixSeqpacketAvailable(Socket s, SocketDescription& description, int* bytes)
 // already sent (the peer reads them, then 0, and may still write); SHUT_RDWR
 // also ends the connection's sending side, so the peer's writes fail (EPIPE).
 int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, bool write);
+// Poll's result for a seqpacket end (the description's error mutex held):
+// adjusts native revents `r` (whole records only, no writable while a tail
+// is pending, kSeqpacketPollRdHup for POLLRDHUP, POLLERR until a reset is read).
+inline constexpr short kSeqpacketPollRdHup = 0x4000;  // a bit no WSAPOLLFD event uses
+short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed);
 // A stream pair end's loopback ports (SocketDescription::stream_ports, cached
 // there); false with errno if they cannot be known.
 bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint16_t* peer);

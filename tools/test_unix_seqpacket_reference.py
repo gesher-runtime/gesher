@@ -25,6 +25,7 @@ static int assertions, failures;
 static void check(const char* name, int ok) {
   ++assertions;
   printf("  %-72s %s\n", name, ok ? "ok" : "FAIL");
+  fflush(stdout);
   if (!ok) ++failures;
 }
 static int seqpacket_rights_available(void) { return 1; }
@@ -58,11 +59,14 @@ def main() -> int:
         if args.sanitize:
             command += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         subprocess.run(command, check=True, timeout=120)
-        result = subprocess.run([str(executable)], text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=120)
-        print(result.stdout, end="", flush=True)
+        # Output streams as it is produced, so a hang still shows the last check.
+        try:
+            result = subprocess.run([str(executable)], timeout=120)
+        except subprocess.TimeoutExpired:
+            print("FAIL linux-reference: timed out", flush=True)
+            return 1
         if result.returncode:
-            print("FAIL linux-reference\n" + result.stderr[:12000], flush=True)
+            print("FAIL linux-reference", flush=True)
             return 1
         print("PASS linux-reference", flush=True)
     return 0

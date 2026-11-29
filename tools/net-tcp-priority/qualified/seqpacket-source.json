@@ -10,9 +10,9 @@
   "after_sha256": {
     "compat/posix/src/fd.cc": "2544953d28bc435e15520da607e23a14211edf391575267a3d2952f1502d0c07",
     "compat/posix/src/socket.cc": "ad28f2c223b840142ee241679b1a6789d3c52a63f5e928f39934f4c483c4a8a2",
-    "compat/posix/src/socket_internal.h": "d39350c961218141aeb67006e958134085356ea7e7a3002114a9bceba3862763",
+    "compat/posix/src/socket_internal.h": "7016c05a9f752ecda30f8a2f5341a08122778d8096a372938d441c69accbd438",
     "compat/posix/src/system.cc": "f1e14e0ac5635b2aaa32145f5bc0617413b063a44f766f173b32f55005dbbb52",
-    "compat/posix/src/winsock.cc": "c767f43b810ea0a8ed3f7c78f1f5db2906f6e1002dbc97d786799793afeea655"
+    "compat/posix/src/winsock.cc": "64c55de66c964ba27d06e610cc943c54c8b92487487c60d0228e4d941ddac92c"
   },
-  "patch_sha256": "c509fa86bf326bd2b72bf3798ae855a255eb2e5d6906782838ff6f039e163f43"
+  "patch_sha256": "576c16f0bedded30a2b8e39bd304dd6dbf5cd60f7869bfa08946b5281989f5cc"
 }

@@ -1412,7 +1412,7 @@ constexpr int kSeqpacketDefaultSend = 212992;  // Linux's wmem_default
 // TryRecvRecord: the head record is queued only in part; its rest is in flight.
 constexpr ptrdiff_t kRecordIncomplete = -2;
 // Poll: a private revents bit for POLLRDHUP, translated to kPollRdHup.
-constexpr SHORT kSeqpacketRdHup = 0x4000;
+constexpr SHORT kSeqpacketRdHup = kSeqpacketPollRdHup;
 
 bool ValidRecord(const UnixRecordHeader& header) {
   const size_t size = header.descriptors != 0 ? kRecordRightsHeader : kRecordHeader;
@@ -1770,7 +1770,7 @@ ptrdiff_t SendUnixSeqpacket(Socket s, const Buffer* buffers, size_t count, int f
 // file or a pending error; writable is false while a record's tail waits;
 // POLLRDHUP after the peer's SHUT_WR or close and after this end's SHUT_RD;
 // POLLERR only until the reset has been reported.
-SHORT SeqpacketPollAdjust(Socket s, SocketDescription& description, SHORT r, int events, bool* suppressed) {
+SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r, int events, bool* suppressed) {
   if (description.seqpacket_tail_pending.load()) {
     std::unique_lock<std::mutex> send(description.seqpacket_send_mutex, std::try_to_lock);
     if (send.owns_lock()) FlushTail(static_cast<SOCKET>(s), description);
@@ -1961,6 +1961,10 @@ int UnixSeqpacketAvailable(Socket s, SocketDescription& description, int* bytes)
   }
   *bytes = total > 0x7fffffff ? 0x7fffffff : static_cast<int>(total);
   return 0;
+}
+
+short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed) {
+  return SeqpacketPollAdjustImpl(s, description, r, events, suppressed);
 }
 
 int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, bool write) {
@@ -2441,7 +2445,7 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
     if (r & POLLERR) out |= kPollErr;
     if (r & POLLHUP) out |= kPollHup;
     if (r & POLLNVAL) out |= kPollNval;
-    if ((r & kSeqpacketRdHup) && (entries[i].events & kPollRdHup)) out |= kPollRdHup;
+    if ((r & kSeqpacketPollRdHup) && (entries[i].events & kPollRdHup)) out |= kPollRdHup;
     // At end of stream Linux reports the socket readable (read returns 0);
     // WSAPoll may report only POLLHUP.
     if ((out & kPollHup) != 0 && (entries[i].events & kPollIn) != 0) out |= kPollIn;

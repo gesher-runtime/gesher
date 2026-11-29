@@ -717,11 +717,14 @@ static void seqpacket_contention(void) {
         !seqpacket_matches(data + 8, 292, (uint32_t)data[0] * 1000u + seq)) whole = 0;
     else ++next[data[0]];
   }
+  // On a failure the writers may be blocked on a full pair: closing the
+  // reading end fails their sends (EPIPE) so they can be joined.
+  if (!whole) close(sv[1]);
   for (int i = 0; i < 4; ++i) pthread_join(threads[i], NULL);
   check("800 records arrive whole, each writer's in order", whole &&
                                                              writers[0].ok && writers[1].ok && writers[2].ok && writers[3].ok);
   close(sv[0]);
-  close(sv[1]);
+  if (whole) close(sv[1]);
 }
 
 #ifdef SEQPACKET_FORK
@@ -739,6 +742,7 @@ static void seqpacket_two_processes(void) {
              recv(sv[1], buf, sizeof(buf), 0) == 0;
     _exit(ok ? 0 : 1);
   }
+  close(sv[1]);  // the child's end lives only in the child now
   char buf[64];
   check("the parent pings the child", send(sv[0], "ping", 4, 0) == 4);
   check("and reads its answer", recv(sv[0], buf, sizeof(buf), 0) == 4 && memcmp(buf, "pong", 4) == 0);
@@ -748,7 +752,6 @@ static void seqpacket_two_processes(void) {
                                                    WEXITSTATUS(status) == 0);
   check("the child's exit is the parent's end of file", recv(sv[0], buf, sizeof(buf), 0) == 0);
   close(sv[0]);
-  close(sv[1]);
 }
 #endif
 

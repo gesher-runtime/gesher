@@ -731,7 +731,7 @@ NETLINK_RECEIPT_SHA256='585c1908cd44fb873cf65f24f70c8b78f68ae15e170aae3134e7e4ae
 # source identity only; tests/native/unix_seqpacket_test.c runs the behaviour.
 SEQPACKET_PATCH='tools/net-tcp-priority/qualified/seqpacket-source.patch'
 SEQPACKET_RECEIPT='tools/net-tcp-priority/qualified/seqpacket-source.json'
-SEQPACKET_RECEIPT_SHA256='cb04f33b02f1145e060ee9cf23b5d5dab3085153191c4892a83f2f51a111136b'
+SEQPACKET_RECEIPT_SHA256='8fcf136638e8b98ad23845ae0ef47e74052557841b55fd42a3cbdd1ecfd0f199'
 
 def preceding_seqpacket_sources():
  raw=(ROOT/SEQPACKET_RECEIPT).read_bytes()

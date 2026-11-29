@@ -149,7 +149,7 @@ index 21249efe7..00b5f854a 100644
 +    d.unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
 +    d.unix_seqpacket_pair.store(seqpacket);
 diff --git a/compat/posix/src/socket_internal.h b/compat/posix/src/socket_internal.h
-index b8b760f2e..172fd1907 100644
+index b8b760f2e..576f7067a 100644
 --- a/compat/posix/src/socket_internal.h
 +++ b/compat/posix/src/socket_internal.h
 @@ -71,0 +72 @@ inline constexpr int kPollNval = 32;
@@ -177,7 +177,7 @@ index b8b760f2e..172fd1907 100644
 +  std::atomic<int> seqpacket_rcvbuf{212992};
 +  // A record is read (peeked header, then whole) and written as one unit.
 +  std::mutex seqpacket_send_mutex, seqpacket_recv_mutex;
-@@ -196,0 +220,11 @@ int UnixDatagramPayload(int available);
+@@ -196,0 +220,16 @@ int UnixDatagramPayload(int available);
 +// AF_UNIX SOCK_SEQPACKET pairs (N44, SocketDescription::unix_seqpacket_pair).
 +// Configures a new loopback TCP socket of a pair before it connects: native
 +// buffers that hold a whole record; nonblocking is set by the caller.
@@ -189,6 +189,11 @@ index b8b760f2e..172fd1907 100644
 +// already sent (the peer reads them, then 0, and may still write); SHUT_RDWR
 +// also ends the connection's sending side, so the peer's writes fail (EPIPE).
 +int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, bool write);
++// Poll's result for a seqpacket end (the description's error mutex held):
++// adjusts native revents `r` (whole records only, no writable while a tail
++// is pending, kSeqpacketPollRdHup for POLLRDHUP, POLLERR until a reset is read).
++inline constexpr short kSeqpacketPollRdHup = 0x4000;  // a bit no WSAPOLLFD event uses
++short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed);
 diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
 index 98cee968a..2e2ef7eb1 100644
 --- a/compat/posix/src/system.cc
@@ -198,7 +203,7 @@ index 98cee968a..2e2ef7eb1 100644
 +      if (state.description->unix_seqpacket_pair.load())
 +        return gesher::ws::UnixSeqpacketAvailable(state.socket, *state.description, argp) != 0 ? -1 : 0;
 diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
-index 68f27ff23..019a80d10 100644
+index 68f27ff23..e71f483ec 100644
 --- a/compat/posix/src/winsock.cc
 +++ b/compat/posix/src/winsock.cc
 @@ -451,0 +452,4 @@ int BindInterface(Socket s, uint32_t ifindex) {
@@ -244,7 +249,7 @@ index 68f27ff23..019a80d10 100644
 +// TryRecvRecord: the head record is queued only in part; its rest is in flight.
 +constexpr ptrdiff_t kRecordIncomplete = -2;
 +// Poll: a private revents bit for POLLRDHUP, translated to kPollRdHup.
-+constexpr SHORT kSeqpacketRdHup = 0x4000;
++constexpr SHORT kSeqpacketRdHup = kSeqpacketPollRdHup;
 +
 +bool ValidRecord(const UnixRecordHeader& header) {
 +  const size_t size = header.descriptors != 0 ? kRecordRightsHeader : kRecordHeader;
@@ -602,7 +607,7 @@ index 68f27ff23..019a80d10 100644
 +// file or a pending error; writable is false while a record's tail waits;
 +// POLLRDHUP after the peer's SHUT_WR or close and after this end's SHUT_RD;
 +// POLLERR only until the reset has been reported.
-+SHORT SeqpacketPollAdjust(Socket s, SocketDescription& description, SHORT r, int events, bool* suppressed) {
++SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r, int events, bool* suppressed) {
 +  if (description.seqpacket_tail_pending.load()) {
 +    std::unique_lock<std::mutex> send(description.seqpacket_send_mutex, std::try_to_lock);
 +    if (send.owns_lock()) FlushTail(static_cast<SOCKET>(s), description);
@@ -667,7 +672,7 @@ index 68f27ff23..019a80d10 100644
 +    return RecvUnixSeqpacket(s, buffers, count, flags, description, dont_wait, result_flags,
 +                             credentials, rights);
 +  }
-@@ -1463,0 +1925,92 @@ int UnixDatagramPayload(int available) {
+@@ -1463,0 +1925,96 @@ int UnixDatagramPayload(int available) {
 +int ConfigureUnixSeqpacket(Socket s) {
 +  const int receive = kSeqpacketNativeReceive, send = kSeqpacketDefaultSend;
 +  if (Api().setsockopt(static_cast<SOCKET>(s), SOL_SOCKET, SO_RCVBUF,
@@ -707,6 +712,10 @@ index 68f27ff23..019a80d10 100644
 +  }
 +  *bytes = total > 0x7fffffff ? 0x7fffffff : static_cast<int>(total);
 +  return 0;
++}
++
++short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed) {
++  return SeqpacketPollAdjustImpl(s, description, r, events, suppressed);
 +}
 +
 +int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, bool write) {
@@ -760,8 +769,8 @@ index 68f27ff23..019a80d10 100644
 +  return 0;
 +}
 +
-@@ -1848,0 +2402,2 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
+@@ -1848,0 +2406,2 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
 +      else if (description.unix_seqpacket_pair.load())
 +        r = SeqpacketPollAdjust(entries[i].socket, description, r, entries[i].events, &suppressed_datagram_read);
-@@ -1888,0 +2444 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
-+    if ((r & kSeqpacketRdHup) && (entries[i].events & kPollRdHup)) out |= kPollRdHup;
+@@ -1888,0 +2448 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
++    if ((r & kSeqpacketPollRdHup) && (entries[i].events & kPollRdHup)) out |= kPollRdHup;
