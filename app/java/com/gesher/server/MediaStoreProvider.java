@@ -175,7 +175,7 @@ final class MediaStoreProvider extends ContentProvider {
             // app uid here), so name the provider's real identity, as CallLogProvider does:
             // otherwise every path-permission check of an app caller is refused.
             @Override public android.content.AttributionSource getAttributionSource() {
-                return ContentProviders.SYSTEM_DATA_SOURCE;
+                return ContentProviders.systemDataSource();
             }
             @Override public int checkUriPermission(Uri uri, int pid, int uid, int modes) {
                 return mGrants.check(uri, pid, uid, modes, 0);
