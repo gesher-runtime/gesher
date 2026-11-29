@@ -662,6 +662,9 @@ public final class PendingIntentContractTest {
                 return null;
             });
             invoke(h.atm, "setProcessStarter", new Class<?>[]{starter}, proxy);
+            // A started activity prepares its URI grants; the harness omits them otherwise.
+            set(get(h.am, "mProviders"), "mUriGrants", make(type("UriGrants"),
+                    new Class<?>[]{type("PackageManagerService"), type("ActivityTaskManagerService")}, h.pm, h.atm));
             String url = "https://links.example/account?id=7";
             Intent link = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
             try {
