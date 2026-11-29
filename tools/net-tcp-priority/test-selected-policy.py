@@ -10,8 +10,12 @@ ROOT=Path(__file__).resolve().parents[2]
 # main. A transition grants no runtime or supplier authorization.
 # - #695 opens libraries stored in an APK ("base.apk!/<entry>") from dlopen.
 # - #683 maps only the main thread's Linux TID to the process ID.
+# - #692 counts and lists this process's threads without a system-wide snapshot.
+# - #691 presents arm64-v8a ABI properties to arm64-only app processes.
 SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source','151e46faad01a5397e8cf5c6295855898cb0bb2f1cd5cd4b3f28dd3ddd69b054'),
+ ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
+ ('tools/net-tcp-priority/qualified/arm64-abi-source','e0fb001fbc6287003ceb6c007e10f02bb16abebab537e702682f98fc9e44f92c'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
 )
 # Loading this module again (sibling policies import it) must not stack readers.
@@ -1158,14 +1162,14 @@ def mapped_path_negative_controls():
 # ADR 0098 (the ART symbol layer, issue #695) shows every MAP_PRIVATE file view
 # as "p" in /proc/<pid>/maps, as Linux does: procfs.cc asks mman.cc's registry
 # through one new declaration in internal.h. Reading these sources reverses
-# only these exact additions, before #683's gettid transition, #649's
+# only these exact additions, before #692's procfs transition, #683's gettid transition, #649's
 # mapped-path transition, the memfd lease transition and every
 # OFD digest run on the result; any other byte change still fails there. The
 # OFD qualification and its digest are unchanged. Source identity only: this
 # grants no runtime or supplier authorization.
-PRIVATE_MAPS_BASE='9fc7c64222ddeb780f71cd983b4350f49e373845'
+PRIVATE_MAPS_BASE='a514035aa68cf563b83af90e5ab3ba13748d213a'
 PRIVATE_MAPS_SHA256={
- 'compat/posix/src/procfs.cc':'2f9a5095d9074bcb886cc2eed7757d23fa22d12f27cd99983d5a67fa273a848b',
+ 'compat/posix/src/procfs.cc':'93396df043ade003b6b1d8d2fbca2d4a7d331e4f39ea50c20adabd54fe04cc30',
  'compat/posix/src/mman.cc':'8eb839c20c5efa5a7f162e2f600609461b45ea608a33808b60746b2d775deded',
  'compat/posix/src/internal.h':'b9c424d7ac1883da88eef905310908cceeec43be6776cd8025bfc109d7f23288',
 }
@@ -1667,6 +1671,8 @@ def transition_negative_controls():
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/procfs-perf-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/arm64-abi-source.patch',b'@@',b'@x'),
   (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
   # The media P0 transition admits its exact reviewed delta only: a changed
