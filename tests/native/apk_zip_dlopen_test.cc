@@ -361,7 +361,8 @@ int main(int argc, char** argv) {
   auto guest_dlopen_flags =
       reinterpret_cast<void* (SYSV*)(const char*, int)>(dlsym(handle, "apk_zip_dlopen_flags"));
   auto guest_dlopen_ext =
-      reinterpret_cast<void* (SYSV*)(const char*, uint64_t)>(dlsym(handle, "apk_zip_dlopen_ext"));
+      reinterpret_cast<void* (SYSV*)(const char*, int, uint64_t)>(
+          dlsym(handle, "apk_zip_dlopen_ext"));
   Check("the guest dlopen(flags)/android_dlopen_ext exports exist",
         guest_dlopen_flags != nullptr && guest_dlopen_ext != nullptr && guest_dlerror != nullptr);
   if (guest_dlopen_flags != nullptr && guest_dlopen_ext != nullptr && guest_dlerror != nullptr) {
@@ -377,13 +378,17 @@ int main(int argc, char** argv) {
     std::string got = guest_error();
     Check("the bionic shim's dlopen(RTLD_NOLOAD) of one not loaded fails with bionic's text",
           g == nullptr && got == NotLoaded(unloaded), got);
-    g = guest_dlopen_ext(path.c_str(), kDlextForceLoad);
+    g = guest_dlopen_ext(path.c_str(), kBionicRtldNow, kDlextForceLoad);
     got = guest_error();
     Check("android_dlopen_ext(FORCE_LOAD) of the loaded APK library fails, not returning it",
           g == nullptr &&
               got == "dlopen failed: android_dlopen_ext: extended flags 0x40 are not supported",
           got);
-    g = guest_dlopen_ext(unloaded.c_str(), kDlextForceLoad);
+    g = guest_dlopen_ext(path.c_str(), kBionicRtldNow | kBionicRtldNoload, kDlextForceLoad);
+    got = guest_error();
+    Check("android_dlopen_ext(FORCE_LOAD, RTLD_NOLOAD) of the loaded library fails as on bionic",
+          g == nullptr && got == NotLoaded(path), got);
+    g = guest_dlopen_ext(unloaded.c_str(), kBionicRtldNow, kDlextForceLoad);
     got = g == nullptr ? guest_error() : std::string();
     Check("android_dlopen_ext(FORCE_LOAD) of one not loaded loads it",
           g != nullptr && g != handle && guest_dlopen_flags(unloaded.c_str(), kBionicRtldNow) == g,

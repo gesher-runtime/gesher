@@ -100,9 +100,11 @@ Library* LoadFromMemory(const char* name, const void* data, size_t size, std::st
 // (matched by that string, not by the file's device and inode as bionic
 // does); a library of the same base name loaded from elsewhere is a
 // different one, in both directions (Load() never returns an object loaded
-// by this).
+// by this). `was_loaded`, when given, tells whether the object returned was
+// already loaded (decided under the same lock as the load).
 Library* LoadFileRange(const char* path, int fd, uint64_t offset, uint64_t size,
-                       std::string* error, const LoadOptions& options = {});
+                       std::string* error, const LoadOptions& options = {},
+                       bool* was_loaded = nullptr);
 // The object LoadFileRange loaded as `path`, or nullptr (RTLD_NOLOAD,
 // ANDROID_DLEXT_FORCE_LOAD).
 Library* FindFileRange(const char* path);

@@ -23,10 +23,10 @@ const char* apk_zip_dlerror(void) { return dlerror(); }
 
 void* apk_zip_dlopen_flags(const char* path, int flags) { return dlopen(path, flags); }
 
-void* apk_zip_dlopen_ext(const char* path, uint64_t ext_flags) {
+void* apk_zip_dlopen_ext(const char* path, int flags, uint64_t ext_flags) {
   android_dlextinfo info = {0};
   info.flags = ext_flags;
-  return android_dlopen_ext(path, RTLD_NOW, &info);
+  return android_dlopen_ext(path, flags, &info);
 }
 
 const char* apk_zip_dladdr_name(void) {

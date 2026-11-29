@@ -55,6 +55,7 @@ enum class ZipLibraryMode {
   kLoad,       // dlopen
   kNoLoad,     // RTLD_NOLOAD: only a library already loaded
   kForceLoad,  // ANDROID_DLEXT_FORCE_LOAD: a second copy is asked for
+  kForceNoLoad,  // both: as bionic, a loaded library is not looked for either
 };
 enum class ZipLibraryResult {
   kNotHandled,    // no "!/", or no usable entry and `path` is itself a regular
@@ -62,7 +63,8 @@ enum class ZipLibraryResult {
   kLoaded,        // *library is the object
   kFailed,        // *error is set, without the "dlopen failed: " prefix: for a
                   // path that names no usable entry, bionic's `library "<path>"
-                  // not found`; with kNoLoad and nothing loaded, bionic's
+                  // not found`; with kNoLoad and nothing loaded (kForceNoLoad:
+                  // always), bionic's
                   // `library "<path>" wasn't loaded and RTLD_NOLOAD prevented it`
   kAlreadyLoaded, // kForceLoad and the library is loaded (*library): this
                   // loader cannot load a second copy

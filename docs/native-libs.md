@@ -548,7 +548,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     usable entry); for other ELF paths `RTLD_NOLOAD` is still not honoured.
     `android_dlopen_ext` with `ANDROID_DLEXT_FORCE_LOAD` of one already
     loaded fails with `android_dlopen_ext: extended flags 0x40 are not
-    supported`, as for any path (this loader cannot load a second copy);
+    supported`, as for any path (this loader cannot load a second copy),
+    and with `RTLD_NOLOAD` too it fails with the `RTLD_NOLOAD` text, as
+    bionic, which then does not look for a loaded library;
   - the stand-in libart.so of ART-hooking packers (`LoadArtShimFor`, ADR
     0086) is not provided for a library stored in an APK: it is chosen by
     reading the library's file, which such a path does not name.

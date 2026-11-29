@@ -2274,10 +2274,15 @@ Library* FindFileRange(const char* path) {
 }
 
 Library* LoadFileRange(const char* path, int fd, uint64_t offset, uint64_t size,
-                       std::string* error, const LoadOptions& options) {
+                       std::string* error, const LoadOptions& options, bool* was_loaded) {
   std::lock_guard<LoaderMutex> operation(g_mutex);
-  // Already loaded from this path: the same object.
-  if (Library* existing = FindFileRange(path)) return existing;
+  // Already loaded from this path: the same object (checked and loaded under
+  // one hold of the loader's lock).
+  if (was_loaded != nullptr) *was_loaded = false;
+  if (Library* existing = FindFileRange(path)) {
+    if (was_loaded != nullptr) *was_loaded = true;
+    return existing;
+  }
   if (offset % kPageSize != 0 || size == 0) {
     Fail(error, std::string(path) + ": not a page-aligned range of its file");
     return nullptr;

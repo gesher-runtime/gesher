@@ -1206,10 +1206,11 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
   if (IsZipLibraryPath(filename)) {
     gesher::elf::LoadOptions zip_options = options;
     zip_options.search_paths = LibraryDirectories();
-    const ZipLibraryMode mode =
-        (flags & kRtldNoload) != 0 ? ZipLibraryMode::kNoLoad
-        : ext != nullptr && (ext->flags & kDlextForceLoad) != 0 ? ZipLibraryMode::kForceLoad
-                                                                : ZipLibraryMode::kLoad;
+    const bool force = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
+    ZipLibraryMode mode = force ? ZipLibraryMode::kForceLoad : ZipLibraryMode::kLoad;
+    if ((flags & kRtldNoload) != 0) {
+      mode = force ? ZipLibraryMode::kForceNoLoad : ZipLibraryMode::kNoLoad;
+    }
     gesher::elf::Library* lib = nullptr;
     std::string error;
     switch (LoadZipLibrary(filename, zip_options, mode, &lib, &error)) {
