@@ -136,11 +136,13 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     private final AtomicFile mFile;
     private final Object mLock = new Object();
     /** Host callbacks, broadcasts and saves, in order, outside {@link #mLock}. */
-    private final ExecutorService mDispatch = Executors.newSingleThreadExecutor(task -> {
-        Thread t = new Thread(task, "appwidget");
-        t.setDaemon(true);
-        return t;
-    });
+    private final java.util.concurrent.ThreadPoolExecutor mDispatch =
+            new java.util.concurrent.ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.LinkedBlockingQueue<>(), task -> {
+                        Thread t = new Thread(task, "appwidget");
+                        t.setDaemon(true);
+                        return t;
+                    });
 
     private final Map<ComponentName, Provider> mProviders = new LinkedHashMap<>();
     private final List<Host> mHosts = new ArrayList<>();
@@ -320,11 +322,17 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
 
     /** Waits until every queued host callback, broadcast and save has run (tests). */
     void flush() {
+        // Dispatched work may queue more (an ended configuration sends its UPDATE): wait
+        // until a pass finds nothing queued behind it.
         try {
-            mDispatch.submit(() -> { }).get(30, TimeUnit.SECONDS);
+            for (int pass = 0; pass < 100; pass++) {
+                mDispatch.submit(() -> { }).get(30, TimeUnit.SECONDS);
+                if (mDispatch.getQueue().isEmpty()) return;
+            }
         } catch (Exception e) {
             throw new IllegalStateException("appwidget dispatch did not finish", e);
         }
+        throw new IllegalStateException("appwidget dispatch keeps queuing work");
     }
 
     // --- identity ----------------------------------------------------------------------------
