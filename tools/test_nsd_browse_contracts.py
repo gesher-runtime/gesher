@@ -46,7 +46,7 @@ def main():
             subprocess.run([str(args.java_home / 'bin/java'), '-XX:-UsePerfData',
                             '-XX:+UnlockDiagnosticVMOptions', '-XX:-BytecodeVerificationRemote',
                             '-cp', str(work) + os.pathsep + cp, 'gesher.services.' + name,
-                            str(library)], check=True, timeout=60)
+                            str(library)], check=True, timeout=300)  # the resolver fixture waits through real TTL and back-off timing
 
 
 if __name__ == '__main__':
