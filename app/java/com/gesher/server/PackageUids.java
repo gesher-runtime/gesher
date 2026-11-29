@@ -139,6 +139,11 @@ public final class PackageUids {
                 catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
+                } catch (java.util.concurrent.ExecutionException e) {
+                    // An Error (OutOfMemoryError) stops the boot as the sequential
+                    // check would; other failures are re-checked deterministically
+                    // by the admission loop below.
+                    if (e.getCause() instanceof Error) throw (Error) e.getCause();
                 } catch (Exception ignored) {
                     // Sequential admission loop below re-checks and throws deterministically.
                 }
