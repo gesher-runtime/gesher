@@ -474,6 +474,9 @@ public final class ActivityFinishFixture {
         uriGrants.setAccessible(true);
         UriGrants grants = (UriGrants) uriGrants.invoke(h.atm);
         Object receiver = h.record(recipient, null, "Receiver", 81, "receiver", "STOPPED", null, null, -1);
+        // Keeps the caller's process attached between rounds: a process with no activity
+        // left is told to exit and could no longer finish one.
+        h.record("Parent", 80, "anchor", "STOPPED");
         ActivityTaskManagerService atm = (ActivityTaskManagerService) h.atm;
         Intent parent = new Intent().setClassName(OWNER, OWNER + ".Parent").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         int rounds = 150;
