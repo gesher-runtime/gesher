@@ -330,10 +330,12 @@ public final class AccountChooserTest {
                 "Refused forwarded chooser took the trampoline's result route");
         ((List<Object>)get(tasks,"mActivities")).remove(refused);
         ((List<Object>)get(tasks,"mActivities")).remove(trampoline);
+        // The forwarded-chooser checks above delivered their own results: count from here.
+        int resultsBefore=results.size();
         AtomicInteger continuation=new AtomicInteger(); set(source,"accountCompletion",(Runnable)continuation::incrementAndGet);
         method(atm,"accountActivityFinished",recordType).invoke(null,source);
         method(atm,"accountActivityFinished",recordType).invoke(null,source);
-        require(continuation.get()==1 && results.size()==1,"Authenticator continuation replayed or leaked activity result data");
+        require(continuation.get()==1 && results.size()==resultsBefore,"Authenticator continuation replayed or leaked activity result data");
         System.out.println("AccountChooserTest all passed: "+checks+" synthetic policy, explicit-choice and authenticated-route checks");
     }
 }
