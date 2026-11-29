@@ -501,6 +501,46 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   (`app/java/com/gesher/app/NativeLibs.java`), which the app's class loader
   searches for `System.loadLibrary`.
 
+- **Libraries stored in an APK** (`compat/bionic/zip_library.cc`, issue
+  #695). bionic's linker opens a path with `!/` as a zip file and an entry
+  in it (`linker.cpp` `open_library_in_zipfile`): LSPatch's patched APKs call
+  `System.load("<data>/app/<pkg>-1/base.apk!/assets/lspatch/so/x86_64/liblspatch.so")`,
+  and an app that keeps `extractNativeLibs="false"` has such paths in its
+  library search path on a device. gesher-base's `dlopen` (what
+  `System.load` reaches) hands such a path to the JNI bridge, and the bionic
+  shim's `dlopen`/`android_dlopen_ext` (an app library's own) handle it the
+  same way, with bionic's rules:
+  - the path is normalized as bionic's `normalize_path` does (`//`, `/./`,
+    `<dir>/..`; it must be absolute: `/...`, or on Windows `D:/...`); the
+    zip is the part before the first `!/`, the entry what follows it;
+  - a normalized path of 512 bytes or more, a zip that is missing or not a
+    zip, a missing entry, a compressed (not `STORED`) entry, or one whose
+    data does not start at a multiple of 4096 in the file (`zipalign -p`
+    aligns them) is not loaded: then the path is opened as a file, and when
+    there is none the error is bionic's `dlopen failed: library "<path>"
+    not found`, with the path as given;
+  - the library is mapped from the zip itself (`gesher::elf::LoadFileRange`):
+    each segment is a private view of the APK at the entry's offset plus the
+    segment's (copied only where a segment cannot be a view, as for any
+    file), within the entry's bytes;
+  - it is named, and `dladdr`/`dl_iterate_phdr` report it, as the zip's
+    realpath + `!/` + the entry; a second load of that path returns the same
+    handle, and an APK path never returns a library of the same base name
+    loaded from a directory. The other way round, `gesher::elf::Load` (the
+    JNI bridge's, `System.load` of a file) never returns the APK's library
+    for its base name or soname; the bionic shim's `dlopen` of a path still
+    returns any loaded library whose soname or base name matches first, as it
+    does for every path (this loader's one-object-per-name rule). Without a
+    `DT_SONAME` no bare name finds it (bionic gives API 23+ apps' libraries
+    none);
+  - its `DT_NEEDED` libraries are looked up in the app's library
+    directories (its extracted `lib/<abi>`, as bionic's namespace search
+    path has it), never in the zip, whose "directory" is never noted as a
+    library directory.
+  Gesher still extracts `lib/<abi>/*.so` at install, so `System.loadLibrary`
+  keeps finding them there. `tests/native/apk_zip_dlopen_test.cc` checks
+  these rules on APKs it writes around `apk_zip_lib.so`.
+
 ## Steps and status
 
 1. **Loader on a self-contained object.** `tests/native/trivial.c` is built by

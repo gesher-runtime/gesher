@@ -87,6 +87,19 @@ Library* Load(const char* path, std::string* error, const LoadOptions& options =
 Library* LoadFromMemory(const char* name, const void* data, size_t size, std::string* error,
                         const LoadOptions& options = {});
 
+// Loads the ELF object stored as the `size` bytes at `offset` of the file at
+// `file_path`: a library stored uncompressed in an APK, which bionic's linker
+// opens from a "base.apk!/lib/x86_64/libfoo.so" path (docs/native-libs.md).
+// `offset` must be page aligned (4096); segments are mapped from the file
+// there, as from a file of their own, and must lie within the range. The
+// object is named by `path` (bionic: the APK's realpath + "!/" + the entry),
+// which dladdr and dl_iterate_phdr report and which is its soname unless it
+// has a DT_SONAME. A second load of the same `path` returns the same object;
+// a library of the same base name loaded from elsewhere is a different one,
+// in both directions (Load() never returns an object loaded by this).
+Library* LoadFileRange(const char* path, const char* file_path, uint64_t offset, uint64_t size,
+                       std::string* error, const LoadOptions& options = {});
+
 // The address of exported symbol `name` in `library` (and its dependencies),
 // or nullptr. STT_GNU_IFUNC symbols are resolved to their target.
 void* Lookup(Library* library, const char* name);

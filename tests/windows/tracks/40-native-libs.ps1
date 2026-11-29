@@ -32,6 +32,19 @@ Check 'dlopen: Android linker errors for app paths, Windows errors for Windows D
   'dlopen-errors: PASS a PE image that fails keeps the Windows error',
   ' assertions, 0 failures')
 
+# A library stored in an APK, opened by a "base.apk!/<entry>" path as bionic's
+# linker opens it (issue #695: LSPatch's System.load of
+# base.apk!/assets/lspatch/so/x86_64/liblspatch.so), through gesher-base's and
+# the bionic shim's dlopen; a missing, compressed or misaligned entry is
+# bionic's "library ... not found".
+Check 'dlopen: a library stored in an APK opens from base.apk!/<entry> as on bionic' {
+  & "$Dir/apk_zip_dlopen_test.exe" (NoDrive "$Dir/apk_zip_lib.so")
+} @('apk-zip: PASS its constructor ran and its exports work',
+  'apk-zip: PASS dladdr names it <apk realpath>!/<entry>',
+  'apk-zip: PASS a DEFLATED entry is "library ... not found"',
+  'apk-zip: PASS the bionic shim''s dlopen of the same path returns the same handle',
+  'apk_zip_dlopen_test all passed')
+
 # Public loading/lookup/iteration on real ELF dependency graphs. The second
 # executable changes only the test copy's protection primitive for one failure.
 foreach ($transactionExe in 'elf_load_transaction_test.exe', 'elf_load_transaction_failure_test.exe') {

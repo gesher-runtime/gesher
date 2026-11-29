@@ -8,6 +8,11 @@
 #include <string>
 #include <vector>
 
+namespace gesher::elf {
+struct Library;
+struct LoadOptions;
+}  // namespace gesher::elf
+
 namespace gesher::bionic {
 
 // Registered before every other part of the shim (shim.cc's Table()), so a
@@ -34,6 +39,24 @@ const char* PlatformLibraryName(const void* handle);
 // namespace's search path does on Android. Most recent first.
 void NoteLibraryDirectory(const std::string& dir);
 std::vector<std::string> LibraryDirectories();
+
+// --- libraries stored in an APK (zip_library.cc) --------------------------------
+// A path with "!/" may name a library inside a zip ("base.apk!/lib/x86_64/
+// libfoo.so"), as bionic's linker reads such paths (open_library_in_zipfile).
+bool IsZipLibraryPath(const char* path);
+// Loads such a library: the zip is the file before the first "!/", the entry
+// what follows it; the normalized path must be shorter than 512 bytes and the
+// entry stored (not compressed) at a 4096-aligned offset. The library is then
+// mapped from the zip (gesher::elf::LoadFileRange), named by the zip's
+// realpath + "!/" + the entry, with `options` (its DT_NEEDED are looked up
+// along options.search_paths: the app's library directories, never the zip).
+// Returns true when handled: *library is the object, or nullptr with *error
+// set (without the "dlopen failed: " prefix), `library "<path>" not found`
+// for every path that names no usable entry, as bionic says. False (nothing
+// done) when `path` has no "!/" or, naming no usable entry, is itself a
+// regular file, which the caller loads as any other.
+bool LoadZipLibrary(const char* path, const gesher::elf::LoadOptions& options,
+                    gesher::elf::Library** library, std::string* error);
 
 // --- system properties --------------------------------------------------------
 // Where __system_property_* read and write. dalvikvm's runtime has the

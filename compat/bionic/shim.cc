@@ -1187,6 +1187,26 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext) {
     }
   }
   if (filename == nullptr) return reinterpret_cast<void*>(-2);  // the "main program"
+  gesher::elf::LoadOptions options;
+  if (ext != nullptr && (ext->flags & (kDlextReservedAddress | kDlextReservedAddressHint)) != 0) {
+    options.use_reserved = true;
+    options.reserved_addr = ext->reserved_addr;
+    options.reserved_size = ext->reserved_size;
+    // RESERVED_ADDRESS wins when both are set, as in bionic.
+    options.reserved_hint = (ext->flags & kDlextReservedAddress) == 0;
+  }
+  // "base.apk!/lib/x86_64/libfoo.so": a library stored in the APK, as bionic
+  // opens it (zip_library.cc), known by that path, not by its base name. Its
+  // DT_NEEDED are looked up in the app's library directories.
+  if (IsZipLibraryPath(filename)) {
+    gesher::elf::LoadOptions zip_options = options;
+    zip_options.search_paths = LibraryDirectories();
+    gesher::elf::Library* lib = nullptr;
+    std::string error;
+    if (LoadZipLibrary(filename, zip_options, &lib, &error)) {
+      return lib != nullptr ? lib : DlOpenFail(error);
+    }
+  }
   const char* slash = std::strrchr(filename, '/');
   const char* base = slash ? slash + 1 : filename;
   // FORCE_LOAD only skips bionic's match of an already-loaded library by its
@@ -1222,14 +1242,6 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext) {
       t_has_dlerror = true;
       return nullptr;
     }
-  }
-  gesher::elf::LoadOptions options;
-  if (ext != nullptr && (ext->flags & (kDlextReservedAddress | kDlextReservedAddressHint)) != 0) {
-    options.use_reserved = true;
-    options.reserved_addr = ext->reserved_addr;
-    options.reserved_size = ext->reserved_size;
-    // RESERVED_ADDRESS wins when both are set, as in bionic.
-    options.reserved_hint = (ext->flags & kDlextReservedAddress) == 0;
   }
   std::string dir = DirOf(path);
   if (!dir.empty()) options.search_paths.push_back(dir);
