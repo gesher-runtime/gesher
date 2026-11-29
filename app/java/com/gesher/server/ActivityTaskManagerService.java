@@ -1042,39 +1042,26 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             }
             process = source.app; code = mPm.get(callingPackage);
             if (code == null) throw new SecurityException("Unknown chooser package");
+            // Every check that can refuse the start comes before a forwarded result's
+            // route is taken from the trampoline: a refused start leaves it in place.
+            if (mAccounts == null) return ActivityManager.START_INTENT_NOT_RESOLVED;
+            reservationKey = token;
+            if (mAccountChoosers.containsKey(reservationKey) || mAccountChoosers.size() >= 16) {
+                throw new IllegalStateException("Account chooser already pending");
+            }
             if (forwarded) {
-                ActivityRecord target = source.resultTo;
-                recipient = target != null && !isActivityRetired(target) ? target : null;
-                targetWho = source.resultWho;
-                targetCode = source.requestCode;
-                source.resultTo = null;
-                if (recipient != null) {
-                    recipient.pendingResults.removeIf(result -> {
-                        if (!(result instanceof PendingActivityResult pending) || pending.source != source
-                                || result.mRequestCode != source.requestCode
-                                || !Objects.equals(result.mResultWho, source.resultWho)) return false;
-                        recipient.callerState.remove(result.mCallerToken);
-                        return true;
-                    });
-                    recipientProcess = recipient.app;
-                    recipientCode = mPm.get(recipient.info.packageName);
-                    reservationKey = recipient.token;
-                } else {
-                    recipientProcess = null;
-                    recipientCode = null;
-                    reservationKey = token;
-                }
+                ActivityResultRoute route = takeForwardResultLocked(source);
+                recipient = route.recipient;
+                targetWho = route.who;
+                targetCode = route.requestCode;
+                recipientProcess = recipient != null ? recipient.app : null;
+                recipientCode = recipient != null ? mPm.get(recipient.info.packageName) : null;
             } else {
                 recipient = source;
                 recipientProcess = process;
                 recipientCode = code;
                 targetWho = resultWho;
                 targetCode = requestCode;
-                reservationKey = token;
-            }
-            if (mAccounts == null) return ActivityManager.START_INTENT_NOT_RESOLVED;
-            if (mAccountChoosers.containsKey(reservationKey) || mAccountChoosers.size() >= 16) {
-                throw new IllegalStateException("Account chooser already pending");
             }
             mAccountChoosers.put(reservationKey, reservation);
             updateIdle();
@@ -1082,8 +1069,14 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         AccountChooser.Lifetime lifetime = new AccountChooser.Lifetime() {
             private boolean valid() {
                 if (mAccountChoosers.get(reservationKey) != reservation) return false;
+                if (forwarded && recipient == null) {
+                    // No activity waits for the result (AOSP shows the chooser all the
+                    // same): the choice still grants the starting package the account.
+                    return !process.exiting && mProcesses.contains(process)
+                            && mPm.get(callingPackage) == code;
+                }
                 if (forwarded) {
-                    return recipient != null && recipient.app == recipientProcess
+                    return recipient.app == recipientProcess
                             && recipientProcess != null && !recipientProcess.exiting
                             && mProcesses.contains(recipientProcess)
                             && !recipient.finishing && recipient.state != State.DESTROYED
@@ -1148,6 +1141,11 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 mAccountChoosers.remove(reservationKey, reservation);
                 updateIdle();
                 notifyAll();
+            }
+            // The forwarded route was taken from the trampoline: its recipient learns
+            // that no account was chosen (ActivityStarter's RESULT_CANCELED).
+            if (forwarded && recipient != null && targetCode >= 0) {
+                cancelActivityResult(new ActivityResultRoute(recipient, targetWho, targetCode));
             }
             throw e;
         }
@@ -2570,9 +2568,14 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         if (recipient != null) {
             // A finishing trampoline may already have queued its result. Preserve
             // results from other children, even with identical who/request codes.
-            recipient.pendingResults.removeIf(result -> result instanceof PendingActivityResult pending
-                    && pending.source == source && result.mRequestCode == source.requestCode
-                    && java.util.Objects.equals(result.mResultWho, source.resultWho));
+            final ActivityRecord target = recipient;
+            target.pendingResults.removeIf(result -> {
+                if (!(result instanceof PendingActivityResult pending) || pending.source != source
+                        || result.mRequestCode != source.requestCode
+                        || !java.util.Objects.equals(result.mResultWho, source.resultWho)) return false;
+                target.callerState.remove(result.mCallerToken);  // never delivered
+                return true;
+            });
         }
         return route;
     }
