@@ -1558,7 +1558,9 @@ void SleepBelowMillisecond(std::chrono::steady_clock::duration left) {
     SwitchToThread();
   }
 }
+}  // namespace
 
+namespace {
 bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
                           void (*observe)(void*), void* context, int* error,
                           int64_t boottime_deadline = -1,
