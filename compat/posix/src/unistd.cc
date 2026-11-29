@@ -948,12 +948,27 @@ namespace {
 
 std::atomic<DWORD> g_main_win_tid{0};
 
+// Windows frees a thread ID only once the thread has exited and its last
+// handle is closed; Linux never gives the thread group leader's TID (== pid)
+// to another thread. Keep one handle to the leader for the life of the
+// process, so that a thread started after the leader exits cannot receive its
+// Windows ID and report gettid() == getpid().
+void ReserveMainThreadWinTid() {
+  HANDLE self = nullptr;
+  DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self,
+                  SYNCHRONIZE, FALSE, 0);
+}
+
+// The leader is the thread that runs this executable's static initializers
+// (kInitMainThreadWinTid below): the process's initial thread, on which
+// dalvikvm starts the VM and the application's main looper.
 DWORD EnsureMainThreadWinTid() {
   DWORD tid = g_main_win_tid.load(std::memory_order_acquire);
   if (tid == 0) {
     DWORD expected = 0;
     const DWORD self = GetCurrentThreadId();
     if (g_main_win_tid.compare_exchange_strong(expected, self, std::memory_order_acq_rel)) {
+      ReserveMainThreadWinTid();
       return self;
     }
     return expected;
@@ -988,6 +1003,7 @@ DWORD WinTidFromLinuxTid(pid_t linux_tid) {
 
 void ResetMainThreadWinTidAfterFork() {
   g_main_win_tid.store(GetCurrentThreadId(), std::memory_order_release);
+  ReserveMainThreadWinTid();
 }
 
 }  // namespace gesher

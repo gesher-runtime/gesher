@@ -472,9 +472,7 @@ int64_t GESHER_SYSV GuestFcntl(int fd, int cmd, int64_t arg) {
 
 // --- getauxval -----------------------------------------------------------------
 void* g_getauxval = nullptr;
-// HWCAP_FP | ASIMD | AES | PMULL | SHA1 | SHA2 | CRC32: what dynarmic's A64
-// frontend implements. Not HWCAP_ATOMICS (LSE is not implemented).
-constexpr uint64_t kHwcap = 0xFB;
+constexpr uint64_t kHwcap = kGuestHwcap;  // translator.h
 const char kPlatform[] = "aarch64";
 
 uint64_t GESHER_SYSV GuestGetauxval(uint64_t type) {

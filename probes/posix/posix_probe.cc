@@ -647,8 +647,14 @@ static void Proc(const std::string& dir) {
   CHECK(gettid() == getpid());
   CHECK(syscall(SYS_gettid) == getpid());
   CHECK(tgkill(getpid(), gettid(), 0) == 0);
+  // PRIO_PROCESS names a thread: the leader's TID (== pid) is this thread, and
+  // its raw Windows thread ID names no Linux thread.
+  CHECK(setpriority(PRIO_PROCESS, static_cast<id_t>(getpid()), 10) == 0);
+  CHECK(getpriority(PRIO_PROCESS, 0) == 10);
+  CHECK(setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 0) == 0);
   errno = 0;
-  CHECK(getpriority(PRIO_PROCESS, static_cast<id_t>(gettid())) != -1 || errno == 0);
+  CHECK(getpriority(PRIO_PROCESS, static_cast<id_t>(getpid())) == 0 && errno == 0);
+  CHECK(getpriority(PRIO_PROCESS, static_cast<id_t>(GetCurrentThreadId())) == -1 && errno == ESRCH);
   std::string tid = std::to_string(gettid());
   std::string raw_win_tid = std::to_string(GetCurrentThreadId());
   CHECK(tid != raw_win_tid);
