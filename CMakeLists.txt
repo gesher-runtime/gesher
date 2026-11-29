@@ -342,6 +342,15 @@ add_executable(dlopen_errors_test tests/native/dlopen_errors_test.cc)
 target_compile_options(dlopen_errors_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(dlopen_errors_test PRIVATE gesher_posix)
 
+# Libraries stored in an APK, opened by "base.apk!/<entry>" paths as bionic's
+# linker opens them (compat/bionic/zip_library.cc), through gesher-base's and
+# the bionic shim's dlopen (tests/native/apk_zip_lib.so, built with the NDK by
+# native-libs.yml).
+add_executable(apk_zip_dlopen_test tests/native/apk_zip_dlopen_test.cc)
+target_include_directories(apk_zip_dlopen_test PRIVATE compat/bionic)
+target_compile_options(apk_zip_dlopen_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(apk_zip_dlopen_test PRIVATE gesher_bionic gesher_elf ziparchive psapi)
+
 # The window-thread watch's clock (compat/input/thread_watch.cc): awake time.
 add_executable(thread_watch_clock_test tests/native/thread_watch_clock_test.cc
   compat/input/thread_watch.cc)

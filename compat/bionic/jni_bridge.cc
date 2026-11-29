@@ -40,6 +40,7 @@
 #include <gesher/bionic_shim.h>
 #include <gesher/elf_dlopen.h>
 #include <gesher/elf_loader.h>
+#include <dlfcn.h>
 #include <elf.h>
 
 #include <jni.h>
@@ -1102,8 +1103,29 @@ void LoadArtShimFor(const char* path) {
                path, shim.c_str());
 }
 
-void* ElfOpen(const char* path, int /*flags*/, char* error, size_t error_size) {
+void* ElfOpen(const char* path, int flags, char* error, size_t error_size) {
   Install();
+  elf::Library* lib = nullptr;
+  std::string message;
+  if (gesher::bionic::IsZipLibraryPath(path)) {
+    // A library stored in the APK ("base.apk!/lib/x86_64/libfoo.so", as
+    // bionic opens them): its DT_NEEDED are looked up in the app's library
+    // directories, and the zip's "directory" is not noted as one of them.
+    // RTLD_NOLOAD (gesher-base's <dlfcn.h>) only finds one already loaded.
+    elf::LoadOptions zip_options;
+    zip_options.search_paths = gesher::bionic::LibraryDirectories();
+    const auto mode = (flags & RTLD_NOLOAD) != 0 ? gesher::bionic::ZipLibraryMode::kNoLoad
+                                                 : gesher::bionic::ZipLibraryMode::kLoad;
+    if (gesher::bionic::LoadZipLibrary(path, zip_options, mode, &lib, &message) !=
+        gesher::bionic::ZipLibraryResult::kNotHandled) {
+      if (lib == nullptr) std::snprintf(error, error_size, "%s", message.c_str());
+      if (lib != nullptr && elf::IsAarch64(lib)) {
+        std::fprintf(stderr, "gesher arm64: %s is arm64-v8a: translated (gesher_arm64.dll)\n",
+                     path);
+      }
+      return lib;
+    }
+  }
   LoadArtShimFor(path);
   elf::LoadOptions options;
   // DT_NEEDED libraries the APK ships (libc++_shared.so, ...) sit next to it.
@@ -1111,8 +1133,7 @@ void* ElfOpen(const char* path, int /*flags*/, char* error, size_t error_size) {
   size_t slash = dir.find_last_of("/\\");
   dir = slash == std::string::npos ? std::string(".") : dir.substr(0, slash);
   options.search_paths.push_back(dir);
-  std::string message;
-  elf::Library* lib = elf::Load(path, &message, options);
+  lib = elf::Load(path, &message, options);
   if (lib == nullptr) std::snprintf(error, error_size, "%s", message.c_str());
   // The app's library directory: where its dlopen() of a bare name looks.
   if (lib != nullptr) gesher::bionic::NoteLibraryDirectory(dir);
