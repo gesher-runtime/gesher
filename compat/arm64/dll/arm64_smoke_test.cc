@@ -12,12 +12,17 @@
 
 #include <windows.h>
 
+#include <boost/icl/interval_map.hpp>
+#include <boost/icl/interval_set.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -47,6 +52,14 @@ extern "C" __attribute__((sysv_abi)) double host_scale(double x, uint64_t n) { r
 using Callback = uint64_t(__attribute__((sysv_abi))*)(uint64_t);
 extern "C" __attribute__((sysv_abi)) uint64_t host_apply(Callback cb, uint64_t x) {
   return cb(x);
+}
+extern "C" __attribute__((sysv_abi)) uint64_t host_write_stack(uint64_t* p) {
+  MEMORY_BASIC_INFORMATION mbi = {};
+  if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+    return 0;  // CallHost failed to pre-commit the guest stack down to SP
+  }
+  *p = 0x5A5A1234ULL;
+  return *p;
 }
 
 // Host functions (System V) whose arguments and results use what the calling
@@ -122,9 +135,15 @@ DWORD HostProtection(int prot) {
 extern "C" __attribute__((sysv_abi)) void* test_mmap(void* addr, size_t len, int prot, int flags,
                                                      int, int64_t) {
   if ((flags & kMapFixed) != 0) VirtualFree(addr, 0, MEM_RELEASE);
-  void* p = VirtualAlloc(addr, len, MEM_COMMIT | MEM_RESERVE, HostProtection(prot));
+  // The whole allocation is reserved, `len` of it committed: mremap can grow
+  // a shorter mapping in place.
+  void* p = VirtualAlloc(addr, kMapSize, MEM_RESERVE, PAGE_NOACCESS);
   if (p == nullptr && addr != nullptr && (flags & kMapFixed) == 0) {
-    p = VirtualAlloc(nullptr, len, MEM_COMMIT | MEM_RESERVE, HostProtection(prot));
+    p = VirtualAlloc(nullptr, kMapSize, MEM_RESERVE, PAGE_NOACCESS);
+  }
+  if (p != nullptr && VirtualAlloc(p, len, MEM_COMMIT, HostProtection(prot)) == nullptr) {
+    VirtualFree(p, 0, MEM_RELEASE);
+    p = nullptr;
   }
   if (p == nullptr) {
     g_test_errno = 12;  // ENOMEM
@@ -146,13 +165,23 @@ extern "C" __attribute__((sysv_abi)) int test_mprotect(void* addr, size_t len, i
 extern "C" __attribute__((sysv_abi)) void* test_mremap(void* addr, size_t old_size, size_t new_size,
                                                        int flags, void* target) {
   MEMORY_BASIC_INFORMATION info;
-  if ((flags & kMremapMayMove) == 0 || VirtualQuery(addr, &info, sizeof(info)) == 0) {
+  if (VirtualQuery(addr, &info, sizeof(info)) == 0) {
     g_test_errno = 22;
     return reinterpret_cast<void*>(-1);
   }
+  if ((flags & kMremapMayMove) == 0) {  // in place, within the allocation
+    if (new_size > kMapSize || new_size < old_size ||
+        VirtualAlloc(static_cast<uint8_t*>(addr) + old_size, new_size - old_size, MEM_COMMIT,
+                     info.Protect) == nullptr) {
+      g_test_errno = 12;
+      return reinterpret_cast<void*>(-1);
+    }
+    return addr;
+  }
   if ((flags & kMremapFixed) != 0) VirtualFree(target, 0, MEM_RELEASE);
-  void* p = VirtualAlloc((flags & kMremapFixed) != 0 ? target : nullptr, new_size,
-                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  void* p = VirtualAlloc((flags & kMremapFixed) != 0 ? target : nullptr, kMapSize, MEM_RESERVE,
+                         PAGE_NOACCESS);
+  if (p != nullptr) p = VirtualAlloc(p, new_size, MEM_COMMIT, PAGE_READWRITE);
   if (p == nullptr) {
     g_test_errno = 12;
     return reinterpret_cast<void*>(-1);
@@ -174,6 +203,77 @@ void* g_resolve(const char* name) {
 }
 int g_describe(const void*, const char**, const void**, const char**, const void**) { return 0; }
 
+// The interval containers dynarmic keeps its translated blocks and pending
+// invalidations in, used the way it uses them (block_range_information.cpp,
+// a64_interface.cpp) and compared with a model that has no tree: for each
+// address the set of blocks that cover it, for a range the blocks that
+// overlap it. This file is compiled with the DLL's own flags
+// (CMakeLists.txt), so a standard library whose map bounds do not suit
+// these containers fails here, not as guest code that outlives a rewrite.
+struct IntervalChecks {
+  unsigned coverage = 0, queries = 0, sets = 0, maps = 0;
+};
+IntervalChecks CheckIntervalContainers() {
+  using Interval = boost::icl::discrete_interval<uint64_t>;
+  constexpr uint64_t kSpan = 96;
+  IntervalChecks wrong;
+  uint64_t seed = 0x9E3779B97F4A7C15ull;
+  auto next = [&seed](uint64_t bound) {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    return seed % bound;
+  };
+  for (unsigned round = 0; round < 300; ++round) {
+    boost::icl::interval_map<uint64_t, std::set<unsigned>> map;
+    boost::icl::interval_set<uint64_t> set;
+    std::set<unsigned> covering[kSpan];
+    bool in_set[kSpan] = {};
+    uint64_t first[24], last[24];
+    // Round 0: a function body, a loop head inside it that runs past its
+    // end, and a block entered between the two (it overlaps both segments).
+    const unsigned blocks = round == 0 ? 3 : 2 + static_cast<unsigned>(next(22));
+    for (unsigned block = 0; block < blocks; ++block) {
+      if (round == 0) {
+        const uint64_t fixed[3][2] = {{0, 63}, {32, 95}, {16, 79}};
+        first[block] = fixed[block][0];
+        last[block] = fixed[block][1];
+      } else {
+        first[block] = next(kSpan);
+        last[block] = first[block] + next(kSpan - first[block]);
+      }
+      map.add(std::make_pair(Interval::closed(first[block], last[block]), std::set<unsigned>{block}));
+      set.add(Interval::closed(first[block], last[block]));
+      for (uint64_t at = first[block]; at <= last[block]; ++at) {
+        covering[at].insert(block);
+        in_set[at] = true;
+      }
+    }
+    bool map_wrong = false;
+    for (uint64_t at = 0; at < kSpan; ++at) {
+      const auto found = map.find(at);
+      const std::set<unsigned> recorded = found == map.end() ? std::set<unsigned>{} : found->second;
+      if (recorded != covering[at]) {
+        ++wrong.coverage;
+        map_wrong = true;
+      }
+      if (boost::icl::contains(set, at) != in_set[at]) ++wrong.sets;
+    }
+    if (map_wrong) ++wrong.maps;
+    for (unsigned query = 0; query < 50; ++query) {
+      const uint64_t from = next(kSpan), to = from + next(kSpan - from);
+      std::set<unsigned> want, got;
+      for (unsigned block = 0; block < blocks; ++block) {
+        if (first[block] <= to && from <= last[block]) want.insert(block);
+      }
+      const auto range = map.equal_range(Interval::closed(from, to));
+      for (auto it = range.first; it != range.second; ++it) got.insert(it->second.begin(), it->second.end());
+      if (got != want) ++wrong.queries;
+    }
+  }
+  return wrong;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -193,6 +293,16 @@ int main(int argc, char** argv) {
   if (!init || !bind) {
     std::printf("\n%d check(s) failed\n", failures);
     return 1;
+  }
+
+  {
+    const IntervalChecks wrong = CheckIntervalContainers();
+    char detail[160];
+    std::snprintf(detail, sizeof(detail),
+                  "%u address(es) in %u map(s), %u range queries and %u set members differ from "
+                  "the model", wrong.coverage, wrong.maps, wrong.queries, wrong.sets);
+    const bool ok = wrong.coverage == 0 && wrong.queries == 0 && wrong.sets == 0;
+    Check("interval containers record and find every overlapping block", ok, ok ? "" : detail);
   }
 
   gesher_arm64_host host = {GESHER_ARM64_API_VERSION, g_resolve, g_describe};
@@ -641,6 +751,7 @@ int main(int argc, char** argv) {
       returns(reserved, 1);
       Check("code runs before its pages become a reservation", api->call(reserved, nullptr, 0) == 1);
       protect(reserved, 0);
+      Check("pages the guest made PROT_NONE are not guest code", api->is_guest_code(reserved) == 0);
       DWORD old;
       RequireHarness(VirtualProtect(reserved, kMapSize, PAGE_READWRITE, &old) != 0,
                      "the loader maps a segment into the reservation");
@@ -729,6 +840,95 @@ int main(int argc, char** argv) {
             api->is_guest_code(code) == 0);
     }
 
+    // 10f2. mprotect without PROT_EXEC makes code data (a call there is
+    //       SIGSEGV on a device); with it again, what is there now runs.
+    {
+      uint32_t* code = map(nullptr, rwx, 0);
+      returns(code, 1);
+      Check("code runs before the guest removes PROT_EXEC", api->call(code, nullptr, 0) == 1);
+      protect(code, rw);
+      Check("pages without PROT_EXEC are not guest code", api->is_guest_code(code) == 0);
+      returns(code, 2);
+      protect(code, 1 | kProtExec);
+      Check("code rewritten while not executable runs once it is again",
+            api->is_guest_code(code) == 1 && api->call(code, nullptr, 0) == 2);
+    }
+
+    // 10f3. An executable mapping grown in place by mremap: the new pages
+    //       are executable too.
+    {
+      constexpr size_t kHalf = kMapSize / 2;
+      uint64_t map_args[6] = {0, kHalf, static_cast<uint64_t>(rwx),
+                              static_cast<uint64_t>(kMapPrivate | kMapAnonymous), ~uint64_t{0}, 0};
+      auto* code = reinterpret_cast<uint32_t*>(api->call(guest_mmap, map_args, 6));
+      RequireHarness(code != reinterpret_cast<uint32_t*>(-1), "guest mmap of half an allocation");
+      returns(code, 3);
+      Check("code runs in the mapping before it grows", api->call(code, nullptr, 0) == 3);
+      uint64_t grow[5] = {reinterpret_cast<uint64_t>(code), kHalf, kMapSize, 0, 0};
+      RequireHarness(api->call(guest_mremap, grow, 5) == reinterpret_cast<uint64_t>(code),
+                     "guest mremap grew the mapping in place");
+      uint32_t* tail = code + kHalf / 4;
+      returns(tail, 4);
+      const bool executable = api->is_guest_code(tail) == 1;
+      Check("the pages an executable mapping grew by are guest code", executable);
+      Check("code in the grown part runs", executable && api->call(tail, nullptr, 0) == 4);
+    }
+
+    // 10f4. One invalidated range, several translated functions in it: all
+    //       of them are dropped, not the first one found.
+    {
+      uint32_t* code = map(nullptr, rwx, 0);
+      constexpr int kFunctions = 6;
+      constexpr size_t kStride = 0x400 / 4;  // 1 KiB apart, across two pages
+      bool ran = true;
+      for (int i = 0; i < kFunctions; ++i) returns(code + i * kStride, static_cast<uint16_t>(10 + i));
+      for (int i = 0; i < kFunctions; ++i) ran &= api->call(code + i * kStride, nullptr, 0) == 10u + i;
+      Check("several functions of one mapping run", ran);
+      for (int i = 0; i < kFunctions; ++i) returns(code + i * kStride, static_cast<uint16_t>(20 + i));
+      protect(code, 1 | kProtExec);  // written while writable: the whole range is dropped
+      int stale = 0;
+      for (int i = 0; i < kFunctions; ++i) stale += api->call(code + i * kStride, nullptr, 0) != 20u + i;
+      char detail[64];
+      std::snprintf(detail, sizeof(detail), "%d of %d still ran their old code", stale, kFunctions);
+      Check("every function in an invalidated range runs its new code", stale == 0,
+            stale == 0 ? "" : detail);
+    }
+
+    // 10f5. Overlapping translations: straight-line code entered at its
+    //       start, then inside it past a cache line, then between the two.
+    //       The third block overlaps both recorded segments. A rewrite of one
+    //       instruction in the last line, with IC IVAU of that line only,
+    //       must reach all three.
+    {
+      constexpr size_t kInstructions = 48;  // three 64-byte lines; the last is ret
+      uint32_t body[kInstructions];
+      for (size_t i = 0; i + 1 < kInstructions; ++i) body[i] = 0x91000400u;  // add x0, x0, #1
+      body[kInstructions - 1] = kRet;
+      auto* code = static_cast<uint32_t*>(GuestPage(body, kInstructions));
+      api->add_code(code, sizeof(body), "overlapping_blocks");
+      uint32_t flush_code[] = {0xD50B7520u /* ic ivau, x0 */, 0xD5033FDFu /* isb */, kRet};
+      void* flush = GuestPage(flush_code, 3);
+      api->add_code(flush, sizeof(flush_code), "flush_line");
+      const size_t entries[3] = {0, 32, 16};  // instruction index: 0x00, 0x80, 0x40
+      auto runs = [&](uint64_t extra) {
+        int wrong = 0;
+        for (size_t entry : entries) {
+          uint64_t args[1] = {0};
+          wrong += api->call(code + entry, args, 1) != kInstructions - 1 - entry + extra;
+        }
+        return wrong;
+      };
+      Check("code entered at three overlapping places runs", runs(0) == 0);
+      code[40] = 0x91019000u;  // add x0, x0, #100, at 0xA0 in the third line
+      uint64_t line[1] = {reinterpret_cast<uint64_t>(code + 40)};
+      api->call(flush, line, 1);
+      const int stale = runs(99);
+      char detail[64];
+      std::snprintf(detail, sizeof(detail), "%d of 3 entries still ran the old instruction", stale);
+      Check("a rewrite in a line that three overlapping blocks share reaches each", stale == 0,
+            stale == 0 ? "" : detail);
+    }
+
     // 10g. One thread rewrites a function (store, IC IVAU, ISB) while others
     //      call it. A caller that starts after a version was published (after
     //      its IC IVAU and ISB) must run that version or a later one, and
@@ -815,6 +1015,98 @@ int main(int argc, char** argv) {
       CloseHandle(spinner);
       Check("a thread spinning in guest code runs another thread's rewrite", saw.load() == 2);
     }
+  }
+
+  // 11. Lazy guest stack commit: initial commit is small (< 1 MiB of the 8 MiB
+  //     reservation), deep guest frames grow on demand, and CallHost commits
+  //     untouched guest stack frames down to SP before host code touches them.
+  {
+    // Return current SP: add x0, sp, #0; ret
+    uint32_t get_sp_code[] = {0x910003E0u, kRet};
+    void* get_sp_fn = GuestPage(get_sp_code, 2);
+    api->add_code(get_sp_fn, sizeof(get_sp_code), "get_sp");
+    uint64_t sp = api->call(get_sp_fn, nullptr, 0);
+    auto state = [](uint64_t a) {
+      MEMORY_BASIC_INFORMATION m = {};
+      return VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) != 0 ? m.State : 0;
+    };
+    auto protection = [](uint64_t a) {
+      MEMORY_BASIC_INFORMATION m = {};
+      return VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) != 0 ? m.Protect : 0;
+    };
+    Check("guest stack: SP is committed, 1 MiB below it only reserved",
+          state(sp) == MEM_COMMIT && state(sp - (1u << 20)) == MEM_RESERVE);
+    const uint64_t deep = sp - (512u << 10);
+    const bool deep_reserved = state(deep) == MEM_RESERVE;
+
+    // Touch 512 KiB below SP:
+    //   sub sp, sp, #128, lsl #12
+    //   movz x1, #0x1234
+    //   str x1, [sp]
+    //   ldr x0, [sp]
+    //   add sp, sp, #128, lsl #12
+    //   ret
+    uint32_t deep_code[] = {0xD14203FFu, MovzX(1, 0x1234), 0xF90003E1u, 0xF94003E0u,
+                            0x914203FFu, kRet};
+    void* deep_fn = GuestPage(deep_code, 6);
+    api->add_code(deep_fn, sizeof(deep_code), "deep_stack");
+    uint64_t r = api->call(deep_fn, nullptr, 0);
+    Check("guest stack grows lazily across 512 KiB frame",
+          deep_reserved && r == 0x1234 && state(deep) == MEM_COMMIT);
+
+    // Allocate 1 MiB frame without touching [sp], pass sp to host_write_stack:
+    //   stp x29, x30, [sp, #-16]!
+    //   sub sp, sp, #256, lsl #12
+    //   add x0, sp, #0
+    //   mov x16, x1 (orr x16, xzr, x1 = 0xAA0103F0)
+    //   blr x16
+    //   add sp, sp, #256, lsl #12
+    //   ldp x29, x30, [sp], #16
+    //   ret
+    void* host_tramp = bind(reinterpret_cast<void*>(&host_write_stack));
+    uint32_t host_stack_code[] = {0xA9BF7BFDu, 0xD14403FFu, 0x910003E0u, 0xAA0103F0u,
+                                  kBlrX16,     0x914403FFu, 0xA8C17BFDu, kRet};
+    void* host_stack_fn = GuestPage(host_stack_code, 8);
+    api->add_code(host_stack_fn, sizeof(host_stack_code), "host_deep_stack");
+    uint64_t args[2] = {0, reinterpret_cast<uint64_t>(host_tramp)};
+    uint64_t hr = api->call(host_stack_fn, args, 2);
+    Check("CallHost commits untouched 1 MiB guest stack frame", hr == 0x5A5A1234ULL);
+
+    // A page the guest protected while it was only reserved (the mman shim
+    // commits it no-access for mprotect(PROT_NONE)) keeps its protection when
+    // the stack grows past it: a guard of the app's own still faults.
+    const uint64_t guard_page = (sp - (2u << 20)) & ~uint64_t{0xFFF};
+    const bool guard_set =
+        state(guard_page) == MEM_RESERVE &&
+        VirtualAlloc(reinterpret_cast<void*>(guard_page), 0x1000, MEM_COMMIT, PAGE_NOACCESS) !=
+            nullptr;
+    //   sub sp, sp, #768, lsl #12  (3 MiB)
+    //   movz x1, #0x77
+    //   str x1, [sp]
+    //   ldr x0, [sp]
+    //   add sp, sp, #768, lsl #12
+    //   ret
+    uint32_t past_guard_code[] = {0xD14C03FFu, MovzX(1, 0x77), 0xF90003E1u, 0xF94003E0u,
+                                  0x914C03FFu, kRet};
+    void* past_guard_fn = GuestPage(past_guard_code, 6);
+    api->add_code(past_guard_fn, sizeof(past_guard_code), "past_app_guard");
+    uint64_t pr = api->call(past_guard_fn, nullptr, 0);
+    Check("guest stack growth keeps an app's PROT_NONE page no-access",
+          guard_set && pr == 0x77 && protection(guard_page) == PAGE_NOACCESS &&
+              state(guard_page - 0x1000) == MEM_COMMIT);
+
+    // Another thread writes into this thread's guest stack where it was never
+    // touched (a buffer handed over before use): the page is committed for it.
+    const uint64_t foreign = sp - (5u << 20);
+    const bool foreign_reserved = state(foreign) == MEM_RESERVE;
+    uint64_t foreign_value = 0;
+    std::thread writer([&] {
+      *reinterpret_cast<volatile uint64_t*>(foreign) = 0xF0F0;
+      foreign_value = *reinterpret_cast<volatile uint64_t*>(foreign);
+    });
+    writer.join();
+    Check("another thread's write commits untouched guest stack",
+          foreign_reserved && foreign_value == 0xF0F0 && state(foreign) == MEM_COMMIT);
   }
 
   std::printf("\n");

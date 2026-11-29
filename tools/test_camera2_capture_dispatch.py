@@ -55,6 +55,7 @@ def main() -> None:
     fixture = fixture.replace('@PRODUCTION@', exact).replace('@SCAN_GATE@', str(not args.measure).lower())
     fixture = fixture.replace('@POST_CAPTURE_ERROR@', '4' if has_capture_failure else '3')
     fixture = fixture.replace('@OPEN_WAIT@', str(has_open_wait).lower())
+    fixture = fixture.replace('@ADMITTED_TARGETS@', str('f.request.targets' in exact).lower())
     with tempfile.TemporaryDirectory(prefix='gesher-camera2-dispatch-') as temporary:
         work = Path(temporary)
         target = work / 'Camera2CaptureDispatchHost.java'
