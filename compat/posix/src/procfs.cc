@@ -144,20 +144,31 @@ size_t EnumerateOwnThreads(std::vector<DWORD>* tids) {
     HANDLE cur = nullptr;
     HANDLE next = nullptr;
     LONG status = 0;
-    while ((status = nt_next_thread(GetCurrentProcess(), cur,
-                                    THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, 0,
-                                    &next)) == 0) {
+    // NtGetNextThread skips a thread it cannot open with the requested access,
+    // so ask for what the thread's DACL allows: a live thread whose DACL denies
+    // the queries below is still listed by Toolhelp, and then Toolhelp counts.
+    bool complete = true;
+    while (complete && (status = nt_next_thread(GetCurrentProcess(), cur, MAXIMUM_ALLOWED, 0, 0,
+                                                &next)) == 0) {
       if (cur != nullptr) CloseHandle(cur);
       cur = next;
       // An exited thread with an open handle still appears in NtGetNextThread;
       // filter it out to match TH32CS_SNAPTHREAD and IsOwnThread().
-      if (WaitForSingleObject(cur, 0) == WAIT_TIMEOUT) {
-        if (tids != nullptr) tids->push_back(GetThreadId(cur));
-        ++count;
+      const DWORD wait = WaitForSingleObject(cur, 0);
+      if (wait == WAIT_TIMEOUT) {
+        const DWORD id = GetThreadId(cur);
+        if (id == 0) {
+          complete = false;
+        } else {
+          if (tids != nullptr) tids->push_back(id);
+          ++count;
+        }
+      } else if (wait != WAIT_OBJECT_0) {
+        complete = false;
       }
     }
     if (cur != nullptr) CloseHandle(cur);
-    if (status == kStatusNoMoreEntries) {
+    if (complete && status == kStatusNoMoreEntries) {
       if (tids != nullptr) std::sort(tids->begin(), tids->end());
       return count;
     }
@@ -188,15 +199,6 @@ std::vector<DWORD> ThreadIds() {
   std::vector<DWORD> tids;
   EnumerateOwnThreads(&tids);
   return tids;
-}
-
-// Fast FDSize estimate for /proc/self/status without probing all 8192 CRT slots.
-size_t FdTableSize() {
-  DWORD handles = 0;
-  if (GetProcessHandleCount(GetCurrentProcess(), &handles) && handles > 64) {
-    return handles;
-  }
-  return 64;
 }
 
 bool IsOwnThread(unsigned long tid) {
@@ -396,7 +398,7 @@ std::string Status(DWORD tid) {
               static_cast<int>(getppid()), gesher::ptrace::TracerPid());
   s += Format("Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n", uid, uid, uid, uid, gid, gid, gid, gid);
   s += Format("FDSize:\t%llu\nGroups:\t\n",
-              static_cast<unsigned long long>(FdTableSize()));
+              static_cast<unsigned long long>(std::max<size_t>(64, OpenFds().size())));
   s += Format("VmPeak:\t%8llu kB\nVmSize:\t%8llu kB\nVmLck:\t%8d kB\nVmPin:\t%8d kB\n", m.vsize / 1024,
               m.vsize / 1024, 0, 0);
   s += Format("VmHWM:\t%8llu kB\nVmRSS:\t%8llu kB\n", m.peak_rss / 1024, m.rss / 1024);

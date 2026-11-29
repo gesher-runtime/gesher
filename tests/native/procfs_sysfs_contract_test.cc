@@ -1289,7 +1289,7 @@ static void TestMappedPathAliases() {
   CHECK(RemoveDirectoryW(root.c_str()));
 }
 
-static unsigned long long ParseStatusFieldKB(const std::string& status, const char* key) {
+static unsigned long long ParseStatusField(const std::string& status, const char* key) {
   size_t pos = status.find(key);
   if (pos == std::string::npos) return 0;
   return strtoull(status.c_str() + pos + strlen(key), nullptr, 10);
@@ -1305,32 +1305,43 @@ static void TestStatusStatAndThreadCount() {
     CHECK(WaitForSingleObject(exited, 5000) == WAIT_OBJECT_0);
   }
 
-  std::string status = ReadAll("/proc/self/status");
+  auto entries = [](const char* path) {
+    std::set<std::string> names;
+    DIR* dir = opendir(path);
+    CHECK(dir != nullptr);
+    if (dir != nullptr) {
+      while (struct dirent* e = readdir(dir)) {
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) names.insert(e->d_name);
+      }
+      closedir(dir);
+    }
+    return names;
+  };
+  // Pool threads may start or exit between two reads: compare a stable pair.
+  std::string status;
+  std::set<std::string> task_tids;
+  unsigned long long threads = 0;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    status = ReadAll("/proc/self/status");
+    task_tids = entries("/proc/self/task");
+    threads = ParseStatusField(status, "Threads:	");
+    if (task_tids.size() == threads && ParseStatusField(ReadAll("/proc/self/status").c_str(), "Threads:	") == threads) break;
+    Sleep(10);
+  }
   std::string stat = ReadAll("/proc/self/stat");
   CHECK(!status.empty());
   CHECK(!stat.empty());
 
-  unsigned long long threads = ParseStatusFieldKB(status, "Threads:\t");
-  unsigned long long fdsize = ParseStatusFieldKB(status, "FDSize:\t");
-  unsigned long long vmsize = ParseStatusFieldKB(status, "VmSize:\t");
-  unsigned long long vmrss = ParseStatusFieldKB(status, "VmRSS:\t");
+  unsigned long long fdsize = ParseStatusField(status, "FDSize:	");
+  unsigned long long vmsize = ParseStatusField(status, "VmSize:	");
+  unsigned long long vmrss = ParseStatusField(status, "VmRSS:	");
   CHECK(threads >= 1);
-  CHECK(fdsize >= 64);
+  // FDSize covers the descriptor table: at least 64 and every open fd.
+  CHECK(fdsize >= 64 && fdsize >= entries("/proc/self/fd").size());
   CHECK(vmsize > 0);
-  CHECK(vmrss > 0);
+  CHECK(vmrss > 0 && vmrss <= vmsize);
 
   // /proc/self/task must not list the exited thread even while its handle is open.
-  std::set<std::string> task_tids;
-  DIR* dir = opendir("/proc/self/task");
-  CHECK(dir != nullptr);
-  if (dir != nullptr) {
-    while (struct dirent* e = readdir(dir)) {
-      if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) {
-        task_tids.insert(e->d_name);
-      }
-    }
-    closedir(dir);
-  }
   CHECK(task_tids.size() == threads);
   if (exited_tid != 0) {
     CHECK(task_tids.find(std::to_string(exited_tid)) == task_tids.end());
