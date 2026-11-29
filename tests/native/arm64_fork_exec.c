@@ -659,6 +659,18 @@ static void test_wait_interrupted(void) {
 // `self` is this program's path: it is run again in a small mode (see main).
 static const char* g_self;
 
+// execve through `svc #0` itself (x8 = __NR_execve), not bionic's syscall():
+// the guest's syscall() import is the translator's override, a different path
+// from the SVC instruction packers' loaders execute.
+static long svc_execve(const char* path, char* const* argv, char* const* envp) {
+  register long x8 __asm__("x8") = __NR_execve;
+  register long x0 __asm__("x0") = (long)path;
+  register long x1 __asm__("x1") = (long)argv;
+  register long x2 __asm__("x2") = (long)envp;
+  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+  return x0;
+}
+
 static void test_exec_from_child(void) {
   if (g_self == NULL) {
     check(1, "exec checks need the program's path (not given here)");
@@ -695,7 +707,7 @@ static void test_exec_from_child(void) {
     if (dup3(raw[1], 1, 0) != 1) _exit(95);
     close(raw[1]);
     char* av[] = {(char*)"arm64-fork-exec", (char*)"echo", NULL};
-    syscall(SYS_execve, g_self, av, environ);
+    svc_execve(g_self, av, environ);
     _exit(94);
   }
   close(raw[1]);
@@ -707,6 +719,16 @@ static void test_exec_from_child(void) {
   checkf(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 7 && strstr(out, "spawned-ok") != NULL,
          "fork + raw execve system call: the program runs with the pipe as its output",
          "status=0x%lx %ld", status, (long)got);
+
+  // A failed raw execve returns the negative error number, not -1 and errno.
+  pid = fork();
+  if (pid == 0) {
+    char* av[] = {(char*)"x", NULL};
+    _exit(svc_execve("/no/such/program", av, environ) == -ENOENT ? 0 : 1);
+  }
+  status = reap(pid, 0);
+  checkf(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         "fork + raw execve of a missing program: -ENOENT", "status=0x%lx %ld", status, 0L);
 
   pid = fork();
   if (pid == 0) {
