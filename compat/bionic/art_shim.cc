@@ -24,6 +24,7 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef R_AARCH64_GLOB_DAT
@@ -647,9 +648,9 @@ thread_local const ArtLayerTargets* t_layer_targets = nullptr;
 
 void* ResolveArtLayerImport(const char* name) {
   const ArtLayerTargets* targets = t_layer_targets;
-  constexpr char kPrefix[] = "__gesher_art_layer_";
-  if (targets == nullptr || std::strncmp(name, kPrefix, sizeof(kPrefix) - 1) != 0) return nullptr;
-  const char* digits = name + sizeof(kPrefix) - 1;
+  constexpr std::string_view kPrefix = "__gesher_art_layer_";
+  if (targets == nullptr || std::strncmp(name, kPrefix.data(), kPrefix.size()) != 0) return nullptr;
+  const char* digits = name + kPrefix.size();
   if (digits[0] < '0' || digits[0] > '9' || digits[1] < '0' || digits[1] > '9' || digits[2] != 0) {
     return nullptr;
   }

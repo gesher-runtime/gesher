@@ -81,7 +81,12 @@ extern "C" void* gesher_art_runtime_current();
 // ART's DexFileLoader::OpenCommon hook and the function itself, System V
 // (libdexfile/dex/dex_file_loader.cc, patches/art/0803).
 extern "C" std::atomic<void*> gesher_art_open_common_hook;
-extern "C" __attribute__((sysv_abi)) void gesher_art_dex_file_loader_open_common(
+#if defined(__x86_64__)
+#define ART_OPEN_COMMON_ABI __attribute__((sysv_abi))
+#else
+#define ART_OPEN_COMMON_ABI
+#endif
+extern "C" ART_OPEN_COMMON_ABI void gesher_art_dex_file_loader_open_common(
     void* result, void* container, const uint8_t* base, size_t size, const void* location,
     uint64_t location_checksum, const void* oat_dex_file, uint64_t verify, uint64_t verify_checksum,
     void* error_msg, void* error_code);
@@ -1062,8 +1067,10 @@ bool ArtShimDisabled() {
   return off != nullptr && std::strcmp(off, "0") == 0;
 }
 
+#if defined(__x86_64__)
 // The ART symbol layer's JNIEnv translation (gesher/art_symbol_layer.h).
 void* ArtLayerRealEnv(void* env) { return Real(static_cast<JNIEnv*>(env)); }
+#endif
 
 // The x86-64 ART symbol layer (ADR 0098): the stand-in libart.so, present
 // before the first x86-64 library an app loads runs any code, as libart.so is

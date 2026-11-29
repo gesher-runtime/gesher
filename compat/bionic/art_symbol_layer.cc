@@ -15,7 +15,13 @@
 #include <string>
 #include <unordered_map>
 
+// The layer's code is host x86-64 (LoadArtSymbolLayer returns nothing on
+// ARM64 Windows), but this file builds for every host.
+#if defined(__x86_64__)
 #define SYSV __attribute__((sysv_abi))
+#else
+#define SYSV
+#endif
 
 // ART's side (compat/art/art_symbol_layer.cc, patches/art/0802 for the Runtime).
 extern "C" {
