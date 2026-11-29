@@ -721,6 +721,15 @@ public final class PendingIntentContractTest {
                 Intent other = new Intent(Intent.ACTION_VIEW, Uri.parse("https://unclaimed.example/"));
                 try { invoke(h.atm, "startActivityForHost", new Class<?>[]{Intent.class}, other); }
                 catch (RuntimeException stopped) { }
+                // The chooser runs on its own worker thread (a modal host dialog must not
+                // block the caller): wait, bounded, for it to ask and then to finish.
+                Map<?,?> choosers = (Map<?,?>)get(h.atm, "mIntentChoosers");
+                long deadline = System.nanoTime() + 10_000_000_000L;
+                while (offered.size() < 2 && System.nanoTime() < deadline) Thread.sleep(10);
+                while (System.nanoTime() < deadline) {
+                    synchronized (h.atm) { if (choosers.isEmpty()) break; }
+                    Thread.sleep(10);
+                }
                 check(offered.size() == 2 && offered.stream().anyMatch(label -> label.contains(first))
                         && offered.stream().anyMatch(label -> label.contains(second)),
                         "Ambiguous browsers were not offered in the chooser: " + offered);
