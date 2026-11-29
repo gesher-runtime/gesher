@@ -544,8 +544,9 @@ the same path. The requesting app is its attached process, or a PendingIntent's 
 creator. It must declare `REQUEST_INSTALL_PACKAGES` (unless it targets SDK 25 or lower),
 otherwise it gets `RESULT_CANCELED`. The server never reads as itself what the requester
 could not read: a server-hosted provider (Downloads, media, documents) is called with the
-requester's own Binder identity and attribution, so its permissions, grants and per-app
-rows apply; an app's provider, which sees only the server's identity, is read only when it
+requester's own Binder identity and exactly its attribution (uid, pid, package; these
+providers head their attribution chains with the platform's identity, as the call-log and
+contacts providers do), so its permissions, grants and per-app rows apply; an app's provider, which sees only the server's identity, is read only when it
 belongs to the requester's UID or the requester holds a URI grant for that URI. Otherwise
 `startActivity` throws `SecurityException`, or a server-hosted provider's refusal ends the
 request with `RESULT_FIRST_USER`. The server copies the content (at most 1 GiB, five

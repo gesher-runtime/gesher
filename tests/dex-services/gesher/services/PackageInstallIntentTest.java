@@ -319,17 +319,14 @@ public final class PackageInstallIntentTest {
         long ownRow = download(db, files, apk, requester.uid, "own.apk");
         Uri foreign = Uri.parse("content://downloads/my_downloads/" + victimRow);
         Uri own = Uri.parse("content://downloads/my_downloads/" + ownRow);
-        // The provider's own grants satisfy its path permission here (this fixture has no
-        // per-process permission service), even for the foreign row: only the provider's
-        // per-caller row filter can then refuse it, and only if it sees the requester.
+        // No URI grant: the requester passes the provider's INTERNET path permission as itself
+        // (the attribution chain the provider heads with its own data source), so only the
+        // provider's per-caller row filter can refuse the foreign row.
         Object grants = method(am.getClass(), "uriGrants").invoke(am);
         Method providerGrant = method(grants.getClass(), "grantFromProvider",
                 Class.forName("com.gesher.server.ContentProviders$RegisteredProvider"), String.class,
                 Uri.class, int.class);
         Object registration = field(downloadsClass, "registration").get(downloads);
-        for (Uri row : new Uri[]{foreign, own}) {
-            providerGrant.invoke(grants, registration, requester.name, row, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        }
 
         // Another app's private download: the provider sees the requester, filters the row
         // out, and nothing reaches consent (as system it would have read it: ACCESS_ALL).
@@ -351,6 +348,23 @@ public final class PackageInstallIntentTest {
         require((int) installed[0] == Activity.RESULT_OK && opened.size() == before
                 && prompts.equals(List.of(requester.name + " " + pkg)),
                 "The requester's own download did not install: " + describe(installed) + " " + prompts);
+
+        // DownloadManager.getUriForDownloadedFile: all_downloads/<id>, readable by its owner
+        // through the grant DownloadProvider.insert gives it (ACCESS_ALL_DOWNLOADS otherwise).
+        Uri ownAll = Uri.parse("content://downloads/all_downloads/" + ownRow);
+        Uri foreignAll = Uri.parse("content://downloads/all_downloads/" + victimRow);
+        providerGrant.invoke(grants, registration, requester.name, ownAll, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        providerGrant.invoke(grants, registration, victim.name, foreignAll, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        rejected(() -> start(atm, requester, install(foreignAll, true), 40), SecurityException.class);
+        prompts.clear();
+        Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(ownAll, APK)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra(Intent.EXTRA_RETURN_RESULT, true);
+        require(start(atm, requester, view, 39) == ActivityManager.START_SUCCESS,
+                "getUriForDownloadedFile install request did not start");
+        Object[] updated = awaitResult(atm, requester, 39, jobs);
+        require((int) updated[0] == Activity.RESULT_OK && opened.size() == before
+                && prompts.equals(List.of(requester.name + " " + pkg)),
+                "The requester's own all_downloads URI did not install: " + describe(updated) + " " + prompts);
 
         // No media provider grant: refused before anything is read.
         rejected(() -> start(atm, requester, install(Uri.parse("content://media/external/downloads/7"), true), 43),
@@ -420,6 +434,50 @@ public final class PackageInstallIntentTest {
                     new android.content.pm.SystemFeaturesCache(pm.getSystemAvailableFeatures().getList()));
         } catch (IllegalStateException alreadyInitialized) {
             // Set once per process.
+        }
+    }
+
+    /**
+     * Another app's exported activity filtering VIEW and INSTALL_PACKAGE of APK content, with a
+     * high priority Android clamps to 0 for third-party apps: InstallStart is still chosen,
+     * and every later request in this test reaches the installer, not this activity.
+     */
+    private static void competingHandler(PackageManagerService pm) throws Exception {
+        String name = "fixture.installintent.competitor";
+        ApkPackage code = ClipboardFixture.pkg(name, 12998, (byte) 43);
+        PackageImpl manifest = (PackageImpl) PackageImpl.forTesting(name, code.apkPath);
+        manifest.setEnabled(true);
+        manifest.setTargetSdkVersion(36);
+        ParsedActivityImpl activity = new ParsedActivityImpl();
+        activity.setPackageName(name);
+        activity.setName(name + ".Installer");
+        activity.setEnabled(true);
+        activity.setExported(true);
+        activity.setProcessName(name);
+        com.android.internal.pm.pkg.component.ParsedIntentInfoImpl filter =
+                new com.android.internal.pm.pkg.component.ParsedIntentInfoImpl();
+        filter.setHasDefault(true);
+        filter.getIntentFilter().addAction(Intent.ACTION_VIEW);
+        filter.getIntentFilter().addAction(Intent.ACTION_INSTALL_PACKAGE);
+        filter.getIntentFilter().addCategory(Intent.CATEGORY_DEFAULT);
+        filter.getIntentFilter().addDataScheme("content");
+        filter.getIntentFilter().addDataType(APK);
+        filter.getIntentFilter().setPriority(999);
+        activity.addIntent(filter);
+        manifest.addActivity(activity);
+        ClipboardFixture.set(code, "parsed", manifest.hideAsFinal());
+        method(pm.getClass(), "add", ApkPackage.class).invoke(pm, code);
+        Uri content = Uri.parse("content://fixture.installintent.requester.files/apk/app.apk");
+        for (String action : new String[]{Intent.ACTION_VIEW, Intent.ACTION_INSTALL_PACKAGE}) {
+            Intent request = new Intent(action).setDataAndType(content, APK);
+            ResolveInfo chosen = pm.resolveIntent(request, APK, PackageManager.MATCH_DEFAULT_ONLY, 0);
+            @SuppressWarnings("unchecked") List<ResolveInfo> all =
+                    pm.queryIntentActivities(request, APK, PackageManager.MATCH_DEFAULT_ONLY, 0).getList();
+            require(chosen != null && INSTALL_START.equals(new ComponentName(
+                    chosen.activityInfo.packageName, chosen.activityInfo.name)),
+                    "A third-party APK handler intercepted the install request: " + action);
+            require(all.size() == 2 && name.equals(all.get(1).activityInfo.packageName),
+                    "The installed APK handler is not listed after InstallStart: " + all);
         }
     }
 
@@ -529,6 +587,7 @@ public final class PackageInstallIntentTest {
                 new File(fixtures, "rotated.apk").getPath());
         App requester = app(atm, pm, REQUESTER, 12996, 916101, (byte) 41, true, signers);
         App undeclared = app(atm, pm, UNDECLARED, 12997, 916102, (byte) 42, false, signers);
+        competingHandler(pm);
         Uri good = requester.file("good.apk");
         provided.put(good, apk);
         provided.put(requester.file("unsigned.apk"), unsigned);

@@ -478,8 +478,11 @@ public final class ActivityManagerService extends IActivityManager.Default {
                 long server = Binder.clearCallingIdentity();
                 try {
                     Binder.restoreCallingIdentity(((long) caller.uid() << 32) | (pid & 0xffffffffL));
-                    content = holder.provider.openAssetFile(new android.content.AttributionSource(
-                            caller.uid(), caller.packageName, null), uri, "r", signal);
+                    // Exactly the caller's attribution, as its own ContentResolver presents it;
+                    // the provider heads the chain with its own data source.
+                    content = holder.provider.openAssetFile(
+                            new android.content.AttributionSource.Builder(caller.uid()).setPid(pid)
+                                    .setPackageName(caller.packageName).build(), uri, "r", signal);
                 } finally {
                     Binder.restoreCallingIdentity(server);
                 }
