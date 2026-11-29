@@ -1567,7 +1567,8 @@ def transition_negative_controls():
   ('compat/posix/src/system_properties.cc',b'if (!ServedBuildProperty(key, value)) continue;',b'if (!ServedBuildProperty(key, value)) {}'),
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
-  ('tools/net-tcp-priority/qualified/mprotect-alignment-source.patch',b'@@',b'@x'),  (NETLINK_PATCH,b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/mprotect-alignment-source.patch',b'@@',b'@x'),
+  (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
   # The media P0 transition admits its exact reviewed delta only: a changed
   # added line, a changed patch and an invented runtime approval are refused.
