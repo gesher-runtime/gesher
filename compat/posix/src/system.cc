@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <psapi.h>
 #include <gesher/file_description.h>
+#include <gesher/tid.h>
 
 #include <array>
 #include <memory>
@@ -51,8 +52,14 @@
 namespace {
 
 HANDLE OpenThreadForPriority(id_t who, DWORD access) {
-  if (who == 0 || who == GetCurrentThreadId()) return GetCurrentThread();
-  return OpenThread(access, FALSE, who);
+  if (who == 0) return GetCurrentThread();
+  const DWORD win_tid = gesher::WinTidFromLinuxTid(static_cast<pid_t>(who));
+  if (win_tid == 0) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+  if (win_tid == GetCurrentThreadId()) return GetCurrentThread();
+  return OpenThread(access, FALSE, win_tid);
 }
 
 void CloseThreadHandle(HANDLE h) {
@@ -422,6 +429,15 @@ int fcntl(int fd, int cmd, ...) {
     struct flock* argument = va_arg(pointers, struct flock*);
     va_end(pointers);
     return gesher::record_locks::DescriptorFcntl(fd, cmd, argument);
+  }
+  // Blocking record locks (N36). Signals cannot interrupt this entry; the
+  // bionic shim's fcntl passes its thread's interrupt flag (EINTR).
+  if (cmd == F_SETLKW || cmd == F_OFD_SETLKW) {
+    va_list pointers;
+    va_start(pointers, cmd);
+    struct flock* argument = va_arg(pointers, struct flock*);
+    va_end(pointers);
+    return gesher::record_locks::DescriptorFcntlWait(fd, cmd, argument, nullptr);
   }
   int arg = 0;
   // Getter commands have no third argument; other supported commands take an int.
