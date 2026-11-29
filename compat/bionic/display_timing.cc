@@ -46,6 +46,7 @@ bool IsGesherWindow(HWND window) {
 // What a process's windows show: the monitor of its foreground window, else of a
 // visible one; whether one is visible (not minimized, not hidden); whether any exists.
 struct ProcessDisplay {
+  HWND window = nullptr;   // the chosen window: foreground, else a non-minimized visible one
   HMONITOR monitor = nullptr;
   bool exists = false;
   bool visible = false;
@@ -88,6 +89,7 @@ ProcessDisplay QueryProcess(DWORD process) {
     result.visible = window != nullptr;
     result.minimized = search.exists && !search.restored;
   }
+  result.window = window;
   if (window != nullptr) {
     result.monitor = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
   } else {
@@ -238,10 +240,7 @@ class DisplayWatcher {
   }
 
   // Blocks until the generation differs from `seen` or the timeout; returns it.
-  // The first call (a listener for other processes' windows) also starts
-  // following other processes' Gesher windows.
   int64_t WaitChange(int64_t seen, int timeout_ms) {
-    FollowOthers();
     std::unique_lock<std::mutex> l(lock_);
     ready_.wait(l, [this] { return initialized_; });
     changed_.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return generation_ != seen; });
@@ -250,19 +249,49 @@ class DisplayWatcher {
 
   // The period shown to a process's window, from the cache the window events keep
   // (the system server answers display queries for app processes from it).
+  //
+  // Another process's window can move without any event this process hooks
+  // (Win+Shift+Arrow, Snap, SetWindowPos produce only location changes), so each
+  // call checks MonitorFromWindow on the cached window and re-reads the mode only
+  // when the monitor changed; a detected change also tells the display listeners.
   int64_t PeriodOf(DWORD process) {
     if (process == GetCurrentProcessId()) return Current().period;
     FollowOthers();
+    Shown entry;
+    bool cached = false;
     {
       std::unique_lock<std::mutex> l(lock_);
       ready_.wait(l, [this] { return initialized_; });
-      auto it = shown_.find(process);
-      if (it != shown_.end()) return it->second;
+      auto it = cache_.find(process);
+      if (it != cache_.end()) {
+        entry = it->second;
+        cached = true;
+      }
     }
-    const int64_t period = PeriodForMonitor(QueryProcess(process).monitor);
+    DWORD owner = 0;
+    if (cached && entry.window != nullptr && IsWindow(entry.window) &&
+        GetWindowThreadProcessId(entry.window, &owner) && owner == process &&
+        IsWindowVisible(entry.window) && !IsIconic(entry.window)) {
+      const HMONITOR monitor = MonitorFromWindow(entry.window, MONITOR_DEFAULTTOPRIMARY);
+      if (monitor == entry.monitor) return entry.period;
+      entry.monitor = monitor;
+      entry.period = PeriodForMonitor(monitor);
+    } else {
+      const ProcessDisplay display = QueryProcess(process);
+      entry = Shown{display.window, display.monitor, PeriodForMonitor(display.monitor)};
+    }
     std::lock_guard<std::mutex> l(lock_);
-    shown_.emplace(process, period);
-    return period;
+    cache_[process] = entry;
+    auto it = shown_.find(process);
+    if (it == shown_.end() || it->second != entry.period) {
+      const bool changed = it != shown_.end();
+      shown_[process] = entry.period;
+      if (changed) {
+        ++generation_;
+        changed_.notify_all();
+      }
+    }
+    return entry.period;
   }
 
   void SetListener(void (*listener)(const State& before, const State& after)) {
@@ -283,6 +312,7 @@ class DisplayWatcher {
     std::call_once(follow_, [this] {
       std::unique_lock<std::mutex> l(lock_);
       ready_.wait(l, [this] { return initialized_; });
+      following_.store(true, std::memory_order_release);
       if (window_ != nullptr) PostMessageW(window_, kFollowOthers, 0, 0);
     });
   }
@@ -324,23 +354,24 @@ class DisplayWatcher {
     next.suspended = self.minimized;
     // What every process's window is shown at, for listeners of other processes.
     std::map<DWORD, int64_t> shown;
-    struct All {
-      std::map<DWORD, HMONITOR>* monitors;
-    };
-    std::map<DWORD, HMONITOR> monitors;
-    All all{&monitors};
-    EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
-      if (!IsGesherWindow(window) || !IsWindowVisible(window)) return TRUE;
-      DWORD owner = 0;
-      GetWindowThreadProcessId(window, &owner);
-      auto* target = reinterpret_cast<All*>(parameter)->monitors;
-      if (!target->count(owner)) (*target)[owner] = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
-      return TRUE;
-    }, reinterpret_cast<LPARAM>(&all));
-    std::map<HMONITOR, int64_t> periods;
-    for (const auto& [owner, monitor] : monitors) {
-      if (!periods.count(monitor)) periods[monitor] = PeriodForMonitor(monitor);
-      shown[owner] = periods[monitor];
+    std::map<DWORD, Shown> windows;
+    if (following_.load(std::memory_order_acquire)) {
+      std::map<DWORD, bool> owners;
+      EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
+        if (!IsGesherWindow(window) || !IsWindowVisible(window)) return TRUE;
+        DWORD owner = 0;
+        GetWindowThreadProcessId(window, &owner);
+        (*reinterpret_cast<std::map<DWORD, bool>*>(parameter))[owner] = true;
+        return TRUE;
+      }, reinterpret_cast<LPARAM>(&owners));
+      std::map<HMONITOR, int64_t> periods;
+      for (const auto& owner : owners) {
+        // The same window choice as for this process: QueryProcess.
+        const ProcessDisplay display = QueryProcess(owner.first);
+        if (!periods.count(display.monitor)) periods[display.monitor] = PeriodForMonitor(display.monitor);
+        shown[owner.first] = periods[display.monitor];
+        windows[owner.first] = Shown{display.window, display.monitor, periods[display.monitor]};
+      }
     }
     State before;
     void (*listener)(const State&, const State&);
@@ -348,6 +379,7 @@ class DisplayWatcher {
       std::lock_guard<std::mutex> l(lock_);
       before = state_;
       state_ = next;
+      cache_ = std::move(windows);  // a display change or event re-reads every mode
       if (shown != shown_ || !initialized_) {
         shown_ = std::move(shown);
         ++generation_;
@@ -396,6 +428,15 @@ class DisplayWatcher {
   bool initialized_ = false;
   State state_;
   std::map<DWORD, int64_t> shown_;
+  // Only a process answering for others (the system server): per process, the
+  // window its rate was read from, that window's monitor and the monitor's period.
+  struct Shown {
+    HWND window = nullptr;
+    HMONITOR monitor = nullptr;
+    int64_t period = 0;
+  };
+  std::map<DWORD, Shown> cache_;
+  std::atomic<bool> following_{false};
   int64_t generation_ = 0;
   void (*listener_)(const State&, const State&) = nullptr;
 };
