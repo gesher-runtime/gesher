@@ -275,6 +275,22 @@ Check 'native libs: the ART symbol layer an ART-hooking framework finds, calls a
     'PASS  DoCollection on an ART-only thread: the hook runs there (its thread_local works)',
     'art_symbol_layer_test all passed')
 
+# ADR 0098, ART's own side (patches/art/0804, compat/art/art_symbol_layer.cc):
+# gesher.ArtLayerDispatchTest loads art_lsplant_test.so, which hooks the
+# stand-in's SetStatus, RegisterNative and UnregisterNative Dobby's way; then
+# ART's class initialization and RegisterNatives/UnregisterNatives reach the
+# hooks, and their backups reach ART's own bodies.
+Check 'native libs: ART calls its hookable functions through a patched ART symbol layer' {
+  & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
+    -Xint '-Xusejit:false' -cp (NoDrive "$Dir/jni-test.dex") gesher.ArtLayerDispatchTest (NoDrive (Resolve-Path "$Dir/art_lsplant_test.so").Path)
+} @('ART''s Class::SetStatus reaches the hook while a class loads: ok',
+    'the backup reached ART''s body: the class is initialized (42): ok',
+    'ART''s ClassLinker::RegisterNative reaches the hook once (1): ok',
+    'the hook gets the ArtMethod being registered: ok',
+    'the backup reached ART''s body: the registered native runs (42): ok',
+    'the backup reached ART''s body: the native is unregistered: ok',
+    'ArtLayerDispatchTest all passed')
+
 Check 'bionic shim: ftruncate rights, cursor and same-size final-page invalidation' {
   & "$Dir/bionic_ftruncate_test.exe"
 } @('bionic_ftruncate_test all passed')

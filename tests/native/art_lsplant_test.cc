@@ -25,6 +25,7 @@
 //     call the backup.
 
 #include <dlfcn.h>
+#include <jni.h>
 #include <errno.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -370,7 +371,10 @@ void* g_backup[6];
   ++g_calls[i];                                                 \
   g_tls_calls[i] = ++t_hook_calls
 
+uint64_t g_status_mask = 0;
+
 void SetStatusHook(uint64_t h, uint8_t status, void* self) {
+  if (status < 64) g_status_mask |= uint64_t{1} << status;
   RECORD(0, h, status, self, 0);
   reinterpret_cast<void (*)(uint64_t, uint8_t, void*)>(g_backup[0])(h, status, self);
 }
@@ -567,4 +571,52 @@ EXPORT int gesher_lsplant_file_mapping_perms(const char* path, int shared, char*
   if (maps) fclose(maps);
   munmap(p, 4096);
   return result;
+}
+
+// --- ART's own dispatch, from Java (tests/native/java/gesher/ArtLayerDispatchTest.java)
+// The VM loads this library with System.load; these natives drive the same
+// resolution and hooks, and ART makes the calls.
+
+namespace {
+
+jint JNICALL RegisteredAdd(JNIEnv*, jclass, jint a, jint b) { return a + b; }
+
+}  // namespace
+
+EXPORT jint Java_gesher_ArtLayerDispatchTest_find(JNIEnv*, jclass) { return gesher_lsplant_find(); }
+EXPORT jint Java_gesher_ArtLayerDispatchTest_hook(JNIEnv*, jclass, jint which) {
+  return gesher_lsplant_hook(which);
+}
+EXPORT jint Java_gesher_ArtLayerDispatchTest_hookCalls(JNIEnv*, jclass, jint i) {
+  return i >= 0 && i < 6 ? g_calls[i] : -1;
+}
+EXPORT jlong Java_gesher_ArtLayerDispatchTest_hookArg(JNIEnv*, jclass, jint i, jint n) {
+  return i >= 0 && i < 6 && n >= 0 && n < 4 ? static_cast<jlong>(g_args[i][n]) : 0;
+}
+EXPORT jlong Java_gesher_ArtLayerDispatchTest_statusMask(JNIEnv*, jclass) {
+  return static_cast<jlong>(g_status_mask);
+}
+namespace {
+int g_register_delta = -1;
+bool g_register_method = false;
+}  // namespace
+
+// RegisterNatives for registeredAdd: the hook's calls during it, and whether the
+// ArtMethod it saw is that method's (a jmethodID is the ArtMethod).
+EXPORT jboolean Java_gesher_ArtLayerDispatchTest_registerAdd(JNIEnv* env, jclass, jclass c) {
+  const JNINativeMethod methods[] = {
+      {"registeredAdd", "(II)I", reinterpret_cast<void*>(&RegisteredAdd)}};
+  jmethodID id = env->GetStaticMethodID(c, "registeredAdd", "(II)I");
+  const int before = g_calls[1];
+  const bool ok = env->RegisterNatives(c, methods, 1) == JNI_OK;
+  g_register_delta = g_calls[1] - before;
+  g_register_method = g_args[1][2] == reinterpret_cast<uint64_t>(id);
+  return ok ? JNI_TRUE : JNI_FALSE;
+}
+EXPORT jint Java_gesher_ArtLayerDispatchTest_registerDelta(JNIEnv*, jclass) { return g_register_delta; }
+EXPORT jboolean Java_gesher_ArtLayerDispatchTest_registerMethod(JNIEnv*, jclass) {
+  return g_register_method ? JNI_TRUE : JNI_FALSE;
+}
+EXPORT jboolean Java_gesher_ArtLayerDispatchTest_unregister(JNIEnv* env, jclass, jclass c) {
+  return env->UnregisterNatives(c) == JNI_OK ? JNI_TRUE : JNI_FALSE;
 }
