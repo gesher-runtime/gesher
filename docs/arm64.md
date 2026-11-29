@@ -211,11 +211,22 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   (`remove_code`: a rolled-back load, an unloaded library), which retires the
   stubs of its range.
   Only the affected pages' translations go; other code keeps its cache.
-  Every translation in an invalidated range goes: the pinned dynarmic found
-  them with `std::map::equal_range`, which libc++ (llvm-mingw) answers with
-  at most one element, so one block of a range was dropped and the rest kept
-  running; `patch-dynarmic-fpsr.py` makes it walk the whole range
-  (`arm64_smoke_test` 10f4, `arm64_abi_test`'s `test_partly_unmapped_code`).
+  dynarmic records each translated block's address range, and the ranges
+  waiting to be invalidated, in boost::icl interval containers. Their
+  `equal_range` and `add` take `std::map::lower_bound`/`upper_bound` of a
+  range that several elements overlap, expecting the first and the one past
+  the last of them; libc++ 23 (llvm-mingw) returns the first equivalent node
+  its search meets. An invalidated range then dropped one of its blocks, and
+  a block overlapping two recorded segments (a loop head inside an earlier
+  block) was recorded in part, so guest code kept running after it was
+  rewritten and flushed. The DLL, dynarmic included, is built with
+  `_LIBCPP_ENABLE_LEGACY_TREE_LOWER_UPPER_BOUND` (`compat/arm64/dll/
+  CMakeLists.txt`), which restores the search the containers rely on;
+  `arm64_smoke_test` starts by checking them against a brute-force model
+  (three overlapping blocks, then random ones), so a toolchain without the
+  macro fails there. With it, every translation that overlaps an invalidated
+  range is dropped (`arm64_smoke_test` 10f4 and 10f5, `arm64_abi_test`'s
+  `test_partly_unmapped_code`).
   The guest's `mprotect`/`mmap`/`munmap`/`mremap` change the host mapping
   and this record as one step (one lock), so racing calls on the same pages
   cannot leave a writable page recorded as clean R-X.

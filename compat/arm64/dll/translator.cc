@@ -374,10 +374,23 @@ bool PageRange(const void* start, size_t size, uintptr_t* first, uintptr_t* end)
   return true;
 }
 
+// The regions stay disjoint and coalesced: a new one absorbs those it
+// overlaps or touches, so a guest that flips pages between R-X and RW (each
+// flip removes and adds them) does not leave a longer list behind every time.
 void AddRegion(uintptr_t start, size_t size) {
   if (size == 0 || start > UINTPTR_MAX - size) return;
+  CodeRegion added{start, start + size};
   std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
-  g_regions.push_back({start, start + size});
+  std::erase_if(g_regions, [&](const CodeRegion& region) {
+    if (region.end < added.start || added.end < region.start) return false;
+    added.start = std::min(added.start, region.start);
+    added.end = std::max(added.end, region.end);
+    return true;
+  });
+  // One pass can miss a region that only the grown one reaches; with disjoint,
+  // coalesced regions that is one on each side, both already absorbed above
+  // (they touched the original bounds or a region that did).
+  g_regions.push_back(added);
 }
 
 // Takes [first, end) out of the guest code regions, keeping the parts of a
