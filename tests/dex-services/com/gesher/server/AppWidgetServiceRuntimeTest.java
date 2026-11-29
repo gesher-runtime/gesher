@@ -379,7 +379,10 @@ public final class AppWidgetServiceRuntimeTest {
                 && configIntent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1) == idB
                 && (configIntent.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0
                 && (configIntent.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) != 0, "configuration IntentSender");
+        // The bind's own UPDATE is dispatched asynchronously: count after it went out.
+        service.flush();
         int configuredUpdates = env.count(AppWidgetManager.ACTION_APPWIDGET_UPDATE, configured);
+        check(configuredUpdates == 1, "configured bind sent " + configuredUpdates + " UPDATE broadcasts");
         service.activityEnded(new ComponentName(P, P + ".Other"), configIntent);
         service.flush();
         check(api.isFirstConfigActivityPending(H, idB), "another activity completed the configuration");
