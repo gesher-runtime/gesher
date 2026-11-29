@@ -253,13 +253,19 @@ int main(int argc, char** argv) {
     Check(opens == 384);
   }
   // A live thread whose DACL denies queries is still listed and counted: the
-  // enumeration falls back to Toolhelp rather than omit it.
-  snapshots = 0;
-  const auto with_denied = ThreadIds();
-  Check(std::find(with_denied.begin(), with_denied.end(), denied_tid) != with_denied.end(),
-        "a live thread with a denying DACL is listed");
-  Check(std::find(with_denied.begin(), with_denied.end(), dead_tid) == with_denied.end());
-  Check(ThreadCount() == with_denied.size() && snapshots == 2, "denied thread count uses the fallback");
+  // enumeration falls back to Toolhelp rather than omit it. SeDebugPrivilege
+  // (hosted runners) bypasses the DACL, so check the fallback without it.
+  {
+    LUID debug{};
+    Check(LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &debug), "resolve debug privilege identity");
+    ScopedUnprivilegedThread scope(debug);
+    snapshots = 0;
+    const auto with_denied = ThreadIds();
+    Check(std::find(with_denied.begin(), with_denied.end(), denied_tid) != with_denied.end(),
+          "a live thread with a denying DACL is listed");
+    Check(std::find(with_denied.begin(), with_denied.end(), dead_tid) == with_denied.end());
+    Check(ThreadCount() == with_denied.size() && snapshots == 2, "denied thread count uses the fallback");
+  }
   Check(GetProcessHandleCount(GetCurrentProcess(), &handles_after));
   Check(handles_after == handles_before);
   Check(TerminateProcess(foreign.hProcess, 0));
