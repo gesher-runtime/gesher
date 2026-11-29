@@ -226,9 +226,7 @@ int QueueSurface::PostFrame(int width, int height, int stride, const uint32_t* p
     if (forwarding_listener_) {
       publication.withdraw = [this, frame = latest_, previous] {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (latest_ != frame || frames_ != frame->number) return;
-        latest_ = previous;
-        --frames_;
+        if (latest_ == frame) latest_ = previous;
       };
     }
   }
@@ -361,13 +359,13 @@ QueueSurface::Publication QueueSurface::PublishLocked(std::optional<int64_t> tim
   copy_site.Add(gesher::perf::Now() - start);
   if (!forwarding_listener_) return {listener_, nullptr, nullptr, nullptr};
   // A forwarded frame the remote consumer refuses (its single buffer is still
-  // occupied, or it is gone) was not published and is not counted here.
+  // occupied, or it is gone) was not published and stops being the latest
+  // frame. Its number stays used: frame numbers increase strictly, so two
+  // producers racing after a refusal cannot hand a consumer N+1 before N.
   std::shared_ptr<const SurfaceFrame> frame = latest_;
   return {listener_, forwarding_listener_, frame, [this, frame, previous] {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (latest_ != frame || frames_ != frame->number) return;
-            latest_ = previous;
-            --frames_;
+            if (latest_ == frame) latest_ = previous;
           }};
 }
 
@@ -465,6 +463,9 @@ int QueueSurface::query(int what, int* value) const {
       *value = abandoned_ ? 0 : 1;
       return 0;
     case NATIVE_WINDOW_MAX_BUFFER_COUNT:
+      // The buffers the queue backs: two producer slots plus the latest frame.
+      // NATIVE_WINDOW_SET_BUFFER_COUNT accepts larger counts (up to Android's
+      // 64 slots) and clamps them to this, so a producer never gets more.
       *value = single_buffer_mode_ ? 1 : kMaxWritableBuffers + 1;
       return 0;
     default:

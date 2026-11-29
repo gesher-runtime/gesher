@@ -237,11 +237,14 @@ void ForwardedSingleBufferStatus() {
     Check(forwarding->unlockAndPost() == -EAGAIN,
           "receiver backpressure reaches the forwarding producer");
     Check(sink->Latest() == first, "forwarding failure does not replace the receiver's buffer");
-    Check(forwarding->frames() == 1 && forwarding->Latest() == published,
-          "a refused forwarded frame is not counted or kept by the producer");
+    Check(forwarding->Latest() == published && forwarding->frames() == 2,
+          "a refused forwarded frame is not kept, and its number stays used");
     ReleaseConsumerBuffer(sink.get(), first->number);
     Post(forwarding.get(), 2);
     FramePixels(sink->Latest(), 2, HAL_PIXEL_FORMAT_RGBA_8888);
+    auto after = forwarding->Latest();
+    Check(after != nullptr && after->number == 3 && published != nullptr && published->number == 1,
+          "frame numbers keep increasing after a refusal, with a gap for the refused frame");
     sink->Abandon();
     Check(forwarding->lock(&cpu, nullptr) == 0, "forwarder still owns its staging buffer");
     Check(forwarding->unlockAndPost() == -ENODEV,

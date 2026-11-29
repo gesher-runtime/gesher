@@ -99,7 +99,8 @@ class QueueSurface : public android::Surface {
     std::function<void()> listener;
     std::function<int(const SurfaceFrame&)> forwarding_listener;
     std::shared_ptr<const SurfaceFrame> frame;
-    // Withdraws the local frame when the remote consumer did not queue it.
+    // Withdraws the local frame when the remote consumer did not queue it;
+    // its frame number is not reused.
     std::function<void()> withdraw;
 
     int Notify() const {
