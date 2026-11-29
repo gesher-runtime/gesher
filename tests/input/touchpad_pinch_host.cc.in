@@ -59,7 +59,6 @@ class Translator {
   static bool IsInput(const WindowEvent&);
   void Mouse(const WindowEvent&, int64_t, std::vector<AndroidEvent>*);
   void PinchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*);
-  void WheelPinch(const WindowEvent&, int64_t, int32_t, std::vector<AndroidEvent>*);
   void CancelPinch(int64_t, int32_t, std::vector<AndroidEvent>*);
   AndroidEvent MouseMotion(int32_t, float, float, int64_t, int32_t) const;
   AndroidEvent PinchMotion(int32_t, uint32_t, float, float, int64_t, int32_t) const;
@@ -83,7 +82,6 @@ class Translator {
 @MOUSE@
 @PINCH_MOTION@
 @PINCH_EVENT@
-@WHEEL_PINCH@
 @CANCEL_PINCH@
 @TRANSLATE@
 @IS_INPUT@
@@ -124,13 +122,6 @@ WindowEvent MakeEvent(int type, float x = 100, float y = 80, float delta = 0, in
   e.y = y;
   e.delta = delta;
   e.modifiers = mods;
-  return e;
-}
-
-// A touchpad driver's pinch: Ctrl in the wheel message, no Ctrl key held.
-WindowEvent WheelPinchEvent(float x, float y, float delta) {
-  WindowEvent e = MakeEvent(WindowEvent::kWheel, x, y, delta, AMETA_CTRL_ON);
-  e.wheel_pinch = true;
   return e;
 }
 
@@ -245,40 +236,8 @@ int main() {
   up.button = 1;
   t.Translate(up, 320, &out);
 
-  // 4. Ctrl+wheel fallback: zoom in (+1 notch -> 1.2x) and zoom out (-1 notch -> 1/1.2x).
-  out.clear();
-  t.Translate(WheelPinchEvent(60, 70, 1.0f), 400, &out);
-  check(out.size() == 6, "Ctrl+wheel zoom in emits 6-event pinch sequence");
-  if (out.size() == 6) {
-    check(out[0].action == AMOTION_EVENT_ACTION_DOWN &&
-          out[1].action == (AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8)) &&
-          out[2].action == AMOTION_EVENT_ACTION_MOVE &&
-          out[3].action == AMOTION_EVENT_ACTION_MOVE &&
-          out[4].action == (AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8)) &&
-          out[5].action == AMOTION_EVENT_ACTION_UP,
-          "Ctrl+wheel sequence has DOWN, POINTER_DOWN, 2x MOVE, POINTER_UP, UP");
-    check(near(out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_X), 125.0f) &&
-          near(out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_Y), 140.0f),
-          "Ctrl+wheel ACTION_DOWN hits exact cursor position");
-    check(near(span(out[1]), 500.0f) && near(span(out[2]), 570.0f) &&
-          near(out[2].coords[0].getAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR), 1.0f),
-          "Ctrl+wheel first MOVE primes span slop by +70px with scale factor 1.0");
-    check(near(span(out[3]) / span(out[2]), 1.2f) &&
-          near(out[3].coords[0].getAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR), 1.2f),
-          "Ctrl+wheel second MOVE delivers 1.2x scale factor on span and axis");
-  }
-
-  out.clear();
-  t.Translate(WheelPinchEvent(60, 70, -1.0f), 410, &out);
-  check(out.size() == 6 &&
-        near(span(out[2]), 430.0f) &&
-        near(span(out[3]) / span(out[2]), 1.0f / 1.2f) &&
-        near(out[3].coords[0].getAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR),
-             1.0f / 1.2f),
-        "Ctrl+wheel zoom out primes -70px (430px span) and delivers 1/1.2 scale factor");
-
-  // 5. A real Ctrl+wheel (Ctrl key held, mouse wheel) keeps ACTION_SCROLL with
-  // META_CTRL_ON: the application's own Ctrl+scroll is not replaced by a pinch.
+  // 4. Ctrl+wheel keeps ACTION_SCROLL with META_CTRL_ON: the application's own
+  // Ctrl+scroll is not replaced by a pinch.
   out.clear();
   t.Translate(MakeEvent(WindowEvent::kWheel, 60, 70, 1.0f, AMETA_CTRL_ON), 415, &out);
   check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_SCROLL &&
@@ -286,7 +245,7 @@ int main() {
             out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_VSCROLL) == 1.0f,
         "real Ctrl+wheel emits ACTION_SCROLL with META_CTRL_ON, not a pinch");
 
-  // 6. Plain wheel (no Ctrl) and Ctrl+horizontal wheel keep ACTION_SCROLL.
+  // 5. Plain wheel (no Ctrl) and Ctrl+horizontal wheel keep ACTION_SCROLL.
   out.clear();
   t.Translate(MakeEvent(WindowEvent::kWheel, 60, 70, 1.0f, 0), 420, &out);
   check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_SCROLL &&

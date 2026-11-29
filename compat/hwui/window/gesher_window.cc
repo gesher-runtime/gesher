@@ -1025,14 +1025,10 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       e.x = static_cast<float>(p.x);
       e.y = static_cast<float>(p.y);
       e.delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA;
+      // MK_CONTROL is Windows' Ctrl state for this wheel message (a touchpad
+      // driver may set it without a key press): META_CTRL_ON on the scroll.
       int mods = Modifiers();
-      // Ctrl in the message but not on the keyboard: a touchpad driver's pinch.
-      // A Ctrl+wheel the user makes with the keyboard and a mouse stays an
-      // ACTION_SCROLL with META_CTRL_ON, as Android delivers it.
-      if ((GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0 && (mods & kModifierCtrl) == 0) {
-        mods |= kModifierCtrl;
-        e.wheel_pinch = true;
-      }
+      if ((GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0) mods |= kModifierCtrl;
       e.modifiers = NormalizeModifiers(mods);
       Queue(e);
       return 0;

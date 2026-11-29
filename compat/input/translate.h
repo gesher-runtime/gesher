@@ -98,8 +98,6 @@ class Translator {
   void Key(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   void TouchEvent(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   void PinchEvent(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
-  void WheelPinch(const WindowEvent& event, int64_t t, int32_t meta,
-                  std::vector<AndroidEvent>* out);
   void CancelPinch(int64_t t, int32_t meta, std::vector<AndroidEvent>* out);
   void Outside(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   AndroidEvent MouseMotion(int32_t action, float x, float y, int64_t t, int32_t meta) const;

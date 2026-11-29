@@ -62,14 +62,13 @@ on a device. Work happens on branch `wip/input`; ADR 0027 has the decisions.
     translated to a 2-finger `SOURCE_MOUSE` `MotionEvent` stream centered on the
     cursor with `MotionClassification::PINCH`, `ToolType::FINGER`, and
     `AXIS_GESTURE_PINCH_SCALE_FACTOR` (never coalesced so incremental scale
-    factors are preserved). For non-Precision touchpads whose driver reports
-    a pinch as a vertical `WM_MOUSEWHEEL` carrying `MK_CONTROL` while no Ctrl
-    key is physically held (and no mouse buttons are held), Gesher falls back
-    to a self-contained 2-finger `PINCH` gesture (`1.2^delta` per notch, primed
-    past `ScaleGestureDetector` span slop). A Ctrl+wheel the user makes with
-    the keyboard's Ctrl key and a mouse stays an `ACTION_SCROLL` with
-    `META_CTRL_ON`, as Android delivers it. Focus loss during a pinch cancels
-    it (`ACTION_CANCEL`).
+    factors are preserved). Focus loss during a pinch cancels it
+    (`ACTION_CANCEL`). Ctrl+wheel (`WM_MOUSEWHEEL` with `MK_CONTROL`, from a
+    mouse or a non-Precision touchpad driver) stays an `ACTION_SCROLL` with
+    `META_CTRL_ON`, as Android delivers it: a wheel notch is not turned into a
+    synthetic pinch, which would replace the application's own Ctrl+scroll (a
+    discrete pinch's priming and scaling MOVEs are also batched into one event
+    by InputConsumer, so ScaleGestureDetector would not apply its scale).
   - Touch (`SOURCE_TOUCHSCREEN`, device 2, tool FINGER) from WM_POINTER*
     for `PT_TOUCH` (a pointer Windows does not know, as in a posted message,
     is taken as a finger); pen is `SOURCE_STYLUS|SOURCE_TOUCHSCREEN`, device

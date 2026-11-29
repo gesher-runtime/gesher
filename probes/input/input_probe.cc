@@ -582,14 +582,15 @@ void TestChannel() {
   check(dm_pinch_ok, "touchpad pinch (DirectManipulation events): DOWN, POINTER_DOWN, MOVE "
                      "(PINCH_SCALE_FACTOR 1.5), POINTER_UP, UP over InputChannel");
 
-  // Ctrl+WM_MOUSEWHEEL fallback posted directly to the Win32 window.
+  // Ctrl+WM_MOUSEWHEEL posted to the Win32 window stays the application's
+  // scroll (ACTION_SCROLL, META_CTRL_ON), not a synthetic pinch.
   POINT ctrl_wheel_pt = {60, 70};
   HWND win_hwnd = static_cast<HWND>(hwnd);
   ClientToScreen(win_hwnd, &ctrl_wheel_pt);
   PostMessageW(win_hwnd, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA),
                MAKELPARAM(ctrl_wheel_pt.x, ctrl_wheel_pt.y));
-  std::vector<PinchRec> wheel_pinch_got;
-  for (int i = 0; i < 100 && wheel_pinch_got.size() < 6; i++) {
+  bool ctrl_wheel_scroll = false, ctrl_wheel_pinch = false;
+  for (int i = 0; i < 100 && !ctrl_wheel_scroll; i++) {
     clientChannel->waitForMessage(std::chrono::milliseconds(50));
     uint32_t seq_no = 0;
     android::InputEvent* event = nullptr;
@@ -598,26 +599,20 @@ void TestChannel() {
       if (event->getType() == android::InputEventType::MOTION) {
         auto* m = static_cast<android::MotionEvent*>(event);
         if (m->getClassification() == android::MotionClassification::PINCH) {
-          wheel_pinch_got.push_back(
-              {m->getAction(), m->getPointerCount(), m->getClassification(),
-               m->getAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR, 0)});
+          ctrl_wheel_pinch = true;
+        } else if (m->getAction() == AMOTION_EVENT_ACTION_SCROLL &&
+                   (m->getMetaState() & AMETA_CTRL_ON) != 0 &&
+                   Near(m->getAxisValue(AMOTION_EVENT_AXIS_VSCROLL, 0), 1.0f)) {
+          ctrl_wheel_scroll = true;
         }
       }
       consumer.sendFinishedSignal(seq_no, true);
       event = nullptr;
     }
   }
-  bool wheel_pinch_ok =
-      wheel_pinch_got.size() == 6 && wheel_pinch_got[0].action == AMOTION_EVENT_ACTION_DOWN &&
-      wheel_pinch_got[1].action == (AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8)) &&
-      wheel_pinch_got[2].action == AMOTION_EVENT_ACTION_MOVE &&
-      Near(wheel_pinch_got[2].scale, 1.0f) &&
-      wheel_pinch_got[3].action == AMOTION_EVENT_ACTION_MOVE &&
-      Near(wheel_pinch_got[3].scale, 1.2f) &&
-      wheel_pinch_got[4].action == (AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8)) &&
-      wheel_pinch_got[5].action == AMOTION_EVENT_ACTION_UP;
-  check(wheel_pinch_ok, "Ctrl+WM_MOUSEWHEEL fallback: 6-event PINCH sequence (scale 1.2) "
-                        "through real HWND and InputChannel");
+  check(ctrl_wheel_scroll && !ctrl_wheel_pinch,
+        "Ctrl+WM_MOUSEWHEEL through real HWND and InputChannel: ACTION_SCROLL with "
+        "META_CTRL_ON (the application's Ctrl+scroll), no synthetic pinch");
 
   // The window's own WM_POINTER handling, with a synthetic touch device:
   // informational, as it needs an interactive desktop (touch_inject.cc).

@@ -45,7 +45,6 @@ def main():
         '@MOUSE@': block(translate, 'void Translator::Mouse('),
         '@PINCH_MOTION@': block(translate, 'AndroidEvent Translator::PinchMotion('),
         '@PINCH_EVENT@': block(translate, 'void Translator::PinchEvent('),
-        '@WHEEL_PINCH@': block(translate, 'void Translator::WheelPinch('),
         '@CANCEL_PINCH@': block(translate, 'void Translator::CancelPinch('),
         '@TRANSLATE@': block(translate, 'void Translator::Translate('),
         '@IS_INPUT@': block(translate, 'bool Translator::IsInput('),

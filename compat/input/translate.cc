@@ -51,8 +51,6 @@ constexpr float kMinPinchHalfSpan = 10.0f;
 constexpr float kMaxPinchHalfSpan = 10000.0f;
 constexpr float kMinPinchStepFactor = 0.1f;
 constexpr float kMaxPinchStepFactor = 10.0f;
-constexpr float kWheelPinchBase = 1.2f;
-constexpr float kWheelPinchSlopPrimeHalfSpan = 35.0f;
 constexpr float kPinchFactorEpsilon = 1e-4f;
 
 // WindowEvent buttons (1 left, 2 right, 4 middle) are Android's
@@ -367,13 +365,10 @@ void Translator::Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidE
       return;
     }
     case WindowEvent::kWheel: {
-      // Only a touchpad driver's pinch (Ctrl in the wheel message, not held on
-      // the keyboard) becomes a pinch; a real Ctrl+wheel stays ACTION_SCROLL.
-      if ((meta & AMETA_CTRL_ON) != 0 && event.delta != 0.0f && event.delta_x == 0.0f &&
-          buttons_ == 0 && (event.wheel_pinch || pinching_)) {
-        if (!pinching_) WheelPinch(event, t, meta, out);
-        return;
-      }
+      // A wheel is the application's scroll (Ctrl+wheel with META_CTRL_ON, as
+      // Android delivers it); inside a touchpad pinch it is not mixed into the
+      // gesture's stream.
+      if (pinching_) return;
       AndroidEvent e = MouseMotion(AMOTION_EVENT_ACTION_SCROLL, x, y, t, meta);
       e.coords[0].setAxisValue(AMOTION_EVENT_AXIS_VSCROLL, event.delta);
       e.coords[0].setAxisValue(AMOTION_EVENT_AXIS_HSCROLL, event.delta_x);
@@ -633,44 +628,6 @@ void Translator::PinchEvent(const WindowEvent& event, int64_t t, std::vector<And
     default:
       return;
   }
-}
-
-void Translator::WheelPinch(const WindowEvent& event, int64_t t, int32_t meta,
-                            std::vector<AndroidEvent>* out) {
-  if (!std::isfinite(event.delta) || event.delta == 0.0f) return;
-  const float factor =
-      std::clamp(std::pow(kWheelPinchBase, event.delta), kMinPinchStepFactor, kMaxPinchStepFactor);
-  if (!std::isfinite(factor) || std::fabs(factor - 1.0f) < kPinchFactorEpsilon) return;
-  if (hovering_) {
-    hovering_ = false;
-    out->push_back(MouseMotion(AMOTION_EVENT_ACTION_HOVER_EXIT, event.x, event.y, t, meta));
-  }
-  pinch_anchor_x_ = event.x;
-  pinch_anchor_y_ = event.y;
-  pinch_down_time_ = t;
-  const float initial = kInitialPinchHalfSpan;
-  const float prime =
-      initial + (factor > 1.0f ? kWheelPinchSlopPrimeHalfSpan : -kWheelPinchSlopPrimeHalfSpan);
-  const float final_span = std::clamp(prime * factor, kMinPinchHalfSpan, kMaxPinchHalfSpan);
-
-  // Two ACTION_MOVE events: the first crosses ScaleGestureDetector's span slop
-  // (onScaleBegin, scale factor 1.0) and the second delivers the requested
-  // scale factor on both pointer span and AXIS_GESTURE_PINCH_SCALE_FACTOR.
-  out->push_back(PinchMotion(AMOTION_EVENT_ACTION_DOWN, 1, initial, 0.0f, t, meta));
-  out->push_back(PinchMotion(
-      AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT), 2,
-      initial, 0.0f, t, meta));
-  out->push_back(PinchMotion(AMOTION_EVENT_ACTION_MOVE, 2, prime, 1.0f, t, meta));
-  out->push_back(PinchMotion(AMOTION_EVENT_ACTION_MOVE, 2, final_span, factor, t, meta));
-  out->push_back(PinchMotion(
-      AMOTION_EVENT_ACTION_POINTER_UP | (1 << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT), 2,
-      final_span, 0.0f, t, meta));
-  out->push_back(PinchMotion(AMOTION_EVENT_ACTION_UP, 1, final_span, 0.0f, t, meta));
-
-  pinch_down_time_ = 0;
-  has_last_ = true;
-  last_x_ = event.x;
-  last_y_ = event.y;
 }
 
 void Translator::CancelPinch(int64_t t, int32_t meta, std::vector<AndroidEvent>* out) {

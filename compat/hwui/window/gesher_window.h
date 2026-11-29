@@ -90,9 +90,6 @@ struct WindowEvent {
   float delta_x = 0;    // kWheel from WM_MOUSEHWHEEL: notches, + is to the right
   int32_t pointer = 0;  // kTouch*: the Windows pointer id
   int32_t tool = 0;     // kTouch*: 1 finger, 2 pen
-  // kWheel: the wheel message carries MK_CONTROL while no physical Ctrl key is
-  // held, as a touchpad driver reports its pinch; a real Ctrl+wheel stays a scroll.
-  bool wheel_pinch = false;
 };
 
 // The window's private messages (WM_APP is its own destruction).

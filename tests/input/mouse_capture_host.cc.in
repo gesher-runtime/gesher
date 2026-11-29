@@ -49,7 +49,6 @@ class Translator {
   void Key(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
   void TouchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
   void PinchEvent(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
-  void WheelPinch(const WindowEvent&, int64_t, int32_t, std::vector<AndroidEvent>*) {}
   void CancelPinch(int64_t, int32_t, std::vector<AndroidEvent>*) {}
   void Outside(const WindowEvent&, int64_t, std::vector<AndroidEvent>*) {}
   float X(float x) const { return x * 2 + 5; }
