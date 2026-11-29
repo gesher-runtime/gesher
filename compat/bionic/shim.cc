@@ -1133,9 +1133,12 @@ void* DlOpenUnsupported(uint64_t flags) {
   return DlOpenFail(message);
 }
 
-void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext);
-void* BIONIC_SYSV DlOpen(const char* filename, int /*flags*/) {
-  void* handle = DlOpenImpl(filename, nullptr);
+// bionic's RTLD_NOLOAD (<dlfcn.h>, LP64); honoured for libraries stored in an
+// APK (zip_library.cc), not yet for other paths.
+constexpr int kRtldNoload = 0x4;
+void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags);
+void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
+  void* handle = DlOpenImpl(filename, nullptr, flags);
   if (TraceDl()) {
     std::fprintf(stderr, "gesher dl: dlopen(\"%s\") = %s%s%s\n", filename ? filename : "(null)",
                  handle ? "ok" : "null", handle ? "" : ": ", handle ? "" : t_dlerror.c_str());
@@ -1146,9 +1149,9 @@ void* BIONIC_SYSV DlOpen(const char* filename, int /*flags*/) {
 // RESERVED_ADDRESS and RESERVED_ADDRESS_HINT load the library into the
 // caller's reservation (LoadOptions::reserved_addr); the other valid flags
 // are not implemented and fail the call (kDlextUnsupportedFlags).
-void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int /*flags*/,
+void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
                                    const AndroidDlextinfo* ext) {
-  void* handle = DlOpenImpl(filename, ext);
+  void* handle = DlOpenImpl(filename, ext, flags);
   if (TraceDl()) {
     std::fprintf(stderr,
                  "gesher dl: android_dlopen_ext(\"%s\", flags=0x%llx, reserved_addr=%p, "
@@ -1160,7 +1163,7 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int /*flags*/,
   }
   return handle;
 }
-void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext) {
+void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
   // bionic's do_dlopen checks the extended flags first (linker.cpp).
   if (ext != nullptr) {
     char message[160];
@@ -1197,14 +1200,23 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext) {
   }
   // "base.apk!/lib/x86_64/libfoo.so": a library stored in the APK, as bionic
   // opens it (zip_library.cc), known by that path, not by its base name. Its
-  // DT_NEEDED are looked up in the app's library directories.
+  // DT_NEEDED are looked up in the app's library directories. RTLD_NOLOAD
+  // finds only one already loaded; FORCE_LOAD of one already loaded fails,
+  // as for any path below (this loader cannot load a second copy).
   if (IsZipLibraryPath(filename)) {
     gesher::elf::LoadOptions zip_options = options;
     zip_options.search_paths = LibraryDirectories();
+    const ZipLibraryMode mode =
+        (flags & kRtldNoload) != 0 ? ZipLibraryMode::kNoLoad
+        : ext != nullptr && (ext->flags & kDlextForceLoad) != 0 ? ZipLibraryMode::kForceLoad
+                                                                : ZipLibraryMode::kLoad;
     gesher::elf::Library* lib = nullptr;
     std::string error;
-    if (LoadZipLibrary(filename, zip_options, &lib, &error)) {
-      return lib != nullptr ? lib : DlOpenFail(error);
+    switch (LoadZipLibrary(filename, zip_options, mode, &lib, &error)) {
+      case ZipLibraryResult::kNotHandled: break;
+      case ZipLibraryResult::kLoaded: return lib;
+      case ZipLibraryResult::kFailed: return DlOpenFail(error);
+      case ZipLibraryResult::kAlreadyLoaded: return DlOpenUnsupported(kDlextForceLoad);
     }
   }
   const char* slash = std::strrchr(filename, '/');

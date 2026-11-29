@@ -642,10 +642,11 @@ struct FileImage {
 };
 
 // `length` 0: the whole file. Otherwise the object is the `length` bytes at
-// `offset`, which must lie within the file.
+// `offset`, which must lie within the file. `fd` >= 0: the file is that
+// descriptor (a duplicate of it is used), already open; `path` names it.
 bool OpenImage(const char* path, FileImage* image, std::string* error, uint64_t offset = 0,
-               uint64_t length = 0) {
-  image->fd = open(path, O_RDONLY);
+               uint64_t length = 0, int fd = -1) {
+  image->fd = fd >= 0 ? dup(fd) : open(path, O_RDONLY);
   if (image->fd < 0) {
     Fail(error, std::string("cannot open ") + path);
     return false;
@@ -2262,20 +2263,27 @@ Library* LoadFromMemory(const char* name, const void* data, size_t size, std::st
   return LoadCommon(name, nullptr, static_cast<const uint8_t*>(data), size, -1, 0, error, options);
 }
 
-Library* LoadFileRange(const char* path, const char* file_path, uint64_t offset, uint64_t size,
-                       std::string* error, const LoadOptions& options) {
-  std::lock_guard<LoaderMutex> operation(g_mutex);
-  // Already loaded from this path: the same object (bionic matches the
-  // file's identity and offset; the realpath-based path stands for them).
+Library* FindFileRange(const char* path) {
+  std::lock_guard<LoaderMutex> lock(g_mutex);
+  // Known by the realpath-based path string (bionic matches the file's
+  // device, inode and offset instead).
   for (Library* lib : Loaded()) {
     if (lib->from_file_range && lib->name == path) return lib;
   }
+  return nullptr;
+}
+
+Library* LoadFileRange(const char* path, int fd, uint64_t offset, uint64_t size,
+                       std::string* error, const LoadOptions& options) {
+  std::lock_guard<LoaderMutex> operation(g_mutex);
+  // Already loaded from this path: the same object.
+  if (Library* existing = FindFileRange(path)) return existing;
   if (offset % kPageSize != 0 || size == 0) {
-    Fail(error, std::string(path) + ": not a page-aligned range of " + file_path);
+    Fail(error, std::string(path) + ": not a page-aligned range of its file");
     return nullptr;
   }
   FileImage image;
-  if (!OpenImage(file_path, &image, error, offset, size)) return nullptr;
+  if (!OpenImage(path, &image, error, offset, size, fd)) return nullptr;
   if (IsGesherLinkerImage(image.data, image.size)) {
     Fail(error, std::string(path) +
                     " is Gesher's ELF loader (/system/bin/linker64): the process's own dynamic "

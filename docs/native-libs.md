@@ -519,13 +519,17 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     aligns them) is not loaded: then the path is opened as a file, and when
     there is none the error is bionic's `dlopen failed: library "<path>"
     not found`, with the path as given;
-  - the library is mapped from the zip itself (`gesher::elf::LoadFileRange`):
-    each segment is a private view of the APK at the entry's offset plus the
+  - the library is mapped from the zip itself (`gesher::elf::LoadFileRange`),
+    through the descriptor its entry was read from, as bionic does: each
+    segment is a private view of the APK at the entry's offset plus the
     segment's (copied only where a segment cannot be a view, as for any
     file), within the entry's bytes;
   - it is named, and `dladdr`/`dl_iterate_phdr` report it, as the zip's
-    realpath + `!/` + the entry; a second load of that path returns the same
-    handle, and an APK path never returns a library of the same base name
+    realpath (of its open descriptor) + `!/` + the entry; a second load of
+    that path returns the same handle. That path string is what identifies
+    it: bionic matches the file's device, inode and offset instead, so two
+    names of one APK (hard links) would load two copies here. An APK path
+    never returns a library of the same base name
     loaded from a directory. The other way round, `gesher::elf::Load` (the
     JNI bridge's, `System.load` of a file) never returns the APK's library
     for its base name or soname; the bionic shim's `dlopen` of a path still
@@ -536,10 +540,23 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   - its `DT_NEEDED` libraries are looked up in the app's library
     directories (its extracted `lib/<abi>`, as bionic's namespace search
     path has it), never in the zip, whose "directory" is never noted as a
-    library directory.
+    library directory: a `zip!/dir` on a search path is not searched (an app
+    whose `lib/<abi>` were not extracted would need it; Gesher extracts them);
+  - `RTLD_NOLOAD` (gesher-base's and the shim's `dlopen`) returns the library
+    only when it is loaded, else fails with bionic's `library "<path>" wasn't
+    loaded and RTLD_NOLOAD prevented it` (`not found` when the path names no
+    usable entry); for other ELF paths `RTLD_NOLOAD` is still not honoured.
+    `android_dlopen_ext` with `ANDROID_DLEXT_FORCE_LOAD` of one already
+    loaded fails with `android_dlopen_ext: extended flags 0x40 are not
+    supported`, as for any path (this loader cannot load a second copy);
+  - the stand-in libart.so of ART-hooking packers (`LoadArtShimFor`, ADR
+    0086) is not provided for a library stored in an APK: it is chosen by
+    reading the library's file, which such a path does not name.
   Gesher still extracts `lib/<abi>/*.so` at install, so `System.loadLibrary`
   keeps finding them there. `tests/native/apk_zip_dlopen_test.cc` checks
-  these rules on APKs it writes around `apk_zip_lib.so`.
+  these rules on APKs it writes around `apk_zip_lib.so`, and `gesher.ApkZipTest`
+  (`tests/native/java`) `System.load`s such a path through ART and the JNI
+  bridge.
 
 ## Steps and status
 

@@ -55,7 +55,9 @@ bool NormalizePath(const char* path, std::string* normalized) {
             out.pop_back();
             if (last == '/') break;
           }
-          if (in[0] == 0) out += '/';  // keep '/' (or write the first one for "/..")
+          // At the end, keep the '/' (or write the first one for "/.."):
+          // bionic makes "/a/b/.." "/a/", "/a/.." "/".
+          if (in[0] == 0) out += '/';
           continue;
         }
       } else if (c1 == '/') {
@@ -74,10 +76,17 @@ bool NormalizePath(const char* path, std::string* normalized) {
 // entry after it, which must be stored (not compressed) at a page-aligned
 // offset. False when it is not so (bionic then opens the path as a file).
 struct ZipLibrary {
-  std::string zip_path;
+  int fd = -1;                // the zip, open: what was examined is what is mapped
   std::string reported_path;  // realpath(zip) + "!/" + entry
   uint64_t offset = 0;
   uint64_t size = 0;
+
+  ZipLibrary() = default;
+  ZipLibrary(const ZipLibrary&) = delete;
+  ZipLibrary& operator=(const ZipLibrary&) = delete;
+  ~ZipLibrary() {
+    if (fd >= 0) close(fd);
+  }
 };
 
 bool FindZipLibrary(const char* input_path, ZipLibrary* library) {
@@ -88,12 +97,11 @@ bool FindZipLibrary(const char* input_path, ZipLibrary* library) {
   if (path.size() >= kMaxZipLibraryPath) return false;
   const std::string zip_path = path.substr(0, separator);
   const std::string entry_name = path.substr(separator + 2);
-  const int fd = open(zip_path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
+  library->fd = open(zip_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (library->fd < 0) return false;
   ZipArchiveHandle handle = nullptr;
-  if (OpenArchiveFd(fd, zip_path.c_str(), &handle, /*assume_ownership=*/false) != 0) {
+  if (OpenArchiveFd(library->fd, zip_path.c_str(), &handle, /*assume_ownership=*/false) != 0) {
     CloseArchive(handle);  // releases what a failed open allocated
-    close(fd);
     return false;
   }
   ZipEntry64 entry;
@@ -101,21 +109,20 @@ bool FindZipLibrary(const char* input_path, ZipLibrary* library) {
                       entry.method == kCompressStored && entry.offset >= 0 &&
                       static_cast<uint64_t>(entry.offset) % kPageSize == 0;
   CloseArchive(handle);
-  if (!usable) {
-    close(fd);
-    return false;
-  }
-  library->zip_path = zip_path;
+  if (!usable) return false;
   library->offset = static_cast<uint64_t>(entry.offset);
   library->size = entry.uncompressed_length;
-  // bionic: realpath of the zip's descriptor, then the separator and entry.
-  if (char* resolved = realpath(zip_path.c_str(), nullptr)) {
+  // bionic: the realpath of the zip's descriptor (realpath_fd), then the
+  // separator and entry; the path as normalized when there is none.
+  const std::string fd_link = "/proc/self/fd/" + std::to_string(library->fd);
+  char* resolved = realpath(fd_link.c_str(), nullptr);
+  if (resolved == nullptr) resolved = realpath(zip_path.c_str(), nullptr);
+  if (resolved != nullptr) {
     library->reported_path = std::string(resolved) + path.substr(separator);
     free(resolved);
   } else {
     library->reported_path = path;
   }
-  close(fd);
   return true;
 }
 
@@ -125,26 +132,44 @@ bool IsZipLibraryPath(const char* path) {
   return path != nullptr && std::strstr(path, kZipFileSeparator) != nullptr;
 }
 
-bool LoadZipLibrary(const char* path, const gesher::elf::LoadOptions& options,
-                    gesher::elf::Library** library, std::string* error) {
+ZipLibraryResult LoadZipLibrary(const char* path, const gesher::elf::LoadOptions& options,
+                                ZipLibraryMode mode, gesher::elf::Library** library,
+                                std::string* error) {
   *library = nullptr;
-  if (!IsZipLibraryPath(path)) return false;
+  if (!IsZipLibraryPath(path)) return ZipLibraryResult::kNotHandled;
   ZipLibrary found;
   if (FindZipLibrary(path, &found)) {
+    gesher::elf::Library* loaded = gesher::elf::FindFileRange(found.reported_path.c_str());
+    if (mode == ZipLibraryMode::kNoLoad) {
+      // bionic's load_library: the file is found, but not loaded.
+      if (loaded == nullptr) {
+        *error = std::string("library \"") + path +
+                 "\" wasn't loaded and RTLD_NOLOAD prevented it";
+        return ZipLibraryResult::kFailed;
+      }
+      *library = loaded;
+      return ZipLibraryResult::kLoaded;
+    }
+    if (loaded != nullptr) {
+      *library = loaded;
+      return mode == ZipLibraryMode::kForceLoad ? ZipLibraryResult::kAlreadyLoaded
+                                                : ZipLibraryResult::kLoaded;
+    }
     // The library's DT_NEEDED are looked up along `options.search_paths`,
     // never in the zip (whose "directory" is no directory).
-    *library = gesher::elf::LoadFileRange(found.reported_path.c_str(), found.zip_path.c_str(),
-                                          found.offset, found.size, error, options);
-    return true;
+    *library = gesher::elf::LoadFileRange(found.reported_path.c_str(), found.fd, found.offset,
+                                          found.size, error, options);
+    return *library != nullptr ? ZipLibraryResult::kLoaded : ZipLibraryResult::kFailed;
   }
   // bionic then opens the path itself: a file whose directory's name ends
   // in '!' is an ordinary library.
   struct stat st {};
-  if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) return false;
+  if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) return ZipLibraryResult::kNotHandled;
   // What bionic's dlerror() says for every such failure (a missing zip or
-  // entry, a compressed or misaligned entry, a path too long).
+  // entry, a compressed or misaligned entry, a path too long), also with
+  // RTLD_NOLOAD: no file was found to be loaded or not.
   *error = std::string("library \"") + path + "\" not found";
-  return true;
+  return ZipLibraryResult::kFailed;
 }
 
 }  // namespace gesher::bionic

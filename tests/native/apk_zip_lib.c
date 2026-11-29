@@ -2,8 +2,10 @@
 // as zipalign -p leaves lib/<abi>/*.so) and opens by "<apk>!/<entry>" paths,
 // as bionic's linker opens them. Its exports report what the loaded copy sees
 // from inside: its constructor, its own path through dladdr and
-// dl_iterate_phdr, and the bionic shim's dlopen/dlerror for guest callers.
+// dl_iterate_phdr, and the bionic shim's dlopen (with flags), android_dlopen_ext
+// and dlerror for guest callers.
 #define _GNU_SOURCE
+#include <android/dlext.h>
 #include <dlfcn.h>
 #include <link.h>
 #include <stddef.h>
@@ -18,6 +20,14 @@ int apk_zip_init_value(void) { return g_init_value; }
 void* apk_zip_dlopen(const char* path) { return dlopen(path, RTLD_NOW); }
 
 const char* apk_zip_dlerror(void) { return dlerror(); }
+
+void* apk_zip_dlopen_flags(const char* path, int flags) { return dlopen(path, flags); }
+
+void* apk_zip_dlopen_ext(const char* path, uint64_t ext_flags) {
+  android_dlextinfo info = {0};
+  info.flags = ext_flags;
+  return android_dlopen_ext(path, RTLD_NOW, &info);
+}
 
 const char* apk_zip_dladdr_name(void) {
   Dl_info info;

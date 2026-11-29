@@ -28,6 +28,7 @@
 #include <psapi.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -64,14 +65,18 @@ bool EndsWith(const std::string& s, const std::string& suffix) {
 }
 
 // What dalvikvm's JNI bridge registers with gesher-base's dlopen for ELF
-// objects (jni_bridge.cc ElfOpen, without its JNI and ART parts): a
+// objects (jni_bridge.cc ElfOpen, without its JNI and ART parts, which need
+// ART: gesher.ApkZipTest checks the bridge itself through System.load): a
 // "zip!/entry" path through the bionic shim's zip lookup, else the file.
-void* TestOpen(const char* path, int, char* error, size_t error_size) {
+void* TestOpen(const char* path, int flags, char* error, size_t error_size) {
   elf::Library* lib = nullptr;
   std::string message;
   elf::LoadOptions zip_options;
   zip_options.search_paths = gesher::bionic::LibraryDirectories();
-  if (!gesher::bionic::LoadZipLibrary(path, zip_options, &lib, &message)) {
+  const auto mode = (flags & RTLD_NOLOAD) != 0 ? gesher::bionic::ZipLibraryMode::kNoLoad
+                                               : gesher::bionic::ZipLibraryMode::kLoad;
+  if (gesher::bionic::LoadZipLibrary(path, zip_options, mode, &lib, &message) ==
+      gesher::bionic::ZipLibraryResult::kNotHandled) {
     lib = elf::Load(path, &message);
   }
   if (lib == nullptr) std::snprintf(error, error_size, "%s", message.c_str());
@@ -148,6 +153,48 @@ std::string NotFound(const std::string& path) {
   return "dlopen failed: library \"" + path + "\" not found";
 }
 
+std::string NotLoaded(const std::string& path) {
+  return "dlopen failed: library \"" + path + "\" wasn't loaded and RTLD_NOLOAD prevented it";
+}
+
+// Removes `dir` and what is in it, as far as Windows lets it: the APKs whose
+// libraries stay loaded (mapped) may remain until the process ends.
+void RemoveTree(const std::string& dir) {
+  WIN32_FIND_DATAA data;
+  HANDLE find = FindFirstFileA((dir + "/*").c_str(), &data);
+  if (find != INVALID_HANDLE_VALUE) {
+    do {
+      const std::string name = data.cFileName;
+      if (name == "." || name == "..") continue;
+      const std::string child = dir + "/" + name;
+      if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        RemoveTree(child);
+      } else {
+        DeleteFileA(child.c_str());
+      }
+    } while (FindNextFileA(find, &data));
+    FindClose(find);
+  }
+  RemoveDirectoryA(dir.c_str());
+}
+
+// Earlier runs' directories (left while their APKs were mapped), except the
+// ones of processes still running.
+void RemoveStaleTrees(const std::string& parent) {
+  WIN32_FIND_DATAA data;
+  HANDLE find = FindFirstFileA((parent + "gesher-apk-zip-*").c_str(), &data);
+  if (find == INVALID_HANDLE_VALUE) return;
+  do {
+    if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+    const DWORD pid = std::strtoul(data.cFileName + std::strlen("gesher-apk-zip-"), nullptr, 10);
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    const bool running = process != nullptr && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    if (process != nullptr) CloseHandle(process);
+    if (!running) RemoveTree(parent + data.cFileName);
+  } while (FindNextFileA(find, &data));
+  FindClose(find);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -174,6 +221,7 @@ int main(int argc, char** argv) {
     if (c == '\\') c = '/';
   }
   if (!dir.empty() && dir.back() != '/') dir += '/';
+  RemoveStaleTrees(dir);
   dir += "gesher-apk-zip-" + std::to_string(GetCurrentProcessId());
   CreateDirectoryA(dir.c_str(), nullptr);
 
@@ -280,6 +328,21 @@ int main(int argc, char** argv) {
           h == nullptr && e == NotFound(f.path), e);
   }
 
+  // RTLD_NOLOAD: only a library already loaded.
+  const std::string unloaded_apk = dir + "/unloaded.apk";
+  const std::string unloaded = unloaded_apk + "!/" + entry;
+  Check("unloaded.apk is written", WriteApk(unloaded_apk, entry, library, Store::kAligned));
+  Check("dlopen(RTLD_NOLOAD) of the loaded APK library returns its handle",
+        dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD) == handle, Error());
+  void* h = dlopen(unloaded.c_str(), RTLD_NOW | RTLD_NOLOAD);
+  e = Error();
+  Check("dlopen(RTLD_NOLOAD) of a stored library not loaded fails with bionic's text",
+        h == nullptr && e == NotLoaded(unloaded), e);
+  h = dlopen(failing[0].path.c_str(), RTLD_NOW | RTLD_NOLOAD);
+  e = Error();
+  Check("dlopen(RTLD_NOLOAD) of a missing entry is \"library ... not found\"",
+        h == nullptr && e == NotFound(failing[0].path), e);
+
   // --- through the bionic shim's dlopen (the app library's own) -------------
   auto guest_dlopen = reinterpret_cast<void* (SYSV*)(const char*)>(dlsym(handle, "apk_zip_dlopen"));
   auto guest_dlerror = reinterpret_cast<const char* (SYSV*)()>(dlsym(handle, "apk_zip_dlerror"));
@@ -294,6 +357,37 @@ int main(int argc, char** argv) {
       Check(std::string("the bionic shim's dlopen: ") + f.what + " is \"library ... not found\"",
             h == nullptr && got == NotFound(f.path), got);
     }
+  }
+  auto guest_dlopen_flags =
+      reinterpret_cast<void* (SYSV*)(const char*, int)>(dlsym(handle, "apk_zip_dlopen_flags"));
+  auto guest_dlopen_ext =
+      reinterpret_cast<void* (SYSV*)(const char*, uint64_t)>(dlsym(handle, "apk_zip_dlopen_ext"));
+  Check("the guest dlopen(flags)/android_dlopen_ext exports exist",
+        guest_dlopen_flags != nullptr && guest_dlopen_ext != nullptr && guest_dlerror != nullptr);
+  if (guest_dlopen_flags != nullptr && guest_dlopen_ext != nullptr && guest_dlerror != nullptr) {
+    constexpr int kBionicRtldNow = 2, kBionicRtldNoload = 4;
+    constexpr uint64_t kDlextForceLoad = 0x40;
+    auto guest_error = [&] {
+      const char* text = guest_dlerror();
+      return std::string(text != nullptr ? text : "");
+    };
+    Check("the bionic shim's dlopen(RTLD_NOLOAD) of the loaded library returns its handle",
+          guest_dlopen_flags(path.c_str(), kBionicRtldNow | kBionicRtldNoload) == handle);
+    void* g = guest_dlopen_flags(unloaded.c_str(), kBionicRtldNow | kBionicRtldNoload);
+    std::string got = guest_error();
+    Check("the bionic shim's dlopen(RTLD_NOLOAD) of one not loaded fails with bionic's text",
+          g == nullptr && got == NotLoaded(unloaded), got);
+    g = guest_dlopen_ext(path.c_str(), kDlextForceLoad);
+    got = guest_error();
+    Check("android_dlopen_ext(FORCE_LOAD) of the loaded APK library fails, not returning it",
+          g == nullptr &&
+              got == "dlopen failed: android_dlopen_ext: extended flags 0x40 are not supported",
+          got);
+    g = guest_dlopen_ext(unloaded.c_str(), kDlextForceLoad);
+    got = g == nullptr ? guest_error() : std::string();
+    Check("android_dlopen_ext(FORCE_LOAD) of one not loaded loads it",
+          g != nullptr && g != handle && guest_dlopen_flags(unloaded.c_str(), kBionicRtldNow) == g,
+          got);
   }
 
   // --- the same base name from a directory is another library ---------------
@@ -316,6 +410,7 @@ int main(int argc, char** argv) {
   }
   Check("the APK path still returns the APK's library", dlopen(path.c_str(), RTLD_NOW) == handle);
 
+  RemoveTree(dir);
   std::printf("apk-zip: %d checks, %d failures\n", checks, failures);
   if (failures == 0) std::printf("apk_zip_dlopen_test all passed\n");
   return failures == 0 ? 0 : 1;

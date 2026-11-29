@@ -43,6 +43,8 @@ Check 'dlopen: a library stored in an APK opens from base.apk!/<entry> as on bio
   'apk-zip: PASS dladdr names it <apk realpath>!/<entry>',
   'apk-zip: PASS a DEFLATED entry is "library ... not found"',
   'apk-zip: PASS the bionic shim''s dlopen of the same path returns the same handle',
+  'apk-zip: PASS android_dlopen_ext(FORCE_LOAD) of the loaded APK library fails, not returning it',
+  'apk-zip: PASS dlopen(RTLD_NOLOAD) of a stored library not loaded fails with bionic''s text',
   'apk_zip_dlopen_test all passed')
 
 # Public loading/lookup/iteration on real ELF dependency graphs. The second
@@ -295,6 +297,18 @@ Check 'native libs: System.load of an NDK .so; JNI_OnLoad, RegisterNatives, Java
 } @('JNI_OnLoad ran: ok', 'a native thread that ends attached only warns, as on Android: ok',
     'GetEnv guest boundary: all passed', 'GetEnv attach/detach: all passed',
     'JniTest all passed')
+
+# System.load of a library stored in an APK ("<apk>!/<entry>", issue #695:
+# LSPatch's base.apk!/assets/lspatch/so/x86_64/liblspatch.so) through ART, the
+# JNI bridge's ElfOpen and the zip lookup (compat/bionic/zip_library.cc); a
+# compressed or missing entry is bionic's "library ... not found".
+Check 'native libs: System.load of base.apk!/<entry>, a library stored in an APK, as on bionic' {
+  & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
+    -Xint '-Xusejit:false' -cp (NoDrive "$Dir/jni-test.dex") gesher.ApkZipTest `
+    (NoDrive (Resolve-Path "$Dir/apk_zip_lib.so").Path) (NoDrive (Resolve-Path "$Dir").Path)
+} @('System.load of base.apk!/assets/lspatch/so/x86_64/libapkzip.so loads the stored library: ok',
+    'System.load of a DEFLATED entry fails with bionic''s text: ok',
+    'ApkZipTest all passed')
 
 # Step 5, libc++: a C++ .so against the NDK's libc++_shared.so, which the
 # loader loads from the same directory; C++ exceptions are thrown and caught
