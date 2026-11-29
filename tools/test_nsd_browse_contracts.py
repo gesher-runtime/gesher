@@ -31,7 +31,7 @@ def main():
         library = work / 'libnsd_host.so'
         subprocess.run(['cc', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-shared', '-fPIC',
                         '-I' + str(args.java_home / 'include'), '-I' + str(args.java_home / 'include/linux'),
-                        str(ROOT / 'tests/component-caller/framework_host.c'), '-o', str(library)], check=True)
+                        str(ROOT / 'tests/nsd/framework_host.c'), '-o', str(library)], check=True)
         sources = [ROOT / 'app/java/com/gesher/net/WindowsNsd.java',
                    ROOT / 'app/java/com/gesher/net/MdnsMessage.java',
                    ROOT / 'app/java/com/gesher/net/WindowsNsdResolver.java',
