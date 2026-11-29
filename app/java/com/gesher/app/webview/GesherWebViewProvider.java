@@ -111,7 +111,9 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     /**
      * host:port pairs whose client certificate request an app cancelled: like Android's
      * WebView, later requests from them go on without a certificate without asking the
-     * app again, until WebView.clearClientCertPreferences.
+     * app again, until WebView.clearClientCertPreferences. WebView2 keeps its own
+     * no-certificate answer per host for the browser process's lifetime and cannot be
+     * told to forget it, so after a clear such a host may still not ask again.
      */
     private static final Set<String> sDeniedClientCerts = ConcurrentHashMap.newKeySet();
 

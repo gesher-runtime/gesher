@@ -60,7 +60,11 @@ has an event for most of these, and the DevTools protocol
   handshake without a certificate rather than failing the request, and
   `cancel()` also answers later requests from that host:port the same way
   without asking the app, until `clearClientCertPreferences`. Servers that only
-  offer optional client authentication (ravkavonline.co.il) load normally.
+  offer optional client authentication load normally. Limit: WebView2 itself
+  keeps a no-certificate answer for the browser process's lifetime and has no
+  API to forget it, so `clearClientCertPreferences` clears Gesher's record but
+  a host already answered may not ask again until the WebView2 browser process
+  restarts (Android also clears the network stack's client-auth cache).
 - **History, archives, find, pictures**: `copyBackForwardList` is
   `Page.getNavigationHistory` read after each history change (multi-step
   `goBackOrForward` is `Page.navigateToHistoryEntry`); `saveWebArchive` is
