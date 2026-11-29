@@ -417,8 +417,11 @@ class MfH264Encoder : public VideoEncoder {
     out->SetUINT64(kMtFrameRate, rate);
     out->SetUINT64(kMtPixelAspect, (static_cast<UINT64>(1) << 32) | 1);
     out->SetUINT32(kMtInterlaceMode, 2 /* progressive */);
+    // eAVEncH264VProfile_*: High 100, Main 77, Base 66, ConstrainedBase 256 (the MFT then
+    // writes constraint_set1_flag; it fails SetOutputType if it has no such mode).
     const UINT32 profile = p.profile == kAvcProfileHigh ? 100 :
-                           p.profile == kAvcProfileMain ? 77 : 66;
+                           p.profile == kAvcProfileMain ? 77 :
+                           p.profile == kAvcProfileConstrainedBaseline ? 256 : 66;
     out->SetUINT32(kMtMpeg2Profile, profile);
     hr = t_->SetOutputType(0, out, 0);
     out->Release();
@@ -712,7 +715,8 @@ int MfH264EncoderProfiles() {
     params.width = 1920;
     params.height = 1080;
     int negotiated = 0;
-    for (int profile : {kAvcProfileBaseline, kAvcProfileMain, kAvcProfileHigh}) {
+    for (int profile : {kAvcProfileBaseline, kAvcProfileConstrainedBaseline, kAvcProfileMain,
+                        kAvcProfileHigh}) {
       params.profile = profile;
       MfH264Encoder probe;
       std::string error;

@@ -1036,10 +1036,10 @@ std::vector<std::pair<int, int>> ProfileLevels(const std::string& mime, bool enc
     }
     std::vector<std::pair<int, int>> profiles;
     // Level 4.1: libavc's maximum level and the 1920x1088 size limit the encoders offer.
-    for (int profile : {kAvcProfileBaseline, kAvcProfileMain, kAvcProfileHigh}) {
-      if ((avc_encoder_profiles & profile) == 0) continue;
-      profiles.emplace_back(profile, kAvcLevel41);
-      if (profile == kAvcProfileBaseline) profiles.emplace_back(kAvcProfileConstrainedBaseline, kAvcLevel41);
+    // Constrained Baseline only where an encoder produces it (encoder.h), not from Baseline.
+    for (int profile : {kAvcProfileBaseline, kAvcProfileConstrainedBaseline, kAvcProfileMain,
+                        kAvcProfileHigh}) {
+      if ((avc_encoder_profiles & profile) != 0) profiles.emplace_back(profile, kAvcLevel41);
     }
     return profiles;
   }

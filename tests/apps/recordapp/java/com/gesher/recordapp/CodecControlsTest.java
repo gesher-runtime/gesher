@@ -95,7 +95,33 @@ final class CodecControlsTest {
         } finally {
             codec.release();
         }
-        RecordActivity.say("codec profiles: Baseline selected and encoded, unsupported AVC profiles rejected");
+        // A Constrained Baseline stream: Baseline whose SPS sets constraint_set1_flag.
+        MediaCodec constrained = MediaCodec.createEncoderByType("video/avc");
+        try {
+            MediaFormat format = videoFormat(
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar, LOW, 0);
+            format.setInteger(MediaFormat.KEY_PROFILE, CodecProfileLevel.AVCProfileConstrainedBaseline);
+            format.setInteger(MediaFormat.KEY_LEVEL, CodecProfileLevel.AVCLevel31);
+            constrained.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            require(constrained.getOutputFormat().getInteger(MediaFormat.KEY_PROFILE)
+                            == CodecProfileLevel.AVCProfileConstrainedBaseline,
+                    "accepted Constrained Baseline profile missing from output format");
+            constrained.start();
+            int input = constrained.dequeueInputBuffer(1_000_000);
+            require(input >= 0, "no input for Constrained Baseline encoder");
+            byte[] frame = new byte[WIDTH * HEIGHT * 3 / 2];
+            constrained.getInputBuffer(input).put(frame);
+            constrained.queueInputBuffer(input, 0, frame.length, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            awaitEos(constrained);
+            ByteBuffer sps = constrained.getOutputFormat().getByteBuffer("csd-0");
+            require(sps != null && sps.remaining() >= 7 && (sps.get(4) & 0x1f) == 7
+                            && (sps.get(5) & 0xff) == 66 && (sps.get(6) & 0x40) != 0,
+                    "actual Constrained Baseline SPS lacks constraint_set1_flag");
+        } finally {
+            constrained.release();
+        }
+        RecordActivity.say("codec profiles: Baseline and Constrained Baseline selected and encoded, "
+                + "unsupported AVC profiles rejected");
     }
 
     private static void testBuffersAndMetrics() throws Exception {

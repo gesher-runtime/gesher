@@ -35,8 +35,10 @@ struct EncodedPacket {
 inline constexpr int kAvcProfileBaseline = 0x01;
 inline constexpr int kAvcProfileMain = 0x02;
 inline constexpr int kAvcProfileHigh = 0x08;
-// Constrained Baseline: Baseline without FMO, ASO or redundant slices, which neither
-// encoder produces, so a Baseline encoder serves it.
+// Constrained Baseline: a Baseline stream whose SPS sets constraint_set1_flag. Media
+// Foundation's encoder is configured with eAVEncH264VProfile_ConstrainedBase for it and
+// advertises it only when that type negotiates; libavc's Baseline SPS sets
+// constraint_set0_flag and constraint_set1_flag (ih264e_encode_header.c), so it serves it.
 inline constexpr int kAvcProfileConstrainedBaseline = 0x10000;
 inline constexpr int kAvcLevel41 = 0x1000;
 

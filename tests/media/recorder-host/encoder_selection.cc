@@ -6,11 +6,12 @@
 namespace gesher::media {
 int queried = 0, created = 0;
 int mf_video_created = 0, soft_video_created = 0;
-int mf_profile_queries = 0, mf_profiles = 0;
+int mf_profile_queries = 0, mf_profiles = 0, mf_last_profile = -1;
 int MfH264EncoderProfiles() { ++mf_profile_queries; return mf_profiles; }
 bool MfAacEncoderAvailable() { ++queried; return true; }
-std::unique_ptr<VideoEncoder> CreateMfH264Encoder(const VideoEncoderParams&, std::string* error) {
+std::unique_ptr<VideoEncoder> CreateMfH264Encoder(const VideoEncoderParams& p, std::string* error) {
   ++mf_video_created;
+  mf_last_profile = p.profile;
   *error = "stub MFT rejected the format";
   return nullptr;
 }
@@ -45,7 +46,7 @@ int main(int argc, char** argv) {
   const std::string mode = argv[1];
   const bool forced_soft = mode == "soft";
   if (mode == "mf" || forced_soft) {
-    mf_profiles = kAvcProfileBaseline | kAvcProfileMain | kAvcProfileHigh;
+    mf_profiles = kAvcProfileBaseline | kAvcProfileConstrainedBaseline | kAvcProfileMain | kAvcProfileHigh;
   } else if (mode == "limited-mf") {
     mf_profiles = kAvcProfileMain;
   }
@@ -60,6 +61,9 @@ int main(int argc, char** argv) {
     if ((active_mf_profiles & profile) != 0) expected.emplace_back(profile, kAvcLevel41);
   }
   assert(ProfileLevels(avc.mime, true, avc.avc_profiles) == expected);
+  // Constrained Baseline is declared only by an encoder that produces it, not derived from Baseline.
+  const std::vector<std::pair<int, int>> baseline_only = {{kAvcProfileBaseline, kAvcLevel41}};
+  assert(ProfileLevels(avc.mime, true, kAvcProfileBaseline) == baseline_only);
   VideoEncoderParams video;
   video.width = 320;
   video.height = 240;
@@ -78,10 +82,12 @@ int main(int argc, char** argv) {
     assert(soft_video_created == 0);
   }
   assert(mf_video_created == expected_mf_attempts);
-  // Constrained Baseline requests are served as Baseline (CreateSoftAvcEncoder asserts it).
+  // Media Foundation is asked for Constrained Baseline itself; libavc's fallback serves it as
+  // its Baseline stream, which is Constrained Baseline (CreateSoftAvcEncoder asserts it).
   for (int profile : {0, kAvcProfileBaseline, kAvcProfileConstrainedBaseline}) {
     video.profile = profile;
     VideoEncoder::Create(avc.mime, video, &error);
+    assert(soft || mf_last_profile == profile);
   }
   assert(mf_video_created == expected_mf_attempts + (soft ? 0 : 3) && soft_video_created == 3);
   std::cout << "Encoder selection: AAC roles and " << avc.backend
