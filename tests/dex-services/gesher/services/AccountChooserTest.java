@@ -273,6 +273,9 @@ public final class AccountChooserTest {
         while(pending(tasks)!=0 && System.currentTimeMillis()<until) Thread.sleep(10);
         require(lifetimeChecks.get()==2 && results.size()==1,"Replaced client received a chooser result");
         require(pending(tasks)==0,"Replaced source leaked its chooser reservation");
+        // The replacement above left the source's code stale: give it the current code again,
+        // or a result to it is dropped as for a replaced package.
+        set(source,"targetCode",method(pm,"get",String.class).invoke(packages,((ActivityInfo)get(source,"info")).packageName));
         // Trampoline forwarding (FLAG_ACTIVITY_FORWARD_RESULT, as microG's AccountPickerActivity
         // does): the trampoline may finish while the chooser is open, and the chosen account
         // goes directly to the original caller.
