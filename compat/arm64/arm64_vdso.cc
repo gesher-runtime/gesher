@@ -128,6 +128,12 @@ void BuildVdsoImage(uint8_t* out, size_t* text_offset, size_t* text_size) {
       offset += 4;
     }
     symbol_sizes[i + 1] = offset - symbol_values[i + 1];
+    // rt_sigreturn does not return on Linux. Here the system call fails
+    // (ENOSYS: Gesher delivers guest signals without it), so the word after
+    // it is the image's zero fill, UDF #0, which ends the process as a guest
+    // fault instead of running on into the next function (whose system call
+    // would take -ENOSYS in X0 as its pointer).
+    if (!f.returns) offset += 4;
   }
   const size_t text_end = offset;
   const size_t shstrtab_offset = offset;
