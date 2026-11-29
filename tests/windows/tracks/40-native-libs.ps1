@@ -175,15 +175,17 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
 Check 'native libs: blocking record locks (F_SETLKW, F_OFD_SETLKW) from a .so, in and across processes' {
   & "$Dir/elf_load_test.exe" (NoDrive "$Dir/record_lock_wait_test.so")
   foreach ($pair in @(@('holder', 'waiter'), @('cycle-a', 'cycle-b'))) {
-    $shared = Join-Path ([IO.Path]::GetTempPath()) ('recordwait-' + [guid]::NewGuid().ToString('N'))
+    # A directory beside the loader's working directory: both loaders and the
+    # guest code name it by the same relative path (as the other .so fixtures do).
+    $shared = 'recordwait-' + [guid]::NewGuid().ToString('N')
     New-Item -ItemType Directory -Path $shared | Out-Null
     try {
       $jobs = foreach ($role in $pair) {
         $env:GESHER_LOCK_ROLE = $role
-        $env:GESHER_LOCK_DIR = (NoDrive $shared)
+        $env:GESHER_LOCK_DIR = $shared
         $log = Join-Path $shared "$role.log"
         Start-Process -FilePath "$Dir/elf_load_test.exe" -ArgumentList (NoDrive "$Dir/record_lock_wait_test.so") `
-          -RedirectStandardOutput $log -PassThru -NoNewWindow
+          -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $log -PassThru -NoNewWindow
       }
       Remove-Item Env:GESHER_LOCK_ROLE, Env:GESHER_LOCK_DIR -ErrorAction SilentlyContinue
       foreach ($job in $jobs) {
