@@ -191,10 +191,13 @@ bool DecodePreviewImage(const wchar_t* path, DecodedImage* out) {
 struct FramingDialogState {
   GesherUiLanguage language = GESHER_UI_EN;
   GesherHostTheme theme{};
+  GesherHostIcons icons{};
   HFONT heading_font = nullptr;
   HFONT brand_font = nullptr;
   const wchar_t* title = nullptr;
   DecodedImage image;
+  int frame_width = 0;
+  int frame_height = 0;
   bool (*active)(void*) = nullptr;
   void* context = nullptr;
 
@@ -211,6 +214,25 @@ struct FramingDialogState {
   bool ended = false;
   bool confirmed = false;
 };
+
+RECT ComputeFrameViewport(int cw, int ch, const FramingDialogState* state) {
+  float aspect = 4.0f / 3.0f;
+  if (state && state->frame_width > 0 && state->frame_height > 0) {
+    aspect = static_cast<float>(state->frame_width) / static_cast<float>(state->frame_height);
+    aspect = std::max(0.4f, std::min(2.5f, aspect));
+  }
+  int fw = cw;
+  int fh = static_cast<int>(std::lround(static_cast<float>(cw) / aspect));
+  if (fh > ch) {
+    fh = ch;
+    fw = static_cast<int>(std::lround(static_cast<float>(ch) * aspect));
+  }
+  fw = std::max(1, std::min(cw, fw));
+  fh = std::max(1, std::min(ch, fh));
+  int fx = (cw - fw) / 2;
+  int fy = (ch - fh) / 2;
+  return RECT{fx, fy, fx + fw, fy + fh};
+}
 
 void UpdateZoomUi(HWND dialog, FramingDialogState* state) {
   HWND slider = GetDlgItem(dialog, kIdZoomSlider);
@@ -234,13 +256,15 @@ void AdjustZoom(HWND dialog, FramingDialogState* state, int delta) {
   }
 }
 
-void DrawCornerGuides(HDC hdc, int cw, int ch) {
+void DrawCornerGuides(HDC hdc, const RECT& frame) {
+  int fw = frame.right - frame.left;
+  int fh = frame.bottom - frame.top;
   // Draw subtle white corner brackets at 8% inset so the user can align checks/documents
   // comfortably inside an app's viewfinder overlay.
-  int mx = std::max(8, cw * 8 / 100);
-  int my = std::max(8, ch * 8 / 100);
-  int arm = std::max(14, std::min(cw, ch) / 10);
-  int l = mx, t = my, r = cw - mx, b = ch - my;
+  int mx = std::max(8, fw * 8 / 100);
+  int my = std::max(8, fh * 8 / 100);
+  int arm = std::max(14, std::min(fw, fh) / 10);
+  int l = frame.left + mx, t = frame.top + my, r = frame.right - mx, b = frame.bottom - my;
   HPEN pen = CreatePen(PS_SOLID, 2, RGB(215, 220, 228));
   HGDIOBJ old_pen = SelectObject(hdc, pen);
 
@@ -273,19 +297,32 @@ void PaintPreview(HWND hwnd, FramingDialogState* state) {
   HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
   HGDIOBJ old_bmp = SelectObject(memdc, bmp);
 
+  // Subtle dark surround outside the camera frame's exact aspect ratio.
+  HBRUSH surround = CreateSolidBrush(RGB(32, 36, 42));
+  FillRect(memdc, &rc, surround);
+  DeleteObject(surround);
+
+  RECT frame = ComputeFrameViewport(cw, ch, state);
+  int fw = frame.right - frame.left;
+  int fh = frame.bottom - frame.top;
+
   // Black camera frame background (matches CameraImageSource.toNv12).
   HBRUSH black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-  FillRect(memdc, &rc, black);
+  FillRect(memdc, &frame, black);
 
+  int saved = SaveDC(memdc);
+  IntersectClipRect(memdc, frame.left, frame.top, frame.right, frame.bottom);
   if (state && state->image.width > 0 && state->image.height > 0 && !state->image.bgra.empty()) {
     float sw = static_cast<float>(state->image.width);
     float sh = static_cast<float>(state->image.height);
-    float base_scale = std::min(static_cast<float>(cw) / sw, static_cast<float>(ch) / sh);
+    float base_scale = std::min(static_cast<float>(fw) / sw, static_cast<float>(fh) / sh);
     float scale = base_scale * (static_cast<float>(state->zoom_pct) / 100.0f);
     float dw = sw * scale;
     float dh = sh * scale;
-    float left = (static_cast<float>(cw) - dw) * 0.5f + state->offset_x * static_cast<float>(cw);
-    float top = (static_cast<float>(ch) - dh) * 0.5f + state->offset_y * static_cast<float>(ch);
+    float left = static_cast<float>(frame.left)
+        + (static_cast<float>(fw) - dw) * 0.5f + state->offset_x * static_cast<float>(fw);
+    float top = static_cast<float>(frame.top)
+        + (static_cast<float>(fh) - dh) * 0.5f + state->offset_y * static_cast<float>(fh);
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -304,8 +341,16 @@ void PaintPreview(HWND hwnd, FramingDialogState* state) {
         0, 0, static_cast<int>(state->image.width), static_cast<int>(state->image.height),
         state->image.bgra.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
   }
+  DrawCornerGuides(memdc, frame);
+  RestoreDC(memdc, saved);
 
-  DrawCornerGuides(memdc, cw, ch);
+  // Subtle 1px frame outline when letterboxed inside the preview box.
+  if (fw < cw || fh < ch) {
+    HBRUSH border = CreateSolidBrush(RGB(78, 86, 98));
+    FrameRect(memdc, &frame, border);
+    DeleteObject(border);
+  }
+
   BitBlt(hdc, 0, 0, cw, ch, memdc, 0, 0, SRCCOPY);
   SelectObject(memdc, old_bmp);
   DeleteObject(bmp);
@@ -335,12 +380,13 @@ LRESULT CALLBACK PreviewProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
       if (state && state->dragging) {
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        int cw = std::max<int>(1, rc.right - rc.left);
-        int ch = std::max<int>(1, rc.bottom - rc.top);
+        RECT frame = ComputeFrameViewport(rc.right - rc.left, rc.bottom - rc.top, state);
+        int fw = std::max<int>(1, frame.right - frame.left);
+        int fh = std::max<int>(1, frame.bottom - frame.top);
         int dx = GET_X_LPARAM(lparam) - state->drag_start_x;
         int dy = GET_Y_LPARAM(lparam) - state->drag_start_y;
-        state->offset_x = ClampOffset(state->drag_orig_ox + static_cast<float>(dx) / cw);
-        state->offset_y = ClampOffset(state->drag_orig_oy + static_cast<float>(dy) / ch);
+        state->offset_x = ClampOffset(state->drag_orig_ox + static_cast<float>(dx) / fw);
+        state->offset_y = ClampOffset(state->drag_orig_oy + static_cast<float>(dy) / fh);
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;
@@ -467,6 +513,8 @@ INT_PTR CALLBACK FramingDialogProc(HWND dialog, UINT msg, WPARAM wparam, LPARAM 
       FinishDialog(dialog, state, false);
       return FALSE;
     }
+    GesherHostLoadIcons(&state->icons);
+    GesherHostSetIcons(dialog, &state->icons);
     SendMessageW(dialog, DM_SETDEFID, IDOK, 0);
     if (SetTimer(dialog, kTimerActive, 250, nullptr) == 0) {
       FinishDialog(dialog, state, false);
@@ -507,6 +555,7 @@ INT_PTR CALLBACK FramingDialogProc(HWND dialog, UINT msg, WPARAM wparam, LPARAM 
     KillTimer(dialog, kTimerActive);
     if (state->heading_font) DeleteObject(state->heading_font);
     if (state->brand_font) DeleteObject(state->brand_font);
+    GesherHostFreeIcons(&state->icons);
     GesherHostThemeDispose(&state->theme);
     SetWindowLongPtrW(dialog, DWLP_USER, 0);
     return TRUE;
@@ -548,7 +597,7 @@ INT_PTR CALLBACK FramingDialogProc(HWND dialog, UINT msg, WPARAM wparam, LPARAM 
 }  // namespace
 
 CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16string& path,
-    uint32_t owner_pid, bool (*active)(void*), void* context) {
+    int frame_width, int frame_height, uint32_t owner_pid, bool (*active)(void*), void* context) {
   (void)owner_pid;
   CameraImageFraming result;
   if (!active || !active(context)) {
@@ -569,6 +618,8 @@ CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16s
   FramingDialogState state;
   state.language = GesherUiCurrentLanguage();
   state.title = title.empty() ? GesherUiText(state.language, "camera_frame_title") : W(title);
+  state.frame_width = frame_width;
+  state.frame_height = frame_height;
   state.active = active;
   state.context = context;
 
@@ -585,7 +636,7 @@ CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16s
   } buffer{};
   auto* dlg = reinterpret_cast<DLGTEMPLATE*>(buffer.words);
   dlg->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
-  dlg->dwExtendedStyle = GesherUiRtl(state.language) ? WS_EX_RTLREADING : 0;
+  dlg->dwExtendedStyle = WS_EX_APPWINDOW | (GesherUiRtl(state.language) ? WS_EX_RTLREADING : 0);
   dlg->cx = 360;
   dlg->cy = 320;
   WORD* at = reinterpret_cast<WORD*>(dlg + 1);

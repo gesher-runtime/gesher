@@ -60,8 +60,8 @@ public final class CameraSourceService extends Binder {
          * the app. Returns {@code null} when the user cancels, or
          * {@link CameraImageSource.Framing#DEFAULT} when no preview dialog is available.
          */
-        default CameraImageSource.Framing frame(String title, File file, int ownerPid,
-                BooleanSupplier active) {
+        default CameraImageSource.Framing frame(String title, File file, int frameWidth,
+                int frameHeight, int ownerPid, BooleanSupplier active) {
             return CameraImageSource.Framing.DEFAULT;
         }
     }
@@ -96,10 +96,10 @@ public final class CameraSourceService extends Binder {
             return file;
         }
 
-        @Override public CameraImageSource.Framing frame(String title, File file, int ownerPid,
-                BooleanSupplier active) {
+        @Override public CameraImageSource.Framing frame(String title, File file, int frameWidth,
+                int frameHeight, int ownerPid, BooleanSupplier active) {
             float[] result = WindowsHost.frameCameraImage(title, Zygote.windowsPath(file.getPath()),
-                    ownerPid, active);
+                    frameWidth, frameHeight, ownerPid, active);
             if (result == null) return CameraImageSource.Framing.DEFAULT;
             if (result.length < 3) return null;
             return CameraImageSource.Framing.of(result[0], result[1], result[2]);
@@ -171,6 +171,11 @@ public final class CameraSourceService extends Binder {
 
     /** The user's answer for {@code pid}'s open of a camera ({@code physical}: a PC camera). */
     Answer answer(int pid, int uid, String cameraId, boolean physical) throws IOException {
+        return answer(pid, uid, cameraId, physical, 0, 0);
+    }
+
+    Answer answer(int pid, int uid, String cameraId, boolean physical, int frameWidth,
+            int frameHeight) throws IOException {
         if (!mEnabled.getAsBoolean()) {
             return new Answer(physical ? CameraImageSource.Selection.CAMERA
                     : CameraImageSource.Selection.CANCELLED, null);
@@ -186,14 +191,14 @@ public final class CameraSourceService extends Binder {
             return new Answer(CameraImageSource.Selection.CANCELLED, null);
         }
         try {
-            return ask(requester, pid, cameraId, physical);
+            return ask(requester, pid, cameraId, physical, frameWidth, frameHeight);
         } finally {
             mQuestion.release();
         }
     }
 
-    private Answer ask(String requester, int pid, String cameraId, boolean physical)
-            throws IOException {
+    private Answer ask(String requester, int pid, String cameraId, boolean physical,
+            int frameWidth, int frameHeight) throws IOException {
         BooleanSupplier active = () -> mCallers.attached(pid);
         if (physical) {
             if (!mUi.available()) return new Answer(CameraImageSource.Selection.CAMERA, null);
@@ -226,7 +231,8 @@ public final class CameraSourceService extends Binder {
                     + CameraImageSource.MAX_IMAGE_BYTES + " bytes");
             return new Answer(CameraImageSource.Selection.CANCELLED, null);
         }
-        CameraImageSource.Framing framing = mUi.frame(text("camera_frame_title"), file, pid, active);
+        CameraImageSource.Framing framing = mUi.frame(text("camera_frame_title"), file,
+                frameWidth, frameHeight, pid, active);
         if (framing == null || !active.getAsBoolean()) {
             return new Answer(CameraImageSource.Selection.CANCELLED, null);
         }
@@ -267,10 +273,12 @@ public final class CameraSourceService extends Binder {
         }
         String cameraId = data.readString();
         boolean physical = data.readBoolean();
+        int frameWidth = data.readInt();
+        int frameHeight = data.readInt();
         int pid = Binder.getCallingPid();
         int uid = Binder.getCallingUid();
         try {
-            Answer answer = answer(pid, uid, cameraId, physical);
+            Answer answer = answer(pid, uid, cameraId, physical, frameWidth, frameHeight);
             ParcelFileDescriptor image = answer.image == null ? null
                     : ParcelFileDescriptor.open(answer.image, ParcelFileDescriptor.MODE_READ_ONLY);
             reply.writeNoException();
@@ -333,6 +341,11 @@ public final class CameraSourceService extends Binder {
         }
 
         @Override public CameraImageSource.Selection choose(String cameraId, boolean physical) {
+            return choose(cameraId, physical, 0, 0);
+        }
+
+        @Override public CameraImageSource.Selection choose(String cameraId, boolean physical,
+                int frameWidth, int frameHeight) {
             IBinder service = service();
             if (service == null) {
                 return physical ? CameraImageSource.Selection.USE_CAMERA
@@ -344,6 +357,8 @@ public final class CameraSourceService extends Binder {
                 data.writeInterfaceToken(DESCRIPTOR);
                 data.writeString(cameraId);
                 data.writeBoolean(physical);
+                data.writeInt(frameWidth);
+                data.writeInt(frameHeight);
                 service.transact(CHOOSE, data, reply, 0);
                 reply.readException();
                 int kind = reply.readInt();

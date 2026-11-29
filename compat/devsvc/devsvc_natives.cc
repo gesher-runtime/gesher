@@ -491,7 +491,7 @@ jboolean WindowsHost_isLocalDocument(JNIEnv* env, jclass, jstring path) {
 }
 
 jfloatArray WindowsHost_frameCameraImage(JNIEnv* env, jclass, jstring title, jstring path,
-    jint owner_pid, jobject active) {
+    jint frame_width, jint frame_height, jint owner_pid, jobject active) {
   if (!path || !active) {
     ThrowNullPointerException(env, "Camera framing path and lifetime are required");
     return nullptr;
@@ -506,7 +506,8 @@ jfloatArray WindowsHost_frameCameraImage(JNIEnv* env, jclass, jstring title, jst
   if (env->ExceptionCheck()) return nullptr;
   auto file = Str(env, path);
   if (env->ExceptionCheck()) return nullptr;
-  auto result = dev::FrameCameraImage(text, file, static_cast<uint32_t>(owner_pid),
+  auto result = dev::FrameCameraImage(text, file, static_cast<int>(frame_width),
+      static_cast<int>(frame_height), static_cast<uint32_t>(owner_pid),
       DocumentIsActive, &activity);
   if (env->ExceptionCheck()) return nullptr;
   if (!result.available) return nullptr;
@@ -606,7 +607,7 @@ const JNINativeMethod gWindowsHostMethods[] = {
         DEVSVC_STRING "ZZILjava/util/function/BooleanSupplier;)[Ljava/lang/String;", GESHER_JNI(WindowsHost_pickDocuments)},
     {"nativeIsLocalDocument", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_isLocalDocument)},
     {"nativeFrameCameraImage", "(" DEVSVC_STRING DEVSVC_STRING
-        "ILjava/util/function/BooleanSupplier;)[F", GESHER_JNI(WindowsHost_frameCameraImage)},
+        "IIILjava/util/function/BooleanSupplier;)[F", GESHER_JNI(WindowsHost_frameCameraImage)},
     {"nativeIanaZone", "(" DEVSVC_STRING ")" DEVSVC_STRING, GESHER_JNI(WindowsHost_ianaZone)},
     {"nativeRegisterActivator", "(Z)I", GESHER_JNI(WindowsHost_registerActivator)},
     {"nativeRevokeActivator", "()V", GESHER_JNI(WindowsHost_revokeActivator)},

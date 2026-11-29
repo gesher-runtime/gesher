@@ -193,7 +193,7 @@ struct CameraImageFraming {
   float offset_y = 0.0f;   // vertical pan in camera frame heights (-1.0..1.0).
 };
 CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16string& path,
-    uint32_t owner_pid, bool (*active)(void*), void* context);
+    int frame_width, int frame_height, uint32_t owner_pid, bool (*active)(void*), void* context);
 
 }  // namespace devsvc
 }  // namespace gesher

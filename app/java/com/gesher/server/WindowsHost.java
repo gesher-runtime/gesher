@@ -545,18 +545,20 @@ public final class WindowsHost {
      * image. Returns {@code {scale, offsetX, offsetY}} when confirmed, an empty array when
      * cancelled, or {@code null} when the dialog is unavailable.
      */
-    static float[] frameCameraImage(String title, String windowsPath, int ownerPid,
-            java.util.function.BooleanSupplier active) {
+    static float[] frameCameraImage(String title, String windowsPath, int frameWidth,
+            int frameHeight, int ownerPid, java.util.function.BooleanSupplier active) {
         if (!available()) return null;
         try {
-            return nativeFrameCameraImage(title, windowsPath, ownerPid, active);
+            return nativeFrameCameraImage(title, windowsPath, frameWidth, frameHeight,
+                    ownerPid, active);
         } catch (UnsatisfiedLinkError unavailable) {
             return null;
         }
     }
 
     private static native float[] nativeFrameCameraImage(String title, String windowsPath,
-            int ownerPid, java.util.function.BooleanSupplier active);
+            int frameWidth, int frameHeight, int ownerPid,
+            java.util.function.BooleanSupplier active);
 
     /** AppsUseLightTheme: 0 dark, 1 light, -1 missing/unreadable; never launches a process. */
     public static int appsUseLightTheme() {

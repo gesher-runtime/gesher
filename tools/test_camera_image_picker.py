@@ -262,8 +262,8 @@ final class WindowsHost {
         throw new java.io.IOException("no Windows picker in host tests");
     }
     static boolean isLocalDocument(String windowsPath) { return true; }
-    static float[] frameCameraImage(String title, String windowsPath, int ownerPid,
-            java.util.function.BooleanSupplier active) { return null; }
+    static float[] frameCameraImage(String title, String windowsPath, int frameWidth,
+            int frameHeight, int ownerPid, java.util.function.BooleanSupplier active) { return null; }
 }
 ''',
     'com/gesher/server/DocumentPicker.java': '''package com.gesher.server;

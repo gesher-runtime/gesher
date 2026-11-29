@@ -84,9 +84,14 @@ public final class CameraImagePickerHost {
             return new File(windowsPath);
         }
 
-        @Override public CameraImageSource.Framing frame(String title, File file, int ownerPid,
-                BooleanSupplier active) {
+        int lastFrameWidth;
+        int lastFrameHeight;
+
+        @Override public CameraImageSource.Framing frame(String title, File file, int frameWidth,
+                int frameHeight, int ownerPid, BooleanSupplier active) {
             calls.add("frame:" + ownerPid);
+            lastFrameWidth = frameWidth;
+            lastFrameHeight = frameHeight;
             return cancelFraming ? null : framing;
         }
     }
@@ -242,13 +247,14 @@ public final class CameraImagePickerHost {
             android.os.Binder.callingPid = 10;
             CameraImageSource.Host client = CameraSourceService.CLIENT;
             check(client.enabled(), "the setting reaches the app's process over Binder");
-            CameraImageSource.Selection s = client.choose("0", true);
+            CameraImageSource.Selection s = client.choose("0", true, 1280, 720);
             check(s.kind == CameraImageSource.Selection.IMAGE
                     && java.util.Arrays.equals(bytes, s.image)
                     && Math.abs(s.framing.scale - 0.75f) < 1e-5f
                     && Math.abs(s.framing.offsetX - 0.10f) < 1e-5f
-                    && Math.abs(s.framing.offsetY + 0.05f) < 1e-5f,
-                    "the selected file's bytes and framing arrive through Binder");
+                    && Math.abs(s.framing.offsetY + 0.05f) < 1e-5f
+                    && ui.lastFrameWidth == 1280 && ui.lastFrameHeight == 720,
+                    "the selected file's bytes, framing and frame size arrive through Binder");
             check(android.os.ParcelFileDescriptor.OPEN.get() == 0,
                     "the descriptor is closed once read");
             ui.answer = 0;

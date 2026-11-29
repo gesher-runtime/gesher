@@ -54,6 +54,15 @@ public final class CameraImageSource {
          * the camera or a selected image, for {@link #DEVICE_ID} an image.
          */
         Selection choose(String cameraId, boolean physical);
+
+        /**
+         * Asks the user for {@code cameraId}'s source with the app's requested camera frame
+         * dimensions ({@code frameWidth} x {@code frameHeight}, or 0 if unknown) so the framing
+         * preview matches the app's aspect ratio.
+         */
+        default Selection choose(String cameraId, boolean physical, int frameWidth, int frameHeight) {
+            return choose(cameraId, physical);
+        }
     }
 
     /** User-adjusted zoom and pan applied when fitting the selected image into the frame. */
@@ -176,13 +185,17 @@ public final class CameraImageSource {
      * outside the client's locks, as the question waits for the user.
      */
     static Selection decide(String id, Choice choice) {
+        return decide(id, choice, 0, 0);
+    }
+
+    static Selection decide(String id, Choice choice, int frameWidth, int frameHeight) {
         Selection selection = choice.get();
         if (selection != null) return selection;
         boolean picker = DEVICE_ID.equals(id);
         if (!picker && !enabled()) {
             selection = Selection.USE_CAMERA;
         } else {
-            selection = sHost.choose(id, !picker);
+            selection = sHost.choose(id, !picker, frameWidth, frameHeight);
             if (selection == null || (picker && selection.kind == Selection.CAMERA)) {
                 selection = Selection.NONE;
             }
@@ -197,7 +210,7 @@ public final class CameraImageSource {
      */
     static WindowsCamera.Capture open(String id, int width, int height, Choice choice)
             throws WindowsCamera.OpenException {
-        Selection selection = decide(id, choice);
+        Selection selection = decide(id, choice, width, height);
         switch (selection.kind) {
             case Selection.CAMERA:
                 return WindowsCamera.open(id, width, height);
