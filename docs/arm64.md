@@ -158,11 +158,15 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   HWCAP_ATOMICS, so code that checks (outline atomics) stays on the
   translated LL/SC paths. Code built for ARMv8.1 or later runs them anyway
   (Appdome's loader); dynarmic hands each to `InterpreterFallback`, which
-  performs it as one sequentially consistent host atomic and continues at
-  PC+4. The monitor's store-exclusive compares values, so an LL/SC sequence
-  another thread runs fails after such a write as after any store, and the
-  write is an event for WFE waiters. Each one leaves translated code, so it is
-  slow, but correct.
+  performs it as one sequentially consistent host atomic (LDAPR as an
+  acquire load) and continues at PC+4. An access that crosses a 16-byte
+  boundary is SIGBUS (BUS_ADRALN), as on Arm hardware with or without
+  FEAT_LSE2. The monitor's store-exclusive compares values, so an LL/SC
+  sequence another thread runs fails after such a write when the value
+  changed, as after any plain store; unlike on hardware, a write that leaves
+  the value it found (or an A-B-A pair) does not clear the reservation. The
+  write wakes WFE waiters blocked on its granule. Each one leaves translated
+  code, so it is slow, but correct.
 
 - **Hints**: WFE waits for an event instead of being a no-op that turned a
   WFE spin-wait into a busy loop. An event is the thread's event register
