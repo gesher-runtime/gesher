@@ -729,7 +729,7 @@ PIPE_POLL_ERROR_REPLACEMENTS = (
 # This is source identity only and qualifies no native or Windows execution.
 NATIVE_P0_PATCH='tools/net-tcp-priority/qualified/native-p0-source.patch'
 NATIVE_P0_RECEIPT='tools/net-tcp-priority/qualified/native-p0-source.json'
-NATIVE_P0_RECEIPT_SHA256='28f2d6c8a4d9af05f22e1fe1d829f168b01b9d7134d6f8e970e94aea4261fee4'
+NATIVE_P0_RECEIPT_SHA256='39fd88ae4787419b8372699c63b36f74ec317f42718d0b12f7cf8f77ac80934b'
 NATIVE_P0_PATHS=[
  'compat/binder/binderd.cc',
  'compat/bionic/extra_bionic.cc',
@@ -799,11 +799,82 @@ def preceding_native_p0_sources():
   assert hashlib.sha256(current[path]).hexdigest()==receipt['after_sha256'][path],(path,'native P0 reviewed digest')
  NATIVE_P0_CACHE[key]=dict(baseline)
  return baseline
-# Every receipt below reads a selected source through this: the file's bytes,
-# or its checkpoint bytes when the native P0 transition above changed it.
-def source_bytes(path):
+# The bytes the next transition starts from: a file's own bytes, or its
+# checkpoint bytes when the native P0 transition above changed it.
+def native_p0_bytes(path):
  if path in NATIVE_P0_PATHS:return preceding_native_p0_sources()[path]
  return (ROOT/path).read_bytes()
+# Issue #56's media P0 work (PR #637: NDK camera manager and devices) changes
+# the platform-library probe that the receipts below pin: libcamera2ndk is
+# offered by dlopen only once its capture sessions exist. Its exact delta from
+# the main checkpoint is one pinned patch: reverse it first, so that every
+# older receipt and TCP check still runs on the bytes it reviewed. A current
+# file must be the checkpoint's file with exactly that patch applied; nothing
+# else is admitted. This is source identity only and qualifies no native or
+# Windows execution.
+MEDIA_P0_PATCH='tools/net-tcp-priority/qualified/media-p0-source.patch'
+MEDIA_P0_RECEIPT='tools/net-tcp-priority/qualified/media-p0-source.json'
+MEDIA_P0_RECEIPT_SHA256='b94af94e0ecbedda20c33ed4ad86b2c5f5beb3d987c0f2e387939d7f3d736c50'
+MEDIA_P0_PATHS=[
+ 'compat/bionic/extra_bionic.cc',
+]
+MEDIA_P0_CACHE={}
+def media_p0_sections(patch):
+ sections={};path=None
+ for line in patch.splitlines(keepends=True):
+  if line.startswith(b'diff --git '):
+   path=line.decode().rstrip('\n').split(' b/',1)[1]
+   assert path not in sections,('media P0 patch repeats a path',path)
+   sections[path]=b''
+  assert path is not None,'media P0 patch has bytes before its first file'
+  sections[path]+=line
+ return sections
+def preceding_media_p0_sources():
+ raw=(ROOT/MEDIA_P0_RECEIPT).read_bytes()
+ patch=(ROOT/MEDIA_P0_PATCH).read_bytes()
+ # The native P0 transition is newer and also changes this probe's file:
+ # this transition starts from the bytes that one reverses to.
+ current={path:native_p0_bytes(path) for path in MEDIA_P0_PATHS}
+ key=hashlib.sha256(b'\0'.join([MEDIA_P0_RECEIPT_SHA256.encode(),hashlib.sha256(raw).digest(),hashlib.sha256(patch).digest()]+
+                               [hashlib.sha256(current[path]).digest() for path in MEDIA_P0_PATHS])).hexdigest()
+ if key in MEDIA_P0_CACHE:return dict(MEDIA_P0_CACHE[key])
+ assert hashlib.sha256(raw).hexdigest()==MEDIA_P0_RECEIPT_SHA256,'media P0 source receipt changed'
+ receipt=json.loads(raw)
+ assert set(receipt)=={'baseline','before_sha256','after_sha256','patch_sha256','media_runtime_approval'},'media P0 receipt schema changed'
+ assert receipt['media_runtime_approval'] is False,'media P0 receipt claims runtime approval'
+ assert hashlib.sha256(patch).hexdigest()==receipt['patch_sha256'],'media P0 reviewed patch changed'
+ assert sorted(receipt['before_sha256'])==sorted(receipt['after_sha256'])==MEDIA_P0_PATHS,'media P0 receipt paths changed'
+ sections=media_p0_sections(patch)
+ assert list(sections)==MEDIA_P0_PATHS,'media P0 patch paths changed'
+ baseline={path:subprocess.check_output(['git','-C',str(ROOT),'show',receipt['baseline']+':'+path]) for path in MEDIA_P0_PATHS}
+ with tempfile.TemporaryDirectory(prefix='gesher-media-p0-qualification-') as temporary:
+  work=Path(temporary)
+  for path,source in current.items():
+   (work/path).parent.mkdir(parents=True,exist_ok=True)
+   (work/path).write_bytes(source)
+  # Name each file whose bytes are not the reviewed patch's result.
+  refused=[path for path in MEDIA_P0_PATHS if subprocess.run(['git','apply','--reverse','--check','-'],input=sections[path],cwd=work,capture_output=True).returncode]
+  # The first detail is the path, as the other receipts report a refused source.
+  assert not refused,(refused[0],'media P0 reverse patch does not apply',refused)
+  subprocess.run(['git','apply','--reverse','-'],input=patch,cwd=work,check=True,capture_output=True)
+  for path in MEDIA_P0_PATHS:
+   assert (work/path).read_bytes()==baseline[path],(path,'media P0 reverse endpoint')
+  subprocess.run(['git','apply','--check','-'],input=patch,cwd=work,check=True,capture_output=True)
+  subprocess.run(['git','apply','-'],input=patch,cwd=work,check=True,capture_output=True)
+  for path in MEDIA_P0_PATHS:
+   assert (work/path).read_bytes()==current[path],(path,'media P0 forward endpoint')
+ for path in MEDIA_P0_PATHS:
+  assert current[path]!=baseline[path],(path,'empty media P0 transition')
+  assert hashlib.sha256(baseline[path]).hexdigest()==receipt['before_sha256'][path],(path,'media P0 predecessor digest')
+  assert hashlib.sha256(current[path]).hexdigest()==receipt['after_sha256'][path],(path,'media P0 reviewed digest')
+ MEDIA_P0_CACHE[key]=dict(baseline)
+ return baseline
+# Every receipt below reads a selected source through this: the file's bytes,
+# or its checkpoint bytes when the media P0 or native P0 transition above
+# changed it (both, in turn, for a file each of them changed).
+def source_bytes(path):
+ if path in MEDIA_P0_PATHS:return preceding_media_p0_sources()[path]
+ return native_p0_bytes(path)
 
 # Route netlink extends the socket path covered by the existing receipts.
 # Reverse its exact delta before running those checks on their original inputs.
@@ -1536,6 +1607,11 @@ def transition_negative_controls():
   ('compat/posix/posix.cmake',b'  ${CMAKE_CURRENT_LIST_DIR}/src/shared_futex.cc\n',b''),
   (NATIVE_P0_PATCH,b'@@',b'@x'),
   (NATIVE_P0_RECEIPT,b'"native_runtime_approval": false',b'"native_runtime_approval": true'),
+  # The media P0 transition admits its exact reviewed delta only: a changed
+  # added line, a changed patch and an invented runtime approval are refused.
+  ('compat/bionic/extra_bionic.cc',b'{"libcamera2ndk.so", "ACameraCaptureSession_setRepeatingRequest"}',b'{"libcamera2ndk.so", "ACameraManager_create"}'),
+  (MEDIA_P0_PATCH,b'@@',b'@x'),
+  (MEDIA_P0_RECEIPT,b'"media_runtime_approval": false',b'"media_runtime_approval": true'),
   # The memmem normalization admits its exact reviewed delta only. The old
   # whole-file digest must still reject any unrelated shim change afterwards.
   ('compat/bionic/shim.cc',b'size_t n = std::strlen(s) + 1;',b'size_t n = std::strlen(s) + 2;'),

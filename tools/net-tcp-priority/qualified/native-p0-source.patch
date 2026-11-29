@@ -72,7 +72,7 @@ index 889533e8972a595951128934e38467b15d41bf30..8f151e72d4deb7943435940a2d4666b1
      } else if (op == wire::kRightsTake) {
        uint64_t queue, limit;
 diff --git a/compat/bionic/extra_bionic.cc b/compat/bionic/extra_bionic.cc
-index 25d29b023a397d7db1c8ac3a6a683e3fb2dd8652..c29946cf8812509a43889fb0d98c0d6871dd4053 100644
+index 6582f77574edcdc4462fa4410d832e3ebe4b62c2..23f1feeb94dbedf2a0acd7f136921615a370573a 100644
 --- a/compat/bionic/extra_bionic.cc
 +++ b/compat/bionic/extra_bionic.cc
 @@ -19,6 +19,7 @@

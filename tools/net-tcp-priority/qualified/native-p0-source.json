@@ -1,8 +1,8 @@
 {
-  "baseline": "accae1635a2e06bdae2bb7268a43b7158ef8b83a",
+  "baseline": "6460d0e4b5adef017a51c733f44913a1812c3386",
   "before_sha256": {
     "compat/binder/binderd.cc": "1adfde0ff9fa29299333bc674d2b002f6b2f19d9da450daeb659ae5b391d6f5c",
-    "compat/bionic/extra_bionic.cc": "aa49741ffb99f4759fc70eecf9557e7c11352e107be330d9d4891aa32ed0d896",
+    "compat/bionic/extra_bionic.cc": "d040ac61f6b894b6ba305c95e63644c45492415395110e3150a22abdd11d5ebe",
     "compat/bionic/shim.cc": "55e4150155e48338b479d673e1656d66a516eb72022bfda3efc34ac3ead261ae",
     "compat/elf/exec/gesher_exec.cc": "5d3dc551f5e1fabafcf6ba4eda3a2cf4a86a6c9268ebdf11fb7aa5979a82dd6e",
     "compat/posix/include/gesher/file_description.h": "3d5b11cf3e48c49944cea84cb1f2b94473fa5912bf806f38b4fffb8cda7b6be8",
@@ -22,7 +22,7 @@
   },
   "after_sha256": {
     "compat/binder/binderd.cc": "906ccb1b60c2722987b259dd7cfe214b4efdd1a3b655203013a59f54d870175c",
-    "compat/bionic/extra_bionic.cc": "7851ddccd635e906e3194756e7d821d912d23c7807ca98d71ebfb8be95ae9ee9",
+    "compat/bionic/extra_bionic.cc": "077288803ad0e18398aa17093b7f2e4f6f287bd9e9f22757f60f2c4ef4453c86",
     "compat/bionic/shim.cc": "2571c76de793ae414184c085844ba19786c05bda6d0af98e04047e41e911b695",
     "compat/elf/exec/gesher_exec.cc": "6934ec2d9f3769184f9c8995db59e78cd63975083f41095b30a821bf8c1dfd99",
     "compat/posix/include/gesher/file_description.h": "44e29663453d56d22ad0d865f3038bbde59cf8f38a9a79149ff060399efaf545",
@@ -40,6 +40,6 @@
     "compat/posix/src/unix_rights.cc": "db7d590067ac922863a4dca773653002516444ff3f4b8f4d4e7961451baf6501",
     "compat/posix/src/winsock.cc": "fd64b87e6f05d9ed6df31f0bc6e06777b384a1950ff133e15666fb544adc9f04"
   },
-  "patch_sha256": "c4feb52484cce5fb09faceacda3a0200be42ee34389d9ae635507f8c5be33bab",
+  "patch_sha256": "71591a253d8c165ebf27f04c235a9a0e91a9521cc59d9b3d8384603380fef384",
   "native_runtime_approval": false
 }
