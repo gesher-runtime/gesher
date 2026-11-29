@@ -195,7 +195,7 @@ index b8b760f2e..576f7067a 100644
 +inline constexpr short kSeqpacketPollRdHup = 0x4000;  // a bit no WSAPOLLFD event uses
 +short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed);
 diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
-index 98cee968a..2e2ef7eb1 100644
+index 647dd17f7..8bb8cc5dd 100644
 --- a/compat/posix/src/system.cc
 +++ b/compat/posix/src/system.cc
 @@ -355,0 +356,3 @@ int ioctl(int fd, unsigned long request, ...) {
