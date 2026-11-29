@@ -1289,6 +1289,55 @@ static void TestMappedPathAliases() {
   CHECK(RemoveDirectoryW(root.c_str()));
 }
 
+static unsigned long long ParseStatusFieldKB(const std::string& status, const char* key) {
+  size_t pos = status.find(key);
+  if (pos == std::string::npos) return 0;
+  return strtoull(status.c_str() + pos + strlen(key), nullptr, 10);
+}
+
+static void TestStatusStatAndThreadCount() {
+  printf("Testing /proc/self/status, /proc/self/stat, and exited-thread filtering...\n");
+  DWORD exited_tid = 0;
+  HANDLE exited = CreateThread(
+      nullptr, 0, [](void*) -> DWORD { return 0; }, nullptr, 0, &exited_tid);
+  CHECK(exited != nullptr);
+  if (exited != nullptr) {
+    CHECK(WaitForSingleObject(exited, 5000) == WAIT_OBJECT_0);
+  }
+
+  std::string status = ReadAll("/proc/self/status");
+  std::string stat = ReadAll("/proc/self/stat");
+  CHECK(!status.empty());
+  CHECK(!stat.empty());
+
+  unsigned long long threads = ParseStatusFieldKB(status, "Threads:\t");
+  unsigned long long fdsize = ParseStatusFieldKB(status, "FDSize:\t");
+  unsigned long long vmsize = ParseStatusFieldKB(status, "VmSize:\t");
+  unsigned long long vmrss = ParseStatusFieldKB(status, "VmRSS:\t");
+  CHECK(threads >= 1);
+  CHECK(fdsize >= 64);
+  CHECK(vmsize > 0);
+  CHECK(vmrss > 0);
+
+  // /proc/self/task must not list the exited thread even while its handle is open.
+  std::set<std::string> task_tids;
+  DIR* dir = opendir("/proc/self/task");
+  CHECK(dir != nullptr);
+  if (dir != nullptr) {
+    while (struct dirent* e = readdir(dir)) {
+      if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) {
+        task_tids.insert(e->d_name);
+      }
+    }
+    closedir(dir);
+  }
+  CHECK(task_tids.size() == threads);
+  if (exited_tid != 0) {
+    CHECK(task_tids.find(std::to_string(exited_tid)) == task_tids.end());
+  }
+  if (exited != nullptr) CloseHandle(exited);
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && strcmp(argv[1], "--boot-id") == 0) {
     std::string id = ReadAll("/proc/sys/kernel/random/boot_id");
@@ -1311,6 +1360,7 @@ int main(int argc, char** argv) {
   TestDiskGetdents();
   TestForkWhileProcReaders();
   TestForkSeesStreamHandles();
+  TestStatusStatAndThreadCount();
 
   if (g_failed == 0) {
     printf("procfs & sysfs contracts: all passed (%d checks)\n", g_checks);

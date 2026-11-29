@@ -129,20 +129,74 @@ std::vector<int> OpenFds() {
   return fds;
 }
 
-std::vector<DWORD> ThreadIds() {
-  std::vector<DWORD> tids;
+// Enumerates live threads of this process. When `tids` is non-null, appends
+// each TID; otherwise counts them without allocating or sorting.
+// Uses NtGetNextThread so reading /proc/self/status or /proc/self/stat does
+// not snapshot every thread on the system via TH32CS_SNAPTHREAD.
+size_t EnumerateOwnThreads(std::vector<DWORD>* tids) {
+  if (tids != nullptr) tids->clear();
+  using NtGetNextThreadFn = LONG(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+  static const auto nt_next_thread = reinterpret_cast<NtGetNextThreadFn>(
+      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread")));
+  if (nt_next_thread != nullptr) {
+    constexpr LONG kStatusNoMoreEntries = static_cast<LONG>(0x8000001A);
+    size_t count = 0;
+    HANDLE cur = nullptr;
+    HANDLE next = nullptr;
+    LONG status = 0;
+    while ((status = nt_next_thread(GetCurrentProcess(), cur,
+                                    THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, 0,
+                                    &next)) == 0) {
+      if (cur != nullptr) CloseHandle(cur);
+      cur = next;
+      // An exited thread with an open handle still appears in NtGetNextThread;
+      // filter it out to match TH32CS_SNAPTHREAD and IsOwnThread().
+      if (WaitForSingleObject(cur, 0) == WAIT_TIMEOUT) {
+        if (tids != nullptr) tids->push_back(GetThreadId(cur));
+        ++count;
+      }
+    }
+    if (cur != nullptr) CloseHandle(cur);
+    if (status == kStatusNoMoreEntries) {
+      if (tids != nullptr) std::sort(tids->begin(), tids->end());
+      return count;
+    }
+    if (tids != nullptr) tids->clear();
+  }
+
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-  if (snapshot == INVALID_HANDLE_VALUE) return tids;
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
   THREADENTRY32 entry;
   memset(&entry, 0, sizeof(entry));
   entry.dwSize = sizeof(entry);
   DWORD pid = GetCurrentProcessId();
-  for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
-    if (entry.th32OwnerProcessID == pid) tids.push_back(entry.th32ThreadID);
+  size_t count = 0;
+  for (BOOL has = Thread32First(snapshot, &entry); has; has = Thread32Next(snapshot, &entry)) {
+    if (entry.th32OwnerProcessID == pid) {
+      if (tids != nullptr) tids->push_back(entry.th32ThreadID);
+      ++count;
+    }
   }
   CloseHandle(snapshot);
-  std::sort(tids.begin(), tids.end());
+  if (tids != nullptr) std::sort(tids->begin(), tids->end());
+  return count;
+}
+
+size_t ThreadCount() { return EnumerateOwnThreads(nullptr); }
+
+std::vector<DWORD> ThreadIds() {
+  std::vector<DWORD> tids;
+  EnumerateOwnThreads(&tids);
   return tids;
+}
+
+// Fast FDSize estimate for /proc/self/status without probing all 8192 CRT slots.
+size_t FdTableSize() {
+  DWORD handles = 0;
+  if (GetProcessHandleCount(GetCurrentProcess(), &handles) && handles > 64) {
+    return handles;
+  }
+  return 64;
 }
 
 bool IsOwnThread(unsigned long tid) {
@@ -237,6 +291,40 @@ struct Memory {
 
 Memory ProcessMemory() {
   Memory m;
+#if defined(_WIN64)
+  // ProcessVmCounters (3) returns VirtualSize alongside RSS and PrivateUsage
+  // in one syscall, avoiding a full VirtualQuery walk of the address space.
+  struct VmCountersEx {
+    SIZE_T PeakVirtualSize;
+    SIZE_T VirtualSize;
+    ULONG PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+    SIZE_T PrivateUsage;
+  };
+  static_assert(sizeof(VmCountersEx) == 96);
+  using NtQueryInfoProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+  static const auto nt_query_process = reinterpret_cast<NtQueryInfoProcessFn>(
+      reinterpret_cast<void*>(
+          GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
+  if (nt_query_process != nullptr) {
+    VmCountersEx vm{};
+    if (nt_query_process(GetCurrentProcess(), 3 /* ProcessVmCounters */, &vm, sizeof(vm),
+                         nullptr) == 0) {
+      m.vsize = vm.VirtualSize;
+      m.rss = vm.WorkingSetSize;
+      m.peak_rss = vm.PeakWorkingSetSize;
+      m.private_bytes = vm.PrivateUsage;
+      return m;
+    }
+  }
+#endif
   PROCESS_MEMORY_COUNTERS_EX counters = {};
   counters.cb = sizeof(counters);
   if (GetProcessMemoryInfo(GetCurrentProcess(),
@@ -291,7 +379,7 @@ std::string Status(DWORD tid) {
   bool process = tid == 0;
   DWORD pid = GetCurrentProcessId();
   Memory m = ProcessMemory();
-  std::vector<DWORD> tids = ThreadIds();
+  const size_t thread_count = ThreadCount();
   uid_t uid = getuid();
   gid_t gid = getgid();
   DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -308,7 +396,7 @@ std::string Status(DWORD tid) {
               static_cast<int>(getppid()), gesher::ptrace::TracerPid());
   s += Format("Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n", uid, uid, uid, uid, gid, gid, gid, gid);
   s += Format("FDSize:\t%llu\nGroups:\t\n",
-              static_cast<unsigned long long>(std::max<size_t>(64, OpenFds().size())));
+              static_cast<unsigned long long>(FdTableSize()));
   s += Format("VmPeak:\t%8llu kB\nVmSize:\t%8llu kB\nVmLck:\t%8d kB\nVmPin:\t%8d kB\n", m.vsize / 1024,
               m.vsize / 1024, 0, 0);
   s += Format("VmHWM:\t%8llu kB\nVmRSS:\t%8llu kB\n", m.peak_rss / 1024, m.rss / 1024);
@@ -317,7 +405,7 @@ std::string Status(DWORD tid) {
   s += Format("VmData:\t%8llu kB\nVmStk:\t%8llu kB\nVmExe:\t%8d kB\nVmLib:\t%8d kB\n",
               m.private_bytes / 1024, static_cast<unsigned long long>(high - low) / 1024, 0, 0);
   s += Format("VmPTE:\t%8d kB\nVmSwap:\t%8d kB\n", 0, 0);
-  s += Format("Threads:\t%llu\n", static_cast<unsigned long long>(tids.size()));
+  s += Format("Threads:\t%llu\n", static_cast<unsigned long long>(thread_count));
   s += "SigQ:\t0/63438\n";
   s += "SigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
   s += "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n";
@@ -356,7 +444,7 @@ std::string Stat(DWORD tid) {
                 process ? 'R' : ThreadState(tid), static_cast<int>(getppid()),
                 static_cast<unsigned long>(pid), static_cast<unsigned long>(pid),
                 static_cast<unsigned long>(counters.PageFaultCount), Ticks(user), Ticks(kernel),
-                static_cast<unsigned long long>(ThreadIds().size()), StartTicks(created), m.vsize, m.rss / 4096, processor);
+                static_cast<unsigned long long>(ThreadCount()), StartTicks(created), m.vsize, m.rss / 4096, processor);
 }
 
 }  // namespace
