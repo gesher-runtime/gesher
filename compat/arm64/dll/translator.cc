@@ -1021,6 +1021,47 @@ struct A64FpsimdContext {
 };
 static_assert(sizeof(A64FpsimdContext) == 528);
 
+// The guest stacks of every Env (their reservation bases), for a fault on
+// another thread's stack (Env::CommitOtherStackOnFault). Lock-free: the
+// vectored exception handler reads it. A process with more Envs than slots
+// leaves the rest out (their stacks are then grown by their own thread only).
+constexpr size_t kGuestStackSlots = 1024;
+std::atomic<uintptr_t> g_guest_stacks[kGuestStackSlots];
+
+void PublishGuestStack(uintptr_t base) {
+  for (std::atomic<uintptr_t>& slot : g_guest_stacks) {
+    uintptr_t expected = 0;
+    if (slot.compare_exchange_strong(expected, base, std::memory_order_acq_rel)) return;
+  }
+}
+
+void UnpublishGuestStack(uintptr_t base) {
+  for (std::atomic<uintptr_t>& slot : g_guest_stacks) {
+    uintptr_t expected = base;
+    if (slot.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
+  }
+}
+
+// Commits the reserved pages of [low, high) read-write, run by run; pages
+// already committed keep their protection. `*fault_committed` is set when
+// `addr`'s page was among those committed.
+bool CommitReservedStack(uintptr_t low, uintptr_t high, uintptr_t addr, bool* fault_committed) {
+  for (uintptr_t p = low; p < high;) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) == 0) return false;
+    const uintptr_t end =
+        std::min(high, reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+    if (mbi.State == MEM_RESERVE) {
+      if (VirtualAlloc(reinterpret_cast<void*>(p), end - p, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+        return false;
+      }
+      if (fault_committed != nullptr && addr >= p && addr < end) *fault_committed = true;
+    }
+    p = end;
+  }
+  return true;
+}
+
 class Env final : public A64::UserCallbacks {
  public:
   Env() {
@@ -1044,6 +1085,7 @@ class Env final : public A64::UserCallbacks {
       } else {
         stack_committed_low_.store(top, std::memory_order_release);
       }
+      PublishGuestStack(reinterpret_cast<uintptr_t>(stack_base_));
     }
   }
 
@@ -1054,6 +1096,7 @@ class Env final : public A64::UserCallbacks {
     jits_.clear();
     for (size_t id : ids_) ReleaseProcessorId(id);
     VirtualFree(tls_block_, 0, MEM_RELEASE);
+    if (stack_base_ != nullptr) UnpublishGuestStack(reinterpret_cast<uintptr_t>(stack_base_));
     VirtualFree(stack_base_, 0, MEM_RELEASE);
   }
 
@@ -1150,16 +1193,9 @@ class Env final : public A64::UserCallbacks {
   // middle of guest code (a Jit still marked running).
   bool Reusable() const { return depth_ == 0; }
 
-  // Going into the pool: the stack's contents are dead, so its pages are
-  // decommitted (out of the working set and the commit charge; the no-access
-  // guard pages at its low end stay as they are). Detach() has also removed
-  // this thread's TLS block from publication, and Attach() reconstructs its
-  // TCB/module images, so those dead pages can be decommitted too. Addresses
-  // and translated code remain intact. Unpark() recommits both allocations
-  // before Attach(); false if the system cannot (the Env is then freed).
-  void Park() {
-    // Drop nested Jits (re-entrant guest->host->guest callbacks) so parked
-    // environments retain at most their primary Jit.
+  // Nested Jits (re-entrant guest->host->guest callbacks) are dropped when
+  // the Env is pooled: a parked Env keeps only its primary Jit's code cache.
+  void DropNestedJits() {
     while (jits_.size() > 1) {
       UnregisterJit(code_.back().get());
       code_.pop_back();
@@ -1169,12 +1205,77 @@ class Env final : public A64::UserCallbacks {
       ReleaseProcessorId(ids_.back());
       ids_.pop_back();
     }
-    if (stack_base_ != nullptr) {
-      const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_ + kStackSize);
-      const uintptr_t committed = stack_committed_low_.exchange(top, std::memory_order_acq_rel);
-      if (committed < top) {
-        VirtualFree(reinterpret_cast<void*>(committed), top - committed, MEM_DECOMMIT);
+  }
+
+  // Commits the guest stack down to `addr` (rounded down to 64 KiB, not into
+  // the guard region): the stack is reserved and committed as it grows. Only
+  // pages still reserved are committed; a page the guest's mprotect already
+  // committed (PROT_NONE, through the mman shim) keeps its protection.
+  // `*fault_committed`: whether `addr`'s own page was reserved and is now
+  // committed (so a fault there may be retried). Safe from normal execution
+  // and from the vectored exception handler.
+  bool EnsureStackCommitted(uintptr_t addr, bool* fault_committed = nullptr) {
+    if (fault_committed != nullptr) *fault_committed = false;
+    if (stack_base_ == nullptr) return false;
+    const uintptr_t usable_low = reinterpret_cast<uintptr_t>(stack_base_) + kGuardSize;
+    const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_) + kStackSize;
+    if (addr < usable_low || addr >= top) return false;
+    const uintptr_t aligned = addr & ~(kStackGrowGranularity - 1);
+    const uintptr_t target = aligned < usable_low ? usable_low : aligned;
+    uintptr_t cur = stack_committed_low_.load(std::memory_order_acquire);
+    if (target >= cur) return true;
+    if (!CommitReservedStack(target, cur, addr, fault_committed)) return false;
+    while (target < cur &&
+           !stack_committed_low_.compare_exchange_weak(cur, target, std::memory_order_release,
+                                                       std::memory_order_acquire)) {
+    }
+    return true;
+  }
+
+  // The vectored exception handler: true only if `addr`'s page was reserved
+  // guest stack and is now committed. A fault on a committed page (one the
+  // guest protected, the guard) is not retried.
+  bool CommitStackOnFault(uintptr_t addr) {
+    bool fault_committed = false;
+    return EnsureStackCommitted(addr, &fault_committed) && fault_committed;
+  }
+
+  // The vectored exception handler, for an address on another thread's guest
+  // stack (a buffer one thread made with `sub sp` and handed to another
+  // before touching it): commits that stack's reserved run from `addr` up.
+  static bool CommitOtherStackOnFault(uintptr_t addr) {
+    for (const std::atomic<uintptr_t>& slot : g_guest_stacks) {
+      const uintptr_t base = slot.load(std::memory_order_acquire);
+      if (base == 0 || addr < base + kGuardSize || addr >= base + kStackSize) continue;
+      MEMORY_BASIC_INFORMATION mbi;
+      if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == 0 ||
+          mbi.State != MEM_RESERVE || reinterpret_cast<uintptr_t>(mbi.AllocationBase) != base) {
+        return false;
       }
+      const uintptr_t low = std::max(addr & ~(kStackGrowGranularity - 1), base + kGuardSize);
+      const uintptr_t high = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+      return VirtualAlloc(reinterpret_cast<void*>(low), high - low, MEM_COMMIT, PAGE_READWRITE) !=
+             nullptr;
+    }
+    return false;
+  }
+
+  // Going into the pool: the stack's contents are dead, so its pages are
+  // decommitted (out of the working set and the commit charge; the guard
+  // region at its low end stays reserved). Detach() has also removed
+  // this thread's TLS block from publication, and Attach() reconstructs its
+  // TCB/module images, so those dead pages can be decommitted too. Addresses
+  // and translated code remain intact. Unpark() recommits both allocations
+  // before Attach(); false if the system cannot (the Env is then freed).
+  void Park() {
+    DropNestedJits();
+    if (stack_base_ != nullptr) {
+      // All of it, not only down to stack_committed_low_: a page the guest's
+      // mprotect committed below it (or another thread's fault) goes too, so
+      // the next thread finds the stack as a fresh one.
+      stack_committed_low_.store(reinterpret_cast<uintptr_t>(stack_base_) + kStackSize,
+                                 std::memory_order_release);
+      VirtualFree(stack_base_ + kGuardSize, kStackSize - kGuardSize, MEM_DECOMMIT);
     }
     if (tls_block_ != nullptr) VirtualFree(tls_block_, kTlsBlockSize, MEM_DECOMMIT);
   }
@@ -1193,40 +1294,6 @@ class Env final : public A64::UserCallbacks {
       return false;
     }
     return true;
-  }
-
-  // Commits guest stack pages down to `addr` (rounded to 64 KiB, clamped at
-  // stack_base_ + kGuardSize). Sets `*committed_new` to true only when new
-  // pages were actually committed. Safe from both normal execution and the
-  // vectored exception handler.
-  bool EnsureStackCommitted(uintptr_t addr, bool* committed_new = nullptr) {
-    if (committed_new != nullptr) *committed_new = false;
-    if (stack_base_ == nullptr) return false;
-    const uintptr_t usable_low = reinterpret_cast<uintptr_t>(stack_base_) + kGuardSize;
-    const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_) + kStackSize;
-    if (addr < usable_low || addr >= top) return false;
-    const uintptr_t aligned = addr & ~(kStackGrowGranularity - 1);
-    const uintptr_t target = aligned < usable_low ? usable_low : aligned;
-    uintptr_t cur = stack_committed_low_.load(std::memory_order_acquire);
-    if (target >= cur) return true;
-    if (VirtualAlloc(reinterpret_cast<void*>(target), cur - target, MEM_COMMIT,
-                     PAGE_READWRITE) == nullptr) {
-      return false;
-    }
-    while (target < cur &&
-           !stack_committed_low_.compare_exchange_weak(cur, target, std::memory_order_release,
-                                                       std::memory_order_acquire)) {
-    }
-    if (committed_new != nullptr) *committed_new = true;
-    return true;
-  }
-
-  // Called from the vectored exception handler: returns true only if `addr`
-  // lay in uncommitted guest stack space and was newly committed. Never
-  // retries faults on already-committed pages (e.g., mprotect'd stack pages).
-  bool CommitStackOnFault(uintptr_t addr) {
-    bool committed_new = false;
-    return EnsureStackCommitted(addr, &committed_new) && committed_new;
   }
 
   // One Jit per nesting depth: dynarmic's Run() is not reentrant, so a
@@ -1937,7 +2004,7 @@ size_t EnvPoolLimit() {
   static const size_t limit = [] {
     char v[8] = {};
     DWORD n = GetEnvironmentVariableA("GESHER_ARM64_ENV_POOL", v, sizeof(v));
-    if (n == 0 || n >= sizeof(v)) return size_t{4};
+    if (n == 0 || n >= sizeof(v)) return size_t{8};
     const int limit = std::atoi(v);
     return static_cast<size_t>(limit < 0 ? 0 : limit > 64 ? 64 : limit);
   }();
@@ -2641,7 +2708,11 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_EXECUTION;
       }
     }
-    if (kind != 8 && t_env_raw != nullptr && t_env_raw->CommitStackOnFault(addr)) {
+    // A guest stack grows as it is touched: its own thread's, or (a buffer
+    // handed over before it was touched) another thread's.
+    if (kind != 8 && ((t_env_raw != nullptr && t_env_raw->CommitStackOnFault(addr)) ||
+                      ((t_env_raw == nullptr || !t_env_raw->OnGuestStack(addr)) &&
+                       Env::CommitOtherStackOnFault(addr)))) {
       return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (!(kind == 8 && addr == c->Rip)) host_ran_guest_code();
@@ -2668,6 +2739,9 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
       if (t_env_raw != nullptr && t_env_raw->InStackGuard(addr)) {
         mapped = true;
         detail = "guest stack overflow";
+      } else if (!mapped && t_env_raw != nullptr && t_env_raw->OnGuestStack(addr)) {
+        // Reserved stack the system could not commit (its commit limit).
+        detail = "guest stack could not be committed";
       }
       GuestCrash(kSigSegv, mapped ? 2 : 1, mapped ? "SEGV_ACCERR" : "SEGV_MAPERR", addr, detail);
     }

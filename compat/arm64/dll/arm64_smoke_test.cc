@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -834,10 +835,18 @@ int main(int argc, char** argv) {
     void* get_sp_fn = GuestPage(get_sp_code, 2);
     api->add_code(get_sp_fn, sizeof(get_sp_code), "get_sp");
     uint64_t sp = api->call(get_sp_fn, nullptr, 0);
-    MEMORY_BASIC_INFORMATION mbi = {};
-    SIZE_T q = VirtualQuery(reinterpret_cast<void*>(sp), &mbi, sizeof(mbi));
-    Check("guest stack initially commits < 1 MiB",
-          q != 0 && mbi.State == MEM_COMMIT && mbi.RegionSize < (1u << 20));
+    auto state = [](uint64_t a) {
+      MEMORY_BASIC_INFORMATION m = {};
+      return VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) != 0 ? m.State : 0;
+    };
+    auto protection = [](uint64_t a) {
+      MEMORY_BASIC_INFORMATION m = {};
+      return VirtualQuery(reinterpret_cast<void*>(a), &m, sizeof(m)) != 0 ? m.Protect : 0;
+    };
+    Check("guest stack: SP is committed, 1 MiB below it only reserved",
+          state(sp) == MEM_COMMIT && state(sp - (1u << 20)) == MEM_RESERVE);
+    const uint64_t deep = sp - (512u << 10);
+    const bool deep_reserved = state(deep) == MEM_RESERVE;
 
     // Touch 512 KiB below SP:
     //   sub sp, sp, #128, lsl #12
@@ -851,7 +860,8 @@ int main(int argc, char** argv) {
     void* deep_fn = GuestPage(deep_code, 6);
     api->add_code(deep_fn, sizeof(deep_code), "deep_stack");
     uint64_t r = api->call(deep_fn, nullptr, 0);
-    Check("guest stack grows lazily across 512 KiB frame", r == 0x1234);
+    Check("guest stack grows lazily across 512 KiB frame",
+          deep_reserved && r == 0x1234 && state(deep) == MEM_COMMIT);
 
     // Allocate 1 MiB frame without touching [sp], pass sp to host_write_stack:
     //   stp x29, x30, [sp, #-16]!
@@ -870,6 +880,42 @@ int main(int argc, char** argv) {
     uint64_t args[2] = {0, reinterpret_cast<uint64_t>(host_tramp)};
     uint64_t hr = api->call(host_stack_fn, args, 2);
     Check("CallHost commits untouched 1 MiB guest stack frame", hr == 0x5A5A1234ULL);
+
+    // A page the guest protected while it was only reserved (the mman shim
+    // commits it no-access for mprotect(PROT_NONE)) keeps its protection when
+    // the stack grows past it: a guard of the app's own still faults.
+    const uint64_t guard_page = (sp - (2u << 20)) & ~uint64_t{0xFFF};
+    const bool guard_set =
+        state(guard_page) == MEM_RESERVE &&
+        VirtualAlloc(reinterpret_cast<void*>(guard_page), 0x1000, MEM_COMMIT, PAGE_NOACCESS) !=
+            nullptr;
+    //   sub sp, sp, #768, lsl #12  (3 MiB)
+    //   movz x1, #0x77
+    //   str x1, [sp]
+    //   ldr x0, [sp]
+    //   add sp, sp, #768, lsl #12
+    //   ret
+    uint32_t past_guard_code[] = {0xD14C03FFu, MovzX(1, 0x77), 0xF90003E1u, 0xF94003E0u,
+                                  0x914C03FFu, kRet};
+    void* past_guard_fn = GuestPage(past_guard_code, 6);
+    api->add_code(past_guard_fn, sizeof(past_guard_code), "past_app_guard");
+    uint64_t pr = api->call(past_guard_fn, nullptr, 0);
+    Check("guest stack growth keeps an app's PROT_NONE page no-access",
+          guard_set && pr == 0x77 && protection(guard_page) == PAGE_NOACCESS &&
+              state(guard_page - 0x1000) == MEM_COMMIT);
+
+    // Another thread writes into this thread's guest stack where it was never
+    // touched (a buffer handed over before use): the page is committed for it.
+    const uint64_t foreign = sp - (5u << 20);
+    const bool foreign_reserved = state(foreign) == MEM_RESERVE;
+    uint64_t foreign_value = 0;
+    std::thread writer([&] {
+      *reinterpret_cast<volatile uint64_t*>(foreign) = 0xF0F0;
+      foreign_value = *reinterpret_cast<volatile uint64_t*>(foreign);
+    });
+    writer.join();
+    Check("another thread's write commits untouched guest stack",
+          foreign_reserved && foreign_value == 0xF0F0 && state(foreign) == MEM_COMMIT);
   }
 
   std::printf("\n");
