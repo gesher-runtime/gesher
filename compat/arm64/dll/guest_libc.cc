@@ -161,8 +161,9 @@ int64_t GuestClone(const uint64_t a[6]) {
     WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(a[2]), &value, sizeof(value), nullptr);
   }
   if (pid == 0 && (flags & kCloneChildSettid) != 0) {
-    // The child's thread id, as its gettid() returns it.
-    const int32_t value = static_cast<int32_t>(GetCurrentThreadId());
+    // The child's thread id, as its gettid() returns it (tid == pid for the
+    // thread group leader).
+    const int32_t value = static_cast<int32_t>(GetCurrentProcessId());
     WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(a[4]), &value, sizeof(value), nullptr);
   }
   if (pid == 0 && (flags & kCloneChildCleartid) != 0) t_clear_child_tid = a[4];

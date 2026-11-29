@@ -1285,9 +1285,36 @@ class Env final : public A64::UserCallbacks {
     return ok;
   }
 
+  // Linux arm64 EL0 CPU feature ID register emulation (cpufeature.c /
+  // Documentation/arch/arm64/cpu-feature-registers.rst):
+  // MRS Xt, S3_0_C0_C<CRm>_<op2> (0xd5380000..0xd5380fff).
+  bool EmulateUserMrs(uint64_t pc, uint32_t insn, A64::Jit* jit) {
+    if ((insn & 0xfffff000u) != 0xd5380000u) return false;
+    const uint32_t crm = (insn >> 8) & 0xfu;
+    const uint32_t op2 = (insn >> 5) & 0x7u;
+    const uint32_t rt = insn & 0x1fu;
+    const bool allowed = (crm >= 4 && crm <= 7) || (crm == 0 && (op2 == 0 || op2 == 6));
+    if (!allowed) return false;
+    uint64_t value = 0;
+    if (crm == 6 && op2 == 0) {
+      // ID_AA64ISAR0_EL1: AES+PMULL (2), SHA1 (1), SHA2 (1), CRC32 (1);
+      // matches guest_libc.cc's AT_HWCAP (no LSE atomics).
+      value = 0x0000000000011120ULL;
+    }
+    if (rt != 31) jit->SetRegister(rt, value);
+    jit->SetPC(pc + 4);
+    return true;
+  }
+
   void InterpreterFallback(uint64_t pc, size_t) override {
     uint32_t insn = 0;
-    if (InGuestCode(pc)) std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+    if (InGuestCode(pc)) {
+      std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+      if (EmulateUserMrs(pc, insn, CurrentJit())) {
+        pending_call_.continued = true;
+        return;
+      }
+    }
     char detail[112];
     std::snprintf(detail, sizeof(detail),
                   "instruction 0x%08x at 0x%llx is undefined or not supported by the translator",
@@ -1392,7 +1419,10 @@ class Env final : public A64::UserCallbacks {
         return;
       default: {
         uint32_t insn = 0;
-        if (InGuestCode(pc)) std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+        if (InGuestCode(pc)) {
+          std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+          if (EmulateUserMrs(pc, insn, jit)) return;
+        }
         char detail[96];
         std::snprintf(detail, sizeof(detail), "undefined instruction 0x%08x (exception %d)", insn,
                       static_cast<int>(ex));
@@ -1547,6 +1577,7 @@ class Env final : public A64::UserCallbacks {
     bool syscall = false;
     int pointer_variadic_fixed = -1;
     bool undefined = false;  // IC IALLU(IS) at EL0
+    bool continued = false;  // instruction emulated in InterpreterFallback
   };
 
   void QueueHostCall(A64::Jit* jit, const Trampoline& signature) {
@@ -1624,6 +1655,9 @@ class Env final : public A64::UserCallbacks {
         if (nr == 220 && result == 0 && args[1] != 0) jit->SetSP(args[1]);
       } else if (pending.fn != nullptr) {
         CallHost(jit, pending.fn, pending.va_index, pending.pointer_variadic_fixed);
+      } else if (pending.continued &&
+                 !Dynarmic::Has(halt, Dynarmic::HaltReason::UserDefined1)) {
+        continue;
       } else if (Dynarmic::Has(halt, Dynarmic::HaltReason::CacheInvalidation) &&
                  !Dynarmic::Has(halt, Dynarmic::HaltReason::UserDefined1)) {
         // Stopped only to drop translations an IC IVAU (of this thread or

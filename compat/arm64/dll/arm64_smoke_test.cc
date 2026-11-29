@@ -370,6 +370,30 @@ int main(int argc, char** argv) {
     Check("host->guest callback through the DEP-fault redirect (21*2)", r == 42);
   }
 
+  // 5a. Linux arm64 EL0 CPU feature ID register emulation (MRS S3_0_C0_C*_*).
+  {
+    // mrs x0, id_aa64pfr1_el1; add x0, x0, #7; ret
+    uint32_t pfr1_code[] = {0xD5380420u, 0x91001C00u, kRet};
+    void* pfr1_fn = GuestPage(pfr1_code, 3);
+    api->add_code(pfr1_fn, sizeof(pfr1_code), "mrs_pfr1");
+    uint64_t r1 = api->call(pfr1_fn, nullptr, 0);
+    Check("MRS ID_AA64PFR1_EL1 returns 0 and continues at PC+4", r1 == 7);
+
+    // mrs x0, id_aa64isar0_el1; ret
+    uint32_t isar0_code[] = {0xD5380600u, kRet};
+    void* isar0_fn = GuestPage(isar0_code, 2);
+    api->add_code(isar0_fn, sizeof(isar0_code), "mrs_isar0");
+    uint64_t r2 = api->call(isar0_fn, nullptr, 0);
+    Check("MRS ID_AA64ISAR0_EL1 matches advertised AT_HWCAP", r2 == 0x0000000000011120ULL);
+
+    // mov x0, #99; mrs xzr, id_aa64pfr0_el1; ret
+    uint32_t xzr_code[] = {0xD2800C60u, 0xD538041Fu, kRet};
+    void* xzr_fn = GuestPage(xzr_code, 3);
+    api->add_code(xzr_fn, sizeof(xzr_code), "mrs_xzr");
+    uint64_t r3 = api->call(xzr_fn, nullptr, 0);
+    Check("MRS XZR discards result and continues at PC+4", r3 == 99);
+  }
+
   // 5b. Arguments and results beyond 64-bit scalars, both ways at once
   //     (roadmap N12). The host calls a guest function through its host_entry
   //     stub (System V -> AAPCS64); the guest function does nothing but

@@ -197,6 +197,7 @@ static long raw6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) 
 #include "raw_file_syscall_contract.inc"
 
 static void test_syscall_auxv(void) {
+  check("main thread gettid() == getpid()", gettid() == getpid());
   check("syscall(SYS_gettid) == gettid()", syscall(SYS_gettid) == gettid());
   int word = 0;
   check("syscall(SYS_futex, FUTEX_WAKE) == 0", syscall(SYS_futex, &word, 1 /* WAKE */, 1) == 0);
