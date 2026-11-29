@@ -75,7 +75,9 @@ public final class ApplicationDisplay {
         if (callback == null) return;
         synchronized (CALLBACKS) {
             CALLBACKS.unregister(callback);
-            CALLBACKS.register(callback, Long.valueOf(mask));
+            // The caller's process: its window's monitor decides the rate it is told about.
+            int pid = android.os.Binder.getCallingPid();
+            CALLBACKS.register(callback, new Listener(mask, pid, DeviceProfile.refreshRateFor(pid)));
             if (!sRefreshWatcher) {
                 sRefreshWatcher = true;
                 Thread watcher = new Thread(ApplicationDisplay::watchRefreshRate, "Gesher-DisplayRefresh");
@@ -86,6 +88,16 @@ public final class ApplicationDisplay {
     }
 
     private static boolean sRefreshWatcher;
+
+    /** A registered listener: its event mask, process, and the rate it last saw. */
+    private static final class Listener {
+        final long mask;
+        final int pid;
+        float rate;
+        Listener(long mask, int pid, float rate) {
+            this.mask = mask; this.pid = pid; this.rate = rate;
+        }
+    }
 
     /**
      * The refresh rate is the window's monitor's (DeviceProfile.refreshRate): when a
@@ -104,13 +116,17 @@ public final class ApplicationDisplay {
         }
     }
 
+    /** Tells only the listeners whose own window's rate changed. */
     private static void broadcast() {
         synchronized (CALLBACKS) {
             int count = CALLBACKS.beginBroadcast();
             try {
                 for (int i = 0; i < count; i++) {
-                    long mask = ((Long) CALLBACKS.getBroadcastCookie(i)).longValue();
-                    if ((mask & DisplayManagerGlobal.INTERNAL_EVENT_FLAG_DISPLAY_BASIC_CHANGED) == 0) continue;
+                    Listener listener = (Listener) CALLBACKS.getBroadcastCookie(i);
+                    if ((listener.mask & DisplayManagerGlobal.INTERNAL_EVENT_FLAG_DISPLAY_BASIC_CHANGED) == 0) continue;
+                    float rate = DeviceProfile.refreshRateFor(listener.pid);
+                    if (rate == listener.rate) continue;
+                    listener.rate = rate;
                     try {
                         CALLBACKS.getBroadcastItem(i).onDisplayEvent(Display.DEFAULT_DISPLAY,
                                 DisplayManagerGlobal.EVENT_DISPLAY_BASIC_CHANGED);
@@ -146,7 +162,7 @@ public final class ApplicationDisplay {
             int count = CALLBACKS.beginBroadcast();
             try {
                 for (int i = 0; i < count; i++) {
-                    long mask = ((Long) CALLBACKS.getBroadcastCookie(i)).longValue();
+                    long mask = ((Listener) CALLBACKS.getBroadcastCookie(i)).mask;
                     if ((mask & DisplayManagerGlobal.INTERNAL_EVENT_FLAG_DISPLAY_BASIC_CHANGED) == 0) {
                         continue;
                     }

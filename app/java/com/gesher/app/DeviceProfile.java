@@ -57,8 +57,13 @@ public final class DeviceProfile {
      * Windows process id); in an app process, its own window.
      */
     public static float refreshRate() {
+        return refreshRateFor(android.os.Binder.getCallingPid());
+    }
+
+    /** The refresh rate of the monitor showing a process's window (a Windows process id). */
+    public static float refreshRateFor(int windowsProcessId) {
         if (loadDisplayTiming()) {
-            long period = nativeRefreshPeriodFor(android.os.Binder.getCallingPid());
+            long period = nativeRefreshPeriodFor(windowsProcessId);
             if (period > 0) return (float) (1e9 / period);
         }
         return REFRESH_RATE;

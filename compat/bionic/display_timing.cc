@@ -12,6 +12,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -48,12 +49,14 @@ struct ProcessDisplay {
   HMONITOR monitor = nullptr;
   bool exists = false;
   bool visible = false;
+  bool minimized = false;  // windows exist and every one is minimized
 };
 
 struct WindowSearch {
   DWORD process;
   HWND visible;
   bool exists;
+  bool restored;  // a window that is not minimized (shown yet or not)
 };
 
 BOOL CALLBACK FindWindowOfProcess(HWND window, LPARAM parameter) {
@@ -62,6 +65,7 @@ BOOL CALLBACK FindWindowOfProcess(HWND window, LPARAM parameter) {
   GetWindowThreadProcessId(window, &owner);
   if (owner != search->process || !IsGesherWindow(window)) return TRUE;
   search->exists = true;
+  if (!IsIconic(window)) search->restored = true;
   if (IsWindowVisible(window) && !IsIconic(window)) {
     search->visible = window;
     return FALSE;
@@ -77,11 +81,12 @@ ProcessDisplay QueryProcess(DWORD process) {
   if (owner == process && IsGesherWindow(window) && IsWindowVisible(window) && !IsIconic(window)) {
     result.exists = result.visible = true;
   } else {
-    WindowSearch search{process, nullptr, false};
+    WindowSearch search{process, nullptr, false, false};
     EnumWindows(FindWindowOfProcess, reinterpret_cast<LPARAM>(&search));
     window = search.visible;
     result.exists = search.exists;
     result.visible = window != nullptr;
+    result.minimized = search.exists && !search.restored;
   }
   if (window != nullptr) {
     result.monitor = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
@@ -223,7 +228,7 @@ class DisplayWatcher {
   struct State {
     HMONITOR monitor = nullptr;
     int64_t period = 0;
-    bool suspended = false;  // windows exist and none is visible
+    bool suspended = false;  // windows exist and every one is minimized
   };
 
   State Current() {
@@ -233,10 +238,31 @@ class DisplayWatcher {
   }
 
   // Blocks until the generation differs from `seen` or the timeout; returns it.
+  // The first call (a listener for other processes' windows) also starts
+  // following other processes' Gesher windows.
   int64_t WaitChange(int64_t seen, int timeout_ms) {
+    FollowOthers();
     std::unique_lock<std::mutex> l(lock_);
+    ready_.wait(l, [this] { return initialized_; });
     changed_.wait_for(l, std::chrono::milliseconds(timeout_ms), [&] { return generation_ != seen; });
     return generation_;
+  }
+
+  // The period shown to a process's window, from the cache the window events keep
+  // (the system server answers display queries for app processes from it).
+  int64_t PeriodOf(DWORD process) {
+    if (process == GetCurrentProcessId()) return Current().period;
+    FollowOthers();
+    {
+      std::unique_lock<std::mutex> l(lock_);
+      ready_.wait(l, [this] { return initialized_; });
+      auto it = shown_.find(process);
+      if (it != shown_.end()) return it->second;
+    }
+    const int64_t period = PeriodForMonitor(QueryProcess(process).monitor);
+    std::lock_guard<std::mutex> l(lock_);
+    shown_.emplace(process, period);
+    return period;
   }
 
   void SetListener(void (*listener)(const State& before, const State& after)) {
@@ -249,6 +275,19 @@ class DisplayWatcher {
     std::call_once(started_, [this] { std::thread([this] { Loop(); }).detach(); });
   }
 
+  // Only a process that answers for others (the system server's display service)
+  // hooks other processes' windows, and only for low-rate events: moves that end,
+  // minimize/restore, show/hide. This process's own moves are followed through
+  // its own location changes.
+  void FollowOthers() {
+    std::call_once(follow_, [this] {
+      std::unique_lock<std::mutex> l(lock_);
+      ready_.wait(l, [this] { return initialized_; });
+      if (window_ != nullptr) PostMessageW(window_, kFollowOthers, 0, 0);
+    });
+  }
+  static constexpr UINT kFollowOthers = WM_APP + 1;
+
   static void CALLBACK OnEvent(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG child, DWORD, DWORD) {
     if (object != OBJID_WINDOW || child != CHILDID_SELF || !IsGesherWindow(window)) return;
     DisplayWatcher& self = *instance_;
@@ -258,6 +297,13 @@ class DisplayWatcher {
   static LRESULT CALLBACK OnMessage(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_DISPLAYCHANGE || message == WM_SETTINGCHANGE) {
       SetTimer(window, 1, 100, nullptr);
+      return 0;
+    }
+    if (message == kFollowOthers) {
+      const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+      SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, OnEvent, 0, 0, flags);
+      SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnEvent, 0, 0, flags);
+      SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, OnEvent, 0, 0, flags);
       return 0;
     }
     if (message == WM_TIMER && wparam == 1) {
@@ -273,7 +319,9 @@ class DisplayWatcher {
     State next;
     next.monitor = self.monitor;
     next.period = PeriodForMonitor(self.monitor);
-    next.suspended = self.exists && !self.visible;
+    // Only minimized windows stop vsync: a window not shown yet (before its first
+    // frame) must still get vsync, or a redraw waiting for a frame never completes.
+    next.suspended = self.minimized;
     // What every process's window is shown at, for listeners of other processes.
     std::map<DWORD, int64_t> shown;
     struct All {
@@ -323,9 +371,9 @@ class DisplayWatcher {
     // A hidden top-level window: message-only windows get no WM_DISPLAYCHANGE.
     window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"GesherDisplayWatcher", L"", WS_POPUP,
                               0, 0, 0, 0, nullptr, nullptr, module, nullptr);
-    const DWORD pid = 0;  // every process: the server answers for app processes
-    SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, OnEvent, pid, 0,
-                    WINEVENT_OUTOFCONTEXT);
+    // This process's own windows only: their location changes (drags, snapping,
+    // Win+Shift+Arrow, programmatic moves), minimize/restore and show/hide.
+    const DWORD pid = GetCurrentProcessId();
     SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnEvent, pid, 0,
                     WINEVENT_OUTOFCONTEXT);
     SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, OnEvent, pid, 0, WINEVENT_OUTOFCONTEXT);
@@ -341,6 +389,7 @@ class DisplayWatcher {
 
   static inline DisplayWatcher* instance_ = nullptr;
   std::once_flag started_;
+  std::once_flag follow_;
   HWND window_ = nullptr;
   std::mutex lock_;
   std::condition_variable ready_, changed_;
@@ -351,9 +400,16 @@ class DisplayWatcher {
   void (*listener_)(const State&, const State&) = nullptr;
 };
 
+class WindowsVsyncSource;
+// Published before the watcher can call OnDisplay (no window between the two).
+std::atomic<WindowsVsyncSource*> g_source{nullptr};
+
 class WindowsVsyncSource final : public VsyncSource {
  public:
-  WindowsVsyncSource() { DisplayWatcher::Get().SetListener(&WindowsVsyncSource::OnDisplay); }
+  WindowsVsyncSource() {
+    g_source.store(this, std::memory_order_release);
+    DisplayWatcher::Get().SetListener(&WindowsVsyncSource::OnDisplay);
+  }
 
   void RequestVsync(VsyncReceiver* receiver) override {
     std::lock_guard<std::mutex> l(lock_);
@@ -478,10 +534,8 @@ class WindowsVsyncSource final : public VsyncSource {
   int64_t id_ = 0;
 };
 
-WindowsVsyncSource* g_source = nullptr;
-
 void WindowsVsyncSource::OnDisplay(const DisplayWatcher::State& before, const DisplayWatcher::State& after) {
-  WindowsVsyncSource* source = g_source;
+  WindowsVsyncSource* source = g_source.load(std::memory_order_acquire);
   if (source == nullptr) return;
   std::vector<VsyncReceiver*> watchers;
   {
@@ -512,7 +566,6 @@ int64_t PeriodForProcess(uint32_t process) {
 VsyncSource& VsyncSource::Get() {
   static auto* source = [] {
     auto* s = new WindowsVsyncSource;  // process lifetime
-    g_source = s;
     return s;
   }();
   return *source;
@@ -524,8 +577,8 @@ namespace {
 // process's window (the system server passes the Binder caller), from the same
 // source as the choreographer's vsync (libgesher_display.so, a built-in library).
 jlong RefreshPeriodFor(JNIEnv*, jclass, jint process) {
-  return static_cast<jlong>(process > 0 ? PeriodForProcess(static_cast<uint32_t>(process))
-                                        : PeriodForProcess(GetCurrentProcessId()));
+  return static_cast<jlong>(DisplayWatcher::Get().PeriodOf(
+      process > 0 ? static_cast<DWORD>(process) : GetCurrentProcessId()));
 }
 
 jlong WaitDisplayChange(JNIEnv*, jclass, jlong seen, jint timeout) {

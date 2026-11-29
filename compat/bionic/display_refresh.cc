@@ -29,7 +29,7 @@ std::chrono::nanoseconds DisplayRefresh::Period(HWND helper,
     period_ = std::chrono::nanoseconds(16666667);
     // The one display timing source (exact rational rate) when it is linked in;
     // the integer-rate query below only serves executables without it.
-    const int64_t shared = RefreshPeriodFor(window);
+    const int64_t shared = RefreshPeriodFor(nullptr);
     if (shared > 0) {
       period_ = std::chrono::nanoseconds(shared);
       return period_;

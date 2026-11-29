@@ -86,9 +86,9 @@ Option 2.
   later) and the refresh rate callback (the current period once, then each
   change when the window moves to another monitor or the mode changes).
   A display watcher thread per process (a hidden window for `WM_DISPLAYCHANGE`,
-  window events for Gesher windows, coalesced over 100 ms) keeps the monitor,
+  window events of this process's own windows, coalesced over 100 ms; only the system server, which answers display queries for app processes from this cache, also follows other processes' windows through low-rate events) keeps the monitor,
   period and visibility current; the vsync thread only waits for vertical blanks,
-  and not while every window of the process is minimized or hidden. Frame times
+  and not while every window of the process is minimized (a window not shown yet still gets vsync). Frame times
   are the compositor's vertical blank time (`DwmGetCompositionTimingInfo`) when the
   wait returned from it, else the wake-up time; never in the future.
   `NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION` (window and queue surfaces), the EGL

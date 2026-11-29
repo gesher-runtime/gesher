@@ -83,7 +83,7 @@ class VsyncReceiver {
   virtual ~VsyncReceiver() = default;
   // On the vsync thread; the receiver hands the event to its own thread.
   virtual void OnVsync(const VsyncEvent& event) = 0;
-  // The refresh period changed (another monitor or mode); on the vsync thread.
+  // The refresh period changed (another monitor or mode); on the display watcher thread.
   virtual void OnRefreshPeriod(int64_t period) = 0;
 };
 
@@ -92,7 +92,7 @@ class VsyncReceiver {
 // (a hidden window for WM_DISPLAYCHANGE and window events for this process's
 // windows) keeps the monitor, its period and the window's visibility current; the
 // vsync thread only waits for vertical blanks, and only while a frame is requested
-// and a window of this process is visible (not minimized or hidden).
+// and not every window of this process is minimized.
 class VsyncSource {
  public:
   static VsyncSource& Get();
