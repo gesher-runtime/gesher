@@ -349,14 +349,14 @@ static void lock_many_waiters(void) {
 //   byte 1, so cycle-a's wait succeeds.
 
 static void lock_mark(const char* dir, const char* name) {
-  char path[512];
+  char path[1100];
   snprintf(path, sizeof(path), "%s/%s", dir, name);
   int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd >= 0) close(fd);
 }
 
 static int lock_await(const char* dir, const char* name, int ms) {
-  char path[512];
+  char path[1100];
   snprintf(path, sizeof(path), "%s/%s", dir, name);
   for (int i = 0; i < ms / 5; ++i) {
     if (access(path, F_OK) == 0) return 1;
@@ -366,26 +366,26 @@ static int lock_await(const char* dir, const char* name, int ms) {
 }
 
 static int lock_open_shared(const char* dir) {
-  char path[512];
+  char path[1100];
   snprintf(path, sizeof(path), "%s/file", dir);
   return open(path, O_CREAT | O_RDWR, 0600);
 }
 
 static void lock_mark_pid(const char* dir, const char* name) {
-  char path[512], text[32];
+  char path[1100], text[32];
   snprintf(path, sizeof(path), "%s/%s.tmp", dir, name);
   int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
   if (fd < 0) return;
   const int n = snprintf(text, sizeof(text), "%d\n", (int)getpid());
   if (write(fd, text, (size_t)n) != n) { close(fd); return; }
   close(fd);
-  char final_path[512];
+  char final_path[1100];
   snprintf(final_path, sizeof(final_path), "%s/%s", dir, name);
   rename(path, final_path);
 }
 
 static pid_t lock_read_pid(const char* dir, const char* name) {
-  char path[512], text[32] = {0};
+  char path[1100], text[32] = {0};
   snprintf(path, sizeof(path), "%s/%s", dir, name);
   int fd = open(path, O_RDONLY);
   if (fd < 0) return 0;
