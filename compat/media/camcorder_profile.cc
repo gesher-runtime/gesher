@@ -35,6 +35,10 @@ constexpr int kAudioBitrate = 128000;
 constexpr int kAudioSampleRate = 48000;
 constexpr int kAudioChannels = 1;
 
+// QUALITY_480P is NTSC-width 720x480 or, as Android devices commonly report it,
+// 704x480 or 640x480; the first of these the camera advertises is chosen.
+constexpr CameraSize k480pSizes[] = {{720, 480}, {704, 480}, {640, 480}};
+
 bool ExpectedSizeForQuality(int quality, int* width, int* height) {
   switch (quality) {
     case kQualityQcif: *width = 176; *height = 144; return true;
@@ -88,6 +92,17 @@ bool ResolveCamcorderProfile(const std::vector<CameraSize>& sizes,
       } else {
         if (area > best || (area == best && s.width > chosen.width)) chosen = s;
       }
+    }
+  } else if (quality == kQuality480p) {
+    for (const CameraSize& want : k480pSizes) {
+      for (const CameraSize& s : sizes) {
+        if (s.width == want.width && s.height == want.height) {
+          chosen = s;
+          found = true;
+          break;
+        }
+      }
+      if (found) break;
     }
   } else {
     int want_w = 0, want_h = 0;

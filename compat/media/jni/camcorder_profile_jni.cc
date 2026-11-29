@@ -143,7 +143,6 @@ jboolean JNICALL CP_native_has_camcorder_profile(JNIEnv* env, jclass, jint camer
 
 jobject JNICALL CP_native_get_camcorder_profile(JNIEnv* env, jclass, jint camera_id,
                                                 jint quality) {
-  EnsureInit(env);
   const std::vector<CameraSize> sizes = QueryCameraSizes(env, camera_id);
   CamcorderProfileSpec spec;
   if (!ResolveCamcorderProfile(sizes, quality, MfAacEncoderAvailable(), &spec) ||
@@ -160,7 +159,6 @@ jobject JNICALL CP_native_get_camcorder_profile(JNIEnv* env, jclass, jint camera
 
 jobject JNICALL CP_native_get_camcorder_profiles(JNIEnv* env, jclass, jint camera_id,
                                                  jint quality, jboolean /*advanced*/) {
-  EnsureInit(env);
   const std::vector<CameraSize> sizes = QueryCameraSizes(env, camera_id);
   CamcorderProfileSpec spec;
   if (!ResolveCamcorderProfile(sizes, quality, MfAacEncoderAvailable(), &spec) ||

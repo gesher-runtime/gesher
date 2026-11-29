@@ -88,9 +88,13 @@ final class CameraSteps {
             }
         }
         if (ids.length == 0) {
-            boolean has0 = CamcorderProfile.hasProfile(0, CamcorderProfile.QUALITY_HIGH);
-            EncoderProfiles ep0 = CamcorderProfile.getAll("0", CamcorderProfile.QUALITY_HIGH);
-            Report.line("camera: camcorderProfile empty hasHigh=" + has0 + ", getAll=" + ep0);
+            try {
+                boolean has0 = CamcorderProfile.hasProfile(0, CamcorderProfile.QUALITY_HIGH);
+                EncoderProfiles ep0 = CamcorderProfile.getAll("0", CamcorderProfile.QUALITY_HIGH);
+                Report.line("camera: camcorderProfile empty hasHigh=" + has0 + ", getAll=" + ep0);
+            } catch (Throwable t) {
+                Report.line("camera: camcorderProfile failed: " + t);
+            }
             try {
                 mCm.openCamera("0", new CameraDevice.StateCallback() {
                     @Override
@@ -116,7 +120,11 @@ final class CameraSteps {
             return;
         }
         String id = ids[ids.length - 1];  // the test camera comes last
-        camcorderProfiles(id);
+        try {
+            camcorderProfiles(id);
+        } catch (Throwable t) {
+            Report.line("camera: camcorderProfile failed: " + t);
+        }
         CameraCharacteristics c = mCm.getCameraCharacteristics(id);
         StreamConfigurationMap map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
         Report.line("camera: " + id + " facing " + c.get(CameraCharacteristics.LENS_FACING)

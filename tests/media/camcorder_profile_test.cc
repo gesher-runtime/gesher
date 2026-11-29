@@ -85,8 +85,11 @@ void TestExactStandardQualitiesOnly() {
   CHECK(ResolveCamcorderProfile(webcam, kQvga, true, &spec));
   CHECK(spec.video_width == 320 && spec.video_height == 240);
 
+  // QUALITY_480P accepts the camera's 640x480.
+  CHECK(ResolveCamcorderProfile(webcam, k480p, true, &spec));
+  CHECK(spec.video_width == 640 && spec.video_height == 480 && spec.quality == k480p);
+
   // Resolutions not advertised by the camera must not be fabricated.
-  CHECK(!ResolveCamcorderProfile(webcam, k480p, true, &spec));
   CHECK(!ResolveCamcorderProfile(webcam, k1080p, true, &spec));
   CHECK(!ResolveCamcorderProfile(webcam, k2160p, true, &spec));
   CHECK(!ResolveCamcorderProfile(webcam, kQcif, true, &spec));
@@ -105,6 +108,15 @@ void TestUnsupportedQualitiesRejected() {
   CHECK(!ResolveCamcorderProfile(sizes, kTimeLapseHigh, true, nullptr));
   CHECK(!ResolveCamcorderProfile(sizes, kHighSpeedLow, true, nullptr));
   CHECK(!ResolveCamcorderProfile(sizes, kHighSpeedHigh, true, nullptr));
+}
+
+void Test480pPrefersNtscWidth() {
+  CamcorderProfileSpec spec;
+  CHECK(ResolveCamcorderProfile({{640, 480}, {704, 480}, {720, 480}}, k480p, true, &spec));
+  CHECK(spec.video_width == 720 && spec.video_height == 480);
+  CHECK(ResolveCamcorderProfile({{640, 480}, {704, 480}}, k480p, true, &spec));
+  CHECK(spec.video_width == 704 && spec.video_height == 480);
+  CHECK(!ResolveCamcorderProfile({{720, 576}, {800, 480}}, k480p, true, &spec));
 }
 
 void TestNoAacEncoderReportsNoAudio() {
@@ -130,6 +142,7 @@ int main() {
   TestLowAndHighPickSmallestAndLargest();
   TestExactStandardQualitiesOnly();
   TestUnsupportedQualitiesRejected();
+  Test480pPrefersNtscWidth();
   TestNoAacEncoderReportsNoAudio();
   TestNullOutForHasProfile();
   if (gFailures != 0) {

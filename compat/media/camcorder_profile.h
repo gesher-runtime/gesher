@@ -36,7 +36,10 @@ struct CamcorderProfileSpec {
 // Resolves `quality` (android.media.CamcorderProfile.QUALITY_*) against a
 // camera's real supported `sizes` and whether an AAC audio encoder is
 // available. Returns false when `sizes` has no valid dimensions or `quality`
-// is not supported by this camera.
+// is not supported by this camera. A named quality resolves only to a size the
+// camera advertises (QUALITY_480P: 720x480, else 704x480, else 640x480). The
+// frame rate is the recorder's 30 fps target; Media Foundation's per-size camera
+// frame rate is not consulted (docs/media-api-inventory.md).
 bool ResolveCamcorderProfile(const std::vector<CameraSize>& sizes,
                              int quality,
                              bool has_aac_encoder,
