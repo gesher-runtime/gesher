@@ -421,9 +421,10 @@ bool IsDefaultDisplay(EGLDisplay dpy) {
          dpy == g_default.display;
 }
 
-// --- the default display's references (Android's egl_display_t::refs) ---------------------------
-// Every eglInitialize of the default display (an app's .so, the Java
-// bindings, hwui) counts; eglTerminate uncounts, and the last one destroys
+// --- display references (Android's egl_display_t::refs) ------------------------------------------
+// Every eglInitialize through Gesher's entry points counts (for the default
+// display: an app's .so, the Java bindings, hwui); eglTerminate uncounts.
+// For the default display the last one destroys
 // the contexts and surfaces made on the display through Gesher's entry
 // points, as Android's terminate destroys the display's objects. ANGLE's
 // display is not terminated: Gesher's own GPU work shares it (gpu_interop.cc
@@ -535,6 +536,20 @@ EGLBoolean TerminateMs(EGLDisplay dpy) {
     return EGL_TRUE;
   }
   if (!AngleAvailable()) return EGL_FALSE;
+  {
+    // Another display: counted as Android counts every display. While another
+    // initialization is in effect (one more of the app's, or hwui's once the
+    // same ANGLE object has become the default display), the terminate only
+    // uncounts, so it never ends an initialization someone else still uses.
+    DefaultRefs& r = Refs();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    auto it = r.refs.find(dpy);
+    if (it != r.refs.end() && it->second > 1) {
+      --it->second;
+      (void)MS(eglGetError)();
+      return EGL_TRUE;
+    }
+  }
   EGLBoolean ok = MS(eglTerminate)(dpy);
   if (ok == EGL_TRUE) {
     // ANGLE terminated it: none of its initializations is in effect any more.

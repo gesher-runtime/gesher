@@ -1544,6 +1544,7 @@ void SleepBelowMillisecond(std::chrono::steady_clock::duration left) {
                                            TIMER_ALL_ACCESS);
     ~Timer() {
       if (handle != nullptr) CloseHandle(handle);
+      handle = nullptr;  // a sleep after this destructor (a later thread-exit callback) yields
     }
   };
   thread_local Timer timer;
