@@ -7,7 +7,6 @@ package com.gesher.app;
 import android.app.Activity;
 import android.app.GesherAppDriver;
 import android.app.GesherAppProcess;
-import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
