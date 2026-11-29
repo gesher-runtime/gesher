@@ -308,7 +308,8 @@ public final class AppWidgetServiceRuntimeTest {
         check(callbacks.events.size() == 1, "a stranger updated the widget: " + callbacks.events);
         env.caller = provider;
         RemoteViews file = views(pm, P, info.initialLayout);
-        file.setImageViewUri(0x7f0a0002, Uri.parse("file:///Windows/win.ini"));
+        // Not file://: RemoteViews canonicalizes it against storage this VM has no device for.
+        file.setImageViewUri(0x7f0a0002, Uri.parse("https://example.invalid/image.png"));
         rejects(SecurityException.class, () -> api.updateAppWidgetIds(P, new int[] {idA}, file));
         RemoteViews foreign = views(pm, P, info.initialLayout);
         foreign.setImageViewUri(0x7f0a0002, Uri.parse("content://com.other.private/secret"));

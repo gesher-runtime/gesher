@@ -313,7 +313,13 @@ final class PendingIntents {
     int sendActivity(IIntentSender target, Intent fillIn, String resolvedType, Bundle options,
             ActivityLaunch launch) {
         Record r = record(target);
-        if (r == null || r.type != ActivityManager.INTENT_SENDER_ACTIVITY) return ActivityManager.START_CANCELED;
+        if (r == null) return ActivityManager.START_CANCELED;
+        // PendingIntentRecord.sendInner: Activity.startIntentSender sends any capability
+        // (RemoteViews clicks use it for broadcast PendingIntents); only an activity
+        // capability starts an activity, with the caller's result route.
+        if (r.type != ActivityManager.INTENT_SENDER_ACTIVITY) {
+            return send(r, 0, fillIn, resolvedType, null, null, null, options);
+        }
         return send(r, 0, fillIn, resolvedType, null, null, launch, options);
     }
 
