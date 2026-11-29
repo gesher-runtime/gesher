@@ -64,11 +64,18 @@ RSA details, as Android's provider:
 Stores written before authorizations existed (format GKS1) are rewritten once in
 the current format when first read, under the store lock:
 
-- **Symmetric keys stay as they were.** They have no authorization, are not
-  restricted, and `KeyStore.getKey` returns them as raw `SecretKeySpec` keys whose
-  `getEncoded()` returns the key bytes. This keeps ciphertext they protect
-  readable; it differs from Android, where every keystore key is restricted and
-  non-exportable. Whether to change it is a maintainer decision.
+- **Symmetric keys are restricted like Android's** (maintainer decision): they
+  become opaque, non-exportable handles (`getEncoded()` and `getFormat()` return
+  null) with a legacy authorization that keeps the operations the raw key was
+  usable for, so ciphertext they protect stays readable through the keystore with
+  the same transformation. AES keys encrypt and decrypt with every block mode
+  (ECB, CBC, CTR, GCM) and padding (none, PKCS7), and a caller-provided IV is
+  allowed (randomized encryption is not required). JCA's names for the PKCS7 rule,
+  `AES/ECB/PKCS5Padding`, `AES/CBC/PKCS5Padding` and `AES`, reach the keystore
+  cipher. HMAC keys sign and verify with their digest. A legacy secret key of
+  another algorithm is hidden and kept, as an unsupported private key (below).
+  Symmetric keys without an authorization in the formats between GKS1 and the
+  current one are treated the same way.
 - RSA and EC keys get Android's legacy authorization (above) and become opaque
   handles, with an identity derived from the alias and creation time so a handle
   stays valid across the rewrite.

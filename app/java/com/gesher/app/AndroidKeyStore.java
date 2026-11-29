@@ -85,11 +85,14 @@ import javax.security.auth.x500.X500Principal;
  * KeyAgreement initialization checks the key's stored authorization (purpose, digest,
  * block mode, padding, validity), then runs the operation in a platform provider.
  *
- * <p>Symmetric keys stored by Gesher before authorizations existed (format GKS1) stay
- * as they were: unrestricted, and returned as raw SecretKeySpec keys that expose their
- * encoding, so ciphertext they protect stays readable. RSA and EC keys from those
- * stores get Android's legacy authorization (every purpose, digest and padding) and
- * become opaque handles. See docs/keystore.md.
+ * <p>Keys stored by Gesher before authorizations existed (format GKS1, and symmetric
+ * keys without one in the formats after it) are restricted like Android's: they become
+ * opaque, non-exportable handles with a legacy authorization that keeps the operations
+ * the raw key was usable for. AES keys encrypt and decrypt with every block mode and
+ * padding (a caller-provided IV allowed), so ciphertext they protect stays readable
+ * through the keystore with the same transformation; HMAC keys sign and verify with
+ * their digest; RSA and EC keys get Android's legacy authorization (every purpose,
+ * digest and padding). See docs/keystore.md.
  *
  * <p>The keys of an app are in its data directory ({@value #FILE}) without encryption
  * or a hardware or user-authentication binding. The handles keep raw keys out of the
@@ -179,8 +182,9 @@ public final class AndroidKeyStore extends Provider {
         final Date created;
         final Authorization authorization;
         /**
-         * A stored private key this provider cannot use (an algorithm other than RSA or EC,
-         * accepted by older versions): kept byte for byte in the file and hidden from apps.
+         * A stored key this provider cannot use (a private key other than RSA or EC, or a
+         * legacy secret key other than AES or HMAC, accepted by older versions): kept byte
+         * for byte in the file and hidden from apps.
          */
         final byte[] preserved;
         final String preservedAlgorithm;
@@ -189,8 +193,8 @@ public final class AndroidKeyStore extends Provider {
             this(kind, key, chain, created, null);
         }
 
-        private Entry(Certificate[] chain, Date created, String algorithm, byte[] encoded) {
-            this.kind = PRIVATE;
+        private Entry(int kind, Certificate[] chain, Date created, String algorithm, byte[] encoded) {
+            this.kind = kind;
             this.key = null;
             this.chain = chain;
             this.created = created;
@@ -199,8 +203,9 @@ public final class AndroidKeyStore extends Provider {
             this.preservedAlgorithm = algorithm;
         }
 
-        static Entry preserved(Certificate[] chain, Date created, String algorithm, byte[] encoded) {
-            return new Entry(chain, created, algorithm, encoded);
+        static Entry preserved(int kind, Certificate[] chain, Date created, String algorithm,
+                byte[] encoded) {
+            return new Entry(kind, chain, created, algorithm, encoded);
         }
 
         boolean hidden() { return preserved != null; }
@@ -216,7 +221,7 @@ public final class AndroidKeyStore extends Provider {
         }
 
         Key appKey(String alias) {
-            if (authorization == null) return key;  // a legacy symmetric key (format GKS1)
+            if (authorization == null) return null;  // a trusted certificate
             if (kind == PRIVATE) {
                 return AndroidKeyStorePrivateKeys.handle(alias, authorization.id, chain[0].getPublicKey());
             }
@@ -507,7 +512,7 @@ public final class AndroidKeyStore extends Provider {
                     }
                     android.util.Log.w("AndroidKeyStore", "Hiding unsupported " + algorithm
                             + " private key entry " + alias + "; its bytes stay in the store");
-                    out.put(alias, Entry.preserved(chain, created, algorithm, encoded));
+                    out.put(alias, Entry.preserved(PRIVATE, chain, created, algorithm, encoded));
                     continue;
                 }
                 Key key = null;
@@ -530,6 +535,24 @@ public final class AndroidKeyStore extends Provider {
                         throw new IOException("Invalid AndroidKeyStore authorization");
                     }
                     authorization = Authorization.read(in, magic == MAGIC);
+                }
+                if (kind == SECRET && authorization == null) {
+                    // A symmetric key from before authorizations: restricted like Android's,
+                    // with a legacy authorization that keeps what the raw key was usable for.
+                    byte[] raw = key.getEncoded();
+                    try {
+                        authorization = AndroidKeyStoreSecretKeys.legacy(algorithm, raw.length * 8,
+                                AndroidKeyStorePrivateKeys.legacyId(alias, created));
+                        if (authorization == null) {
+                            android.util.Log.w("AndroidKeyStore", "Hiding unsupported " + algorithm
+                                    + " secret key entry " + alias + "; its bytes stay in the store");
+                            out.put(alias, Entry.preserved(SECRET, chain, created, algorithm, raw.clone()));
+                            continue;
+                        }
+                        key = new SecretKeySpec(raw, AndroidKeyStoreSecretKeys.canonicalAlgorithm(algorithm));
+                    } finally {
+                        java.util.Arrays.fill(raw, (byte) 0);
+                    }
                 }
                 if (kind == PRIVATE && authorization == null) {
                     // An RSA or EC key from a store without asymmetric authorizations:

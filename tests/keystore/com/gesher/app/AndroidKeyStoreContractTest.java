@@ -369,13 +369,16 @@ public final class AndroidKeyStoreContractTest {
     }
 
     /** A store written by Gesher before authorizations existed (format GKS1). */
-    private static byte[] legacyStore(byte[] aes, PrivateKey rsa, Certificate cert, Date created) throws Exception {
+    private static byte[] legacyStore(byte[] aes, byte[] hmac, PrivateKey rsa, Certificate cert, Date created)
+            throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
         out.writeInt(0x474b5331);
-        out.writeInt(2);
+        out.writeInt(3);
         out.writeUTF("legacy-aes"); out.writeByte(1); out.writeLong(created.getTime()); out.writeUTF("AES");
         writeBytes(out, aes); out.writeInt(0);
+        out.writeUTF("legacy-hmac"); out.writeByte(1); out.writeLong(created.getTime()); out.writeUTF("HmacSHA256");
+        writeBytes(out, hmac); out.writeInt(0);
         out.writeUTF("legacy-rsa"); out.writeByte(2); out.writeLong(created.getTime()); out.writeUTF("RSA");
         writeBytes(out, rsa.getEncoded()); out.writeInt(1); writeBytes(out, cert.getEncoded());
         out.flush();
@@ -421,7 +424,8 @@ public final class AndroidKeyStoreContractTest {
         Files.write(oldTemporary.toPath(), new byte[] {1, 2, 3});
         AndroidKeyStore.Store.useFileForTesting(file);
         KeyStore store = keyStore();
-        check(Arrays.equals(aes, store.getKey("kept-aes", null).getEncoded()),
+        Key keptAes = store.getKey("kept-aes", null);
+        check(keptAes != null && keptAes.getEncoded() == null,
                 "An unsupported legacy key does not cost the store its other keys");
         check(!store.containsAlias("legacy-dsa") && !Collections.list(store.aliases()).contains("legacy-dsa"),
                 "An unsupported legacy private key is hidden from apps");
@@ -509,14 +513,66 @@ public final class AndroidKeyStoreContractTest {
         }
         byte[] aes = new byte[16];
         new SecureRandom().nextBytes(aes);
-        Files.write(file.toPath(), legacyStore(aes, (PrivateKey) source.getKey("rsa", "android".toCharArray()),
+        byte[] hmac = new byte[32];
+        new SecureRandom().nextBytes(hmac);
+        // Ciphertext and a tag the app made with the raw keys before the upgrade.
+        SecretKeySpec rawAes = new SecretKeySpec(aes, "AES");
+        byte[] iv = new byte[16];
+        new SecureRandom().nextBytes(iv);
+        Cipher oldCbc = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        oldCbc.init(Cipher.ENCRYPT_MODE, rawAes, new javax.crypto.spec.IvParameterSpec(iv));
+        byte[] oldCbcText = oldCbc.doFinal(DATA);
+        byte[] nonce = Arrays.copyOf(iv, 12);
+        Cipher oldGcm = Cipher.getInstance("AES/GCM/NoPadding");
+        oldGcm.init(Cipher.ENCRYPT_MODE, rawAes, new javax.crypto.spec.GCMParameterSpec(128, nonce));
+        byte[] oldGcmText = oldGcm.doFinal(DATA);
+        Cipher oldEcb = Cipher.getInstance("AES");
+        oldEcb.init(Cipher.ENCRYPT_MODE, rawAes);
+        byte[] oldEcbText = oldEcb.doFinal(DATA);
+        javax.crypto.Mac oldMac = javax.crypto.Mac.getInstance("HmacSHA256");
+        oldMac.init(new SecretKeySpec(hmac, "HmacSHA256"));
+        byte[] oldTag = oldMac.doFinal(DATA);
+        Files.write(file.toPath(), legacyStore(aes, hmac, (PrivateKey) source.getKey("rsa", "android".toCharArray()),
                 source.getCertificate("rsa"), new Date(1_700_000_000_000L)));
         AndroidKeyStore.Store.useFileForTesting(file);
         KeyStore store = keyStore();
         Key legacyAes = store.getKey("legacy-aes", null);
-        check(legacyAes instanceof SecretKeySpec && Arrays.equals(aes, legacyAes.getEncoded()),
-                "A GKS1 secret key stays the raw, unrestricted key it was (old ciphertext stays readable)");
-        check(magic(file) == 0x474b5334, "Reading a GKS1 store rewrites it once in the current format");
+        check(legacyAes instanceof SecretKey && !(legacyAes instanceof SecretKeySpec)
+                        && legacyAes.getEncoded() == null && legacyAes.getFormat() == null,
+                "A GKS1 secret key becomes an opaque, non-exportable keystore handle");
+        check(magic(file) == 0x474b5334,
+                "Reading a GKS1 store rewrites it once in the current format");
+        Cipher newCbc = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        newCbc.init(Cipher.DECRYPT_MODE, legacyAes, new javax.crypto.spec.IvParameterSpec(iv));
+        check(newCbc.getProvider() instanceof AndroidKeyStore.CryptoOperations
+                        && Arrays.equals(DATA, newCbc.doFinal(oldCbcText)),
+                "Old AES/CBC/PKCS5Padding ciphertext decrypts through the keystore with the same transformation");
+        Cipher newGcm = Cipher.getInstance("AES/GCM/NoPadding");
+        newGcm.init(Cipher.DECRYPT_MODE, legacyAes, new javax.crypto.spec.GCMParameterSpec(128, nonce));
+        check(Arrays.equals(DATA, newGcm.doFinal(oldGcmText)), "Old AES/GCM ciphertext decrypts through the keystore");
+        Cipher newEcb = Cipher.getInstance("AES");
+        newEcb.init(Cipher.DECRYPT_MODE, legacyAes);
+        check(Arrays.equals(DATA, newEcb.doFinal(oldEcbText)), "Old \"AES\" ciphertext decrypts through the keystore");
+        Cipher again = Cipher.getInstance("AES/GCM/NoPadding");
+        byte[] otherNonce = new byte[12];
+        new SecureRandom().nextBytes(otherNonce);
+        again.init(Cipher.ENCRYPT_MODE, legacyAes, new javax.crypto.spec.GCMParameterSpec(128, otherNonce));
+        byte[] sealedAgain = again.doFinal(DATA);
+        oldGcm.init(Cipher.DECRYPT_MODE, rawAes, new javax.crypto.spec.GCMParameterSpec(128, otherNonce));
+        check(Arrays.equals(DATA, oldGcm.doFinal(sealedAgain)),
+                "The legacy key still encrypts with a caller-provided IV, as the raw key did");
+        KeyInfo legacyAesInfo = (KeyInfo) javax.crypto.SecretKeyFactory.getInstance("AES", "AndroidKeyStore")
+                .getKeySpec((SecretKey) legacyAes, KeyInfo.class);
+        check(legacyAesInfo.getOrigin() == ORIGIN_UNKNOWN && legacyAesInfo.getKeySize() == 128
+                        && legacyAesInfo.getPurposes() == (PURPOSE_ENCRYPT | PURPOSE_DECRYPT),
+                "A GKS1 AES key reports its legacy authorization");
+        Key legacyHmac = store.getKey("legacy-hmac", null);
+        check(legacyHmac != null && legacyHmac.getEncoded() == null, "A GKS1 HMAC key becomes an opaque handle");
+        javax.crypto.Mac newMac = javax.crypto.Mac.getInstance("HmacSHA256");
+        newMac.init(legacyHmac);
+        check(Arrays.equals(oldTag, newMac.doFinal(DATA)), "A GKS1 HMAC key computes the same tag through the keystore");
+        rejects(InvalidKeyException.class, "a GKS1 HMAC key with another digest",
+                () -> javax.crypto.Mac.getInstance("HmacSHA512").init(legacyHmac));
         PrivateKey legacyRsa = (PrivateKey) store.getKey("legacy-rsa", null);
         opaque(legacyRsa, "a GKS1 RSA key");
         KeyInfo legacyInfo = info(legacyRsa);

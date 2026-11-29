@@ -72,6 +72,12 @@ final class AndroidKeyStoreSecretKeys {
         service(provider, "Cipher", "AES/CBC/PKCS7Padding", CbcPkcs7.class);
         service(provider, "Cipher", "AES/CTR/NoPadding", Ctr.class);
         service(provider, "Cipher", "AES/GCM/NoPadding", Gcm.class);
+        // JCA's names for the PKCS7 rule with AES (PKCS5Padding, and "AES" for ECB with it),
+        // so a key that was raw before authorizations existed (docs/keystore.md) still
+        // decrypts with the transformation that encrypted with it.
+        provider.put("Alg.Alias.Cipher.AES/ECB/PKCS5Padding", "AES/ECB/PKCS7Padding");
+        provider.put("Alg.Alias.Cipher.AES/CBC/PKCS5Padding", "AES/CBC/PKCS7Padding");
+        provider.put("Alg.Alias.Cipher.AES", "AES/ECB/PKCS7Padding");
         Class<?>[] macs = {Hmac1.class, Hmac224.class, Hmac256.class, Hmac384.class, Hmac512.class};
         for (int i = 0; i < HMAC_ALGORITHMS.length; i++) {
             service(provider, "Mac", HMAC_ALGORITHMS[i], macs[i]);
@@ -98,6 +104,32 @@ final class AndroidKeyStoreSecretKeys {
             if (name.equalsIgnoreCase(algorithm)) return name;
         }
         throw new AssertionError(algorithm);
+    }
+
+    /**
+     * The authorization of a symmetric key stored before authorizations existed: the
+     * operations the raw key was usable for, as Android's legacy keys keep theirs. AES:
+     * encrypt and decrypt with every block mode and padding, a caller-provided IV allowed
+     * (randomized encryption not required). HMAC: sign and verify with the key's digest.
+     * Null for another algorithm.
+     */
+    static Authorization legacy(String algorithm, int bits, UUID id) {
+        String digest;
+        try {
+            digest = hmacDigest(algorithm);
+        } catch (InvalidAlgorithmParameterException e) {
+            return null;
+        }
+        if (digest == null) {
+            if (!validSize(KEY_ALGORITHM_AES, bits)) return null;
+            return new Authorization(id, bits, ORIGIN_UNKNOWN, PURPOSE_ENCRYPT | PURPOSE_DECRYPT,
+                    new String[] {BLOCK_MODE_ECB, BLOCK_MODE_CBC, BLOCK_MODE_CTR, BLOCK_MODE_GCM},
+                    new String[] {ENCRYPTION_PADDING_NONE, ENCRYPTION_PADDING_PKCS7},
+                    new String[0], new String[0], false, null, null, null);
+        }
+        if (bits <= 0) return null;
+        return new Authorization(id, bits, ORIGIN_UNKNOWN, PURPOSE_SIGN | PURPOSE_VERIFY,
+                new String[0], new String[0], new String[0], new String[] {digest}, false, null, null, null);
     }
 
     static boolean validSize(String algorithm, int bits) {
