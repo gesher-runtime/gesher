@@ -122,9 +122,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **360 Jiagu shells pick their library by the device's ABI**
   ([0095](decisions/0095-jiagu-shell-abi-selection.md)). The stub copies
   `libjgcge_x86.so`/`libjgcge_x64.so` from the APK's assets when
-  `Build.CPU_ABI` (and its other probes) say x86, as on Gesher and any x86-64
-  device with ARM translation. An app protected without Jiagu's x86 support
-  has no such assets and fails there, as it would on such a device.
+  `Build.CPU_ABI` (and its other probes) say x86. An app that ships only
+  `arm64-v8a` native libraries sees `arm64-v8a` as its ABI on Gesher (0095),
+  so the stub takes its arm64 library, which runs through translation.
 
 - **The bionic shim** (`compat/bionic/`, CMake target `gesher_bionic`,
   `gesher/bionic_shim.h`): the libc/libm/libdl/liblog/pthread symbols an app
@@ -443,13 +443,12 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     window manager grants no input channels to layers). Checked by
     `tests/native/surface_control_test.c` through
     `surface_control_host_test.exe`. `hardware_buffer_java.cc` adds
-    `AHardwareBuffer_fromHardwareBuffer` for the HardwareBuffers of an
-    `ImageReader`'s images (the Java HardwareBuffers of
-    `compat/media/surface/reader_surface.cc`, [media.md](media.md)): the
-    image's pooled RGBA8 AHardwareBuffer (`gesher/rgba_buffers.h`, in
-    `hardware_buffer.cc`), checked by `tests/native/reader_buffer_test.c`; it
-    also registers `android.hardware.SyncFence`'s natives over the native
-    fences.
+    `AHardwareBuffer_fromHardwareBuffer` for Java allocations and
+    `ImageReader`'s pooled RGBA8 buffers ([media.md](media.md)). The caller
+    borrows the same native storage. Keeping it beyond Java close requires
+    `AHardwareBuffer_acquire`. `tests/native/reader_buffer_test.c` exercises
+    both sources. This file also registers `android.hardware.SyncFence`'s
+    natives over the native fences.
 
 - **NativeActivity** ([0032](decisions/0032-native-libs-native-activity.md),
   `compat/bionic/native_activity.cmake`: the OBJECT library
@@ -855,17 +854,19 @@ see "After that" for what is left._
   `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
   (a crash reporter's): Windows exceptions in loaded code go to ART's fault
   handling and the loader's diagnostics; the handler gets no machine context
-  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `sigaltstack` is only
-  recorded; `kill` of other processes is `ESRCH`. A `SIG_DFL` that would
+  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `kill` of other
+  processes is `ESRCH`. `sigaltstack` follows Linux (`SS_ONSTACK` while in
+  use, `EPERM` for a change then, `SS_DISABLE`, `SS_AUTODISARM`,
+  `MINSIGSTKSZ`/`ENOMEM`), and an `SA_ONSTACK` handler runs on the supplied
+  stack: an x86-64 handler on a switched stack, a translated ARM64 handler
+  with its guest stack pointer there (`gesher/signal_stack.h`). A `SIG_DFL` that would
   terminate does (`abort()` for the core-dumping signals).
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions
   fail cleanly), OBB mounting (unsupported; scanning works),
   AChoreographer's vsync (a 60 Hz clock, not the display's). Not provided at
   all (they bind to the aborting stubs):
-  `ASurfaceTexture_*`, `AHardwareBuffer_toHardwareBuffer` (the only Java
-  HardwareBuffers are ImageReader images' buffers, which
-  `AHardwareBuffer_fromHardwareBuffer` imports), `ASurfaceTransaction_fromJava`,
+  `ASurfaceTexture_*`, `AHardwareBuffer_toHardwareBuffer`, `ASurfaceTransaction_fromJava`,
   `ASurfaceTransaction_setLuts`, `AThermal_*`,
   `ASharedMemory_dupFromJava`, `android_getaddrinfofornetwork` & co.
   AInputReceivers are refused (null): no input channels for layers.
