@@ -528,11 +528,12 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
       if (error || done) { if (error) registered = false; break; }
     }
     // Wait without touching the registry: until a commit signals the event,
-    // at most 100 ms (liveness: an owner that exited without unlocking; 50 ms
+    // at most 250 ms (liveness: an owner that exited without unlocking, the
+    // only change no commit announces; 50 ms
     // while an earlier waiter's grace runs). A signal for this thread is seen
     // within 10 ms; its handlers run in `restart`, which says whether the
     // wait goes on (SA_RESTART) with the same queue position, or fails EINTR.
-    const ULONGLONG until = GetTickCount64() + (deferred_since ? 50 : 100);
+    const ULONGLONG until = GetTickCount64() + (deferred_since ? 50 : 250);
     bool interrupted = false;
     for (;;) {
       const ULONGLONG now = GetTickCount64();
