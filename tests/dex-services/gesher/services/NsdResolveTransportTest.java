@@ -413,6 +413,35 @@ public final class NsdResolveTransportTest {
                 "One lost reply with a 10 s TTL is not a loss: " + steady.log);
         l.stop();
         await(() -> steady.count("stopped") == 1, "lossy stop");
+        // A peer that appears after the back-off has grown (questions 16 s apart) with
+        // TTL 10: its answer resets the schedule, so the refresh goes out before the
+        // records expire and the service is not lost and found again.
+        Transport late = new Transport();
+        Events lateEvents = new Events();
+        WindowsNsdResolver.Worker lw = worker(late, false, lateEvents, () -> new int[] {7});
+        await(() -> late.open() == 2, "late sockets");
+        Thread.sleep(20_000);
+        late.answer = complete(10, txt(BINARY));
+        late.deliver(1, complete(10, txt(BINARY)));
+        await(() -> lateEvents.count("updated") == 1, "Late peer found");
+        Thread.sleep(15_000);
+        check(lateEvents.count("lost") == 0 && lateEvents.count("updated") == 1,
+                "A late peer with TTL 10 stays found: " + lateEvents.log);
+        lw.stop();
+        await(() -> lateEvents.count("stopped") == 1, "late stop");
+        // An SRV without addresses after a long silence: A/AAAA are asked for about a
+        // second later, not after the back-off interval.
+        Transport bare = new Transport();
+        Events bareEvents = new Events();
+        WindowsNsdResolver.Worker bw = worker(bare, true, bareEvents, () -> new int[] {7});
+        await(() -> bare.open() == 2, "bare sockets");
+        Thread.sleep(20_000);
+        bare.deliver(1, response(rr(OWNER, 33, true, 10, srv(4242, HOST)), rr(OWNER, 16, true, 10, txt(BINARY))));
+        long asked = System.nanoTime() + 3_000_000_000L;
+        while (System.nanoTime() < asked && !asks(bare, HOST, 1)) Thread.sleep(20);
+        check(asks(bare, HOST, 1) && asks(bare, HOST, 28), "Addresses asked for within a few seconds of the SRV");
+        bw.stop();
+        await(() -> bareEvents.count("stopped") == 1, "bare stop");
     }
 
     // --- registration worker ---------------------------------------------------------

@@ -1035,7 +1035,7 @@ try {
     ($dvmContracts + 'gesher.services.NsdBrowseTransportTest') @('NsdBrowseTransportTest all passed: 189') 30
   . (Join-Path $PSScriptRoot '../run-nsd-browse-contract.ps1')
   CheckTimed 'services: DNS-SD mDNS codec, byte-exact TXT, resolver cache, loss and registration completions' "$Dir/dalvikvm.exe" `
-    ($dvmContracts + 'gesher.services.NsdResolveTransportTest') @('NsdResolveTransportTest all passed:') 240
+    ($dvmContracts + 'gesher.services.NsdResolveTransportTest') @('NsdResolveTransportTest all passed:') 420
   CheckTimed 'services: DNS-SD resolution, service-info callbacks and registration through NsdManager' "$Dir/dalvikvm.exe" `
     ($dvmContracts + 'gesher.services.NsdResolveContractTest') @('NsdResolveContractTest all passed:') 60
   . (Join-Path $PSScriptRoot '../run-nsd-resolve-register-contract.ps1')

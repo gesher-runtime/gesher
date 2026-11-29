@@ -402,6 +402,8 @@ public final class WindowsNsdResolver {
             if (records == null) return;
             long now = clock.getAsLong();
             long wall = wallClock.getAsLong();
+            final boolean wasComplete = complete(link, now);
+            boolean srvAnswer = false;
             Set<String> flushed = new HashSet<>();
             for (MdnsMessage.Record r : records) {
                 long ttlMillis = r.ttl * 1000L;
@@ -410,6 +412,7 @@ public final class WindowsNsdResolver {
                         link.srv = null;
                     } else {
                         link.srv = new Srv(r.name, r.target, r.port, now, ttlMillis, wall);
+                        srvAnswer = true;
                         if (link.unanswered > 0) {
                             // Confirmed: the next question is due at the earlier of the
                             // refresh interval and 80% of the records' lifetimes (an answer
@@ -440,6 +443,15 @@ public final class WindowsNsdResolver {
                         link.addresses.add(new Timed(r.rdata, r.name, r.type, now, ttlMillis));
                     }
                 }
+            }
+            // An answer that brings an SRV or completes the link resets the back-off a
+            // long silence built up: the next question follows the records' lifetimes
+            // (a TTL may be only 10 s), and missing TXT/addresses are asked for again
+            // about a second later instead of after the back-off interval.
+            if (srvAnswer || (!wasComplete && complete(link, now))) {
+                link.interval = 1000;
+                long due = complete(link, now) ? Math.max(now + 1000, nextRefresh(link)) : now + 1000;
+                link.nextQuery = Math.min(link.nextQuery, due);
             }
         }
 

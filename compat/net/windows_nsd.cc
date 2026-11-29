@@ -459,6 +459,7 @@ bool lookup_socket(jlong id, MdnsSocket* out) {
 struct MdnsWinsock {
   decltype(&::bind) bind = nullptr;
   decltype(&::setsockopt) setsockopt = nullptr;
+  decltype(&::getsockopt) getsockopt = nullptr;
 };
 const MdnsWinsock& winsock() {
   static const MdnsWinsock api = [] {
@@ -469,6 +470,8 @@ const MdnsWinsock& winsock() {
       a.bind = reinterpret_cast<decltype(a.bind)>(reinterpret_cast<void*>(GetProcAddress(ws2, "bind")));
       a.setsockopt = reinterpret_cast<decltype(a.setsockopt)>(
           reinterpret_cast<void*>(GetProcAddress(ws2, "setsockopt")));
+      a.getsockopt = reinterpret_cast<decltype(a.getsockopt)>(
+          reinterpret_cast<void*>(GetProcAddress(ws2, "getsockopt")));
     }
     return a;
   }();
@@ -660,16 +663,27 @@ jint mdns_poll(JNIEnv* env, jclass, jlongArray handles, jint timeout) {
     bool errors = false;
     for (size_t i = 0; i < polls.size(); ++i) {
       if (polls[i].revents & POLLRDNORM) return positions[i];
-      if (polls[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      if (polls[i].revents & POLLERR) {
+        // Reading SO_ERROR clears the pending error without blocking.
         errors = true;
-        char discard[1];
-        WSABUF buffer{sizeof(discard), discard};
-        DWORD received = 0, flags = 0;
-        WSARecvFrom(polls[i].fd, &buffer, 1, &received, &flags, nullptr, nullptr, nullptr, nullptr);
-        if (polls[i].revents & (POLLHUP | POLLNVAL)) polls[i].events = 0;  // never ready again
+        int error = 0;
+        int size = sizeof(error);
+        const MdnsWinsock& ws = winsock();
+        if (ws.getsockopt != nullptr) {
+          ws.getsockopt(polls[i].fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size);
+        }
       }
     }
-    if (!errors || remaining == 0) return -1;
+    // A socket that is hung up or no longer valid will never be readable: stop
+    // polling it instead of returning to the same report.
+    for (size_t i = polls.size(); i-- > 0;) {
+      if (polls[i].revents & (POLLHUP | POLLNVAL)) {
+        errors = true;
+        polls.erase(polls.begin() + static_cast<std::ptrdiff_t>(i));
+        positions.erase(positions.begin() + static_cast<std::ptrdiff_t>(i));
+      }
+    }
+    if (!errors || remaining == 0 || polls.empty()) return -1;
   }
 }
 
