@@ -202,19 +202,45 @@ and high in the address space, with free space below: that address is then
   `tools/net-tcp-priority/test-selected-policy.py` reverses the exact
   `procfs.cc`/`mman.cc`/`internal.h` additions before its earlier transitions
   (the OFD qualification is unchanged).
-- **Not in CI:** ART's own side (`compat/art`, patch 0804) runs only with a
-  framework in an app; LSPlant and Dobby themselves are third-party code and
-  are used only as local validation fixtures, never committed.
+- **ART's own side in CI:** `gesher.ArtLayerDispatchTest` (track 40, in
+  `jni-test.dex`) loads `art_lsplant_test.so` into the VM, which hooks the
+  stand-in's `SetStatus`, `RegisterNative` and `UnregisterNative` Dobby's way;
+  ART's class initialization and JNI `RegisterNatives`/`UnregisterNatives`
+  then reach the hooks with ART's arguments (the `ArtMethod` being
+  registered), and the backups reach ART's bodies (the class initializes, the
+  native runs, then is gone). `DoCollection`, `FixupStaticTrampolines` and
+  `ProcessProfilingInfo` are not triggered deterministically there; their
+  dispatch is the same code, run by the host test and in the app below.
+- **Local fixtures (never committed):** LSPlant (a099019, with its
+  `dex_builder` submodule at d2d5423) and Dobby (05a09ac) built from source
+  (with clang 23 against NDK r28's sysroot: LSPlant needs a newer clang than
+  NDK r28's) into a library that initializes LSPlant on Gesher's ART, hooks a
+  static Java method, calls the original through the backup, also through
+  reflection, and unhooks: all pass, with JIT and with `-Xint`.
 - **On a local build (2026-11-29)**, the LSPatch 0.8 build of SmartThings
   (`com.samsung.android.oneconnect`, uTag module embedded; its
   `liblspatch.so` loaded from `base.apk!/assets/...`, which needs the `apk!/`
-  loader of issue #695) gets through LSPlant's initialization on Gesher's
-  ART: the layer loads, Dobby patches `SetStatus`, `RegisterNative`,
-  `FixupStaticTrampolines` and the others, ART's calls reach the hooks and
-  their backups reach ART's originals, LSPosed deoptimizes the framework
-  methods it hooks and loads the module's class. LSPatch's bootstrap then
-  stops with a `NoClassDefFoundError` from the boot class loader (no stack
-  trace), not yet diagnosed; SmartThings' own UI was not reached.
+  loader of issue #695) runs LSPatch's bootstrap with the uTag module loaded
+  (it broadcasts `SMARTTHINGS_RESUMED`) and shows SmartThings' intro screen
+  (`IntroActivity`). Two problems remain, neither in this layer:
+  - The **first** launch after installing stops in `System.load` of
+    `liblspatch.so` with `NoClassDefFoundError: Class not found using the
+    boot class loader`. ART's background verification of the in-memory dex
+    LSPatch loads (`<data dir>/Anonymous-DexFile@N.jar`, as on a device)
+    reaches `android.content.res.XResources` before LSPosed installs the
+    class loader that defines its superclass (`xposed.dummy.XResourcesSuperClass`);
+    a verification thread cannot call into Java, so ART marks the class
+    erroneous with the preallocated error, and LSPatch's `LSPLoader` rethrows
+    it on the main thread. LSPatch tries to disable that verification, but its
+    hook names only a fragment of `OatFileManager::RunBackgroundVerification`'s
+    symbol (its `|` picks the second part on LP64), so it never applies, on a
+    device either. Later launches use the cached vdex and do not verify.
+  - SmartThings' `:Core` process passes its process name (with a colon) to
+    `WebView.setDataDirectorySuffix`, which Gesher's WebView provider rejects
+    (`patches/frameworks/base/0782`: a Windows directory component cannot
+    hold `:`), Android does not; `:Core` dies, and the main process, a client
+    of its content provider, is killed with it. A Gesher fix belongs to the
+    WebView provider (map the suffix to a safe directory name).
 - **Not covered:** debuggable-runtime hooks; arm64 (translated) frameworks,
   which would need an arm64 layer; a process that also loads ADR 0086's arm64
   stand-in shows two libart.so lines.
