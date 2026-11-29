@@ -51,17 +51,25 @@ namespace gesher::bionic {
 // fcntl F_SETLKW/F_OFD_SETLKW (shim_internal.h): the wait in gesher-base
 // watches this thread's signal-interrupt flag; signals run here, and the
 // call restarts or fails with EINTR as Linux's -ERESTARTSYS does.
+// Runs the signals that interrupted a wait; nonzero keeps the wait (and its
+// place among the waiters) when no handler without SA_RESTART ran.
+static int RestartRecordLockWait(void*) {
+  DetachSignalInterrupt();
+  const int ran = DeliverAfterInterrupt();
+  AttachSignalInterrupt();
+  return ran != kHandlersWithoutRestart;
+}
+
 int BlockingRecordLock(int fd, int command, void* lock) {
-  for (;;) {
-    ::gesher_futex_interrupt* cell = AttachSignalInterrupt();
-    const int result = gesher_fcntl_lock_wait(fd, command, lock, cell != nullptr ? &cell->requested : nullptr);
-    const int error = errno;
-    if (cell == nullptr) return errno = error, result;
-    DetachSignalInterrupt();
-    const int ran = DeliverAfterInterrupt();
-    if (result != -1 || error != EINTR) return errno = error, result;
-    if (ran == kHandlersWithoutRestart) return errno = EINTR, -1;
-  }
+  ::gesher_futex_interrupt* cell = AttachSignalInterrupt();
+  const int result = gesher_fcntl_lock_wait(fd, command, lock, cell != nullptr ? &cell->requested : nullptr,
+                                            cell != nullptr ? RestartRecordLockWait : nullptr, nullptr);
+  const int error = errno;
+  if (cell == nullptr) return errno = error, result;
+  DetachSignalInterrupt();
+  // A signal that arrived as the lock was taken still runs now.
+  DeliverAfterInterrupt();
+  return errno = error, result;
 }
 
 namespace {
