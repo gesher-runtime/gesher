@@ -118,6 +118,9 @@ struct SocketDescription {
   // The peer reset the connection (closed with records unread): 1 until a
   // read reports ECONNRESET once, then 2 (reads return 0, writes EPIPE).
   std::atomic<int> seqpacket_reset{0};
+  // The peer's reset marker is queued behind records: ECONNRESET was reported
+  // first (as Linux reports the pending error), the records are read next.
+  std::atomic<bool> seqpacket_reset_early{false};
   // A read took the peer's end marker (its SHUT_WR): reads return 0 from now on.
   std::atomic<bool> seqpacket_peer_write_shutdown{false};
   // What Windows did not take of the last record sent (send mutex): it goes

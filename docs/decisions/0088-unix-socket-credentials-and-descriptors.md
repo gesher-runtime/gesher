@@ -225,9 +225,15 @@ Each phase is a PR with contract tests:
   description, sent before anything else, and the end is not writable
   meanwhile. `EMSGSIZE` follows the current `SO_SNDBUF` (payload larger than
   `SO_SNDBUF` - 32). Differences from Linux: capacity follows `SO_SNDBUF` in
-  payload bytes, where Linux also counts per-record overhead; after a reset, records the closing end had
-  sent and the reader had not read are lost (Windows discards them with the
-  reset; Linux delivers them after the error); `SHUT_RD` does not make the
+  payload bytes, where Linux also counts per-record overhead. A close over
+  unread records is a reset in band: the last holder of the end takes the
+  unread records off its queue (releasing their descriptors), sends a reset
+  marker and closes in order; the survivor reports `ECONNRESET` first (with
+  `POLLERR`), as Linux reports the pending error, then reads the records still
+  queued, then 0. Records the survivor had queued are lost only when another
+  process still holds a duplicate of the closing end (nothing is taken from
+  the queue then, and Windows' reset discards them) or when records arrive
+  in the short window between the last drain and `closesocket`. `SHUT_RD` does not make the
   peer's writes fail; a write is not refused with a pending `ECONNRESET`
   first (it is `EPIPE`); a received peek gets no descriptors; Gesher raises
   no `SIGPIPE` for sockets (nor pipes), so `EPIPE` is the only report; two

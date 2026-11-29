@@ -763,9 +763,8 @@ static void seqpacket_two_processes(void) {
 #endif
 
 // A close over unread records while the survivor also has records queued:
-// the survivor still reads every record the closer sent, reports ECONNRESET
-// once (Linux reports it before the records, Gesher after them) and then end
-// of file.
+// the survivor reports ECONNRESET first (the pending error, as on Linux),
+// then reads every record the closer sent, then end of file.
 static void seqpacket_reset_with_queued(void) {
   int sv[2];
   check("reset with queued records: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
@@ -773,7 +772,8 @@ static void seqpacket_reset_with_queued(void) {
   check("the survivor sends one the closer never reads", send(sv[1], "u", 1, 0) == 1);
   close(sv[0]);
   char buf[16];
-  int records = 0, resets = 0, in_order = 1, eof = 0;
+  int records = 0, resets = 0, in_order = 1, eof = 0, reset_first = 0;
+  check("the survivor sees the pending error (POLLERR)", (seqpacket_revents(sv[1], POLLIN, 1000) & POLLERR) != 0);
   for (int i = 0; i < 10 && !eof; ++i) {
     errno = 0;
     const ssize_t n = recv(sv[1], buf, sizeof(buf), 0);
@@ -781,6 +781,7 @@ static void seqpacket_reset_with_queued(void) {
       if (buf[0] != 'q' || buf[1] != (char)('1' + records)) in_order = 0;
       ++records;
     } else if (n < 0 && errno == ECONNRESET) {
+      if (records == 0) reset_first = 1;
       ++resets;
     } else if (n == 0) {
       eof = 1;
@@ -791,7 +792,7 @@ static void seqpacket_reset_with_queued(void) {
     }
   }
   check("the survivor reads both queued records, in order", records == 2 && in_order);
-  check("it reports ECONNRESET exactly once", resets == 1);
+  check("it reports ECONNRESET exactly once, before the records", resets == 1 && reset_first);
   check("then end of file", eof && recv(sv[1], buf, sizeof(buf), 0) == 0);
   errno = 0;
   check("and its writes are EPIPE", send(sv[1], "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE);
