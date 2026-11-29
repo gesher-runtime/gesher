@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -317,6 +318,106 @@ static void lock_interrupt(void) {
   unlink(path);
 }
 
+// Steady lock traffic elsewhere (other files' commits wake every waiter on
+// Gesher) must not keep a directed signal from interrupting a wait.
+struct lock_traffic {
+  int fd;
+  volatile int running;
+};
+static void* lock_traffic_main(void* raw) {
+  struct lock_traffic* t = (struct lock_traffic*)raw;
+  while (__atomic_load_n(&t->running, __ATOMIC_SEQ_CST)) {
+    lock_range(t->fd, F_OFD_SETLK, F_WRLCK, 0, 1);
+    lock_range(t->fd, F_OFD_SETLK, F_UNLCK, 0, 1);
+  }
+  return NULL;
+}
+
+static sigjmp_buf lock_jump;
+static volatile sig_atomic_t lock_jumped;
+static void lock_jump_out(int sig) {
+  (void)sig;
+  lock_jumped = 1;
+  siglongjmp(lock_jump, 1);
+}
+struct lock_jumper {
+  int fd;
+  volatile int state;  // 1 waiting, 2 came back by siglongjmp, 3 returned
+  int result;
+};
+static void* lock_jumper_main(void* raw) {
+  struct lock_jumper* j = (struct lock_jumper*)raw;
+  if (sigsetjmp(lock_jump, 1) != 0) {
+    __atomic_store_n(&j->state, 2, __ATOMIC_SEQ_CST);
+    return NULL;
+  }
+  __atomic_store_n(&j->state, 1, __ATOMIC_SEQ_CST);
+  j->result = lock_range(j->fd, F_OFD_SETLKW, F_WRLCK, 0, 10);
+  __atomic_store_n(&j->state, 3, __ATOMIC_SEQ_CST);
+  return NULL;
+}
+
+static void lock_signal_regressions(void) {
+  char path[64], other_path[64];
+  int a = lock_open_fixture(path, sizeof(path));
+  int b = open(path, O_RDWR), c = open(path, O_RDWR);
+  int traffic_fd = lock_open_fixture(other_path, sizeof(other_path));
+  check("signal regressions: descriptions of two files", a >= 0 && b >= 0 && c >= 0 && traffic_fd >= 0);
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_handler = lock_on_signal;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGUSR1, &action, NULL);
+
+  // B1: a signal during steady commit traffic.
+  check("traffic: held", lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10) == 0);
+  struct lock_traffic traffic = {traffic_fd, 1};
+  pthread_t traffic_thread, thread;
+  check("traffic: another file's locks commit continuously",
+        pthread_create(&traffic_thread, NULL, lock_traffic_main, &traffic) == 0);
+  struct lock_waiter w;
+  lock_handled = 0;
+  check("traffic: a waiter blocks", lock_start(&thread, &w, b, F_OFD_SETLKW, F_WRLCK, 0, 10));
+  check("traffic: a signal directed at it", pthread_kill(thread, SIGUSR1) == 0);
+  check("traffic: still ends the wait with EINTR",
+        lock_wait_return(&w, 2000) && w.result == -1 && w.error == EINTR && lock_handled);
+  if (!lock_returned(&w)) lock_range(a, F_OFD_SETLK, F_UNLCK, 0, 10);
+  pthread_join(thread, NULL);
+  __atomic_store_n(&traffic.running, 0, __ATOMIC_SEQ_CST);
+  pthread_join(traffic_thread, NULL);
+
+  // B2: a handler that leaves the wait with siglongjmp leaves no stale
+  // waiter behind: a later waiter gets the range as soon as it is free.
+  action.sa_handler = lock_jump_out;
+  sigaction(SIGUSR1, &action, NULL);
+  struct lock_jumper j = {b, 0, -2};
+  lock_jumped = 0;
+  check("siglongjmp: a waiter blocks", pthread_create(&thread, NULL, lock_jumper_main, &j) == 0);
+  while (__atomic_load_n(&j.state, __ATOMIC_SEQ_CST) == 0) lock_sleep_ms(1);
+  lock_sleep_ms(200);
+  check("siglongjmp: its handler jumps out of the wait", pthread_kill(thread, SIGUSR1) == 0);
+  pthread_join(thread, NULL);
+  check("siglongjmp: the thread came back through siglongjmp", lock_jumped &&
+                                                                 __atomic_load_n(&j.state, __ATOMIC_SEQ_CST) == 2);
+  struct lock_waiter later;
+  check("siglongjmp: a later waiter", lock_start(&thread, &later, c, F_OFD_SETLKW, F_WRLCK, 0, 10));
+  struct timespec released;
+  clock_gettime(CLOCK_MONOTONIC, &released);
+  check("siglongjmp: the holder releases", lock_range(a, F_OFD_SETLK, F_UNLCK, 0, 10) == 0);
+  check("siglongjmp: the later waiter takes it at once (no stale earlier waiter)",
+        lock_wait_return(&later, 2000) && later.result == 0 && lock_elapsed_ms(&released) < 200);
+  pthread_join(thread, NULL);
+  check("siglongjmp: the jumped description can lock again",
+        lock_range(c, F_OFD_SETLK, F_UNLCK, 0, 10) == 0 && lock_range(b, F_OFD_SETLKW, F_WRLCK, 0, 10) == 0);
+  signal(SIGUSR1, SIG_DFL);
+  close(a);
+  close(b);
+  close(c);
+  close(traffic_fd);
+  unlink(path);
+  unlink(other_path);
+}
+
 // Many waiters: the wait costs little CPU (a measurement, printed; the bound
 // is generous). Linux's waiters sleep in the kernel.
 static void lock_many_waiters(void) {
@@ -571,5 +672,6 @@ static void record_lock_contract(void) {
   lock_ofd_wakeups();
   lock_order();
   lock_interrupt();
+  lock_signal_regressions();
   lock_many_waiters();
 }
