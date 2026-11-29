@@ -451,7 +451,7 @@ public final class PackageUidIsolationContractTest {
             }
             transaction(prepareAll(parallel), "close");
             for (ApkPackage pkg : parallel) {
-                check(pkg.verifiedSigningDetails() != SigningDetails.UNKNOWN,
+                check(pkg.hasVerifiedSigningIdentity(),
                         "Parallel pre-verification yields each package's verified identity");
             }
 
