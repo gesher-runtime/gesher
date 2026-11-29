@@ -257,6 +257,24 @@ Check 'native libs: a stand-in libart.so a packer finds in /proc/self/maps and h
     'PASS  LoadClass through DT_GNU_HASH', 'PASS  LoadClass through the file''s .symtab',
     'PASS  the hook reads ClassDef::class_data_off_ at 0x18', 'art_shim_test all passed')
 
+# ADR 0098: the x86-64 ART symbol layer. art_lsplant_test.so does what an
+# ART-hooking framework does (LSPlant's ElfImg resolution, Dobby's inline hooks,
+# its calls with its own libc++); the test plays ART, whose side is faked.
+Check 'native libs: the ART symbol layer an ART-hooking framework finds, calls and hooks' {
+  & "$Dir/art_symbol_layer_test.exe" (NoDrive "$Dir/art_lsplant_test.so") (NoDrive (Join-Path ([IO.Path]::GetTempPath()) 'gesher-art-layer-test'))
+} @('PASS  /proc/self/maps shows a read-only MAP_PRIVATE file mapping as r--p',
+    'PASS  /proc/self/maps shows a read-only MAP_SHARED file mapping as r--s',
+    'PASS  its base line is the stand-in''s code, r-xp, at the load base',
+    'PASS  every symbol resolves to the layer''s address',
+    'PASS  art_quick_to_interpreter_bridge is ART''s bridge (base + st_value)',
+    'PASS  GetMethodShorty: ART''s JNIEnv for the library''s, the jmethodID, the shorty back',
+    'PASS  GetDescriptor built in the storage (long): in the library''s std::string',
+    'PASS  Dobby-style hooks of five functions (near slot mapped with MAP_FIXED in a maps gap)',
+    'PASS  a function not hooked: the dispatcher leaves the call to ART''s body',
+    'PASS  SetStatus: the backup reaches ART''s original with them, then ART''s body runs',
+    'PASS  DoCollection on an ART-only thread: the hook runs there (its thread_local works)',
+    'art_symbol_layer_test all passed')
+
 Check 'bionic shim: ftruncate rights, cursor and same-size final-page invalidation' {
   & "$Dir/bionic_ftruncate_test.exe"
 } @('bionic_ftruncate_test all passed')
