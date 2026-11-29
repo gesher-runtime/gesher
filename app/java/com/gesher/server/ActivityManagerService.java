@@ -214,7 +214,9 @@ public final class ActivityManagerService extends IActivityManager.Default {
      * Afterwards it is asked about again, without counting as new work.
      */
     private boolean lingers(ActivityTaskManagerService.ProcessRecord app) {
-        if (app == null || !mBoundWidgetPackages.test(app.packageName)) return false;
+        // Host fixtures may allocate this service without its field initializers.
+        java.util.function.Predicate<String> bound = mBoundWidgetPackages;
+        if (app == null || bound == null || mLingerTimer == null || !bound.test(app.packageName)) return false;
         long left = app.lastActive + WIDGET_PROVIDER_LINGER_MS - android.os.SystemClock.uptimeMillis();
         if (left <= 0) return false;
         mLingerTimer.schedule(() -> { if (!app.dead) mAtm.exitIfUnused(app); }, left + 50,

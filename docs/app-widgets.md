@@ -51,7 +51,12 @@ widgets for hosts.
   `setRemoteAdapter(int, Intent)` is converted in the provider's process (it binds its own
   `RemoteViewsService`) and hosts receive `RemoteCollectionItems`; item clicks use the
   template PendingIntent with each item's fill-in intent. `bindRemoteViewsService` throws
-  `UnsupportedOperationException`, as AOSP with the flag.
+  `UnsupportedOperationException`, as AOSP with the flag. That conversion runs on a
+  background thread after `onUpdate`/`onReceive` returned; on Android the process stays
+  cached meanwhile, while Gesher ends an idle process at once. A package with bound widgets
+  (`AppWidgetService.hasBoundWidgets`, AOSP's `isBoundWidgetPackage`) therefore keeps its
+  idle process 15 s after its last work (`ActivityManagerService.WIDGET_PROVIDER_LINGER_MS`),
+  then it ends as before.
 - **Configuration**: a provider with `android:configure` (and no
   `configuration_optional`) has its first configuration pending after the bind.
   `createAppWidgetConfigIntentSender` (what `startAppWidgetConfigureActivityForResult`
