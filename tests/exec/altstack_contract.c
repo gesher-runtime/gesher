@@ -46,12 +46,12 @@ static sigset_t one(int sig) {
 // restores registers. That plus the saved mask is what siglongjmp is.
 #if defined(_WIN32)
 typedef struct { jmp_buf env; sigset_t mask; } Jump;
-#define JUMP_SAVE(j) (pthread_sigmask(SIG_BLOCK, NULL, &(j)->mask), 0)
+#define JUMP_SAVE(j) ((void)pthread_sigmask(SIG_BLOCK, NULL, &(j)->mask))
 #define JUMP_SET(j) _setjmp((j)->env, NULL)
 #define JUMP_TO(j) (pthread_sigmask(SIG_SETMASK, &(j)->mask, NULL), longjmp((j)->env, 1))
 #else
 typedef struct { sigjmp_buf env; } Jump;
-#define JUMP_SAVE(j) 0
+#define JUMP_SAVE(j) ((void)0)
 #define JUMP_SET(j) sigsetjmp((j)->env, 1)
 #define JUMP_TO(j) siglongjmp((j)->env, 1)
 #endif
