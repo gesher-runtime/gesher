@@ -40,6 +40,7 @@
 #include <gesher/fork.h>
 #include <gesher/ptrace_state.h>
 #include <gesher/resource_limits.h>
+#include <gesher/tid.h>
 
 #include "internal.h"
 
@@ -1416,6 +1417,7 @@ int CloneProcess(HANDLE* process, DWORD* pid) {
     // Before the child opens any handle of its own.
     RecordInheritedHandles();
     g_forked_child.store(true, std::memory_order_release);
+    ResetMainThreadWinTidAfterFork();
     // The child's copies: their own flags again, at the same values.
     RestoreHandles(changed);
     InitializeSRWLock(&g_spawn_lock);
