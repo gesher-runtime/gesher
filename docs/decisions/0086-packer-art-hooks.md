@@ -200,9 +200,10 @@ stand-ins are unchanged.
   on disk.
 - **For a packed app:** a 4 KiB file once, and one indirect call per class
   loaded by an app class loader.
-- `/proc/self/maps` shows the stand-in as `r-xs` (gesher-base reports a view
-  that is not copy-on-write as shared); a device shows `r-xp`. The shell's
-  resolver skips the permissions; its anti-tamper scan only needs `r`.
+- `/proc/self/maps` shows the stand-in as `r-xp`, as a device does (before
+  ADR 0098, `r-xs`: gesher-base reported a view that is not copy-on-write as
+  shared). The shell's resolver skips the permissions; its anti-tamper scan
+  only needs `r`.
 - **Tests:** `tests/native/art_shim_test.cc` and `art_hook_test.so`
   (tracks/40-native-libs.ps1) do what the shell does:
   - find the maps line;

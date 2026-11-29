@@ -96,8 +96,10 @@ is what a device does. What remains gated:
 under `$ANDROID_DATA/system/gesher-art/x86_64-<hash>/libart.so` (older ones
 pruned after a day, as in ADR 0086); per process, an address reservation, an
 ELF load of three pages (about a millisecond) and three `/proc/self/maps`
-lines; one atomic load in each of six ART functions. Apps without x86-64
-libraries (Java-only, or arm64 libraries only) get nothing.
+lines; one atomic load in each of six ART functions. A Java-only app gets
+nothing; so does one whose libraries are all arm64 and read from files the
+bridge can check (an `apk!/` entry, whose ELF header it does not read before
+loading, gets the layer whatever its machine).
 
 **What apps can see.** A `libart.so` in `/proc/self/maps`,
 `dl_iterate_phdr` and `dlopen("libart.so")`, as on a device. It names itself
@@ -125,6 +127,20 @@ read-only (as RELRO is on a device): loaded code cannot redirect them, and the
 only host-reachable code it can patch is these prologues, which exist to be
 patched. `LoadClass` keeps ADR 0086's body. The section headers put `.dynsym`
 and `.dynstr` before `.text`, as `ElfImg`'s bias rule needs.
+
+The file is in a directory every app shares
+(`$ANDROID_DATA/system/gesher-art`), named after its contents and reused
+when its bytes match. After loading it, the layer compares the mapped
+read-execute segment with the image it built and the GOT with its targets, and
+fails for good if either differs (another process could replace the file
+between the comparison and the mapping); the prologue bytes the dispatchers
+compare against are the image's, never read back from memory. Under per-app
+AppContainer isolation ([0090](0090-appcontainer-app-isolation.md)) this
+directory must be read-only to app processes, so that no app can place code
+there for another to load; the image then has to be written outside the app
+processes (today each process writes it, which isolation does not yet
+cover). A check that fails after the object loaded is final for the process: the ELF
+loader cannot unload it, and a retry would map a second libart.so.
 
 ### What each function does
 
@@ -167,13 +183,19 @@ device's System V arguments (a `Handle` or `ObjPtr` by value as its one
 word). The hook runs; its backup runs the displaced instructions and reaches
 the GOT target, which marks this thread as calling the original of this
 function and calls ART's function again: its check lets that one call through
-to ART's body and clears the mark, so nested calls are hooked again. ART's
+to ART's body and clears the mark, so nested calls are hooked again. The
+comparison uses two relaxed 8-byte loads: while a hooker is writing its jump,
+ART may see the old or the new bytes, or both halves, and run the old code or
+the partly written jump, as ART would on a device running the patched
+function directly. ART's
 private originals (`FixupStaticTrampolines`, `ProcessProfilingInfo`) are
 called through member pointers named in an explicit instantiation.
 
 The dispatchers are installed (armed) the first time loaded code makes memory
 in the stand-in's code writable — `mprotect` with `PROT_WRITE` or `MAP_FIXED`
-over it (`elf::WatchCodeWrites`) — which an inline hook must do.
+over it (`elf::WatchCodeWrites`) — which an inline hook must do. The watch
+is installed before the layer is published to any other thread, so no hook
+can come before it.
 
 ### Near memory for inline hooks
 
