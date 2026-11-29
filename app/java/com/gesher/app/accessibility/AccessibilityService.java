@@ -32,7 +32,8 @@ import java.util.Map;
  * AccessibilityManager talks to: its clients get the state (enabled while a Windows screen
  * reader runs: the SPI_GETSCREENREADER flag, which Narrator sets; or with
  * $GESHER_ACCESSIBILITY=1; UI Automation serves the windows then), and setState when it
- * changes; ViewRootImpl registers its
+ * changes. The Windows high contrast setting is published as a separate text contrast
+ * flag. ViewRootImpl registers its
  * windows' interaction connections; the views' AccessibilityEvents become UIA events
  * (focus, announcements, invocations, value and structure changes).
  */
@@ -47,9 +48,8 @@ public final class AccessibilityService extends IAccessibilityManager.Default {
     private final Map<Integer, IBinder> mWindowTokens = new HashMap<>();
     private int mNextWindowId = 1;
 
-    private volatile boolean mScreenReader;
     private final boolean mForced = "1".equals(System.getenv("GESHER_ACCESSIBILITY"));
-    private int mState;
+    private volatile int mState;
 
     private AccessibilityService() {
     }
@@ -84,9 +84,8 @@ public final class AccessibilityService extends IAccessibilityManager.Default {
             log("no accessibility service in this process: " + e);
             return;
         }
-        service.mScreenReader = UiaBridge.screenReader();
-        service.update("started");
-        // Windows' screen reader flag, looked at every 2 s (SystemParametersInfo: cheap).
+        service.refreshState(true);
+        // Read both Windows display preferences at the existing screen reader cadence.
         Thread watch = new Thread(() -> {
             while (true) {
                 try {
@@ -94,43 +93,50 @@ public final class AccessibilityService extends IAccessibilityManager.Default {
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (UiaBridge.screenReader() != service.mScreenReader) service.screenReaderChanged();
+                service.refreshState(false);
             }
         }, "gesher-a11y-watch");
         watch.setDaemon(true);
         watch.start();
     }
 
-    /** Windows' screen reader flag changed. */
-    void screenReaderChanged() {
-        mScreenReader = UiaBridge.screenReader();
-        update("screen reader " + (mScreenReader ? "on" : "off"));
+    private void refreshState(boolean initial) {
+        updateState(UiaBridge.screenReader(), UiaBridge.highContrastText(), initial);
     }
 
-
-    private int computeState() {
-        return mScreenReader || mForced
-                ? AccessibilityManager.STATE_FLAG_ACCESSIBILITY_ENABLED : 0;
+    private static boolean isAccessibilityEnabled(int state) {
+        return (state & AccessibilityManager.STATE_FLAG_ACCESSIBILITY_ENABLED) != 0;
     }
 
-    private void update(String why) {
+    private static int eventTypes(int state) {
+        return isAccessibilityEnabled(state) ? AccessibilityEvent.TYPES_ALL_MASK : 0;
+    }
+
+    private void updateState(boolean screenReader, int highContrastText, boolean initial) {
         List<IAccessibilityManagerClient> clients;
-        int state = computeState();
+        int previous, state;
+        int contrastFlag = AccessibilityManager.STATE_FLAG_HIGH_TEXT_CONTRAST_ENABLED;
         synchronized (this) {
-            if (state == mState && !why.equals("started")) return;
+            previous = mState;
+            state = screenReader || mForced ? AccessibilityManager.STATE_FLAG_ACCESSIBILITY_ENABLED : 0;
+            if (highContrastText > 0 || (highContrastText < 0 && (previous & contrastFlag) != 0)) {
+                state |= contrastFlag;
+            }
+            if (state == previous) return;
             mState = state;
             clients = new ArrayList<>(mClients);
         }
-        // UI Automation serves the windows while accessibility is on: the bridge starts
-        // (windows subclassed) then, and only then, so nothing changes for apps otherwise.
-        if (state != 0) UiaBridge.start();
-        if (state != 0 || !why.equals("started")) {
-            log("accessibility " + (state != 0 ? "enabled" : "disabled") + " (" + why + "), "
+        boolean enabled = isAccessibilityEnabled(state);
+        boolean accessibilityChanged = enabled != isAccessibilityEnabled(previous);
+        if (accessibilityChanged) {
+            if (enabled) UiaBridge.start();
+            String reason = initial ? "started" : "screen reader " + (screenReader ? "on" : "off");
+            log("accessibility " + (enabled ? "enabled" : "disabled") + " (" + reason + "), "
                     + clients.size() + " client(s)");
         }
         for (IAccessibilityManagerClient c : clients) {
             try {
-                c.setRelevantEventTypes(state != 0 ? AccessibilityEvent.TYPES_ALL_MASK : 0);
+                if (accessibilityChanged) c.setRelevantEventTypes(eventTypes(state));
                 c.setState(state);
             } catch (RemoteException | RuntimeException e) {
                 synchronized (this) {
@@ -141,7 +147,7 @@ public final class AccessibilityService extends IAccessibilityManager.Default {
     }
 
     boolean enabled() {
-        return mState != 0;
+        return isAccessibilityEnabled(mState);
     }
 
     // ---- IAccessibilityManager ----
@@ -153,8 +159,7 @@ public final class AccessibilityService extends IAccessibilityManager.Default {
             if (client != null && !mClients.contains(client)) mClients.add(client);
             state = mState;
         }
-        int events = state != 0 ? AccessibilityEvent.TYPES_ALL_MASK : 0;
-        return ((long) state << 32) | (events & 0xffffffffL);
+        return ((long) state << 32) | (eventTypes(state) & 0xffffffffL);
     }
 
     @Override

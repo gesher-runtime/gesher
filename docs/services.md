@@ -465,7 +465,9 @@ no service, nothing was ever enabled and nothing read an app's views. Now:
   system's own UIA clients read windows all the time). ViewRootImpl then registers its windows' interaction
   connections; AccessibilityEvents become UIA events: focus, announcements
   (UiaRaiseNotificationEvent, Narrator speaks them), invoke, value and structure changes.
-  `getWindowTransformationSpec` is the identity.
+  The same watcher reads Windows' contrast theme (`SPI_GETHIGHCONTRAST`). The Android
+  high-contrast text flag and its listeners follow that setting, independently of screen
+  reader and UI Automation activation. `getWindowTransformationSpec` is the identity.
 - **The UI Automation bridge** (`compat/accessibility/uia_bridge.cc`, libgesher_a11y.so;
   `UiaBridge`): once accessibility is on, every GesherWindow of the process is subclassed
   (a WinEvent hook finds them) and answers WM_GETOBJECT(UiaRootObjectId) with a fragment root of free-threaded

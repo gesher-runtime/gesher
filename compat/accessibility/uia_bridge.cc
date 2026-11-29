@@ -786,6 +786,13 @@ jboolean UiaBridge_nativeScreenReader(JNIEnv*, jclass) {
   return on ? JNI_TRUE : JNI_FALSE;
 }
 
+jint UiaBridge_nativeHighContrastText(JNIEnv*, jclass) {
+  HIGHCONTRASTW contrast{};
+  contrast.cbSize = sizeof(contrast);
+  if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, &contrast, 0)) return -1;
+  return (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0 ? 1 : 0;
+}
+
 jboolean UiaBridge_nativeClientsListening(JNIEnv*, jclass) {
   return UiaClientsAreListening() ? JNI_TRUE : JNI_FALSE;
 }
@@ -855,6 +862,7 @@ const JNINativeMethod kMethods[] = {
     {"nativeRemaining", "(J)I", NATIVEHELPER_SYSV_JNI_ENTRY(UiaBridge_nativeRemaining)},
     {"nativeShutdown", "()Z", NATIVEHELPER_SYSV_JNI_ENTRY(UiaBridge_nativeShutdown)},
     {"nativeScreenReader", "()Z", NATIVEHELPER_SYSV_JNI_ENTRY(UiaBridge_nativeScreenReader)},
+    {"nativeHighContrastText", "()I", NATIVEHELPER_SYSV_JNI_ENTRY(UiaBridge_nativeHighContrastText)},
     {"nativeClientsListening", "()Z", NATIVEHELPER_SYSV_JNI_ENTRY(UiaBridge_nativeClientsListening)},
     {"nativeRaise", "(JJILjava/lang/String;)V", NATIVEHELPER_SYSV_JNI_ENTRY(UiaBridge_nativeRaise)},
 };

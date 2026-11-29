@@ -84,6 +84,16 @@ public final class UiaBridge {
         return load() && nativeScreenReader();
     }
 
+    /** Windows contrast theme state: 1 enabled, 0 disabled, -1 unavailable. */
+    static int highContrastText() {
+        if (!load()) return -1;
+        try {
+            return nativeHighContrastText();
+        } catch (UnsatisfiedLinkError unavailable) {
+            return -1;
+        }
+    }
+
     private static native boolean nativeStart();
     // Registered only by the CI-hook build; normal builds have no fixture hook.
     private static native boolean nativeRegisterFixture(Class<?> fixture);
@@ -124,6 +134,8 @@ public final class UiaBridge {
     }
 
     private static native boolean nativeScreenReader();
+
+    private static native int nativeHighContrastText();
 
     private static native boolean nativeClientsListening();
 

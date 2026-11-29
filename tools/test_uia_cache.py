@@ -46,6 +46,7 @@ def main():
                         '-cp', classpath, '-d', str(classes), str(source),
                         str(ROOT / 'tests/uia-cache/UiaCacheHost.java'),
                         str(ROOT / 'tests/uia-cache/UiaEventIdentityHost.java'),
+                        str(ROOT / 'tests/uia-cache/AccessibilityStateHost.java'),
                         str(ROOT / 'tests/uia-cache/WindowSession.java')], check=True, timeout=60)
         subprocess.run([str(args.java_home / 'bin/java'), '-XX:-UsePerfData',
                         '-XX:+UnlockDiagnosticVMOptions', '-XX:-BytecodeVerificationRemote',
@@ -55,6 +56,12 @@ def main():
                         '-XX:+UnlockDiagnosticVMOptions', '-XX:-BytecodeVerificationRemote',
                         '-cp', str(classes) + os.pathsep + classpath,
                         'UiaEventIdentityHost', str(lib)], check=True, timeout=30)
+        test_env = os.environ.copy()
+        test_env.pop('GESHER_ACCESSIBILITY', None)
+        subprocess.run([str(args.java_home / 'bin/java'), '-XX:-UsePerfData',
+                        '-XX:+UnlockDiagnosticVMOptions', '-XX:-BytecodeVerificationRemote',
+                        '-cp', str(classes) + os.pathsep + classpath,
+                        'AccessibilityStateHost'], check=True, timeout=30, env=test_env)
 
 
 if __name__ == '__main__':
