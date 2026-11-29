@@ -560,8 +560,11 @@ public final class SafDocumentsContractTest {
         }
     }
 
-    private static void openWithoutClosing(Harness h, Uri children) throws Exception {
-        Cursor forgotten = h.query(children, new String[]{Document.COLUMN_DISPLAY_NAME});
+    private static void openWithoutClosing(Harness h, File directory) throws Exception {
+        // The provider's own cursor, as the transport hands it out; the fixture's transport
+        // and caller bookkeeping are not part of what is collected here.
+        Cursor forgotten = h.provider.queryChildDocuments(directory.getCanonicalPath(),
+                new String[]{Document.COLUMN_DISPLAY_NAME}, (String) null);
         check(forgotten.getCount() == 0 && get(h.provider, "mChildWatchService") != null,
                 "An open child cursor watches its directory");
     }
@@ -575,7 +578,7 @@ public final class SafDocumentsContractTest {
         IBinder owner = new Binder();
         h.owned(owner, tree, READ | PREFIX);
         try {
-            openWithoutClosing(h, children);
+            openWithoutClosing(h, root);
             for (int i = 0; i < 200 && get(h.provider, "mChildWatchService") != null; i++) {
                 System.gc();
                 Thread.sleep(25);
