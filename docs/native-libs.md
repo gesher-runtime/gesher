@@ -265,7 +265,11 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     `WaitOnAddress` futexes on 32-bit words inside the bionic-sized objects,
     honouring bionic's static initializers (recursive/error-check type in
     bits 14-15 of the mutex's first word): attrs, create/join/detach/exit,
-    mutexes (normal/recursive/error-check, timed), condition variables
+    mutexes (normal/recursive/error-check, timed; bionic's own layout, the
+    lock state in the first word and the owner's tid in the second, and wakes
+    that also reach futex system calls on the word, since a library with its
+    own copy of bionic's mutex code, such as Appdome's loader, may lock a
+    mutex it then passes to `pthread_cond_wait`), condition variables
     (timed, monotonic), rwlocks, once, keys with destructors at thread exit,
     `__cxa_thread_atexit_impl`. On a thread the shim did not start (ART's,
     or a Windows thread host code calls back on), the first key set arms a
@@ -365,14 +369,28 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **Graphics** ([0023](decisions/0023-native-libs-ndk-graphics.md),
   `compat/bionic/ndk_graphics.cmake`: the OBJECT library
   `gesher_ndk_graphics`, linked into dalvikvm and `gl_window_test`):
-  - `vulkan_core.cc` exposes headless Vulkan 1.0 through typed guest ABI
-    thunks to the Windows system Vulkan loader. A real Windows ICD owns the
-    instances, devices, queues and memory. A missing loader returns
-    `VK_ERROR_INCOMPATIBLE_DRIVER` at instance creation. The bridge exposes zero
-    layers or extensions and supports the default allocator. Android surface
-    and swapchain presentation, external memory and synchronization, custom
-    allocation callbacks and framework Vulkan feature flags remain outside
-    this implementation. See [the focused contract](../tests/native/vulkan-core/README.md).
+  - `vulkan_core.cc` and `vulkan_wsi.cc` expose Vulkan 1.0 and WSI
+    (`VK_KHR_surface`, `VK_KHR_android_surface`, `VK_KHR_swapchain`) through
+    typed guest ABI thunks to the Windows system Vulkan loader. A real Windows
+    ICD owns the instances, devices, queues, surfaces, swapchains and memory.
+    A missing loader returns `VK_ERROR_INCOMPATIBLE_DRIVER` at instance
+    creation. When the host loader supports `VK_KHR_surface` and
+    `VK_KHR_win32_surface`, `VK_KHR_android_surface` translates
+    `ANativeWindow` surfaces to Win32 surfaces (taking over painting on
+    `Win32Surface` windows, or using a hidden helper window with staging-buffer
+    readback into `ANativeWindow_lock`/`ANativeWindow_unlockAndPost` for child
+    `ANativeWindow`s). A child surface offers only the host's 8-bit RGBA/BGRA
+    formats that readback can post. As on Android, its swapchain may take any
+    extent from 1x1 up to the device's `maxImageDimension2D` (`currentExtent` is
+    the window's size): the swapchain sets the window's buffers to its extent,
+    which the consumer scales, and to RGBA_8888 when their format is not a
+    4-byte one, and the last swapchain of a window gives the buffers back their
+    own size. A frame that does not reach the window is reported as
+    `VK_ERROR_SURFACE_LOST_KHR`. Zero layers are exposed and only the default
+    allocator is supported; external memory and synchronization, custom allocation
+    callbacks and framework `android.hardware.vulkan.*` feature flags remain
+    outside this implementation. See
+    [the focused contract](../tests/native/vulkan-core/README.md).
   - `libandroid_window.cc`: `ANativeWindow_acquire`/`release`/`getWidth`/
     `getHeight`/`getFormat`/`setBuffersGeometry`/`lock`/`unlockAndPost`/
     `setBuffersTransform`/`setBuffersDataSpace`/`getBuffersDataSpace`/
@@ -862,8 +880,12 @@ see "After that" for what is left._
   `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
   (a crash reporter's): Windows exceptions in loaded code go to ART's fault
   handling and the loader's diagnostics; the handler gets no machine context
-  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `sigaltstack` is only
-  recorded; `kill` of other processes is `ESRCH`. A `SIG_DFL` that would
+  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `kill` of other
+  processes is `ESRCH`. `sigaltstack` follows Linux (`SS_ONSTACK` while in
+  use, `EPERM` for a change then, `SS_DISABLE`, `SS_AUTODISARM`,
+  `MINSIGSTKSZ`/`ENOMEM`), and an `SA_ONSTACK` handler runs on the supplied
+  stack: an x86-64 handler on a switched stack, a translated ARM64 handler
+  with its guest stack pointer there (`gesher/signal_stack.h`). A `SIG_DFL` that would
   terminate does (`abort()` for the core-dumping signals).
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions

@@ -418,7 +418,18 @@ long FutexOwned(volatile int* address, int op, int value, const timespec* time,
   }
 #endif
   if (wait) return Wait(address, value, mask, private_key, deadline);
-  return WakeOrRequeue(address, command, value, mask, private_key, target, requeue_count, value3);
+  long woken = WakeOrRequeue(address, command, value, mask, private_key, target, requeue_count, value3);
+  // The bionic shim's pthread objects wait on their words with WaitOnAddress
+  // (compat/bionic pthread_bionic.cc), and code with its own copy of bionic's
+  // mutex functions wakes them with this system call. They recheck the word.
+  if (woken >= 0 && address != nullptr) {
+    if (value == 1 && !requeue) {
+      WakeByAddressSingle(const_cast<int*>(address));
+    } else {
+      WakeByAddressAll(const_cast<int*>(address));
+    }
+  }
+  return woken;
 }
 using FutexOwner = long (*)(volatile int*, int, int, const timespec*, volatile int*, int);
 long Futex(volatile int* address, int op, int value, const timespec* time,
@@ -437,6 +448,19 @@ extern "C" void gesher_futex_owner_anchor_v1() {}
 extern "C" __declspec(dllexport) long gesher_futex_owner_v1(
     volatile int* address, int op, int value, const timespec* time, volatile int* target, int value3) {
   return FutexOwned(address, op, value, time, target, value3);
+}
+
+// Wakes up to `count` threads in a futex system call on `address`, of either
+// key, and no WaitOnAddress waiter: the bionic shim wakes its own waiters.
+extern "C" __declspec(dllexport) long gesher_futex_wake_syscall_waiters_v1(volatile int* address,
+                                                                           int count) {
+  if (address == nullptr || !Aligned(address) || count <= 0) return 0;
+  long woken = WakeOrRequeue(address, FUTEX_WAKE, count, UINT32_MAX, true, nullptr, 0, 0);
+  if (woken < count) {
+    woken += WakeOrRequeue(address, FUTEX_WAKE, count - static_cast<int>(woken), UINT32_MAX,
+                           false, nullptr, 0, 0);
+  }
+  return woken;
 }
 
 extern "C" __declspec(dllexport) void gesher_futex_interrupt_attach_v1(gesher_futex_interrupt* cell) {
