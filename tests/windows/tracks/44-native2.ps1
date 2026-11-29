@@ -125,6 +125,8 @@ foreach ($a in $abis) {
   } @('egl_context_destroy: ok: glUseProgram then draw: thread A''s draw after X''s destruction has its own program''s color',
       'egl_context_destroy: ok: draw with the same program: thread A''s draw after X''s destruction has its own program''s color',
       'egl_context_destroy: ok: destroying thread has another context current: thread B''s context C still draws',
+      'egl_context_destroy: ok: eglTerminate on shared default display: thread A still draws green after thread B called eglTerminate',
+      'egl_context_destroy: ok: eglTerminate on shared default display: thread B draws yellow after re-init',
       'egl_context_destroy all passed')
 }
 

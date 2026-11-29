@@ -191,11 +191,11 @@ EGLDisplay EGLAPIENTRY eglGetDisplay(EGLNativeDisplayType) {
 }
 
 EGLBoolean EGLAPIENTRY eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
-  return ANGLE(eglInitialize)(dpy, major, minor);
+  return gesher_egl_initialize(dpy, major, minor);
 }
 
 EGLBoolean EGLAPIENTRY eglTerminate(EGLDisplay dpy) {
-  return ANGLE(eglTerminate)(dpy);
+  return gesher_egl_terminate(dpy);
 }
 
 EGLBoolean EGLAPIENTRY eglReleaseThread(void) {

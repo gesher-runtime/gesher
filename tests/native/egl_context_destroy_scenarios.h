@@ -59,6 +59,7 @@
 #include <utility>
 
 #define EGL_CONTEXT_DESTROY_FUNCTIONS(X)                                                      \
+  X(eglInitialize) X(eglTerminate) X(eglGetError)                                             \
   X(eglChooseConfig) X(eglCreatePbufferSurface) X(eglCreateContext) X(eglMakeCurrent)         \
   X(eglDestroySurface) X(eglDestroyContext) X(eglReleaseThread)                               \
   X(glCreateShader) X(glShaderSource) X(glCompileShader) X(glGetShaderiv) X(glCreateProgram)  \
@@ -125,6 +126,7 @@ class Run {
   }
   int failures() const { return failures_; }
   const char* tag() const { return tag_; }
+  EGLDisplay display() const { return display_; }
 
   const Api& gl;
 
@@ -375,6 +377,88 @@ inline void Scenario(Run& run, EGLConfig config, Variant variant) {
   run.Check(run.Release() && run.Destroy(&a), "%s: thread A releases and destroys its context", name);
 }
 
+// One thread's eglTerminate on the shared default display must not tear down
+// another thread's live context or prevent subsequent eglInitialize + draw.
+inline void TerminateSharedDisplayScenario(Run& run, EGLConfig config) {
+  const char* name = "eglTerminate on shared default display";
+  const Api& gl = run.gl;
+  Worker b;
+
+  Run::Context a;
+  if (!run.Check(run.Create(config, &a), "%s: thread A creates context A", name)) return;
+  GLuint red = run.Program(kRed);
+  GLuint green = run.Program(kGreen);
+  GLuint quad = run.Quad();
+  if (!run.Check(red != 0 && green != 0 && quad != 0, "%s: thread A programs", name)) {
+    run.Release();
+    run.Destroy(&a);
+    return;
+  }
+  gl.glUseProgram(red);
+  run.Draw();
+  run.Check(run.Pixels(kRed), "%s: thread A draws red", name);
+
+  // B initializes, draws, tears down and calls eglTerminate on the default display.
+  b.Step([&] {
+    EGLint major = 0, minor = 0;
+    bool init_ok = gl.eglInitialize(run.display(), &major, &minor) == EGL_TRUE && major >= 1;
+    run.Check(init_ok, "%s: thread B eglInitialize succeeds", name);
+    Run::Context x;
+    bool ok = run.Create(config, &x);
+    GLuint blue = ok ? run.Program(kBlue) : 0;
+    GLuint buffer = ok ? run.Quad() : 0;
+    if (blue != 0) {
+      gl.glUseProgram(blue);
+      run.Draw();
+    }
+    run.Check(ok && blue != 0 && run.Pixels(kBlue), "%s: thread B draws blue", name);
+    if (ok) {
+      gl.glDeleteBuffers(1, &buffer);
+      gl.glDeleteProgram(blue);
+    }
+    run.Check(run.Release() && run.Destroy(&x), "%s: thread B destroys X", name);
+    run.Check(gl.eglTerminate(EGL_NO_DISPLAY) == EGL_FALSE,
+              "%s: eglTerminate(EGL_NO_DISPLAY) returns EGL_FALSE", name);
+    run.Check(gl.eglTerminate(run.display()) == EGL_TRUE && gl.eglGetError() == EGL_SUCCESS,
+              "%s: thread B eglTerminate(default display) returns EGL_TRUE and clears error", name);
+    gl.eglReleaseThread();
+  });
+
+  // A's context must still be intact and able to draw after B's eglTerminate.
+  gl.glUseProgram(green);
+  run.Draw();
+  run.Check(run.Pixels(kGreen) && gl.glGetError() == GL_NO_ERROR,
+            "%s: thread A still draws green after thread B called eglTerminate", name);
+
+  // A new user can initialize and draw again on the default display.
+  b.Step([&] {
+    EGLint major = 0, minor = 0;
+    run.Check(gl.eglInitialize(run.display(), &major, &minor) == EGL_TRUE && major >= 1,
+              "%s: thread B re-initializes default display", name);
+    Run::Context c;
+    bool ok = run.Create(config, &c);
+    GLuint yellow = ok ? run.Program(kYellow) : 0;
+    GLuint buffer = ok ? run.Quad() : 0;
+    if (yellow != 0) {
+      gl.glUseProgram(yellow);
+      run.Draw();
+    }
+    run.Check(ok && yellow != 0 && run.Pixels(kYellow), "%s: thread B draws yellow after re-init",
+              name);
+    if (ok) {
+      gl.glDeleteBuffers(1, &buffer);
+      gl.glDeleteProgram(yellow);
+    }
+    run.Check(run.Release() && run.Destroy(&c), "%s: thread B destroys C", name);
+    gl.eglReleaseThread();
+  });
+
+  gl.glDeleteBuffers(1, &quad);
+  gl.glDeleteProgram(red);
+  gl.glDeleteProgram(green);
+  run.Check(run.Release() && run.Destroy(&a), "%s: thread A cleans up", name);
+}
+
 // Runs every scenario on `display`; emits "<tag> all passed" or
 // "<tag> FAILED" and returns the process exit code.
 inline int RunAll(const Api& api, EGLDisplay display, const char* tag,
@@ -386,6 +470,7 @@ inline int RunAll(const Api& api, EGLDisplay display, const char* tag,
     for (Variant variant : {Variant::kUseProgram, Variant::kSameProgram, Variant::kOtherContextOnB}) {
       Scenario(run, config, variant);
     }
+    TerminateSharedDisplayScenario(run, config);
   }
   run.Emit(true, "%s %s", tag, run.failures() ? "FAILED" : "all passed");
   return run.failures() ? 1 : 0;

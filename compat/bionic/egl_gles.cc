@@ -408,6 +408,39 @@ const DisplayChoice& DefaultChoice() {
 // Initialized here (an app's own eglInitialize then only reports the version).
 EGLDisplay DefaultDisplay() { return DefaultChoice().display; }
 
+bool IsDefaultDisplay(EGLDisplay dpy) {
+  return dpy != EGL_NO_DISPLAY && g_default_chosen.load(std::memory_order_acquire) &&
+         dpy == g_default.display;
+}
+
+EGLBoolean InitializeMs(EGLDisplay dpy, EGLint* major, EGLint* minor) {
+  if (!AngleAvailable()) return EGL_FALSE;
+  return MS(eglInitialize)(dpy, major, minor);
+}
+
+// Android's libEGL reference-counts the default display across hwui, Java EGL
+// and native libraries, so an app's eglTerminate on EGL_DEFAULT_DISPLAY never
+// tears down the shared display out from under other users in the process.
+// Gesher's default display stays initialized for the lifetime of the process;
+// non-default displays and invalid handles go straight to ANGLE.
+EGLBoolean TerminateMs(EGLDisplay dpy) {
+  if (IsDefaultDisplay(dpy)) {
+    // Per EGL 1.5 §3.1, a successful EGL command sets the thread error to EGL_SUCCESS.
+    (void)MS(eglGetError)();
+    return EGL_TRUE;
+  }
+  if (!AngleAvailable()) return EGL_FALSE;
+  return MS(eglTerminate)(dpy);
+}
+
+EGLBoolean BIONIC_SYSV InitializeSysv(EGLDisplay dpy, EGLint* major, EGLint* minor) {
+  return InitializeMs(dpy, major, minor);
+}
+
+EGLBoolean BIONIC_SYSV TerminateSysv(EGLDisplay dpy) {
+  return TerminateMs(dpy);
+}
+
 // The version the default display gives: the default display's, if this
 // process has one; otherwise the same choice made and its display terminated
 // again, so a process that only asks (the system server, at boot, with nothing
@@ -845,6 +878,8 @@ const GlThunk kHandwritten[] = {
     {"eglGetDisplay", reinterpret_cast<void*>(&GetDisplay)},
     {"eglGetPlatformDisplay", reinterpret_cast<void*>(&GetPlatformDisplay)},
     {"eglGetPlatformDisplayEXT", reinterpret_cast<void*>(&GetPlatformDisplayExt)},
+    {"eglInitialize", reinterpret_cast<void*>(&InitializeSysv)},
+    {"eglTerminate", reinterpret_cast<void*>(&TerminateSysv)},
     {"eglChooseConfig", reinterpret_cast<void*>(&ChooseConfig)},
     {"eglCreateContext", reinterpret_cast<void*>(&CreateContext)},
     {"eglGetConfigAttrib", reinterpret_cast<void*>(&GetConfigAttrib)},
@@ -910,6 +945,14 @@ extern "C" void* gesher_egl_proc(const char* name) {
 
 extern "C" void* gesher_egl_default_display(void) {
   return gesher::bionic::gl::DefaultDisplay();
+}
+
+extern "C" unsigned gesher_egl_initialize(void* display, int32_t* major, int32_t* minor) {
+  return gesher::bionic::gl::InitializeMs(display, major, minor);
+}
+
+extern "C" unsigned gesher_egl_terminate(void* display) {
+  return gesher::bionic::gl::TerminateMs(display);
 }
 
 extern "C" void* gesher_egl_create_context(void* display, void* config, void* share,

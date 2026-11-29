@@ -16,6 +16,18 @@
 
 #include <cstdio>
 
+namespace {
+
+EGLBoolean EGLAPIENTRY GesherInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
+  return gesher_egl_initialize(dpy, major, minor);
+}
+
+EGLBoolean EGLAPIENTRY GesherTerminate(EGLDisplay dpy) {
+  return gesher_egl_terminate(dpy);
+}
+
+}  // namespace
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   egl_context_destroy::Api api;
@@ -28,6 +40,8 @@ int main() {
   }
   EGL_CONTEXT_DESTROY_FUNCTIONS(EGL_CONTEXT_DESTROY_LOAD)
 #undef EGL_CONTEXT_DESTROY_LOAD
+  api.eglInitialize = &GesherInitialize;
+  api.eglTerminate = &GesherTerminate;
   if (!complete) {
     std::printf("egl_context_destroy_test FAILED\n");
     return 1;

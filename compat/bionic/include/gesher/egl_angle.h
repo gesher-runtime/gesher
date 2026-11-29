@@ -30,6 +30,13 @@ void* gesher_egl_proc(const char* name);
  * EGL_NO_DISPLAY (null) without ANGLE or a device. */
 void* gesher_egl_default_display(void);
 
+/* eglInitialize / eglTerminate: Android's default display is shared across
+ * hwui, Java EGL and native libraries in the process, so eglTerminate on the
+ * default display does not tear down the shared ANGLE display; other displays
+ * and invalid handles forward directly to ANGLE. */
+unsigned gesher_egl_initialize(void* display, int32_t* major, int32_t* minor);
+unsigned gesher_egl_terminate(void* display);
+
 /* The OpenGL ES version the device declares for that display
  * (FeatureInfo.reqGlEsVersion), which is what its configs give: 0x30000 on a
  * hardware Direct3D 11 device with ES 3.0 configs; 0x20000 on a GPU without
