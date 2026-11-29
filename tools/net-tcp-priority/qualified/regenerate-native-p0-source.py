@@ -6,10 +6,11 @@
 BASELINE is the commit on main that the transition starts from (default: the
 baseline already recorded in the receipt). The script writes
 
-    native-p0-source.patch   the exact delta of NATIVE_P0_PATHS from BASELINE to the working tree
+    native-p0-source.patch   the exact delta of the receipt's paths from BASELINE to the working tree
     native-p0-source.json    BASELINE, the digests of both endpoints and of the patch
 
-and updates NATIVE_P0_RECEIPT_SHA256 in ../test-selected-policy.py. It decides
+and updates the receipt's pin in SOURCE_TRANSITIONS of ../test-selected-policy.py.
+Further arguments after BASELINE add paths to the transition. It decides
 nothing: review the regenerated patch like any other source change, then run
 test-selected-policy.py (and its --selftest). Pass a new BASELINE only when
 main itself changed one of these sources and was merged into the branch.
@@ -38,15 +39,11 @@ def sha256(data):
 
 
 def main():
-    if len(sys.argv) > 2:
-        raise SystemExit(__doc__)
     text = POLICY.read_bytes().decode('utf-8')
-    block = text[text.index('NATIVE_P0_PATHS=['):]
-    paths = re.findall(r"'([^']+)'", block[:block.index(']')])
-    if not paths or paths != sorted(paths):
-        raise SystemExit('NATIVE_P0_PATHS must be a sorted, non-empty list')
     receipt_path = FOLDER / 'native-p0-source.json'
-    requested = sys.argv[1] if len(sys.argv) == 2 else json.loads(receipt_path.read_bytes())['baseline']
+    previous = json.loads(receipt_path.read_bytes())
+    paths = sorted(set(previous['after_sha256']) | set(sys.argv[2:]))
+    requested = sys.argv[1] if len(sys.argv) >= 2 else previous['baseline']
     baseline = git('rev-parse', '--verify', requested + '^{commit}').decode().strip()
     patch = git('-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-renames',
                 '--full-index', baseline, '--', *paths)
@@ -64,10 +61,11 @@ def main():
     }, indent=2) + '\n').encode()
     (FOLDER / 'native-p0-source.patch').write_bytes(patch)
     receipt_path.write_bytes(receipt)
-    updated, count = re.subn(r"NATIVE_P0_RECEIPT_SHA256='[^']*'",
-                             "NATIVE_P0_RECEIPT_SHA256='" + sha256(receipt) + "'", text, count=1)
+    updated, count = re.subn(r"\('tools/net-tcp-priority/qualified/native-p0-source','[^']*'\)",
+                             "('tools/net-tcp-priority/qualified/native-p0-source','" +
+                             sha256(receipt) + "')", text, count=1)
     if count != 1:
-        raise SystemExit('NATIVE_P0_RECEIPT_SHA256 not found in the policy')
+        raise SystemExit('the native P0 entry of SOURCE_TRANSITIONS was not found in the policy')
     POLICY.write_bytes(updated.encode('utf-8'))
     print('baseline', baseline, 'paths', len(paths), 'patch bytes', len(patch),
           'receipt', sha256(receipt))

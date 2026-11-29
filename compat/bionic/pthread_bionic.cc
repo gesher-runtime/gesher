@@ -16,6 +16,7 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 #include <windows.h>
 
 #include <atomic>
@@ -75,7 +76,7 @@ int WakePthreadWord(Word* w, bool all, bool shared) {
   return error;
 }
 
-int32_t SelfTid() { return static_cast<int32_t>(GetCurrentThreadId()); }
+int32_t SelfTid() { return static_cast<int32_t>(gettid()); }
 
 // --- thread-exit work: key destructors and C++ thread_local destructors ----
 
@@ -1292,7 +1293,7 @@ void PthreadForkChild() {
     if (it->first == self) {
       if (it->second->handle != nullptr) CloseHandle(it->second->handle);
       it->second->handle = current;
-      it->second->tid = static_cast<int32_t>(GetCurrentThreadId());
+      it->second->tid = static_cast<int32_t>(gettid());
       current = nullptr;
       ++it;
       continue;
@@ -1322,7 +1323,7 @@ void PthreadForkChild() {
   }
   if (self != 0) {
     auto* descriptor = reinterpret_cast<ThreadDescriptor*>(self);
-    __atomic_store_n(&descriptor->tid, static_cast<int32_t>(GetCurrentThreadId()), __ATOMIC_RELEASE);
+    __atomic_store_n(&descriptor->tid, static_cast<int32_t>(gettid()), __ATOMIC_RELEASE);
     descriptor->cached_pid = static_cast<uint32_t>(GetCurrentProcessId()) & 0x7fffffffu;
   }
 }
