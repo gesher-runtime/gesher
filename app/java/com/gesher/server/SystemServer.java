@@ -487,6 +487,10 @@ public final class SystemServer {
             TtsEngineApp.sync(mInstaller, mServices.pm);
             // The speech recognition service, when Windows has recognizers (docs/speech-recognition.md).
             SttEngineApp.sync(mInstaller, mServices.pm);
+            // The widget host, Gesher Widgets (docs/app-widgets.md); then the providers that
+            // have widgets get ENABLED and UPDATE, as at a phone's boot.
+            WidgetHostApp.sync(mInstaller, mServices.pm, mServices.widgets);
+            if (mServices.widgets != null) mServices.widgets.systemReady();
             trackLauncherRecords(mServices.pm);
             // The launcher waits for this file: the services are registered.
             File ready = Device.readyFile();

@@ -989,6 +989,17 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
 
     void setUsageStats(DesktopUsageStatsService usageStats) { mUsageStats = usageStats; }
 
+    private final java.util.List<java.util.function.BiConsumer<ComponentName, Intent>> mActivityEnded =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /**
+     * Server-local: told the component and launch intent of each activity that ends
+     * (destroyed, or its process died). Listeners must not block or take the caller's locks.
+     */
+    void onActivityEnded(java.util.function.BiConsumer<ComponentName, Intent> listener) {
+        mActivityEnded.add(java.util.Objects.requireNonNull(listener));
+    }
+
     void flushUsageStats() {
         if (mUsageStats != null) mUsageStats.flush();
     }
@@ -1001,6 +1012,16 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 && record.app.uid == record.targetCode.uid()) {
             record.app.shortcutHasShownUi = true;
             noteShortcutForeground(record.app, ActivityManager.PROCESS_STATE_TOP);
+        }
+        if (state == ActivityUsageHistory.State.TERMINATED && !mActivityEnded.isEmpty()) {
+            ComponentName component = new ComponentName(record.info.packageName, record.info.name);
+            for (java.util.function.BiConsumer<ComponentName, Intent> listener : mActivityEnded) {
+                try {
+                    listener.accept(component, record.intent);
+                } catch (RuntimeException failure) {
+                    SystemServer.log("activity end listener failed: " + failure);
+                }
+            }
         }
         if (mUsageStats != null) {
             ActivityRecord root = rootOf(record.taskId);
