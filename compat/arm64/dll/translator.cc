@@ -374,10 +374,23 @@ bool PageRange(const void* start, size_t size, uintptr_t* first, uintptr_t* end)
   return true;
 }
 
+// The regions stay disjoint and coalesced: a new one absorbs those it
+// overlaps or touches, so a guest that flips pages between R-X and RW (each
+// flip removes and adds them) does not leave a longer list behind every time.
 void AddRegion(uintptr_t start, size_t size) {
   if (size == 0 || start > UINTPTR_MAX - size) return;
+  CodeRegion added{start, start + size};
   std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
-  g_regions.push_back({start, start + size});
+  std::erase_if(g_regions, [&](const CodeRegion& region) {
+    if (region.end < added.start || added.end < region.start) return false;
+    added.start = std::min(added.start, region.start);
+    added.end = std::max(added.end, region.end);
+    return true;
+  });
+  // One pass can miss a region that only the grown one reaches; with disjoint,
+  // coalesced regions that is one on each side, both already absorbed above
+  // (they touched the original bounds or a region that did).
+  g_regions.push_back(added);
 }
 
 // Takes [first, end) out of the guest code regions, keeping the parts of a
@@ -1372,6 +1385,11 @@ class Env final : public A64::UserCallbacks {
     if (!InGuestCode(a)) return std::nullopt;
     // Before the read: an invalidation of this page from now on reaches the Jit.
     code_[depth_ - 1]->MarkTranslated(static_cast<uintptr_t>(a) & ~uintptr_t{0xFFF});
+    // Again, now that the page is recorded: a mapping call that took the page
+    // out of the regions before this point may have broadcast its range
+    // before the record existed, and would leave this translation behind.
+    // One that removes it after this point finds the record.
+    if (!InGuestCode(a)) return std::nullopt;
     uint32_t v;
     std::memcpy(&v, reinterpret_cast<void*>(a), 4);
     return v;
@@ -1424,9 +1442,55 @@ class Env final : public A64::UserCallbacks {
     return ok;
   }
 
+  // Linux arm64 EL0 CPU feature ID register emulation (arch/arm64/kernel/
+  // cpufeature.c is_emulated/emulate_id_reg/emulate_sys_reg, and
+  // Documentation/arch/arm64/cpu-feature-registers.rst): the kernel traps
+  // MRS Xt, S3_0_C0_C<CRm>_<op2> for CRm 0 and 2..7 and returns each register's
+  // user view; anything else stays SIGILL. The values describe the translated
+  // CPU, consistent with AT_HWCAP (kGuestHwcap): hidden fields carry the
+  // kernel's safe values and visible fields only what dynarmic executes.
+  static bool UserIdRegister(uint32_t crm, uint32_t op2, uint64_t* value) {
+    static_assert(kGuestHwcap == 0x8FB, "derive the ID registers from AT_HWCAP");
+    *value = 0;
+    if (crm == 0) {
+      switch (op2) {
+        // MIDR_EL1: there is no physical Arm core to report. 0 claims no
+        // implementer (0x00 is reserved for software use), as /proc/cpuinfo
+        // names none; REVIDR_EL1 is 0, as the kernel reports it.
+        case 0: case 6: return true;
+        case 5: *value = 0x80000000ull; return true;  // MPIDR_EL1: SYS_MPIDR_SAFE_VAL
+        default: return false;
+      }
+    }
+    if (crm == 1 || crm > 7) return false;
+    if (crm == 4 && op2 == 0) *value = 0x11;  // ID_AA64PFR0: EL0, EL1 AArch64; FP, AdvSIMD
+    if (crm == 5 && op2 == 0) *value = 0x6;   // ID_AA64DFR0: DebugVer safe value (ARMv8)
+    // ID_AA64ISAR0: AES with PMULL (2), SHA1 (1), SHA2 (1), CRC32 (1); no LSE.
+    if (crm == 6 && op2 == 0) *value = 0x11120;
+    // ID_AA64MMFR0: TGran4 and TGran64 hidden at their safe value (not implemented).
+    if (crm == 7 && op2 == 0) *value = 0xff000000ull;
+    // Every other register (the AArch32 ID registers of CRm 2..3 included) has
+    // no visible field the guest is offered: the kernel's user view is 0.
+    return true;
+  }
+
+  bool EmulateUserMrs(uint64_t pc, uint32_t insn, A64::Jit* jit) {
+    if ((insn & 0xfffff000u) != 0xd5380000u) return false;
+    uint64_t value = 0;
+    if (!UserIdRegister((insn >> 8) & 0xfu, (insn >> 5) & 0x7u, &value)) return false;
+    const uint32_t rt = insn & 0x1fu;
+    if (rt != 31) jit->SetRegister(rt, value);
+    // dynarmic's Interpret terminal continues dispatch at the PC set here.
+    jit->SetPC(pc + 4);
+    return true;
+  }
+
   void InterpreterFallback(uint64_t pc, size_t) override {
     uint32_t insn = 0;
-    if (InGuestCode(pc)) std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+    if (InGuestCode(pc)) {
+      std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
+      if (EmulateUserMrs(pc, insn, CurrentJit())) return;
+    }
     char detail[112];
     std::snprintf(detail, sizeof(detail),
                   "instruction 0x%08x at 0x%llx is undefined or not supported by the translator",
@@ -3196,7 +3260,10 @@ void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_
   if (!PageRange(to, to_size, &to_first, &to_end)) return;
   // A mapping keeps its protection when it moves: executable there,
   // executable here (one mapping, so its first page speaks for all of it).
-  const bool source_code = has_from && InGuestCode(from_first);
+  // An old size of 0 duplicates a shared mapping: nothing of the source
+  // changes, and its first page still says what the copy is.
+  const bool source_code =
+      from != nullptr && InGuestCode(reinterpret_cast<uintptr_t>(from) & ~uintptr_t{0xFFF});
   bool clean_source = false;
   {
     std::lock_guard<std::mutex> lock(g_clean_exec_mutex);
