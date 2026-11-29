@@ -289,8 +289,11 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
                 queries.cursors.add(this);
                 if (queries.key == null) watchDirectoryLocked(parent.toPath(), queries);
             }
+            // The action must not capture this cursor (an inner-class call would, through
+            // its outer reference), or the cursor could never become unreachable.
             String directory = parentId;
-            cleanup = CursorCleaner.CLEANER.register(this, () -> retireUnusedDirectory(directory));
+            DocumentsStorageProvider provider = DocumentsStorageProvider.this;
+            cleanup = CursorCleaner.CLEANER.register(this, () -> provider.retireUnusedDirectory(directory));
         }
 
         @Override public void close() {
