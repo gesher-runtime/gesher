@@ -213,6 +213,7 @@ struct FramingDialogState {
 
   bool ended = false;
   bool confirmed = false;
+  bool init_failed = false;
 };
 
 RECT ComputeFrameViewport(int cw, int ch, const FramingDialogState* state) {
@@ -294,7 +295,13 @@ void PaintPreview(HWND hwnd, FramingDialogState* state) {
   }
 
   HDC memdc = CreateCompatibleDC(hdc);
-  HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
+  HBITMAP bmp = memdc ? CreateCompatibleBitmap(hdc, cw, ch) : nullptr;
+  if (!memdc || !bmp) {
+    if (bmp) DeleteObject(bmp);
+    if (memdc) DeleteDC(memdc);
+    EndPaint(hwnd, &ps);
+    return;
+  }
   HGDIOBJ old_bmp = SelectObject(memdc, bmp);
 
   // Subtle dark surround outside the camera frame's exact aspect ratio.
@@ -504,12 +511,17 @@ INT_PTR CALLBACK FramingDialogProc(HWND dialog, UINT msg, WPARAM wparam, LPARAM 
     state = reinterpret_cast<FramingDialogState*>(lparam);
     SetLastError(0);
     LONG_PTR prev = SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
-    if ((prev == 0 && GetLastError() != 0)
-        || (state->active && !state->active(state->context))) {
+    if (prev == 0 && GetLastError() != 0) {
+      state->init_failed = true;
+      FinishDialog(dialog, state, false);
+      return FALSE;
+    }
+    if (state->active && !state->active(state->context)) {
       FinishDialog(dialog, state, false);
       return FALSE;
     }
     if (!CreateDialogControls(dialog, state)) {
+      state->init_failed = true;
       FinishDialog(dialog, state, false);
       return FALSE;
     }
@@ -517,10 +529,15 @@ INT_PTR CALLBACK FramingDialogProc(HWND dialog, UINT msg, WPARAM wparam, LPARAM 
     GesherHostSetIcons(dialog, &state->icons);
     SendMessageW(dialog, DM_SETDEFID, IDOK, 0);
     if (SetTimer(dialog, kTimerActive, 250, nullptr) == 0) {
+      state->init_failed = true;
       FinishDialog(dialog, state, false);
       return FALSE;
     }
     SetFocus(GetDlgItem(dialog, IDOK));
+    if (!SetForegroundWindow(dialog)) {
+      FLASHWINFO fwi{sizeof(fwi), dialog, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+      FlashWindowEx(&fwi);
+    }
     return FALSE;
   }
   if (!state) return FALSE;
@@ -629,7 +646,6 @@ CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16s
     return result;  // available = false -> let Android decode with default framing
   }
 
-  result.available = true;
   union {
     DWORD alignment;
     WORD words[160];
@@ -647,14 +663,18 @@ CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16s
   const wchar_t font[] = L"Segoe UI";
   if (static_cast<size_t>(at - buffer.words) + title_chars + 1 + sizeof(font) / sizeof(font[0])
       > sizeof(buffer.words) / sizeof(buffer.words[0])) {
-    return result;
+    return result;  // available = false
   }
   for (size_t i = 0; i < title_chars; ++i) *at++ = static_cast<WORD>(caption[i]);
   *at++ = 9;
   for (size_t i = 0; i < sizeof(font) / sizeof(font[0]); ++i) *at++ = static_cast<WORD>(font[i]);
 
-  DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dlg, nullptr, FramingDialogProc,
-      reinterpret_cast<LPARAM>(&state));
+  INT_PTR dlg_rc = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dlg, nullptr,
+      FramingDialogProc, reinterpret_cast<LPARAM>(&state));
+  if (dlg_rc == -1 || state.init_failed) {
+    return result;  // available = false -> caller keeps default framing
+  }
+  result.available = true;
   if (state.confirmed) {
     result.confirmed = true;
     result.scale = static_cast<float>(state.zoom_pct) / 100.0f;

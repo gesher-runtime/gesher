@@ -367,12 +367,12 @@ public final class CameraSourceService extends Binder {
                 }
                 if (kind != CameraImageSource.Selection.IMAGE) return CameraImageSource.Selection.NONE;
                 ParcelFileDescriptor image = ParcelFileDescriptor.CREATOR.createFromParcel(reply);
-                float scale = reply.readFloat();
-                float offsetX = reply.readFloat();
-                float offsetY = reply.readFloat();
-                long size = image.getStatSize();
-                // The stream owns the descriptor and closes it once.
+                // The stream owns the descriptor and closes it even if reading framing fails.
                 try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(image)) {
+                    float scale = reply.readFloat();
+                    float offsetX = reply.readFloat();
+                    float offsetY = reply.readFloat();
+                    long size = image.getStatSize();
                     return new CameraImageSource.Selection(CameraImageSource.Selection.IMAGE,
                             read(in, size),
                             CameraImageSource.Framing.of(scale, offsetX, offsetY));
