@@ -1021,47 +1021,6 @@ struct A64FpsimdContext {
 };
 static_assert(sizeof(A64FpsimdContext) == 528);
 
-// The guest stacks of every Env (their reservation bases), for a fault on
-// another thread's stack (Env::CommitOtherStackOnFault). Lock-free: the
-// vectored exception handler reads it. A process with more Envs than slots
-// leaves the rest out (their stacks are then grown by their own thread only).
-constexpr size_t kGuestStackSlots = 1024;
-std::atomic<uintptr_t> g_guest_stacks[kGuestStackSlots];
-
-void PublishGuestStack(uintptr_t base) {
-  for (std::atomic<uintptr_t>& slot : g_guest_stacks) {
-    uintptr_t expected = 0;
-    if (slot.compare_exchange_strong(expected, base, std::memory_order_acq_rel)) return;
-  }
-}
-
-void UnpublishGuestStack(uintptr_t base) {
-  for (std::atomic<uintptr_t>& slot : g_guest_stacks) {
-    uintptr_t expected = base;
-    if (slot.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
-  }
-}
-
-// Commits the reserved pages of [low, high) read-write, run by run; pages
-// already committed keep their protection. `*fault_committed` is set when
-// `addr`'s page was among those committed.
-bool CommitReservedStack(uintptr_t low, uintptr_t high, uintptr_t addr, bool* fault_committed) {
-  for (uintptr_t p = low; p < high;) {
-    MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) == 0) return false;
-    const uintptr_t end =
-        std::min(high, reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
-    if (mbi.State == MEM_RESERVE) {
-      if (VirtualAlloc(reinterpret_cast<void*>(p), end - p, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
-        return false;
-      }
-      if (fault_committed != nullptr && addr >= p && addr < end) *fault_committed = true;
-    }
-    p = end;
-  }
-  return true;
-}
-
 class Env final : public A64::UserCallbacks {
  public:
   Env() {
@@ -1193,6 +1152,48 @@ class Env final : public A64::UserCallbacks {
   // middle of guest code (a Jit still marked running).
   bool Reusable() const { return depth_ == 0; }
 
+  // The guest stacks of every Env (their reservation bases), for a fault on
+  // another thread's stack (CommitOtherStackOnFault). Lock-free: the
+  // vectored exception handler reads it. A process with more Envs than slots
+  // leaves the rest out (their stacks are then grown by their own thread only).
+  static constexpr size_t kGuestStackSlots = 1024;
+  static inline std::atomic<uintptr_t> guest_stacks_[kGuestStackSlots];
+
+  static void PublishGuestStack(uintptr_t base) {
+    for (std::atomic<uintptr_t>& slot : guest_stacks_) {
+      uintptr_t expected = 0;
+      if (slot.compare_exchange_strong(expected, base, std::memory_order_acq_rel)) return;
+    }
+  }
+
+  static void UnpublishGuestStack(uintptr_t base) {
+    for (std::atomic<uintptr_t>& slot : guest_stacks_) {
+      uintptr_t expected = base;
+      if (slot.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
+    }
+  }
+
+  // Commits the reserved pages of [low, high) read-write, run by run; pages
+  // already committed keep their protection. `*fault_committed` is set when
+  // `addr`'s page was among those committed.
+  static bool CommitReservedStack(uintptr_t low, uintptr_t high, uintptr_t addr,
+                                  bool* fault_committed) {
+    for (uintptr_t p = low; p < high;) {
+      MEMORY_BASIC_INFORMATION mbi;
+      if (VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) == 0) return false;
+      const uintptr_t end =
+          std::min(high, reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+      if (mbi.State == MEM_RESERVE) {
+        if (VirtualAlloc(reinterpret_cast<void*>(p), end - p, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+          return false;
+        }
+        if (fault_committed != nullptr && addr >= p && addr < end) *fault_committed = true;
+      }
+      p = end;
+    }
+    return true;
+  }
+
   // Nested Jits (re-entrant guest->host->guest callbacks) are dropped when
   // the Env is pooled: a parked Env keeps only its primary Jit's code cache.
   void DropNestedJits() {
@@ -1244,7 +1245,7 @@ class Env final : public A64::UserCallbacks {
   // stack (a buffer one thread made with `sub sp` and handed to another
   // before touching it): commits that stack's reserved run from `addr` up.
   static bool CommitOtherStackOnFault(uintptr_t addr) {
-    for (const std::atomic<uintptr_t>& slot : g_guest_stacks) {
+    for (const std::atomic<uintptr_t>& slot : guest_stacks_) {
       const uintptr_t base = slot.load(std::memory_order_acquire);
       if (base == 0 || addr < base + kGuardSize || addr >= base + kStackSize) continue;
       MEMORY_BASIC_INFORMATION mbi;
