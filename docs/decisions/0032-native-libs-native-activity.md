@@ -97,7 +97,7 @@ Option 2.
   sent to listeners when it changes) use the same source.
   Under Remote Desktop Windows reports the remote session's rate (measured: 32 Hz,
   vertical blanks about 31-35 ms apart): apps see that rate, not 60 Hz.
-  **Pending maintainer decision:** when Windows reports no rate at all, the period
+  **Maintainer decision (PR #673, listed in CONTRIBUTING.md):** when Windows reports no rate at all, the period
   is 16,666,667 ns (60 Hz), an application-visible fallback.
   Java's `Choreographer` keeps running without vsync (`debug.choreographer.vsync=false`
   with its frame delay): giving it the display's vsync needs a DisplayEventReceiver
