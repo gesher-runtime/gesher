@@ -35,6 +35,11 @@ final class Checks {
         field.setAccessible(true);
         return field.getBoolean(null);
     }
+    static java.io.File dataDirectory() throws Exception {
+        Field field=Class.forName("com.gesher.app.webview.GesherWebView").getDeclaredField("sDataDirectory");
+        field.setAccessible(true);
+        return (java.io.File)field.get(null);
+    }
     static void disabled(Operation action) throws Exception {
         try { action.run(); throw new AssertionError("Disabled WebView API succeeded"); }
         catch (IllegalStateException expected) {

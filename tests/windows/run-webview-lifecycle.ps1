@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string] $RuntimeDir,
     [Parameter(Mandatory)][string] $OutputRoot,
     [string] $Apk,
-    [ValidateSet('disable-before-use','disable-after-use','concurrent-use-disable','suffix-isolation','invalid-suffix')]
+    [ValidateSet('disable-before-use','disable-after-use','concurrent-use-disable','suffix-isolation','suffix-names')]
     [string] $OnlyCase,
     [switch] $ExpectBaselineFailure,
     [switch] $RequireBootImages
@@ -74,7 +74,7 @@ $cases=@(
     @{Name='disable-after-use';Classes=@('UsedActivity');Markers=@('disable-after-use')},
     @{Name='concurrent-use-disable';Classes=@('RaceActivity');Markers=@('concurrent-use-disable')},
     @{Name='suffix-isolation';Classes=@('SuffixAActivity','SuffixBActivity','DefaultActivity','AliasActivity');Markers=@('suffix-fixtureA','suffix-fixtureB','suffix-default','suffix-case-alias')},
-    @{Name='invalid-suffix';Classes=@('InvalidSuffixActivity');Markers=@('invalid-suffix')}
+    @{Name='suffix-names';Classes=@('SuffixNamesActivity');Markers=@('suffix-names')}
 )
 if($OnlyCase){$cases=@($cases|Where-Object{$_.Name -eq $OnlyCase})}
 if($ExpectBaselineFailure){$cases=@($cases|Where-Object{$_.Name -eq 'disable-before-use'})}
@@ -132,10 +132,19 @@ foreach($case in $cases){
             if($case.Name -eq 'suffix-isolation'){
                 $dirs=@(Get-ChildItem -LiteralPath (Join-Path $script:profile 'data') -Directory -Recurse -Filter 'app_webview*')
                 $expected=@{app_webview_fixtureA='fixtureA';app_webview_fixtureB='fixtureB';app_webview='default'}
-                if($dirs.Count -ne 3 -or @($dirs|ForEach-Object{$_.Parent.FullName}|Select-Object -Unique).Count -ne 1){throw 'Suffix profiles are not three siblings in the same real app data directory'}
+                # NTFS folds case: FIXTUREa gets its escaped profile instead of fixtureA's.
+                if(-not $all.Contains('viewlife: case-alias filesystem-case-sensitive=true')){$expected['app_webview_%%0046%0049%0058%0054%0055%0052%0045a']='FIXTUREa'}
+                if($dirs.Count -ne $expected.Count -or @($dirs|ForEach-Object{$_.Parent.FullName}|Select-Object -Unique).Count -ne 1){throw 'Suffix profiles are not three siblings in the same real app data directory'}
                 foreach($dir in $dirs){
                     if(-not $expected.ContainsKey($dir.Name) -or [IO.File]::ReadAllText((Join-Path $dir.FullName 'lifecycle-owner.txt'),[Text.Encoding]::UTF8) -ne $expected[$dir.Name]){throw 'Suffix marker isolation failed'}
                 }
+            }
+            if($case.Name -eq 'suffix-names'){
+                # The process name's ':' is stored as U+F03A (ADR 0083): a directory, not a data stream.
+                $process='com.gesher.webviewlifecycle:names'
+                $name='app_webview_'+$process.Replace(':',[string][char]0xF03A)
+                $dirs=@(Get-ChildItem -LiteralPath (Join-Path $script:profile 'data') -Directory -Recurse -Filter 'app_webview*')
+                if($dirs.Count -ne 1 -or $dirs[0].Name -ne $name -or [IO.File]::ReadAllText((Join-Path $dirs[0].FullName 'lifecycle-owner.txt'),[Text.Encoding]::UTF8) -ne $process){throw 'Process-name suffix directory is not the encoded Android name'}
             }
         }
         $results+=[pscustomobject]@{name=$case.Name;passed=$true;expectedBaselineFailure=[bool]$ExpectBaselineFailure;directory=$script:caseDir}

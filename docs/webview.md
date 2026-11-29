@@ -491,7 +491,21 @@ runtime, WebViews stay empty and gesher-app logs why; apps do not crash.
 
 The user data folder is the app's `app_webview` directory (as Android's
 WebView), under the package's data directory, so each app has its own
-cookies, cache and storage. Chromium's occlusion tracking is off
+cookies, cache and storage. A process that calls
+`WebView.setDataDirectorySuffix(suffix)` gets `app_webview_<suffix>`, and the
+suffix follows Android's rule: only a `/` is rejected (SmartThings passes its
+process name, `com.samsung.android.oneconnect:Core`). The directory keeps that
+name whenever Windows can hold it apart from other names: gesher-base stores
+`:` and the other reserved characters as private-use characters (ADR 0083), so
+the app lists the name it chose, and WebView2 gets the encoded Windows path. A
+suffix Windows cannot hold that way (a `\`, a NUL, a trailing dot or space, a
+character in U+F000-U+F0FF, an unpaired surrogate, a leading `%`, a name over
+255 UTF-16 units) or one that differs from an existing profile's only in case
+(NTFS folds case) gets an escaped name: `app_webview_%` and the suffix with each
+character other than `a-z`, `0-9`, `-`, `_` and a non-final `.` as `%XXXX`
+(`app_webview_%#<SHA-256>` when that is too long). Distinct suffixes never share
+a directory (`WebViewDataDirectory.java`, tested by
+`tests/webview-data-directory`). Chromium's occlusion tracking is off
 (`--disable-features=CalculateNativeWinOcclusion`), so a WebView keeps
 drawing in a window that is covered or off the desktop;
 `$GESHER_WEBVIEW_ARGS` adds browser arguments.
