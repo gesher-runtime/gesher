@@ -3801,10 +3801,8 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
 
     /** How many activities an App Links start could go to after approval (docs/app-links.md). */
     private int appLinkChoices(Intent intent, String resolvedType) {
-        synchronized (mPm) {
-            return mPm.queryIntentActivities(intent, resolvedType, PackageManager.MATCH_DEFAULT_ONLY, 0)
-                    .getList().size();
-        }
+        return mPm.queryIntentActivities(intent, resolvedType, PackageManager.MATCH_DEFAULT_ONLY, 0)
+                .getList().size();
     }
 
     private ActivityInfo resolve(Intent intent, String resolvedType, boolean defaultOnly) {

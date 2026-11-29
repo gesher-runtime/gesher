@@ -492,8 +492,16 @@ public final class DomainVerifications {
             answered = true;
         } finally {
             if (!answered) {
-                // An Error: release the domain so the package is not stuck in flight.
-                synchronized (this) { record.inFlight.remove(domain); }
+                // An Error: release the domain, count it as this round's attempt and let
+                // the round end normally, so the package retries instead of stalling.
+                synchronized (this) {
+                    record.inFlight.remove(domain);
+                    if (mRecords.get(packageName) == record && record.generation == generation) {
+                        record.attempted.add(domain);
+                        if (record.next() == null && record.inFlight.isEmpty()) finishRound(record);
+                        else if (queued) ready(packageName);
+                    }
+                }
             }
         }
         if (!known(state)) state = STATE_UNREACHABLE;
@@ -740,6 +748,41 @@ public final class DomainVerifications {
         return true;
     }
 
+    /**
+     * A stored name in printable ASCII, reversibly: every byte of its UTF-8 form outside
+     * '!'..'~', and '%' itself, is written as %XX. Declared domains may be Unicode
+     * (an internationalized name as written in the manifest).
+     */
+    static String encode(String value) {
+        StringBuilder out = new StringBuilder(value.length());
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xff;
+            if (c > ' ' && c <= '~' && c != '%') out.append((char) c);
+            else out.append('%').append(Character.forDigit(c >> 4, 16)).append(Character.forDigit(c & 15, 16));
+        }
+        return out.toString();
+    }
+
+    static String decode(String value) throws IOException {
+        if (!token(value)) throw new IOException("not a stored name");
+        ByteArrayOutputStream out = new ByteArrayOutputStream(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c != '%') { out.write(c); continue; }
+            if (i + 2 >= value.length()) throw new IOException("truncated escape");
+            int high = Character.digit(value.charAt(i + 1), 16), low = Character.digit(value.charAt(i + 2), 16);
+            if (high < 0 || low < 0) throw new IOException("bad escape");
+            out.write(high << 4 | low);
+            i += 2;
+        }
+        java.nio.charset.CharsetDecoder strict = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+        String decoded = strict.decode(java.nio.ByteBuffer.wrap(out.toByteArray())).toString();
+        if (decoded.isEmpty()) throw new IOException("empty name");
+        return decoded;
+    }
+
     private static Map<String, Record> read(File file) throws IOException {
         byte[] bytes;
         try (InputStream in = new FileInputStream(file)) {
@@ -756,15 +799,48 @@ public final class DomainVerifications {
         if (lines.length < 2 || !lines[0].equals(MAGIC) || !lines[lines.length - 1].isEmpty()) {
             throw new IOException("not a domain verification file");
         }
+        // A malformed record is dropped on its own (that package verifies again); the
+        // other packages keep their verification and the user's choices.
         Map<String, Record> result = new TreeMap<>();
+        Set<String> dropped = new TreeSet<>();
         Record current = null;
+        boolean skipping = false;
         for (int i = 1; i < lines.length - 1; i++) {
             String[] fields = lines[i].split(" ", -1);
+            boolean header = fields[0].equals("package");
+            if (!header && skipping) continue;
+            try {
+                if (header) {
+                    current = null;
+                    skipping = false;
+                }
+                parseLine(fields, i, result, current);
+                if (header) current = result.get(decode(fields[1]));
+            } catch (IOException | RuntimeException bad) {
+                System.err.println("gesher app-links: dropping an unreadable record (line " + (i + 1) + "): " + bad);
+                if (current != null) {
+                    result.remove(current.packageName);
+                    dropped.add(current.packageName);
+                } else if (header && fields.length > 1) {
+                    try { dropped.add(decode(fields[1])); } catch (IOException ignored) { }
+                }
+                current = null;
+                skipping = true;
+            }
+        }
+        // A package with a duplicated or unreadable record keeps none of them.
+        for (String name : dropped) result.remove(name);
+        return result;
+    }
+
+    private static void parseLine(String[] fields, int i, Map<String, Record> result, Record current)
+            throws IOException {
+        {
             for (String field : fields) if (!token(field)) throw new IOException("line " + (i + 1));
             switch (fields[0]) {
                 case "package" -> {
                     if (fields.length != 6) throw new IOException("line " + (i + 1));
-                    current = new Record(fields[1], UUID.fromString(fields[2]));
+                    current = new Record(decode(fields[1]), UUID.fromString(fields[2]));
                     current.version = Long.parseLong(fields[3]);
                     current.linkHandlingAllowed = switch (fields[4]) {
                         case "1" -> true;
@@ -773,7 +849,11 @@ public final class DomainVerifications {
                     };
                     current.signers = fields[5].equals("-") ? List.of()
                             : List.copyOf(new TreeSet<>(List.of(fields[5].split(","))));
-                    if (result.put(current.packageName, current) != null) throw new IOException("duplicate");
+                    if (result.containsKey(current.packageName)) {
+                        Record first = result.remove(current.packageName);
+                        throw new IOException("duplicate record for " + first.packageName);
+                    }
+                    result.put(current.packageName, current);
                 }
                 case "verified" -> {
                     if (current == null || fields.length != 3) throw new IOException("line " + (i + 1));
@@ -782,16 +862,15 @@ public final class DomainVerifications {
                             && state < STATE_FIRST_VERIFIER_DEFINED) {
                         throw new IOException("line " + (i + 1));
                     }
-                    current.states.put(fields[1], state);
+                    current.states.put(decode(fields[1]), state);
                 }
                 case "selected" -> {
                     if (current == null || fields.length != 2) throw new IOException("line " + (i + 1));
-                    current.selected.add(fields[1]);
+                    current.selected.add(decode(fields[1]));
                 }
                 default -> throw new IOException("line " + (i + 1));
             }
         }
-        return result;
     }
 
     private void persist() {
@@ -799,14 +878,14 @@ public final class DomainVerifications {
         StringBuilder out = new StringBuilder(MAGIC).append('\n');
         for (Record record : mRecords.values()) {
             if (!record.persistent()) continue;
-            out.append("package ").append(record.packageName).append(' ').append(record.id)
+            out.append("package ").append(encode(record.packageName)).append(' ').append(record.id)
                     .append(' ').append(record.version).append(' ')
                     .append(record.linkHandlingAllowed ? '1' : '0').append(' ')
                     .append(record.signers.isEmpty() ? "-" : String.join(",", record.signers)).append('\n');
             for (Map.Entry<String, Integer> entry : record.states.entrySet()) {
-                out.append("verified ").append(entry.getKey()).append(' ').append(entry.getValue()).append('\n');
+                out.append("verified ").append(encode(entry.getKey())).append(' ').append(entry.getValue()).append('\n');
             }
-            for (String domain : record.selected) out.append("selected ").append(domain).append('\n');
+            for (String domain : record.selected) out.append("selected ").append(encode(domain)).append('\n');
         }
         File directory = mFile.getAbsoluteFile().getParentFile();
         File temporary = new File(directory, mFile.getName() + ".tmp");

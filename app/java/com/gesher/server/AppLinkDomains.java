@@ -182,10 +182,9 @@ public final class AppLinkDomains {
         List<ResolveInfo> approved = new ArrayList<>();
         int highest = DomainVerifications.APPROVAL_NONE;
         for (ResolveInfo candidate : candidates) {
-            if (candidate.handleAllWebDataURI) {
-                browsers.add(candidate);
-                continue;
-            }
+            // Every candidate's package is checked for approval, browsers included (AOSP's
+            // filterToApprovedApp); browsers are also kept for the fallback below.
+            if (candidate.handleAllWebDataURI) browsers.add(candidate);
             String packageName = candidate.activityInfo != null ? candidate.activityInfo.packageName : null;
             int level = verifications == null ? DomainVerifications.APPROVAL_NONE
                     : verifications.approval(packageName, host);
@@ -204,9 +203,7 @@ public final class AppLinkDomains {
         for (ResolveInfo browser : browsers) {
             int priority = effectivePriority(browser);
             maxPriority = Math.max(maxPriority, priority);
-            if (browser.activityInfo != null
-                    && BrowserPackageSupport.isBrowserPackage(browser.activityInfo.packageName)
-                    && (preferred == null || effectivePriority(preferred) < priority)) {
+            if (isHostBrowser(browser) && (preferred == null || effectivePriority(preferred) < priority)) {
                 preferred = browser;
             }
         }
@@ -225,10 +222,18 @@ public final class AppLinkDomains {
      * unprivileged apps at 0), so declaring android:priority cannot capture links.
      */
     static int effectivePriority(ResolveInfo match) {
-        if (match.activityInfo != null && BrowserPackageSupport.isBrowserPackage(match.activityInfo.packageName)) {
-            return match.priority;
-        }
-        return Math.min(match.priority, 0);
+        return isHostBrowser(match) ? match.priority : Math.min(match.priority, 0);
+    }
+
+    /**
+     * The PC's own browser entry, not an installed APK that took its package name: the
+     * entry belongs to the system server's own UID, as BrowserPackageSupport creates it.
+     */
+    static boolean isHostBrowser(ResolveInfo match) {
+        return match.activityInfo != null
+                && BrowserPackageSupport.isBrowserPackage(match.activityInfo.packageName)
+                && match.activityInfo.applicationInfo != null
+                && match.activityInfo.applicationInfo.uid == android.os.Process.myUid();
     }
 
     /** Whether a start of {@code intent} is an App Links resolution (implicit, web, default). */

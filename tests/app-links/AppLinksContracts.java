@@ -714,6 +714,47 @@ public final class AppLinksContracts {
         equal(DomainVerifications.ERROR_DOMAIN_SET_ID_INVALID, dv.setStatus(UUID.randomUUID(), Set.of("unsigned.example"), 1),
                 "unknown status ID");
 
+        // An internationalized declared domain is stored reversibly in ASCII and survives
+        // a restart, and neither it nor any other package's state is lost.
+        File idnFile = new File(work, "idn/system/domain-verification");
+        FakePackages idnPackages = new FakePackages();
+        String idn = "b\u00fccher.example";
+        idnPackages.install("com.example.idn", 1, Set.of(idn), Set.of(idn), A);
+        idnPackages.install("com.example.choice", 1, Set.of("choice.example"), Set.of(), B);
+        Script idnScript = new Script();
+        idnScript.results.put(idn, DomainVerifications.STATE_SUCCESS);
+        Tasks idnTasks = new Tasks();
+        DomainVerifications idnState = new DomainVerifications(idnPackages, idnScript, idnFile, idnTasks);
+        idnState.start();
+        idnTasks.runAll();
+        equal(DomainVerifications.APPROVAL_VERIFIED, idnState.approval("com.example.idn", idn), "IDN domain verified");
+        check(idnState.setLinkHandlingAllowed("com.example.choice", false), "link handling off for another package");
+        String stored = Files.readString(idnFile.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+        check(stored.chars().allMatch(c -> c == '\n' || (c >= ' ' && c <= '~')), "the state file is printable ASCII: " + stored);
+        check(stored.contains("verified b%c3%bccher.example 1"), "the IDN domain is stored percent-encoded: " + stored);
+        DomainVerifications idnRestarted = new DomainVerifications(idnPackages, idnScript, idnFile, new Tasks());
+        idnRestarted.start();
+        equal(DomainVerifications.APPROVAL_VERIFIED, idnRestarted.approval("com.example.idn", idn),
+                "an IDN domain's verification survives a restart");
+        check(!idnRestarted.snapshot("com.example.choice").linkHandlingAllowed(),
+                "another package's choice survives a restart next to an IDN domain");
+
+        // A malformed record drops only itself.
+        String good = stored;
+        Files.writeString(idnFile.toPath(), good + "package com.example.broken not-a-uuid 1 1 -\nverified broken.example 1\n"
+                + "package com.example.escape " + java.util.UUID.randomUUID() + " 1 1 -\nverified bad%zz.example 1\n");
+        DomainVerifications partial = new DomainVerifications(idnPackages, idnScript, idnFile, new Tasks());
+        partial.start();
+        equal(DomainVerifications.APPROVAL_VERIFIED, partial.approval("com.example.idn", idn),
+                "a malformed record elsewhere keeps this package's verification");
+        check(!partial.snapshot("com.example.choice").linkHandlingAllowed(),
+                "a malformed record elsewhere keeps the user's choice");
+        Files.writeString(idnFile.toPath(), good + good.substring(good.indexOf('\n') + 1));
+        DomainVerifications duplicated = new DomainVerifications(idnPackages, idnScript, idnFile, new Tasks());
+        duplicated.start();
+        equal(DomainVerifications.APPROVAL_NONE, duplicated.approval("com.example.idn", idn),
+                "a duplicated record keeps neither copy");
+
         // Corrupt or foreign state grants nothing and is replaced on the next write.
         Files.writeString(file.toPath(), "gesher-domain-verification 1\npackage " + PKG + " not-a-uuid 1 1 -\n");
         DomainVerifications corrupt = new DomainVerifications(packages, script, file, new Tasks());

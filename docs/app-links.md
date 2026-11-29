@@ -133,7 +133,10 @@ links of unverified domains open in the default browser.
 - Uninstalling removes the package's state, durably, unless the state already
   belongs to a newer installation of the same package.
 - State is kept in the device's `data/system/domain-verification` (written
-  atomically); unreadable state is ignored and grants nothing.
+  atomically, in printable ASCII: internationalized domains as declared are
+  stored percent-encoded). An unreadable record is ignored and grants nothing;
+  it costs only that package its state, never the other packages' verification
+  or the user's choices.
 
 ## Not implemented yet
 

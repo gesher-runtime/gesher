@@ -153,6 +153,9 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
                     && !(first == 100 && (second & 0xc0) == 64)   // 100.64/10 shared (CGNAT)
                     && !(first == 192 && second == 0 && (b[2] & 0xff) == 0) // 192.0.0/24
                     && !(first == 198 && (second & 0xfe) == 18)   // 198.18/15 benchmarking
+                    && !(first == 192 && second == 0 && (b[2] & 0xff) == 2)     // 192.0.2/24 TEST-NET-1
+                    && !(first == 198 && second == 51 && (b[2] & 0xff) == 100)  // 198.51.100/24 TEST-NET-2
+                    && !(first == 203 && second == 0 && (b[2] & 0xff) == 113)   // 203.0.113/24 TEST-NET-3
                     && first < 240;                               // 240/4 reserved, broadcast
         }
         if (address instanceof Inet6Address) {
@@ -166,6 +169,12 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
             boolean leadingZero = true;
             for (int i = 0; i < 12; i++) leadingZero &= b[i] == 0;
             if (leadingZero) return embedded(b, 12);                 // ::a.b.c.d (IPv4-compatible)
+            boolean translated = (b[8] & 0xff) == 0xff && (b[9] & 0xff) == 0xff && b[10] == 0 && b[11] == 0;
+            for (int i = 0; i < 8; i++) translated &= b[i] == 0;
+            if (translated) return embedded(b, 12);                  // ::ffff:0:a.b.c.d (SIIT)
+            boolean discard = (first == 0x01) && b[1] == 0;
+            for (int i = 2; i < 8; i++) discard &= b[i] == 0;
+            if (discard) return false;                               // 100::/64 discard-only
             if (first == 0x00 && (b[1] & 0xff) == 0x64 && (b[2] & 0xff) == 0xff && (b[3] & 0xff) == 0x9b) {
                 if ((b[4] | b[5]) == 0 && (b[6] & 0xff) == 0x00 && (b[7] & 0xff) == 0x01) return false; // 64:ff9b:1::/48 local use
                 boolean wellKnown = true;
@@ -309,9 +318,12 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
         }
     }
 
-    /** The addresses of the HTTP proxies the platform selects for {@code uri}. */
-    private static Set<InetAddress> proxies(URI uri) {
-        Set<InetAddress> result = new HashSet<>();
+    /**
+     * The endpoints (address and port) of the HTTP proxies the platform selects for
+     * {@code uri}; a proxy named by host is resolved within the request's deadline.
+     */
+    private Set<InetSocketAddress> proxies(URI uri, long deadline) {
+        Set<InetSocketAddress> result = new HashSet<>();
         try {
             ProxySelector selector = ProxySelector.getDefault();
             if (selector == null) return result;
@@ -319,12 +331,22 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
                 if (proxy.type() == Proxy.Type.DIRECT || !(proxy.address() instanceof InetSocketAddress)) continue;
                 InetSocketAddress address = (InetSocketAddress) proxy.address();
                 if (address.getAddress() != null) {
-                    result.add(address.getAddress());
+                    result.add(new InetSocketAddress(address.getAddress(), address.getPort()));
                 } else {
-                    for (InetAddress resolved : InetAddress.getAllByName(address.getHostString())) result.add(resolved);
+                    String name = address.getHostString();
+                    Future<InetAddress[]> lookup = resolvers().submit(() -> InetAddress.getAllByName(name));
+                    try {
+                        for (InetAddress resolved : lookup.get(remaining(deadline), TimeUnit.MILLISECONDS)) {
+                            result.add(new InetSocketAddress(resolved, address.getPort()));
+                        }
+                    } catch (TimeoutException | ExecutionException unresolved) {
+                        lookup.cancel(true);
+                    }
                 }
             }
-        } catch (IOException | RuntimeException unknown) {
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException unknown) {
             // Without a known proxy, only a public direct address is accepted.
         }
         return result;
@@ -338,17 +360,24 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
     private static final class Guard extends SSLSocketFactory {
         private final SSLSocketFactory mDelegate;
         private final AddressPolicy mPolicy;
-        private final Set<InetAddress> mProxies;
+        private final Set<InetSocketAddress> mProxies;
 
-        Guard(SSLSocketFactory delegate, AddressPolicy policy, Set<InetAddress> proxies) {
+        Guard(SSLSocketFactory delegate, AddressPolicy policy, Set<InetSocketAddress> proxies) {
             mDelegate = delegate;
             mPolicy = policy;
             mProxies = proxies;
         }
 
+        // A non-public peer is accepted only as a configured proxy, at its own port.
+        private boolean allowed(Socket socket) {
+            InetAddress address = socket.getInetAddress();
+            return address != null && (mPolicy.allowed(address)
+                    || mProxies.contains(new InetSocketAddress(address, socket.getPort())));
+        }
+
         private Socket check(Socket socket) throws IOException {
             InetAddress address = socket.getInetAddress();
-            if (address == null || !(mPolicy.allowed(address) || mProxies.contains(address))) {
+            if (!allowed(socket)) {
                 socket.close();
                 throw new NonPublic("connected to " + address);
             }
@@ -370,7 +399,7 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
         @Override public Socket createSocket(Socket socket, String host, int port, boolean autoClose)
                 throws IOException {
             InetAddress address = socket.getInetAddress();
-            if (address == null || !(mPolicy.allowed(address) || mProxies.contains(address))) {
+            if (!allowed(socket)) {
                 if (autoClose) socket.close();
                 throw new NonPublic("connected to " + address);
             }
@@ -414,7 +443,7 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
         // never sent to it (docs/app-links.md).
         boolean anyAllowed = false;
         for (InetAddress address : resolve(host, deadline)) anyAllowed |= mPolicy.allowed(address);
-        Set<InetAddress> proxies = proxies(uri);
+        Set<InetSocketAddress> proxies = proxies(uri, deadline);
         if (!anyAllowed) throw new NonPublic(host + " has no public address");
         // The host is a validated name, so the URL can only be this host's well-known file.
         HttpURLConnection connection;
