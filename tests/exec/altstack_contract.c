@@ -40,14 +40,15 @@ static sigset_t one(int sig) {
   return set;
 }
 
-// Leaving a handler by a jump, as siglongjmp does. mingw's longjmp unwinds
-// with SEH, which cannot walk frames on a stack outside the thread's own; the
-// compiler's register-only jump plus the saved mask is what siglongjmp is.
+// Leaving a handler by a jump, as siglongjmp does. mingw's setjmp records a
+// frame for longjmp to unwind with SEH, which cannot walk frames on a stack
+// outside the thread's own; with no frame recorded, the CRT's longjmp only
+// restores registers. That plus the saved mask is what siglongjmp is.
 #if defined(_WIN32)
-typedef struct { void* regs[5]; sigset_t mask; } Jump;
+typedef struct { jmp_buf env; sigset_t mask; } Jump;
 #define JUMP_SAVE(j) (pthread_sigmask(SIG_BLOCK, NULL, &(j)->mask), 0)
-#define JUMP_SET(j) __builtin_setjmp((j)->regs)
-#define JUMP_TO(j) (pthread_sigmask(SIG_SETMASK, &(j)->mask, NULL), __builtin_longjmp((j)->regs, 1))
+#define JUMP_SET(j) _setjmp((j)->env, NULL)
+#define JUMP_TO(j) (pthread_sigmask(SIG_SETMASK, &(j)->mask, NULL), longjmp((j)->env, 1))
 #else
 typedef struct { sigjmp_buf env; } Jump;
 #define JUMP_SAVE(j) 0
@@ -161,7 +162,7 @@ static void install(int sig, void (*handler)(int), int flags, struct sigaction* 
 }
 
 
-static void contract(void) {
+__attribute__((noinline)) static void contract(void) {
   stack_t current, sentinel;
   memset(&current, 0x5a, sizeof(current));
   check(sigaltstack(NULL, &current) == 0 && (current.ss_flags & SS_DISABLE) != 0 &&
@@ -219,7 +220,7 @@ static void contract(void) {
   set_stack(NULL, 0, SS_DISABLE);
 }
 
-static void deliver_case(void) {
+__attribute__((noinline)) static void deliver_case(void) {
   struct sigaction saved;
   install(SIGUSR1, plain_handler, SA_ONSTACK, &saved);
   memset(&rec, 0, sizeof(rec));
@@ -248,7 +249,7 @@ static void deliver_case(void) {
   sigaction(SIGUSR1, &saved, NULL);
 }
 
-static void nested_case(void) {
+__attribute__((noinline)) static void nested_case(void) {
   struct sigaction saved1, saved2;
   install(SIGUSR1, nested_outer, SA_ONSTACK, &saved1);
   for (int inner_flags = SA_ONSTACK; inner_flags >= 0; inner_flags -= SA_ONSTACK) {
@@ -272,7 +273,7 @@ static void nested_case(void) {
   sigaction(SIGUSR1, &saved1, NULL);
 }
 
-static void longjmp_case(void) {
+__attribute__((noinline)) static void longjmp_case(void) {
   struct sigaction saved;
   install(SIGUSR1, plain_handler, SA_ONSTACK, &saved);
   memset(&rec, 0, sizeof(rec));
@@ -324,7 +325,7 @@ static void disarm_handler(int sig) {
   disarm_changed = sigaltstack(&ss, NULL) == 0;
 }
 
-static void autodisarm_case(void) {
+__attribute__((noinline)) static void autodisarm_case(void) {
   struct sigaction saved;
   install(SIGUSR1, disarm_handler, SA_ONSTACK, &saved);
   memset(&rec, 0, sizeof(rec));
@@ -388,7 +389,7 @@ static void* spin_thread(void* arg) {
   while (!atomic_load(&load_stop)) x = x * 6364136223846793005ull + 1;
   return NULL;
 }
-static void load_case(void) {
+__attribute__((noinline)) static void load_case(void) {
   struct sigaction saved1, saved2;
   install(SIGUSR1, load_outer, SA_ONSTACK, &saved1);
   install(SIGUSR2, load_inner, SA_ONSTACK, &saved2);
@@ -432,7 +433,7 @@ __attribute__((noinline)) static int recurse(volatile char* previous, int depth)
   if (depth > (1 << 28)) return frame[0];
   return recurse(frame, depth + 1) + frame[sizeof(frame) - 1];
 }
-static void* overflow_thread(void* arg) {
+__attribute__((noinline)) static void* overflow_thread(void* arg) {
   (void)arg;
   char* stack = malloc(kAltSize);
   memset(&rec, 0, sizeof(rec));
@@ -448,7 +449,7 @@ static void* overflow_thread(void* arg) {
   (void)landed;
   return (void*)(intptr_t)landed;
 }
-static void overflow_case(void) {
+__attribute__((noinline)) static void overflow_case(void) {
   struct sigaction action, saved;
   memset(&action, 0, sizeof(action));
   action.sa_sigaction = overflow_handler;
