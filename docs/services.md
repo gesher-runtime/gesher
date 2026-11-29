@@ -226,7 +226,7 @@ built in framework.yml).
 | `usb` | `UsbService` | (none: AOSP's UsbService with no host, device or port manager, as on an emulator; issue #303) |
 | `clipboard` | `ClipboardService` | CF_UNICODETEXT and CF_HTML, `AddClipboardFormatListener` |
 | `notification` | `NotificationManagerService`, `NotificationIcons`, `NotificationStore` | toasts of `Gesher.App.<package>` (WinRT `ToastNotificationManager`), `HKCU\Software\Classes\AppUserModelId\<id>` with `CustomActivator`; Gesher's toast activator (COM, `devsvc_activator.c`; the installer's LocalServer32 runs `gesher-app toast-activated`) |
-| `power` | `PowerManagerService` | `PowerCreateRequest`/`PowerSetRequest` (wake locks), battery saver, PBT_APMSUSPEND/RESUME (screen off/on) |
+| `power` | `PowerManagerService` | `PowerCreateRequest`/`PowerSetRequest` (wake locks), `GUID_POWER_SAVING_STATUS` (battery saver), PBT_APMSUSPEND/RESUME (screen off/on) |
 | `batteryproperties`, `batterystats`, sticky ACTION_BATTERY_CHANGED | `BatteryService`, `StickyBroadcasts` | `GetSystemPowerStatus` |
 | natives | `WindowsHost` | `compat/devsvc` (`devsvc_win32.cc`, `devsvc_toast.c`, `devsvc_natives.cc`), `cmake/aosp/devsvc.cmake`, a row in `android_runtime.cc` |
 | scheduled work keeps the device | `DeviceWork` | the idle check in `SystemServer` |
@@ -271,6 +271,8 @@ Behaviour, in short (details in the classes' comments and ADR 0038):
   onNotificationRemoved, getActiveNotifications).
 - Wake locks: one power request of the system server naming the holders
   (`powercfg /requests`); released with the lock or its process.
+- Battery saver: a changed Windows saver state invalidates the Android power
+  cache and sends ACTION_POWER_SAVE_MODE_CHANGED to registered receivers.
 - Battery: present/level/plugged/status; a PC without a battery is on AC,
   full, battery not present.
 - Vibrator: `vibrator_manager` of a device without one: no ids,

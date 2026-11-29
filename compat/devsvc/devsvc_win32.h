@@ -22,6 +22,7 @@ enum Event : unsigned {
   kSuspending = 1u << 4,      // WM_POWERBROADCAST PBT_APMSUSPEND
   kSettingChanged = 1u << 5,  // WM_SETTINGCHANGE (time zone, regional settings...)
   kDisplayState = 1u << 7,   // GUID_SESSION_DISPLAY_STATUS (on/off/dimmed)
+  kBatterySaver = 1u << 8,   // GUID_POWER_SAVING_STATUS (on/off)
   kToastActivated = 1u << 6,  // a toast this process showed was clicked (see PopActivation)
 };
 

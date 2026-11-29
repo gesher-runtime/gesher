@@ -68,6 +68,9 @@ INIT_ONCE g_events_once = INIT_ONCE_STATIC_INIT;
 // session. A still image / idle keyboard with the display on is not device idle.
 constexpr GUID kSessionDisplayStatus = {
     0x2b84c20e, 0xad23, 0x4ddf, {0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5}};
+// GUID_POWER_SAVING_STATUS reports changes to SYSTEM_POWER_STATUS.SystemStatusFlag.
+constexpr GUID kPowerSavingStatus = {
+    0xe00958c0, 0xc213, 0x4ace, {0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5}};
 int g_session_display_state = -1;      // guarded by g_lock; unknown remains distinct
 uint64_t g_display_off_since = 0;      // GetTickCount64 (elapsed, including suspend)
 
@@ -103,6 +106,9 @@ LRESULT CALLBACK EventProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_session_display_state = observed; // Dimmed (2) remains interactive.
             ReleaseSRWLockExclusive(&g_lock);
             Post(kDisplayState);
+          } else if (setting != nullptr && setting->DataLength == sizeof(DWORD)
+                     && IsEqualGUID(setting->PowerSetting, kPowerSavingStatus)) {
+            Post(kBatterySaver);
           }
           break;
         }
@@ -138,10 +144,13 @@ DWORD WINAPI EventThread(void* ready) {
                               L"Gesher device services", WS_POPUP, 0, 0, 0, 0, nullptr,
                               nullptr, wc.hInstance, nullptr);
   HPOWERNOTIFY display_notification = nullptr;
+  HPOWERNOTIFY saver_notification = nullptr;
   if (hwnd != nullptr) {
     AddClipboardFormatListener(hwnd);
     display_notification = RegisterPowerSettingNotification(
         hwnd, &kSessionDisplayStatus, DEVICE_NOTIFY_WINDOW_HANDLE);
+    saver_notification = RegisterPowerSettingNotification(
+        hwnd, &kPowerSavingStatus, DEVICE_NOTIFY_WINDOW_HANDLE);
   }
   g_window = hwnd;
   SetEvent(static_cast<HANDLE>(ready));
@@ -152,6 +161,7 @@ DWORD WINAPI EventThread(void* ready) {
     DispatchMessageW(&msg);
   }
   if (display_notification != nullptr) UnregisterPowerSettingNotification(display_notification);
+  if (saver_notification != nullptr) UnregisterPowerSettingNotification(saver_notification);
   return 0;
 }
 

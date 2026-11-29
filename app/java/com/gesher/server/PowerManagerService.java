@@ -4,6 +4,7 @@
  */
 package com.gesher.server;
 
+import android.content.Intent;
 import android.os.IBinder;
 import android.os.Binder;
 import android.os.IPowerManager;
@@ -77,6 +78,8 @@ final class PowerManagerService extends IPowerManager.Default implements Windows
         return thread;
     });
     private volatile boolean mInteractive = true;
+    // Last valid observation, guarded by this.
+    private int mBatterySaverState = -1;
     private final ActivityManagerService mActivity;
 
     PowerManagerService() { this(null); }
@@ -84,8 +87,13 @@ final class PowerManagerService extends IPowerManager.Default implements Windows
     PowerManagerService(ActivityManagerService activity) {
         mActivity = activity;
         if (activity != null) activity.attachShortcutPower(this::isInteractive);
-        // Sleep and resume come from the system server's event window.
-        if (WindowsHost.inSystemServer()) WindowsHost.addListener(this);
+        if (WindowsHost.inSystemServer()) {
+            synchronized (this) {
+                // Subscribe before sampling so a change during startup cannot be missed.
+                WindowsHost.addListener(this);
+                mBatterySaverState = readBatterySaverState();
+            }
+        }
     }
 
     @Override
@@ -93,6 +101,13 @@ final class PowerManagerService extends IPowerManager.Default implements Windows
         // A resume after a suspend in the same batch: the device is awake again.
         if ((events & WindowsHost.EVENT_SUSPENDING) != 0) setInteractive(false);
         if ((events & WindowsHost.EVENT_RESUMED) != 0) setInteractive(true);
+        if ((events & (WindowsHost.EVENT_BATTERY_SAVER | WindowsHost.EVENT_POWER_STATUS
+                | WindowsHost.EVENT_RESUMED)) != 0) {
+            Intent changed = pollBatterySaverChange();
+            if (changed != null && mActivity != null) {
+                mActivity.sendBroadcastFor("android", changed, null);
+            }
+        }
     }
 
     private void setInteractive(boolean interactive) {
@@ -327,19 +342,36 @@ final class PowerManagerService extends IPowerManager.Default implements Windows
         return mInteractive;
     }
 
-    private static boolean batterySaver() {
-        int[] s = WindowsHost.powerStatus();
-        return s != null && s[3] == 1;
+    private static int readBatterySaverState() {
+        int[] status = WindowsHost.powerStatus();
+        if (status == null || status.length < 4) return -1;
+        return status[3] == 0 || status[3] == 1 ? status[3] : -1;
+    }
+
+    private Intent pollBatterySaverChange() {
+        int previous;
+        synchronized (this) {
+            int observed = readBatterySaverState();
+            previous = mBatterySaverState;
+            if (observed < 0 || observed == previous) return null;
+            mBatterySaverState = observed;
+        }
+        PowerManager.invalidatePowerSaveModeCaches();
+        // A first sample only establishes a baseline. Unknown readings never
+        // turn an existing observation into a false off/on transition.
+        if (previous < 0) return null;
+        return new Intent(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+                .addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY);
     }
 
     @Override
     public boolean isPowerSaveMode() {
-        return batterySaver();
+        return readBatterySaverState() == 1;
     }
 
     @Override
     public PowerSaveState getPowerSaveState(int serviceType) {
-        boolean on = batterySaver();
+        boolean on = isPowerSaveMode();
         return new PowerSaveState.Builder().setBatterySaverEnabled(on)
                 .setGlobalBatterySaverEnabled(on).setBrightnessFactor(1f).build();
     }

@@ -37,6 +37,7 @@ public final class WindowsHost {
     public static final int EVENT_SETTING_CHANGED = 1 << 5;
     public static final int EVENT_TOAST_ACTIVATED = 1 << 6;
     public static final int EVENT_DISPLAY_STATE = 1 << 7;
+    static final int EVENT_BATTERY_SAVER = 1 << 8;
     public static final int DISPLAY_STATE_UNKNOWN = -1;
     public static final int DISPLAY_STATE_OFF = 0;
     public static final int DISPLAY_STATE_ON = 1;
