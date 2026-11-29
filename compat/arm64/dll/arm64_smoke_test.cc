@@ -395,6 +395,25 @@ int main(int argc, char** argv) {
     uint64_t r2 = api->call(isar0_fn, nullptr, 0);
     Check("MRS ID_AA64ISAR0_EL1 matches advertised AT_HWCAP", r2 == 0x0000000000011120ULL);
 
+    // Linux's user view of each emulated register (cpufeature.c): hidden
+    // fields at their safe values, visible ones as AT_HWCAP describes them.
+    struct { uint32_t mrs; uint64_t value; const char* what; } ids[] = {
+        {0xD5380000u, 0, "MRS MIDR_EL1 names no implementer"},
+        {0xD53800A0u, 0x80000000ull, "MRS MPIDR_EL1 is the kernel's safe value"},
+        {0xD53800C0u, 0, "MRS REVIDR_EL1 is 0"},
+        {0xD5380200u, 0, "MRS ID_ISAR0_EL1 (AArch32, CRm 2) is 0"},
+        {0xD5380400u, 0x11, "MRS ID_AA64PFR0_EL1: EL0/EL1 AArch64, FP, AdvSIMD"},
+        {0xD5380500u, 0x6, "MRS ID_AA64DFR0_EL1: DebugVer safe value"},
+        {0xD5380620u, 0, "MRS ID_AA64ISAR1_EL1: nothing beyond the hwcaps"},
+        {0xD5380700u, 0xff000000ull, "MRS ID_AA64MMFR0_EL1: TGran4/TGran64 safe values"},
+    };
+    for (const auto& id : ids) {
+      uint32_t code[] = {id.mrs, kRet};
+      void* fn = GuestPage(code, 2);
+      api->add_code(fn, sizeof(code), "mrs_id");
+      Check(id.what, api->call(fn, nullptr, 0) == id.value);
+    }
+
     // mov x0, #99; mrs xzr, id_aa64pfr0_el1; ret
     uint32_t xzr_code[] = {0xD2800C60u, 0xD538041Fu, kRet};
     void* xzr_fn = GuestPage(xzr_code, 3);
