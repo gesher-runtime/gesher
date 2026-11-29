@@ -1000,6 +1000,18 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         mActivityEnded.add(java.util.Objects.requireNonNull(listener));
     }
 
+    private void activityEnded(ActivityRecord record) {
+        if (mActivityEnded.isEmpty()) return;
+        ComponentName component = new ComponentName(record.info.packageName, record.info.name);
+        for (java.util.function.BiConsumer<ComponentName, Intent> listener : mActivityEnded) {
+            try {
+                listener.accept(component, record.intent);
+            } catch (RuntimeException failure) {
+                SystemServer.log("activity end listener failed: " + failure);
+            }
+        }
+    }
+
     void flushUsageStats() {
         if (mUsageStats != null) mUsageStats.flush();
     }
@@ -1012,16 +1024,6 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 && record.app.uid == record.targetCode.uid()) {
             record.app.shortcutHasShownUi = true;
             noteShortcutForeground(record.app, ActivityManager.PROCESS_STATE_TOP);
-        }
-        if (state == ActivityUsageHistory.State.TERMINATED && !mActivityEnded.isEmpty()) {
-            ComponentName component = new ComponentName(record.info.packageName, record.info.name);
-            for (java.util.function.BiConsumer<ComponentName, Intent> listener : mActivityEnded) {
-                try {
-                    listener.accept(component, record.intent);
-                } catch (RuntimeException failure) {
-                    SystemServer.log("activity end listener failed: " + failure);
-                }
-            }
         }
         if (mUsageStats != null) {
             ActivityRecord root = rootOf(record.taskId);
@@ -5094,6 +5096,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 // activity has already launched even if its looper never becomes idle.
                 if (!launched(r) && !r.finishing && r.state != State.DESTROYED) r.launchFailed = true;
                 recordUsage(r, ActivityUsageHistory.State.TERMINATED);
+                activityEnded(r);
                 if (r.finishing || r.state == State.DESTROYED
                         || r.savedState == null && (r.info.flags & ActivityInfo.FLAG_STATE_NOT_NEEDED) == 0) {
                     // A removed activity cannot return its result. A finishing activity
@@ -6380,6 +6383,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         List<ActivityRecord> released = new ArrayList<>();
         synchronized (this) {
             recordUsage(r, ActivityUsageHistory.State.TERMINATED);
+            activityEnded(r);
             r.state = State.DESTROYED;
             accountActivityFinished(r);
             mActivities.remove(r);
