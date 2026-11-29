@@ -1080,15 +1080,18 @@ const gesher::bionic::ArtLayer* LoadArtSymbolLayer() {
   std::string message;
   const auto* layer =
       gesher::bionic::EnsureArtSymbolLayer(ArtShimDirectory(), &ArtLayerRealEnv, &message);
-  static std::atomic<bool> reported{false};
-  if (!reported.exchange(true)) {
-    if (layer == nullptr) {
+  // Once each: the first failure, and the success (a failure before the
+  // object loads may be retried and succeed later).
+  static std::atomic<bool> reported_failure{false};
+  static std::atomic<bool> reported_layer{false};
+  if (layer == nullptr) {
+    if (!reported_failure.exchange(true)) {
       std::fprintf(stderr, "gesher art: no stand-in libart.so (ART symbol layer): %s\n",
                    message.c_str());
-    } else {
-      std::fprintf(stderr, "gesher art: libart.so (ART symbol layer) at %p: %s\n",
-                   reinterpret_cast<void*>(layer->base), layer->path.c_str());
     }
+  } else if (!reported_layer.exchange(true)) {
+    std::fprintf(stderr, "gesher art: libart.so (ART symbol layer) at %p: %s\n",
+                 reinterpret_cast<void*>(layer->base), layer->path.c_str());
   }
   return layer;
 #endif

@@ -139,8 +139,14 @@ AppContainer isolation ([0090](0090-appcontainer-app-isolation.md)) this
 directory must be read-only to app processes, so that no app can place code
 there for another to load; the image then has to be written outside the app
 processes (today each process writes it, which isolation does not yet
-cover). A check that fails after the object loaded is final for the process: the ELF
-loader cannot unload it, and a retry would map a second libart.so.
+cover). The comparison covers the moment of the check only: a private view
+(`FILE_MAP_COPY`) still shows later in-place writes to the file in pages the
+process never wrote, so until that directory is read-only to app processes,
+a process with write access to it could still change the code afterwards. A
+check that fails after the object loaded is final for the process: the ELF
+loader cannot unload it, and a retry would map a second libart.so. That
+libart.so stays visible in `/proc/self/maps` and `dl_iterate_phdr`, but it is
+never published or armed: hooks placed on it have no effect.
 
 ### What each function does
 
