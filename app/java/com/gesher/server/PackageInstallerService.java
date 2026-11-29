@@ -83,7 +83,7 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
     /** An install request's content must arrive within this time (a stalled or hung provider). */
     static final long STAGING_TIMEOUT_MS = 5 * 60 * 1000L;
     private static final IntentFilter[] INSTALL_FILTERS = installFilters();
-    /** Server-local test injection for reading an install request's content URI. */
+    /** Server-local test injection for reading an app-process provider's URI (INSTALL_READ_AS_SERVER). */
     interface InstallContent { AssetFileDescriptor open(Uri uri) throws IOException; }
     interface Consent { boolean allow(String installer, String target, long version); }
     interface UninstallConsent { boolean allow(String requester, String target, long version); }
@@ -138,12 +138,25 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
     private volatile CallerIdentity mCallers;
     private volatile ActivityTaskManagerService mAtm;
     private volatile Installer mInstaller;
-    /** Server-local test injection; null reads through the content provider (ActivityManagerService). */
+    /**
+     * Server-local test injection for app-process providers, which a test cannot host; null
+     * reads through ActivityManagerService. Server-hosted providers are always read for real.
+     */
     private volatile InstallContent mInstallContent;
-    /** Copies install request content, off Binder threads; bounded by the session quota. */
-    private volatile Executor mStagingExecutor = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "package-install-staging"); t.setDaemon(true); return t;
-    });
+    /**
+     * Copies install request content, off Binder threads. At most MAX_SESSIONS workers; a
+     * read still blocked in its provider after its request ended keeps counting against its
+     * owner's session quota (mAbandonedReads), so one app cannot exhaust the workers.
+     */
+    private volatile Executor mStagingExecutor = stagingExecutor();
+    /** Owner package to reads whose request ended while their provider call still blocks. Guarded by mSessions. */
+    private final Map<String, Integer> mAbandonedReads = new HashMap<>();
+    private static Executor stagingExecutor() {
+        return new java.util.concurrent.ThreadPoolExecutor(0, MAX_SESSIONS, 30, TimeUnit.SECONDS,
+                new java.util.concurrent.SynchronousQueue<>(), r -> {
+                    Thread t = new Thread(r, "package-install-staging"); t.setDaemon(true); return t;
+                });
+    }
 
     PackageInstallerService(PackageManagerService pm) {
         this(pm, Executors.newSingleThreadExecutor(r -> {
@@ -289,7 +302,7 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
         return info;
     }
 
-    /** PackageManager's answer for an install request: after installed apps' own handlers. */
+    /** PackageManager's answer for an install request: ahead of installed apps' own handlers. */
     ResolveInfo resolveInstallStart(Intent intent, String resolvedType) {
         IntentFilter filter = installFilter(intent, resolvedType);
         if (filter == null) return null;
@@ -322,11 +335,12 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
             return ActivityManager.START_INTENT_NOT_RESOLVED;
         }
         Uri uri = intent.getData();
-        // The server can open any provider. As on Android, where the installer reads
-        // only with the caller's grant, never read what the caller cannot read itself.
+        // The server can open any provider. Never read as the server what the caller could
+        // not read itself (UriGrants.installRead): a server-hosted provider is read with the
+        // caller's identity, an app's provider only when it is the caller's own or granted.
         UriGrants grants = mAtm == null ? null : mAtm.uriGrants();
-        if (grants == null || !grants.canAccessForCaller(caller, uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION, 0)) {
+        int readMode = grants == null ? UriGrants.INSTALL_READ_DENIED : grants.installRead(caller, uri);
+        if (readMode == UriGrants.INSTALL_READ_DENIED) {
             throw new SecurityException("UID " + caller.uid() + " does not have permission to "
                     + uri.toSafeString());
         }
@@ -349,7 +363,7 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
             deliverFailure(visit, returnResult, PackageManager.INSTALL_FAILED_INTERNAL_ERROR);
             return ActivityManager.START_SUCCESS;
         }
-        InstallRequest request = new InstallRequest(session, uri, visit, returnResult);
+        InstallRequest request = new InstallRequest(session, uri, readMode, visit, returnResult);
         try {
             mStagingExecutor.execute(request::stage);
         } catch (RuntimeException rejected) {
@@ -367,9 +381,10 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
             if (mPm.get(owner) != caller || mPm.isRemovalPending(owner)) {
                 throw new SecurityException("Installer changed or is retiring");
             }
-            int count = 0;
+            int count = mAbandonedReads.getOrDefault(owner, 0), abandoned = 0;
+            for (int reads : mAbandonedReads.values()) abandoned += reads;
             for (Session s : mSessions.values()) if (owner.equals(s.owner)) count++;
-            if (mSessions.size() >= MAX_SESSIONS || count >= MAX_OWNER_SESSIONS) {
+            if (mSessions.size() + abandoned >= MAX_SESSIONS || count >= MAX_OWNER_SESSIONS) {
                 throw new IllegalStateException("Too many installation sessions");
             }
             try {
@@ -390,12 +405,13 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
         return created;
     }
 
-    private AssetFileDescriptor openInstallContent(Uri uri) throws IOException {
+    private AssetFileDescriptor openInstallContent(Uri uri, ApkPackage caller, int readMode,
+            java.util.function.Consumer<Runnable> cancel) throws IOException {
         InstallContent content = mInstallContent;
-        if (content != null) return content.open(uri);
+        if (content != null && readMode == UriGrants.INSTALL_READ_AS_SERVER) return content.open(uri);
         ActivityTaskManagerService atm = mAtm;
         if (atm == null) throw new FileNotFoundException("No content provider access");
-        return atm.openInstallContent(uri);
+        return atm.openInstallContent(uri, caller, readMode == UriGrants.INSTALL_READ_AS_CALLER, cancel);
     }
 
     /** AOSP PackageManager legacy INSTALL_* codes for EXTRA_INSTALL_RESULT. */
@@ -426,23 +442,30 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
     private final class InstallRequest {
         final Session session;
         final Uri uri;
+        final int readMode;
         final ActivityTaskManagerService.InstallConfirmationVisit visit;
         final boolean returnResult;
         final AtomicBoolean finished = new AtomicBoolean();
         volatile AssetFileDescriptor input;
         volatile ScheduledFuture<?> timeout;
+        volatile Runnable cancelRead;
+        /** Guarded by mSessions: the worker is inside the provider read or copy. */
+        boolean reading, abandoned;
 
-        InstallRequest(Session session, Uri uri, ActivityTaskManagerService.InstallConfirmationVisit visit,
-                boolean returnResult) {
-            this.session = session; this.uri = uri; this.visit = visit; this.returnResult = returnResult;
+        InstallRequest(Session session, Uri uri, int readMode,
+                ActivityTaskManagerService.InstallConfirmationVisit visit, boolean returnResult) {
+            this.session = session; this.uri = uri; this.readMode = readMode; this.visit = visit;
+            this.returnResult = returnResult;
         }
 
         void stage() {
+            synchronized (mSessions) { reading = true; }
             timeout = mConfirmationTimer.schedule(this::timedOut, STAGING_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             try {
                 File apk = new File(session.stage, "base.apk");
                 long copied;
-                try (AssetFileDescriptor source = openInstallContent(uri)) {
+                try (AssetFileDescriptor source = openInstallContent(uri, session.ownerCode, readMode,
+                        cancel -> cancelRead = cancel)) {
                     if (source == null) throw new FileNotFoundException("No install content");
                     input = source;
                     if (finished.get()) return;
@@ -452,15 +475,15 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
                     copied = copy(source.createInputStream(), apk);
                 } finally {
                     input = null;
+                    readDone();
                 }
                 timeout.cancel(false);
-                if (finished.get()) return;
-                session.commitIntent(statusReceiver(), copied);
+                session.commitIntent(statusReceiver(), copied, finished);
             } catch (IOException | RuntimeException e) {
                 // Unreadable content, a dead provider or an expired session: the caller's
                 // activity keeps working and receives the failure, never a success.
                 fail(PackageManager.INSTALL_FAILED_INVALID_APK,
-                        "Install content unavailable: " + e.getClass().getSimpleName());
+                        "Install content unavailable: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
         }
 
@@ -479,24 +502,48 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
             return total;
         }
 
+        private void readDone() {
+            synchronized (mSessions) {
+                reading = false;
+                if (abandoned) {
+                    abandoned = false;
+                    mAbandonedReads.computeIfPresent(session.owner, (owner, n) -> n > 1 ? n - 1 : null);
+                }
+            }
+        }
+
         private void timedOut() {
             AssetFileDescriptor source = input;
-            fail(PackageManager.INSTALL_FAILED_INVALID_APK, "Install content timed out");
-            // Closing unblocks a read from a stalled pipe; a hung provider call is abandoned.
+            Runnable cancel = cancelRead;
+            if (!fail(PackageManager.INSTALL_FAILED_INVALID_APK, "Install content timed out")) return;
+            synchronized (mSessions) {
+                // A provider call that never returns keeps its worker and holds the owner's quota.
+                if (reading && !abandoned) {
+                    abandoned = true;
+                    mAbandonedReads.merge(session.owner, 1, Integer::sum);
+                }
+            }
+            // Cancel the provider's operation and close a stalled pipe, where possible.
+            if (cancel != null) {
+                try { cancel.run(); } catch (RuntimeException ignored) { }
+            }
             if (source != null) {
                 try { source.close(); } catch (IOException | RuntimeException ignored) { }
             }
         }
 
-        void fail(int legacy, String message) {
-            if (!finished.compareAndSet(false, true)) return;
+        /** Ends a request that never committed; false when it already ended or its install runs. */
+        boolean fail(int legacy, String message) {
+            synchronized (session) {
+                // A committed install answers through its own status; never a second, false failure.
+                if (session.committing || !finished.compareAndSet(false, true)) return false;
+                session.destroy();
+            }
             ScheduledFuture<?> pending = timeout;
             if (pending != null) pending.cancel(false);
             SystemServer.log("install request from " + session.owner + " failed: " + message);
-            synchronized (session) {
-                if (!session.committing) session.destroy();
-            }
             deliverFailure(visit, returnResult, legacy);
+            return true;
         }
 
         private IntentSender statusReceiver() {
@@ -514,8 +561,8 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
                 Intent action = status.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
                 try {
                     mStagingExecutor.execute(() -> confirm(action));
-                } catch (RuntimeException rejected) {
-                    synchronized (session) { session.destroy(); }
+                } catch (RuntimeException busy) {
+                    confirm(action); // every worker is busy: open it on this callback thread
                 }
                 return;
             }
@@ -1166,9 +1213,9 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
             try { mExecutor.execute(() -> install(receiver)); }
             catch (RuntimeException e) { committing = false; throw e; }
         }
-        /** Commits an install request's staged content (InstallRequest). */
-        synchronized void commitIntent(IntentSender receiver, long size) {
-            if (!intentStaged || destroyed || committing || !writes.isEmpty()) {
+        /** Commits an install request's staged content (InstallRequest), unless it already ended. */
+        synchronized void commitIntent(IntentSender receiver, long size, AtomicBoolean ended) {
+            if (!intentStaged || destroyed || committing || !writes.isEmpty() || ended.get()) {
                 throw new IllegalStateException("Session cannot be committed");
             }
             if (!ownerCurrent()) throw new SecurityException("Installer changed");
@@ -1314,6 +1361,7 @@ public final class PackageInstallerService extends IPackageInstaller.Default {
                 }
             } catch (SecurityException e) {
                 status = PackageInstaller.STATUS_FAILURE_BLOCKED; message = "Package identity or consent changed";
+                SystemServer.log("package install blocked for " + owner + ": " + e.getMessage());
             } catch (PackageParserException e) {
                 // Validation failures retain Android's public status category; a
                 // missing required split is incompatible, not a storage failure.

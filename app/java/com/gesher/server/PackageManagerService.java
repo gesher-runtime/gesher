@@ -744,10 +744,12 @@ public final class PackageManagerService extends IPackageManager.Default {
             result.addAll(p.queryIntentActivities(intent, resolvedType, flags));
         }
         // Android's package installer for ACTION_INSTALL_PACKAGE / ACTION_VIEW of an APK
-        // content URI (PackageInstallerService.startInstallIntent), after installed apps.
+        // content URI (PackageInstallerService.startInstallIntent). As AOSP's InstallStart
+        // (priority 1, third-party filter priorities clamped to 0) it comes first; an
+        // installed app's own APK handler is still listed after it.
         if (userId == 0 && mInstallerService != null) {
             ResolveInfo installer = mInstallerService.resolveInstallStart(intent, resolvedType);
-            if (installer != null) result.add(installer);
+            if (installer != null) result.add(0, installer);
         }
         // The Windows default browser (BrowserPackageSupport), after the installed apps'
         // activities: an app's own http(s) filter still resolves first.

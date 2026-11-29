@@ -315,11 +315,24 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         }
     }
 
-    /** An install request's content, read by the server after the caller's access was checked. */
-    android.content.res.AssetFileDescriptor openInstallContent(android.net.Uri uri) throws java.io.IOException {
+    /** An install request's content (ActivityManagerService.openInstallContent). */
+    android.content.res.AssetFileDescriptor openInstallContent(android.net.Uri uri, ApkPackage caller,
+            boolean asCaller, java.util.function.Consumer<Runnable> cancel) throws java.io.IOException {
         ActivityManagerService am = mAm;
         if (am == null) throw new java.io.FileNotFoundException("No content provider access");
-        return am.openInstallContent(uri);
+        return am.openInstallContent(uri, caller, asCaller, cancel);
+    }
+
+    /** A live, attached process of exactly {@code code} whose identity a read can use, or -1. */
+    synchronized int installReadPid(ApkPackage code) {
+        for (int i = mProcesses.size() - 1; i >= 0; i--) {
+            ProcessRecord app = mProcesses.get(i);
+            if (app.packageCode == code && app.ready && !app.exiting && !app.dead && !app.pidSuperseded
+                    && authenticatedPackageCodeForPid(app.pid, app.uid) == code) {
+                return app.pid;
+            }
+        }
+        return -1;
     }
 
     /** Opens the unknown-source choice for an already committed installer continuation. */
