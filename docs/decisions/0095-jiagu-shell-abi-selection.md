@@ -1,7 +1,8 @@
-# 0095 — 360 Jiagu shells without x86 libraries: no change
+# 0095 — 360 Jiagu shells without x86 libraries: per-app arm64-v8a ABI presentation
 
-**Status:** decided not to change Gesher, 2026-11-24 (native-libraries track,
-issue #426). Open scope question at the end.
+**Status:** decided by the maintainer, 2026-11-29 (native-libraries track,
+issues #426, #689). Originally decided not to change (2026-11-24); revisited
+on #689 to adopt the per-app `arm64-v8a` ABI presentation.
 
 Related: [0047](0047-arm64-translation.md) (ABI selection and
 `Build.SUPPORTED_ABIS`), [0084](0084-native-libs-self-unpacking-code.md) and
@@ -70,9 +71,27 @@ process dies. `needX86Bridge` (Jiagu's switch for loading the ARM shell
 through the native bridge on x86) is `false` in this build: the app was
 protected without Jiagu's x86 support.
 
-## Decision
+## Decision (updated 2026-11-29, issue #689)
 
-**No change to Gesher.** Every value the stub reads is what an x86-64 Android
+**Present `arm64-v8a` as the process's CPU ABI to apps whose `primaryCpuAbi` is
+`arm64-v8a`.** When `SystemServer` starts an app process whose
+`ApplicationInfo.primaryCpuAbi` is `arm64-v8a` (i.e. it ships `arm64-v8a`
+native libraries and no `x86_64` native libraries), it passes
+`GESHER_APP_ABI=arm64-v8a` in the process environment.
+
+- `compat/posix/src/system_properties.cc` (`Get`, `GetAll`, `List`) returns
+  `arm64-v8a` for `ro.product.cpu.abi`, `ro.product.cpu.abilist`, and
+  `ro.product.cpu.abilist64`, and `""` for `ro.product.cpu.abilist32` in that
+  process only, without mutating the shared property area.
+- `app/java/com/gesher/app/BuildProps.java` skips overwriting
+  `ro.product.cpu.abi*` from `build.prop` when `GESHER_APP_ABI=arm64-v8a`.
+- `system_server`, `dex2oat`, `x86_64` apps, Java-only apps (`primaryCpuAbi ==
+  null`), `/system/bin/linker64` (ADR 0096), and `uname()`/`os.arch` remain
+  `x86_64`.
+
+## Previous decision (2026-11-24, issue #426)
+
+Initially **No change to Gesher.** Every value the stub reads is what an x86-64 Android
 device with arm64 translation reports, and the stub's choice depends on
 nothing else (not on `primaryCpuAbi`, split APK paths or asset access, which
 all work). Making it pick `libjgcge_a64.so` would mean reporting a non-x86
