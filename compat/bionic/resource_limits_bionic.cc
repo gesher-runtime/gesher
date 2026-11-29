@@ -214,14 +214,16 @@ void RaiseXfsz() {
   errno = saved;
 }
 
-// Where a write of `count` bytes at `position` (-1: the file's offset)
-// starts and how much of it the limit allows: -1 with EFBIG (SIGXFSZ raised)
-// when none; `count` unchanged when the limit does not apply.
-int64_t AllowedCount(int fd, int64_t position, uint64_t count) {
+// Whether a write of `*count` bytes at `position` (-1: the file's offset)
+// may go ahead, and how much of it: false with EFBIG (SIGXFSZ raised) when
+// none of it may; `*count` cut to the room left below the limit. A count the
+// limit does not apply to (no limit, not a regular file, an offset that
+// cannot be read) is left exactly as given: the write reports the rest.
+bool AllowedCount(int fd, int64_t position, uint64_t* count) {
   const rlim_t limit = FileSizeLimit();
-  if (limit == RLIM_INFINITY || count == 0) return static_cast<int64_t>(count);
+  if (limit == RLIM_INFINITY || *count == 0) return true;
   HANDLE h = RegularFileHandle(fd);
-  if (h == nullptr) return static_cast<int64_t>(count);
+  if (h == nullptr) return true;
   const int saved = errno;
   const int flags = g_fcntl != nullptr ? g_fcntl(fd, kFGetfl, 0) : -1;
   if (flags >= 0 && (flags & kOAppend) != 0) {
@@ -230,14 +232,14 @@ int64_t AllowedCount(int fd, int64_t position, uint64_t count) {
     position = g_lseek != nullptr ? g_lseek(fd, 0, SEEK_CUR) : -1;
   }
   errno = saved;
-  // An offset that cannot be read: the write itself reports what is wrong.
-  if (position < 0) return static_cast<int64_t>(count);
+  if (position < 0) return true;
   if (static_cast<uint64_t>(position) >= limit) {
     RaiseXfsz();
-    return errno = EFBIG, -1;
+    errno = EFBIG;
+    return false;
   }
-  const uint64_t room = limit - static_cast<uint64_t>(position);
-  return static_cast<int64_t>(std::min<uint64_t>(count, room));
+  *count = std::min<uint64_t>(*count, limit - static_cast<uint64_t>(position));
+  return true;
 }
 
 // Whether making the file at least `size` bytes long passes the limit;
@@ -263,30 +265,30 @@ FallocateFn g_fallocate = nullptr;
 PosixFallocateFn g_posix_fallocate = nullptr;
 
 int64_t BIONIC_SYSV WriteLimited(int fd, const void* buf, size_t n) {
-  const int64_t allowed = AllowedCount(fd, -1, n);
-  if (allowed < 0) return -1;
-  return g_write(fd, buf, static_cast<size_t>(allowed));
+  uint64_t count = n;
+  if (!AllowedCount(fd, -1, &count)) return -1;
+  return g_write(fd, buf, static_cast<size_t>(count));
 }
 
 int64_t BIONIC_SYSV PwriteLimited(int fd, const void* buf, size_t n, int64_t off) {
-  const int64_t allowed = off < 0 ? static_cast<int64_t>(n) : AllowedCount(fd, off, n);
-  if (allowed < 0) return -1;
-  return g_pwrite(fd, buf, static_cast<size_t>(allowed), off);
+  uint64_t count = n;
+  if (off >= 0 && !AllowedCount(fd, off, &count)) return -1;
+  return g_pwrite(fd, buf, static_cast<size_t>(count), off);
 }
 
 int64_t BIONIC_SYSV WriteChkLimited(int fd, const void* buf, size_t n, size_t buf_size) {
   // The fortify check sees the caller's count; the write the allowed part.
   if (n > buf_size) return g_write_chk(fd, buf, n, buf_size);
-  const int64_t allowed = AllowedCount(fd, -1, n);
-  if (allowed < 0) return -1;
-  return g_write_chk(fd, buf, static_cast<size_t>(allowed), buf_size);
+  uint64_t count = n;
+  if (!AllowedCount(fd, -1, &count)) return -1;
+  return g_write_chk(fd, buf, static_cast<size_t>(count), buf_size);
 }
 
 int64_t BIONIC_SYSV PwriteChkLimited(int fd, const void* buf, size_t n, int64_t off, size_t buf_size) {
   if (n > buf_size || off < 0) return g_pwrite_chk(fd, buf, n, off, buf_size);
-  const int64_t allowed = AllowedCount(fd, off, n);
-  if (allowed < 0) return -1;
-  return g_pwrite_chk(fd, buf, static_cast<size_t>(allowed), off, buf_size);
+  uint64_t count = n;
+  if (!AllowedCount(fd, off, &count)) return -1;
+  return g_pwrite_chk(fd, buf, static_cast<size_t>(count), off, buf_size);
 }
 
 // The first `count` bytes of `iov`, in `out` (which has room for kIovMax).
@@ -311,11 +313,11 @@ int64_t VectorWrite(int fd, const iovec* iov, int n, int64_t position, Call call
     if (iov[i].iov_len > static_cast<size_t>(INT64_MAX) - total) return call(iov, n);
     total += iov[i].iov_len;
   }
-  const int64_t allowed = AllowedCount(fd, position, total);
-  if (allowed < 0) return -1;
-  if (static_cast<uint64_t>(allowed) == total) return call(iov, n);
+  uint64_t allowed = total;
+  if (!AllowedCount(fd, position, &allowed)) return -1;
+  if (allowed == total) return call(iov, n);
   iovec trimmed[kIovMax];
-  const int used = TrimVector(iov, n, static_cast<uint64_t>(allowed), trimmed);
+  const int used = TrimVector(iov, n, allowed, trimmed);
   return call(trimmed, used);
 }
 
