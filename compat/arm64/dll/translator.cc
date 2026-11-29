@@ -1028,14 +1028,23 @@ class Env final : public A64::UserCallbacks {
     tls_block_ = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, kTlsBlockSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     tls_pointer_ = reinterpret_cast<uint64_t>(tls_block_);
-    // A private guest stack for this thread, with a no-access guard page at
-    // its low end (a guest stack overflow faults there and is reported).
+    // A private guest stack for this thread, reserved up front and committed
+    // lazily as the stack grows, with an uncommitted guard region at its low
+    // end (a guest stack overflow faults there and is reported).
     stack_base_ = static_cast<uint8_t*>(
-        VirtualAlloc(nullptr, kStackSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    DWORD old;
-    VirtualProtect(stack_base_, kGuardSize, PAGE_NOACCESS, &old);
-    stack_top_ = reinterpret_cast<uint64_t>(stack_base_ + kStackSize) & ~uint64_t{15};
-    stack_cur_ = stack_top_;
+        VirtualAlloc(nullptr, kStackSize, MEM_RESERVE, PAGE_NOACCESS));
+    if (stack_base_ != nullptr) {
+      const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_ + kStackSize);
+      stack_top_ = top & ~uint64_t{15};
+      stack_cur_ = stack_top_;
+      const uintptr_t initial_low = top - kInitialStackCommit;
+      if (VirtualAlloc(reinterpret_cast<void*>(initial_low), kInitialStackCommit, MEM_COMMIT,
+                       PAGE_READWRITE) != nullptr) {
+        stack_committed_low_.store(initial_low, std::memory_order_release);
+      } else {
+        stack_committed_low_.store(top, std::memory_order_release);
+      }
+    }
   }
 
   ~Env() override {
@@ -1149,13 +1158,75 @@ class Env final : public A64::UserCallbacks {
   // and translated code remain intact. Unpark() recommits both allocations
   // before Attach(); false if the system cannot (the Env is then freed).
   void Park() {
-    VirtualFree(stack_base_ + kGuardSize, kStackSize - kGuardSize, MEM_DECOMMIT);
-    VirtualFree(tls_block_, kTlsBlockSize, MEM_DECOMMIT);
+    // Drop nested Jits (re-entrant guest->host->guest callbacks) so parked
+    // environments retain at most their primary Jit.
+    while (jits_.size() > 1) {
+      UnregisterJit(code_.back().get());
+      code_.pop_back();
+      jits_.pop_back();
+      code_generations_.pop_back();
+      code_epochs_.pop_back();
+      ReleaseProcessorId(ids_.back());
+      ids_.pop_back();
+    }
+    if (stack_base_ != nullptr) {
+      const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_ + kStackSize);
+      const uintptr_t committed = stack_committed_low_.exchange(top, std::memory_order_acq_rel);
+      if (committed < top) {
+        VirtualFree(reinterpret_cast<void*>(committed), top - committed, MEM_DECOMMIT);
+      }
+    }
+    if (tls_block_ != nullptr) VirtualFree(tls_block_, kTlsBlockSize, MEM_DECOMMIT);
   }
   bool Unpark() {
-    return VirtualAlloc(stack_base_ + kGuardSize, kStackSize - kGuardSize, MEM_COMMIT,
-                        PAGE_READWRITE) != nullptr &&
-           VirtualAlloc(tls_block_, kTlsBlockSize, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+    if (stack_base_ == nullptr || tls_block_ == nullptr) return false;
+    const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_ + kStackSize);
+    const uintptr_t initial_low = top - kInitialStackCommit;
+    if (VirtualAlloc(reinterpret_cast<void*>(initial_low), kInitialStackCommit, MEM_COMMIT,
+                     PAGE_READWRITE) == nullptr) {
+      return false;
+    }
+    stack_committed_low_.store(initial_low, std::memory_order_release);
+    if (VirtualAlloc(tls_block_, kTlsBlockSize, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+      VirtualFree(reinterpret_cast<void*>(initial_low), kInitialStackCommit, MEM_DECOMMIT);
+      stack_committed_low_.store(top, std::memory_order_release);
+      return false;
+    }
+    return true;
+  }
+
+  // Commits guest stack pages down to `addr` (rounded to 64 KiB, clamped at
+  // stack_base_ + kGuardSize). Sets `*committed_new` to true only when new
+  // pages were actually committed. Safe from both normal execution and the
+  // vectored exception handler.
+  bool EnsureStackCommitted(uintptr_t addr, bool* committed_new = nullptr) {
+    if (committed_new != nullptr) *committed_new = false;
+    if (stack_base_ == nullptr) return false;
+    const uintptr_t usable_low = reinterpret_cast<uintptr_t>(stack_base_) + kGuardSize;
+    const uintptr_t top = reinterpret_cast<uintptr_t>(stack_base_) + kStackSize;
+    if (addr < usable_low || addr >= top) return false;
+    const uintptr_t aligned = addr & ~(kStackGrowGranularity - 1);
+    const uintptr_t target = aligned < usable_low ? usable_low : aligned;
+    uintptr_t cur = stack_committed_low_.load(std::memory_order_acquire);
+    if (target >= cur) return true;
+    if (VirtualAlloc(reinterpret_cast<void*>(target), cur - target, MEM_COMMIT,
+                     PAGE_READWRITE) == nullptr) {
+      return false;
+    }
+    while (target < cur &&
+           !stack_committed_low_.compare_exchange_weak(cur, target, std::memory_order_release,
+                                                       std::memory_order_acquire)) {
+    }
+    if (committed_new != nullptr) *committed_new = true;
+    return true;
+  }
+
+  // Called from the vectored exception handler: returns true only if `addr`
+  // lay in uncommitted guest stack space and was newly committed. Never
+  // retries faults on already-committed pages (e.g., mprotect'd stack pages).
+  bool CommitStackOnFault(uintptr_t addr) {
+    bool committed_new = false;
+    return EnsureStackCommitted(addr, &committed_new) && committed_new;
   }
 
   // One Jit per nesting depth: dynarmic's Run() is not reentrant, so a
@@ -1467,7 +1538,8 @@ class Env final : public A64::UserCallbacks {
     jit->SetFpsr(fpsr);
     uint64_t saved_stack_cur = stack_cur_;
     uint64_t sp = (stack_cur_ - 256 - nstack * 8) & ~uint64_t{15};
-    if (sp < reinterpret_cast<uint64_t>(stack_base_) + 0x20000) {
+    if (stack_base_ == nullptr || sp < reinterpret_cast<uint64_t>(stack_base_) + 0x20000 ||
+        (OnGuestStack(sp) && !EnsureStackCommitted(sp))) {
       GuestCrash(kSigSegv, 2, "SEGV_ACCERR", sp, "guest stack exhausted (nested callbacks)");
     }
     if (nstack != 0) std::memcpy(reinterpret_cast<void*>(sp), stack_args, nstack * 8);
@@ -1503,6 +1575,9 @@ class Env final : public A64::UserCallbacks {
   uint64_t EnterProgram(const void* entry, const uint64_t* block, size_t words) {
     HostFenvScope host_fenv;
     uint64_t sp = (stack_top_ - 64 - words * 8) & ~uint64_t{15};
+    if (!EnsureStackCommitted(sp)) {
+      GuestCrash(kSigSegv, 2, "SEGV_ACCERR", sp, "guest stack exhausted (program entry)");
+    }
     std::memcpy(reinterpret_cast<void*>(sp), block, words * 8);
     stack_cur_ = sp;
     // Enter() places SP below stack_cur_; _start wants SP == the block.
@@ -1531,10 +1606,15 @@ class Env final : public A64::UserCallbacks {
   const A64::Vector& last_v1() const { return last_v1_; }
   uint64_t last_x1() const { return last_x1_; }
   bool OnGuestStack(uint64_t a) const {
-    return a >= reinterpret_cast<uint64_t>(stack_base_) && a < stack_top_;
+    return stack_base_ != nullptr && a >= reinterpret_cast<uint64_t>(stack_base_) && a < stack_top_;
+  }
+  bool OnCommittedGuestStack(uint64_t a) const {
+    if (stack_base_ == nullptr || stack_top_ < 16) return false;
+    const uintptr_t low = stack_committed_low_.load(std::memory_order_acquire);
+    return a >= low && a <= stack_top_ - 16;
   }
   bool InStackGuard(uint64_t a) const {
-    return a >= reinterpret_cast<uint64_t>(stack_base_) &&
+    return stack_base_ != nullptr && a >= reinterpret_cast<uint64_t>(stack_base_) &&
            a < reinterpret_cast<uint64_t>(stack_base_) + kGuardSize;
   }
   void* host_fn() const { return host_fn_; }
@@ -1618,6 +1698,7 @@ class Env final : public A64::UserCallbacks {
         counters_.syscalls.Bump();
         last_syscall_.store(jit->GetRegister(8), std::memory_order_relaxed);
         const uint64_t nr = jit->GetRegister(8);
+        EnsureStackCommitted(jit->GetSP());
         int64_t result = GuestRawSyscall(nr, args);
         jit->SetRegister(0, static_cast<uint64_t>(result));
         // A fork-like clone's child starts on the stack it was given, if any.
@@ -1658,6 +1739,8 @@ class Env final : public A64::UserCallbacks {
   static constexpr Dynarmic::HaltReason kSignalHalt = Dynarmic::HaltReason::UserDefined3;
   static constexpr size_t kStackSize = 8 << 20;
   static constexpr size_t kGuardSize = 0x10000;
+  static constexpr size_t kInitialStackCommit = 0x20000;
+  static constexpr size_t kStackGrowGranularity = 0x10000;
 
   void CallHost(A64::Jit* jit, void* fn, int va_index, int pointer_variadic_fixed) {
     HostFenvScope host_fenv;
@@ -1676,6 +1759,9 @@ class Env final : public A64::UserCallbacks {
     uint64_t stack[2 + 14];
     uint64_t nstack = 0;
     uint64_t gsp = jit->GetSP();
+    // Commit down to SP before calling host/kernel code (e.g. ReadFile/WSARecv
+    // writing into an untouched guest stack buffer).
+    EnsureStackCommitted(gsp);
     VaListStorage va;
     uint64_t pointer_gp[8];
     if (pointer_variadic_fixed >= 0) {
@@ -1764,6 +1850,7 @@ class Env final : public A64::UserCallbacks {
   uint8_t* stack_base_ = nullptr;
   uint64_t stack_top_ = 0;
   uint64_t stack_cur_ = 0;
+  std::atomic<uintptr_t> stack_committed_low_{0};
   A64::Vector last_v0_{0, 0};
   A64::Vector last_v1_{0, 0};
   uint64_t last_x1_ = 0;
@@ -1850,7 +1937,7 @@ size_t EnvPoolLimit() {
   static const size_t limit = [] {
     char v[8] = {};
     DWORD n = GetEnvironmentVariableA("GESHER_ARM64_ENV_POOL", v, sizeof(v));
-    if (n == 0 || n >= sizeof(v)) return size_t{8};
+    if (n == 0 || n >= sizeof(v)) return size_t{4};
     const int limit = std::atoi(v);
     return static_cast<size_t>(limit < 0 ? 0 : limit > 64 ? 64 : limit);
   }();
@@ -2554,6 +2641,9 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_EXECUTION;
       }
     }
+    if (kind != 8 && t_env_raw != nullptr && t_env_raw->CommitStackOnFault(addr)) {
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (!(kind == 8 && addr == c->Rip)) host_ran_guest_code();
     if (!t_guest_running && addr < 0x10000) NoteHostCallFault(r, c);
     if (t_guest_running) {
@@ -2575,7 +2665,10 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
             break;
         }
       }
-      if (t_env_raw != nullptr && t_env_raw->InStackGuard(addr)) detail = "guest stack overflow";
+      if (t_env_raw != nullptr && t_env_raw->InStackGuard(addr)) {
+        mapped = true;
+        detail = "guest stack overflow";
+      }
       GuestCrash(kSigSegv, mapped ? 2 : 1, mapped ? "SEGV_ACCERR" : "SEGV_MAPERR", addr, detail);
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -3105,7 +3198,7 @@ void PrintGuestState() {
     frames[n++] = jit->GetPC();
     frames[n++] = jit->GetRegister(30);
     uint64_t fp = jit->GetRegister(29);
-    while (n < 16 && fp != 0 && (fp & 7) == 0 && env->OnGuestStack(fp)) {
+    while (n < 16 && fp != 0 && (fp & 7) == 0 && env->OnCommittedGuestStack(fp)) {
       uint64_t next, lr;
       std::memcpy(&next, reinterpret_cast<void*>(fp), 8);
       std::memcpy(&lr, reinterpret_cast<void*>(fp + 8), 8);

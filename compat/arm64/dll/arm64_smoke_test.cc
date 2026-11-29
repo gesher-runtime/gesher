@@ -48,6 +48,14 @@ using Callback = uint64_t(__attribute__((sysv_abi))*)(uint64_t);
 extern "C" __attribute__((sysv_abi)) uint64_t host_apply(Callback cb, uint64_t x) {
   return cb(x);
 }
+extern "C" __attribute__((sysv_abi)) uint64_t host_write_stack(uint64_t* p) {
+  MEMORY_BASIC_INFORMATION mbi = {};
+  if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+    return 0;  // CallHost failed to pre-commit the guest stack down to SP
+  }
+  *p = 0x5A5A1234ULL;
+  return *p;
+}
 
 // Host functions (System V) whose arguments and results use what the calling
 // conventions share beyond scalars in the low half of a register: 128-bit
@@ -815,6 +823,53 @@ int main(int argc, char** argv) {
       CloseHandle(spinner);
       Check("a thread spinning in guest code runs another thread's rewrite", saw.load() == 2);
     }
+  }
+
+  // 11. Lazy guest stack commit: initial commit is small (< 1 MiB of the 8 MiB
+  //     reservation), deep guest frames grow on demand, and CallHost commits
+  //     untouched guest stack frames down to SP before host code touches them.
+  {
+    // Return current SP: add x0, sp, #0; ret
+    uint32_t get_sp_code[] = {0x910003E0u, kRet};
+    void* get_sp_fn = GuestPage(get_sp_code, 2);
+    api->add_code(get_sp_fn, sizeof(get_sp_code), "get_sp");
+    uint64_t sp = api->call(get_sp_fn, nullptr, 0);
+    MEMORY_BASIC_INFORMATION mbi = {};
+    SIZE_T q = VirtualQuery(reinterpret_cast<void*>(sp), &mbi, sizeof(mbi));
+    Check("guest stack initially commits < 1 MiB",
+          q != 0 && mbi.State == MEM_COMMIT && mbi.RegionSize < (1u << 20));
+
+    // Touch 512 KiB below SP:
+    //   sub sp, sp, #128, lsl #12
+    //   movz x1, #0x1234
+    //   str x1, [sp]
+    //   ldr x0, [sp]
+    //   add sp, sp, #128, lsl #12
+    //   ret
+    uint32_t deep_code[] = {0xD14203FFu, MovzX(1, 0x1234), 0xF90003E1u, 0xF94003E0u,
+                            0x914203FFu, kRet};
+    void* deep_fn = GuestPage(deep_code, 6);
+    api->add_code(deep_fn, sizeof(deep_code), "deep_stack");
+    uint64_t r = api->call(deep_fn, nullptr, 0);
+    Check("guest stack grows lazily across 512 KiB frame", r == 0x1234);
+
+    // Allocate 1 MiB frame without touching [sp], pass sp to host_write_stack:
+    //   stp x29, x30, [sp, #-16]!
+    //   sub sp, sp, #256, lsl #12
+    //   add x0, sp, #0
+    //   mov x16, x1 (orr x16, xzr, x1 = 0xAA0103F0)
+    //   blr x16
+    //   add sp, sp, #256, lsl #12
+    //   ldp x29, x30, [sp], #16
+    //   ret
+    void* host_tramp = bind(reinterpret_cast<void*>(&host_write_stack));
+    uint32_t host_stack_code[] = {0xA9BF7BFDu, 0xD14403FFu, 0x910003E0u, 0xAA0103F0u,
+                                  kBlrX16,     0x914403FFu, 0xA8C17BFDu, kRet};
+    void* host_stack_fn = GuestPage(host_stack_code, 8);
+    api->add_code(host_stack_fn, sizeof(host_stack_code), "host_deep_stack");
+    uint64_t args[2] = {0, reinterpret_cast<uint64_t>(host_tramp)};
+    uint64_t hr = api->call(host_stack_fn, args, 2);
+    Check("CallHost commits untouched 1 MiB guest stack frame", hr == 0x5A5A1234ULL);
   }
 
   std::printf("\n");

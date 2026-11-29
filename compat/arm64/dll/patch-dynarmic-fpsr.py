@@ -235,14 +235,15 @@ void A64EmitX64::FastDispatchTable::Clear() {
 """
 EMIT_REPLACEMENTS = [(EMIT_LOOKUP_OLD, EMIT_LOOKUP_NEW), (EMIT_CLEAR_OLD, EMIT_CLEAR_NEW)]
 
-# Each Jit's code cache also committed 16 MiB up front; dynarmic commits more
-# (1 MiB ahead) before compiling each block anyway, so commit 4 MiB to start.
+# Each Jit's code cache also committed 16 MiB up front (on top of the 2 MiB
+# constant pool); dynarmic commits more (1 MiB ahead) before compiling each
+# block anyway, so commit 1 MiB for the prelude (~100 KiB) to start.
 CODE = "src/dynarmic/backend/x64/block_of_code.cpp"
 CODE_SHA256 = "978bca9c0d112b602bc99f5a5762d17350615dd6d5a9c4220054b98f679ccfd5"
 CODE_MARKER = "Gesher memory: commit the code cache as it fills."
 CODE_OLD = "constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;"
 CODE_NEW = """// Gesher memory: commit the code cache as it fills.
-constexpr size_t PRELUDE_COMMIT_SIZE = 4 * 1024 * 1024;"""
+constexpr size_t PRELUDE_COMMIT_SIZE = 1 * 1024 * 1024;"""
 # The constant pool (2 MiB of code space, before the prelude) was cleared by
 # AllocateFromCodeSpace although fresh committed pages are already zero: all
 # of it became resident. Before the prelude, code space is only ever handed
