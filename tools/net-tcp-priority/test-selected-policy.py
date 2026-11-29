@@ -9,7 +9,10 @@ ROOT=Path(__file__).resolve().parents[2]
 # forward reconstruction and the predecessor at the transition's baseline on
 # main. A transition grants no runtime or supplier authorization.
 # - #683 maps only the main thread's Linux TID to the process ID.
+# - #683 (#725) makes mprotect of an unaligned start EINVAL before the
+#   zero-length success, as Linux's do_mprotect_pkey does.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/mprotect-alignment-source','d51cb9fb21d215cb3fc359a0bfd62125f4b2ef1c69b86ea76c4a13bfb99ef74f'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
 )
 # Loading this module again (sibling policies import it) must not stack readers.
@@ -1564,7 +1567,7 @@ def transition_negative_controls():
   ('compat/posix/src/system_properties.cc',b'if (!ServedBuildProperty(key, value)) continue;',b'if (!ServedBuildProperty(key, value)) {}'),
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
-  (NETLINK_PATCH,b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/mprotect-alignment-source.patch',b'@@',b'@x'),  (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
   # The media P0 transition admits its exact reviewed delta only: a changed
   # added line, a changed patch and an invented runtime approval are refused.
