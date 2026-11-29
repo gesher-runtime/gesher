@@ -59,7 +59,7 @@
     "compat/posix/src/font_environment.cc": "9aad244e7fbb8a91fbd69da65e661163184b871d00c996f5d8d62cd69538eb92",
     "compat/posix/src/system_properties.cc": "94770834cf6c3f642bf5955190193c6130cad1251d8fe426d3acff2876af7ea0",
     "compat/bionic/posix_bionic.cc": "540ae77cc2321c8282224cdf279b3f3d0ca7f2c807ccc5c59c656e4f810e53e5",
-    "compat/bionic/shim.cc": "b08755d9a30a5b715c580ab0cd32399cc6992886d28dd8a5d003e1fe647cd313",
+    "compat/bionic/shim.cc": "3fcd4d3ac16556ae02e2dec0a273c63de77b11dd5787376cf0d6d25f4575bcc2",
     "compat/elf/exec/gesher_exec.cc": "4b1f5676cf5426bd1fce246fe30c0b3ac3fd2c2a6491ccf6e28711e3fb0a5a78",
     "compat/elf/exec/exec_spawn.h": "cf271fd09be08cda61951366ab7bb4b552507a50d663de9647b33786abeacf02",
     "compat/elf/exec/spawn_actions.h": "b5acb3a95c4e5df7a783e6b16a3b2b02baf401250719a6ad0773a8d6055dc5ff",
