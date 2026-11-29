@@ -42,9 +42,9 @@ enum : int32_t {
 constexpr int32_t kExtended = 0x100;  // the scan code's E0 prefix
 
 // Touchpad pinch-to-zoom geometry (Android pixels). Starting at 250px half-span
-// (500px total span) stays comfortably above ScaleGestureDetector's minSpan
-// (27 mm) and span slop even at high densities (up to 640 dpi) while leaving
-// room to pinch in or out. ACTION_DOWN places pointer 0 at the exact cursor
+// (500px total span) stays above ScaleGestureDetector's minSpan (27 mm, about
+// 290px at 272 dpi, 430px at 400 dpi) at desktop densities while leaving room
+// to pinch in or out. ACTION_DOWN places pointer 0 at the exact cursor
 // point so ViewGroup hit-testing targets the view under the cursor.
 constexpr float kInitialPinchHalfSpan = 250.0f;
 constexpr float kMinPinchHalfSpan = 10.0f;
@@ -367,8 +367,10 @@ void Translator::Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidE
       return;
     }
     case WindowEvent::kWheel: {
+      // Only a touchpad driver's pinch (Ctrl in the wheel message, not held on
+      // the keyboard) becomes a pinch; a real Ctrl+wheel stays ACTION_SCROLL.
       if ((meta & AMETA_CTRL_ON) != 0 && event.delta != 0.0f && event.delta_x == 0.0f &&
-          buttons_ == 0) {
+          buttons_ == 0 && (event.wheel_pinch || pinching_)) {
         if (!pinching_) WheelPinch(event, t, meta, out);
         return;
       }

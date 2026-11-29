@@ -43,8 +43,10 @@ class TouchpadPinch {
   // Updates the viewport bounds when the window client area resizes.
   void OnResize(int width, int height);
 
-  // Ends any active pinch cleanly (for example on focus loss or teardown).
-  void Cancel();
+  // Stops any active pinch (for example on focus loss or teardown). With
+  // emit_end it ends the gesture with kPinchEnd; without, the caller's next
+  // event (a focus loss) makes the translator cancel it.
+  void Cancel(bool emit_end = true);
 
  private:
   class Handler;

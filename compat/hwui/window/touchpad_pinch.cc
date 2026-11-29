@@ -249,13 +249,13 @@ void TouchpadPinch::OnResize(int width, int height) {
   viewport_->SetViewportRect(&rc);
 }
 
-void TouchpadPinch::Cancel() {
+void TouchpadPinch::Cancel(bool emit_end) {
   running_ = false;
   StopTimer();
   if (pinching_) {
     pinching_ = false;
     last_scale_ = 1.0f;
-    Emit(Phase::kEnd, 1.0f);
+    if (emit_end) Emit(Phase::kEnd, 1.0f);
   }
   if (viewport_ != nullptr) {
     viewport_->Stop();

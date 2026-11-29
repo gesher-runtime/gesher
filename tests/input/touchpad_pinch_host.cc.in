@@ -127,6 +127,13 @@ WindowEvent MakeEvent(int type, float x = 100, float y = 80, float delta = 0, in
   return e;
 }
 
+// A touchpad driver's pinch: Ctrl in the wheel message, no Ctrl key held.
+WindowEvent WheelPinchEvent(float x, float y, float delta) {
+  WindowEvent e = MakeEvent(WindowEvent::kWheel, x, y, delta, AMETA_CTRL_ON);
+  e.wheel_pinch = true;
+  return e;
+}
+
 int main() {
   check(Translator::IsInput(MakeEvent(WindowEvent::kPinchBegin)), "kPinchBegin is input");
   check(Translator::IsInput(MakeEvent(WindowEvent::kPinchUpdate)), "kPinchUpdate is input");
@@ -240,7 +247,7 @@ int main() {
 
   // 4. Ctrl+wheel fallback: zoom in (+1 notch -> 1.2x) and zoom out (-1 notch -> 1/1.2x).
   out.clear();
-  t.Translate(MakeEvent(WindowEvent::kWheel, 60, 70, 1.0f, AMETA_CTRL_ON), 400, &out);
+  t.Translate(WheelPinchEvent(60, 70, 1.0f), 400, &out);
   check(out.size() == 6, "Ctrl+wheel zoom in emits 6-event pinch sequence");
   if (out.size() == 6) {
     check(out[0].action == AMOTION_EVENT_ACTION_DOWN &&
@@ -262,7 +269,7 @@ int main() {
   }
 
   out.clear();
-  t.Translate(MakeEvent(WindowEvent::kWheel, 60, 70, -1.0f, AMETA_CTRL_ON), 410, &out);
+  t.Translate(WheelPinchEvent(60, 70, -1.0f), 410, &out);
   check(out.size() == 6 &&
         near(span(out[2]), 430.0f) &&
         near(span(out[3]) / span(out[2]), 1.0f / 1.2f) &&
@@ -270,7 +277,16 @@ int main() {
              1.0f / 1.2f),
         "Ctrl+wheel zoom out primes -70px (430px span) and delivers 1/1.2 scale factor");
 
-  // 5. Plain wheel (no Ctrl) and Ctrl+horizontal wheel keep ACTION_SCROLL.
+  // 5. A real Ctrl+wheel (Ctrl key held, mouse wheel) keeps ACTION_SCROLL with
+  // META_CTRL_ON: the application's own Ctrl+scroll is not replaced by a pinch.
+  out.clear();
+  t.Translate(MakeEvent(WindowEvent::kWheel, 60, 70, 1.0f, AMETA_CTRL_ON), 415, &out);
+  check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_SCROLL &&
+            (out[0].meta_state & AMETA_CTRL_ON) != 0 &&
+            out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_VSCROLL) == 1.0f,
+        "real Ctrl+wheel emits ACTION_SCROLL with META_CTRL_ON, not a pinch");
+
+  // 6. Plain wheel (no Ctrl) and Ctrl+horizontal wheel keep ACTION_SCROLL.
   out.clear();
   t.Translate(MakeEvent(WindowEvent::kWheel, 60, 70, 1.0f, 0), 420, &out);
   check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_SCROLL &&

@@ -953,7 +953,8 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
     case WM_KILLFOCUS:
       if (msg == WM_KILLFOCUS) {
         held_modifiers_ = 0;  // their key-up messages go elsewhere
-        if (touchpad_pinch_ != nullptr) touchpad_pinch_->Cancel();
+        // The focus loss below cancels the pinch (ACTION_CANCEL), not ends it.
+        if (touchpad_pinch_ != nullptr) touchpad_pinch_->Cancel(/*emit_end=*/false);
       }
       e.type = WindowEvent::kFocus;
       e.button = msg == WM_SETFOCUS;
@@ -1025,7 +1026,13 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       e.y = static_cast<float>(p.y);
       e.delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA;
       int mods = Modifiers();
-      if ((GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0) mods |= kModifierCtrl;
+      // Ctrl in the message but not on the keyboard: a touchpad driver's pinch.
+      // A Ctrl+wheel the user makes with the keyboard and a mouse stays an
+      // ACTION_SCROLL with META_CTRL_ON, as Android delivers it.
+      if ((GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0 && (mods & kModifierCtrl) == 0) {
+        mods |= kModifierCtrl;
+        e.wheel_pinch = true;
+      }
       e.modifiers = NormalizeModifiers(mods);
       Queue(e);
       return 0;
