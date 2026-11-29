@@ -5362,7 +5362,11 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     || r.waitingFor != null || r.app == null || !r.app.ready || r.nativeUiCount > 0) return;
             if (r.app.exiting || r.app.dead
                     || r.app.enabledProcessLifetime != null && !r.app.enabledProcessLifetime.getAsBoolean()) return;
-            if (r.historyEntry && !isVisible(r)) {
+            // ActivityTaskSupervisor: only the top and the activities ensureActivitiesVisible
+            // shows are started. One that another activity was started in front of while
+            // both waited for the same pause (a launcher start and the app's own next
+            // screen) waits, as a history entry does, until it is revealed.
+            if ((r.historyEntry || topOf(r.taskId) != r) && !isVisible(r)) {
                 r.deferredHistory = true;
                 return;
             }
@@ -5394,14 +5398,10 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             results = takeResults(r);
             newIntents = r.pendingNewIntents.isEmpty() ? null : new ArrayList<>(r.pendingNewIntents);
             r.pendingNewIntents.clear();
-            // ActivityTaskSupervisor.realStartActivityLocked(andResume = isTop): an activity
-            // that another one started in front of while both waited for the same pause
-            // (a launcher start and the app's own next screen) is created paused, and is
-            // stopped once the one in front is idle, if it is covered.
-            boolean top = topOf(r.taskId) == r;
-            if (!top) r.stopWhenIdle = true;
+            // ActivityTaskSupervisor.realStartActivityLocked(andResume = isTop): one shown
+            // under a translucent top is created paused.
             andResume = !exactAlarmSettingsCoversTask(r.taskId) && r.chooserCoverCount == 0
-                    && r.nativeUiCount == 0 && top;
+                    && r.nativeUiCount == 0 && topOf(r.taskId) == r;
             IBinder windowGrant = createActivityWindowGrant(r);
             if (windowGrant != null) {
                 t.addTransactionItem(new GesherActivityWindowModeItem(r.token, windowGrant));
@@ -6925,14 +6925,6 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             // Paused as its task went to the back: stopped now (nothing in front of it will
             // report idle).
             stopNow = !finishing && (mHiddenTasks.contains(r.taskId) || exactAlarmSettingsCoversTask(r.taskId));
-            // Created paused under an activity that is already idle (realStartActivity):
-            // nothing in front of it will report idle again, so a covered one stops now.
-            ActivityRecord front = topOf(r.taskId);
-            if (!finishing && r.stopWhenIdle && front != null && front != r && front.idle
-                    && !isVisible(r)) {
-                r.stopWhenIdle = false;
-                stopNow = true;
-            }
             if (stopNow) r.stopWhenIdle = false;
             for (ActivityRecord a : mActivities) {
                 if (a.waitingFor == r) {

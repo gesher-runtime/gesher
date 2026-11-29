@@ -325,19 +325,17 @@ function LifeAppScenario([IntPtr] $app, [scriptblock] $ReadLog, [switch] $Device
     }
 
     # 8. Two Activities started one after the other wait for the same pause: only the
-    #    one in front is resumed; the one under it is created paused and, covered,
-    #    stopped (AliExpress' splash and home screens left three windows, #687).
+    #    one in front is resumed; the one under it, covered, is not started until it
+    #    is revealed (AliExpress' splash and home screens left three windows, #687).
     Start-Sleep 2
     $text = "$(& $ReadLog)"
     $mark = LogMark $ReadLog
     $at = LifePoint $text 'two at (\d+),(\d+)'
     [GesherWin32]::Click($app, $at[0], $at[1])
     if (-not (WaitAfter $ReadLog $mark 'OpaqueActivity onResume')) { $out += 'the two Activities'' button did not start OpaqueActivity' } else {
-      if (-not (WaitAfter $ReadLog $mark 'DialogThemeActivity onStop' 30)) { $out += 'DialogThemeActivity under OpaqueActivity was not stopped' }
-      if ((LogAfter $ReadLog $mark).Contains('DialogThemeActivity onResume')) { $out += 'DialogThemeActivity was resumed under the Activity started after it' }
-      # Created paused, never resumed: it adds no window (Android adds it on resume).
-      $dialogWindow = LifeWindow $ReadLog $mark 'Gesher dialog-themed activity' 5
-      if ($dialogWindow -ne [IntPtr]::Zero -and -not (LifeWaitGone $dialogWindow 30)) { $out += 'DialogThemeActivity''s window stayed shown under OpaqueActivity' }
+      Start-Sleep 3
+      if ((LogAfter $ReadLog $mark).Contains('DialogThemeActivity onCreate')) { $out += 'DialogThemeActivity was started under the Activity started after it' }
+      if ((LifeWindow $ReadLog $mark 'Gesher dialog-themed activity' 2) -ne [IntPtr]::Zero) { $out += 'DialogThemeActivity has a window under OpaqueActivity' }
       if (-not (LifeWaitGone $app 30)) { $out += 'LifeActivity''s window stayed shown under OpaqueActivity' }
       $opaque = LifeWindow $ReadLog $mark 'Gesher opaque activity'
       if ($opaque -eq [IntPtr]::Zero) { $out += 'no window for OpaqueActivity over DialogThemeActivity' } else {
