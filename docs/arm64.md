@@ -266,7 +266,8 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   code-region lookups that missed the thread's cache (a shared lock), guest
   mapping calls that updated the code record, invalidations the thread
   broadcast and those that reached its Jits (with their pages), and whole
-  code caches dropped. `GESHER_ARM64_PROFILE_PC=1` also turns off
+  code caches Gesher dropped (`JitCode::Clear`; dynarmic emptying a full
+  cache by itself is not counted). `GESHER_ARM64_PROFILE_PC=1` also turns off
   block linking so the sampled PC is the current block's, not the last
   dispatched one (slower).
 

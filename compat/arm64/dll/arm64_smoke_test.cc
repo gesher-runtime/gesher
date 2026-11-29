@@ -1251,12 +1251,24 @@ int main(int argc, char** argv) {
       return count;
     };
     const uint64_t ordered = both_zero(ordered_fn);
-    const uint64_t plain = both_zero(plain_fn);
+    // The control must see the outcome, or a pass above means nothing (the
+    // two threads never overlapped). Lockstep needs two processors at once.
+    const bool parallel = std::thread::hardware_concurrency() >= 2;
+    uint64_t plain = 0;
+    for (int attempt = 0; parallel && attempt < 5 && (plain == 0 || plain == ~uint64_t{0}); ++attempt) {
+      plain = both_zero(plain_fn);
+    }
     char detail[96];
     std::snprintf(detail, sizeof(detail), "%llu of %llu (plain STR/LDR: %llu)",
                   static_cast<unsigned long long>(ordered),
                   static_cast<unsigned long long>(kRounds), static_cast<unsigned long long>(plain));
     Check("STLR then LDAR never both read 0 (store buffering)", ordered == 0, detail);
+    if (parallel) {
+      Check("plain STR then LDR can both read 0 (the store-buffering control sees it)",
+            plain != 0 && plain != ~uint64_t{0}, detail);
+    } else {
+      std::printf("  (store-buffering control skipped: one processor)\n");
+    }
   }
 
   std::printf("\n");

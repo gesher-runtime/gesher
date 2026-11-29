@@ -1269,9 +1269,12 @@ class Env final : public A64::UserCallbacks {
   }
 
   // Nested Jits (re-entrant guest->host->guest callbacks) are dropped when
-  // the Env is pooled: a parked Env keeps only its primary Jit's code cache.
-  void DropNestedJits() {
-    while (jits_.size() > 1) {
+  // the Env is pooled: a parked Env keeps at most its primary Jit's code cache.
+  void DropNestedJits() { DropJitsAbove(1); }
+  // The primary Jit too (the next thread creates a fresh one).
+  void DropPrimaryJit() { DropJitsAbove(0); }
+  void DropJitsAbove(size_t keep) {
+    while (jits_.size() > keep) {
       UnregisterJit(code_.back().get());
       code_.pop_back();
       jits_.pop_back();
@@ -1340,10 +1343,21 @@ class Env final : public A64::UserCallbacks {
   // region at its low end stays reserved). Detach() has also removed
   // this thread's TLS block from publication, and Attach() reconstructs its
   // TCB/module images, so those dead pages can be decommitted too. Addresses
-  // and translated code remain intact. Unpark() recommits both allocations
+  // remain intact, and so does a primary Jit's translated code unless it has
+  // grown large (below). Unpark() recommits both allocations
   // before Attach(); false if the system cannot (the Env is then freed).
   void Park() {
     DropNestedJits();
+    // The primary Jit's code cache (256 MiB of address space) is committed as
+    // it fills and stays committed, even after dynarmic empties it. A parked
+    // Env keeps it only while it holds about what the 32 MiB cache before
+    // could: dynarmic emits roughly 48 bytes of x64 per A64 instruction (a
+    // WebView renderer thread filled 32 MiB after about 700k instructions read
+    // for translation), so above 640Ki instructions the Jit goes, and a pooled
+    // Env commits no more code than before. A busy thread's large cache is
+    // freed when the thread exits rather than kept for whichever thread comes next.
+    constexpr uint64_t kParkedCodeWords = 640 * 1024;
+    if (primary_code_words_ > kParkedCodeWords) DropPrimaryJit();
     if (stack_base_ != nullptr) {
       // All of it, not only down to stack_committed_low_: a page the guest's
       // mprotect committed below it (or another thread's fault) goes too, so
@@ -1419,6 +1433,7 @@ class Env final : public A64::UserCallbacks {
       // translates its hot code again: a WebView renderer thread runs over
       // 200k distinct blocks (#687), which 32 MiB emptied every few seconds.
       conf.code_cache_size = (jits_.empty() ? size_t{256} : size_t{8}) * 1024 * 1024;
+      if (jits_.empty()) primary_code_words_ = 0;
       jits_.push_back(std::make_unique<A64::Jit>(conf));
       code_generations_.push_back(g_code_generation.load(std::memory_order_acquire));
       code_.push_back(std::make_unique<JitCode>(jits_.back().get(), &counters_));
@@ -1457,6 +1472,7 @@ class Env final : public A64::UserCallbacks {
     // One that removes it after this point finds the record.
     if (!InGuestCode(a)) return std::nullopt;
     counters_.code_reads.Bump();
+    if (depth_ == 1) ++primary_code_words_;
     if (a != next_code_read_) counters_.code_runs.Bump();
     next_code_read_ = a + 4;
     uint32_t v;
@@ -2069,6 +2085,9 @@ class Env final : public A64::UserCallbacks {
  public:
   // For the profiler (another thread reads these while this one runs).
   ThreadCounters counters_;
+  // A64 instructions read to translate them for the primary Jit since it was
+  // created (Park() drops a primary Jit that has translated much).
+  uint64_t primary_code_words_ = 0;
   std::atomic<A64::Jit*> running_jit_{nullptr};  // the Jit in Run(), if any
   std::atomic<bool> signal_interrupt_{false};    // a signal was queued for this thread
 
