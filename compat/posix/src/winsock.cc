@@ -1397,7 +1397,7 @@ struct UnixRecordHeader {
 static_assert(sizeof(UnixRecordHeader) == 32, "record header layout");
 constexpr uint32_t kRecordMagic = 0x51534747;  // "GGSQ"
 constexpr uint16_t kRecordVersion = 1;
-constexpr uint32_t kRecordData = 0, kRecordEnd = 1;
+constexpr uint32_t kRecordData = 0, kRecordEnd = 1, kRecordReset = 2;  // kRecordReset: a close over unread records
 constexpr size_t kRecordHeader = sizeof(UnixRecordHeader);
 constexpr size_t kRecordRightsHeader = kRecordHeader + 2 * sizeof(uint64_t);
 // The largest record any SO_SNDBUF allows: Linux limits a record to the
@@ -1418,7 +1418,7 @@ bool ValidRecord(const UnixRecordHeader& header) {
   const size_t size = header.descriptors != 0 ? kRecordRightsHeader : kRecordHeader;
   return header.magic == kRecordMagic && header.version == kRecordVersion &&
          header.size == size && header.payload <= kSeqpacketMaxPayload &&
-         (header.kind == kRecordData || (header.kind == kRecordEnd && header.payload == 0 &&
+         (header.kind == kRecordData || ((header.kind == kRecordEnd || header.kind == kRecordReset) && header.payload == 0 &&
                                          header.descriptors == 0));
 }
 
@@ -1443,7 +1443,7 @@ int RecordSend(SOCKET s, const char* data, size_t len) {
 
 // What is at the head of the receive queue. Peeks only: callable without the
 // receive mutex (poll), where it is a snapshot.
-enum class RecordHead { kEmpty, kEof, kReset, kPartial, kRecord, kEnd, kBroken, kError };
+enum class RecordHead { kEmpty, kEof, kReset, kPartial, kRecord, kEnd, kResetMarker, kBroken, kError };
 RecordHead PeekHead(Socket s, UnixRecordHeader* header, size_t* total) {
   char head[kRecordRightsHeader];
   const int n = RecordRecv(s, head, sizeof(head), true);
@@ -1458,6 +1458,7 @@ RecordHead PeekHead(Socket s, UnixRecordHeader* header, size_t* total) {
   // Only Gesher writes this connection; anything else is a broken stream.
   if (!ValidRecord(*header)) return RecordHead::kBroken;
   if (header->kind == kRecordEnd) return RecordHead::kEnd;
+  if (header->kind == kRecordReset) return RecordHead::kResetMarker;
   *total = header->size + static_cast<size_t>(header->payload);
   u_long queued = 0;
   if (ioctlsocket(static_cast<SOCKET>(s), FIONREAD, &queued) != 0) return Fail(), RecordHead::kError;
@@ -1483,6 +1484,8 @@ void ConsumeEndMarker(Socket s, SocketDescription& description) {
   }
 }
 
+bool SeqpacketPeerGone(Socket s);
+
 // One attempt to read a whole record (the receive and error mutexes held):
 // its size; -1 with errno (EAGAIN when no record is queued); or
 // kRecordIncomplete. Descriptors a reader without control data discards are
@@ -1502,10 +1505,21 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
     case RecordHead::kReset:
     case RecordHead::kBroken: return SeqpacketReset(description);
     case RecordHead::kError: return -1;
-    case RecordHead::kPartial: return kRecordIncomplete;
+    case RecordHead::kPartial:
+      // The peer is gone with a record half sent (its process died in the
+      // send): nothing will complete it.
+      if (SeqpacketPeerGone(s)) return SeqpacketReset(description);
+      return kRecordIncomplete;
     case RecordHead::kEnd:
       if (!peek) ConsumeEndMarker(s, description);
       return 0;
+    case RecordHead::kResetMarker: {
+      // The peer closed over records it never read (SeqpacketBeforeCloseImpl):
+      // ECONNRESET once, after the records it had sent, then end of file.
+      char marker[kRecordHeader];
+      RecordRecv(s, marker, sizeof(marker), false);
+      return SeqpacketReset(description);
+    }
     case RecordHead::kRecord: break;
   }
   std::unique_ptr<char, decltype(&std::free)> record(static_cast<char*>(std::malloc(total)), &std::free);
@@ -1790,6 +1804,7 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
       case RecordHead::kEnd:
       case RecordHead::kEof: r = static_cast<SHORT>(r | POLLRDNORM); rdhup = true; break;
       case RecordHead::kReset:
+      case RecordHead::kResetMarker:
       case RecordHead::kBroken: r = static_cast<SHORT>(r | POLLERR | POLLHUP | POLLRDNORM); rdhup = true; break;
       case RecordHead::kEmpty:
       case RecordHead::kPartial:
@@ -1808,6 +1823,46 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
 // Before the last close of an end (no lock held): the peer's end marker is
 // taken off the queue, so that unread markers alone never make Windows reset
 // the connection, and a pending record tail gets a bounded chance to go out.
+// Is this process's handle the endpoint's only one (no duplicate in another
+// process)? Unknown counts as "no": nothing is taken off the queue then.
+bool SeqpacketLastHolder(Socket s) {
+  struct BasicInformation {
+    ULONG attributes;
+    ACCESS_MASK granted_access;
+    ULONG handle_count, pointer_count;
+    ULONG reserved[10];
+  } information{};
+  using Query = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+  static const auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject")));
+  ULONG length = 0;
+  return query != nullptr &&
+         query(reinterpret_cast<HANDLE>(s), 0 /* ObjectBasicInformation */, &information, sizeof(information),
+               &length) >= 0 &&
+         information.handle_count == 1;
+}
+
+// Queues a header-only record (the send mutex held): after a pending tail,
+// else at once, raising SO_SNDBUF for this one send when the buffer is full
+// (Windows takes a send whole while its buffer is below SO_SNDBUF).
+bool SendMarkerRecord(SOCKET native, SocketDescription& description, const UnixRecordHeader& marker) {
+  if (FlushTail(native, description) == EAGAIN) {
+    AppendTail(description, &marker, sizeof(marker));
+    return true;
+  }
+  int sent = RecordSend(native, reinterpret_cast<const char*>(&marker), sizeof(marker));
+  if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+    int previous = 0, length = sizeof(previous);
+    if (Api().getsockopt(native, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&previous), &length) == 0) {
+      const int raised = previous < 0x3fffffff ? previous + (1 << 21) : previous;
+      Api().setsockopt(native, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&raised), sizeof(raised));
+      sent = RecordSend(native, reinterpret_cast<const char*>(&marker), sizeof(marker));
+      Api().setsockopt(native, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&previous), sizeof(previous));
+    }
+  }
+  return sent == static_cast<int>(sizeof(marker));
+}
+
 void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
   {
     std::lock_guard<std::mutex> lock(description.seqpacket_send_mutex);
@@ -1821,7 +1876,47 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
   std::lock_guard<std::mutex> lock(description.seqpacket_recv_mutex);
   UnixRecordHeader header{};
   size_t total = 0;
-  while (PeekHead(s, &header, &total) == RecordHead::kEnd) ConsumeEndMarker(s, description);
+  // Only the last holder of the endpoint may take what is queued: another
+  // process holding a duplicate (SCM_RIGHTS, Binder) reads on after us.
+  if (!SeqpacketLastHolder(s)) {
+    while (PeekHead(s, &header, &total) == RecordHead::kEnd) ConsumeEndMarker(s, description);
+    return;
+  }
+  // Records left unread: Windows would answer the close with a reset that
+  // also discards what the peer had not read yet. Take them off the queue
+  // (releasing their descriptors) so the close is an orderly end, and tell
+  // the peer in band: it reads its queued records, then ECONNRESET, then 0.
+  bool unread = false;
+  for (;;) {
+    const RecordHead head = PeekHead(s, &header, &total);
+    if (head == RecordHead::kEnd || head == RecordHead::kResetMarker) {
+      ConsumeEndMarker(s, description);
+      continue;
+    }
+    if (head != RecordHead::kRecord) break;
+    std::unique_ptr<char, decltype(&std::free)> record(static_cast<char*>(std::malloc(total)), &std::free);
+    if (!record || RecordRecv(s, record.get(), total, false) != static_cast<int>(total)) break;
+    unread = true;
+    if (header.descriptors != 0) {
+      RightsToken carried;
+      memcpy(carried.value, record.get() + kRecordHeader, sizeof(carried.value));
+      carried.count = header.descriptors;
+      gesher::ClaimRights(carried, nullptr);
+    }
+  }
+  if (unread && !SeqpacketPeerGone(s)) {
+    std::lock_guard<std::mutex> send(description.seqpacket_send_mutex);
+    const UnixCredentials self = LocalCredentials();
+    const UnixRecordHeader marker = {kRecordMagic, kRecordVersion, static_cast<uint16_t>(kRecordHeader),
+                                     self.pid, self.uid, self.gid, 0, 0, kRecordReset};
+    SendMarkerRecord(static_cast<SOCKET>(s), description, marker);
+    const ULONGLONG deadline = GetTickCount64() + 200;
+    while (description.seqpacket_tail_pending.load() &&
+           FlushTail(static_cast<SOCKET>(s), description) == EAGAIN && GetTickCount64() < deadline) {
+      WSAPOLLFD fd = {static_cast<SOCKET>(s), POLLWRNORM, 0};
+      WSAPoll(&fd, 1, 10);
+    }
+  }
 }
 
 // SCM_RIGHTS on an AF_UNIX stream pair (ADR 0088): after `bytes` were read at

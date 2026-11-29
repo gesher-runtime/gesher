@@ -762,6 +762,42 @@ static void seqpacket_two_processes(void) {
 }
 #endif
 
+// A close over unread records while the survivor also has records queued:
+// the survivor still reads every record the closer sent, reports ECONNRESET
+// once (Linux reports it before the records, Gesher after them) and then end
+// of file.
+static void seqpacket_reset_with_queued(void) {
+  int sv[2];
+  check("reset with queued records: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  check("the closer sends two records", send(sv[0], "q1", 2, 0) == 2 && send(sv[0], "q2", 2, 0) == 2);
+  check("the survivor sends one the closer never reads", send(sv[1], "u", 1, 0) == 1);
+  close(sv[0]);
+  char buf[16];
+  int records = 0, resets = 0, in_order = 1, eof = 0;
+  for (int i = 0; i < 10 && !eof; ++i) {
+    errno = 0;
+    const ssize_t n = recv(sv[1], buf, sizeof(buf), 0);
+    if (n == 2) {
+      if (buf[0] != 'q' || buf[1] != (char)('1' + records)) in_order = 0;
+      ++records;
+    } else if (n < 0 && errno == ECONNRESET) {
+      ++resets;
+    } else if (n == 0) {
+      eof = 1;
+    } else if (n < 0 && errno == EAGAIN) {
+      seqpacket_sleep_ms(10);
+    } else {
+      in_order = 0;
+    }
+  }
+  check("the survivor reads both queued records, in order", records == 2 && in_order);
+  check("it reports ECONNRESET exactly once", resets == 1);
+  check("then end of file", eof && recv(sv[1], buf, sizeof(buf), 0) == 0);
+  errno = 0;
+  check("and its writes are EPIPE", send(sv[1], "x", 1, MSG_NOSIGNAL) < 0 && errno == EPIPE);
+  close(sv[1]);
+}
+
 static void seqpacket_contract(void) {
   signal(SIGPIPE, SIG_IGN);
   seqpacket_boundaries();
@@ -775,6 +811,7 @@ static void seqpacket_contract(void) {
   seqpacket_readiness();
   seqpacket_send_buffer();
   seqpacket_contention();
+  seqpacket_reset_with_queued();
 #ifdef SEQPACKET_FORK
   seqpacket_two_processes();
 #endif
