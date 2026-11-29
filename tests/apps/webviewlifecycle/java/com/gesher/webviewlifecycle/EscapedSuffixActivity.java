@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
 
 /** A suffix Windows cannot hold as is ('\' separates names, a trailing dot is dropped) gets its escaped profile. */
 public final class EscapedSuffixActivity extends Activity {
-    static final String SUFFIX="trailing\dot.";
+    static final String SUFFIX="trailing"+'\\'+"dot.";
     static final String ESCAPED="app_webview_%trailing%005Cdot%002E";
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
