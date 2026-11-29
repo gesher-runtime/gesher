@@ -671,35 +671,11 @@ $btnCancelUpdate = $window.FindName('BtnCancelUpdate')
 $btnUpdateNotes = $window.FindName('BtnUpdateNotes')
 $btnReopenPanel = $window.FindName('BtnReopenPanel')
 $updateProgress = $window.FindName('UpdateProgress')
-$panelScroll = $window.FindName('PanelScroll')
-$panelLayout = $window.FindName('PanelLayout')
-$upperCardsRow = $window.FindName('UpperCardsRow')
-$upperCards = $window.FindName('UpperCards')
-$upperCardsScroll = $window.FindName('UpperCardsScroll')
-$appsSplitter = $window.FindName('AppsSplitter')
 $script:AppSearchView = @{
     Box = $window.FindName('AppSearch')
     Placeholder = $window.FindName('AppSearchPlaceholder')
     Clear = $window.FindName('BtnClearAppSearch')
     NoMatches = $window.FindName('AppSearchNoMatches')
-}
-
-function Update-PanelWindowLayout {
-    # A short or scaled display can scroll the complete dashboard. Its app list
-    # keeps a useful viewport rather than being squeezed behind the update and camera cards.
-    $panelLayout.Height = [Math]::Max(740, $panelScroll.ActualHeight - 48)
-    # The cards above the applications scroll on their own rather than squeeze the
-    # applications below their minimum; the splitter moves between these bounds and
-    # never stretches the cards past their own height into empty space.
-    if ($upperCardsRow -and $upperCards -and $upperCards.ActualHeight -gt 0) {
-        $rows = $panelLayout.RowDefinitions
-        $room = $panelLayout.Height - $rows[0].ActualHeight - $rows[2].ActualHeight - $rows[4].ActualHeight - $rows[3].MinHeight
-        $room = [Math]::Max(0, $room)
-        $upperCardsRow.MaxHeight = [Math]::Min($upperCards.ActualHeight, $room)
-        # An auto-sized row would clip its cards without a scroll bar; bounding the
-        # viewer itself lets it measure against the room it really has.
-        if ($upperCardsScroll) { $upperCardsScroll.MaxHeight = $room }
-    }
 }
 
 function Set-Busy([bool] $busy, [string] $msg = '') {
@@ -2158,10 +2134,6 @@ $btnReopenPanel.Add_Click({
         $window.Close()
     } catch { Set-PanelUpdateStatus 'cp_update_reopen_failed' @() $_.Exception.Message; Update-PanelUpdateView }
 })
-$window.Add_SizeChanged({ Update-PanelWindowLayout })
-$upperCards.Add_SizeChanged({ Update-PanelWindowLayout })
-# Double-clicking the splitter gives the cards their own height again.
-$appsSplitter.Add_MouseDoubleClick({ $upperCardsRow.Height = [System.Windows.GridLength]::Auto })
 $script:AppSearchView.Box.Add_TextChanged({ Update-AppsFilter })
 $script:AppSearchView.Box.Add_PreviewKeyDown({
     param($sender, $e)
@@ -2175,7 +2147,6 @@ $script:AppSearchView.Clear.Add_Click({
     [void]$script:AppSearchView.Box.Focus()
 })
 $window.Add_ContentRendered({
-    Update-PanelWindowLayout
     Start-PanelUpdateCheck -Automatic
     try { Invoke-PanelRequest } catch { }
 })

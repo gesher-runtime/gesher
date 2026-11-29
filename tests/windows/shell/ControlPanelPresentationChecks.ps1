@@ -21,6 +21,13 @@ foreach ($language in 'en','he') {
         }
         if ($name -eq 'dashboard') {
             if ($view.Title -cne (Get-GesherText 'cp_title')) { throw 'Title resource missing' }
+            $tabs = $view.FindName('PanelTabs')
+            $applicationsTab = $view.FindName('ApplicationsTab')
+            $settingsTab = $view.FindName('SettingsTab')
+            if ($tabs.SelectedItem -ne $applicationsTab -or $applicationsTab.Header -cne (Get-GesherText 'cp_apps_title') -or
+                $settingsTab.Header -cne (Get-GesherText 'cp_services_settings_title')) {
+                throw 'The application and settings tabs must be localized and open on applications'
+            }
             $proxyAll = $view.FindName('BtnProxyAll')
             if (-not $proxyAll -or $proxyAll.Content -cne (Get-GesherText 'cp_btn_proxy_all')) {
                 throw 'Global proxy button missing or not localized'

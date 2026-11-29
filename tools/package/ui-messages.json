@@ -648,6 +648,10 @@
       "en": "Installed Applications",
       "he": "אפליקציות מותקנות"
     },
+    "cp_services_settings_title": {
+      "en": "Services and Settings",
+      "he": "שירותים והגדרות"
+    },
     "cp_btn_install_apk": {
       "en": "Install APK from file…",
       "he": "התקן אפליקציה מקובץ (APK)…"
@@ -667,10 +671,6 @@
     "cp_apps_search_no_matches": {
       "en": "No installed app matches the search.",
       "he": "אין אפליקציה מותקנת שמתאימה לחיפוש."
-    },
-    "cp_apps_splitter_tip": {
-      "en": "Drag to resize the applications area; double-click to restore",
-      "he": "גרור כדי להגדיל או להקטין את אזור האפליקציות; לחיצה כפולה מחזירה לגודל הרגיל"
     },
     "cp_btn_launch": {
       "en": "Launch",

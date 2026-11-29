@@ -362,8 +362,7 @@ try {
     Start-PanelUpdateCheck
     Assert-Update ($null -eq $script:UpdateState.Worker) 'A check started without recording its attempt'
 
-    # Construct the real WPF XAML in both languages. On short displays the outer
-    # viewport must let the actual application buttons scroll into view.
+    # Construct both production tabs in both languages at normal and compact sizes.
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
         . (Join-Path $packageDirectory 'gesher-panel-view.ps1')
@@ -384,7 +383,6 @@ try {
                         btnCheckUpdate = 'BtnCheckUpdate'; btnInstallUpdate = 'BtnInstallUpdate'; btnCancelUpdate = 'BtnCancelUpdate'
                         btnUpdateNotes = 'BtnUpdateNotes'; btnReopenPanel = 'BtnReopenPanel'; updateProgress = 'UpdateProgress'
                         btnToggleDevice = 'BtnToggleDevice'; servicesCards = 'ServicesCards'; applicationsSection = 'ApplicationsSection'
-                        panelScroll = 'PanelScroll'; panelLayout = 'PanelLayout'; upperCardsRow = 'UpperCardsRow'; upperCards = 'UpperCards'; upperCardsScroll = 'UpperCardsScroll'
                     }
                     foreach ($entry in $names.GetEnumerator()) { Set-Variable -Scope Script -Name $entry.Key -Value ($window.FindName($entry.Value)) }
                     foreach ($name in 'BtnEnableMicrog', 'BtnInstallStore') { $window.FindName($name).Visibility = 'Collapsed' }
@@ -399,20 +397,22 @@ try {
                     $exclusive = [IO.File]::Open($iconPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
                     $exclusive.Dispose()
                     Assert-Update ($window.Icon.IsFrozen) 'Window icon retained an installer-blocking stream or mutable image'
-                    $window.Show(); $window.UpdateLayout(); Update-PanelWindowLayout; $window.UpdateLayout()
+                    $window.Show(); $window.UpdateLayout()
                     Assert-Update ([string]$window.FlowDirection -eq $flowDirection) 'WPF window direction does not follow the UI language'
                     Assert-Update ($applicationsSection.ActualHeight -ge 120) "Application area was squeezed out at $language $($size -join 'x')"
                     $appList = $window.FindName('AppsList')
                     Assert-Update ($appList.Template.FindName('AppsViewport', $appList).ViewportHeight -ge 36) 'The inner application viewport clipped every app row'
+                    $tabs = $window.FindName('PanelTabs')
+                    $tabs.SelectedItem = $window.FindName('SettingsTab')
+                    $window.UpdateLayout()
+                    $scroll = $window.FindName('SettingsScroll')
                     foreach ($button in $btnCheckUpdate, $btnInstallUpdate, $automaticUpdateChecks) {
-                        $bounds = $button.TransformToAncestor($panelScroll).TransformBounds([Windows.Rect]::new(0, 0, $button.ActualWidth, $button.ActualHeight))
-                        Assert-Update ($button.ActualWidth -gt 0 -and $bounds.Left -ge -1 -and $bounds.Right -le $panelScroll.ViewportWidth + 1) 'Update controls overflowed the viewport horizontally'
+                        $button.BringIntoView()
+                        $window.UpdateLayout()
+                        $bounds = $button.TransformToAncestor($scroll).TransformBounds([Windows.Rect]::new(0, 0, $button.ActualWidth, $button.ActualHeight))
+                        Assert-Update ($button.IsVisible -and $button.ActualWidth -gt 0 -and $bounds.Left -ge -1 -and $bounds.Right -le $scroll.ViewportWidth + 1) 'Update controls overflowed the settings viewport horizontally'
+                        Assert-Update ($bounds.Top -ge -1 -and $bounds.Bottom -le $scroll.ViewportHeight + 1) 'The settings viewport cannot scroll the update control into view'
                     }
-                    $panelScroll.ScrollToEnd(); $window.UpdateLayout()
-                    $window.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Render)
-                    $appList = $window.FindName('AppsList')
-                    $position = $appList.TransformToAncestor($panelScroll).Transform([Windows.Point]::new(0, 0))
-                    Assert-Update ($appList.ActualHeight -gt 30 -and $position.Y -ge -1 -and $position.Y + $appList.ActualHeight -le $panelScroll.ViewportHeight + 1) 'Application controls could not be scrolled into the visible viewport'
                 } finally { $window.Close() }
             }
         }

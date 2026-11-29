@@ -63,7 +63,13 @@ foreach ($language in 'en', 'he') {
         try {
             $window.ShowInTaskbar = $false; $window.WindowStartupLocation = 'Manual'; $window.Left = -12000
             $window.Width = 800; $window.Height = $height
-            $panelScroll = $window.FindName('PanelScroll'); $panelLayout = $window.FindName('PanelLayout')
+            if ($SourceRef) {
+                $panelScroll = $window.FindName('PanelScroll')
+                $panelLayout = $window.FindName('PanelLayout')
+            } else {
+                $tabs = $window.FindName('PanelTabs')
+                Assert-List ($tabs.SelectedItem -eq $window.FindName('ApplicationsTab')) 'Applications is not the initial tab'
+            }
             $appsList = $window.FindName('AppsList')
             $script:MeasuredList = $appsList
             $script:PeakContainers = 0
@@ -84,15 +90,18 @@ foreach ($language in 'en', 'he') {
             }
             $appsList.ItemsSource = $items
             $window.Show(); Settle-Layout
-            $panelLayout.Height = [Math]::Max(740, $panelScroll.ActualHeight - 48)
-            Settle-Layout
+            if ($SourceRef) {
+                $panelLayout.Height = [Math]::Max(740, $panelScroll.ActualHeight - 48)
+                Settle-Layout
+            }
             $viewport = $window.FindName('AppsViewport')
             if (-not $viewport) { $viewport = $appsList.Template.FindName('AppsViewport', $appsList) }
             $initial = Count-Containers
             "Panel containers: language=$language height=$height items=1000 realized=$initial startup_peak=$script:PeakContainers viewport=$($viewport.ViewportHeight) extent=$($viewport.ExtentHeight)"
             if (-not $Measure) { Assert-List ($initial -gt 0 -and $initial -lt 100) 'Offscreen rows were eagerly constructed' }
             if (-not $Measure) { Assert-List ($script:PeakContainers -lt 100) 'Startup built the complete row tree before constraining its viewport' }
-            Assert-List ($viewport.ViewportHeight -ge 36) 'List has no usable viewport'
+            $minimumViewportHeight = if ($SourceRef) { 36 } else { 180 }
+            Assert-List ($viewport.ViewportHeight -ge $minimumViewportHeight) 'The app list has no usable viewport at this window size'
             Assert-List ($viewport.ExtentHeight -gt $viewport.ViewportHeight) 'List is not scrollable'
             $viewport.ScrollToEnd(); Settle-Layout
             $last = $appsList.ItemContainerGenerator.ContainerFromIndex(999)
@@ -109,8 +118,19 @@ foreach ($language in 'en', 'he') {
             Assert-List ($null -ne $appsList.ItemContainerGenerator.ContainerFromIndex(0)) 'First app cannot be reached after recycling'
             $window.Height = if ($height -eq 600) { 820 } else { 600 }
             Settle-Layout
-            $panelLayout.Height = [Math]::Max(740, $panelScroll.ActualHeight - 48)
-            Settle-Layout
+            if ($SourceRef) {
+                $panelLayout.Height = [Math]::Max(740, $panelScroll.ActualHeight - 48)
+                Settle-Layout
+            }
+            if (-not $SourceRef) {
+                $tabs.SelectedItem = $window.FindName('SettingsTab')
+                Settle-Layout
+                Assert-List (-not $appsList.IsVisible) 'The applications list is visible over settings'
+                $tabs.SelectedItem = $window.FindName('ApplicationsTab')
+                Settle-Layout
+                $viewport = $appsList.Template.FindName('AppsViewport', $appsList)
+                Assert-List ($appsList.IsVisible -and $appsList.Items.Count -eq 1000) 'Returning to applications lost the list'
+            }
             $viewport.ScrollToEnd(); Settle-Layout
             Assert-List ($null -ne $appsList.ItemContainerGenerator.ContainerFromIndex(999)) 'Resize lost the final app'
             if (-not $Measure) { Assert-List ((Count-Containers) -lt 100) 'Resize retained the entire row tree' }
