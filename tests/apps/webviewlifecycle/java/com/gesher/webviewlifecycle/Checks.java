@@ -54,8 +54,10 @@ final class Checks {
     /** Creates the process's WebView2 environment and profile: a cookie written and read back. */
     static void cookieRoundTrip(String url) throws Exception {
         CookieManager cookies=CookieManager.getInstance();
-        // One bounded wait for a cold WebView2 start: the callback arrives on a thread of our
-        // own, as this activity's main thread is blocked here.
+        // One bounded wait (20 s) for a cold WebView2 start: the write's callback arrives on a
+        // thread of our own, as this activity's main thread is blocked here.
+        long start=System.nanoTime();
+        long deadline=start+java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
         android.os.HandlerThread thread=new android.os.HandlerThread("viewlife-cookie");
         thread.start();
         try {
@@ -65,11 +67,18 @@ final class Checks {
                 stored[0]=Boolean.TRUE.equals(ok);
                 done.countDown();
             }));
-            require(done.await(20,java.util.concurrent.TimeUnit.SECONDS) && stored[0]);
+            require(done.await(deadline-System.nanoTime(),java.util.concurrent.TimeUnit.NANOSECONDS) && stored[0]);
         } finally {
             thread.quitSafely();
         }
-        String value=cookies.getCookie(url);
+        // The profile may show the new cookie to a read only a moment later.
+        String value=null;
+        int reads=0;
+        do {
+            if (reads++>0) Thread.sleep(200);
+            value=cookies.getCookie(url);
+        } while((value==null || !value.contains("profile=written")) && System.nanoTime()<deadline);
+        System.out.println("viewlife: cookie reads="+reads+" ms="+(System.nanoTime()-start)/1000000);
         require(value!=null && value.contains("profile=written"));
     }
     static void disabled(Operation action) throws Exception {
