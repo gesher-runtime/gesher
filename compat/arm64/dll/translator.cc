@@ -1485,11 +1485,131 @@ class Env final : public A64::UserCallbacks {
     return true;
   }
 
+  // FEAT_LSE atomics (ARMv8.1): dynarmic's A64 decoder lists them commented
+  // out, so they come here. AT_HWCAP does not offer HWCAP_ATOMICS, so code
+  // that checks (outline atomics) keeps its LL/SC paths, which dynarmic
+  // translates; this is for code built for ARMv8.1 or later that runs them
+  // unconditionally (Appdome's loader in Clalit, #683). Each is one host
+  // atomic operation; sequentially consistent covers every A/L ordering.
+  // The exclusive monitor compares values (Cas above), so a store-exclusive
+  // after one of these fails as after any other thread's store, and a store
+  // is an event for WFE waiters, as a store-exclusive is.
+  template <typename T>
+  static T LseRmw(uint64_t a, uint32_t op, uint64_t operand) {
+    T* p = reinterpret_cast<T*>(a);
+    const T v = static_cast<T>(operand);
+    using S = std::make_signed_t<T>;
+    switch (op) {
+      case 0: return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);                   // LDADD
+      case 1: return __atomic_fetch_and(p, static_cast<T>(~v), __ATOMIC_SEQ_CST);  // LDCLR
+      case 2: return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST);                   // LDEOR
+      case 3: return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);                    // LDSET
+      case 8: return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);                  // SWP
+      default: break;
+    }
+    T old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    for (;;) {
+      T next;
+      switch (op) {
+        case 4: next = static_cast<S>(old) > static_cast<S>(v) ? old : v; break;  // LDSMAX
+        case 5: next = static_cast<S>(old) < static_cast<S>(v) ? old : v; break;  // LDSMIN
+        case 6: next = old > v ? old : v; break;                                  // LDUMAX
+        default: next = old < v ? old : v; break;                                 // LDUMIN
+      }
+      if (__atomic_compare_exchange_n(p, &old, next, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return old;
+      }
+    }
+  }
+  // CAS: the value read, whether or not it was replaced.
+  template <typename T>
+  static T LseCas(uint64_t a, uint64_t expected, uint64_t value) {
+    T old = static_cast<T>(expected);
+    __atomic_compare_exchange_n(reinterpret_cast<T*>(a), &old, static_cast<T>(value), false,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return old;
+  }
+
+  bool EmulateLse(uint64_t pc, uint32_t insn, A64::Jit* jit) {
+    const uint32_t rs = (insn >> 16) & 0x1fu, rn = (insn >> 5) & 0x1fu, rt = insn & 0x1fu;
+    const uint32_t size = insn >> 30;
+    auto x = [&](uint32_t r) -> uint64_t { return r == 31 ? 0 : jit->GetRegister(r); };  // XZR
+    auto set = [&](uint32_t r, uint64_t value) {
+      if (r != 31) jit->SetRegister(r, value);
+    };
+    const uint64_t a = rn == 31 ? jit->GetSP() : jit->GetRegister(rn);
+    if ((insn & 0x3f200c00u) == 0x38200000u) {
+      // LD<op>, ST<op> (Rt = XZR), SWP and LDAPR: size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt.
+      const uint32_t o3 = (insn >> 15) & 1u, opc = (insn >> 12) & 7u;
+      uint32_t op = opc;
+      if (o3 != 0) {
+        if (opc == 4 && rs == 31 && ((insn >> 22) & 3u) == 2u) {  // LDAPR (FEAT_LRCPC)
+          uint64_t value = 0;
+          switch (size) {
+            case 0: value = __atomic_load_n(reinterpret_cast<uint8_t*>(a), __ATOMIC_ACQUIRE); break;
+            case 1: value = __atomic_load_n(reinterpret_cast<uint16_t*>(a), __ATOMIC_ACQUIRE); break;
+            case 2: value = __atomic_load_n(reinterpret_cast<uint32_t*>(a), __ATOMIC_ACQUIRE); break;
+            default: value = __atomic_load_n(reinterpret_cast<uint64_t*>(a), __ATOMIC_ACQUIRE); break;
+          }
+          set(rt, value);
+          jit->SetPC(pc + 4);
+          return true;
+        }
+        if (opc != 0) return false;
+        op = 8;  // SWP
+      }
+      uint64_t old = 0;
+      switch (size) {
+        case 0: old = LseRmw<uint8_t>(a, op, x(rs)); break;
+        case 1: old = LseRmw<uint16_t>(a, op, x(rs)); break;
+        case 2: old = LseRmw<uint32_t>(a, op, x(rs)); break;
+        default: old = LseRmw<uint64_t>(a, op, x(rs)); break;
+      }
+      set(rt, old);
+    } else if ((insn & 0x3fa07c00u) == 0x08a07c00u) {
+      // CAS: size 001000 1 L 1 Rs o0 11111 Rn Rt; Rs gets the value read.
+      uint64_t old = 0;
+      switch (size) {
+        case 0: old = LseCas<uint8_t>(a, x(rs), x(rt)); break;
+        case 1: old = LseCas<uint16_t>(a, x(rs), x(rt)); break;
+        case 2: old = LseCas<uint32_t>(a, x(rs), x(rt)); break;
+        default: old = LseCas<uint64_t>(a, x(rs), x(rt)); break;
+      }
+      set(rs, old);
+    } else if ((insn & 0xbfa07c00u) == 0x08207c00u) {
+      // CASP: 0 sz 001000 0 L 1 Rs o0 11111 Rn Rt; even register pairs, the
+      // first one at the lower address. An odd register is UNDEFINED here.
+      if ((rs & 1u) != 0 || (rt & 1u) != 0) return false;
+      if (((insn >> 30) & 1u) != 0) {
+        using U128 = unsigned __int128;
+        U128 old = (static_cast<U128>(x(rs + 1)) << 64) | x(rs);
+        const U128 value = (static_cast<U128>(x(rt + 1)) << 64) | x(rt);
+        __atomic_compare_exchange_n(reinterpret_cast<U128*>(a), &old, value, false,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);  // cmpxchg16b
+        set(rs, static_cast<uint64_t>(old));
+        set(rs + 1, static_cast<uint64_t>(old >> 64));
+      } else {
+        uint64_t old = (x(rs + 1) << 32) | static_cast<uint32_t>(x(rs));
+        const uint64_t value = (x(rt + 1) << 32) | static_cast<uint32_t>(x(rt));
+        __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(a), &old, value, false,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        set(rs, static_cast<uint32_t>(old));
+        set(rs + 1, old >> 32);
+      }
+    } else {
+      return false;
+    }
+    StoreExclusiveEvent(a);
+    jit->SetPC(pc + 4);
+    return true;
+  }
+
   void InterpreterFallback(uint64_t pc, size_t) override {
     uint32_t insn = 0;
     if (InGuestCode(pc)) {
       std::memcpy(&insn, reinterpret_cast<void*>(pc), 4);
       if (EmulateUserMrs(pc, insn, CurrentJit())) return;
+      if (EmulateLse(pc, insn, CurrentJit())) return;
     }
     char detail[112];
     std::snprintf(detail, sizeof(detail),
