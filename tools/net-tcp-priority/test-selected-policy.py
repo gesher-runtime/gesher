@@ -9,10 +9,14 @@ ROOT=Path(__file__).resolve().parents[2]
 # forward reconstruction and the predecessor at the transition's baseline on
 # main. A transition grants no runtime or supplier authorization.
 # - #683 maps only the main thread's Linux TID to the process ID.
+# - #692 counts and lists this process's threads without a system-wide snapshot.
+# - #691 presents arm64-v8a ABI properties to arm64-only app processes.
 # - #683 (#725) makes mprotect of an unaligned start EINVAL before the
 #   zero-length success, as Linux's do_mprotect_pkey does.
 SOURCE_TRANSITIONS=(
  ('tools/net-tcp-priority/qualified/mprotect-alignment-source','d51cb9fb21d215cb3fc359a0bfd62125f4b2ef1c69b86ea76c4a13bfb99ef74f'),
+ ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
+ ('tools/net-tcp-priority/qualified/arm64-abi-source','e0fb001fbc6287003ceb6c007e10f02bb16abebab537e702682f98fc9e44f92c'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
 )
 # Loading this module again (sibling policies import it) must not stack readers.
@@ -1568,6 +1572,8 @@ def transition_negative_controls():
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/mprotect-alignment-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/procfs-perf-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/arm64-abi-source.patch',b'@@',b'@x'),
   (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
   # The media P0 transition admits its exact reviewed delta only: a changed
