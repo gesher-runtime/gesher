@@ -480,9 +480,9 @@ int Win32Surface::perform(int operation, va_list args) {
     }
     case NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION:
       {
-        // The monitor showing this window, from the one display timing source.
+        // The monitor showing this app's window, from the one display timing source.
         int64_t period = gesher_refresh_period_for_window != nullptr
-            ? gesher_refresh_period_for_window(window_ != nullptr ? window_->hwnd() : nullptr) : 0;
+            ? gesher_refresh_period_for_window(nullptr) : 0;  // this process's (its one app) window
         *va_arg(args, int64_t*) = period > 0 ? period : 16666667;
       }
       return 0;
