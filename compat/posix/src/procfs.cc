@@ -479,10 +479,13 @@ extern "C" const unsigned char* gesher_auxv_random(void) {
 }
 
 // The arm64 guest's view (compat/arm64/arm64_runtime.cc): once the translator
-// runs arm64 code in this process, the auxiliary vector describes the CPU it
+// runs arm64 code in this process, /proc/self/auxv describes the CPU it
 // translates and the vDSO it maps, as an arm64 device's does. Before, the
 // file gave arm64 code the host's x86 CPUID bits as AT_HWCAP (CX8 reads as
-// HWCAP_ATOMICS) while getauxval gave it the translator's.
+// HWCAP_ATOMICS) while getauxval gave it the translator's. getauxval keeps
+// two views: arm64 code calls the translator's (compat/arm64/dll/guest_libc.cc
+// GuestGetauxval), x86_64 code the shim's, which the functions below answer
+// with the host CPU whether or not arm64 code runs in the process.
 namespace {
 std::atomic<bool> g_arm64_guest{false};
 std::atomic<uint64_t> g_arm64_hwcap{0}, g_arm64_hwcap2{0};
@@ -507,14 +510,11 @@ extern "C" const char* gesher_auxv_platform(void) {
   static const char kPlatform[] = "aarch64";
 #else
   static const char kPlatform[] = "x86_64";
-  static const char kArm64Platform[] = "aarch64";
-  if (g_arm64_guest.load(std::memory_order_acquire)) return kArm64Platform;
 #endif
   return kPlatform;
 }
 
 extern "C" uint64_t gesher_auxv_hwcap(void) {
-  if (g_arm64_guest.load(std::memory_order_acquire)) return g_arm64_hwcap.load(std::memory_order_relaxed);
 #if defined(__x86_64__)
   int regs[4];
   __cpuid(regs, 1);
@@ -531,7 +531,6 @@ extern "C" uint64_t gesher_auxv_hwcap(void) {
 }
 
 extern "C" uint64_t gesher_auxv_hwcap2(void) {
-  if (g_arm64_guest.load(std::memory_order_acquire)) return g_arm64_hwcap2.load(std::memory_order_relaxed);
 #if defined(__x86_64__)
   // Linux HWCAP2_FSGSBASE means the OS enables the instructions, not merely CPUID.
   return IsProcessorFeaturePresent(PF_RDWRFSGSBASE_AVAILABLE) ? 2 : 0;
@@ -558,22 +557,28 @@ namespace {
 // (type, value) pairs ending with AT_NULL; the values getauxval reports
 // (compat/bionic/posix_bionic.cc). Code that reads the file instead of
 // calling getauxval exists: UPX's unpacker takes AT_PAGESZ from it, and stops
-// on an int3 if it cannot be opened.
+// on an int3 if it cannot be opened. Once arm64 code runs, the CPU entries
+// are the translated CPU's, as arm64 code's getauxval reports them.
 std::string Auxv() {
+  static const char kArm64Platform[] = "aarch64";
+  const bool arm64 = g_arm64_guest.load(std::memory_order_acquire);
   const unsigned char* random_bytes = gesher_auxv_random();
-  const char* platform = gesher_auxv_platform();
+  const char* platform = arm64 ? kArm64Platform : gesher_auxv_platform();
   const char* execfn = gesher_auxv_execfn();
+  const uint64_t hwcap = arm64 ? g_arm64_hwcap.load(std::memory_order_relaxed) : gesher_auxv_hwcap();
+  const uint64_t hwcap2 =
+      arm64 ? g_arm64_hwcap2.load(std::memory_order_relaxed) : gesher_auxv_hwcap2();
   const uint64_t pairs[][2] = {
       {6, 4096},                                              // AT_PAGESZ
       {17, 100},                                              // AT_CLKTCK
-      {16, gesher_auxv_hwcap()},                              // AT_HWCAP
+      {16, hwcap},                                            // AT_HWCAP
       {11, static_cast<uint64_t>(getuid())},                  // AT_UID
       {12, static_cast<uint64_t>(getuid())},                  // AT_EUID
       {13, static_cast<uint64_t>(getgid())},                  // AT_GID
       {14, static_cast<uint64_t>(getgid())},                  // AT_EGID
       {23, 0},                                                // AT_SECURE
       {25, reinterpret_cast<uint64_t>(random_bytes)},         // AT_RANDOM
-      {26, gesher_auxv_hwcap2()},                             // AT_HWCAP2
+      {26, hwcap2},                                           // AT_HWCAP2
       {15, reinterpret_cast<uint64_t>(platform)},             // AT_PLATFORM
       {31, reinterpret_cast<uint64_t>(execfn)},               // AT_EXECFN
       {0, 0},                                                 // AT_NULL

@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #683 gives arm64 guest code a vDSO (AT_SYSINFO_EHDR, [vdso]) and the
 #   translated CPU's AT_HWCAP/AT_HWCAP2/AT_PLATFORM in /proc/self/auxv.
 SOURCE_TRANSITIONS=(
- ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','a0c2b16dbbd8f4992f75560aeaa559dda9d33e6971a8a034ea0632c69d5dd0dc'),
+ ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','f95ea9c7824a5cd189edadd0e793aa74f06cb102767fb974f3e0568655e6ef37'),
  ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
  ('tools/net-tcp-priority/qualified/arm64-abi-source','e0fb001fbc6287003ceb6c007e10f02bb16abebab537e702682f98fc9e44f92c'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
