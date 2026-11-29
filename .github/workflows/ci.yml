@@ -566,6 +566,12 @@ jobs:
           python3 tools/net-tcp-priority/test_fork_diagnostic.py
           python3 tools/surface/test-verified-artifact.py
 
+      - name: Service stub and JNI registration guards
+        if: matrix.group == 'metadata'
+        run: |
+          python3 tools/check_standin_stubs.py
+          python3 -m unittest discover -s tools/tests -p test_check_standin_stubs.py
+
       - name: Compatibility inventory parser tests
         if: matrix.group == 'metadata'
         run: |

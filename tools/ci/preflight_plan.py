@@ -12,6 +12,7 @@ STEP_GROUPS = {
     'Windows test shard coverage, dependencies and failure controls': 'metadata',
     'Wi-Fi specifier native evidence checker contracts': 'metadata',
     'Strict archive adversarial controls': 'metadata',
+    'Service stub and JNI registration guards': 'metadata',
     'Compatibility inventory parser tests': 'metadata',
     'Native allocation, directory, semaphore, file-lock and socket-control contracts': 'native',
     'Native TLS, wait, DNS, clock, affinity, finalizer and media lifecycle contracts': 'native',
