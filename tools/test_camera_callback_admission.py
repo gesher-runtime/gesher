@@ -39,9 +39,13 @@ STUBS = {
 'android/hardware/camera2/params/DynamicRangeProfiles.java': 'package android.hardware.camera2.params; public final class DynamicRangeProfiles { public static final long STANDARD=1; }',
 'android/hardware/camera2/params/OutputConfiguration.java': '''package android.hardware.camera2.params; import android.view.Surface;
  public class OutputConfiguration { public static final int ROTATION_0=0;
- public java.util.List<Surface> getSurfaces(){return java.util.List.of(new Surface());}
- public boolean isForPhysicalCamera(){return false;} public long getDynamicRangeProfile(){return DynamicRangeProfiles.STANDARD;}
- public int getRotation(){return ROTATION_0;} }''',
+  private final java.util.List<Surface> surfaces;
+  public OutputConfiguration(){this(new Surface());}
+  public OutputConfiguration(Surface... surfaces){this.surfaces=java.util.List.of(surfaces);}
+  public java.util.List<Surface> getSurfaces(){return surfaces;}
+  public boolean isForPhysicalCamera(){return false;} public long getDynamicRangeProfile(){return DynamicRangeProfiles.STANDARD;}
+  public int getRotation(){return ROTATION_0;}
+ }''',
 'android/hardware/camera2/utils/SurfaceUtils.java': '''package android.hardware.camera2.utils; import android.view.Surface; import android.util.Size;
  public class SurfaceUtils {public static int getSurfaceFormat(Surface s){return 0x23;} public static Size getSurfaceSize(Surface s){return new Size(16,16);} }''',
 'android/hardware/camera2/utils/SubmitInfo.java': '''package android.hardware.camera2.utils; public class SubmitInfo {
@@ -112,8 +116,9 @@ STUBS = {
  class CameraFrames {static final int OK=0;static boolean isReader(Surface s){return false;}
  static byte[] jpeg(byte[] a,int w,int h,int tw,int th,int q){return new byte[0];}
  static volatile Runnable afterDelivery;
+ static volatile Surface lastDelivery;
  static int deliver(Surface s,byte[] a,int w,int h,long t,byte[] j){
- Runnable hook=afterDelivery;if(hook!=null)hook.run();return OK;} }''',
+ lastDelivery=s;Runnable hook=afterDelivery;if(hook!=null)hook.run();return OK;} }''',
 'com/gesher/server/WindowsCamera.java': '''package com.gesher.server;
  class WindowsCamera {static final class Device{final String id="host",name="explicit capture adapter";final boolean autofocus=false;}
  static final class OpenException extends Exception{} static volatile boolean failRead;static volatile int reads,closes;

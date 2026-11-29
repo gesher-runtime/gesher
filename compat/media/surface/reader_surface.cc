@@ -1,7 +1,9 @@
 #include "reader_surface.h"
 #include "queue_surface.h"
 #include "../../bionic/hardware_buffer_base.h"
+#include "../../bionic/hardware_buffer_transfer.h"
 #include <android_runtime/android_view_Surface.h>
+#include <android/hardware_buffer.h>
 #include <gesher/rgba_buffers.h>
 #include <GraphicsJNI.h>
 #include <hwui/Bitmap.h>
@@ -19,6 +21,8 @@ namespace {
 namespace ahb = gesher::bionic::ahb;
 
 // The Java object owns one reference to the same storage used by the NDK.
+// from_reader marks reader-style RGBA storage (an ImageReader image's, or an
+// RGBA buffer received in a parcel), which Bitmap.wrapHardwareBuffer can snapshot.
 struct JavaBuffer {
   ahb::Buffer* buffer;
   bool from_reader;
@@ -67,12 +71,23 @@ jlong JNICALL FromGraphicBuffer(JNIEnv* env, jclass, jobject) {
   jniThrowException(env, "java/lang/UnsupportedOperationException", "GraphicBuffer import is not supported on Gesher");
   return 0;
 }
-void JNICALL WriteParcel(JNIEnv* env, jclass, jlong, jobject) {
-  jniThrowException(env, "java/lang/UnsupportedOperationException", "HardwareBuffer parcel transport is not supported on Gesher");
+void JNICALL WriteParcel(JNIEnv* env, jclass, jlong ptr, jobject parcel) {
+  ahb::WriteHardwareBufferParcel(env, parcel, ahb::ToApp(Of(ptr)->buffer));
 }
-jlong JNICALL ReadParcel(JNIEnv* env, jclass, jobject) {
-  jniThrowException(env, "java/lang/UnsupportedOperationException", "HardwareBuffer parcel transport is not supported on Gesher");
-  return 0;
+jlong JNICALL ReadParcel(JNIEnv* env, jclass, jobject parcel) {
+  ahb::BufferTransfer transfer{};
+  AHardwareBuffer* received = ahb::ReadHardwareBufferParcel(env, parcel, &transfer);
+  if (received == nullptr) return 0;
+  // The import's reference becomes the Java object's.
+  ahb::Buffer* buffer = ahb::FromApp(received);
+  if (buffer == nullptr) return 0;
+  auto* java_buffer = new (std::nothrow)
+      JavaBuffer{buffer, transfer.format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM};
+  if (java_buffer == nullptr) {
+    ahb::Release(buffer);
+    jniThrowException(env, "java/lang/OutOfMemoryError", "Could not retain HardwareBuffer");
+  }
+  return reinterpret_cast<jlong>(java_buffer);
 }
 jobject JNICALL Wrap(JNIEnv* env, jclass, jobject buffer, jlong color_space) {
   jlong ptr = env->GetLongField(buffer, buffer_pointer);
