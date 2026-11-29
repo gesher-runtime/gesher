@@ -648,7 +648,11 @@ def preceding_memfd_lease_sources():
  patch=(ROOT/MEMFD_LEASE_PATCH).read_bytes()
  assert hashlib.sha256(patch).hexdigest()==qualification['patch_sha256'],'memfd lease transition patch changed'
  assert [line.decode().split(' b/',1)[1] for line in patch.splitlines() if line.startswith(b'diff --git ')]==MEMFD_LEASE_PATHS
+ # The private-maps additions (ADR 0098) are reversed first: below, exactly the
+ # reviewed lease transition.
  current={path:(ROOT/path).read_bytes() for path in MEMFD_LEASE_PATHS}
+ current={path:preceding_private_maps_source(path,data) if path in PRIVATE_MAPS_SHA256 else data
+          for path,data in current.items()}
  for path in MEMFD_LEASE_PATHS:
   assert hashlib.sha256(current[path]).hexdigest()==qualification['source_sha256'][path],path
  with tempfile.TemporaryDirectory(prefix='gesher-memfd-lease-qualification-') as temporary:
@@ -999,7 +1003,7 @@ def preceding_mapped_path_source(current,qualification):
 
 def mapped_path_negative_controls():
  from unittest.mock import patch
- current=(ROOT/MAPPED_PATH_SOURCE).read_bytes()
+ current=preceding_private_maps_source(MAPPED_PATH_SOURCE,(ROOT/MAPPED_PATH_SOURCE).read_bytes())
  qualification=json.loads((ROOT/'tools/net-tcp-priority/qualified/ofd-stream-source.json').read_bytes())
  baseline=preceding_mapped_path_source(current,qualification)
  inside=b'windows = short_name + windows.substr(slash);'
@@ -1027,6 +1031,99 @@ def mapped_path_negative_controls():
  except AssertionError as error:assert str(error)=='mapped-path predecessor changed',error
  else:raise AssertionError('mapped-path policy accepted changed predecessor digest')
  print('MAPPED_PATH_SOURCE_POLICY_PASS exact_repair=1 unchanged_ofd_digest=1 negative_controls='+str(2*len(cases)+1))
+
+# ADR 0098 (the ART symbol layer, issue #695) shows every MAP_PRIVATE file view
+# as "p" in /proc/<pid>/maps, as Linux does: procfs.cc asks mman.cc's registry
+# through one new declaration in internal.h. Reverse only these exact additions
+# before #649's mapped-path transition, the memfd lease transition and every
+# OFD digest run on the result; any other byte change still fails there. The
+# OFD qualification and its digest are unchanged. Source identity only: this
+# grants no runtime or supplier authorization.
+PRIVATE_MAPS_BASE='accae1635a2e06bdae2bb7268a43b7158ef8b83a'
+PRIVATE_MAPS_SHA256={
+ 'compat/posix/src/procfs.cc':'52b70d059c64fa1bf6cb50462c9b4cb22354b021c7fb7c5a88fda63b536fbfd9',
+ 'compat/posix/src/mman.cc':'8eb839c20c5efa5a7f162e2f600609461b45ea608a33808b60746b2d775deded',
+ 'compat/posix/src/internal.h':'b9c424d7ac1883da88eef905310908cceeec43be6776cd8025bfc109d7f23288',
+}
+PRIVATE_MAPS_REPLACEMENTS={
+ 'compat/posix/src/procfs.cc':((br'''  if (info.Type == MEM_MAPPED && (info.Protect & 0xff) != PAGE_WRITECOPY) perms[3] = 's';
+}
+''',br'''  // A file view is shared ("s") unless it is private: copy-on-write from the
+  // start (its section or its first protection), or a MAP_PRIVATE view of
+  // mmap's mapped read-only (as a library's code is), which mmap's registry
+  // knows. Linux shows every MAP_PRIVATE file mapping as "p" (an ART symbol
+  // resolver requires "r-xp" for libart.so's code, ADR 0098).
+  if (info.Type == MEM_MAPPED) {
+    const DWORD now = info.Protect & 0xff;
+    const DWORD first = info.AllocationProtect & 0xff;
+    const bool private_view = now == PAGE_WRITECOPY || now == PAGE_EXECUTE_WRITECOPY ||
+                              first == PAGE_WRITECOPY || first == PAGE_EXECUTE_WRITECOPY ||
+                              MappedViewPrivate(info.BaseAddress) == 1;
+    if (!private_view) perms[3] = 's';
+  }
+}
+'''),),
+ 'compat/posix/src/mman.cc':((br'''  return it != s.regions.end() && it->second.kind == Kind::kView && it->second.file_writable;
+}
+
+}  // namespace gesher
+''',br'''  return it != s.regions.end() && it->second.kind == Kind::kView && it->second.file_writable;
+}
+
+int MappedViewPrivate(const void* address) {
+  State& s = state();
+  std::lock_guard<std::mutex> guard(s.lock);
+  auto it = FindRegion(s, reinterpret_cast<uintptr_t>(address));
+  if (it == s.regions.end() || it->second.kind != Kind::kView) return -1;
+  return it->second.shared ? 0 : 1;
+}
+
+}  // namespace gesher
+'''),),
+ 'compat/posix/src/internal.h':((br'''bool MappedFileWritable(const void* address);
+
+// Symbolic links on disk''',br'''bool MappedFileWritable(const void* address);
+
+// Whether the file view mmap made at `address` is MAP_PRIVATE (1) or
+// MAP_SHARED (0); -1 when no view of mmap's is there (mman.cc). A private
+// view that is not writable is mapped read-only, so its protection alone does
+// not tell; /proc/<pid>/maps shows it as "p", as Linux does.
+int MappedViewPrivate(const void* address);
+
+// Symbolic links on disk'''),),
+}
+def preceding_private_maps_source(path,current):
+ assert hashlib.sha256(current).hexdigest()==PRIVATE_MAPS_SHA256[path],'private-maps reviewed endpoint changed: '+path
+ for before,after in PRIVATE_MAPS_REPLACEMENTS[path]:
+  assert current.count(after)==1,'private-maps exact addition changed: '+path
+  current=current.replace(after,before,1)
+ baseline=subprocess.check_output(['git','-C',str(ROOT),'show',PRIVATE_MAPS_BASE+':'+path])
+ assert current==baseline,'private-maps reverse endpoint changed: '+path
+ return current
+
+def private_maps_negative_controls():
+ from unittest.mock import patch
+ controls=0
+ for path,replacements in PRIVATE_MAPS_REPLACEMENTS.items():
+  current=(ROOT/path).read_bytes()
+  baseline=preceding_private_maps_source(path,current)
+  assert baseline!=current,'empty private-maps transition: '+path
+  addition=replacements[0][1]
+  cases=[('missing addition',baseline,'private-maps exact addition changed: '+path),
+         ('duplicated addition',current+addition,'private-maps exact addition changed: '+path),
+         ('extra source bytes',current+b'\n// undeclared source bytes\n','private-maps reverse endpoint changed: '+path)]
+  for label,altered,expected in cases:
+   assert altered!=current,(path,label)
+   try:preceding_private_maps_source(path,altered)
+   except AssertionError as error:assert str(error)=='private-maps reviewed endpoint changed: '+path,(path,label,error)
+   else:raise AssertionError('private-maps policy accepted '+label+': '+path)
+   # Refreshing the endpoint digest alone authorizes no other byte.
+   with patch.dict(PRIVATE_MAPS_SHA256,{path:hashlib.sha256(altered).hexdigest()}):
+    try:preceding_private_maps_source(path,altered)
+    except AssertionError as error:assert str(error)==expected,(path,label,error)
+    else:raise AssertionError('private-maps policy accepted repinned '+label+': '+path)
+   controls+=2
+ print('PRIVATE_MAPS_SOURCE_POLICY_PASS exact_additions='+str(len(PRIVATE_MAPS_REPLACEMENTS))+' unchanged_ofd_digest=1 negative_controls='+str(controls))
 
 def preceding_ofd_sources():
  netlink=preceding_netlink_sources()
@@ -1068,7 +1165,8 @@ def preceding_ofd_sources():
   if path=='compat/posix/src/system_properties.cc':actual=preceding_logging_property_source()
   if path=='compat/bionic/shim.cc':actual=preceding_memmem_source(actual)
   if path==MEMRCHR_SOURCE:actual=preceding_memrchr_source(qualification)
-  if path==MAPPED_PATH_SOURCE:actual=preceding_mapped_path_source(actual,qualification)
+  if path==MAPPED_PATH_SOURCE:
+   actual=preceding_mapped_path_source(preceding_private_maps_source(path,actual),qualification)
   assert hashlib.sha256(actual).hexdigest()==digest,path
  with tempfile.TemporaryDirectory(prefix='gesher-ofd-qualification-') as temporary:
   work=Path(temporary)
@@ -1626,6 +1724,7 @@ if __name__=='__main__':
  import sys
  check()
  mapped_path_negative_controls()
+ private_maps_negative_controls()
  if '--selftest' in sys.argv:
   storage_policy_negative_controls()
   transition_negative_controls()
