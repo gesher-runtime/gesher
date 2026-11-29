@@ -122,9 +122,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **360 Jiagu shells pick their library by the device's ABI**
   ([0095](decisions/0095-jiagu-shell-abi-selection.md)). The stub copies
   `libjgcge_x86.so`/`libjgcge_x64.so` from the APK's assets when
-  `Build.CPU_ABI` (and its other probes) say x86, as on Gesher and any x86-64
-  device with ARM translation. An app protected without Jiagu's x86 support
-  has no such assets and fails there, as it would on such a device.
+  `Build.CPU_ABI` (and its other probes) say x86. An app that ships only
+  `arm64-v8a` native libraries sees `arm64-v8a` as its ABI on Gesher (0095),
+  so the stub takes its arm64 library, which runs through translation.
 
 - **The bionic shim** (`compat/bionic/`, CMake target `gesher_bionic`,
   `gesher/bionic_shim.h`): the libc/libm/libdl/liblog/pthread symbols an app
@@ -262,7 +262,11 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     `WaitOnAddress` futexes on 32-bit words inside the bionic-sized objects,
     honouring bionic's static initializers (recursive/error-check type in
     bits 14-15 of the mutex's first word): attrs, create/join/detach/exit,
-    mutexes (normal/recursive/error-check, timed), condition variables
+    mutexes (normal/recursive/error-check, timed; bionic's own layout, the
+    lock state in the first word and the owner's tid in the second, and wakes
+    that also reach futex system calls on the word, since a library with its
+    own copy of bionic's mutex code, such as Appdome's loader, may lock a
+    mutex it then passes to `pthread_cond_wait`), condition variables
     (timed, monotonic), rwlocks, once, keys with destructors at thread exit,
     `__cxa_thread_atexit_impl`. On a thread the shim did not start (ART's,
     or a Windows thread host code calls back on), the first key set arms a
@@ -345,8 +349,8 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     `ALooper_addFd`'s System V callback is wrapped in a `LooperCallback` that
     sets the thread up for loaded code; `ALooper_pollOnce`/`pollAll`/`wake`/
     `removeFd`/`acquire`/`release`;
-  - `ASensorManager_*`/`ASensorEventQueue_*`/`ASensor_*`: a device with no
-    sensors (an empty list, queues that never deliver);
+  - `ASensorManager_*`/`ASensorEventQueue_*`/`ASensor_*`: the Windows sensor inventory and sampled events shared with Java
+    (docs/devices.md). Direct channels are unavailable;
   - `ATrace_*`: no-ops, `isEnabled` false;
   - `AStorageManager_*`: mounting OBBs is not supported (the callback gets
     `AOBB_STATE_ERROR_INTERNAL` from another thread, as the platform's comes
@@ -362,6 +366,28 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **Graphics** ([0023](decisions/0023-native-libs-ndk-graphics.md),
   `compat/bionic/ndk_graphics.cmake`: the OBJECT library
   `gesher_ndk_graphics`, linked into dalvikvm and `gl_window_test`):
+  - `vulkan_core.cc` and `vulkan_wsi.cc` expose Vulkan 1.0 and WSI
+    (`VK_KHR_surface`, `VK_KHR_android_surface`, `VK_KHR_swapchain`) through
+    typed guest ABI thunks to the Windows system Vulkan loader. A real Windows
+    ICD owns the instances, devices, queues, surfaces, swapchains and memory.
+    A missing loader returns `VK_ERROR_INCOMPATIBLE_DRIVER` at instance
+    creation. When the host loader supports `VK_KHR_surface` and
+    `VK_KHR_win32_surface`, `VK_KHR_android_surface` translates
+    `ANativeWindow` surfaces to Win32 surfaces (taking over painting on
+    `Win32Surface` windows, or using a hidden helper window with staging-buffer
+    readback into `ANativeWindow_lock`/`ANativeWindow_unlockAndPost` for child
+    `ANativeWindow`s). A child surface offers only the host's 8-bit RGBA/BGRA
+    formats that readback can post. As on Android, its swapchain may take any
+    extent from 1x1 up to the device's `maxImageDimension2D` (`currentExtent` is
+    the window's size): the swapchain sets the window's buffers to its extent,
+    which the consumer scales, and to RGBA_8888 when their format is not a
+    4-byte one, and the last swapchain of a window gives the buffers back their
+    own size. A frame that does not reach the window is reported as
+    `VK_ERROR_SURFACE_LOST_KHR`. Zero layers are exposed and only the default
+    allocator is supported; external memory and synchronization, custom allocation
+    callbacks and framework `android.hardware.vulkan.*` feature flags remain
+    outside this implementation. See
+    [the focused contract](../tests/native/vulkan-core/README.md).
   - `libandroid_window.cc`: `ANativeWindow_acquire`/`release`/`getWidth`/
     `getHeight`/`getFormat`/`setBuffersGeometry`/`lock`/`unlockAndPost`/
     `setBuffersTransform`/`setBuffersDataSpace`/`getBuffersDataSpace`/
@@ -402,6 +428,14 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     to the window until `eglDestroySurface`. Android-only config attributes
     are dropped/answered, `EGL_NATIVE_VISUAL_ID` is a HAL pixel format,
     callbacks get Microsoft-ABI trampolines.
+    `eglInitialize`/`eglTerminate` on the default display are counted as
+    Android's libEGL counts them (an app's libraries, the Java bindings and
+    hwui share the display): an `eglTerminate` gives back only its caller's
+    reference; the last one destroys the contexts and surfaces made on the
+    display through these entry points, and until the next `eglInitialize`
+    configs, contexts and surfaces are refused with `EGL_NOT_INITIALIZED`.
+    ANGLE's display itself stays initialized, since Gesher's own GPU work in
+    the process shares it (on Android that runs in another process).
   - **Presenting when GL owns the HWND**: the Gesher window paints its CPU
     back buffer on `WM_PAINT`; while an EGL window surface is on it,
     `egl_gles.cc` subclasses the HWND so `WM_PAINT` only validates (the
@@ -427,13 +461,12 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     window manager grants no input channels to layers). Checked by
     `tests/native/surface_control_test.c` through
     `surface_control_host_test.exe`. `hardware_buffer_java.cc` adds
-    `AHardwareBuffer_fromHardwareBuffer` for the HardwareBuffers of an
-    `ImageReader`'s images (the Java HardwareBuffers of
-    `compat/media/surface/reader_surface.cc`, [media.md](media.md)): the
-    image's pooled RGBA8 AHardwareBuffer (`gesher/rgba_buffers.h`, in
-    `hardware_buffer.cc`), checked by `tests/native/reader_buffer_test.c`; it
-    also registers `android.hardware.SyncFence`'s natives over the native
-    fences.
+    `AHardwareBuffer_fromHardwareBuffer` for Java allocations and
+    `ImageReader`'s pooled RGBA8 buffers ([media.md](media.md)). The caller
+    borrows the same native storage. Keeping it beyond Java close requires
+    `AHardwareBuffer_acquire`. `tests/native/reader_buffer_test.c` exercises
+    both sources. This file also registers `android.hardware.SyncFence`'s
+    natives over the native fences.
 
 - **NativeActivity** ([0032](decisions/0032-native-libs-native-activity.md),
   `compat/bionic/native_activity.cmake`: the OBJECT library
@@ -841,17 +874,19 @@ see "After that" for what is left._
   `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
   (a crash reporter's): Windows exceptions in loaded code go to ART's fault
   handling and the loader's diagnostics; the handler gets no machine context
-  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `sigaltstack` is only
-  recorded; `kill` of other processes is `ESRCH`. A `SIG_DFL` that would
+  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `kill` of other
+  processes is `ESRCH`. `sigaltstack` follows Linux (`SS_ONSTACK` while in
+  use, `EPERM` for a change then, `SS_DISABLE`, `SS_AUTODISARM`,
+  `MINSIGSTKSZ`/`ENOMEM`), and an `SA_ONSTACK` handler runs on the supplied
+  stack: an x86-64 handler on a switched stack, a translated ARM64 handler
+  with its guest stack pointer there (`gesher/signal_stack.h`). A `SIG_DFL` that would
   terminate does (`abort()` for the core-dumping signals).
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions
   fail cleanly), OBB mounting (unsupported; scanning works),
   (AChoreographer follows the real display: see `choreographer.cc` above). Not provided at
   all (they bind to the aborting stubs):
-  `ASurfaceTexture_*`, `AHardwareBuffer_toHardwareBuffer` (the only Java
-  HardwareBuffers are ImageReader images' buffers, which
-  `AHardwareBuffer_fromHardwareBuffer` imports), `ASurfaceTransaction_fromJava`,
+  `ASurfaceTexture_*`, `AHardwareBuffer_toHardwareBuffer`, `ASurfaceTransaction_fromJava`,
   `ASurfaceTransaction_setLuts`, `AThermal_*`,
   `ASharedMemory_dupFromJava`, `android_getaddrinfofornetwork` & co.
   AInputReceivers are refused (null): no input channels for layers.
