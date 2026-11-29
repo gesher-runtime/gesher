@@ -6,12 +6,16 @@
 #include <gesher/arm64_runtime.h>
 
 #include <gesher/arm64_translator.h>
+#include <gesher/arm64_vdso.h>
 #include <gesher/elf_loader.h>
 
 #include <windows.h>
 
 #include <cstdio>
 #include <mutex>
+
+// The auxiliary vector an arm64 guest sees (compat/posix/src/procfs.cc).
+extern "C" void gesher_auxv_set_arm64_guest(uint64_t hwcap, uint64_t hwcap2, const void* vdso);
 
 namespace gesher::arm64 {
 
@@ -44,9 +48,32 @@ int HostDescribe(const void* addr, const char** object, const void** object_base
   return 1;
 }
 
+// The vDSO arm64 Linux maps into every process (arm64_vdso.h): one page,
+// read-only to the host and guest code to the translator, named in the
+// auxiliary vector (AT_SYSINFO_EHDR) and in /proc/self/maps ([vdso]) together
+// with the CPU the translator offers (compat/posix/src/procfs.cc).
+void InstallVdso() {
+  void* page = VirtualAlloc(nullptr, kVdsoImageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  const void* vdso = nullptr;
+  if (page != nullptr) {
+    size_t text_offset = 0, text_size = 0;
+    BuildVdsoImage(static_cast<uint8_t*>(page), &text_offset, &text_size);
+    DWORD old_protect = 0;
+    if (VirtualProtect(page, kVdsoImageSize, PAGE_READONLY, &old_protect)) {
+      g_api->add_code(static_cast<uint8_t*>(page) + text_offset, text_size, "linux-vdso.so.1");
+      vdso = page;
+    } else {
+      VirtualFree(page, 0, MEM_RELEASE);
+    }
+  }
+  if (vdso == nullptr) std::fprintf(stderr, "gesher arm64: no memory for the vDSO\n");
+  gesher_auxv_set_arm64_guest(kGuestHwcap, 0, vdso);
+}
+
 void Load() {
   static gesher_arm64_host host = {GESHER_ARM64_API_VERSION, HostResolve, HostDescribe};
   if (InitDynarmicBridge(&host, &g_api, &g_bind)) {
+    InstallVdso();
     g_ok = true;
     return;
   }
@@ -73,6 +100,7 @@ void Load() {
     g_api = nullptr;
     return;
   }
+  InstallVdso();
   g_ok = true;
 }
 

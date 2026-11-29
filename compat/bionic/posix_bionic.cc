@@ -52,6 +52,7 @@ extern "C" const char* gesher_auxv_platform(void);
 extern "C" uint64_t gesher_auxv_hwcap(void);
 extern "C" uint64_t gesher_auxv_hwcap2(void);
 extern "C" const char* gesher_auxv_execfn(void);
+extern "C" const void* gesher_auxv_sysinfo_ehdr(void);
 
 namespace gesher::bionic {
 
@@ -707,6 +708,9 @@ uint64_t BIONIC_SYSV Getauxval(uint64_t type) {
     case 25: return reinterpret_cast<uint64_t>(gesher_auxv_random());    // AT_RANDOM
     case 26: return gesher_auxv_hwcap2();                                // AT_HWCAP2
     case 31: return reinterpret_cast<uint64_t>(gesher_auxv_execfn());    // AT_EXECFN
+    case 33:                                                             // AT_SYSINFO_EHDR
+      if (const void* vdso = gesher_auxv_sysinfo_ehdr()) return reinterpret_cast<uint64_t>(vdso);
+      return errno = kENOENT, 0;
     default: return errno = kENOENT, 0;
   }
 }

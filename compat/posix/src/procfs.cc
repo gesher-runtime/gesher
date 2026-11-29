@@ -47,6 +47,7 @@
 #include <dirent.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -477,16 +478,43 @@ extern "C" const unsigned char* gesher_auxv_random(void) {
   return bytes;
 }
 
+// The arm64 guest's view (compat/arm64/arm64_runtime.cc): once the translator
+// runs arm64 code in this process, the auxiliary vector describes the CPU it
+// translates and the vDSO it maps, as an arm64 device's does. Before, the
+// file gave arm64 code the host's x86 CPUID bits as AT_HWCAP (CX8 reads as
+// HWCAP_ATOMICS) while getauxval gave it the translator's.
+namespace {
+std::atomic<bool> g_arm64_guest{false};
+std::atomic<uint64_t> g_arm64_hwcap{0}, g_arm64_hwcap2{0};
+std::atomic<const void*> g_arm64_vdso{nullptr};
+}  // namespace
+
+extern "C" void gesher_auxv_set_arm64_guest(uint64_t hwcap, uint64_t hwcap2, const void* vdso) {
+  g_arm64_hwcap.store(hwcap, std::memory_order_relaxed);
+  g_arm64_hwcap2.store(hwcap2, std::memory_order_relaxed);
+  g_arm64_vdso.store(vdso, std::memory_order_relaxed);
+  g_arm64_guest.store(true, std::memory_order_release);
+}
+
+// AT_SYSINFO_EHDR: the vDSO's ELF header, or null without one.
+extern "C" const void* gesher_auxv_sysinfo_ehdr(void) {
+  return g_arm64_guest.load(std::memory_order_acquire) ? g_arm64_vdso.load(std::memory_order_relaxed)
+                                                       : nullptr;
+}
+
 extern "C" const char* gesher_auxv_platform(void) {
 #if defined(__aarch64__)
   static const char kPlatform[] = "aarch64";
 #else
   static const char kPlatform[] = "x86_64";
+  static const char kArm64Platform[] = "aarch64";
+  if (g_arm64_guest.load(std::memory_order_acquire)) return kArm64Platform;
 #endif
   return kPlatform;
 }
 
 extern "C" uint64_t gesher_auxv_hwcap(void) {
+  if (g_arm64_guest.load(std::memory_order_acquire)) return g_arm64_hwcap.load(std::memory_order_relaxed);
 #if defined(__x86_64__)
   int regs[4];
   __cpuid(regs, 1);
@@ -503,6 +531,7 @@ extern "C" uint64_t gesher_auxv_hwcap(void) {
 }
 
 extern "C" uint64_t gesher_auxv_hwcap2(void) {
+  if (g_arm64_guest.load(std::memory_order_acquire)) return g_arm64_hwcap2.load(std::memory_order_relaxed);
 #if defined(__x86_64__)
   // Linux HWCAP2_FSGSBASE means the OS enables the instructions, not merely CPUID.
   return IsProcessorFeaturePresent(PF_RDWRFSGSBASE_AVAILABLE) ? 2 : 0;
@@ -549,7 +578,14 @@ std::string Auxv() {
       {31, reinterpret_cast<uint64_t>(execfn)},               // AT_EXECFN
       {0, 0},                                                 // AT_NULL
   };
-  return std::string(reinterpret_cast<const char*>(pairs), sizeof(pairs));
+  std::string content;
+  // AT_SYSINFO_EHDR comes first, as Linux puts it, when there is a vDSO.
+  if (const void* vdso = gesher_auxv_sysinfo_ehdr()) {
+    const uint64_t entry[2] = {33, reinterpret_cast<uint64_t>(vdso)};
+    content.append(reinterpret_cast<const char*>(entry), sizeof(entry));
+  }
+  content.append(reinterpret_cast<const char*>(pairs), sizeof(pairs));
+  return content;
 }
 
 std::string Statm() {
@@ -660,6 +696,7 @@ std::vector<Vma> Vmas(bool inodes) {
   MEMORY_BASIC_INFORMATION info;
   ULONG_PTR stack_low = 0, stack_high = 0;
   GetCurrentThreadStackLimits(&stack_low, &stack_high);
+  const char* vdso = static_cast<const char*>(gesher_auxv_sysinfo_ehdr());
   HANDLE default_heap = GetProcessHeap();
   MEMORY_BASIC_INFORMATION heap_info = {};
   if (default_heap != nullptr) {
@@ -687,6 +724,8 @@ std::vector<Vma> Vmas(bool inodes) {
           inode = static_cast<unsigned long long>(st.st_ino);
         }
       }
+    } else if (base == vdso) {
+      name = "[vdso]";
     } else if (reinterpret_cast<ULONG_PTR>(base) >= stack_low &&
                reinterpret_cast<ULONG_PTR>(base) < stack_high) {
       name = "[stack]";
