@@ -1608,6 +1608,11 @@ jobs:
             .github/workflows
             tools/fonts
             tools/binder
+            tests/apps/activity-launch-reset-signed
+            tests/apps/activity-restore-signed
+            tests/apps/service-rebind-signed
+            tests/apps/storage-migration-signed
+            tests/apps/keystore
 
       - name: Verify PowerShell UI translations
         shell: powershell
