@@ -634,10 +634,14 @@ __attribute__((unused)) static void expect_refused_frame_recovers(void) {
     CHECK(AImageReader_getWindow(reader, &window) == AMEDIA_OK && window != NULL);
     CHECK(AImageReader_setBufferRemovedListener(reader, &listener) == AMEDIA_OK);
     int refused = 0;
-    // Alternating producer sizes retire pooled buffers of the other size.
+    // Three rotating producer sizes: the buffer each frame recycles from the
+    // three queued frames never matches the next frame's size, so every post
+    // retires pooled buffers whose removal callbacks the stalled listener holds.
     for (int i = 0; i < 64 && refused == 0; ++i) {
-        refused = post_status(window, 0xff400000u, kWidth + 2 * (i % 2));
+        refused = post_status(window, 0xff400000u, kWidth + 2 * (i % 3));
     }
+    if (refused != -EAGAIN) fprintf(stderr, "NDK image reader: refusal status %d
+", refused);
     CHECK(refused == -EAGAIN);
     pthread_mutex_lock(&count.mutex);
     count.blocked = 0;
