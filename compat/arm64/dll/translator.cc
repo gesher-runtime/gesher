@@ -53,11 +53,15 @@ namespace A64 = Dynarmic::A64;
 // What gesher_guest_entry_shim builds from a System V call (thunks.S).
 struct EntryFrame {
   uint64_t gpr[8];
-  uint64_t xmm[8];
+  uint64_t xmm[8][2];     // xmm0..xmm7, 16 bytes each (low word first)
   const uint64_t* stack;  // the caller's stack arguments 9.. (System V)
   uint64_t out_rdx;
-  uint64_t out_xmm0;
+  uint64_t out_xmm0[2];
+  uint64_t out_xmm1[2];
 };
+static_assert(offsetof(EntryFrame, xmm) == 64 && offsetof(EntryFrame, stack) == 192 &&
+              offsetof(EntryFrame, out_rdx) == 200 && offsetof(EntryFrame, out_xmm0) == 208 &&
+              offsetof(EntryFrame, out_xmm1) == 224 && sizeof(EntryFrame) == 240);
 
 // thunks.S (Microsoft x64 entry):
 extern "C" uint64_t gesher_call_host_sysv(HostCall* call);
@@ -99,6 +103,11 @@ std::shared_mutex g_regions_mutex;
 std::vector<CodeRegion> g_regions;
 // Each classifier and Jit independently observes pending-load retirement.
 std::atomic<uint64_t> g_code_generation{1};
+// Advances, under g_regions_mutex, whenever a region is removed or shortened:
+// InGuestCode's per-thread copy of the last region it matched is then stale.
+// (Not g_code_generation: that one costs every Jit its whole cache, and a
+// guest unmapping a JIT buffer drops only that buffer's translations.)
+std::atomic<uint64_t> g_regions_epoch{1};
 
 // --- guest instruction cache maintenance -----------------------------------
 // A guest that writes instructions (an inline hook a packer places on a
@@ -371,6 +380,38 @@ void AddRegion(uintptr_t start, size_t size) {
   g_regions.push_back({start, start + size});
 }
 
+// Takes [first, end) out of the guest code regions, keeping the parts of a
+// region outside it. False if no region reached into it.
+bool RemoveRegions(uintptr_t first, uintptr_t end) {
+  if (end <= first) return false;
+  auto overlaps = [=](const CodeRegion& region) {
+    return region.start < end && first < region.end;
+  };
+  {
+    // Most guest mappings were never code: no exclusive lock for those.
+    std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
+    if (std::none_of(g_regions.begin(), g_regions.end(), overlaps)) return false;
+  }
+  std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
+  std::vector<CodeRegion> survivors;
+  survivors.reserve(g_regions.size() + 1);
+  bool removed = false;
+  for (const CodeRegion& region : g_regions) {
+    if (!overlaps(region)) {
+      survivors.push_back(region);
+      continue;
+    }
+    removed = true;
+    if (region.start < first) survivors.push_back({region.start, first});
+    if (region.end > end) survivors.push_back({end, region.end});
+  }
+  if (removed) {
+    g_regions.swap(survivors);
+    g_regions_epoch.fetch_add(1, std::memory_order_release);
+  }
+  return removed;
+}
+
 // --- guest code pages for trampolines and guest-side helpers ------------------
 // Readable, not executable: the host never runs guest code (a host call into
 // one of these faults and is redirected like any other guest function).
@@ -414,6 +455,9 @@ constexpr uint32_t kBrk = 0xD4200000;
 struct Trampoline {
   void* host_fn;
   int va_list_index;
+  // A variadic function called through its va_list form (host_fn): the count
+  // of its named arguments, with kVariadicFpBank if its variable arguments
+  // may be floating-point (in V0..V7); -1 for any other function.
   int pointer_variadic_fixed = -1;
   uint32_t* guest_code = nullptr;
 };
@@ -477,6 +521,10 @@ Trampoline ReadTrampoline(size_t index) {
 }
 
 // --- va_list host functions --------------------------------------------------
+// Trampoline::pointer_variadic_fixed: the named argument count, and whether
+// the variable arguments may be floating-point.
+constexpr int kVariadicFpBank = 0x100;
+constexpr int kVariadicFixedMask = 0xFF;
 std::mutex g_va_mutex;
 std::unordered_map<const void*, int> g_va_functions;
 std::unordered_map<const void*, Trampoline> g_pointer_variadic_functions;
@@ -862,6 +910,21 @@ void PointerVaList(const uint64_t (&gp)[8], void* stack, int fixed, VaListStorag
   s->registers = {reinterpret_cast<const uint8_t*>(gp + 8), nullptr};
   s->tag.gp_offset = gesher::abi::kArm64VaTag | static_cast<uint32_t>(fixed * 8);
   s->tag.fp_offset = gesher::abi::kArm64VaTag | gesher::abi::kArm64VaFpBytes;
+  s->tag.reg_save_area = &s->registers;
+  s->tag.overflow_arg_area = stack;
+}
+
+// The list va_start makes in a variadic guest function with `fixed` named
+// integer arguments and no named floating-point ones, built for the callee
+// instead: the variable arguments are X<fixed>..X7, then V0..V7 (16 bytes
+// each: a double is the low half, a binary128 long double the whole), then
+// the guest stack in argument order, each bank overflowing on its own.
+void VariadicVaList(const uint64_t (&gp)[8], const uint64_t (&fp)[8][2], void* stack, int fixed,
+                    VaListStorage* s) {
+  s->registers = {reinterpret_cast<const uint8_t*>(gp + 8),
+                  reinterpret_cast<const uint8_t*>(fp + 8)};
+  s->tag.gp_offset = gesher::abi::kArm64VaTag | static_cast<uint32_t>(fixed * 8);
+  s->tag.fp_offset = gesher::abi::kArm64VaTag;
   s->tag.reg_save_area = &s->registers;
   s->tag.overflow_arg_area = stack;
 }
@@ -1393,7 +1456,7 @@ class Env final : public A64::UserCallbacks {
   // `nstack` words of stack arguments, on the Jit for the current nesting
   // depth, below whatever guest frames are live. Returns X0; X1 and V0 are
   // kept for the caller.
-  uint64_t Enter(const void* fn, const uint64_t gpr[8], const uint64_t xmm[8],
+  uint64_t Enter(const void* fn, const uint64_t gpr[8], const uint64_t xmm[8][2],
                  const uint64_t* stack_args, size_t nstack) {
     HostFenvScope host_fenv;
     A64::Jit* parent = CurrentJit();
@@ -1411,7 +1474,9 @@ class Env final : public A64::UserCallbacks {
     ++depth_;
     for (int i = 0; i < 8; ++i) {
       jit->SetRegister(i, gpr[i]);
-      jit->SetVector(i, A64::Vector{xmm[i], 0});
+      // All 128 bits: a binary128 long double or a vector argument is the
+      // whole register in both ABIs; a float or double is its low part.
+      jit->SetVector(i, A64::Vector{xmm[i][0], xmm[i][1]});
     }
     jit->SetRegister(29, 0);
     jit->SetRegister(30, g_return_stub);
@@ -1420,7 +1485,8 @@ class Env final : public A64::UserCallbacks {
     RunGuest(jit);
     uint64_t result = jit->GetRegister(0);
     last_x1_ = jit->GetRegister(1);
-    last_fp_result_ = jit->GetVector(0)[0];
+    last_v0_ = jit->GetVector(0);
+    last_v1_ = jit->GetVector(1);
     fpcr_ = jit->GetFpcr();
     fpsr_ = jit->GetFpsr();
     --depth_;
@@ -1439,15 +1505,14 @@ class Env final : public A64::UserCallbacks {
     uint64_t sp = (stack_top_ - 64 - words * 8) & ~uint64_t{15};
     std::memcpy(reinterpret_cast<void*>(sp), block, words * 8);
     stack_cur_ = sp;
-    uint64_t gpr[8] = {0}, xmm[8] = {0};
     // Enter() places SP below stack_cur_; _start wants SP == the block.
     A64::Jit* jit = JitAt(depth_);
     jit->SetFpcr(fpcr_);
     jit->SetFpsr(fpsr_);
     ++depth_;
     for (int i = 0; i < 8; ++i) {
-      jit->SetRegister(i, gpr[i]);
-      jit->SetVector(i, A64::Vector{xmm[i], 0});
+      jit->SetRegister(i, 0);
+      jit->SetVector(i, A64::Vector{0, 0});
     }
     jit->SetRegister(29, 0);
     jit->SetRegister(30, g_return_stub);
@@ -1460,7 +1525,10 @@ class Env final : public A64::UserCallbacks {
     return jit->GetRegister(0);
   }
 
-  uint64_t last_fp_result() const { return last_fp_result_; }
+  // V0 and V1 as the last guest function entered on this thread left them:
+  // its floating-point or vector result (V1 for the second of two doubles).
+  const A64::Vector& last_v0() const { return last_v0_; }
+  const A64::Vector& last_v1() const { return last_v1_; }
   uint64_t last_x1() const { return last_x1_; }
   bool OnGuestStack(uint64_t a) const {
     return a >= reinterpret_cast<uint64_t>(stack_base_) && a < stack_top_;
@@ -1598,18 +1666,27 @@ class Env final : public A64::UserCallbacks {
     // further arguments are on the guest stack at SP. Preserve the generic
     // stack window for other signatures. Registered pointer-only variadic
     // calls instead pass the original banks and stack to their va_list form.
-    uint64_t gpr[6], xmm[8];
+    uint64_t gpr[6], xmm[8][2];
     for (int i = 0; i < 6; ++i) gpr[i] = jit->GetRegister(i);
-    for (int i = 0; i < 8; ++i) xmm[i] = jit->GetVector(i)[0];
+    for (int i = 0; i < 8; ++i) {
+      const A64::Vector v = jit->GetVector(i);
+      xmm[i][0] = v[0];
+      xmm[i][1] = v[1];
+    }
     uint64_t stack[2 + 14];
     uint64_t nstack = 0;
     uint64_t gsp = jit->GetSP();
     VaListStorage va;
     uint64_t pointer_gp[8];
     if (pointer_variadic_fixed >= 0) {
+      const int fixed = pointer_variadic_fixed & kVariadicFixedMask;
       for (int i = 0; i < 8; ++i) pointer_gp[i] = jit->GetRegister(i);
-      PointerVaList(pointer_gp, reinterpret_cast<void*>(gsp), pointer_variadic_fixed, &va);
-      gpr[pointer_variadic_fixed] = reinterpret_cast<uint64_t>(&va.tag);
+      if ((pointer_variadic_fixed & kVariadicFpBank) != 0) {
+        VariadicVaList(pointer_gp, xmm, reinterpret_cast<void*>(gsp), fixed, &va);
+      } else {
+        PointerVaList(pointer_gp, reinterpret_cast<void*>(gsp), fixed, &va);
+      }
+      gpr[fixed] = reinterpret_cast<uint64_t>(&va.tag);
     } else {
       stack[0] = jit->GetRegister(6);
       stack[1] = jit->GetRegister(7);
@@ -1642,7 +1719,7 @@ class Env final : public A64::UserCallbacks {
         slot = reinterpret_cast<uint64_t>(&va.tag);
       }
     }
-    HostCall call{fn, gpr, xmm, stack, nstack, 0, 0, 0};
+    HostCall call{fn, gpr, &xmm[0][0], stack, nstack, 0, 0, 0, {0, 0}};
     // A host->guest call made by this host function runs below the guest's
     // live frames.
     uint64_t saved_stack_cur = stack_cur_;
@@ -1665,6 +1742,10 @@ class Env final : public A64::UserCallbacks {
     jit->SetRegister(0, rax);
     jit->SetRegister(1, call.out_rdx);
     jit->SetVector(0, A64::Vector{call.out_xmm0, call.out_xmm0_hi});
+    // System V returns two doubles (a complex double, a struct of two) in
+    // xmm0 and xmm1, AAPCS64 in d0 and d1. V1 is a scratch register for any
+    // other callee, as xmm1 is, so it takes xmm1 whatever the function is.
+    jit->SetVector(1, A64::Vector{call.out_xmm1[0], call.out_xmm1[1]});
   }
 
   std::vector<std::unique_ptr<A64::Jit>> jits_;
@@ -1683,7 +1764,8 @@ class Env final : public A64::UserCallbacks {
   uint8_t* stack_base_ = nullptr;
   uint64_t stack_top_ = 0;
   uint64_t stack_cur_ = 0;
-  uint64_t last_fp_result_ = 0;
+  A64::Vector last_v0_{0, 0};
+  A64::Vector last_v1_{0, 0};
   uint64_t last_x1_ = 0;
   void* host_fn_ = nullptr;    // the host function of the innermost guest -> host call
   uint64_t host_caller_ = 0;   // its guest return address (X30)
@@ -1861,7 +1943,7 @@ Env* ThreadEnv() {
   return t_env.get();
 }
 
-uint64_t EnterGuest(const void* fn, const uint64_t gpr[8], const uint64_t xmm[8],
+uint64_t EnterGuest(const void* fn, const uint64_t gpr[8], const uint64_t xmm[8][2],
                     const uint64_t* stack_args, size_t nstack) {
   return ThreadEnv()->Enter(fn, gpr, xmm, stack_args, nstack);
 }
@@ -2520,6 +2602,11 @@ LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS* info) {
 void ApiAddCode(const void* start, size_t size, const char* /*name*/) {
   ForgetGuestProtection(start, size);  // the loader's mapping, not the guest's
   AddRegion(reinterpret_cast<uintptr_t>(start), size);
+  // The loader mapped this code now. Its address may be one that held other
+  // guest code (a library loaded into address space the guest reserved, or
+  // where an earlier mapping was): no Jit keeps a translation of that.
+  uintptr_t first, end;
+  if (PageRange(start, size, &first, &end)) InvalidateEveryJit(first, end);
 }
 
 void ApiRemoveCode(const void* mapping_base, size_t mapping_size) {
@@ -2527,21 +2614,9 @@ void ApiRemoveCode(const void* mapping_base, size_t mapping_size) {
   if (mapping_size == 0 || first > UINTPTR_MAX - mapping_size) return;
   const uintptr_t end = first + mapping_size;
   ForgetGuestProtection(mapping_base, mapping_size);
-  {
-    std::unique_lock<std::shared_mutex> lock(g_regions_mutex);
-    // A guest mprotect registration may span more than the aborted mapping.
-    // Keep outside prefixes/suffixes without retaining a stale overlap.
-    std::vector<CodeRegion> survivors;
-    survivors.reserve(g_regions.size() + 1);
-    for (const CodeRegion& region : g_regions) {
-      if (region.end <= first || region.start >= end) survivors.push_back(region);
-      else {
-        if (region.start < first) survivors.push_back({region.start, first});
-        if (region.end > end) survivors.push_back({end, region.end});
-      }
-    }
-    g_regions.swap(survivors);
-  }
+  // A guest mprotect registration may span more than the aborted mapping.
+  // Keep outside prefixes/suffixes without retaining a stale overlap.
+  RemoveRegions(first, end);
   {
     std::lock_guard<std::mutex> lock(g_entry_mutex);
     for (auto entry = g_entries.begin(); entry != g_entries.end();) {
@@ -2585,7 +2660,7 @@ void ApiUnbindHostFunction(void* fn) {
 }
 
 uint64_t ApiCall(const void* fn, const uint64_t* args, size_t nargs) {
-  uint64_t gpr[8] = {0}, xmm[8] = {0};
+  uint64_t gpr[8] = {0}, xmm[8][2] = {};
   for (size_t i = 0; i < nargs && i < 8; ++i) gpr[i] = args[i];
   return EnterGuest(fn, gpr, xmm, nullptr, 0);
 }
@@ -2776,11 +2851,11 @@ void GESHER_SYSV ForkChild() {
 bool InGuestCode(uintptr_t addr) {
   static thread_local CodeRegion last{0, 0};
   static thread_local uint64_t seen = 0;
-  const uint64_t generation = g_code_generation.load(std::memory_order_acquire);
-  if (seen == generation && addr >= last.start && addr < last.end) return true;
+  const uint64_t epoch = g_regions_epoch.load(std::memory_order_acquire);
+  if (seen == epoch && addr >= last.start && addr < last.end) return true;
   std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
   last = {0, 0};
-  seen = g_code_generation.load(std::memory_order_relaxed);
+  seen = g_regions_epoch.load(std::memory_order_relaxed);
   for (const CodeRegion& r : g_regions) {
     if (addr >= r.start && addr < r.end) {
       last = r;
@@ -2813,7 +2888,11 @@ void AddVaListFunction(const void* fn, int index) {
 
 void AddPointerVariadicFunction(const void* fn, void* va_fn, int fixed_arguments) {
   // The va_list must fit after the fixed arguments in the host GP registers.
-  if (fn == nullptr || va_fn == nullptr || fixed_arguments < 0 || fixed_arguments >= 6) return;
+  const int fixed = fixed_arguments & kVariadicFixedMask;
+  if (fn == nullptr || va_fn == nullptr || fixed_arguments < 0 || fixed >= 6 ||
+      (fixed_arguments & ~(kVariadicFixedMask | kVariadicFpBank)) != 0) {
+    return;
+  }
   Trampoline signature{va_fn, -1, fixed_arguments};
   {
     std::lock_guard<std::mutex> lock(g_va_mutex);
@@ -2825,6 +2904,11 @@ void AddPointerVariadicFunction(const void* fn, void* va_fn, int fixed_arguments
     signature.guest_code = g_tramps[it->second].ReadLocked().guest_code;
     g_tramps[it->second].Publish(signature);
   }
+}
+
+void AddVariadicFunction(const void* fn, void* va_fn, int fixed_arguments) {
+  if (fixed_arguments < 0 || fixed_arguments > kVariadicFixedMask) return;
+  AddPointerVariadicFunction(fn, va_fn, fixed_arguments | kVariadicFpBank);
 }
 
 void* BindHost(void* fn, int va_list_index) {
@@ -2894,10 +2978,57 @@ void ForgetGuestProtection(const void* start, size_t size) {
   EraseCleanExec(first, end);
 }
 
-void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size) {
+void GuestCodeUnmapped(const void* start, size_t size) {
+  uintptr_t first, end;
+  if (!PageRange(start, size, &first, &end)) return;
+  {
+    std::lock_guard<std::mutex> lock(g_clean_exec_mutex);
+    EraseCleanExec(first, end);
+  }
+  {
+    // Nearly every guest mapping (the allocator's) never held code: those
+    // cost one shared pass over the regions and nothing else.
+    std::shared_lock<std::shared_mutex> lock(g_regions_mutex);
+    if (std::none_of(g_regions.begin(), g_regions.end(), [=](const CodeRegion& region) {
+          return region.start < end && first < region.end;
+        })) {
+      return;
+    }
+  }
+  // The translator's own pages (trampolines, guest-side helpers) are not the
+  // guest's to unmap: they stay guest code, whatever the guest asked for.
+  std::vector<CodeRegion> gone{{first, end}};
+  {
+    std::lock_guard<std::mutex> lock(g_code_mutex);
+    for (const uint8_t* page : g_code_pages) {
+      const uintptr_t own = reinterpret_cast<uintptr_t>(page), own_end = own + kCodePage;
+      std::vector<CodeRegion> rest;
+      for (const CodeRegion& part : gone) {
+        if (part.end <= own || own_end <= part.start) {
+          rest.push_back(part);
+          continue;
+        }
+        if (part.start < own) rest.push_back({part.start, own});
+        if (part.end > own_end) rest.push_back({own_end, part.end});
+      }
+      gone.swap(rest);
+    }
+  }
+  // The regions first: from then on no Jit reads code there (MemoryReadCode),
+  // so what the broadcast drops is not translated again from a dead mapping.
+  for (const CodeRegion& part : gone) {
+    if (RemoveRegions(part.start, part.end)) InvalidateEveryJit(part.start, part.end);
+  }
+}
+
+void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size,
+                       bool source_unmapped) {
   uintptr_t from_first, from_end, to_first, to_end;
   const bool has_from = PageRange(from, from_size, &from_first, &from_end);
   if (!PageRange(to, to_size, &to_first, &to_end)) return;
+  // A mapping keeps its protection when it moves: executable there,
+  // executable here (one mapping, so its first page speaks for all of it).
+  const bool source_code = has_from && InGuestCode(from_first);
   bool clean_source = false;
   {
     std::lock_guard<std::mutex> lock(g_clean_exec_mutex);
@@ -2918,9 +3049,13 @@ void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_
       return true;
     });
   }
+  // The source is unmapped and the destination holds what the source did:
+  // neither stays guest code because of what was mapped there before.
+  if (has_from && source_unmapped) GuestCodeUnmapped(from, from_size);
+  if (!source_code) GuestCodeUnmapped(to, to_size);
   for (const CodeRegion& r : stale) InvalidateEveryJit(r.start, r.end);
-  // Code moved from R-X pages stays guest code at its new address.
-  if (clean_source) AddGuestCode(to, to_size);
+  // Code moved from executable pages stays guest code at its new address.
+  if (source_code) AddGuestCode(to, to_size);
 }
 
 void AddGuestCode(const void* start, size_t size) {
@@ -3105,7 +3240,15 @@ extern "C" uint64_t gesher_guest_entry_trampoline(const void* fn, EntryFrame* fr
   uint64_t r =
       EnterGuest(fn, frame->gpr, frame->xmm, frame->stack, EntryStackWords(frame->stack));
   frame->out_rdx = t_env->last_x1();
-  frame->out_xmm0 = t_env->last_fp_result();
+  // V0 whole (a binary128 long double, a vector) and V1: AAPCS64 returns two
+  // doubles in d0 and d1, System V in xmm0 and xmm1 (a scratch register for
+  // the caller of anything else).
+  const A64::Vector& v0 = t_env->last_v0();
+  const A64::Vector& v1 = t_env->last_v1();
+  frame->out_xmm0[0] = v0[0];
+  frame->out_xmm0[1] = v0[1];
+  frame->out_xmm1[0] = v1[0];
+  frame->out_xmm1[1] = v1[1];
   return r;
 }
 
