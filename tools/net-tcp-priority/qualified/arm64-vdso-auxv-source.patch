@@ -1,0 +1,63 @@
+diff --git a/compat/bionic/posix_bionic.cc b/compat/bionic/posix_bionic.cc
+index 9396ff7ef..e80d42ef7 100644
+--- a/compat/bionic/posix_bionic.cc
++++ b/compat/bionic/posix_bionic.cc
+@@ -54,0 +55 @@ extern "C" const char* gesher_auxv_execfn(void);
++extern "C" const void* gesher_auxv_sysinfo_ehdr(void);
+@@ -709,0 +711,3 @@ uint64_t BIONIC_SYSV Getauxval(uint64_t type) {
++    case 33:                                                             // AT_SYSINFO_EHDR
++      if (const void* vdso = gesher_auxv_sysinfo_ehdr()) return reinterpret_cast<uint64_t>(vdso);
++      return errno = kENOENT, 0;
+diff --git a/compat/posix/src/procfs.cc b/compat/posix/src/procfs.cc
+index 87373fba5..83b6e2205 100644
+--- a/compat/posix/src/procfs.cc
++++ b/compat/posix/src/procfs.cc
+@@ -49,0 +50 @@
++#include <atomic>
+@@ -479,0 +481,24 @@ extern "C" const unsigned char* gesher_auxv_random(void) {
++// The arm64 guest's view (compat/arm64/arm64_runtime.cc): once the translator
++// runs arm64 code in this process, the auxiliary vector describes the CPU it
++// translates and the vDSO it maps, as an arm64 device's does. Before, the
++// file gave arm64 code the host's x86 CPUID bits as AT_HWCAP (CX8 reads as
++// HWCAP_ATOMICS) while getauxval gave it the translator's.
++namespace {
++std::atomic<bool> g_arm64_guest{false};
++std::atomic<uint64_t> g_arm64_hwcap{0}, g_arm64_hwcap2{0};
++std::atomic<const void*> g_arm64_vdso{nullptr};
++}  // namespace
++
++extern "C" void gesher_auxv_set_arm64_guest(uint64_t hwcap, uint64_t hwcap2, const void* vdso) {
++  g_arm64_hwcap.store(hwcap, std::memory_order_relaxed);
++  g_arm64_hwcap2.store(hwcap2, std::memory_order_relaxed);
++  g_arm64_vdso.store(vdso, std::memory_order_relaxed);
++  g_arm64_guest.store(true, std::memory_order_release);
++}
++
++// AT_SYSINFO_EHDR: the vDSO's ELF header, or null without one.
++extern "C" const void* gesher_auxv_sysinfo_ehdr(void) {
++  return g_arm64_guest.load(std::memory_order_acquire) ? g_arm64_vdso.load(std::memory_order_relaxed)
++                                                       : nullptr;
++}
++
+@@ -484,0 +510,2 @@ extern "C" const char* gesher_auxv_platform(void) {
++  static const char kArm64Platform[] = "aarch64";
++  if (g_arm64_guest.load(std::memory_order_acquire)) return kArm64Platform;
+@@ -489,0 +517 @@ extern "C" uint64_t gesher_auxv_hwcap(void) {
++  if (g_arm64_guest.load(std::memory_order_acquire)) return g_arm64_hwcap.load(std::memory_order_relaxed);
+@@ -505,0 +534 @@ extern "C" uint64_t gesher_auxv_hwcap2(void) {
++  if (g_arm64_guest.load(std::memory_order_acquire)) return g_arm64_hwcap2.load(std::memory_order_relaxed);
+@@ -552 +581,8 @@ std::string Auxv() {
+-  return std::string(reinterpret_cast<const char*>(pairs), sizeof(pairs));
++  std::string content;
++  // AT_SYSINFO_EHDR comes first, as Linux puts it, when there is a vDSO.
++  if (const void* vdso = gesher_auxv_sysinfo_ehdr()) {
++    const uint64_t entry[2] = {33, reinterpret_cast<uint64_t>(vdso)};
++    content.append(reinterpret_cast<const char*>(entry), sizeof(entry));
++  }
++  content.append(reinterpret_cast<const char*>(pairs), sizeof(pairs));
++  return content;
+@@ -662,0 +699 @@ std::vector<Vma> Vmas(bool inodes) {
++  const char* vdso = static_cast<const char*>(gesher_auxv_sysinfo_ehdr());
+@@ -689,0 +727,2 @@ std::vector<Vma> Vmas(bool inodes) {
++    } else if (base == vdso) {
++      name = "[vdso]";

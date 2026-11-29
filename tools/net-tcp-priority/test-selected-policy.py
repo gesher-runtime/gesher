@@ -11,7 +11,10 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #683 maps only the main thread's Linux TID to the process ID.
 # - #692 counts and lists this process's threads without a system-wide snapshot.
 # - #691 presents arm64-v8a ABI properties to arm64-only app processes.
+# - #683 gives arm64 guest code a vDSO (AT_SYSINFO_EHDR, [vdso]) and the
+#   translated CPU's AT_HWCAP/AT_HWCAP2/AT_PLATFORM in /proc/self/auxv.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','a0c2b16dbbd8f4992f75560aeaa559dda9d33e6971a8a034ea0632c69d5dd0dc'),
  ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
  ('tools/net-tcp-priority/qualified/arm64-abi-source','e0fb001fbc6287003ceb6c007e10f02bb16abebab537e702682f98fc9e44f92c'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
@@ -1567,6 +1570,7 @@ def transition_negative_controls():
   # #421's build.prop filter admits its exact reviewed delta only.
   ('compat/posix/src/system_properties.cc',b'if (!ServedBuildProperty(key, value)) continue;',b'if (!ServedBuildProperty(key, value)) {}'),
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/procfs-perf-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/arm64-abi-source.patch',b'@@',b'@x'),
