@@ -64,8 +64,8 @@
 //    handler runs, the thread's TEB stack limits span both stacks
 //    (gesher_call_on_stack), so frame-based exception dispatch from inside
 //    it (SEH, C++ exceptions, the crash report of a second fault) works.
-//    A recovered native overflow re-arms the stack's last guard page, as
-//    _resetstkoflw does, so the thread's next overflow is delivered too.
+//    A delivered native overflow puts a guard page back (RearmStackGuard),
+//    so the thread's next overflow is delivered too.
 
 #include <gesher/signal_stack.h>
 #include <signal.h>
@@ -400,16 +400,21 @@ __attribute__((noinline)) void Deliver(Delivery* d) {
 
 // After EXCEPTION_STACK_OVERFLOW Windows leaves the bottom of the stack
 // committed without a guard page, so a second overflow would find no stack
-// at all to report on. The handler runs on the alternate stack: the page the
-// overflow touched (the guard page above the stack guarantee) is a guard page
-// again, as _resetstkoflw makes it. A handler that returns to the faulting
-// code without changing its context overflows again, as on Linux.
-void RearmStackGuard() {
-  ULONG_PTR low = 0, high = 0;
-  GetCurrentThreadStackLimits(&low, &high);
-  const uintptr_t page = (low + gesher::StackBottomReserve()) & ~(kPage - 1);
+// at all to report on. A guard page goes back in, as _resetstkoflw puts one:
+// on the page above the one the faulting code's stack pointer is in, clear of
+// the exception dispatch running below it. Returning up through it later is
+// ordinary stack growth that moves it down below the stack pointer, so the
+// thread's next overflow raises EXCEPTION_STACK_OVERFLOW again. (A handler
+// that returns to the faulting code without changing its context overflows
+// again, as on Linux.)
+void RearmStackGuard(uintptr_t sp) {
+  const uintptr_t page = (sp & ~(kPage - 1)) + kPage;
+  NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+  if (page + kPage >= reinterpret_cast<uintptr_t>(tib->StackBase)) return;
   DWORD old;
-  VirtualProtect(reinterpret_cast<void*>(page), kPage, PAGE_READWRITE | PAGE_GUARD, &old);
+  if (VirtualProtect(reinterpret_cast<void*>(page), kPage, PAGE_READWRITE | PAGE_GUARD, &old)) {
+    tib->StackLimit = reinterpret_cast<void*>(page + kPage);
+  }
 }
 
 // Kept small: for a native stack overflow it runs on the few pages Windows
@@ -494,7 +499,7 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
   const uintptr_t top = alt.DeliveryTop((act.sa_flags & SA_ONSTACK) != 0,
                                         alt.On(InterruptedSp(info->ContextRecord)));
   if (native_overflow && top == 0) return EXCEPTION_CONTINUE_SEARCH;
-  if (native_overflow) RearmStackGuard();
+  if (native_overflow) RearmStackGuard(InterruptedSp(info->ContextRecord));
   if (top != 0) {
     gesher_call_on_stack(reinterpret_cast<void*>(alt.sp), reinterpret_cast<void*>(top),
                          [](void* raw) { Deliver(static_cast<Delivery*>(raw)); }, &d);
