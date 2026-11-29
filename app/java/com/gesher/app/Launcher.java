@@ -13,9 +13,11 @@ import android.app.IActivityTaskManager;
 import android.app.WaitResult;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.IPackageManager;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.ServiceManager;
 import android.os.SystemClock;
@@ -133,6 +135,23 @@ public final class Launcher {
     static final String ERROR_FILE_ENV = "GESHER_LAUNCH_ERROR_FILE";
     /** The caller-owned file receives the failure reason as UTF-8. */
     private static String sErrorFile;
+
+    /**
+     * The activity PackageManager.getLaunchIntentForPackage starts: the first MAIN/INFO
+     * match, else the first MAIN/LAUNCHER one; null when neither resolves.
+     */
+    public static ComponentName launchComponent(IPackageManager pm, String pkg)
+            throws android.os.RemoteException {
+        for (String category : new String[] {Intent.CATEGORY_INFO, Intent.CATEGORY_LAUNCHER}) {
+            Intent query = new Intent(Intent.ACTION_MAIN).addCategory(category).setPackage(pkg);
+            List<ResolveInfo> found = pm.queryIntentActivities(query, null, 0L, 0).getList();
+            if (found != null && !found.isEmpty() && found.get(0).activityInfo != null) {
+                ActivityInfo a = found.get(0).activityInfo;
+                return new ComponentName(a.packageName, a.name);
+            }
+        }
+        return null;
+    }
 
     private Launcher() {
     }
@@ -947,7 +966,12 @@ public final class Launcher {
             intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             if (activity == null) {
-                intent.setPackage(pkg);
+                // PackageManager.getLaunchIntentForPackage: an app's MAIN/INFO activity
+                // before its other launcher entries (Google's "Voice Search" alias).
+                ComponentName launch = launchComponent(IPackageManager.Stub.asInterface(
+                        ServiceManager.getService("package")), pkg);
+                if (launch != null) intent.setComponent(launch);
+                else intent.setPackage(pkg);
             } else {
                 String cls = activity.startsWith(".") ? pkg + activity
                         : activity.indexOf('.') < 0 ? pkg + "." + activity : activity;

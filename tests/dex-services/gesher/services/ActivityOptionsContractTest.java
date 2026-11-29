@@ -157,6 +157,7 @@ public final class ActivityOptionsContractTest {
         filtersAndSelectors();
         installedState();
         launcherFallback();
+        launchIntentPreference();
         System.out.println("ActivityOptionsContractTest framework passed: " + checks + " checks");
     }
 
@@ -202,6 +203,52 @@ public final class ActivityOptionsContractTest {
             installed.launcherActivity(".Alias");
             throw new AssertionError("Explicit runtime-disabled alias was launchable");
         } catch (IllegalStateException expected) { checks++; }
+    }
+
+    /**
+     * PackageManager.getLaunchIntentForPackage's choice: the MAIN/INFO activity before an
+     * earlier MAIN/LAUNCHER-only entry (Google's "Voice Search" alias precedes its "Google"
+     * one), and the launcher entries once no INFO activity is enabled.
+     */
+    private static void launchIntentPreference() throws Exception {
+        String name = "fixture.launchinfo";
+        ParsedIntentInfoImpl voiceFilter = filter("voice launcher", 0, false, Intent.ACTION_MAIN);
+        voiceFilter.getIntentFilter().addCategory(Intent.CATEGORY_LAUNCHER);
+        ParsedIntentInfoImpl searchFilter = filter("search launcher", 0, false, Intent.ACTION_MAIN);
+        searchFilter.getIntentFilter().addCategory(Intent.CATEGORY_LAUNCHER);
+        searchFilter.getIntentFilter().addCategory(Intent.CATEGORY_INFO);
+        ParsedActivityImpl voice = activity(name + ".VoiceSearchActivity", voiceFilter);
+        voice.setTargetActivity(name + ".AppActivity");
+        ParsedActivityImpl search = activity(name + ".SearchActivity", searchFilter);
+        search.setTargetActivity(name + ".AppActivity");
+        ApkPackage fixture = record(name, false, true, activity(name + ".AppActivity"), voice, search);
+        Constructor<ApkPackage> constructor = ApkPackage.class.getDeclaredConstructor(String.class,
+                com.android.internal.pm.parsing.pkg.ParsedPackage.class);
+        constructor.setAccessible(true);
+        ApkPackage installed = constructor.newInstance(fixture.apkPath, fixture.parsed);
+        PackageManagerService service = service(installed);
+        field(service, "mUriHandlers", new com.gesher.server.WindowsUriHandlers(scheme -> false));
+
+        check(installed.launcherActivity(null).name.equals(search.getName()),
+                "An earlier LAUNCHER-only entry preceded the MAIN/INFO activity");
+        check(com.gesher.app.Launcher.launchComponent(service, name)
+                .equals(component(name, search.getName())),
+                "A package launch did not start the MAIN/INFO activity");
+        check(installed.launcherActivity(".VoiceSearchActivity").name.equals(voice.getName()),
+                "Explicit launcher entry changed");
+
+        java.lang.reflect.Method state = ApkPackage.class.getDeclaredMethod(
+                "setComponentEnabledState", String.class, int.class);
+        state.setAccessible(true);
+        state.invoke(installed, search.getName(), PackageManager.COMPONENT_ENABLED_STATE_DISABLED);
+        check(installed.launcherActivity(null).name.equals(voice.getName()),
+                "A disabled INFO activity hid the enabled launcher entry");
+        check(com.gesher.app.Launcher.launchComponent(service, name)
+                .equals(component(name, voice.getName())),
+                "A package launch did not fall back to MAIN/LAUNCHER");
+        state.invoke(installed, voice.getName(), PackageManager.COMPONENT_ENABLED_STATE_DISABLED);
+        check(com.gesher.app.Launcher.launchComponent(service, name) == null,
+                "A package with no enabled launch activity resolved one");
     }
 
     private static void ordering() throws Exception {

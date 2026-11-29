@@ -87,6 +87,8 @@ public final class ApkPackage {
     public final String packageName;
     public final SharedLibraryGraph sharedLibraries;
     private final List<String> mLauncherActivities = new ArrayList<>();
+    /** MAIN/INFO activities, which PackageManager.getLaunchIntentForPackage prefers. */
+    private final List<String> mInfoActivities = new ArrayList<>();
     private long mInstallTime = System.currentTimeMillis();
     private long mUpdateTime = mInstallTime;
     private volatile PackageInstallSource mInstallSource = PackageInstallSource.UNKNOWN;
@@ -227,14 +229,16 @@ public final class ApkPackage {
         sharedLibraries = SharedLibraryRegistry.resolve(parsed);
         mHasCode = parsed.isDeclaredHavingCode() && hasDex(apkPath);
         for (ParsedActivity a : parsed.getActivities()) {
-            for (ParsedIntentInfo info : a.getIntents()) {
-                IntentFilter filter = info.getIntentFilter();
-                if (filter.hasAction(Intent.ACTION_MAIN)
-                        && filter.hasCategory(Intent.CATEGORY_LAUNCHER)) {
-                    mLauncherActivities.add(a.getName());
-                    break;
-                }
+            boolean launcher = false;
+            boolean info = false;
+            for (ParsedIntentInfo intentInfo : a.getIntents()) {
+                IntentFilter filter = intentInfo.getIntentFilter();
+                if (!filter.hasAction(Intent.ACTION_MAIN)) continue;
+                launcher |= filter.hasCategory(Intent.CATEGORY_LAUNCHER);
+                info |= filter.hasCategory(Intent.CATEGORY_INFO);
             }
+            if (info) mInfoActivities.add(a.getName());
+            if (launcher) mLauncherActivities.add(a.getName());
         }
         mDataStorage = AppDataStorage.installed(new File(Device.dataDir()), packageName);
         mDataDir = mDataStorage.credential.toString();
@@ -862,16 +866,23 @@ public final class ApkPackage {
         return null;
     }
 
-    /** The Activity to launch: {@code requested}, or the first enabled MAIN/LAUNCHER one. */
+    /**
+     * The Activity to launch: {@code requested}, or the one
+     * PackageManager.getLaunchIntentForPackage chooses: the first enabled MAIN/INFO
+     * activity, else the first enabled MAIN/LAUNCHER one.
+     */
     public ActivityInfo launcherActivity(String requested) {
         if (requested == null) {
-            // A disabled launcher/alias can precede the app's active icon. Use one
-            // installed-state metadata snapshot and preserve manifest launcher order.
+            // A disabled launcher/alias can precede the app's active icon, and a secondary
+            // launcher entry (Google's "Voice Search") can precede the app's INFO one. Use
+            // one installed-state metadata snapshot and preserve manifest order.
             ActivityInfo[] activities = packageInfo(PackageManager.GET_ACTIVITIES).activities;
             if (activities != null) {
-                for (String name : mLauncherActivities) {
-                    for (ActivityInfo activity : activities) {
-                        if (name.equals(activity.name)) return activity;
+                for (List<String> names : List.of(mInfoActivities, mLauncherActivities)) {
+                    for (String name : names) {
+                        for (ActivityInfo activity : activities) {
+                            if (name.equals(activity.name)) return activity;
+                        }
                     }
                 }
             }
