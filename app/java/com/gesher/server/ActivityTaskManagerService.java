@@ -4364,6 +4364,12 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         if (app.inProcessActivityState != null) return;
         // Work in it just ended: the idle reaper counts from now.
         app.markActive(SystemClock.uptimeMillis());
+        exitIfUnused(app);
+    }
+
+    /** {@link #maybeExit} without noting new work (a lingering process asked again). */
+    void exitIfUnused(ProcessRecord app) {
+        if (app == null || app.inProcessActivityState != null) return;
         synchronized (this) {
             if (app.exiting || !app.ready || !app.activities.isEmpty()) return;
             for (PendingWork w : mPendingWork) {

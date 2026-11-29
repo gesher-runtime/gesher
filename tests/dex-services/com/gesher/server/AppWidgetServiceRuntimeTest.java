@@ -149,6 +149,12 @@ public final class AppWidgetServiceRuntimeTest {
         return TypedValue.complexToFloat(complex);
     }
 
+    /** A package's RemoteViews, as its process makes them (this VM is no app process). */
+    static RemoteViews views(PackageManagerService pm, String packageName, int layout) {
+        android.content.pm.ApplicationInfo app = pm.getApplicationInfo(packageName, 0, 0);
+        return new RemoteViews(app, layout) { };
+    }
+
     static AppWidgetProviderInfo find(List<AppWidgetProviderInfo> list, String className) {
         for (AppWidgetProviderInfo info : list) if (info.provider.getClassName().endsWith(className)) return info;
         return null;
@@ -261,6 +267,7 @@ public final class AppWidgetServiceRuntimeTest {
         options.putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 120);
         check(api.bindAppWidgetId(H, idA, 0, counter, options), "consented bind refused");
         check(!api.bindAppWidgetId(H, idA, 0, simple, null), "rebound a bound widget");
+        check(service.hasBoundWidgets(P) && !service.hasBoundWidgets(H), "bound widget packages");
         service.flush();
         check(env.count(AppWidgetManager.ACTION_APPWIDGET_ENABLED, counter) == 1, "no ENABLED");
         Intent update = env.last(AppWidgetManager.ACTION_APPWIDGET_UPDATE);
@@ -289,27 +296,27 @@ public final class AppWidgetServiceRuntimeTest {
         List<PendingHostUpdate> pending = api.startListening(callbacks, H, 7, new int[] {idA}).getList();
         check(pending.isEmpty(), "pending updates before any views: " + pending.size());
         env.caller = provider;
-        RemoteViews views = new RemoteViews(P, info.initialLayout);
+        RemoteViews views = views(pm, P, info.initialLayout);
         views.setTextViewText(0x7f0a0001, "hello");
         api.updateAppWidgetIds(P, new int[] {idA}, views);
         service.flush();
         check(callbacks.has("update " + idA) && callbacks.lastViews != null
                 && P.equals(callbacks.lastViews.getPackage()), "update not delivered: " + callbacks.events);
         env.caller = stranger;
-        api.updateAppWidgetIds(S, new int[] {idA}, new RemoteViews(S, info.initialLayout));
+        api.updateAppWidgetIds(S, new int[] {idA}, views(pm, S, info.initialLayout));
         service.flush();
         check(callbacks.events.size() == 1, "a stranger updated the widget: " + callbacks.events);
         env.caller = provider;
-        RemoteViews file = new RemoteViews(P, info.initialLayout);
+        RemoteViews file = views(pm, P, info.initialLayout);
         file.setImageViewUri(0x7f0a0002, Uri.parse("file:///Windows/win.ini"));
         rejects(SecurityException.class, () -> api.updateAppWidgetIds(P, new int[] {idA}, file));
-        RemoteViews foreign = new RemoteViews(P, info.initialLayout);
+        RemoteViews foreign = views(pm, P, info.initialLayout);
         foreign.setImageViewUri(0x7f0a0002, Uri.parse("content://com.other.private/secret"));
         rejects(SecurityException.class, () -> api.updateAppWidgetIds(P, new int[] {idA}, foreign));
-        RemoteViews own = new RemoteViews(P, info.initialLayout);
+        RemoteViews own = views(pm, P, info.initialLayout);
         own.setImageViewUri(0x7f0a0002, Uri.parse("content://com.gesher.widgetapp.files/icon"));
         api.updateAppWidgetIds(P, new int[] {idA}, own);
-        RemoteViews partial = new RemoteViews(P, info.initialLayout);
+        RemoteViews partial = views(pm, P, info.initialLayout);
         partial.setTextViewText(0x7f0a0001, "partial");
         api.partiallyUpdateAppWidgetIds(P, new int[] {idA}, partial);
         api.notifyAppWidgetViewDataChanged(P, new int[] {idA}, 0x7f0a0003);
@@ -421,7 +428,7 @@ public final class AppWidgetServiceRuntimeTest {
 
         // --- generated previews ---
         env.caller = provider;
-        RemoteViews preview = new RemoteViews(P, info.initialLayout);
+        RemoteViews preview = views(pm, P, info.initialLayout);
         check(api.setWidgetPreview(counter, AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN, preview)
                 && api.setWidgetPreview(counter, AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN, preview)
                 && !api.setWidgetPreview(counter, AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN, preview),
@@ -517,6 +524,7 @@ public final class AppWidgetServiceRuntimeTest {
                 && callbacks2.has("removed " + idB)
                 && api2.getInstalledProvidersForProfile(-1, 0, null).getList().isEmpty(),
                 "an uninstalled provider's widgets stayed");
+        check(!restarted.hasBoundWidgets(P), "an uninstalled provider still counts as bound");
         restarted.packageRemoved(H);
         env2.caller = builtin;
         check(!api2.hasBindAppWidgetPermission(H, 0), "an uninstalled host kept its bind consent");

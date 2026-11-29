@@ -1355,6 +1355,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         mLoaded = true;
         for (ResolveInfo resolve : receivers(null)) addProviderLocked(resolve);
         load();
+        refreshBoundLocked();
     }
 
     private List<ResolveInfo> receivers(String packageName) {
@@ -1592,7 +1593,27 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
 
     // --- persistence ------------------------------------------------------------------------
 
+    /** The providers' packages with bound widgets, readable without {@link #mLock}. */
+    private volatile Set<String> mBoundPackages = Set.of();
+
+    /**
+     * Whether a host has bound a widget of the package's (AOSP isBoundWidgetPackage); the
+     * activity manager asks it, under its own locks, whether to keep the process a while.
+     */
+    boolean hasBoundWidgets(String packageName) {
+        return packageName != null && mBoundPackages.contains(packageName);
+    }
+
+    private void refreshBoundLocked() {
+        Set<String> bound = new HashSet<>();
+        for (Widget widget : mWidgets) {
+            if (widget.provider != null) bound.add(widget.provider.packageName());
+        }
+        mBoundPackages = Set.copyOf(bound);
+    }
+
     private void saveLocked() {
+        refreshBoundLocked();
         if (mFile == null || mSaveQueued) return;
         mSaveQueued = true;
         mDispatch.execute(() -> {

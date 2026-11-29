@@ -214,6 +214,7 @@ public final class Services {
             }
         });
         atm.onActivityEnded(widgets::activityEnded);
+        am.setBoundWidgetPackages(widgets::hasBoundWidgets);
         services.put(Context.APPWIDGET_SERVICE, StandIn.of(
                 com.android.internal.appwidget.IAppWidgetService.class, widgets).asBinder());
         // webviewupdate: the built-in WebView provider's package (WebView2, docs/webview.md).

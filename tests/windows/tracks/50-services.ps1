@@ -935,6 +935,13 @@ if ((Test-Path "$Dir/widgetapp.apk") -and (Test-Path "$Dir/widgethost.apk")) {
     $global:LASTEXITCODE = 0
     $widgetOut + (Get-Content (Join-Path $deviceLogs 'system_server.log') -Raw -ErrorAction SilentlyContinue)
   } @('widgethost: pin supported true', 'widget host: com.gesher.widgets ')
+  # The package inventory checks below count the fixtures installed before this block.
+  $widgetUninstall = (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'uninstall', 'com.gesher.widgethost') 300) +
+    (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'uninstall', 'com.gesher.widgetapp') 300)
+  Check 'services: App Widgets fixtures uninstalled' {
+    $global:LASTEXITCODE = 0
+    $widgetUninstall
+  } @('gesher-app: uninstalled com.gesher.widgethost', 'gesher-app: uninstalled com.gesher.widgetapp')
 }
 
 # Cross-package (tests/apps/peer): components' CrossActivity starts
