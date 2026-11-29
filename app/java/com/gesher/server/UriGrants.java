@@ -851,6 +851,21 @@ public final class UriGrants {
         }
     }
 
+    /**
+     * Moves a published batch from a staging owner to its final owner (an activity token).
+     * It takes only this table's monitor, so the activity service calls it under its own
+     * (lock order: the activity monitor, then this); publication validated the batch.
+     */
+    synchronized void transferOwner(IBinder from, IBinder to) {
+        if (from == null || to == null || from == to) return;
+        Set<Permission> permissions = mOwned.remove(from);
+        if (permissions == null) return;
+        for (Permission permission : permissions) {
+            permission.modes.transferOwner(from, to);
+            if (permission.modes.ownedBy(to)) mOwned.computeIfAbsent(to, unused -> new HashSet<>()).add(permission);
+        }
+    }
+
     synchronized void revokeByOwner(IBinder owner) {
         if (owner == null) return;
         Set<Permission> permissions = mOwned.remove(owner);

@@ -116,6 +116,15 @@ import java.util.function.Consumer;
  * never takes {@code mPm}: package currency is read without it ({@link #activityCodeCurrent}),
  * and anything that needs {@code mPm} (preparing or publishing URI grants, caller snapshots)
  * runs before entering this monitor and is revoked afterwards if the commit is refused.
+ * Such a batch is published under its own owner: a result's stays with that owner, which
+ * the receiving record keeps; a start's intent or a document-picker selection moves to the
+ * receiving record's token on commit (UriGrants.transferOwner takes only the grant table's
+ * monitor, after this one). Between publication and a refused commit the target package
+ * can already use the grants: the window spans one acquisition of this monitor, and the
+ * revocation follows as soon as it is released. A
+ * refusal means the receiver retired or the start was cancelled meanwhile, so the grants
+ * were valid for the target when published; hiding them until the commit would need a
+ * second, inactive grant state in {@link UriGrants}.
  */
 public final class ActivityTaskManagerService extends IActivityTaskManager.Default {
     @Override
@@ -1552,16 +1561,32 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                             : backend.pick(request, ownerPid, session::active);
                     if (!session.active()) return;
                     result = DocumentPicker.select(request, selected, provider, backend);
+                    ActivityRecord recipient;
                     synchronized (ActivityTaskManagerService.this) {
                         if (!session.active()) return;
-                        if (result != null && session.recipient != null) {
-                            List<UriGrants.Grant> prepared = result.prepare(mAm.uriGrants(), provider,
-                                    session.recipient.info.packageName);
-                            // Publish the whole selection, tied to the receiving Activity.
-                            // Every grant participant is rechecked by the F11 foundation.
-                            mAm.uriGrants().publish(session.recipient.token, prepared);
+                        recipient = session.recipient;
+                    }
+                    // Prepare and publish the whole selection before this monitor (lock order:
+                    // mPm, then this). Every grant participant is rechecked by the F11
+                    // foundation; a refusal throws and the selection is abandoned.
+                    PublishedGrants grants = PublishedGrants.NONE;
+                    if (result != null && recipient != null) {
+                        grants = publishUriGrants(result.prepare(mAm.uriGrants(), provider,
+                                recipient.info.packageName), "Document picker URI grants");
+                    }
+                    try {
+                        synchronized (ActivityTaskManagerService.this) {
+                            if (!session.active()) return;
+                            // Tied to the receiving Activity, as its own grants.
+                            if (grants.owner() != null) {
+                                if (session.recipient != recipient || isActivityRetired(recipient)
+                                        || recipient.finishing) return;
+                                mAm.uriGrants().transferOwner(grants.owner(), recipient.token);
+                            }
+                            accepted = true;
                         }
-                        accepted = true;
+                    } finally {
+                        if (!accepted) revokeActivityResultGrants(grants);
                     }
                 } catch (java.io.IOException | RuntimeException | LinkageError failure) {
                     SystemServer.log("document-picker: request failed: " + failure);
@@ -3475,199 +3500,208 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         List<ActivityRecord> reconfigure = new ArrayList<>();
         Runnable beforePublication = mBeforeActivityPublication;
         if (beforePublication != null) beforePublication.run();
-        synchronized (this) {
-            if (requiredTask != null && !hasAppTaskLocked(requiredTask)) {
-                return ActivityManager.START_CANCELED;
-            }
-            if (targetCode == null || mPm.get(info.packageName) != targetCode
-                    || mPm.isRemovalPending(info.packageName) || !sourceCurrent.getAsBoolean()
-                    || info.applicationInfo == null || !java.util.Objects.equals(info.applicationInfo.sourceDir, targetCode.apkPath)) {
-                return ActivityManager.START_CANCELED;
-            }
-            if (attributedCaller != null && !internalCreator && (originalProcess == null
-                    || callerProcess(originalPid) != originalProcess || originalProcess.exiting)) {
-                throw new SecurityException("Activity caller retired before publication");
-            }
-            // ActivityStarter.computeLaunchingTaskFlags rejects singleTask and
-            // singleInstance in a nonempty explicit task, including a matching root.
-            if (inAppTask && (info.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
-                    || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE)) {
-                throw new IllegalArgumentException("Cannot launch singleTask/singleInstance into nonempty task "
-                        + requiredTask.id);
-            }
-            if (legacyBootstrap && (processFor(info.packageName,
-                    componentProcess(info.packageName, info.processName)) != null
-                    || starting(info.packageName, componentProcess(info.packageName, info.processName)))) {
-                return ActivityManager.START_CANCELED;
-            }
-            // startActivityIntentSender authenticated this result activity before
-            // clearing Binder identity. Creator authority still controls the target;
-            // window visibility follows the live recipient that requested its UI.
-            boolean delegatedResult = internalCreator && source != null && source.app != null;
-            sourceWindowMode = publishHistory && source != null && source.batchOwner == stack.owner
-                    ? source.inheritedWindowMode : sourceWindowMode(delegatedResult ? source.app.thread : caller,
-                    delegatedResult ? source.info.packageName : callingPackage, source,
-                    delegatedResult ? source.app.pid : callingPid,
-                    resultToToken == null, info.packageName,
-                    componentProcess(info.packageName, info.processName));
-            int taskId = findLaunchTaskId(info, launch, source, launchTaskId);
-            ActivityRecord top = topOf(taskId);
-            boolean clearTask = (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
-                    && (launchFlags & Intent.FLAG_ACTIVITY_CLEAR_TASK) != 0;
-            if (clearTask) {
-                for (int i = mActivities.size() - 1; i >= 0; i--) {
-                    ActivityRecord activity = mActivities.get(i);
-                    if (activity.taskId == taskId && !activity.finishing) clearTop.add(activity);
+        // The intent's URI grants are published before this monitor (lock order: mPm, then
+        // this) under their own owner; the record that receives the intent keeps the owner,
+        // and a start that delivers it to no record revokes it.
+        final StartGrants startGrants = publishStartGrants(preparedGrants);
+        boolean startGrantsKept = false;
+        try {
+            synchronized (this) {
+                if (requiredTask != null && !hasAppTaskLocked(requiredTask)) {
+                    return ActivityManager.START_CANCELED;
                 }
-                top = null;
-            }
-            boolean documentIntoExisting = (launchFlags & Intent.FLAG_ACTIVITY_NEW_DOCUMENT) != 0
-                    && (launchFlags & Intent.FLAG_ACTIVITY_MULTIPLE_TASK) == 0;
-            boolean singleTop = mAccountCompletion.get() == null
-                    && (info.launchMode == ActivityInfo.LAUNCH_SINGLE_TOP
-                    || info.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
-                    || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
-                    || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE_PER_TASK
-                    || documentIntoExisting
-                    || (launchFlags & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0);
-            boolean clearToInstance = (launchFlags & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0
-                    || documentIntoExisting
-                    || mAccountCompletion.get() == null && (info.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
-                            || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
-                            || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE_PER_TASK);
-            ActivityRecord below = !clearTask && clearToInstance
-                    ? belowInTask(taskId, launch.getComponent()) : null;
-            ActivityRecord reordered = mAccountCompletion.get() == null && (!inAppTask
-                    || (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0) && !clearTask && !clearToInstance
-                    && (launchFlags & Intent.FLAG_ACTIVITY_REORDER_TO_FRONT) != 0
-                    ? belowInTask(taskId, launch.getComponent()) : null;
-            ActivityRecord taskRoot = rootOf(taskId);
-            if (inAppTask && top != null && !clearTask && !clearToInstance
-                    && (launchFlags & Intent.FLAG_ACTIVITY_REORDER_TO_FRONT) == 0
-                    && (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
-                    && requiredTask.baseComponent.equals(launch.getComponent())) {
-                // ActivityStarter.complyActivityFlags uses the explicit task's
-                // original component here, not Intent.filterEquals or its current
-                // bottom activity. Clear/document/reorder flags take precedence.
-                reusedTaskTop = top;
-            } else if (top != null && activityCodeCurrent(top) && top.component().equals(launch.getComponent())
-                    && singleTop) {
-                mAm.uriGrants().publish(top.token, preparedGrants);
-                deliverTo = top;
-            } else if (below != null && singleTop) {
-                // Task.performClearTop retains a singleTop/singleTask/document
-                // destination, including one whose client has not been created.
-                mAm.uriGrants().publish(below.token, preparedGrants);
-                deliverTo = below;
-                for (int i = mActivities.size() - 1; i >= 0; i--) {
-                    ActivityRecord a = mActivities.get(i);
-                    if (a == below) break;
-                    if (a.taskId == taskId && !a.finishing && a.state != State.DESTROYED) {
-                        clearTop.add(a);
-                    }
+                if (targetCode == null || mPm.get(info.packageName) != targetCode
+                        || mPm.isRemovalPending(info.packageName) || !sourceCurrent.getAsBoolean()
+                        || info.applicationInfo == null || !java.util.Objects.equals(info.applicationInfo.sourceDir, targetCode.apkPath)) {
+                    return ActivityManager.START_CANCELED;
                 }
-            } else if (reordered != null) {
-                mAm.uriGrants().publish(reordered.token, preparedGrants);
-                mActivities.remove(reordered);
-                mActivities.add(reordered);
-                deliverTo = reordered;
-            } else if (!inAppTask && mAccountCompletion.get() == null
-                    && top != null && !clearTask && !clearToInstance
-                    && (launchFlags & Intent.FLAG_ACTIVITY_REORDER_TO_FRONT) == 0
-                    && (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
-                    && launchTaskId < 0 && taskRoot != null
-                    && taskRoot.intent.filterEquals(launch)) {
-                // ActivityStarter.complyActivityFlags: a matching NEW_TASK root
-                // brings its existing task forward; it does not duplicate the root.
-                reusedTaskTop = top;
-                if ((launchFlags & Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED) != 0) {
-                    resetTaskRoot = taskRoot;
-                    collectTaskLaunchFinishesLocked(taskRoot,
-                            (info.flags & ActivityInfo.FLAG_CLEAR_TASK_ON_LAUNCH) != 0, clearTop);
+                if (attributedCaller != null && !internalCreator && (originalProcess == null
+                        || callerProcess(originalPid) != originalProcess || originalProcess.exiting)) {
+                    throw new SecurityException("Activity caller retired before publication");
                 }
-            } else {
-                if (below != null) {
-                    // Standard-mode CLEAR_TOP recreates the matching instance as
-                    // well as removing the records above it.
+                // ActivityStarter.computeLaunchingTaskFlags rejects singleTask and
+                // singleInstance in a nonempty explicit task, including a matching root.
+                if (inAppTask && (info.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
+                        || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE)) {
+                    throw new IllegalArgumentException("Cannot launch singleTask/singleInstance into nonempty task "
+                            + requiredTask.id);
+                }
+                if (legacyBootstrap && (processFor(info.packageName,
+                        componentProcess(info.packageName, info.processName)) != null
+                        || starting(info.packageName, componentProcess(info.packageName, info.processName)))) {
+                    return ActivityManager.START_CANCELED;
+                }
+                // startActivityIntentSender authenticated this result activity before
+                // clearing Binder identity. Creator authority still controls the target;
+                // window visibility follows the live recipient that requested its UI.
+                boolean delegatedResult = internalCreator && source != null && source.app != null;
+                sourceWindowMode = publishHistory && source != null && source.batchOwner == stack.owner
+                        ? source.inheritedWindowMode : sourceWindowMode(delegatedResult ? source.app.thread : caller,
+                        delegatedResult ? source.info.packageName : callingPackage, source,
+                        delegatedResult ? source.app.pid : callingPid,
+                        resultToToken == null, info.packageName,
+                        componentProcess(info.packageName, info.processName));
+                int taskId = findLaunchTaskId(info, launch, source, launchTaskId);
+                ActivityRecord top = topOf(taskId);
+                boolean clearTask = (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+                        && (launchFlags & Intent.FLAG_ACTIVITY_CLEAR_TASK) != 0;
+                if (clearTask) {
                     for (int i = mActivities.size() - 1; i >= 0; i--) {
                         ActivityRecord activity = mActivities.get(i);
                         if (activity.taskId == taskId && !activity.finishing) clearTop.add(activity);
-                        if (activity == below) break;
                     }
+                    top = null;
                 }
-                ActivityRecord resultRecord = requestCode >= 0
-                        && (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) == 0 ? source : null;
-                r = new ActivityRecord(info, launch, taskId, callingPid, callingPackage,
-                        resultRecord, resultWho, requestCode, targetCode);
-                mAm.uriGrants().publish(r.token, preparedGrants);
-                r.callerState.add(r.initialCallerInfoAccessToken, callerSnapshot);
-                r.sourceLifetime = sourceLifetime;
-                r.accountCompletion = mAccountCompletion.get();
-                r.inheritedWindowMode = sourceWindowMode;
-                r.translucent = translucent;
-                r.batchOwner = publishHistory ? stack.owner : null;
-                r.deferredHistory = publishHistory;
-                r.historyEntry = publishHistory;
-                // A start in a task moved to the back brings it to the front.
-                mHiddenTasks.remove(taskId);
-                // The activity in front in its task is paused first; other tasks' stay
-                // resumed (multi-resume: each visible task's top activity is resumed).
-                ActivityRecord front = publishHistory ? null : front(r);
-                mActivities.add(r);
-                // Replacing the activities of an explicit AppTask must not
-                // transfer its retained owner/capability to the new target.
-                recordAppTaskLocked(r, clearTask && !inAppTask);
-                updateIdle();
-                focusTaskLocked(taskId);
-                // Its orientation may turn the task's display (windows3 track).
-                if (!publishHistory && updateRotationLocked(taskId)) {
-                    for (ActivityRecord a : mActivities) {
-                        if (a != r && a.taskId == taskId && !a.finishing && a.app != null) {
-                            reconfigure.add(a);
+                boolean documentIntoExisting = (launchFlags & Intent.FLAG_ACTIVITY_NEW_DOCUMENT) != 0
+                        && (launchFlags & Intent.FLAG_ACTIVITY_MULTIPLE_TASK) == 0;
+                boolean singleTop = mAccountCompletion.get() == null
+                        && (info.launchMode == ActivityInfo.LAUNCH_SINGLE_TOP
+                        || info.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
+                        || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
+                        || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE_PER_TASK
+                        || documentIntoExisting
+                        || (launchFlags & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0);
+                boolean clearToInstance = (launchFlags & Intent.FLAG_ACTIVITY_CLEAR_TOP) != 0
+                        || documentIntoExisting
+                        || mAccountCompletion.get() == null && (info.launchMode == ActivityInfo.LAUNCH_SINGLE_TASK
+                                || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
+                                || info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE_PER_TASK);
+                ActivityRecord below = !clearTask && clearToInstance
+                        ? belowInTask(taskId, launch.getComponent()) : null;
+                ActivityRecord reordered = mAccountCompletion.get() == null && (!inAppTask
+                        || (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0) && !clearTask && !clearToInstance
+                        && (launchFlags & Intent.FLAG_ACTIVITY_REORDER_TO_FRONT) != 0
+                        ? belowInTask(taskId, launch.getComponent()) : null;
+                ActivityRecord taskRoot = rootOf(taskId);
+                if (inAppTask && top != null && !clearTask && !clearToInstance
+                        && (launchFlags & Intent.FLAG_ACTIVITY_REORDER_TO_FRONT) == 0
+                        && (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+                        && requiredTask.baseComponent.equals(launch.getComponent())) {
+                    // ActivityStarter.complyActivityFlags uses the explicit task's
+                    // original component here, not Intent.filterEquals or its current
+                    // bottom activity. Clear/document/reorder flags take precedence.
+                    reusedTaskTop = top;
+                } else if (top != null && activityCodeCurrent(top) && top.component().equals(launch.getComponent())
+                        && singleTop) {
+                    startGrantsKept = keepStartGrantsLocked(top, startGrants);
+                    deliverTo = top;
+                } else if (below != null && singleTop) {
+                    // Task.performClearTop retains a singleTop/singleTask/document
+                    // destination, including one whose client has not been created.
+                    startGrantsKept = keepStartGrantsLocked(below, startGrants);
+                    deliverTo = below;
+                    for (int i = mActivities.size() - 1; i >= 0; i--) {
+                        ActivityRecord a = mActivities.get(i);
+                        if (a == below) break;
+                        if (a.taskId == taskId && !a.finishing && a.state != State.DESTROYED) {
+                            clearTop.add(a);
                         }
                     }
-                }
-                if (!publishHistory) {
-                    ProcessRecord app = legacyBootstrap ? originalProcess
-                            : processFor(info.packageName, componentProcess(info.packageName, info.processName));
-                    if (legacyBootstrap) {
-                        assignPackage(app, info.packageName, componentProcess(info.packageName, info.processName));
-                        bind = app;
+                } else if (reordered != null) {
+                    startGrantsKept = keepStartGrantsLocked(reordered, startGrants);
+                    mActivities.remove(reordered);
+                    mActivities.add(reordered);
+                    deliverTo = reordered;
+                } else if (!inAppTask && mAccountCompletion.get() == null
+                        && top != null && !clearTask && !clearToInstance
+                        && (launchFlags & Intent.FLAG_ACTIVITY_REORDER_TO_FRONT) == 0
+                        && (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+                        && launchTaskId < 0 && taskRoot != null
+                        && taskRoot.intent.filterEquals(launch)) {
+                    // ActivityStarter.complyActivityFlags: a matching NEW_TASK root
+                    // brings its existing task forward; it does not duplicate the root.
+                    reusedTaskTop = top;
+                    if ((launchFlags & Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED) != 0) {
+                        resetTaskRoot = taskRoot;
+                        collectTaskLaunchFinishesLocked(taskRoot,
+                                (info.flags & ActivityInfo.FLAG_CLEAR_TASK_ON_LAUNCH) != 0, clearTop);
                     }
-                    if (app != null) {
-                        attach(r, app);
-                    } else {
-                        needProcess = true;
-                        for (PendingProcess pending : mStarting.values()) {
-                            if (pendingCurrent(pending) && pending.packageName.equals(info.packageName)
-                                    && pending.processName.equals(componentProcess(info.packageName, info.processName))) {
-                                r.launchGeneration = pending.exitGeneration; break;
+                } else {
+                    if (below != null) {
+                        // Standard-mode CLEAR_TOP recreates the matching instance as
+                        // well as removing the records above it.
+                        for (int i = mActivities.size() - 1; i >= 0; i--) {
+                            ActivityRecord activity = mActivities.get(i);
+                            if (activity.taskId == taskId && !activity.finishing) clearTop.add(activity);
+                            if (activity == below) break;
+                        }
+                    }
+                    ActivityRecord resultRecord = requestCode >= 0
+                            && (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) == 0 ? source : null;
+                    r = new ActivityRecord(info, launch, taskId, callingPid, callingPackage,
+                            resultRecord, resultWho, requestCode, targetCode);
+                    startGrantsKept = keepStartGrantsLocked(r, startGrants);
+                    r.callerState.add(r.initialCallerInfoAccessToken, callerSnapshot);
+                    r.sourceLifetime = sourceLifetime;
+                    r.accountCompletion = mAccountCompletion.get();
+                    r.inheritedWindowMode = sourceWindowMode;
+                    r.translucent = translucent;
+                    r.batchOwner = publishHistory ? stack.owner : null;
+                    r.deferredHistory = publishHistory;
+                    r.historyEntry = publishHistory;
+                    // A start in a task moved to the back brings it to the front.
+                    mHiddenTasks.remove(taskId);
+                    // The activity in front in its task is paused first; other tasks' stay
+                    // resumed (multi-resume: each visible task's top activity is resumed).
+                    ActivityRecord front = publishHistory ? null : front(r);
+                    mActivities.add(r);
+                    // Replacing the activities of an explicit AppTask must not
+                    // transfer its retained owner/capability to the new target.
+                    recordAppTaskLocked(r, clearTask && !inAppTask);
+                    updateIdle();
+                    focusTaskLocked(taskId);
+                    // Its orientation may turn the task's display (windows3 track).
+                    if (!publishHistory && updateRotationLocked(taskId)) {
+                        for (ActivityRecord a : mActivities) {
+                            if (a != r && a.taskId == taskId && !a.finishing && a.app != null) {
+                                reconfigure.add(a);
                             }
                         }
                     }
-                    if (front != null) {
-                        r.waitingFor = front;
-                        // Clearing the task already schedules this
-                        // activity's finishing pause through finishTogether.
-                        if (front.state != State.PAUSING && !clearTop.contains(front)) {
-                            pause = front;
+                    if (!publishHistory) {
+                        ProcessRecord app = legacyBootstrap ? originalProcess
+                                : processFor(info.packageName, componentProcess(info.packageName, info.processName));
+                        if (legacyBootstrap) {
+                            assignPackage(app, info.packageName, componentProcess(info.packageName, info.processName));
+                            bind = app;
                         }
-                    } else {
-                        launchNow = r.waitingFor == null && app != null && app.ready;
+                        if (app != null) {
+                            attach(r, app);
+                        } else {
+                            needProcess = true;
+                            for (PendingProcess pending : mStarting.values()) {
+                                if (pendingCurrent(pending) && pending.packageName.equals(info.packageName)
+                                        && pending.processName.equals(componentProcess(info.packageName, info.processName))) {
+                                    r.launchGeneration = pending.exitGeneration; break;
+                                }
+                            }
+                        }
+                        if (front != null) {
+                            r.waitingFor = front;
+                            // Clearing the task already schedules this
+                            // activity's finishing pause through finishTogether.
+                            if (front.state != State.PAUSING && !clearTop.contains(front)) {
+                                pause = front;
+                            }
+                        } else {
+                            launchNow = r.waitingFor == null && app != null && app.ready;
+                        }
                     }
                 }
+                if (publishHistory && (deliverTo != null || reusedTaskTop != null)) {
+                    mHiddenTasks.remove(taskId);
+                    focusTaskLocked(taskId);
+                }
+                // A new task cannot return a result to its launching Activity. Reusing
+                // an existing instance also completes this launch's result with cancellation.
+                // Capture the admitted recipient process before invoking any lifecycle work.
+                cancelResult = source != null && requestCode >= 0
+                        && ((launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+                                || deliverTo != null || reusedTaskTop != null);
+                if (cancelResult) resultProcess = source.app;
             }
-            if (publishHistory && (deliverTo != null || reusedTaskTop != null)) {
-                mHiddenTasks.remove(taskId);
-                focusTaskLocked(taskId);
-            }
-            // A new task cannot return a result to its launching Activity. Reusing
-            // an existing instance also completes this launch's result with cancellation.
-            // Capture the admitted recipient process before invoking any lifecycle work.
-            cancelResult = source != null && requestCode >= 0
-                    && ((launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
-                            || deliverTo != null || reusedTaskTop != null);
-            if (cancelResult) resultProcess = source.app;
+        } finally {
+            if (!startGrantsKept) revokeActivityResultGrants(startGrants.published());
         }
         if (cancelResult) {
             deliverResult(source, new ResultInfo(resultWho, requestCode,
@@ -6396,6 +6430,45 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
             }
         }
         return new PublishedGrants(owner, false);
+    }
+
+    /**
+     * Called without this monitor: publishes a prepared batch under a staging owner, which a
+     * commit moves to the receiving record ({@link UriGrants#transferOwner}) and a refusal
+     * revokes. A refused publication (a retired participant) throws SecurityException.
+     */
+    private PublishedGrants publishUriGrants(List<UriGrants.Grant> grants, String name) {
+        if (grants == null || grants.isEmpty()) return PublishedGrants.NONE;
+        IBinder owner = new Binder(name);
+        mAm.uriGrants().publish(owner, grants);
+        return new PublishedGrants(owner, false);
+    }
+
+    /** A start's published intent grants, or the refusal to rethrow where they are delivered. */
+    private record StartGrants(PublishedGrants published, SecurityException refusal) {}
+
+    /** Called without this monitor. */
+    private StartGrants publishStartGrants(List<UriGrants.Grant> grants) {
+        try {
+            return new StartGrants(publishUriGrants(grants, "Activity start URI grants"), null);
+        } catch (SecurityException refusal) {
+            return new StartGrants(PublishedGrants.REFUSED, refusal);
+        }
+    }
+
+    /**
+     * Guarded by this: the record receiving the start's intent becomes the owner of its grants
+     * (the grant table's monitor only, after this one). A refused publication fails the start
+     * here, where it is delivered, as when it was published here.
+     */
+    private boolean keepStartGrantsLocked(ActivityRecord receiver, StartGrants grants) {
+        if (grants.refusal() != null) {
+            throw new SecurityException(grants.refusal().getMessage(), grants.refusal());
+        }
+        if (grants.published().owner() != null) {
+            mAm.uriGrants().transferOwner(grants.published().owner(), receiver.token);
+        }
+        return true;
     }
 
     /** Guarded by this; never takes mPm (package currency is read without it). */

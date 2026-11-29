@@ -356,7 +356,7 @@ public final class SafDocumentsContractTest {
         final CountDownLatch opened=new CountDownLatch(1),finish=new CountDownLatch(1);
         String[] selected;Throwable failure;Object request;int ownerPid;
         boolean available=true,holdAfterRetirement;
-        volatile BooleanSupplier active;
+        volatile BooleanSupplier active;volatile Thread worker;
         interface Locality { boolean check(String windowsPath) throws IOException; }
         Locality locality = path -> { throw new AssertionError("Unexpected locality query: " + path); };
         final List<String> localityPaths = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -366,7 +366,7 @@ public final class SafDocumentsContractTest {
             // file creation, result publication and grants remain unmodified.
             if(m.getName().equals("isLocal")){localityPaths.add((String)a[0]);return locality.check((String)a[0]);}
             if(!m.getName().equals("pick"))throw new AssertionError(m);
-            request=a[0];ownerPid=(int)a[1];active=(BooleanSupplier)a[2];opened.countDown();long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(8);
+            request=a[0];ownerPid=(int)a[1];active=(BooleanSupplier)a[2];worker=Thread.currentThread();opened.countDown();long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(8);
             while(!finish.await(10,TimeUnit.MILLISECONDS)){
                 if(!holdAfterRetirement&&!active.getAsBoolean())return null;
                 if(System.nanoTime()>until)throw new AssertionError("Fixture dialog timed out");
@@ -767,6 +767,35 @@ public final class SafDocumentsContractTest {
         check(get(origin,"state")==state("RESUMED"),"Origin resumes after result");int resultAt=-1,resumeAt=-1;
         for(int i=0;i<h.thread.events.size();i++){if(h.thread.events.get(i)instanceof ActivityResultItem)resultAt=i;if(h.thread.events.get(i)instanceof ResumeActivityItem)resumeAt=i;}
         check(resultAt>=0&&resumeAt>resultAt,"Result precedes onResume");h.retire((IBinder)get(origin,"token"));check(!h.grants.canAccess(h.client,document(a),READ,0),"Untaken grants retire with activity owner");h.grants.flush();
+    }
+    /**
+     * The selection's URI grants are prepared and published before the activity monitor (lock
+     * order: mPm, then the monitor). A thread holding mPm when the selection returns takes the
+     * monitor once the worker waits for mPm in the grant table: a publish under the monitor
+     * deadlocks.
+     */
+    static void selectionLockOrder(File dir)throws Exception{
+        Harness h=new Harness(new File(dir,"lock-order.xml"));Object origin=h.activity("Origin","RESUMED");
+        File a=new File(dir,"lock-order.txt");Files.writeString(a.toPath(),"lock order");
+        Dialog dialog=new Dialog();dialog.install(h);
+        check(h.start(open(),origin)==ActivityManager.START_SUCCESS&&dialog.opened.await(3,TimeUnit.SECONDS),"Lock-order request opened");
+        Thread worker=dialog.worker;dialog.selected=new String[]{a.getPath()};boolean[] tookMonitor=new boolean[1];
+        Thread holder=new Thread(()->{synchronized(h.pm){
+            dialog.finish.countDown();long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(worker.isAlive()&&!blockedInUriGrants(worker)&&System.nanoTime()<until)Thread.yield();
+            synchronized(h.atm){tookMonitor[0]=true;}
+        }},"fixture-mpm-holder");
+        holder.setDaemon(true);holder.start();holder.join(15_000);
+        check(!holder.isAlive()&&tookMonitor[0],"The document picker published its URI grants under the activity monitor (deadlock)");
+        h.settled();List<ResultInfo> results=h.thread.results();
+        check(results.size()==1&&results.get(0).mResultCode==Activity.RESULT_OK&&h.grants.canAccess(h.client,document(a),READ,0),
+                "The selection publishes its grant after the lock-order contention");
+        h.retire((IBinder)get(origin,"token"));check(!h.grants.canAccess(h.client,document(a),READ,0),"Selection grants retire with the receiving activity");h.grants.flush();
+    }
+    private static boolean blockedInUriGrants(Thread thread){
+        if(thread.getState()!=Thread.State.BLOCKED)return false;
+        for(StackTraceElement frame:thread.getStackTrace())if(frame.getClassName().equals("com.gesher.server.UriGrants"))return true;
+        return false;
     }
     static void failures(File dir)throws Exception{
         for(String scenario:List.of("cancel","backend","missing","mime","create","retire","process","superseded","disabled-process","package","grant")){
@@ -1595,7 +1624,7 @@ public final class SafDocumentsContractTest {
         fixtureMimeMap();
         nativeFiles=descriptors;field(Class.forName("com.gesher.app.locale.SystemLocale"),"sIs24Hour").set(null,Boolean.TRUE);
         File dir=Files.createTempDirectory("gesher-saf-production-").toFile().getCanonicalFile();
-        try{provider(dir);childNotifications(dir);externalChildNotifications(dir);unclosedCursorRelease(dir);persistence(dir);deletionLifecycle(dir);selection(dir);selectionCounts(dir);
+        try{provider(dir);childNotifications(dir);externalChildNotifications(dir);unclosedCursorRelease(dir);persistence(dir);deletionLifecycle(dir);selection(dir);selectionLockOrder(dir);selectionCounts(dir);
             localOnly(dir);failures(dir);actions(dir);pickImagesAndChooser(dir);lifecycle(dir);idleOwnership(dir);combinedNativeUi(dir);appTaskNativeUi(dir);
             if(nativeFiles){
                 check(nativeIncoming.get()>nativeOtherIncoming.get()&&nativeOtherIncoming.get()>0,

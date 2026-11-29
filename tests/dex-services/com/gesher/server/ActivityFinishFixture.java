@@ -117,6 +117,10 @@ public final class ActivityFinishFixture {
     }
     private static ApkPackage code(String packageName, String sharedUserId, int uid, String authority)
             throws Exception {
+        return code(packageName, sharedUserId, uid, authority, false);
+    }
+    private static ApkPackage code(String packageName, String sharedUserId, int uid, String authority,
+            boolean exported) throws Exception {
         PackageImpl parsed = (PackageImpl) PackageImpl.forTesting(packageName, "/fixture/finish/base.apk");
         parsed.setEnabled(true); parsed.setTargetSdkVersion(36);
         if (sharedUserId != null) parsed.setSharedUserId(sharedUserId);
@@ -129,6 +133,7 @@ public final class ActivityFinishFixture {
                 "Parent", "Pending", "Receiver", "Resuming", "Root", "RootWithResult", "Sibling", "Top")) {
             ParsedActivityImpl activity = new ParsedActivityImpl();
             activity.setPackageName(packageName); activity.setName(packageName + "." + name); activity.setEnabled(true);
+            activity.setExported(exported);
             parsed.addActivity(activity);
         }
         if (authority != null) {
@@ -521,6 +526,82 @@ public final class ActivityFinishFixture {
         } finally { Binder.restoreCallingIdentity(old); }
         check(!grants.canAccess(recipient, data, read, 0), "Result grants outlived the receiving record");
         System.out.println("Activity finish URI grants and concurrent starts passed: " + rounds + " rounds");
+    }
+
+    /**
+     * A start's intent URI grants are published before the activity monitor (lock order: mPm,
+     * then the monitor). Once the start passes its pre-publication point, a thread holding mPm
+     * takes the monitor while the starter waits for mPm: a publish under the monitor deadlocks.
+     */
+    private static void startGrantLockOrder() throws Exception {
+        String authority = OWNER + ".files";
+        Uri data = Uri.parse("content://" + authority + "/started");
+        int read = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        String recipientName = "fixture.finish.recipient";
+        ApkPackage recipient = code(recipientName, null, UID + 1, null, true);
+        Harness h = new Harness(code(OWNER, null, UID, authority), recipient);
+        var uriGrants = h.atmType.getDeclaredMethod("uriGrants");
+        uriGrants.setAccessible(true);
+        UriGrants grants = (UriGrants) uriGrants.invoke(h.atm);
+        h.record("Parent", 80, "anchor", "STOPPED");
+        ActivityTaskManagerService atm = (ActivityTaskManagerService) h.atm;
+        java.util.concurrent.CountDownLatch passed = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch holding = new java.util.concurrent.CountDownLatch(1);
+        field(h.atmType, "mBeforeActivityPublication").set(h.atm, (Runnable) () -> {
+            passed.countDown();
+            try {
+                check(holding.await(5, java.util.concurrent.TimeUnit.SECONDS), "The mPm holder did not start");
+            } catch (InterruptedException e) { throw new AssertionError(e); }
+        });
+        int[] result = {Integer.MIN_VALUE};
+        Throwable[] failure = new Throwable[1];
+        Intent launch = new Intent().setClassName(recipientName, recipientName + ".Receiver").setData(data)
+                .addFlags(read | Intent.FLAG_ACTIVITY_NEW_TASK);
+        Thread starter = new Thread(() -> {
+            try {
+                h.asApp(() -> result[0] = atm.startActivity(h.thread, OWNER, null, launch, null, null,
+                        null, -1, 0, null, null));
+            } catch (Throwable t) { failure[0] = t; }
+        }, "fixture-granting-start");
+        boolean[] tookMonitor = new boolean[1];
+        Thread holder = new Thread(() -> {
+            try { passed.await(); } catch (InterruptedException e) { return; }
+            synchronized (h.pm) {
+                holding.countDown();
+                long until = System.nanoTime() + 5_000_000_000L;
+                while (starter.isAlive() && starter.getState() != Thread.State.BLOCKED
+                        && System.nanoTime() < until) Thread.yield();
+                synchronized (h.atm) { tookMonitor[0] = true; }
+            }
+        }, "fixture-mpm-holder");
+        holder.setDaemon(true);
+        starter.setDaemon(true);
+        holder.start();
+        starter.start();
+        holder.join(15_000);
+        starter.join(15_000);
+        field(h.atmType, "mBeforeActivityPublication").set(h.atm, null);
+        if (holder.isAlive() || starter.isAlive()) {
+            throw new AssertionError("A start published its URI grants under the activity monitor (deadlock)");
+        }
+        if (failure[0] != null) throw new AssertionError("The granting start failed", failure[0]);
+        check(tookMonitor[0] && result[0] == ActivityManager.START_SUCCESS,
+                "The granting start did not succeed: " + result[0]);
+        Object started = null;
+        for (Object record : h.records) {
+            if (((ActivityInfo) get(record, "info")).packageName.equals(recipientName)) started = record;
+        }
+        check(started != null && grants.canAccess(recipient, data, read, 0)
+                        && ((java.util.Map<?, ?>) get(grants, "mOwned")).containsKey(token(started))
+                        && ((java.util.Map<?, ?>) get(grants, "mOwned")).size() == 1,
+                "The started record does not own its intent's URI grant");
+        long old = Binder.clearCallingIdentity();
+        try {
+            check(h.controller.finishActivity(token(started), Activity.RESULT_CANCELED, null, 0),
+                    "Could not remove the started record");
+        } finally { Binder.restoreCallingIdentity(old); }
+        check(!grants.canAccess(recipient, data, read, 0), "Start grants outlived the started record");
+        System.out.println("Activity start URI grants published before the activity monitor passed");
     }
 
     @SuppressWarnings("unchecked")
@@ -1549,6 +1630,7 @@ public final class ActivityFinishFixture {
         if (group.equals("all") || group.equals("uri")) {
             activityResultUriGrants();
             resultGrantLockOrder();
+            startGrantLockOrder();
         }
         if (group.equals("all") || group.equals("resume")) resumeResultRecovery();
         if (group.equals("all") || group.equals("affinity")) affinity();
