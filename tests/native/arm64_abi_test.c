@@ -321,6 +321,41 @@ static uint32_t lse_ldapr_w(uint32_t* p) {
   return v;
 }
 
+// LDADD W with Rs == Rt (Appdome's `ldadd w0, w0, [x1]`): the old value
+// replaces the operand.
+static uint32_t lse_ldadd_w_same(uint32_t* p, uint32_t v) {
+  __asm__ volatile(".arch_extension lse\nldadd %w[v], %w[v], [%[p]]" : [v] "+r"(v) : [p] "r"(p) : "memory");
+  return v;
+}
+// A W-sized result clears bits 63:32 of Xt: Xt holds all ones before.
+static uint64_t lse_ldsmax_w_x(uint32_t* p, uint32_t v) {
+  uint64_t old = ~0ull;
+  __asm__ volatile(".arch_extension lse\nldsmax %w[v], %w[old], [%[p]]"
+                   : [old] "+r"(old) : [v] "r"(v), [p] "r"(p) : "memory");
+  return old;
+}
+static uint64_t lse_cas_x(uint64_t* p, uint64_t expected, uint64_t value) {
+  __asm__ volatile(".arch_extension lse\ncas %[e], %[v], [%[p]]"
+                   : [e] "+r"(expected) : [v] "r"(value), [p] "r"(p) : "memory");
+  return expected;
+}
+// CASP W: {w4, w5} expected (the words read come back), {w6, w7} new.
+static void lse_casp_w(uint32_t* p, uint32_t* e0, uint32_t* e1, uint32_t v0, uint32_t v1) {
+  register uint64_t x4 __asm__("x4") = *e0;
+  register uint64_t x5 __asm__("x5") = *e1;
+  register uint64_t x6 __asm__("x6") = v0;
+  register uint64_t x7 __asm__("x7") = v1;
+  __asm__ volatile(".arch_extension lse\ncasp w4, w5, w6, w7, [%[p]]"
+                   : "+r"(x4), "+r"(x5) : "r"(x6), "r"(x7), [p] "r"(p) : "memory");
+  *e0 = (uint32_t)x4;
+  *e1 = (uint32_t)x5;
+}
+static uint64_t lse_ldaprb_x(uint8_t* p) {
+  uint64_t v = ~0ull;
+  __asm__ volatile(".arch_extension rcpc\nldaprb %w[v], [%[p]]" : [v] "+r"(v) : [p] "r"(p) : "memory");
+  return v;
+}
+
 static uint32_t g_lse_counter;
 static void* lse_adder(void* arg) {
   for (int i = 0; i < 50000; ++i) {
@@ -374,6 +409,25 @@ static void test_lse_atomics(void) {
         casp_ok && e0 == 30 && e1 == 40 && pair[0] == 30 && pair[1] == 40);
   w = 77;
   check("LDAPR W loads", lse_ldapr_w(&w) == 77);
+  w = 10;
+  check("LDADD W with Rs == Rt returns the old value", lse_ldadd_w_same(&w, 5) == 10 && w == 15);
+  w = (uint32_t)-7;
+  check("LDSMAX W compares as signed and clears Xt's upper half",
+        lse_ldsmax_w_x(&w, (uint32_t)-3) == (uint32_t)-7 && w == (uint32_t)-3);
+  xv = 0x8000000000000001ull;
+  check("CAS X replaces a matching value",
+        lse_cas_x(&xv, 0x8000000000000001ull, 2) == 0x8000000000000001ull && xv == 2);
+  _Alignas(8) uint32_t wpair[2] = {1, 2};
+  uint32_t we0 = 1, we1 = 2;
+  lse_casp_w(wpair, &we0, &we1, 3, 4);
+  int caspw_ok = we0 == 1 && we1 == 2 && wpair[0] == 3 && wpair[1] == 4;
+  we0 = 4;
+  we1 = 3;
+  lse_casp_w(wpair, &we0, &we1, 5, 6);
+  check("CASP W pair: first register at the lower address",
+        caspw_ok && we0 == 3 && we1 == 4 && wpair[0] == 3 && wpair[1] == 4);
+  b = 0xab;
+  check("LDAPRB zero-extends into Xt", lse_ldaprb_x(&b) == 0xab);
 
   pthread_t t[4];
   g_lse_counter = 0;
