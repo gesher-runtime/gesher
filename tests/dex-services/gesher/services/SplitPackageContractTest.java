@@ -439,8 +439,9 @@ public final class SplitPackageContractTest {
         Method explicitInstall = installerType.getDeclaredMethod("install", String.class, boolean.class);
         explicitInstall.setAccessible(true);
 
-        // A launch of the recorded source (path, size and time only) over code whose digest
-        // cannot be read keeps the existing digest: nothing is re-baselined, nothing is blessed.
+        // The same archive again over code that cannot be read now. This archive has splits,
+        // so recordedSource() does not apply and the bytes are compared in full; the code is
+        // unverified, so the existing digest stays and nothing is marked read-only.
         String[] stale = {installedCode.getName(), zeros};
         digests.put(PACKAGE, stale);
         require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
@@ -455,8 +456,8 @@ public final class SplitPackageContractTest {
         require(digests.get(PACKAGE) == stale, "An unreadable launch replaced or dropped the recorded digest");
         require(new File(info.sourceDir).canWrite(), "An unverified launch marked the code read-only");
 
-        // The same launch with readable code that no longer matches does not fail: the
-        // byte comparison of the full archive makes the installed code the baseline again.
+        // With readable code that no longer matches, the full byte comparison of the archive
+        // (splits included) makes the installed code the baseline again.
         launched = (String[]) install.invoke(installer, archive.getPath());
         require("unchanged".equals(launched[1]), "A launch over corrupted code did not fall through to the byte comparison");
         require(digests.get(PACKAGE) != stale && !digests.get(PACKAGE)[1].equals(zeros),
@@ -500,6 +501,44 @@ public final class SplitPackageContractTest {
         result = (String[]) explicitInstall.invoke(installer, archive.getPath(), true);
         require("unchanged".equals(result[1]), "The full archive did not recover the package");
         require(!digests.get(PACKAGE)[1].equals(zeros), "Recovery kept the stale digest");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // The recorded-source launch (only path, size and time matched) goes through the
+        // seven-argument unchanged() with bytesCompared=false: it keeps and verifies the
+        // existing digest instead of re-baselining. recordedSource() itself applies only to a
+        // package installed without splits, which this fixture is not, so unchanged() is
+        // called directly, as install() does for that launch.
+        Class<?> sourceType = Class.forName("com.gesher.server.PackageInstallSource");
+        Object entry = ((Map<?, ?>) field(installerType, "mEntries").get(installer)).get(PACKAGE);
+        Method launch = installerType.getDeclaredMethod("unchanged", String.class, String.class,
+                ApkPackage.class, entry.getClass(), sourceType, java.util.Collection.class, Runnable.class);
+        launch.setAccessible(true);
+        ApkPackage parsed = (ApkPackage) method(ApkPackage.class, "parseCodeDirectory", String.class)
+                .invoke(null, installedCode.getPath());
+        String[] pinned = {installedCode.getName(), zeros};
+        digests.put(PACKAGE, pinned);
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        failure.set(null, new java.io.IOException("sharing violation"));
+        try {
+            String[] answer = (String[]) launch.invoke(installer, archive.getPath(), PACKAGE, parsed, entry, null, null, null);
+            require("unchanged".equals(answer[1]), "A recorded-source launch over unreadable code did not continue");
+        } finally {
+            failure.set(null, null);
+        }
+        require(digests.get(PACKAGE) == pinned, "An unreadable recorded-source launch changed the digest");
+        require(new File(info.sourceDir).canWrite(), "An unverified recorded-source launch marked the code read-only");
+        try {
+            launch.invoke(installer, archive.getPath(), PACKAGE, parsed, entry, null, null, null);
+            throw new AssertionError("A recorded-source launch accepted code that differs from its digest");
+        } catch (InvocationTargetException corrupted) {
+            require(corrupted.getCause() instanceof SecurityException
+                    && String.valueOf(corrupted.getCause().getMessage()).contains("INSTALLED_CODE_CORRUPT"),
+                    "The recorded-source launch failed for the wrong reason: " + corrupted.getCause());
+        }
+        require(digests.get(PACKAGE) == pinned, "A recorded-source launch re-baselined without comparing bytes");
+        require(new File(info.sourceDir).canWrite(), "Corrupted code was marked read-only by a launch");
+        result = (String[]) explicitInstall.invoke(installer, archive.getPath(), true);
+        require("unchanged".equals(result[1]), "The explicit reinstall did not recover the package");
         requireReadOnlyCode(metadata(reloaded.get(0)));
     }
 
