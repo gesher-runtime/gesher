@@ -174,10 +174,20 @@ extern "C" void gesher_art_layer_move_obsolete_method(void* code_cache, void* ol
 // DexFile_setTrusted (dalvik_system_DexFile.cc) is the native of
 // DexFile.setTrusted(Object): called through it, with ART's JNIEnv.
 extern "C" void gesher_art_layer_dex_file_set_trusted(JNIEnv* env, jclass, jobject cookie) {
+  // A failure to find the native's Java method is ours, not the caller's: it
+  // leaves no exception (the native's own, such as its SecurityException on a
+  // runtime that is not debuggable, stays pending as on a device).
   jclass dex_file = env->FindClass("dalvik/system/DexFile");
-  if (dex_file == nullptr) return;
+  if (dex_file == nullptr) {
+    env->ExceptionClear();
+    return;
+  }
   jmethodID set_trusted = env->GetStaticMethodID(dex_file, "setTrusted", "(Ljava/lang/Object;)V");
-  if (set_trusted != nullptr) env->CallStaticVoidMethod(dex_file, set_trusted, cookie);
+  if (set_trusted == nullptr) {
+    env->ExceptionClear();
+  } else {
+    env->CallStaticVoidMethod(dex_file, set_trusted, cookie);
+  }
   env->DeleteLocalRef(dex_file);
 }
 
