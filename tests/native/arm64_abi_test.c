@@ -302,7 +302,7 @@ static long elapsed_ms(const struct timespec* since) {
 struct cond_case {
   pthread_mutex_t mutex;
   pthread_cond_t cond;
-  atomic_int locked, done;
+  atomic_int locked, done, finished;
 };
 static void* own_lock_cond_waiter(void* arg) {
   struct cond_case* k = arg;
@@ -311,7 +311,8 @@ static void* own_lock_cond_waiter(void* arg) {
   while (!atomic_load(&k->done)) pthread_cond_wait(&k->cond, &k->mutex);
   int relocked = (atomic_load(mutex_state(&k->mutex)) & 3) != 0;
   own_unlock(&k->mutex);
-  return (void*)(intptr_t)relocked;
+  atomic_store(&k->finished, relocked ? 1 : 2);
+  return NULL;
 }
 static void* timed_pthread_lock(void* arg) {
   pthread_mutex_t* m = arg;
@@ -351,7 +352,7 @@ static void test_bionic_mutex_layout(void) {
   check("recursive mutex: bionic's counter and owner words",
         twice && words[0] == (1 << 14) && words[1] == 0);
 
-  static struct cond_case k = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0};
+  static struct cond_case k = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0};
   pthread_t waiter;
   pthread_create(&waiter, NULL, own_lock_cond_waiter, &k);
   while (!atomic_load(&k.locked)) usleep(1000);
@@ -360,9 +361,18 @@ static void test_bionic_mutex_layout(void) {
   atomic_store(&k.done, 1);
   pthread_cond_signal(&k.cond);
   if (got) own_unlock(&k.mutex);
-  void* relocked = NULL;
-  pthread_join(waiter, &relocked);
-  check("pthread_cond_wait takes that mutex back", relocked != NULL);
+  // pthread_cond_wait's relock has no timeout: a lost wake leaves the waiter
+  // blocked, so wait for it with one and fail rather than hang the checks.
+  struct timespec since;
+  clock_gettime(CLOCK_MONOTONIC, &since);
+  while (!atomic_load(&k.finished) && elapsed_ms(&since) < 5000) usleep(1000);
+  int finished = atomic_load(&k.finished);
+  if (finished) {
+    pthread_join(waiter, NULL);
+  } else {
+    pthread_detach(waiter);
+  }
+  check("pthread_cond_wait takes that mutex back", finished == 1);
 
   pthread_mutex_t shared = PTHREAD_MUTEX_INITIALIZER;
   pthread_t t;
