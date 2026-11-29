@@ -42,7 +42,8 @@ import sun.misc.Unsafe;
  */
 public final class AppLinksResolutionFixture {
     private static final String VERIFIED = "fixture.links.verified", UNVERIFIED = "fixture.links.unverified",
-            BROWSER = "fixture.links.browser", HOST = "links.example", OTHER_HOST = "other.example",
+            BROWSER = "fixture.links.browser", EAGER_BROWSER = "fixture.links.eager.browser",
+            HOST = "links.example", OTHER_HOST = "other.example",
             WINDOWS = BrowserPackageSupport.PACKAGE;
     private static int checks;
     private static Unsafe unsafe;
@@ -208,6 +209,17 @@ public final class AppLinksResolutionFixture {
         check(queried(pm, link(HOST), PackageManager.MATCH_DEFAULT_ONLY).equals(List.of(VERIFIED)),
                 "only the verified handler is offered");
         check(WINDOWS.equals(resolved(pm, link(OTHER_HOST))), "another host still opens in the browser");
+        // A browser APK cannot take unapproved links from the Windows default browser by
+        // declaring android:priority (AOSP caps unprivileged filter priority at 0).
+        ParsedIntentInfoImpl eagerFilter = web(false);
+        eagerFilter.getIntentFilter().setPriority(1);
+        installed.put(EAGER_BROWSER, apk(EAGER_BROWSER, 12104, (byte) 4, 1, eagerFilter));
+        check(WINDOWS.equals(resolved(pm, link(OTHER_HOST))), "a priority-1 browser APK outranked the Windows browser");
+        check(queried(pm, link(OTHER_HOST), PackageManager.MATCH_DEFAULT_ONLY).equals(List.of(WINDOWS)),
+                "a priority-1 browser APK was offered next to the Windows browser: "
+                        + queried(pm, link(OTHER_HOST), PackageManager.MATCH_DEFAULT_ONLY));
+        check(VERIFIED.equals(resolved(pm, link(HOST))), "a priority-1 browser APK took a verified link");
+        installed.remove(EAGER_BROWSER);
 
         DomainVerificationManager manager = manager(service(pm, binder));
         DomainVerificationInfo info = manager.getDomainVerificationInfo(VERIFIED);

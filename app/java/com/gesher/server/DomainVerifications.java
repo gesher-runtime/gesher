@@ -163,6 +163,8 @@ public final class DomainVerifications {
         final Set<String> attempted = new TreeSet<>(); // this round
         final Set<String> inFlight = new TreeSet<>();
         long roundNanos;
+        boolean roundFinished; // finishRound ran and no domain was taken since
+        final Map<String, Long> lastAttempt = new java.util.HashMap<>();
         int retries;
         Cancellable retry;
 
@@ -175,11 +177,22 @@ public final class DomainVerifications {
             return !states.isEmpty() || !selected.isEmpty() || !linkHandlingAllowed;
         }
 
+        /**
+         * The least recently attempted pending domain not yet tried this round, so that
+         * domains whose hosts never answer cannot starve the ones after them.
+         */
         String next() {
+            String best = null;
+            long bestAt = Long.MAX_VALUE;
             for (String domain : pending) {
-                if (!attempted.contains(domain) && !inFlight.contains(domain)) return domain;
+                if (attempted.contains(domain) || inFlight.contains(domain)) continue;
+                long at = lastAttempt.getOrDefault(domain, Long.MIN_VALUE);
+                if (best == null || at < bestAt) {
+                    best = domain;
+                    bestAt = at;
+                }
             }
-            return null;
+            return best;
         }
 
         void cancelRetry() {
@@ -204,6 +217,9 @@ public final class DomainVerifications {
     private final Map<String, Record> mRecords = new TreeMap<>(); // guarded by this
     private final ArrayDeque<String> mReady = new ArrayDeque<>(); // guarded by this
     private int mWorkers; // guarded by this
+    private long mAttemptClock; // guarded by this
+    // A package's time per round; the host contracts shorten it to exercise rotation.
+    long mPackageBudgetNanos = PACKAGE_BUDGET_NANOS;
     private boolean mLoaded; // guarded by this
     private boolean mStarted; // guarded by this
 
@@ -297,6 +313,12 @@ public final class DomainVerifications {
     private void ready(String packageName) {
         if (!mStarted || mScheduler == null) return;
         if (!mReady.contains(packageName)) mReady.addLast(packageName);
+        startWorkers();
+    }
+
+    // Under this monitor: start workers for queued packages, up to WORKERS.
+    private void startWorkers() {
+        if (!mStarted || mScheduler == null) return;
         while (mWorkers < WORKERS && mWorkers < mReady.size()) {
             mWorkers++;
             try {
@@ -310,19 +332,31 @@ public final class DomainVerifications {
     }
 
     private void work() {
-        while (true) {
-            String packageName;
-            synchronized (this) {
-                packageName = mReady.pollFirst();
-                if (packageName == null) {
-                    mWorkers--;
-                    return;
+        boolean counted = true;
+        try {
+            while (true) {
+                String packageName;
+                synchronized (this) {
+                    packageName = mReady.pollFirst();
+                    if (packageName == null) {
+                        mWorkers--;
+                        counted = false;
+                        return;
+                    }
+                }
+                try {
+                    step(packageName, true);
+                } catch (RuntimeException failure) {
+                    System.err.println("gesher app-links: verification of " + packageName + " failed: " + failure);
                 }
             }
-            try {
-                step(packageName, true);
-            } catch (RuntimeException failure) {
-                System.err.println("gesher app-links: verification of " + packageName + " failed: " + failure);
+        } finally {
+            // Even an Error leaves the worker count right, and queued packages still run.
+            if (counted) {
+                synchronized (this) {
+                    mWorkers--;
+                    startWorkers();
+                }
             }
         }
     }
@@ -442,15 +476,25 @@ public final class DomainVerifications {
                 return false;
             }
             record.inFlight.add(domain);
+            record.lastAttempt.put(domain, ++mAttemptClock);
+            record.roundFinished = false;
             signers = record.signers;
         }
         long started = System.nanoTime();
-        int state;
+        int state = STATE_UNREACHABLE;
+        boolean answered = false;
         try {
             state = mVerifier.verify(domain, packageName, signers);
+            answered = true;
         } catch (RuntimeException failure) {
             System.err.println("gesher app-links: " + domain + " for " + packageName + ": " + failure);
             state = STATE_UNREACHABLE;
+            answered = true;
+        } finally {
+            if (!answered) {
+                // An Error: release the domain so the package is not stuck in flight.
+                synchronized (this) { record.inFlight.remove(domain); }
+            }
         }
         if (!known(state)) state = STATE_UNREACHABLE;
         long spent = System.nanoTime() - started;
@@ -472,7 +516,7 @@ public final class DomainVerifications {
                 }
             }
             record.roundNanos += spent;
-            boolean more = record.next() != null && record.roundNanos < PACKAGE_BUDGET_NANOS;
+            boolean more = record.next() != null && record.roundNanos < mPackageBudgetNanos;
             if (!more && record.inFlight.isEmpty()) finishRound(record);
             persist();
             if (more && queued) ready(packageName);
@@ -482,13 +526,20 @@ public final class DomainVerifications {
 
     // Under this monitor: the round is over; what is still pending waits for a retry.
     private void finishRound(Record record) {
+        if (record.pending.isEmpty()) {
+            record.attempted.clear();
+            record.roundNanos = 0;
+            record.cancelRetry();
+            record.retries = 0;
+            record.roundFinished = true;
+            return;
+        }
+        // Concurrent workers may both see the round end: it ends, and schedules one retry, once.
+        if (record.roundFinished) return;
+        record.roundFinished = true;
         record.attempted.clear();
         record.roundNanos = 0;
         record.cancelRetry();
-        if (record.pending.isEmpty()) {
-            record.retries = 0;
-            return;
-        }
         if (!mStarted || mScheduler == null || record.retries >= RETRY_SECONDS.length) return;
         long generation = record.generation;
         String packageName = record.packageName;

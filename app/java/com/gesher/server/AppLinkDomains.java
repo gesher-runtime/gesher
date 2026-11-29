@@ -163,12 +163,15 @@ public final class AppLinkDomains {
      * Narrows the activities an implicit web intent resolves to. For a domain verification
      * intent (an http/https VIEW link started or resolved as a default action), only the
      * packages with the highest approval for the host remain; with none approved, the
-     * default browser does: the PC's own default browser ({@link BrowserPackageSupport}),
-     * unless a browser APK's filter has a higher priority, in which case every browser
-     * remains for the user to choose from (AOSP's default-browser rule). With no browser,
-     * every candidate remains. Other intents are unchanged. More than one remaining
-     * candidate is a choice for the user (ActivityTaskManagerService shows the chooser),
-     * never decided by iteration order.
+     * default browser does: the PC's own default browser ({@link BrowserPackageSupport}).
+     * An APK cannot outrank it by declaring a filter priority: as AOSP's
+     * ComponentResolver.adjustPriority does for unprivileged apps (and Gesher's
+     * ActivityOptionsResolver for every APK's VIEW filter), an APK's priority on a VIEW
+     * filter counts as at most 0. Gesher has no user setting for a default browser APK,
+     * so the Windows browser wins; only without it do the browser APKs remain. With no
+     * browser, every candidate remains. Other intents are unchanged. More than one
+     * remaining candidate is a choice for the user (ActivityTaskManagerService shows the
+     * chooser), never decided by iteration order.
      */
     static List<ResolveInfo> filter(Intent intent, long flags, List<ResolveInfo> candidates,
             DomainVerifications verifications) {
@@ -195,23 +198,37 @@ public final class AppLinkDomains {
         }
         if (!approved.isEmpty()) return approved;
         if (browsers.isEmpty()) return candidates;
-        // The default browser, if no other browser match has a higher priority.
+        // The default browser, if no other browser match has a higher effective priority.
         ResolveInfo preferred = null;
         int maxPriority = Integer.MIN_VALUE;
         for (ResolveInfo browser : browsers) {
-            maxPriority = Math.max(maxPriority, browser.priority);
+            int priority = effectivePriority(browser);
+            maxPriority = Math.max(maxPriority, priority);
             if (browser.activityInfo != null
                     && BrowserPackageSupport.isBrowserPackage(browser.activityInfo.packageName)
-                    && (preferred == null || preferred.priority < browser.priority)) {
+                    && (preferred == null || effectivePriority(preferred) < priority)) {
                 preferred = browser;
             }
         }
-        if (preferred != null && preferred.priority >= maxPriority) {
+        if (preferred != null && effectivePriority(preferred) >= maxPriority) {
             List<ResolveInfo> result = new ArrayList<>(1);
             result.add(preferred);
             return result;
         }
         return browsers;
+    }
+
+    /**
+     * A browser match's priority for an App Links (VIEW) resolution. The PC's own browser
+     * entry keeps its priority; an installed APK's VIEW filter counts as at most 0, the
+     * rule ActivityOptionsResolver applies (AOSP: ComponentResolver.adjustPriority caps
+     * unprivileged apps at 0), so declaring android:priority cannot capture links.
+     */
+    static int effectivePriority(ResolveInfo match) {
+        if (match.activityInfo != null && BrowserPackageSupport.isBrowserPackage(match.activityInfo.packageName)) {
+            return match.priority;
+        }
+        return Math.min(match.priority, 0);
     }
 
     /** Whether a start of {@code intent} is an App Links resolution (implicit, web, default). */

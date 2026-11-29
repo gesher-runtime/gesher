@@ -161,9 +161,30 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
             if (first == 0x20 && (b[1] & 0xff) == 0x01 && (b[2] & 0xff) == 0x0d && (b[3] & 0xff) == 0xb8) {
                 return false; // 2001:db8::/32 documentation
             }
+            // Transition prefixes that embed an IPv4 address reach that address: the
+            // embedded one must be public too.
+            boolean leadingZero = true;
+            for (int i = 0; i < 12; i++) leadingZero &= b[i] == 0;
+            if (leadingZero) return embedded(b, 12);                 // ::a.b.c.d (IPv4-compatible)
+            if (first == 0x00 && (b[1] & 0xff) == 0x64 && (b[2] & 0xff) == 0xff && (b[3] & 0xff) == 0x9b) {
+                if ((b[4] | b[5]) == 0 && (b[6] & 0xff) == 0x00 && (b[7] & 0xff) == 0x01) return false; // 64:ff9b:1::/48 local use
+                boolean wellKnown = true;
+                for (int i = 4; i < 12; i++) wellKnown &= b[i] == 0;
+                return wellKnown && embedded(b, 12);                 // 64:ff9b::/96 NAT64
+            }
+            if (first == 0x20 && (b[1] & 0xff) == 0x02) return embedded(b, 2); // 2002::/16 6to4
+            if (first == 0x20 && (b[1] & 0xff) == 0x01 && b[2] == 0 && b[3] == 0) return false; // 2001::/32 Teredo
             return true;
         }
         return false;
+    }
+
+    private static boolean embedded(byte[] address, int offset) {
+        try {
+            return isPublic(InetAddress.getByAddress(java.util.Arrays.copyOfRange(address, offset, offset + 4)));
+        } catch (java.net.UnknownHostException impossible) {
+            return false;
+        }
     }
 
     /** A DNS host name of at least two labels (no IP literal, port, user or path). */
@@ -387,11 +408,14 @@ final class AppLinkVerifier implements DomainVerifications.Verifier {
         if (!validHost(host)) throw new IOException("not a host name");
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(mTotalMs);
         URI uri = URI.create("https://" + host + "/.well-known/assetlinks.json");
-        // Refuse a name that only has non-public addresses before connecting at all.
+        // Refuse a name that only has non-public addresses before connecting at all, with
+        // or without a proxy: through a proxy only the proxy's own resolution decides the
+        // address reached, so a name that resolves here only to the user's network is
+        // never sent to it (docs/app-links.md).
         boolean anyAllowed = false;
         for (InetAddress address : resolve(host, deadline)) anyAllowed |= mPolicy.allowed(address);
         Set<InetAddress> proxies = proxies(uri);
-        if (!anyAllowed && proxies.isEmpty()) throw new NonPublic(host + " has no public address");
+        if (!anyAllowed) throw new NonPublic(host + " has no public address");
         // The host is a validated name, so the URL can only be this host's well-known file.
         HttpURLConnection connection;
         try {

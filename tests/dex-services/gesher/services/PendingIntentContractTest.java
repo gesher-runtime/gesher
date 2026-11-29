@@ -700,8 +700,10 @@ public final class PendingIntentContractTest {
                 check(started.equals(List.of(verified, verified)) && opened.size() == 2,
                         "Verified host-launched link did not start its app: started=" + started);
 
-                // Two browser APKs that outrank the Windows browser and no default: the user
-                // chooses; neither is picked by iteration order.
+                // Two browser APKs declaring android:priority="1": an APK's VIEW filter priority
+                // counts as at most 0 (AOSP caps unprivileged apps), so neither takes an
+                // unapproved link from the Windows default browser, through a host launch or a
+                // PendingIntent, and no chooser that would leave the Windows browser out appears.
                 String first = "gesher.pending.links.browser.a", second = "gesher.pending.links.browser.b";
                 values = new LinkedHashMap<>((Map<String,Object>)get(h.pm, "mPackages"));
                 values.put(first, browserCode(first, 12363, 5));
@@ -718,22 +720,24 @@ public final class PendingIntentContractTest {
                     return null;
                 });
                 set(h.atm, "mIntentChooserDialog", dialog);
-                Intent other = new Intent(Intent.ACTION_VIEW, Uri.parse("https://unclaimed.example/"));
+                String unclaimed = "https://unclaimed.example/";
+                Intent other = new Intent(Intent.ACTION_VIEW, Uri.parse(unclaimed));
                 try { invoke(h.atm, "startActivityForHost", new Class<?>[]{Intent.class}, other); }
                 catch (RuntimeException stopped) { }
-                // The chooser runs on its own worker thread (a modal host dialog must not
-                // block the caller): wait, bounded, for it to ask and then to finish.
+                IIntentSender otherSender = h.create(ActivityManager.INTENT_SENDER_ACTIVITY, 91,
+                        new Intent[]{new Intent(other)}, new String[]{null}, PendingIntent.FLAG_IMMUTABLE);
+                try { h.send(otherSender, 0, null, null, null); } catch (RuntimeException stopped) { }
+                // A chooser would run on its own worker thread: give one time to appear.
                 Map<?,?> choosers = (Map<?,?>)get(h.atm, "mIntentChoosers");
-                long deadline = System.nanoTime() + 10_000_000_000L;
-                while (offered.size() < 2 && System.nanoTime() < deadline) Thread.sleep(10);
-                while (System.nanoTime() < deadline) {
-                    synchronized (h.atm) { if (choosers.isEmpty()) break; }
-                    Thread.sleep(10);
+                long deadline = System.nanoTime() + 2_000_000_000L;
+                while (offered.isEmpty() && System.nanoTime() < deadline) Thread.sleep(10);
+                synchronized (h.atm) {
+                    check(offered.isEmpty() && choosers.isEmpty(),
+                            "Priority-1 browser APKs led to a chooser without the Windows browser: " + offered);
                 }
-                check(offered.size() == 2 && offered.stream().anyMatch(label -> label.contains(first))
-                        && offered.stream().anyMatch(label -> label.contains(second)),
-                        "Ambiguous browsers were not offered in the chooser: " + offered);
-                check(started.size() == 2 && opened.size() == 2, "A cancelled choice started or opened something");
+                check(started.size() == 2 && opened.equals(List.of(url, url, unclaimed, unclaimed)),
+                        "A priority-1 browser APK took an unapproved link from the Windows browser: started="
+                                + started + " opened=" + opened);
             } finally {
                 opener.set(null, savedOpener);
             }

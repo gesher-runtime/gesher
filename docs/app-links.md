@@ -17,11 +17,15 @@ docs/network.md).
   `startActivity`, a `PendingIntent` sent by anyone (a notification, a widget)
   and a launch from the Windows host alike; `resolveActivity(...,
   MATCH_DEFAULT_ONLY)` answers the same. With no approved package the default
-  browser remains: the Windows default browser, unless an installed browser
-  APK's filter has a higher priority, in which case every browser remains (AOSP's
-  default-browser rule). Gesher has no other default-browser setting yet. When
-  more than one activity remains (several approved apps, or several browsers),
-  the start shows Gesher's chooser; iteration order never decides. Queries
+  browser remains: the Windows default browser. An APK cannot outrank it by
+  declaring `android:priority` on its browser filter: as AOSP caps unprivileged
+  apps' filter priority at 0 (`ComponentResolver.adjustPriority`), an APK's
+  priority on a `VIEW` filter counts as at most 0 (the rule Gesher's activity
+  resolver already applies). Gesher has no setting to make a browser APK the
+  default yet, so only when no Windows browser entry exists do the browser APKs
+  remain. When more than one activity remains (several approved apps, or several
+  browser APKs without a Windows browser), the start shows Gesher's chooser;
+  iteration order never decides. Queries
   without `MATCH_DEFAULT_ONLY`, intents with another category, package-restricted
   and explicit intents are unchanged (AOSP's `isDomainVerificationIntent` and
   `filterCandidatesWithDomainPreferredActivitiesLPrBody`).
@@ -58,7 +62,11 @@ wildcard `*.example.com` is requested on its root, one trailing dot is dropped
 and an internationalized name is requested in its ASCII (punycode) form. There
 is no cleartext request, no redirect is followed, the body is limited to 1 MiB
 with `application/json`, a connection or read waits at most 10 s, and a watchdog
-ends the whole request, from name resolution to the last byte, after 30 s. The
+ends the whole request, from name resolution to the last byte, after 30 s (the
+watchdog disconnects the connection). The bound is tested on the host JVM,
+including name resolution. On ART the HTTP stack resolves the name again while
+connecting, and that lookup may not be interruptible, so the request can
+outlast 30 s by the duration of a hanging system name lookup. The
 domain is verified (`STATE_SUCCESS`) only when the statement list grants
 `delegate_permission/common.handle_all_urls` to the package name and to every
 certificate the package is currently signed with (SHA-256 fingerprints, from the
@@ -70,9 +78,15 @@ Differences from Android's verifier, which runs on Google's servers:
   internet addresses (loopback, private, link-local, unique-local, shared and
   reserved ranges), and it checks the address each connection actually reaches
   before TLS starts, so a name that resolves differently at connection time is
-  refused too. A configured proxy is allowed as the connection's peer; it
-  resolves the name itself. Installing an app therefore never makes the system
-  server contact the user's own network.
+  refused too. IPv6 transition addresses (NAT64 `64:ff9b::/96`, 6to4
+  `2002::/16`, IPv4-compatible `::a.b.c.d`) count as the IPv4 address they
+  embed; `64:ff9b:1::/48` and Teredo are refused. A configured proxy is allowed
+  as the connection's peer, but a name that resolves here only to non-public
+  addresses is refused before anything is sent to the proxy. Through a proxy the
+  proxy's own name resolution decides which address it reaches, so for a name
+  that also has public addresses here, Gesher cannot check that address; without
+  a proxy, installing an app never makes the system server contact the user's
+  own network.
 - `include` statements are not followed, and a statement list that starts with
   a UTF-8 byte order mark is not accepted: RFC 8259 forbids sending one, and no
   documentation shows that Android's verifier accepts it.
@@ -101,7 +115,13 @@ links of unverified domains open in the default browser.
   verified signer are read again. That happens at once, without the network: at
   boot for every package before any verification request, and on each install
   or update (which also withdraws a retry still waiting for the old record).
-  Verification requests follow in the background.
+  The boot pass reads the verified signer of every package that declares web
+  domains on the starting thread; that work is local and bounded by the number
+  of installed packages. Verification requests follow in the background: up to
+  four workers take one domain per package in turn, each package has a time
+  budget per round, and within a package the least recently attempted domain
+  goes first, so hosts that never answer cannot hold back other packages or the
+  package's later domains.
 - An update by the same signer, or by a signer whose verified proof-of-rotation
   lineage (APK Signature Scheme v3) contains the previous one, keeps verified
   domains and the user's choices while the domains are re-verified with the
@@ -138,6 +158,7 @@ uninstall. `AppLinksContractTest` (Windows framework track) runs production
 `PackageManagerService` resolution, the collector and the `domain_verification`
 Binder service with Android's `IntentFilter`, `ResolveInfo` and
 `DomainVerificationManager`; `PendingIntentContractTest`'s App Links case sends
-a link through `sendIntentSender` and the host launch, and checks the chooser
-for ambiguous browsers. Statement-list verdicts in the framework tests are
+a link through `sendIntentSender` and the host launch, and checks that browser
+APKs declaring a higher filter priority do not take an unapproved link from the
+Windows browser. Statement-list verdicts in the framework tests are
 fixtures.

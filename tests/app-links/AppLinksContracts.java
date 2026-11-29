@@ -288,6 +288,31 @@ public final class AppLinksContracts {
             for (String address : List.of("93.184.215.14", "8.8.8.8", "2606:4700:4700::1111")) {
                 check(AppLinkVerifier.isPublic(InetAddress.getByName(address)), "public " + address);
             }
+            // IPv6 transition prefixes reach the IPv4 address they embed.
+            for (String address : List.of("64:ff9b::a01:203", "64:ff9b::7f00:1", "64:ff9b:1::5db8:d70e",
+                    "2002:c0a8:101::1", "2002:7f00:1::1", "::10.1.2.3", "::127.0.0.1", "2001:0:4136:e378::1")) {
+                check(!AppLinkVerifier.isPublic(InetAddress.getByName(address)), "non-public transition address " + address);
+            }
+            for (String address : List.of("64:ff9b::5db8:d70e", "2002:5db8:d70e::1")) {
+                check(AppLinkVerifier.isPublic(InetAddress.getByName(address)), "public transition address " + address);
+            }
+            // A proxy does not admit a name that resolves here only to the user's network.
+            java.net.ProxySelector savedSelector = java.net.ProxySelector.getDefault();
+            try {
+                java.net.ProxySelector.setDefault(new java.net.ProxySelector() {
+                    @Override public List<java.net.Proxy> select(java.net.URI uri) {
+                        return List.of(new java.net.Proxy(java.net.Proxy.Type.HTTP,
+                                new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), 9)));
+                    }
+                    @Override public void connectFailed(java.net.URI uri, java.net.SocketAddress address, IOException failure) { }
+                });
+                int proxiedBefore = requested.size();
+                equal(DomainVerifications.STATE_NON_PUBLIC_ADDRESS, production.verify("ok.test", PKG, both),
+                        "a private-only name is refused with a proxy configured");
+                equal(proxiedBefore, requested.size(), "nothing was sent to the proxy for it");
+            } finally {
+                java.net.ProxySelector.setDefault(savedSelector);
+            }
         } finally {
             server.stop(0);
         }
@@ -370,7 +395,7 @@ public final class AppLinksContracts {
         @Override public Collection<String> installed() { return new ArrayList<>(installed.keySet()); }
     }
 
-    private static final class Script implements DomainVerifications.Verifier {
+    private static class Script implements DomainVerifications.Verifier {
         final Map<String, Integer> results = new LinkedHashMap<>();
         final List<String> calls = new ArrayList<>();
 
@@ -604,6 +629,50 @@ public final class AppLinksContracts {
         check(fastIndex >= 0 && fastIndex <= 1, "the second package was verified in the first turn: " + fastIndex);
         equal(DomainVerifications.APPROVAL_VERIFIED, fair.approval("com.example.zzz.fast", "fast.example"),
                 "the fast package is approved");
+
+        // Rotation within a package: leading domains whose hosts never answer cannot starve
+        // later ones. With a budget of one attempt per round, each round and retry tries
+        // the least recently attempted domain.
+        FakePackages rotating = new FakePackages();
+        Set<String> rotatingHosts = new java.util.TreeSet<>(List.of("a.rot.example", "b.rot.example",
+                "c.rot.example", "d.rot.example"));
+        rotating.install("com.example.rotating", 1, rotatingHosts, rotatingHosts, A);
+        Script rotation = new Script();
+        rotation.results.put("d.rot.example", DomainVerifications.STATE_SUCCESS);
+        Tasks rotationTasks = new Tasks();
+        DomainVerifications roundRobin = new DomainVerifications(rotating, rotation, new File(work, "rotation"), rotationTasks);
+        roundRobin.mPackageBudgetNanos = 1;
+        roundRobin.start();
+        rotationTasks.runAll();
+        check(rotation.calls.contains("com.example.rotating d.rot.example [" + A + "]"),
+                "a later domain was starved by unanswered earlier ones: " + rotation.calls);
+        equal(DomainVerifications.APPROVAL_VERIFIED, roundRobin.approval("com.example.rotating", "d.rot.example"),
+                "the answered later domain is approved");
+        long retriesScheduled = rotation.calls.size();
+        check(retriesScheduled <= 1 + DomainVerifications.RETRY_SECONDS.length,
+                "rounds ended more than once each: " + rotation.calls.size() + " attempts");
+
+        // An Error in a verification does not leak workers: later packages still run.
+        FakePackages failing = new FakePackages();
+        for (int i = 0; i < 6; i++) {
+            failing.install("com.example.err" + i, 1, Set.of("e" + i + ".example"), Set.of("e" + i + ".example"), A);
+        }
+        failing.install("com.example.later", 1, Set.of("later.example"), Set.of("later.example"), B);
+        Script erring = new Script() {
+            @Override public synchronized int verify(String domain, String packageName, List<String> signers) {
+                if (domain.startsWith("e")) throw new AssertionError("verifier Error fixture");
+                return super.verify(domain, packageName, signers);
+            }
+        };
+        erring.results.put("later.example", DomainVerifications.STATE_SUCCESS);
+        Tasks errorTasks = new Tasks();
+        DomainVerifications survivor = new DomainVerifications(failing, erring, new File(work, "errors"), errorTasks);
+        survivor.start();
+        for (int i = 0; i < 20 && survivor.approval("com.example.later", "later.example") == DomainVerifications.APPROVAL_NONE; i++) {
+            try { errorTasks.runReady(); } catch (AssertionError expected) { }
+        }
+        equal(DomainVerifications.APPROVAL_VERIFIED, survivor.approval("com.example.later", "later.example"),
+                "a package after failing verifications was never verified");
 
         // Uninstall revokes, durably; a stale removal never touches a newer installation.
         Object installedCode = packages.current(PKG);
