@@ -64,7 +64,11 @@ struct NativeFrameRendered : std::enable_shared_from_this<NativeFrameRendered> {
       scheduled_ = true;
     }
     auto self = shared_from_this();
-    queue->Post([self] { self->Deliver(); });
+    if (!queue->Post([self] { self->Deliver(); })) {
+      // A paused or closed queue dropped the delivery: a later sample schedules again.
+      std::lock_guard<std::mutex> lock(mu_);
+      scheduled_ = false;
+    }
   }
 
   // Stop and flush drop queued notifications, including a scheduled delivery.
@@ -355,6 +359,17 @@ media_status_t Flush(AMediaCodec* codec) {
   PauseNotifications(codec);
   int status = android::OK;
   engine->Flush(&status);
+  // An asynchronous codec waits for start() after a flush, as on Android; a
+  // synchronous one keeps running, so its rendered-frame callbacks resume now.
+  bool async = false;
+  {
+    std::lock_guard<std::mutex> lock(codec->async_mu);
+    async = codec->notifications != nullptr;
+  }
+  if (!async) {
+    if (const auto frames = FrameRendered(codec)) frames->Discard();
+    if (const auto queue = Queue(codec)) queue->Resume();
+  }
   return ToMediaStatus(status);
 }
 

@@ -348,11 +348,9 @@ int CodecEngine::SubmitLiveControls(const Format& parameters) {
   if (!entry_.video || !entry_.encoder || (!has_bitrate && !request_sync && !suspend_input)) {
     return android::OK;
   }
-  // A live video encoder control is held for the running worker only.
-  if (fatal_ || !configured_ || !started_ || flushed_ || flush_requested_ || failed_ ||
-      enc_eos_sent_) {
-    return android::INVALID_OPERATION;
-  }
+  // MediaCodec hands a configured component its parameters before start and
+  // after flush too; the worker applies a held control once it runs.
+  if (fatal_ || !configured_ || failed_ || enc_eos_sent_) return android::INVALID_OPERATION;
   // Suspending a surface encoder's input has a defined effect the worker does
   // not provide, so it is not reported as applied.
   if (suspend_input) return -ENOTSUP;

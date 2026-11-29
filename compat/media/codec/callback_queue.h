@@ -25,13 +25,15 @@ class CodecCallbackQueue {
     return queue;
   }
 
-  void Post(std::function<void()> callback) {
+  // False when the queue is paused or closed and drops the callback.
+  bool Post(std::function<void()> callback) {
     std::unique_lock<std::mutex> lock(mu_);
     cv_.wait(lock,
              [this] { return closed_ || paused_ || pending_.size() < 64; });
-    if (closed_ || paused_) return;
+    if (closed_ || paused_) return false;
     pending_.push_back(std::move(callback));
     cv_.notify_all();
+    return true;
   }
 
   void Pause() {

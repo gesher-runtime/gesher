@@ -550,9 +550,8 @@ void PersistentSurface() {
   AMediaFormat_setInt32(parameters.get(), "request-sync", 0);
   Check(Invoke<media_status_t>(
             "AMediaCodec_setParameters", first,
-            static_cast<const AMediaFormat*>(parameters.get())) ==
-            AMEDIA_ERROR_UNKNOWN,
-        "live encoder controls reject nonexecuting codec state");
+            static_cast<const AMediaFormat*>(parameters.get())) == AMEDIA_OK,
+        "a configured encoder holds live controls until it starts");
   // NdkMediaCodec reports MediaCodec's INVALID_OPERATION state errors as UNKNOWN.
   Check(Invoke<media_status_t>("AMediaCodec_setOutputSurface", first, window) ==
             AMEDIA_ERROR_UNKNOWN,
@@ -811,6 +810,19 @@ void SerializedCallbacks() {
   state.done.Wait();
   // Rendered-frame samples posted before EOS run before the stop drops them.
   for (int i = 0; i < 100 && state.rendered == 0; ++i) std::this_thread::sleep_for(5ms);
+  // An asynchronous flush pauses callbacks until start(); then they resume.
+  const int before = state.rendered;
+  Check(Invoke<media_status_t>("AMediaCodec_flush", c) == 0, "async flush");
+  state.next = 0;
+  state.eos = false;
+  {
+    std::lock_guard lock(state.done.mu);
+    state.done.done = false;
+  }
+  Check(Invoke<media_status_t>("AMediaCodec_start", c) == 0, "async restart after flush");
+  state.done.Wait();
+  for (int i = 0; i < 100 && state.rendered == before; ++i) std::this_thread::sleep_for(5ms);
+  Check(state.rendered > before, "rendered-frame callbacks resume after async flush and start");
   Check(Invoke<media_status_t>("AMediaCodec_stop", c) == 0, "serialized decoder stop");
   Invoke<media_status_t>("AMediaCodec_delete", c);
   Check(state.rendered > 0 && state.outputs >= 3, "rendered frames and outputs were delivered");
@@ -818,6 +830,63 @@ void SerializedCallbacks() {
   Check(state.overlaps == 0, "rendered-frame and async callbacks never run concurrently");
   video_decode_fixture = false;
   serialized = nullptr;
+}
+
+// A synchronous codec keeps running after flush (no start() is needed), so
+// its rendered-frame callbacks continue after a seek.
+std::atomic<int> sync_rendered{0};
+void GESHER_CODEC_GUEST_ABI SyncRendered(AMediaCodec*, void*, int64_t, int64_t) { ++sync_rendered; }
+bool RenderOne(AMediaCodec* c, uint64_t time_us) {
+  const int64_t in = Invoke<int64_t>("AMediaCodec_dequeueInputBuffer", c, int64_t{1000000});
+  if (in < 0) return false;
+  size_t size = 0;
+  auto* data = Invoke<uint8_t*>("AMediaCodec_getInputBuffer", c, static_cast<size_t>(in), &size);
+  if (data == nullptr || size < 4) return false;
+  std::memcpy(data, "\0\0\0\1", 4);
+  if (Invoke<media_status_t>("AMediaCodec_queueInputBuffer", c, static_cast<size_t>(in),
+                             int64_t{0}, size_t{4}, time_us, uint32_t{0}) != 0) return false;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    abi::BufferInfo info{};
+    const int64_t out =
+        Invoke<int64_t>("AMediaCodec_dequeueOutputBuffer", c, &info, int64_t{100000});
+    if (out >= 0) {
+      return Invoke<media_status_t>("AMediaCodec_releaseOutputBuffer", c,
+                                    static_cast<size_t>(out), true) == 0;
+    }
+  }
+  return false;
+}
+void SyncFlushRendered() {
+  video_decode_fixture = true;
+  auto* c = Invoke<AMediaCodec*>("AMediaCodec_createDecoderByType",
+                                 static_cast<const char*>("video/avc"));
+  android::sp<QueueSurface> window(new QueueSurface(16, 8));
+  Format f;
+  AMediaFormat_setString(f.get(), "mime", "video/avc");
+  AMediaFormat_setInt32(f.get(), "width", 16);
+  AMediaFormat_setInt32(f.get(), "height", 8);
+  Check(Invoke<media_status_t>("AMediaCodec_configure", c,
+                               static_cast<const AMediaFormat*>(f.get()),
+                               static_cast<ANativeWindow*>(window.get()),
+                               static_cast<AMediaCrypto*>(nullptr), uint32_t{0}) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_setOnFrameRenderedCallback", c,
+                                   abi::OnFrameRendered{SyncRendered},
+                                   static_cast<void*>(nullptr)) == 0 &&
+            Invoke<media_status_t>("AMediaCodec_start", c) == 0,
+        "synchronous surface decoder started");
+  auto wait = [](int count) {
+    for (int i = 0; i < 200 && sync_rendered < count; ++i) std::this_thread::sleep_for(5ms);
+  };
+  Check(RenderOne(c, 1000), "synchronous frame rendered");
+  wait(1);
+  Check(sync_rendered == 1, "rendered-frame callback before flush");
+  Check(Invoke<media_status_t>("AMediaCodec_flush", c) == 0, "synchronous flush");
+  Check(RenderOne(c, 2000), "synchronous frame rendered after flush without start");
+  wait(2);
+  Check(sync_rendered == 2, "rendered-frame callbacks continue after a synchronous flush");
+  Invoke<media_status_t>("AMediaCodec_stop", c);
+  Invoke<media_status_t>("AMediaCodec_delete", c);
+  video_decode_fixture = false;
 }
 
 #include "jni_codec_callbacks.inc"
@@ -837,6 +906,7 @@ int main() {
         "one loaded-code entry per native notification worker");
   AdapterContracts();
   SerializedCallbacks();
+  SyncFlushRendered();
   std::printf("NDK codec host: %d checks, %d failures\n", checks.load(),
               failures.load());
   return failures == 0 ? 0 : 1;
