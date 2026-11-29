@@ -942,6 +942,10 @@ jobs:
         if: matrix.group == 'java'
         run: python3 tools/test_country_detector_contracts.py --java-home "$JAVA_HOME"
 
+      - name: Print service Binder stub contracts (docs/print.md)
+        if: matrix.group == 'java'
+        run: python3 tools/test_print_stub_contracts.py --java-home "$JAVA_HOME"
+
       - name: Portable code relocation, shell ownership and native profile selection
         if: matrix.group == 'java'
         run: |
