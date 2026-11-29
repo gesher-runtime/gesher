@@ -104,6 +104,15 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   the stand-in, `patches/art/0802` and `0803`). `GESHER_ART_SHIM=0` turns it
   off.
 
+- **The ART symbol layer for ART-hooking frameworks**
+  ([0098](decisions/0098-art-symbol-layer.md)). Every app process that loads
+  x86-64 code gets the x86-64 stand-in `libart.so` (which also serves the
+  packers above): LSPatch's and LSPosed's LSPlant, Pine or SandHook find it in
+  `/proc/self/maps`, call the ART functions it exports (each does what ART's
+  does, on Gesher's ART) and hook its hookable ones inline; once loaded code
+  patches it, ART calls those through it (`patches/art/0804`), so the hooks
+  run as on a device. `/proc/self/maps` shows private file mappings as `p`.
+
 - **The ELF loader as `/system/bin/linker64`**
   ([0096](decisions/0096-elf-loader-as-system-linker64.md)). The loader is
   the process's dynamic linker, so it has Android's name for one:

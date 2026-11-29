@@ -37,6 +37,7 @@
 
 #include <gesher/arm64_runtime.h>
 #include <gesher/art_shim.h>
+#include <gesher/art_symbol_layer.h>
 #include <gesher/bionic_shim.h>
 #include <gesher/elf_dlopen.h>
 #include <gesher/elf_loader.h>
@@ -1050,6 +1051,60 @@ bool InstallCallerAbiJniTable() {
   return true;
 }
 
+// Where the stand-ins are written.
+std::string ArtShimDirectory() {
+  const char* data = std::getenv("ANDROID_DATA");
+  return std::string(data != nullptr && *data != 0 ? data : ".") + "/system/gesher-art";
+}
+
+bool ArtShimDisabled() {
+  const char* off = std::getenv("GESHER_ART_SHIM");
+  return off != nullptr && std::strcmp(off, "0") == 0;
+}
+
+// The ART symbol layer's JNIEnv translation (gesher/art_symbol_layer.h).
+void* ArtLayerRealEnv(void* env) { return Real(static_cast<JNIEnv*>(env)); }
+
+// The x86-64 ART symbol layer (ADR 0098): the stand-in libart.so, present
+// before the first x86-64 library an app loads runs any code, as libart.so is
+// in every process on a device. Code that hooks ART by symbol (a framework
+// such as LSPatch's LSPlant, or a packer) finds it there. Loaded once; a
+// failure is reported and the library loads without it.
+const gesher::bionic::ArtLayer* LoadArtSymbolLayer() {
+#if !defined(__x86_64__)
+  return nullptr;  // the stand-in holds host x86-64 code
+#else
+  if (ArtShimDisabled()) return nullptr;
+  // EnsureArtSymbolLayer's own fast path: it returns the layer only once its
+  // code is watched for writes (an inline hook then arms ART's hooks).
+  std::string message;
+  const auto* layer =
+      gesher::bionic::EnsureArtSymbolLayer(ArtShimDirectory(), &ArtLayerRealEnv, &message);
+  static std::atomic<bool> reported{false};
+  if (!reported.exchange(true)) {
+    if (layer == nullptr) {
+      std::fprintf(stderr, "gesher art: no stand-in libart.so (ART symbol layer): %s\n",
+                   message.c_str());
+    } else {
+      std::fprintf(stderr, "gesher art: libart.so (ART symbol layer) at %p: %s\n",
+                   reinterpret_cast<void*>(layer->base), layer->path.c_str());
+    }
+  }
+  return layer;
+#endif
+}
+
+// The ELF header of `path`, if it is a 64-bit little-endian ELF shared object.
+bool ReadElfHeader(const char* path, Elf64_Ehdr* header) {
+  std::FILE* input = std::fopen(path, "rb");
+  if (input == nullptr) return false;
+  const bool complete = std::fread(header, 1, sizeof(*header), input) == sizeof(*header);
+  std::fclose(input);
+  return complete && std::memcmp(header->e_ident, ELFMAG, SELFMAG) == 0 &&
+         header->e_ident[EI_CLASS] == ELFCLASS64 && header->e_ident[EI_DATA] == ELFDATA2LSB &&
+         header->e_type == ET_DYN;
+}
+
 // An app library that is a packer's shell hooking ART by symbol (Ijiami's
 // libexec*.so, NetEase Yidun's libnesec.so): before it runs, the stand-in
 // libart.so it looks for, for its machine, and ART's LoadClass calling it
@@ -1061,21 +1116,12 @@ void LoadArtShimFor(const char* path) {
 #endif
   if (!gesher::bionic::IsArtHookingPacker(path) ||
       gesher_art_load_class_hook.load(std::memory_order_acquire) != nullptr) return;
-  const char* off = std::getenv("GESHER_ART_SHIM");
-  if (off != nullptr && std::strcmp(off, "0") == 0) return;
+  if (ArtShimDisabled()) return;
   // Generic libexec names also occur in ARM64 APKs. Inspect the input before
   // any constructors run; an ARM64 shell cannot hook this x86-64 stand-in.
   Elf64_Ehdr header{};
-  std::FILE* input = std::fopen(path, "rb");
-  if (input == nullptr) return;
-  const bool complete = std::fread(&header, 1, sizeof(header), input) == sizeof(header);
-  std::fclose(input);
-  if (!complete || std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 ||
-      header.e_ident[EI_CLASS] != ELFCLASS64 || header.e_ident[EI_DATA] != ELFDATA2LSB ||
-      header.e_type != ET_DYN) return;
-  const char* data = std::getenv("ANDROID_DATA");
-  const std::string dir = std::string(data != nullptr && *data != 0 ? data : ".") +
-                          "/system/gesher-art";
+  if (!ReadElfHeader(path, &header)) return;
+  const std::string dir = ArtShimDirectory();
   // Each shell has a stand-in for one machine only (Ijiami's x86-64 libexec*.so,
   // NetEase Yidun's arm64 libnesec.so); another machine's gets none.
   if (header.e_machine != gesher::bionic::ArtHookingPackerMachine(path)) return;
@@ -1083,11 +1129,13 @@ void LoadArtShimFor(const char* path) {
     LoadArtShimArm64For(path, dir);
     return;
   }
-  std::string shim, message;
-  void* entry = gesher::bionic::LoadArtShim(dir, &shim, &message);
+  // The x86-64 stand-in is the ART symbol layer's, already loaded for this
+  // x86-64 library (ElfOpen).
+  const gesher::bionic::ArtLayer* layer = LoadArtSymbolLayer();
+  void* entry = layer != nullptr ? layer->load_class : nullptr;
+  const std::string shim = layer != nullptr ? layer->path : std::string();
   if (entry == nullptr) {
-    std::fprintf(stderr, "gesher art: %s hooks ART by symbol, but no stand-in libart.so: %s\n",
-                 path, message.c_str());
+    std::fprintf(stderr, "gesher art: %s hooks ART by symbol, but no stand-in libart.so\n", path);
     return;
   }
   if (!InstallCallerAbiJniTable()) {
@@ -1105,6 +1153,10 @@ void LoadArtShimFor(const char* path) {
 
 void* ElfOpen(const char* path, int flags, char* error, size_t error_size) {
   Install();
+  // An x86-64 library: the ART symbol layer first (ADR 0098), before its code.
+  Elf64_Ehdr header{};
+  // A path the header cannot be read from here (an apk!/ entry) gets it too.
+  if (!ReadElfHeader(path, &header) || header.e_machine == EM_X86_64) LoadArtSymbolLayer();
   elf::Library* lib = nullptr;
   std::string message;
   if (gesher::bionic::IsZipLibraryPath(path)) {

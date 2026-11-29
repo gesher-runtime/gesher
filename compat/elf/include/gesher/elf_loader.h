@@ -223,6 +223,13 @@ void SetRawSyscallHandler(RawSyscallHandler handler);
 // object waits for its first execution too (UPX 5 maps its decompressor from
 // a memfd). libc's mmap/mprotect (a JIT's) leave such memory as asked.
 int ProtectLoadedMemory(void* addr, size_t len, int prot, bool raw_syscall = false);
+// Calls `watch` when loaded code is about to make memory in [lo, hi) writable:
+// ProtectLoadedMemory with PROT_WRITE, or MapLoadedMemory with MAP_FIXED over
+// it (an inline hook patching code there), before the change. One range at a
+// time (the ART symbol layer's code, ADR 0098); a null `watch` removes it.
+// `watch` runs on the caller's thread, without the loader's locks held.
+using CodeWriteWatch = void (*)();
+void WatchCodeWrites(uintptr_t lo, uintptr_t hi, CodeWriteWatch watch);
 void* MapLoadedMemory(void* addr, size_t len, int prot, int flags, int fd, int64_t offset,
                       bool raw_syscall = false);
 int UnmapLoadedMemory(void* addr, size_t len);
