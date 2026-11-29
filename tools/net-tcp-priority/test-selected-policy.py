@@ -265,7 +265,7 @@ RECEIPT_SOURCE_BLOCK=b'''  if ($null -ne $SourceIdentity) {
 # then EVERY earlier preservation assertion below still runs on its result.
 # Coupled OFD/stdio/pipe source files are pinned by the same qualification.
 # No supplier, socket core, fixture predicate, deadline or DAG is exempted.
-OFD_QUALIFICATION_SHA256 = '064024dfccadcbafe89a7657b9405b5a0ea1e27e7c5185e9782f06afb840010e'
+OFD_QUALIFICATION_SHA256 = 'f5eb3202d0d08cc64eacc35e64f02ac81d7bfddedf19cbf1570371d4dab13f64'
 # Shared line input changes only these five complete sources. Reverse their
 # exact pinned transition before the original OFD preservation checks below;
 # retain that earlier manifest, all its digests and its runtime approval state.
