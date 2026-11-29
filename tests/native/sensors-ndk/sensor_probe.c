@@ -53,6 +53,10 @@ static const char* sample_sensor(ASensorManager* manager, const ASensor* sensor,
   int initial = ASensorEventQueue_hasEvents(queue);
   int enabled = ASensorEventQueue_registerSensor(queue, sensor, rate, 0);
   int updated = ASensorEventQueue_setEventRate(queue, sensor, rate);
+  // Below the minimum delay the rate is clamped, not refused; negative is invalid.
+  if (updated == 0 && (ASensorEventQueue_setEventRate(queue, sensor, 0) != 0 ||
+                       ASensorEventQueue_setEventRate(queue, sensor, -1) >= 0 ||
+                       ASensorEventQueue_setEventRate(queue, sensor, rate) != 0)) updated = -1;
   if (initial > 0 || enabled != 0 || updated != 0) {
     fprintf(stderr, "Sensor queue states before sampling: initial=%d enable=%d rate=%d\n",
             initial, enabled, updated);

@@ -224,7 +224,9 @@ int BIONIC_SYSV DisableSensor(Queue* queue, const hub::Sensor* sensor) {
 }
 
 int BIONIC_SYSV SetEventRate(Queue* queue, const hub::Sensor* sensor, int32_t period_us) {
-  if (queue == nullptr || sensor == nullptr || period_us < sensor->minDelayUs) return -EINVAL;
+  // As Android does, only a negative period is invalid; a period below the
+  // sensor's minimum delay is clamped to it (the sampler applies minDelay).
+  if (queue == nullptr || sensor == nullptr || period_us < 0) return -EINVAL;
   return hub::SetRate(queue, sensor->handle, SamplingPeriod(*sensor, period_us));
 }
 

@@ -488,11 +488,12 @@ int QueueSurface::perform(int operation, va_list args) {
       if (abandoned_) return -ENODEV;
       if (single_buffer_mode_) return count == 0 || count == 1 ? 0 : -EINVAL;
       // The consumer reserves one slot. Zero restores Android's one-dequeue
-      // default; ordinary QueueSurface supports two producer slots at most.
-      if (count != 0 && (count < 2 || count > static_cast<int>(kMaxWritableBuffers + 1))) {
-        return -EINVAL;
-      }
-      const size_t limit = count == 0 ? 1 : count - 1;
+      // default. Android accepts counts up to its 64 BufferQueue slots; this
+      // queue backs two producer slots, so a larger count is clamped to them.
+      constexpr int kBufferQueueSlots = 64;
+      if (count != 0 && (count < 2 || count > kBufferQueueSlots)) return -EINVAL;
+      const size_t limit =
+          count == 0 ? 1 : std::min(static_cast<size_t>(count - 1), kMaxWritableBuffers);
       if (WritableBuffersInUse() > limit) return -EINVAL;
       max_dequeued_buffers_ = limit;
       return 0;

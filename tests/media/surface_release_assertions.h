@@ -193,14 +193,25 @@ int Run() {
     if (negotiated_b != nullptr) window->cancelBuffer(window, negotiated_b, fence);
     Check(window->perform(window, NATIVE_WINDOW_SET_BUFFER_COUNT, 0) == 0,
           "reset restores the default producer capacity");
-    Check(window->perform(window, NATIVE_WINDOW_SET_BUFFER_COUNT, 4) == -EINVAL,
-          "producer count above the backend capacity is rejected");
     ANativeWindowBuffer *reset = nullptr, *over = nullptr;
     Check(window->dequeueBuffer(window, &reset, &fence) == 0 &&
               window->dequeueBuffer(window, &over, &fence) == -ENOSYS && over == nullptr,
           "producer uses the restored one-slot limit");
     if (reset != nullptr) window->cancelBuffer(window, reset, fence);
     if (over != nullptr) window->cancelBuffer(window, over, fence);
+    // Android accepts counts up to its slot count; the queue clamps to the two
+    // producer slots it backs, and refuses a count no BufferQueue accepts.
+    Check(window->perform(window, NATIVE_WINDOW_SET_BUFFER_COUNT, 4) == 0 &&
+              window->perform(window, NATIVE_WINDOW_SET_BUFFER_COUNT, 65) == -EINVAL,
+          "a producer count above the backend capacity is clamped, not refused");
+    ANativeWindowBuffer *clamp_a = nullptr, *clamp_b = nullptr, *clamp_c = nullptr;
+    Check(window->dequeueBuffer(window, &clamp_a, &fence) == 0 &&
+              window->dequeueBuffer(window, &clamp_b, &fence) == 0 &&
+              window->dequeueBuffer(window, &clamp_c, &fence) == -ENOSYS && clamp_c == nullptr,
+          "a clamped count allows the two backed producer slots");
+    if (clamp_a != nullptr) window->cancelBuffer(window, clamp_a, fence);
+    if (clamp_b != nullptr) window->cancelBuffer(window, clamp_b, fence);
+    Check(window->perform(window, NATIVE_WINDOW_SET_BUFFER_COUNT, 0) == 0, "restore the default count");
     if (foreign != nullptr)
       Check(foreign_window->cancelBuffer(foreign_window, foreign, fence) == 0,
             "a rejected foreign return leaves its real owner able to cancel");
