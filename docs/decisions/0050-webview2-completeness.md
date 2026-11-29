@@ -55,7 +55,12 @@ has an event for most of these, and the DevTools protocol
   (`ALWAYS_ALLOW` on proceed). `ClientCertificateRequested` is
   `onReceivedClientCertRequest`; WebView2 takes certificates from Windows'
   store only, so `proceed(key, chain)` selects the store's certificate equal
-  to `chain[0]` and otherwise goes on without one.
+  to `chain[0]` and otherwise goes on without one. As in Android's WebView,
+  `ignore()` and `cancel()` (`WebViewClient`'s default) both continue the TLS
+  handshake without a certificate rather than failing the request, and
+  `cancel()` also answers later requests from that host:port the same way
+  without asking the app, until `clearClientCertPreferences`. Servers that only
+  offer optional client authentication (ravkavonline.co.il) load normally.
 - **History, archives, find, pictures**: `copyBackForwardList` is
   `Page.getNavigationHistory` read after each history change (multi-step
   `goBackOrForward` is `Page.navigateToHistoryEntry`); `saveWebArchive` is
