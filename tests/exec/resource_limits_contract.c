@@ -117,13 +117,16 @@ static void test_nofile(const char* dir) {
   unlink(path);
   errno = 0;
   c = open(path, O_CREAT | O_WRONLY, 0600);
+  int error = errno;
   int created = access(path, F_OK) == 0;
-  checkf(c == -1 && errno == EMFILE && !created,
+  checkf(c == -1 && error == EMFILE && !created,
          "open(O_CREAT) past the limit fails with EMFILE and creates nothing (errno %lld, created %lld)",
-         errno, created);
+         error, created);
   int fds[2] = {-1, -1};
   errno = 0;
-  checkf(pipe(fds) == -1 && errno == EMFILE, "pipe past the limit fails with EMFILE (errno %lld)%.0lld", errno, 0);
+  c = pipe(fds);
+  error = errno;
+  checkf(c == -1 && error == EMFILE, "pipe past the limit fails with EMFILE (got %lld, errno %lld)", c, error);
   errno = 0;
   c = socket(AF_UNIX, SOCK_STREAM, 0);
   checkf(c == -1 && errno == EMFILE, "socket past the limit fails with EMFILE (got %lld, errno %lld)", c, errno);
