@@ -248,7 +248,9 @@ static void lock_interrupt(void) {
   int c = open(path, O_RDWR);
   pthread_t second_thread;
   struct lock_waiter second;
-  check("restart order: held again", c >= 0 && lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10) == 0);
+  // The previous case's waiter (over b) still holds the range: release it.
+  check("restart order: held again", c >= 0 && lock_range(b, F_OFD_SETLK, F_UNLCK, 0, 10) == 0 &&
+                                         lock_range(a, F_OFD_SETLK, F_WRLCK, 0, 10) == 0);
   check("restart order: a first waiter", lock_start(&thread, &w, b, F_OFD_SETLKW, F_WRLCK, 0, 10));
   check("restart order: a second waiter", lock_start(&second_thread, &second, c, F_OFD_SETLKW, F_WRLCK, 0, 10));
   lock_handled = 0;
