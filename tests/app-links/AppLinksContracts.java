@@ -290,7 +290,8 @@ public final class AppLinksContracts {
             }
             // IPv6 transition prefixes reach the IPv4 address they embed.
             for (String address : List.of("64:ff9b::a01:203", "64:ff9b::7f00:1", "64:ff9b:1::5db8:d70e",
-                    "2002:c0a8:101::1", "2002:7f00:1::1", "::10.1.2.3", "::127.0.0.1", "2001:0:4136:e378::1")) {
+                    "2002:c0a8:101::1", "2002:7f00:1::1", "::10.1.2.3", "::127.0.0.1", "2001:0:4136:e378::1",
+                    "::ffff:0:a01:203", "100::1", "192.0.2.1", "198.51.100.7", "203.0.113.9")) {
                 check(!AppLinkVerifier.isPublic(InetAddress.getByName(address)), "non-public transition address " + address);
             }
             for (String address : List.of("64:ff9b::5db8:d70e", "2002:5db8:d70e::1")) {
