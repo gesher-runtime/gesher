@@ -109,22 +109,28 @@ public final class WebViewDataDirectoryTest {
         check(WebViewDataDirectory.select(P, "a:b", new String[]{"app_webview_a:b"}).equals("app_webview_a:b"),
                 "decoded name is its own");
 
-        // Profiles an earlier Gesher created under Android's name are used again.
+        // Only long profiles an earlier Gesher created under Android's name are used again:
+        // this code never creates a name that long, so no other suffix can own it.
         String legacyLong = repeat('l', 200);
         String[] legacy = {"app_webview_%legacy", "app_webview_x:y", "app_webview_" + legacyLong};
-        check(WebViewDataDirectory.select(P, "%legacy", legacy).equals("app_webview_%legacy"), "legacy leading %");
-        check(WebViewDataDirectory.select(P, "x" + COLON + "y", legacy).equals("app_webview_x" + COLON + "y"),
-                "legacy private-use name, listed decoded");
         check(WebViewDataDirectory.select(P, legacyLong, legacy).equals("app_webview_" + legacyLong), "legacy long name");
-        check(WebViewDataDirectory.select(P, "%LEGACY", legacy).equals(WebViewDataDirectory.escapedName(P, "%LEGACY")),
-                "a legacy profile's case variant is not reused");
-        check(WebViewDataDirectory.select(P, "%new", legacy).equals(WebViewDataDirectory.escapedName(P, "%new")),
-                "no legacy profile: escaped");
+        check(WebViewDataDirectory.select(P, repeat('L', 200), legacy)
+                .equals(WebViewDataDirectory.escapedName(P, repeat('L', 200))), "a legacy profile's case variant is not reused");
+        check(WebViewDataDirectory.select(P, "%legacy", legacy).equals(WebViewDataDirectory.escapedName(P, "%legacy")),
+                "leading % is not reused: it is the escaped names' namespace");
+        check(WebViewDataDirectory.select(P, "x" + COLON + "y", legacy)
+                .equals(WebViewDataDirectory.escapedName(P, "x" + COLON + "y")),
+                "U+F000 + a reserved character is not reused: it is the reserved spelling's directory");
+        check(WebViewDataDirectory.select(P, "%" + legacyLong, new String[]{"app_webview_%" + legacyLong})
+                .equals(WebViewDataDirectory.escapedName(P, "%" + legacyLong)), "long leading % is not reused");
         check(WebViewDataDirectory.select(P, "dot.", new String[]{"app_webview_dot."})
                 .equals(WebViewDataDirectory.escapedName(P, "dot.")), "never accepted before: escaped");
         check(!WebViewDataDirectory.legacyAccepted("a:b") && !WebViewDataDirectory.legacyAccepted("a\\b")
                 && WebViewDataDirectory.legacyAccepted("%x") && !WebViewDataDirectory.legacyAccepted(repeat('z', 244)),
                 "the old acceptance rule");
+        check(WebViewDataDirectory.legacyReusable(P, legacyLong) && !WebViewDataDirectory.legacyReusable(P, "%legacy")
+                && !WebViewDataDirectory.legacyReusable(P, repeat('l', 116)) && WebViewDataDirectory.legacyReusable(P, repeat('l', 117))
+                && !WebViewDataDirectory.legacyReusable(P, repeat('l', 244)), "reusable legacy names");
         check(WebViewDataDirectory.decodeReserved("a" + COLON + PRIVATE).equals("a:" + PRIVATE), "decode");
 
         // Escaped names differ from each other ignoring case, and from every kept Android name.
@@ -143,8 +149,72 @@ public final class WebViewDataDirectoryTest {
             String owner = escapedNames.get(WebViewDataDirectory.androidName(P, suffix).toUpperCase(Locale.ROOT));
             check(owner == null, "kept name in the escaped namespace: " + suffix + " / " + owner);
         }
+        // Names this code creates are never longer than MAX_KEPT_NAME; reused legacy names
+        // always are, so a reused directory cannot be one this code made for another suffix.
+        for (String suffix : suffixes) {
+            check(WebViewDataDirectory.select(P, suffix, null).length() <= WebViewDataDirectory.MAX_KEPT_NAME,
+                    "created name length: " + suffix);
+            check(WebViewDataDirectory.escapedName(P, suffix).length() <= WebViewDataDirectory.MAX_KEPT_NAME,
+                    "escaped name length: " + suffix);
+        }
+
+        // Processes choosing their directories one after another on one case-folding disk:
+        // distinct suffixes never share one, whatever was there before (QA's probe cases too).
+        String hashedY = WebViewDataDirectory.escapedName(P, repeat('y', 65));
+        String[][] sequences = {
+            {"trailing.", "%trailing%002E"},
+            {"FOO", "foo", "%foo"},
+            {repeat('y', 65), "%#" + hashedY.substring(hashedY.indexOf('#') + 1)},
+            {"a:b", "a" + COLON + "b"},
+            {"a" + COLON + "b", "a:b"},
+            {"%foo", "FOO", "foo"},
+            {"Core", "core", "CORE", "%core", "%%0063ore", "core.", "%core%002E"},
+            {legacyLong, repeat('L', 200), "%" + legacyLong},
+        };
+        String[][] seeds = {{}, legacy, {"app_webview_FOO", "app_webview_a:b", "app_webview_" + repeat('L', 200)}};
+        for (String[] seed : seeds) {
+            for (String[] sequence : sequences) {
+                simulate(seed, sequence);
+                String[] reversed = sequence.clone();
+                java.util.Collections.reverse(java.util.Arrays.asList(reversed));
+                simulate(seed, reversed);
+            }
+            simulate(seed, suffixes);
+            String[] all = suffixes.clone();
+            java.util.Collections.reverse(java.util.Arrays.asList(all));
+            simulate(seed, all);
+        }
+
         // Stable: the same suffix always gives the same name.
         check(WebViewDataDirectory.escapedName(P, "x:Y").equals(WebViewDataDirectory.escapedName(P, "x:Y")), "stable");
         System.out.println("WebViewDataDirectoryTest all passed: " + checks + " checks");
+    }
+
+    /**
+     * Each suffix picks its directory from the listing, as GesherWebView does, and the disk
+     * then holds it (decoded, folded as NTFS folds case). Seeded directories belong to the
+     * suffix an earlier Gesher kept under Android's name (or to nobody we test).
+     */
+    static void simulate(String[] seed, String[] sequence) {
+        Map<String, String> owners = new HashMap<>();
+        java.util.List<String> listing = new java.util.ArrayList<>();
+        for (String name : seed) {
+            listing.add(name);
+            owners.put(name.toUpperCase(Locale.ROOT), "seed:" + name.substring(P.length() + 1));
+        }
+        for (String suffix : sequence) {
+            String name = WebViewDataDirectory.select(P, suffix, listing.toArray(new String[0]));
+            String disk = WebViewDataDirectory.decodeReserved(name);
+            String key = disk.toUpperCase(Locale.ROOT);
+            String owner = owners.get(key);
+            if (owner == null) {
+                owners.put(key, suffix);
+                listing.add(disk);
+            } else {
+                // Only the suffix whose name the existing directory has exactly may use it.
+                check(owner.equals(suffix) || owner.equals("seed:" + suffix),
+                        "shared directory " + disk + ": " + suffix + " / " + owner);
+            }
+        }
     }
 }

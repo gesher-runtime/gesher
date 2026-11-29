@@ -30,9 +30,8 @@ import java.security.NoSuchAlgorithmException;
  *
  * <p>The choice depends on the parent's contents, not only on the suffix: a case variant
  * of an existing profile is escaped, so whichever spelling came first keeps Android's
- * name. Before Gesher accepted every suffix it accepted some that are now escaped (a leading
- * '%', U+F000 + a reserved character, an unpaired surrogate, a long name); when such a
- * profile already exists under Android's name, it is used again rather than left behind.
+ * name, and a long suffix an earlier Gesher kept under Android's name keeps that profile
+ * ({@link #select}).
  */
 final class WebViewDataDirectory {
     /** The longest Android name kept, in UTF-16 units (NTFS allows 255 per name). */
@@ -52,7 +51,11 @@ final class WebViewDataDirectory {
     /** Whether gesher-base stores Android's name as itself, in a directory of its own. */
     static boolean keepsAndroidName(String prefix, String suffix) {
         if (suffix == null) return true;
-        if (androidName(prefix, suffix).length() > MAX_KEPT_NAME) return false;
+        return androidName(prefix, suffix).length() <= MAX_KEPT_NAME && storable(suffix);
+    }
+
+    /** Whether gesher-base stores the suffix as itself, apart from other names, at any length. */
+    private static boolean storable(String suffix) {
         if (suffix.startsWith("%")) return false; // the escaped names' namespace
         if (!suffix.isEmpty()) {
             char last = suffix.charAt(suffix.length() - 1);
@@ -96,8 +99,16 @@ final class WebViewDataDirectory {
     /**
      * The name to use ({@code existing} is the parent's listing, as gesher-base gives it, or
      * null): Android's when gesher-base keeps it and no other directory in the parent has it
-     * under a different case; Android's when an earlier Gesher accepted the suffix and its
-     * profile exists under that name; otherwise the escaped name.
+     * under a different case; Android's for a long suffix an earlier Gesher accepted, when its
+     * profile exists under exactly that name; otherwise the escaped name.
+     *
+     * <p>Only long names are reused: this code never creates a name longer than
+     * {@link #MAX_KEPT_NAME} (kept names stop there, escaped and hashed names are shorter), so
+     * such a directory can only be an earlier Gesher's, and that Gesher refused a second
+     * spelling that differed only in case. Other suffixes it accepted and this code escapes
+     * (a leading '%', U+F000 + a reserved character, an unpaired surrogate) share their names
+     * with escaped names or with reserved-character spellings, so their old profiles are not
+     * reused.
      */
     static String select(String prefix, String suffix, String[] existing) {
         String name = androidName(prefix, suffix);
@@ -105,7 +116,7 @@ final class WebViewDataDirectory {
         if (keepsAndroidName(prefix, suffix)) {
             return foldedOnly(name, existing) ? escapedName(prefix, suffix) : name;
         }
-        if (legacyAccepted(suffix) && listed(name, existing)) return name;
+        if (legacyReusable(prefix, suffix) && listed(name, existing)) return name;
         return escapedName(prefix, suffix);
     }
 
@@ -129,6 +140,12 @@ final class WebViewDataDirectory {
             if (other.length() == decoded.length() && other.equalsIgnoreCase(decoded)) folded = true;
         }
         return folded;
+    }
+
+    /** A suffix whose old profile, under Android's name, no current name can reach. */
+    static boolean legacyReusable(String prefix, String suffix) {
+        return androidName(prefix, suffix).length() > MAX_KEPT_NAME && legacyAccepted(suffix)
+                && storable(suffix);
     }
 
     /** The suffixes Gesher accepted before it took Android's rule (patch 0782's old check). */

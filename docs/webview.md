@@ -507,7 +507,7 @@ limits; NTFS itself allows 255 per name. The escaped name is `app_webview_%` and
 the suffix with each character other than `a-z`, `0-9`, `-`, `_` and a
 non-final `.` as `%XXXX`; when that part is over 64 characters the name is
 `app_webview_%#<SHA-256 of the suffix>` (78 characters). Distinct suffixes never
-share a directory.
+share a directory, including with the existing directories described below.
 
 The name can depend on what the data directory already holds, not only on the
 suffix:
@@ -515,14 +515,15 @@ suffix:
 - NTFS folds case, so a suffix that differs from an existing profile's name
   only in case gets its escaped name. Whichever spelling created its profile
   first keeps Android's name.
-- Gesher once accepted fewer suffixes, and some it accepted are now escaped (a
-  leading `%`, U+F000 plus a reserved character, an unpaired surrogate, a
-  suffix of 117-243 units). When such a profile already exists under Android's
-  name, it is used again. A profile whose name the listing cannot give back
-  exactly (an unpaired surrogate) is not found and starts afresh. A reused
-  U+F000 name is the same directory as the reserved-character spelling of that
-  suffix, and a reused leading-`%` name can equal another suffix's escaped name;
-  those suffixes then share the old profile.
+- Gesher once accepted fewer suffixes, and some it accepted are now escaped.
+  A suffix of 117-243 units that it kept under Android's name keeps that
+  profile when it exists under exactly that name: Gesher now creates no name
+  longer than 128 units, so no other suffix can own such a directory. The
+  others are not reused, because their old names are names Gesher now gives
+  other suffixes: a leading `%` (the escaped names), U+F000 plus a reserved
+  character (the reserved character's own spelling), and an unpaired surrogate.
+  An app that used one of those suffixes starts its WebView profile afresh; the
+  old directory stays in its data directory.
 
 The mapping is `WebViewDataDirectory.java`, tested by
 `tests/webview-data-directory` and `tests/windows/run-webview-lifecycle.ps1`.

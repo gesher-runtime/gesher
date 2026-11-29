@@ -52,11 +52,24 @@ final class Checks {
         return sb.toString();
     }
     /** Creates the process's WebView2 environment and profile: a cookie written and read back. */
-    static void cookieRoundTrip(String url) {
+    static void cookieRoundTrip(String url) throws Exception {
         CookieManager cookies=CookieManager.getInstance();
-        cookies.setCookie(url,"profile=written");
-        String value=null;
-        for(int attempt=0;attempt<6 && value==null;attempt++) value=cookies.getCookie(url);
+        // One bounded wait for a cold WebView2 start: the callback arrives on a thread of our
+        // own, as this activity's main thread is blocked here.
+        android.os.HandlerThread thread=new android.os.HandlerThread("viewlife-cookie");
+        thread.start();
+        try {
+            java.util.concurrent.CountDownLatch done=new java.util.concurrent.CountDownLatch(1);
+            boolean[] stored=new boolean[1];
+            new android.os.Handler(thread.getLooper()).post(()->cookies.setCookie(url,"profile=written",ok->{
+                stored[0]=Boolean.TRUE.equals(ok);
+                done.countDown();
+            }));
+            require(done.await(20,java.util.concurrent.TimeUnit.SECONDS) && stored[0]);
+        } finally {
+            thread.quitSafely();
+        }
+        String value=cookies.getCookie(url);
         require(value!=null && value.contains("profile=written"));
     }
     static void disabled(Operation action) throws Exception {
