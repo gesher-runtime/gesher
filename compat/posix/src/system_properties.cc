@@ -591,9 +591,16 @@ bool Wait(const std::string* name, uint32_t old_serial, uint32_t* new_serial,
       if (!lock.held || !Refresh(area)) return false;
       uint32_t current = area->cached_generation;
       if (name) {
-        auto found = area->values.find(*name);
-        if (found == area->values.end()) return false;
-        current = found->second.serial;
+        // A property this process presents differently (AppAbiOverride) keeps
+        // the serial Get reported for it; read-only values never change.
+        std::string override_text;
+        if (AppAbiOverride(*name, &override_text)) {
+          current = Serial(*name, override_text);
+        } else {
+          auto found = area->values.find(*name);
+          if (found == area->values.end()) return false;
+          current = found->second.serial;
+        }
       }
       if (current != old_serial) {
         if (new_serial) *new_serial = current;

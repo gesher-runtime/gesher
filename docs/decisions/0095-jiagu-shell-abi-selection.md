@@ -107,19 +107,26 @@ the text is handled separately from this decision.
 
 ## Consequences
 
-- EWPE Smart 1.27.0.1 stops at the same point it would on an x86-64 Android
-  device with ARM translation. A build of the app protected with Jiagu's x86
-  support (`libjgcge_x86.so`/`libjgcge_x64.so` in its assets, or
-  `needX86Bridge` set) would take a different path.
-- Not explored, because the stub never gets there: what `libjgcge_x64.so`
-  (or, through the bridge, `libjgcge_a64.so`) expects of ART. Jiagu's shell
-  is known to hook ART by symbol like Ijiami's (0086); that would be the next
-  step for a Jiagu build that includes x86.
+- Every app whose only native libraries are `arm64-v8a` sees the arm64-only
+  ABI list, not only packed ones: `Build.CPU_ABI`/`SUPPORTED_ABIS`/
+  `SUPPORTED_64_BIT_ABIS` are `arm64-v8a`, `SUPPORTED_32_BIT_ABIS` is empty.
+  Packers that choose a library by the ABI (Jiagu here, Ijiami's Java shell in
+  0084) now choose their arm64 library, which runs through translation.
+- Still `x86_64` in the same process: `os.arch`, `uname -m`, `/proc/cpuinfo`
+  (the PC's processor), `/system/bin/linker64` and its `/proc/self/maps`
+  mapping (0096), `VMRuntime.vmInstructionSet()` and x86-64 ELF files the app
+  loads, which run natively. A check that compares these sources sees both.
+- Apps with `x86_64` libraries (also with `arm64-v8a` ones), Java-only apps,
+  `system_server` and Gesher's own processes keep `x86_64,arm64-v8a`.
+- The presentation follows the environment `SystemServer` gives the app
+  process (and its children); an app started in-process for development
+  (`Main.runInProcess`) keeps the shared values.
+- Not yet verified end to end: whether a Jiagu or Ijiami shell's arm64
+  library then runs on Gesher's ART; those shells hook ART by symbol (0086).
 
-## Open scope question
+## Scope
 
-Whether Gesher may present itself as an arm64-only device (`CPU_ABI`
-`arm64-v8a`, no x86 ABIs, matching `build.prop`) to an app that ships only
-arm64 code, running all of it through translation. That is a different device
-model, not a fix to a contract, and it would change what every such app sees
-(not only packed ones). It needs a maintainer decision before any work.
+Decided by the maintainer on 2026-11-29 (issue #689): presenting `arm64-v8a`
+to apps that ship only arm64 code is a desktop adaptation listed in
+CONTRIBUTING.md's examples. The earlier open question (whether Gesher may
+present itself as an arm64 device to such apps) is resolved by that decision.
