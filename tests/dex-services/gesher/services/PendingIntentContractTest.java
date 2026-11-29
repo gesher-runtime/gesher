@@ -641,7 +641,7 @@ public final class PendingIntentContractTest {
      * a default action, so an unverified app never wins it (docs/app-links.md).
      */
     @SuppressWarnings("unchecked")
-    private static void appLinks() throws Exception {
+    private static void appLinks(boolean nativeRuntime) throws Exception {
         try (Harness h = new Harness()) {
             String unverified = "gesher.pending.links.unverified", verified = "gesher.pending.links.verified";
             Map<String,Object> values = new LinkedHashMap<>((Map<String,Object>)get(h.pm, "mPackages"));
@@ -677,6 +677,9 @@ public final class PendingIntentContractTest {
                 check(host != null && started.isEmpty() && opened.equals(List.of(url, url)),
                         "Unapproved host-launched link reached an app instead of the browser: started=" + started);
 
+                // Starting an app's activity needs the native runtime (clocks, windows):
+                // the ART run covers it; the host JVM covers the browser routing above.
+                if (!nativeRuntime) return;
                 List<Runnable> work = new ArrayList<>();
                 com.gesher.server.DomainVerifications engine = new com.gesher.server.DomainVerifications(
                         com.gesher.server.AppLinkDomains.packages((com.gesher.server.PackageManagerService)h.pm),
@@ -735,7 +738,7 @@ public final class PendingIntentContractTest {
         if (selected.equals("all") || selected.equals("cancel")) cancellation();
         if (selected.equals("all") || selected.equals("completion")) completion();
         if (selected.equals("all") || selected.equals("public")) publicApi(realBinder);
-        if (selected.equals("all") || selected.equals("applinks")) appLinks();
+        if (selected.equals("all") || selected.equals("applinks")) appLinks(realBinder);
     }
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
