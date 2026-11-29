@@ -16,19 +16,29 @@ import java.security.NoSuchAlgorithmException;
  *
  * <p>A few names cannot be stored that way: '\' separates names on Windows, a NUL is not a
  * file name character, a trailing dot or space is dropped by Windows, a private-use
- * character in U+F000-U+F0FF or an unpaired surrogate aliases another name, and a name
- * longer than 255 UTF-16 units does not fit. NTFS also folds case, so {@code Core} and
- * {@code core} would share a directory. Those suffixes get an escaped name instead, in a
- * separate namespace that no kept name can reach: {@code app_webview_%} followed by the
- * suffix with every character except a-z, 0-9, '-', '_' and a non-final '.' written as
- * {@code %XXXX} (its UTF-16 unit in upper-case hex). Distinct suffixes give distinct escaped
- * names even when case is ignored; a name that would be too long becomes
- * {@code app_webview_%#<SHA-256 of the suffix>}. Device names (CON, NUL, COM1) cannot occur:
- * every name starts with the {@code app_webview} prefix.
+ * character that gesher-base reads back as a reserved one (U+F000 + c) or an unpaired
+ * surrogate aliases another name, and a name longer than {@link #MAX_KEPT_NAME} would push
+ * WebView2's profile files (EBWebView\Default\...) toward Windows' path limits. NTFS also
+ * folds case, so {@code Core} and {@code core} would share a directory. Those suffixes get
+ * an escaped name instead, in a separate namespace that no kept name can reach:
+ * {@code app_webview_%} followed by the suffix with every character except a-z, 0-9, '-',
+ * '_' and a non-final '.' written as {@code %XXXX} (its UTF-16 unit in upper-case hex).
+ * Distinct suffixes give distinct escaped names even when case is ignored; an escaped part
+ * longer than {@link #MAX_ESCAPED} becomes {@code app_webview_%#<SHA-256 of the suffix>}.
+ * Device names (CON, NUL, COM1) cannot occur: every name starts with the
+ * {@code app_webview} prefix.
+ *
+ * <p>The choice depends on the parent's contents, not only on the suffix: a case variant
+ * of an existing profile is escaped, so whichever spelling came first keeps Android's
+ * name. Before Gesher accepted every suffix it accepted some that are now escaped (a leading
+ * '%', U+F000 + a reserved character, an unpaired surrogate, a long name); when such a
+ * profile already exists under Android's name, it is used again rather than left behind.
  */
 final class WebViewDataDirectory {
-    /** NTFS's limit for one name, in UTF-16 units. */
-    static final int MAX_NAME = 255;
+    /** The longest Android name kept, in UTF-16 units (NTFS allows 255 per name). */
+    static final int MAX_KEPT_NAME = 128;
+    /** The longest escaped part before it is hashed (a hashed name is 64 hex digits). */
+    static final int MAX_ESCAPED = 64;
     private static final String HEX = "0123456789ABCDEF";
 
     private WebViewDataDirectory() {
@@ -42,7 +52,7 @@ final class WebViewDataDirectory {
     /** Whether gesher-base stores Android's name as itself, in a directory of its own. */
     static boolean keepsAndroidName(String prefix, String suffix) {
         if (suffix == null) return true;
-        if (androidName(prefix, suffix).length() > MAX_NAME) return false;
+        if (androidName(prefix, suffix).length() > MAX_KEPT_NAME) return false;
         if (suffix.startsWith("%")) return false; // the escaped names' namespace
         if (!suffix.isEmpty()) {
             char last = suffix.charAt(suffix.length() - 1);
@@ -51,7 +61,7 @@ final class WebViewDataDirectory {
         for (int i = 0; i < suffix.length(); i++) {
             char c = suffix.charAt(i);
             if (c == 0 || c == '\\' || c == '/') return false;
-            if (c >= 0xF000 && c <= 0xF0FF) return false;
+            if (encodedReserved(c)) return false;
             if (Character.isHighSurrogate(c)) {
                 if (i + 1 < suffix.length() && Character.isLowSurrogate(suffix.charAt(i + 1))) {
                     i++;
@@ -79,32 +89,79 @@ final class WebViewDataDirectory {
                 for (int shift = 12; shift >= 0; shift -= 4) sb.append(HEX.charAt((c >> shift) & 0xF));
             }
         }
-        if (sb.length() <= MAX_NAME) return sb.toString();
+        if (sb.length() - prefix.length() - 2 <= MAX_ESCAPED) return sb.toString();
         return prefix + "_%#" + sha256(suffix);
     }
 
     /**
-     * The name to use: Android's when gesher-base keeps it and no other directory in the
-     * parent has it under a different case ({@code existing} is the parent's listing, or
-     * null), otherwise the escaped name.
+     * The name to use ({@code existing} is the parent's listing, as gesher-base gives it, or
+     * null): Android's when gesher-base keeps it and no other directory in the parent has it
+     * under a different case; Android's when an earlier Gesher accepted the suffix and its
+     * profile exists under that name; otherwise the escaped name.
      */
     static String select(String prefix, String suffix, String[] existing) {
         String name = androidName(prefix, suffix);
-        if (suffix != null && (!keepsAndroidName(prefix, suffix) || foldedOnly(name, existing))) {
-            return escapedName(prefix, suffix);
+        if (suffix == null) return name;
+        if (keepsAndroidName(prefix, suffix)) {
+            return foldedOnly(name, existing) ? escapedName(prefix, suffix) : name;
         }
-        return name;
+        if (legacyAccepted(suffix) && listed(name, existing)) return name;
+        return escapedName(prefix, suffix);
+    }
+
+    /** Whether the listing has the name exactly (it lists encoded characters decoded). */
+    static boolean listed(String name, String[] existing) {
+        if (existing == null) return false;
+        String decoded = decodeReserved(name);
+        for (String other : existing) {
+            if (other.equals(decoded)) return true;
+        }
+        return false;
     }
 
     /** Whether the listing has name under another case only (NTFS would open that one). */
     static boolean foldedOnly(String name, String[] existing) {
         if (existing == null) return false;
+        String decoded = decodeReserved(name);
         boolean folded = false;
         for (String other : existing) {
-            if (other.equals(name)) return false;
-            if (other.length() == name.length() && other.equalsIgnoreCase(name)) folded = true;
+            if (other.equals(decoded)) return false;
+            if (other.length() == decoded.length() && other.equalsIgnoreCase(decoded)) folded = true;
         }
         return folded;
+    }
+
+    /** The suffixes Gesher accepted before it took Android's rule (patch 0782's old check). */
+    static boolean legacyAccepted(String suffix) {
+        if (suffix.length() > 243 || suffix.equals(".") || suffix.equals("..")
+                || suffix.endsWith(".") || suffix.endsWith(" ")) {
+            return false;
+        }
+        for (int i = 0; i < suffix.length(); i++) {
+            char c = suffix.charAt(i);
+            if (c < 32 || "<>:\"/\\|?*".indexOf(c) >= 0) return false;
+        }
+        return true;
+    }
+
+    /** gesher-base's reserved characters (ADR 0083): 1-31 and {@code : * ? " < > |}. */
+    private static boolean reserved(char c) {
+        return c >= 1 && c < 0x20 || ":*?\"<>|".indexOf(c) >= 0;
+    }
+
+    /** A character gesher-base reads back from disk as a reserved one (U+F000 + c). */
+    static boolean encodedReserved(char c) {
+        return c >= 0xF000 && c < 0xF080 && reserved((char) (c - 0xF000));
+    }
+
+    /** The name as gesher-base lists it: U+F000 + a reserved character comes back as c. */
+    static String decodeReserved(String name) {
+        StringBuilder sb = new StringBuilder(name.length());
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            sb.append(encodedReserved(c) ? (char) (c - 0xF000) : c);
+        }
+        return sb.toString();
     }
 
     private static String sha256(String value) {

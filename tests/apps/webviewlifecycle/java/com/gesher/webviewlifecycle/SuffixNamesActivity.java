@@ -40,6 +40,12 @@ public final class SuffixNamesActivity extends Activity {
             File folder=new File(getDataDir(),name);
             Checks.require(folder.isDirectory() && folder.equals(Checks.dataDirectory()));
             Checks.require(Arrays.asList(getDataDir().list()).contains(name));
+            // WebView2 itself uses the encoded folder: ':' is U+F03A there, not an NTFS stream.
+            String userData=Checks.userDataFolder();
+            Checks.require(userData!=null && userData.indexOf(':',2)<0 && userData.indexOf((char)0xF03A)>=0);
+            Checks.cookieRoundTrip("https://names.gesher.test/");
+            Checks.require(new File(folder,"EBWebView").isDirectory());
+            System.out.println("viewlife: user-data-hex "+Checks.hex(userData));
             File marker=new File(folder,"lifecycle-owner.txt");
             try(FileOutputStream output=new FileOutputStream(marker)) { output.write(process.getBytes(StandardCharsets.UTF_8)); }
             byte[] bytes=new byte[(int)marker.length()];

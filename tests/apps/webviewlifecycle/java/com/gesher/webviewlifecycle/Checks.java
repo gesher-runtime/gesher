@@ -40,6 +40,25 @@ final class Checks {
         field.setAccessible(true);
         return (java.io.File)field.get(null);
     }
+    static String userDataFolder() throws Exception {
+        Field field=Class.forName("com.gesher.app.webview.GesherWebView").getDeclaredField("sUserDataFolder");
+        field.setAccessible(true);
+        return (String)field.get(null);
+    }
+    /** Each UTF-16 unit as four hex digits: logs need not keep private-use characters. */
+    static String hex(String value) {
+        StringBuilder sb=new StringBuilder();
+        for(char c:value.toCharArray()) sb.append(String.format(java.util.Locale.ROOT,"%04x",(int)c));
+        return sb.toString();
+    }
+    /** Creates the process's WebView2 environment and profile: a cookie written and read back. */
+    static void cookieRoundTrip(String url) {
+        CookieManager cookies=CookieManager.getInstance();
+        cookies.setCookie(url,"profile=written");
+        String value=null;
+        for(int attempt=0;attempt<6 && value==null;attempt++) value=cookies.getCookie(url);
+        require(value!=null && value.contains("profile=written"));
+    }
     static void disabled(Operation action) throws Exception {
         try { action.run(); throw new AssertionError("Disabled WebView API succeeded"); }
         catch (IllegalStateException expected) {

@@ -30,6 +30,8 @@ public final class GesherWebView {
     private static boolean sConfigured;
     /** The configured data directory, as the app's Java code names it. */
     private static File sDataDirectory;
+    /** The Windows user data folder given to WebView2. */
+    private static String sUserDataFolder;
     private static String sUserAgent;
 
     private GesherWebView() {
@@ -109,14 +111,15 @@ public final class GesherWebView {
             String args = System.getenv("GESHER_WEBVIEW_ARGS");
             // The names under the drive as gesher-base stores them (ADR 0083): ':' and the
             // other characters Windows reserves are private-use characters on disk.
-            WebView2Host.configure(WebView2Host.windowsPath(dir.getAbsolutePath()),
-                    args != null ? args : "");
+            String folder = WebView2Host.windowsPath(dir.getAbsolutePath());
+            WebView2Host.configure(folder, args != null ? args : "");
             sDataDirectory = dir;
+            sUserDataFolder = folder;
             sConfigured = true;
             String version = WebView2Host.runtimeVersion();
             if (version != null) {
                 log("WebView2 Runtime " + version + " (" + WebView2Host.loaderKind()
-                        + "), user data in " + dir);
+                        + "), user data in " + folder);
             } else {
                 log("WebView2 is unavailable (" + WebView2Host.runtimeError()
                         + "): WebViews stay empty. Install the Microsoft Edge WebView2 Runtime.");
@@ -141,7 +144,7 @@ public final class GesherWebView {
             return dir;
         }
         String[] after = parent.list();
-        if (after == null || java.util.Arrays.asList(after).contains(name)) return dir;
+        if (after == null || WebViewDataDirectory.listed(name, after)) return dir;
         dir = new File(parent, WebViewDataDirectory.escapedName(prefix, suffix));
         if (!dir.mkdirs() && !dir.isDirectory()) {
             throw new IllegalStateException("Cannot create the WebView data directory");

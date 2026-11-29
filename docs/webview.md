@@ -498,14 +498,36 @@ process name, `com.samsung.android.oneconnect:Core`). The directory keeps that
 name whenever Windows can hold it apart from other names: gesher-base stores
 `:` and the other reserved characters as private-use characters (ADR 0083), so
 the app lists the name it chose, and WebView2 gets the encoded Windows path. A
-suffix Windows cannot hold that way (a `\`, a NUL, a trailing dot or space, a
-character in U+F000-U+F0FF, an unpaired surrogate, a leading `%`, a name over
-255 UTF-16 units) or one that differs from an existing profile's only in case
-(NTFS folds case) gets an escaped name: `app_webview_%` and the suffix with each
-character other than `a-z`, `0-9`, `-`, `_` and a non-final `.` as `%XXXX`
-(`app_webview_%#<SHA-256>` when that is too long). Distinct suffixes never share
-a directory (`WebViewDataDirectory.java`, tested by
-`tests/webview-data-directory`). Chromium's occlusion tracking is off
+suffix Windows cannot hold that way gets an escaped name: a `\`, a NUL, a
+trailing dot or space, a private-use character that gesher-base reads back as a
+reserved one (U+F000 plus a reserved character), an unpaired surrogate, a
+leading `%`, or a name over 128 UTF-16 units. That limit keeps WebView2's own
+files (`EBWebView\Default\...`, several levels deep) clear of Windows' path
+limits; NTFS itself allows 255 per name. The escaped name is `app_webview_%` and
+the suffix with each character other than `a-z`, `0-9`, `-`, `_` and a
+non-final `.` as `%XXXX`; when that part is over 64 characters the name is
+`app_webview_%#<SHA-256 of the suffix>` (78 characters). Distinct suffixes never
+share a directory.
+
+The name can depend on what the data directory already holds, not only on the
+suffix:
+
+- NTFS folds case, so a suffix that differs from an existing profile's name
+  only in case gets its escaped name. Whichever spelling created its profile
+  first keeps Android's name.
+- Gesher once accepted fewer suffixes, and some it accepted are now escaped (a
+  leading `%`, U+F000 plus a reserved character, an unpaired surrogate, a
+  suffix of 117-243 units). When such a profile already exists under Android's
+  name, it is used again. A profile whose name the listing cannot give back
+  exactly (an unpaired surrogate) is not found and starts afresh. A reused
+  U+F000 name is the same directory as the reserved-character spelling of that
+  suffix, and a reused leading-`%` name can equal another suffix's escaped name;
+  those suffixes then share the old profile.
+
+The mapping is `WebViewDataDirectory.java`, tested by
+`tests/webview-data-directory` and `tests/windows/run-webview-lifecycle.ps1`.
+
+Chromium's occlusion tracking is off
 (`--disable-features=CalculateNativeWinOcclusion`), so a WebView keeps
 drawing in a window that is covered or off the desktop;
 `$GESHER_WEBVIEW_ARGS` adds browser arguments.
