@@ -51,6 +51,10 @@ import java.util.Set;
 final class ContentProviders {
     /** How long getContentProvider waits for a provider's process to publish it. */
     private static final long PUBLISH_TIMEOUT_MS = 120_000;
+    /** The data source at the head of a server-hosted provider's attribution chains. */
+    static final android.content.AttributionSource SYSTEM_DATA_SOURCE =
+            new android.content.AttributionSource.Builder(android.os.Process.SYSTEM_UID)
+                    .setPackageName("android").build();
 
     private final PackageManagerService mPm;
     private final ActivityTaskManagerService mAtm;
