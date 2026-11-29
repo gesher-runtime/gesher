@@ -54,10 +54,10 @@ final class Checks {
     /** Creates the process's WebView2 environment and profile: a cookie written and read back. */
     static void cookieRoundTrip(String url) throws Exception {
         CookieManager cookies=CookieManager.getInstance();
-        // One bounded wait (20 s) for a cold WebView2 start: the write's callback arrives on a
+        // One bounded wait (30 s) for a cold WebView2 start: the write's callback arrives on a
         // thread of our own, as this activity's main thread is blocked here.
         long start=System.nanoTime();
-        long deadline=start+java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
+        long deadline=start+java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
         android.os.HandlerThread thread=new android.os.HandlerThread("viewlife-cookie");
         thread.start();
         try {

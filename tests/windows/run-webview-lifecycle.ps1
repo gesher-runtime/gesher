@@ -34,7 +34,7 @@ $script:profile=$null
 $script:logs=$null
 $script:caseDir=$null
 $expectedBoot='gesher: boot image loaded: 5 spaces (boot.art boot-core-libart.art boot-core-icu4j.art boot-framework.art boot-gesher-app.art)'
-function Vm([string]$label,[string[]]$arguments){
+function Vm([string]$label,[string[]]$arguments,[int]$timeoutMs=45000){
     $start=New-Object Diagnostics.ProcessStartInfo
     $start.FileName=Join-Path $RuntimeDir 'dalvikvm.exe'
     $start.WorkingDirectory=$RuntimeDir
@@ -60,7 +60,7 @@ function Vm([string]$label,[string[]]$arguments){
     try{
         $null=$process.Start()
         $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
-        if(-not $process.WaitForExit(45000)){$process.Kill();throw "Synthetic WebView lifecycle VM timed out: $label"}
+        if(-not $process.WaitForExit($timeoutMs)){$process.Kill();throw "Synthetic WebView lifecycle VM timed out: $label"}
         $text=$stdout.GetAwaiter().GetResult()+$stderr.GetAwaiter().GetResult()
         [IO.File]::WriteAllText((Join-Path $script:caseDir "$label.log"),$text,[Text.Encoding]::UTF8)
         if($process.ExitCode -ne 0){throw "Synthetic WebView lifecycle VM failed: $label"}
@@ -68,7 +68,7 @@ function Vm([string]$label,[string[]]$arguments){
         return $text
     }finally{$process.Dispose()}
 }
-function Launcher([string]$label,[string[]]$arguments){Vm $label (@('com.gesher.app.Launcher')+$arguments)}
+function Launcher([string]$label,[string[]]$arguments,[int]$timeoutMs=45000){Vm $label (@('com.gesher.app.Launcher')+$arguments) $timeoutMs}
 $cases=@(
     @{Name='disable-before-use';Classes=@('DisabledActivity');Markers=@('disable-before-use')},
     @{Name='disable-after-use';Classes=@('UsedActivity');Markers=@('disable-after-use')},
@@ -106,7 +106,9 @@ foreach($case in $cases){
         }
         if(-not $script:device){throw 'No synthetic device namespace'}
         foreach($class in $case.Classes){
-            $null=Launcher $class @('launch','com.gesher.webviewlifecycle','--activity',(".$class"),'--headless','--keep-task')
+            # These activities start WebView2 itself (up to 30 s for a cold runtime).
+            $timeout=if($class -in 'SuffixNamesActivity','EscapedSuffixActivity'){90000}else{45000}
+            $null=Launcher $class @('launch','com.gesher.webviewlifecycle','--activity',(".$class"),'--headless','--keep-task') $timeout
         }
         $all=(@(Get-ChildItem -LiteralPath $script:logs -File|Where-Object{$_.Extension -eq '.log'}|ForEach-Object{ReadLog $_.FullName}))-join "`n"
         if($RequireBootImages){
