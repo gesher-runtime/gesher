@@ -9,8 +9,9 @@
 
 #include <gesher/perf_trace.h>
 #include <system/window.h>
-#include "../../bionic/display_refresh_hook.h"
 
+// The display timing (compat/bionic/display_timing.cc); absent (null) in host fixtures.
+extern "C" __attribute__((weak)) int64_t gesher_refresh_period_for_window(void* window);
 namespace gesher::media {
 
 // Keep at most one returned pixel allocation, never a published frame. A
@@ -453,7 +454,7 @@ int QueueSurface::perform(int operation, va_list args) {
       return 0;
     }
     case NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION:
-      *va_arg(args, int64_t*) = [] { int64_t p = gesher::RefreshPeriodFor(nullptr); return p > 0 ? p : int64_t{16666667}; }();
+      *va_arg(args, int64_t*) = gesher_refresh_period_for_window != nullptr && gesher_refresh_period_for_window(nullptr) > 0 ? gesher_refresh_period_for_window(nullptr) : 16666667;
       return 0;
     case NATIVE_WINDOW_GET_NEXT_FRAME_ID: {
       std::lock_guard<std::mutex> lock(mutex_);

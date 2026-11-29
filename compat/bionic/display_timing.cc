@@ -563,3 +563,10 @@ const gesher_builtin_symbol kDisplaySymbols[] = {{"JNI_OnLoad", reinterpret_cast
 
 }  // namespace
 }  // namespace gesher::bionic
+
+// For sources that host fixtures inline without their includes (compat/media/
+// surface/queue_surface.cc declares it weak): the same period as the hook.
+extern "C" int64_t gesher_refresh_period_for_window(void* window) {
+  return window != nullptr ? gesher::bionic::PeriodForWindow(window)
+                           : gesher::bionic::VsyncSource::Get().CurrentPeriod();
+}
