@@ -164,7 +164,9 @@ int QueueSurface::WritableSlotError() const {
   // the first frame. This in-process queue returns WOULD_BLOCK while those
   // slots are occupied. The negotiated dequeue limit applies after publication.
   const size_t used = WritableBuffersInUse();
-  if (frames_ == 0) return used >= kMaxWritableBuffers ? -EAGAIN : 0;
+  // As BufferQueue's mBufferHasBeenQueued: a frame number used by a forwarded
+  // frame the consumer refused does not count as a queued buffer.
+  if (queued_frames_ == 0) return used >= kMaxWritableBuffers ? -EAGAIN : 0;
   return used >= max_dequeued_buffers_ ? -ENOSYS : 0;
 }
 
@@ -219,6 +221,7 @@ int QueueSurface::PostFrame(int width, int height, int stride, const uint32_t* p
     if (abandoned_) return -ENODEV;
     if (SingleBufferOccupied()) return -EAGAIN;
     f->number = ++frames_;
+    ++queued_frames_;
     std::shared_ptr<const SurfaceFrame> previous = latest_;
     latest_ = std::move(f);
     publication = {listener_, forwarding_listener_, forwarding_listener_ ? latest_ : nullptr,
@@ -226,6 +229,7 @@ int QueueSurface::PostFrame(int width, int height, int stride, const uint32_t* p
     if (forwarding_listener_) {
       publication.withdraw = [this, frame = latest_, previous] {
         std::lock_guard<std::mutex> lock(mutex_);
+        --queued_frames_;
         if (latest_ == frame) latest_ = previous;
       };
     }
@@ -354,6 +358,7 @@ QueueSurface::Publication QueueSurface::PublishLocked(std::optional<int64_t> tim
       : timestamp_ns_ == NATIVE_WINDOW_TIMESTAMP_AUTO
           ? systemTime(SYSTEM_TIME_MONOTONIC) : timestamp_ns_;
   f->number = ++frames_;
+  ++queued_frames_;
   std::shared_ptr<const SurfaceFrame> previous = latest_;
   latest_ = std::move(f);
   copy_site.Add(gesher::perf::Now() - start);
@@ -365,6 +370,7 @@ QueueSurface::Publication QueueSurface::PublishLocked(std::optional<int64_t> tim
   std::shared_ptr<const SurfaceFrame> frame = latest_;
   return {listener_, forwarding_listener_, frame, [this, frame, previous] {
             std::lock_guard<std::mutex> lock(mutex_);
+            --queued_frames_;
             if (latest_ == frame) latest_ = previous;
           }};
 }

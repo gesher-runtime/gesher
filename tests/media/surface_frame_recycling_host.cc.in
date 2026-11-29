@@ -252,6 +252,33 @@ void ForwardedSingleBufferStatus() {
   }
 }
 
+// A refused first forwarded frame is not a queued buffer: like BufferQueue's
+// mBufferHasBeenQueued, the producer keeps the pre-queue slot allowance.
+void RefusedFirstFrameKeepsPreQueueSlots() {
+  auto forwarding = android::sp<QueueSurface>::make(16, 16);
+  ANativeWindow* window = forwarding.get();
+  bool refuse = true;
+  forwarding->SetForwardingListener([&](const SurfaceFrame&) { return refuse ? -EAGAIN : 0; });
+  ANativeWindow_Buffer cpu{};
+  Check(forwarding->lock(&cpu, nullptr) == 0, "first forwarded frame acquires a slot");
+  Check(forwarding->unlockAndPost() == -EAGAIN && forwarding->Latest() == nullptr,
+        "the consumer refuses the first forwarded frame");
+  ANativeWindowBuffer *first = nullptr, *second = nullptr, *third = nullptr;
+  int fence = -1;
+  Check(window->dequeueBuffer(window, &first, &fence) == 0 && first != nullptr &&
+            window->dequeueBuffer(window, &second, &fence) == 0 && second != nullptr,
+        "after a refused first frame the producer still takes both pre-queue slots");
+  Check(window->dequeueBuffer(window, &third, &fence) == -EAGAIN && third == nullptr,
+        "a refused first frame keeps WOULD_BLOCK, not the post-queue limit");
+  refuse = false;
+  Check(first != nullptr && window->queueBuffer(window, first, -1) == 0 &&
+            forwarding->Latest() != nullptr,
+        "an accepted frame is queued");
+  Check(window->dequeueBuffer(window, &third, &fence) == -ENOSYS && third == nullptr,
+        "the negotiated limit applies once a frame has been queued");
+  if (second != nullptr) window->cancelBuffer(window, second, -1);
+}
+
 void GeometryAndRetirement() {
   constexpr size_t a = 64u * 64u * 4u, b = 96u * 96u * 4u;
   auto surface = android::sp<QueueSurface>::make(64, 64);
@@ -412,6 +439,7 @@ int main(int argc, char** argv) {
   PixelsAndIdentity();
   SingleBufferOwnership();
   ForwardedSingleBufferStatus<QueueSurface>();
+  RefusedFirstFrameKeepsPreQueueSlots();
   GeometryAndRetirement();
   OutstandingReaders();
   ConcurrentPublication();

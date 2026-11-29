@@ -22,8 +22,9 @@ public final class NdkYuvImageReaderTest {
 
     public static void main(String[] args) throws Exception {
         if (args.length != 2) throw new IllegalArgumentException("JNI library and input MP4");
-        // A process started by dalvikvm registers the framework natives itself, as
-        // an app process has them from zygote (android.view.Surface, MediaCodec).
+        // A bare dalvikvm main class registers the framework natives itself
+        // (android.view.Surface, MediaCodec); Gesher's app processes get them
+        // from Main.bootstrap.
         System.loadLibrary("android_runtime");
         System.load(args[0]);
         long reader = createReader();
