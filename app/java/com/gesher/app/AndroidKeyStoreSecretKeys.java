@@ -466,7 +466,10 @@ final class AndroidKeyStoreSecretKeys {
 
         @Override
         protected void engineSetPadding(String name) throws javax.crypto.NoSuchPaddingException {
-            if (!padding.equalsIgnoreCase(name)) throw new javax.crypto.NoSuchPaddingException(name);
+            // JCA resolves an alias to this service's own name and then sets the requested
+            // padding: PKCS5Padding is JCA's name for the PKCS7 rule with AES.
+            boolean pkcs7 = ENCRYPTION_PADDING_PKCS7.equals(padding) && "PKCS5Padding".equalsIgnoreCase(name);
+            if (!padding.equalsIgnoreCase(name) && !pkcs7) throw new javax.crypto.NoSuchPaddingException(name);
         }
 
         private Cipher newCipher() throws InvalidKeyException {
