@@ -402,6 +402,7 @@ __attribute__((weak)) int sigprocmask(int how, const sigset_t* set, sigset_t* ol
 // other flags; ENOMEM below MINSIGSTKSZ. The old value is written only on
 // success.
 int sigaltstack(const stack_t* ss, stack_t* old_ss) {
+  gesher_signal_stack_fixup();
   const bool on = alt_stack.On(StackPointer());
   stack_t old;
   alt_stack.Report(on, &old);
@@ -507,6 +508,7 @@ int sigwait(const sigset_t* set, int* sig) {
 int sigsuspend(const sigset_t* mask) {
   if (mask == nullptr) return errno = EFAULT, -1;
 
+  gesher_signal_stack_fixup();
   auto& local = CurrentPending();
   sigset_t temp_mask = *mask & ~(Bit(SIGKILL) | Bit(SIGSTOP));
   sigset_t unmasked = ~temp_mask;
@@ -596,7 +598,8 @@ int sigsuspend(const sigset_t* mask) {
         void (*handler)(int);
         int sig;
       } call{delivered_act.sa_handler, delivered_sig};
-      gesher_call_on_stack(reinterpret_cast<void*>(top), [](void* raw) {
+      gesher_call_on_stack(reinterpret_cast<void*>(saved.stack.sp), reinterpret_cast<void*>(top),
+                           [](void* raw) {
         auto* c = static_cast<Call*>(raw);
         c->handler(c->sig);
       }, &call);
@@ -620,15 +623,57 @@ namespace gesher::signals {
 AltStack& ThreadAltStack() { return alt_stack; }
 }  // namespace gesher::signals
 
-// gesher_call_on_stack(top, fn, arg) (gesher/signal_stack.h). The frame
-// pointer keeps the caller's stack pointer, and the unwind information
-// recovers it from there, so unwinding from fn reaches the caller.
+namespace {
+// The thread's own TEB stack limits while gesher_call_on_stack runs a
+// function on another stack; `active` until they are back.
+struct OwnStackLimits {
+  bool active;
+  void* base;
+  void* limit;
+};
+thread_local OwnStackLimits own_stack_limits{false, nullptr, nullptr};
+}  // namespace
+
+extern "C" void gesher_switch_stack(void* top, void (*fn)(void*), void* arg);
+
+extern "C" void gesher_call_on_stack(void* low, void* top, void (*fn)(void*), void* arg) {
+  NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+  void* const base = tib->StackBase;
+  void* const limit = tib->StackLimit;
+  const bool outer = !own_stack_limits.active;
+  if (outer) own_stack_limits = {true, base, limit};
+  // Both stacks: frames of either pass the frame-based dispatcher's bounds
+  // check, and the functions run on the other stack probe it as committed.
+  tib->StackBase = top > base ? top : base;
+  tib->StackLimit = low < limit ? low : limit;
+  gesher_switch_stack(top, fn, arg);
+  tib->StackBase = base;
+  tib->StackLimit = limit;
+  if (outer) own_stack_limits.active = false;
+}
+
+extern "C" void gesher_signal_stack_fixup(void) {
+  if (!own_stack_limits.active) return;
+  // Left by a jump: back on the thread's own stack, its limits come back.
+  ULONG_PTR low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);  // DeallocationStack is unchanged
+  const uintptr_t sp = StackPointer();
+  if (sp < low || sp >= reinterpret_cast<uintptr_t>(own_stack_limits.base)) return;
+  NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+  tib->StackBase = own_stack_limits.base;
+  tib->StackLimit = own_stack_limits.limit;
+  own_stack_limits.active = false;
+}
+
+// gesher_switch_stack(top, fn, arg): the switch itself. The frame pointer
+// keeps the caller's stack pointer, and the unwind information recovers it
+// from there, so unwinding from fn reaches the caller.
 #if defined(__x86_64__)
 asm(".text\n"
-    ".globl gesher_call_on_stack\n"
+    ".globl gesher_switch_stack\n"
     ".p2align 4\n"
-    ".seh_proc gesher_call_on_stack\n"
-    "gesher_call_on_stack:\n"
+    ".seh_proc gesher_switch_stack\n"
+    "gesher_switch_stack:\n"
     "  pushq %rbp\n"
     "  .seh_pushreg %rbp\n"
     "  movq %rsp, %rbp\n"
@@ -639,16 +684,16 @@ asm(".text\n"
     "  subq $32, %rsp\n"  // the callee's home area; rsp stays 16-aligned at the call
     "  movq %r8, %rcx\n"
     "  callq *%rdx\n"
-    "  movq %rbp, %rsp\n"
+    "  leaq 0(%rbp), %rsp\n"
     "  popq %rbp\n"
     "  retq\n"
     ".seh_endproc\n");
 #elif defined(__aarch64__)
 asm(".text\n"
-    ".globl gesher_call_on_stack\n"
+    ".globl gesher_switch_stack\n"
     ".p2align 2\n"
-    ".seh_proc gesher_call_on_stack\n"
-    "gesher_call_on_stack:\n"
+    ".seh_proc gesher_switch_stack\n"
+    "gesher_switch_stack:\n"
     "  stp x29, x30, [sp, #-16]!\n"
     "  .seh_save_fplr_x 16\n"
     "  mov x29, sp\n"

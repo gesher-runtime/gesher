@@ -12,10 +12,25 @@
 #include <cstddef>
 #include <cstdint>
 
-// Calls fn(arg) with the stack pointer at `top` (aligned down to 16 bytes),
-// and returns to the caller's own stack when fn returns. fn runs with
-// ordinary unwind information linking back to the caller's frame.
-extern "C" void gesher_call_on_stack(void* top, void (*fn)(void*), void* arg);
+// Calls fn(arg) on the stack [low, top) (the stack pointer at `top`, aligned
+// down to 16 bytes), and returns to the caller's own stack when fn returns.
+// fn runs with ordinary unwind information linking back to the caller's frame.
+// Meanwhile the thread's TEB stack limits (NT_TIB StackBase/StackLimit) span
+// both stacks, as a fiber switch updates them: Windows' frame-based exception
+// dispatch (SEH, C++ exceptions, a crash report for a fault inside fn) and
+// stack probes accept frames on either. fn may leave by a jump instead of
+// returning; gesher_signal_stack_fixup then restores the thread's own limits
+// once it runs on its own stack again.
+//
+// A handler on a small alternate stack has only that room: Win32 calls made
+// from it (the console, the loader, a crash report) can need several KiB
+// more than the same handler on Linux.
+extern "C" void gesher_call_on_stack(void* low, void* top, void (*fn)(void*), void* arg);
+
+// Restores the thread's own TEB stack limits if a function run by
+// gesher_call_on_stack left the alternate stack by a jump. Cheap; the signal
+// entry points and the fault dispatcher call it first.
+extern "C" void gesher_signal_stack_fixup(void);
 
 namespace gesher::signals {
 

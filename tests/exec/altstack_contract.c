@@ -412,7 +412,7 @@ __attribute__((noinline)) static void load_case(void) {
 }
 
 // --- overflow: a real stack overflow, SIGSEGV on the alternate stack -------
-enum { kOverflowThreads = 4 };
+enum { kOverflowThreads = 4, kOverflowRounds = 2 };
 static atomic_int overflow_taken, overflow_on, overflow_reported;
 static _Thread_local Jump overflow_jump;
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
@@ -438,15 +438,16 @@ __attribute__((noinline)) static void* overflow_thread(void* arg) {
   char* stack = malloc(kAltSize);
   memset(&rec, 0, sizeof(rec));
   if (stack == NULL || set_stack(stack, kAltSize, 0) != 0) return NULL;
+  // Twice: after recovering, the thread's next overflow is delivered too.
   volatile int landed = 0;
-  JUMP_SAVE(&overflow_jump);
-  if (JUMP_SET(&overflow_jump) == 0) {
-    recurse(NULL, 0);
-  } else {
-    landed = 1;
+  for (volatile int round = 0; round < kOverflowRounds; ++round) {
+    JUMP_SAVE(&overflow_jump);
+    if (JUMP_SET(&overflow_jump) == 0) {
+      recurse(NULL, 0);
+    } else {
+      landed = landed + 1;
+    }
   }
-  // The stack this thread overflowed is not reused: the thread ends here.
-  (void)landed;
   return (void*)(intptr_t)landed;
 }
 __attribute__((noinline)) static void overflow_case(void) {
@@ -466,17 +467,18 @@ __attribute__((noinline)) static void overflow_case(void) {
   for (int i = 0; i < started; ++i) {
     void* result = NULL;
     pthread_join(threads[i], &result);
-    landed += result != NULL;
+    landed += (int)(intptr_t)result;
   }
   pthread_attr_destroy(&attr);
   check(started == kOverflowThreads, "start the overflowing threads");
-  check(atomic_load(&overflow_taken) == kOverflowThreads,
-        "each thread's stack overflow raised SIGSEGV for its handler");
-  check(atomic_load(&overflow_on) == kOverflowThreads,
+  check(atomic_load(&overflow_taken) == kOverflowThreads * kOverflowRounds,
+        "each thread's two stack overflows raised SIGSEGV for its handler");
+  check(atomic_load(&overflow_on) == kOverflowThreads * kOverflowRounds,
         "each overflow handler ran on that thread's supplied stack");
-  check(atomic_load(&overflow_reported) == kOverflowThreads,
+  check(atomic_load(&overflow_reported) == kOverflowThreads * kOverflowRounds,
         "sigaltstack reported SS_ONSTACK in each overflow handler");
-  check(landed == kOverflowThreads, "each overflowing thread recovered by siglongjmp");
+  check(landed == kOverflowThreads * kOverflowRounds,
+        "each overflowing thread recovered by siglongjmp, twice");
   sigaction(SIGSEGV, &saved, NULL);
 }
 

@@ -1096,7 +1096,6 @@ class Env final : public A64::UserCallbacks {
     used_before_ = true;
     tls_pointer_ = reinterpret_cast<uint64_t>(tls_block_);  // a guest MSR TPIDR_EL0 may have moved it
     stack_cur_ = stack_top_;
-    signal_low_ = signal_high_ = 0;
     depth_ = 0;
     fpcr_ = fpsr_ = 0;
     event_ = false;
@@ -1903,6 +1902,11 @@ class Env final : public A64::UserCallbacks {
     // live frames.
     uint64_t saved_stack_cur = stack_cur_;
     stack_cur_ = gsp;
+    // Guest code calling the host from off the alternate signal stack it was
+    // entered on has left that handler by siglongjmp.
+    if (signal_high_ != 0 && !(gsp > signal_low_ && gsp <= signal_high_)) {
+      signal_low_ = signal_high_ = 0;
+    }
     // For fault reports: which host function the guest is in, called from where.
     void* saved_host_fn = host_fn_;
     uint64_t saved_host_caller = host_caller_;

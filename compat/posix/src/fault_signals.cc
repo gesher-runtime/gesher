@@ -60,11 +60,12 @@
 //    with SA_ONSTACK runs on the thread's alternate stack, with its siginfo
 //    and ucontext there, as the kernel builds the frame, unless the faulting
 //    code already ran on it. Windows dispatches the exception on the faulting
-//    stack; this handler switches before it builds the frame. Exception
-//    dispatch through frame-based (SEH) handlers needs frames inside the
-//    thread's TEB stack limits, which the alternate stack is not: a C++ or
-//    SEH exception raised and caught inside such a handler is not supported
-//    (vectored handling, as here, is).
+//    stack; this handler switches before it builds the frame. While the
+//    handler runs, the thread's TEB stack limits span both stacks
+//    (gesher_call_on_stack), so frame-based exception dispatch from inside
+//    it (SEH, C++ exceptions, the crash report of a second fault) works.
+//    A recovered native overflow re-arms the stack's last guard page, as
+//    _resetstkoflw does, so the thread's next overflow is delivered too.
 
 #include <gesher/signal_stack.h>
 #include <signal.h>
@@ -397,9 +398,26 @@ __attribute__((noinline)) void Deliver(Delivery* d) {
   d->result = EXCEPTION_CONTINUE_EXECUTION;
 }
 
+// After EXCEPTION_STACK_OVERFLOW Windows leaves the bottom of the stack
+// committed without a guard page, so a second overflow would find no stack
+// at all to report on. The handler runs on the alternate stack: the page the
+// overflow touched (the guard page above the stack guarantee) is a guard page
+// again, as _resetstkoflw makes it. A handler that returns to the faulting
+// code without changing its context overflows again, as on Linux.
+void RearmStackGuard() {
+  ULONG_PTR low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);
+  const uintptr_t page = (low + gesher::StackBottomReserve()) & ~(kPage - 1);
+  DWORD old;
+  VirtualProtect(reinterpret_cast<void*>(page), kPage, PAGE_READWRITE | PAGE_GUARD, &old);
+}
+
 // Kept small: for a native stack overflow it runs on the few pages Windows
 // leaves, before switching to the alternate stack.
 LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
+  // A handler left the alternate stack by a jump: the thread's own stack
+  // limits first, which GrowStack reads.
+  gesher_signal_stack_fixup();
   const EXCEPTION_RECORD* rec = info->ExceptionRecord;
   int signo;
   int code = 0;
@@ -476,8 +494,9 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
   const uintptr_t top = alt.DeliveryTop((act.sa_flags & SA_ONSTACK) != 0,
                                         alt.On(InterruptedSp(info->ContextRecord)));
   if (native_overflow && top == 0) return EXCEPTION_CONTINUE_SEARCH;
+  if (native_overflow) RearmStackGuard();
   if (top != 0) {
-    gesher_call_on_stack(reinterpret_cast<void*>(top),
+    gesher_call_on_stack(reinterpret_cast<void*>(alt.sp), reinterpret_cast<void*>(top),
                          [](void* raw) { Deliver(static_cast<Delivery*>(raw)); }, &d);
   } else {
     Deliver(&d);

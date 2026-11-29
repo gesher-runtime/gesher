@@ -583,6 +583,7 @@ void Dispatch(ThreadState* self, int sig, const BionicSiginfo& info, const Bioni
   // Where the frame goes (gesher/signal_stack.h): the alternate stack for
   // SA_ONSTACK unless the interrupted code already runs on it; its uc_stack
   // is the stack as it was (SS_AUTODISARM disarms it meanwhile).
+  gesher_signal_stack_fixup();
   const bool on = OnAltStack(self->alt_stack);
   const uintptr_t top = self->alt_stack.DeliveryTop((act.sa_flags & kSaOnstack) != 0, on);
   gesher::signals::SavedAltStack saved_stack;
@@ -640,7 +641,8 @@ void Dispatch(ThreadState* self, int sig, const BionicSiginfo& info, const Bioni
     frame.context = &context;
   }
   if (top != 0) {
-    gesher_call_on_stack(reinterpret_cast<void*>(top), RunHostHandler, &frame);
+    gesher_call_on_stack(reinterpret_cast<void*>(saved_stack.stack.sp), reinterpret_cast<void*>(top),
+                         RunHostHandler, &frame);
   } else {
     RunHostHandler(&frame);
   }
@@ -1136,6 +1138,7 @@ int BIONIC_SYSV Pause() {
 int BIONIC_SYSV Sigaltstack(const BionicStack* ss, BionicStack* old) {
   ThreadState* self = Self();
   if (self == nullptr) return errno = kEAGAIN, -1;
+  gesher_signal_stack_fixup();
   const bool on = OnAltStack(self->alt_stack);
   BionicStack previous{};
   self->alt_stack.Report(on, &previous);
