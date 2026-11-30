@@ -249,8 +249,9 @@ closed three of this layer's leftovers:
   so an access to it reports `SEGV_MAPERR` where Linux reports
   `SEGV_ACCERR`; an access Windows reports at address `~0` (a
   general-protection fault) keeps that address where Linux reports
-  `SI_KERNEL` with 0; Windows does not enable x86 alignment checking, so
-  `EFLAGS.AC` raises no `SIGBUS` there.
+  `SI_KERNEL` with 0; a misaligned access with `EFLAGS.AC` set raises no
+  `SIGBUS` (Windows' own exception dispatch does not return then, before
+  any handler of Gesher's runs; `bus` runs on Linux only).
 - `/proc/<pid>` exists only for this process; `/proc/self/maps` has no
   `[anon:...]` names, and its device and inode fields are those `stat`
   reports for a mapped file (0 for anonymous memory). Its first read maps

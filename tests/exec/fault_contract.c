@@ -11,9 +11,11 @@
 //
 // Cases: maperr, accerr, null, ill, fpe, trap, fpregs, resethand, longjmp,
 // bus, nodefer, sigmask, winmodule, nested. `fpe`, `fpregs` and `bus` are
-// x86-64 only (ARM64 division and floating point do not trap; `bus` needs
-// alignment checking, which Linux enables and Windows may not): elsewhere
+// x86-64 only (ARM64 division and floating point do not trap): elsewhere
 // they report "not applicable" and pass, as `winmodule` (Windows only) does.
+// `bus` runs on Linux only: with EFLAGS.AC set, Windows' own exception
+// dispatch does not return (measured: the process hangs before any vectored
+// handler runs), so no SIGBUS can be delivered for #AC there.
 // `nested` faults inside a handler that blocks the signal: the process must
 // end as killed by SIGSEGV (Linux and gesher-exec: status 139; a native
 // Windows program: STATUS_ACCESS_VIOLATION), so it never prints a summary.

@@ -45,7 +45,7 @@ foreach ($abi in 'x86_64', 'arm64-v8a') {
 # a real fault's signal, si_code, si_addr, the faulting registers in the
 # ucontext, and the handler's pc, registers, stack and MXCSR applied on return.
 $faultProgram = NoDrive "$Dir/fault-x86_64"
-foreach ($case in 'maperr', 'accerr', 'null', 'ill', 'fpe', 'trap', 'fpregs', 'resethand', 'longjmp', 'bus', 'nodefer', 'sigmask', 'winmodule') {
+foreach ($case in 'maperr', 'accerr', 'null', 'ill', 'fpe', 'trap', 'fpregs', 'resethand', 'longjmp', 'nodefer', 'sigmask', 'winmodule') {
   Check "fault $($case): NDK x86_64" { & "$Dir/gesher-exec.exe" --elf $faultProgram 'fault' $case }.GetNewClosure() @(
     "fault contract: $case", 'fault contract: 0 failures')
 }
