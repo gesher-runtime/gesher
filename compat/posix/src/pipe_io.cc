@@ -604,6 +604,20 @@ int PipeCapacity(const DescriptorSnapshotPtr& snapshot) {
   return static_cast<int>(info.InboundQuota);
 }
 
+int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes) {
+  if (!bytes) return errno = EFAULT, -1;
+  if (snapshot->kind == DescriptorKind::kFifo) return FifoBytesAvailable(snapshot, bytes);
+  PipeAdmission admission;
+  if (admission.Acquire(snapshot, false, nullptr, false, true, nullptr, PipeAdmission::kQueryMs) < 0) return -1;
+  // The writer's quota is not the queue length, especially while a reader
+  // is pending or after its last peer closes. Do not manufacture FIONREAD.
+  if ((snapshot->description->Flags() & O_ACCMODE) == O_WRONLY) return errno = EOPNOTSUPP, -1;
+  FILE_PIPE_LOCAL_INFORMATION info{};
+  if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
+  *bytes = static_cast<int>(std::min<ULONG>(info.ReadDataAvailable, 0x7fffffffu));
+  return 0;
+}
+
 // F_SETPIPE_SZ (Linux pipe_set_size). Linux reads the size as an unsigned
 // int, rounds it up to a power-of-two number of pages (at least one) and may
 // use a larger capacity than asked for. A Gesher pipe's buffer (the Windows
@@ -624,19 +638,5 @@ int SetPipeCapacity(const DescriptorSnapshotPtr& snapshot, int size) {
   if (capacity < 0) return -1;
   if (rounded * kPage > static_cast<uint64_t>(capacity)) return errno = EPERM, -1;
   return capacity;
-}
-
-int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes) {
-  if (!bytes) return errno = EFAULT, -1;
-  if (snapshot->kind == DescriptorKind::kFifo) return FifoBytesAvailable(snapshot, bytes);
-  PipeAdmission admission;
-  if (admission.Acquire(snapshot, false, nullptr, false, true, nullptr, PipeAdmission::kQueryMs) < 0) return -1;
-  // The writer's quota is not the queue length, especially while a reader
-  // is pending or after its last peer closes. Do not manufacture FIONREAD.
-  if ((snapshot->description->Flags() & O_ACCMODE) == O_WRONLY) return errno = EOPNOTSUPP, -1;
-  FILE_PIPE_LOCAL_INFORMATION info{};
-  if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
-  *bytes = static_cast<int>(std::min<ULONG>(info.ReadDataAvailable, 0x7fffffffu));
-  return 0;
 }
 }

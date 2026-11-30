@@ -652,6 +652,13 @@ void FifoWriters(size_t size) {
     unlink(path);
     return;
   }
+  const int fifo_capacity = fcntl(reader, F_GETPIPE_SZ);
+  Check("F_SETPIPE_SZ on a FIFO grants its capacity",
+        fifo_capacity >= static_cast<int>(kPipeBuf) && fcntl(keeper, F_SETPIPE_SZ, 4096) == fifo_capacity);
+  const int fifo_grown = fcntl(keeper, F_SETPIPE_SZ, 1 << 20);
+  Check("growing a FIFO succeeds with that size or fails with EPERM",
+        (fifo_grown >= (1 << 20) && fcntl(reader, F_GETPIPE_SZ) == fifo_grown) ||
+        (fifo_grown == -1 && errno == EPERM && fcntl(reader, F_GETPIPE_SZ) == fifo_capacity));
   fcntl(reader, F_SETFL, 0);
   constexpr unsigned kProcesses = 3;
   constexpr uint32_t kRecords = 48;
