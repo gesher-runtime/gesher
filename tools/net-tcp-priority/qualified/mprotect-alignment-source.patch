@@ -1,10 +1,10 @@
 diff --git a/compat/posix/src/mman.cc b/compat/posix/src/mman.cc
-index 41be9a0e7..77a563fe8 100644
+index 9f066bee6..4d0efc928 100644
 --- a/compat/posix/src/mman.cc
 +++ b/compat/posix/src/mman.cc
-@@ -1808 +1807,0 @@ int mprotect(void* addr, size_t length, int prot) {
+@@ -1816 +1815,0 @@ int mprotect(void* addr, size_t length, int prot) {
 -  if (length == 0) return 0;
-@@ -1809,0 +1809,5 @@ int mprotect(void* addr, size_t length, int prot) {
+@@ -1817,0 +1817,5 @@ int mprotect(void* addr, size_t length, int prot) {
 +  // Linux (do_mprotect_pkey) rejects an unaligned start before it accepts a
 +  // zero length. Appdome's loader passes MAP_FAILED from a failed mmap and
 +  // takes 0 for success, then flushes the cache from there (#683).
