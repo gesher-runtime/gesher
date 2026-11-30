@@ -24,7 +24,7 @@ After a reviewed change to these sources run
 The N29 follow-up to #752 passes each bionic exit path's own exit status
 (`shim.cc`, `extra_bionic.cc`, `process_bionic.cc`) to the robust walk, whose
 watchdog ends a process still alive after the walk with that status. It is
-listed and reversed right after the arm64 libc.so image transition. After a reviewed change to
+listed and reversed right after the N30 pipe-writers transition. After a reviewed change to
 these sources run
 
     python3 tools/net-tcp-priority/qualified/regenerate-robust-exit-status-source.py
