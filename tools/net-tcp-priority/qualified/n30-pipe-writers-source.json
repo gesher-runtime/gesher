@@ -6,10 +6,10 @@
     "compat/posix/src/system.cc": "9d7c26a62d7fd556fb29a66b2d4de29c7c44e6201654448da2f8885102d38b35"
   },
   "after_sha256": {
-    "compat/posix/src/pipe_io.cc": "599cfed4f2db290d576d02bafca82bba8a56eaab811c5f07b8a2e19a7fec9527",
+    "compat/posix/src/pipe_io.cc": "84eacf2934926792fee14f5b8a526aafb633f72c3376ecf4b7f0f962f8587d9f",
     "compat/posix/src/pipe_io.h": "48796ad3693f1f03376045a832f11d11ebfa3e8bf29d54bfae49e021964309ae",
     "compat/posix/src/system.cc": "e5a95af0877c6bbf2e5802aa3675006575787396b5380e2464cf08f974eb1f18"
   },
-  "patch_sha256": "60f98c8c50a6eee68a12bf337d81f4366abd4b0659368ed11a045d427c8c8417",
+  "patch_sha256": "372c8d112dc1e1478e5c32e1b3a5955dc6940106149db65468488bda27faf52e",
   "native_runtime_approval": false
 }

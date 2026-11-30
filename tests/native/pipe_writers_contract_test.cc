@@ -610,6 +610,38 @@ void WritableWhileReaderWaits() {
   }
 }
 
+// A read that waits on an empty pipe returns all of the one write that wakes
+// it, up to what it asked for, however large its buffer: read(61441) woken by
+// write(61441) or write(70000) returns 61441 bytes, as on Linux.
+void WaitingReadTakesWholeWrite() {
+  struct Case { size_t read, write; };
+  for (const Case c : {Case{61441, 61441}, Case{61441, 70000}, Case{65536, 65536}, Case{131072, 65536},
+                       Case{65535, 4097}}) {
+    char name[96];
+    std::snprintf(name, sizeof(name), "pending read(%zu) gets write(%zu)", c.read, c.write);
+    Phase(name);
+    int ends[2];
+    if (pipe(ends) != 0) { Check("pending read pipe", false); continue; }
+    LargeRead reader{ends[0], c.read};
+    pthread_t thread;
+    const bool started = pthread_create(&thread, nullptr, RunLargeRead, &reader) == 0;
+    Check("start a reader blocked on the empty pipe", started);
+    SleepMs(50);
+    Check("the reader is still waiting", started && !reader.done.load());
+    std::vector<unsigned char> bytes(c.write, 'w');
+    Check("the blocking write completes whole", write(ends[1], bytes.data(), bytes.size()) ==
+                                                    static_cast<ssize_t>(c.write));
+    for (int waited = 0; started && waited < 5000 && !reader.done.load(); waited += 2) SleepMs(2);
+    const ssize_t expected = static_cast<ssize_t>(std::min(c.read, c.write));
+    Check("the waiting read returns all of the write it asked for", reader.done.load() && reader.result == expected);
+    if (reader.result != expected) std::printf("PIPE_WRITERS_PENDING %s result=%zd\n", name, reader.result);
+    if (started) pthread_join(thread, nullptr);
+    Check("the rest stays in the pipe", Buffered(ends[0]) == static_cast<int>(c.write - std::min(c.read, c.write)));
+    close(ends[0]);
+    close(ends[1]);
+  }
+}
+
 // O_NONBLOCK belongs to the open file description: a dup sees F_SETFL.
 void SharedStatusFlags() {
   Phase("O_NONBLOCK is shared by dup");
@@ -705,6 +737,7 @@ int main(int argc, char** argv) {
 
   SharedStatusFlags();
   WritableWhileReaderWaits();
+  WaitingReadTakesWholeWrite();
   NonblockingBackpressure();
   SetPipeSize();
   WriterLifetime();

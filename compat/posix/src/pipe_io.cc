@@ -481,8 +481,11 @@ int TransferPipeBody(const DescriptorSnapshotPtr& snapshot, void* bytes, unsigne
           // leave the empty pipe less than PIPE_BUF of reported room, and a
           // writer waiting for POLLOUT would wait forever, where Linux
           // reports an empty pipe writable. A read that has to wait asks for
-          // at most 60 KiB; it returns what the writer sent, as any pipe read
-          // may. A read of buffered bytes takes up to all it asked for.
+          // at most 60 KiB; when the write that wakes it fills that, the
+          // rest of what the pipe then holds is read at once, up to all the
+          // caller asked for, so the read returns what a Linux read woken by
+          // the same write returns. A read of buffered bytes takes up to all
+          // it asked for.
           FILE_PIPE_LOCAL_INFORMATION info{};
           if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
           if (info.ReadDataAvailable == 0) amount = kPipeBufferSize - 4096;
@@ -494,6 +497,21 @@ int TransferPipeBody(const DescriptorSnapshotPtr& snapshot, void* bytes, unsigne
       } else {
         result = NativePipeTransfer(snapshot->handle, bytes, amount, writing, immediate, canceled,
                                     interrupted);
+        if (!writing && amount < count && result == static_cast<int>(amount)) {
+          // The capped wait above was filled: take what else the pipe holds
+          // now, with the admission still held (no other reader can take it,
+          // and a read of available bytes completes at once).
+          FILE_PIPE_LOCAL_INFORMATION info{};
+          if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) == 0 &&
+              info.ReadDataAvailable != 0) {
+            const unsigned more = std::min(count - amount, static_cast<unsigned>(info.ReadDataAvailable));
+            const int saved = errno;
+            const int extra = NativePipeTransfer(snapshot->handle, static_cast<char*>(bytes) + amount,
+                                                 more, false, true, nullptr, nullptr);
+            if (extra > 0) result += extra;
+            errno = saved;
+          }
+        }
       }
     }
     if (result != kPipeTransferRestart) return result;

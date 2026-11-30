@@ -40,7 +40,7 @@ ROOT=Path(__file__).resolve().parents[2]
 #   F_SETPIPE_SZ for the pipe's fixed 64 KiB capacity. It is the newest, so it
 #   is listed and reversed first.
 SOURCE_TRANSITIONS=(
- ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','03ce3d6ef38ab7d1a1ffe6541b4abcb5eaddc008a1fa8bfa182e8003d49a15a1'),
+ ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','30fce27ed2a9e92390488b546652e0bec4ea3cacba381c99bf97ce8a7ab67a5b'),
  ('tools/net-tcp-priority/qualified/pshared-futex-source','17304bcf29d0ff71ac638aafe3b22e1787f3bacecd7404a9dcd7a19ebe49997d'),
  ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','bf8da71c306ad60e6078647f2112ab40e7512c1fc2d093735624a307ac8c2105'),
  ('tools/net-tcp-priority/qualified/seqpacket-reset-source','dfb5e2d92eb08bfe07f2f8a968906c0bfce6e46f10a73566dba9156addc40192'),
