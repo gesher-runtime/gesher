@@ -616,6 +616,7 @@ public final class ActivityFinishFixture {
      * caller holds satisfies it until its owner ends; a refused start creates no record
      * and publishes none of its grants.
      */
+    private static Intent withClip(Intent intent, ClipData clip) { intent.setClipData(clip); return intent; }
     private static List<Object> snapshot(Harness h) {
         synchronized (h.atm) { return new ArrayList<>(h.records); }
     }
@@ -678,8 +679,8 @@ public final class ActivityFinishFixture {
             nested.addItem(new ClipData.Item(new Intent().setData(privateUri)));
             List<Intent> carrying = List.of(
                     new Intent(base).setData(privateUri),
-                    new Intent(base).setData(own).addFlags(read).setClipData(clip),
-                    new Intent(base).setClipData(nested),
+                    withClip(new Intent(base).setData(own).addFlags(read), clip),
+                    withClip(new Intent(base), nested),
                     new Intent(base).putExtra(Intent.EXTRA_STREAM, privateUri),
                     new Intent(base).putParcelableArrayListExtra(Intent.EXTRA_STREAM,
                             new ArrayList<>(List.of(own, privateUri))));
