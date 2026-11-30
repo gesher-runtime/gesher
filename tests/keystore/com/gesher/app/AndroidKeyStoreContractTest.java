@@ -394,6 +394,12 @@ public final class AndroidKeyStoreContractTest {
                 .getKeySpec(key, KeyInfo.class);
     }
 
+    private static byte[] randomBytes(int length) {
+        byte[] bytes = new byte[length];
+        new SecureRandom().nextBytes(bytes);
+        return bytes;
+    }
+
     private static byte[] mac(String algorithm, SecretKey key) throws Exception {
         Mac mac = Mac.getInstance(algorithm);
         mac.init(key);
@@ -413,7 +419,7 @@ public final class AndroidKeyStoreContractTest {
         check(Arrays.equals(DATA, decrypt.doFinal(sealed)), "An authorized AES/GCM round trip");
         rejects(InvalidAlgorithmParameterException.class, "a caller-provided IV with randomized encryption", () ->
                 Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, gcm,
-                        new javax.crypto.spec.GCMParameterSpec(128, new byte[12])));
+                        new javax.crypto.spec.GCMParameterSpec(128, randomBytes(12))));
         rejects(InvalidKeyException.class, "an unauthorized block mode", () ->
                 Cipher.getInstance("AES/CBC/NoPadding").init(Cipher.ENCRYPT_MODE, gcm));
         rejects(InvalidKeyException.class, "an HMAC operation with an AES key", () -> mac("HmacSHA256", gcm));
@@ -425,9 +431,9 @@ public final class AndroidKeyStoreContractTest {
                 Cipher.getInstance("AES/CBC/NoPadding").init(Cipher.ENCRYPT_MODE, cbc));
         rejects(InvalidKeyException.class, "an unauthorized encryption padding", () ->
                 Cipher.getInstance("AES/CBC/PKCS7Padding").init(Cipher.DECRYPT_MODE, cbc,
-                        new javax.crypto.spec.IvParameterSpec(new byte[16])));
+                        new javax.crypto.spec.IvParameterSpec(randomBytes(16))));
         Cipher cbcDecrypt = Cipher.getInstance("AES/CBC/NoPadding");
-        cbcDecrypt.init(Cipher.DECRYPT_MODE, cbc, new javax.crypto.spec.IvParameterSpec(new byte[16]));
+        cbcDecrypt.init(Cipher.DECRYPT_MODE, cbc, new javax.crypto.spec.IvParameterSpec(randomBytes(16)));
         check(cbcDecrypt.doFinal(new byte[16]).length == 16, "An authorized AES/CBC decryption");
         rejects(InvalidAlgorithmParameterException.class, "randomized encryption with ECB", () ->
                 KeyGenerator.getInstance("AES", "AndroidKeyStore").init(
@@ -458,7 +464,7 @@ public final class AndroidKeyStoreContractTest {
         rejects(KeyExpiredException.class, "AES encryption after the origination end", () ->
                 Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, ended));
         Cipher stillDecrypts = Cipher.getInstance("AES/GCM/NoPadding");
-        stillDecrypts.init(Cipher.DECRYPT_MODE, ended, new javax.crypto.spec.GCMParameterSpec(128, new byte[12]));
+        stillDecrypts.init(Cipher.DECRYPT_MODE, ended, new javax.crypto.spec.GCMParameterSpec(128, randomBytes(12)));
         check(stillDecrypts.getProvider() instanceof AndroidKeyStore.CryptoOperations,
                 "The origination end does not limit decryption");
         SecretKey consumed = secret("HmacSHA256", new KeyGenParameterSpec.Builder("hmac-consumed", PURPOSE_SIGN)
@@ -491,23 +497,22 @@ public final class AndroidKeyStoreContractTest {
         byte[] raw = new byte[32];
         new SecureRandom().nextBytes(raw);
         store.setEntry("aes-import", new KeyStore.SecretKeyEntry(new SecretKeySpec(raw, "AES")),
-                new KeyProtection.Builder(PURPOSE_DECRYPT).setBlockModes(BLOCK_MODE_CBC)
-                        .setEncryptionPaddings(ENCRYPTION_PADDING_PKCS7).build());
+                new KeyProtection.Builder(PURPOSE_DECRYPT).setBlockModes(BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build());
         SecretKey imported = (SecretKey) store.getKey("aes-import", null);
         check(imported.getEncoded() == null, "An imported AES key is opaque");
-        Cipher outside = Cipher.getInstance("AES/CBC/PKCS5Padding");
-        outside.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(raw, "AES"),
-                new javax.crypto.spec.IvParameterSpec(new byte[16]));
+        Cipher outside = Cipher.getInstance("AES/GCM/NoPadding");
+        outside.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(raw, "AES"));
         byte[] outsideText = outside.doFinal(DATA);
-        Cipher inside = Cipher.getInstance("AES/CBC/PKCS7Padding");
-        inside.init(Cipher.DECRYPT_MODE, imported, new javax.crypto.spec.IvParameterSpec(new byte[16]));
+        Cipher inside = Cipher.getInstance("AES/GCM/NoPadding");
+        inside.init(Cipher.DECRYPT_MODE, imported, outside.getParameters());
         check(Arrays.equals(DATA, inside.doFinal(outsideText)), "An imported AES key decrypts");
         rejects(InvalidKeyException.class, "an import's unauthorized purpose", () ->
-                Cipher.getInstance("AES/CBC/PKCS7Padding").init(Cipher.ENCRYPT_MODE, imported));
+                Cipher.getInstance("AES/GCM/NoPadding").init(Cipher.ENCRYPT_MODE, imported));
         KeyInfo importedInfo = secretInfo(imported);
         check(importedInfo.getOrigin() == ORIGIN_IMPORTED && importedInfo.getKeySize() == 256
                         && importedInfo.getPurposes() == PURPOSE_DECRYPT
-                        && Arrays.equals(importedInfo.getEncryptionPaddings(), new String[] {ENCRYPTION_PADDING_PKCS7}),
+                        && Arrays.equals(importedInfo.getBlockModes(), new String[] {BLOCK_MODE_GCM}),
                 "An AES import's KeyInfo reports its KeyProtection");
         rejects(java.security.KeyStoreException.class, "a secret key import without KeyProtection", () ->
                 store.setEntry("aes-unprotected", new KeyStore.SecretKeyEntry(new SecretKeySpec(raw, "AES")), null));
