@@ -61,7 +61,8 @@ for _stem,_sha in SOURCE_TRANSITIONS:
  for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
 # Transitions cut after ADR 0098's private-maps additions (baseline at or after
 # them): reversed before those additions.
-_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/mprotect-alignment-source',)
+_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source',
+                          'tools/net-tcp-priority/qualified/mprotect-alignment-source')
 def _source_before_newer_than_private_maps(self):
  data=_SOURCE_BYTES(self)
  for stem,sha,path in _TRANSITION_TARGETS.get(self,()):
