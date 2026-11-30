@@ -7,7 +7,8 @@ section 5 records where the implementation differs from sections 1 and 3.
 ## Context
 
 Gesher's `AF_UNIX` sockets are loopback TCP (stream) and connected UDP
-(`SOCK_SEQPACKET`, `SOCK_DGRAM`) pairs ([0009](0009-socket-fds.md),
+(`SOCK_SEQPACKET`, `SOCK_DGRAM`) pairs (`SOCK_SEQPACKET` is TCP since N44,
+section 5) ([0009](0009-socket-fds.md),
 [0027](0027-input-channel-and-win32-translation.md)). They carry bytes only:
 `sendmsg` with control data fails with `EOPNOTSUPP`, `recvmsg` returns no
 control data, and `SO_PASSCRED` and `SO_PEERCRED` fail with `ENOPROTOOPT`
@@ -157,17 +158,28 @@ Each phase is a PR with contract tests:
   a socket. Sockets are duplicated with `DuplicateHandle`, as inherited
   sockets are, not `WSADuplicateSocketW`: the broker does not know the
   receiver when the descriptor is deposited.
+- **Unix socketpair identity** travels in Binder wire version 5 and rights
+  protocol 7. `SO_TYPE` retains `SOCK_SEQPACKET` even with the existing UDP
+  backing, `SO_DOMAIN` reports `AF_UNIX`, and `SO_PROTOCOL` reports zero.
+  Both ends of an anonymous pair report unnamed Unix addresses. An incoming
+  message from an unnamed peer has no source address. This retains the same
+  logical type and endpoint after duplication and transfer. Datagram
+  backpressure and last-peer shutdown still follow the existing transport.
 - **The broker (phase 2)** is a third kind of binderd connection
   (`binder_wire.h`, `kHelloRights`). binderd knows the caller by the pipe's
   client process id. Tokens are 128 bits from `BCryptGenRandom`. Datagram pairs
   carry the token after the header (`descriptors` is the count, `size` 40).
+  With rights protocol 6, `MSG_PEEK` duplicates the group's handles into
+  fresh receiver descriptors and leaves the group queued for the next read,
+  as Linux does: on datagram pairs and on `SOCK_SEQPACKET` records alike.
 - **Open file descriptions** travel with ordinary files and pipes through both
   Binder and `SCM_RIGHTS`. The sender pins the file and its shared description
   until the broker duplicates both; the receiver adopts that pair atomically.
   Shared status and revocation therefore survive forwarding a BlobStore
   descriptor from Binder through an AF_UNIX socket. Socket records use their
   distinct socket metadata and never acquire a file-description section.
-  Binder protocol 4 and rights protocol 5 reject older peers that cannot carry
+  Binder protocol 4 and rights protocol 5 introduced these records.
+  The broker rejects older peers that cannot carry
   these ownership records. Ordinary Binder files retain all cookie bits.
   Memfd I/O checks seals on the pinned native file, including stream writes
   and append's actual EOF, so descriptor-number reuse cannot redirect policy
@@ -194,6 +206,60 @@ Each phase is a PR with contract tests:
     after the first chunk that carries descriptors;
   - two threads or processes writing on one end at once can make a group's
     position precede bytes written concurrently with it.
+- **SOCK_SEQPACKET pairs are TCP (roadmap N44).** A loopback UDP pair drops
+  a datagram when the receiver is full and has no hangup. A SOCK_SEQPACKET
+  pair is now a loopback TCP connection carrying records: each starts with a
+  32-byte header (`winsock.cc`'s `UnixRecordHeader`: magic, version, the
+  sender's credentials, the descriptor count followed by the broker token,
+  the payload length, and a kind), and a read takes exactly one record. The
+  pair keeps `SOCK_DGRAM`'s credentials and `SCM_RIGHTS` handling (the token
+  travels in the record header; a read without control data discards the
+  record's descriptors). What it gives that UDP did not:
+  - backpressure: the native socket stays nonblocking; Windows takes a
+    nonblocking send whole or not at all while its send buffer is below
+    `SO_SNDBUF` (measured, including sends larger than the buffer), so a
+    record is never split, a full peer fails `O_NONBLOCK` writers with
+    `EAGAIN` and blocks the others until the reader drains. `SO_SNDBUF`
+    and `SO_RCVBUF` keep Linux's doubled values; the native receive buffer
+    stays at 512 KiB so that a record at the head of the queue always
+    arrives whole without the reader;
+  - end of file: the peer's close is a FIN: queued records are read, then 0,
+    `POLLHUP`, and writes fail with `EPIPE`. `shutdown(SHUT_WR)` sends an
+    in-band end marker instead of a FIN (the peer reads 0 after the records
+    before it, and can still write); `SHUT_RDWR` sends both; `SHUT_RD`
+    makes an empty queue read 0;
+  - a peer closed with records unread resets the connection: the next read
+    is `ECONNRESET`, later reads 0 and writes `EPIPE`, as on Linux.
+  A read that reaches the end marker consumes it and remembers it (later
+  reads 0, `POLLRDHUP`), so closing afterwards is a FIN, not a reset; a
+  record Windows takes only in part (never observed) keeps its tail in the
+  description, sent before anything else, and the end is not writable
+  meanwhile. `EMSGSIZE` follows the current `SO_SNDBUF` (payload larger than
+  `SO_SNDBUF` - 32). Differences from Linux: capacity follows `SO_SNDBUF` in
+  payload bytes, where Linux also counts per-record overhead. A close over
+  unread records is a reset in band: the last holder of the end takes the
+  unread records off its queue (releasing their descriptors), sends a reset
+  marker and closes in order. Once the closer's end has arrived (its FIN,
+  `POLLHUP`; it can follow `close()` by a moment, and a read before it takes
+  a queued record first), the survivor reports `ECONNRESET` first (with
+  `POLLERR`), as Linux reports the pending error, then reads the records
+  queued for it, then 0. Records queued for the survivor are lost only when
+  another process still holds a duplicate of the closing end (nothing is
+  taken from the queue then, and Windows' reset discards them) or when
+  records arrive in the short window between the last drain and
+  `closesocket`. The close is never made abortive, which would discard them.
+  After the closer's own `shutdown(SHUT_RDWR)` its sending side is ended and
+  carries no marker: the survivor reads its records, then 0, and gets no
+  `ECONNRESET` (Linux reports one). A marker that cannot leave within the
+  close's bound (behind a record tail Windows has not taken) arrives cut,
+  which reads as `ECONNRESET`, or not at all, which reads as 0. After the
+  closer's `SHUT_WR` the reset marker follows its end marker, and the
+  survivor reports `ECONNRESET` before that end. `SHUT_RD` does not make the
+  peer's writes fail; a write is not refused with a pending `ECONNRESET`
+  first (it is `EPIPE`); Gesher raises
+  no `SIGPIPE` for sockets (nor pipes), so `EPIPE` is the only report; two
+  processes reading the same end at once can interleave a record (one
+  process's readers are serialized).
 - **Not done:** descriptors in flight are not released when the receiving end
   closes (they stay in binderd). The in-flight limit (65536, `ETOOMANYREFS`)
   is binderd's in total, not per sender as section 3 planned. A stream

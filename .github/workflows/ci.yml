@@ -612,6 +612,7 @@ jobs:
           python3 tools/test_bionic_signal_masks.py --sanitize
           python3 tools/test_socket_control_contract.py --sanitize
           python3 tools/test_socket_timeout_contracts.py --sanitize --linux-reference
+          python3 tools/test_unix_seqpacket_reference.py --sanitize
           python3 tools/test_record_lock_wait_reference.py --sanitize
           python3 tools/test_bionic_directory_contracts.py --sanitize
           python3 tools/test_search_delete_contracts.py --sanitize --negative-controls
@@ -653,6 +654,7 @@ jobs:
           python3 tools/test_statvfs_contracts.py --sanitize
           python3 tools/test_sendfile_contracts.py --sanitize
           python3 tools/test_elf_finalizers.py --sanitize
+          python3 tools/test_jni_stub_retirement.py --sanitize
           python3 tools/test_elf_lookup_contracts.py --sanitize
           python3 tools/test_elf_lookup_contracts.py --linux-reference
           python3 tools/test_elf_lookup_performance.py --sanitize
@@ -840,6 +842,7 @@ jobs:
         if: matrix.group == 'java'
         run: |
           python3 tools/test_package_enabled_store.py --java-home "$JAVA_HOME"
+          python3 tools/test_package_choice_store.py --java-home "$JAVA_HOME"
           python3 tools/test_device_admin_store.py --java-home "$JAVA_HOME"
           python3 tools/test_device_admin_requests.py --java-home "$JAVA_HOME"
           python3 tools/test_zygote_child_lifetime.py --sanitize
@@ -905,6 +908,9 @@ jobs:
       - name: Credential Manager passkey contracts (ADR 0093)
         if: matrix.group == 'java'
         run: python3 tools/test_credential_manager_contracts.py --java-home "$JAVA_HOME"
+      - name: Verified App Links verifier and domain state contracts (docs/app-links.md)
+        if: matrix.group == 'java'
+        run: python3 tools/test_app_links_contracts.py --java-home "$JAVA_HOME"
       - name: Text-to-speech engine contracts (docs/tts.md)
         if: matrix.group == 'java'
         run: python3 tools/test_tts_engine_contracts.py --java-home "$JAVA_HOME"
@@ -1623,6 +1629,11 @@ jobs:
             .github/workflows
             tools/fonts
             tools/binder
+            tests/apps/activity-launch-reset-signed
+            tests/apps/activity-restore-signed
+            tests/apps/service-rebind-signed
+            tests/apps/storage-migration-signed
+            tests/apps/keystore
 
       - name: Verify PowerShell UI translations
         shell: powershell
@@ -1724,6 +1735,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Crash dialog host/Windows checks failed' }
           python tools/test_app_crash_runtime.py --runtime "$app" --fixture dist/crashnotice.apk --output out/crash-notice-art
           if ($LASTEXITCODE -ne 0) { throw 'Crash notice Windows/ART checks failed' }
+          # Signed fixtures on disposable copies of the installed runtime (tests/apps/*/run-windows.ps1).
+          foreach ($fixture in 'activity-launch-reset-signed', 'activity-restore-signed', 'service-rebind-signed', 'storage-migration-signed', 'keystore') {
+            & (Join-Path $PWD "tests/apps/$fixture/run-windows.ps1") -PortableApp $app -Apk (Join-Path $PWD "dist/$fixture.apk")
+            if (-not $?) { throw "Signed fixture $fixture failed" }
+          }
           foreach ($file in 'webview-auth-extension/manifest.json', 'webview-auth-extension/worker.js', 'gesher-update.ps1', 'gesher-version.ini', 'gesher-runtime-files.ps1', 'gesher-panel-actions.ps1', 'gesher-panel-view.ps1', 'gesher-panel-dashboard.xaml', 'gesher-panel-confirm.xaml', 'gesher-panel-message.xaml') {
             if (-not (Test-Path -LiteralPath (Join-Path $app $file) -PathType Leaf)) { throw "The installer left out $file" }
           }
@@ -1760,7 +1776,7 @@ jobs:
           # gesher-app and the framework it runs on are installed, and the
           # installed copy takes the bundled app to onResume.
           foreach ($f in 'gesher-app.cmd', 'framework.jar', 'framework-res.apk', 'gesher-app.jar', 'org.apache.http.legacy.jar', 'etc\permissions\org.apache.http.legacy.xml', 'android.test.base.jar', 'android.test.mock.jar', 'android.test.runner.jar', 'etc\permissions\android.test.runner.xml', 'licenses\JUNIT-CPL-NOTICES.txt', 'libEGL.dll', 'libGLESv2.dll', 'licenses\ANGLE-NOTICES.txt', 'gesher-exec.exe', 'dex2oat.exe', 'profman.exe', 'oatdump.exe',
-                      'tzdata\etc\tz\versioned\9\tzdata', 'tzdata\etc\tz\versioned\9\icu\zoneinfo64.res', 'licenses\TZDATA-NOTICES.txt', 'licenses\BIONIC-GDTOA-NOTICES.txt', 'gesher-camera.apk', 'gesher-tts.apk', 'gesher-stt.apk') {
+                      'tzdata\etc\tz\versioned\9\tzdata', 'tzdata\etc\tz\versioned\9\icu\zoneinfo64.res', 'licenses\TZDATA-NOTICES.txt', 'licenses\BIONIC-GDTOA-NOTICES.txt', 'gesher-camera.apk', 'gesher-tts.apk', 'gesher-stt.apk', 'gesher-widgets.apk') {
             if (-not (Test-Path "$app\$f")) { throw "The installer left out $f" }
           }
           $oatdumpOutput = & "$app\oatdump.exe" "--oat-file=$app/framework/x86_64/boot-framework.oat" --header-only --no-disassemble 2>&1 | Out-String

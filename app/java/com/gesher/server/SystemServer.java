@@ -290,7 +290,7 @@ public final class SystemServer {
             }
         }
         for (String apk : apks) {
-            ApkPackage p = ApkPackage.parse(apk);
+            ApkPackage p = ApkPackage.parse(com.gesher.app.ApkCode.snapshot(apk).getPath());
             selectCommandLinePackage(packages, p);
         }
         try (PackageUids.Admission identity = PackageUids.prepare(packages, committed)) {
@@ -398,6 +398,11 @@ public final class SystemServer {
             // ProcessList's runtime flags for the app (ptrace: ADR 0093).
             int runtimeFlags = com.gesher.app.ProcessSpecialization.runtimeFlagsFor(
                     pkg.applicationInfo(0));
+            // Apps that ship only arm64-v8a native libraries see an arm64-v8a-only
+            // ABI in Build/system properties (ADR 0095).
+            if ("arm64-v8a".equals(pkg.applicationInfo(0).primaryCpuAbi)) {
+                env.add("GESHER_APP_ABI=arm64-v8a");
+            }
             String command = Zygote.commandLine(vm, APP_PROCESS, List.of("--package",
                     packageName, "--start-seq", String.valueOf(startSeq), "--target-sdk",
                     String.valueOf(targetSdk), "--runtime-flags", String.valueOf(runtimeFlags)));
@@ -489,6 +494,10 @@ public final class SystemServer {
             cameraSync.join();
             ttsSync.join();
             sttSync.join();
+            // The widget host, Gesher Widgets (docs/app-widgets.md); then the providers that
+            // have widgets get ENABLED and UPDATE, as at a phone's boot.
+            WidgetHostApp.sync(mInstaller, mServices.pm, mServices.widgets);
+            if (mServices.widgets != null) mServices.widgets.systemReady();
             trackLauncherRecords(mServices.pm);
             // The launcher waits for this file: the services are registered.
             File ready = Device.readyFile();

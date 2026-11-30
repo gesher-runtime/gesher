@@ -359,7 +359,11 @@ bool RemoveWait(RegistryState* state, const WaitingRequest& request) {
 }
 // Arrival order: an earlier waiter whose request conflicts with this one and
 // that no held lock blocks now takes the range first. Waiters still blocked
-// by a held lock do not hold back requests that do not conflict with it.
+// by a held lock do not hold back requests that do not conflict with it. The
+// deferral is bounded (kArrivalGraceMs): an earlier waiter that cannot run (a
+// stopped or suspended process) does not hold a free range from the others;
+// then, as on Linux, whichever waiter runs first takes it.
+constexpr ULONGLONG kArrivalGraceMs = 250;
 bool EarlierWaiterFirst(const RegistryState& state, const Record& requested, size_t before) {
   for (size_t i = 0; i < before && i < state.wait_count; ++i) {
     const Record& earlier = state.waits[i].requested;
@@ -398,9 +402,47 @@ struct WaitEvent {
   HANDLE value = nullptr;
   ~WaitEvent() { if (value) CloseHandle(value); }
 };
+// Where a restarted wait re-enters the queue: before the waiter that followed
+// it, else after the one that preceded it, else at its old index (clamped):
+// its arrival place, whichever neighbours have left meanwhile.
+size_t ReentryIndex(const RegistryState& state, bool have_successor, const WaitingRequest& successor,
+                    bool have_predecessor, const WaitingRequest& predecessor, size_t index) {
+  if (have_successor) {
+    const size_t at = FindWait(state, successor);
+    if (at < state.wait_count) return at;
+  }
+  if (have_predecessor) {
+    const size_t at = FindWait(state, predecessor);
+    if (at < state.wait_count) return at + 1;
+  }
+  return index < state.wait_count ? index : state.wait_count;
+}
+// The waiter's named event (any authenticated user may signal it, as every
+// process's commit does): 0, or a Linux error.
+int CreateWaitEvent(const WaitingRequest& request, HANDLE* event) {
+  PSECURITY_DESCRIPTOR security = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &security, nullptr)) {
+    return WinError();
+  }
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
+  wchar_t name[128];
+  WaitEventName(request, name);
+  *event = CreateEventW(&attributes, TRUE, FALSE, name);
+  const DWORD create_error = GetLastError();
+  LocalFree(security);
+  if (!*event) return gesher::ErrnoFromWin32(create_error);
+  if (create_error == ERROR_ALREADY_EXISTS) {
+    CloseHandle(*event);
+    *event = nullptr;
+    return EEXIST;
+  }
+  return 0;
+}
 }  // namespace
 
-int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile long* interrupt) {
+int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile long* interrupt,
+                        int (*restart)(void*), void* context) {
   if (command != 7 && command != 38) return errno = EINVAL, -1;
   const int nonblocking = command == 7 ? 6 : 37;  // F_SETLK / F_OFD_SETLK
   const int saved_errno = errno;
@@ -428,24 +470,21 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
                                               2 * sizeof(uint64_t), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) error = EIO;
   if (!error && !(request.token_low || request.token_high)) error = EIO;
   if (error) return errno = error, -1;
-  PSECURITY_DESCRIPTOR security = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &security, nullptr)) {
-    return errno = WinError(), -1;
-  }
-  SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
-  wchar_t name[128];
-  WaitEventName(request, name);
   WaitEvent event;
-  event.value = CreateEventW(&attributes, TRUE, FALSE, name);
-  const DWORD create_error = GetLastError();
-  LocalFree(security);
-  if (!event.value) return errno = gesher::ErrnoFromWin32(create_error), -1;
-  if (create_error == ERROR_ALREADY_EXISTS) return errno = EEXIST, -1;
+  error = CreateWaitEvent(request, &event.value);
+  if (error) return errno = error, -1;
 
   bool registered = false, done = false;
+  // After an SA_RESTART restart the wait re-enters at its arrival place
+  // (ReentryIndex), whichever of its neighbours have left meanwhile.
+  bool reenter = false;
+  WaitingRequest successor{}, predecessor{};
+  bool have_successor = false, have_predecessor = false;
+  size_t reentry_index = 0;
+  ULONGLONG deferred_since = 0;  // since when an earlier waiter has held back a free range
   for (;;) {
-    if (interrupt && InterlockedExchange(interrupt, 0) != 0) { error = EINTR; break; }
+    // The lock is tried first: a signal already pending does not fail a
+    // request the caller can have now. Signals are checked only while waiting.
     {
       DescriptorGuard guard;
       error = DrainPrivateReservations();
@@ -459,6 +498,8 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
       RegistryState* state = nullptr;
       if (!error) error = local->registry.Begin(&state);
       if (error) break;
+      // What the authoritative registry holds if this transaction's commit fails.
+      const bool was_registered = registered;
       Pruned pruned{};
       PruneDeadOwners(state, &pruned);
       bool changed = pruned.references || pruned.process_locks || pruned.description_locks || pruned.waits;
@@ -470,6 +511,9 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
         request.requested = {prepared.file, owner, prepared.range, static_cast<Kind>(prepared.input.type),
                              prepared.ofd ? -1 : static_cast<int32_t>(owner.low)};
         size_t position = FindWait(*state, request);
+        // Not queued yet: the place it would take (its arrival place on re-entry).
+        if (!registered && reenter) position = ReentryIndex(*state, have_successor, successor, have_predecessor,
+                                                       predecessor, reentry_index);
         if (registered && position == state->wait_count) {
           // Pruned as unknown or lost: queue again at the end.
           if (state->wait_count == kWaitCapacity) error = ENOLCK;
@@ -477,8 +521,16 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
           position = state->wait_count - 1;
         }
         if (!error) {
-          const bool blocked = FindConflict(state->locks, request.requested) != nullptr ||
-                               EarlierWaiterFirst(*state, request.requested, position);
+          const bool held = FindConflict(state->locks, request.requested) != nullptr;
+          bool deferred = false;
+          if (!held && EarlierWaiterFirst(*state, request.requested, position)) {
+            const ULONGLONG now = GetTickCount64();
+            if (!deferred_since) deferred_since = now;
+            deferred = now - deferred_since < kArrivalGraceMs;
+          } else {
+            deferred_since = 0;
+          }
+          const bool blocked = held || deferred;
           if (!blocked) {
             bool mutated = false;
             error = ApplyOperation(state, owner, prepared, &mutated);
@@ -488,8 +540,16 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
             error = EDEADLK;
             changed |= RemoveWait(state, request);
           } else if (!registered) {
-            if (state->wait_count == kWaitCapacity) error = ENOLCK;
-            else { state->waits[state->wait_count++] = request; registered = changed = true; }
+            if (state->wait_count == kWaitCapacity) {
+              error = ENOLCK;
+            } else {
+              const size_t at = position < state->wait_count ? position : state->wait_count;
+              for (size_t i = state->wait_count; i > at; --i) state->waits[i] = state->waits[i - 1];
+              state->waits[at] = request;
+              ++state->wait_count;
+              registered = changed = true;
+              reenter = false;
+            }
           }
         }
       }
@@ -500,6 +560,9 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
         CancelPending();
         if (!error) error = commit;
         done = false;
+        // Nothing was published: an entry queued before stays queued (the
+        // exit path retries its removal); one queued here never was.
+        registered = was_registered;
         if (allocated) { allocated->close_after_commit = true; ClosePrivate(allocated); }
       } else {
         // The lock is published; a failed private-anchor close is reported.
@@ -510,11 +573,58 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
       // between this reset and the wait below.
       if (!error && !done) ResetEvent(event.value);
       local->registry.Unlock();
-      if (error || done) { if (error) registered = false; break; }
+      if (error || done) { if (error && !commit) registered = false; break; }
     }
-    // A short slice while a signal can interrupt the wait; liveness rechecks
-    // (an owner that exited without unlocking) at least every 100 ms.
-    WaitForSingleObject(event.value, interrupt ? 10 : 100);
+    // Wait without touching the registry: until a commit signals the event,
+    // at most 250 ms (liveness: an owner that exited without unlocking, the
+    // only change no commit announces; 50 ms
+    // while an earlier waiter's grace runs). A signal for this thread is seen
+    // within 10 ms; its handlers run in `restart`, which says whether the
+    // wait goes on (SA_RESTART) with the same queue position, or fails EINTR.
+    const ULONGLONG until = GetTickCount64() + (deferred_since ? 50 : 250);
+    bool interrupted = false;
+    for (;;) {
+      const ULONGLONG now = GetTickCount64();
+      const DWORD left = now >= until ? 0 : static_cast<DWORD>(until - now);
+      const bool signalled = WaitForSingleObject(event.value, interrupt && left > 10 ? 10 : left) == WAIT_OBJECT_0;
+      // The flag is read after every wait, signalled or not: commits wake every
+      // waiter on the machine, so under steady lock traffic a wait that broke
+      // on its event first would never see a signal.
+      if (interrupt && InterlockedExchange(interrupt, 0) != 0) { interrupted = true; break; }
+      if (signalled || GetTickCount64() >= until) break;
+    }
+    if (interrupted) {
+      if (!restart) { error = EINTR; break; }
+      // Leave the queue and close the event before any handler runs: a
+      // handler may leave with siglongjmp and never come back here. The
+      // waiter that followed is remembered to re-enter at the same place.
+      if (registered) {
+        DescriptorGuard guard;
+        RegistryState* state = nullptr;
+        error = local->registry.Begin(&state);
+        // Without the registry the entry cannot be withdrawn: fail with that
+        // error (the exit path retries the removal) rather than run handlers
+        // with a stale entry queued.
+        if (error) break;
+        const size_t at = FindWait(*state, request);
+        reenter = true;
+        reentry_index = at;
+        have_successor = at + 1 < state->wait_count;
+        if (have_successor) successor = state->waits[at + 1];
+        have_predecessor = at > 0 && at < state->wait_count;
+        if (have_predecessor) predecessor = state->waits[at - 1];
+        if (RemoveWait(state, request)) error = local->registry.Commit();
+        local->registry.Unlock();
+        if (error) break;
+        registered = false;
+      }
+      CloseHandle(event.value);
+      event.value = nullptr;
+      if (!restart(context)) { error = EINTR; break; }
+      error = CreateWaitEvent(request, &event.value);
+      if (error) break;
+      continue;  // the lock is tried again first
+    }
   }
   if (registered && !done) {
     // Leave the queue (EINTR, or an error after publication).
@@ -532,8 +642,9 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
 
 }  // namespace gesher::record_locks
 
-extern "C" int gesher_fcntl_lock_wait(int fd, int command, void* lock, volatile long* interrupt) {
-  return gesher::record_locks::DescriptorFcntlWait(fd, command, lock, interrupt);
+extern "C" int gesher_fcntl_lock_wait(int fd, int command, void* lock, volatile long* interrupt,
+                                      int (*restart)(void*), void* context) {
+  return gesher::record_locks::DescriptorFcntlWait(fd, command, lock, interrupt, restart, context);
 }
 
 #ifdef GESHER_FORK_LOCK
