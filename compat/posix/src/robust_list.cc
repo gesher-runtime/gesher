@@ -21,8 +21,9 @@
 //
 // A walk implies the process's death, as on Linux, where only an ending
 // thread or process walks: the walker stops the other threads for good and
-// walks once, and a watchdog ends the process as SIGKILL would if no one
-// else has a little after the requester's bounded wait.
+// walks once, and a watchdog ends the process if no one else has a little
+// after the requester's bounded wait: with the status the ending thread asked
+// for, or as SIGKILL would when another process asked.
 
 #include "futex_internal.h"
 
@@ -56,22 +57,27 @@ RobustThread* g_threads = nullptr;
 size_t g_count = 0;
 size_t g_capacity = 0;
 // The walker: `g_request` starts a walk of every list with the other threads
-// suspended (all but `g_requester`, or all when another process asks), and
-// `g_done` reports it finished. Only the walker thread suspends threads and
-// it never resumes them, so it keeps no table of them.
+// suspended (all but the requesting thread, or all when another process
+// asks), and `g_done` reports it finished. Only the walker thread suspends
+// threads and it never resumes them, so it keeps no table of them.
 HANDLE g_request = nullptr;
 HANDLE g_done = nullptr;
 DWORD g_walker_pid = 0;
-volatile DWORD g_requester = 0;
-// The watchdog ends the process, with the status SIGKILL gives it, if it is
-// still alive `kTerminateAfterMs` after a walk began: the requester's
-// bounded wait has passed and it has not ended the process (a request from
-// something other than an ending exit or a kill, or an exit blocked on a
-// lock a suspended thread holds). `g_started` tells it a walk began, and
-// `g_killed_status` is that status, taken before any thread was suspended.
+// A thread of this process ending it: its Windows thread ID (high half) and
+// the exit status it ends the process with (low half), written together so
+// that two ending threads cannot mix theirs. Zero when another process asks.
+volatile LONG64 g_requester = 0;
+// The watchdog ends the process if it is still alive `kTerminateAfterMs`
+// after a walk began: the requester's bounded wait has passed and it has not
+// ended the process (a request from something other than an ending exit or a
+// kill, or an exit blocked on a lock a suspended thread holds). `g_started`
+// tells it a walk began; `g_end_status` is the status it ends the process
+// with, the requesting thread's or SIGKILL's, taken before any thread was
+// suspended. `g_walker_failed` tells it no walk will come.
 HANDLE g_started = nullptr;
 volatile DWORD g_watchdog = 0;
-volatile DWORD g_killed_status = 128 + SIGKILL;
+volatile DWORD g_end_status = 128 + SIGKILL;
+volatile LONG g_walker_failed = 0;
 volatile LONG g_atexit = 0;
 volatile LONG g_process_walked = 0;
 
@@ -156,12 +162,17 @@ void SuspendOtherThreads(DWORD spare) {
 
 // A walk has handed on the locks of threads that will not run again: the
 // process ends. The requester normally ends it first; if it is still alive
-// after the bound, it ends here as SIGKILL ends it (its other threads, and a
-// walk blocked on a lock one of them holds, never go on).
-DWORD WINAPI Watchdog(void*) {
-  if (WaitForSingleObject(g_started, INFINITE) != WAIT_OBJECT_0) return 0;
+// after the bound, it ends here (its other threads, and a walk or an exit
+// step blocked on a lock one of them holds, never go on).
+DWORD WINAPI Watchdog(void* started) {
+  if (WaitForSingleObject(started, INFINITE) != WAIT_OBJECT_0) return 0;
+  if (g_walker_failed != 0) {
+    // No walker: nothing will signal the event again.
+    CloseHandle(started);
+    return 0;
+  }
   Sleep(kTerminateAfterMs);
-  TerminateProcess(GetCurrentProcess(), g_killed_status);
+  TerminateProcess(GetCurrentProcess(), g_end_status);
   return 0;
 }
 
@@ -175,9 +186,11 @@ DWORD WINAPI Watchdog(void*) {
 // locks already handed on and is answered when the walk is done.
 DWORD WINAPI Walker(void*) {
   if (WaitForSingleObject(g_request, INFINITE) != WAIT_OBJECT_0) return 0;
+  const uint64_t requester = static_cast<uint64_t>(InterlockedCompareExchange64(&g_requester, 0, 0));
+  const DWORD spare = static_cast<DWORD>(requester >> 32);
   // Taken while every thread still runs.
-  g_killed_status = gesher::SignalExitCode(SIGKILL);
-  SuspendOtherThreads(g_requester);
+  g_end_status = spare != 0 ? static_cast<DWORD>(requester) : gesher::SignalExitCode(SIGKILL);
+  SuspendOtherThreads(spare);
   SetEvent(g_started);
   WalkAll();
   InterlockedExchange(&g_process_walked, 1);
@@ -247,12 +260,14 @@ void StartWalkerLocked() {
   }
   g_started = started;
   DWORD watchdog_id = 0;
-  HANDLE watchdog = CreateThread(nullptr, 64 * 1024, Watchdog, nullptr,
+  HANDLE watchdog = CreateThread(nullptr, 64 * 1024, Watchdog, started,
                                  STACK_SIZE_PARAM_IS_A_RESERVATION, &watchdog_id);
   if (watchdog == nullptr) {
+    g_started = nullptr;
+    CloseHandle(started);
     CloseHandle(request);
     CloseHandle(done);
-    return;  // g_started stays: nothing signals it
+    return;
   }
   g_watchdog = watchdog_id;
   CloseHandle(watchdog);
@@ -263,23 +278,28 @@ void StartWalkerLocked() {
   HANDLE thread = CreateThread(nullptr, 1024 * 1024, Walker, nullptr,
                                STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
   if (thread == nullptr) {
-    g_request = g_done = nullptr;
+    g_request = g_done = g_started = nullptr;
     CloseHandle(request);
     CloseHandle(done);
+    // The watchdog closes `started` and ends.
+    InterlockedExchange(&g_walker_failed, 1);
+    SetEvent(started);
     return;
   }
   CloseHandle(thread);
 }
 
-// This process ends now (the caller terminates it next): the walker stops
-// every other thread and walks. If it does not finish in time, a suspended
-// thread holds a lock the walk needs and the caller could block on it too:
-// it ends the process with the rest unwalked. Without a walker the caller
-// walks with the other threads running.
-void ProcessExit() {
+// This process ends now with `status` (the caller terminates it next): the
+// walker stops every other thread and walks. If it does not finish in time, a
+// suspended thread holds a lock the walk needs and the caller could block on
+// it too: it ends the process with the rest unwalked. If the caller's own
+// ending blocks after the walk, the watchdog ends the process with `status`.
+// Without a walker the caller walks with the other threads running.
+void ProcessExit(DWORD status) {
   if (Registered() == 0) return;
   if (g_request != nullptr && g_walker_pid == GetCurrentProcessId()) {
-    g_requester = GetCurrentThreadId();
+    InterlockedExchange64(&g_requester,
+                          static_cast<LONG64>((static_cast<uint64_t>(GetCurrentThreadId()) << 32) | status));
     ResetEvent(g_done);
     SetEvent(g_request);
     WaitForSingleObject(g_done, kStoppedWalkMs);
@@ -386,6 +406,8 @@ void RobustChild(void*) {
   g_request = g_done = g_started = nullptr;
   g_watchdog = 0;
   g_walker_pid = 0;
+  g_requester = 0;
+  g_walker_failed = 0;
   g_process_walked = 0;
   InitializeSRWLock(&g_lock);
 }
@@ -430,7 +452,10 @@ extern "C" __declspec(dllexport) void gesher_robust_thread_exit_v1() {
   if (found) Walk(self.head, self.tid);
 }
 
-extern "C" __declspec(dllexport) void gesher_robust_process_exit_v1() { ProcessExit(); }
+extern "C" __declspec(dllexport) void gesher_robust_process_exit_v1() {
+  ProcessExit(gesher::SignalExitCode(SIGKILL));
+}
+extern "C" __declspec(dllexport) void gesher_robust_process_exit_v2(DWORD status) { ProcessExit(status); }
 
 // exec: the program's other threads go on (Gesher's exec forwards signals
 // with them), so the lists are walked with them running.
@@ -441,7 +466,7 @@ extern "C" __declspec(dllexport) void gesher_robust_exec_v1() {
 
 extern "C" __declspec(dllexport) void gesher_robust_before_kill_v1(DWORD pid) {
   if (pid == GetCurrentProcessId()) {
-    ProcessExit();
+    ProcessExit(gesher::SignalExitCode(SIGKILL));
     return;
   }
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
