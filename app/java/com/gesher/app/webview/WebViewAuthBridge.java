@@ -255,7 +255,10 @@ final class WebViewAuthBridge {
                 if (id != 0) {
                     Command pending = commands.remove(id);
                     if (pending == null || pending.endpoint != endpoint || endpoint.closed.get()
-                            || pending.fenced && pending.round != round) return;
+                            || pending.fenced && pending.round != round) {
+                        if (status >= 0 && method.equals("Target.attachToTarget")) detachLate(endpoint, json);
+                        return;
+                    }
                     boolean wakeCommand = method.equals("ServiceWorker.enable") || method.equals("ServiceWorker.startWorker");
                     if (status < 0 && !wakeCommand) { unavailable("DevTools " + method + " failed (" + status + ")", true); return; }
                     if (status < 0) wakeStatus = status;
@@ -316,6 +319,20 @@ final class WebViewAuthBridge {
                 // Never log raw protocol/authentication data or parse exception text.
                 unavailable("a bridge message could not be handled");
             }
+        }
+        /**
+         * A worker attach answered after its handshake round was abandoned (the bridge became
+         * unavailable, restarted or lost its views meanwhile): the DevTools session it opened
+         * belongs to no round, so it is detached instead of staying attached to the worker for
+         * the view's lifetime. Every tokened command on a view's transport is the bridge's, so
+         * the session is too. A malformed late answer must not fail the current round.
+         */
+        void detachLate(Endpoint endpoint, String json) {
+            if (endpoint.closed.get()) return;
+            String late;
+            try { late = new JSONObject(json).optString("sessionId"); } catch (JSONException malformed) { return; }
+            if (late.isEmpty() || late.equals(session)) return;
+            endpoint.transport.command("", "Target.detachFromTarget", object("sessionId", late).toString(), 0);
         }
         String progress() {
             return "stage " + stage + ", " + (System.nanoTime() - startedAt) / 1000000 + " ms, "
