@@ -9,16 +9,20 @@ ROOT=Path(__file__).resolve().parents[2]
 # forward reconstruction and the predecessor at the transition's baseline on
 # main. A transition grants no runtime or supplier authorization.
 # - The N44 follow-up reports a seqpacket peer's reset before its queued
-#   records and drains unread records outside the receive mutex on close.
+#   records, drains unread records outside the receive mutex on close, and
+#   walks a queue ending mid-record without reading past it.
 # - #671 makes AF_UNIX SOCK_SEQPACKET pairs framed records over loopback TCP.
 # - #695 opens libraries stored in an APK ("base.apk!/<entry>") from dlopen.
 # - #683 maps only the main thread's Linux TID to the process ID.
 # - #692 counts and lists this process's threads without a system-wide snapshot.
 # - #691 presents arm64-v8a ABI properties to arm64-only app processes.
+# - #683 gives arm64 guest code a vDSO (AT_SYSINFO_EHDR, [vdso]) and the
+#   translated CPU's AT_HWCAP/AT_HWCAP2/AT_PLATFORM in /proc/self/auxv.
 # - #683 (#725) makes mprotect of an unaligned start EINVAL before the
 #   zero-length success, as Linux's do_mprotect_pkey does.
 SOURCE_TRANSITIONS=(
- ('tools/net-tcp-priority/qualified/seqpacket-reset-source','74aed9bc74ed2ca4349127f74bf59d4815f72e3e8880282d526f4e9e2e84f057'),
+ ('tools/net-tcp-priority/qualified/seqpacket-reset-source','cf439fd4c08c18517b3cce3f8ca4def513ab99171c718259c1ac9349cf206639'),
+ ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','de59d446a283074906121fd022858c7b690e2a0f04c69faadeb3915be58b051a'),
  ('tools/net-tcp-priority/qualified/seqpacket-source','adbd1d27a67dc69dff7c4888d31ae65cc1a251b6438110860e166ea526eb8d9f'),
  ('tools/net-tcp-priority/qualified/mprotect-alignment-source','0a207dec5295a27a0bfd90178c997702cff1e4d37129895efa1406d50a94b45f'),
  ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source','151e46faad01a5397e8cf5c6295855898cb0bb2f1cd5cd4b3f28dd3ddd69b054'),
@@ -63,7 +67,8 @@ for _stem,_sha in SOURCE_TRANSITIONS:
  for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
 # Transitions cut after ADR 0098's private-maps additions (baseline at or after
 # them): reversed before those additions.
-_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/mprotect-alignment-source',)
+_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source',
+                          'tools/net-tcp-priority/qualified/mprotect-alignment-source')
 def _source_before_newer_than_private_maps(self):
  data=_SOURCE_BYTES(self)
  for stem,sha,path in _TRANSITION_TARGETS.get(self,()):
@@ -343,7 +348,7 @@ RECEIPT_SOURCE_BLOCK=b'''  if ($null -ne $SourceIdentity) {
 # then EVERY earlier preservation assertion below still runs on its result.
 # Coupled OFD/stdio/pipe source files are pinned by the same qualification.
 # No supplier, socket core, fixture predicate, deadline or DAG is exempted.
-OFD_QUALIFICATION_SHA256 = 'caeea5f5dd515a2522011a0a1f0dc5271dadfa8929e87ac1393f668bf096e49b'
+OFD_QUALIFICATION_SHA256 = '0dc7b44ac7b546636b3be2ffa6f93489d47d9b6bd724354e4da07e84a034481e'
 # Shared line input changes only these five complete sources. Reverse their
 # exact pinned transition before the original OFD preservation checks below;
 # retain that earlier manifest, all its digests and its runtime approval state.
@@ -997,8 +1002,8 @@ def preceding_storage_policy_sources(before_netlink):
 # This source check does not qualify Windows execution.
 CHILD_WAIT_PATH='compat/bionic/process_bionic.cc'
 CHILD_WAIT_PATCH='tools/net-tcp-priority/qualified/child-wait-source.patch'
-CHILD_WAIT_PATCH_SHA256='a2c8cecd2c71a63adee65f5c6339cb876ac288d0895bdad530035817e0fbb62e'
-CHILD_WAIT_SOURCE_SHA256='70222a932a0ea37339d8d5b320e838ae44ee5fc5ebf2d741baf39ae679ded59a'
+CHILD_WAIT_PATCH_SHA256='21e1fd07837c8ca2ca903e1aa437e9fe96377c27134e2bca765b5cf20fa508c4'
+CHILD_WAIT_SOURCE_SHA256='b557f72250f68c134162595ff5fbafdaf0a48f11ecc7e51f71e9aae7ef9950ca'
 
 def preceding_child_wait_source():
  current=(ROOT/CHILD_WAIT_PATH).read_bytes()
@@ -1692,6 +1697,7 @@ def transition_negative_controls():
   ('tools/net-tcp-priority/qualified/mprotect-alignment-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/procfs-perf-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/arm64-abi-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source.patch',b'@@',b'@x'),
   (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
   # The media P0 transition admits its exact reviewed delta only: a changed
