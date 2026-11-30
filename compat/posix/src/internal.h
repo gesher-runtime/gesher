@@ -55,12 +55,6 @@ void InotifyNoteWrite(HANDLE file);
 // right above it (fault_signals.cc, docs/decisions/0036).
 size_t StackBottomReserve();
 
-// The current thread's own stack, [DeallocationStack, StackBase), also while
-// gesher_call_on_stack has its TEB limits spanning an alternate stack, or a
-// handler left that by a jump before gesher_signal_stack_fixup ran
-// (signal.cc).
-void OwnStackRange(uintptr_t* low, uintptr_t* high);
-
 // An access violation at `addr` (access: 0 read, 1 write, 8 execute, as in
 // EXCEPTION_RECORD) that only raced madvise(MADV_DONTNEED): mman.cc gives
 // private pages back and commits them again, zero-filled, and another
