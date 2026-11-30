@@ -5,11 +5,10 @@
 # installation next to a stand-in dalvikvm.exe that records its arguments and
 # environment, so this runs without a runtime. It checks the script's contract:
 # every gesher-app.ps1 command reaches com.gesher.app.Launcher, the runtime
-# files and their version stamp reach the profile (shared-library code read-only),
-# ANDROID_* and the profile variables, GESHER_LAUNCH_ERROR_FILE moved to
-# --launch-error-file, exit codes, --single-process, cameras, portable layout,
-# and that a VM which cannot start fails. With -LauncherPath, gesher-launch.exe
-# runs that gesher-app.exe.
+# files and their version stamp reach the profile, ANDROID_* and the profile
+# variables, GESHER_LAUNCH_ERROR_FILE moved to --launch-error-file, exit codes,
+# --single-process, cameras, portable layout, and that a VM which cannot start
+# fails. With -LauncherPath, gesher-launch.exe runs that gesher-app.exe.
 param(
     [Parameter(Mandatory = $true)][string] $AppPath,
     [string] $LauncherPath = '',
@@ -70,10 +69,6 @@ function New-Installation([string] $Directory) {
     [IO.File]::WriteAllText((Join-Path $Directory 'framework-res.apk'), 'framework-res')
     [IO.File]::WriteAllText((Join-Path $Directory 'build.prop'), "ro.build.version.sdk=36`n")
     [IO.File]::WriteAllText((Join-Path $Directory 'gesher-version.ini'), "[Gesher]`r`nVersion=1.2.3`r`n")
-    # A shared library apps name in <uses-library>, published as /system/framework code.
-    New-Item -ItemType Directory -Force (Join-Path $Directory 'etc\permissions') | Out-Null
-    [IO.File]::WriteAllText((Join-Path $Directory 'org.apache.http.legacy.jar'), 'legacy-1')
-    [IO.File]::WriteAllText((Join-Path $Directory 'etc\permissions\org.apache.http.legacy.xml'), '<permissions/>')
 }
 New-Installation $install
 
@@ -166,22 +161,60 @@ try {
     }
     $stamp = [IO.File]::ReadAllText((Join-Path $profileDir 'system\.gesher-runtime-app.version'))
     Assert-NativeApp ($stamp -eq ([IO.Path]::GetFullPath($install) + "`n1.2.3")) "the runtime version stamp: $stamp"
-    # Shared-library code is published read-only, as Android's writable-DEX rule requires for
-    # apps targeting API 34 (patches/art/0810); a writable copy from an older launcher is repaired.
-    $legacy = Join-Path $profileDir 'system\framework\org.apache.http.legacy.jar'
-    Assert-NativeApp (Get-Item -LiteralPath $legacy).IsReadOnly 'shared-library code reached the profile read-only'
-    (Get-Item -LiteralPath $legacy).IsReadOnly = $false
-    $r = Invoke-NativeApp $exe @('list')
-    Assert-NativeApp (Get-Item -LiteralPath $legacy).IsReadOnly 'a writable shared-library copy is made read-only'
     # A changed runtime file with the same size and stamp is refreshed after an upgrade.
     [IO.File]::WriteAllText((Join-Path $install 'build.prop'), "ro.build.version.sdk=37`n")
     (Get-Item (Join-Path $install 'build.prop')).LastWriteTimeUtc = (Get-Item (Join-Path $profileDir 'system\build.prop')).LastWriteTimeUtc
-    [IO.File]::WriteAllText((Join-Path $install 'org.apache.http.legacy.jar'), 'legacy-2')
     [IO.File]::WriteAllText((Join-Path $install 'gesher-version.ini'), "[Gesher]`r`nVersion=1.2.4`r`n")
     $r = Invoke-NativeApp $exe @('list')
     Assert-NativeApp ([IO.File]::ReadAllText((Join-Path $profileDir 'system\build.prop')) -eq "ro.build.version.sdk=37`n") 'an upgrade refreshes an equal-size runtime file'
-    Assert-NativeApp ($r.Code -eq 0 -and [IO.File]::ReadAllText($legacy) -eq 'legacy-2') "an upgrade replaces read-only shared-library code: $($r.Code) $($r.Output)"
-    Assert-NativeApp (Get-Item -LiteralPath $legacy).IsReadOnly 'replaced shared-library code stays read-only'
+
+    # Optional shared library JARs are synced read-only (ART enforces this for API 34+), while their XMLs stay writable.
+    $srcJar = Join-Path $install 'org.apache.http.legacy.jar'
+    $srcXml = Join-Path $install 'etc\permissions\org.apache.http.legacy.xml'
+    $dstJar = Join-Path $profileDir 'system\framework\org.apache.http.legacy.jar'
+    $dstXml = Join-Path $profileDir 'system\etc\permissions\org.apache.http.legacy.xml'
+    New-Item -ItemType Directory -Force (Split-Path -Parent $srcXml) | Out-Null
+    [IO.File]::WriteAllText($srcJar, 'jar-v1')
+    [IO.File]::WriteAllText($srcXml, '<permissions/>')
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "fresh sync of optional library exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp (Test-Path -LiteralPath $dstJar -PathType Leaf) 'optional library jar reached profile'
+    Assert-NativeApp (Test-Path -LiteralPath $dstXml -PathType Leaf) 'optional library xml reached profile'
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'freshly synced optional library jar is ReadOnly'
+    Assert-NativeApp (-not (Get-Item -LiteralPath $dstXml).IsReadOnly) 'freshly synced optional library xml is not ReadOnly'
+
+    # Repairing an existing writable JAR (matching size, mtime, and generation stamp) marks it ReadOnly.
+    (Get-Item -LiteralPath $dstJar).IsReadOnly = $false
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "repairing writable optional library exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'existing writable optional library jar is marked ReadOnly'
+
+    # Overwriting an existing ReadOnly JAR when content changes succeeds and preserves ReadOnly.
+    [IO.File]::WriteAllText($srcJar, 'jar-v2-longer')
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "overwriting ReadOnly optional library exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp ([IO.File]::ReadAllText($dstJar) -eq 'jar-v2-longer') 'changed optional library jar content was copied over ReadOnly destination'
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'overwritten optional library jar preserves ReadOnly'
+
+    # Repairing mtime on an existing ReadOnly JAR with identical bytes updates mtime and preserves ReadOnly.
+    $targetMtime = (Get-Item -LiteralPath $srcJar).LastWriteTimeUtc.AddMinutes(-5)
+    (Get-Item -LiteralPath $srcJar).LastWriteTimeUtc = $targetMtime
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0) "repairing mtime on ReadOnly optional library exits 0: $($r.Code) $($r.Output)"
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).LastWriteTimeUtc -eq $targetMtime) 'mtime was updated on ReadOnly optional library jar'
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'mtime-repaired optional library jar preserves ReadOnly'
+
+    # A copy that fails because a running app holds the old JAR leaves it ReadOnly, and the next launch refreshes it.
+    [IO.File]::WriteAllText($srcJar, 'jar-v3-held-by-a-reader')
+    $holder = [IO.File]::Open($dstJar, 'Open', 'Read', 'Read')
+    try {
+        $r = Invoke-NativeApp $exe @('list')
+        Assert-NativeApp ($r.Code -ne 0 -and $r.Output -match 'Failed to copy runtime file') "a held optional library jar fails the sync: $($r.Code) $($r.Output)"
+        Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'a failed copy leaves the held optional library jar ReadOnly'
+    } finally { $holder.Dispose() }
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0 -and [IO.File]::ReadAllText($dstJar) -eq 'jar-v3-held-by-a-reader') "the released optional library jar is refreshed: $($r.Code) $($r.Output)"
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'the refreshed optional library jar is ReadOnly'
 
     # The caller's launch error file goes to the Launcher as an argument, not the environment.
     $env:GESHER_LAUNCH_ERROR_FILE = Join-Path $work 'launch error.txt'
