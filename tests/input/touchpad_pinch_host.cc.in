@@ -1,4 +1,5 @@
-// Exact production pinch translation and popup routing bodies on host seams.
+// Exact production touchpad gesture logic (touchpad_gesture.h), pinch
+// translation and popup routing bodies on host seams.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <mutex>
 #include <vector>
 
+@GESTURE@
 @EVENT@
 constexpr int kMouseDeviceId = 1, AINPUT_SOURCE_MOUSE = 0x2002;
 constexpr int AMOTION_EVENT_ACTION_DOWN = 0, AMOTION_EVENT_ACTION_UP = 1,
@@ -275,6 +277,88 @@ int main() {
         "routed pinch stays with original popup through kPinchEnd");
   check(popup_b.received.size() == 1 && popup_b.received[0].type == WindowEvent::kPinchBegin,
         "next pinch after kPinchEnd routes to updated target");
+
+  // 7. Precision Touchpad gestures (touchpad_gesture.h, #778): a pan is the
+  // wheel scroll in notches of Android's 64dp scroll factor; a scale change is
+  // a pinch whose pan never scrolls.
+  check(gesher::DisplayDensityDpi(nullptr) == 160 &&
+            gesher::DisplayDensityDpi("400x800") == 160 &&
+            gesher::DisplayDensityDpi("1080x2400@420") == 420 &&
+            gesher::DisplayDensityDpi("400x800@0") == 160 &&
+            gesher::DisplayDensityDpi("400x800@abc") == 160 &&
+            gesher::DisplayDensityDpi("400x800@320x") == 160 &&
+            gesher::DisplayDensityDpi("400x800@") == 160,
+        "GESHER_DISPLAY density parses WxH@DPI, else 160");
+  check(near(gesher::PixelsPerScrollNotch(160), 64.0f) &&
+            near(gesher::PixelsPerScrollNotch(420), 168.0f) &&
+            near(gesher::PixelsPerScrollNotch(0), 64.0f),
+        "a notch is 64dp in pixels");
+  {
+    using gesher::TouchpadGesture;
+    const float base = -100000.0f;  // TouchpadPinch's centered transform
+    TouchpadGesture g(64.0f);
+    TouchpadGesture::Step s = g.Update(1.0f, base, base + 64.0f);
+    check(!s.scroll && !s.pinch_begin && !s.pinch_update, "no step before a manipulation begins");
+    g.Begin(1.0f, base, base);
+    s = g.Update(1.0f, base, base + 64.0f);
+    check(s.scroll && near(s.scroll_y, 1.0f) && near(s.scroll_x, 0.0f) && !s.pinch_begin,
+          "content moved down 64 px: one notch away from the user (scroll up)");
+    s = g.Update(1.0f, base - 32.0f, base + 64.0f);
+    check(s.scroll && near(s.scroll_x, 0.5f) && near(s.scroll_y, 0.0f),
+          "content moved left 32 px: half a notch to the right");
+    s = g.Update(1.0f, base - 32.0f, base + 32.0f);
+    check(s.scroll && near(s.scroll_y, -0.5f), "content moved up: a scroll toward the user");
+    s = g.Update(1.0f, base - 32.0f, base + 32.0f);
+    check(!s.scroll, "no movement, no scroll");
+    s = g.Update(1.0f, base - 32.0f, base + 32.0f + 0.0078125f);
+    check(!s.scroll, "a sub-threshold pan waits");
+    s = g.Update(1.0f, base - 32.0f, base + 32.0f + 0.015625f);
+    check(s.scroll && near(s.scroll_y, 0.015625f / 64.0f, 1e-6f),
+          "small pans add up instead of being lost");
+    s = g.Update(1.0f, base - 32.0f, base + 32.0f + 60000.0f);
+    check(!s.scroll, "a jump larger than any pan (a recentering) is not a scroll");
+    s = g.Update(1.0f, base - 32.0f, base + 32.0f + 60000.0f + 6.4f);
+    check(s.scroll && near(s.scroll_y, 0.1f), "pans continue from where the jump left");
+    s = g.Update(std::numeric_limits<float>::quiet_NaN(), base, base);
+    check(!s.scroll && !s.pinch_begin, "a NaN transform is ignored");
+    check(!g.EndPinch() && !g.End(), "a pan has no pinch to end");
+
+    // A pinch: tiny scale noise is neither a scroll nor a pinch; then a pinch
+    // whose zoom (and leftover pan) never scrolls, through its inertia.
+    g.Begin(1.0f, base, base);
+    s = g.Update(1.00005f, base + 5.0f, base + 5.0f);
+    check(!s.scroll && !s.pinch_begin && !s.pinch_update,
+          "a scale change below the pinch threshold moves nothing");
+    s = g.Update(1.5f, base - 300.0f, base - 300.0f);
+    check(s.pinch_begin && s.pinch_update && near(s.pinch_factor, 1.5f) && !s.scroll,
+          "a scale change starts a pinch with its factor, its translation is no scroll");
+    s = g.Update(1.5f, base - 200.0f, base - 100.0f);
+    check(!s.scroll && !s.pinch_update && g.pinching(), "a pan inside a pinch is no scroll");
+    s = g.Update(0.75f, base, base);
+    check(s.pinch_update && near(s.pinch_factor, 0.5f), "pinch steps are incremental");
+    check(g.EndPinch() && !g.pinching(), "fingers lifting end the pinch");
+    s = g.Update(0.75f, base + 400.0f, base + 400.0f);
+    check(!s.scroll && !s.pinch_begin && !s.pinch_update,
+          "the pinch's inertia does not scroll or pinch again");
+    check(!g.End() && !g.active(), "the manipulation ends");
+    g.Begin(1.0f, base, base);
+    s = g.Update(1.0f, base, base + 128.0f);
+    check(s.scroll && near(s.scroll_y, 2.0f), "the next manipulation scrolls again");
+    s = g.Update(1.25f, base, base + 128.0f);
+    check(s.pinch_begin && near(s.pinch_factor, 1.25f), "a pan can turn into a pinch");
+    check(g.End(), "ending a manipulation mid-pinch reports the pinch to end");
+  }
+
+  // 8. A touchpad's fractional wheel (kWheel from the pan) is ACTION_SCROLL with
+  // its fractions on both axes.
+  out.clear();
+  WindowEvent pan = MakeEvent(WindowEvent::kWheel, 60, 70, 0.25f, 0);
+  pan.delta_x = -0.5f;
+  t.Translate(pan, 500, &out);
+  check(out.size() == 1 && out[0].action == AMOTION_EVENT_ACTION_SCROLL &&
+            near(out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_VSCROLL), 0.25f) &&
+            near(out[0].coords[0].getAxisValue(AMOTION_EVENT_AXIS_HSCROLL), -0.5f),
+        "a touchpad pan's fractional notches reach ACTION_SCROLL");
 
   std::printf("touchpad pinch contracts: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

@@ -1,4 +1,4 @@
-// Gesher: Windows DirectManipulation touchpad pinch-to-zoom capture.
+// Gesher: Windows DirectManipulation Precision Touchpad scroll and pinch.
 // See touchpad_pinch.h and docs/input.md.
 
 #undef NOGDI
@@ -30,9 +30,8 @@ const IID kIidDirectManipulationViewport = {
 const IID kIidDirectManipulationViewportEventHandler = {
     0x952121da, 0xd69f, 0x45f9, {0xb0, 0xf9, 0xf2, 0x39, 0x44, 0x32, 0x1a, 0x6d}};
 
-constexpr UINT kPinchUpdateIntervalMs = 16;  // ~60 Hz while a pinch is active
-constexpr int kMaxIdleTimerTicks = 20;     // ~320 ms grace before stopping an idle timer
-constexpr float kScaleEpsilon = 1e-4f;
+constexpr UINT kUpdateIntervalMs = 16;  // ~60 Hz while a manipulation is active
+constexpr int kMaxIdleTimerTicks = 20;  // ~320 ms grace before stopping an idle timer
 
 }  // namespace
 
@@ -67,27 +66,12 @@ class TouchpadPinch::Handler final : public IDirectManipulationViewportEventHand
   HRESULT STDMETHODCALLTYPE OnViewportStatusChanged(
       IDirectManipulationViewport* /*viewport*/,
       DIRECTMANIPULATION_STATUS current,
-      DIRECTMANIPULATION_STATUS previous) override {
+      DIRECTMANIPULATION_STATUS /*previous*/) override {
     if (owner_ == nullptr) return S_OK;
-    if (current == DIRECTMANIPULATION_RUNNING) {
-      owner_->running_ = true;
-      owner_->idle_timer_ticks_ = 0;
-      owner_->StartTimer();
-      return S_OK;
-    }
-    owner_->running_ = false;
-    if (previous == DIRECTMANIPULATION_RUNNING) {
-      owner_->StopTimer();
-      if (owner_->pinching_) {
-        owner_->pinching_ = false;
-        owner_->last_scale_ = 1.0f;
-        owner_->Emit(Phase::kEnd, 1.0f);
-      }
-    }
-    if (current == DIRECTMANIPULATION_READY) {
-      owner_->StopTimer();
-      owner_->ResetViewportTransform();
-    }
+    owner_->OnViewportStatus(current == DIRECTMANIPULATION_RUNNING   ? Status::kRunning
+                             : current == DIRECTMANIPULATION_INERTIA ? Status::kInertia
+                             : current == DIRECTMANIPULATION_READY   ? Status::kReady
+                                                                     : Status::kOther);
     return S_OK;
   }
 
@@ -102,25 +86,7 @@ class TouchpadPinch::Handler final : public IDirectManipulationViewportEventHand
     if (owner_ == nullptr || content == nullptr || !owner_->running_) return S_OK;
     float matrix[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     if (FAILED(content->GetContentTransform(matrix, 6))) return S_OK;
-    const float scale = matrix[0];
-    if (!std::isfinite(scale) || scale <= 0.0f) return S_OK;
-
-    if (!owner_->pinching_) {
-      // Wait for an actual scale change before starting a pinch so 2-finger
-      // scrolling that briefly activates the viewport does not emit a no-op
-      // pinch gesture.
-      if (std::fabs(scale - 1.0f) < kScaleEpsilon) return S_OK;
-      owner_->QueryCursorClient(&owner_->anchor_x_, &owner_->anchor_y_);
-      owner_->pinching_ = true;
-      owner_->last_scale_ = 1.0f;
-      owner_->Emit(Phase::kBegin, 1.0f);
-    }
-
-    const float factor = scale / owner_->last_scale_;
-    if (std::isfinite(factor) && factor > 0.0f && std::fabs(factor - 1.0f) >= kScaleEpsilon) {
-      owner_->last_scale_ = scale;
-      owner_->Emit(Phase::kUpdate, factor);
-    }
+    owner_->OnContent(matrix[0], matrix[4], matrix[5]);
     return S_OK;
   }
 
@@ -131,12 +97,19 @@ class TouchpadPinch::Handler final : public IDirectManipulationViewportEventHand
   TouchpadPinch* owner_ = nullptr;
 };
 
-TouchpadPinch::TouchpadPinch(HWND hwnd, Callback callback)
-    : hwnd_(hwnd), callback_(std::move(callback)) {}
+TouchpadPinch::TouchpadPinch(HWND hwnd, Callback callback, ScrollCallback scroll,
+                             float pixels_per_notch)
+    : hwnd_(hwnd),
+      callback_(std::move(callback)),
+      scroll_(std::move(scroll)),
+      gesture_(pixels_per_notch) {}
 
-std::unique_ptr<TouchpadPinch> TouchpadPinch::Attach(HWND hwnd, Callback callback) {
-  if (hwnd == nullptr || !callback) return nullptr;
-  std::unique_ptr<TouchpadPinch> pinch(new TouchpadPinch(hwnd, std::move(callback)));
+std::unique_ptr<TouchpadPinch> TouchpadPinch::Attach(HWND hwnd, Callback callback,
+                                                     ScrollCallback scroll,
+                                                     float pixels_per_notch) {
+  if (hwnd == nullptr || !callback || !scroll) return nullptr;
+  std::unique_ptr<TouchpadPinch> pinch(
+      new TouchpadPinch(hwnd, std::move(callback), std::move(scroll), pixels_per_notch));
 
   if (FAILED(CoCreateInstance(kClsidDirectManipulationManager, nullptr, CLSCTX_INPROC_SERVER,
                               kIidDirectManipulationManager,
@@ -157,10 +130,17 @@ std::unique_ptr<TouchpadPinch> TouchpadPinch::Attach(HWND hwnd, Callback callbac
     return nullptr;
   }
 
-  // Enable scaling only: 2-finger scrolling continues through WM_MOUSEWHEEL /
-  // WM_MOUSEHWHEEL as before.
+  // Pan as well as zoom: a touchpad contact DirectManipulation owns gets no
+  // WM_MOUSEWHEEL / WM_MOUSEHWHEEL from Windows, so the viewport's pan (and its
+  // inertia, as Windows' own touchpad wheel has) is the window's scroll. Rails
+  // keep a mostly vertical or horizontal pan on its axis.
   const DIRECTMANIPULATION_CONFIGURATION config = static_cast<DIRECTMANIPULATION_CONFIGURATION>(
-      DIRECTMANIPULATION_CONFIGURATION_INTERACTION | DIRECTMANIPULATION_CONFIGURATION_SCALING);
+      DIRECTMANIPULATION_CONFIGURATION_INTERACTION |
+      DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X |
+      DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y |
+      DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA |
+      DIRECTMANIPULATION_CONFIGURATION_RAILS_X | DIRECTMANIPULATION_CONFIGURATION_RAILS_Y |
+      DIRECTMANIPULATION_CONFIGURATION_SCALING);
   if (FAILED(pinch->viewport_->ActivateConfiguration(config))) return nullptr;
   if (FAILED(pinch->viewport_->SetViewportOptions(
           DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE))) {
@@ -174,11 +154,15 @@ std::unique_ptr<TouchpadPinch> TouchpadPinch::Attach(HWND hwnd, Callback callbac
 
   RECT rc = {};
   if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+    pinch->width_ = rc.right - rc.left;
+    pinch->height_ = rc.bottom - rc.top;
     pinch->viewport_->SetViewportRect(&rc);
+    pinch->SetContentRect(pinch->width_, pinch->height_);
   }
   if (FAILED(pinch->viewport_->Enable())) return nullptr;
   if (FAILED(pinch->manager_->Activate(hwnd))) return nullptr;
   pinch->activated_ = true;
+  pinch->ResetViewportTransform();
   return pinch;
 }
 
@@ -220,9 +204,42 @@ bool TouchpadPinch::OnPointerHitTest(WPARAM wparam) {
   // (PT_TOUCH) and stylus (PT_PEN) continue through WM_POINTER*.
   if (!GetPointerType(pointer_id, &type) || type != PT_TOUCHPAD) return false;
   if (FAILED(viewport_->SetContact(pointer_id))) return false;
+  OnTouchpadContact();
+  return true;
+}
+
+void TouchpadPinch::OnTouchpadContact() {
+  contact_ = true;
   idle_timer_ticks_ = 0;
   StartTimer();
-  return true;
+}
+
+void TouchpadPinch::OnViewportStatus(Status current) {
+  if (current == Status::kRunning || current == Status::kInertia) {
+    if (!running_) {
+      // Only a touchpad contact starts a gesture: recentering the viewport
+      // (ZoomToRect) runs a manipulation too, and its move is no scroll.
+      if (!contact_) return;
+      running_ = true;
+      BeginGesture();
+    }
+    // The fingers lifted: a pinch ends, a pan's inertia keeps scrolling.
+    if (current == Status::kInertia) EndPinch(/*stop_gesture=*/false);
+    idle_timer_ticks_ = 0;
+    StartTimer();
+    return;
+  }
+  const bool was_running = running_;
+  if (was_running) {
+    running_ = false;
+    EndPinch(/*stop_gesture=*/true);
+  }
+  StopTimer();
+  if (current == Status::kReady) {
+    contact_ = false;
+    // Recenter after a gesture (not after a recentering's own READY).
+    if (was_running) ResetViewportTransform();
+  }
 }
 
 void TouchpadPinch::OnTimer() {
@@ -231,36 +248,71 @@ void TouchpadPinch::OnTimer() {
   }
   if (!timer_active_ || viewport_ == nullptr) return;
   DIRECTMANIPULATION_STATUS status = DIRECTMANIPULATION_READY;
-  if (SUCCEEDED(viewport_->GetStatus(&status)) && status == DIRECTMANIPULATION_RUNNING) {
+  if (SUCCEEDED(viewport_->GetStatus(&status)) &&
+      (status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA)) {
     idle_timer_ticks_ = 0;
     return;
   }
-  // A 2-finger scroll triggers DM_POINTERHITTEST/SetContact but never enters
-  // RUNNING on a scaling-only viewport. Stop the timer once the grace window
-  // expires so the window thread does not wake at 60 Hz while idle.
+  // A contact that never starts a manipulation (a tap): stop the timer once
+  // the grace window expires so the window thread does not wake at 60 Hz.
   if (++idle_timer_ticks_ >= kMaxIdleTimerTicks) {
     StopTimer();
+    if (!running_) contact_ = false;
   }
 }
 
 void TouchpadPinch::OnResize(int width, int height) {
   if (viewport_ == nullptr || width < 1 || height < 1) return;
+  width_ = width;
+  height_ = height;
   RECT rc = {0, 0, width, height};
   viewport_->SetViewportRect(&rc);
+  SetContentRect(width, height);
+  if (!running_) ResetViewportTransform();
 }
 
 void TouchpadPinch::Cancel(bool emit_end) {
   running_ = false;
+  contact_ = false;
   StopTimer();
-  if (pinching_) {
-    pinching_ = false;
-    last_scale_ = 1.0f;
-    if (emit_end) Emit(Phase::kEnd, 1.0f);
-  }
+  if (gesture_.End() && emit_end) Emit(Phase::kEnd, 1.0f);
   if (viewport_ != nullptr) {
     viewport_->Stop();
     ResetViewportTransform();
   }
+}
+
+void TouchpadPinch::BeginGesture() {
+  float matrix[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+  if (!ContentTransform(matrix)) {
+    // Without a transform to start from, the first update is the start.
+    gesture_.End();
+    return;
+  }
+  gesture_.Begin(matrix[0], matrix[4], matrix[5]);
+}
+
+void TouchpadPinch::OnContent(float scale, float tx, float ty) {
+  if (!gesture_.active()) {
+    gesture_.Begin(scale, tx, ty);
+    return;
+  }
+  const TouchpadGesture::Step step = gesture_.Update(scale, tx, ty);
+  if (step.pinch_begin) {
+    QueryCursorClient(&anchor_x_, &anchor_y_);
+    Emit(Phase::kBegin, 1.0f);
+  }
+  if (step.pinch_update) Emit(Phase::kUpdate, step.pinch_factor);
+  if (step.scroll && scroll_) {
+    float x = 0.0f, y = 0.0f;
+    QueryCursorClient(&x, &y);
+    scroll_(x, y, step.scroll_x, step.scroll_y);
+  }
+}
+
+void TouchpadPinch::EndPinch(bool stop_gesture) {
+  const bool was_pinching = stop_gesture ? gesture_.End() : gesture_.EndPinch();
+  if (was_pinching) Emit(Phase::kEnd, 1.0f);
 }
 
 void TouchpadPinch::Emit(Phase phase, float scale_factor) {
@@ -271,7 +323,7 @@ void TouchpadPinch::Emit(Phase phase, float scale_factor) {
 
 void TouchpadPinch::StartTimer() {
   if (timer_active_ || hwnd_ == nullptr) return;
-  if (SetTimer(hwnd_, kTimerId, kPinchUpdateIntervalMs, nullptr) != 0) {
+  if (SetTimer(hwnd_, kTimerId, kUpdateIntervalMs, nullptr) != 0) {
     timer_active_ = true;
   }
 }
@@ -282,17 +334,39 @@ void TouchpadPinch::StopTimer() {
   timer_active_ = false;
 }
 
-void TouchpadPinch::ResetViewportTransform() {
-  if (viewport_ == nullptr) return;
+void TouchpadPinch::SetContentRect(int width, int height) {
+  if (viewport_ == nullptr || width < 1 || height < 1) return;
   IDirectManipulationContent* content = nullptr;
   if (FAILED(viewport_->GetPrimaryContent(kIidDirectManipulationContent,
                                           reinterpret_cast<void**>(&content))) ||
       content == nullptr) {
     return;
   }
-  const float identity[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-  content->SyncContentTransform(identity, 6);
+  RECT rc = {0, 0, width + 2 * kContentMargin, height + 2 * kContentMargin};
+  content->SetContentRect(&rc);
   content->Release();
+}
+
+void TouchpadPinch::ResetViewportTransform() {
+  if (viewport_ == nullptr || width_ < 1 || height_ < 1) return;
+  // Scale 1 with the viewport at the content's center: a transform of
+  // (1, 0, 0, 1, -kContentMargin, -kContentMargin), room to pan either way.
+  const float m = static_cast<float>(kContentMargin);
+  viewport_->ZoomToRect(m, m, m + static_cast<float>(width_), m + static_cast<float>(height_),
+                        FALSE);
+}
+
+bool TouchpadPinch::ContentTransform(float matrix[6]) const {
+  if (viewport_ == nullptr) return false;
+  IDirectManipulationContent* content = nullptr;
+  if (FAILED(viewport_->GetPrimaryContent(kIidDirectManipulationContent,
+                                          reinterpret_cast<void**>(&content))) ||
+      content == nullptr) {
+    return false;
+  }
+  const bool ok = SUCCEEDED(content->GetContentTransform(matrix, 6));
+  content->Release();
+  return ok;
 }
 
 void TouchpadPinch::QueryCursorClient(float* out_x, float* out_y) const {

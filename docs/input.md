@@ -55,11 +55,21 @@ on a device. Work happens on branch `wip/input`; ADR 0027 has the decisions.
     SCROLL with `AXIS_VSCROLL` (notches, + away from the user) and
     `AXIS_HSCROLL` (+ right, WM_MOUSEHWHEEL). A move at the same place is
     dropped.
-  - Touchpad pinch-to-zoom (`compat/hwui/window/touchpad_pinch.{h,cc}`,
-    `compat/input/translate.cc`): Windows DirectManipulation (`DM_POINTERHITTEST`
-    for `PT_TOUCHPAD` contacts only, zoom-only viewport so 2-finger scrolling
-    continues via `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` and touchscreen/pen contacts
-    continue via `WM_POINTER*`) produces `kPinchBegin`/`kPinchUpdate`/`kPinchEnd`,
+  - Precision Touchpad two-finger scroll and pinch-to-zoom
+    (`compat/hwui/window/touchpad_pinch.{h,cc}`, `touchpad_gesture.h`,
+    `compat/input/translate.cc`): Windows DirectManipulation owns
+    `PT_TOUCHPAD` contacts (`DM_POINTERHITTEST`; touchscreen and pen contacts
+    continue via `WM_POINTER*`). A contact DirectManipulation owns gets no
+    `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` from Windows (#778: a zoom-only viewport
+    swallowed two-finger scrolling), so the viewport pans as well as zooms
+    (translation X/Y with rails and inertia, scaling) over content
+    `TouchpadPinch::kContentMargin` pixels larger than it on each side, recentered
+    when a manipulation ends. A pan with no scale change, inertia included, is
+    the wheel scroll Windows gave before: `kWheel` at the cursor in fractional
+    notches of Android's scroll factor (64dp at `GESHER_DISPLAY`'s density, so
+    content follows the fingers), `SCROLL` with `AXIS_VSCROLL`/`AXIS_HSCROLL`
+    and the held modifiers. A scale change makes the manipulation a pinch:
+    its pan is never a scroll, and it produces `kPinchBegin`/`kPinchUpdate`/`kPinchEnd`,
     translated to a 2-finger `SOURCE_MOUSE` `MotionEvent` stream centered on the
     cursor with `MotionClassification::PINCH`, `ToolType::FINGER`, and
     `AXIS_GESTURE_PINCH_SCALE_FACTOR` (never coalesced so incremental scale
@@ -314,7 +324,14 @@ ci run 40038368343 (commit 40d5053), windows-2022 and windows-2025, from
   back with libinput's InputConsumer as HOVER_ENTER, DOWN, BUTTON_PRESS,
   MOVE, BUTTON_RELEASE, UP, SCROLL and KEYCODE_A (scan 30, repeat 0 then 1);
   injected touch as DOWN/MOVE/UP on SOURCE_TOUCHSCREEN; every finished
-  signal read by the connection; injected shift+A with META_SHIFT_ON.
+  signal read by the connection; injected shift+A with META_SHIFT_ON; and
+  (`probes/input/touchpad_probe.cc`) a real DirectManipulation viewport on a
+  real HWND driven through its handler's status and content calls: centered
+  at attach, a recentering without a touchpad contact scrolls nothing, a pan
+  with inertia is wheel notches, READY recenters without a scroll, a zoom is
+  pinch begin/updates/end, Cancel. A physical Precision Touchpad is not
+  available to CI; `tools/test_touchpad_pinch_contracts.py` runs the gesture
+  logic (`touchpad_gesture.h`) on the host.
 - `PASS  dalvikvm: input: Win32 window messages to a Java InputEventReceiver
   (MotionEvent, KeyEvent, Generic.kcm)` (`tests/dex-graphics/gesher/InputTest.java`,
   framework.jar and gesher-app.jar), with its own checks:
