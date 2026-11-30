@@ -414,12 +414,12 @@ public final class AppWidgetServiceRuntimeTest {
         service.startListening(mortal, H, 99, new int[0]);
         service.startListening(mortal, H, 99, new int[0]);
         check(mortal.linked.size() == 1, "listening again linked another recipient: " + mortal.linked.size());
-        MortalHost replacement = new MortalHost();
-        service.startListening(replacement, H, 99, new int[0]);
-        check(mortal.linked.isEmpty() && replacement.linked.size() == 1,
+        MortalHost successor = new MortalHost();
+        service.startListening(successor, H, 99, new int[0]);
+        check(mortal.linked.isEmpty() && successor.linked.size() == 1,
                 "replaced callbacks are still watched: " + mortal.linked.size());
-        check(replacement.die() == 1, "host death ran more than one recipient");
-        check(mortal.strayUnlinks == 0 && replacement.strayUnlinks == 0, "a recipient was unlinked that was not linked");
+        check(successor.die() == 1, "host death ran more than one recipient");
+        check(mortal.strayUnlinks == 0 && successor.strayUnlinks == 0, "a recipient was unlinked that was not linked");
         boolean stillListed = false;
         synchronized (field(service, AppWidgetService.class, "mLock")) {
             for (Object listed : (List<?>) field(service, AppWidgetService.class, "mHosts")) {
