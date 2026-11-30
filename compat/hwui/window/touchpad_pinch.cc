@@ -366,9 +366,13 @@ void TouchpadPinch::ResetViewportTransform() {
   // (1, 0, 0, 1, -kContentMargin, -kContentMargin), room to pan either way.
   // ZoomToRect applies at once; its status and content callbacks come later.
   const float m = static_cast<float>(kContentMargin);
+  // A zoom does not come back exactly (DirectManipulation leaves a scale of
+  // 0.9999965 or a translation off by a fraction of a pixel): close enough is
+  // centered, rather than another recentering manipulation.
   float now[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  const bool centered = ContentTransform(now) && now[0] == 1.0f && now[3] == 1.0f &&
-                        now[4] == -m && now[5] == -m;
+  const bool centered = ContentTransform(now) && std::fabs(now[0] - 1.0f) < 1e-3f &&
+                        std::fabs(now[3] - 1.0f) < 1e-3f && std::fabs(now[4] + m) < 1.0f &&
+                        std::fabs(now[5] + m) < 1.0f;
   if (!centered) {
     viewport_->ZoomToRect(m, m, m + static_cast<float>(width_),
                           m + static_cast<float>(height_), FALSE);

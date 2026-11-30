@@ -57,19 +57,22 @@ void Pump(int ms) {
   } while (GetTickCount64() < end);
 }
 
-// Pumps DirectManipulation updates and the message loop, as the window's
-// timer and thread do.
-void PumpUpdates(TouchpadPinch* pinch, int frames) {
-  for (int i = 0; i < frames; ++i) {
-    pinch->OnTimer();
-    Pump(16);
-  }
-}
-
 bool Centered(TouchpadPinch* pinch) {
   float m[6] = {};
   const float c = -static_cast<float>(TouchpadPinch::kContentMargin);
   return pinch->ContentTransform(m) && m[0] == 1.0f && m[3] == 1.0f && m[4] == c && m[5] == c;
+}
+
+// Pumps DirectManipulation updates and the message loop, as the window's
+// timer and thread do: at least `frames` frames, then until the manipulation
+// has ended and the viewport is centered again (at most about 2 s more, for a
+// slow machine).
+void PumpUpdates(TouchpadPinch* pinch, int frames) {
+  for (int i = 0; i < frames + 125; ++i) {
+    if (i >= frames && !pinch->gesture_running() && Centered(pinch)) return;
+    pinch->OnTimer();
+    Pump(16);
+  }
 }
 
 void Run(void (*check)(bool, const char*)) {
