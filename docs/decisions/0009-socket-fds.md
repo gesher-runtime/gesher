@@ -75,9 +75,23 @@ object, as Linux shares the open file, and `close`, `read` and `write`
   fd added while a thread waits is seen at once. Errors are Linux's,
   `EPERM` for regular files and directories included. `struct epoll_event`
   is packed, as on x86-64 Linux.
-- **An entry goes when its fd number is closed** (or replaced by `dup2`),
-  not, as on Linux, when the last fd for the file is; a number reused by a
-  later `open` is never reported for the old registration.
+- **An entry belongs to the open file**, as on Linux: closing its number
+  while another fd keeps a pipe, FIFO, socket, eventfd, timerfd, inotify or
+  epoll open keeps the registration (it is sampled through that fd), and it
+  goes with the last one; a number reused by a later `open` is a different
+  registration. Other files' entries go with their number.
+- **`EPOLLET` and `EPOLLEXCLUSIVE`** (roadmap #56 N33): eventfd, timerfd and
+  inotify publish producer notifications. Pipes, FIFOs, sockets and nested
+  epolls have none on Windows, so an edge-triggered registration compares
+  its readiness and progress between looks (`epoll_progress.cc`): the bytes
+  this process consumed plus the bytes still queued grow only with new data,
+  short writes count lost room, and a nested epoll sums its registrations'
+  progress. Readiness already reported is left out of the wait; while input
+  stays left out (a partial read) it is looked at every 10 ms, the cadence
+  pipes and sockets already have. Datagram, record and listening sockets
+  have no exact byte count: a read there may report a spurious event, never
+  a lost one. `EPOLLEXCLUSIVE` registrations of one pipe, FIFO or socket in
+  several epolls form a group; the first epoll that sees an event claims it.
 
 `probes/posix/epoll_probe.cc` tests them; CI runs it on Windows.
 
@@ -94,7 +108,6 @@ object, as Linux shares the open file, and `close`, `read` and `write`
   the path model, [0010](0010-paths.md).
 - `gethostbyname` and the other legacy resolver functions are declared but
   not implemented.
-- `EPOLLET` is accepted but level-triggered. Nested epolls (an epoll fd in
-  an interest list) fail with `EINVAL`, and `poll` sees an epoll fd as
-  `NUL`, always ready. Several threads in `epoll_wait` on one epoll are
-  woken by `epoll_ctl` one at a time.
+- A listening socket's `EPOLLET` registration reports a connection that
+  arrives while another is still queued only after an `accept`; Windows
+  gives no queue length.

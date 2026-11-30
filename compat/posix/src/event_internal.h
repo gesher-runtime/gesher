@@ -13,6 +13,8 @@
 
 #include <memory>
 
+#include "epoll_progress.h"
+
 namespace gesher {
 
 struct EventFd;

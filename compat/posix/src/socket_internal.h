@@ -88,6 +88,10 @@ struct SocketDescription {
   bool legacy_connect_active = false;  // non-owned connect/disconnect serialization
   std::shared_ptr<ConnectOperation> connect_operation;  // cleared after drain
   std::atomic<bool> nonblocking{false}, reuse_addr{false};
+  // Edge-triggered and exclusive epoll registrations (epoll_progress.cc):
+  // bytes received (connections accepted on a listener) through this
+  // description, and sends that came up short (EAGAIN or partial).
+  std::atomic<uint64_t> edge_consumed{0}, edge_short_writes{0};
   std::mutex error_mutex;
   std::mutex status_mutex;
   std::mutex native_call_mutex;  // legacy control call vs physical close, never poll
@@ -433,5 +437,11 @@ int RegisterSocket(const SocketFd& state);
 int RegisterNetlinkSocket(bool nonblocking, int sock_type);
 // False if fd is not a socket.
 bool LookupSocket(int fd, SocketFd* state);
+// Another fd than `except` on the same socket description, or -1: an epoll
+// registration outlives the closed number while the socket stays open.
+int FindSocketAlias(const void* description, int except);
+// Wakes blocked poll and epoll waits (fd.cc): a send that came up short
+// may end an epoll registration's reported writability.
+void WakePollers();
 
 }  // namespace gesher
