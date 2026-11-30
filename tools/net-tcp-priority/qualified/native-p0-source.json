@@ -31,7 +31,7 @@
     "compat/posix/src/mman.cc": "25155e142628b2cde7589a0237d3beaaf498c3505be04df6e02efb52992c56ca",
     "compat/posix/src/ofd.cc": "e75f583604aa9c11d17f0222502abf1b01fb260e72f5611abe22ce1b67d8504e",
     "compat/posix/src/ofd_internal.h": "c6c235c0dc05054bbb7b59b0f8fdb2e3671cdddb1bd23d45cd7836d8a2f528e2",
-    "compat/posix/src/pipe_io.cc": "4db99c720a83dbd5d7c0157039fe5f45a09b2543b22c478e71397e12e1e51b3f",
+    "compat/posix/src/pipe_io.cc": "05b76f90e3ca19d8fe52e51076280a90742a1bec1fca85083b8f28c43c508a40",
     "compat/posix/src/pipe_io.h": "66ccd3f8977cba0fbfbafc2a47c4720e4fc768a8ab1455a255b320213a632098",
     "compat/posix/src/socket.cc": "d479a289e10a37bae1fdfca80ac9b68a353b0a023ce571996b366c559c3886ae",
     "compat/posix/src/socket_internal.h": "e78e1385bdc2a6b56762a7a8d241bbf91c7b401c97b2bec2a4451c4be09cee98",
@@ -40,6 +40,6 @@
     "compat/posix/src/unix_rights.cc": "db7d590067ac922863a4dca773653002516444ff3f4b8f4d4e7961451baf6501",
     "compat/posix/src/winsock.cc": "0a20501e0330ffa8a03a22f632ab7f40fe1040e00801e9b33508ea3ece4898ae"
   },
-  "patch_sha256": "c0574125159b88d4542b63eaf3af741eef429a8588e64a3cd06b28e955d63daa",
+  "patch_sha256": "a26f81462064c1e85e328720d646c21cef99560155f2c80e7ebc50bf72073635",
   "native_runtime_approval": false
 }

@@ -272,8 +272,9 @@ static void* CapacityQuery(void* opaque) {
   return nullptr;
 }
 
-// F_GETPIPE_SZ never fails because another thread is blocked in a transfer on
-// the same description, and a socket is not a pipe.
+// F_GETPIPE_SZ never fails or waits because another thread is blocked in a
+// transfer on the same description, also when the blocked end was never
+// queried before (Linux answers at once), and a socket is not a pipe.
 static void CapacityWhileBlocked() {
   Phase("capacity-query-during-blocked-read");
   for (bool known : {true, false}) {
@@ -287,19 +288,13 @@ static void CapacityWhileBlocked() {
     AwaitActive(ends[0]);
     queried_capacity = -2;
     Check("capacity query starts", pthread_create(&query, nullptr, CapacityQuery, &ends[0]) == 0);
-    if (known) {
-      // Already read once: answered at once, under the blocked reader.
-      pthread_join(query, nullptr);
-      Check("a blocked reader does not fail a later capacity query", queried_capacity == before);
-      Check("release the capacity reader", write(ends[1], "c", 1) == 1);
-    } else {
-      // Never read before: the query may take its turn behind the reader, as
-      // the kernel orders operations on one file object. It must not fail.
-      Check("release the capacity reader", write(ends[1], "c", 1) == 1);
-      pthread_join(query, nullptr);
-      Check("a first capacity query during a blocked read still succeeds",
-            queried_capacity == before);
-    }
+    // The query returns while the reader is still blocked: nothing has been
+    // written yet (for !known, the read end was never queried before).
+    pthread_join(query, nullptr);
+    Check(known ? "a blocked reader does not delay a later capacity query"
+                : "a first capacity query of a blocked read end answers at once",
+          queried_capacity == before);
+    Check("release the capacity reader", write(ends[1], "c", 1) == 1);
     void* read_result = nullptr;
     pthread_join(reader, &read_result);
     Check("the blocked reader received its byte", read_result == &ends[0]);

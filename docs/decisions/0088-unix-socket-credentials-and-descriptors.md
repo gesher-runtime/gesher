@@ -169,8 +169,9 @@ Each phase is a PR with contract tests:
   (`binder_wire.h`, `kHelloRights`). binderd knows the caller by the pipe's
   client process id. Tokens are 128 bits from `BCryptGenRandom`. Datagram pairs
   carry the token after the header (`descriptors` is the count, `size` 40).
-  With rights protocol 6, `MSG_PEEK` duplicates the datagram group's handles into
-  fresh receiver descriptors and leaves the group queued for the next read.
+  With rights protocol 6, `MSG_PEEK` duplicates the group's handles into
+  fresh receiver descriptors and leaves the group queued for the next read,
+  as Linux does: on datagram pairs and on `SOCK_SEQPACKET` records alike.
 - **Open file descriptions** travel with ordinary files and pipes through both
   Binder and `SCM_RIGHTS`. The sender pins the file and its shared description
   until the broker duplicates both; the receiver adopts that pair atomically.
@@ -239,7 +240,7 @@ Each phase is a PR with contract tests:
   sent and the reader had not read are lost (Windows discards them with the
   reset; Linux delivers them after the error); `SHUT_RD` does not make the
   peer's writes fail; a write is not refused with a pending `ECONNRESET`
-  first (it is `EPIPE`); a received peek gets no descriptors; Gesher raises
+  first (it is `EPIPE`); Gesher raises
   no `SIGPIPE` for sockets (nor pipes), so `EPIPE` is the only report; two
   processes reading the same end at once can interleave a record (one
   process's readers are serialized).

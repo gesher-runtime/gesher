@@ -367,6 +367,9 @@ int SetPipeNonBlocking(HANDLE file, bool nonblocking) {
   return GetLastError() == ERROR_PIPE_BUSY ? (errno = EOPNOTSUPP, -1) : FailWithLastError();
 }
 
+// Every pipe this runtime creates has this allocation in each direction.
+constexpr DWORD kPipeBufferSize = 65536;
+
 int CreatePipeDescriptors(int descriptors[2], int flags) {
   if (!descriptors) return errno = EFAULT, -1;
   unsigned char nonce[16];
@@ -381,8 +384,17 @@ int CreatePipeDescriptors(int descriptors[2], int flags) {
   }
   name[prefix + 2 * sizeof(nonce)] = 0;
   HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-      PIPE_TYPE_MESSAGE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 65536, 0, nullptr);
+      PIPE_TYPE_MESSAGE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, kPipeBufferSize,
+      kPipeBufferSize, 0, nullptr);
   if (server == INVALID_HANDLE_VALUE) return FailWithLastError();
+  // F_GETPIPE_SZ: the allocation is fixed now. Read it while nothing can be
+  // blocked on the pipe, so no later query has to wait for a transfer.
+  FILE_PIPE_LOCAL_INFORMATION created{};
+  int capacity = 0;
+  if (QueryPipe(server, &created, sizeof(created), FilePipeLocalInformation) == 0 &&
+      created.InboundQuota != 0 && created.InboundQuota <= INT_MAX) {
+    capacity = static_cast<int>(created.InboundQuota);
+  }
   HANDLE client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE | FILE_WRITE_ATTRIBUTES,
       0, nullptr, OPEN_EXISTING, 0, nullptr);
   int error = client == INVALID_HANDLE_VALUE ? ErrnoFromWin32(GetLastError()) : 0;
@@ -410,8 +422,14 @@ int CreatePipeDescriptors(int descriptors[2], int flags) {
     if (slots[i] < 0) { error = gesher_errno_from_crt(errno); break; }
     handles[i] = nullptr;
     if (RegisterOfd(slots[i], (i == 0 ? O_RDONLY : O_WRONLY) | (flags & O_NONBLOCK)) < 0) error = errno;
-    if (!error && InitializePipeDescription(CaptureDescriptor(slots[i]),
-          (i == 0 ? O_RDONLY : O_WRONLY) | (flags & O_NONBLOCK)) < 0) error = errno;
+    if (!error) {
+      const auto snapshot = CaptureDescriptor(slots[i]);
+      if (InitializePipeDescription(snapshot, (i == 0 ? O_RDONLY : O_WRONLY) | (flags & O_NONBLOCK)) < 0) {
+        error = errno;
+      } else if (capacity > 0) {
+        snapshot->description->pipe_capacity.store(capacity, std::memory_order_relaxed);
+      }
+    }
   }
   if (error) {
     for (int i = 0; i != 2; ++i) {
@@ -539,10 +557,17 @@ int PipeCapacity(const DescriptorSnapshotPtr& snapshot) {
   if (const int known = description.pipe_capacity.load(std::memory_order_relaxed); known > 0) {
     return known;
   }
-  // The first query takes its turn: on this file object the kernel would hold
-  // it behind a blocked transfer anyway. It transfers nothing itself.
+  // Not known yet (a description that came from another process): query the
+  // pipe only if no transfer holds it. A blocked read or write keeps the
+  // admission for its whole wait, and Linux answers at once, so a busy
+  // pipe reports the allocation every runtime-created pipe has.
   PipeAdmission admission;
-  if (admission.Acquire(snapshot, true) < 0) return -1;
+  if (admission.Acquire(snapshot, false) < 0) {
+    if (errno == EOPNOTSUPP && description.OwnedPipe() && description.KnownPipeStatus()) {
+      return static_cast<int>(kPipeBufferSize);
+    }
+    return -1;
+  }
   FILE_PIPE_LOCAL_INFORMATION info{};
   if (QueryPipe(snapshot->handle, &info, sizeof(info), FilePipeLocalInformation) < 0) return -1;
   // Created pipes send from client to server only. The inbound allocation

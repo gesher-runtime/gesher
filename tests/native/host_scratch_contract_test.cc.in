@@ -294,6 +294,8 @@ static int QueryPipe(HANDLE handle, void* output, ULONG size, FILE_INFORMATION_C
 // FIFO descriptors (fifo.cc) are outside this host pipe boundary.
 [[maybe_unused]] static int PollFifo(const DescriptorSnapshotPtr&, short, short*) { std::abort(); }
 [[maybe_unused]] static int FifoCapacity(const DescriptorSnapshotPtr&) { std::abort(); }
+// pipe_io.cc's allocation of every pipe it creates (CreatePipeDescriptors).
+[[maybe_unused]] constexpr DWORD kPipeBufferSize = 65536;
 @PIPE_ADMISSION@
 @PIPE_POLL@
 #endif

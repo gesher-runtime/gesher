@@ -2802,6 +2802,8 @@ void ApplyResidentAddressesLocked() {
     addresses.swap(g_resident_addresses);
   }
   for (const void* address : addresses) {
+    // An address whose library is no longer in Loaded() (already retired, or
+    // never a loaded object's) is dropped: there is nothing left to keep.
     if (Library* owner = LibraryForAddressLocked(address)) owner->keep_resident = true;
   }
 }
