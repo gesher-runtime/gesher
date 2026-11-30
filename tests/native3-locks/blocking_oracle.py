@@ -236,6 +236,23 @@ def run(executable, windows):
                         assert not child.reader.is_alive()
                         child.process.stdin.close()
                         child.process.stdout.close()
+            # Public F_SETLKW's wait when withdrawing its queued request
+            # (after a signal) or publishing the acquisition fails once: the
+            # call fails with that error and leaves no request queued.
+            for mode, error in (('interrupt-begin', 13), ('interrupt-commit', 5), ('main-commit', 5)):
+                control = Worker(executable, 'descriptor-controls', path, 7, mode)
+                try:
+                    fields = dict(item.split('=', 1) for item in control.receive('DESCRIPTOR_CONTROL', timeout=12))
+                    assert fields == dict(mode=mode, result='-1', errno=str(error), restarts='0',
+                                          begin_failures=str(int(mode.endswith('begin'))),
+                                          commit_failures=str(int(mode.endswith('commit'))),
+                                          queued='0', lock_published='0'), fields
+                    control.finish()
+                finally:
+                    if control.process.poll() is None:
+                        control.finish(killed=True)
+                rows.append(dict(descriptor=fields))
+                print('BLOCKING_DESCRIPTOR_ROW ' + json.dumps(fields, sort_keys=True), flush=True)
             for command in (7, 38):
                 control = Worker(executable, 'public-gaps', path, command, 'normal')
                 try:
@@ -246,6 +263,29 @@ def run(executable, windows):
                     if control.process.poll() is None:
                         control.finish(killed=True)
                 row = dict(public_command=command, result=0, einval=0, outcome='public-blocking-acquired')
+                rows.append(row)
+                print('BLOCKING_PUBLIC_ROW ' + json.dumps(row, sort_keys=True), flush=True)
+            # Public fcntl(F_SETLKW/F_OFD_SETLKW) against another process's
+            # lock: it waits until the holder unlocks, then acquires.
+            for command in (7, 38):
+                holder = Worker(executable, 'holder', path, command, 'normal')
+                waiter = None
+                try:
+                    assert holder.receive('held') == [str(holder.process.pid)]
+                    waiter = Worker(executable, 'public-wait', path, command, 'normal')
+                    assert waiter.receive('public-waiting') == ['1']
+                    time.sleep(0.5)
+                    assert waiter.lines.empty() and waiter.process.poll() is None, 'public wait returned early'
+                    holder.send('unlock')
+                    assert holder.receive('released') == ['0']
+                    assert waiter.receive('public-wait-result') == ['0']
+                    waiter.finish()
+                    holder.finish('exit')
+                finally:
+                    for child in (waiter, holder):
+                        if child is not None and child.process.poll() is None:
+                            child.finish(killed=True)
+                row = dict(public_command=command, contended=1, outcome='public-blocking-waited')
                 rows.append(row)
                 print('BLOCKING_PUBLIC_ROW ' + json.dumps(row, sort_keys=True), flush=True)
     return rows

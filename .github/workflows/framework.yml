@@ -482,6 +482,10 @@ jobs:
           chmod +x work/build-tools-36.1/zipalign  # a cache saved before zipalign was made executable
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/exitstatusapp" tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/crashnotice" tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
+          # Signed fixtures the package job runs on the installed runtime (run-windows.ps1).
+          for fixture in activity-launch-reset-signed activity-restore-signed service-rebind-signed storage-migration-signed keystore; do
+            BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/$fixture" SIGN_TEST_APK=1 tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
+          done
           python3 tools/test_device_admin_runtime.py --fixtures-only --aapt2 "$PWD/work/build-tools-36.1/aapt2" --android-jar "$PWD/out/framework-res/framework-res.apk" --java-home "$JAVA_HOME" --output out/app/deviceadmin
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/sharedlibraryapp/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/lifecycle/build.sh out/app \
@@ -552,6 +556,12 @@ jobs:
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod \
             --app-classes out/app/gesher-app-classes.jar
+          # Gesher Widgets (docs/app-widgets.md): the device's App Widget host, and the widget fixtures.
+          for a in app/gesher-widgets tests/apps/widgetapp tests/apps/widgethost; do
+            BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/$a" tests/apps/lifecycle/build.sh out/app \
+              --framework-res out/framework-res/framework-res.apk \
+              --framework-classes out/framework/classes --core-classes out/coremod
+          done
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/popupapp/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
@@ -799,6 +809,7 @@ jobs:
           python3 tools/test_bluetooth_requests.py "${args[@]}"
           python3 tools/test_null_bindings.py "${args[@]}"
           python3 tools/test_service_rebinding.py "${args[@]}"
+          python3 tools/test_android_keystore.py "${args[@]}"
           "$JAVA_HOME/bin/javac" -cp work/sdk-36/android.jar \
             -d "$RUNNER_TEMP/media-receiver-sdk" \
             tests/dex-services/gesher/services/MediaTestBootstrap.java \
@@ -912,6 +923,8 @@ jobs:
           python3 tools/test_network_stats_bucket.py --sdk-jar work/sdk-36/android.jar --java-home "$JAVA_HOME"
           python3 tools/test_nsd_peer_scope.py
           python3 tools/test_nsd_value_contracts.py "${args[@]}" --sdk-jar work/sdk-36/android.jar
+          python3 tools/test_display_timing_contracts.py
+          python3 tools/test_nsd_browse_contracts.py "${args[@]}"
           python3 tools/test_network_request_clear.py "${args[@]}"
           python3 tools/test_shortcut_updates.py "${args[@]}"
           python3 tools/test_location_registrations.py "${args[@]}" --apksig-jar "$RUNNER_TEMP/gesher-apksig.jar"
@@ -1005,6 +1018,7 @@ jobs:
           cp out/app/gesher-camera.apk dist-framework/
           cp out/app/gesher-tts.apk dist-framework/
           cp out/app/gesher-stt.apk dist-framework/
+          cp out/app/gesher-widgets.apk out/app/widgetapp.apk out/app/widgethost.apk dist-framework/
           cp out/app/rtlapp.apk dist-framework/
           cp out/app/imeapp.apk dist-framework/
           cp out/app/lifeapp.apk dist-framework/
@@ -1026,6 +1040,7 @@ jobs:
           cp out/app/icon-base.apk out/app/icon-density.apk out/app/icon-bundle.apks out/app/icon-bundle.xapk dist-framework/
           cp out/app/exitstatusapp.apk dist-framework/
           cp out/app/crashnotice.apk dist-framework/
+          cp out/app/activity-launch-reset-signed.apk out/app/activity-restore-signed.apk out/app/service-rebind-signed.apk out/app/storage-migration-signed.apk out/app/keystore.apk dist-framework/
           cp out/app/deviceadmin/deviceadmin-*.apk dist-framework/
           cp out/app/sharedlibraryapp.apk out/app/sharedlibrarydlc.apk out/app/sharedlibraryafter.apk out/app/sharedlibraryafterdlc.apk out/app/sharedlibrarybad.apk out/app/shared-base-v1.jar out/app/shared-base-v2.jar out/app/shared-entry.jar dist-framework/
           cp out/app/graphics-tests.dex out/app/web3-query-tests.dex dist-framework/

@@ -165,7 +165,7 @@ the stub itself, with no Parcel round trip.
 | `activity_task` | `IActivityTaskManager` (`ActivityTaskManagerService`) | `startActivity`, `startActivityAndWait`, `removeTask`, `getTasks` (below); `getActivityClientController` → `ActivityClientController` (the app's reports; `getDisplayId` → 0, `getTaskForActivity` → the task, 1 for the single-process driver's token) |
 | `package` | `IPackageManager` | the parsed packages: `getPackageInfo`, `getApplicationInfo`, `getActivityInfo`, `resolveIntent`, `queryIntentActivities` (intent filters matched with `IntentFilter.match`), `getInstalledPackages`/`Applications`, `isPackageAvailable`, `getTargetSdkVersion`; `hasSystemFeature` → false; `getNameForUid`, `getPackagesForUid` → the packages (all share one uid) |
 | `window` | `IWindowManager` | `openSession` → `StandInWindowSession` (windows added headless: ADD_OKAY, the display's frames, no surface) or what `WindowManagerService.setSessionFactory` makes; display sizes; no navigation bar; animator scales 1 |
-| `display` | `IDisplayManager` | one display (`DeviceProfile`: 1080×2400, 420 dpi, 60 Hz, on); callbacks accepted and never called; sRGB, default overlay properties |
+| `display` | `IDisplayManager` | one display (`DeviceProfile`: 1080×2400, 420 dpi, the refresh rate Windows reports for the window's monitor, on); callbacks accepted and never called; sRGB, default overlay properties |
 | `user` | `IUserManager` | user 0, the system user, running and unlocked |
 | `input_method` | `IInputMethodManager` | `InputMethodManagerService`: one input method, Windows text input (docs/input.md "Text input") |
 
@@ -396,9 +396,14 @@ documented `RemoteException`; no host traffic or zero-usage samples),
 whether a permission is a health permission: none is). Apps reach one more:
 `android.net.nsd.NsdManager` and `NsdServiceInfo` (the Connectivity module's network
 service discovery, `servicediscovery`, registered by `ConnectivityFrameworkInitializer`).
-There is no mDNS responder: a discovery starts and finds nothing, registering or
-resolving a service fails through its listener (`FAILURE_INTERNAL_ERROR`), and
-unregistering one that failed does nothing. When
+It runs on Windows' DNS-SD: discovery through `DnsStartMulticastQuery`; resolution
+and `registerServiceInfoCallback` from real mDNS answers to QU questions, received unicast on an ephemeral port (TXT kept
+byte-exact); registration through Windows' own responder (`DnsServiceRegister`,
+which probes, renames on a conflict and withdraws the service when the process
+ends). A registration Windows cannot publish exactly (subtypes, a custom host or
+TTL, TXT values that are empty, not UTF-8 or contain NUL, a name with a dot)
+fails with `FAILURE_INTERNAL_ERROR`; see
+[docs/research/nsd-windows-resolve-register-2026-11-28.md](../docs/research/nsd-windows-resolve-register-2026-11-28.md). When
 framework.jar (or a module jar ahead of gesher-app.jar on the boot class path)
 brings the real class, it wins.
 

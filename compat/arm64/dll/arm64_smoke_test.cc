@@ -23,6 +23,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -118,6 +119,20 @@ void* GuestPageNX(const uint32_t* code, size_t n) {
 
 int g_test_errno = 0;
 extern "C" __attribute__((sysv_abi)) int* test_errno() { return &g_test_errno; }
+
+// Write faults at addresses in [g_watch_start, g_watch_end), seen by a
+// vectored handler placed ahead of the translator's (it only counts).
+std::atomic<uintptr_t> g_watch_start{0}, g_watch_end{0};
+std::atomic<unsigned> g_watched_write_faults{0};
+LONG CALLBACK CountWatchedWriteFaults(EXCEPTION_POINTERS* info) {
+  const EXCEPTION_RECORD* r = info->ExceptionRecord;
+  if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 &&
+      r->ExceptionInformation[0] == 1 && r->ExceptionInformation[1] >= g_watch_start.load() &&
+      r->ExceptionInformation[1] < g_watch_end.load()) {
+    g_watched_write_faults.fetch_add(1);
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
 
 // The host side of the guest's mapping calls, which the translator wraps
 // (guest_libc.cc: GuestMmap, GuestMunmap, GuestMprotect, GuestMremap) to keep
@@ -478,6 +493,49 @@ int main(int argc, char** argv) {
     api->add_code(cb, sizeof(code), "double_cb");
     uint64_t r = host_apply(reinterpret_cast<Callback>(cb), 21);
     Check("host->guest callback through the DEP-fault redirect (21*2)", r == 42);
+  }
+
+  // 5a. Linux arm64 EL0 CPU feature ID register emulation (MRS S3_0_C0_C*_*).
+  {
+    // mrs x0, id_aa64pfr1_el1; add x0, x0, #7; ret
+    uint32_t pfr1_code[] = {0xD5380420u, 0x91001C00u, kRet};
+    void* pfr1_fn = GuestPage(pfr1_code, 3);
+    api->add_code(pfr1_fn, sizeof(pfr1_code), "mrs_pfr1");
+    uint64_t r1 = api->call(pfr1_fn, nullptr, 0);
+    Check("MRS ID_AA64PFR1_EL1 returns 0 and continues at PC+4", r1 == 7);
+
+    // mrs x0, id_aa64isar0_el1; ret
+    uint32_t isar0_code[] = {0xD5380600u, kRet};
+    void* isar0_fn = GuestPage(isar0_code, 2);
+    api->add_code(isar0_fn, sizeof(isar0_code), "mrs_isar0");
+    uint64_t r2 = api->call(isar0_fn, nullptr, 0);
+    Check("MRS ID_AA64ISAR0_EL1 matches advertised AT_HWCAP", r2 == 0x0000000000011120ULL);
+
+    // Linux's user view of each emulated register (cpufeature.c): hidden
+    // fields at their safe values, visible ones as AT_HWCAP describes them.
+    struct { uint32_t mrs; uint64_t value; const char* what; } ids[] = {
+        {0xD5380000u, 0, "MRS MIDR_EL1 names no implementer"},
+        {0xD53800A0u, 0x80000000ull, "MRS MPIDR_EL1 is the kernel's safe value"},
+        {0xD53800C0u, 0, "MRS REVIDR_EL1 is 0"},
+        {0xD5380200u, 0, "MRS ID_ISAR0_EL1 (AArch32, CRm 2) is 0"},
+        {0xD5380400u, 0x11, "MRS ID_AA64PFR0_EL1: EL0/EL1 AArch64, FP, AdvSIMD"},
+        {0xD5380500u, 0x6, "MRS ID_AA64DFR0_EL1: DebugVer safe value"},
+        {0xD5380620u, 0, "MRS ID_AA64ISAR1_EL1: nothing beyond the hwcaps"},
+        {0xD5380700u, 0xff000000ull, "MRS ID_AA64MMFR0_EL1: TGran4/TGran64 safe values"},
+    };
+    for (const auto& id : ids) {
+      uint32_t code[] = {id.mrs, kRet};
+      void* fn = GuestPage(code, 2);
+      api->add_code(fn, sizeof(code), "mrs_id");
+      Check(id.what, api->call(fn, nullptr, 0) == id.value);
+    }
+
+    // mov x0, #99; mrs xzr, id_aa64pfr0_el1; ret
+    uint32_t xzr_code[] = {0xD2800C60u, 0xD538041Fu, kRet};
+    void* xzr_fn = GuestPage(xzr_code, 3);
+    api->add_code(xzr_fn, sizeof(xzr_code), "mrs_xzr");
+    uint64_t r3 = api->call(xzr_fn, nullptr, 0);
+    Check("MRS XZR discards result and continues at PC+4", r3 == 99);
   }
 
   // 5b. Arguments and results beyond 64-bit scalars, both ways at once
@@ -1107,6 +1165,110 @@ int main(int argc, char** argv) {
     writer.join();
     Check("another thread's write commits untouched guest stack",
           foreign_reserved && foreign_value == 0xF0F0 && state(foreign) == MEM_COMMIT);
+  }
+
+  // Acquire loads (LDAR, LDARH, LDARB) of a page the guest may only read, as
+  // V8 reads its read-only heap and R-X code and Dart its VM isolate: the
+  // values, and no host write fault on the way (a locked read-modify-write
+  // faulted there, and each fault cost an exception dispatch and
+  // VirtualQuery calls in the translator's handler).
+  {
+    //   ldar x1, [x0]; ldar w2, [x0]; ldarh w3, [x0]; ldarb w4, [x0]
+    //   eor x0, x1, x2; eor x0, x0, x3; eor x0, x0, x4; ret
+    uint32_t code[] = {0xC8DFFC01u, 0x88DFFC02u, 0x48DFFC03u, 0x08DFFC04u,
+                       0xCA020020u, 0xCA030000u, 0xCA040000u, kRet};
+    void* fn = GuestPageNX(code, 8);
+    api->add_code(fn, sizeof(code), "acquire_loads_read_only");
+    auto* data = static_cast<uint64_t*>(
+        VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    RequireHarness(data != nullptr, "allocate the read-only data page");
+    const uint64_t v = 0x8899AABBCCDDEEF1ull;
+    data[8] = v;
+    DWORD old = 0;
+    RequireHarness(VirtualProtect(data, 0x1000, PAGE_READONLY, &old) != 0,
+                   "make the data page read-only");
+    g_watch_start.store(reinterpret_cast<uintptr_t>(data));
+    g_watch_end.store(reinterpret_cast<uintptr_t>(data) + 0x1000);
+    void* watcher = AddVectoredExceptionHandler(1, CountWatchedWriteFaults);
+    RequireHarness(watcher != nullptr, "add the fault-counting handler");
+    uint64_t args[1] = {reinterpret_cast<uint64_t>(&data[8])};
+    const uint64_t r = api->call(fn, args, 1);
+    RemoveVectoredExceptionHandler(watcher);
+    const uint64_t expected = v ^ static_cast<uint32_t>(v) ^ static_cast<uint16_t>(v) ^
+                              static_cast<uint8_t>(v);
+    Check("LDAR/LDARH/LDARB of a read-only page", r == expected && data[8] == v);
+    char detail[64];
+    std::snprintf(detail, sizeof(detail), "%u write fault(s)", g_watched_write_faults.load());
+    Check("acquire loads of a read-only page do not fault", g_watched_write_faults.load() == 0,
+          detail);
+    VirtualFree(data, 0, MEM_RELEASE);
+  }
+
+  // Store buffering with release stores and acquire loads (STLR, LDAR) on two
+  // threads, in lockstep: x[i] = 1; r0 = y[i] against y[i] = 1; r1 = x[i].
+  // AArch64 forbids r0 == r1 == 0 for STLR followed by LDAR (RCsc): the
+  // translated store must still drain before the plain acquire load. The
+  // same loop with STR/LDR (allowed to reorder, and x86-TSO does) shows the
+  // test can see the outcome.
+  {
+    //   mov x6, #0
+    // 1: str x6, [x4]            publish this thread's iteration
+    // 2: ldr x7, [x5]; cmp x7, x6; b.lo 2b   wait for the other's
+    //   mov x8, #1; stlr x8, [x0]; ldar x9, [x1]; str x9, [x2]
+    //   add x0, x0, #8; add x1, x1, #8; add x2, x2, #8; add x6, x6, #1
+    //   cmp x6, x3; b.lo 1b; ret
+    uint32_t code[] = {0xD2800006u, 0xF9000086u, 0xF94000A7u, 0xEB0600FFu,
+                       0x54FFFFC3u, 0xD2800028u, 0xC89FFC08u, 0xC8DFFC29u,
+                       0xF9000049u, 0x91002000u, 0x91002021u, 0x91002042u,
+                       0x910004C6u, 0xEB0300DFu, 0x54FFFE63u, kRet};
+    void* ordered_fn = GuestPageNX(code, 16);
+    api->add_code(ordered_fn, sizeof(code), "store_buffering_release_acquire");
+    code[6] = 0xF9000008u;  // str x8, [x0]
+    code[7] = 0xF9400029u;  // ldr x9, [x1]
+    void* plain_fn = GuestPageNX(code, 16);
+    api->add_code(plain_fn, sizeof(code), "store_buffering_plain");
+    constexpr uint64_t kRounds = 200000;
+    auto both_zero = [&](void* fn) {
+      std::vector<uint64_t> x(kRounds), y(kRounds), r0(kRounds, 2), r1(kRounds, 2);
+      alignas(64) static uint64_t progress[2][8];
+      progress[0][0] = progress[1][0] = 0;
+      auto run = [&](uint64_t* mine, uint64_t* theirs, uint64_t* results, int self) {
+        uint64_t args[6] = {reinterpret_cast<uint64_t>(mine), reinterpret_cast<uint64_t>(theirs),
+                            reinterpret_cast<uint64_t>(results), kRounds,
+                            reinterpret_cast<uint64_t>(&progress[self][0]),
+                            reinterpret_cast<uint64_t>(&progress[1 - self][0])};
+        api->call(fn, args, 6);
+      };
+      std::thread a(run, x.data(), y.data(), r0.data(), 0);
+      std::thread b(run, y.data(), x.data(), r1.data(), 1);
+      a.join();
+      b.join();
+      uint64_t count = 0;
+      for (uint64_t i = 0; i < kRounds; ++i) {
+        if (r0[i] > 1 || r1[i] > 1) return ~uint64_t{0};  // a round the guest did not run
+        count += r0[i] == 0 && r1[i] == 0;
+      }
+      return count;
+    };
+    const uint64_t ordered = both_zero(ordered_fn);
+    // The control must see the outcome, or a pass above means nothing (the
+    // two threads never overlapped). Lockstep needs two processors at once.
+    const bool parallel = std::thread::hardware_concurrency() >= 2;
+    uint64_t plain = 0;
+    for (int attempt = 0; parallel && attempt < 5 && (plain == 0 || plain == ~uint64_t{0}); ++attempt) {
+      plain = both_zero(plain_fn);
+    }
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "%llu of %llu (plain STR/LDR: %llu)",
+                  static_cast<unsigned long long>(ordered),
+                  static_cast<unsigned long long>(kRounds), static_cast<unsigned long long>(plain));
+    Check("STLR then LDAR never both read 0 (store buffering)", ordered == 0, detail);
+    if (parallel) {
+      Check("plain STR then LDR can both read 0 (the store-buffering control sees it)",
+            plain != 0 && plain != ~uint64_t{0}, detail);
+    } else {
+      std::printf("  (store-buffering control skipped: one processor)\n");
+    }
   }
 
   std::printf("\n");

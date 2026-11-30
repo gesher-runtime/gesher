@@ -84,9 +84,13 @@ public final class ApkPackage {
 
     public final String apkPath;
     public final ParsedPackage parsed;
+    /** Activity name to requireContentUriPermissionFromCaller, read once from {@link #parsed}. */
+    private volatile java.util.Map<String, Integer> mRequiredContentUriPermissions;
     public final String packageName;
     public final SharedLibraryGraph sharedLibraries;
     private final List<String> mLauncherActivities = new ArrayList<>();
+    /** MAIN/INFO activities, which PackageManager.getLaunchIntentForPackage prefers. */
+    private final List<String> mInfoActivities = new ArrayList<>();
     private long mInstallTime = System.currentTimeMillis();
     private long mUpdateTime = mInstallTime;
     private volatile PackageInstallSource mInstallSource = PackageInstallSource.UNKNOWN;
@@ -226,16 +230,25 @@ public final class ApkPackage {
         // Resolve the newly parsed APK, including before an install replaces the old one.
         sharedLibraries = SharedLibraryRegistry.resolve(parsed);
         mHasCode = parsed.isDeclaredHavingCode() && hasDex(apkPath);
+        java.util.Map<String, Integer> requiredUriPermissions = new java.util.HashMap<>();
         for (ParsedActivity a : parsed.getActivities()) {
-            for (ParsedIntentInfo info : a.getIntents()) {
-                IntentFilter filter = info.getIntentFilter();
-                if (filter.hasAction(Intent.ACTION_MAIN)
-                        && filter.hasCategory(Intent.CATEGORY_LAUNCHER)) {
-                    mLauncherActivities.add(a.getName());
-                    break;
-                }
+            int requiredUriPermission = a.getRequireContentUriPermissionFromCaller();
+            if (requiredUriPermission != ActivityInfo.CONTENT_URI_PERMISSION_NONE) {
+                requiredUriPermissions.put(a.getName(), requiredUriPermission);
             }
+            boolean launcher = false;
+            boolean info = false;
+            for (ParsedIntentInfo intentInfo : a.getIntents()) {
+                IntentFilter filter = intentInfo.getIntentFilter();
+                if (!filter.hasAction(Intent.ACTION_MAIN)) continue;
+                launcher |= filter.hasCategory(Intent.CATEGORY_LAUNCHER);
+                info |= filter.hasCategory(Intent.CATEGORY_INFO);
+            }
+            if (info) mInfoActivities.add(a.getName());
+            if (launcher) mLauncherActivities.add(a.getName());
         }
+        mRequiredContentUriPermissions = requiredUriPermissions.isEmpty() ? java.util.Collections.emptyMap()
+                : java.util.Collections.unmodifiableMap(requiredUriPermissions);
         mDataStorage = AppDataStorage.installed(new File(Device.dataDir()), packageName);
         mDataDir = mDataStorage.credential.toString();
     }
@@ -801,6 +814,7 @@ public final class ApkPackage {
         long generated = flags | PackageManager.MATCH_DISABLED_COMPONENTS | (providerQuery ? DIRECT_BOOT : 0);
         PackageInfo pi = PackageInfoCommonUtils.generate(parsed, generated, 0 /* userId */);
         installed(pi.applicationInfo, state, flags);
+        requiredContentUriPermissions(pi.activities);
         pi.activities = installedComponents(pi.activities, pi.applicationInfo, flags, state);
         pi.receivers = installedComponents(pi.receivers, pi.applicationInfo, flags, state);
         pi.services = installedComponents(pi.services, pi.applicationInfo, flags, state);
@@ -820,6 +834,32 @@ public final class ApkPackage {
         pi.firstInstallTime = mInstallTime;
         pi.lastUpdateTime = mUpdateTime;
         return GmsSignatureSpoofing.maybeSpoofPackageInfo(this, pi, flags);
+    }
+
+    /**
+     * The manifest's {@code android:requireContentUriPermissionFromCaller}, which the
+     * system's PackageInfoUtils copies into each ActivityInfo but PackageInfoCommonUtils
+     * omits. Activity starts enforce it (UriGrants.enforceRequiredContentUriPermission) and
+     * applications read it from PackageManager.
+     */
+    private void requiredContentUriPermissions(ActivityInfo[] activities) {
+        if (activities == null) return;
+        java.util.Map<String, Integer> required = mRequiredContentUriPermissions;
+        if (required == null) {
+            // Set by the constructor; read once here for a package built without it.
+            java.util.Map<String, Integer> values = new java.util.HashMap<>();
+            for (ParsedActivity activity : parsed.getActivities()) {
+                int value = activity.getRequireContentUriPermissionFromCaller();
+                if (value != ActivityInfo.CONTENT_URI_PERMISSION_NONE) values.put(activity.getName(), value);
+            }
+            mRequiredContentUriPermissions = required = values.isEmpty()
+                    ? java.util.Collections.emptyMap() : java.util.Collections.unmodifiableMap(values);
+        }
+        if (required.isEmpty()) return;
+        for (ActivityInfo info : activities) {
+            Integer value = info == null ? null : required.get(info.name);
+            if (value != null) info.requireContentUriPermissionFromCaller = value;
+        }
     }
 
     /** Apply installed state once, including provider startup and activity-options queries. */
@@ -865,18 +905,23 @@ public final class ApkPackage {
         return null;
     }
 
-    /** The Activity to launch: {@code requested}, or the first enabled MAIN/LAUNCHER one. */
+    /**
+     * The Activity to launch: {@code requested}, or, for a package a launcher lists (one
+     * with an enabled MAIN/LAUNCHER activity), the one
+     * PackageManager.getLaunchIntentForPackage chooses: the first enabled MAIN/INFO
+     * activity, else the first enabled MAIN/LAUNCHER one.
+     */
     public ActivityInfo launcherActivity(String requested) {
         if (requested == null) {
-            // A disabled launcher/alias can precede the app's active icon. Use one
-            // installed-state metadata snapshot and preserve manifest launcher order.
+            // A disabled launcher/alias can precede the app's active icon, and a secondary
+            // launcher entry (Google's "Voice Search") can precede the app's INFO one. Use
+            // one installed-state metadata snapshot and preserve manifest order. Only an
+            // enabled LAUNCHER entry makes the package launchable (ADR 0028).
             ActivityInfo[] activities = packageInfo(PackageManager.GET_ACTIVITIES).activities;
-            if (activities != null) {
-                for (String name : mLauncherActivities) {
-                    for (ActivityInfo activity : activities) {
-                        if (name.equals(activity.name)) return activity;
-                    }
-                }
+            ActivityInfo launcher = first(mLauncherActivities, activities);
+            if (launcher != null) {
+                ActivityInfo info = first(mInfoActivities, activities);
+                return info != null ? info : launcher;
             }
             throw new IllegalStateException(apkPath + " has no enabled MAIN/LAUNCHER activity;"
                     + " name one with --activity");
@@ -887,6 +932,17 @@ public final class ApkPackage {
             throw new IllegalStateException(apkPath + " declares no activity " + name);
         }
         return a;
+    }
+
+    /** The first of {@code names}, in their order, among the enabled {@code activities}. */
+    private static ActivityInfo first(List<String> names, ActivityInfo[] activities) {
+        if (activities == null) return null;
+        for (String name : names) {
+            for (ActivityInfo activity : activities) {
+                if (name.equals(activity.name)) return activity;
+            }
+        }
+        return null;
     }
 
     private String qualify(String name) {
@@ -1261,6 +1317,8 @@ public final class ApkPackage {
             ri.match = match;
             ri.priority = filter.getPriority();
             ri.isDefault = filter.hasCategory(Intent.CATEGORY_DEFAULT);
+            // A browser's filter (ComponentResolver): App Links resolution keeps browsers apart.
+            ri.handleAllWebDataURI = filter.handleAllWebDataURI();
             ri.labelRes = info.getLabelRes();
             ri.icon = info.getIcon();
             return ri;
