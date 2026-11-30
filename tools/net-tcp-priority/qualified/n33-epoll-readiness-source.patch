@@ -139,7 +139,7 @@ index 6de76f5d001d38df28da7efb9d0d891f0fecb3fa..59b4c2b886f6e7f21dfbab19ddc7061b
    return RegisterNew(s, (flags & SOCK_NONBLOCK) != 0);
  }
 diff --git a/compat/posix/src/socket_internal.h b/compat/posix/src/socket_internal.h
-index dd4eee39274bed6c1020ea96235e81273104653b..f61731ea803531cf7731a203cb27ac9286fddf88 100644
+index 0f3b32cf0f3fd423d7a7a783050f6f9bf5cb97cc..aabb7ff6a71ac87258ee4a4cad00a6418c76dc94 100644
 --- a/compat/posix/src/socket_internal.h
 +++ b/compat/posix/src/socket_internal.h
 @@ -88,6 +88,10 @@ struct SocketDescription {
@@ -153,7 +153,7 @@ index dd4eee39274bed6c1020ea96235e81273104653b..f61731ea803531cf7731a203cb27ac92
    std::mutex error_mutex;
    std::mutex status_mutex;
    std::mutex native_call_mutex;  // legacy control call vs physical close, never poll
-@@ -433,5 +437,11 @@ int RegisterSocket(const SocketFd& state);
+@@ -442,5 +446,11 @@ int RegisterSocket(const SocketFd& state);
  int RegisterNetlinkSocket(bool nonblocking, int sock_type);
  // False if fd is not a socket.
  bool LookupSocket(int fd, SocketFd* state);
@@ -166,10 +166,10 @@ index dd4eee39274bed6c1020ea96235e81273104653b..f61731ea803531cf7731a203cb27ac92
  
  }  // namespace gesher
 diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
-index 6ad8ae4caf579a63ad7ae190aff087ad5eb2a544..4155f9c8f9c03b0486d3f225870ec6dae094cb75 100644
+index cac72be0afbade1a91044f0ed77afb3c9f80f8d8..6ffd4cffb733d4fbb3f34b40b183b57158f58c2e 100644
 --- a/compat/posix/src/winsock.cc
 +++ b/compat/posix/src/winsock.cc
-@@ -1954,9 +1954,9 @@ bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint
+@@ -2052,9 +2052,9 @@ bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint
    return true;
  }
  
@@ -182,7 +182,7 @@ index 6ad8ae4caf579a63ad7ae190aff087ad5eb2a544..4155f9c8f9c03b0486d3f225870ec6da
    if (description && description->netlink) {
      if (rights != nullptr && rights->count != 0) return errno = EOPNOTSUPP, -1;
      return gesher::NetlinkSend(*description->netlink, buffers, count, 0, nullptr, 0);
-@@ -1980,10 +1980,10 @@ ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, co
+@@ -2078,10 +2078,10 @@ ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, co
    return sent;
  }
  
@@ -197,7 +197,7 @@ index 6ad8ae4caf579a63ad7ae190aff087ad5eb2a544..4155f9c8f9c03b0486d3f225870ec6da
    if (description && description->netlink) {
      if (rights != nullptr) *rights = {};
      if (credentials != nullptr) *credentials = {};
-@@ -2010,6 +2010,36 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
+@@ -2108,6 +2108,36 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
    return n;
  }
  
