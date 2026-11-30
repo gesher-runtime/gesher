@@ -42,6 +42,8 @@ typedef void* pthread_t;
 #include <new>
 #include <gesher/fork.h>
 
+#include "internal.h"
+
 // The underlying winpthreads functions; callers use the POSIX adapters.
 #undef pthread_create
 #undef pthread_kill
@@ -633,6 +635,13 @@ struct OwnStackLimits {
 };
 thread_local OwnStackLimits own_stack_limits{false, nullptr, nullptr};
 }  // namespace
+
+void gesher::OwnStackRange(uintptr_t* low, uintptr_t* high) {
+  ULONG_PTR deallocation = 0, base = 0;
+  GetCurrentThreadStackLimits(&deallocation, &base);  // DeallocationStack is unchanged
+  *low = deallocation;
+  *high = own_stack_limits.active ? reinterpret_cast<uintptr_t>(own_stack_limits.base) : base;
+}
 
 extern "C" void gesher_switch_stack(void* top, void (*fn)(void*), void* arg);
 
