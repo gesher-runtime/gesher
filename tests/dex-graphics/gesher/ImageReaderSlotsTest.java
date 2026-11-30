@@ -187,6 +187,8 @@ public final class ImageReaderSlotsTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // ImageReader's and Surface's natives (an app process has them registered at start).
+        System.loadLibrary("android_runtime");
         maxImages();
         concurrentChurn();
         closeUnderProducer();
