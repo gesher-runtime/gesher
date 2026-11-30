@@ -427,8 +427,6 @@ namespace {
 
 // --- OP_RECORD_AUDIO host (record_op.h): com.gesher.server.RecordingAppOp ---------------
 
-constexpr char kRecordingAppOp[] = "com/gesher/server/RecordingAppOp";
-
 void JNICALL RAO_setMuted(JNIEnv*, jclass, jlong cookie, jboolean muted) {
   SetRecordingOpMuted(static_cast<int64_t>(cookie), muted == JNI_TRUE);
 }
@@ -443,7 +441,7 @@ const JNINativeMethod kRecordingAppOpMethods[] = {
 int64_t HostStartRecordingOp(int64_t cookie) {
   JNIEnv* env = AttachedEnv("gesher-record");
   if (env == nullptr) return 0;
-  jclass cls = env->FindClass(kRecordingAppOp);
+  jclass cls = env->FindClass("com/gesher/server/RecordingAppOp");
   if (cls == nullptr) {
     env->ExceptionClear();
     MEDIA_LOGE("AudioRecord: no recording app-op policy; recording is denied");
