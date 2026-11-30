@@ -145,8 +145,11 @@ walks; the process ending itself, or Gesher's `kill(2)` through two named
 events (the process ID and creation time; created only if new, open to the
 user alone), waits for it up to two seconds before terminating the process.
 A walk that cannot finish in time (a suspended thread holding a lock it
-needs) leaves the rest unwalked; without a walker the ending thread walks
-with the others running. Two paths walk with the other threads running, as
+needs) leaves the rest unwalked and the process still ends; without a walker
+the ending thread walks with the others running. Any process of the same
+user can signal the request event (as it could kill the process): the walk
+then hands on the robust locks, and a watchdog resumes the suspended threads
+if the process is still alive ten seconds later. Two paths walk with the other threads running, as
 they must keep running: `exit` (at its exit handlers, which may still need
 them) and `exec` (Gesher's exec keeps the process to forward signals to the
 new program); a lock one of them takes after the walk is not released. A

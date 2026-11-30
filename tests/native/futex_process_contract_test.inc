@@ -720,6 +720,9 @@ int fp_parent(const char* path) {
   fp_robust_other_thread(path, false);
   fp_robust_other_thread(path, true);
   fp_pi_crowd();
+#ifdef FP_EXTRA_PARENT
+  FP_EXTRA_PARENT(path);
+#endif
   munmap(const_cast<fp_shared*>(fp_view), 4096);
   unlink(path);
   printf("futex_process: %d checks, %d failures\n", fp_checks, fp_failures);

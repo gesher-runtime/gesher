@@ -56,6 +56,15 @@ HANDLE g_request = nullptr;
 HANDLE g_done = nullptr;
 DWORD g_walker_pid = 0;
 volatile DWORD g_requester = 0;
+// The watchdog resumes the threads a walk suspended if the process is still
+// alive well after it (a request from something other than an ending exit
+// or a kill). `g_started` tells it a walk suspended them.
+HANDLE g_started = nullptr;
+volatile DWORD g_watchdog = 0;
+constexpr size_t kMaxSuspended = 4096;
+HANDLE g_suspended[kMaxSuspended];
+size_t g_suspended_count = 0;
+constexpr DWORD kResumeAfterMs = 10000;
 volatile LONG g_atexit = 0;
 volatile LONG g_process_walked = 0;
 
@@ -115,6 +124,8 @@ void WalkAll() {
   ReleaseSRWLockShared(&g_lock);
 }
 
+// Every thread of the process but this one, `spare` and the watchdog; the
+// handles are kept to resume them. A thread beyond the table is not stopped.
 void SuspendOtherThreads(DWORD spare) {
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
   if (snapshot == INVALID_HANDLE_VALUE) return;
@@ -123,24 +134,49 @@ void SuspendOtherThreads(DWORD spare) {
   entry.dwSize = sizeof(entry);
   for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
     if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == self ||
-        entry.th32ThreadID == spare) continue;
+        entry.th32ThreadID == spare || entry.th32ThreadID == g_watchdog) continue;
+    if (g_suspended_count == kMaxSuspended) break;
     HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
     if (thread == nullptr) continue;
-    SuspendThread(thread);
-    CloseHandle(thread);
+    if (SuspendThread(thread) == static_cast<DWORD>(-1)) {
+      CloseHandle(thread);
+      continue;
+    }
+    g_suspended[g_suspended_count++] = thread;
   }
   CloseHandle(snapshot);
+}
+
+void ResumeSuspended() {
+  for (size_t i = 0; i < g_suspended_count; ++i) {
+    ResumeThread(g_suspended[i]);
+    CloseHandle(g_suspended[i]);
+  }
+  g_suspended_count = 0;
+}
+
+// A process still alive long after a walk was not ending: its threads go on
+// (their locks the walk handed on stay handed on). Resuming also lets a walk
+// blocked on a suspended thread's lock finish.
+DWORD WINAPI Watchdog(void*) {
+  for (;;) {
+    if (WaitForSingleObject(g_started, INFINITE) != WAIT_OBJECT_0) return 0;
+    Sleep(kResumeAfterMs);
+    ResumeSuspended();
+  }
 }
 
 // The walker thread. Like the kernel, it walks only once the threads whose
 // lists it walks cannot change them or keep using the locks: a lock handed
 // to a waiter in another process is no longer in use here. A suspended
 // thread can hold a lock the walk needs (the heap, a futex queue); the
-// requester's bounded wait covers that.
+// requester's bounded wait covers that, and the requester then terminates
+// the process without walking itself.
 DWORD WINAPI Walker(void*) {
   for (;;) {
     if (WaitForSingleObject(g_request, INFINITE) != WAIT_OBJECT_0) return 0;
     SuspendOtherThreads(g_requester);
+    SetEvent(g_started);
     WalkAll();
     InterlockedExchange(&g_process_walked, 1);
     SetEvent(g_done);
@@ -199,29 +235,51 @@ void StartWalkerLocked() {
     if (request != nullptr) CloseHandle(request);
     return;
   }
-  g_request = request;
-  g_done = done;
-  HANDLE thread = CreateThread(nullptr, 64 * 1024, Walker, nullptr,
-                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-  if (thread == nullptr) {
+  HANDLE started = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (started == nullptr) {
     CloseHandle(request);
     CloseHandle(done);
+    return;
+  }
+  g_started = started;
+  DWORD watchdog_id = 0;
+  HANDLE watchdog = CreateThread(nullptr, 64 * 1024, Watchdog, nullptr,
+                                 STACK_SIZE_PARAM_IS_A_RESERVATION, &watchdog_id);
+  if (watchdog == nullptr) {
+    CloseHandle(request);
+    CloseHandle(done);
+    return;  // g_started stays: nothing signals it
+  }
+  g_watchdog = watchdog_id;
+  CloseHandle(watchdog);
+  // The walk's deepest path (a shared PI hand-off) needs more than a little
+  // stack.
+  g_request = request;
+  g_done = done;
+  HANDLE thread = CreateThread(nullptr, 1024 * 1024, Walker, nullptr,
+                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+  if (thread == nullptr) {
     g_request = g_done = nullptr;
+    CloseHandle(request);
+    CloseHandle(done);
     return;
   }
   CloseHandle(thread);
 }
 
 // This process ends now (the caller terminates it next): the walker stops
-// every other thread and walks. Without a walker, or if it does not finish
-// in time, the caller walks with them running.
+// every other thread and walks. If it does not finish in time, a suspended
+// thread holds a lock the walk needs and the caller could block on it too:
+// it ends the process with the rest unwalked. Without a walker the caller
+// walks with the other threads running.
 void ProcessExit() {
   if (Registered() == 0) return;
   if (g_request != nullptr && g_walker_pid == GetCurrentProcessId()) {
     g_requester = GetCurrentThreadId();
     ResetEvent(g_done);
     SetEvent(g_request);
-    if (WaitForSingleObject(g_done, kStoppedWalkMs) == WAIT_OBJECT_0) return;
+    WaitForSingleObject(g_done, kStoppedWalkMs);
+    return;
   }
   WalkAll();
   InterlockedExchange(&g_process_walked, 1);
@@ -317,11 +375,13 @@ void RobustUnlock(void*) { ReleaseSRWLockExclusive(&g_lock); }
 // threads are not its own. It publishes its own marker when it registers.
 void RobustChild(void*) {
   g_count = 0;
-  for (HANDLE event : {g_request, g_done}) {
+  for (HANDLE event : {g_request, g_done, g_started}) {
     if (event != nullptr && gesher::InheritedAtFork(event)) CloseHandle(event);
   }
-  // The parent's walker thread is not the child's.
-  g_request = g_done = nullptr;
+  // The parent's walker and watchdog threads are not the child's.
+  g_request = g_done = g_started = nullptr;
+  g_watchdog = 0;
+  g_suspended_count = 0;
   g_walker_pid = 0;
   g_process_walked = 0;
   InitializeSRWLock(&g_lock);
