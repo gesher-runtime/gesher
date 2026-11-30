@@ -385,6 +385,119 @@ int BIONIC_SYSV GetaddrinfoForNetwork(uint64_t handle, const char* node, const c
   return GetaddrinfoOnInterface(node, service, hints, res, index);
 }
 
+// bionic's resolver entry points that take a netId (resolv_netid.h) rather
+// than a Network handle: NETID_UNSET (0) is the process's network, any other
+// value a Network's netId (its handle >> 32). The top bit,
+// NETID_USE_LOCAL_NAMESERVERS, names the same network. The socket mark
+// (SO_MARK, for the netd routing policy) has no Windows counterpart and is
+// not used.
+bool NetIdIndex(uint32_t netid, uint32_t* index) {
+  netid &= ~0x80000000u;
+  if (netid == 0) {
+    *index = UINT32_MAX;  // The process binding, otherwise Windows' default.
+    return true;
+  }
+  if (netid <= 100 || netid > INT32_MAX) return false;
+  *index = netid - 100;
+  return true;
+}
+
+int BIONIC_SYSV GetaddrinfoForNet(const char* node, const char* service, const BionicAddrinfo* hints,
+                                  uint32_t netid, uint32_t /*mark*/, BionicAddrinfo** res) {
+  uint32_t index = 0;
+  if (!NetIdIndex(netid, &index)) {
+    if (res != nullptr) *res = nullptr;
+    return errno = EINVAL, EaiOut(EAI_SYSTEM);
+  }
+  return GetaddrinfoOnInterface(node, service, hints, res, index);
+}
+
+// gethostbyname2's and the *fornet lookups' results: like gesher-base's
+// gethostbyname, a per-thread record the next call on the thread replaces.
+struct HostByName {
+  hostent entry{};
+  std::vector<char> name;
+  std::vector<char> addresses;
+  std::vector<char*> address_list;
+  char* aliases[1] = {nullptr};
+};
+thread_local HostByName t_host_by_name;
+
+hostent* HostLookupFailure(int h_error, int error = 0) {
+  if (error != 0) errno = error;
+  h_errno = h_error;
+  return nullptr;
+}
+
+// A name's addresses of family `af` (AF_INET or AF_INET6) through the
+// resolver getaddrinfo uses, on the network `index` (GetaddrinfoOnInterface).
+hostent* HostByNameOnInterface(const char* name, int af, uint32_t index) {
+  if (name == nullptr) return HostLookupFailure(NETDB_INTERNAL, EINVAL);
+  if (af != AF_INET && af != AF_INET6) return HostLookupFailure(NETDB_INTERNAL, EAFNOSUPPORT);
+  // IPv4 on the default network is gethostbyname itself.
+  if (af == AF_INET && index == UINT32_MAX) return gethostbyname(name);
+  if (*name == '\0') return HostLookupFailure(HOST_NOT_FOUND);
+  BionicAddrinfo hints{};
+  hints.ai_family = af;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = 0x2;  // bionic AI_CANONNAME
+  BionicAddrinfo* list = nullptr;
+  const int rc = GetaddrinfoOnInterface(name, nullptr, &hints, &list, index);
+  if (rc != 0) {
+    switch (rc) {
+      case 2: return HostLookupFailure(TRY_AGAIN);         // EAI_AGAIN
+      case 7: return HostLookupFailure(NO_DATA);           // EAI_NODATA
+      case 8: return HostLookupFailure(HOST_NOT_FOUND);    // EAI_NONAME
+      case 11: return HostLookupFailure(NETDB_INTERNAL);   // EAI_SYSTEM: errno is set
+      default: return HostLookupFailure(NO_RECOVERY);
+    }
+  }
+  HostByName& host = t_host_by_name;
+  const size_t length = af == AF_INET ? 4 : 16;
+  const size_t offset = af == AF_INET ? 4 : 8;  // sin_addr, sin6_addr
+  const char* canonical = list->ai_canonname != nullptr ? list->ai_canonname : name;
+  host.name.assign(canonical, canonical + std::strlen(canonical) + 1);
+  host.addresses.clear();
+  for (const BionicAddrinfo* a = list; a != nullptr; a = a->ai_next) {
+    if (a->ai_family != af || a->ai_addr == nullptr || a->ai_addrlen < offset + length) continue;
+    const char* address = reinterpret_cast<const char*>(a->ai_addr) + offset;
+    bool seen = false;
+    for (size_t i = 0; i < host.addresses.size() && !seen; i += length) {
+      seen = std::memcmp(host.addresses.data() + i, address, length) == 0;
+    }
+    if (!seen) host.addresses.insert(host.addresses.end(), address, address + length);
+  }
+  Freeaddrinfo(list);
+  if (host.addresses.empty()) return HostLookupFailure(NO_DATA);
+  host.address_list.clear();
+  for (size_t i = 0; i < host.addresses.size(); i += length) {
+    host.address_list.push_back(host.addresses.data() + i);
+  }
+  host.address_list.push_back(nullptr);
+  host.entry = {host.name.data(), host.aliases, af, static_cast<int>(length), host.address_list.data()};
+  h_errno = NETDB_SUCCESS;
+  return &host.entry;
+}
+
+hostent* BIONIC_SYSV Gethostbyname2(const char* name, int af) {
+  return HostByNameOnInterface(name, af, UINT32_MAX);
+}
+
+hostent* BIONIC_SYSV GethostbynameForNet(const char* name, int af, uint32_t netid, uint32_t /*mark*/) {
+  uint32_t index = 0;
+  if (!NetIdIndex(netid, &index)) return HostLookupFailure(NETDB_INTERNAL, EINVAL);
+  return HostByNameOnInterface(name, af, index);
+}
+
+// A reverse lookup on a network: Windows resolves addresses to names with its
+// own resolver for every network, as gethostbyaddr does.
+hostent* BIONIC_SYSV GethostbyaddrForNet(const void* address, uint32_t length, int af,
+                                         uint32_t netid, uint32_t /*mark*/) {
+  uint32_t index = 0;
+  if (!NetIdIndex(netid, &index)) return HostLookupFailure(NETDB_INTERNAL, EINVAL);
+  return gethostbyaddr(address, length, af);
+}
+
 int BIONIC_SYSV ResNquery(uint64_t handle, const char* name, int dns_class, int type, uint32_t flags) {
   uint32_t index = 0;
   return NetworkIndex(handle, &index) ? gesher_res_nquery(index, name, dns_class, type, flags) : -ENONET;
@@ -681,6 +794,9 @@ void RegisterSocket(SymbolTable& t) {
   E("android_setprocnetwork", SetProcNetwork);
   E("android_setsocknetwork", SetSockNetwork);
   E("android_getaddrinfofornetwork", GetaddrinfoForNetwork);
+  E("android_getaddrinfofornet", GetaddrinfoForNet);
+  E("android_gethostbynamefornet", GethostbynameForNet);
+  E("android_gethostbyaddrfornet", GethostbyaddrForNet);
   E("android_res_nquery", ResNquery);
   E("android_res_nsend", ResNsend);
   E("android_res_nresult", ResNresult);
@@ -689,6 +805,7 @@ void RegisterSocket(SymbolTable& t) {
   E("gai_strerror", GaiStrerror);
   E("getnameinfo", Getnameinfo);
   E("gethostbyname", Gethostbyname);
+  E("gethostbyname2", Gethostbyname2);
   E("gethostbyaddr", Gethostbyaddr);
   E("getservbyname", Getservbyname);
   E("getservbyport", Getservbyport);
