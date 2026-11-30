@@ -120,11 +120,18 @@ static void test_addrinfo_contracts(void) {
   check("android_getaddrinfofornet: NETID_USE_LOCAL_NAMESERVERS alone is NETID_UNSET",
         rc == 0 && addrinfo_contract_numeric_list(result));
   release(result);
+  // Gesher does not pick another network for a name when the netId is
+  // unknown (EINVAL); a numeric address needs no network, as in bionic.
   result = (struct addrinfo_contract_row*)(uintptr_t)1;
   errno = 0;
-  rc = fornet("127.0.0.1", "80", &hints, 50, 0, &result);
-  check("android_getaddrinfofornet: an unknown netId is EAI_SYSTEM/EINVAL",
+  rc = fornet("localhost", "80", &hints, 50, 0, &result);
+  check("android_getaddrinfofornet: an unknown netId is EAI_SYSTEM/EINVAL for a name",
         rc == 11 && errno == EINVAL && result == NULL);
+  result = NULL;
+  rc = fornet("127.0.0.1", "80", &hints, 50, 0, &result);
+  check("android_getaddrinfofornet: a numeric address with an unknown netId",
+        rc == 0 && addrinfo_contract_numeric_list(result));
+  release(result);
   struct hostent* host = byname2("127.0.0.1", AF_INET);
   check("gethostbyname2(AF_INET): a numeric IPv4 address",
         host != NULL && host->h_addrtype == AF_INET && host->h_length == 4 && host->h_addr_list[0] != NULL &&
@@ -134,15 +141,18 @@ static void test_addrinfo_contracts(void) {
   check("gethostbyname2(AF_INET6): a numeric IPv6 address",
         host != NULL && host->h_addrtype == AF_INET6 && host->h_length == 16 && host->h_addr_list[0] != NULL &&
             memcmp(host->h_addr_list[0], loopback6, 16) == 0 && host->h_addr_list[1] == NULL &&
-            host->h_aliases != NULL && host->h_aliases[0] == NULL);
+            host->h_aliases != NULL && host->h_aliases[0] == NULL && host->h_name != NULL &&
+            strcmp(host->h_name, "::1") == 0);
   errno = 0;
-  check("gethostbyname2: another family is EAFNOSUPPORT", byname2("::1", AF_UNIX) == NULL && errno == EAFNOSUPPORT);
+  check("gethostbyname2: another family is EAFNOSUPPORT (NETDB_INTERNAL)",
+        byname2("::1", AF_UNIX) == NULL && errno == EAFNOSUPPORT && h_errno == NETDB_INTERNAL);
   host = bynamefornet("::1", AF_INET6, 0, 0);
   check("android_gethostbynamefornet: NETID_UNSET", host != NULL && host->h_length == 16 &&
+                                                        host->h_addr_list[0] != NULL &&
                                                         memcmp(host->h_addr_list[0], loopback6, 16) == 0);
   errno = 0;
-  check("android_gethostbynamefornet: an unknown netId is EINVAL",
-        bynamefornet("::1", AF_INET6, 50, 0) == NULL && errno == EINVAL);
+  check("android_gethostbynamefornet: an unknown netId is EINVAL for a name",
+        bynamefornet("localhost", AF_INET6, 50, 0) == NULL && errno == EINVAL && h_errno == NETDB_INTERNAL);
   errno = 0;
   check("android_gethostbyaddrfornet: an unknown netId is EINVAL",
         byaddrfornet(loopback6, 16, AF_INET6, 50, 0) == NULL && errno == EINVAL);
