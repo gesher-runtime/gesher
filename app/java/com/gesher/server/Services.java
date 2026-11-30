@@ -179,8 +179,9 @@ public final class Services {
                 new PowerManagerService(am)).asBinder());
         // DeviceIdleManager is also PowerExemptionManager's constructor dependency.
         // Register the real Binder stub in both in-process and system-server modes.
+        // Its user allowlist is the Control Center's battery optimization switch.
         services.put(Context.DEVICE_IDLE_CONTROLLER, StandIn.of(android.os.IDeviceIdleController.class,
-                new DeviceIdleController()).asBinder());
+                new DeviceIdleController(pm.powerAllowlist(), pm, am.callers())).asBinder());
         services.put(Context.THERMAL_SERVICE, StandIn.of(android.os.IThermalService.class,
                 new DeviceServices.ThermalService()).asBinder());
         services.put(Context.ALARM_SERVICE, StandIn.of(android.app.IAlarmManager.class,
@@ -399,6 +400,9 @@ public final class Services {
         services.put(Context.DOMAIN_VERIFICATION_SERVICE, StandIn.of(
                 android.content.pm.verify.domain.IDomainVerificationManager.class,
                 new DeviceServices.DomainVerificationService(pm)).asBinder());
+        // Load App Links state and verify installed packages' domains in the background. A
+        // standalone or fixture service set (transient package state) does not verify.
+        if (persistentAccounts) pm.domainVerifications().start();
         // Activity.requestPermissions asks it each permission's request state; without it
         // getSystemService(PermissionManager.class) is null and the request throws
         // NullPointerException (WhatsApp's phone number screen).
@@ -720,7 +724,36 @@ public final class Services {
             // below contains that final per-user path instead.
             shared.path = canonicalFile(mediaRoot()).getPath();
             shared.internalPath = shared.path;
-            return new VolumeInfo[] {internal, shared};
+            PcStorageSettings pc = PcStorageSettings.load(mDataDirectory);
+            if (!pc.enabled()) {
+                return new VolumeInfo[] {internal, shared};
+            }
+            java.util.List<VolumeInfo> volumes = new java.util.ArrayList<>();
+            volumes.add(internal);
+            volumes.add(shared);
+            java.io.File userProfileDir = PcStorageSettings.userProfileDir();
+            if (userProfileDir != null && userProfileDir.isDirectory()) {
+                volumes.add(pcVolumeInfo("public:pc_user", "PC-USER", userProfileDir));
+            }
+            for (char drive : pc.drives()) {
+                java.io.File driveRoot = PcStorageSettings.driveRoot(drive);
+                if (driveRoot.isDirectory()) {
+                    volumes.add(pcVolumeInfo("public:pc_" + drive, "PC-" + drive, driveRoot));
+                }
+            }
+            return volumes.toArray(new VolumeInfo[0]);
+        }
+
+        private static VolumeInfo pcVolumeInfo(String id, String fsUuid, java.io.File backingDir) {
+            VolumeInfo volume = new VolumeInfo(id, VolumeInfo.TYPE_PUBLIC, null, null);
+            volume.fsUuid = fsUuid;
+            volume.mountUserId = 0;
+            volume.mountFlags = VolumeInfo.MOUNT_FLAG_VISIBLE_FOR_READ
+                    | VolumeInfo.MOUNT_FLAG_VISIBLE_FOR_WRITE;
+            volume.path = "/storage/" + fsUuid;
+            volume.internalPath = volume.path;
+            volume.state = directoryState(backingDir);
+            return volume;
         }
 
         @Override
@@ -818,12 +851,42 @@ public final class Services {
         public StorageVolume[] getVolumeList(int userId, String callingPackage, int flags) {
             if (userId != 0) return new StorageVolume[0];
             java.io.File path = canonicalFile(sharedDirectory());
-            return new StorageVolume[] {new StorageVolume("emulated;" + userId, path, path,
+            StorageVolume primary = new StorageVolume("emulated;" + userId, path, path,
                     "Internal shared storage", true /* primary */, false /* removable */,
                     true /* emulated */, false /* externallyManaged */,
                     false /* allowMassStorage */, 0 /* maxFileSize: no limit */,
                     android.os.UserHandle.of(userId), StorageManager.UUID_DEFAULT, null /* fsUuid */,
-                    VolumeInfo.getEnvironmentForState(directoryState(path)))};
+                    VolumeInfo.getEnvironmentForState(directoryState(path)));
+            PcStorageSettings pc = PcStorageSettings.load(mDataDirectory);
+            if (!pc.enabled()) {
+                return new StorageVolume[] {primary};
+            }
+            java.util.List<StorageVolume> volumes = new java.util.ArrayList<>();
+            volumes.add(primary);
+            java.io.File userProfileDir = PcStorageSettings.userProfileDir();
+            if (userProfileDir != null && userProfileDir.isDirectory()) {
+                volumes.add(pcStorageVolume(userId, "public:pc_user", "PC-USER",
+                        "PC User Files", userProfileDir));
+            }
+            for (char drive : pc.drives()) {
+                java.io.File driveRoot = PcStorageSettings.driveRoot(drive);
+                if (driveRoot.isDirectory()) {
+                    volumes.add(pcStorageVolume(userId, "public:pc_" + drive, "PC-" + drive,
+                            "PC Drive (" + drive + ":)", driveRoot));
+                }
+            }
+            return volumes.toArray(new StorageVolume[0]);
+        }
+
+        private static StorageVolume pcStorageVolume(int userId, String id, String fsUuid,
+                String description, java.io.File backingDir) {
+            java.io.File guestPath = new java.io.File("/storage/" + fsUuid);
+            return new StorageVolume(id, guestPath, guestPath, description,
+                    false /* primary */, true /* removable */, false /* emulated */,
+                    false /* externallyManaged */, false /* allowMassStorage */,
+                    0 /* maxFileSize: no limit */, android.os.UserHandle.of(userId),
+                    null /* uuid */, fsUuid,
+                    VolumeInfo.getEnvironmentForState(directoryState(backingDir)));
         }
 
         @Override

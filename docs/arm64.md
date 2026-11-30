@@ -153,6 +153,21 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   thread's value and an update was lost (a corrupt lock word or counter; the
   smoke test's 128-thread LL/SC count lost 40-55% of its increments).
 
+- **LSE atomics** (FEAT_LSE: LD<op>/ST<op>, SWP, CAS, CASP; and LDAPR):
+  dynarmic does not decode them, and AT_HWCAP does not offer
+  HWCAP_ATOMICS, so code that checks (outline atomics) stays on the
+  translated LL/SC paths. Code built for ARMv8.1 or later runs them anyway
+  (Appdome's loader); dynarmic hands each to `InterpreterFallback`, which
+  performs it as one sequentially consistent host atomic (LDAPR as an
+  acquire load) and continues at PC+4. An access that crosses a 16-byte
+  boundary is SIGBUS (BUS_ADRALN), as on Arm hardware with or without
+  FEAT_LSE2. The monitor's store-exclusive compares values, so an LL/SC
+  sequence another thread runs fails after such a write when the value
+  changed, as after any plain store; unlike on hardware, a write that leaves
+  the value it found (or an A-B-A pair) does not clear the reservation. The
+  write wakes WFE waiters blocked on its granule. Each one leaves translated
+  code, so it is slow, but correct.
+
 - **Hints**: WFE waits for an event instead of being a no-op that turned a
   WFE spin-wait into a busy loop. An event is the thread's event register
   (SEVL, or a SEV since its last WFE) or its Jit's reservation in the
@@ -258,7 +273,16 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   creations/reuses, then each thread above a quarter of a core: guest -> host calls, raw syscalls (and the last number), exclusive
   loads/stores, store CAS failures and monitor refusals, hint instructions,
   WFE waits, `Run()` entries, and the hottest guest PCs (object+offset),
-  host functions and host RIPs. `GESHER_ARM64_PROFILE_PC=1` also turns off
+  host functions and host RIPs. A second line per thread gives the
+  translator's own work for it, per second: guest code words read for
+  translation (and the runs they came in, about the blocks translated),
+  access violations the vectored handler saw on the thread and the acquire
+  loads among them it completed, the translator's `VirtualQuery` calls, guest
+  code-region lookups that missed the thread's cache (a shared lock), guest
+  mapping calls that updated the code record, invalidations the thread
+  broadcast and those that reached its Jits (with their pages), and whole
+  code caches Gesher dropped (`JitCode::Clear`; dynarmic emptying a full
+  cache by itself is not counted). `GESHER_ARM64_PROFILE_PC=1` also turns off
   block linking so the sampled PC is the current block's, not the last
   dispatched one (slower).
 
@@ -293,7 +317,14 @@ the empty entry is zero: the table is its own VirtualAlloc, never filled
 each Jit's code cache commits 4 MiB up front instead of 16 MiB; the constant
 pool is no longer memset (fresh committed pages are zero; code space is
 cleared only once reused after the prelude; it keeps its 2 MiB, now
-commit-only until used) - and the exclusive monitor's `SetActiveProcessorCount` (above).
+commit-only until used) - the exclusive monitor's `SetActiveProcessorCount` (above),
+and acquire loads: a fastmem LDAR/LDARH/LDARB/LDLAR is a plain x86 load instead
+of dynarmic's `lock xadd [m], 0` (x86-TSO loads are acquires and ordered stores
+stay `xchg`, so STLR followed by LDAR keeps its RCsc order). The locked form
+took every acquire-loaded cache line exclusive, and faulted as a write on a
+page the guest may only read (V8's read-only heap and R-X code, Dart's VM
+isolate), where the vectored handler completed it; that handler path remains
+for the 128-bit ordered load.
 
 Boost headers (interval containers) are needed to build dynarmic; the workflow
 fetches a pinned Boost. The DLL links the CRT and libunwind statically, so it
@@ -403,8 +434,7 @@ getrusage, sched params), bound only when the shim has no such name.
 - A real arm64-only app now reaches its first frame in e2e (TIC-80,
   ci 40307919084 attempt 2); the remaining shim gaps above belong to the
   shim (compat/bionic) so x86_64 apps get them too.
-- Guest JIT code (RWX pages the guest writes), LSE atomics (dynarmic does not decode them; HWCAP hides
-  them), and the signatures listed as not handled under "Procedure call
+- Guest JIT code (RWX pages the guest writes), and the signatures listed as not handled under "Procedure call
   standard" above (float HFAs, mixed and large aggregates, more than eight
   floating-point arguments outside the printf table).
 

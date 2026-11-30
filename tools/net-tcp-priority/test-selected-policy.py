@@ -8,9 +8,18 @@ ROOT=Path(__file__).resolve().parents[2]
 # is reversed first). Each step verifies the current bytes, the reverse and
 # forward reconstruction and the predecessor at the transition's baseline on
 # main. A transition grants no runtime or supplier authorization.
+# - #671 makes AF_UNIX SOCK_SEQPACKET pairs framed records over loopback TCP.
+# - #695 opens libraries stored in an APK ("base.apk!/<entry>") from dlopen.
 # - #683 maps only the main thread's Linux TID to the process ID.
+# - #692 counts and lists this process's threads without a system-wide snapshot.
 # - #691 presents arm64-v8a ABI properties to arm64-only app processes.
+# - #683 (#725) makes mprotect of an unaligned start EINVAL before the
+#   zero-length success, as Linux's do_mprotect_pkey does.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/seqpacket-source','adbd1d27a67dc69dff7c4888d31ae65cc1a251b6438110860e166ea526eb8d9f'),
+ ('tools/net-tcp-priority/qualified/mprotect-alignment-source','0a207dec5295a27a0bfd90178c997702cff1e4d37129895efa1406d50a94b45f'),
+ ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source','151e46faad01a5397e8cf5c6295855898cb0bb2f1cd5cd4b3f28dd3ddd69b054'),
+ ('tools/net-tcp-priority/qualified/procfs-perf-source','dbdf5cd8c33df76348a2bbc3428d8079c39f5d3f33b0b23dd032f6bfd088f932'),
  ('tools/net-tcp-priority/qualified/arm64-abi-source','e0fb001fbc6287003ceb6c007e10f02bb16abebab537e702682f98fc9e44f92c'),
  ('tools/net-tcp-priority/qualified/gettid-source','5947113f7c240ece50ac307432332f30de065f5a38d10bcb90798f3024b35f65'),
 )
@@ -49,9 +58,22 @@ def preceding_transition_source(stem,receipt_sha256,path,current):
 _TRANSITION_TARGETS={}
 for _stem,_sha in SOURCE_TRANSITIONS:
  for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
-def _read_source_before_transitions(self):
+# Transitions cut after ADR 0098's private-maps additions (baseline at or after
+# them): reversed before those additions.
+_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/mprotect-alignment-source',)
+def _source_before_newer_than_private_maps(self):
  data=_SOURCE_BYTES(self)
- for stem,sha,path in _TRANSITION_TARGETS.get(self,()):data=preceding_transition_source(stem,sha,path,data)
+ for stem,sha,path in _TRANSITION_TARGETS.get(self,()):
+  if stem in _NEWER_THAN_PRIVATE_MAPS:data=preceding_transition_source(stem,sha,path,data)
+ return data
+def _read_source_before_transitions(self):
+ data=_source_before_newer_than_private_maps(self)
+ targets=_TRANSITION_TARGETS.get(self,())
+ # ADR 0098's private-maps additions are newer than every other transition.
+ for path in globals().get('PRIVATE_MAPS_SHA256',()):
+  if self==ROOT/path:data=preceding_private_maps_source(path,data)
+ for stem,sha,path in targets:
+  if stem not in _NEWER_THAN_PRIVATE_MAPS:data=preceding_transition_source(stem,sha,path,data)
  return data
 _read_source_before_transitions.gesher_source_bytes=_SOURCE_BYTES
 Path.read_bytes=_read_source_before_transitions
@@ -318,7 +340,7 @@ RECEIPT_SOURCE_BLOCK=b'''  if ($null -ne $SourceIdentity) {
 # then EVERY earlier preservation assertion below still runs on its result.
 # Coupled OFD/stdio/pipe source files are pinned by the same qualification.
 # No supplier, socket core, fixture predicate, deadline or DAG is exempted.
-OFD_QUALIFICATION_SHA256 = 'caeea5f5dd515a2522011a0a1f0dc5271dadfa8929e87ac1393f668bf096e49b'
+OFD_QUALIFICATION_SHA256 = '0dc7b44ac7b546636b3be2ffa6f93489d47d9b6bd724354e4da07e84a034481e'
 # Shared line input changes only these five complete sources. Reverse their
 # exact pinned transition before the original OFD preservation checks below;
 # retain that earlier manifest, all its digests and its runtime approval state.
@@ -701,6 +723,8 @@ def preceding_memfd_lease_sources():
  patch=(ROOT/MEMFD_LEASE_PATCH).read_bytes()
  assert hashlib.sha256(patch).hexdigest()==qualification['patch_sha256'],'memfd lease transition patch changed'
  assert [line.decode().split(' b/',1)[1] for line in patch.splitlines() if line.startswith(b'diff --git ')]==MEMFD_LEASE_PATHS
+ # Reading a source reverses the private-maps additions (ADR 0098) first:
+ # below, exactly the reviewed lease transition.
  current={path:source_bytes(path) for path in MEMFD_LEASE_PATHS}
  for path in MEMFD_LEASE_PATHS:
   assert hashlib.sha256(current[path]).hexdigest()==qualification['source_sha256'][path],path
@@ -907,7 +931,7 @@ def preceding_netlink_sources():
 
 STORAGE_POLICY_QUALIFICATION='tools/net-tcp-priority/qualified/storage-policy-source.json'
 STORAGE_POLICY_PATCH='tools/net-tcp-priority/qualified/storage-policy-source.patch'
-STORAGE_POLICY_QUALIFICATION_SHA256='1274a14dce7607f2ea1a6eea833f4036a48a8fe306b58e799cb04080e613cc41'
+STORAGE_POLICY_QUALIFICATION_SHA256='36b9c4e1dcf9b8b5b49d8b19001aea49a4ab6cf8e5bfbb37af22d399d03d3664'
 STORAGE_POLICY_BASELINE='43e210f4eb7505b8e118044e28d4870433bbb23f'
 STORAGE_POLICY_PATHS=[
  'compat/art/dalvikvm_main.cc',
@@ -970,8 +994,8 @@ def preceding_storage_policy_sources(before_netlink):
 # This source check does not qualify Windows execution.
 CHILD_WAIT_PATH='compat/bionic/process_bionic.cc'
 CHILD_WAIT_PATCH='tools/net-tcp-priority/qualified/child-wait-source.patch'
-CHILD_WAIT_PATCH_SHA256='a2c8cecd2c71a63adee65f5c6339cb876ac288d0895bdad530035817e0fbb62e'
-CHILD_WAIT_SOURCE_SHA256='70222a932a0ea37339d8d5b320e838ae44ee5fc5ebf2d741baf39ae679ded59a'
+CHILD_WAIT_PATCH_SHA256='21e1fd07837c8ca2ca903e1aa437e9fe96377c27134e2bca765b5cf20fa508c4'
+CHILD_WAIT_SOURCE_SHA256='b557f72250f68c134162595ff5fbafdaf0a48f11ecc7e51f71e9aae7ef9950ca'
 
 def preceding_child_wait_source():
  current=(ROOT/CHILD_WAIT_PATH).read_bytes()
@@ -1150,6 +1174,100 @@ def mapped_path_negative_controls():
  else:raise AssertionError('mapped-path policy accepted changed predecessor digest')
  print('MAPPED_PATH_SOURCE_POLICY_PASS exact_repair=1 unchanged_ofd_digest=1 negative_controls='+str(2*len(cases)+1))
 
+# ADR 0098 (the ART symbol layer, issue #695) shows every MAP_PRIVATE file view
+# as "p" in /proc/<pid>/maps, as Linux does: procfs.cc asks mman.cc's registry
+# through one new declaration in internal.h. Reading these sources reverses
+# only these exact additions, before #692's procfs transition, #683's gettid transition, #649's
+# mapped-path transition, the memfd lease transition and every
+# OFD digest run on the result; any other byte change still fails there. The
+# OFD qualification and its digest are unchanged. Source identity only: this
+# grants no runtime or supplier authorization.
+PRIVATE_MAPS_BASE='a514035aa68cf563b83af90e5ab3ba13748d213a'
+PRIVATE_MAPS_SHA256={
+ 'compat/posix/src/procfs.cc':'93396df043ade003b6b1d8d2fbca2d4a7d331e4f39ea50c20adabd54fe04cc30',
+ 'compat/posix/src/mman.cc':'8eb839c20c5efa5a7f162e2f600609461b45ea608a33808b60746b2d775deded',
+ 'compat/posix/src/internal.h':'b9c424d7ac1883da88eef905310908cceeec43be6776cd8025bfc109d7f23288',
+}
+PRIVATE_MAPS_REPLACEMENTS={
+ 'compat/posix/src/procfs.cc':((br'''  if (info.Type == MEM_MAPPED && (info.Protect & 0xff) != PAGE_WRITECOPY) perms[3] = 's';
+}
+''',br'''  // A file view is shared ("s") unless it is private: copy-on-write from the
+  // start (its section or its first protection), or a MAP_PRIVATE view of
+  // mmap's mapped read-only (as a library's code is), which mmap's registry
+  // knows. Linux shows every MAP_PRIVATE file mapping as "p" (an ART symbol
+  // resolver requires "r-xp" for libart.so's code, ADR 0098).
+  if (info.Type == MEM_MAPPED) {
+    const DWORD now = info.Protect & 0xff;
+    const DWORD first = info.AllocationProtect & 0xff;
+    const bool private_view = now == PAGE_WRITECOPY || now == PAGE_EXECUTE_WRITECOPY ||
+                              first == PAGE_WRITECOPY || first == PAGE_EXECUTE_WRITECOPY ||
+                              MappedViewPrivate(info.BaseAddress) == 1;
+    if (!private_view) perms[3] = 's';
+  }
+}
+'''),),
+ 'compat/posix/src/mman.cc':((br'''  return it != s.regions.end() && it->second.kind == Kind::kView && it->second.file_writable;
+}
+
+}  // namespace gesher
+''',br'''  return it != s.regions.end() && it->second.kind == Kind::kView && it->second.file_writable;
+}
+
+int MappedViewPrivate(const void* address) {
+  State& s = state();
+  std::lock_guard<std::mutex> guard(s.lock);
+  auto it = FindRegion(s, reinterpret_cast<uintptr_t>(address));
+  if (it == s.regions.end() || it->second.kind != Kind::kView) return -1;
+  return it->second.shared ? 0 : 1;
+}
+
+}  // namespace gesher
+'''),),
+ 'compat/posix/src/internal.h':((br'''bool MappedFileWritable(const void* address);
+
+// Symbolic links on disk''',br'''bool MappedFileWritable(const void* address);
+
+// Whether the file view mmap made at `address` is MAP_PRIVATE (1) or
+// MAP_SHARED (0); -1 when no view of mmap's is there (mman.cc). A private
+// view that is not writable is mapped read-only, so its protection alone does
+// not tell; /proc/<pid>/maps shows it as "p", as Linux does.
+int MappedViewPrivate(const void* address);
+
+// Symbolic links on disk'''),),
+}
+def preceding_private_maps_source(path,current):
+ assert hashlib.sha256(current).hexdigest()==PRIVATE_MAPS_SHA256[path],'private-maps reviewed endpoint changed: '+path
+ for before,after in PRIVATE_MAPS_REPLACEMENTS[path]:
+  assert current.count(after)==1,'private-maps exact addition changed: '+path
+  current=current.replace(after,before,1)
+ baseline=subprocess.check_output(['git','-C',str(ROOT),'show',PRIVATE_MAPS_BASE+':'+path])
+ assert current==baseline,'private-maps reverse endpoint changed: '+path
+ return current
+
+def private_maps_negative_controls():
+ from unittest.mock import patch
+ controls=0
+ for path,replacements in PRIVATE_MAPS_REPLACEMENTS.items():
+  current=_source_before_newer_than_private_maps(ROOT/path)
+  baseline=preceding_private_maps_source(path,current)
+  assert baseline!=current,'empty private-maps transition: '+path
+  addition=replacements[0][1]
+  cases=[('missing addition',baseline,'private-maps exact addition changed: '+path),
+         ('duplicated addition',current+addition,'private-maps exact addition changed: '+path),
+         ('extra source bytes',current+b'\n// undeclared source bytes\n','private-maps reverse endpoint changed: '+path)]
+  for label,altered,expected in cases:
+   assert altered!=current,(path,label)
+   try:preceding_private_maps_source(path,altered)
+   except AssertionError as error:assert str(error)=='private-maps reviewed endpoint changed: '+path,(path,label,error)
+   else:raise AssertionError('private-maps policy accepted '+label+': '+path)
+   # Refreshing the endpoint digest alone authorizes no other byte.
+   with patch.dict(PRIVATE_MAPS_SHA256,{path:hashlib.sha256(altered).hexdigest()}):
+    try:preceding_private_maps_source(path,altered)
+    except AssertionError as error:assert str(error)==expected,(path,label,error)
+    else:raise AssertionError('private-maps policy accepted repinned '+label+': '+path)
+   controls+=2
+ print('PRIVATE_MAPS_SOURCE_POLICY_PASS exact_additions='+str(len(PRIVATE_MAPS_REPLACEMENTS))+' unchanged_ofd_digest=1 negative_controls='+str(controls))
+
 def preceding_ofd_sources():
  netlink=preceding_netlink_sources()
  stdio_main=preceding_stdio_feature_sources()
@@ -1190,7 +1308,8 @@ def preceding_ofd_sources():
   if path=='compat/posix/src/system_properties.cc':actual=preceding_logging_property_source()
   if path=='compat/bionic/shim.cc':actual=preceding_memmem_source(actual)
   if path==MEMRCHR_SOURCE:actual=preceding_memrchr_source(qualification)
-  if path==MAPPED_PATH_SOURCE:actual=preceding_mapped_path_source(actual,qualification)
+  if path==MAPPED_PATH_SOURCE:
+   actual=preceding_mapped_path_source(actual,qualification)
   assert hashlib.sha256(actual).hexdigest()==digest,path
  with tempfile.TemporaryDirectory(prefix='gesher-ofd-qualification-') as temporary:
   work=Path(temporary)
@@ -1565,7 +1684,10 @@ def transition_negative_controls():
   # #421's build.prop filter admits its exact reviewed delta only.
   ('compat/posix/src/system_properties.cc',b'if (!ServedBuildProperty(key, value)) continue;',b'if (!ServedBuildProperty(key, value)) {}'),
   (GLES_PROPERTY_PATCH,b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/apk-zip-dlopen-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/gettid-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/mprotect-alignment-source.patch',b'@@',b'@x'),
+  ('tools/net-tcp-priority/qualified/procfs-perf-source.patch',b'@@',b'@x'),
   ('tools/net-tcp-priority/qualified/arm64-abi-source.patch',b'@@',b'@x'),
   (NETLINK_PATCH,b'@@',b'@x'),
   ('compat/posix/src/socket.cc',b'if (protocol != NETLINK_ROUTE)',b'if (protocol == NETLINK_ROUTE)'),
@@ -1755,6 +1877,7 @@ if __name__=='__main__':
  import sys
  check()
  mapped_path_negative_controls()
+ private_maps_negative_controls()
  if '--selftest' in sys.argv:
   storage_policy_negative_controls()
   transition_negative_controls()

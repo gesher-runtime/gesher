@@ -53,6 +53,7 @@ add_library(gesher_ndk_graphics OBJECT
   ${CMAKE_CURRENT_LIST_DIR}/libandroid_window.cc
   ${CMAKE_CURRENT_LIST_DIR}/egl_gles.cc
   ${CMAKE_CURRENT_LIST_DIR}/egl_child_surface.cc
+  ${CMAKE_CURRENT_LIST_DIR}/window_surface_helper.cc
   ${CMAKE_CURRENT_LIST_DIR}/display_refresh.cc
   # ADR 0089: AHardwareBuffer, ASurfaceControl, their EGL half, the GPU thread.
   ${CMAKE_CURRENT_LIST_DIR}/gpu_interop.cc
@@ -63,6 +64,7 @@ add_library(gesher_ndk_graphics OBJECT
   # The GPU kept from sleeping between frames read back (child surfaces, composition).
   ${CMAKE_CURRENT_LIST_DIR}/gpu_keepalive.cc
   ${CMAKE_CURRENT_LIST_DIR}/vulkan_core.cc
+  ${CMAKE_CURRENT_LIST_DIR}/vulkan_wsi.cc
   ${_gl_gen}/gl_thunks.inc ${_gl_gen}/vk_core_thunks.inc)
 target_include_directories(gesher_ndk_graphics PRIVATE ${CMAKE_CURRENT_LIST_DIR} ${_gl_gen}
   ${_gl_include} ${_vk_include} ${CMAKE_SOURCE_DIR}/compat/hwui/window)
@@ -123,7 +125,7 @@ target_compile_options(egl_fence_test PRIVATE -Wall -Wextra -Werror)
 add_executable(egl_context_destroy_test ${CMAKE_SOURCE_DIR}/tests/native/egl_context_destroy_test.cc)
 target_include_directories(egl_context_destroy_test PRIVATE ${_gl_include})
 target_link_libraries(egl_context_destroy_test PRIVATE gesher_ndk_graphics gesher_bionic gesher_elf
-  gesher_window_surface graphics_native_headers user32 gdi32)
+  gesher_window_surface graphics_native_headers user32 gdi32 dxgi)
 target_compile_options(egl_context_destroy_test PRIVATE -Wall -Wextra -Werror)
 
 # A GL test library's gesher_selftest() with the same EGL/GLES

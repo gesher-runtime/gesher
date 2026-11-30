@@ -137,6 +137,13 @@ Check 'arm64: an arm64-v8a libc/pthread .so runs its checks through the shim' {
 } @('libc_test: all passed', 'sleep contracts: complete', 'arm64_elf_test all passed',
     'Bionic realtime range contracts: all passed', 'Bionic tgkill contracts: all passed')
 
+# Blocking record locks (N36) from translated arm64 guest code: the in-process
+# part of tests/native/record_lock_wait_contract.inc (wakeups, OFD and process
+# ownership, arrival order, EINTR and SA_RESTART through the shim).
+Check 'arm64: blocking record locks (F_SETLKW, F_OFD_SETLKW) from an arm64-v8a .so' {
+  A64Run "$a64/arm64_elf_test.exe" @((NoDrive "$a64/record_lock_wait_test_arm64.so"))
+} @('record_lock_wait: all passed', 'arm64_elf_test all passed')
+
 # bionic's libstdc++.so from a translated guest (tests/native/libstdcxx_test.cc):
 # dlopen/dlsym of every export, operator new/delete crossing malloc/free, and
 # the static-local guard protocol with threads racing on one guard.
@@ -274,6 +281,8 @@ Check 'arm64: guest fork, vfork and raw clone make real children; wait4 reports 
   A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-exec", 'arm64-fork-exec', (NoDrive "$a64/arm64-fork-exec")) 300
 } @('arm64_fork_exec all passed', 'NETLINK_ROUTE replies and file status are shared across guest fork',
       'fork + execve: the program''s death by SIGTERM is the child''s',
+    'fork + raw execve system call: the program runs with the pipe as its output',
+    'fork + raw execve of a missing program: -ENOENT',
     'fork + posix_spawn in the child: it starts the program and waits for it')
 # Forks while other threads hold each system call path's locks (and threads
 # start and leave, holding ntdll's loader lock), signals sent at once, a fork

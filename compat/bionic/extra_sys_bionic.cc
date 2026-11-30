@@ -1,7 +1,7 @@
 // gesher bionic shim: system-level functions beyond the core files
 // (docs/native-libs.md, ADR 0057): POSIX semaphores, scheduling parameters,
 // pthread spinlocks/barriers and the timed and attribute forms the core lacks,
-// resource usage, utime/utimes, clock_nanosleep, sysinfo, prctl, getrandom,
+// resource usage (with reaped children's), utime/utimes, clock_nanosleep, sysinfo, prctl, getrandom,
 // memfd_create, madvise, dup3, flock and lockf, statfs, the xattr
 // family, the mount table and mount. Registered (from
 // RegisterExtra) before the core files, so their definitions win.
@@ -16,6 +16,7 @@
 #include <gesher/xattr.h>
 #include <gesher/futex_interrupt.h>
 #include <gesher/record_locks.h>
+#include <gesher/resource_limits.h>
 
 #include <windows.h>
 // bcrypt.h needs windows.h first.
@@ -51,17 +52,29 @@ namespace gesher::bionic {
 // fcntl F_SETLKW/F_OFD_SETLKW (shim_internal.h): the wait in gesher-base
 // watches this thread's signal-interrupt flag; signals run here, and the
 // call restarts or fails with EINTR as Linux's -ERESTARTSYS does.
+// Runs the signals that interrupted a wait; nonzero keeps the wait (and its
+// place among the waiters) when no handler without SA_RESTART ran.
+static int RestartRecordLockWait(void*) {
+  DetachSignalInterrupt();
+  const int ran = DeliverAfterInterrupt();
+  AttachSignalInterrupt();
+  return ran != kHandlersWithoutRestart;
+}
+
 int BlockingRecordLock(int fd, int command, void* lock) {
-  for (;;) {
-    ::gesher_futex_interrupt* cell = AttachSignalInterrupt();
-    const int result = gesher_fcntl_lock_wait(fd, command, lock, cell != nullptr ? &cell->requested : nullptr);
-    const int error = errno;
-    if (cell == nullptr) return errno = error, result;
-    DetachSignalInterrupt();
-    const int ran = DeliverAfterInterrupt();
-    if (result != -1 || error != EINTR) return errno = error, result;
-    if (ran == kHandlersWithoutRestart) return errno = EINTR, -1;
-  }
+  ::gesher_futex_interrupt* cell = AttachSignalInterrupt();
+  const int result = gesher_fcntl_lock_wait(fd, command, lock, cell != nullptr ? &cell->requested : nullptr,
+                                            cell != nullptr ? RestartRecordLockWait : nullptr, nullptr);
+  const int error = errno;
+  if (cell == nullptr) return errno = error, result;
+  // A request that arrived as the lock was taken (or before the first try,
+  // which takes a free lock without looking at it) has no wait left to end:
+  // clear it so the next interruptible wait does not fail spuriously. The
+  // signal itself stays queued and runs just below.
+  InterlockedExchange(&cell->requested, 0);
+  DetachSignalInterrupt();
+  DeliverAfterInterrupt();
+  return errno = error, result;
 }
 
 namespace {
@@ -354,7 +367,12 @@ int BIONIC_SYSV Getrusage(int who, LinuxRusage* ru) {
     if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return errno = kEINVAL, -1;
   } else if (who == 0) {  // RUSAGE_SELF
     if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return errno = kEINVAL, -1;
-  } else if (who == -1) {  // RUSAGE_CHILDREN: none tracked
+  } else if (who == -1) {  // RUSAGE_CHILDREN: the children this process reaped
+    const gesher::ChildUsage children = gesher::ReapedChildUsage();
+    ru->ru_utime = Tv(static_cast<int64_t>(children.user_100ns));
+    ru->ru_stime = Tv(static_cast<int64_t>(children.kernel_100ns));
+    ru->ru_maxrss = static_cast<int64_t>(children.maxrss_kib);
+    ru->ru_minflt = static_cast<int64_t>(children.minflt);
     return 0;
   } else {
     return errno = kEINVAL, -1;
@@ -377,7 +395,9 @@ int64_t BIONIC_SYSV Times(LinuxTms* t) {
     GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
     t->tms_utime = FileTime100ns(u) / 100000;  // clock ticks of 10 ms (_SC_CLK_TCK 100)
     t->tms_stime = FileTime100ns(k) / 100000;
-    t->tms_cutime = t->tms_cstime = 0;
+    const gesher::ChildUsage children = gesher::ReapedChildUsage();
+    t->tms_cutime = static_cast<int64_t>(children.user_100ns / 100000);
+    t->tms_cstime = static_cast<int64_t>(children.kernel_100ns / 100000);
   }
   return static_cast<int64_t>(GetTickCount64() / 10);
 }

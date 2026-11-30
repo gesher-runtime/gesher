@@ -10,6 +10,8 @@
 #include <gesher/perf_trace.h>
 #include <system/window.h>
 
+// The display timing (compat/bionic/display_timing.cc); absent (null) in host fixtures.
+extern "C" __attribute__((weak)) int64_t gesher_refresh_period_for_window(void* window);
 namespace gesher::media {
 
 // Keep at most one returned pixel allocation, never a published frame. A
@@ -164,7 +166,9 @@ int QueueSurface::WritableSlotError() const {
   // the first frame. This in-process queue returns WOULD_BLOCK while those
   // slots are occupied. The negotiated dequeue limit applies after publication.
   const size_t used = WritableBuffersInUse();
-  if (frames_ == 0) return used >= kMaxWritableBuffers ? -EAGAIN : 0;
+  // As BufferQueue's mBufferHasBeenQueued: a frame number used by a forwarded
+  // frame the consumer refused does not count as a queued buffer.
+  if (queued_frames_ == 0) return used >= kMaxWritableBuffers ? -EAGAIN : 0;
   return used >= max_dequeued_buffers_ ? -ENOSYS : 0;
 }
 
@@ -219,6 +223,7 @@ int QueueSurface::PostFrame(int width, int height, int stride, const uint32_t* p
     if (abandoned_) return -ENODEV;
     if (SingleBufferOccupied()) return -EAGAIN;
     f->number = ++frames_;
+    ++queued_frames_;
     std::shared_ptr<const SurfaceFrame> previous = latest_;
     latest_ = std::move(f);
     publication = {listener_, forwarding_listener_, forwarding_listener_ ? latest_ : nullptr,
@@ -226,9 +231,8 @@ int QueueSurface::PostFrame(int width, int height, int stride, const uint32_t* p
     if (forwarding_listener_) {
       publication.withdraw = [this, frame = latest_, previous] {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (latest_ != frame || frames_ != frame->number) return;
-        latest_ = previous;
-        --frames_;
+        --queued_frames_;
+        if (latest_ == frame) latest_ = previous;
       };
     }
   }
@@ -356,18 +360,20 @@ QueueSurface::Publication QueueSurface::PublishLocked(std::optional<int64_t> tim
       : timestamp_ns_ == NATIVE_WINDOW_TIMESTAMP_AUTO
           ? systemTime(SYSTEM_TIME_MONOTONIC) : timestamp_ns_;
   f->number = ++frames_;
+  ++queued_frames_;
   std::shared_ptr<const SurfaceFrame> previous = latest_;
   latest_ = std::move(f);
   copy_site.Add(gesher::perf::Now() - start);
   if (!forwarding_listener_) return {listener_, nullptr, nullptr, nullptr};
   // A forwarded frame the remote consumer refuses (its single buffer is still
-  // occupied, or it is gone) was not published and is not counted here.
+  // occupied, or it is gone) was not published and stops being the latest
+  // frame. Its number stays used: frame numbers increase strictly, so two
+  // producers racing after a refusal cannot hand a consumer N+1 before N.
   std::shared_ptr<const SurfaceFrame> frame = latest_;
   return {listener_, forwarding_listener_, frame, [this, frame, previous] {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (latest_ != frame || frames_ != frame->number) return;
-            latest_ = previous;
-            --frames_;
+            --queued_frames_;
+            if (latest_ == frame) latest_ = previous;
           }};
 }
 
@@ -465,6 +471,9 @@ int QueueSurface::query(int what, int* value) const {
       *value = abandoned_ ? 0 : 1;
       return 0;
     case NATIVE_WINDOW_MAX_BUFFER_COUNT:
+      // The buffers the queue backs: two producer slots plus the latest frame.
+      // NATIVE_WINDOW_SET_BUFFER_COUNT accepts larger counts (up to Android's
+      // 64 slots) and clamps them to this, so a producer never gets more.
       *value = single_buffer_mode_ ? 1 : kMaxWritableBuffers + 1;
       return 0;
     default:
@@ -554,7 +563,7 @@ int QueueSurface::perform(int operation, va_list args) {
       return 0;
     }
     case NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION:
-      *va_arg(args, int64_t*) = 16666667;
+      *va_arg(args, int64_t*) = [] { int64_t p = gesher_refresh_period_for_window != nullptr ? gesher_refresh_period_for_window(nullptr) : 0; return p > 0 ? p : int64_t{16666667}; }();
       return 0;
     case NATIVE_WINDOW_GET_NEXT_FRAME_ID: {
       std::lock_guard<std::mutex> lock(mutex_);
