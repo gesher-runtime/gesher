@@ -11,7 +11,9 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 // The auxiliary vector an arm64 guest sees (compat/posix/src/procfs.cc).
@@ -28,10 +30,16 @@ const gesher_arm64_api* g_api = nullptr;
 void* (*g_bind)(void*) = nullptr;
 std::once_flag g_once;
 bool g_ok = false;
+// The vDSO page (InstallVdso), which guest_libc.cc's getauxval(AT_SYSINFO_EHDR)
+// asks for by the reserved name below.
+std::atomic<const void*> g_vdso{nullptr};
 
 // Host callback: the host (bionic shim) definition of a libc symbol, which the
 // translator wraps or calls (guest_libc.cc); else any loaded object's.
 void* HostResolve(const char* name) {
+  if (std::strcmp(name, "__gesher_arm64_vdso") == 0) {
+    return const_cast<void*>(g_vdso.load(std::memory_order_acquire));
+  }
   if (void* a = gesher::elf::ResolveBionic(name)) return a;
   return gesher::elf::LookupGlobal(name);
 }
@@ -67,6 +75,7 @@ void InstallVdso() {
     }
   }
   if (vdso == nullptr) std::fprintf(stderr, "gesher arm64: no memory for the vDSO\n");
+  g_vdso.store(vdso, std::memory_order_release);
   gesher_auxv_set_arm64_guest(kGuestHwcap, 0, vdso);
 }
 

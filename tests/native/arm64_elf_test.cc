@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
         host_platform != nullptr && std::strcmp(host_platform, "x86_64") == 0);
   Check("x86_64 getauxval(AT_HWCAP) is not the arm64 one",
         host_getauxval != nullptr && host_getauxval(16) != arm64::kGuestHwcap);
+  Check("x86_64 getauxval(AT_SYSINFO_EHDR) is not the arm64 vDSO",
+        host_getauxval != nullptr && host_getauxval(33) == 0);
 #endif
 
   elf::LoadOptions options;

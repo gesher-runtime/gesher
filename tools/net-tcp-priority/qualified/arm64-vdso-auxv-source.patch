@@ -1,15 +1,5 @@
-diff --git a/compat/bionic/posix_bionic.cc b/compat/bionic/posix_bionic.cc
-index 9396ff7ef..e80d42ef7 100644
---- a/compat/bionic/posix_bionic.cc
-+++ b/compat/bionic/posix_bionic.cc
-@@ -54,0 +55 @@ extern "C" const char* gesher_auxv_execfn(void);
-+extern "C" const void* gesher_auxv_sysinfo_ehdr(void);
-@@ -709,0 +711,3 @@ uint64_t BIONIC_SYSV Getauxval(uint64_t type) {
-+    case 33:                                                             // AT_SYSINFO_EHDR
-+      if (const void* vdso = gesher_auxv_sysinfo_ehdr()) return reinterpret_cast<uint64_t>(vdso);
-+      return errno = kENOENT, 0;
 diff --git a/compat/posix/src/procfs.cc b/compat/posix/src/procfs.cc
-index 87373fba5..f3bf5bfb1 100644
+index c3f4c9c4f..57a8e932d 100644
 --- a/compat/posix/src/procfs.cc
 +++ b/compat/posix/src/procfs.cc
 @@ -49,0 +50 @@
@@ -72,8 +62,8 @@ index 87373fba5..f3bf5bfb1 100644
 +  }
 +  content.append(reinterpret_cast<const char*>(pairs), sizeof(pairs));
 +  return content;
-@@ -662,0 +704 @@ std::vector<Vma> Vmas(bool inodes) {
+@@ -674,0 +716 @@ std::vector<Vma> Vmas(bool inodes) {
 +  const char* vdso = static_cast<const char*>(gesher_auxv_sysinfo_ehdr());
-@@ -689,0 +732,2 @@ std::vector<Vma> Vmas(bool inodes) {
+@@ -701,0 +744,2 @@ std::vector<Vma> Vmas(bool inodes) {
 +    } else if (base == vdso) {
 +      name = "[vdso]";

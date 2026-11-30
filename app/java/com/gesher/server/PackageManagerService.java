@@ -672,6 +672,9 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (userId == 0 && PackageInstallerService.CONFIRM_ACTIVITY.equals(className)) {
             return mInstallerService.confirmationInfo();
         }
+        if (userId == 0 && mInstallerService != null && PackageInstallerService.INSTALL_START.equals(className)) {
+            return mInstallerService.installStartInfo();
+        }
         ApkPackage p = get(className.getPackageName());
         if (p == null && userId == 0 && ExactAlarmAccessRequests.PACKAGE.equals(className.getPackageName())) {
             ActivityInfo nativeActivity = exactAlarmAccessRequests().activityInfo(className, flags);
@@ -745,6 +748,14 @@ public final class PackageManagerService extends IPackageManager.Default {
         for (ApkPackage p : intentPackages(intent, ApkPackage.ComponentKind.ACTIVITY)) {
             if (isRemovalPending(p.packageName)) continue;
             result.addAll(p.queryIntentActivities(intent, resolvedType, flags));
+        }
+        // Android's package installer for ACTION_INSTALL_PACKAGE / ACTION_VIEW of an APK
+        // content URI (PackageInstallerService.startInstallIntent). As AOSP's InstallStart
+        // (priority 1, third-party filter priorities clamped to 0) it comes first; an
+        // installed app's own APK handler is still listed after it.
+        if (userId == 0 && mInstallerService != null) {
+            ResolveInfo installer = mInstallerService.resolveInstallStart(intent, resolvedType);
+            if (installer != null) result.add(0, installer);
         }
         // The Windows default browser (BrowserPackageSupport), after the installed apps'
         // activities: an app's own http(s) filter still resolves first.
@@ -865,7 +876,7 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (android.provider.DocumentsContract.PROVIDER_INTERFACE.equals(intent.getAction())
                 && (intent.getPackage() == null || "android".equals(intent.getPackage()))
                 && intent.getComponent() == null) {
-            ProviderInfo docProvider = hostedProvider(DocumentsStorageProvider.AUTHORITY);
+            ProviderInfo docProvider = hostedProvider(DocumentsStorageProvider.AUTHORITY, flags);
             if (docProvider != null) {
                 ResolveInfo info = new ResolveInfo();
                 info.providerInfo = docProvider;
@@ -892,14 +903,8 @@ public final class PackageManagerService extends IPackageManager.Default {
     @Override
     public ProviderInfo resolveContentProvider(String name, long flags, int userId) {
         if (userId != 0) return null;
-        ProviderInfo hosted = hostedProvider(name);
-        if (hosted != null) {
-            if (ContactsProviderSupport.isSystemAuthority(name)
-                    && !ContactsProviderSupport.matchesProviderFlags(flags)) {
-                return null;
-            }
-            return hosted;
-        }
+        ProviderInfo hosted = hostedProvider(name, flags);
+        if (hosted != null) return hosted;
         if (mHostedProviders == null && ContactsProviderSupport.isSystemAuthority(name)
                 && ContentProviders.declaredProvider(this, name) == null) {
             ProviderInfo builtIn = ContactsProviderSupport.providerForAuthority(name, flags);
@@ -912,7 +917,7 @@ public final class PackageManagerService extends IPackageManager.Default {
 
     void setHostedProviders(ContentProviders providers) { mHostedProviders = providers; }
 
-    private ProviderInfo hostedProvider(String authority) {
+    private ProviderInfo hostedProvider(String authority, long flags) {
         ContentProviders providers = mHostedProviders;
         ContentProviders.RegisteredProvider registration = providers == null ? null
                 : providers.registeredProvider(authority);
@@ -920,6 +925,12 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (ContentProviders.declaredProvider(this, authority) != null) {
             throw new SecurityException("Conflicting hosted provider authority");
         }
+        // With no explicit Direct Boot flags, both classes are available to the unlocked user.
+        long bootFlags = flags & (PackageManager.MATCH_DIRECT_BOOT_AWARE
+                | PackageManager.MATCH_DIRECT_BOOT_UNAWARE);
+        long awareness = registration.info.directBootAware ? PackageManager.MATCH_DIRECT_BOOT_AWARE
+                : PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
+        if (bootFlags != 0 && (bootFlags & awareness) == 0) return null;
         return new ProviderInfo(registration.info);
     }
 
