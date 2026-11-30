@@ -104,6 +104,15 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   the stand-in, `patches/art/0802` and `0803`). `GESHER_ART_SHIM=0` turns it
   off.
 
+- **The ART symbol layer for ART-hooking frameworks**
+  ([0098](decisions/0098-art-symbol-layer.md)). Every app process that loads
+  x86-64 code gets the x86-64 stand-in `libart.so` (which also serves the
+  packers above): LSPatch's and LSPosed's LSPlant, Pine or SandHook find it in
+  `/proc/self/maps`, call the ART functions it exports (each does what ART's
+  does, on Gesher's ART) and hook its hookable ones inline; once loaded code
+  patches it, ART calls those through it (`patches/art/0805`), so the hooks
+  run as on a device. `/proc/self/maps` shows private file mappings as `p`.
+
 - **The ELF loader as `/system/bin/linker64`**
   ([0096](decisions/0096-elf-loader-as-system-linker64.md)). The loader is
   the process's dynamic linker, so it has Android's name for one:
@@ -499,8 +508,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   - `choreographer.cc`: `AChoreographer_getInstance` (per thread, on its
     Looper), `postFrameCallback`/`64`/`Delayed`/`Delayed64`,
     `postVsyncCallback` and `AChoreographerFrameCallbackData_*`, the refresh
-    rate callbacks; a 60 Hz vsync clock, callbacks run from the thread's
-    Looper when it is polled.
+    rate callbacks; the vsync of the monitor showing the app's window
+    (`display_timing.cc`: the DXGI output's vertical blank at the rate
+    Windows reports), callbacks run from the thread's Looper when it is polled.
 
 - **Unresolved data imports** no longer fail a load: the loader binds each to
   its own slot in a reserved, inaccessible region and prints "data '...' is
@@ -525,6 +535,65 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   `ApplicationInfo.nativeLibraryDir` before launching
   (`app/java/com/gesher/app/NativeLibs.java`), which the app's class loader
   searches for `System.loadLibrary`.
+
+- **Libraries stored in an APK** (`compat/bionic/zip_library.cc`, issue
+  #695). bionic's linker opens a path with `!/` as a zip file and an entry
+  in it (`linker.cpp` `open_library_in_zipfile`): LSPatch's patched APKs call
+  `System.load("<data>/app/<pkg>-1/base.apk!/assets/lspatch/so/x86_64/liblspatch.so")`,
+  and an app that keeps `extractNativeLibs="false"` has such paths in its
+  library search path on a device. gesher-base's `dlopen` (what
+  `System.load` reaches) hands such a path to the JNI bridge, and the bionic
+  shim's `dlopen`/`android_dlopen_ext` (an app library's own) handle it the
+  same way, with bionic's rules:
+  - the path is normalized as bionic's `normalize_path` does (`//`, `/./`,
+    `<dir>/..`; it must be absolute: `/...`, or on Windows `D:/...`); the
+    zip is the part before the first `!/`, the entry what follows it;
+  - a normalized path of 512 bytes or more, a zip that is missing or not a
+    zip, a missing entry, a compressed (not `STORED`) entry, or one whose
+    data does not start at a multiple of 4096 in the file (`zipalign -p`
+    aligns them) is not loaded: then the path is opened as a file, and when
+    there is none the error is bionic's `dlopen failed: library "<path>"
+    not found`, with the path as given;
+  - the library is mapped from the zip itself (`gesher::elf::LoadFileRange`),
+    through the descriptor its entry was read from, as bionic does: each
+    segment is a private view of the APK at the entry's offset plus the
+    segment's (copied only where a segment cannot be a view, as for any
+    file), within the entry's bytes;
+  - it is named, and `dladdr`/`dl_iterate_phdr` report it, as the zip's
+    realpath (of its open descriptor) + `!/` + the entry; a second load of
+    that path returns the same handle. That path string is what identifies
+    it: bionic matches the file's device, inode and offset instead, so two
+    names of one APK (hard links) would load two copies here. An APK path
+    never returns a library of the same base name
+    loaded from a directory. The other way round, `gesher::elf::Load` (the
+    JNI bridge's, `System.load` of a file) never returns the APK's library
+    for its base name or soname; the bionic shim's `dlopen` of a path still
+    returns any loaded library whose soname or base name matches first, as it
+    does for every path (this loader's one-object-per-name rule). Without a
+    `DT_SONAME` no bare name finds it (bionic gives API 23+ apps' libraries
+    none);
+  - its `DT_NEEDED` libraries are looked up in the app's library
+    directories (its extracted `lib/<abi>`, as bionic's namespace search
+    path has it), never in the zip, whose "directory" is never noted as a
+    library directory: a `zip!/dir` on a search path is not searched (an app
+    whose `lib/<abi>` were not extracted would need it; Gesher extracts them);
+  - `RTLD_NOLOAD` (gesher-base's and the shim's `dlopen`) returns the library
+    only when it is loaded, else fails with bionic's `library "<path>" wasn't
+    loaded and RTLD_NOLOAD prevented it` (`not found` when the path names no
+    usable entry); for other ELF paths `RTLD_NOLOAD` is still not honoured.
+    `android_dlopen_ext` with `ANDROID_DLEXT_FORCE_LOAD` of one already
+    loaded fails with `android_dlopen_ext: extended flags 0x40 are not
+    supported`, as for any path (this loader cannot load a second copy),
+    and with `RTLD_NOLOAD` too it fails with the `RTLD_NOLOAD` text, as
+    bionic, which then does not look for a loaded library;
+  - the stand-in libart.so of ART-hooking packers (`LoadArtShimFor`, ADR
+    0086) is not provided for a library stored in an APK: it is chosen by
+    reading the library's file, which such a path does not name.
+  Gesher still extracts `lib/<abi>/*.so` at install, so `System.loadLibrary`
+  keeps finding them there. `tests/native/apk_zip_dlopen_test.cc` checks
+  these rules on APKs it writes around `apk_zip_lib.so`, and `gesher.ApkZipTest`
+  (`tests/native/java`) `System.load`s such a path through ART and the JNI
+  bridge.
 
 ## Steps and status
 
@@ -784,8 +853,9 @@ see "After that" for what is left._
   GAINED_FOCUS, and on the main thread onContentRectChanged (0, 0, 400, 800)
   and onNativeWindowRedrawNeeded; EGL 1.5 on ANGLE, a 400x800 window surface,
   glReadPixels 40,000 green / 280,000 blue / 0 other, `eglSwapBuffers`; the
-  refresh rate callback (16,666,667 ns), a vsync callback with one frame
-  timeline, 30 `postFrameCallback64` frames with increasing times; the window
+  refresh rate callback (the period of the monitor Windows reports), a vsync
+  callback with three consistent frame timelines, 30 `postFrameCallback64`
+  frames with increasing times no closer than a refresh period; the window
   read back with `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` (40,000
   green, 280,000 blue, the triangle centred); a posted WM_LBUTTONDOWN/UP at
   (100, 150) reaches the library as AMotionEvent DOWN/UP at (100, 150)
@@ -882,7 +952,7 @@ see "After that" for what is left._
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions
   fail cleanly), OBB mounting (unsupported; scanning works),
-  AChoreographer's vsync (a 60 Hz clock, not the display's). Not provided at
+  (AChoreographer follows the real display: see `choreographer.cc` above). Not provided at
   all (they bind to the aborting stubs):
   `ASurfaceTexture_*`, `AHardwareBuffer_toHardwareBuffer`, `ASurfaceTransaction_fromJava`,
   `ASurfaceTransaction_setLuts`, `AThermal_*`,

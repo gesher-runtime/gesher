@@ -1673,6 +1673,14 @@ bool MappedFileWritable(const void* address) {
   return it != s.regions.end() && it->second.kind == Kind::kView && it->second.file_writable;
 }
 
+int MappedViewPrivate(const void* address) {
+  State& s = state();
+  std::lock_guard<std::mutex> guard(s.lock);
+  auto it = FindRegion(s, reinterpret_cast<uintptr_t>(address));
+  if (it == s.regions.end() || it->second.kind != Kind::kView) return -1;
+  return it->second.shared ? 0 : 1;
+}
+
 }  // namespace gesher
 
 namespace {
@@ -1805,8 +1813,12 @@ int munmap(void* addr, size_t length) {
 
 int mprotect(void* addr, size_t length, int prot) {
   TRACE("mprotect(%p, 0x%zx, %d)\n", addr, length, prot);
-  if (length == 0) return 0;
   State& s = state();
+  // Linux (do_mprotect_pkey) rejects an unaligned start before it accepts a
+  // zero length. Appdome's loader passes MAP_FAILED from a failed mmap and
+  // takes 0 for success, then flushes the cache from there (#683).
+  if (reinterpret_cast<uintptr_t>(addr) % s.page_size != 0) return errno = EINVAL, -1;
+  if (length == 0) return 0;
   std::lock_guard<std::mutex> registry_guard(s.lock);
   if ((prot & PROT_WRITE) != 0) {
     // A shared view mapped after its memfd's write seal stays read-only.

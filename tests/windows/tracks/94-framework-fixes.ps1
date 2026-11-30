@@ -480,6 +480,13 @@ Check 'services: special app access switches write, persist and notify real AppO
   $global:LASTEXITCODE = $specialAccessCode
   $specialAccessOut
 } @('SpecialAccessTest all passed:')
+
+$batteryAccessOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'BatteryOptimizationAccessTest') 90
+$batteryAccessCode = $LASTEXITCODE
+Check 'services: the battery optimization switch is what apps read, exempts exact alarms and survives restarts' {
+  $global:LASTEXITCODE = $batteryAccessCode
+  $batteryAccessOut
+} @('BatteryOptimizationAccessTest all passed:')
 $alertWindowUid = [Environment]::GetEnvironmentVariable('GESHER_UID', 'Process')
 $alertWindowBinderUid = [Environment]::GetEnvironmentVariable('GESHER_BINDER_UID', 'Process')
 try {
@@ -886,6 +893,14 @@ Check 'services: MANAGE_EXTERNAL_STORAGE, policy persistence and StorageService.
   $global:LASTEXITCODE = $externalStorageCode
   $externalStorageOut
 } @('ExternalStorageAccessTest passed')
+
+$pcStorageOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' +
+  'PcStorageAccessTest') 60
+$pcStorageCode = $LASTEXITCODE
+Check 'services: PC storage settings, volumes and access policy' {
+  $global:LASTEXITCODE = $pcStorageCode
+  $pcStorageOut
+} @('PcStorageAccessTest all passed:')
 
 $storagePublicationOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' +
   'ExternalStoragePolicyContractTest') 90
