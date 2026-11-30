@@ -209,7 +209,6 @@ bool TouchpadPinch::OnPointerHitTest(WPARAM wparam) {
 }
 
 void TouchpadPinch::OnTouchpadContact() {
-  contact_ = true;
   idle_timer_ticks_ = 0;
   StartTimer();
 }
@@ -217,18 +216,21 @@ void TouchpadPinch::OnTouchpadContact() {
 void TouchpadPinch::OnViewportStatus(Status current) {
   if (current == Status::kRunning || current == Status::kInertia) {
     if (!running_) {
-      // Only a touchpad contact starts a gesture: recentering the viewport
-      // (ZoomToRect) runs a manipulation too, and its move is no scroll.
-      if (!contact_) return;
       running_ = true;
+      BeginGesture();
+    } else if (current == Status::kRunning && last_status_ == Status::kInertia) {
+      // New fingers during inertia: a new gesture from where the content is.
+      EndPinch(/*stop_gesture=*/true);
       BeginGesture();
     }
     // The fingers lifted: a pinch ends, a pan's inertia keeps scrolling.
     if (current == Status::kInertia) EndPinch(/*stop_gesture=*/false);
+    last_status_ = current;
     idle_timer_ticks_ = 0;
     StartTimer();
     return;
   }
+  last_status_ = current;
   const bool was_running = running_;
   if (was_running) {
     running_ = false;
@@ -236,8 +238,10 @@ void TouchpadPinch::OnViewportStatus(Status current) {
   }
   StopTimer();
   if (current == Status::kReady) {
-    contact_ = false;
-    // Recenter after a gesture (not after a recentering's own READY).
+    if (pending_resize_) ApplyViewportSize();
+    // Recenter after a manipulation. Recentering runs a manipulation of its
+    // own, which starts and ends at the centered transform: no scroll, and its
+    // READY finds the viewport centered already.
     if (was_running) ResetViewportTransform();
   }
 }
@@ -253,11 +257,10 @@ void TouchpadPinch::OnTimer() {
     idle_timer_ticks_ = 0;
     return;
   }
-  // A contact that never starts a manipulation (a tap): stop the timer once
-  // the grace window expires so the window thread does not wake at 60 Hz.
+  // Resting fingers or a tap: stop the timer once the grace window expires so
+  // the window thread does not wake at 60 Hz. A later RUNNING restarts it.
   if (++idle_timer_ticks_ >= kMaxIdleTimerTicks) {
     StopTimer();
-    if (!running_) contact_ = false;
   }
 }
 
@@ -265,37 +268,47 @@ void TouchpadPinch::OnResize(int width, int height) {
   if (viewport_ == nullptr || width < 1 || height < 1) return;
   width_ = width;
   height_ = height;
-  RECT rc = {0, 0, width, height};
+  // Not under a running manipulation: its READY applies the size.
+  if (running_) {
+    pending_resize_ = true;
+    return;
+  }
+  ApplyViewportSize();
+  ResetViewportTransform();
+}
+
+void TouchpadPinch::ApplyViewportSize() {
+  pending_resize_ = false;
+  if (viewport_ == nullptr || width_ < 1 || height_ < 1) return;
+  RECT rc = {0, 0, width_, height_};
   viewport_->SetViewportRect(&rc);
-  SetContentRect(width, height);
-  if (!running_) ResetViewportTransform();
+  SetContentRect(width_, height_);
 }
 
 void TouchpadPinch::Cancel(bool emit_end) {
   running_ = false;
-  contact_ = false;
+  last_status_ = Status::kReady;
   StopTimer();
   if (gesture_.End() && emit_end) Emit(Phase::kEnd, 1.0f);
   if (viewport_ != nullptr) {
     viewport_->Stop();
+    if (pending_resize_) ApplyViewportSize();
     ResetViewportTransform();
   }
 }
 
 void TouchpadPinch::BeginGesture() {
-  float matrix[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-  if (!ContentTransform(matrix)) {
-    // Without a transform to start from, the first update is the start.
-    gesture_.End();
-    return;
-  }
-  gesture_.Begin(matrix[0], matrix[4], matrix[5]);
+  // From the last transform this object saw (the centered one after a
+  // recentering), not the live one: the first movement may already be in it.
+  gesture_.Begin(known_scale_, known_tx_, known_ty_);
 }
 
 void TouchpadPinch::OnContent(float scale, float tx, float ty) {
-  if (!gesture_.active()) {
-    gesture_.Begin(scale, tx, ty);
-    return;
+  if (!gesture_.active()) gesture_.Begin(known_scale_, known_tx_, known_ty_);
+  if (std::isfinite(scale) && scale > 0.0f && std::isfinite(tx) && std::isfinite(ty)) {
+    known_scale_ = scale;
+    known_tx_ = tx;
+    known_ty_ = ty;
   }
   const TouchpadGesture::Step step = gesture_.Update(scale, tx, ty);
   if (step.pinch_begin) {
@@ -351,9 +364,20 @@ void TouchpadPinch::ResetViewportTransform() {
   if (viewport_ == nullptr || width_ < 1 || height_ < 1) return;
   // Scale 1 with the viewport at the content's center: a transform of
   // (1, 0, 0, 1, -kContentMargin, -kContentMargin), room to pan either way.
+  // ZoomToRect applies at once; its status and content callbacks come later.
   const float m = static_cast<float>(kContentMargin);
-  viewport_->ZoomToRect(m, m, m + static_cast<float>(width_), m + static_cast<float>(height_),
-                        FALSE);
+  float now[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  const bool centered = ContentTransform(now) && now[0] == 1.0f && now[3] == 1.0f &&
+                        now[4] == -m && now[5] == -m;
+  if (!centered) {
+    viewport_->ZoomToRect(m, m, m + static_cast<float>(width_),
+                          m + static_cast<float>(height_), FALSE);
+  }
+  float after[6] = {1.0f, 0.0f, 0.0f, 1.0f, -m, -m};
+  ContentTransform(after);
+  known_scale_ = after[0];
+  known_tx_ = after[4];
+  known_ty_ = after[5];
 }
 
 bool TouchpadPinch::ContentTransform(float matrix[6]) const {

@@ -60,7 +60,7 @@ class TouchpadGesture {
   static constexpr float kMinScrollPixels = 0.01f;
   // A larger jump in one update is the viewport being moved (recentered),
   // not the fingers: it starts from there without a scroll.
-  static constexpr float kMaxScrollPixels = 5000.0f;
+  static constexpr float kMaxScrollPixels = 20000.0f;
 
   explicit TouchpadGesture(float pixels_per_notch = PixelsPerScrollNotch(kDefaultDensityDpi))
       : pixels_per_notch_(pixels_per_notch > 0.0f ? pixels_per_notch : 1.0f) {}

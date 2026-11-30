@@ -87,6 +87,27 @@ WindowEvent Translated(const WindowEvent& event, HWND from, HWND to) {
 
 bool Window::RouteEvent(const WindowEvent& event) {
   const bool pointer = IsPointer(event.type);
+  if (event.type == WindowEvent::kFocus && event.button == 0) {
+    // Focus loss cancels a touchpad pinch without a kPinchEnd (the window's
+    // translator turns it into ACTION_CANCEL): the gesture it routed ends
+    // here, and the window it went to cancels it too, or that window and the
+    // route would wait for the pinch forever (its wheels dropped).
+    std::lock_guard<std::mutex> lock(RegistryMutex());
+    if (gesture_pinch_) {
+      gesture_pinch_ = false;
+      if (gesture_routed_ && gesture_target_ != nullptr) {
+        WindowEvent cancel = event;
+        cancel.type = WindowEvent::kMouseCancel;
+        cancel.button = 0;
+        gesture_target_->QueueOwn(cancel);
+      }
+      if (gesture_touches_ == 0 && buttons_ == 0) {
+        gesture_active_ = false;
+        gesture_target_ = nullptr;
+      }
+    }
+    return false;  // the focus change itself is the window's own
+  }
   if (!pointer && !IsKey(event.type)) return false;  // focus, size, close: the window's own
   std::lock_guard<std::mutex> lock(RegistryMutex());
   if (!pointer) {

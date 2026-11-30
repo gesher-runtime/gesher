@@ -65,7 +65,8 @@ class TouchpadPinch {
   // What the viewport's event handler reports, public so input_probe can drive
   // the real viewport through them without a touchpad.
   enum class Status { kRunning, kInertia, kReady, kOther };
-  // A touchpad contact now belongs to the viewport (DM_POINTERHITTEST).
+  // A touchpad contact now belongs to the viewport (DM_POINTERHITTEST): pump
+  // updates for a while. A manipulation that starts later restarts the pump.
   void OnTouchpadContact();
   // The viewport's status changed.
   void OnViewportStatus(Status current);
@@ -78,6 +79,7 @@ class TouchpadPinch {
   bool gesture_running() const { return running_; }
 
  private:
+  friend struct TouchpadProbeAccess;  // probes/input/touchpad_probe.cc moves the viewport
   class Handler;
   TouchpadPinch(HWND hwnd, Callback callback, ScrollCallback scroll, float pixels_per_notch);
 
@@ -90,6 +92,8 @@ class TouchpadPinch {
   void EndPinch(bool stop_gesture);
   // Content as large as kContentMargin around a w x h viewport.
   void SetContentRect(int width, int height);
+  // The viewport and content rectangles for width_ x height_.
+  void ApplyViewportSize();
   void QueryCursorClient(float* out_x, float* out_y) const;
 
   HWND hwnd_ = nullptr;
@@ -103,8 +107,12 @@ class TouchpadPinch {
   DWORD handler_cookie_ = 0;
   bool activated_ = false;
   bool timer_active_ = false;
-  bool running_ = false;  // a touchpad gesture is RUNNING or in INERTIA
-  bool contact_ = false;  // DM_POINTERHITTEST gave the viewport a contact since READY
+  bool running_ = false;  // a manipulation is RUNNING or in INERTIA
+  Status last_status_ = Status::kReady;
+  bool pending_resize_ = false;  // resized during a manipulation: applied at READY
+  // The last content transform seen (the centered one after a recentering):
+  // where the next manipulation starts.
+  float known_scale_ = 1.0f, known_tx_ = 0.0f, known_ty_ = 0.0f;
   int idle_timer_ticks_ = 0;
   int width_ = 0, height_ = 0;
   float anchor_x_ = 0.0f;

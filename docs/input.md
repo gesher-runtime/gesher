@@ -64,7 +64,10 @@ on a device. Work happens on branch `wip/input`; ADR 0027 has the decisions.
     swallowed two-finger scrolling), so the viewport pans as well as zooms
     (translation X/Y with rails and inertia, scaling) over content
     `TouchpadPinch::kContentMargin` pixels larger than it on each side, recentered
-    when a manipulation ends. A pan with no scale change, inertia included, is
+    when a manipulation ends. Each manipulation is measured from the last
+    transform seen (the centered one after a recentering), so the
+    recentering's own manipulation moves nothing, and new fingers during
+    inertia start a new one. A pan with no scale change, inertia included, is
     the wheel scroll Windows gave before: `kWheel` at the cursor in fractional
     notches of Android's scroll factor (64dp at `GESHER_DISPLAY`'s density, so
     content follows the fingers), `SCROLL` with `AXIS_VSCROLL`/`AXIS_HSCROLL`
@@ -74,7 +77,9 @@ on a device. Work happens on branch `wip/input`; ADR 0027 has the decisions.
     cursor with `MotionClassification::PINCH`, `ToolType::FINGER`, and
     `AXIS_GESTURE_PINCH_SCALE_FACTOR` (never coalesced so incremental scale
     factors are preserved). Focus loss during a pinch cancels it
-    (`ACTION_CANCEL`). Ctrl+wheel (`WM_MOUSEWHEEL` with `MK_CONTROL`, from a
+    (`ACTION_CANCEL`), and also in a popup the pinch was routed to
+    (`kMouseCancel`), ending the routed gesture so later input follows the
+    current route. Ctrl+wheel (`WM_MOUSEWHEEL` with `MK_CONTROL`, from a
     mouse or a non-Precision touchpad driver) stays an `ACTION_SCROLL` with
     `META_CTRL_ON`, as Android delivers it: a wheel notch is not turned into a
     synthetic pinch, which would replace the application's own Ctrl+scroll (a
@@ -326,10 +331,13 @@ ci run 40038368343 (commit 40d5053), windows-2022 and windows-2025, from
   injected touch as DOWN/MOVE/UP on SOURCE_TOUCHSCREEN; every finished
   signal read by the connection; injected shift+A with META_SHIFT_ON; and
   (`probes/input/touchpad_probe.cc`) a real DirectManipulation viewport on a
-  real HWND driven through its handler's status and content calls: centered
-  at attach, a recentering without a touchpad contact scrolls nothing, a pan
-  with inertia is wheel notches, READY recenters without a scroll, a zoom is
-  pinch begin/updates/end, Cancel. A physical Precision Touchpad is not
+  real HWND: centered at attach; the viewport moved for real, its own queued
+  DirectManipulation callbacks reaching the production handler, is wheel
+  notches and is recentered, and the recentering's own manipulation scrolls
+  nothing; fingers resting past the update timer still scroll; through the
+  handler's status and content calls, a pan with inertia is wheel notches,
+  a zoom is pinch begin/updates/end, new fingers during a pinch's inertia
+  scroll, Cancel. A physical Precision Touchpad is not
   available to CI; `tools/test_touchpad_pinch_contracts.py` runs the gesture
   logic (`touchpad_gesture.h`) on the host.
 - `PASS  dalvikvm: input: Win32 window messages to a Java InputEventReceiver

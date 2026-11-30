@@ -6,6 +6,7 @@
 #undef NOGDI
 #undef WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <directmanipulation.h>
 #include <objbase.h>
 
 #include <memory>
@@ -15,6 +16,18 @@
 #include "touchpad_pinch.h"
 
 using gesher::TouchpadPinch;
+
+namespace gesher {
+// Moves the real viewport off its center by (dx, dy) content pixels, as
+// fingers would: content up and left for positive values.
+struct TouchpadProbeAccess {
+  static void Move(TouchpadPinch* pinch, float dx, float dy) {
+    const float m = static_cast<float>(TouchpadPinch::kContentMargin);
+    pinch->viewport_->ZoomToRect(m + dx, m + dy, m + dx + static_cast<float>(pinch->width_),
+                                 m + dy + static_cast<float>(pinch->height_), FALSE);
+  }
+};
+}  // namespace gesher
 
 namespace {
 
@@ -42,6 +55,15 @@ void Pump(int ms) {
     }
     Sleep(5);
   } while (GetTickCount64() < end);
+}
+
+// Pumps DirectManipulation updates and the message loop, as the window's
+// timer and thread do.
+void PumpUpdates(TouchpadPinch* pinch, int frames) {
+  for (int i = 0; i < frames; ++i) {
+    pinch->OnTimer();
+    Pump(16);
+  }
 }
 
 bool Centered(TouchpadPinch* pinch) {
@@ -84,16 +106,36 @@ void Run(void (*check)(bool, const char*)) {
   pinch->OnTimer();
   check(Centered(pinch.get()), "touchpad: the viewport starts at its content's center, scale 1");
 
-  // Recentering runs a manipulation of its own (RUNNING, READY): without a
-  // touchpad contact it is no gesture and scrolls nothing.
-  pinch->OnViewportStatus(TouchpadPinch::Status::kRunning);
-  const bool started_without_contact = pinch->gesture_running();
-  pinch->OnViewportStatus(TouchpadPinch::Status::kReady);
-  pinch->ResetViewportTransform();
-  pinch->OnTimer();
-  Pump(50);
-  check(!started_without_contact && scrolls.empty() && phases.empty(),
-        "touchpad: a manipulation without a touchpad contact (a recentering) scrolls nothing");
+  // The real viewport moves (as under fingers: content up 640 px), and
+  // DirectManipulation's own queued RUNNING, content and READY callbacks reach
+  // the production handler from the message loop. READY recenters, and the
+  // recentering's own manipulation (its callbacks come later too) is no scroll.
+  pinch->OnTouchpadContact();
+  gesher::TouchpadProbeAccess::Move(pinch.get(), 0.0f, 640.0f);
+  PumpUpdates(pinch.get(), 10);
+  float moved_y = 0;
+  for (const Scroll& s : scrolls) moved_y += s.ny;
+  check(scrolls.size() >= 1 && moved_y > -10.001f && moved_y < -9.999f && phases.empty() &&
+            Centered(pinch.get()) && !pinch->gesture_running(),
+        "touchpad: a real viewport move through DirectManipulation's own callbacks is 10 notches "
+        "toward the user, then the viewport is recentered");
+  const size_t real_scrolls = scrolls.size();
+  PumpUpdates(pinch.get(), 10);
+  check(scrolls.size() == real_scrolls && Centered(pinch.get()),
+        "touchpad: the recentering's own manipulation scrolls nothing back");
+
+  // Fingers rest until the update timer gives up, then move: the
+  // manipulation's RUNNING restarts it and the move scrolls.
+  pinch->OnTouchpadContact();
+  for (int i = 0; i < 40; ++i) pinch->OnTimer();
+  gesher::TouchpadProbeAccess::Move(pinch.get(), 0.0f, -128.0f);
+  PumpUpdates(pinch.get(), 10);
+  moved_y = 0;
+  for (size_t i = real_scrolls; i < scrolls.size(); ++i) moved_y += scrolls[i].ny;
+  check(scrolls.size() > real_scrolls && moved_y > 1.999f && moved_y < 2.001f &&
+            Centered(pinch.get()),
+        "touchpad: fingers resting past the update timer still scroll when they move");
+  scrolls.clear();
 
   // A two-finger pan: content up 704 px and left 32 px, then inertia, READY.
   pinch->OnTouchpadContact();
@@ -136,6 +178,24 @@ void Run(void (*check)(bool, const char*)) {
             Centered(pinch.get()),
         "touchpad: a zoom is pinch begin, updates, end with no scroll; READY resets the zoom");
 
+  // Fingers land again during a pinch's inertia: a new gesture, which scrolls.
+  phases.clear();
+  pinch->OnTouchpadContact();
+  pinch->OnViewportStatus(TouchpadPinch::Status::kRunning);
+  pinch->OnContent(1.5f, -M * 1.5f, -M * 1.5f);
+  pinch->OnViewportStatus(TouchpadPinch::Status::kInertia);
+  pinch->OnContent(1.5f, -M * 1.5f, -M * 1.5f + 64.0f);
+  const size_t before_new_fingers = scrolls.size();
+  pinch->OnViewportStatus(TouchpadPinch::Status::kRunning);
+  pinch->OnContent(1.5f, -M * 1.5f, -M * 1.5f + 128.0f);
+  check(phases.size() == 3 && phases[2] == TouchpadPinch::Phase::kEnd &&
+            before_new_fingers == pan_scrolls && scrolls.size() == pan_scrolls + 1 &&
+            scrolls.back().ny > 0.999f && scrolls.back().ny < 1.001f,
+        "touchpad: a pinch's inertia does not scroll; new fingers during it start a scroll");
+  pinch->OnViewportStatus(TouchpadPinch::Status::kReady);
+  PumpUpdates(pinch.get(), 5);
+  const size_t after_inertia = scrolls.size();
+
   // Focus loss mid-pinch: Cancel(false) leaves the end to the translator's
   // ACTION_CANCEL; WM_CANCELMODE's Cancel() ends it.
   phases.clear();
@@ -151,7 +211,7 @@ void Run(void (*check)(bool, const char*)) {
   pinch->OnTimer();
   Pump(50);
   check(silent_cancel && phases.size() == 5 && phases[4] == TouchpadPinch::Phase::kEnd &&
-            Centered(pinch.get()) && scrolls.size() == pan_scrolls,
+            Centered(pinch.get()) && scrolls.size() == after_inertia,
         "touchpad: Cancel stops a pinch (with or without kEnd) and recenters the viewport");
 
   g_pinch = nullptr;
