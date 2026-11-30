@@ -1050,13 +1050,16 @@ void BIONIC_SYSV CxaFinalize(void* dso) {
       std::lock_guard<std::mutex> lock(g_atexit_mutex);
       auto it = g_atexit.rbegin();
       while (it != g_atexit.rend() && dso != nullptr && it->dso != dso) ++it;
-      if (it == g_atexit.rend()) return;
+      if (it == g_atexit.rend()) break;
       e = *it;
       g_atexit.erase(std::next(it).base());
     }
     if (e.func) e.func(e.arg);
     if (e.plain) e.plain();
   }
+  // bionic's __cxa_finalize: then the library's pthread_atfork handlers go
+  // (__unregister_atfork), so its unload leaves none behind.
+  if (dso != nullptr) UnregisterAtfork(dso);
 }
 int BIONIC_SYSV Atexit(void (BIONIC_SYSV* func)(void)) {
   gesher::elf::KeepResidentForAddress(reinterpret_cast<void*>(func));
@@ -1144,7 +1147,8 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags);
 void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
   void* handle = DlOpenImpl(filename, nullptr, flags);
   if (TraceDl()) {
-    std::fprintf(stderr, "gesher dl: dlopen(\"%s\") = %s%s%s\n", filename ? filename : "(null)",
+    std::fprintf(stderr, "gesher dl: dlopen(\"%s\", flags=0x%x) = %s%s%s\n",
+                 filename ? filename : "(null)", static_cast<unsigned>(flags),
                  handle ? "ok" : "null", handle ? "" : ": ", handle ? "" : t_dlerror.c_str());
   }
   return handle;
@@ -1158,9 +1162,9 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
   void* handle = DlOpenImpl(filename, ext, flags);
   if (TraceDl()) {
     std::fprintf(stderr,
-                 "gesher dl: android_dlopen_ext(\"%s\", flags=0x%llx, reserved_addr=%p, "
-                 "reserved_size=0x%zx) = %s%s%s\n",
-                 filename ? filename : "(null)",
+                 "gesher dl: android_dlopen_ext(\"%s\", flags=0x%x, extinfo flags=0x%llx, "
+                 "reserved_addr=%p, reserved_size=0x%zx) = %s%s%s\n",
+                 filename ? filename : "(null)", static_cast<unsigned>(flags),
                  ext ? static_cast<unsigned long long>(ext->flags) : 0ULL,
                  ext ? ext->reserved_addr : nullptr, ext ? ext->reserved_size : size_t{0},
                  handle ? "ok" : "null", handle ? "" : ": ", handle ? "" : t_dlerror.c_str());
@@ -1206,7 +1210,9 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
   // (find_loaded_library_by_soname ignores paths). The loader checks the
   // identity of the opened file before rejecting an unsupported second copy.
   const bool force_load = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
-  const bool keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
+  // Only RTLD_NODELETE (or the object's DF_1_NODELETE) keeps a library loaded
+  // past its last dlclose, as in bionic; RTLD_GLOBAL does not.
+  const bool keep_resident = (flags & RTLD_NODELETE) != 0;
   gesher::elf::LoadOptions options;
   options.reject_loaded_file = force_load;
   options.no_load = (flags & RTLD_NOLOAD) != 0;
@@ -1308,6 +1314,9 @@ int BIONIC_SYSV DlClose(void* handle) {
   if (gesher::elf::Close(static_cast<gesher::elf::Library*>(handle))) return 0;
   t_dlerror = "dlclose: invalid or closed handle";
   t_has_dlerror = true;
+  if (TraceDl()) {
+    std::fprintf(stderr, "gesher dl: dlclose(%p) = -1: %s\n", handle, t_dlerror.c_str());
+  }
   return -1;
 }
 const char* BIONIC_SYSV DlError() {

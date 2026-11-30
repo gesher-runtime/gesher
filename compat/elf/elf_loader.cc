@@ -20,6 +20,7 @@
 #include <memory>
 #include <atomic>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -170,6 +171,9 @@ struct Library {
   bool is_closed = false;
   bool is_closing = false;  // finalizers claimed, still visible until they finish
   bool keep_resident = false;
+  // Why it is never unloaded (RTLD_NODELETE, DF_1_NODELETE, the main
+  // executable, a process-lifetime callback, a fork), for GESHER_TRACE_DL.
+  const char* resident_reason = nullptr;
   bool reclaim_when_idle = false;
   size_t open_references = 0;
   size_t lifetime_pins = 0;
@@ -323,6 +327,32 @@ class LoaderMutex {
   }
   static bool HeldByThisThread() { return held_ > 0; }
 
+  // Gives up every level this thread holds, for a wait that must not hold the
+  // loader (WaitForCollectionLocked), and takes them back as they were, outer
+  // AppCode frames included.
+  struct Held {
+    int depth;
+    int busy_from;
+  };
+  Held UnlockAll() {
+    const Held held{held_, busy_from_};
+    if (busy_from_ != 0) {
+      busy_from_ = 0;
+      busy_.unlock();
+    }
+    for (int i = 0; i < held.depth; ++i) mutex_.unlock();
+    held_ = 0;
+    return held;
+  }
+  void Relock(Held held) {
+    for (int i = 0; i < held.depth; ++i) mutex_.lock();
+    held_ = held.depth;
+    if (held.busy_from != 0) {
+      busy_.lock();
+      busy_from_ = held.busy_from;
+    }
+  }
+
   // Application code called under the lock (the tables are complete): a
   // fork from another thread may run meanwhile. IFUNC resolvers are not
   // released so: they run in the middle of relocation, and a resolver that
@@ -406,6 +436,19 @@ std::atomic<UnloadObserver> g_unload_observer{nullptr};
 // constructor may hold while it waits for the registering thread.
 std::mutex g_resident_mutex;
 std::vector<const void*> g_resident_addresses;  // under g_resident_mutex
+// A collection (CollectClosedGroups) runs finalizers and unmaps under g_mutex.
+// The thread running it is the closer; another thread's open waits for the
+// collection to finish (WaitForCollectionLocked) and then loads a fresh copy.
+bool g_collecting_closes = false;  // under g_mutex
+thread_local bool t_collecting_closes = false;
+std::mutex g_collection_mutex;
+std::condition_variable g_collection_cv;
+uint64_t g_collections_finished = 0;  // under g_collection_mutex
+
+bool TraceDl() {
+  static const bool on = std::getenv("GESHER_TRACE_DL") != nullptr;
+  return on;
+}
 // dl_iterate_phdr callbacks running on this thread (ForEachLoaded): an unmap
 // from inside one does not wait for other callbacks.
 thread_local int t_callback_depth = 0;
@@ -1386,7 +1429,10 @@ bool ParseDynamic(Library* lib, const uint8_t* data, bool main_executable,
         break;
       case DT_FLAGS_1:
         lib->relocation_global |= (v & DF_1_GLOBAL) != 0;
-        lib->keep_resident |= (v & DF_1_NODELETE) != 0;
+        if ((v & DF_1_NODELETE) != 0) {
+          lib->keep_resident = true;
+          lib->resident_reason = "DF_1_NODELETE";
+        }
         break;
       case DT_INIT: lib->init_func = reinterpret_cast<void (SYSV*)()>(p); break;
       case DT_FINI: lib->fini_func = reinterpret_cast<void (SYSV*)()>(p); break;
@@ -1986,11 +2032,15 @@ void RunInit(Library* lib) {
   lib->init_order = ++g_init_order;
 }
 
-// The caller owns a reference before a constructor may re-enter the loader.
-Library* OpenReferenceLocked(Library* lib, bool keep_resident) {
+// One reference for the caller, taken before a constructor may re-enter the
+// loader. Null for an object whose finalizers this thread is running.
+Library* OpenReferenceLocked(Library* lib, bool keep_resident, const char* reason = nullptr) {
   if (lib == nullptr || lib->is_closing) return nullptr;
   ++lib->open_references;
-  lib->keep_resident |= keep_resident;
+  if (keep_resident && !lib->keep_resident) {
+    lib->keep_resident = true;
+    lib->resident_reason = reason != nullptr ? reason : "RTLD_NODELETE";
+  }
   RunInit(lib);
   return lib;
 }
@@ -2042,6 +2092,29 @@ using PendingLibrary = std::unique_ptr<Library, decltype(&DiscardLibrary)>;
 // is not a claim of Android's exact error behavior: the pinned Bionic path
 // reaches an unread ElfReader precondition. See docs/native-load-transactions.md.
 thread_local std::vector<const std::vector<Library*>*> g_pending_scopes;
+
+// Another thread's collection is running finalizers or unmapping (only
+// possible while it does not hold the loader lock): wait for it to finish,
+// without the lock, then let the caller look again. Bionic serializes dlopen
+// and dlclose under one lock, so an open never sees a half-unloaded library.
+// The closer itself (a finalizer that opens) does not wait.
+void WaitForCollectionLocked() {
+  // Not from inside a load transaction (an IFUNC resolver's dlopen): its
+  // unpublished graph must not be seen by another thread.
+  while (g_collecting_closes && !t_collecting_closes && g_pending_scopes.empty()) {
+    uint64_t finished;
+    {
+      std::lock_guard<std::mutex> lock(g_collection_mutex);
+      finished = g_collections_finished;
+    }
+    const LoaderMutex::Held held = g_mutex.UnlockAll();
+    {
+      std::unique_lock<std::mutex> lock(g_collection_mutex);
+      g_collection_cv.wait(lock, [finished] { return g_collections_finished != finished; });
+    }
+    g_mutex.Relock(held);
+  }
+}
 
 bool IsPending(const std::string& name, const std::optional<ImageIdentity>& id) {
   for (const auto* scope : g_pending_scopes) {
@@ -2175,7 +2248,8 @@ class LoadTransaction {
     global_group.insert(global_group.end(), pending_globals_.begin(), pending_globals_.end());
     // The graph is complete before a constructor can re-enter the loader.
     for (const auto& node : nodes_) node->library.release();
-    return OpenReferenceLocked(root, options.main_executable || options.keep_resident);
+    if (options.main_executable) return OpenReferenceLocked(root, true, "main executable");
+    return OpenReferenceLocked(root, options.keep_resident);
   }
 
  private:
@@ -2548,6 +2622,7 @@ bool IsGesherLinkerImage(const uint8_t* data, size_t size) {
 
 Library* Load(const char* path, std::string* error, const LoadOptions& options) {
   std::lock_guard<LoaderMutex> operation(g_mutex);
+  WaitForCollectionLocked();
   // Name the object by its file base name.
   const char* slash = std::strrchr(path, '/');
   const char* bslash = std::strrchr(path, '\\');
@@ -2562,7 +2637,7 @@ Library* Load(const char* path, std::string* error, const LoadOptions& options) 
         return nullptr;
       }
       if (existing->is_closing) {
-        Fail(error, std::string(path) + " is being unloaded");
+        Fail(error, std::string(path) + " is being unloaded by its own finalizers");
         return nullptr;
       }
       return OpenReferenceLocked(existing, options.keep_resident);
@@ -2585,9 +2660,10 @@ Library* Load(const char* path, std::string* error, const LoadOptions& options) 
 Library* LoadFromMemory(const char* name, const void* data, size_t size, std::string* error,
                         const LoadOptions& options) {
   std::lock_guard<LoaderMutex> operation(g_mutex);
+  WaitForCollectionLocked();
   if (Library* existing = FindLocked(name)) {
     if (existing->is_closing) {
-      Fail(error, std::string(name) + " is being unloaded");
+      Fail(error, std::string(name) + " is being unloaded by its own finalizers");
       return nullptr;
     }
     return OpenReferenceLocked(existing, options.keep_resident);
@@ -2608,6 +2684,7 @@ Library* FindFileRange(const char* path) {
 Library* LoadFileRange(const char* path, int fd, uint64_t offset, uint64_t size,
                        std::string* error, const LoadOptions& options, bool* was_loaded) {
   std::lock_guard<LoaderMutex> operation(g_mutex);
+  WaitForCollectionLocked();
   // Already loaded from this path: the same object, with another reference
   // (checked and loaded under one hold of the loader's lock).
   if (was_loaded != nullptr) *was_loaded = false;
@@ -2618,7 +2695,7 @@ Library* LoadFileRange(const char* path, int fd, uint64_t offset, uint64_t size,
       return nullptr;
     }
     if (existing->is_closing) {
-      Fail(error, std::string(path) + " is being unloaded");
+      Fail(error, std::string(path) + " is being unloaded by its own finalizers");
       return nullptr;
     }
     return OpenReferenceLocked(existing, options.keep_resident);
@@ -2703,6 +2780,7 @@ void* ResolveBionic(const char* name) {
 
 Library* OpenLoaded(const char* name, bool keep_resident) {
   std::lock_guard<LoaderMutex> lock(g_mutex);
+  WaitForCollectionLocked();
   return OpenReferenceLocked(FindSoname(Loaded(), name), keep_resident);
 }
 
@@ -2731,9 +2809,15 @@ void RunFinalizers(Library* library) {
   finish(library->fini_func);
 }
 
-// Withdraw lookup and code registrations after ordinary finalization, or
-// before the caller replaces a reserved mapping. For a reserved mapping,
-// keep the registered TLS image and import diagnostics as before.
+// Takes `library` out of every list: lookups, dl_iterate_phdr, dladdr, the
+// arm64 translator's code ranges, the lazy %fs rewrite, the caches keyed by
+// its code addresses (the unload observer). Runs none of its code. For an
+// object in a caller's reservation (ForgetReservedMappings), its TLS module
+// stays registered, initialized from the loader-owned copy of its image
+// (tls_image_copy), and its unresolved-import stubs and placeholders stay
+// allocated (a few pages; code elsewhere could still hold their addresses).
+// An ordinary object retired by its last dlclose has no TLS and gives them
+// back with its pages (ReclaimRetiredImage).
 void RetireLocked(Library* library) {
   library->retired = true;  // first: ForEachLoaded's snapshots check it
   // No cache keyed by one of its code addresses may serve what is mapped
@@ -2759,9 +2843,10 @@ void RetireLocked(Library* library) {
   library->caller_ranges.clear();
 }
 
+// Unmaps a retired ordinary object once nothing reads its pages: no
+// dl_iterate_phdr callback is running for it and no lifetime pin (a
+// thread_local destructor its own finalizer registered) remains.
 void ReclaimRetiredImage(Library* library) {
-  // A finalizer may have pinned its own library (a thread_local destructor
-  // registered while it ran): the code stays mapped until that pin is released.
   if (!library->reclaim_when_idle || library->in_callback.load() != 0 ||
       library->lifetime_pins != 0) return;
   library->reclaim_when_idle = false;
@@ -2802,43 +2887,118 @@ void ApplyResidentAddressesLocked() {
     addresses.swap(g_resident_addresses);
   }
   for (const void* address : addresses) {
-    // An address whose library is no longer in Loaded() (already retired, or
-    // never a loaded object's) is dropped: there is nothing left to keep.
-    if (Library* owner = LibraryForAddressLocked(address)) owner->keep_resident = true;
+    if (Library* owner = LibraryForAddressLocked(address); owner && !owner->keep_resident) {
+      owner->keep_resident = true;
+      owner->resident_reason = "a process-lifetime atexit/atfork callback";
+    }
   }
 }
 
-// Only one collection runs under the recursive loader lock. Pending objects
-// can take new bindings while their IFUNCs call dlclose, so collection waits
-// until their complete relocation transaction has published or rolled back.
-bool g_collecting_closes = false;
+// Why an object is live by itself, or null.
+const char* RootReason(const Library* lib) {
+  if (lib->open_references != 0) return "open references";
+  if (lib->lifetime_pins != 0) return "pinned by a runtime callback";
+  if (lib->keep_resident) return lib->resident_reason != nullptr ? lib->resident_reason : "nodelete";
+  // Committed TLS registration and reservations currently require stable
+  // backing. A close releases the explicit handle without reclaiming them.
+  if (lib->tls.present) return "TLS (an object with PT_TLS is not unloaded yet)";
+  if (lib->mapped_by_caller) return "reserved mapping (android_dlopen_ext)";
+  return nullptr;
+}
+
+// Why a collection keeps an object: by itself (`by` null) or for `by`.
+struct KeptBy {
+  const Library* by;
+  const char* why;
+};
+
+// Objects in a caller's reservation that the caller unmapped while handles to
+// them were open (ForgetReservedMappings): Close still accepts those handles.
+std::vector<Library*>& ForgottenReservedObjects() {  // under g_mutex
+  static std::vector<Library*> libraries;
+  return libraries;
+}
+
+// The objects whose last reference or pin went since the previous collection
+// (GESHER_TRACE_DL names what each one's unload kept and why).
+std::vector<Library*> g_traced_closes;  // under g_mutex
+
+void TraceCollection(const std::map<Library*, KeptBy>& live,
+                     const std::vector<Library*>& retired) {
+  // What the closed objects' graphs (DT_NEEDED and relocation bindings)
+  // reach: the libraries this dlclose could have unloaded.
+  std::vector<Library*> reached;
+  std::set<Library*> seen;
+  auto reach = [&](Library* lib) {
+    if (lib != nullptr && !lib->retired && seen.insert(lib).second) reached.push_back(lib);
+  };
+  for (Library* lib : g_traced_closes) reach(lib);
+  for (size_t i = 0; i < reached.size(); ++i) {
+    for (Library* dep : reached[i]->dependencies) reach(dep);
+    for (Library* dep : reached[i]->relocation_dependencies) reach(dep);
+  }
+  for (Library* lib : retired) {
+    if (!seen.contains(lib)) reached.push_back(lib);
+  }
+  for (Library* lib : reached) {
+    auto kept = live.find(lib);
+    if (kept == live.end()) {
+      std::fprintf(stderr, "gesher dl: dlclose: unloading %s (no reference, pin or dependent "
+                           "remains)\n", lib->name.c_str());
+    } else if (kept->second.by == nullptr) {
+      std::fprintf(stderr, "gesher dl: dlclose: keeping %s: %s", lib->name.c_str(),
+                   kept->second.why);
+      if (lib->open_references != 0) std::fprintf(stderr, " (%zu)", lib->open_references);
+      if (lib->lifetime_pins != 0) std::fprintf(stderr, " (%zu)", lib->lifetime_pins);
+      std::fprintf(stderr, "\n");
+    } else {
+      std::fprintf(stderr, "gesher dl: dlclose: keeping %s: %s %s\n", lib->name.c_str(),
+                   kept->second.why, kept->second.by->name.c_str());
+    }
+  }
+}
+
+// Unloads every load group that nothing keeps: no open reference, lifetime
+// pin or resident flag of its own, no TLS or reservation, and no live object
+// whose DT_NEEDED or relocations reach it (a member of a group that is in use
+// keeps its group, as bionic counts references on the group's root). Their
+// finalizers run in reverse order of initialization, all before any of them
+// is withdrawn; then their pages go, as bionic's soinfo_unload does. Only one
+// collection runs under the recursive loader lock (a finalizer's dlclose is
+// collected by the running one). Pending objects can take new bindings while
+// their IFUNCs call dlclose, so collection waits until their complete
+// relocation transaction has published or rolled back.
 void CollectClosedGroups() {
   if (!g_closes_pending || g_collecting_closes || !g_pending_scopes.empty()) return;
   g_collecting_closes = true;
+  t_collecting_closes = true;
   ApplyResidentAddressesLocked();
   while (g_closes_pending) {
     g_closes_pending = false;
-    std::set<Library*> live;
+    std::map<Library*, KeptBy> live;
     std::vector<Library*> queue;
-    auto visit = [&](Library* lib) {
-      if (lib != nullptr && !lib->retired && live.insert(lib).second) queue.push_back(lib);
+    auto visit = [&](Library* lib, const Library* by, const char* why) {
+      if (lib != nullptr && !lib->retired && live.emplace(lib, KeptBy{by, why}).second) {
+        queue.push_back(lib);
+      }
     };
     for (Library* lib : Loaded()) {
-      // Committed TLS registration and reservations currently require stable
-      // backing. A close releases the explicit handle without reclaiming them.
-      if (lib->open_references || lib->lifetime_pins || lib->keep_resident ||
-          lib->tls.present || lib->mapped_by_caller) visit(lib);
+      if (const char* why = RootReason(lib)) visit(lib, nullptr, why);
     }
     for (size_t i = 0; i < queue.size(); ++i) {
       Library* lib = queue[i];
-      visit(lib->load_group_root);
-      for (Library* dep : lib->dependencies) visit(dep);
-      for (Library* dep : lib->relocation_dependencies) visit(dep);
+      visit(lib->load_group_root, lib, "a member of its load group is in use:");
+      for (Library* dep : lib->dependencies) visit(dep, lib, "DT_NEEDED by");
+      for (Library* dep : lib->relocation_dependencies) {
+        visit(dep, lib, "relocation-dependent: bound by");
+      }
     }
     std::vector<Library*> retired;
     for (Library* lib : Loaded()) {
       if (!live.contains(lib)) retired.push_back(lib);
     }
+    if (TraceDl()) TraceCollection(live, retired);
+    g_traced_closes.clear();
     if (retired.empty()) break;
     std::sort(retired.begin(), retired.end(), [](Library* a, Library* b) {
       return a->init_order > b->init_order;
@@ -2854,24 +3014,68 @@ void CollectClosedGroups() {
       ReclaimRetiredImage(lib);
     }
   }
+  g_traced_closes.clear();
   g_collecting_closes = false;
+  t_collecting_closes = false;
+  {
+    std::lock_guard<std::mutex> lock(g_collection_mutex);
+    ++g_collections_finished;
+  }
+  g_collection_cv.notify_all();
+}
+
+// In a forked child (ElfForkChild): another thread was unloading (its
+// finalizers run while a fork may take place, LoaderMutex::AppCode). That
+// thread does not exist here: the child's collections must not wait for it,
+// and the objects it had claimed may have run some of their finalizers. They
+// stay loaded for good and are never finalized again. A fork from the
+// closer's own finalizer continues its collection in the child instead.
+[[maybe_unused]] void ResetCollectionAfterFork() {
+  if (!g_collecting_closes || t_collecting_closes) return;
+  g_collecting_closes = false;
+  g_traced_closes.clear();
+  for (Library* lib : Loaded()) {
+    if (!lib->is_closing) continue;
+    lib->is_closing = false;
+    lib->keep_resident = true;
+    lib->resident_reason = "partially finalized when the process forked";
+  }
+}
+
+void NoteReleaseLocked(Library* library) {
+  g_closes_pending = true;
+  if (TraceDl()) g_traced_closes.push_back(library);
 }
 
 }  // namespace
 
 bool Close(Library* library) {
   std::lock_guard<LoaderMutex> lock(g_mutex);
-  if (library == nullptr ||
-      std::find(Loaded().begin(), Loaded().end(), library) == Loaded().end() ||
-      library->open_references == 0) return false;
-  if (--library->open_references == 0) {
-    g_closes_pending = true;
-    CollectClosedGroups();
+  if (library == nullptr) return false;
+  // A library whose reservation the caller unmapped while it was open is
+  // gone already; its handles still close.
+  auto& forgotten = ForgottenReservedObjects();
+  if (std::find(forgotten.begin(), forgotten.end(), library) != forgotten.end()) {
+    if (library->open_references == 0) return false;
+    --library->open_references;
+    return true;
   }
+  if (std::find(Loaded().begin(), Loaded().end(), library) == Loaded().end() ||
+      library->open_references == 0) return false;
+  if (--library->open_references != 0) {
+    if (TraceDl()) {
+      std::fprintf(stderr, "gesher dl: dlclose(%s): keeping it: %zu open reference(s) remain\n",
+                   library->name.c_str(), library->open_references);
+    }
+    return true;
+  }
+  NoteReleaseLocked(library);
+  CollectClosedGroups();
   return true;
 }
 
 Library* RetainForAddress(const void* address) {
+  if (address == nullptr) return nullptr;
   std::lock_guard<LoaderMutex> lock(g_mutex);
   Library* owner = LibraryForAddressLocked(address);
   if (owner != nullptr) ++owner->lifetime_pins;
@@ -2881,15 +3085,14 @@ Library* RetainForAddress(const void* address) {
 void ReleaseLifetimePin(Library* library) {
   if (library == nullptr) return;
   std::lock_guard<LoaderMutex> lock(g_mutex);
-  if (--library->lifetime_pins == 0) {
-    // Already retired while pinned: only its image was waiting for this.
-    if (library->retired) {
-      ReclaimRetiredImage(library);
-      return;
-    }
-    g_closes_pending = true;
-    CollectClosedGroups();
+  if (library->lifetime_pins == 0 || --library->lifetime_pins != 0) return;
+  // Already retired while pinned: only its image was waiting for this.
+  if (library->retired) {
+    ReclaimRetiredImage(library);
+    return;
   }
+  NoteReleaseLocked(library);
+  CollectClosedGroups();
 }
 
 void KeepResidentForAddress(const void* address) {
@@ -2927,6 +3130,7 @@ void ForgetReservedMappings(const void* addr, size_t length) {
       }
       RetireLocked(lib);
       ForgetReservedObject(lib);
+      if (lib->open_references != 0) ForgottenReservedObjects().push_back(lib);
     }
   }
   // No dl_iterate_phdr callback starts for these objects now; one already
@@ -3005,6 +3209,11 @@ GESHER_FORK_LOCK(gesher::kForkOrderLoader, std::mutex, gesher::elf::g_data_mutex
 GESHER_FORK_LOCK(gesher::kForkOrderLoader, std::mutex, gesher::elf::g_reserved_mutex);
 GESHER_FORK_LOCK(gesher::kForkOrderLoader, std::mutex, gesher::elf::g_callbacks_mutex);
 GESHER_FORK_LOCK(gesher::kForkOrderLeaf, std::condition_variable, gesher::elf::g_callbacks_cv);
+// Resident registrations (KeepResidentForAddress), and the wait of an open for
+// another thread's collection (WaitForCollectionLocked).
+GESHER_FORK_LOCK(gesher::kForkOrderLoader, std::mutex, gesher::elf::g_resident_mutex);
+GESHER_FORK_LOCK(gesher::kForkOrderLoader, std::mutex, gesher::elf::g_collection_mutex);
+GESHER_FORK_LOCK(gesher::kForkOrderLeaf, std::condition_variable, gesher::elf::g_collection_cv);
 // In a forked child only the forking thread exists: each reserved object's
 // count of running dl_iterate_phdr callbacks becomes this thread's own (the
 // other threads' callbacks will never end, and an unmap of the reservation
@@ -3023,6 +3232,7 @@ void ElfForkChild(void*) {
   };
   for (Library* lib : Loaded()) lib->in_callback.store(own(lib));
   for (Library* lib : g_reserved_objects) lib->in_callback.store(own(lib));
+  ResetCollectionAfterFork();
 }
 const gesher::ForkLockOps kElfForkOps = {&ElfForkTry, &ElfForkUnlock, &ElfForkChild};
 int g_elf_fork_anchor = 0;
