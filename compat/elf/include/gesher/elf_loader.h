@@ -82,7 +82,8 @@ struct LoadOptions {
   bool reject_loaded_file = false;
   // For Load(): accept an already-linked instance of the opened file only.
   bool no_load = false;
-  // dlopen with RTLD_NODELETE or RTLD_GLOBAL keeps the group resident.
+  // RTLD_NODELETE keeps the group resident (RTLD_GLOBAL alone does not, as in
+  // bionic).
   bool keep_resident = false;
 };
 
