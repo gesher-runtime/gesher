@@ -19,7 +19,7 @@ index 23f1feeb94dbedf2a0acd7f136921615a370573a..ce2e53713dda2609f186585357fb3774
    if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code) & 0xff);
  #endif
 diff --git a/compat/bionic/process_bionic.cc b/compat/bionic/process_bionic.cc
-index af732ffe96df6702a2f9c825925d5f43933d02da..4a8ad14238a899b8de4ab63ca4b5809cfbf5849c 100644
+index af732ffe96df6702a2f9c825925d5f43933d02da..84da39cd81339715e1855665b9a9970338a93ee3 100644
 --- a/compat/bionic/process_bionic.cc
 +++ b/compat/bionic/process_bionic.cc
 @@ -24,6 +24,7 @@
@@ -35,7 +35,7 @@ index af732ffe96df6702a2f9c825925d5f43933d02da..4a8ad14238a899b8de4ab63ca4b5809c
    }
    if (job != nullptr) gesher::SetExecForward(static_cast<DWORD>(pid));
 +  // Linux releases the robust futex lists when exec replaces the program.
-+  gesher::RobustListProcessExit();
++  gesher::RobustListExecRelease();
    HANDLE h = nullptr;
    {
      std::lock_guard<std::mutex> lock(g_children_mutex);

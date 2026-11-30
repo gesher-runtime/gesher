@@ -8,10 +8,10 @@
   },
   "after_sha256": {
     "compat/bionic/extra_bionic.cc": "e63a0e63db93383324967ac3a1abe69e1e368047411e2bec60342c7476f36bfc",
-    "compat/bionic/process_bionic.cc": "fb6d984e1e6b6d18318ac3cbc870be023aa6586c3d410bc733a0dd48d96d8421",
+    "compat/bionic/process_bionic.cc": "8f72822be9696f5330f041d87d6bd13588f2773199d267dfa7f3c7ab6d639aeb",
     "compat/bionic/shim.cc": "72e73c246de8eccc46023159e3d4e7eff38508c4df2c1284c67e70297ca58dad",
     "compat/posix/posix.cmake": "1794e01d865fe7db2dfce3c923e4368de625d804225213d7ca35bade1ff43d1b"
   },
-  "patch_sha256": "b1f2d9f7ba5c459d9b6b36de70dac2d53847226348b77491f67fa0f15a627bd0",
+  "patch_sha256": "046cececb5f512b983c3dd61b75519bf362868ddb33583753c21ef4d5a9ec4ca",
   "native_runtime_approval": false
 }
