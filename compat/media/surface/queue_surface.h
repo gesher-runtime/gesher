@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -117,6 +118,15 @@ class QueueSurface : public android::Surface {
   bool SingleBufferOccupied() const;  // with mutex_ held
   size_t WritableBuffersInUse() const;  // with mutex_ held
   int WritableSlotError() const;  // with mutex_ held
+  // Whether a dequeue (or CPU lock) waits for a slot instead of returning
+  // WOULD_BLOCK, as BufferQueue decides it. With mutex_ held.
+  bool DequeueCanBlock() const;
+  // With `lock` (on mutex_) held: 0 once a writable slot is free for a
+  // dequeue, or a CPU lock when `cpu_lock`, else the error Surface reports,
+  // after waiting for a slot as long as the queue's blocking mode says.
+  int WaitForWritableSlot(std::unique_lock<std::mutex>& lock, bool cpu_lock);
+  // A slot or the single buffer came back; waiting producers look again. With mutex_ held.
+  void WakeProducers();
   android::sp<Buffer> TakeDequeued(ANativeWindowBuffer* buffer);  // with mutex_ held
   int UnlockAndPost(std::optional<int64_t> timestamp_ns, int video_scaling_mode = 1);
   // Copies buffer_ as the latest frame with mutex_ held. Notify after unlocking.
@@ -130,6 +140,7 @@ class QueueSurface : public android::Surface {
   // frame has its own immutable copy and does not use a writable slot.
   static constexpr size_t kMaxWritableBuffers = 2;
   mutable std::mutex mutex_;
+  std::condition_variable slot_returned_;  // WakeProducers
   android::sp<Buffer> buffer_;  // available storage for the next producer
   android::sp<Buffer> locked_buffer_;
   std::vector<android::sp<Buffer>> dequeued_;
@@ -143,6 +154,12 @@ class QueueSurface : public android::Surface {
   bool buffer_contents_valid_ = false;
   bool abandoned_ = false;
   bool queues_to_composer_ = false;
+  // NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT: once set (any value), a dequeue waits
+  // for a slot, up to the timeout when it is not negative. Swap interval 0
+  // (async mode) never waits.
+  bool dequeue_timeout_set_ = false;
+  int64_t dequeue_timeout_ns_ = -1;
+  bool async_mode_ = false;
   const bool single_buffer_mode_;
   std::shared_ptr<FramePool> frame_pool_;
   std::shared_ptr<const SurfaceFrame> latest_;
