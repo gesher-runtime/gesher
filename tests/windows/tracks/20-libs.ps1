@@ -23,8 +23,10 @@ function Invoke-CoreLibsTest([string] $Name, [string[]] $Exclude = @(), [int] $T
     }
     $text = $execution.Stdout + $execution.Stderr
     $passed = if ($text -match '\[  PASSED  \] (\d+) test') { [int] $Matches[1] } else { 0 }
+    # The test's name alone: gtest's progress line ends in " (12 ms)", and a
+    # parameterized test's lines add ", where GetParam() = ...".
     $failedTests = @($text -split "`r?`n" | Where-Object { $_ -match '^\[  FAILED  \] [^ ]+\.[^ ]+' } |
-      ForEach-Object { ($_ -replace '^\[  FAILED  \] ', '') -replace ',.*$', '' } | Sort-Object -Unique)
+      ForEach-Object { ($_ -replace '^\[  FAILED  \] ', '') -replace '[ ,].*$', '' } | Sort-Object -Unique)
     $complete = -not $execution.TimedOut -and $execution.ProcessComplete -and $execution.ReadersComplete -and
       $execution.Disposed -and $execution.ReaderTasksComplete -and $execution.PipesClosed -and -not $execution.Problem
     [pscustomobject]@{ Execution = $execution; Text = $text; Passed = $passed; FailedTests = $failedTests
@@ -56,6 +58,7 @@ function Invoke-CoreLibsTest([string] $Name, [string[]] $Exclude = @(), [int] $T
   # bounded retry (Check). A pass then is reported as intermittent, never as an
   # ordinary pass.
   $again = ''
+  $retryTail = $null
   if ($RetryFailedTests -and $run.Complete -and $failedTests.Count -and
       (Get-Command Use-CheckRetry -ErrorAction SilentlyContinue)) {
     $first = "$($failedTests.Count) failed: $($failedTests -join ', ')"
@@ -66,7 +69,9 @@ function Invoke-CoreLibsTest([string] $Name, [string[]] $Exclude = @(), [int] $T
         Register-RetriedCheck $Name $first
         return $true
       }
-      $again = '; the retry of the failed tests failed too'
+      $retryWhy = if ($retry.Execution.TimedOut) { "timed out after $TimeoutSec s" } elseif ($null -ne $retry.Execution.Exit) { 'exit 0x{0:X8}' -f $retry.Execution.Exit } else { 'incomplete process' }
+      $again = "; the retry of the failed tests failed too ($retryWhy, $($retry.Passed) passed, $($retry.FailedTests.Count) failed)"
+      $retryTail = $retry.Text -split "`r?`n" | Select-Object -Last 40
     }
   }
   $why = if ($execution.TimedOut) { "timed out after $TimeoutSec s" } elseif ($null -ne $execution.Exit) { 'exit 0x{0:X8}' -f $execution.Exit } else { 'incomplete process' }
@@ -77,6 +82,10 @@ function Invoke-CoreLibsTest([string] $Name, [string[]] $Exclude = @(), [int] $T
   $messages | Out-Host
   Write-Host '        ...'
   $lines | Select-Object -Last 40 | Out-Host
+  if ($retryTail) {
+    Write-Host '        ... the retry:'
+    $retryTail | Out-Host
+  }
   return $false
 }
 

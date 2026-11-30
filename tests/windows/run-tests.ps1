@@ -33,7 +33,7 @@ if ($Web3Observer) {
 # that passes only on its retry is never silent: its line says so, the first
 # attempt's output stays in the log, a workflow warning names it and the end of
 # the run lists it, as an intermittent failure to investigate.
-$script:checkRetries = if ($env:GESHER_CHECK_RETRIES -match '^[0-9]+$') { [int] $env:GESHER_CHECK_RETRIES } else { 3 }
+$script:checkRetries = if ($env:GESHER_CHECK_RETRIES -match '^[0-9]{1,6}$') { [int] $env:GESHER_CHECK_RETRIES } else { 3 }
 $script:retriedChecks = [Collections.Generic.List[string]]::new()
 function Use-CheckRetry([string] $Name, [string] $FirstAttempt, [string] $Output) {
   if ($script:checkRetries -le 0) { return $false }
