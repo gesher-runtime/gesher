@@ -230,7 +230,12 @@ public final class ApkPackage {
         // Resolve the newly parsed APK, including before an install replaces the old one.
         sharedLibraries = SharedLibraryRegistry.resolve(parsed);
         mHasCode = parsed.isDeclaredHavingCode() && hasDex(apkPath);
+        java.util.Map<String, Integer> requiredUriPermissions = new java.util.HashMap<>();
         for (ParsedActivity a : parsed.getActivities()) {
+            int requiredUriPermission = a.getRequireContentUriPermissionFromCaller();
+            if (requiredUriPermission != ActivityInfo.CONTENT_URI_PERMISSION_NONE) {
+                requiredUriPermissions.put(a.getName(), requiredUriPermission);
+            }
             boolean launcher = false;
             boolean info = false;
             for (ParsedIntentInfo intentInfo : a.getIntents()) {
@@ -242,6 +247,8 @@ public final class ApkPackage {
             if (info) mInfoActivities.add(a.getName());
             if (launcher) mLauncherActivities.add(a.getName());
         }
+        mRequiredContentUriPermissions = requiredUriPermissions.isEmpty() ? java.util.Collections.emptyMap()
+                : java.util.Collections.unmodifiableMap(requiredUriPermissions);
         mDataStorage = AppDataStorage.installed(new File(Device.dataDir()), packageName);
         mDataDir = mDataStorage.credential.toString();
     }
@@ -839,7 +846,7 @@ public final class ApkPackage {
         if (activities == null) return;
         java.util.Map<String, Integer> required = mRequiredContentUriPermissions;
         if (required == null) {
-            // The parsed package is immutable: read its activities once, not per query.
+            // Set by the constructor; read once here for a package built without it.
             java.util.Map<String, Integer> values = new java.util.HashMap<>();
             for (ParsedActivity activity : parsed.getActivities()) {
                 int value = activity.getRequireContentUriPermissionFromCaller();
