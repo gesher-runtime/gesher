@@ -350,6 +350,45 @@ public final class UriGrants {
         }
     }
 
+    /** An install request's URI cannot be read for its caller. */
+    static final int INSTALL_READ_DENIED = 0;
+    /** A server-hosted provider: read with the caller's own Binder identity and attribution. */
+    static final int INSTALL_READ_AS_CALLER = 1;
+    /** An app process's provider, which can only see the server: the caller's own or granted URI. */
+    static final int INSTALL_READ_AS_SERVER = 2;
+
+    /**
+     * How the package installer may read {@code original} for an install request from
+     * {@code caller} (PackageInstallerService). Android's PackageInstaller reads with its own
+     * unprivileged identity plus the caller's grant. Here a server-hosted provider (Downloads,
+     * media, documents) is called as the caller itself, so its permission checks and
+     * per-caller rows apply unchanged. A provider in an app process sees only the server's
+     * Binder identity; it is read only when that provider belongs to the caller's own UID
+     * (its own data, served by its own code) or the caller holds an explicit URI grant for
+     * this URI, so the server never reads anything the caller was not given.
+     */
+    int installRead(ApkPackage caller, Uri original) {
+        Uri uri;
+        try { uri = checkedUri(original, 0); }
+        catch (SecurityException invalid) { return INSTALL_READ_DENIED; }
+        if ("settings".equals(uri.getAuthority())) return INSTALL_READ_DENIED;
+        int read = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        synchronized (mPm) {
+            if (!current(caller)) return INSTALL_READ_DENIED;
+            Source source = source(uri.getAuthority());
+            if (source == null) return INSTALL_READ_DENIED;
+            if (source.registered != null) {
+                return canAccessForCaller(caller, uri, read, 0)
+                        ? INSTALL_READ_AS_CALLER : INSTALL_READ_DENIED;
+            }
+            if (source.uid() == caller.uid()) return INSTALL_READ_AS_SERVER;
+            synchronized (this) {
+                return holdsLocked(caller.uid(), source, uri, read, false)
+                        ? INSTALL_READ_AS_SERVER : INSTALL_READ_DENIED;
+            }
+        }
+    }
+
     private boolean hasDirectAccess(int uid, Source source, Uri uri, int modes) {
         if (uid < 0 || (modes & ACCESS) == 0) return false;
         if (uid == source.uid()) return true;
@@ -760,6 +799,15 @@ public final class UriGrants {
         if (grant != null) publish(owner, List.of(grant));
     }
 
+    List<Grant> prepareClipboard(int uid, String target, List<Uri> uris) {
+        List<Grant> result = new ArrayList<>();
+        for (Uri uri : uris) {
+            Grant grant = prepare(uid, target, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, 0, 0);
+            if (grant != null) result.add(grant);
+        }
+        return result;
+    }
+
     List<Grant> prepareIntent(int uid, String target, Intent root) {
         List<Grant> result = new ArrayList<>();
         if (root == null) return result;
@@ -839,6 +887,21 @@ public final class UriGrants {
                     if (owner != null) mOwned.computeIfAbsent(owner, unused -> new HashSet<>()).add(permission);
                 }
             }
+        }
+    }
+
+    /**
+     * Moves a published batch from a staging owner to its final owner (an activity token).
+     * It takes only this table's monitor, so the activity service calls it under its own
+     * (lock order: the activity monitor, then this); publication validated the batch.
+     */
+    synchronized void transferOwner(IBinder from, IBinder to) {
+        if (from == null || to == null || from == to) return;
+        Set<Permission> permissions = mOwned.remove(from);
+        if (permissions == null) return;
+        for (Permission permission : permissions) {
+            permission.modes.transferOwner(from, to);
+            if (permission.modes.ownedBy(to)) mOwned.computeIfAbsent(to, unused -> new HashSet<>()).add(permission);
         }
     }
 
