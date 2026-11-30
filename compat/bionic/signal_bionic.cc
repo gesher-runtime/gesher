@@ -761,6 +761,10 @@ int Run(ThreadState* self, int sig, const BionicSiginfo& info) {
 // thread may hold it itself (a fault inside the shim's own bookkeeping, which
 // does not touch caller memory under it): that would never end, so after
 // about a second nothing is delivered and the fault goes on to Windows.
+// That relies on try_lock by the thread that owns the mutex returning false.
+// The C++ standard leaves it undefined; libc++'s std::mutex on Windows is an
+// SRW lock, whose TryAcquireSRWLockExclusive fails for any holder, the owner
+// included, without blocking or corrupting the lock.
 bool LockForFault() {
   for (int attempt = 0; attempt < 1100; ++attempt) {
     if (S().mutex.try_lock()) return true;

@@ -222,14 +222,16 @@ closed three of this layer's leftovers:
   instructions `SIGSEGV`/`SI_KERNEL`, integer division `SIGFPE`/`FPE_INTDIV`,
   unmasked floating-point exceptions `SIGFPE` with the MXCSR-derived code,
   `int3`/`BRK` `SIGTRAP` (x86-64: `SI_KERNEL`, pc after the `int3`), single
-  steps `SIGTRAP`/`TRAP_TRACE`, misalignment `SIGBUS`/`BUS_ADRALN`, and an
-  unreadable page of a mapped file `SIGBUS`/`BUS_ADRERR`. The handler in
+  steps `SIGTRAP`/`TRAP_TRACE`, an unreadable page of a mapped file
+  `SIGBUS`/`BUS_ADRERR`, and on ARM64 an alignment fault Windows reports
+  (`EXCEPTION_DATATYPE_MISALIGNMENT`) `SIGBUS`/`BUS_ADRALN` (not run in CI;
+  x86-64 is under "Not covered" below). The handler in
   gesher-base's table runs first (libsigchain's in ART processes, so ART's
   implicit null, stack overflow and suspend checks stay first); a fault it
   declines or has no handler for goes to the loaded `.so`'s own handler
   (`gesher/fault_hook.h`, the bionic shim), as libsigchain passes faults ART
   does not claim to the application's handler. ART does not keep its fatal
-  unexpected-signal handler in front of the application's (ART patch 0812):
+  unexpected-signal handler in front of the application's (ART patch 0813):
   as on Android, where debuggerd reports a crash after the app's handlers,
   ART's "Fatal signal" report is the last step for a fault nobody took, and
   the process then ends with the signal's exit status (128 + signal). A

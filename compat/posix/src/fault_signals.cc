@@ -44,7 +44,7 @@
 //    is a gesher-base handler that only records that nobody took the fault.
 //    (libsigchain forwards faults it does not handle to the action it found
 //    when it claimed the signal; ART's own fatal handler does not sit there,
-//    ART patch 0812.) A fault no handler here took is offered to the loaded
+//    ART patch 0813.) A fault no handler here took is offered to the loaded
 //    (bionic) code's own handler (gesher/fault_hook.h), as libsigchain on
 //    Android passes it to the application's. If that takes none either, a
 //    process with a crash reporter (ART's report, gesher_set_fault_reporter)
@@ -98,6 +98,7 @@
 #include <string.h>
 #include <sys/ucontext.h>
 #include <windows.h>
+#include <psapi.h>
 
 #include <pthread.h>
 
@@ -644,6 +645,30 @@ bool FloatCode(DWORD exception, const CONTEXT* c, int* code, uint64_t* trapno) {
   }
 }
 
+// The Windows directory as the kernel names mapped files
+// (\Device\HarddiskVolumeN\Windows), from ntdll's own image: taken once
+// at startup (gesher_install_fault_signals), so the fault path below needs no
+// loader call. Empty if it cannot be read: then no module counts as Windows'.
+wchar_t g_windows_device_dir[MAX_PATH];
+size_t g_windows_device_dir_length = 0;
+
+void InitWindowsDeviceDir() {
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  wchar_t path[MAX_PATH];
+  const DWORD length =
+      ntdll != nullptr ? GetMappedFileNameW(GetCurrentProcess(), ntdll, path, MAX_PATH) : 0;
+  if (length == 0 || length >= MAX_PATH) return;
+  // <dir>\System32\ntdll.dll: drop the last two components.
+  wchar_t* cut = wcsrchr(path, L'\\');
+  if (cut == nullptr) return;
+  *cut = 0;
+  cut = wcsrchr(path, L'\\');
+  if (cut == nullptr) return;
+  *cut = 0;
+  wcscpy(g_windows_device_dir, path);
+  g_windows_device_dir_length = wcslen(path);
+}
+
 // Whether `pc` is in a module of Windows itself (under the Windows
 // directory), other than the C runtime. Windows' own code may handle an
 // exception it raises with its own SEH (a __try around a probe of a pointer
@@ -651,21 +676,24 @@ bool FloatCode(DWORD exception, const CONTEXT* c, int* code, uint64_t* trapno) {
 // Windows' handling. The C runtime's string and memory functions, which
 // libc calls pass the program's pointers to, have no such handlers: a fault
 // in them is the program's own, as one in bionic's would be.
+// Only the memory manager is asked (VirtualQuery, GetMappedFileNameW: both
+// NtQueryVirtualMemory), never the loader: a fault can be raised while the
+// faulting thread holds the loader's locks (inside DllMain, a TLS callback,
+// GetModuleHandleEx itself), and a loader call here would then deadlock.
 bool InWindowsModule(uintptr_t pc) {
-  HMODULE module = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCWSTR>(pc), &module)) {
+  if (g_windows_device_dir_length == 0) return false;
+  MEMORY_BASIC_INFORMATION mbi;
+  if (VirtualQuery(reinterpret_cast<void*>(pc), &mbi, sizeof(mbi)) == 0 ||
+      mbi.Type != MEM_IMAGE) {
     return false;  // not an image: loaded ELF code, JIT code
   }
-  static wchar_t windows[MAX_PATH];
-  static const UINT windows_length = GetSystemWindowsDirectoryW(windows, MAX_PATH);
   wchar_t path[MAX_PATH];
-  const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
-  if (windows_length == 0 || windows_length >= MAX_PATH || length == 0 || length >= MAX_PATH ||
-      length <= windows_length || path[windows_length] != L'\\' ||
-      CompareStringOrdinal(path, static_cast<int>(windows_length), windows,
-                           static_cast<int>(windows_length), TRUE) != CSTR_EQUAL) {
+  const DWORD length =
+      GetMappedFileNameW(GetCurrentProcess(), reinterpret_cast<void*>(pc), path, MAX_PATH);
+  const size_t dir = g_windows_device_dir_length;
+  if (length == 0 || length >= MAX_PATH || length <= dir || path[dir] != L'\\' ||
+      CompareStringOrdinal(path, static_cast<int>(dir), g_windows_device_dir,
+                           static_cast<int>(dir), TRUE) != CSTR_EQUAL) {
     return false;
   }
   const wchar_t* name = wcsrchr(path, L'\\') + 1;
@@ -1042,6 +1070,7 @@ extern "C" void gesher_install_fault_signals(void) {
   static bool installed = false;
   if (installed) return;
   installed = true;
+  InitWindowsDeviceDir();
   struct sigaction act;
   memset(&act, 0, sizeof(act));
   act.sa_sigaction = Unhandled;
