@@ -288,8 +288,16 @@ final class WebViewAuthBridge {
                     if (info != null && WORKER.equals(info.optString("url"))) workerEvents++;
                     return;
                 }
-                if (method.equals("Target.targetDestroyed") || method.equals("Target.detachedFromTarget")) {
-                    if (workerTarget.equals(event.optString("targetId")) || session.equals(event.optString("sessionId"))) restart();
+                if (method.equals("Target.targetDestroyed")) {
+                    if (workerTarget.equals(event.optString("targetId"))) restart();
+                    return;
+                }
+                if (method.equals("Target.detachedFromTarget")) {
+                    // Chromium still names the target here; another session of the same worker
+                    // (one detachLate just closed) detaching does not end the current session.
+                    String detached = event.optString("sessionId");
+                    if (detached.isEmpty() ? workerTarget.equals(event.optString("targetId"))
+                            : detached.equals(session)) restart();
                     return;
                 }
                 if (!method.equals("Runtime.bindingCalled") || !session.equals(eventSession)

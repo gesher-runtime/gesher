@@ -277,7 +277,18 @@ public final class WebViewAuthBridgeTest {
    f.queue.deadlines.remove(0).run();f.queue.pump();
    f.answer(attach,object("sessionId","late-2"));
    check(f.detaches("late-2").size()==1,"Late attach after a timeout leaked its session");
+   // Chromium reports that detach with the worker's target id: it must not restart this round.
+   long rounds=f.count("Target.setDiscoverTargets");
+   f.event(f.a,"Target.detachedFromTarget",object("sessionId","late-2","targetId","worker"),"");
+   check(f.count("Target.setDiscoverTargets")==rounds,"Detaching a late session restarted the retried handshake");
    f.handshake();
+   f.event(f.a,"Target.detachedFromTarget",object("sessionId","late-2","targetId","worker"),"");
+   check(f.count("Target.setDiscoverTargets")==rounds&&f.a.ready.get(f.a.ready.size()-1)==Boolean.TRUE,
+       "Detaching a late session restarted a ready bridge");
+   // The current session detaching still restarts the handshake.
+   f.event(f.a,"Target.detachedFromTarget",object("sessionId",f.session,"targetId","worker"),"");
+   check(f.count("Target.setDiscoverTargets")==rounds+1,"Detaching the current worker session did not restart");
+   f.session="session-3";f.handshake();
    check(f.a.ready.get(f.a.ready.size()-1)==Boolean.TRUE&&f.detaches(f.session).isEmpty(),"The retried handshake was disturbed by the late attach");
    check(f.a.nativeSessions.keySet().equals(Set.of(f.session)),"Native sessions were "+f.a.nativeSessions);
   }

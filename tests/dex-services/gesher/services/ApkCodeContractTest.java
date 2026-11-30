@@ -172,6 +172,9 @@ public final class ApkCodeContractTest {
         }
         Files.delete(lock.toPath());
         // The production lease accepts the lock file it created and holds (its path names it).
+        // Its retry on a mismatch is not driven here: the race (a sweep removing the lock and
+        // another open recreating it between lease()'s open and its lock) has no test hook;
+        // the check lease() applies is the namesOpenedFile comparison exercised above.
         File source = apk(new File(root.getParentFile(), "sources"), "relocked.apk", "relocked launch code");
         File staged = ApkCode.snapshot(source.getPath());
         File stagedLock = new File(root, staged.getName() + ".lock");
