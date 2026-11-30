@@ -144,7 +144,10 @@ resume it, and nothing has asked for it.
   50 ms for the calls in progress to leave (they hold no lock of the set
   yet), failing like a round that found a lock busy if one does not. Threads
   that call them meanwhile wait until the parent reopens the gate after the
-  clone; the child resets it. Host code that allocates directly (the
+  clone; the child resets it. A fork from a guest handler that interrupted
+  the forking thread's own heap call (a crash reporter forking from a
+  `SIGSEGV` handler for a fault inside `free`) does not wait for that call,
+  which the child keeps. Host code that allocates directly (the
   shim's own allocations inside other libc functions, ART's and other
   libraries' threads) is not behind the gate: a parent's thread allocating
   there at the clone remains a risk for the child's heap.

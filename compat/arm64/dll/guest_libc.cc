@@ -656,9 +656,19 @@ class GuestHeapCall {
   GuestHeapCall& operator=(const GuestHeapCall&) = delete;
 };
 
+// The calling thread's own count: 1 while it is inside a heap call. A fork
+// from a guest handler that interrupted one of this thread's heap calls (a
+// crash reporter's SIGSEGV handler forking for a fault inside free, which
+// fault_signals delivers on this thread) must not wait for itself: it would
+// fail every round until the fork set's deadline. Such a fork leaves the
+// child that heap call's state, as a fork from a signal handler does on Linux.
+int32_t OwnHeapGateCount(size_t slot) {
+  return t_heap_gate_depth > 0 && t_heap_gate_slot == static_cast<int32_t>(slot) ? 1 : 0;
+}
+
 bool HeapGateEmpty() {
-  for (const HeapGateSlot& slot : g_heap_gate_slots) {
-    if (slot.inside.load(std::memory_order_seq_cst) != 0) return false;
+  for (size_t i = 0; i < kHeapGateSlots; ++i) {
+    if (g_heap_gate_slots[i].inside.load(std::memory_order_seq_cst) != OwnHeapGateCount(i)) return false;
   }
   return true;
 }
@@ -682,9 +692,12 @@ bool CloseHeapGate() {
 void OpenHeapGate() { g_heap_gate_closed.store(0, std::memory_order_seq_cst); }
 
 // In the child: none of the parent's other threads exists, so none is inside
-// or waiting; the forking thread was in no heap call.
+// or waiting; the forking thread keeps only its own count (a heap call a
+// handler interrupted, left when the handler returns).
 void ResetHeapGateInChild() {
-  for (HeapGateSlot& slot : g_heap_gate_slots) slot.inside.store(0, std::memory_order_relaxed);
+  for (size_t i = 0; i < kHeapGateSlots; ++i) {
+    g_heap_gate_slots[i].inside.store(OwnHeapGateCount(i), std::memory_order_relaxed);
+  }
   g_heap_gate_closed.store(0, std::memory_order_seq_cst);
 }
 
