@@ -773,7 +773,16 @@ static void seqpacket_reset_with_queued(void) {
   close(sv[0]);
   char buf[16];
   int records = 0, resets = 0, in_order = 1, eof = 0, reset_first = 0;
-  check("the survivor sees the pending error (POLLERR)", (seqpacket_revents(sv[1], POLLIN, 1000) & POLLERR) != 0);
+  // The order is the survivor's once the closer's end has arrived (POLLHUP):
+  // on Gesher that end is a loopback FIN, which can follow close() by a moment.
+  int revents = 0;
+  for (int i = 0; i < 200; ++i) {
+    revents = seqpacket_revents(sv[1], POLLIN, 10);
+    if (revents & POLLHUP) break;
+    seqpacket_sleep_ms(10);
+  }
+  check("the closer's end arrives (POLLHUP)", (revents & POLLHUP) != 0);
+  check("the survivor sees the pending error (POLLERR)", (revents & POLLERR) != 0);
   for (int i = 0; i < 10 && !eof; ++i) {
     errno = 0;
     const ssize_t n = recv(sv[1], buf, sizeof(buf), 0);
@@ -799,6 +808,48 @@ static void seqpacket_reset_with_queued(void) {
   close(sv[1]);
 }
 
+// The closer fills the survivor's queue with large records and closes: the
+// survivor's poll and reads walk that full queue after the closer's end has
+// arrived. Each read is a whole record, in order; the end is end of file
+// once every record is read (on Gesher a record whose tail the close could
+// not send is lost, and the end is ECONNRESET instead; Linux never splits).
+static void seqpacket_closed_full_of_large(void) {
+  int sv[2];
+  check("closed full of large records: socketpair", socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, sv) == 0);
+  const size_t size = 4000;
+  const int queued = seqpacket_fill_until_full(sv[0], 900, size);
+  check("the closer fills the queue with 4000-byte records", queued > 0);
+  close(sv[0]);
+  int revents = 0;
+  for (int i = 0; i < 200; ++i) {
+    revents = seqpacket_revents(sv[1], POLLIN, 10);
+    if (revents & POLLHUP) break;
+    seqpacket_sleep_ms(10);
+  }
+  check("the survivor sees the closer's end (POLLHUP) with records to read",
+        (revents & POLLHUP) != 0 && (revents & POLLIN) != 0);
+  unsigned char data[4096];
+  int records = 0, whole = 1, end = 0, end_error = 0;
+  for (int i = 0; i < queued + 10 && !end; ++i) {
+    errno = 0;
+    const ssize_t n = recv(sv[1], data, sizeof(data), 0);
+    if (n == (ssize_t)size && seqpacket_matches(data, size, 900 + (uint32_t)records)) {
+      ++records;
+    } else if (n == 0 || (n < 0 && errno == ECONNRESET)) {
+      end = 1;
+      end_error = n < 0;
+    } else {
+      whole = 0;
+      end = 1;
+    }
+  }
+  check("every read is a whole record, in order", whole && records <= queued);
+  check("the end is end of file after every record (or ECONNRESET for a record lost in the close)",
+        end && (end_error ? records < queued : records == queued));
+  check("and stays the end", recv(sv[1], data, sizeof(data), 0) <= 0);
+  close(sv[1]);
+}
+
 static void seqpacket_contract(void) {
   signal(SIGPIPE, SIG_IGN);
   seqpacket_boundaries();
@@ -813,6 +864,7 @@ static void seqpacket_contract(void) {
   seqpacket_send_buffer();
   seqpacket_contention();
   seqpacket_reset_with_queued();
+  seqpacket_closed_full_of_large();
 #ifdef SEQPACKET_FORK
   seqpacket_two_processes();
 #endif
