@@ -329,6 +329,11 @@ int main() {
     s = g.Update(1.00005f, base + 5.0f, base + 5.0f);
     check(!s.scroll && !s.pinch_begin && !s.pinch_update,
           "a scale change below the pinch threshold moves nothing");
+    s = g.Update(1.00005f, base + 5.0f, base + 69.0f);
+    check(s.scroll && near(s.scroll_y, 1.0f) && near(s.scroll_x, 0.0f) && !s.pinch_begin,
+          "after scale noise, a pan at that scale scrolls only its own movement");
+    s = g.Update(1.00005f, base + 5.0f, base + 133.0f);
+    check(s.scroll && near(s.scroll_y, 1.0f), "and keeps scrolling at the drifted scale");
     s = g.Update(1.5f, base - 300.0f, base - 300.0f);
     check(s.pinch_begin && s.pinch_update && near(s.pinch_factor, 1.5f) && !s.scroll,
           "a scale change starts a pinch with its factor, its translation is no scroll");

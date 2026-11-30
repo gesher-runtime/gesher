@@ -89,7 +89,11 @@ class TouchpadGesture {
       last_ty_ = ty;
       if (pinched_ && !pinching_) return step;  // the pinch ended: no scroll until Begin
       if (!pinching_) {
-        if (std::fabs(scale / start_scale_ - 1.0f) < kPinchStartEpsilon) return step;
+        if (std::fabs(scale / start_scale_ - 1.0f) < kPinchStartEpsilon) {
+          // Scale noise short of a pinch: later frames at this scale pan.
+          last_scale_ = scale;
+          return step;
+        }
         pinching_ = pinched_ = true;
         step.pinch_begin = true;
         last_scale_ = start_scale_;
