@@ -1,11 +1,13 @@
 // gesher-base: the Linux socket API (<sys/socket.h>), over the Winsock side
 // in winsock.cc (see socket_internal.h). Only Linux's constants here.
 #include <errno.h>
+#include <limits.h>
 #include <linux/netlink.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -732,19 +734,24 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
   // before its bytes are written, at the position where they begin, so the
   // read that returns their first byte takes it (RecvOwned).
   // As on Linux, a stream message without bytes carries no descriptors.
+  // A sender with more than its RLIMIT_NOFILE descriptors in flight gets
+  // ETOOMANYREFS, as on Linux (the broker counts them per sending process).
   ws::RightsToken token;
   if (!rights.empty()) {
     SocketFd state;
     if (!Lookup(fd, &state)) return -1;
     size_t total = 0;
     for (const ws::Buffer& b : buffers) total += b.len;
+    struct rlimit files = {RLIM_INFINITY, RLIM_INFINITY};
+    getrlimit(RLIMIT_NOFILE, &files);
     if (state.description->unix_datagram_pair.load()) {
-      if (!gesher::DepositRights(rights, 0, 0, &token)) return -1;
+      if (!gesher::DepositRights(rights, 0, 0, total, files.rlim_cur, 0, &token)) return -1;
     } else if (total != 0) {
       uint16_t own, peer;
       if (!ws::StreamPorts(state.socket, *state.description, &own, &peer) ||
           !gesher::DepositRights(rights, static_cast<uint64_t>(peer) << 16 | own,
-                                 gesher::StreamPosition(own, true), &token)) {
+                                 gesher::StreamPosition(own, true), total, files.rlim_cur,
+                                 state.socket, &token)) {
         return -1;
       }
     }
@@ -1165,6 +1172,16 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     if (value == nullptr || len < sizeof(linger)) return errno = EINVAL, -1;
     linger l;
     memcpy(&l, value, sizeof(l));
+    // An AF_UNIX pair end (N43): Linux records SO_LINGER, and an AF_UNIX
+    // close never lingers or resets on it. Kept in the description, not on
+    // the loopback socket: there it would make the close of any one handle
+    // of the end (another process's, the descriptor broker's) linger or
+    // reset the connection for every holder.
+    if (IsUnixPairEnd(*state.description)) {
+      state.description->unix_linger.store(
+          l.l_onoff == 0 ? 0 : l.l_linger < 0 ? 1 : l.l_linger == INT_MAX ? INT_MAX : l.l_linger + 1);
+      return 0;
+    }
     return ws::SetLinger(state.socket, l.l_onoff != 0, l.l_linger);
   }
   if (level == IPPROTO_IP && name == IP_MULTICAST_IF) {
@@ -1297,7 +1314,13 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     if (*len < sizeof(linger)) return errno = EINVAL, -1;
     bool on;
     int seconds;
-    if (ws::GetLinger(state.socket, &on, &seconds) < 0) return -1;
+    if (IsUnixPairEnd(*state.description)) {
+      const int stored = state.description->unix_linger.load();
+      on = stored != 0;
+      seconds = stored != 0 ? stored - 1 : 0;
+    } else if (ws::GetLinger(state.socket, &on, &seconds) < 0) {
+      return -1;
+    }
     linger l = {on ? 1 : 0, seconds};
     memcpy(value, &l, sizeof(l));
     *len = sizeof(l);
@@ -1363,6 +1386,23 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
   *socket = state.socket;
   *metadata = m;
   return true;
+}
+
+void gesher::DiscardTransferredSocket(uintptr_t socket, uint64_t metadata) {
+  const uint64_t pair_bits = kTransferUnixDatagram | kTransferUnixStream;
+  if ((metadata & pair_bits) == 0 || !ws::Startup()) {
+    ws::Close(socket);
+    return;
+  }
+  // The description its close needs: an AF_UNIX pair end's kind (ws::Close
+  // releases what waits for it when this was its last handle).
+  auto description = std::make_shared<ws::SocketDescription>();
+  const bool seqpacket = (metadata & pair_bits) == pair_bits;
+  description->unix_seqpacket_pair.store(seqpacket);
+  description->unix_datagram_pair.store((metadata & kTransferUnixDatagram) != 0);
+  description->unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
+  description->native_nonblocking_datagram = seqpacket;
+  ws::Close(socket, description);
 }
 
 int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
