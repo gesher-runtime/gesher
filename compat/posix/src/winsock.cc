@@ -1548,6 +1548,12 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
       if (SeqpacketPeerGone(s)) return SeqpacketReset(description);
       return kRecordIncomplete;
     case RecordHead::kEnd:
+      // The peer shut down its writing side, then closed over unread
+      // records: the reset marker follows its end marker.
+      if (QueueHoldsReset(s, description, false)) {
+        description.seqpacket_reset_early.store(true);
+        return errno = ECONNRESET, -1;
+      }
       if (!peek) ConsumeEndMarker(s, description);
       return 0;
     case RecordHead::kResetMarker: {
@@ -1976,33 +1982,33 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
     // so the close is an orderly end, and tell the peer in band: it reports
     // ECONNRESET first, then reads its queued records, then 0.
     const bool unread = DrainUnread(s, description, &discarded);
-    bool marker_out = true;  // or not needed: the peer is gone
     if (unread && !SeqpacketPeerGone(s)) {
       std::lock_guard<std::mutex> send(description.seqpacket_send_mutex);
       const UnixCredentials self = LocalCredentials();
       const UnixRecordHeader marker = {kRecordMagic, kRecordVersion, static_cast<uint16_t>(kRecordHeader),
                                        self.pid, self.uid, self.gid, 0, 0, kRecordReset};
-      marker_out = SendMarkerRecord(static_cast<SOCKET>(s), description, marker);
-      const ULONGLONG deadline = GetTickCount64() + 200;
-      while (marker_out && description.seqpacket_tail_pending.load() &&
-             FlushTail(static_cast<SOCKET>(s), description) == EAGAIN && GetTickCount64() < deadline) {
-        WSAPOLLFD fd = {static_cast<SOCKET>(s), POLLWRNORM, 0};
-        WSAPoll(&fd, 1, 10);
+      // The marker cannot go out after this end's own shutdown(SHUT_RDWR)
+      // (its sending side is already ended): the close stays orderly, and the
+      // peer reads its records, then 0, without ECONNRESET (ADR 0088). Should
+      // the marker's tail not leave within the bound, the cut record and the
+      // end that follows it read as ECONNRESET at the peer (RecordHead::kPartial).
+      // An abortive close is never used: it would discard every record still
+      // queued for the peer, and the descriptors they carry.
+      if (SendMarkerRecord(static_cast<SOCKET>(s), description, marker)) {
+        const ULONGLONG deadline = GetTickCount64() + 200;
+        while (description.seqpacket_tail_pending.load() &&
+               FlushTail(static_cast<SOCKET>(s), description) == EAGAIN && GetTickCount64() < deadline) {
+          WSAPOLLFD fd = {static_cast<SOCKET>(s), POLLWRNORM, 0};
+          WSAPoll(&fd, 1, 10);
+        }
       }
-      if (description.seqpacket_tail_pending.load()) marker_out = false;
     }
-    // Without the marker out the peer must still learn of the reset: the
-    // close becomes Windows' own (an abortive close, ECONNRESET at the peer),
-    // never an orderly end announced in its place.
-    if (unread && !marker_out) {
-      const linger abort = {1, 0};
-      Api().setsockopt(static_cast<SOCKET>(s), SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&abort),
-                       sizeof(abort));
-    }
-    if (unread && marker_out) {
+    if (unread) {
       // End the sending side now, then take what arrived meanwhile: the peer
       // learns of the close at once, so little can still arrive between this
       // last drain and closesocket (which would turn the close into a reset).
+      // Whether or not the marker went out, closesocket would end it in order
+      // anyway; ending it here only comes earlier.
       Api().shutdown(static_cast<SOCKET>(s), SD_SEND);
       DrainUnread(s, description, &discarded);
     }

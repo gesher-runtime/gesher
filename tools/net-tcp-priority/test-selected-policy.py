@@ -21,7 +21,7 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #683 (#725) makes mprotect of an unaligned start EINVAL before the
 #   zero-length success, as Linux's do_mprotect_pkey does.
 SOURCE_TRANSITIONS=(
- ('tools/net-tcp-priority/qualified/seqpacket-reset-source','cf439fd4c08c18517b3cce3f8ca4def513ab99171c718259c1ac9349cf206639'),
+ ('tools/net-tcp-priority/qualified/seqpacket-reset-source','6d3cc7cb1d3b7313aaaba080ed37876e1841b486b50ba3509d7b8deb8e177a13'),
  ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','de59d446a283074906121fd022858c7b690e2a0f04c69faadeb3915be58b051a'),
  ('tools/net-tcp-priority/qualified/seqpacket-source','adbd1d27a67dc69dff7c4888d31ae65cc1a251b6438110860e166ea526eb8d9f'),
  ('tools/net-tcp-priority/qualified/mprotect-alignment-source','0a207dec5295a27a0bfd90178c997702cff1e4d37129895efa1406d50a94b45f'),

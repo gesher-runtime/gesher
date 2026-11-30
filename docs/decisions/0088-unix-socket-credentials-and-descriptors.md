@@ -234,10 +234,16 @@ Each phase is a PR with contract tests:
   `POLLERR`), as Linux reports the pending error, then reads the records
   queued for it, then 0. Records queued for the survivor are lost only when
   another process still holds a duplicate of the closing end (nothing is
-  taken from the queue then, and Windows' reset discards them), when the
-  marker cannot be sent (the close is Windows' reset, reported as
-  `ECONNRESET`), or when records arrive in the short window between the last
-  drain and `closesocket`. `SHUT_RD` does not make the
+  taken from the queue then, and Windows' reset discards them) or when
+  records arrive in the short window between the last drain and
+  `closesocket`. The close is never made abortive, which would discard them.
+  After the closer's own `shutdown(SHUT_RDWR)` its sending side is ended and
+  carries no marker: the survivor reads its records, then 0, and gets no
+  `ECONNRESET` (Linux reports one). A marker that cannot leave within the
+  close's bound (behind a record tail Windows has not taken) arrives cut,
+  which reads as `ECONNRESET`, or not at all, which reads as 0. After the
+  closer's `SHUT_WR` the reset marker follows its end marker, and the
+  survivor reports `ECONNRESET` before that end. `SHUT_RD` does not make the
   peer's writes fail; a write is not refused with a pending `ECONNRESET`
   first (it is `EPIPE`); a received peek gets no descriptors; Gesher raises
   no `SIGPIPE` for sockets (nor pipes), so `EPIPE` is the only report; two

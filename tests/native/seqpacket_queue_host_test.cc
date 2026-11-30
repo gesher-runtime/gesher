@@ -33,8 +33,9 @@ void Record(std::vector<char>* queue, uint32_t payload, uint32_t kind = 0) {
   Header header;
   header.payload = payload;
   header.kind = kind;
-  const char* raw = reinterpret_cast<const char*>(&header);
-  queue->insert(queue->end(), raw, raw + sizeof(header));
+  const size_t at = queue->size();
+  queue->resize(at + sizeof(header));
+  std::memcpy(queue->data() + at, &header, sizeof(header));
   queue->insert(queue->end(), payload, 'x');
 }
 
