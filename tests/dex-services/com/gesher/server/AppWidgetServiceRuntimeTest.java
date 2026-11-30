@@ -261,6 +261,24 @@ public final class AppWidgetServiceRuntimeTest {
         check(api.hasBindAppWidgetPermission(H, 0), "MODIFY_APPWIDGET_BIND_PERMISSIONS holder cannot read");
         env.held.clear();
 
+        // Gesher Widgets' consent screen binds only the asking app's own widget id.
+        env.caller = host;
+        int idX = api.allocateAppWidgetId(H, 7);
+        env.caller = builtin;
+        check(!api.bindAppWidgetId(B, idX, 0, simple, null), "the device's host bound another app's widget unasked");
+        Bundle wrongSubject = new Bundle();
+        wrongSubject.putString(AppWidgetService.EXTRA_BIND_FOR, S);
+        check(!api.bindAppWidgetId(B, idX, 0, simple, wrongSubject), "consent for one app bound another's widget");
+        Bundle subject = new Bundle();
+        subject.putString(AppWidgetService.EXTRA_BIND_FOR, H);
+        check(api.bindAppWidgetId(B, idX, 0, simple, subject), "consented bind for the asking app refused");
+        env.caller = host;
+        check(!api.getAppWidgetOptions(H, idX).containsKey(AppWidgetService.EXTRA_BIND_FOR),
+                "the consent subject was kept in the widget's options");
+        api.deleteAppWidgetId(H, idX);
+        service.flush();
+        env.broadcasts.clear();
+
         // --- bind, broadcasts and periodic updates ---
         env.caller = host;
         Bundle options = new Bundle();
@@ -514,7 +532,7 @@ public final class AppWidgetServiceRuntimeTest {
         Intent deleted = env2.last(AppWidgetManager.ACTION_APPWIDGET_DELETED);
         check(deleted != null && deleted.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1) == idA
                 && env2.count(AppWidgetManager.ACTION_APPWIDGET_DISABLED, counter) == 0
-                && callbacks2.has("removed " + idA), "deleting one of two widgets");
+                && !callbacks2.has("removed " + idA), "deleting one of two widgets (the host deleting its own id hears nothing back)");
         env2.caller = builtin;
         api2.deleteAppWidgetId(B, idPin);
         restarted.flush();
@@ -525,7 +543,7 @@ public final class AppWidgetServiceRuntimeTest {
         restarted.packageRemoved(P);
         restarted.flush();
         check(widgetsBefore == 1 && api2.getAppWidgetIdsForHost(H, 7).length == 0
-                && callbacks2.has("removed " + idB)
+                && callbacks2.has("update " + idB + " null") && callbacks2.has("removed " + idB)
                 && api2.getInstalledProvidersForProfile(-1, 0, null).getList().isEmpty(),
                 "an uninstalled provider's widgets stayed");
         check(!restarted.hasBoundWidgets(P), "an uninstalled provider still counts as bound");

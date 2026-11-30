@@ -1683,7 +1683,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 if (previous == null) mVerifiedIntentSenderSource.remove();
                 else mVerifiedIntentSenderSource.set(previous);
             }
-        });
+        }, flagsMask, flagsValues);
     }
 
     @Override
@@ -5102,9 +5102,11 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 // activity has already launched even if its looper never becomes idle.
                 if (!launched(r) && !r.finishing && r.state != State.DESTROYED) r.launchFailed = true;
                 recordUsage(r, ActivityUsageHistory.State.TERMINATED);
-                activityEnded(r);
                 if (r.finishing || r.state == State.DESTROYED
                         || r.savedState == null && (r.info.flags & ActivityInfo.FLAG_STATE_NOT_NEEDED) == 0) {
+                    // Only a removed activity has ended; one kept with its saved state
+                    // is recreated in a new process (a configuration still in progress).
+                    activityEnded(r);
                     // A removed activity cannot return its result. A finishing activity
                     // already submitted its result and must keep that outcome.
                     if (!r.finishing && r.state != State.DESTROYED && r.resultTo != null) {

@@ -24,8 +24,29 @@ final class WidgetHost extends AppWidgetHost {
     private static final String PREFS = "panel";
     private static final String ORDER = "order";
 
+    private Runnable mOnChange;
+
     WidgetHost(Context context) {
         super(context.getApplicationContext(), HOST_ID);
+    }
+
+    /** Told (on the main thread) when a widget is removed or the providers change. */
+    void setOnChange(Runnable onChange) {
+        mOnChange = onChange;
+    }
+
+    /** The provider's app was uninstalled, or the provider removed the widget. */
+    @Override
+    public void onAppWidgetRemoved(int appWidgetId) {
+        Runnable onChange = mOnChange;
+        if (onChange != null) onChange.run();
+    }
+
+    /** Providers were added, updated or removed: the panel shows what is left. */
+    @Override
+    protected void onProvidersChanged() {
+        Runnable onChange = mOnChange;
+        if (onChange != null) onChange.run();
     }
 
     @Override

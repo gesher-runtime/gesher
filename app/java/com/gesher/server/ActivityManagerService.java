@@ -187,10 +187,6 @@ public final class ActivityManagerService extends IActivityManager.Default {
         mProviders.unpublish(app);
     }
 
-    /**
-     * Whether something keeps the process although it has no activity: a service of it,
-     * a manifest receiver waiting/executing, or a provider another package uses.
-     */
     /** How long a bound widget provider's idle process stays after its last work. */
     static final long WIDGET_PROVIDER_LINGER_MS = 15_000;
     private volatile java.util.function.Predicate<String> mBoundWidgetPackages = name -> false;
@@ -224,6 +220,11 @@ public final class ActivityManagerService extends IActivityManager.Default {
         return true;
     }
 
+    /**
+     * Whether something keeps the process although it has no activity: a service of it,
+     * a manifest receiver waiting/executing, a provider another package uses, or a bound
+     * widget provider's short linger ({@link #lingers}).
+     */
     boolean keepsAlive(ActivityTaskManagerService.ProcessRecord app) {
         if (app != null && GmsPackageSupport.PACKAGE_GMS.equals(app.packageName)) return true;
         if (lingers(app)) return true;

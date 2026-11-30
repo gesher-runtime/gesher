@@ -98,6 +98,7 @@ public final class WidgetsActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        mHost.setOnChange(this::rebuild);
         mHost.startListening();
         rebuild();
     }
@@ -106,6 +107,7 @@ public final class WidgetsActivity extends Activity {
     protected void onStop() {
         super.onStop();
         mHost.stopListening();
+        mHost.setOnChange(null);
     }
 
     @Override

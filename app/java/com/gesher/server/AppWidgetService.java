@@ -93,6 +93,11 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     /** Gesher Widgets, the device's widget host and the bind/pin confirmation screens. */
     static final String HOST_PACKAGE = "com.gesher.widgets";
     static final String CONFIRM_PIN_ACTIVITY = HOST_PACKAGE + ".ConfirmPinActivity";
+    /**
+     * The bind option Gesher Widgets' consent screen sets to the app that asked
+     * (ACTION_APPWIDGET_BIND): it may bind only that app's own, unbound widget. Not kept.
+     */
+    static final String EXTRA_BIND_FOR = "com.gesher.widgets.extra.BIND_FOR";
     /** AOSP's MIN_UPDATE_PERIOD for a user build. */
     static final long MIN_UPDATE_PERIOD_MS = 30 * 60 * 1000L;
     static final int MAX_HOSTS_PER_PACKAGE = 20;
@@ -327,7 +332,14 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         try {
             for (int pass = 0; pass < 100; pass++) {
                 mDispatch.submit(() -> { }).get(30, TimeUnit.SECONDS);
-                if (mDispatch.getQueue().isEmpty()) return;
+                // The worker may still be finishing the marker, or already be running a
+                // task queued behind it: idle means nothing queued and nothing running.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                while (mDispatch.getQueue().isEmpty() && mDispatch.getActiveCount() > 0
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(1);
+                }
+                if (mDispatch.getQueue().isEmpty() && mDispatch.getActiveCount() == 0) return;
             }
         } catch (Exception e) {
             throw new IllegalStateException("appwidget dispatch did not finish", e);
@@ -443,6 +455,20 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             ensureLoadedLocked();
             Host host = lookupOrAddHostLocked(uidOf(caller), callingPackage, hostId);
             host.callbacks = callbacks;
+            try {
+                // A host process that dies stops listening; its widgets stay.
+                callbacks.asBinder().linkToDeath(() -> {
+                    synchronized (mLock) {
+                        if (host.callbacks == callbacks) {
+                            host.callbacks = null;
+                            pruneHostLocked(host);
+                        }
+                    }
+                }, 0);
+            } catch (RemoteException dead) {
+                host.callbacks = null;
+                return ParceledListSlice.emptyList();
+            }
             long sequence = ++mSequence;
             List<PendingHostUpdate> updates = new ArrayList<>();
             for (int id : appWidgetIds == null ? new int[0] : appWidgetIds) {
@@ -500,7 +526,7 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             Host host = lookupOrAddHostLocked(uidOf(caller), callingPackage, hostId);
             // AOSP ensureWidgetCountBeforeAddLocked: the host's oldest widgets make room.
             while (host.widgets.size() >= MAX_WIDGETS_PER_HOST) {
-                deleteWidgetLocked(host.widgets.get(0));
+                deleteWidgetLocked(host.widgets.get(0), true);
             }
             Widget widget = new Widget(++mNextId);
             widget.host = host;
@@ -519,7 +545,9 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             ensureLoadedLocked();
             Widget widget = lookupLocked(appWidgetId, caller, callingPackage);
             if (widget == null) return;
-            deleteWidgetLocked(widget);
+            boolean byHost = widget.host != null && widget.host.uid == uidOf(caller)
+                    && widget.host.packageName.equals(callingPackage);
+            deleteWidgetLocked(widget, !byHost);
             saveLocked();
         }
     }
@@ -632,8 +660,21 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
                 SystemServer.log("appwidget: no provider " + providerComponent.flattenToShortString());
                 return false;
             }
+            Bundle stored = options == null ? new Bundle() : new Bundle(options);
+            String consentFor = stored.getString(EXTRA_BIND_FOR);
+            stored.remove(EXTRA_BIND_FOR);
+            boolean ownHost = widget.host != null && widget.host.uid == uidOf(caller)
+                    && widget.host.packageName.equals(callingPackage);
+            if (caller != null && !ownHost && trustedHostLocked(caller)
+                    && !mEnv.callerHolds(Manifest.permission.BIND_APPWIDGET)
+                    && (widget.host == null || !widget.host.packageName.equals(consentFor))) {
+                // Gesher Widgets binds another app's widget only for that app's own request
+                // (ACTION_APPWIDGET_BIND names the requesting host as the consent subject).
+                SystemServer.log("appwidget: widget " + appWidgetId + " is not " + consentFor + "'s");
+                return false;
+            }
             widget.provider = provider;
-            widget.options = options == null ? new Bundle() : new Bundle(options);
+            widget.options = stored;
             if (!widget.options.containsKey(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY)) {
                 widget.options.putInt(AppWidgetManager.OPTION_APPWIDGET_HOST_CATEGORY,
                         AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN);
@@ -1306,7 +1347,11 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
 
     // --- deletion ---------------------------------------------------------------------------
 
-    private void deleteWidgetLocked(Widget widget) {
+    /**
+     * Deletes the widget. {@code notifyHost}: the host did not delete it itself (the
+     * provider did, or the host's widget limit), so it is told the id was removed.
+     */
+    private void deleteWidgetLocked(Widget widget, boolean notifyHost) {
         Host host = widget.host;
         if (host != null) {
             host.widgets.remove(widget);
@@ -1314,7 +1359,11 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         }
         mWidgets.remove(widget);
         mConfigurePending.remove(widget.id);
-        removedLocked(widget);
+        if (notifyHost) {
+            removedLocked(widget);
+        } else {
+            widget.sequences.clear();
+        }
         Provider provider = widget.provider;
         if (provider != null) {
             provider.widgets.remove(widget);
@@ -1327,8 +1376,9 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
         }
     }
 
+    /** The host itself, or its package, is going: it is not told about each widget. */
     private void deleteHostLocked(Host host) {
-        for (Widget widget : new ArrayList<>(host.widgets)) deleteWidgetLocked(widget);
+        for (Widget widget : new ArrayList<>(host.widgets)) deleteWidgetLocked(widget, false);
         mHosts.remove(host);
         host.callbacks = null;
     }
@@ -1340,6 +1390,9 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
     /** The provider is gone: its widgets are removed from their hosts, no broadcast to it. */
     private void deleteProviderLocked(Provider provider) {
         for (Widget widget : new ArrayList<>(provider.widgets)) {
+            // AOSP deleteWidgetsLocked: the host first gets empty views, so it stops
+            // showing the provider's RemoteViews and their PendingIntents at once.
+            updateInstanceLocked(widget, null, false, null);
             provider.widgets.remove(widget);
             widget.views = null;
             Host host = widget.host;
@@ -1876,6 +1929,15 @@ final class AppWidgetService extends com.android.internal.appwidget.IAppWidgetSe
             // A new device: no widgets yet.
         } catch (Exception failure) {
             SystemServer.log("appwidget: state not restored: " + failure);
+            // What could be read is kept; the next save would replace the rest. Keep the
+            // unreadable original beside it for the user or a later version.
+            try {
+                File base = mFile.getBaseFile();
+                java.nio.file.Files.copy(base.toPath(), new File(base.getPath() + ".unreadable-"
+                        + System.currentTimeMillis()).toPath());
+            } catch (IOException | RuntimeException copy) {
+                SystemServer.log("appwidget: unreadable state not kept: " + copy);
+            }
         }
     }
 

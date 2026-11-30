@@ -25,6 +25,8 @@ import android.widget.TextView;
  * can withdraw by answering again with it unchecked.
  */
 public final class BindWidgetActivity extends Activity {
+    /** AppWidgetService.EXTRA_BIND_FOR: the app whose own widget id this consent is for. */
+    static final String BIND_FOR = "com.gesher.widgets.extra.BIND_FOR";
     private String mCaller;
     private int mId = AppWidgetManager.INVALID_APPWIDGET_ID;
     private ComponentName mProvider;
@@ -118,8 +120,11 @@ public final class BindWidgetActivity extends Activity {
 
     private void create(boolean alwaysAllow) {
         boolean bound = false;
+        // The system binds only the asking app's own widget id for this consent.
+        Bundle options = mOptions == null ? new Bundle() : new Bundle(mOptions);
+        options.putString(BIND_FOR, mCaller);
         try {
-            bound = mManager.bindAppWidgetIdIfAllowed(mId, Process.myUserHandle(), mProvider, mOptions);
+            bound = mManager.bindAppWidgetIdIfAllowed(mId, Process.myUserHandle(), mProvider, options);
         } catch (RuntimeException failure) {
             // Not this app's to bind, or no longer there: the request is canceled.
         }
