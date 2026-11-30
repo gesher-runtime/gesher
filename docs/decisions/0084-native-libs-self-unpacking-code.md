@@ -82,10 +82,12 @@ windows of `libtaz_full.so` (its arm64 build, the same scheme) reached 7.5.
 Code without FDEs (Flutter's `libapp.so`) is never measured.
 
 Such a stub's `mprotect` makes its own page read-write-execute while the end
-of the ciphertext is still in it. The FDEs of a pending page are therefore
-used only when it was made executable again after the load *and not
-writable*; in a page made writable and executable only the code that executes
-(the stub) is decoded. When the stub makes the range read-execute, the
+of the ciphertext is still in it. For an object detected by this criterion,
+the FDEs of a pending page are therefore used only when it was made
+executable again after the load *and not writable*; in a page made writable
+and executable only the code that executes (the stub) is decoded. Objects
+detected by the other three criteria keep using the FDEs of any page made
+executable again. When the stub makes the range read-execute, the
 decrypted code is rewritten as it first runs, FDEs included.
 
 **Code made executable after the load waits for its first execution.** The
@@ -165,7 +167,7 @@ Android section header table past EOF, which Android's linker rejects).
   coverage, an object without `.eh_frame_hdr`, and one whose FDE-covered
   bytes are less than half encrypted are not detected: their ciphertext is
   still rewritten at load.
-- In a self-unpacking object's page that is writable and executable, code
+- In the writable and executable page of an object with code encrypted in place, code
   reached only indirectly is not rewritten until the page is made executable
   again without write access (its `mov` loads are still recovered when they
   fault, 0014).

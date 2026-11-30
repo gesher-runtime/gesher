@@ -682,6 +682,7 @@ struct LazyObject {
   uintptr_t lo = 0, hi = 0;    // the reservation
   std::vector<Region> fdes;    // code ranges from .eh_frame_hdr (vaddrs)
   bool unpacking = false;      // self-unpacking: its file bytes are not its code
+  bool encrypted = false;      // ... encrypted in place (ciphertext where its code goes)
   bool anonymous = false;      // code a raw system call mapped outside every object
   uint64_t eh_frame_hdr = 0;   // vaddr of PT_GNU_EH_FRAME, if any
   bool eh_frame_hdr_read = false;  // read from memory after unpacking
@@ -1177,12 +1178,12 @@ bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated, int pr
     return o->done.count(page) != 0;
   };
   // FDEs describe a self-unpacking object's code only where it was unpacked:
-  // in a page made executable again after the load, and not writable. A page
-  // made writable and executable may still be unpacked into (the unpacker's
-  // own page, when its mprotect also covers the encrypted code there): in it
-  // only what executes is code.
-  auto unpacked = [](int page_prot, bool page_regenerated) {
-    return page_regenerated && (page_prot & PROT_WRITE) == 0;
+  // in a page made executable again after the load. For code encrypted in
+  // place, also not writable: a page made writable and executable may still
+  // be decrypted into (the unpacker's own page, when its mprotect also covers
+  // the encrypted code there), and in it only what executes is code.
+  auto unpacked = [o](int page_prot, bool page_regenerated) {
+    return page_regenerated && (!o->encrypted || (page_prot & PROT_WRITE) == 0);
   };
   auto fde_page = [&](uintptr_t page) {
     if (!walkable_page(page)) return false;
@@ -1502,6 +1503,7 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
   if (eh_frame_hdr_outside || upx || outside_code || encrypted) {
     stats->self_unpacking = true;
     object->unpacking = true;
+    object->encrypted = encrypted;
     std::fprintf(stderr,
                  "gesher elf: %s unpacks its code at run time (%s); it is rewritten as it runs\n",
                  name, upx ? "UPX" : eh_frame_hdr_outside ? ".eh_frame_hdr outside its file bytes"
