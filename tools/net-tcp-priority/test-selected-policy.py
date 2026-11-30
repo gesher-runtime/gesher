@@ -43,9 +43,14 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #56 N30 caps a blocking pipe read that has to wait at 60 KiB (and takes
 #   the rest of the write that fills it), so that a waiting reader leaves an
 #   empty pipe PIPE_BUF of room (POLLOUT), and adds F_SETPIPE_SZ for the
-#   pipe's fixed 64 KiB capacity. It is the newest, so it is listed and
+#   pipe's fixed 64 KiB capacity. It is listed and reversed right after N43.
+# - #56 N43 releases descriptors queued for an AF_UNIX pair end when its last
+#   handle closes, gives the broker per-sender quotas and authenticated
+#   stream queues (rights protocol 8), and ends a stream pair read after the
+#   bytes sent with descriptors. It is the newest, so it is listed and
 #   reversed first.
 SOURCE_TRANSITIONS=(
+ ('tools/net-tcp-priority/qualified/n43-ancillary-source','b40f15077994a35ddf066badf993f92de8f58310c7a47892d98686b3a3981faf'),
  ('tools/net-tcp-priority/qualified/n30-pipe-writers-source','30fce27ed2a9e92390488b546652e0bec4ea3cacba381c99bf97ce8a7ab67a5b'),
  ('tools/net-tcp-priority/qualified/robust-exit-status-source','bbcd394db293101eed25b3f8f276b8d7437d55315c7e0cc42fe6feb1429c23eb'),
  ('tools/net-tcp-priority/qualified/pshared-futex-source','17304bcf29d0ff71ac638aafe3b22e1787f3bacecd7404a9dcd7a19ebe49997d'),
@@ -97,7 +102,8 @@ for _stem,_sha in SOURCE_TRANSITIONS:
  for _path in transition_paths(_stem):_TRANSITION_TARGETS.setdefault(ROOT/_path,[]).append((_stem,_sha,_path))
 # Transitions cut after ADR 0098's private-maps additions (baseline at or after
 # them): reversed before those additions.
-_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/n30-pipe-writers-source',
+_NEWER_THAN_PRIVATE_MAPS=('tools/net-tcp-priority/qualified/n43-ancillary-source',
+                         'tools/net-tcp-priority/qualified/n30-pipe-writers-source',
                          'tools/net-tcp-priority/qualified/robust-exit-status-source',
                          'tools/net-tcp-priority/qualified/pshared-futex-source',
                          'tools/net-tcp-priority/qualified/n33-epoll-readiness-source',
