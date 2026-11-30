@@ -1192,7 +1192,8 @@ void* ElfOpen(const char* path, int flags, char* error, size_t error_size) {
     // RTLD_NOLOAD (gesher-base's <dlfcn.h>) only finds one already loaded.
     elf::LoadOptions zip_options;
     zip_options.search_paths = gesher::bionic::LibraryDirectories();
-    zip_options.keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
+    // Only RTLD_NODELETE keeps a library loaded past its last dlclose.
+    zip_options.keep_resident = (flags & RTLD_NODELETE) != 0;
     const auto mode = (flags & RTLD_NOLOAD) != 0 ? gesher::bionic::ZipLibraryMode::kNoLoad
                                                  : gesher::bionic::ZipLibraryMode::kLoad;
     if (gesher::bionic::LoadZipLibrary(path, zip_options, mode, &lib, &message) !=
@@ -1207,7 +1208,7 @@ void* ElfOpen(const char* path, int flags, char* error, size_t error_size) {
   }
   elf::LoadOptions options;
   options.no_load = (flags & RTLD_NOLOAD) != 0;
-  options.keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
+  options.keep_resident = (flags & RTLD_NODELETE) != 0;
   if (!options.no_load) LoadArtShimFor(path);
   // DT_NEEDED libraries the APK ships (libc++_shared.so, ...) sit next to it.
   std::string dir(path);

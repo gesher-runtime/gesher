@@ -3,11 +3,13 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <elf.h>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -48,6 +50,7 @@ struct Library {
   size_t open_references = 0;
   size_t lifetime_pins = 0;
   bool keep_resident = false;
+  const char* resident_reason = nullptr;
   bool mapped_by_caller = false;
   struct { bool present = false; } tls;
   Library* load_group_root = nullptr;
@@ -94,6 +97,15 @@ static std::vector<const void*> g_resident_addresses;
 static bool g_closes_pending;
 // No load is in progress here, so no relocation transaction defers a collection.
 static thread_local std::vector<int> g_pending_scopes;
+// The collection state an open waits on (WaitForCollectionLocked).
+static bool g_collecting_closes;
+static thread_local bool t_collecting_closes;
+static std::mutex g_collection_mutex;
+static std::condition_variable g_collection_cv;
+static uint64_t g_collections_finished;
+// GESHER_TRACE_DL, switched on for one case so its report runs too.
+static bool trace_dl;
+static bool TraceDl() { return trace_dl; }
 static void ReleaseUnresolvedImports(Library*) {}
 // The image's pages: record the release instead of unmapping test storage.
 static bool fail_unmap;
@@ -112,6 +124,9 @@ static const Elf64_Sym* FindDefinedSymbol(const Library* lib, const char* name, 
 static void* SymbolAddress(const Library* lib, const Elf64_Sym*) { return lib->symbol_address; }
 @LOOKUP_GLOBAL_LOCKED_IMPLEMENTATION@
 @LOOKUP_GLOBAL_IMPLEMENTATION@
+namespace {
+@WAIT_FOR_COLLECTION_IMPLEMENTATION@
+}
 namespace {  // closed inside the production text, before Close
 @CLOSE_IMPLEMENTATION@
 }
@@ -369,5 +384,89 @@ int main() {
   Check(registered_in_time, "a registration completes while another thread holds the loader lock");
   Check(Close(&registered) && order == 0 && Listed(&registered) && registered.keep_resident,
         "and the registered library stays resident after its last close");
+
+  // GESHER_TRACE_DL names what an unload keeps and why; the report reads only
+  // live records (run here under the sanitizers).
+  gesher::elf::trace_dl = true;
+  order = 0;
+  Library traced_dependency, traced_root, traced_binder;
+  Publish(traced_dependency, nullptr, 0, nullptr);
+  traced_dependency.open_references = 0;
+  Publish(traced_root, nullptr, 0, nullptr);
+  traced_root.dependencies = {&traced_dependency};
+  Publish(traced_binder, nullptr, 0, nullptr);
+  traced_binder.relocation_dependencies = {&traced_dependency};
+  Check(Close(&traced_root) && traced_root.retired && Listed(&traced_dependency),
+        "a library another one's relocations bound to stays loaded");
+  Check(Close(&traced_binder) && traced_binder.retired && traced_dependency.retired,
+        "and goes with the last library bound to it");
+  gesher::elf::trace_dl = false;
+
+  // An open that finds another thread's collection running waits for it
+  // without the loader lock (bionic serializes them under one lock), then
+  // looks again; it keeps the lock depth it had.
+  {
+    std::lock_guard<LoaderMutex> outer(gesher::elf::g_mutex);
+    std::lock_guard<LoaderMutex> inner(gesher::elf::g_mutex);
+    gesher::elf::g_collecting_closes = true;  // as another thread's collection
+    std::atomic<bool> finished_by_other{false};
+    auto collector = std::async(std::launch::async, [&] {
+      // Only possible once the waiting open has let go of the lock.
+      std::lock_guard<LoaderMutex> lock(gesher::elf::g_mutex);
+      gesher::elf::g_collecting_closes = false;
+      {
+        std::lock_guard<std::mutex> done(gesher::elf::g_collection_mutex);
+        ++gesher::elf::g_collections_finished;
+      }
+      gesher::elf::g_collection_cv.notify_all();
+      finished_by_other = true;
+    });
+    gesher::elf::WaitForCollectionLocked();
+    if (collector.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+      std::_Exit((std::fprintf(stderr, "FAIL the waiting open kept the loader lock\n"), 1));
+    }
+    Check(finished_by_other && !gesher::elf::g_collecting_closes,
+          "an open waits for another thread's collection to finish");
+    Check(LoaderMutex::HeldByThisThread(), "and holds the loader lock again afterwards");
+  }
+  Check(!LoaderMutex::HeldByThisThread(), "at the depth it had (both levels released)");
+  {
+    std::lock_guard<LoaderMutex> lock(gesher::elf::g_mutex);
+    gesher::elf::g_collecting_closes = true;
+    gesher::elf::t_collecting_closes = true;  // a finalizer's own dlopen
+    gesher::elf::WaitForCollectionLocked();
+    Check(gesher::elf::g_collecting_closes, "the closer's own open does not wait for itself");
+    gesher::elf::t_collecting_closes = false;
+    gesher::elf::g_pending_scopes.push_back(1);  // an IFUNC resolver's dlopen
+    gesher::elf::WaitForCollectionLocked();
+    Check(gesher::elf::g_collecting_closes, "nor an open inside an unfinished load");
+    gesher::elf::g_pending_scopes.clear();
+    gesher::elf::g_collecting_closes = false;
+  }
+
+  // A fork while another thread ran finalizers: in the child that thread does
+  // not exist. Collection works again, and what it had claimed stays loaded
+  // without being finalized a second time.
+  order = 0;
+  Finalizer half[] = {One};
+  Library half_finalized, unclaimed;
+  Publish(half_finalized, half, 1, Two);
+  half_finalized.open_references = 0;
+  half_finalized.is_closing = true;  // claimed, One may already have run
+  Publish(unclaimed, callbacks, 2, Three);
+  gesher::elf::g_collecting_closes = true;
+  gesher::elf::t_collecting_closes = true;  // the fork came from the closer itself
+  gesher::elf::ResetCollectionAfterFork();
+  Check(gesher::elf::g_collecting_closes && half_finalized.is_closing,
+        "a fork from the closer's finalizer continues its collection in the child");
+  gesher::elf::t_collecting_closes = false;
+  gesher::elf::ResetCollectionAfterFork();
+  Check(!gesher::elf::g_collecting_closes && !half_finalized.is_closing &&
+            half_finalized.keep_resident,
+        "another thread's collection is forgotten and its claimed library stays resident");
+  Check(Close(&unclaimed) && order == 213 && unclaimed.retired,
+        "collection works again in the child");
+  Check(Listed(&half_finalized) && !half_finalized.retired && order == 213,
+        "and never finalizes the partially finalized library again");
   std::printf("ELF finalizer contracts all passed: %d checks\n", checks);
 }
