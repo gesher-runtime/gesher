@@ -40,10 +40,15 @@ queue whose consumer the app controls (an ImageReader's, a SurfaceTexture's)
 returns `WOULD_BLOCK` (`EAGAIN`) at once, as Android does for an app's
 producer there; a SurfaceView's queue (its consumer is the window composer)
 waits until another producer queues or cancels a slot; once a producer sets a
-dequeue timeout (`NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT`, as hwui does) the queue
-waits, at most that long when it is not negative, and then returns
-`TIMED_OUT` (`ETIMEDOUT`); swap interval 0 (async mode) never waits.
-Abandonment wakes a waiting producer with `NO_INIT`. Since a queued frame is
+dequeue timeout that is not negative (`NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT`, as
+hwui does) the queue waits, at most that long each time, and then returns
+`TIMED_OUT` (`ETIMEDOUT`); a negative timeout means no limit where the queue
+waits and keeps `WOULD_BLOCK` where it does not; swap interval 0 (async mode)
+never waits. Abandonment wakes a waiting producer with `NO_INIT`;
+`NATIVE_WINDOW_API_DISCONNECT` frees the producer's slots and wakes it, and a
+buffer it dequeued before disconnecting is refused with `NO_INIT` when
+returned (not published). A CPU lock whose release fence fails cancels its
+buffer and returns an error. Since a queued frame is
 copied when it is queued, a slot returns as soon as its frame is queued and
 the consumer's frames never hold producer slots: a producer never writes a
 buffer a consumer reads (no tearing), and only a single buffer can make a

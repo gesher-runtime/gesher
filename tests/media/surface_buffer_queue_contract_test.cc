@@ -79,6 +79,11 @@ void WouldBlockAndTimeout() {
   auto start = Clock::now();
   Check(window->dequeueBuffer(window, &c, &fence) == -EAGAIN && c == nullptr && Millis(start) < 50,
         "an app consumer's queue returns WOULD_BLOCK at once without a dequeue timeout");
+  // setDequeueTimeout(negative) leaves mDequeueBufferCannotBlock as it was.
+  Check(SetDequeueTimeout(window, -1) == 0, "set a negative dequeue timeout");
+  start = Clock::now();
+  Check(window->dequeueBuffer(window, &c, &fence) == -EAGAIN && c == nullptr && Millis(start) < 50,
+        "a negative timeout keeps WOULD_BLOCK on an app consumer's queue");
   Check(SetDequeueTimeout(window, 60'000'000) == 0, "set a 60 ms dequeue timeout");
   start = Clock::now();
   Check(window->dequeueBuffer(window, &c, &fence) == -ETIMEDOUT && c == nullptr && Millis(start) >= 50,
@@ -102,6 +107,18 @@ void WouldBlockAndTimeout() {
   Check(window->cancelBuffer(window, a, -1) == 0, "another thread cancels a slot");
   Check(waiter.Finish() == 0 && waited != nullptr && waited->reserved[0] == cancelled_pixels,
         "the cancelled slot goes to the waiting producer");
+
+  // A timeout too long to add to the clock still waits, and a timeout set
+  // while a producer waits does not end that wait at once.
+  Check(SetDequeueTimeout(window, INT64_MAX) == 0, "set the largest dequeue timeout");
+  ANativeWindowBuffer* longest = nullptr;
+  Waiter unbounded([&] { int f = -1; return window->dequeueBuffer(window, &longest, &f); });
+  Check(unbounded.StillWaiting(), "an INT64_MAX timeout waits instead of timing out at once");
+  Check(SetDequeueTimeout(window, 3'000'000'000) == 0, "change the timeout while a producer waits");
+  Check(unbounded.StillWaiting(), "the waiting producer waits again with the new timeout");
+  Check(window->cancelBuffer(window, waited, -1) == 0, "return a slot to the waiter");
+  Check(unbounded.Finish() == 0 && longest != nullptr, "the waiter with a changed timeout gets the slot");
+  waited = longest;
 
   Check(SetDequeueTimeout(window, -1) == 0, "no timeout: wait as long as it takes");
   ANativeWindowBuffer* lost = nullptr;
@@ -130,6 +147,29 @@ void ComposerAndSingleBuffer() {
   Check(waiter.Finish() == -ENOSYS && c == nullptr,
         "a waiter over the negotiated limit after the first queue gets INVALID_OPERATION");
   Check(window->cancelBuffer(window, b, -1) == 0, "return the other slot");
+
+  // disconnect frees the producer's slots and wakes a waiting producer; the
+  // buffers it held stay valid memory, and returning them is NO_INIT.
+  auto view = android::sp<QueueSurface>::make(8, 8);
+  view->SetQueuesToWindowComposer(true);
+  ANativeWindow* view_window = view.get();
+  ANativeWindowBuffer *held_a = nullptr, *held_b = nullptr, *after = nullptr;
+  Check(view_window->dequeueBuffer(view_window, &held_a, &fence) == 0 &&
+            view_window->dequeueBuffer(view_window, &held_b, &fence) == 0,
+        "disconnect: the producer holds both slots");
+  Waiter blocked([&] { int f = -1; return view_window->dequeueBuffer(view_window, &after, &f); });
+  Check(blocked.StillWaiting(), "disconnect: a third producer waits");
+  Check(view_window->perform(view_window, NATIVE_WINDOW_API_DISCONNECT, NATIVE_WINDOW_API_EGL) == 0,
+        "disconnect the producer");
+  Check(blocked.Finish() == 0 && after != nullptr, "disconnect frees the slots and wakes the waiter");
+  static_cast<uint32_t*>(held_a->reserved[0])[0] = 0xff000001;  // still writable memory
+  const uint64_t frames_before = view->frames();
+  Check(view_window->queueBuffer(view_window, held_a, -1) == -ENODEV && view->frames() == frames_before,
+        "a buffer dequeued before the disconnect is not published (NO_INIT)");
+  Check(view_window->cancelBuffer(view_window, held_b, -1) == -ENODEV,
+        "cancelling a buffer dequeued before the disconnect is NO_INIT");
+  Check(view_window->queueBuffer(view_window, held_a, -1) == -EINVAL, "a second return is BAD_VALUE");
+  Check(view_window->cancelBuffer(view_window, after, -1) == 0, "the new producer's slot returns");
 
   // A single-buffer SurfaceTexture: the consumer holds the buffer until it releases it.
   auto single = android::sp<QueueSurface>::make(8, 8, true);

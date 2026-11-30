@@ -23,9 +23,27 @@ namespace {
 // cancelBuffer's release fence) belongs to the queue from then on, as on
 // Android. Gesher's fences are native fences (compat/posix/src/native_fence.cc,
 // eglDupNativeFenceFDANDROID); a descriptor of another kind has nothing to wait for.
-void WaitForFence(int fd) {
-  if (fd < 0) return;
-  if (auto fence = LookupNativeFence(fd)) WaitNativeFence(fence, UINT64_MAX);
+// False when the fence failed (its device was lost) rather than signalled.
+bool WaitForFence(int fd) {
+  if (fd < 0) return true;
+  auto fence = LookupNativeFence(fd);
+  return !fence || WaitNativeFence(fence, UINT64_MAX) == FenceStatus::kSignaled;
+}
+
+// Waits on a condition variable for `timeout_ns`, also for durations a clock
+// cannot add to now() (up to INT64_MAX). Returns false when the time ran out.
+bool WaitFor(std::condition_variable& condition, std::unique_lock<std::mutex>& lock,
+             int64_t timeout_ns) {
+  constexpr int64_t kChunk = int64_t{3600} * 1'000'000'000;  // an hour at a time
+  int64_t remaining = timeout_ns;
+  for (;;) {
+    const int64_t chunk = std::min(remaining, kChunk);
+    if (condition.wait_for(lock, std::chrono::nanoseconds(chunk)) == std::cv_status::no_timeout) {
+      return true;
+    }
+    remaining -= chunk;
+    if (remaining <= 0) return false;
+  }
 }
 
 void CloseFence(int fd) {
@@ -212,9 +230,8 @@ int QueueSurface::WaitForWritableSlot(std::unique_lock<std::mutex>& lock, bool c
   // Only the producers' own slots (and a single buffer the consumer holds)
   // can be busy: a queued frame is copied and its slot returns at once. A
   // producer exceeding the negotiated limit is refused (INVALID_OPERATION)
-  // without waiting, as BufferQueue refuses it.
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::nanoseconds(std::max<int64_t>(dequeue_timeout_ns_, 0));
+  // without waiting, as BufferQueue refuses it. As BufferQueue does, each
+  // wait reads the current timeout and waits up to it again.
   for (;;) {
     // Surface::lock rejects a second CPU lock before consulting the consumer.
     if (cpu_lock && locked_buffer_ != nullptr) return -ENOSYS;  // Android INVALID_OPERATION.
@@ -223,7 +240,7 @@ int QueueSurface::WaitForWritableSlot(std::unique_lock<std::mutex>& lock, bool c
     if (error != -EAGAIN || !DequeueCanBlock()) return error;
     if (dequeue_timeout_ns_ < 0) {
       slot_returned_.wait(lock);
-    } else if (slot_returned_.wait_until(lock, deadline) == std::cv_status::timeout) {
+    } else if (!WaitFor(slot_returned_, lock, dequeue_timeout_ns_)) {
       // A slot returned as the time ran out still counts.
       if (cpu_lock && locked_buffer_ != nullptr) return -ENOSYS;
       if (abandoned_) return -ENODEV;
@@ -361,9 +378,15 @@ int QueueSurface::lock(ANativeWindow_Buffer* out, ARect* dirty) {
       }
     }
   }
-  // Surface::lock waits for the slot's release fence before the CPU writes.
-  WaitForFence(release_fence);
+  // Surface::lock waits for the slot's release fence before the CPU writes;
+  // if the fence fails, it cancels the buffer and reports the failure.
+  const bool ready = WaitForFence(release_fence);
   CloseFence(release_fence);
+  if (!ready) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ReturnUnwritten(std::move(locked_buffer_));
+    return -EIO;
+  }
   return 0;
 }
 
@@ -463,10 +486,33 @@ int QueueSurface::dequeueBuffer(ANativeWindowBuffer** buffer, int* fence_fd) {
   if (fence_fd != nullptr) {
     *fence_fd = release_fence;
   } else {
-    WaitForFence(release_fence);
+    const bool ready = WaitForFence(release_fence);
     CloseFence(release_fence);
+    if (!ready) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ReturnUnwritten(TakeDequeued(*buffer));
+      *buffer = nullptr;
+      return -EIO;
+    }
   }
   return 0;
+}
+
+bool QueueSurface::TakeDisconnected(ANativeWindowBuffer* buffer) {
+  const auto it = std::find_if(disconnected_.begin(), disconnected_.end(),
+                               [buffer](const android::sp<Buffer>& held) {
+    return static_cast<ANativeWindowBuffer*>(held.get()) == buffer;
+  });
+  if (it == disconnected_.end()) return false;
+  disconnected_.erase(it);
+  return true;
+}
+
+void QueueSurface::ReturnUnwritten(android::sp<Buffer> buffer) {
+  WakeProducers();
+  if (buffer == nullptr || abandoned_ || buffer_ != nullptr) return;
+  buffer_ = std::move(buffer);
+  buffer_contents_valid_ = false;
 }
 
 android::sp<QueueSurface::Buffer> QueueSurface::TakeDequeued(ANativeWindowBuffer* buffer) {
@@ -488,7 +534,8 @@ int QueueSurface::cancelBuffer(ANativeWindowBuffer* buffer, int fence_fd) {
   // The fence is the queue's either way.
   if (cancelled == nullptr) {
     CloseFence(fence_fd);
-    return -EINVAL;
+    // BufferQueue refuses a return after the producer disconnected (NO_INIT).
+    return TakeDisconnected(buffer) ? -ENODEV : -EINVAL;
   }
   // The producer may still be writing until the fence signals: it stays with
   // the storage, and is closed with it if the storage is not kept.
@@ -514,7 +561,8 @@ int QueueSurface::queueBuffer(ANativeWindowBuffer* buffer, int fence_fd) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto queued = TakeDequeued(buffer);
     // Surface finds the buffer's slot before the queue reports abandonment.
-    if (queued == nullptr) return -EINVAL;
+    // A buffer dequeued before the producer disconnected is not published.
+    if (queued == nullptr) return TakeDisconnected(buffer) ? -ENODEV : -EINVAL;
     WakeProducers();
     if (abandoned_) return -ENODEV;
     buffer_ = std::move(queued);
@@ -607,13 +655,25 @@ int QueueSurface::perform(int operation, va_list args) {
       return 0;
     }
     case NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT: {
-      // BufferQueueProducer::setDequeueTimeout: from now on a dequeue waits
-      // for a slot, at most this long when it is not negative, and then
-      // reports TIMED_OUT, instead of returning WOULD_BLOCK.
+      // BufferQueueProducer::setDequeueTimeout: a timeout that is not
+      // negative makes a dequeue wait for a slot, at most that long, and then
+      // report TIMED_OUT instead of WOULD_BLOCK (mDequeueBufferCannotBlock =
+      // timeout >= 0 ? false : unchanged). A waiting producer waits again
+      // with the new timeout.
       const int64_t timeout = va_arg(args, int64_t);
       std::lock_guard<std::mutex> lock(mutex_);
-      dequeue_timeout_set_ = true;
+      if (timeout >= 0) dequeue_timeout_set_ = true;
       dequeue_timeout_ns_ = timeout < 0 ? -1 : timeout;
+      WakeProducers();
+      return 0;
+    }
+    case NATIVE_WINDOW_API_DISCONNECT: {
+      // BufferQueueProducer::disconnect frees the producer's slots and wakes
+      // producers waiting for one. Buffers it still holds stay valid memory
+      // until it returns them, which is then refused with NO_INIT.
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (auto& held : dequeued_) disconnected_.push_back(std::move(held));
+      dequeued_.clear();
       WakeProducers();
       return 0;
     }

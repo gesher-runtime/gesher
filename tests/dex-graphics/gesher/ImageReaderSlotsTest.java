@@ -122,6 +122,7 @@ public final class ImageReaderSlotsTest {
             long lastTimestamp = Long.MIN_VALUE;
             List<Image> held = new ArrayList<>();
             long deadline = System.nanoTime() + 60_000_000_000L;
+            boolean finalLook = false;
             while (last < frames && System.nanoTime() < deadline) {
                 Image image;
                 try {
@@ -133,7 +134,12 @@ public final class ImageReaderSlotsTest {
                     continue;
                 }
                 if (image == null) {
-                    if (!producer.isAlive() && last < frames) break;
+                    // The producer may have queued its last frame after this
+                    // acquire looked: once it has ended, look once more, then stop.
+                    if (!producer.isAlive()) {
+                        if (finalLook) break;
+                        finalLook = true;
+                    }
                     Thread.yield();
                     continue;
                 }
