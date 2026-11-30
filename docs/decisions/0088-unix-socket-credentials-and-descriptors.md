@@ -201,9 +201,25 @@ Each phase is a PR with contract tests:
   Gecko's IPC checks: a channel that holds descriptors when its input ends at
   a message boundary is closed as a rogue sender (`ipc_channel_posix.cc`).
   When descriptors arrived early, Firefox's content-to-GPU channel was closed
-  that way under load, and the page stayed white. Differences from Linux:
-  - a read can return the descriptors of several messages; Linux ends a read
-    after the first chunk that carries descriptors;
+  that way under load, and the page stayed white.
+  Stream boundaries (N43): as Linux's `unix_stream_read_generic`, a read
+  ends after the bytes of a `sendmsg` that carried descriptors (bytes sent
+  before them without descriptors join it): it returns neither bytes sent
+  after them nor a second message's descriptors, also with `MSG_WAITALL`
+  and for `read`/`recv` without control data. A group records how many bytes
+  were sent with it; when the doorbell shows a group beginning among the
+  bytes a read could return, the read asks the broker where that chunk ends
+  (`kRightsBound`: its bytes, cut at the next group's first byte) and stops
+  there. A read takes only bytes already queued (`FIONREAD`, after a
+  one-byte peek when none are), so that every group that begins among them
+  was deposited, and is in the doorbell, before the read is cut. Differences
+  from Linux:
+  - the chunk is the whole `sendmsg`: Linux cuts a large one into buffers
+    of about half `SO_SNDBUF` and ends the read after the first; a
+    `sendmsg` that Windows took only in part leaves the rest of its
+    recorded length to the bytes sent after it;
+  - `MSG_PEEK` stops at the same boundary but installs no descriptors on a
+    stream pair (Linux's `unix_peek_fds` does);
   - two threads or processes writing on one end at once can make a group's
     position precede bytes written concurrently with it.
 - **SOCK_SEQPACKET pairs are TCP (roadmap N44).** A loopback UDP pair drops
@@ -260,17 +276,78 @@ Each phase is a PR with contract tests:
   no `SIGPIPE` for sockets (nor pipes), so `EPIPE` is the only report; two
   processes reading the same end at once can interleave a record (one
   process's readers are serialized).
-- **Not done:** descriptors in flight are not released when the receiving end
-  closes (they stay in binderd). The in-flight limit (65536, `ETOOMANYREFS`)
-  is binderd's in total, not per sender as section 3 planned. A stream
-  connection's queue is known by its two loopback ports, and the broker does
-  not check that a process depositing or taking descriptors holds an end of
-  that connection. Gesher's processes run as one Windows user without an
-  AppContainer, so a process could reach the other's handles regardless;
-  binding queues to the connection's processes is left with the release of
-  in-flight descriptors. `SCM_RIGHTS` on
-  named `AF_UNIX` sockets and on `AF_INET` sockets still fails with
+- **Receiver close (N43, rights protocol 8).** As Linux purges a closed
+  socket's queue (`unix_release_sock`), descriptors waiting for an end are
+  released when the last handle of that end closes, in whatever process
+  (`NtQueryObject`'s handle count; a handle the broker holds for an end in
+  flight counts, so an end in transit keeps its queue). A stream end sets
+  `retired` in its positions slot and retires its queue at the broker
+  (`kRightsRetire`) before the native close; deposits for a retired queue
+  fail with `EPIPE`. A datagram end takes its unread datagrams and releases
+  their groups; a `SOCK_SEQPACKET` end already took its unread records
+  (above). Released groups come back to the closing process, which closes
+  them as a receiver without control data would: an `AF_UNIX` end among
+  them that was in flight runs the same release in turn (from a work list,
+  so a long chain of ends in flight does not deepen the stack). A pipe whose
+  only writer waited for a closed receiver therefore reaches end of file
+  (`tools/unix-rights-retirement`, #639). An end whose last holder exits
+  without closing it releases nothing itself; the broker then releases the
+  stream queues whose receiving connection has no row at all left in
+  Windows' TCP table (a queue waits behind unread bytes, so a killed
+  receiver's connection was reset; any row, `TIME_WAIT` included, counts as
+  alive, as an open end reaches it after both sides' `shutdown(SHUT_WR)`).
+  It does so when a rights connection ends (at most once a second) and
+  before it refuses a sender over its quota; the table is read outside the
+  broker's lock and applied only to groups deposited before the read. Not released: such queues' sockets in
+  flight do not release their own queues in turn (the broker closes their
+  handles), the groups of datagrams queued for an end whose holder died,
+  and a datagram that arrives between a datagram end's drain and its native
+  close.
+- **Per-sender quota (N43).** Each deposit carries the sender's
+  `RLIMIT_NOFILE`, and the broker counts descriptors in flight per sending
+  process, by its rights connection (a number of the broker's own, not the
+  pid, which Windows reuses; the count ends with the connection): as Linux's
+  `too_many_unix_fds`, a sender that already has more than its limit in
+  flight gets `ETOOMANYREFS`. Linux counts per user; Gesher's senders are
+  processes. The broker's total limit (65536) remains.
+- **SO_LINGER on pair ends (N43).** Linux records it and an `AF_UNIX` close
+  neither lingers nor resets. Gesher keeps it in the open description, never
+  on the loopback socket: there the close of any one handle of the end (in
+  another process, or the broker's while it checks a stream end) would
+  linger, or reset the connection for every holder with linger 0. A socket
+  presented to the broker as a stream end with linger on is not a pair end:
+  it is refused, and its linger is turned off before the broker's copy
+  closes.
+- **Authenticated stream queues (N43).** A deposit into, take from, bound or
+  retire of a stream connection's queue names the caller's handle of its end
+  of that connection; the broker duplicates it and checks its loopback ports
+  against the queue's key (Winsock `getsockname`/`getpeername`), and refuses
+  others with `EPERM`. A broker without Winsock answers `EOPNOTSUPP` to
+  them all, deposits included, so no stream group waits for a check it
+  cannot make. A process that holds no end of a connection cannot take its
+  descriptors or put descriptors before its reader. Datagram groups are
+  claimed by their 128-bit token, which only the datagram carries. What
+  stays a claim: the stream positions section, including each end's
+  `retired` flag, is writable by every Gesher process, so a process could
+  move another connection's positions (and make its descriptors arrive
+  early or late, never to it) or mark an end retired (its senders' later
+  descriptors then fail with `EPIPE`); credentials remain the sender's
+  claim (section 2). As section 2 records, Gesher's processes run as one
+  Windows user without an AppContainer (the AppContainer mode of ADR 0090
+  is experimental), so a process could reach another's handles anyway;
+  these checks keep the broker from handing them out.
+- **Protocol 8 sections.** The doorbell and stream positions sections are
+  named for the rights version (`...-v8-`): processes and a broker of
+  different versions refuse each other's hello and never share them, so a
+  process of an older install reads its stream pairs without descriptors
+  rather than misreading this broker's. Gesher's processes and binderd come
+  from one install and restart together.
+- **Not done:** `SCM_RIGHTS` on named `AF_UNIX` sockets (native Windows
+  `AF_UNIX`, which has no ancillary data and no per-connection identity the
+  broker could key a queue by) and on `AF_INET` sockets still fails with
   `EOPNOTSUPP`; so does `SCM_RIGHTS` without a broker (`$GESHER_BINDER`).
+  Linux's garbage collection of sockets in flight that only reach
+  themselves is not done either.
 
 ## Consequences
 
