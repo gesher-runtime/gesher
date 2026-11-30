@@ -1,23 +1,23 @@
 diff --git a/compat/posix/src/socket_internal.h b/compat/posix/src/socket_internal.h
-index 576f7067a..cee5aae47 100644
+index dd4eee392..0f3b32cf0 100644
 --- a/compat/posix/src/socket_internal.h
 +++ b/compat/posix/src/socket_internal.h
-@@ -120,0 +121,6 @@ struct SocketDescription {
+@@ -121,0 +122,6 @@ struct SocketDescription {
 +  // The peer's reset marker is queued behind records: ECONNRESET was reported
 +  // first (as Linux reports the pending error), the records are read next.
 +  std::atomic<bool> seqpacket_reset_early{false};
 +  // The peer's end arrived and the queue, walked once, held no reset marker:
 +  // nothing arrives after that end, so the walk is not repeated.
 +  std::atomic<bool> seqpacket_gone_scanned{false};
-@@ -235,0 +242,3 @@ short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int
+@@ -236,0 +243,3 @@ short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int
 +// Do `n` bytes queued at a seqpacket end hold the peer's reset marker? The
 +// walk stops at a record not wholly inside them (tests: seqpacket_queue_host_test).
 +bool SeqpacketQueueHoldsReset(const char* queued, size_t n);
 diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
-index 9a4e9bc6c..cebbe9244 100644
+index 6ad8ae4ca..cac72be0a 100644
 --- a/compat/posix/src/winsock.cc
 +++ b/compat/posix/src/winsock.cc
-@@ -1488,0 +1489,37 @@ bool SeqpacketPeerGone(Socket s);
+@@ -1485,0 +1486,37 @@ bool SeqpacketPeerGone(Socket s);
 +// Walks `n` queued bytes record by record: is the peer's reset marker among
 +// them? The queue may end inside a record (the peer died in the send, or its
 +// close gave up on a record tail): the walk stops at the first header that
@@ -55,28 +55,28 @@ index 9a4e9bc6c..cebbe9244 100644
 +  return found;
 +}
 +
-@@ -1513,0 +1551,6 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
+@@ -1510,0 +1548,6 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
 +      // The peer shut down its writing side, then closed over unread
 +      // records: the reset marker follows its end marker.
 +      if (QueueHoldsReset(s, description, false)) {
 +        description.seqpacket_reset_early.store(true);
 +        return errno = ECONNRESET, -1;
 +      }
-@@ -1520,0 +1564,4 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
+@@ -1517,0 +1561,4 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
 +      if (description.seqpacket_reset_early.load()) {
 +        description.seqpacket_reset.store(2);  // already reported: end of file
 +        return 0;
 +      }
-@@ -1524,0 +1572,6 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
+@@ -1521,0 +1569,6 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
 +  // The peer closed over unread records: ECONNRESET first, as Linux reports
 +  // the pending error before the records still queued, which follow.
 +  if (QueueHoldsReset(s, description, false)) {
 +    description.seqpacket_reset_early.store(true);
 +    return errno = ECONNRESET, -1;
 +  }
-@@ -1806 +1858,0 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
+@@ -1803 +1855,0 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
 -      case RecordHead::kReset:
-@@ -1807,0 +1860,8 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
+@@ -1804,0 +1857,8 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
 +        // Reported early (ECONNRESET before the records): now only the end.
 +        if (description.seqpacket_reset_early.load()) {
 +          r = static_cast<SHORT>((r & ~POLLERR) | POLLHUP | POLLRDNORM);
@@ -85,14 +85,14 @@ index 9a4e9bc6c..cebbe9244 100644
 +        }
 +        [[fallthrough]];
 +      case RecordHead::kReset:
-@@ -1815,0 +1876,6 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
+@@ -1812,0 +1873,6 @@ SHORT SeqpacketPollAdjustImpl(Socket s, SocketDescription& description, SHORT r,
 +    // A reset marker behind queued records: the error is pending until read.
 +    // Winsock reports the peer's end (its FIN) as POLLHUP in this sample.
 +    if (!(r & POLLERR) && (r & POLLHUP) && QueueHoldsReset(s, description, true)) {
 +      r = static_cast<SHORT>(r | POLLERR | POLLHUP | POLLRDNORM);
 +      rdhup = true;
 +    }
-@@ -1866,11 +1932,5 @@ bool SendMarkerRecord(SOCKET native, SocketDescription& description, const UnixR
+@@ -1863,11 +1929,5 @@ bool SendMarkerRecord(SOCKET native, SocketDescription& description, const UnixR
 -void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
 -  {
 -    std::lock_guard<std::mutex> lock(description.seqpacket_send_mutex);
@@ -109,7 +109,7 @@ index 9a4e9bc6c..cebbe9244 100644
 +// taken.
 +bool DrainUnread(Socket s, SocketDescription& description, std::vector<RightsToken>* discarded) {
 +  bool unread = false;
-@@ -1879,11 +1938,0 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
+@@ -1876,11 +1935,0 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
 -  // Only the last holder of the endpoint may take what is queued: another
 -  // process holding a duplicate (SCM_RIGHTS, Binder) reads on after us.
 -  if (!SeqpacketLastHolder(s)) {
@@ -121,10 +121,10 @@ index 9a4e9bc6c..cebbe9244 100644
 -  // (releasing their descriptors) so the close is an orderly end, and tell
 -  // the peer in band: it reads its queued records, then ECONNRESET, then 0.
 -  bool unread = false;
-@@ -1904 +1953 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
+@@ -1901 +1950 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
 -      gesher::ClaimRights(carried, nullptr);
 +      discarded->push_back(carried);
-@@ -1907,6 +1956,6 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
+@@ -1904,6 +1953,6 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
 -  if (unread && !SeqpacketPeerGone(s)) {
 -    std::lock_guard<std::mutex> send(description.seqpacket_send_mutex);
 -    const UnixCredentials self = LocalCredentials();
@@ -137,7 +137,7 @@ index 9a4e9bc6c..cebbe9244 100644
 +void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
 +  {
 +    std::lock_guard<std::mutex> lock(description.seqpacket_send_mutex);
-@@ -1919,0 +1969,49 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
+@@ -1916,0 +1966,49 @@ void SeqpacketBeforeCloseImpl(Socket s, SocketDescription& description) {
 +  std::vector<RightsToken> discarded;
 +  {
 +    std::lock_guard<std::mutex> lock(description.seqpacket_recv_mutex);
@@ -187,6 +187,6 @@ index 9a4e9bc6c..cebbe9244 100644
 +  }
 +  // Releasing descriptors is a round trip to the broker: not under the mutex.
 +  for (const RightsToken& token : discarded) gesher::ClaimRights(token, nullptr);
-@@ -2060,0 +2159,2 @@ int UnixSeqpacketAvailable(Socket s, SocketDescription& description, int* bytes)
+@@ -2057,0 +2156,2 @@ int UnixSeqpacketAvailable(Socket s, SocketDescription& description, int* bytes)
 +bool SeqpacketQueueHoldsReset(const char* queued, size_t n) { return RecordsHoldReset(queued, n); }
 +
