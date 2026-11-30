@@ -149,6 +149,9 @@ void InstallLibc() {
   std::sort(symbols.begin(), symbols.end());
   std::vector<LibcFunction> functions;
   functions.reserve(symbols.size());
+  // Names of one implementation (libc's aliases: lockf64 is lockf on LP64)
+  // share one thunk, so their addresses compare equal as on a device.
+  std::unordered_map<void*, int> first_by_target;
   for (const auto& [name, host] : symbols) {
     // Functions only: data (environ, __fe_dfl_env, ...) keeps its address,
     // as imports of it bind. Gesher's own entry points (__gesher_*) are not
@@ -161,6 +164,12 @@ void InstallLibc() {
     if (target == nullptr) continue;
     LibcFunction f;
     f.name = name;
+    auto [first, added] = first_by_target.emplace(target, static_cast<int>(functions.size()));
+    if (!added) {
+      f.alias = first->second;
+      functions.push_back(std::move(f));
+      continue;
+    }
     // A translator trampoline (`SVC #n; RET`, n > 0) is copied; anything
     // else (guest code, or a host function an arm64 host runs directly) is
     // branched to. A copy stays valid because the trampolines of these
@@ -177,9 +186,10 @@ void InstallLibc() {
   }
 
   size_t text_offset = 0, text_size = 0;
+  std::vector<size_t> entries;
   const size_t libc_size = LibcImageSize(functions);
   uint8_t* libc = MapImage(libc_size, [&](uint8_t* out) {
-    BuildLibcImage(functions, out, &text_offset, &text_size);
+    BuildLibcImage(functions, out, &text_offset, &text_size, &entries);
   });
   if (libc == nullptr) {
     std::fprintf(stderr, "gesher arm64: no memory for the libc.so image\n");
@@ -190,7 +200,7 @@ void InstallLibc() {
   auto* thunks = new std::unordered_map<std::string, void*>();
   thunks->reserve(functions.size());
   for (size_t i = 0; i < functions.size(); ++i) {
-    (*thunks)[functions[i].name] = libc + text_offset + i * kLibcThunkSize;
+    (*thunks)[functions[i].name] = libc + entries[i];
   }
   g_libc_thunks = thunks;
 

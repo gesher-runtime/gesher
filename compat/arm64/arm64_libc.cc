@@ -67,7 +67,9 @@ Layout LibcLayout(const std::vector<LibcFunction>& functions) {
   l.dynamic = offset = Align(offset, 8);
   offset += kLibcDynamicEntries * sizeof(Elf64_Dyn);
   l.text = offset = Align(offset, kPage);
-  l.text_size = functions.size() * kLibcThunkSize;
+  size_t thunks = 0;
+  for (const LibcFunction& f : functions) thunks += f.alias < 0 ? 1 : 0;
+  l.text_size = thunks * kLibcThunkSize;
   l.size = Align(offset + l.text_size, kPage);
   return l;
 }
@@ -105,7 +107,7 @@ Elf64_Phdr Segment(uint32_t type, uint32_t flags, size_t offset, size_t size, si
 size_t LibcImageSize(const std::vector<LibcFunction>& functions) { return LibcLayout(functions).size; }
 
 void BuildLibcImage(const std::vector<LibcFunction>& functions, uint8_t* out,
-                    size_t* text_offset, size_t* text_size) {
+                    size_t* text_offset, size_t* text_size, std::vector<size_t>* entries) {
   const Layout l = LibcLayout(functions);
   std::memset(out, 0, l.size);
   PutElfHeader(out, l.phoff, kLibcProgramHeaders);
@@ -127,6 +129,8 @@ void BuildLibcImage(const std::vector<LibcFunction>& functions, uint8_t* out,
   hash[1] = symbols;
   uint32_t* buckets = hash + 2;
   uint32_t* chain = buckets + l.nbucket;
+  entries->assign(functions.size(), 0);
+  size_t next_thunk = l.text;
   for (uint32_t i = 1; i < symbols; ++i) {
     const LibcFunction& f = functions[i - 1];
     Elf64_Sym sym = {};
@@ -135,15 +139,19 @@ void BuildLibcImage(const std::vector<LibcFunction>& functions, uint8_t* out,
     str += f.name.size() + 1;
     sym.st_info = static_cast<unsigned char>((STB_GLOBAL << 4) | STT_FUNC);
     sym.st_shndx = 1;  // any defined section: the image has no section headers
-    sym.st_value = l.text + (i - 1) * kLibcThunkSize;
+    const bool alias = f.alias >= 0 && static_cast<size_t>(f.alias) < i - 1;
+    sym.st_value = alias ? (*entries)[f.alias] : next_thunk;
     sym.st_size = kLibcThunkSize;
+    (*entries)[i - 1] = sym.st_value;
     Put(out, l.dynsym + i * sizeof(Elf64_Sym), sym);
     // Each bucket's chain, newest first.
     const uint32_t b = SysvHash(f.name.c_str()) % l.nbucket;
     chain[i] = buckets[b];
     buckets[b] = i;
 
+    if (alias) continue;
     const size_t at = sym.st_value;
+    next_thunk += kLibcThunkSize;
     if (f.svc != 0) {
       Put(out, at, f.svc);
       Put(out, at + 4, kRet);
@@ -156,7 +164,7 @@ void BuildLibcImage(const std::vector<LibcFunction>& functions, uint8_t* out,
     }
   }
 
-  const Elf64_Dyn entries[kLibcDynamicEntries] = {
+  const Elf64_Dyn dynamic_entries[kLibcDynamicEntries] = {
       {DT_SONAME, {soname}},
       {DT_HASH, {l.hash}},
       {DT_STRTAB, {l.dynstr}},
@@ -165,7 +173,7 @@ void BuildLibcImage(const std::vector<LibcFunction>& functions, uint8_t* out,
       {DT_SYMENT, {sizeof(Elf64_Sym)}},
       {DT_NULL, {0}},
   };
-  std::memcpy(out + l.dynamic, entries, sizeof(entries));
+  std::memcpy(out + l.dynamic, dynamic_entries, sizeof(dynamic_entries));
   *text_offset = l.text;
   *text_size = l.text_size;
 }

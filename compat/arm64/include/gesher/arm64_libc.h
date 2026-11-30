@@ -36,6 +36,9 @@ struct LibcFunction {
   // trampoline. Zero: the thunk branches to `target` (LDR X16, BR X16).
   uint32_t svc = 0;
   uint64_t target = 0;
+  // >= 0: another name of functions[alias] (an earlier entry), sharing its
+  // thunk, as libc's aliases (lockf64 = lockf on LP64) share an address.
+  int alias = -1;
 };
 
 // The size of the image for `functions`, a multiple of 4 KiB.
@@ -44,9 +47,9 @@ size_t LibcImageSize(const std::vector<LibcFunction>& functions);
 // Writes the image (ET_DYN linked at 0: one PT_LOAD and a PT_DYNAMIC, DT_SONAME
 // libc.so, a SysV hash, the dynamic symbols in the order given) to `out`,
 // LibcImageSize(functions) bytes. `text_offset`/`text_size` receive the
-// thunks' range; function i's thunk is at text_offset + i * kLibcThunkSize.
+// thunks' range, and `entries` each function's thunk offset in the image.
 void BuildLibcImage(const std::vector<LibcFunction>& functions, uint8_t* out,
-                    size_t* text_offset, size_t* text_size);
+                    size_t* text_offset, size_t* text_size, std::vector<size_t>* entries);
 
 // The program headers of the main program (AT_PHDR), in one 4 KiB page: an
 // ELF header, PT_PHDR, a PT_LOAD covering the page and a PT_DYNAMIC whose
