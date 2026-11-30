@@ -312,7 +312,7 @@ void ExecReplace(const std::string& program, const std::vector<std::string>& arg
   }
   if (job != nullptr) gesher::SetExecForward(static_cast<DWORD>(pid));
   // Linux releases the robust futex lists when exec replaces the program.
-  gesher::RobustListProcessExit();
+  gesher::RobustListExecRelease();
   HANDLE h = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_children_mutex);

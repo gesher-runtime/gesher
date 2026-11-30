@@ -113,9 +113,14 @@ run by `tests/windows/tracks/98-system-contracts.ps1`). It checks:
   the other process as its TID with `FUTEX_WAITERS`, deadlines on both
   clocks end in `ETIMEDOUT`, and `FUTEX_LOCK_PI | FUTEX_CLOCK_REALTIME` is
   `ENOSYS`.
-- A PI owner killed while a thread waits: the waiter gets the lock (the
-  kernel's `exit_pi_state_list`). An owner that exited holding the word with
-  no waiter: `ESRCH`.
+- A PI owner killed while a thread waits: the waiter gets the lock as its
+  TID with `FUTEX_WAITERS | FUTEX_OWNER_DIED` (the kernel's
+  `exit_pi_state_list` and `fixup_pi_state_owner`). An owner that exited
+  holding the word with no waiter: `ESRCH`.
+- A thread of another process that holds a robust lock while that process
+  exits (`exit`) or is killed: its list is walked too.
+- More PI waiters on one file-backed word than its queue has slots: every
+  one gets the lock in turn.
 - Robust lists (`set_robust_list`/`get_robust_list`): an owner that exits
   or is killed (`SIGKILL`) holding a robust lock and a robust PI lock, with
   an operation pending on a third word. The robust waiter is woken and finds
@@ -133,10 +138,22 @@ Windows gives threads no priority inheritance: a PI lock is handed on as on
 Linux, but its owner's priority is not raised. Gesher walks a robust list on
 every exit path it controls: thread exit, `exit`, `_exit`, `quick_exit`, the
 last thread's exit, `exec`, a signal's default action, and `kill(2)` with
-`SIGKILL` (the killed process walks its own lists first, in a thread the
-killer starts and waits for, up to two seconds). A process that something
-else terminates (Task Manager, `TerminateProcess` outside Gesher) walks
-nothing; a PI lock it held still passes to a waiter. A thread group leader
+`SIGKILL`. Like the kernel, it walks a process's lists once its other threads
+are stopped: a process that registered a list has a walker thread, which on
+request suspends every other thread (but the one ending the process) and
+walks; the process ending itself, or Gesher's `kill(2)` through two named
+events (the process ID and creation time; created only if new, open to the
+user alone), waits for it up to two seconds before terminating the process.
+A walk that cannot finish in time (a suspended thread holding a lock it
+needs) leaves the rest unwalked; without a walker the ending thread walks
+with the others running. Two paths walk with the other threads running, as
+they must keep running: `exit` (at its exit handlers, which may still need
+them) and `exec` (Gesher's exec keeps the process to forward signals to the
+new program); a lock one of them takes after the walk is not released. A
+process that something else terminates (Task Manager, `TerminateProcess`
+outside Gesher) walks nothing, nor does an AppContainer process that
+Gesher's `kill(2)` ends from outside its container (its event names are in
+its own namespace); a PI lock either held still passes to a waiter. A thread group leader
 that exits while its process lives counts as alive for a PI waiter. Bionic
 has no robust mutex API (`pthread_mutexattr_setrobust`), so robust lists
 serve code that registers its own, as glibc does. `FUTEX_WAIT_REQUEUE_PI`

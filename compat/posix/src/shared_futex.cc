@@ -338,12 +338,14 @@ int SharedFutexQueue::Complete(SharedFutexWaiter& waiter, bool retire) {
     SharedFutexKey forward_key;
     HANDLE forward_section = nullptr;
     unsigned forward_index = 0;
-    int finished = -1;  // 0 or 1 once the slot is final, else it moved
+    bool moved = false;
+    int finished = 0;  // 1 woken, 0 retired, negative errno
     {
       QueueLock lock(current.mutex);
-      if (lock.Error()) return -lock.Error();
       SharedFutexSlot& slot = current.slots[waiter.index];
-      if (slot.state != kMoved) {
+      if (lock.Error()) {
+        finished = -lock.Error();
+      } else if (slot.state != kMoved) {
         const bool woken = slot.state == kWoken;
         if (retire || woken) InterlockedExchange(&slot.state, kFree);
         if (!retire && !woken) return 0;
@@ -353,10 +355,12 @@ int SharedFutexQueue::Complete(SharedFutexWaiter& waiter, bool retire) {
         forward_section = reinterpret_cast<HANDLE>(slot.forward_section);
         forward_index = slot.forward_index;
         InterlockedExchange(&slot.state, kFree);
+        moved = true;
       }
     }
-    // A requeued queue's mutex is released above before its record closes.
-    if (finished >= 0) {
+    // A requeued queue's mutex is released above before its record closes;
+    // a failure to lock it ends the wait without leaking the record.
+    if (!moved) {
       if (waiter.hop != nullptr) Retire(waiter.hop);
       waiter.hop = nullptr;
       return finished;

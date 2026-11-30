@@ -557,6 +557,7 @@ long PiLock(Backend& backend, const Deadline& deadline, bool trylock) {
     return result;
   };
   int error = 0;
+  bool slot_wait = false;
   for (;;) {
     {
       typename Backend::Lock lock(backend.Queue());
@@ -591,18 +592,30 @@ long PiLock(Backend& backend, const Deadline& deadline, bool trylock) {
       }
       if (!owner_exists) {
         // The owner ended holding the word and no robust list released it.
-        // With waiters the first one takes it (exit_pi_state_list); without,
-        // Linux reports the dead owner.
+        // With waiters the first one takes it, marked FUTEX_OWNER_DIED as
+        // Linux's exit_pi_state_list and fixup_pi_state_owner leave it;
+        // without, Linux reports the dead owner.
         if (!backend.HasWaitersLocked()) return finish(-1, ESRCH);
-        if (backend.HandOffLocked(value, value & kOwnerDied) == 0) return finish(-1, ESRCH);
+        if (backend.HandOffLocked(value, kOwnerDied) == 0) return finish(-1, ESRCH);
         continue;
       }
       // Linux's FUTEX_TRYLOCK_PI fails with EWOULDBLOCK (EAGAIN) here.
       if (trylock) return finish(-1, EAGAIN);
       if ((value & kWaiters) == 0 && !backend.Cas(value, value | kWaiters)) continue;
       if (!backend.Queued()) {
-        if (const int enqueue = backend.EnqueueLocked(self)) return finish(-1, enqueue);
+        const int enqueue = backend.EnqueueLocked(self);
+        // Every slot of a shared queue belongs to a live waiter. Linux has
+        // no such limit: wait for a slot, as a FUTEX_WAIT does.
+        if (enqueue == ENOMEM) slot_wait = true;
+        else if (enqueue != 0) return finish(-1, enqueue);
       }
+    }
+    if (slot_wait) {
+      slot_wait = false;
+      if (TakeInterrupt(cell)) error = EINTR;
+      else if (Remaining(deadline) == 0) error = ETIMEDOUT;
+      else Sleep(1);
+      continue;
     }
     if (cell != nullptr && !published) {
       AcquireSRWLockExclusive(&cell->lock);

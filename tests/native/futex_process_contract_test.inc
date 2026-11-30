@@ -269,6 +269,19 @@ int fp_child_robust(bool exit_mode) {
   for (;;) fp_pause_ms(1000);  // until killed
 }
 
+void* fp_robust_holder(void* entry);
+
+int fp_child_robust_thread(bool exit_mode) {
+  pthread_t holder;
+  if (pthread_create(&holder, nullptr, fp_robust_holder, &fp_view->robust) != 0) return 50;
+  if (exit_mode) {
+    int stage = 2;
+    while (!fp_staged(&stage)) fp_pause_ms(1);
+    exit(0);  // another thread still holds its robust lock
+  }
+  for (;;) fp_pause_ms(1000);  // until killed
+}
+
 int fp_run_child(const char* role, const char* path) {
   fp_view = fp_map(path);
   if (fp_view == nullptr) return 2;
@@ -283,6 +296,8 @@ int fp_run_child(const char* role, const char* path) {
   if (!strcmp(role, "pi-exit")) return fp_child_pi_owner(true);
   if (!strcmp(role, "robust-exit")) return fp_child_robust(true);
   if (!strcmp(role, "robust-kill")) return fp_child_robust(false);
+  if (!strcmp(role, "robust-thread-exit")) return fp_child_robust_thread(true);
+  if (!strcmp(role, "robust-thread-kill")) return fp_child_robust_thread(false);
   return 3;
 }
 
@@ -487,8 +502,9 @@ void fp_pi(const char* path) {
   fp_check("PI owner killed", FP_REAP(owner) == 137);
   fp_join(&inherit, started);
   fp_check("waiter of a dead PI owner gets the lock", inherit.result == 0, inherit.error);
-  fp_check("the word names the new owner with waiters",
-           inherit.observed == (inherit.tid | static_cast<int>(FUTEX_WAITERS)), inherit.observed);
+  fp_check("the word names the new owner with waiters and the owner's death",
+           inherit.observed == (inherit.tid | static_cast<int>(FUTEX_WAITERS | FUTEX_OWNER_DIED)),
+           inherit.observed);
   fp_check("the new owner unlocks it", inherit.unlock_result == 0, inherit.unlock_result);
   fp_check("PI word free", fp_load(&fp_view->pi) == 0, fp_view->pi);
 
@@ -613,6 +629,64 @@ void* fp_robust_thread(void* raw) {
   return nullptr;
 }
 
+// Registers its list, takes the robust lock and keeps running.
+void* fp_robust_holder(void* entry) {
+  if (fp_robust_thread(entry) != nullptr) return entry;
+  __atomic_store_n(&fp_view->stage, 1, __ATOMIC_SEQ_CST);
+  for (;;) fp_pause_ms(1000);
+}
+
+// The process ends while another of its threads holds a robust lock.
+void fp_robust_other_thread(const char* path, bool kill) {
+  memset(&fp_view->robust, 0, sizeof(fp_view->robust));
+  fp_view->stage = 0;
+  fp_child child = FP_SPAWN(kill ? "robust-thread-kill" : "robust-thread-exit", path);
+  fp_wait_stage(1);
+  fp_check("a thread of the other process holds the robust lock",
+           fp_load(&fp_view->robust.word) == fp_view->child_tid, fp_view->robust.word);
+  if (kill) {
+    FP_KILL(child);
+    fp_check("process with a robust lock holder killed", FP_REAP(child) == 137);
+  } else {
+    __atomic_store_n(&fp_view->stage, 2, __ATOMIC_SEQ_CST);
+    fp_check("process exits while a thread holds a robust lock", FP_REAP(child) == 0);
+  }
+  fp_check(kill ? "kill walks another thread's robust list" : "exit walks another thread's robust list",
+           fp_load(&fp_view->robust.word) == static_cast<int>(FUTEX_OWNER_DIED), fp_view->robust.word);
+}
+
+// More PI waiters on one file-backed word than a queue has slots (256).
+constexpr int kFpCrowd = 300;
+volatile int fp_crowd_started, fp_crowd_locked;
+
+void* fp_crowd_thread(void*) {
+  __atomic_add_fetch(&fp_crowd_started, 1, __ATOMIC_SEQ_CST);
+  const struct timespec deadline = fp_at(CLOCK_REALTIME, 60000000000LL);
+  if (fp_futex(&fp_view->pi, FUTEX_LOCK_PI, 0, &deadline) == 0) {
+    __atomic_add_fetch(&fp_crowd_locked, 1, __ATOMIC_SEQ_CST);
+    fp_futex(&fp_view->pi, FUTEX_UNLOCK_PI, 0);
+  }
+  return nullptr;
+}
+
+void fp_pi_crowd() {
+  fp_view->pi = 0;
+  fp_crowd_started = 0;
+  fp_crowd_locked = 0;
+  fp_check("crowd owner locks", fp_futex(&fp_view->pi, FUTEX_LOCK_PI, 0) == 0);
+  static pthread_t threads[kFpCrowd];
+  int started = 0;
+  while (started < kFpCrowd && pthread_create(&threads[started], nullptr, fp_crowd_thread, nullptr) == 0)
+    ++started;
+  fp_check("start every PI contender", started == kFpCrowd, started);
+  for (int waited = 0; waited < 10000 && fp_load(&fp_crowd_started) < started; ++waited) fp_pause_ms(1);
+  fp_pause_ms(500);  // let them reach the queue, and its slots run out
+  fp_check("unlock to the crowd", fp_futex(&fp_view->pi, FUTEX_UNLOCK_PI, 0) == 0);
+  for (int i = 0; i < started; ++i) pthread_join(threads[i], nullptr);
+  fp_check("every PI contender got the lock", fp_load(&fp_crowd_locked) == started, fp_crowd_locked);
+  fp_check("PI word free after the crowd", fp_load(&fp_view->pi) == 0, fp_view->pi);
+}
+
 void fp_robust_thread_exit() {
   memset(&fp_view->robust, 0, sizeof(fp_view->robust));
   pthread_t thread;
@@ -643,6 +717,9 @@ int fp_parent(const char* path) {
   fp_robust(path, false);
   fp_robust(path, true);
   fp_robust_thread_exit();
+  fp_robust_other_thread(path, false);
+  fp_robust_other_thread(path, true);
+  fp_pi_crowd();
   munmap(const_cast<fp_shared*>(fp_view), 4096);
   unlink(path);
   printf("futex_process: %d checks, %d failures\n", fp_checks, fp_failures);

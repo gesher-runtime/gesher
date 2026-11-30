@@ -10,10 +10,14 @@
 // (syscall.cc, gesher::futex::HandleDeath). The registry belongs to the
 // executable, whichever module makes the system call.
 //
-// A process Gesher's kill(2) ends walks its lists first: a process that
-// registered one publishes the address of its walk routine in a named
-// section, and the killer starts that routine in it as a remote thread and
-// waits for it (bounded) before terminating the process.
+// Exiting threads are stopped first. A process ending on one of its own exit
+// paths asks its robust walker thread, which suspends every other thread of
+// the process but the caller and then walks every list, and waits for it
+// (bounded); Gesher's kill(2) of another process asks that process's walker
+// the same way through two named events before terminating it. The walker
+// exists only in a process that registered a list. Its events are named by
+// the process ID and creation time, are created only if new, and grant access
+// to the user alone.
 
 #include "futex_internal.h"
 
@@ -28,11 +32,10 @@
 #include <unistd.h>
 #include <wchar.h>
 #include <windows.h>
+#include <sddl.h>
 #include <tlhelp32.h>
 
 static_assert(sizeof(robust_list_head) == 24, "Linux's LP64 struct robust_list_head");
-
-extern "C" __declspec(dllexport) DWORD WINAPI gesher_robust_kill_routine_v1(void*);
 
 namespace {
 
@@ -46,21 +49,22 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 RobustThread* g_threads = nullptr;
 size_t g_count = 0;
 size_t g_capacity = 0;
-HANDLE g_marker = nullptr;
-DWORD g_marker_pid = 0;
+// The walker: `g_request` starts a walk of every list with the other threads
+// suspended (all but `g_requester`, or all when another process asks), and
+// `g_done` reports it finished.
+HANDLE g_request = nullptr;
+HANDLE g_done = nullptr;
+DWORD g_walker_pid = 0;
+volatile DWORD g_requester = 0;
 volatile LONG g_atexit = 0;
 volatile LONG g_process_walked = 0;
 
-// The bounded wait for another process's own walk before it is terminated.
-constexpr DWORD kRemoteWalkMs = 2000;
+// The bounded wait for a walk with the other threads stopped.
+constexpr DWORD kStoppedWalkMs = 2000;
 
-struct Marker {
-  uint64_t created;  // the process's creation time: a reused PID is not it
-  uint64_t routine;  // gesher_robust_kill_routine_v1 in that process
-};
-
-void MarkerName(DWORD pid, wchar_t (&out)[64]) {
-  swprintf(out, 64, L"Local\\Gesher.Robust.v1.%lu", static_cast<unsigned long>(pid));
+void WalkerName(DWORD pid, uint64_t created, wchar_t kind, wchar_t (&out)[80]) {
+  swprintf(out, 80, L"Local\\Gesher.Robust.v2.%lu.%016llx.%lc", static_cast<unsigned long>(pid),
+           static_cast<unsigned long long>(created), kind);
 }
 
 uint64_t CreationTime(HANDLE process) {
@@ -103,27 +107,23 @@ void Walk(uintptr_t head, int32_t tid) {
   if (pending != 0) gesher::futex::HandleDeath(word(pending), tid, pending_pi, true);
 }
 
+size_t Registered() { return __atomic_load_n(&g_count, __ATOMIC_ACQUIRE); }
+
 void WalkAll() {
   AcquireSRWLockShared(&g_lock);
   for (size_t i = 0; i < g_count; ++i) Walk(g_threads[i].head, g_threads[i].tid);
   ReleaseSRWLockShared(&g_lock);
 }
 
-void ProcessExit() {
-  if (InterlockedExchange(&g_process_walked, 1) != 0) return;
-  WalkAll();
-}
-
-void AtExit() { ProcessExit(); }
-
-void SuspendOtherThreads() {
+void SuspendOtherThreads(DWORD spare) {
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
   if (snapshot == INVALID_HANDLE_VALUE) return;
   const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
   THREADENTRY32 entry{};
   entry.dwSize = sizeof(entry);
   for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
-    if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == self) continue;
+    if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == self ||
+        entry.th32ThreadID == spare) continue;
     HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
     if (thread == nullptr) continue;
     SuspendThread(thread);
@@ -132,27 +132,106 @@ void SuspendOtherThreads() {
   CloseHandle(snapshot);
 }
 
-// Caller holds g_lock exclusively.
-bool PublishLocked() {
-  const DWORD pid = GetCurrentProcessId();
-  if (g_marker_pid == pid) return true;
-  wchar_t name[64];
-  MarkerName(pid, name);
-  HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                     sizeof(Marker), name);
-  if (section == nullptr) return false;
-  auto* marker = static_cast<Marker*>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(Marker)));
-  if (marker == nullptr) {
-    CloseHandle(section);
-    return false;
+// The walker thread. Like the kernel, it walks only once the threads whose
+// lists it walks cannot change them or keep using the locks: a lock handed
+// to a waiter in another process is no longer in use here. A suspended
+// thread can hold a lock the walk needs (the heap, a futex queue); the
+// requester's bounded wait covers that.
+DWORD WINAPI Walker(void*) {
+  for (;;) {
+    if (WaitForSingleObject(g_request, INFINITE) != WAIT_OBJECT_0) return 0;
+    SuspendOtherThreads(g_requester);
+    WalkAll();
+    InterlockedExchange(&g_process_walked, 1);
+    SetEvent(g_done);
   }
-  marker->created = CreationTime(GetCurrentProcess());
-  marker->routine = reinterpret_cast<uint64_t>(&gesher_robust_kill_routine_v1);
-  UnmapViewOfFile(marker);
-  // Open for the life of the process; Windows closes it when it ends.
-  g_marker = section;
-  g_marker_pid = pid;
-  return true;
+}
+
+// Events only this user can open, created new or not at all: a squatted name
+// leaves the process without a walker rather than with someone else's.
+HANDLE NewEvent(const wchar_t* name, BOOL manual, SECURITY_ATTRIBUTES* security) {
+  HANDLE event = CreateEventW(security, manual, FALSE, name);
+  if (event != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+    CloseHandle(event);
+    return nullptr;
+  }
+  return event;
+}
+
+bool UserOnly(SECURITY_ATTRIBUTES* security) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+  alignas(8) unsigned char buffer[256];
+  DWORD size = 0;
+  wchar_t* sid = nullptr;
+  bool made = false;
+  if (GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size) &&
+      ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid, &sid)) {
+    wchar_t sddl[200];
+    swprintf(sddl, 200, L"D:P(A;;GA;;;%ls)", sid);
+    made = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, SDDL_REVISION_1, &security->lpSecurityDescriptor, nullptr) != FALSE;
+    LocalFree(sid);
+  }
+  CloseHandle(token);
+  security->nLength = sizeof(*security);
+  security->bInheritHandle = FALSE;
+  return made;
+}
+
+// Caller holds g_lock exclusively. Without a walker the lists are walked
+// with the other threads running (see ProcessExit) and another process's
+// kill cannot have them walked; the registration itself still holds.
+void StartWalkerLocked() {
+  const DWORD pid = GetCurrentProcessId();
+  if (g_walker_pid == pid) return;
+  g_walker_pid = pid;  // one attempt per process
+  SECURITY_ATTRIBUTES security{};
+  if (!UserOnly(&security)) return;
+  const uint64_t created = CreationTime(GetCurrentProcess());
+  wchar_t request_name[80], done_name[80];
+  WalkerName(pid, created, L'r', request_name);
+  WalkerName(pid, created, L'd', done_name);
+  HANDLE request = NewEvent(request_name, FALSE, &security);
+  HANDLE done = request != nullptr ? NewEvent(done_name, TRUE, &security) : nullptr;
+  LocalFree(security.lpSecurityDescriptor);
+  if (done == nullptr) {
+    if (request != nullptr) CloseHandle(request);
+    return;
+  }
+  g_request = request;
+  g_done = done;
+  HANDLE thread = CreateThread(nullptr, 64 * 1024, Walker, nullptr,
+                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+  if (thread == nullptr) {
+    CloseHandle(request);
+    CloseHandle(done);
+    g_request = g_done = nullptr;
+    return;
+  }
+  CloseHandle(thread);
+}
+
+// This process ends now (the caller terminates it next): the walker stops
+// every other thread and walks. Without a walker, or if it does not finish
+// in time, the caller walks with them running.
+void ProcessExit() {
+  if (Registered() == 0) return;
+  if (g_request != nullptr && g_walker_pid == GetCurrentProcessId()) {
+    g_requester = GetCurrentThreadId();
+    ResetEvent(g_done);
+    SetEvent(g_request);
+    if (WaitForSingleObject(g_done, kStoppedWalkMs) == WAIT_OBJECT_0) return;
+  }
+  WalkAll();
+  InterlockedExchange(&g_process_walked, 1);
+}
+
+// exit(): later exit handlers and destructors may still need the other
+// threads, so they keep running; a lock one of them takes after this walk
+// is not released.
+void AtExit() {
+  if (g_process_walked == 0 && Registered() != 0) WalkAll();
 }
 
 long SetRobustList(uintptr_t head, size_t length) {
@@ -176,12 +255,12 @@ long SetRobustList(uintptr_t head, size_t length) {
       g_threads = grown;
       g_capacity = capacity;
     }
-    ++g_count;
+    g_threads[i] = {win_tid, tid, head};
+    __atomic_store_n(&g_count, g_count + 1, __ATOMIC_RELEASE);
+  } else {
+    g_threads[i] = {win_tid, tid, head};
   }
-  g_threads[i] = {win_tid, tid, head};
-  // Without the marker another process's kill cannot let this one walk its
-  // lists; the registration itself still holds, as on Linux.
-  (void)PublishLocked();
+  StartWalkerLocked();
   ReleaseSRWLockExclusive(&g_lock);
   if (InterlockedExchange(&g_atexit, 1) == 0) atexit(&AtExit);
   return 0;
@@ -238,9 +317,12 @@ void RobustUnlock(void*) { ReleaseSRWLockExclusive(&g_lock); }
 // threads are not its own. It publishes its own marker when it registers.
 void RobustChild(void*) {
   g_count = 0;
-  if (g_marker != nullptr && gesher::InheritedAtFork(g_marker)) CloseHandle(g_marker);
-  g_marker = nullptr;
-  g_marker_pid = 0;
+  for (HANDLE event : {g_request, g_done}) {
+    if (event != nullptr && gesher::InheritedAtFork(event)) CloseHandle(event);
+  }
+  // The parent's walker thread is not the child's.
+  g_request = g_done = nullptr;
+  g_walker_pid = 0;
   g_process_walked = 0;
   InitializeSRWLock(&g_lock);
 }
@@ -266,6 +348,8 @@ extern "C" __declspec(dllexport) long gesher_robust_list_syscall_v1(long number,
 }
 
 extern "C" __declspec(dllexport) void gesher_robust_thread_exit_v1() {
+  // Only the calling thread registers its own list: none registered, none here.
+  if (Registered() == 0) return;
   const DWORD win_tid = GetCurrentThreadId();
   RobustThread self{};
   bool found = false;
@@ -273,7 +357,8 @@ extern "C" __declspec(dllexport) void gesher_robust_thread_exit_v1() {
   for (size_t i = 0; i < g_count; ++i) {
     if (g_threads[i].win_tid == win_tid) {
       self = g_threads[i];
-      g_threads[i] = g_threads[--g_count];
+      g_threads[i] = g_threads[g_count - 1];
+      __atomic_store_n(&g_count, g_count - 1, __ATOMIC_RELEASE);
       found = true;
       break;
     }
@@ -284,16 +369,11 @@ extern "C" __declspec(dllexport) void gesher_robust_thread_exit_v1() {
 
 extern "C" __declspec(dllexport) void gesher_robust_process_exit_v1() { ProcessExit(); }
 
-// Started in this process by another one's kill(2) (gesher_robust_before_kill_v1).
-// The second walk sees the lists as the suspended threads left them; it may
-// block on a lock a suspended thread holds, which the killer's bounded wait
-// covers.
-extern "C" __declspec(dllexport) DWORD WINAPI gesher_robust_kill_routine_v1(void*) {
+// exec: the program's other threads go on (Gesher's exec forwards signals
+// with them), so the lists are walked with them running.
+extern "C" __declspec(dllexport) void gesher_robust_exec_v1() {
+  if (Registered() == 0) return;
   WalkAll();
-  SuspendOtherThreads();
-  WalkAll();
-  InterlockedExchange(&g_process_walked, 1);
-  return 0;
 }
 
 extern "C" __declspec(dllexport) void gesher_robust_before_kill_v1(DWORD pid) {
@@ -301,30 +381,24 @@ extern "C" __declspec(dllexport) void gesher_robust_before_kill_v1(DWORD pid) {
     ProcessExit();
     return;
   }
-  wchar_t name[64];
-  MarkerName(pid, name);
-  HANDLE section = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
-  if (section == nullptr) return;  // it registered no robust list
-  Marker marker{};
-  if (const auto* view = static_cast<const Marker*>(MapViewOfFile(section, FILE_MAP_READ, 0, 0,
-                                                                  sizeof(Marker)))) {
-    marker = *view;
-    UnmapViewOfFile(view);
-  }
-  CloseHandle(section);
-  if (marker.routine == 0) return;
-  HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-                                   PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ |
-                                   SYNCHRONIZE, FALSE, pid);
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
   if (process == nullptr) return;
-  if (CreationTime(process) == marker.created && WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
-    HANDLE thread = CreateRemoteThread(process, nullptr, 0,
-                                       reinterpret_cast<LPTHREAD_START_ROUTINE>(marker.routine),
-                                       nullptr, 0, nullptr);
-    if (thread != nullptr) {
-      WaitForSingleObject(thread, kRemoteWalkMs);
-      CloseHandle(thread);
-    }
-  }
+  const uint64_t created = CreationTime(process);
   CloseHandle(process);
+  if (created == 0) return;
+  wchar_t request_name[80], done_name[80];
+  WalkerName(pid, created, L'r', request_name);
+  WalkerName(pid, created, L'd', done_name);
+  // No walker: it registered no robust list, or its names are out of reach
+  // (an AppContainer process's objects are in its own namespace).
+  HANDLE request = OpenEventW(EVENT_MODIFY_STATE, FALSE, request_name);
+  if (request == nullptr) return;
+  HANDLE done = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, done_name);
+  if (done != nullptr) {
+    ResetEvent(done);
+    SetEvent(request);
+    WaitForSingleObject(done, kStoppedWalkMs);
+    CloseHandle(done);
+  }
+  CloseHandle(request);
 }

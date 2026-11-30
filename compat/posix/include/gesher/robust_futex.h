@@ -11,8 +11,10 @@
 // executable (compat/posix/src/robust_list.cc), whichever module calls.
 //
 // Another process ended with TerminateProcess by something other than
-// Gesher's kill(2) runs none of this: its robust lists stay unprocessed. A
-// PI lock it held still passes to a waiter (syscall.cc), as on Linux.
+// Gesher's kill(2) runs none of this: its robust lists stay unprocessed. So
+// does one whose named objects another process cannot reach (an
+// AppContainer process's), when Gesher's kill(2) ends it. A PI lock either
+// held still passes to a waiter (syscall.cc), as on Linux.
 #pragma once
 
 #include <windows.h>
@@ -32,16 +34,25 @@ inline void RobustListThreadExit() {
   if (fn != nullptr) fn();
 }
 
-// This process is ending (or execs): walk every thread's robust list.
+// This process ends now (the caller terminates it next): every other thread
+// is suspended, then every thread's robust list is walked (bounded wait).
 inline void RobustListProcessExit() {
   using Fn = void (*)();
   static const Fn fn = robust_detail::Export<Fn>("gesher_robust_process_exit_v1");
   if (fn != nullptr) fn();
 }
 
-// Before Gesher's kill(2) terminates process `pid` (SIGKILL, or a signal
-// whose default action ends a process that is not Gesher's own): if that
-// process registered robust lists, it walks them first (bounded wait).
+// exec replaces the program: every thread's robust list is walked, with the
+// other threads still running.
+inline void RobustListExecRelease() {
+  using Fn = void (*)();
+  static const Fn fn = robust_detail::Export<Fn>("gesher_robust_exec_v1");
+  if (fn != nullptr) fn();
+}
+
+// Before Gesher's kill(2) terminates process `pid` with SIGKILL: if that
+// process registered robust lists, it suspends its threads and walks them
+// first (bounded wait).
 inline void RobustListBeforeKill(DWORD pid) {
   using Fn = void (*)(DWORD);
   static const Fn fn = robust_detail::Export<Fn>("gesher_robust_before_kill_v1");
