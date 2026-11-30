@@ -453,6 +453,11 @@ public final class CameraSessionCapabilityContractTest {
         characteristics = method(serviceClass, "characteristics", deviceClass);
         defaultRequest = method(serviceClass, "defaultRequest", deviceClass, int.class);
         service = serviceClass.getMethod("get").invoke(null);
+        // media.camera in this process's ServiceManager cache, as in an app process of the
+        // Gesher device (Services.installInProcess): MandatoryStreamCombination asks
+        // CameraManager whether the camera is a hidden physical one, and this process has
+        // no servicemanager to look it up in.
+        serviceClass.getMethod("installInProcess").invoke(null);
         Class<?> cameraClass = Class.forName("com.gesher.server.CameraDeviceUser");
         cameraConstructor = cameraClass.getDeclaredConstructors()[0];
         cameraConstructor.setAccessible(true);
