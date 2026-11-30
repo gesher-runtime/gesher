@@ -81,7 +81,8 @@ int fp_spin_child(const char* path) {
 
 // Gesher-specific: something other than an ending exit or a kill signals a
 // process's robust walker. The walk happens (the request cannot be told
-// apart), but the process is not frozen: its threads run again.
+// apart) and implies the process's death, as on Linux: its threads stay
+// stopped and it ends as SIGKILL ends it.
 void fp_rogue_request(const char* path) {
   memset(&fp_view->robust, 0, sizeof(fp_view->robust));
   fp_view->stage = 0;
@@ -107,12 +108,14 @@ void fp_rogue_request(const char* path) {
              fp_load(&fp_view->robust.word) == static_cast<int>(FUTEX_OWNER_DIED), fp_view->robust.word);
     const int during = fp_load(&fp_view->timed);
     Sleep(300);
-    fp_check("its threads are stopped during the walk", fp_load(&fp_view->timed) == during);
-    Sleep(11000);
-    const int after = fp_load(&fp_view->timed);
-    Sleep(300);
-    fp_check("a process that is not ending runs again", fp_load(&fp_view->timed) > after);
-    fp_check("and is still alive", WaitForSingleObject(child.process, 0) == WAIT_TIMEOUT);
+    fp_check("its threads are stopped after the walk", fp_load(&fp_view->timed) == during);
+    // The watchdog ends it 5 s after the walk began.
+    const bool ended = WaitForSingleObject(child.process, 10000) == WAIT_OBJECT_0;
+    fp_check("the walked process ends", ended);
+    fp_check("its threads never ran again", fp_load(&fp_view->timed) == during);
+    DWORD code = 0;
+    if (ended) GetExitCodeProcess(child.process, &code);
+    fp_check("as SIGKILL ends it", ended && code == 128 + SIGKILL, static_cast<int>(code));
   }
   if (request != nullptr) CloseHandle(request);
   if (done != nullptr) CloseHandle(done);
