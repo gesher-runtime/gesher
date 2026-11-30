@@ -43,12 +43,19 @@
 //    after sigreturn. The default action of SIGSEGV, SIGBUS, SIGILL and SIGFPE
 //    is a gesher-base handler that only records that nobody took the fault.
 //    (libsigchain forwards faults it does not handle to the action it found
-//    when it claimed the signal.) A fault no handler here took is offered to
-//    the loaded (bionic) code's own handler (gesher/fault_hook.h), as
-//    libsigchain on Android passes it to the application's; if that takes
-//    none either, the exception goes on to Windows' own handling (SEH, the
-//    crash reporter), so a first-chance fault in native code that has a
-//    __try is not turned into a crash.
+//    when it claimed the signal; ART's own fatal handler does not sit there,
+//    ART patch 0812.) A fault no handler here took is offered to the loaded
+//    (bionic) code's own handler (gesher/fault_hook.h), as libsigchain on
+//    Android passes it to the application's. If that takes none either, a
+//    process with a crash reporter (ART's report, gesher_set_fault_reporter)
+//    reports it and ends with the signal's exit status, as debuggerd and the
+//    kernel do; without one the exception goes on to Windows' own handling
+//    (SEH, the crash reporter). A fault whose signal the thread blocks is
+//    not delivered (force_sig_fault). Exceptions Windows code raises and
+//    handles itself (breakpoints, single steps, in-page errors, misalignment,
+//    floating-point and privileged-instruction exceptions) are left to
+//    Windows altogether when raised in a Windows module, and no fault raised
+//    in one reaches a loaded .so's handler or the reporter.
 //
 // 3. Stack overflow (docs/decisions/0036). Windows' own stack growth (a
 //    guard page that moves down as it is touched) cannot be stopped above
@@ -82,6 +89,8 @@
 //    so the thread's next overflow is delivered too.
 
 #include <gesher/fault_hook.h>
+#include <gesher/fork.h>
+#include <gesher/robust_futex.h>
 #include <gesher/signal_stack.h>
 #include <signal.h>
 #include <stdio.h>
@@ -92,6 +101,8 @@
 
 #include <pthread.h>
 
+#include <atomic>
+#include <cwchar>
 #include <initializer_list>
 
 #include "internal.h"
@@ -362,7 +373,10 @@ void FromUcontext(const ucontext_t* uc, CONTEXT* c) {
   c->Rcx = g[REG_RCX];
   c->Rsp = g[REG_RSP];
   c->Rip = g[REG_RIP];
-  c->EFlags = static_cast<DWORD>(g[REG_EFL]);
+  // Only the flags Linux lets user code change at sigreturn (FIX_EFLAGS: AC,
+  // OF, DF, TF, SF, ZF, AF, PF, CF, RF).
+  constexpr DWORD kUserFlags = 0x50dd5;
+  c->EFlags = (c->EFlags & ~kUserFlags) | (static_cast<DWORD>(g[REG_EFL]) & kUserFlags);
   if (uc->uc_mcontext.fpregs != nullptr) {
     memcpy(&c->FltSave, uc->uc_mcontext.fpregs, sizeof(c->FltSave));
     c->MxCsr = uc->uc_mcontext.fpregs->mxcsr;
@@ -515,6 +529,14 @@ struct Fault {
   // x86-64 int3: Windows reports the breakpoint's own address as the pc,
   // Linux the instruction after it.
   int pc_advance = 0;
+  // An exception Windows code commonly raises and handles itself with SEH
+  // (breakpoints, single steps, in-page errors on file views, misalignment,
+  // floating-point and privileged-instruction exceptions): raised in a
+  // Windows module (InWindowsModule) it is left to Windows altogether. Access
+  // violations, illegal instructions, integer division and stack overflow
+  // always reach the handlers, as before: ART's (implicit checks, the GC's
+  // protected pages) must see them wherever the pc is.
+  bool windows_owned = false;
 };
 
 uintptr_t Pc(const CONTEXT* c) {
@@ -571,35 +593,86 @@ uint64_t PageFaultError(ULONG_PTR access, bool present) {
 #define STATUS_ASSERTION_FAILURE ((DWORD)0xC0000420L)
 #endif
 
-// A floating-point exception's si_code. Windows names one exception, or
-// several at once for SSE (MULTIPLE_*): those are read from MXCSR as Linux
-// reads them (fpu__exception_code: the unmasked exceptions raised, invalid
-// operation first).
-int FloatCode(DWORD exception, const CONTEXT* c) {
-  switch (exception) {
-    case EXCEPTION_FLT_INVALID_OPERATION:
-    case EXCEPTION_FLT_STACK_CHECK:
-      return FPE_FLTINV;
-    case EXCEPTION_FLT_DIVIDE_BY_ZERO: return FPE_FLTDIV;
-    case EXCEPTION_FLT_OVERFLOW: return FPE_FLTOVF;
-    case EXCEPTION_FLT_UNDERFLOW:
-    case EXCEPTION_FLT_DENORMAL_OPERAND:
-      return FPE_FLTUND;
-    case EXCEPTION_FLT_INEXACT_RESULT: return FPE_FLTRES;
-    default: break;
-  }
-#if defined(__x86_64__)
-  const DWORD mxcsr = c->MxCsr;
-  const DWORD raised = mxcsr & ~(mxcsr >> 7) & 0x3f;
+// Linux's si_code for the unmasked floating-point exceptions `raised` (x87
+// status word or MXCSR bits: IE, DE, ZE, OE, UE, PE), invalid operation first
+// (fpu__exception_code); 0 for none.
+int RaisedFloatCode(DWORD raised) {
   if ((raised & 0x01) != 0) return FPE_FLTINV;
   if ((raised & 0x04) != 0) return FPE_FLTDIV;
   if ((raised & 0x08) != 0) return FPE_FLTOVF;
   if ((raised & 0x12) != 0) return FPE_FLTUND;
   if ((raised & 0x20) != 0) return FPE_FLTRES;
+  return 0;
+}
+
+// A floating-point exception's si_code and trap number, as Linux derives
+// them: an unmasked SSE exception raised in MXCSR is #XM (19), else an x87
+// one in the FPU status word #MF (16). Windows' own exception code names the
+// exception when neither register does; with nothing to go on (a "multiple"
+// exception with no raised bits), false: no signal.
+bool FloatCode(DWORD exception, const CONTEXT* c, int* code, uint64_t* trapno) {
+#if defined(__x86_64__)
+  const DWORD mxcsr = c->MxCsr;
+  if (int sse = RaisedFloatCode(mxcsr & ~(mxcsr >> 7) & 0x3f); sse != 0) {
+    *code = sse;
+    *trapno = 19;
+    return true;
+  }
+  const DWORD x87 = c->FltSave.StatusWord & ~c->FltSave.ControlWord & 0x3f;
+  *trapno = 16;
+  if (int fpu = RaisedFloatCode(x87); fpu != 0) {
+    *code = fpu;
+    return true;
+  }
 #else
   (void)c;
+  *trapno = 0;
 #endif
-  return FPE_FLTINV;
+  switch (exception) {
+    case EXCEPTION_FLT_INVALID_OPERATION:
+    case EXCEPTION_FLT_STACK_CHECK:
+      *code = FPE_FLTINV;
+      return true;
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO: *code = FPE_FLTDIV; return true;
+    case EXCEPTION_FLT_OVERFLOW: *code = FPE_FLTOVF; return true;
+    case EXCEPTION_FLT_UNDERFLOW:
+    case EXCEPTION_FLT_DENORMAL_OPERAND:
+      *code = FPE_FLTUND;
+      return true;
+    case EXCEPTION_FLT_INEXACT_RESULT: *code = FPE_FLTRES; return true;
+    default: return false;
+  }
+}
+
+// Whether `pc` is in a module of Windows itself (under the Windows
+// directory), other than the C runtime. Windows' own code may handle an
+// exception it raises with its own SEH (a __try around a probe of a pointer
+// or a file view it was handed, a debugger's int3): such a fault stays with
+// Windows' handling. The C runtime's string and memory functions, which
+// libc calls pass the program's pointers to, have no such handlers: a fault
+// in them is the program's own, as one in bionic's would be.
+bool InWindowsModule(uintptr_t pc) {
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(pc), &module)) {
+    return false;  // not an image: loaded ELF code, JIT code
+  }
+  static wchar_t windows[MAX_PATH];
+  static const UINT windows_length = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+  wchar_t path[MAX_PATH];
+  const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+  if (windows_length == 0 || windows_length >= MAX_PATH || length == 0 || length >= MAX_PATH ||
+      length <= windows_length || path[windows_length] != L'\\' ||
+      CompareStringOrdinal(path, static_cast<int>(windows_length), windows,
+                           static_cast<int>(windows_length), TRUE) != CSTR_EQUAL) {
+    return false;
+  }
+  const wchar_t* name = wcsrchr(path, L'\\') + 1;
+  for (const wchar_t* crt : {L"ucrtbase.dll", L"msvcrt.dll"}) {
+    if (CompareStringOrdinal(name, -1, crt, -1, TRUE) == CSTR_EQUAL) return false;
+  }
+  return true;
 }
 
 #if defined(__aarch64__)
@@ -663,6 +736,7 @@ bool Classify(EXCEPTION_POINTERS* info, Fault* f) {
 #endif
       return true;
     case EXCEPTION_PRIV_INSTRUCTION:
+      f->windows_owned = true;
 #if defined(__x86_64__)
       // A privileged instruction is #GP on x86: SIGSEGV, SI_KERNEL, no address.
       f->signo = SIGSEGV;
@@ -691,20 +765,27 @@ bool Classify(EXCEPTION_POINTERS* info, Fault* f) {
     case EXCEPTION_FLT_UNDERFLOW:
     case STATUS_FLOAT_MULTIPLE_FAULTS:
     case STATUS_FLOAT_MULTIPLE_TRAPS:
+      f->windows_owned = true;
       f->signo = SIGFPE;
-      f->code = FloatCode(rec->ExceptionCode, c);
-      f->trapno = 19;  // #XM: unmasked SSE exceptions
-      return true;
+      return FloatCode(rec->ExceptionCode, c, &f->code, &f->trapno);
     case EXCEPTION_BREAKPOINT:
     case STATUS_ASSERTION_FAILURE:
+      f->windows_owned = true;
 #if defined(__x86_64__)
       if (rec->ExceptionCode != EXCEPTION_BREAKPOINT) return false;
-      // int3: SIGTRAP with SI_KERNEL and no address, the pc after it.
+      // int3 (CC) or int $3 (CD 03): SIGTRAP with SI_KERNEL and no address,
+      // the pc after the instruction. Windows backs the pc up by one byte:
+      // onto the CC, or onto the 03 of CD 03.
       {
-        uint8_t op = 0;
-        if (reinterpret_cast<uintptr_t>(rec->ExceptionAddress) == pc && ReadCode(pc, &op, 1) &&
-            op == 0xcc) {
-          f->pc_advance = 1;
+        uint8_t bytes[2] = {0, 0};
+        if (ReadCode(pc, &bytes[1], 1)) {
+          if (bytes[1] == 0xcc && reinterpret_cast<uintptr_t>(rec->ExceptionAddress) == pc) {
+            f->pc_advance = 1;
+          } else if (bytes[1] == 0x03 && ReadCode(pc - 1, &bytes[0], 1) && bytes[0] == 0xcd) {
+            f->pc_advance = 1;
+          } else if (bytes[1] == 0xcd && ReadCode(pc + 1, &bytes[0], 1) && bytes[0] == 0x03) {
+            f->pc_advance = 2;
+          }
         }
       }
       f->signo = SIGTRAP;
@@ -719,6 +800,7 @@ bool Classify(EXCEPTION_POINTERS* info, Fault* f) {
 #endif
       return true;
     case EXCEPTION_SINGLE_STEP:
+      f->windows_owned = true;
       f->signo = SIGTRAP;
       f->code = TRAP_TRACE;
       f->addr = reinterpret_cast<void*>(pc);
@@ -732,6 +814,7 @@ bool Classify(EXCEPTION_POINTERS* info, Fault* f) {
 #endif
       return true;
     case EXCEPTION_DATATYPE_MISALIGNMENT:
+      f->windows_owned = true;
       f->signo = SIGBUS;
       f->code = BUS_ADRALN;
       if (rec->NumberParameters >= 2) {
@@ -741,6 +824,7 @@ bool Classify(EXCEPTION_POINTERS* info, Fault* f) {
       return true;
     case EXCEPTION_IN_PAGE_ERROR:
       // The page of a mapped file could not be read: SIGBUS, BUS_ADRERR.
+      f->windows_owned = true;
       if (rec->NumberParameters < 2) return false;
       f->signo = SIGBUS;
       f->code = BUS_ADRERR;
@@ -757,6 +841,7 @@ enum class Outcome {
   kTaken,     // a handler took it; the context holds where to continue
   kDeclined,  // no handler in gesher-base's table took it
   kRefused,   // not to be delivered at all (a fault in a nested handler)
+  kBlocked,   // the thread blocks the signal: the default action
 };
 
 // The handler in gesher-base's own sigaction table (libsigchain's, in ART
@@ -785,6 +870,16 @@ Outcome ToHostHandler(EXCEPTION_POINTERS* info, const Fault& f) {
   // (libsigchain passes such a fault to the next handler), then give up.
   // Handlers left by a jump do not count.
   if (Depth(InterruptedSp(info->ContextRecord)) >= kMaxDepth) return Outcome::kRefused;
+  // A synchronous fault whose signal the thread blocks is not delivered: the
+  // kernel forces the default action (force_sig_fault). (libsigchain runs
+  // ART's handlers with the signal unblocked, so a fault inside them is
+  // still delivered.)
+  {
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    pthread_sigmask(SIG_BLOCK, nullptr, &blocked);
+    if (sigismember(&blocked, f.signo) == 1) return Outcome::kBlocked;
+  }
   // Where the handler runs (4. above): the alternate stack for SA_ONSTACK,
   // unless the faulting code was already on it.
   gesher::signals::AltStack& alt = gesher::signals::ThreadAltStack();
@@ -832,6 +927,49 @@ bool ToLoadedCode(EXCEPTION_POINTERS* info, const Fault& f) {
   return taken;
 }
 
+std::atomic<void (*)(int, siginfo_t*, void*)> g_reporter{nullptr};
+
+// A fault nobody took, in a process with a crash reporter
+// (gesher_set_fault_reporter: ART's unexpected-signal report, which Android
+// leaves to debuggerd after the application's handlers): the report, on the
+// alternate stack, then the process ends as the signal's default action
+// ends it. A fault raised in a Windows module is left to Windows' handling
+// instead, which may be an SEH handler of its own (and otherwise reports the
+// crash, crash.cc).
+void ToReporter(EXCEPTION_POINTERS* info, const Fault& f) {
+  void (*reporter)(int, siginfo_t*, void*) = g_reporter.load(std::memory_order_acquire);
+  if (reporter == nullptr || InWindowsModule(Pc(info->ContextRecord))) return;
+  Delivery d;
+  d.info = info;
+  d.signo = f.signo;
+  d.code = f.code;
+  d.addr = f.addr;
+  d.err = f.err;
+  d.trapno = f.trapno;
+  d.result = EXCEPTION_CONTINUE_SEARCH;
+  memset(&d.act, 0, sizeof(d.act));
+  d.act.sa_sigaction = reporter;
+  d.act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  gesher::signals::AltStack& alt = gesher::signals::ThreadAltStack();
+  const uintptr_t sp = InterruptedSp(info->ContextRecord);
+  const uintptr_t top = alt.DeliveryTop(true, alt.On(sp));
+  if (!(f.native_overflow && top == 0)) {
+    if (f.native_overflow) RearmStackGuard(sp);
+    Trace(info->ExceptionRecord, info->ContextRecord, "reported as fatal");
+    if (top != 0) {
+      gesher_call_on_stack(reinterpret_cast<void*>(alt.sp), reinterpret_cast<void*>(top),
+                           [](void* raw) { Deliver(static_cast<Delivery*>(raw)); }, &d);
+    } else {
+      Deliver(&d);
+    }
+  }
+  fflush(stdout);
+  fflush(stderr);
+  const DWORD status = gesher::SignalExitCode(f.signo);
+  gesher::RobustListProcessExit(status);
+  TerminateProcess(GetCurrentProcess(), status);
+}
+
 // Kept small: for a native stack overflow it runs on the few pages Windows
 // leaves, before switching to the alternate stack.
 LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
@@ -849,8 +987,15 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
       return EXCEPTION_CONTINUE_EXECUTION;
     }
   }
+  // An exception raised to be handled where it cannot continue (RaiseException
+  // with EXCEPTION_NONCONTINUABLE) is no machine fault: Windows' handling.
+  if ((rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) != 0) return EXCEPTION_CONTINUE_SEARCH;
   Fault f;
   if (!Classify(info, &f)) return EXCEPTION_CONTINUE_SEARCH;
+  if (f.windows_owned && InWindowsModule(Pc(info->ContextRecord))) {
+    Trace(rec, info->ContextRecord, "left to Windows (raised in a Windows module)");
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
   // The handlers see the pc Linux reports; Windows gets its own back if none
   // takes the fault.
   if (f.pc_advance != 0) AdvancePc(info->ContextRecord, f.pc_advance);
@@ -859,6 +1004,9 @@ LONG CALLBACK Dispatch(EXCEPTION_POINTERS* info) {
       (outcome == Outcome::kDeclined && ToLoadedCode(info, f))) {
     return EXCEPTION_CONTINUE_EXECUTION;
   }
+  // Nobody took it: the crash report and the signal's exit status (returns
+  // only when there is no reporter or Windows' own code raised it).
+  if (outcome != Outcome::kRefused) ToReporter(info, f);
   if (f.pc_advance != 0) AdvancePc(info->ContextRecord, -f.pc_advance);
   return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -881,6 +1029,14 @@ size_t StackBottomReserve() {
 }  // namespace gesher
 
 extern "C" int (*gesher_fault_hook)(gesher_fault* fault) = nullptr;
+
+extern "C" int gesher_fault_in_windows_module(const gesher_fault* fault) {
+  return InWindowsModule(Pc(static_cast<const CONTEXT*>(fault->context))) ? 1 : 0;
+}
+
+extern "C" void gesher_set_fault_reporter(void (*reporter)(int, siginfo_t*, void*)) {
+  g_reporter.store(reporter, std::memory_order_release);
+}
 
 extern "C" void gesher_install_fault_signals(void) {
   static bool installed = false;

@@ -92,7 +92,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cwchar>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -392,10 +391,10 @@ ThreadState* LiveThreadLocked(uint32_t tid) {
   return nullptr;
 }
 
-ThreadState* Self() {
+// Under S().mutex: the calling thread's state, made on first use.
+ThreadState* SelfLocked() {
   if (t_state == nullptr) {
     const uint32_t tid = GetCurrentThreadId();
-    std::lock_guard<std::mutex> lock(S().mutex);
     if (ThreadState* found = LiveThreadLocked(tid)) {
       t_state = found;
     } else {
@@ -404,6 +403,14 @@ ThreadState* Self() {
                            THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, 0)) return nullptr;
       t_state = CreateThreadState(tid, lifetime);
     }
+  }
+  return t_state;
+}
+
+ThreadState* Self() {
+  if (t_state == nullptr) {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    SelfLocked();
   }
   return t_state;
 }
@@ -750,43 +757,12 @@ int Run(ThreadState* self, int sig, const BionicSiginfo& info) {
   return 0;
 }
 
-// Whether `pc` is in a module of Windows itself (under the Windows
-// directory), other than the C runtime. Windows' own code may handle an
-// access violation it raises with SEH (a __try around a probe of a pointer it
-// was handed): a fault there stays with Windows' handling, as it was before
-// signals reached loaded code, rather than ending in an application's crash
-// handler. The C runtime's string and memory functions, which the shim's
-// libc passes the program's pointers to, have no such handlers: a fault in
-// them is the program's own, as one in bionic's would be.
-bool InWindowsModule(uintptr_t pc) {
-  HMODULE module = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCWSTR>(pc), &module)) {
-    return false;  // not an image: loaded ELF code, JIT code
-  }
-  static wchar_t windows[MAX_PATH];
-  static const UINT windows_length = GetSystemWindowsDirectoryW(windows, MAX_PATH);
-  wchar_t path[MAX_PATH];
-  const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
-  if (windows_length == 0 || windows_length >= MAX_PATH || length == 0 || length >= MAX_PATH ||
-      length <= windows_length || path[windows_length] != L'\\' ||
-      CompareStringOrdinal(path, static_cast<int>(windows_length), windows,
-                           static_cast<int>(windows_length), TRUE) != CSTR_EQUAL) {
-    return false;
-  }
-  const wchar_t* name = wcsrchr(path, L'\\') + 1;
-  for (const wchar_t* crt : {L"ucrtbase.dll", L"msvcrt.dll"}) {
-    if (CompareStringOrdinal(name, -1, crt, -1, TRUE) == CSTR_EQUAL) return false;
-  }
-  return true;
-}
-
-// S().mutex for a fault handler. Another thread holds it only briefly; this
-// thread may hold it itself (a fault inside the shim's own bookkeeping),
-// which would never end: then, after a few seconds, nothing is delivered.
+// S().mutex for a fault handler. Another thread holds it only briefly. This
+// thread may hold it itself (a fault inside the shim's own bookkeeping, which
+// does not touch caller memory under it): that would never end, so after
+// about a second nothing is delivered and the fault goes on to Windows.
 bool LockForFault() {
-  for (int attempt = 0; attempt < 3000; ++attempt) {
+  for (int attempt = 0; attempt < 1100; ++attempt) {
     if (S().mutex.try_lock()) return true;
     if (attempt < 1000) {
       SwitchToThread();
@@ -804,32 +780,37 @@ bool LockForFault() {
 // that ucontext (pc, registers, flags, floating point, uc_sigmask) is where
 // and how the faulting code continues, as after Linux's sigreturn. As the
 // kernel forces a synchronous fault's signal (force_sig_fault), one that is
-// blocked or ignored is not delivered: the exception then goes on to
-// Windows' handling, which ends the process as the default action does
-// (exec_spawn.cc reports the exit as that signal). SA_ONSTACK runs the
-// handler on the thread's alternate stack, the only stack a native stack
-// overflow can be delivered on; SA_RESETHAND and SA_NODEFER apply.
-// A translated ARM64 handler is not run for a fault in host code. C linkage,
-// so its type matches the gesher_fault_hook pointer exactly.
+// blocked or ignored is not delivered: the fault then ends the process as the
+// default action does (fault_signals.cc: ART's crash report and the signal's
+// exit status, or Windows' handling). SA_ONSTACK runs the handler on the
+// thread's alternate stack, the only stack a native stack overflow can be
+// delivered on; SA_RESETHAND and SA_NODEFER apply. A fault raised in a
+// Windows module (gesher_fault_in_windows_module) is left to Windows' own
+// handling. A translated ARM64 handler is not run for a fault in host code.
+// C linkage, so its type matches the gesher_fault_hook pointer exactly.
 extern "C" int GesherBionicFaultHook(gesher_fault* fault) {
   const int sig = fault->signo;
   if (!Valid(sig)) return 0;
+  // Cheap first, without the lock: no handler installed at all. (Read again
+  // under the lock below.)
+  const uintptr_t installed =
+      reinterpret_cast<volatile const uintptr_t&>(S().actions[sig].handler);
+  if (installed == kSigDfl || installed == kSigIgn) return 0;
+  if (gesher_fault_in_windows_module(fault) != 0) return 0;
   CONTEXT* context = static_cast<CONTEXT*>(fault->context);
-#if defined(__x86_64__)
-  const uintptr_t pc = context->Rip;
-#else
-  const uintptr_t pc = context->Pc;
-#endif
-  if (InWindowsModule(pc)) return 0;
-  // An overflowing thread has no stack to set up a state on: only a thread
-  // that set an alternate stack (and with it its state) can take it.
-  ThreadState* self = fault->native_overflow != 0 ? t_state : Self();
-  if (self == nullptr || self->internal) return 0;
-  const bool on = self->alt_stack.On(fault->sp);
+  // The lock is only ever taken by trying (LockForFault): this thread may
+  // already hold it.
+  if (!LockForFault()) return 0;
   BionicSigaction act;
+  ThreadState* self = nullptr;
+  bool on = false;
   {
-    if (!LockForFault()) return 0;
     std::lock_guard<std::mutex> lock(S().mutex, std::adopt_lock);
+    // An overflowing thread has no stack to set up a state on: only a thread
+    // that set an alternate stack (and with it its state) can take it.
+    self = fault->native_overflow != 0 ? t_state : SelfLocked();
+    if (self == nullptr || self->internal) return 0;
+    on = self->alt_stack.On(fault->sp);
     act = S().actions[sig];
     if (act.handler == kSigDfl || act.handler == kSigIgn) return 0;
     if ((self->mask.load(std::memory_order_relaxed) & Bit(sig)) != 0) return 0;
@@ -979,21 +960,30 @@ int BIONIC_SYSV Sigaction(int sig, const BionicSigaction* act, BionicSigaction* 
   if (!Valid(sig) || (act != nullptr && (sig == kSigkill || sig == kSigstop))) {
     return errno = kEINVAL, -1;
   }
-  std::lock_guard<std::mutex> lock(S().mutex);
-  if (old != nullptr) *old = S().actions[sig];
-  if (act != nullptr) {
-    S().actions[sig] = *act;
-    S().actions[sig].sa_mask &= ~(Bit(kSigkill) | Bit(kSigstop));
-    if (act->handler == kSigIgn || (act->handler == kSigDfl && DefaultIgnores(sig))) {
-      S().process_pending.Discard(sig);
-      for (auto& entry : S().threads) {
-        entry.second->pending.Discard(sig);
-        entry.second->any_pending.store(entry.second->pending.Mask() != 0,
-                                       std::memory_order_relaxed);
+  // The caller's structures are read and written outside the lock: a bad
+  // pointer faults (and may reach this thread's own fault handler, which
+  // takes the lock) without the lock held.
+  BionicSigaction requested{};
+  if (act != nullptr) requested = *act;
+  BionicSigaction previous{};
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    previous = S().actions[sig];
+    if (act != nullptr) {
+      S().actions[sig] = requested;
+      S().actions[sig].sa_mask &= ~(Bit(kSigkill) | Bit(kSigstop));
+      if (requested.handler == kSigIgn || (requested.handler == kSigDfl && DefaultIgnores(sig))) {
+        S().process_pending.Discard(sig);
+        for (auto& entry : S().threads) {
+          entry.second->pending.Discard(sig);
+          entry.second->any_pending.store(entry.second->pending.Mask() != 0,
+                                         std::memory_order_relaxed);
+        }
+        g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_relaxed);
       }
-      g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_relaxed);
     }
   }
+  if (old != nullptr) *old = previous;
   return 0;
 }
 

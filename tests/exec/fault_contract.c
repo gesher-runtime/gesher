@@ -9,9 +9,14 @@
 // handler writes into the ucontext (pc, a result register, the stack, the
 // SSE control register) is where and how the faulting code continues.
 //
-// Cases: maperr, accerr, null, ill, fpe, trap, fpregs, resethand, longjmp.
-// `fpe` and `fpregs` are x86-64 only (ARM64 division and floating point do
-// not trap); there they report "not applicable" and pass.
+// Cases: maperr, accerr, null, ill, fpe, trap, fpregs, resethand, longjmp,
+// bus, nodefer, sigmask, winmodule, nested. `fpe`, `fpregs` and `bus` are
+// x86-64 only (ARM64 division and floating point do not trap; `bus` needs
+// alignment checking, which Linux enables and Windows may not): elsewhere
+// they report "not applicable" and pass, as `winmodule` (Windows only) does.
+// `nested` faults inside a handler that blocks the signal: the process must
+// end as killed by SIGSEGV (Linux and gesher-exec: status 139; a native
+// Windows program: STATUS_ACCESS_VIOLATION), so it never prints a summary.
 #define _GNU_SOURCE 1
 #undef _FORTIFY_SOURCE
 #include <pthread.h>
@@ -85,6 +90,17 @@ __asm__(
     "fc_trap:\n  xorl %eax, %eax\n"
     "fc_trap_insn:\n  int3\n"
     "fc_trap_resume:\n  ret\n"
+    ".globl fc_trap2\n.globl fc_trap2_insn\n.globl fc_trap2_resume\n"
+    ".p2align 4\n"
+    "fc_trap2:\n  xorl %eax, %eax\n"
+    "fc_trap2_insn:\n  .byte 0xcd, 0x03\n"  // int $3
+    "fc_trap2_resume:\n  ret\n"
+    // A misaligned load with EFLAGS.AC set (#AC where the OS enables it).
+    ".globl fc_align\n.globl fc_align_insn\n.globl fc_align_resume\n"
+    ".p2align 4\n"
+    "fc_align:\n  pushfq\n  orq $0x40000, (%rsp)\n  popfq\n"
+    "fc_align_insn:\n  movq (%rdi), %rax\n"
+    "fc_align_resume:\n  pushfq\n  andq $~0x40000, (%rsp)\n  popfq\n  ret\n"
     ".globl fc_fdiv\n.globl fc_fdiv_insn\n"
     ".p2align 4\n"
     "fc_fdiv:\n"
@@ -94,6 +110,9 @@ __asm__(
     ".p2align 4\n"
     "fc_npe_stub:\n  movl $0x77, %eax\n  ret\n");
 FC_ABI int64_t fc_div(int64_t a, int64_t b);
+FC_ABI int64_t fc_trap2(void);
+FC_ABI int64_t fc_align(const volatile void* p);
+extern char fc_trap2_insn[], fc_trap2_resume[], fc_align_insn[], fc_align_resume[];
 FC_ABI double fc_fdiv(double a, double b);
 extern char fc_div_insn[], fc_div_resume[], fc_fdiv_insn[];
 #else
@@ -397,7 +416,171 @@ static void trap_case(void) {
         "trap: si_addr and the pc are the BRK");
 #endif
   check(value == 0x33, "trap: execution continued after it with the handler's result");
+#if defined(__x86_64__)
+  // int $3 (CD 03): the same trap, the pc after both bytes.
+  reset(0, 0x34);
+  value = fc_trap2();
+  printf("  int $3: si_code %d pc %p (insn %p)\n", seen.code, (void*)seen.pc,
+         (void*)fc_trap2_insn);
+  check(seen.calls == 1 && seen.code == SI_KERNEL && seen.pc == (uintptr_t)fc_trap2_resume,
+        "trap: int $3 is SIGTRAP with SI_KERNEL, the pc after its two bytes");
+  check(value == 0x34, "trap: execution continued after int $3");
+#endif
   mask_restored();
+}
+
+// --- bus: a misaligned access with alignment checking (x86-64 EFLAGS.AC) ---
+// Linux enables alignment checks for user code (CR0.AM), so a misaligned load
+// with AC set raises #AC: SIGBUS, BUS_ADRALN. Where the system does not check
+// alignment the load just completes; that is reported, not failed.
+static void bus_case(void) {
+#if defined(__x86_64__)
+  install(SIGBUS, 0);
+  static int64_t words[2] = {0x1122334455667788, 0x0102030405060708};
+  const char* odd = (const char*)words + 1;
+  reset((uintptr_t)fc_align_resume, 0x77);
+  int64_t value = fc_align(odd);
+  if (seen.calls == 0) {
+    printf("bus: no #AC here (alignment checking is off); value %llx\n",
+           (unsigned long long)value);
+    check(1, "bus: not applicable (the system does not check alignment)");
+    return;
+  }
+  common(SIGBUS, "bus");
+  printf("  si_code %d si_addr %p pc %p (insn %p)\n", seen.code, (void*)seen.addr,
+         (void*)seen.pc, (void*)fc_align_insn);
+  check(seen.code == BUS_ADRALN, "bus: si_code is BUS_ADRALN");
+  check(seen.pc == (uintptr_t)fc_align_insn, "bus: the ucontext's pc is the misaligned load");
+  check(seen.trapno == 17, "bus: REG_TRAPNO is #AC");
+  check(value == 0x77, "bus: execution continued after it with the handler's result");
+  mask_restored();
+#else
+  check(1, "bus: not applicable here");
+#endif
+}
+
+// --- nodefer: SA_NODEFER, a second fault inside the handler ----------------
+static int nodefer_depth, nodefer_max, nodefer_blocked;
+static void nodefer_handler(int sig, siginfo_t* info, void* ctx) {
+  (void)info;
+  nodefer_depth++;
+  if (nodefer_depth > nodefer_max) nodefer_max = nodefer_depth;
+  sigset_t now;
+  sigemptyset(&now);
+  pthread_sigmask(SIG_BLOCK, NULL, &now);
+  if (sigismember(&now, sig) == 1) nodefer_blocked++;
+  if (nodefer_depth == 1) {
+    // Faults again; its own handler skips that load.
+    if (fc_load((const volatile int64_t*)40) != 0x41) nodefer_blocked += 100;
+  }
+  set_result(ctx, nodefer_depth == 1 ? 0x40 : 0x41);
+  set_pc(ctx, (uintptr_t)fc_load_resume);
+  nodefer_depth--;
+}
+
+static void nodefer_case(void) {
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_sigaction = nodefer_handler;
+  action.sa_flags = SA_SIGINFO | SA_NODEFER;
+  check(sigaction(SIGSEGV, &action, NULL) == 0, "install the handler");
+  int64_t value = fc_load((const volatile int64_t*)40);
+  check(nodefer_max == 2, "nodefer: the fault inside the handler reached the handler again");
+  check(nodefer_blocked == 0, "nodefer: SIGSEGV was not blocked in either handler");
+  check(value == 0x40, "nodefer: both handlers' pc and result were applied");
+  mask_restored();
+}
+
+// --- sigmask: the handler's uc_sigmask is the mask the code returns to ------
+static void sigmask_handler(int sig, siginfo_t* info, void* ctx) {
+  (void)sig;
+  (void)info;
+  ucontext_t* uc = (ucontext_t*)ctx;
+  sigaddset(&uc->uc_sigmask, SIGUSR2);
+  set_pc(ctx, (uintptr_t)fc_load_resume);
+  set_result(ctx, 0x50);
+}
+
+static void sigmask_case(void) {
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_sigaction = sigmask_handler;
+  action.sa_flags = SA_SIGINFO;
+  check(sigaction(SIGSEGV, &action, NULL) == 0, "install the handler");
+  int64_t value = fc_load((const volatile int64_t*)48);
+  sigset_t now;
+  sigemptyset(&now);
+  pthread_sigmask(SIG_BLOCK, NULL, &now);
+  check(value == 0x50, "sigmask: the handler's pc and result were applied");
+  check(sigismember(&now, SIGUSR2) == 1 && sigismember(&now, SIGSEGV) == 0,
+        "sigmask: the mask after return is the handler's uc_sigmask");
+  sigset_t clear;
+  sigemptyset(&clear);
+  sigaddset(&clear, SIGUSR2);
+  pthread_sigmask(SIG_UNBLOCK, &clear, NULL);
+}
+
+// --- nested: a fault inside a handler that blocks it ends the process -------
+// As force_sig_fault: a blocked synchronous signal is not delivered, the
+// default action ends the process (Linux: killed by SIGSEGV, status 139).
+static void nested_handler(int sig, siginfo_t* info, void* ctx) {
+  (void)sig;
+  (void)info;
+  (void)ctx;
+  printf("nested: in the handler, faulting again with SIGSEGV blocked\n");
+  fc_load((const volatile int64_t*)56);
+  printf("nested: FAIL the blocked fault was delivered or ignored\n");
+}
+
+static void nested_case(void) {
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_sigaction = nested_handler;
+  action.sa_flags = SA_SIGINFO;
+  check(sigaction(SIGSEGV, &action, NULL) == 0, "install the handler");
+  fc_load((const volatile int64_t*)56);
+  printf("nested: FAIL the process survived\n");
+  failures++;
+}
+
+// --- winmodule: an exception Windows code raises in a Windows module --------
+// DebugBreak's int3 is in kernelbase.dll: a debugger's breakpoint, which
+// Windows' own handling (here a vectored handler registered last, after
+// gesher-base's) takes; the program's SIGTRAP handler must not run.
+#if defined(_WIN32)
+#include <windows.h>
+static int winmodule_seen;
+static LONG CALLBACK winmodule_last(EXCEPTION_POINTERS* info) {
+  if (info->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  winmodule_seen++;
+#if defined(__x86_64__)
+  info->ContextRecord->Rip += 1;
+#else
+  info->ContextRecord->Pc += 4;
+#endif
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+
+static void winmodule_case(void) {
+#if defined(_WIN32)
+  install(SIGTRAP, 0);
+  reset(0, 0);
+  void* last = AddVectoredExceptionHandler(0, winmodule_last);
+  DebugBreak();
+  RemoveVectoredExceptionHandler(last);
+  check(winmodule_seen == 1, "winmodule: Windows' handling took the breakpoint in kernelbase");
+  check(seen.calls == 0, "winmodule: the program's SIGTRAP handler did not run for it");
+#if defined(__x86_64__)
+  // The program's own int3 still reaches it.
+  reset(0, 0x33);
+  check(fc_trap() == 0x33 && seen.calls == 1, "winmodule: the program's own int3 still does");
+#endif
+#else
+  check(1, "winmodule: not applicable (Windows only)");
+#endif
 }
 
 // --- fpregs: an unmasked SSE exception, masked by the handler -----------------
@@ -511,8 +694,19 @@ int main(int argc, char** argv) {
     resethand_case();
   } else if (strcmp(which, "longjmp") == 0) {
     longjmp_case();
+  } else if (strcmp(which, "bus") == 0) {
+    bus_case();
+  } else if (strcmp(which, "nodefer") == 0) {
+    nodefer_case();
+  } else if (strcmp(which, "sigmask") == 0) {
+    sigmask_case();
+  } else if (strcmp(which, "winmodule") == 0) {
+    winmodule_case();
+  } else if (strcmp(which, "nested") == 0) {
+    nested_case();  // does not return when the contract holds
   } else {
-    printf("usage: %s maperr|accerr|null|ill|fpe|trap|fpregs|resethand|longjmp\n", argv[0]);
+    printf("usage: %s maperr|accerr|null|ill|fpe|trap|fpregs|resethand|longjmp|bus|nodefer|"
+           "sigmask|winmodule|nested\n", argv[0]);
     return 2;
   }
   printf("fault contract: %d failures\n", failures);

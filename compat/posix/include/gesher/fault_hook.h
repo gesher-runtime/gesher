@@ -11,6 +11,7 @@
 // (signal_bionic.cc) to run a handler a loaded .so installed with sigaction.
 #pragma once
 
+#include <signal.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -32,8 +33,23 @@ struct gesher_fault {
 };
 
 // Returns nonzero when a handler took the fault: execution continues at
-// `context`, as after sigreturn. Zero leaves the exception to Windows.
+// `context`, as after sigreturn. Zero leaves the exception to Windows (or to
+// the reporter below).
 extern int (*gesher_fault_hook)(struct gesher_fault* fault);
+
+// Whether the fault was raised in a module of Windows itself (other than the
+// C runtime), where Windows' own SEH may expect it: the hook does not run a
+// loaded .so's handler for it. Asked by the hook once it knows a handler is
+// installed (the module lookup is the costlier check).
+int gesher_fault_in_windows_module(const struct gesher_fault* fault);
+
+// The last step for a fault no handler took (not raised in a Windows
+// module): `reporter` writes a crash report (ART's unexpected-signal
+// report, which Android leaves to debuggerd after the application's
+// handlers), then the process ends as the signal's default action would end
+// it (exit status 128 + the signal; a forked child's signal status).
+// Without a reporter such a fault goes on to Windows' handling (crash.cc).
+void gesher_set_fault_reporter(void (*reporter)(int, siginfo_t*, void*));
 
 #ifdef __cplusplus
 }
