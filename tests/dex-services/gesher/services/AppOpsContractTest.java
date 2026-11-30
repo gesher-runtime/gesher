@@ -2428,8 +2428,15 @@ public final class AppOpsContractTest {
         set(service, "mTestProviders", providers);
         return service;
     }
+    /**
+     * Waits for a mode change to reach the location service. A permission-derived change
+     * crosses AppOps' event thread twice (the publication, then each mode watcher's
+     * callback, queued behind the first drain's marker), and the callback queues the
+     * re-evaluation on the location executor; the last drain covers the active-op events
+     * that re-evaluation dispatches.
+     */
     private static void settle(Harness h, LocationManagerService service) throws Exception {
-        drain(h);
+        drain(h); drain(h);
         ((java.util.concurrent.ScheduledThreadPoolExecutor)get(service, "mExecutor")).submit(() -> { }).get(5, TimeUnit.SECONDS);
         drain(h);
     }
