@@ -96,7 +96,7 @@ index 6582f77574edcdc4462fa4410d832e3ebe4b62c2..23f1feeb94dbedf2a0acd7f136921615
    std::string all;
    for (const std::string& d : LibraryDirectories()) all += (all.empty() ? "" : ":") + d;
 diff --git a/compat/bionic/shim.cc b/compat/bionic/shim.cc
-index 598384ccade0a3a9f78c2f8df13916205ef53ae8..6fa945673d5f8c5bcba6e5401a328350035e7c05 100644
+index c6b650992aaf59b950114fe809a5b09033a72b10..73fbee18c34500e9cca74a79f7371b853faa3c1b 100644
 --- a/compat/bionic/shim.cc
 +++ b/compat/bionic/shim.cc
 @@ -26,6 +26,7 @@
@@ -123,38 +123,21 @@ index 598384ccade0a3a9f78c2f8df13916205ef53ae8..6fa945673d5f8c5bcba6e5401a328350
    std::lock_guard<std::mutex> lock(g_atexit_mutex);
    g_atexit.push_back({nullptr, nullptr, nullptr, func});
    return 0;
-@@ -1133,9 +1136,9 @@ void* DlOpenUnsupported(uint64_t flags) {
+@@ -1133,9 +1136,6 @@ void* DlOpenUnsupported(uint64_t flags) {
    return DlOpenFail(message);
  }
  
--void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext);
--void* BIONIC_SYSV DlOpen(const char* filename, int /*flags*/) {
--  void* handle = DlOpenImpl(filename, nullptr);
-+void* DlOpenImpl(const char* filename, int flags, const AndroidDlextinfo* ext);
-+void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
-+  void* handle = DlOpenImpl(filename, flags, nullptr);
-   if (TraceDl()) {
-     std::fprintf(stderr, "gesher dl: dlopen(\"%s\") = %s%s%s\n", filename ? filename : "(null)",
-                  handle ? "ok" : "null", handle ? "" : ": ", handle ? "" : t_dlerror.c_str());
-@@ -1146,9 +1149,9 @@ void* BIONIC_SYSV DlOpen(const char* filename, int /*flags*/) {
- // RESERVED_ADDRESS and RESERVED_ADDRESS_HINT load the library into the
- // caller's reservation (LoadOptions::reserved_addr); the other valid flags
- // are not implemented and fail the call (kDlextUnsupportedFlags).
--void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int /*flags*/,
-+void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
-                                    const AndroidDlextinfo* ext) {
--  void* handle = DlOpenImpl(filename, ext);
-+  void* handle = DlOpenImpl(filename, flags, ext);
-   if (TraceDl()) {
-     std::fprintf(stderr,
-                  "gesher dl: android_dlopen_ext(\"%s\", flags=0x%llx, reserved_addr=%p, "
-@@ -1160,8 +1163,15 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int /*flags*/,
-   }
+-// bionic's RTLD_NOLOAD (<dlfcn.h>, LP64); honoured for libraries stored in an
+-// APK (zip_library.cc), not yet for other paths.
+-constexpr int kRtldNoload = 0x4;
+ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags);
+ void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
+   void* handle = DlOpenImpl(filename, nullptr, flags);
+@@ -1164,7 +1164,14 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
    return handle;
  }
--void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext) {
+ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
 -  // bionic's do_dlopen checks the extended flags first (linker.cpp).
-+void* DlOpenImpl(const char* filename, int flags, const AndroidDlextinfo* ext) {
 +  constexpr int kValidFlags = RTLD_NOW | RTLD_LAZY | RTLD_LOCAL | RTLD_GLOBAL |
 +                              RTLD_NODELETE | RTLD_NOLOAD;
 +  if ((flags & ~kValidFlags) != 0) {
@@ -166,24 +149,52 @@ index 598384ccade0a3a9f78c2f8df13916205ef53ae8..6fa945673d5f8c5bcba6e5401a328350
    if (ext != nullptr) {
      char message[160];
      if ((ext->flags & ~kDlextValidFlags) != 0) {
-@@ -1187,29 +1197,23 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext) {
+@@ -1190,7 +1197,16 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
      }
    }
    if (filename == nullptr) return reinterpret_cast<void*>(-2);  // the "main program"
++  // FORCE_LOAD only skips bionic's match of an already-loaded library by its
++  // file (inode); a bare name is still found by soname first
++  // (find_loaded_library_by_soname ignores paths). The loader checks the
++  // identity of the opened file before rejecting an unsupported second copy.
++  const bool force_load = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
++  const bool keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
+   gesher::elf::LoadOptions options;
++  options.reject_loaded_file = force_load;
++  options.no_load = (flags & RTLD_NOLOAD) != 0;
++  options.keep_resident = keep_resident;
+   if (ext != nullptr && (ext->flags & (kDlextReservedAddress | kDlextReservedAddressHint)) != 0) {
+     options.use_reserved = true;
+     options.reserved_addr = ext->reserved_addr;
+@@ -1206,10 +1222,9 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
+   if (IsZipLibraryPath(filename)) {
+     gesher::elf::LoadOptions zip_options = options;
+     zip_options.search_paths = LibraryDirectories();
+-    const bool force = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
+-    ZipLibraryMode mode = force ? ZipLibraryMode::kForceLoad : ZipLibraryMode::kLoad;
+-    if ((flags & kRtldNoload) != 0) {
+-      mode = force ? ZipLibraryMode::kForceNoLoad : ZipLibraryMode::kNoLoad;
++    ZipLibraryMode mode = force_load ? ZipLibraryMode::kForceLoad : ZipLibraryMode::kLoad;
++    if (options.no_load) {
++      mode = force_load ? ZipLibraryMode::kForceNoLoad : ZipLibraryMode::kNoLoad;
+     }
+     gesher::elf::Library* lib = nullptr;
+     std::string error;
+@@ -1220,29 +1235,17 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
+       case ZipLibraryResult::kAlreadyLoaded: return DlOpenUnsupported(kDlextForceLoad);
+     }
+   }
 -  const char* slash = std::strrchr(filename, '/');
 -  const char* base = slash ? slash + 1 : filename;
-+  const bool by_path = std::strpbrk(filename, "/\\") != nullptr;
-   // FORCE_LOAD only skips bionic's match of an already-loaded library by its
-   // file (inode); a bare name is still found by soname first
+-  // FORCE_LOAD only skips bionic's match of an already-loaded library by its
+-  // file (inode); a bare name is still found by soname first
 -  // (find_loaded_library_by_soname ignores names with a '/'). So with a path,
 -  // a library already loaded would be loaded a second time, which this loader
 -  // cannot do (one object per name): that fails rather than returning the
 -  // first copy. With a bare name the loaded library is returned, as bionic does.
 -  const bool force_second_copy =
 -      ext != nullptr && (ext->flags & kDlextForceLoad) != 0 && slash != nullptr;
-+  // (find_loaded_library_by_soname ignores paths). The loader checks the
-+  // identity of the opened file before rejecting an unsupported second copy.
-+  const bool force_load = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
++  const bool by_path = std::strpbrk(filename, "/\\") != nullptr;
    if (void* platform = PlatformLibraryHandle(filename)) {
 -    if (force_second_copy) return DlOpenUnsupported(kDlextForceLoad);
 +    if (force_load && by_path) return DlOpenUnsupported(kDlextForceLoad);
@@ -194,7 +205,6 @@ index 598384ccade0a3a9f78c2f8df13916205ef53ae8..6fa945673d5f8c5bcba6e5401a328350
 -  if (gesher::elf::Library* existing = gesher::elf::Find(base)) {
 -    if (force_second_copy) return DlOpenUnsupported(kDlextForceLoad);
 -    return existing;
-+  const bool keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
 +  if (!by_path) {
 +    if (auto* existing = gesher::elf::OpenLoaded(filename, keep_resident)) return existing;
    }
@@ -205,17 +215,7 @@ index 598384ccade0a3a9f78c2f8df13916205ef53ae8..6fa945673d5f8c5bcba6e5401a328350
      path.clear();
      for (const std::string& d : dirs) {
        if (Exists(d + "/" + filename)) {
-@@ -1224,6 +1228,9 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext) {
-     }
-   }
-   gesher::elf::LoadOptions options;
-+  options.reject_loaded_file = force_load;
-+  options.no_load = (flags & RTLD_NOLOAD) != 0;
-+  options.keep_resident = keep_resident;
-   if (ext != nullptr && (ext->flags & (kDlextReservedAddress | kDlextReservedAddressHint)) != 0) {
-     options.use_reserved = true;
-     options.reserved_addr = ext->reserved_addr;
-@@ -1239,7 +1246,7 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext) {
+@@ -1264,7 +1267,7 @@ void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
    if (lib == nullptr) {
      t_dlerror = "dlopen failed: " + error;
      t_has_dlerror = true;
@@ -224,7 +224,7 @@ index 598384ccade0a3a9f78c2f8df13916205ef53ae8..6fa945673d5f8c5bcba6e5401a328350
      NoteLibraryDirectory(dir);
    }
    return lib;
-@@ -1271,11 +1278,13 @@ void* BIONIC_SYSV DlSym(void* handle, const char* symbol) {
+@@ -1296,11 +1299,13 @@ void* BIONIC_SYSV DlSym(void* handle, const char* symbol) {
    }
    return p;
  }
@@ -243,7 +243,7 @@ index 598384ccade0a3a9f78c2f8df13916205ef53ae8..6fa945673d5f8c5bcba6e5401a328350
  const char* BIONIC_SYSV DlError() {
    if (!t_has_dlerror) return nullptr;
    t_has_dlerror = false;
-@@ -1320,7 +1329,7 @@ int BIONIC_SYSV DlIteratePhdr(int (BIONIC_SYSV* cb)(BionicPhdrInfo*, size_t, voi
+@@ -1345,7 +1350,7 @@ int BIONIC_SYSV DlIteratePhdr(int (BIONIC_SYSV* cb)(BionicPhdrInfo*, size_t, voi
      info.dlpi_phdr = in.phdr;
      info.dlpi_phnum = in.phnum;
      info.dlpi_adds = in.adds;
@@ -323,7 +323,7 @@ index 50a85fb801ec706ad7a4819e1186d7fe29505c53..7371cf2612465a5ffad14a72a1048e41
  // The broker's doorbell for stream queues: a shared section named
  // kRightsDoorbellPrefix + device, of kRightsDoorbellSlots uint64 values, one
 diff --git a/compat/posix/src/mman.cc b/compat/posix/src/mman.cc
-index 41be9a0e7b43283937e6a9e5bb83bea2ba3d1eee..4e2a61c18d0e6aee035925d605f91f9882ee383e 100644
+index 4d0efc9281c16599461e3dbf424cfe730cf3ad22..df5d0457345bf97f312c6bd6cdee425908886a42 100644
 --- a/compat/posix/src/mman.cc
 +++ b/compat/posix/src/mman.cc
 @@ -67,6 +67,11 @@
@@ -610,65 +610,55 @@ index 17291184d004cac887eed193000ec736ea101e92..04b62c661c9aa8b651a4ac5cd2076b39
  int PipeBytesAvailable(const DescriptorSnapshotPtr& snapshot, int* bytes);
  }
 diff --git a/compat/posix/src/socket.cc b/compat/posix/src/socket.cc
-index 21249efe7f17f2756309ba116946d1c492dd7c1c..dd7cd19c293322252db5709eae2bdfd625966b6d 100644
+index 00b5f854a23574d990083d10bc5f5e8734087257..6de76f5d001d38df28da7efb9d0d891f0fecb3fa 100644
 --- a/compat/posix/src/socket.cc
 +++ b/compat/posix/src/socket.cc
-@@ -294,8 +294,9 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
-   if (!ws::Startup()) return -1;
-   if (domain != AF_UNIX && domain != AF_INET) return errno = EAFNOSUPPORT, -1;
-   if (protocol != 0) return errno = EPROTONOSUPPORT, -1;
--  ws::Type ws_type = ToType(type & ~kTypeFlags);
--  if (ws_type == ws::Type::kSeqpacket && domain == AF_UNIX) ws_type = ws::Type::kDgram;
-+  const ws::Type pair_type = ToType(type & ~kTypeFlags);
-+  const ws::Type ws_type =
-+      pair_type == ws::Type::kSeqpacket && domain == AF_UNIX ? ws::Type::kDgram : pair_type;
-   if (ws_type != ws::Type::kStream && ws_type != ws::Type::kDgram) return errno = EOPNOTSUPP, -1;
+@@ -150,6 +150,13 @@ bool MapUnixPath(ws::Address* address, bool binding) {
+   return true;
+ }
  
-   sockaddr_in loopback = {};
-@@ -368,8 +369,7 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
-       end.description->peer_pid = self.pid;
-       end.description->peer_uid = self.uid;
-       end.description->peer_gid = self.gid;
--      end.description->unix_datagram_pair.store(ws_type == ws::Type::kDgram);
--      end.description->unix_stream_pair.store(ws_type == ws::Type::kStream);
-+      end.description->unix_pair_type.store(pair_type);
-       // A stream pair's ends start at stream position 0 (binder_wire.h): their
-       // loopback ports are this connection's while it lives.
-       uint16_t local, peer;
-@@ -444,6 +444,9 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
++// An end of an AF_UNIX socketpair (ADR 0088; a SOCK_SEQPACKET end, N44, is
++// also a datagram pair): unnamed, whatever its loopback transport is called.
++bool IsUnixPairEnd(const ws::SocketDescription& description) {
++  return description.unix_datagram_pair.load() || description.unix_stream_pair.load() ||
++         description.unix_seqpacket_pair.load();
++}
++
+ }  // namespace
+ 
+ // Android's INTERNET permission (<gesher/inet.h>): -1 until first asked, then 0 or 1.
+@@ -475,8 +482,8 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
    if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, false);
    ws::Address address;
    if (ws::GetSockName(state.socket, &address) < 0) return -1;
-+  if (state.description->unix_pair_type.load() != ws::Type::kOther) {
-+    address = {ws::Family::kUnix};
-+  }
+-  // An unnamed AF_UNIX SOCK_SEQPACKET end (N44), not its loopback transport.
+-  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
++  // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback transport.
++  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
    FromAddress(address, addr, len);
    return 0;
  }
-@@ -454,6 +457,9 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
+@@ -487,7 +494,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
    if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, true);
    ws::Address address;
    if (ws::GetPeerName(state.socket, &address) < 0) return -1;
-+  if (state.description->unix_pair_type.load() != ws::Type::kOther) {
-+    address = {ws::Family::kUnix};
-+  }
+-  if (state.description->unix_seqpacket_pair.load()) address = {ws::Family::kUnix};
++  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
    FromAddress(address, addr, len);
    return 0;
  }
-@@ -540,10 +546,11 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
-   }
-   if (WouldBlock(state, flags, ws::kPollIn)) return -1;
-   if (pass_credentials != nullptr) {
--    *pass_credentials = state.description->unix_datagram_pair.load() &&
-+    *pass_credentials = state.description->IsUnixDatagramPair() &&
+@@ -583,6 +590,10 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
                          state.description->pass_credentials.load();
    }
    ws::Address from;
-+  const bool unnamed_pair = state.description->unix_pair_type.load() != ws::Type::kOther;
++  // An AF_UNIX socketpair end (ADR 0088): its peer is unnamed.
++  const bool unnamed_pair = state.description->unix_datagram_pair.load() ||
++                            state.description->unix_stream_pair.load() ||
++                            state.description->unix_seqpacket_pair.load();
    ws::RightsToken token;
    // SCM_RIGHTS (ADR 0088): a stream pair's groups come with the read that
    // returns their first byte (RecvOwned), a datagram's with its token.
-@@ -552,16 +559,25 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
+@@ -591,18 +602,22 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
    if (packet_info != nullptr) *packet_info = {};
    if (want_packet_info) ws::SetReceivePacketInfo(packet_info);
    ssize_t n = ws::RecvOwned(state.socket, buffers, count, ToMsgFlags(flags),
@@ -687,48 +677,17 @@ index 21249efe7f17f2756309ba116946d1c492dd7c1c..dd7cd19c293322252db5709eae2bdfd6
 +  }
    if (n >= 0 && addr != nullptr) {
      sockaddr_storage local = {};
--    socklen_t actual = sizeof(local), capacity = 0;
--    FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
-+    // An unnamed Unix peer contributed no source address to the message.
-+    // Leave the caller's address bytes untouched and return a zero name length.
-+    socklen_t actual = 0, capacity = 0;
-+    if (!unnamed_pair) {
-+      actual = sizeof(local);
-+      FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
-+    }
+     socklen_t actual = sizeof(local), capacity = 0;
+-    // A SOCK_SEQPACKET pair's unnamed peer contributes no source address
+-    // (N44): a zero name length, the caller's bytes left untouched.
+-    if (state.description->unix_seqpacket_pair.load()) actual = 0;
++    // An AF_UNIX pair's unnamed peer contributes no source address (ADR 0088,
++    // N44): a zero name length, the caller's bytes left untouched.
++    if (unnamed_pair) actual = 0;
+     else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
      if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
      size_t copied = capacity < actual ? capacity : actual;
-     if (!ws::CopyToUser(addr, &local, copied) ||
-@@ -612,8 +628,8 @@ bool AcceptSendControl(int fd, const msghdr& message, std::vector<int>* rights)
-       return errno = EINVAL, false;
-     }
-     if (header.cmsg_level == SOL_SOCKET && header.cmsg_type == SCM_RIGHTS) {
--      if (!state.description->unix_datagram_pair.load() &&
--          !state.description->unix_stream_pair.load()) {
-+      if (!state.description->IsUnixDatagramPair() &&
-+          !state.description->IsUnixStreamPair()) {
-         return errno = EOPNOTSUPP, false;
-       }
-       if (!gesher::UnixRightsAvailable()) return errno = EOPNOTSUPP, false;
-@@ -631,7 +647,7 @@ bool AcceptSendControl(int fd, const msghdr& message, std::vector<int>* rights)
-     if (header.cmsg_level != SOL_SOCKET || header.cmsg_type != SCM_CREDENTIALS) {
-       return errno = EOPNOTSUPP, false;
-     }
--    if (!state.description->unix_datagram_pair.load()) return errno = EOPNOTSUPP, false;
-+    if (!state.description->IsUnixDatagramPair()) return errno = EOPNOTSUPP, false;
-     if (header.cmsg_len != CMSG_LEN(sizeof(ucred))) return errno = EINVAL, false;
-     ucred claimed;
-     memcpy(&claimed, control.data() + at + CMSG_ALIGN(sizeof(cmsghdr)), sizeof(claimed));
-@@ -679,7 +695,7 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
-     if (!Lookup(fd, &state)) return -1;
-     size_t total = 0;
-     for (const ws::Buffer& b : buffers) total += b.len;
--    if (state.description->unix_datagram_pair.load()) {
-+    if (state.description->IsUnixDatagramPair()) {
-       if (!gesher::DepositRights(rights, 0, 0, &token)) return -1;
-     } else if (total != 0) {
-       uint16_t own, peer;
-@@ -736,8 +752,14 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
+@@ -778,8 +793,14 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
                   local.msg_name != nullptr ? &local.msg_namelen : nullptr, &result_flags,
                   &credentials, &pass_credentials, &rights, &packet_info);
    pthread_cleanup_pop(0);
@@ -743,7 +702,7 @@ index 21249efe7f17f2756309ba116946d1c492dd7c1c..dd7cd19c293322252db5709eae2bdfd6
      std::vector<unsigned char> control;
      // Appends one control message, as much of it as fits, as Linux's put_cmsg:
      // nothing if not even its header fits, else the header with cmsg_len
-@@ -784,15 +806,20 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
+@@ -826,15 +847,20 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
        const size_t room = capacity - control.size();
        if (room >= CMSG_LEN(sizeof(int))) fit = (room - CMSG_LEN(0)) / sizeof(int);
        std::vector<int> delivered;
@@ -767,7 +726,7 @@ index 21249efe7f17f2756309ba116946d1c492dd7c1c..dd7cd19c293322252db5709eae2bdfd6
        return errno = EFAULT, -1;
      }
      local.msg_controllen = control.size();
-@@ -802,7 +829,14 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
+@@ -844,7 +870,14 @@ ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
          !ws::CopyToUser(reinterpret_cast<void*>(base + offsetof(msghdr, msg_controllen)),
                          &local.msg_controllen, sizeof(local.msg_controllen)) ||
          !ws::CopyToUser(reinterpret_cast<void*>(base + offsetof(msghdr, msg_flags)),
@@ -783,94 +742,24 @@ index 21249efe7f17f2756309ba116946d1c492dd7c1c..dd7cd19c293322252db5709eae2bdfd6
    }
    return n;
  }
-@@ -902,7 +936,7 @@ bool WriteInt(int v, void* value, socklen_t* len) {
- // An AF_UNIX socketpair (ADR 0088): loopback sockets underneath, but Linux's
- // AF_UNIX has no IP options (EOPNOTSUPP for their levels).
- bool IsUnixPair(const ws::SocketDescription& description) {
--  return description.unix_datagram_pair.load() || description.unix_stream_pair.load();
-+  return description.unix_pair_type.load() != ws::Type::kOther;
- }
- 
- // The index of the interface with this IPv4 address; 0 for INADDR_ANY.
-@@ -1052,7 +1086,7 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
-     // ADR 0088: an AF_UNIX datagram pair carries its senders' credentials and
-     // delivers them as SCM_CREDENTIALS. Other sockets cannot carry them yet,
-     // so the option is not accepted there instead of being ignored.
--    if (!state.description->unix_datagram_pair.load()) return errno = ENOPROTOOPT, -1;
-+    if (!state.description->IsUnixDatagramPair()) return errno = ENOPROTOOPT, -1;
-     if (!ReadInt(value, len, &v)) return -1;
-     state.description->pass_credentials.store(v != 0);
-     return 0;
-@@ -1147,7 +1181,7 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
-     if (IsUnixPair(*state.description)) return errno = EOPNOTSUPP, -1;
-     return WriteInt(state.description->recv_pktinfo.load() ? 1 : 0, value, len) ? 0 : -1;
-   }
--  if (level == SOL_SOCKET && name == SO_PASSCRED && state.description->unix_datagram_pair.load()) {
-+  if (level == SOL_SOCKET && name == SO_PASSCRED && state.description->IsUnixDatagramPair()) {
-     return WriteInt(state.description->pass_credentials.load() ? 1 : 0, value, len) ? 0 : -1;
-   }
-   if (level == SOL_SOCKET && name == SO_PEERCRED && state.description->has_peer_credentials) {
-@@ -1165,15 +1199,19 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
-     return 0;
-   }
-   if (level == SOL_SOCKET && name == SO_TYPE) {
-+    const ws::Type pair_type = state.description->unix_pair_type.load();
-+    if (pair_type != ws::Type::kOther) return WriteInt(FromType(pair_type), value, len) ? 0 : -1;
-     if (ws::GetOption(state.socket, ws::Option::kType, &v) < 0) return -1;
+@@ -1231,13 +1264,13 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
      return WriteInt(FromType(static_cast<ws::Type>(v)), value, len) ? 0 : -1;
    }
    if (level == SOL_SOCKET && name == SO_DOMAIN) {
+-    if (state.description->unix_seqpacket_pair.load()) return WriteInt(AF_UNIX, value, len) ? 0 : -1;
 +    if (IsUnixPair(*state.description)) return WriteInt(AF_UNIX, value, len) ? 0 : -1;
      ws::Address address;
      if (ws::GetSockName(state.socket, &address) < 0) return -1;
      return WriteInt(FromFamily(address.family), value, len) ? 0 : -1;
    }
    if (level == SOL_SOCKET && name == SO_PROTOCOL) {
+-    if (state.description->unix_seqpacket_pair.load()) return WriteInt(0, value, len) ? 0 : -1;
 +    if (IsUnixPair(*state.description)) return WriteInt(0, value, len) ? 0 : -1;
      if (ws::GetOption(state.socket, ws::Option::kType, &v) < 0) return -1;
      ws::Type type = static_cast<ws::Type>(v);
      int protocol = type == ws::Type::kStream ? IPPROTO_TCP
-@@ -1236,6 +1274,8 @@ constexpr uint32_t kTransferNonBlocking = 0x8;
- constexpr uint32_t kTransferPeerCredentials = 0x10;
- constexpr uint32_t kTransferUnixStream = 0x20;
- constexpr uint32_t kTransferPacketInfo = 0x40;  // IP_PKTINFO
-+// The two formerly exclusive Unix pair bits encode a third logical type.
-+constexpr uint32_t kTransferUnixSeqpacket = kTransferUnixDatagram | kTransferUnixStream;
- // The pid fills bits 7..31: pid / 4 < 2^25, pids below 2^27.
- constexpr int kTransferPidShift = 7;
- static_assert((uint64_t{1} << kTransferPidShift) > kTransferPacketInfo, "bits overlap");
-@@ -1247,8 +1287,12 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
-   const ws::SocketDescription& d = *state.description;
-   if (d.netlink) return false;
-   uint64_t m = kTransferredSocket;
--  if (d.unix_datagram_pair.load()) m |= kTransferUnixDatagram;
--  if (d.unix_stream_pair.load()) m |= kTransferUnixStream;
-+  switch (d.unix_pair_type.load()) {
-+    case ws::Type::kDgram: m |= kTransferUnixDatagram; break;
-+    case ws::Type::kStream: m |= kTransferUnixStream; break;
-+    case ws::Type::kSeqpacket: m |= kTransferUnixSeqpacket; break;
-+    default: break;
-+  }
-   if (d.pass_credentials.load()) m |= kTransferPassCredentials;
-   if (d.nonblocking.load()) m |= kTransferNonBlocking;
-   if (d.recv_pktinfo.load()) m |= kTransferPacketInfo;
-@@ -1275,8 +1319,12 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
-   SocketFd end;
-   if (gesher::LookupSocket(fd, &end)) {
-     ws::SocketDescription& d = *end.description;
--    d.unix_datagram_pair.store((metadata & kTransferUnixDatagram) != 0);
--    d.unix_stream_pair.store((metadata & kTransferUnixStream) != 0);
-+    switch (metadata & kTransferUnixSeqpacket) {
-+      case kTransferUnixDatagram: d.unix_pair_type.store(ws::Type::kDgram); break;
-+      case kTransferUnixStream: d.unix_pair_type.store(ws::Type::kStream); break;
-+      case kTransferUnixSeqpacket: d.unix_pair_type.store(ws::Type::kSeqpacket); break;
-+      default: break;
-+    }
-     d.pass_credentials.store((metadata & kTransferPassCredentials) != 0);
-     // The Winsock option travels with the socket itself (SetPacketInfo).
-     d.recv_pktinfo.store((metadata & kTransferPacketInfo) != 0);
 diff --git a/compat/posix/src/socket_internal.h b/compat/posix/src/socket_internal.h
-index b8b760f2ea143a6574be3392521f61679311e8a7..52d3cdf197782a30de8c39f0f27ac87aced65971 100644
+index 576f7067ab97f48ede41b54070496ed64e98b299..dd4eee39274bed6c1020ea96235e81273104653b 100644
 --- a/compat/posix/src/socket_internal.h
 +++ b/compat/posix/src/socket_internal.h
 @@ -46,6 +46,7 @@ inline constexpr int kMsgDontRoute = 4;
@@ -881,41 +770,7 @@ index b8b760f2ea143a6574be3392521f61679311e8a7..52d3cdf197782a30de8c39f0f27ac87a
  
  // Options with an int value. Timeouts are in milliseconds.
  enum class Option {
-@@ -93,16 +94,20 @@ struct SocketDescription {
-   std::shared_ptr<SocketDescription> failed_close_owner;  // explicit failure quarantine
-   size_t descriptor_refs = 0;  // fd.cc's table mutex; snapshots are not fd refs
-   // AF_UNIX socketpair (ADR 0088). Set by socketpair before it returns the fds.
--  // A datagram pair (SOCK_SEQPACKET, SOCK_DGRAM) frames each datagram with the
--  // sender's credentials (winsock.cc's UnixDatagramHeader); SO_PASSCRED delivers them.
--  std::atomic<bool> unix_datagram_pair{false};
-+  // Preserve the caller's type even when SOCK_SEQPACKET uses the same framed
-+  // datagram transport as SOCK_DGRAM. kOther denotes a socket outside this path.
-+  std::atomic<Type> unix_pair_type{Type::kOther};
-+  bool IsUnixDatagramPair() const {
-+    const Type type = unix_pair_type.load();
-+    return type == Type::kDgram || type == Type::kSeqpacket;
-+  }
-+  bool IsUnixStreamPair() const { return unix_pair_type.load() == Type::kStream; }
-   std::atomic<bool> pass_credentials{false};  // SO_PASSCRED
-   std::atomic<bool> recv_pktinfo{false};  // IP_PKTINFO: recvmsg delivers in_pktinfo
-   // A stream pair (SOCK_STREAM): SCM_RIGHTS goes through the broker's queue for
-   // the connection, keyed by both loopback ports (stream_ports: local << 16 |
-   // peer, 0 until first needed), at stream positions that SendOwned and
-   // RecvOwned keep (binder_wire.h's kStreamPositionsPrefix).
--  std::atomic<bool> unix_stream_pair{false};
-   std::atomic<uint32_t> stream_ports{0};
-   bool has_peer_credentials = false;  // SO_PEERCRED: the pair's creator, as on Linux
-   int32_t peer_pid = 0;
-@@ -181,7 +186,7 @@ bool CopyToUser(void* destination, const void* source, size_t size);
- ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
-                     std::shared_ptr<SocketDescription>& description, bool dont_wait = false,
-                     const RightsToken* rights = nullptr);
--// On an AF_UNIX datagram pair (SocketDescription::unix_datagram_pair) both add
-+// On an AF_UNIX datagram pair (SocketDescription::IsUnixDatagramPair) both add
- // and remove the framing header: callers see only the payload. RecvOwned
- // stores the sender's credentials in `credentials` when it is not null.
- // On an AF_UNIX stream pair both keep the end's stream position, and a read
-@@ -368,6 +373,8 @@ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t positio
+@@ -407,6 +408,8 @@ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t positio
  // adopted). With `fds` null, the descriptors are discarded. close_on_exec
  // belongs to this receive, not to the sender's descriptor or the shared OFD.
  bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec = false);
@@ -925,19 +780,10 @@ index b8b760f2ea143a6574be3392521f61679311e8a7..52d3cdf197782a30de8c39f0f27ac87a
  bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec = false);
  // A sender's deposit whose message was not sent: discarded, if still queued.
 diff --git a/compat/posix/src/system.cc b/compat/posix/src/system.cc
-index a1c0cbf5516851d2e4fa1e61fbe072d456bf9e55..6b8c14363e7223560a05c2a52eef2ae1f7f20e24 100644
+index e9fcb0812f790d397694fd0eba3b2661164035f1..db25feccc647fc9b18251ef3a0461632c4140f90 100644
 --- a/compat/posix/src/system.cc
 +++ b/compat/posix/src/system.cc
-@@ -362,7 +362,7 @@ int ioctl(int fd, unsigned long request, ...) {
-     if (request == FIONREAD) {
-       if (gesher::ws::Available(state.socket, argp) != 0) return -1;
-       // An AF_UNIX datagram pair's payload, without its framing (ADR 0088).
--      if (state.description->unix_datagram_pair.load()) *argp = gesher::ws::UnixDatagramPayload(*argp);
-+      if (state.description->IsUnixDatagramPair()) *argp = gesher::ws::UnixDatagramPayload(*argp);
-       return 0;
-     }
-     int result;
-@@ -481,6 +481,8 @@ int fcntl(int fd, int cmd, ...) {
+@@ -484,6 +484,8 @@ int fcntl(int fd, int cmd, ...) {
            return FD_CLOEXEC;  // sockets are never inherited (winsock.cc)
          case F_SETFD:
            return 0;
@@ -946,7 +792,7 @@ index a1c0cbf5516851d2e4fa1e61fbe072d456bf9e55..6b8c14363e7223560a05c2a52eef2ae1
          default:
            break;  // F_DUPFD and the rest below
        }
-@@ -504,6 +506,9 @@ int fcntl(int fd, int cmd, ...) {
+@@ -507,6 +509,9 @@ int fcntl(int fd, int cmd, ...) {
            return gesher::FailWithLastError();
          }
          return 0;
@@ -956,7 +802,7 @@ index a1c0cbf5516851d2e4fa1e61fbe072d456bf9e55..6b8c14363e7223560a05c2a52eef2ae1
        case F_GETFL:
        case F_SETFL:
          status_snapshot = gesher::CaptureDescriptor(fd);
-@@ -525,6 +530,7 @@ int fcntl(int fd, int cmd, ...) {
+@@ -528,6 +533,7 @@ int fcntl(int fd, int cmd, ...) {
    }
    // The snapshot retains the selected object and description across concurrent
    // close/dup2. Native mode operations must not hold the publication lock.
@@ -964,7 +810,7 @@ index a1c0cbf5516851d2e4fa1e61fbe072d456bf9e55..6b8c14363e7223560a05c2a52eef2ae1
    return cmd == F_GETFL ? gesher::FileDescriptionFlags(status_snapshot)
                         : gesher::SetFileDescriptionFlags(status_snapshot, arg);
  }
-@@ -783,6 +789,17 @@ bool FileWriteVector(int fd, const iovec* iov, int iovcnt, bool positioned,
+@@ -786,6 +792,17 @@ bool FileWriteVector(int fd, const iovec* iov, int iovcnt, bool positioned,
  
  ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
    if (BadVector(fd, iovcnt)) return -1;
@@ -982,7 +828,7 @@ index a1c0cbf5516851d2e4fa1e61fbe072d456bf9e55..6b8c14363e7223560a05c2a52eef2ae1
    ssize_t total = 0;
    if (SocketIo(fd, iov, iovcnt, false, &total)) return total;
    for (int i = 0; i < iovcnt; ++i) {
-@@ -836,19 +853,33 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
+@@ -839,19 +856,33 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
  }
  
  ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
@@ -1105,10 +951,10 @@ index c26e8900efad5520abb1d1cc5f08a70c7b30bc23..8b4482bc3747befc86f3226621888f26
    Request request;
    request.Put<uint32_t>(wire::kRightsTake);
 diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
-index 68f27ff2318da3e971ee2fb112a641b34ac02308..cc93d63645500568fa033a418559a82b631f96e0 100644
+index 9a4e9bc6c0013d235be598d08c46acdbd06b477f..6ad8ae4caf579a63ad7ae190aff087ad5eb2a544 100644
 --- a/compat/posix/src/winsock.cc
 +++ b/compat/posix/src/winsock.cc
-@@ -1348,20 +1348,17 @@ ptrdiff_t RecvUnixDatagram(Socket s, Buffer* buffers, size_t count, int flags, A
+@@ -1353,20 +1353,17 @@ ptrdiff_t RecvUnixDatagram(Socket s, Buffer* buffers, size_t count, int flags, A
        memcpy(carried.value, packet.get() + kUnixHeader, sizeof(carried.value));
        carried.count = header.descriptors;
      }
@@ -1135,35 +981,31 @@ index 68f27ff2318da3e971ee2fb112a641b34ac02308..cc93d63645500568fa033a418559a82b
          return errno = EFAULT, -1;
        }
        copied += part;
-@@ -1417,11 +1414,11 @@ ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, co
-     if (rights != nullptr && rights->count != 0) return errno = EOPNOTSUPP, -1;
-     return gesher::NetlinkSend(*description->netlink, buffers, count, 0, nullptr, 0);
+@@ -1545,19 +1542,19 @@ ptrdiff_t TryRecvRecord(Socket s, Buffer* buffers, size_t count, int flags,
    }
--  if (description->unix_datagram_pair.load()) {
-+  if (description->IsUnixDatagramPair()) {
-     return SendUnixDatagram(s, buffers, count, flags, to, description, dont_wait, rights);
-   }
-   const ptrdiff_t sent = SendOwnedRaw(s, buffers, count, flags, to, description, dont_wait);
--  if (sent > 0 && description->unix_stream_pair.load()) {
-+  if (sent > 0 && description->IsUnixStreamPair()) {
-     const int saved = errno;
-     uint16_t local, peer;
-     if (StreamPorts(s, *description, &local, &peer)) {
-@@ -1442,7 +1439,7 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
-     return gesher::NetlinkRecv(description, buffers, count, 0, nullptr, nullptr,
-                                dont_wait, result_flags);
-   }
--  if (description->unix_datagram_pair.load()) {
-+  if (description->IsUnixDatagramPair()) {
-     return RecvUnixDatagram(s, buffers, count, flags, from, description, dont_wait, result_flags,
-                             credentials, rights);
-   }
-@@ -1450,7 +1447,7 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
-   if (credentials != nullptr) *credentials = {};
-   const ptrdiff_t n =
-       RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
--  if (n > 0 && (flags & kMsgPeek) == 0 && description->unix_stream_pair.load()) {
-+  if (n > 0 && (flags & kMsgPeek) == 0 && description->IsUnixStreamPair()) {
-     StreamReceived(s, *description, static_cast<size_t>(n), stream_rights,
-                    (flags & kMsgCmsgCloexec) != 0);
-   }
+   // The descriptors leave the broker with their record: to the caller, or
+   // discarded for a reader without control data, as Linux discards them. A
+-  // peek leaves the record, and them, in place.
+-  if (!peek) {
+-    if (rights != nullptr) *rights = carried;
+-    else *discard = carried;
+-  } else if (rights != nullptr) {
+-    *rights = {};
+-  }
++  // peek leaves the record, and them, in place: recvmsg delivers duplicates
++  // (PeekRights), as Linux's scm_fp_dup does for MSG_PEEK.
++  if (rights != nullptr) *rights = carried;
++  else if (!peek) *discard = carried;
+   const size_t payload = header.payload;
+   size_t copied = 0;
+   for (size_t i = 0; i < count && copied < payload; ++i) {
+     const size_t part = buffers[i].len < payload - copied ? buffers[i].len : payload - copied;
+     if (!CopyToUser(buffers[i].data, record.get() + header.size + copied, part)) {
+-      if (!peek && rights != nullptr) { *discard = carried; *rights = {}; }
++      if (rights != nullptr) {
++        if (!peek) *discard = carried;
++        *rights = {};
++      }
+       return errno = EFAULT, -1;
+     }
+     copied += part;

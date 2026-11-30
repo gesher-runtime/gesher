@@ -32,6 +32,21 @@ Check 'dlopen: Android linker errors for app paths, Windows errors for Windows D
   'dlopen-errors: PASS a PE image that fails keeps the Windows error',
   ' assertions, 0 failures')
 
+# A library stored in an APK, opened by a "base.apk!/<entry>" path as bionic's
+# linker opens it (issue #695: LSPatch's System.load of
+# base.apk!/assets/lspatch/so/x86_64/liblspatch.so), through gesher-base's and
+# the bionic shim's dlopen; a missing, compressed or misaligned entry is
+# bionic's "library ... not found".
+Check 'dlopen: a library stored in an APK opens from base.apk!/<entry> as on bionic' {
+  & "$Dir/apk_zip_dlopen_test.exe" (NoDrive "$Dir/apk_zip_lib.so")
+} @('apk-zip: PASS its constructor ran and its exports work',
+  'apk-zip: PASS dladdr names it <apk realpath>!/<entry>',
+  'apk-zip: PASS a DEFLATED entry is "library ... not found"',
+  'apk-zip: PASS the bionic shim''s dlopen of the same path returns the same handle',
+  'apk-zip: PASS android_dlopen_ext(FORCE_LOAD) of the loaded APK library fails, not returning it',
+  'apk-zip: PASS dlopen(RTLD_NOLOAD) of a stored library not loaded fails with bionic''s text',
+  'apk_zip_dlopen_test all passed')
+
 # Public loading/lookup/iteration on real ELF dependency graphs. The second
 # executable changes only the test copy's protection primitive for one failure.
 foreach ($transactionExe in 'elf_load_transaction_test.exe', 'elf_load_transaction_failure_test.exe') {
@@ -170,6 +185,26 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
 } @('a read of the ten bytes gets no descriptor', 'the moved end reads the byte before it without a descriptor',
     'unix_rights: all passed', 'unix_rights: all passed (without a broker)', 'elf_load_test all passed')
 
+# AF_UNIX SOCK_SEQPACKET pairs (N44, tests/native/unix_seqpacket_contract.inc,
+# which the Linux reference also runs): reliable ordered records, EAGAIN and
+# blocking when the peer is full, end of file, EPIPE, ECONNRESET, half-close,
+# poll/epoll, and SCM_RIGHTS descriptors that live and die with their record
+# (through a binderd of the test's own, then without a broker).
+Check 'native libs: AF_UNIX SOCK_SEQPACKET records, backpressure, shutdown and descriptors from a .so' {
+  $device = 'seqpacket-' + [guid]::NewGuid().ToString('N')
+  $broker = Start-Process -FilePath "$Dir/binderd.exe" -ArgumentList $device -PassThru -WindowStyle Hidden
+  try {
+    Start-Sleep -Milliseconds 500
+    $env:GESHER_BINDER = $device
+    & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
+  } finally {
+    Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
+    Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
+  }
+  & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
+} @('unix_seqpacket: all passed (with a broker)', 'unix_seqpacket: all passed (without a broker)',
+    'elf_load_test all passed')
+
 # Blocking record locks (N36, tests/native/record_lock_wait_contract.inc, which
 # the Linux reference also runs): F_SETLKW/F_OFD_SETLKW wake on unlock, close
 # and owner exit, keep OFD locks across dup, serve waiters in arrival order,
@@ -270,6 +305,40 @@ Check 'native libs: a stand-in libart.so a packer finds in /proc/self/maps and h
     'PASS  LoadClass through DT_GNU_HASH', 'PASS  LoadClass through the file''s .symtab',
     'PASS  the hook reads ClassDef::class_data_off_ at 0x18', 'art_shim_test all passed')
 
+# ADR 0098: the x86-64 ART symbol layer. art_lsplant_test.so does what an
+# ART-hooking framework does (LSPlant's ElfImg resolution, Dobby's inline hooks,
+# its calls with its own libc++); the test plays ART, whose side is faked.
+Check 'native libs: the ART symbol layer an ART-hooking framework finds, calls and hooks' {
+  & "$Dir/art_symbol_layer_test.exe" (NoDrive "$Dir/art_lsplant_test.so") (NoDrive (Join-Path ([IO.Path]::GetTempPath()) 'gesher-art-layer-test'))
+} @('PASS  /proc/self/maps shows a read-only MAP_PRIVATE file mapping as r--p',
+    'PASS  /proc/self/maps shows a read-only MAP_SHARED file mapping as r--s',
+    'PASS  its base line is the stand-in''s code, r-xp, at the load base',
+    'PASS  every symbol resolves to the layer''s address',
+    'PASS  art_quick_to_interpreter_bridge is ART''s bridge (base + st_value)',
+    'PASS  GetMethodShorty: ART''s JNIEnv for the library''s, the jmethodID, the shorty back',
+    'PASS  GetDescriptor built in the storage (long): in the library''s std::string',
+    'PASS  Dobby-style hooks of five functions (near slot mapped with MAP_FIXED in a maps gap)',
+    'PASS  a function not hooked: the dispatcher leaves the call to ART''s body',
+    'PASS  SetStatus: the backup reaches ART''s original with them, then ART''s body runs',
+    'PASS  DoCollection on an ART-only thread: the hook runs there (its thread_local works)',
+    'art_symbol_layer_test all passed')
+
+# ADR 0098, ART's own side (patches/art/0805, compat/art/art_symbol_layer.cc):
+# gesher.ArtLayerDispatchTest loads art_lsplant_test.so, which hooks the
+# stand-in's SetStatus, RegisterNative and UnregisterNative Dobby's way; then
+# ART's class initialization and RegisterNatives/UnregisterNatives reach the
+# hooks, and their backups reach ART's own bodies.
+Check 'native libs: ART calls its hookable functions through a patched ART symbol layer' {
+  & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
+    -Xint '-Xusejit:false' -cp (NoDrive "$Dir/jni-test.dex") gesher.ArtLayerDispatchTest (NoDrive (Resolve-Path "$Dir/art_lsplant_test.so").Path)
+} @('ART''s Class::SetStatus reaches the hook while a class loads: ok',
+    'the backup reached ART''s body: the class is initialized (42): ok',
+    'ART''s ClassLinker::RegisterNative reaches the hook once (1): ok',
+    'the hook gets the ArtMethod being registered: ok',
+    'the backup reached ART''s body: the registered native runs (42): ok',
+    'the backup reached ART''s body: the native is unregistered: ok',
+    'ArtLayerDispatchTest all passed')
+
 Check 'bionic shim: ftruncate rights, cursor and same-size final-page invalidation' {
   & "$Dir/bionic_ftruncate_test.exe"
 } @('bionic_ftruncate_test all passed')
@@ -295,6 +364,18 @@ Check 'native libs: System.load of an NDK .so; JNI_OnLoad, RegisterNatives, Java
 } @('JNI_OnLoad ran: ok', 'a native thread that ends attached only warns, as on Android: ok',
     'GetEnv guest boundary: all passed', 'GetEnv attach/detach: all passed',
     'JniTest all passed')
+
+# System.load of a library stored in an APK ("<apk>!/<entry>", issue #695:
+# LSPatch's base.apk!/assets/lspatch/so/x86_64/liblspatch.so) through ART, the
+# JNI bridge's ElfOpen and the zip lookup (compat/bionic/zip_library.cc); a
+# compressed or missing entry is bionic's "library ... not found".
+Check 'native libs: System.load of base.apk!/<entry>, a library stored in an APK, as on bionic' {
+  & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
+    -Xint '-Xusejit:false' -cp (NoDrive "$Dir/jni-test.dex") gesher.ApkZipTest `
+    (NoDrive (Resolve-Path "$Dir/apk_zip_lib.so").Path) (NoDrive (Resolve-Path "$Dir").Path)
+} @('System.load of base.apk!/assets/lspatch/so/x86_64/libapkzip.so loads the stored library: ok',
+    'System.load of a DEFLATED entry fails with bionic''s text: ok',
+    'ApkZipTest all passed')
 
 # Step 5, libc++: a C++ .so against the NDK's libc++_shared.so, which the
 # loader loads from the same directory; C++ exceptions are thrown and caught

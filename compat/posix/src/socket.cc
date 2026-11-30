@@ -64,6 +64,25 @@ int RegisterNew(ws::Socket s, bool nonblocking) {
   return gesher::RegisterSocket(state);
 }
 
+// An end of an AF_UNIX SOCK_SEQPACKET pair (N44): natively nonblocking for
+// good, so that winsock.cc reads and writes whole records and waits itself;
+// O_NONBLOCK stays the description's logical flag.
+int RegisterSeqpacket(ws::Socket s, bool nonblocking) {
+  if (ws::SetNonBlocking(s, true) < 0) {
+    int saved = errno;
+    ws::Close(s);
+    errno = saved;
+    return -1;
+  }
+  SocketFd state;
+  state.socket = s;
+  state.initial_nonblocking = nonblocking;
+  const int fd = gesher::RegisterSocket(state);
+  SocketFd end;
+  if (fd >= 0 && gesher::LookupSocket(fd, &end)) end.description->native_nonblocking_datagram = true;
+  return fd;
+}
+
 // Lifecycle controls invalidate a completed-refusal readiness classification
 // before native mutation. Their lease is separate from finite poll metadata.
 bool BeginControl(int fd, const SocketFd& state) {
@@ -129,6 +148,13 @@ bool MapUnixPath(ws::Address* address, bool binding) {
   memcpy(address->data, mapped.data(), mapped.size());
   if (address->data_len < mapped.size() + 1) address->data_len = mapped.size() + 1;
   return true;
+}
+
+// An end of an AF_UNIX socketpair (ADR 0088; a SOCK_SEQPACKET end, N44, is
+// also a datagram pair): unnamed, whatever its loopback transport is called.
+bool IsUnixPairEnd(const ws::SocketDescription& description) {
+  return description.unix_datagram_pair.load() || description.unix_stream_pair.load() ||
+         description.unix_seqpacket_pair.load();
 }
 
 }  // namespace
@@ -286,17 +312,17 @@ int socket(int domain, int type, int protocol) {
 // Windows has no socketpair: this connects two loopback TCP (or UDP)
 // sockets, as other ports do. The peer must be the socket just connected,
 // so another local process cannot slip in between listen and accept.
-// SOCK_SEQPACKET (Android's InputChannel, docs/input.md) is a connected UDP
-// pair: messages keep their boundaries and order on loopback, but a full
-// receive buffer drops a message instead of blocking the sender, and a
-// closed peer is not reported as a hangup.
+// An AF_UNIX SOCK_SEQPACKET pair (Android's InputChannel, docs/input.md) is
+// a TCP pair too, carrying framed records (winsock.cc's UnixRecordHeader):
+// reliable and ordered, a full peer blocks or fails the sender with EAGAIN,
+// and a closed peer is end of file and EPIPE.
 int socketpair(int domain, int type, int protocol, int fds[2]) {
   if (!ws::Startup()) return -1;
   if (domain != AF_UNIX && domain != AF_INET) return errno = EAFNOSUPPORT, -1;
   if (protocol != 0) return errno = EPROTONOSUPPORT, -1;
-  const ws::Type pair_type = ToType(type & ~kTypeFlags);
-  const ws::Type ws_type =
-      pair_type == ws::Type::kSeqpacket && domain == AF_UNIX ? ws::Type::kDgram : pair_type;
+  ws::Type ws_type = ToType(type & ~kTypeFlags);
+  const bool seqpacket = ws_type == ws::Type::kSeqpacket && domain == AF_UNIX;
+  if (seqpacket) ws_type = ws::Type::kStream;
   if (ws_type != ws::Type::kStream && ws_type != ws::Type::kDgram) return errno = EOPNOTSUPP, -1;
 
   sockaddr_in loopback = {};
@@ -318,22 +344,32 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
   if (ws_type == ws::Type::kStream) {
     listener = ws::Open(ws::Family::kInet, ws::Type::kStream, 0, false);
     ws::Address listen_name;
-    if (listener == ws::kInvalidSocket || ws::Bind(listener, any) < 0 ||
+    if (listener == ws::kInvalidSocket ||
+        (seqpacket && ws::ConfigureUnixSeqpacket(listener) < 0) || ws::Bind(listener, any) < 0 ||
         ws::Listen(listener, 1) < 0 || ws::GetSockName(listener, &listen_name) < 0) {
       return fail();
     }
     a = ws::Open(ws::Family::kInet, ws::Type::kStream, 0, false);
-    if (a == ws::kInvalidSocket || ws::Connect(a, listen_name) < 0 ||
+    if (a == ws::kInvalidSocket || (seqpacket && ws::ConfigureUnixSeqpacket(a) < 0) ||
+        ws::Connect(a, listen_name) < 0 ||
         ws::GetSockName(a, &a_name) < 0) {
       return fail();
     }
-    ws::Address peer;
-    b = ws::Accept(listener, &peer);
-    if (b == ws::kInvalidSocket) return fail();
-    if (peer.data_len != a_name.data_len || memcmp(peer.data, a_name.data, peer.data_len) != 0) {
-      errno = ECONNABORTED;
-      return fail();
+    // Another local process can connect to the listener first: refuse such a
+    // connection and keep accepting until our own socket's arrives (bounded).
+    for (int attempt = 0;; ++attempt) {
+      ws::Address peer;
+      b = ws::Accept(listener, &peer);
+      if (b == ws::kInvalidSocket) return fail();
+      if (peer.data_len == a_name.data_len && memcmp(peer.data, a_name.data, peer.data_len) == 0) break;
+      ws::Close(b);
+      b = ws::kInvalidSocket;
+      if (attempt == 7) {
+        errno = ECONNABORTED;
+        return fail();
+      }
     }
+    if (seqpacket && ws::ConfigureUnixSeqpacket(b) < 0) return fail();
     ws::Close(listener);
     listener = ws::kInvalidSocket;
   } else {
@@ -347,10 +383,10 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
     }
   }
   bool nonblocking = (type & SOCK_NONBLOCK) != 0;
-  int fd_a = RegisterNew(a, nonblocking);
+  int fd_a = seqpacket ? RegisterSeqpacket(a, nonblocking) : RegisterNew(a, nonblocking);
   a = ws::kInvalidSocket;  // owned by the fd table, or closed
   if (fd_a < 0) return fail();
-  int fd_b = RegisterNew(b, nonblocking);
+  int fd_b = seqpacket ? RegisterSeqpacket(b, nonblocking) : RegisterNew(b, nonblocking);
   b = ws::kInvalidSocket;
   if (fd_b < 0) {
     int saved = errno;
@@ -369,12 +405,14 @@ int socketpair(int domain, int type, int protocol, int fds[2]) {
       end.description->peer_pid = self.pid;
       end.description->peer_uid = self.uid;
       end.description->peer_gid = self.gid;
-      end.description->unix_pair_type.store(pair_type);
+      end.description->unix_datagram_pair.store(ws_type == ws::Type::kDgram || seqpacket);
+      end.description->unix_stream_pair.store(ws_type == ws::Type::kStream && !seqpacket);
+      end.description->unix_seqpacket_pair.store(seqpacket);
       // A stream pair's ends start at stream position 0 (binder_wire.h): their
       // loopback ports are this connection's while it lives.
       uint16_t local, peer;
       const int saved = errno;
-      if (ws_type == ws::Type::kStream &&
+      if (ws_type == ws::Type::kStream && !seqpacket &&
           ws::StreamPorts(end.socket, *end.description, &local, &peer)) {
         gesher::StartStream(local);
       }
@@ -444,9 +482,8 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, false);
   ws::Address address;
   if (ws::GetSockName(state.socket, &address) < 0) return -1;
-  if (state.description->unix_pair_type.load() != ws::Type::kOther) {
-    address = {ws::Family::kUnix};
-  }
+  // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback transport.
+  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
   FromAddress(address, addr, len);
   return 0;
 }
@@ -457,9 +494,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, true);
   ws::Address address;
   if (ws::GetPeerName(state.socket, &address) < 0) return -1;
-  if (state.description->unix_pair_type.load() != ws::Type::kOther) {
-    address = {ws::Family::kUnix};
-  }
+  if (IsUnixPairEnd(*state.description)) address = {ws::Family::kUnix};
   FromAddress(address, addr, len);
   return 0;
 }
@@ -469,6 +504,9 @@ int shutdown(int fd, int how) {
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return errno = EOPNOTSUPP, -1;
   if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return errno = EINVAL, -1;
+  if (state.description->unix_seqpacket_pair.load()) {
+    return ws::UnixSeqpacketShutdown(state.socket, *state.description, how != SHUT_WR, how != SHUT_RD);
+  }
   return ws::Shutdown(state.socket, how != SHUT_WR, how != SHUT_RD);
 }
 
@@ -510,6 +548,8 @@ ssize_t SendBuffers(int fd, ws::Buffer* buffers, size_t count, int flags,
     return gesher::NetlinkSend(*state.description->netlink, buffers, count, flags, addr,
                                static_cast<uint32_t>(addrlen));
   }
+  // A connected SOCK_SEQPACKET pair ignores a destination (unix_seqpacket_sendmsg).
+  if (state.description->unix_seqpacket_pair.load()) addr = nullptr;
   ws::Address to;
   if (addr != nullptr && (!ToAddress(addr, addrlen, &to) || !MapUnixPath(&to, false))) return -1;
   if (WouldBlock(state, flags, ws::kPollOut)) return -1;
@@ -546,11 +586,14 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   }
   if (WouldBlock(state, flags, ws::kPollIn)) return -1;
   if (pass_credentials != nullptr) {
-    *pass_credentials = state.description->IsUnixDatagramPair() &&
+    *pass_credentials = state.description->unix_datagram_pair.load() &&
                         state.description->pass_credentials.load();
   }
   ws::Address from;
-  const bool unnamed_pair = state.description->unix_pair_type.load() != ws::Type::kOther;
+  // An AF_UNIX socketpair end (ADR 0088): its peer is unnamed.
+  const bool unnamed_pair = state.description->unix_datagram_pair.load() ||
+                            state.description->unix_stream_pair.load() ||
+                            state.description->unix_seqpacket_pair.load();
   ws::RightsToken token;
   // SCM_RIGHTS (ADR 0088): a stream pair's groups come with the read that
   // returns their first byte (RecvOwned), a datagram's with its token.
@@ -571,13 +614,11 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   }
   if (n >= 0 && addr != nullptr) {
     sockaddr_storage local = {};
-    // An unnamed Unix peer contributed no source address to the message.
-    // Leave the caller's address bytes untouched and return a zero name length.
-    socklen_t actual = 0, capacity = 0;
-    if (!unnamed_pair) {
-      actual = sizeof(local);
-      FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
-    }
+    socklen_t actual = sizeof(local), capacity = 0;
+    // An AF_UNIX pair's unnamed peer contributes no source address (ADR 0088,
+    // N44): a zero name length, the caller's bytes left untouched.
+    if (unnamed_pair) actual = 0;
+    else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
     if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
     size_t copied = capacity < actual ? capacity : actual;
     if (!ws::CopyToUser(addr, &local, copied) ||
@@ -628,8 +669,8 @@ bool AcceptSendControl(int fd, const msghdr& message, std::vector<int>* rights) 
       return errno = EINVAL, false;
     }
     if (header.cmsg_level == SOL_SOCKET && header.cmsg_type == SCM_RIGHTS) {
-      if (!state.description->IsUnixDatagramPair() &&
-          !state.description->IsUnixStreamPair()) {
+      if (!state.description->unix_datagram_pair.load() &&
+          !state.description->unix_stream_pair.load()) {
         return errno = EOPNOTSUPP, false;
       }
       if (!gesher::UnixRightsAvailable()) return errno = EOPNOTSUPP, false;
@@ -647,7 +688,7 @@ bool AcceptSendControl(int fd, const msghdr& message, std::vector<int>* rights) 
     if (header.cmsg_level != SOL_SOCKET || header.cmsg_type != SCM_CREDENTIALS) {
       return errno = EOPNOTSUPP, false;
     }
-    if (!state.description->IsUnixDatagramPair()) return errno = EOPNOTSUPP, false;
+    if (!state.description->unix_datagram_pair.load()) return errno = EOPNOTSUPP, false;
     if (header.cmsg_len != CMSG_LEN(sizeof(ucred))) return errno = EINVAL, false;
     ucred claimed;
     memcpy(&claimed, control.data() + at + CMSG_ALIGN(sizeof(cmsghdr)), sizeof(claimed));
@@ -695,7 +736,7 @@ ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
     if (!Lookup(fd, &state)) return -1;
     size_t total = 0;
     for (const ws::Buffer& b : buffers) total += b.len;
-    if (state.description->IsUnixDatagramPair()) {
+    if (state.description->unix_datagram_pair.load()) {
       if (!gesher::DepositRights(rights, 0, 0, &token)) return -1;
     } else if (total != 0) {
       uint16_t own, peer;
@@ -936,7 +977,7 @@ bool WriteInt(int v, void* value, socklen_t* len) {
 // An AF_UNIX socketpair (ADR 0088): loopback sockets underneath, but Linux's
 // AF_UNIX has no IP options (EOPNOTSUPP for their levels).
 bool IsUnixPair(const ws::SocketDescription& description) {
-  return description.unix_pair_type.load() != ws::Type::kOther;
+  return description.unix_datagram_pair.load() || description.unix_stream_pair.load();
 }
 
 // The index of the interface with this IPv4 address; 0 for INADDR_ANY.
@@ -1055,6 +1096,22 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
                                      static_cast<uint32_t>(len));
   }
   int v;
+  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load()) {
+    // A SOCK_SEQPACKET pair (N44) keeps a native buffer that holds a whole
+    // record; the value is kept as Linux's sock_setsockopt keeps it: doubled,
+    // within net.core.rmem_max (212992) and SOCK_MIN_RCVBUF.
+    if (!ReadInt(value, len, &v)) return -1;
+    const int capped = v < 0 ? 0 : v > 212992 ? 212992 : v;
+    state.description->seqpacket_rcvbuf.store(capped * 2 < 2304 ? 2304 : capped * 2);
+    return 0;
+  }
+  if (level == SOL_SOCKET && name == SO_SNDBUF && state.description->unix_seqpacket_pair.load()) {
+    // The native send buffer bounds what the pair holds before the sender
+    // blocks; it takes Linux's value: doubled, within wmem_max and SOCK_MIN_SNDBUF.
+    if (!ReadInt(value, len, &v)) return -1;
+    const int capped = v < 0 ? 0 : v > 212992 ? 212992 : v;
+    return ws::SetOption(state.socket, ws::Option::kSndBuf, capped * 2 < 4608 ? 4608 : capped * 2);
+  }
   if (ToIntOption(level, name, &option)) {
     if (!ReadInt(value, len, &v)) return -1;
     return ws::SetOption(state.socket, option, v);
@@ -1086,7 +1143,7 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     // ADR 0088: an AF_UNIX datagram pair carries its senders' credentials and
     // delivers them as SCM_CREDENTIALS. Other sockets cannot carry them yet,
     // so the option is not accepted there instead of being ignored.
-    if (!state.description->IsUnixDatagramPair()) return errno = ENOPROTOOPT, -1;
+    if (!state.description->unix_datagram_pair.load()) return errno = ENOPROTOOPT, -1;
     if (!ReadInt(value, len, &v)) return -1;
     state.description->pass_credentials.store(v != 0);
     return 0;
@@ -1157,6 +1214,9 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     return 0;
   }
   int v;
+  if (level == SOL_SOCKET && name == SO_RCVBUF && state.description->unix_seqpacket_pair.load()) {
+    return WriteInt(state.description->seqpacket_rcvbuf.load(), value, len) ? 0 : -1;
+  }
   if (ToIntOption(level, name, &option)) {
     if (option == ws::Option::kError) {
       gesher::record_locks::DescriptorGuard descriptor_guard;
@@ -1181,7 +1241,7 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     if (IsUnixPair(*state.description)) return errno = EOPNOTSUPP, -1;
     return WriteInt(state.description->recv_pktinfo.load() ? 1 : 0, value, len) ? 0 : -1;
   }
-  if (level == SOL_SOCKET && name == SO_PASSCRED && state.description->IsUnixDatagramPair()) {
+  if (level == SOL_SOCKET && name == SO_PASSCRED && state.description->unix_datagram_pair.load()) {
     return WriteInt(state.description->pass_credentials.load() ? 1 : 0, value, len) ? 0 : -1;
   }
   if (level == SOL_SOCKET && name == SO_PEERCRED && state.description->has_peer_credentials) {
@@ -1199,8 +1259,7 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
     return 0;
   }
   if (level == SOL_SOCKET && name == SO_TYPE) {
-    const ws::Type pair_type = state.description->unix_pair_type.load();
-    if (pair_type != ws::Type::kOther) return WriteInt(FromType(pair_type), value, len) ? 0 : -1;
+    if (state.description->unix_seqpacket_pair.load()) return WriteInt(SOCK_SEQPACKET, value, len) ? 0 : -1;
     if (ws::GetOption(state.socket, ws::Option::kType, &v) < 0) return -1;
     return WriteInt(FromType(static_cast<ws::Type>(v)), value, len) ? 0 : -1;
   }
@@ -1274,8 +1333,6 @@ constexpr uint32_t kTransferNonBlocking = 0x8;
 constexpr uint32_t kTransferPeerCredentials = 0x10;
 constexpr uint32_t kTransferUnixStream = 0x20;
 constexpr uint32_t kTransferPacketInfo = 0x40;  // IP_PKTINFO
-// The two formerly exclusive Unix pair bits encode a third logical type.
-constexpr uint32_t kTransferUnixSeqpacket = kTransferUnixDatagram | kTransferUnixStream;
 // The pid fills bits 7..31: pid / 4 < 2^25, pids below 2^27.
 constexpr int kTransferPidShift = 7;
 static_assert((uint64_t{1} << kTransferPidShift) > kTransferPacketInfo, "bits overlap");
@@ -1287,12 +1344,10 @@ bool gesher::TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata) {
   const ws::SocketDescription& d = *state.description;
   if (d.netlink) return false;
   uint64_t m = kTransferredSocket;
-  switch (d.unix_pair_type.load()) {
-    case ws::Type::kDgram: m |= kTransferUnixDatagram; break;
-    case ws::Type::kStream: m |= kTransferUnixStream; break;
-    case ws::Type::kSeqpacket: m |= kTransferUnixSeqpacket; break;
-    default: break;
-  }
+  if (d.unix_datagram_pair.load()) m |= kTransferUnixDatagram;
+  if (d.unix_stream_pair.load()) m |= kTransferUnixStream;
+  // A SOCK_SEQPACKET end (N44) sets both formerly exclusive pair bits.
+  if (d.unix_seqpacket_pair.load()) m |= kTransferUnixDatagram | kTransferUnixStream;
   if (d.pass_credentials.load()) m |= kTransferPassCredentials;
   if (d.nonblocking.load()) m |= kTransferNonBlocking;
   if (d.recv_pktinfo.load()) m |= kTransferPacketInfo;
@@ -1314,17 +1369,17 @@ int gesher::AdoptSocket(uintptr_t socket, uint64_t metadata) {
     ws::Close(socket);
     return errno = saved, -1;
   }
-  int fd = RegisterNew(socket, (metadata & kTransferNonBlocking) != 0);
+  const uint64_t seqpacket_bits = kTransferUnixDatagram | kTransferUnixStream;
+  const bool seqpacket = (metadata & seqpacket_bits) == seqpacket_bits;
+  int fd = seqpacket ? RegisterSeqpacket(socket, (metadata & kTransferNonBlocking) != 0)
+                     : RegisterNew(socket, (metadata & kTransferNonBlocking) != 0);
   if (fd < 0) return -1;
   SocketFd end;
   if (gesher::LookupSocket(fd, &end)) {
     ws::SocketDescription& d = *end.description;
-    switch (metadata & kTransferUnixSeqpacket) {
-      case kTransferUnixDatagram: d.unix_pair_type.store(ws::Type::kDgram); break;
-      case kTransferUnixStream: d.unix_pair_type.store(ws::Type::kStream); break;
-      case kTransferUnixSeqpacket: d.unix_pair_type.store(ws::Type::kSeqpacket); break;
-      default: break;
-    }
+    d.unix_datagram_pair.store((metadata & kTransferUnixDatagram) != 0);
+    d.unix_stream_pair.store(!seqpacket && (metadata & kTransferUnixStream) != 0);
+    d.unix_seqpacket_pair.store(seqpacket);
     d.pass_credentials.store((metadata & kTransferPassCredentials) != 0);
     // The Winsock option travels with the socket itself (SetPacketInfo).
     d.recv_pktinfo.store((metadata & kTransferPacketInfo) != 0);

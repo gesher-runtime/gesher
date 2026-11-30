@@ -1136,9 +1136,9 @@ void* DlOpenUnsupported(uint64_t flags) {
   return DlOpenFail(message);
 }
 
-void* DlOpenImpl(const char* filename, int flags, const AndroidDlextinfo* ext);
+void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags);
 void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
-  void* handle = DlOpenImpl(filename, flags, nullptr);
+  void* handle = DlOpenImpl(filename, nullptr, flags);
   if (TraceDl()) {
     std::fprintf(stderr, "gesher dl: dlopen(\"%s\") = %s%s%s\n", filename ? filename : "(null)",
                  handle ? "ok" : "null", handle ? "" : ": ", handle ? "" : t_dlerror.c_str());
@@ -1151,7 +1151,7 @@ void* BIONIC_SYSV DlOpen(const char* filename, int flags) {
 // are not implemented and fail the call (kDlextUnsupportedFlags).
 void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
                                    const AndroidDlextinfo* ext) {
-  void* handle = DlOpenImpl(filename, flags, ext);
+  void* handle = DlOpenImpl(filename, ext, flags);
   if (TraceDl()) {
     std::fprintf(stderr,
                  "gesher dl: android_dlopen_ext(\"%s\", flags=0x%llx, reserved_addr=%p, "
@@ -1163,7 +1163,7 @@ void* BIONIC_SYSV AndroidDlOpenExt(const char* filename, int flags,
   }
   return handle;
 }
-void* DlOpenImpl(const char* filename, int flags, const AndroidDlextinfo* ext) {
+void* DlOpenImpl(const char* filename, const AndroidDlextinfo* ext, int flags) {
   constexpr int kValidFlags = RTLD_NOW | RTLD_LAZY | RTLD_LOCAL | RTLD_GLOBAL |
                               RTLD_NODELETE | RTLD_NOLOAD;
   if ((flags & ~kValidFlags) != 0) {
@@ -1197,17 +1197,49 @@ void* DlOpenImpl(const char* filename, int flags, const AndroidDlextinfo* ext) {
     }
   }
   if (filename == nullptr) return reinterpret_cast<void*>(-2);  // the "main program"
-  const bool by_path = std::strpbrk(filename, "/\\") != nullptr;
   // FORCE_LOAD only skips bionic's match of an already-loaded library by its
   // file (inode); a bare name is still found by soname first
   // (find_loaded_library_by_soname ignores paths). The loader checks the
   // identity of the opened file before rejecting an unsupported second copy.
   const bool force_load = ext != nullptr && (ext->flags & kDlextForceLoad) != 0;
+  const bool keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
+  gesher::elf::LoadOptions options;
+  options.reject_loaded_file = force_load;
+  options.no_load = (flags & RTLD_NOLOAD) != 0;
+  options.keep_resident = keep_resident;
+  if (ext != nullptr && (ext->flags & (kDlextReservedAddress | kDlextReservedAddressHint)) != 0) {
+    options.use_reserved = true;
+    options.reserved_addr = ext->reserved_addr;
+    options.reserved_size = ext->reserved_size;
+    // RESERVED_ADDRESS wins when both are set, as in bionic.
+    options.reserved_hint = (ext->flags & kDlextReservedAddress) == 0;
+  }
+  // "base.apk!/lib/x86_64/libfoo.so": a library stored in the APK, as bionic
+  // opens it (zip_library.cc), known by that path, not by its base name. Its
+  // DT_NEEDED are looked up in the app's library directories. RTLD_NOLOAD
+  // finds only one already loaded; FORCE_LOAD of one already loaded fails,
+  // as for any path below (this loader cannot load a second copy).
+  if (IsZipLibraryPath(filename)) {
+    gesher::elf::LoadOptions zip_options = options;
+    zip_options.search_paths = LibraryDirectories();
+    ZipLibraryMode mode = force_load ? ZipLibraryMode::kForceLoad : ZipLibraryMode::kLoad;
+    if (options.no_load) {
+      mode = force_load ? ZipLibraryMode::kForceNoLoad : ZipLibraryMode::kNoLoad;
+    }
+    gesher::elf::Library* lib = nullptr;
+    std::string error;
+    switch (LoadZipLibrary(filename, zip_options, mode, &lib, &error)) {
+      case ZipLibraryResult::kNotHandled: break;
+      case ZipLibraryResult::kLoaded: return lib;
+      case ZipLibraryResult::kFailed: return DlOpenFail(error);
+      case ZipLibraryResult::kAlreadyLoaded: return DlOpenUnsupported(kDlextForceLoad);
+    }
+  }
+  const bool by_path = std::strpbrk(filename, "/\\") != nullptr;
   if (void* platform = PlatformLibraryHandle(filename)) {
     if (force_load && by_path) return DlOpenUnsupported(kDlextForceLoad);
     return platform;
   }
-  const bool keep_resident = (flags & (RTLD_NODELETE | RTLD_GLOBAL)) != 0;
   if (!by_path) {
     if (auto* existing = gesher::elf::OpenLoaded(filename, keep_resident)) return existing;
   }
@@ -1226,17 +1258,6 @@ void* DlOpenImpl(const char* filename, int flags, const AndroidDlextinfo* ext) {
       t_has_dlerror = true;
       return nullptr;
     }
-  }
-  gesher::elf::LoadOptions options;
-  options.reject_loaded_file = force_load;
-  options.no_load = (flags & RTLD_NOLOAD) != 0;
-  options.keep_resident = keep_resident;
-  if (ext != nullptr && (ext->flags & (kDlextReservedAddress | kDlextReservedAddressHint)) != 0) {
-    options.use_reserved = true;
-    options.reserved_addr = ext->reserved_addr;
-    options.reserved_size = ext->reserved_size;
-    // RESERVED_ADDRESS wins when both are set, as in bionic.
-    options.reserved_hint = (ext->flags & kDlextReservedAddress) == 0;
   }
   std::string dir = DirOf(path);
   if (!dir.empty()) options.search_paths.push_back(dir);
