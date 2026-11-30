@@ -1792,7 +1792,8 @@ def transition_negative_controls():
     assert 'qualification changed' not in message and 'transition patch changed' not in message and message!=name,(name,message)
  # A layered transition is verified on a file's real bytes, before any older
  # check sees them. Change a line the native P0 transition added, and remove
- # one, in those bytes: the transition itself must refuse the file.
+ # one, in those bytes: the newest transition covering the file (native P0,
+ # or a newer one layered over it) must refuse the file.
  native_p0_source_cases=[
   ('compat/posix/src/socket_internal.h',b'inline constexpr int kMsgControlTrunc = 64;',b'inline constexpr int kMsgControlTrunc = 65;'),
   ('compat/posix/posix.cmake',b'  ${CMAKE_CURRENT_LIST_DIR}/src/shared_futex.cc\n',b''),
@@ -1806,7 +1807,8 @@ def transition_negative_controls():
   with patch.dict(globals(),_SOURCE_BYTES=lambda path,target=target,altered=altered:altered if path==target else Path.read_bytes.gesher_source_bytes(path)):
    try:check()
    except AssertionError as error:rejected=error
-  assert rejected is not None and rejected.args[0][:2]==('reviewed endpoint changed','tools/net-tcp-priority/qualified/native-p0-source'),('native P0 source mutation accepted or refused elsewhere',name,rejected)
+  newest=next(stem for stem,_ in SOURCE_TRANSITIONS if name in transition_paths(stem))
+  assert rejected is not None and rejected.args[0][:2]==('reviewed endpoint changed',newest),('native P0 source mutation accepted or refused elsewhere',name,rejected)
  print('NATIVE_P0_SOURCE_CONTROLS_PASS cases='+str(len(native_p0_source_cases)))
  # Exercise each original leaf at its exact normalized input, in addition
  # to the complete-chain mutations above. Repinning an outer-stage digest must
