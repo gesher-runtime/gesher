@@ -805,6 +805,7 @@ public final class ApkPackage {
         long generated = flags | PackageManager.MATCH_DISABLED_COMPONENTS | (providerQuery ? DIRECT_BOOT : 0);
         PackageInfo pi = PackageInfoCommonUtils.generate(parsed, generated, 0 /* userId */);
         installed(pi.applicationInfo, state, flags);
+        requiredContentUriPermissions(pi.activities);
         pi.activities = installedComponents(pi.activities, pi.applicationInfo, flags, state);
         pi.receivers = installedComponents(pi.receivers, pi.applicationInfo, flags, state);
         pi.services = installedComponents(pi.services, pi.applicationInfo, flags, state);
@@ -824,6 +825,28 @@ public final class ApkPackage {
         pi.firstInstallTime = mInstallTime;
         pi.lastUpdateTime = mUpdateTime;
         return GmsSignatureSpoofing.maybeSpoofPackageInfo(this, pi, flags);
+    }
+
+    /**
+     * The manifest's {@code android:requireContentUriPermissionFromCaller}, which the
+     * system's PackageInfoUtils copies into each ActivityInfo but PackageInfoCommonUtils
+     * omits. Activity starts enforce it (UriGrants.enforceRequiredContentUriPermission) and
+     * applications read it from PackageManager.
+     */
+    private void requiredContentUriPermissions(ActivityInfo[] activities) {
+        if (activities == null) return;
+        java.util.Map<String, Integer> required = null;
+        for (ParsedActivity activity : parsed.getActivities()) {
+            int value = activity.getRequireContentUriPermissionFromCaller();
+            if (value == ActivityInfo.CONTENT_URI_PERMISSION_NONE) continue;
+            if (required == null) required = new java.util.HashMap<>();
+            required.put(activity.getName(), value);
+        }
+        if (required == null) return;
+        for (ActivityInfo info : activities) {
+            Integer value = info == null ? null : required.get(info.name);
+            if (value != null) info.requireContentUriPermissionFromCaller = value;
+        }
     }
 
     /** Apply installed state once, including provider startup and activity-options queries. */
