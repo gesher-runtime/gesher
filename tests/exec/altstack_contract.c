@@ -412,7 +412,10 @@ __attribute__((noinline)) static void load_case(void) {
 }
 
 // --- overflow: a real stack overflow, SIGSEGV on the alternate stack -------
-enum { kOverflowThreads = 4, kOverflowRounds = 2 };
+// Each thread overflows more than twice: a handler left by siglongjmp never
+// returns, and a layer that counted it as still running would stop
+// delivering the thread's faults after the first few.
+enum { kOverflowThreads = 4, kOverflowRounds = 4 };
 static atomic_int overflow_taken, overflow_on, overflow_reported;
 static _Thread_local Jump overflow_jump;
 static void overflow_handler(int sig, siginfo_t* info, void* context) {
@@ -438,7 +441,8 @@ __attribute__((noinline)) static void* overflow_thread(void* arg) {
   char* stack = malloc(kAltSize);
   memset(&rec, 0, sizeof(rec));
   if (stack == NULL || set_stack(stack, kAltSize, 0) != 0) return NULL;
-  // Twice: after recovering, the thread's next overflow is delivered too.
+  // Again and again: after recovering, the thread's next overflow is
+  // delivered too.
   volatile int landed = 0;
   for (volatile int round = 0; round < kOverflowRounds; ++round) {
     JUMP_SAVE(&overflow_jump);
@@ -472,13 +476,13 @@ __attribute__((noinline)) static void overflow_case(void) {
   pthread_attr_destroy(&attr);
   check(started == kOverflowThreads, "start the overflowing threads");
   check(atomic_load(&overflow_taken) == kOverflowThreads * kOverflowRounds,
-        "each thread's two stack overflows raised SIGSEGV for its handler");
+        "each thread's repeated stack overflows raised SIGSEGV for its handler");
   check(atomic_load(&overflow_on) == kOverflowThreads * kOverflowRounds,
         "each overflow handler ran on that thread's supplied stack");
   check(atomic_load(&overflow_reported) == kOverflowThreads * kOverflowRounds,
         "sigaltstack reported SS_ONSTACK in each overflow handler");
   check(landed == kOverflowThreads * kOverflowRounds,
-        "each overflowing thread recovered by siglongjmp, twice");
+        "each overflowing thread recovered by siglongjmp, every time");
   sigaction(SIGSEGV, &saved, NULL);
 }
 
