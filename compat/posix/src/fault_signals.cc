@@ -596,7 +596,7 @@ uint64_t PageFaultError(ULONG_PTR access, bool present) {
 // Linux's si_code for the unmasked floating-point exceptions `raised` (x87
 // status word or MXCSR bits: IE, DE, ZE, OE, UE, PE), invalid operation first
 // (fpu__exception_code); 0 for none.
-int RaisedFloatCode(DWORD raised) {
+[[maybe_unused]] int RaisedFloatCode(DWORD raised) {
   if ((raised & 0x01) != 0) return FPE_FLTINV;
   if ((raised & 0x04) != 0) return FPE_FLTDIV;
   if ((raised & 0x08) != 0) return FPE_FLTOVF;
