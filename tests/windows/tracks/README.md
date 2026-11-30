@@ -27,9 +27,10 @@ pwsh -NoProfile -File tests/windows/test-test-shards.ps1
 ```
 
 Without `-Shard`, the complete suite still runs in name order. The existing
-`-FrameworkContractsOnly` local mode also remains available. CI includes those
-contracts in the services shard, and preserves `test (windows-2022)` and
-`test (windows-2025)` as summary checks: neither can pass if any of the seven
+`-FrameworkContractsOnly` local mode also remains available. CI runs those
+contracts' tracks in their shards (`50-services.ps1` in services, `94-` to
+`99-` in contracts, `30-graphics.ps1` and `32-fonts.ps1` in desktop), and
+preserves `test (windows-2022)` and `test (windows-2025)` as summary checks: neither can pass if any of the seven
 shards fails, is skipped or is cancelled. Each shard uploads its own results;
 `TRACK_START` and `TRACK_END` record durations for subsequent balancing.
 

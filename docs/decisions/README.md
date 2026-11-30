@@ -4,14 +4,16 @@ This is the index of every file in this directory. The number, title and file co
 from each file. The status is a short reading of the file's own `Status` line, which
 is the source of truth: open the file for its scope, dates and CI evidence.
 
-Statuses in use: accepted, proposed, superseded, decided (a recorded choice not to
-change Gesher), source candidate. "Accepted for ..." means the file accepts part of
-its scope and says which.
+Statuses in use: accepted, proposed, superseded, decided by the maintainer, source
+candidate, scoped correction verified. "Accepted for ..." means the file accepts part
+of its scope and says which; "part superseded" means a later decision replaced part
+of an accepted file.
 
 ## Numbers used by more than one file
 
-Four numbers are used by more than one file on main at `6460d0e`: 0088, 0091, 0092
-and 0093 (an earlier count at `5769a4e5` found the same four). They are marked with † below.
+Five numbers are used by more than one file on main at `4f84a75`: 0088, 0091, 0092,
+0093 and 0098 (counts at `5769a4e5` and `6460d0e` found the first four; 0098 came
+after). They are marked with † below.
 
 | Number | Files |
 |---|---|
@@ -19,13 +21,14 @@ and 0093 (an earlier count at `5769a4e5` found the same four). They are marked w
 | 0091 | [APK bundle selection](0091-apk-bundle-selection.md), [Biometric and device-credential authentication](0091-biometric-and-device-credential-via-windows-hello.md) |
 | 0092 | [arm64 guest fork](0092-arm64-guest-fork.md), [telephony cellular modem](0092-telephony-cellular-modem.md) |
 | 0093 | [ptrace between processes](0093-cross-process-ptrace.md), [passkeys](0093-passkeys-windows-webauthn.md), [Wi-Fi profiles](0093-wifi-connections-through-windows-profiles.md) |
+| 0098 | [App Widgets](0098-app-widgets-gesher-widgets-host.md), [ART symbol layer](0098-art-symbol-layer.md), [battery optimization exemptions](0098-battery-optimization-exemption.md) |
 
 These collide because each track picks its number without knowing what other tracks
 picked. [`docs/handoff/track-rules.md`](../handoff/track-rules.md) tells a track to
 number a new record from 0014 upward and to put the track name in the file name "to
 avoid collisions"; "the coordinator renumbers if needed". The file name stays unique,
 but the number does not. A link by number alone, such as "ADR 0093", is ambiguous for
-these four.
+these five.
 
 Nothing here renumbers a file or changes that rule. Whether and how to renumber is the
 maintainers' decision, and the question is raised in the architecture RFC
@@ -37,7 +40,7 @@ Numbers 0063, 0069, 0071 and 0072 have no file.
 
 | Number | Title | Status | File |
 |---|---|---|---|
-| 0001 | License: Apache 2.0 | superseded | [0001-license.md](0001-license.md) |
+| 0001 | License: Apache 2.0 (Superseded) | superseded | [0001-license.md](0001-license.md) |
 | 0002 | Toolchain: llvm-mingw (clang, UCRT) | accepted | [0002-toolchain.md](0002-toolchain.md) |
 | 0003 | CI does the building | accepted | [0003-ci-first.md](0003-ci-first.md) |
 | 0004 | Building AOSP code with CMake, overlays and patches | accepted | [0004-build-system.md](0004-build-system.md) |
@@ -50,7 +53,7 @@ Numbers 0063, 0069, 0071 and 0072 have no file.
 | 0011 | libcore's native libraries, linked in | accepted | [0011-libcore-natives.md](0011-libcore-natives.md) |
 | 0012 | The framework, headless | accepted | [0012-headless-framework.md](0012-headless-framework.md) |
 | 0013 | The framework's natives, linked in | accepted | [0013-framework-natives.md](0013-framework-natives.md) |
-| 0014 | %fs for bionic's TLS in loaded Android libraries | accepted | [0014-native-libs-fs-base.md](0014-native-libs-fs-base.md) |
+| 0014 | %fs for bionic's TLS in loaded Android libraries | accepted (WRFSBASE part superseded within the file) | [0014-native-libs-fs-base.md](0014-native-libs-fs-base.md) |
 | 0015 | Binder across processes: /dev/binder over a broker process | accepted | [0015-services-binder-ipc.md](0015-services-binder-ipc.md) |
 | 0016 | libutils, libcutils and libandroidfw in full, tested by AOSP's tests | accepted | [0016-libs-core-libraries-in-full.md](0016-libs-core-libraries-in-full.md) |
 | 0017 | JNI for an app's ELF libraries: dlopen hook and System V proxies | accepted | [0017-native-libs-jni-bridge.md](0017-native-libs-jni-bridge.md) |
@@ -119,7 +122,7 @@ Numbers 0063, 0069, 0071 and 0072 have no file.
 | 0084 | Raw system calls and code that is not on disk | proposed | [0084-native-libs-self-unpacking-code.md](0084-native-libs-self-unpacking-code.md) |
 | 0085 | Bluetooth over the host radio (bluetooth track) | accepted | [0085-bluetooth-host-radio.md](0085-bluetooth-host-radio.md) |
 | 0086 | A stand-in libart.so for packers that hook ART by symbol | proposed | [0086-packer-art-hooks.md](0086-packer-art-hooks.md) |
-| 0087 | Android Settings screens, and stand-in answers that were wrong | accepted | [0087-settings-screens-and-default-answers.md](0087-settings-screens-and-default-answers.md) |
+| 0087 | Android Settings screens, and stand-in answers that were wrong | accepted (SIM state part superseded by 0094) | [0087-settings-screens-and-default-answers.md](0087-settings-screens-and-default-answers.md) |
 | 0088 † | One desktop window per app; its tasks take turns in it | accepted | [0088-one-window-per-app.md](0088-one-window-per-app.md) |
 | 0088 † | AF_UNIX credentials and descriptor passing | accepted | [0088-unix-socket-credentials-and-descriptors.md](0088-unix-socket-credentials-and-descriptors.md) |
 | 0089 | AHardwareBuffer, ASurfaceControl and EGL native buffers on Windows | accepted for implementation | [0089-hardware-buffers-and-surface-control.md](0089-hardware-buffers-and-surface-control.md) |
@@ -132,6 +135,9 @@ Numbers 0063, 0069, 0071 and 0072 have no file.
 | 0093 † | Passkeys through Windows' WebAuthn API | proposed | [0093-passkeys-windows-webauthn.md](0093-passkeys-windows-webauthn.md) |
 | 0093 † | Wi-Fi connections through user-approved Windows profiles | proposed | [0093-wifi-connections-through-windows-profiles.md](0093-wifi-connections-through-windows-profiles.md) |
 | 0094 | SIM state without a cellular modem follows AOSP (UNKNOWN) | accepted | [0094-sim-state-without-a-modem.md](0094-sim-state-without-a-modem.md) |
-| 0095 | 360 Jiagu shells without x86 libraries: no change | decided not to change gesher | [0095-jiagu-shell-abi-selection.md](0095-jiagu-shell-abi-selection.md) |
+| 0095 | 360 Jiagu shells without x86 libraries: per-app arm64-v8a ABI presentation | decided by the maintainer | [0095-jiagu-shell-abi-selection.md](0095-jiagu-shell-abi-selection.md) |
 | 0096 | Gesher's ELF loader as /system/bin/linker64 | decided by the maintainer | [0096-elf-loader-as-system-linker64.md](0096-elf-loader-as-system-linker64.md) |
 | 0097 | POSIX FIFOs as WSL FIFO files with a shared ring per FIFO | proposed | [0097-posix-fifos.md](0097-posix-fifos.md) |
+| 0098 † | App Widgets, with Gesher Widgets as the desktop's widget host | accepted | [0098-app-widgets-gesher-widgets-host.md](0098-app-widgets-gesher-widgets-host.md) |
+| 0098 † | The ART symbol layer: libart.so for ART-hooking frameworks | accepted | [0098-art-symbol-layer.md](0098-art-symbol-layer.md) |
+| 0098 † | Battery optimization exemptions, decided in the Control Center | proposed | [0098-battery-optimization-exemption.md](0098-battery-optimization-exemption.md) |

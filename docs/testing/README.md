@@ -55,9 +55,11 @@ assertions then run against the old code.
 - Typical use: run with `--source-ref upstream/main` before the change and
   record the failing output, then run without it and record the pass. See the
   "before the change" output in [media-provider.md](../media-provider.md).
-- A few drivers take more than one ref, for example `--fixture-ref` for the
-  tests and `--controller-source-ref` for one class
-  ([`tools/test_activity_finish.py`](../../tools/test_activity_finish.py)).
+- A few drivers take a ref per part instead, for example
+  `--controller-source-ref` for one class and `--usage-source-ref` for another
+  set ([`tools/test_activity_finish.py`](../../tools/test_activity_finish.py)),
+  or `--fixture-ref` for the fixture that matches a historical `--source-ref`
+  ([`tools/test_arm64_tls_lifecycle.py`](../../tools/test_arm64_tls_lifecycle.py)).
 - Related controls: `--negative-controls` runs built-in broken variants of the
   production source and expects them to fail
   ([`tools/test_memrchr_contracts.py`](../../tools/test_memrchr_contracts.py)).
@@ -72,10 +74,13 @@ assertions then run against the old code.
 
 ## 2. Built-framework contracts
 
-**What they are.** Java tests under `tests/dex-services/` (and sibling
-`tests/dex-*` directories) compiled by
+**What they are.** Java tests under `tests/dex-services/` compiled by
 [`tests/dex-services/build.sh`](../../tests/dex-services/build.sh) against the
-built `framework.jar` classes into `services-tests.dex`, with `d8`. The
+built `framework.jar` classes into `services-tests.dex`, with `d8`. The sibling
+`tests/dex-*` directories hold other dex test sets with their own builds (for
+example `tests/dex-graphics/build.sh`, or
+[`tests/build-test-apps.sh`](../../tests/build-test-apps.sh) for
+`tests/dex-libcore`, `tests/dex-framework` and `tests/dex-net`). The
 `framework` workflow builds the dex
 ([`framework.yml`](../../.github/workflows/framework.yml)), and Windows device
 tracks run it on ART, for example
@@ -123,15 +128,20 @@ never in production code.
 **What they are.** Small C++ programs, named `*_windows_test.cc`
 ([`tests/credentials/webauthn_windows_test.cc`](../../tests/credentials/webauthn_windows_test.cc),
 [`tests/clipboard/access_windows_test.cc`](../../tests/clipboard/access_windows_test.cc)),
-and other `*_test.cc` under `tests/native/`, built in CI by the
-`windows-host-contracts` job with the exact command
+and other `*_test.cc` programs (under `tests/native/`, `tests/speech/`,
+`tests/tts/` and other area directories), often compiled together with the
+production file from `compat/`. Most are built and run in CI by the
+`windows-host-contracts` job, for example with
 
 ```
 cl /nologo /std:c++17 /EHsc /W4 /WX tests/native/launch_failure_text_test.cc /Fe:launch-failure-text-test.exe
 ```
 
 ([`ci.yml`](../../.github/workflows/ci.yml), job `windows-host-contracts`, on
-`windows-2022` and `windows-2025`). They run with no UI.
+`windows-2022` and `windows-2025`); some are built by an area workflow instead,
+for example `access_windows_test.cc` by
+[`clipboard-access.yml`](../../.github/workflows/clipboard-access.yml). They run
+with no UI.
 
 **Proves.** The production native code builds under MSVC at `/W4 /WX` and gives
 the asserted results against real Windows APIs on the runner.
@@ -140,13 +150,13 @@ the asserted results against real Windows APIs on the runner.
 does not have (a fingerprint reader, a face camera, printers).
 
 **How to add one.** Write the test, add a step with the `cl` command to
-`windows-host-contracts`, and keep the code valid under `/std:c++17`: production
+`windows-host-contracts` (or to the area's workflow), and keep the code valid under `/std:c++17`: production
 natives are C++20 (see [CMakeLists.txt](../../CMakeLists.txt)), but anything a
 `cl` step builds must also compile at `/std:c++17 /W4 /WX`.
 
 ## 5. Device tracks
 
-**What they are.** PowerShell scripts in `tests/windows/tracks/`, named
+**What they are.** PowerShell scripts in `tests/windows/tracks/`, mostly named
 `NN-<name>.ps1`, run by [`tests/windows/run-tests.ps1`](../../tests/windows/run-tests.ps1)
 against the CI build output. Each script holds checks of one line of work:
 `Check`, `RunDex`, `NoDrive`, `$Dir`, `$root` and `$bcp` come from the runner
@@ -157,8 +167,9 @@ server.
 **Shards.** [`tests/windows/test-shards.json`](../../tests/windows/test-shards.json)
 assigns every track to exactly one shard and lists helper functions a shard
 needs from a track that another shard owns. The `test-shards` job in `ci.yml`
-runs each shard on `windows-2022` and `windows-2025`; the `test (...)` jobs
-only require that all shards passed.
+runs each shard the change selects (all seven on a full run) on
+`windows-2022` and `windows-2025`; the `test (...)` jobs only require that all
+shards passed.
 
 ```powershell
 pwsh -NoProfile -File tests/windows/run-tests.ps1 dist -Shard native
@@ -181,11 +192,13 @@ manual probe on a real machine and say so.
 
 ## 6. Fixture apps
 
-**What they are.** Small Android apps in `tests/apps/` (about fifty) written to
+**What they are.** Small Android apps in `tests/apps/` (about sixty) written to
 exercise one contract through the real framework: `lifecycle`, `components`,
 `peer`, `nativeapp`, `media*`, and so on. They are built to APKs by their
-`build.sh`; `tests/build-test-apps.sh` builds the simplest (`hello.dex`,
-`hello.apk`). Tracks install and drive them on the Gesher device.
+`build.sh`. (The plain dex test programs are separate:
+`tests/build-test-apps.sh` builds `hello.dex` and `hello.apk` from `tests/dex/`,
+and several `tests/dex-*` sets.) Tracks install and drive the apps on the
+Gesher device.
 
 **Proves.** An app-visible contract, end to end through the device, for what the
 fixture author knew to call.
@@ -223,7 +236,7 @@ A test runs only if something invokes it. The places are:
 |---|---|
 | [`ci.yml`](../../.github/workflows/ci.yml) | most `tools/test_*.py` host contracts, `windows-host-contracts`, `test-shards`, `e2e` |
 | other files in [`.github/workflows/`](../../.github/workflows) | area workflows, for example `framework.yml` (framework build and its contracts) |
-| [`tools/ci/preflight_plan.py`](../../tools/ci/preflight_plan.py) | classifies each `artifact-preflight` step and each `tools/test_*.py` script into a group (`metadata`, `native`, `media`, `java`, `platform`) so that a change selects the checks it affects |
+| [`tools/ci/preflight_plan.py`](../../tools/ci/preflight_plan.py) | classifies each `artifact-preflight` step into a group (`metadata`, `native`, `media`, `java`, `platform`), and maps the `tools/test_*.py` scripts it lists in `SCRIPT_GROUPS` to their groups, so that a change selects the checks it affects; a change to a script not listed there runs the full set |
 | [`tests/windows/test-shards.json`](../../tests/windows/test-shards.json) | which shard owns a device track |
 
 `preflight_plan.py` enforces its own inventory: its `validate_steps` rejects a
