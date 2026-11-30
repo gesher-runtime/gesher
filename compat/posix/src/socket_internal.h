@@ -440,8 +440,8 @@ bool LookupSocket(int fd, SocketFd* state);
 // Another fd than `except` on the same socket description, or -1: an epoll
 // registration outlives the closed number while the socket stays open.
 int FindSocketAlias(const void* description, int except);
-// Wakes blocked poll and epoll waits (fd.cc): a send that came up short
-// may end an epoll registration's reported writability.
-void WakePollers();
+// A send that came up short may end an edge-triggered epoll registration's
+// reported writability: wakes waits once such a registration exists (epoll.cc).
+void WakeEdgeWaiters();
 
 }  // namespace gesher

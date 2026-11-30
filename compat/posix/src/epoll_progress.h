@@ -20,6 +20,7 @@ struct EdgeProgress {
   // sockets). Otherwise (datagrams, records, listeners) any read is treated
   // as a possible new event while the file stays readable.
   bool exact = false;
+  uint64_t sampled_ms = 0;  // when sampled (GetTickCount64)
 };
 
 // Never takes an epoll lock; takes the descriptor guard and pipe admission.

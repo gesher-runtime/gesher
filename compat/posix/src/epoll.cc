@@ -214,6 +214,7 @@ struct EdgeLook {
   bool observed = false;
   uint32_t level = 0;  // the readiness bits seen
   EdgeProgress progress;
+  uint64_t reported_ms = 0;  // EdgeProgress::sampled_ms when last reported
 };
 
 // The EPOLLEXCLUSIVE registrations of one pipe, FIFO or socket, in several
@@ -262,6 +263,9 @@ struct Entry {
   EdgeLook edge_look = {};
   std::shared_ptr<ExclusiveGroup> exclusive = nullptr;
   uint32_t edge_mask = 0;
+  // This registration's part of its epoll's edge progress (EpollProgress),
+  // as last sampled while it was ready: nothing arrives while it is not.
+  uint64_t nested_progress = 0;
 };
 
 std::atomic<size_t> epoll_count{0};
@@ -419,6 +423,8 @@ void ConfigureEventFdEntry(Entry& entry, const std::shared_ptr<EventFd>& source,
 }
 
 std::atomic<uint64_t> next_edge_uid{1};
+// Set by the first generic edge registration: short writes wake pollers.
+std::atomic<bool> generic_edges_used{false};
 // EPOLLEXCLUSIVE groups by file description (a pipe's or a socket's).
 std::mutex exclusive_groups_mutex;
 std::map<std::weak_ptr<void>, std::weak_ptr<ExclusiveGroup>, std::owner_less<std::weak_ptr<void>>>
@@ -447,6 +453,7 @@ void ConfigureGenericEdge(Entry& entry, const EntryKey& key) {
   }
   if ((entry.events & EPOLLET) == 0 && !group) return;
   entry.generic_edge = true;
+  generic_edges_used.store(true, std::memory_order_relaxed);
   entry.edge_uid = next_edge_uid.fetch_add(1, std::memory_order_relaxed);
   entry.exclusive = std::move(group);
 }
@@ -627,9 +634,16 @@ uint32_t ToEpoll(short revents, const Entry& entry) {
 }
 
 // Readiness a generic edge registration reports again only with new input:
-// while any of it stays masked, the wait looks again every 10 ms. Output and
-// hangups need no such look (a short write wakes pollers; a hangup is final).
+// while any of it stays masked, the wait looks again every 10 ms. A hangup or
+// error is not final either (a socket's peer FIN stays writable; a FIFO
+// regains a writer or reader), and the wait leaves such a file out, so it is
+// looked at again too. Output alone needs no look: a short write wakes pollers.
 constexpr uint32_t kEdgeInput = EPOLLIN | EPOLLRDNORM | EPOLLRDBAND | EPOLLPRI;
+// A registration without exact counts (datagrams, records, listeners,
+// netlink) can see an arrival change neither count: a datagram behind an
+// unread one, a connection behind an unaccepted one. While it stays readable
+// it is reported again this often: a spurious event, never a lost one.
+constexpr uint64_t kInexactRepeatMs = 100;
 
 // Whether `level`, the full readiness of a generic edge registration now,
 // is a new event after `look`: a readiness bit that was not set, new input
@@ -643,7 +657,8 @@ bool EdgeIsNew(const EdgeLook& look, uint32_t level, const EdgeProgress& progres
   if (progress.kind != EdgeProgress::kSampled || seen.kind != EdgeProgress::kSampled) return false;
   if ((level & kEdgeInput) != 0 &&
       (progress.consumed + progress.queued > seen.consumed + seen.queued ||
-       (!progress.exact && progress.consumed != seen.consumed))) return true;
+       (!progress.exact && (progress.consumed != seen.consumed ||
+                            progress.sampled_ms >= look.reported_ms + kInexactRepeatMs)))) return true;
   return (level & (EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND)) != 0 && progress.output != seen.output;
 }
 
@@ -662,6 +677,7 @@ uint32_t GenericEdgeReady(Entry& entry, uint32_t level, const EdgeProgress& prog
   look.observed = true;
   look.level = level;
   look.progress = progress;
+  if (fresh) look.reported_ms = progress.sampled_ms;
   if (fresh && entry.exclusive) entry.exclusive->owner = entry.edge_uid;
   // A level registration that claimed an exclusive event keeps reporting it.
   const bool level_owner = entry.exclusive && !edge && entry.exclusive->owner == entry.edge_uid;
@@ -886,7 +902,8 @@ int SampleVirtualEntries(EpollPollScratch& scratch, bool prepare_wait) {
 // The edge progress of a nested epoll. Linux wakes a parent for every wakeup
 // of a file registered in the child, so the sum of the registrations' own
 // progress (and of the child's epoll_ctl changes) grows with each such event
-// and stays put while the child only remains ready.
+// and stays put while the child only remains ready. Only registrations ready
+// now are sampled; the others keep the part they had (Entry::nested_progress).
 EdgeProgress EpollProgress(const std::shared_ptr<Epoll>& ep) {
   EdgeProgress result;
   thread_local Epoll* active[5] = {};
@@ -898,11 +915,14 @@ EdgeProgress EpollProgress(const std::shared_ptr<Epoll>& ep) {
     ~Leave() { --depth; }
   } leave{depth};
   struct Item {
-    int fd;
+    EntryKey key;
+    uint64_t id;
     std::shared_ptr<Epoll> nested;
+    uint64_t part;
   };
   // Destroyed after the state lock: a nested owner reference is released there.
   std::vector<Item> items;
+  std::vector<pollfd> fds;
   uint64_t sum = 0;
   {
     std::lock_guard<std::mutex> lock(ep->mutex);
@@ -912,25 +932,48 @@ EdgeProgress EpollProgress(const std::shared_ptr<Epoll>& ep) {
       if (entry.watch_source) {
         std::lock_guard<std::mutex> source(entry.watch_source->mutex);
         sum += entry.watch_source->read_generation + entry.watch_source->write_generation;
-      } else if (key.IsVirtual()) {
-        auto owner = key.owner.lock();
-        if (owner && owner->object.epoll) {
-          items.push_back({-1, std::shared_ptr<Epoll>(owner, owner->object.epoll.get())});
-        }
-      } else {
-        items.push_back({entry.pipe_alias >= 0 ? entry.pipe_alias : key.fd, nullptr});
+        continue;
       }
+      std::shared_ptr<Epoll> nested;
+      if (key.IsVirtual()) {
+        auto owner = key.owner.lock();
+        if (!owner || !owner->object.epoll) continue;
+        nested = std::shared_ptr<Epoll>(owner, owner->object.epoll.get());
+      }
+      items.push_back({key, entry.id, std::move(nested), entry.nested_progress});
+      fds.push_back({items.back().nested ? -1 : entry.pipe_alias >= 0 ? entry.pipe_alias : key.fd,
+                     static_cast<short>(entry.events & kPollable), 0});
     }
   }
-  for (const auto& item : items) {
+  if (!fds.empty() && PollFds(fds.data(), fds.size(), 0, nullptr, nullptr) < 0) {
+    result.kind = EdgeProgress::kFailed;
+    return result;
+  }
+  for (size_t i = 0; i < items.size(); ++i) {
+    auto& item = items[i];
     EdgeProgress progress;
-    if (item.nested) progress = EpollProgress(item.nested);
-    else SampleEdgeProgress(item.fd, &progress);
+    if (item.nested) {
+      short ready = 0;
+      PollEpollOwned(item.nested, static_cast<short>(POLLIN | POLLRDNORM), &ready);
+      if (ready == 0) continue;
+      progress = EpollProgress(item.nested);
+    } else {
+      if (fds[i].revents == 0 || (fds[i].revents & POLLNVAL) != 0) continue;
+      SampleEdgeProgress(fds[i].fd, &progress);
+    }
     if (progress.kind == EdgeProgress::kFailed) {
       result.kind = EdgeProgress::kFailed;
       return result;
     }
-    sum += progress.consumed + progress.queued + progress.output;
+    item.part = progress.consumed + progress.queued + progress.output;
+  }
+  {
+    std::lock_guard<std::mutex> lock(ep->mutex);
+    for (const auto& item : items) {
+      auto found = ep->entries.find(item.key);
+      if (found != ep->entries.end() && found->second.id == item.id) found->second.nested_progress = item.part;
+      sum += item.part;
+    }
   }
   result.kind = EdgeProgress::kSampled;
   result.consumed = sum;
@@ -1007,9 +1050,13 @@ int LookAtEdges(const std::shared_ptr<Epoll>& ep, EpollPollScratch& scratch) {
     if (!scratch.keys[i].IsVirtual()) {
       scratch.fds[i].fd = (entry.edge_mask & (EPOLLHUP | EPOLLERR)) != 0 ? -1 : look[k].fd;
     }
-    if ((entry.edge_mask & kEdgeInput) != 0) result |= 2;
+    if ((entry.edge_mask & (kEdgeInput | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0) result |= 2;
   }
   return result;
+}
+
+void WakeEdgeWaiters() {
+  if (generic_edges_used.load(std::memory_order_relaxed)) WakePollers();
 }
 
 bool IsNonBlocking(EventFd& e) {

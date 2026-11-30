@@ -2021,7 +2021,7 @@ ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, co
     if (sent < 0 ? errno == EAGAIN : static_cast<size_t>(sent) < total) {
       description->edge_short_writes.fetch_add(1, std::memory_order_relaxed);
       const int saved = errno;
-      gesher::WakePollers();
+      gesher::WakeEdgeWaiters();
       errno = saved;
     }
   }

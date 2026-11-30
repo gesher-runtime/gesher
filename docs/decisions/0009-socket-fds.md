@@ -88,9 +88,13 @@ object, as Linux shares the open file, and `close`, `read` and `write`
   short writes count lost room, and a nested epoll sums its registrations'
   progress. Readiness already reported is left out of the wait; while input
   stays left out (a partial read) it is looked at every 10 ms, the cadence
-  pipes and sockets already have. Datagram, record and listening sockets
-  have no exact byte count: a read there may report a spurious event, never
-  a lost one. `EPOLLEXCLUSIVE` registrations of one pipe, FIFO or socket in
+  pipes and sockets already have, and so is one whose hangup or error was
+  reported (a socket's peer FIN leaves it writable; a FIFO regains a writer
+  or reader). Datagram, record, listening and netlink sockets have no exact
+  count: a read there counts as a possible new event, and while one stays
+  readable it is reported again every 100 ms, since a datagram behind an
+  unread one or a connection behind an unaccepted one may change neither
+  count (spurious events, not lost ones). `EPOLLEXCLUSIVE` registrations of one pipe, FIFO or socket in
   several epolls form a group; the first epoll that sees an event claims it.
 
 `probes/posix/epoll_probe.cc` tests them; CI runs it on Windows.
@@ -108,6 +112,9 @@ object, as Linux shares the open file, and `close`, `read` and `write`
   the path model, [0010](0010-paths.md).
 - `gethostbyname` and the other legacy resolver functions are declared but
   not implemented.
-- A listening socket's `EPOLLET` registration reports a connection that
-  arrives while another is still queued only after an `accept`; Windows
-  gives no queue length.
+- Edge progress counts what this process reads. When another process (or a
+  descriptor outside the epoll's process) also reads the same pipe, FIFO or
+  socket, an arrival hidden by its read is reported only with the next
+  arrival or readiness change.
+- A listening or datagram socket's `EPOLLET` registration that stays
+  readable is reported again every 100 ms (Windows gives no queue length).

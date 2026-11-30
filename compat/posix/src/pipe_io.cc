@@ -37,7 +37,7 @@ int QueryPipe(HANDLE file, void* value, ULONG size, FILE_INFORMATION_CLASS kind)
 class PipeAdmission {
  public:
   // How long a readiness or FIONREAD query waits for a concurrent query.
-  static constexpr DWORD kQueryMs = 1;
+  static constexpr DWORD kQueryMs = 10;
   ~PipeAdmission() { if (mutex_) ReleaseMutex(mutex_); }
   // `query_ms`: how long a readiness or FIONREAD query waits for another
   // query on the same pipe (several pollers or epolls), which holds the

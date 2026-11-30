@@ -2,7 +2,9 @@
  * (roadmap #56 N33): edge-triggered registrations (a partial read is no new
  * event, new data is), repeated waits, one file in several epolls,
  * EPOLLEXCLUSIVE wakeups, EPOLLONESHOT with EPOLL_CTL_MOD re-arming, nested
- * epolls, and registrations that outlive a closed descriptor number.
+ * epolls, registrations that outlive a closed descriptor number, hangups
+ * that end (a socket's peer FIN, a FIFO's new writer), listeners and
+ * datagrams queued behind unread ones.
  *
  * Shared, unchanged, by the Linux reference (event_loop_reference.c), Gesher's
  * Windows POSIX layer (probes/posix/epoll_probe.cc) and both Android guest
@@ -14,8 +16,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -387,6 +392,170 @@ static void readiness_close_reuse(void) {
   if (ep >= 0) close(ep);
 }
 
+/* Waits up to `timeout` ms for an event carrying any of `bits`, consuming
+ * the events before it; 1 when one came. */
+static int readiness_wait_for(int ep, uint32_t bits, int timeout) {
+  for (int waited = 0; waited <= timeout; waited += 10) {
+    uint32_t events = 0;
+    int n = readiness_wait(ep, 10, NULL, &events);
+    if (n > 0 && (events & bits) != 0) return 1;
+    if (n < 0) return 0;
+  }
+  return 0;
+}
+
+/* What another thread does while the test is blocked in one epoll_wait. */
+struct readiness_later {
+  int fd;
+  size_t drain;      /* drain this many bytes, or */
+  const char* path;  /* open this FIFO for writing and write two bytes */
+  int writer;
+  size_t done;
+};
+
+static void* readiness_later_run(void* raw) {
+  struct readiness_later* later = (struct readiness_later*)raw;
+  readiness_sleep_ms(150);  /* the waiter is blocked by now */
+  if (later->path != NULL) {
+    later->writer = open(later->path, O_WRONLY | O_NONBLOCK);
+    if (later->writer >= 0 && readiness_put(later->writer, 2)) later->done = 2;
+    return NULL;
+  }
+  for (int idle = 0; later->done < later->drain && idle < 400;) {
+    size_t got = readiness_drain(later->fd);
+    later->done += got;
+    if (got == 0) { ++idle; readiness_sleep_ms(5); }
+  }
+  return NULL;
+}
+
+/* A socket whose peer shut down its writing side stays writable: room after
+ * a full buffer is still a new EPOLLOUT event, delivered to a waiter blocked
+ * since before it (a reported hangup is not final). */
+static void readiness_socket_hangup_writer(void) {
+  const char* kind = "stream socket EPOLLOUT | EPOLLET after the peer's SHUT_WR";
+  int sv[2] = {-1, -1}, ep = epoll_create1(0);
+  readiness_check(kind, "setup", ep >= 0 && readiness_stream_pair(sv) &&
+                  readiness_ctl(ep, EPOLL_CTL_ADD, sv[0], EPOLLOUT | EPOLLET, 7) == 0 &&
+                  readiness_wait_for(ep, EPOLLOUT, 1000));
+  readiness_check(kind, "the peer shuts down writing", shutdown(sv[1], SHUT_WR) == 0);
+  readiness_sleep_ms(50);
+  static char chunk[65536];
+  memset(chunk, 'h', sizeof(chunk));
+  size_t written = 0;
+  ssize_t n;
+  errno = 0;
+  while (written < ((size_t)256 << 20) && (n = write(sv[0], chunk, sizeof(chunk))) > 0) written += (size_t)n;
+  readiness_check(kind, "writes fill the socket to EAGAIN", errno == EAGAIN);
+  while (readiness_wait(ep, 0, NULL, NULL) > 0) {}  /* a hangup event Winsock may report */
+  struct readiness_later later = {sv[1], written, NULL, -1, 0};
+  pthread_t drainer;
+  const int started = pthread_create(&drainer, NULL, readiness_later_run, &later) == 0;
+  uint32_t events = 0;
+  int woken = 0;
+  /* One blocking wait while the peer drains; events without EPOLLOUT (a
+   * hangup) may come first. */
+  for (int round = 0; started && round < 3; ++round) {
+    woken = readiness_wait(ep, 3000, NULL, &events);
+    if (woken <= 0 || (events & EPOLLOUT) != 0) break;
+  }
+  if (started) pthread_join(drainer, NULL);
+  readiness_check(kind, "the peer drains it", started && later.done == written);
+  readiness_check(kind, "room after a full buffer wakes the blocked waiter", woken == 1 && (events & EPOLLOUT) != 0);
+  if (ep >= 0) close(ep);
+  if (sv[0] >= 0) close(sv[0]);
+  if (sv[1] >= 0) close(sv[1]);
+}
+
+/* A FIFO reader's hangup ends when a new writer opens: its data is a new
+ * event. */
+static void readiness_fifo_writers(void) {
+  const char* kind = "FIFO reader EPOLLIN | EPOLLET";
+  char path[64];
+  snprintf(path, sizeof(path), "epoll_readiness_fifo_%d", (int)getpid());
+  unlink(path);
+  if (mkfifo(path, 0600) != 0) {
+    printf("epoll readiness, %s: skipped, no FIFO in the current directory (errno %d)\n", kind, errno);
+    return;
+  }
+  int reader = open(path, O_RDONLY | O_NONBLOCK), ep = epoll_create1(0);
+  int writer = reader >= 0 ? open(path, O_WRONLY | O_NONBLOCK) : -1;
+  uint32_t events = 0;
+  readiness_check(kind, "setup", reader >= 0 && writer >= 0 && ep >= 0 &&
+                  readiness_ctl(ep, EPOLL_CTL_ADD, reader, EPOLLIN | EPOLLET, 8) == 0 &&
+                  readiness_wait(ep, 0, NULL, NULL) == 0);
+  readiness_check(kind, "the first writer's data is one event",
+                  readiness_put(writer, 1) && readiness_wait(ep, 1000, NULL, &events) == 1 &&
+                      (events & EPOLLIN) != 0 && readiness_drain(reader) == 1);
+  readiness_check(kind, "the writer's close is a hangup event",
+                  close(writer) == 0 && readiness_wait_for(ep, EPOLLHUP, 1000));
+  struct readiness_later later = {-1, 0, path, -1, 0};
+  pthread_t opener;
+  const int started = pthread_create(&opener, NULL, readiness_later_run, &later) == 0;
+  /* One blocking wait while another thread opens a writer and writes. */
+  const int n = started ? readiness_wait(ep, 3000, NULL, &events) : -1;
+  if (started) pthread_join(opener, NULL);
+  readiness_check(kind, "a new writer's data wakes the blocked waiter",
+                  later.done == 2 && n == 1 && (events & EPOLLIN) != 0);
+  readiness_check(kind, "drained", readiness_drain(reader) == 2);
+  if (later.writer >= 0) close(later.writer);
+  if (reader >= 0) close(reader);
+  if (ep >= 0) close(ep);
+  unlink(path);
+}
+
+/* A listener: a queued connection is one event; one more connection is a new
+ * event even while the first is still queued. */
+static void readiness_listener(void) {
+  const char* kind = "TCP listener EPOLLIN | EPOLLET";
+  int listener = socket(AF_INET, SOCK_STREAM, 0), ep = epoll_create1(0);
+  int clients[2] = {-1, -1};
+  struct sockaddr_in address;
+  memset(&address, 0, sizeof(address));
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t size = sizeof(address);
+  int setup = listener >= 0 && ep >= 0 && readiness_nonblocking(listener) &&
+              bind(listener, (const struct sockaddr*)&address, sizeof(address)) == 0 &&
+              listen(listener, 8) == 0 &&
+              getsockname(listener, (struct sockaddr*)&address, &size) == 0 &&
+              readiness_ctl(ep, EPOLL_CTL_ADD, listener, EPOLLIN | EPOLLET, 9) == 0 &&
+              readiness_wait(ep, 0, NULL, NULL) == 0;
+  readiness_check(kind, "setup", setup);
+  for (int i = 0; setup && i < 2; ++i) {
+    clients[i] = socket(AF_INET, SOCK_STREAM, 0);
+    readiness_check(kind, i == 0 ? "a connection is an event" : "a second connection, the first unaccepted, is an event",
+                    clients[i] >= 0 && connect(clients[i], (const struct sockaddr*)&address, sizeof(address)) == 0 &&
+                        readiness_wait_for(ep, EPOLLIN, 2000));
+  }
+  int accepted = 0, fd;
+  while ((fd = accept(listener, NULL, NULL)) >= 0) { ++accepted; close(fd); }
+  readiness_check(kind, "both are accepted, then EAGAIN", setup && accepted == 2 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  readiness_check(kind, "an empty listener reports nothing", readiness_wait(ep, 30, NULL, NULL) == 0);
+  for (int i = 0; i < 2; ++i) if (clients[i] >= 0) close(clients[i]);
+  if (listener >= 0) close(listener);
+  if (ep >= 0) close(ep);
+}
+
+/* A datagram behind an unread one is a new event. */
+static void readiness_datagram_behind(void) {
+  const char* kind = "datagram socket EPOLLIN | EPOLLET";
+  int sv[2] = {-1, -1}, ep = epoll_create1(0);
+  int setup = ep >= 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0 && readiness_nonblocking(sv[0]) &&
+              readiness_nonblocking(sv[1]) && readiness_ctl(ep, EPOLL_CTL_ADD, sv[1], EPOLLIN | EPOLLET, 10) == 0;
+  readiness_check(kind, "setup", setup);
+  readiness_check(kind, "a datagram is an event", setup && readiness_put(sv[0], 3) && readiness_wait_for(ep, EPOLLIN, 1000));
+  readiness_check(kind, "one behind it, the first unread, is an event",
+                  setup && readiness_put(sv[0], 3) && readiness_wait_for(ep, EPOLLIN, 1000));
+  char bytes[16];
+  int read_count = 0;
+  while (read(sv[1], bytes, sizeof(bytes)) == 3) ++read_count;
+  readiness_check(kind, "both are read", read_count == 2);
+  if (ep >= 0) close(ep);
+  if (sv[0] >= 0) close(sv[0]);
+  if (sv[1] >= 0) close(sv[1]);
+}
+
 static void test_epoll_readiness_contracts(void) {
   int p[2] = {-1, -1}, sv[2] = {-1, -1};
   if (readiness_pipe(p)) readiness_partial_drain("pipe EPOLLET", p[0], p[1]);
@@ -413,5 +582,9 @@ static void test_epoll_readiness_contracts(void) {
   readiness_oneshot();
   readiness_nested();
   readiness_close_reuse();
+  readiness_socket_hangup_writer();
+  readiness_fifo_writers();
+  readiness_listener();
+  readiness_datagram_behind();
   printf("epoll readiness contracts: complete\n");
 }

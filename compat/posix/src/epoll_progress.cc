@@ -37,6 +37,7 @@ void SampleCounters(const std::atomic<uint64_t>& consumed, const std::atomic<uin
     if (!queued(&bytes)) break;
     if (consumed.load(std::memory_order_acquire) != before) continue;
     progress->kind = EdgeProgress::kSampled;
+    progress->sampled_ms = GetTickCount64();
     progress->consumed = before;
     progress->queued = bytes;
     progress->output = output.load(std::memory_order_acquire);
@@ -53,20 +54,22 @@ void SampleEdgeProgress(int fd, EdgeProgress* progress) {
   SocketFd socket;
   if (LookupSocket(fd, &socket)) {
     ws::SocketDescription& description = *socket.description;
-    // In-process netlink answers have no counters: rising readiness only.
-    if (description.netlink) return;
+    // In-process netlink answers count reads only (no queue length).
     int listening = 0, type = -1;
-    if (ws::GetOption(socket.socket, ws::Option::kAcceptConn, &listening) < 0) listening = 0;
-    if (ws::GetOption(socket.socket, ws::Option::kType, &type) < 0) type = -1;
+    if (!description.netlink) {
+      if (ws::GetOption(socket.socket, ws::Option::kAcceptConn, &listening) < 0) listening = 0;
+      if (ws::GetOption(socket.socket, ws::Option::kType, &type) < 0) type = -1;
+    }
     // A listener counts accepted connections; the queue length is unknown.
     // Datagram and record pairs frame their payload, so FIONREAD counts more
     // than a read returns: those report a read as a possible new event.
-    progress->exact = listening == 0 && type == static_cast<int>(ws::Type::kStream) &&
+    progress->exact = !description.netlink && listening == 0 &&
+                      type == static_cast<int>(ws::Type::kStream) &&
                       !description.unix_datagram_pair.load() &&
                       !description.unix_seqpacket_pair.load();
     SampleCounters(description.edge_consumed, description.edge_short_writes,
                    [&](uint64_t* bytes) {
-                     if (listening != 0) return true;
+                     if (listening != 0 || description.netlink) return true;
                      int available = 0;
                      if (ws::Available(socket.socket, &available) != 0) return false;
                      *bytes = available > 0 ? static_cast<uint64_t>(available) : 0;

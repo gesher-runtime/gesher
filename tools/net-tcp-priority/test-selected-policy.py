@@ -23,10 +23,10 @@ ROOT=Path(__file__).resolve().parents[2]
 # - #56 N33 gives pipe, FIFO and socket descriptions the read/short-write
 #   counters edge-triggered and exclusive epoll registrations compare, keeps a
 #   socket's registration on another number of its description, and lets a
-#   pipe readiness query wait 1 ms for a concurrent query. It is the newest,
+#   pipe readiness query wait 10 ms for a concurrent query. It is the newest,
 #   so it is listed and reversed first.
 SOURCE_TRANSITIONS=(
- ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','608ef2d3c0aacf885213c80aa8449604681a52c44c73a93fde72db4c0a5fb51f'),
+ ('tools/net-tcp-priority/qualified/n33-epoll-readiness-source','42b4c9c511d6aa8eb4345d0128eb1c52bf6a2713e47b92859dd06b33a7511def'),
  ('tools/net-tcp-priority/qualified/native-p0-source','1d4202cfc027554d574d3927bcf25d115e14cd9f526c41da698856a81b9bd560'),
  ('tools/net-tcp-priority/qualified/arm64-vdso-auxv-source','de59d446a283074906121fd022858c7b690e2a0f04c69faadeb3915be58b051a'),
  ('tools/net-tcp-priority/qualified/seqpacket-source','adbd1d27a67dc69dff7c4888d31ae65cc1a251b6438110860e166ea526eb8d9f'),

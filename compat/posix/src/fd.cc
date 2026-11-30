@@ -466,12 +466,12 @@ int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* byte
   int result = GetFileType(snapshot->handle) == FILE_TYPE_PIPE
       ? TransferPipe(snapshot, const_cast<void*>(bytes), count, true)
       : TransferFileHandle(snapshot->handle, const_cast<void*>(bytes), count, true, append);
-  // A write that found the pipe full also wakes them: an edge-triggered
-  // epoll registration then waits for the room that follows (epoll.cc).
-  if ((result > 0 || (result < 0 && errno == EAGAIN)) && HasPollWaiters() &&
-      GetFileType(snapshot->handle) == FILE_TYPE_PIPE) {
+  if (result > 0 && HasPollWaiters() && GetFileType(snapshot->handle) == FILE_TYPE_PIPE) WakePollers();
+  // A write that found the pipe full: an edge-triggered epoll registration
+  // then waits for the room that follows (epoll.cc).
+  if (result < 0 && errno == EAGAIN && HasPollWaiters()) {
     const int saved = errno;
-    WakePollers();
+    WakeEdgeWaiters();
     errno = saved;
   }
   return result;

@@ -11,7 +11,7 @@ index 737d591cc3e5d0b301d894d4a69099d06d27cc6c..7080397b9ada449ddecc94279a412840
    ${CMAKE_CURRENT_LIST_DIR}/src/errno.cc
    ${CMAKE_CURRENT_LIST_DIR}/src/fault_signals.cc
 diff --git a/compat/posix/src/fd.cc b/compat/posix/src/fd.cc
-index 3cd71054fad2c7553371107793ade6eb44545033..d2a90f5875bed7f4ea1bdfac3aae5ec7120aab4f 100644
+index 3cd71054fad2c7553371107793ade6eb44545033..46770ce1ae3675e50d72fdc39406454adb982a18 100644
 --- a/compat/posix/src/fd.cc
 +++ b/compat/posix/src/fd.cc
 @@ -196,6 +196,17 @@ bool LookupSocket(int fd, SocketFd* state) {
@@ -32,17 +32,15 @@ index 3cd71054fad2c7553371107793ade6eb44545033..d2a90f5875bed7f4ea1bdfac3aae5ec7
  
  void RegisterDevice(int fd, Device device) {
    // The OFD was allocated by FdFromHandle before this descriptor is published.
-@@ -455,7 +466,14 @@ int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* byte
-   int result = GetFileType(snapshot->handle) == FILE_TYPE_PIPE
+@@ -456,6 +467,13 @@ int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* byte
        ? TransferPipe(snapshot, const_cast<void*>(bytes), count, true)
        : TransferFileHandle(snapshot->handle, const_cast<void*>(bytes), count, true, append);
--  if (result > 0 && HasPollWaiters() && GetFileType(snapshot->handle) == FILE_TYPE_PIPE) WakePollers();
-+  // A write that found the pipe full also wakes them: an edge-triggered
-+  // epoll registration then waits for the room that follows (epoll.cc).
-+  if ((result > 0 || (result < 0 && errno == EAGAIN)) && HasPollWaiters() &&
-+      GetFileType(snapshot->handle) == FILE_TYPE_PIPE) {
+   if (result > 0 && HasPollWaiters() && GetFileType(snapshot->handle) == FILE_TYPE_PIPE) WakePollers();
++  // A write that found the pipe full: an edge-triggered epoll registration
++  // then waits for the room that follows (epoll.cc).
++  if (result < 0 && errno == EAGAIN && HasPollWaiters()) {
 +    const int saved = errno;
-+    WakePollers();
++    WakeEdgeWaiters();
 +    errno = saved;
 +  }
    return result;
@@ -66,7 +64,7 @@ index d25b0c15c47f749a9ed112db650d32ce61d2f30a..a06b6896e65a8d830264eb8d4d0c5fb8
    std::shared_ptr<RevocableFileGroup> revocation;
    // A FIFO description's process-local view of its ring (fifo.cc), created
 diff --git a/compat/posix/src/pipe_io.cc b/compat/posix/src/pipe_io.cc
-index 5d13cbeec054aa567e73994a11c6ae3dd400c64c..b367335af8737b8b0b6a089f7bea33f31b71acfd 100644
+index 5d13cbeec054aa567e73994a11c6ae3dd400c64c..516eba16328b0eb72c69efdf3f53b230d9a70922 100644
 --- a/compat/posix/src/pipe_io.cc
 +++ b/compat/posix/src/pipe_io.cc
 @@ -36,9 +36,15 @@ int QueryPipe(HANDLE file, void* value, ULONG size, FILE_INFORMATION_CLASS kind)
@@ -74,7 +72,7 @@ index 5d13cbeec054aa567e73994a11c6ae3dd400c64c..b367335af8737b8b0b6a089f7bea33f3
  class PipeAdmission {
   public:
 +  // How long a readiness or FIONREAD query waits for a concurrent query.
-+  static constexpr DWORD kQueryMs = 1;
++  static constexpr DWORD kQueryMs = 10;
    ~PipeAdmission() { if (mutex_) ReleaseMutex(mutex_); }
 +  // `query_ms`: how long a readiness or FIONREAD query waits for another
 +  // query on the same pipe (several pollers or epolls), which holds the
@@ -141,7 +139,7 @@ index 6de76f5d001d38df28da7efb9d0d891f0fecb3fa..59b4c2b886f6e7f21dfbab19ddc7061b
    return RegisterNew(s, (flags & SOCK_NONBLOCK) != 0);
  }
 diff --git a/compat/posix/src/socket_internal.h b/compat/posix/src/socket_internal.h
-index dd4eee39274bed6c1020ea96235e81273104653b..21601652b158f908ac8d3c97e5c3c2217c705c50 100644
+index dd4eee39274bed6c1020ea96235e81273104653b..f61731ea803531cf7731a203cb27ac9286fddf88 100644
 --- a/compat/posix/src/socket_internal.h
 +++ b/compat/posix/src/socket_internal.h
 @@ -88,6 +88,10 @@ struct SocketDescription {
@@ -162,13 +160,13 @@ index dd4eee39274bed6c1020ea96235e81273104653b..21601652b158f908ac8d3c97e5c3c221
 +// Another fd than `except` on the same socket description, or -1: an epoll
 +// registration outlives the closed number while the socket stays open.
 +int FindSocketAlias(const void* description, int except);
-+// Wakes blocked poll and epoll waits (fd.cc): a send that came up short
-+// may end an epoll registration's reported writability.
-+void WakePollers();
++// A send that came up short may end an edge-triggered epoll registration's
++// reported writability: wakes waits once such a registration exists (epoll.cc).
++void WakeEdgeWaiters();
  
  }  // namespace gesher
 diff --git a/compat/posix/src/winsock.cc b/compat/posix/src/winsock.cc
-index 6ad8ae4caf579a63ad7ae190aff087ad5eb2a544..80fa4923a3aed65e91c930ad36d093590d5363b6 100644
+index 6ad8ae4caf579a63ad7ae190aff087ad5eb2a544..4155f9c8f9c03b0486d3f225870ec6dae094cb75 100644
 --- a/compat/posix/src/winsock.cc
 +++ b/compat/posix/src/winsock.cc
 @@ -1954,9 +1954,9 @@ bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint
@@ -214,7 +212,7 @@ index 6ad8ae4caf579a63ad7ae190aff087ad5eb2a544..80fa4923a3aed65e91c930ad36d09359
 +    if (sent < 0 ? errno == EAGAIN : static_cast<size_t>(sent) < total) {
 +      description->edge_short_writes.fetch_add(1, std::memory_order_relaxed);
 +      const int saved = errno;
-+      gesher::WakePollers();
++      gesher::WakeEdgeWaiters();
 +      errno = saved;
 +    }
 +  }
