@@ -34,7 +34,7 @@ if ($LASTEXITCODE -ne 0) { throw 'setup failed' }
 & $launcher --elf $elf shared-futex waker $guestPath
 ```
 
-Keep both process exit codes and transcripts, the ELF digest, the Android fingerprint and ABI, and the Windows runtime build and revision. A successful row requires both participants to report `PASS` and exit zero. Exit 1 is a failed contract; exit 2 is a setup or rendezvous error. Delete the fresh Windows file after both processes have exited. The test does not exercise priority inheritance, robust-list owner death, or the pthread process-shared API.
+Keep both process exit codes and transcripts, the ELF digest, the Android fingerprint and ABI, and the Windows runtime build and revision. A successful row requires both participants to report `PASS` and exit zero. Exit 1 is a failed contract; exit 2 is a setup or rendezvous error. Delete the fresh Windows file after both processes have exited. This ELF does not exercise priority inheritance, robust-list owner death, or the pthread process-shared API; the process contract below does.
 
 ## Recorded executions
 
@@ -86,3 +86,59 @@ status 0 in all four runs. Its x64 SHA-256 was
 `04f8451cbfeb30b8a587abc6c529f9c4120bf08276c56a86266d97fd7eab071d`
 and its ARM64 SHA-256 was
 `f3741eaaf356d8051bdb79dc4c7ba0e96cd3eeb84721fd64a8b8c41b888380d9`.
+
+## Process contract: requeue, priority inheritance and robust lists
+
+`tests/native/futex_process_contract_test.inc` runs the Linux futex system
+call in separate processes that map one file `MAP_SHARED`. The same source
+runs on the Linux kernel (`tests/native/futex_process_linux_reference.cc`,
+built and run by `python3 tools/test_futex_contracts.py --linux-reference`)
+and on Gesher's production `gesher_posix` code (`futex_process_test.exe`,
+run by `tests/windows/tracks/98-system-contracts.ps1`). It checks:
+
+- `FUTEX_REQUEUE`/`FUTEX_CMP_REQUEUE` of waiters in other processes to
+  another file-backed word: they stay asleep, a wake there selects them, a
+  value mismatch is `EAGAIN`, and a requeued waiter that times out leaves no
+  slot behind.
+- Timed waits on a shared word with an absolute `CLOCK_MONOTONIC` deadline,
+  an absolute `CLOCK_REALTIME` deadline (`FUTEX_CLOCK_REALTIME`) and a
+  relative one.
+- A directed signal interrupting a shared wait (`EINTR`). On Windows the
+  interrupt is the request the bionic shim makes for a signal
+  (`gesher/futex_interrupt.h`).
+- `FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`, `FUTEX_TRYLOCK_PI` and
+  `FUTEX_UNLOCK_PI` between processes: the word holds the owner's TID, the
+  owner's relock and trylock are `EDEADLK`, another thread's trylock is
+  `EAGAIN` and its unlock `EPERM`, an unlock hands the word to the waiter in
+  the other process as its TID with `FUTEX_WAITERS`, deadlines on both
+  clocks end in `ETIMEDOUT`, and `FUTEX_LOCK_PI | FUTEX_CLOCK_REALTIME` is
+  `ENOSYS`.
+- A PI owner killed while a thread waits: the waiter gets the lock (the
+  kernel's `exit_pi_state_list`). An owner that exited holding the word with
+  no waiter: `ESRCH`.
+- Robust lists (`set_robust_list`/`get_robust_list`): an owner that exits
+  or is killed (`SIGKILL`) holding a robust lock and a robust PI lock, with
+  an operation pending on a third word. The robust waiter is woken and finds
+  `FUTEX_WAITERS | FUTEX_OWNER_DIED` with no owner, so the next locker
+  learns that the owner died (`EOWNERDEAD` in a robust mutex); the PI waiter
+  gets the lock with `FUTEX_OWNER_DIED`; the pending operation's waiter is
+  woken.
+
+The Windows component fixture above also checks bionic's
+`PTHREAD_PRIO_INHERIT` process-shared mutex between two processes
+(`pthread_mutexattr_setprotocol`, hand-off through `FUTEX_LOCK_PI2` and
+`FUTEX_UNLOCK_PI`, error-check relock, destroying a held mutex).
+
+Windows gives threads no priority inheritance: a PI lock is handed on as on
+Linux, but its owner's priority is not raised. Gesher walks a robust list on
+every exit path it controls: thread exit, `exit`, `_exit`, `quick_exit`, the
+last thread's exit, `exec`, a signal's default action, and `kill(2)` with
+`SIGKILL` (the killed process walks its own lists first, in a thread the
+killer starts and waits for, up to two seconds). A process that something
+else terminates (Task Manager, `TerminateProcess` outside Gesher) walks
+nothing; a PI lock it held still passes to a waiter. A thread group leader
+that exits while its process lives counts as alive for a PI waiter. Bionic
+has no robust mutex API (`pthread_mutexattr_setrobust`), so robust lists
+serve code that registers its own, as glibc does. `FUTEX_WAIT_REQUEUE_PI`
+and `FUTEX_CMP_REQUEUE_PI` remain `ENOSYS`, as is a requeue between a
+file-backed word and a private one.
