@@ -430,6 +430,7 @@ jobs:
           tests/windows/shell/UpdateTransportChecks.ps1
           tests/windows/shell/ControlPanelUpdateChecks.ps1
           tests/windows/shell/RuntimeFileChecks.ps1
+          tests/windows/shell/BootClasspathInstallerReadOnlyChecks.ps1
           tests/windows/shell/InstallErrorChecks.ps1
           tests/windows/shell/NativeStderrChecks.ps1
       - name: Control panel startup helpers on PowerShell 7
@@ -1655,6 +1656,7 @@ jobs:
           tests/windows/shell/UpdateTransportChecks.ps1
           tests/windows/shell/ControlPanelUpdateChecks.ps1
           tests/windows/shell/RuntimeFileChecks.ps1
+          tests/windows/shell/BootClasspathInstallerReadOnlyChecks.ps1
           tests/windows/shell/InstallErrorChecks.ps1
           tests/windows/shell/NativeStderrChecks.ps1
 
