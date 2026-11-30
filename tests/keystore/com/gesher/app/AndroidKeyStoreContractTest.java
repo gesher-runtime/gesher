@@ -496,10 +496,13 @@ public final class AndroidKeyStoreContractTest {
         generator.generateKey();
         AndroidKeyStore.Store.attachForTesting(file);
         KeyStore store = keyStore();
+        // KeyStore.load does not read the store; the first access merges the early keys.
+        check(store.containsAlias("legacy-dsa") && store.containsAlias("kept-aes"),
+                "Early keys merge into the store once the Application exists, keeping its other keys");
         File[] kept = siblings(file, ".gesher-keystore.preserved-");
-        check(store.containsAlias("legacy-dsa") && store.containsAlias("kept-aes") && kept.length == 1
-                        && contains(Files.readAllBytes(kept[0].toPath()), dsa),
-                "An early key under a hidden entry's alias kept the hidden key's bytes in a side store");
+        check(kept.length == 1 && contains(Files.readAllBytes(kept[0].toPath()), dsa),
+                "An early key under a hidden entry's alias kept the hidden key's bytes in a side store: "
+                        + Arrays.toString(file.getParentFile().list()));
     }
 
     /** An app-inserted provider never receives raw key bytes. */
