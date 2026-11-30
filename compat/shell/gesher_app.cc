@@ -555,12 +555,16 @@ bool SyncRuntimeFile(const std::wstring& src, const std::wstring& dst,
     }
   }
   if (need_copy) {
-    if (dst_exists && dst_read_only) {
-      SetFileAttributesW(dst.c_str(), d_attr.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
-    }
+    bool cleared =
+        dst_exists && dst_read_only &&
+        SetFileAttributesW(dst.c_str(), d_attr.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY) != 0;
     if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+      DWORD copy_error = GetLastError();
+      // A running app can hold the old file open: it stays code that a
+      // later process of the running device loads, so it stays read-only.
+      if (cleared) SetFileAttributesW(dst.c_str(), d_attr.dwFileAttributes);
       *error = L"Failed to copy runtime file " + src + L" -> " + dst + L" (error " +
-               std::to_wstring(GetLastError()) + L")";
+               std::to_wstring(copy_error) + L")";
       return false;
     }
   }

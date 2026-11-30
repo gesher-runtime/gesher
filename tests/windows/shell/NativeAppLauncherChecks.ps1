@@ -204,6 +204,18 @@ try {
     Assert-NativeApp ((Get-Item -LiteralPath $dstJar).LastWriteTimeUtc -eq $targetMtime) 'mtime was updated on ReadOnly optional library jar'
     Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'mtime-repaired optional library jar preserves ReadOnly'
 
+    # A copy that fails because a running app holds the old JAR leaves it ReadOnly, and the next launch refreshes it.
+    [IO.File]::WriteAllText($srcJar, 'jar-v3-held-by-a-reader')
+    $holder = [IO.File]::Open($dstJar, 'Open', 'Read', 'Read')
+    try {
+        $r = Invoke-NativeApp $exe @('list')
+        Assert-NativeApp ($r.Code -ne 0 -and $r.Output -match 'Failed to copy runtime file') "a held optional library jar fails the sync: $($r.Code) $($r.Output)"
+        Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'a failed copy leaves the held optional library jar ReadOnly'
+    } finally { $holder.Dispose() }
+    $r = Invoke-NativeApp $exe @('list')
+    Assert-NativeApp ($r.Code -eq 0 -and [IO.File]::ReadAllText($dstJar) -eq 'jar-v3-held-by-a-reader') "the released optional library jar is refreshed: $($r.Code) $($r.Output)"
+    Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'the refreshed optional library jar is ReadOnly'
+
     # The caller's launch error file goes to the Launcher as an argument, not the environment.
     $env:GESHER_LAUNCH_ERROR_FILE = Join-Path $work 'launch error.txt'
     $r = Invoke-NativeApp $exe @($apk, '--detach')
