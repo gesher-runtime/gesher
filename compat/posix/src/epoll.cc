@@ -214,7 +214,7 @@ struct EdgeLook {
   bool observed = false;
   uint32_t level = 0;  // the readiness bits seen
   EdgeProgress progress;
-  uint64_t reported_ms = 0;  // EdgeProgress::sampled_ms when last reported
+  uint64_t reported_us = 0;  // EdgeProgress::sampled_us when last reported
 };
 
 // The EPOLLEXCLUSIVE registrations of one pipe, FIFO or socket, in several
@@ -642,8 +642,8 @@ constexpr uint32_t kEdgeInput = EPOLLIN | EPOLLRDNORM | EPOLLRDBAND | EPOLLPRI;
 // A registration without exact counts (datagrams, records, listeners,
 // netlink) can see an arrival change neither count: a datagram behind an
 // unread one, a connection behind an unaccepted one. While it stays readable
-// it is reported again this often: a spurious event, never a lost one.
-constexpr uint64_t kInexactRepeatMs = 100;
+// it is reported again after this long: a spurious event, never a lost one.
+constexpr uint64_t kInexactRepeatUs = 250000;
 
 // Whether `level`, the full readiness of a generic edge registration now,
 // is a new event after `look`: a readiness bit that was not set, new input
@@ -658,7 +658,7 @@ bool EdgeIsNew(const EdgeLook& look, uint32_t level, const EdgeProgress& progres
   if ((level & kEdgeInput) != 0 &&
       (progress.consumed + progress.queued > seen.consumed + seen.queued ||
        (!progress.exact && (progress.consumed != seen.consumed ||
-                            progress.sampled_ms >= look.reported_ms + kInexactRepeatMs)))) return true;
+                            progress.sampled_us >= look.reported_us + kInexactRepeatUs)))) return true;
   return (level & (EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND)) != 0 && progress.output != seen.output;
 }
 
@@ -677,7 +677,7 @@ uint32_t GenericEdgeReady(Entry& entry, uint32_t level, const EdgeProgress& prog
   look.observed = true;
   look.level = level;
   look.progress = progress;
-  if (fresh) look.reported_ms = progress.sampled_ms;
+  if (fresh) look.reported_us = progress.sampled_us;
   if (fresh && entry.exclusive) entry.exclusive->owner = entry.edge_uid;
   // A level registration that claimed an exclusive event keeps reporting it.
   const bool level_owner = entry.exclusive && !edge && entry.exclusive->owner == entry.edge_uid;

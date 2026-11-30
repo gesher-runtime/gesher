@@ -17,10 +17,12 @@ struct EdgeProgress {
   uint64_t queued = 0;    // bytes waiting to be read now
   uint64_t output = 0;    // writes that came up short (EAGAIN or partial)
   // consumed + queued grows exactly by what arrives (pipes, FIFOs, stream
-  // sockets). Otherwise (datagrams, records, listeners) any read is treated
-  // as a possible new event while the file stays readable.
+  // sockets). Otherwise (datagrams, records, listeners, netlink) any read is
+  // treated as a possible new event while the file stays readable, and a
+  // file that stays readable is reported again after 250 ms (epoll.cc's
+  // kInexactRepeatUs): an arrival may change neither count there.
   bool exact = false;
-  uint64_t sampled_ms = 0;  // when sampled (GetTickCount64)
+  uint64_t sampled_us = 0;  // when sampled (MonotonicMicros)
 };
 
 // Never takes an epoll lock; takes the descriptor guard and pipe admission.

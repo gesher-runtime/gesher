@@ -92,7 +92,7 @@ object, as Linux shares the open file, and `close`, `read` and `write`
   reported (a socket's peer FIN leaves it writable; a FIFO regains a writer
   or reader). Datagram, record, listening and netlink sockets have no exact
   count: a read there counts as a possible new event, and while one stays
-  readable it is reported again every 100 ms, since a datagram behind an
+  readable it is reported again every 250 ms, since a datagram behind an
   unread one or a connection behind an unaccepted one may change neither
   count (spurious events, not lost ones). `EPOLLEXCLUSIVE` registrations of one pipe, FIFO or socket in
   several epolls form a group; the first epoll that sees an event claims it.
@@ -117,4 +117,4 @@ object, as Linux shares the open file, and `close`, `read` and `write`
   socket, an arrival hidden by its read is reported only with the next
   arrival or readiness change.
 - A listening or datagram socket's `EPOLLET` registration that stays
-  readable is reported again every 100 ms (Windows gives no queue length).
+  readable is reported again every 250 ms (Windows gives no queue length).

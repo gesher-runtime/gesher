@@ -37,7 +37,7 @@ void SampleCounters(const std::atomic<uint64_t>& consumed, const std::atomic<uin
     if (!queued(&bytes)) break;
     if (consumed.load(std::memory_order_acquire) != before) continue;
     progress->kind = EdgeProgress::kSampled;
-    progress->sampled_ms = GetTickCount64();
+    progress->sampled_us = MonotonicMicros();
     progress->consumed = before;
     progress->queued = bytes;
     progress->output = output.load(std::memory_order_acquire);
