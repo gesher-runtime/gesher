@@ -11,6 +11,12 @@
 // Not _GNU_SOURCE: glibc then makes MINSIGSTKSZ a sysconf value above the
 // kernel's own minimum, which this contract checks.
 #define _DEFAULT_SOURCE 1
+// glibc's fortified longjmp (__longjmp_chk, with the _FORTIFY_SOURCE that
+// distribution compilers enable at -O2) aborts a jump to a frame below the
+// current stack pointer unless sigaltstack reports SS_ONSTACK. `refault` makes
+// such a valid jump from a handler on an SS_AUTODISARM stack, which reports
+// SS_DISABLE inside the handler: "longjmp causes uninitialized stack frame".
+#undef _FORTIFY_SOURCE
 #include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
