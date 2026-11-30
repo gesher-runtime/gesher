@@ -1807,7 +1807,10 @@ def transition_negative_controls():
   with patch.dict(globals(),_SOURCE_BYTES=lambda path,target=target,altered=altered:altered if path==target else Path.read_bytes.gesher_source_bytes(path)):
    try:check()
    except AssertionError as error:rejected=error
-  assert rejected is not None and rejected.args[0][:2]==('reviewed endpoint changed','tools/net-tcp-priority/qualified/native-p0-source'),('native P0 source mutation accepted or refused elsewhere',name,rejected)
+  # The newest transition covering the file (#56 N33 layers over these
+  # native P0 lines) reverses first, so it is the one that refuses them.
+  newest=next(stem for stem,_sha in SOURCE_TRANSITIONS if name in transition_paths(stem))
+  assert rejected is not None and rejected.args[0][:2]==('reviewed endpoint changed',newest),('native P0 source mutation accepted or refused elsewhere',name,rejected)
  print('NATIVE_P0_SOURCE_CONTROLS_PASS cases='+str(len(native_p0_source_cases)))
  # Exercise each original leaf at its exact normalized input, in addition
  # to the complete-chain mutations above. Repinning an outer-stage digest must
