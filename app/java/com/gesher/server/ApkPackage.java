@@ -84,6 +84,8 @@ public final class ApkPackage {
 
     public final String apkPath;
     public final ParsedPackage parsed;
+    /** Activity name to requireContentUriPermissionFromCaller, read once from {@link #parsed}. */
+    private volatile java.util.Map<String, Integer> mRequiredContentUriPermissions;
     public final String packageName;
     public final SharedLibraryGraph sharedLibraries;
     private final List<String> mLauncherActivities = new ArrayList<>();
@@ -835,14 +837,18 @@ public final class ApkPackage {
      */
     private void requiredContentUriPermissions(ActivityInfo[] activities) {
         if (activities == null) return;
-        java.util.Map<String, Integer> required = null;
-        for (ParsedActivity activity : parsed.getActivities()) {
-            int value = activity.getRequireContentUriPermissionFromCaller();
-            if (value == ActivityInfo.CONTENT_URI_PERMISSION_NONE) continue;
-            if (required == null) required = new java.util.HashMap<>();
-            required.put(activity.getName(), value);
+        java.util.Map<String, Integer> required = mRequiredContentUriPermissions;
+        if (required == null) {
+            // The parsed package is immutable: read its activities once, not per query.
+            java.util.Map<String, Integer> values = new java.util.HashMap<>();
+            for (ParsedActivity activity : parsed.getActivities()) {
+                int value = activity.getRequireContentUriPermissionFromCaller();
+                if (value != ActivityInfo.CONTENT_URI_PERMISSION_NONE) values.put(activity.getName(), value);
+            }
+            mRequiredContentUriPermissions = required = values.isEmpty()
+                    ? java.util.Collections.emptyMap() : java.util.Collections.unmodifiableMap(values);
         }
-        if (required == null) return;
+        if (required.isEmpty()) return;
         for (ActivityInfo info : activities) {
             Integer value = info == null ? null : required.get(info.name);
             if (value != null) info.requireContentUriPermissionFromCaller = value;
