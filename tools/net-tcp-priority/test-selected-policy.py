@@ -1291,6 +1291,68 @@ APPCONTAINER_INTEGRATION_PATHS = sorted(APPCONTAINER_IDENTITY_SOURCE_SHA256.keys
  'compat/binder/protected_peers.cc',
 })
 
+# Exact followup repairs over the already reviewed PR endpoint. This reverse
+# transition preserves every earlier source receipt and grants no runtime pass.
+SECURITY_FOLLOWUP_PATCH = 'tools/net-tcp-priority/qualified/security-followup-source.patch'
+SECURITY_FOLLOWUP_PATCH_SHA256 = 'e0ca837e7afd2318178e68895d74d0c7b546b40ebe7b743a828de6ca99c4c937'
+SECURITY_FOLLOWUP_CURRENT_SHA256 = {'compat/credentials/account_crypto.c': 'd0a60d53a49e94f7261cf2004b76f4b61654e8139ed35c7465d1c14c5249b4de', 'compat/posix/src/system_properties.cc': '432d7af250372cceba07ea495279d526c0508792efac8329367065c4f41ebc07'}
+SECURITY_FOLLOWUP_PREVIOUS_SHA256 = {'compat/credentials/account_crypto.c': '2c08dbba684f8f70cf5d450f8599abdd87f1a1b86f0b3b21dc8576d1c2c2ee8f', 'compat/posix/src/system_properties.cc': 'ce1ebd4a654ddddedb921499f6ae1801eda100a2d286f228f7043f22874ada4f'}
+
+def preceding_security_followup_sources(current):
+ paths=list(SECURITY_FOLLOWUP_CURRENT_SHA256)
+ assert all(path in current for path in paths),'security followup source inventory'
+ delta=live_source(SECURITY_FOLLOWUP_PATCH)
+ assert hashlib.sha256(delta).hexdigest()==SECURITY_FOLLOWUP_PATCH_SHA256,'security followup patch changed'
+ assert [line for line in delta.splitlines() if line.startswith(b'diff --git ')]==[
+  ('diff --git a/'+path+' b/'+path).encode() for path in paths],'security followup patch inventory'
+ with tempfile.TemporaryDirectory(prefix='gesher-security-followup-') as temporary:
+  work=Path(temporary)
+  for path in paths:
+   assert hashlib.sha256(current[path]).hexdigest()==SECURITY_FOLLOWUP_CURRENT_SHA256[path],('security followup current endpoint',path)
+   (work/path).parent.mkdir(parents=True,exist_ok=True)
+   (work/path).write_bytes(current[path])
+  apply=['git','-c','core.autocrlf=false','apply','--unidiff-zero']
+  subprocess.run([*apply,'--reverse','-'],input=delta,cwd=work,check=True,capture_output=True)
+  previous={path:(work/path).read_bytes() for path in paths}
+  for path in paths:
+   assert hashlib.sha256(previous[path]).hexdigest()==SECURITY_FOLLOWUP_PREVIOUS_SHA256[path],('security followup immutable predecessor',path)
+  subprocess.run([*apply,'-'],input=delta,cwd=work,check=True,capture_output=True)
+  assert all((work/path).read_bytes()==current[path] for path in paths),'security followup forward endpoint'
+ return {**current,**previous}
+
+def security_followup_negative_controls():
+ from unittest.mock import patch
+ current={path:live_source(path) for path in SECURITY_FOLLOWUP_CURRENT_SHA256}
+ preceding_security_followup_sources(current)
+ cases=0
+ for path in current:
+  altered={**current,path:current[path]+b'\n// undeclared source bytes\n'}
+  try:preceding_security_followup_sources(altered)
+  except AssertionError as error:assert error.args==(('security followup current endpoint',path),),error
+  else:raise AssertionError('security followup accepted extra source bytes')
+  cases+=1
+  repinned={**SECURITY_FOLLOWUP_CURRENT_SHA256,path:hashlib.sha256(altered[path]).hexdigest()}
+  with patch.dict(globals(),SECURITY_FOLLOWUP_CURRENT_SHA256=repinned):
+   try:preceding_security_followup_sources(altered)
+   except AssertionError as error:assert error.args==(('security followup immutable predecessor',path),),error
+   else:raise AssertionError('security followup accepted repinned unrelated source bytes')
+  cases+=1
+  repinned={**SECURITY_FOLLOWUP_PREVIOUS_SHA256,path:'0'*64}
+  with patch.dict(globals(),SECURITY_FOLLOWUP_PREVIOUS_SHA256=repinned):
+   try:preceding_security_followup_sources(current)
+   except AssertionError as error:assert error.args==(('security followup immutable predecessor',path),),error
+   else:raise AssertionError('security followup accepted modified predecessor')
+  cases+=1
+ delta=live_source(SECURITY_FOLLOWUP_PATCH)
+ original=Path.read_bytes
+ def read(path):return delta+b'\n' if path==ROOT/SECURITY_FOLLOWUP_PATCH else original(path)
+ with patch.object(Path,'read_bytes',read):
+  try:preceding_security_followup_sources(current)
+  except AssertionError as error:assert error.args==('security followup patch changed',),error
+  else:raise AssertionError('security followup accepted changed transition')
+ cases+=1
+ print('SECURITY_FOLLOWUP_SOURCE_POLICY_PASS exact_endpoints=2 immutable_receipts=1 negative_controls='+str(cases))
+
 def preceding_appcontainer_integration_sources(receipt_sha256):
  raw=live_source(APPCONTAINER_INTEGRATION_QUALIFICATION)
  assert hashlib.sha256(raw).hexdigest()==receipt_sha256,'AppContainer integration qualification changed'
@@ -1304,7 +1366,7 @@ def preceding_appcontainer_integration_sources(receipt_sha256):
  assert hashlib.sha256(patch).hexdigest()==qualification['patch_sha256'],'AppContainer integration patch changed'
  assert [line for line in patch.splitlines() if line.startswith(b'diff --git ')]==[
      ('diff --git a/'+path+' b/'+path).encode() for path in paths]
- current={path:live_source(path) for path in paths}
+ current=preceding_security_followup_sources({path:live_source(path) for path in paths})
  # Original feature objects can disappear after squash/branch deletion.
  # The exact reverse endpoint remains independently pinned in this receipt.
  available=subprocess.run(['git','-C',str(ROOT),'cat-file','-e',APPCONTAINER_INTEGRATION_BASE+'^{commit}'],capture_output=True).returncode==0
@@ -2222,6 +2284,7 @@ def selftest(previous):
  from unittest.mock import patch
  _,native2,current,baseline,manifest,delta=native2_projection()
  native2.negative_controls(current,baseline,manifest,delta)
+ security_followup_negative_controls()
  appcontainer_integration_negative_controls(APPCONTAINER_INTEGRATION_QUALIFICATION_SHA256)
  # Independently reject the protected loader taking an unserved GLES value.
  source=live_source(APPCONTAINER_PROPERTY_SOURCE)

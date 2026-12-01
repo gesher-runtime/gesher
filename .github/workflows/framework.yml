@@ -50,6 +50,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  keystore-protection:
+    needs: framework
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.13'
+      - uses: actions/download-artifact@v4
+        with:
+          name: framework-classes
+          path: keystore-inputs
+      - name: Expand exact framework compiler inputs
+        shell: pwsh
+        run: |
+          Expand-Archive keystore-inputs/framework-classes.zip keystore-inputs/framework
+          Expand-Archive keystore-inputs/coremod.zip keystore-inputs/core
+      - name: Real Windows DPAPI persistence, migration, tamper and multiprocess contracts
+        shell: pwsh
+        run: |
+          python tools/test_keystore_fallback.py --java-home "$env:JAVA_HOME" --framework-classes keystore-inputs/framework --core-classes keystore-inputs/core --cxx cl
+          if ($LASTEXITCODE -ne 0) { throw 'Windows keystore DPAPI contracts failed' }
+
   runner-route:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

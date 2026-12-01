@@ -10,6 +10,7 @@ import com.gesher.app.AndroidKeyStore;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -122,7 +123,13 @@ public final class AndroidKeyStoreContracts {
 
     private static Map<String, StoredKey> records(Path path, int format) throws Exception {
         Map<String, StoredKey> records = new HashMap<>();
-        try (DataInputStream in = new DataInputStream(Files.newInputStream(path))) {
+        byte[] raw = Files.readAllBytes(path);
+        if (raw.length > 4 && raw[3] == '3') {
+            var decrypt = AndroidKeyStore.class.getDeclaredMethod("nativeCrypt", byte[].class, boolean.class);
+            decrypt.setAccessible(true);
+            raw = (byte[]) decrypt.invoke(null, Arrays.copyOfRange(raw, 4, raw.length), false);
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(raw))) {
             check(in.readInt() == format, "store format");
             for (int remaining = in.readInt(); remaining > 0; remaining--) {
                 String alias = in.readUTF();
@@ -210,6 +217,10 @@ public final class AndroidKeyStoreContracts {
             Key key = secret.generateKey();
             check(Arrays.equals(key.getEncoded(), store.getKey("modern", null).getEncoded()),
                     "a new non-authentication key is usable");
+            byte[] disk = Files.readAllBytes(active);
+            check(disk[3] == '3', "new store must use the sealed GKS3 format");
+            check(!java.util.HexFormat.of().formatHex(disk).contains(
+                    java.util.HexFormat.of().formatHex(key.getEncoded())), "raw key leaked to disk");
         } else {
             check(store.getKey("modern", null) != null, "new key remains usable after restart");
         }
@@ -224,9 +235,10 @@ public final class AndroidKeyStoreContracts {
 
     private static void checkFailedPersistence(Path directory) throws Exception {
         Path active = directory.resolve(STORE);
-        byte[] original = Files.readAllBytes(active);
         ActivityThread.application = new Application(directory.toFile());
         KeyStore store = open();
+        byte[] original = Files.readAllBytes(active);
+        check(original[3] == '3', "read-only load must seal the old store");
         SecretKeySpec incoming = new SecretKeySpec(new byte[16], "AES");
 
         byte[] truncated = Arrays.copyOf(original, original.length - 1);
@@ -342,6 +354,9 @@ public final class AndroidKeyStoreContracts {
 
     public static void main(String[] args) throws Exception {
         Path directory = Path.of(args[1]);
+        Path runtime = Path.of(args.length > 2 ? args[2] : args[1]).toAbsolutePath();
+        // Only the host fixture supplies a boot-jar location; production uses ART's.
+        System.setProperty("java.boot.class.path", runtime.resolve("gesher-app.jar").toString());
         switch (args[0]) {
             case "seed" -> {
                 seed(directory.resolve(STORE));
@@ -349,9 +364,30 @@ public final class AndroidKeyStoreContracts {
             }
             case "reject-unarchived" -> rejectUnarchived(directory);
             case "seed-scrubbed-fixture" -> seedScrubbedFixture(directory);
+            case "missing-native" -> {
+                ActivityThread.application = new Application(directory.toFile());
+                byte[] original = Files.readAllBytes(directory.resolve(STORE));
+                System.setProperty("java.boot.class.path", runtime.resolve("missing/gesher-app.jar").toString());
+                rejected(IOException.class, AndroidKeyStoreContracts::open);
+                check(Arrays.equals(original, Files.readAllBytes(directory.resolve(STORE))),
+                        "unavailable DPAPI must preserve old file without fallback");
+            }
             case "failed-persistence" -> checkFailedPersistence(directory);
             case "migrate", "reload" -> checkStore(directory, "reload".equals(args[0]));
             case "recursive" -> recursiveUpdate(directory);
+            case "tamper" -> {
+                ActivityThread.application = new Application(directory.toFile());
+                Path file = directory.resolve(STORE);
+                byte[] original = Files.readAllBytes(file);
+                for (byte[] damaged : new byte[][] {Arrays.copyOf(original, 8), original.clone()}) {
+                    damaged[damaged.length - 1] ^= 1;
+                    Files.write(file, damaged);
+                    rejected(IOException.class, AndroidKeyStoreContracts::open);
+                    check(Arrays.equals(damaged, Files.readAllBytes(file)), "failed authentication rewrote store");
+                }
+                Files.write(file, original);
+                check(open().getKey("modern", null) != null, "restored protected key unavailable");
+            }
             case "race-seed" -> {
                 ActivityThread.application = new Application(directory.toFile());
                 open().setKeyEntry("remove-target", key(), null, null);

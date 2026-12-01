@@ -77,7 +77,7 @@ class Lane {
   std::shared_ptr<std::atomic<unsigned>> notified_ = std::make_shared<std::atomic<unsigned>>(0);
 };
 
-SOCKET Listener(uint16_t* port, int receive_capacity = 0) {
+SOCKET Listener(uint16_t* port, int receive_capacity = 0, uint32_t address = INADDR_LOOPBACK) {
   SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   Require(listener != INVALID_SOCKET, "real listener socket");
   if (receive_capacity) {
@@ -87,7 +87,7 @@ SOCKET Listener(uint16_t* port, int receive_capacity = 0) {
   }
   sockaddr_in ip{};
   ip.sin_family = AF_INET;
-  ip.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ip.sin_addr.s_addr = htonl(address);
   Require(bind(listener, reinterpret_cast<sockaddr*>(&ip), sizeof(ip)) == 0 &&
       listen(listener, 1) == 0, "listen on owned loopback endpoint");
   int size = sizeof(ip);
@@ -130,6 +130,61 @@ void ReportBackpressure(SOCKET peer, const relay::Snapshot& state, size_t accept
       "blocked target has actual unread kernel data");
   std::printf("BACKPRESSURE accepted=%zu client readable=%zu writable=%zu peer FIONREAD=%lu\n",
       accepted, state.readable, state.writable, queued);
+}
+
+void LoopbackAliases() {
+  for (const uint32_t alias : {0x7f000002u, 0x7f090807u}) {
+    uint16_t port = 0;
+    SOCKET listener = Listener(&port, 0, alias);
+    for (bool mapped : {false, true}) {
+      auto request = Target(port);
+      const size_t offset = mapped ? 12 : 0;
+      if (mapped) {
+        request.target.family = 6;
+        std::fill(std::begin(request.target.address), std::end(request.target.address), uint8_t{0});
+        request.target.address[10] = request.target.address[11] = 255;
+      }
+      for (unsigned i = 0; i < 4; ++i)
+        request.target.address[offset + i] = static_cast<uint8_t>(alias >> (24 - i * 8));
+      Lane lane(request);
+      const auto state = lane.Connected();
+      Require(state.connected && !state.error && state.peer.family == request.target.family &&
+          state.peer.port == port && std::memcmp(state.peer.address, request.target.address, 16) == 0,
+          "relay preserves exact selected loopback alias and address family");
+      sockaddr_in real_source{};
+      int size = sizeof(real_source);
+      SOCKET peer = accept(listener, reinterpret_cast<sockaddr*>(&real_source), &size);
+      Require(peer != INVALID_SOCKET && ntohl(real_source.sin_addr.s_addr) == alias &&
+          ntohs(real_source.sin_port) == state.local.port,
+          "actual peer confirms selected alias and source port");
+      sockaddr_in real_target{};
+      size = sizeof(real_target);
+      Require(getsockname(peer, reinterpret_cast<sockaddr*>(&real_target), &size) == 0 &&
+          ntohl(real_target.sin_addr.s_addr) == alias && ntohs(real_target.sin_port) == port,
+          "native connection reached exact alias instead of 127.0.0.1");
+      const std::byte outbound{0x42};
+      size_t count = 0;
+      Require(lane.client->Send({&outbound, 1}, &count) == 0 && count == 1,
+          "alias accepts application byte");
+      DWORD timeout = 2500;
+      Require(setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO,
+          reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0, "bounded alias receive");
+      char byte = 0;
+      Require(recv(peer, &byte, 1, 0) == 1 && byte == 0x42 && send(peer, "Z", 1, 0) == 1,
+          "actual alias carries bidirectional traffic");
+      const auto deadline = GetTickCount64() + 2500;
+      std::byte inbound{};
+      int result = 0;
+      do {
+        result = lane.client->Recv({&inbound, 1}, &count);
+        if (result == WSAEWOULDBLOCK) Sleep(1);
+      } while (result == WSAEWOULDBLOCK && GetTickCount64() < deadline);
+      Require(result == 0 && count == 1 && inbound == std::byte{'Z'}, "alias returns real peer byte");
+      closesocket(peer);
+    }
+    closesocket(listener);
+  }
+  std::puts("PASS IPv4 and mapped IPv6 loopback aliases preserve real source, target and bytes");
 }
 
 void EarlySource() {
@@ -357,6 +412,20 @@ void Terminate() {
 
 void Reject() {
   auto request = Target(36223);
+  for (const uint8_t first : {uint8_t{0}, uint8_t{10}, uint8_t{126}, uint8_t{128}, uint8_t{255}}) {
+    for (bool mapped : {false, true}) {
+      auto outside = Target(36223);
+      outside.target.address[0] = first;
+      if (mapped) {
+        std::copy_n(outside.target.address, 4, outside.target.address + 12);
+        std::fill_n(outside.target.address, 10, uint8_t{0});
+        outside.target.address[10] = outside.target.address[11] = 255;
+        outside.target.family = 6;
+      }
+      Lane lane(outside);
+      Require(lane.Connected().error == WSAEACCES, "nonloopback IPv4 and mapped addresses denied");
+    }
+  }
   {
     Lane lane(request, false);
     Require(lane.Connected().error == WSAEACCES, "authority revoked before connect");
@@ -586,6 +655,7 @@ int main() {
   WSADATA data{};
   Require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "Winsock startup");
   EarlySource();
+  LoopbackAliases();
   Stream();
   CloseAndReset();
   Terminate();

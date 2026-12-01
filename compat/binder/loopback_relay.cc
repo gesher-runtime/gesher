@@ -475,7 +475,9 @@ bool IsLoopback(const Endpoint& endpoint) {
   if (!endpoint.port || endpoint.reserved || endpoint.scope) return false;
   const auto* a = endpoint.address;
   const auto v4 = [](const uint8_t* ip) {
-    return ip[0] == 127 && ip[1] == 0 && ip[2] == 0 && ip[3] == 1;
+    // IPv4 loopback is the entire 127/8 range. Keep the selected alias:
+    // applications can bind distinct local services to different addresses.
+    return ip[0] == 127;
   };
   if (endpoint.family == 4) return v4(a) && BytesZero(a + 4, 12);
   return endpoint.family == 6 &&

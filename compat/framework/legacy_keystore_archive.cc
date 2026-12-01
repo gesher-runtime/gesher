@@ -269,6 +269,14 @@ void U32(std::vector<BYTE>* output, uint32_t value) {
 std::vector<BYTE> Scrub(const std::vector<BYTE>& input, bool* changed) {
   Cursor cursor{input};
   const uint32_t magic = cursor.U32();
+  // GKS3 contains only a DPAPI envelope. Authentication and the enclosed GKS2
+  // authorization metadata are validated by the provider before any key use.
+  // Do not reinterpret ciphertext as a legacy key encoding or modify it here.
+  if (magic == 0x474b5333) {
+    Require(input.size() > 4);
+    *changed = false;
+    return input;
+  }
   Require(magic == 0x474b5331 || magic == 0x474b5332);
   const uint32_t count = cursor.U32();
   Require(count <= input.size() / 21);

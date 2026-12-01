@@ -340,6 +340,7 @@ final class AppSandbox {
         ensureGrant(Zygote.nativeGrantToCapability(exeDir, RUNTIME_FILES, READ_EXECUTE, false),
                 RUNTIME_FILES, exeDir);
         for (String name : List.of("dalvikvm.exe", "gesher-exec.exe", "gesher_arm64.dll",
+                "libgesher_account_crypto.so",
                 "libEGL.dll", "libGLESv2.dll", "WebView2Loader.dll", "libgesher_webview_bridge.so",
                 "framework-res.apk", "build.prop")) {
             grantRuntimePath(new File(runtime, name), false);

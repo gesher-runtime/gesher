@@ -621,3 +621,50 @@ An independent rerun confirms both results. The native dialog fixture passes
 lock suppliers were injected, and the ART teardown warning does not establish
 lifecycle qualification. Evidence is bound by
 `out/qa314/main-5f79/device-admin-runtime/final-inputs.json`.
+
+## Issues 314 and 783 follow-up (2026-12-01)
+
+The reviewed baseline is `9b29e033bf9dec5cf27697153fe7d4671adb2216`.
+These changes repair concrete gaps; they do not establish completion of either
+issue or authorize default isolation.
+
+The logger's CRT constructor initializes properties before the native entry
+point authenticates the protected system server. The property writer predicate
+previously cached that pre-authentication denial permanently. Only the immutable
+primary-token decision is cached now. A previously opened read-only property
+mapping is upgraded only after authenticated server admission and fresh Windows
+write access, retaining its public Area identity and process-local overrides.
+An exact-helper real AppContainer probe reproduces the old denial after role
+publication and accepts the repaired transition. The role publisher is a fixture
+boundary; this does not establish installed service authentication or ART startup.
+One focused Windows execution of the complete mapped-property fixture also
+passes the late-role transition, retained Area identity, actual publication and
+read-only ACL denial. CI requires this fixture on both supported runner versions.
+
+The TCP relay now recognizes the complete numeric IPv4 127/8 loopback range,
+including IPv4-mapped IPv6, while retaining the original endpoint. Real Windows
+listeners on 127.0.0.2 and 127.9.8.7 verify source/target addresses, ports and
+bidirectional bytes. The ten relay groups and 27 framing checks pass; the exact
+predecessor fails the alias regression. No unrestricted host socket is handed
+to an application. UDP, general native WebView networking and source/interface
+contracts remain separate implementation gates.
+
+New AndroidKeyStore persistence uses user-scoped DPAPI, with valid plaintext
+GKS2 stores sealed on first load under the existing process lock. There is no
+plaintext fallback on protection failure. Legacy unknown-authority key archival
+is preserved. See [the persistence contract](../keystore.md) for the GKS3 format
+and limits. A real Windows AppContainer probe passes the DPAPI primitive; CI
+requires the production Java provider and native DPAPI entry point on Windows
+2022 and 2025. Linux serialization uses an explicitly isolated fixture.
+
+Issue 783 remains open: ordinary installations still run under the interactive
+Windows identity, their data is user-owned, and software keys remain exportable
+inside the application. User-scoped DPAPI does not stop malware running as that
+same Windows user. A generally deployed separate service identity, opaque broker
+key operations and complete data/upgrade/retirement/backup qualification remain
+required. The optional protected USB route does not establish those properties
+for ordinary desktop launches.
+
+The final hosted matrix and independent end-to-end QA remain required. Neither
+green focused tests nor this record makes the PR ready for approval while those
+implementation and execution gates remain open.

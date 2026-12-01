@@ -118,6 +118,7 @@ Java_com_gesher_server_AccountSecretStore_nativeUnprotect(JNIEnv* env, jclass cl
   (void)cls; return Crypt(env, input, FALSE);
 }
 
+#include "keystore_crypto.inc"
 #include "permission_dialog.inc"
 #include "background_permission_dialog.inc"
 #include "review_permission_dialog.inc"

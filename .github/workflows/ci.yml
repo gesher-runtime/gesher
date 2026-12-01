@@ -617,6 +617,12 @@ jobs:
         run: |
           & .\cost-events-server-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows Server cost capability or lifecycle checks failed' }
+      - name: Property writer role survives authenticated protected startup in a real AppContainer
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python tools/test_protected_property_role.py --cxx cl
+          if ($LASTEXITCODE -ne 0) { throw 'Real lowbox property role regression failed' }
       - name: MediaStore provider over real SQLite and NTFS paths, file-move rollback and crash recovery
         if: ${{ !cancelled() }}
         shell: bash
@@ -1417,6 +1423,9 @@ jobs:
           python3 tools/test_structured_logging.py --compile-only \
             --cxx "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang++" \
             --output out/structured_logging_test.exe
+          python3 tools/test_structured_logging.py --property-role --compile-only \
+            --cxx "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang++" \
+            --output out/protected_property_mapping_test.exe
           python3 tools/test_native_poll_allocations.py --compile-only \
             --cxx "$GESHER_BUILD_LLVM/bin/x86_64-w64-mingw32-clang++" \
             --output out/native_poll_allocations_test.exe
@@ -3215,6 +3224,8 @@ jobs:
           & ./dist/layered_bitmap_cache_test.exe gate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./dist/structured_logging_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./dist/protected_property_mapping_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./dist/native_poll_allocations_test.exe gate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

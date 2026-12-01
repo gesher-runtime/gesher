@@ -343,6 +343,19 @@ int wmain(int argc, wchar_t** argv) try {
   }
   std::puts("PASS modern read-only and absent store no-op");
 
+  const fs::path encrypted = data(L"encrypted");
+  // The migration service does not possess or authenticate the app's DPAPI
+  // identity. It must leave opaque envelopes for the provider to authenticate.
+  const Bytes envelope{0x47, 0x4b, 0x53, 0x33, 1, 2, 3, 4};
+  Write(encrypted / kStore, envelope);
+  Check(Migrate(encrypted, archive, u'9') == ERROR_SUCCESS &&
+      Read(encrypted / kStore) == envelope && !fs::exists(encrypted / kLock),
+      "GKS3 remains opaque to legacy archival");
+  const Bytes empty_envelope{0x47, 0x4b, 0x53, 0x33};
+  Write(encrypted / kStore, empty_envelope);
+  Check(Migrate(encrypted, archive, u'9') != ERROR_SUCCESS &&
+      Read(encrypted / kStore) == empty_envelope, "reject empty GKS3 envelope");
+
   const fs::path malformed = data(L"malformed");
   const Bytes bad = Store(true, true, true);
   Write(malformed / kStore, bad);
