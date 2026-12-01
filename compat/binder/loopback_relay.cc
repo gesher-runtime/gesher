@@ -42,6 +42,7 @@ struct NativeWinsock {
   bool ready = false;
   decltype(&::closesocket) closesocket = nullptr;
   decltype(&::htons) htons = nullptr;
+  decltype(&::htonl) htonl = nullptr;
   decltype(&::ntohs) ntohs = nullptr;
   decltype(&::getpeername) getpeername = nullptr;
   decltype(&::getsockname) getsockname = nullptr;
@@ -60,6 +61,7 @@ struct NativeWinsock {
 #define LOAD(name) name = reinterpret_cast<decltype(name)>(reinterpret_cast<void*>(GetProcAddress(module, #name)))
     LOAD(closesocket);
     LOAD(htons);
+    LOAD(htonl);
     LOAD(ntohs);
     LOAD(getpeername);
     LOAD(getsockname);
@@ -73,7 +75,7 @@ struct NativeWinsock {
     LOAD(ioctlsocket);
     LOAD(setsockopt);
 #undef LOAD
-    ready = closesocket && htons && ntohs && getpeername && getsockname &&
+    ready = closesocket && htons && htonl && ntohs && getpeername && getsockname &&
         connect && bind && select && getsockopt && send && shutdown &&
         recv && ioctlsocket && setsockopt;
   }
@@ -259,6 +261,32 @@ bool ValidOptions(const Options& options) {
   for (size_t i = 0; i < kOptionCount; ++i)
     if (!(options.mask & (1u << i)) && options.values[i]) return false;
   return true;
+}
+
+int SelectInterface(SOCKET socket, uint32_t family, uint32_t index) {
+  if (!index) return 0;
+  DWORD v6only = 1;
+  int length = sizeof(v6only);
+  if (family == 6 && Net().getsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY,
+      reinterpret_cast<char*>(&v6only), &length) != 0) return WSAGetLastError();
+  // Match Winsock's real option contract: IPv4 setters take network byte
+  // order, IPv6 setters and both getters take host byte order. Dual-stack
+  // sockets require both selections, including mapped IPv4 destinations.
+  const auto select = [&](int level, int option, DWORD native_index) -> int {
+    if (Net().setsockopt(socket, level, option,
+        reinterpret_cast<const char*>(&native_index), sizeof(native_index)) != 0)
+      return WSAGetLastError();
+    DWORD actual = 0;
+    int size = sizeof(actual);
+    if (Net().getsockopt(socket, level, option, reinterpret_cast<char*>(&actual), &size) != 0)
+      return WSAGetLastError();
+    return size == sizeof(actual) && actual == index ? 0 : WSAEINVAL;
+  };
+  if (family == 4 || !v6only) {
+    const int error = select(IPPROTO_IP, IP_UNICAST_IF, Net().htonl(index));
+    if (error) return error;
+  }
+  return family == 6 ? select(IPPROTO_IPV6, IPV6_UNICAST_IF, index) : 0;
 }
 
 int Pack(const Endpoint& endpoint, sockaddr_storage* address) {
@@ -906,7 +934,7 @@ void Serve(HANDLE pipe, const Request& request, const std::function<bool()>& liv
   };
   if (!live() || !IsLoopback(request.target) || request.reserved || !ValidOptions(request.options))
     reply.error = WSAEACCES;
-  else if (!SourceEmpty(request.source) || request.interface_index) reply.error = WSAEOPNOTSUPP;
+  else if (!SourceEmpty(request.source)) reply.error = WSAEOPNOTSUPP;
   if (reply.error) { send_reply(); return; }
   static std::once_flag once;
   static int started = WSASYSNOTREADY;
@@ -929,6 +957,8 @@ void Serve(HANDLE pipe, const Request& request, const std::function<bool()>& liv
           int32_t value = request.options.values[i];
           reply.error = SocketControl(socket.value, static_cast<Option>(i), true, &value);
         }
+        if (!reply.error)
+          reply.error = SelectInterface(socket.value, request.target.family, request.interface_index);
       }
       if (!reply.error) {
         sockaddr_storage address{};

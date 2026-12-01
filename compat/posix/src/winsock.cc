@@ -485,7 +485,7 @@ int StartLoopbackRelay(Socket socket, const Address& target,
     if (!RelayEndpoint(source, &request.source) || request.source.port) return 0;
   }
   request.source = {};
-  if (BoundInterface(socket, &request.interface_index) < 0 || request.interface_index) return 0;
+  if (BoundInterface(socket, &request.interface_index) < 0) return 0;
   // Preserve pre-connect mutations on the actual host endpoint before its
   // bind/connect. Options outside the closed wire set keep their native path.
   const Socket defaults = Open(target.family, Type::kStream, 0, false);

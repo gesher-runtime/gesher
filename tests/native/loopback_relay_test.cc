@@ -133,6 +133,12 @@ void ReportBackpressure(SOCKET peer, const relay::Snapshot& state, size_t accept
 }
 
 void LoopbackAliases() {
+  using BestInterface = DWORD (WINAPI*)(DWORD, PDWORD);
+  const auto best_interface = reinterpret_cast<BestInterface>(reinterpret_cast<void*>(
+      GetProcAddress(LoadLibraryW(L"iphlpapi.dll"), "GetBestInterface")));
+  DWORD loopback_interface = 0;
+  Require(best_interface && best_interface(htonl(INADDR_LOOPBACK), &loopback_interface) == NO_ERROR &&
+      loopback_interface != 0, "query actual loopback interface");
   for (const uint32_t alias : {0x7f000002u, 0x7f090807u}) {
     uint16_t port = 0;
     SOCKET listener = Listener(&port, 0, alias);
@@ -146,6 +152,9 @@ void LoopbackAliases() {
       }
       for (unsigned i = 0; i < 4; ++i)
         request.target.address[offset + i] = static_cast<uint8_t>(alias >> (24 - i * 8));
+      // One alias preserves the default route; the other explicitly selects
+      // the real interface, for both IPv4 and dual-stack mapped IPv6 sockets.
+      if (alias == 0x7f090807u) request.interface_index = loopback_interface;
       Lane lane(request);
       const auto state = lane.Connected();
       Require(state.connected && !state.error && state.peer.family == request.target.family &&
@@ -184,7 +193,7 @@ void LoopbackAliases() {
     }
     closesocket(listener);
   }
-  std::puts("PASS IPv4 and mapped IPv6 loopback aliases preserve real source, target and bytes");
+  std::puts("PASS IPv4 and mapped IPv6 loopback aliases preserve real source, target, interface and bytes");
 }
 
 void EarlySource() {
@@ -442,10 +451,12 @@ void Reject() {
     Require(lane.Connected().error == WSAEOPNOTSUPP, "explicit source can never change silently");
   }
   request = Target(36223);
-  request.interface_index = 2;
+  request.interface_index = UINT32_MAX;
   {
     Lane lane(request);
-    Require(lane.Connected().error == WSAEOPNOTSUPP, "selected interface can never change silently");
+    const auto result = lane.Connected();
+    Require(!result.connected && result.error != 0 && result.error != WSAEOPNOTSUPP,
+        "invalid interface returns actual Winsock failure without silently changing selection");
   }
   request = Target(36223);
   request.options.mask = 1u << relay::kOptionCount;
@@ -651,9 +662,17 @@ void FullDuplexClose() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   WSADATA data{};
   Require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "Winsock startup");
+  if (argc == 2 && std::string(argv[1]) == "--interfaces") {
+    LoopbackAliases();
+    Reject();
+    for (int i = 0; i < 700 && relay::HasActiveWorkers(); ++i) Sleep(10);
+    Require(!relay::HasActiveWorkers(), "focused interface workers exit");
+    WSACleanup();
+    return 0;
+  }
   EarlySource();
   LoopbackAliases();
   Stream();
