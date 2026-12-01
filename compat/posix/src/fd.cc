@@ -321,6 +321,17 @@ bool HasNativeListener(const ws::Address& target, const std::shared_ptr<ws::Sock
   return false;
 }
 
+int FindSocketAlias(const void* description, int except) {
+  if (description == nullptr || socket_count.load(std::memory_order_acquire) == 0) return -1;
+  std::lock_guard<std::mutex> lock(table_mutex);
+  int alias = -1;
+  for (const auto& [fd, state] : table) {
+    // The lowest live number, so the choice does not depend on hash order.
+    if (fd != except && state.description.get() == description && (alias < 0 || fd < alias)) alias = fd;
+  }
+  return alias;
+}
+
 
 void RegisterDevice(int fd, Device device) {
   // The OFD was allocated by FdFromHandle before this descriptor is published.
@@ -599,6 +610,13 @@ int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* byte
       ? TransferPipe(snapshot, const_cast<void*>(bytes), count, true)
       : TransferFileHandle(snapshot->handle, const_cast<void*>(bytes), count, true, append);
   if (result > 0 && HasPollWaiters() && GetFileType(snapshot->handle) == FILE_TYPE_PIPE) WakePollers();
+  // A write that found the pipe full: an edge-triggered epoll registration
+  // then waits for the room that follows (epoll.cc).
+  if (result < 0 && errno == EAGAIN && HasPollWaiters()) {
+    const int saved = errno;
+    WakeEdgeWaiters();
+    errno = saved;
+  }
   return result;
 }
 }  // namespace gesher
@@ -967,7 +985,8 @@ static int PollFdsImpl(pollfd* fds, nfds_t nfds, int timeout, HANDLE interrupt, 
       waiting_relay |= ws::HasLoopbackRelay(state.description);
       int events = ((p->events & kIn) != 0 ? ws::kPollIn : 0) |
                    ((p->events & kOut) != 0 ? ws::kPollOut : 0) |
-                   ((p->events & POLLPRI) != 0 ? ws::kPollPri : 0);
+                   ((p->events & POLLPRI) != 0 ? ws::kPollPri : 0) |
+                   ((p->events & POLLRDHUP) != 0 ? ws::kPollRdHup : 0);
       sockets.push_back({state.socket, events, 0, state.description});
       socket_index.push_back(i);
     } else {
@@ -1043,6 +1062,7 @@ static int PollFdsImpl(pollfd* fds, nfds_t nfds, int timeout, HANDLE interrupt, 
         if (r & ws::kPollErr) out |= POLLERR;
         if (r & ws::kPollHup) out |= POLLHUP;
         if (r & ws::kPollNval) out |= POLLNVAL;
+        if (r & ws::kPollRdHup) out |= p->events & POLLRDHUP;
         p->revents = out;
       }
     } else if (wait_ms != 0) {

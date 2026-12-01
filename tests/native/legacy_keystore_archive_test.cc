@@ -7,6 +7,7 @@
 #include <userenv.h>
 #include <winioctl.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -87,12 +88,53 @@ Bytes Store(bool gks1, bool raw, bool malformed = false) {
 }
 Bytes ScrubbedGks1() {
   Bytes data;
-  U32(data, 0x474b5332);
+  U32(data, 0x474b4131);
   U32(data, 3);
   Record(data, "old-secret", 1, 2, {}, {});
   Record(data, "old-private", 2, 2, {}, {{0x31, 0x32}, {0x33}});
   Record(data, "certificate", 3, 0, {}, {{0x41, 0x42}});
   return data;
+}
+Bytes ArchiveStore() {
+  Bytes data = Store(false, false);
+  data[2] = 0x41; data[3] = 0x31;  // GKA1, unambiguous archival metadata.
+  return data;
+}
+Bytes MainStore(uint32_t magic, bool unknown) {
+  Bytes data;
+  U32(data, magic);
+  if (magic >= 0x474b5333) data.insert(data.end(), 16, 0);
+  U32(data, 2);
+  Utf(data, unknown ? "unknown" : "authorized"); data.push_back(1);
+  U32(data, 1); U32(data, 2); Utf(data, "AES");
+  if (magic == 0x474b5336) data.push_back(0);
+  Blob(data, unknown ? Bytes{0xf1, 0xe2, 0xd3, 0xc4, 0xb5, 0xa6} : Bytes{1, 2, 3, 4, 5, 6}); U32(data, 0);
+  data.push_back(unknown ? 0 : 1);
+  if (!unknown) {
+    data.insert(data.end(), 16, 0);  // Key ID.
+    U32(data, 256); U32(data, 0); U32(data, 3);
+    for (unsigned list = 0; list < (magic >= 0x474b5334 ? 5u : 3u); ++list) U32(data, 0);
+    data.insert(data.end(), {1, 0, 0, 0});  // Randomized and three absent dates.
+    if (magic >= 0x474b5335) U32(data, 0xffffffff);
+  }
+  Utf(data, "trusted"); data.push_back(3);
+  U32(data, 3); U32(data, 4); Utf(data, "");
+  if (magic == 0x474b5336) data.push_back(0);
+  Blob(data, {}); U32(data, 1); Blob(data, {0x41, 0x42}); data.push_back(0);
+  return data;
+}
+Bytes MainMixedStore(uint32_t magic) {
+  auto unknown = MainStore(magic, true);
+  const auto known = MainStore(magic, false);
+  Bytes marker; Utf(marker, "trusted");
+  auto unknown_end = std::search(unknown.begin(), unknown.end(), marker.begin(), marker.end());
+  auto known_end = std::search(known.begin(), known.end(), marker.begin(), marker.end());
+  Check(unknown_end != unknown.end() && known_end != known.end(), "locate exact trusted fixture entry");
+  const size_t header = magic >= 0x474b5333 ? 24 : 8;
+  const size_t position = static_cast<size_t>(unknown_end - unknown.begin());
+  unknown.insert(unknown.begin() + position, known.begin() + header, known_end);
+  unknown[header - 1] = 3;
+  return unknown;
 }
 uint32_t Migrate(const fs::path& data, const fs::path& archive, char16_t tag) {
   const uint32_t result = gesher::keystore::ArchiveLegacy(data.u16string(), archive.u16string(),
@@ -110,6 +152,14 @@ fs::path ExactArchive(const fs::path& archive, wchar_t tag, const Bytes& expecte
   }
   Check(!file.empty() && Read(file) == expected, "exact original bytes retained");
   return file;
+}
+void ArchivedContains(const fs::path& archive, const Bytes& expected) {
+  const auto bucket = archive / std::wstring(64, L'0');
+  bool found = false;
+  for (const auto& item : fs::directory_iterator(bucket)) {
+    if (item.path().extension() == L".gks" && Read(item.path()) == expected) found = true;
+  }
+  Check(found, "family original bytes retained in protected archive");
 }
 bool HasArchive(const fs::path& archive, wchar_t tag) {
   return fs::exists(archive / std::wstring(64, tag));
@@ -324,18 +374,18 @@ int wmain(int argc, wchar_t** argv) try {
   const fs::path second = data(L"mixed");
   Write(second / kStore, mixed);
   Check(Migrate(second, archive, u'2') == ERROR_SUCCESS, "archive legacy flag in GKS2");
-  Check(Read(second / kStore) == Store(false, false), "mixed store preserves modern raw and old metadata");
+  Check(Read(second / kStore) == ArchiveStore(), "mixed store preserves modern raw and old metadata");
   ExactArchive(archive, L'2', mixed);
   std::puts("PASS mixed GKS2 legacy and modern isolation");
 
   const fs::path modern = data(L"modern"), missing = data(L"missing");
   const fs::path modern_file = modern / kStore;
-  Write(modern_file, Store(false, false));
+  Write(modern_file, ArchiveStore());
   Check(SetFileAttributesW(modern_file.c_str(), FILE_ATTRIBUTE_READONLY), "create real read-only store");
   uint32_t status = Migrate(modern, archive, u'3');
   Check(SetFileAttributesW(modern_file.c_str(), FILE_ATTRIBUTE_NORMAL), "restore fixture write attribute");
   Check(status == ERROR_SUCCESS && !fs::exists(modern / kLock) && !HasArchive(archive, L'3') &&
-      Read(modern_file) == Store(false, false), "modern read-only store incurs no writes");
+      Read(modern_file) == ArchiveStore(), "modern read-only store incurs no writes");
   {
     const DenyNewFiles read_only(missing);
     Check(Migrate(missing, archive, u'4') == ERROR_SUCCESS && !fs::exists(missing / kLock),
@@ -346,15 +396,52 @@ int wmain(int argc, wchar_t** argv) try {
   const fs::path encrypted = data(L"encrypted");
   // The migration service does not possess or authenticate the app's DPAPI
   // identity. It must leave opaque envelopes for the provider to authenticate.
-  const Bytes envelope{0x47, 0x4b, 0x53, 0x33, 1, 2, 3, 4};
+  const Bytes envelope{0x47, 0x4b, 0x50, 0x31, 1, 2, 3, 4};
   Write(encrypted / kStore, envelope);
   Check(Migrate(encrypted, archive, u'9') == ERROR_SUCCESS &&
       Read(encrypted / kStore) == envelope && !fs::exists(encrypted / kLock),
-      "GKS3 remains opaque to legacy archival");
-  const Bytes empty_envelope{0x47, 0x4b, 0x53, 0x33};
+      "GKP1 remains opaque to legacy archival");
+  const Bytes empty_envelope{0x47, 0x4b, 0x50, 0x31};
   Write(encrypted / kStore, empty_envelope);
   Check(Migrate(encrypted, archive, u'9') != ERROR_SUCCESS &&
-      Read(encrypted / kStore) == empty_envelope, "reject empty GKS3 envelope");
+      Read(encrypted / kStore) == empty_envelope, "reject empty GKP1 envelope");
+
+  for (uint32_t magic = 0x474b5332; magic <= 0x474b5336; ++magic) {
+    const char16_t tag = static_cast<char16_t>(u'a' + magic - 0x474b5332);
+    const auto valid = data((L"main-known-" + std::to_wstring(magic)).c_str());
+    const auto known = MainStore(magic, false);
+    Write(valid / kStore, known);
+    Check(Migrate(valid, archive, u'a') == ERROR_SUCCESS && Read(valid / kStore) == known &&
+        !fs::exists(valid / kLock), "modern explicit authorizations remain unchanged");
+    const auto legacy = data((L"main-unknown-" + std::to_wstring(magic)).c_str());
+    const auto raw = MainMixedStore(magic);
+    Write(legacy / kStore, raw);
+    Check(Migrate(legacy, archive, tag) == ERROR_SUCCESS, "archive unknown modern authorization");
+    const auto scrubbed = Read(legacy / kStore);
+    Check(scrubbed.size() > 24 && scrubbed[0] == 0x47 && scrubbed[1] == 0x4b &&
+        scrubbed[2] == 0x53 && scrubbed[3] == 0x36, "modern unknown becomes GKS6 metadata");
+    const Bytes raw_key{0xf1, 0xe2, 0xd3, 0xc4, 0xb5, 0xa6};
+    Check(std::search(scrubbed.begin(), scrubbed.end(), raw_key.begin(), raw_key.end()) == scrubbed.end(),
+        "unknown key bytes removed from visible modern store");
+    const Bytes authorized_key{1, 2, 3, 4, 5, 6};
+    Check(std::search(scrubbed.begin(), scrubbed.end(), authorized_key.begin(), authorized_key.end()) != scrubbed.end(),
+        "explicitly authorized sibling key survives modern archival");
+    ExactArchive(archive, static_cast<wchar_t>(tag), raw);
+    Check(Migrate(legacy, archive, tag) == ERROR_SUCCESS && Read(legacy / kStore) == scrubbed,
+        "modern archived metadata migration is idempotent");
+  }
+  const auto ambiguous = data(L"ambiguous-gks2");
+  Bytes empty_gks2; U32(empty_gks2, 0x474b5332); U32(empty_gks2, 0);
+  Write(ambiguous / kStore, empty_gks2);
+  Bytes empty_archive; U32(empty_archive, 0x474b4131); U32(empty_archive, 0);
+  Check(Migrate(ambiguous, archive, u'c') == ERROR_SUCCESS &&
+      Read(ambiguous / kStore) == empty_archive, "empty overlapping GKS2 has no authorization ambiguity");
+  const auto invalid_modern = data(L"invalid-modern");
+  Bytes truncated = MainStore(0x474b5335, false); truncated.pop_back();
+  Write(invalid_modern / kStore, truncated);
+  Check(Migrate(invalid_modern, archive, u'd') != ERROR_SUCCESS && Read(invalid_modern / kStore) == truncated,
+      "truncated modern authorization store is preserved and rejected");
+  std::puts("PASS exact main GKS2 through GKS6 authorization schemas and draft collision rejection");
 
   const fs::path malformed = data(L"malformed");
   const Bytes bad = Store(true, true, true);
@@ -396,6 +483,75 @@ int wmain(int argc, wchar_t** argv) try {
       "retry reuses durable archive and scrubs only original");
   ExactArchive(archive, L'8', old);
   std::puts("PASS archive before failed scrub and subsequent recovery");
+
+  const auto recovery_only = data(L"only-fixed-temporary");
+  Write(recovery_only / L".gesher-keystore.tmp", old);
+  Check(Migrate(recovery_only, archive, u'0') == ERROR_SUCCESS &&
+      Read(recovery_only / kStore) == ScrubbedGks1() &&
+      !fs::exists(recovery_only / L".gesher-keystore.tmp"),
+      "fixed temporary-only store recovers sanitized aliases before admission");
+  ArchivedContains(archive, old);
+
+  const auto sidecars = data(L"encrypted-active-raw-sidecars");
+  Write(sidecars / kStore, envelope);
+  const auto known_side = MainStore(0x474b5335, false);
+  const Bytes corrupt_side{0xde, 0xad, 0xfa, 0xce};
+  Write(sidecars / L".gesher-keystore.preserved-old", known_side);
+  Write(sidecars / L".gesher-keystore.unreadable-old", corrupt_side);
+  Write(sidecars / L".gesher-keystore.abandoned-old", old);
+  Write(sidecars / L".gesher-keystore-orphan.tmp", mixed);
+  Write(sidecars / L".gesher-keystore.preserved-sealed", envelope);
+  const auto native_crash = sidecars / L".gesher-key-0123456789abcdef0123456789abcdef.tmp";
+  const auto unrelated_temporary = sidecars / L".gesher-key-not-a-production-id.tmp";
+  Write(native_crash, known_side); Write(unrelated_temporary, corrupt_side);
+  Check(Migrate(sidecars, archive, u'0') == ERROR_SUCCESS && Read(sidecars / kStore) == envelope &&
+      Read(sidecars / L".gesher-keystore.preserved-sealed") == envelope &&
+      !fs::exists(sidecars / L".gesher-keystore.preserved-old") &&
+      !fs::exists(sidecars / L".gesher-keystore.unreadable-old") &&
+      !fs::exists(sidecars / L".gesher-keystore.abandoned-old") &&
+      !fs::exists(sidecars / L".gesher-keystore-orphan.tmp") &&
+      !fs::exists(native_crash) && Read(unrelated_temporary) == corrupt_side,
+      "current encrypted active archives Java/native crash families; sealed/unrelated leaves stay exact");
+  ArchivedContains(archive, known_side); ArchivedContains(archive, corrupt_side);
+  ArchivedContains(archive, mixed);
+
+  const auto corrupt_recovery = data(L"opaque-fixed-recovery");
+  Write(corrupt_recovery / L".gesher-keystore.tmp", corrupt_side);
+  Check(Migrate(corrupt_recovery, archive, u'0') != ERROR_SUCCESS &&
+      !fs::exists(corrupt_recovery / kStore) &&
+      Read(corrupt_recovery / L".gesher-keystore.tmp") == corrupt_side,
+      "opaque recovery is preserved in archive and refuses admission without inventing a store");
+  ArchivedContains(archive, corrupt_side);
+
+  const auto recovery_rollback = data(L"temporary-recovery-rollback");
+  Write(recovery_rollback / L".gesher-keystore.tmp", old); Write(recovery_rollback / kLock, {});
+  {
+    const DenyNewFiles reject_recovery(recovery_rollback);
+    Check(Migrate(recovery_rollback, archive, u'0') != ERROR_SUCCESS &&
+        !fs::exists(recovery_rollback / kStore) &&
+        Read(recovery_rollback / L".gesher-keystore.tmp") == old,
+        "failed recovery publication preserves exact original temporary");
+    ArchivedContains(archive, old);
+  }
+  Check(Migrate(recovery_rollback, archive, u'0') == ERROR_SUCCESS &&
+      Read(recovery_rollback / kStore) == ScrubbedGks1() &&
+      !fs::exists(recovery_rollback / L".gesher-keystore.tmp"), "recovery retry publishes sanitized metadata");
+
+  const auto side_linked = data(L"hardlinked-sidecar");
+  Write(side_linked / kStore, envelope); Write(side_linked / L"other", old);
+  fs::create_hard_link(side_linked / L"other", side_linked / L".gesher-keystore.preserved-link");
+  Check(Migrate(side_linked, archive, u'0') != ERROR_SUCCESS &&
+      Read(side_linked / L"other") == old && Read(side_linked / kStore) == envelope,
+      "hardlinked recovery artifact refuses admission without changing other name");
+  const auto side_reparse = data(L"reparse-sidecar");
+  Write(side_reparse / kStore, envelope);
+  const auto side_alias = side_reparse / L".gesher-keystore.unreadable-link";
+  Junction(side_alias, sidecars);
+  Check(Migrate(side_reparse, archive, u'0') != ERROR_SUCCESS &&
+      Read(side_reparse / kStore) == envelope && Read(sidecars / kStore) == envelope,
+      "reparse recovery artifact is not traversed and refuses admission");
+  Check(RemoveDirectoryW(side_alias.c_str()), "remove only owned recovery junction");
+  std::puts("PASS bounded store family archival, fixed-temp recovery, exact sealed sidecar, opaque refusal, rollback and link denials");
 
   LowboxDenied(fs::absolute(argv[0]), original);
   std::puts("PASS actual same-user AppContainer denied archive read and DACL mutation");

@@ -646,25 +646,72 @@ including IPv4-mapped IPv6, while retaining the original endpoint. Real Windows
 listeners on 127.0.0.2 and 127.9.8.7 verify source/target addresses, ports and
 bidirectional bytes. The ten relay groups and 27 framing checks pass; the exact
 predecessor fails the alias regression. No unrestricted host socket is handed
-to an application. UDP, general native WebView networking and source/interface
-contracts remain separate implementation gates.
+to an application. The next focused repair also applies and reads back explicit
+Windows interface selection before relay connect, with actual loopback traffic.
+UDP, general native WebView networking and full source/interface contracts remain
+separate implementation gates.
 
 New AndroidKeyStore persistence uses user-scoped DPAPI, with valid plaintext
-GKS2 stores sealed on first load under the existing process lock. There is no
+stores sealed on first load under the existing process lock. There is no
 plaintext fallback on protection failure. Legacy unknown-authority key archival
-is preserved. See [the persistence contract](../keystore.md) for the GKS3 format
+is preserved. See [the persistence contract](../keystore.md) for the GKP1 envelope
 and limits. A real Windows AppContainer probe passes the DPAPI primitive; CI
 requires the production Java provider and native DPAPI entry point on Windows
 2022 and 2025. Linux serialization uses an explicitly isolated fixture.
 
 Issue 783 remains open: ordinary installations still run under the interactive
-Windows identity, their data is user-owned, and software keys remain exportable
-inside the application. User-scoped DPAPI does not stop malware running as that
+Windows identity, their data is user-owned, and software key material remains
+inside the application process. Incoming main supplies opaque JCA handles and
+operation authorization; user-scoped DPAPI does not stop malware running as that
 same Windows user. A generally deployed separate service identity, opaque broker
-key operations and complete data/upgrade/retirement/backup qualification remain
+key isolation and complete data/upgrade/retirement/backup qualification remain
 required. The optional protected USB route does not establish those properties
 for ordinary desktop launches.
 
 The final hosted matrix and independent end-to-end QA remain required. Neither
 green focused tests nor this record makes the PR ready for approval while those
 implementation and execution gates remain open.
+
+## Current-main integration
+
+The follow-up integrates main at `4e2960390be24f046ad3e6fe69bd5901d33d9feb`.
+Published Binder rights operation identifiers 12–14 are retained; conflicting
+draft protected operations move to 31–33, and general Binder protocol version 6
+rejects mixed endpoints. Main's descriptor lifecycle, signal/TID conversion,
+storage-drive authorization, camera AppOps revocation and clipboard URI grants
+are composed with the protected paths.
+
+Main's preferred native launcher originally cleared an explicit sandbox request.
+It now delegates protected requests and inherited/parked protected-device routes
+to the existing production PowerShell supervisor, preserving its real authority,
+consent and lifecycle checks. Missing supervisor code fails the requested launch;
+the ordinary native route remains available for ordinary devices. The focused
+launcher fixture passes 131 checks at its declared VM argument boundary. The
+subsequent console-creation flag adjustment and final packaged launcher still
+require hosted qualification; these checks do not establish actual ART isolation.
+
+Main's authorization-aware opaque-key provider uses GKS2 through GKS5, including
+GKS3. The follow-up DPAPI envelope therefore uses the distinct GKP1 identifier;
+legacy quarantined metadata has its own GKA1 identifier. The integration retains
+authorization and usage-count enforcement instead of replacing the provider with
+the earlier exportable-key implementation.
+
+Prelaunch migration also inspects the bounded exact recovery-file family through
+the pinned directory handle, even when the active store is absent or already
+sealed. Raw recovery, preserved and unreadable files are privately archived and
+verified before their original leaves are removed. A valid fixed legacy
+temporary can restore an absent active store through a no-replace atomic rename;
+unknown recovery bytes are retained and admission fails instead of inventing a
+store. Already sealed recovery files remain intact. Focused real Windows tests
+cover these transitions, rollback, idempotence, ACLs and link/reparse denial;
+they do not replace installed service/ART qualification.
+
+Main deliberately retired the old selected/vector/scandir source-transition
+tools. This integration follows that deletion rather than recreating their
+source pins. Historical measurements and limitations above remain historical
+evidence; current production and behavioral CI gates remain required.
+
+GitHub created no check runs for the first follow-up head, and two explicit
+workflow dispatch attempts returned HTTP 500. The maintainer confirmed that
+hosted validation will be possible when runs resume. No final integrated
+hosted-CI or end-to-end success is claimed in this record.

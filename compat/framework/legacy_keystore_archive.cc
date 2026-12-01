@@ -266,24 +266,16 @@ struct Cursor {
 void U32(std::vector<BYTE>* output, uint32_t value) {
   for (int shift : {24, 16, 8, 0}) output->push_back(static_cast<BYTE>(value >> shift));
 }
-std::vector<BYTE> Scrub(const std::vector<BYTE>& input, bool* changed) {
+std::vector<BYTE> ScrubDraft(const std::vector<BYTE>& input, bool* changed) {
   Cursor cursor{input};
   const uint32_t magic = cursor.U32();
-  // GKS3 contains only a DPAPI envelope. Authentication and the enclosed GKS2
-  // authorization metadata are validated by the provider before any key use.
-  // Do not reinterpret ciphertext as a legacy key encoding or modify it here.
-  if (magic == 0x474b5333) {
-    Require(input.size() > 4);
-    *changed = false;
-    return input;
-  }
-  Require(magic == 0x474b5331 || magic == 0x474b5332);
+  Require(magic == 0x474b5331 || magic == 0x474b5332 || magic == 0x474b4131);
   const uint32_t count = cursor.U32();
   Require(count <= input.size() / 21);
-  *changed = magic == 0x474b5331;
+  *changed = magic != 0x474b4131;
   std::vector<BYTE> output;
   output.reserve(input.size());
-  U32(&output, 0x474b5332);
+  U32(&output, 0x474b4131);
   U32(&output, count);
   std::set<std::string> aliases;
   auto copy = [&](size_t first, size_t last) {
@@ -324,6 +316,151 @@ std::vector<BYTE> Scrub(const std::vector<BYTE>& input, bool* changed) {
   Require(cursor.position == input.size());
   return output;
 }
+// Main's GKS2..GKS5 store their authorization AFTER the key and certificates.
+// Draft PR GKS2 used a flag BEFORE the key. Never guess when both schemas parse.
+struct ModernEntry {
+  std::vector<BYTE> metadata, key, chain, authorization;
+  bool archived = false;
+};
+struct ModernStore {
+  std::vector<ModernEntry> entries;
+  bool changed = false;
+};
+BYTE Boolean(Cursor& cursor) {
+  const BYTE value = cursor.input[cursor.Take(1)];
+  Require(value <= 1);
+  return value;
+}
+std::vector<BYTE> Part(const Cursor& cursor, size_t first) {
+  return {cursor.input.begin() + first, cursor.input.begin() + cursor.position};
+}
+void Names(Cursor& cursor) {
+  const uint32_t count = cursor.U32();
+  Require(count <= 1024);
+  for (uint32_t n = 0; n < count; ++n) cursor.Utf();
+}
+ModernStore ParseModern(const std::vector<BYTE>& input) {
+  Cursor cursor{input};
+  const uint32_t magic = cursor.U32();
+  Require(magic >= 0x474b5332 && magic <= 0x474b5336);
+  const bool current = magic >= 0x474b5334;
+  if (magic >= 0x474b5333) cursor.Take(16);  // Persisted revision UUID.
+  const uint32_t count = cursor.U32();
+  Require(count <= input.size() / 21);
+  ModernStore store;
+  std::set<std::string> aliases;
+  for (uint32_t n = 0; n < count; ++n) {
+    ModernEntry entry;
+    size_t first = cursor.position;
+    cursor.Utf();
+    Require(aliases.emplace(reinterpret_cast<const char*>(input.data() + first), cursor.position - first).second);
+    const BYTE kind = input[cursor.Take(1)];
+    Require(kind >= 1 && kind <= 3);
+    cursor.Take(8);
+    cursor.Utf();
+    entry.metadata = Part(cursor, first);
+    if (magic == 0x474b5336) entry.archived = Boolean(cursor) != 0;
+    first = cursor.position;
+    const uint32_t key_size = cursor.U32();
+    cursor.Take(key_size);
+    entry.key = Part(cursor, first);
+    Require(kind != 3 || (key_size == 0 && !entry.archived));
+    Require(!entry.archived || key_size == 0);
+    first = cursor.position;
+    const uint32_t certificates = cursor.U32();
+    Require(certificates <= (input.size() - cursor.position) / 4);
+    Require(kind != 3 || certificates == 1);
+    Require(kind != 2 || certificates != 0);
+    for (uint32_t c = 0; c < certificates; ++c) cursor.Blob();
+    entry.chain = Part(cursor, first);
+    const bool authorization = Boolean(cursor) != 0;
+    Require(!authorization || (kind != 3 && (current || kind == 1) && !entry.archived));
+    entry.authorization.push_back(authorization ? 1 : 0);
+    if (authorization) {
+      first = cursor.position;
+      cursor.Take(16 + 12);  // Key UUID, size, origin and purposes.
+      Names(cursor); Names(cursor);  // Block modes and encryption paddings.
+      auto part = Part(cursor, first);
+      entry.authorization.insert(entry.authorization.end(), part.begin(), part.end());
+      if (current) {
+        first = cursor.position; Names(cursor); part = Part(cursor, first);
+        entry.authorization.insert(entry.authorization.end(), part.begin(), part.end());
+      } else U32(&entry.authorization, 0);  // No asymmetric padding field yet.
+      first = cursor.position; Names(cursor); part = Part(cursor, first);
+      entry.authorization.insert(entry.authorization.end(), part.begin(), part.end());
+      if (current) {
+        first = cursor.position; Names(cursor); part = Part(cursor, first);
+        entry.authorization.insert(entry.authorization.end(), part.begin(), part.end());
+      } else U32(&entry.authorization, 0);  // No MGF1 digest field yet.
+      first = cursor.position;
+      Boolean(cursor);
+      for (int date = 0; date < 3; ++date) if (Boolean(cursor)) cursor.Take(8);
+      part = Part(cursor, first);
+      entry.authorization.insert(entry.authorization.end(), part.begin(), part.end());
+      uint32_t uses = 0xffffffff;
+      if (magic >= 0x474b5335) {
+        uses = cursor.U32();
+        Require(uses == 0xffffffff || (uses > 0 && uses <= 0x7fffffff));
+      }
+      U32(&entry.authorization, uses);
+    } else if (kind != 3 && !entry.archived) {
+      // The old raw bytes cannot establish the key's allowed uses. Keep the
+      // original in the protected archive, expose only its alias/certificates.
+      entry.archived = true;
+      entry.key.assign(4, 0);
+      store.changed = true;
+    }
+    store.entries.push_back(std::move(entry));
+  }
+  Require(cursor.position == input.size());
+  return store;
+}
+std::vector<BYTE> Scrub(const std::vector<BYTE>& input, bool* changed) {
+  Cursor header{input};
+  const uint32_t magic = header.U32();
+  if (magic == 0x474b5031) {  // GKP1 is an opaque app-identity DPAPI envelope.
+    Require(input.size() > 4);
+    *changed = false;
+    return input;
+  }
+  if (magic == 0x474b5331 || magic == 0x474b4131) return ScrubDraft(input, changed);
+  bool draft_valid = false, draft_changed = false, modern_valid = false;
+  std::vector<BYTE> draft;
+  if (magic == 0x474b5332) {
+    try { draft = ScrubDraft(input, &draft_changed); draft_valid = true; }
+    catch (const Failure& failure) { if (failure.code != ERROR_INVALID_DATA) throw; }
+  }
+  ModernStore modern;
+  try { modern = ParseModern(input); modern_valid = true; }
+  catch (const Failure& failure) { if (failure.code != ERROR_INVALID_DATA) throw; }
+  // An empty GKS2 is byte-identical in both schemas and contains no key or
+  // authorization whose interpretation could differ. Canonicalize that one
+  // harmless case; reject every nonempty ambiguity.
+  if (draft_valid && modern_valid && modern.entries.empty()) {
+    *changed = draft_changed;
+    return draft;
+  }
+  Require(draft_valid != modern_valid);  // Unknown or ambiguous format: retain bytes.
+  if (draft_valid) { *changed = draft_changed; return draft; }
+  *changed = modern.changed;
+  if (!*changed) return input;
+  std::vector<BYTE> output;
+  U32(&output, 0x474b5336);  // GKS6: GKS5 plus an archived-key marker.
+  std::array<BYTE, 16> revision{};
+  Require(BCryptGenRandom(nullptr, revision.data(), static_cast<ULONG>(revision.size()),
+      BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0, ERROR_GEN_FAILURE);
+  output.insert(output.end(), revision.begin(), revision.end());
+  U32(&output, static_cast<uint32_t>(modern.entries.size()));
+  for (const auto& entry : modern.entries) {
+    output.insert(output.end(), entry.metadata.begin(), entry.metadata.end());
+    output.push_back(entry.archived ? 1 : 0);
+    for (const auto* part : {&entry.key, &entry.chain, &entry.authorization})
+      output.insert(output.end(), part->begin(), part->end());
+    Require(output.size() <= kMaximum, ERROR_FILE_TOO_LARGE);
+  }
+  return output;
+}
+
 void Rename(HANDLE file, HANDLE directory, const std::wstring& name, bool replace) {
   using Set = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
   const auto set = reinterpret_cast<Set>(reinterpret_cast<void*>(
@@ -364,7 +501,7 @@ struct Temporary {
 // parent of an archive whose final directory does not exist yet.
 struct PinnedDirectory {
   std::vector<Handle> chain;
-  explicit PinnedDirectory(const std::wstring& path) {
+  explicit PinnedDirectory(const std::wstring& path, bool enumerate = false) {
     size_t first;
     if (path.size() >= 3 && path[1] == L':' && path[2] == L'\\') first = 3;
     else if (path.starts_with(L"\\\\")) {
@@ -374,7 +511,8 @@ struct PinnedDirectory {
       first = share == path.npos ? path.size() : share + 1;
     } else throw Failure{ERROR_INVALID_NAME};
     HANDLE root = CreateFileW(path.substr(0, first).c_str(),
-        FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
+        FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE |
+            ((enumerate && first == path.size()) ? FILE_LIST_DIRECTORY : 0),
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     Win(root != INVALID_HANDLE_VALUE);
@@ -386,7 +524,8 @@ struct PinnedDirectory {
       Require(end > first, ERROR_INVALID_NAME);
       Handle child(OpenRelative(chain.back().value,
           std::wstring_view(path).substr(first, end - first),
-          FILE_READ_ATTRIBUTES | FILE_TRAVERSE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+          FILE_READ_ATTRIBUTES | FILE_TRAVERSE |
+              ((enumerate && end == path.size()) ? FILE_LIST_DIRECTORY : 0), FILE_SHARE_READ | FILE_SHARE_WRITE,
           FILE_OPEN, true));
       Info(child.value, true);
       chain.push_back(std::move(child));
@@ -395,6 +534,62 @@ struct PinnedDirectory {
   }
   HANDLE get() const { return chain.back().value; }
 };
+
+// Enumerate only documented store/recovery leaves. The source directory is
+// already pinned no-follow; no child path or reparse target is traversed.
+std::vector<std::wstring> RecoveryLeaves(HANDLE source) {
+  std::vector<std::wstring> result;
+  alignas(FILE_ID_BOTH_DIR_INFO) std::array<BYTE, 16384> buffer{};
+  bool restart = true;
+  size_t scanned = 0;
+  for (;;) {
+    const auto kind = restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+    if (!GetFileInformationByHandleEx(source, kind, buffer.data(), static_cast<DWORD>(buffer.size()))) {
+      if (GetLastError() == ERROR_NO_MORE_FILES) break;
+      throw Failure{GetLastError()};
+    }
+    restart = false;
+    size_t offset = 0;
+    for (;;) {
+      Require(offset <= buffer.size() - offsetof(FILE_ID_BOTH_DIR_INFO, FileName));
+      const auto* entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + offset);
+      Require(entry->FileNameLength % sizeof(wchar_t) == 0 &&
+          entry->FileNameLength <= buffer.size() - offset - offsetof(FILE_ID_BOTH_DIR_INFO, FileName));
+      Require(++scanned <= 65536, ERROR_BUFFER_OVERFLOW);
+      std::wstring name(entry->FileName, entry->FileNameLength / sizeof(wchar_t));
+      std::wstring lower = name;
+      std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) {
+        return c >= L'A' && c <= L'Z' ? wchar_t(c + (L'a' - L'A')) : c;
+      });
+      constexpr std::wstring_view native_prefix = L".gesher-key-";
+      const bool native_temporary = lower.size() == native_prefix.size() + 32 + 4 &&
+          lower.starts_with(native_prefix) && lower.ends_with(L".tmp") &&
+          std::all_of(lower.begin() + native_prefix.size(), lower.end() - 4, [](wchar_t c) {
+            return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+          });
+      const bool sensitive = native_temporary || lower == L".gesher-keystore.tmp" ||
+          (lower.starts_with(L".gesher-keystore-") && lower.ends_with(L".tmp")) ||
+          lower.starts_with(L".gesher-keystore.preserved-") ||
+          lower.starts_with(L".gesher-keystore.unreadable-") ||
+          lower.starts_with(L".gesher-keystore.abandoned-");
+      if (sensitive) {
+        Require(!(entry->FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)),
+            ERROR_CANT_ACCESS_FILE);
+        Require(result.size() < 256, ERROR_BUFFER_OVERFLOW);
+        result.push_back(std::move(name));
+      }
+      if (!entry->NextEntryOffset) break;
+      Require(entry->NextEntryOffset >= offsetof(FILE_ID_BOTH_DIR_INFO, FileName) &&
+          entry->NextEntryOffset <= buffer.size() - offset, ERROR_INVALID_DATA);
+      offset += entry->NextEntryOffset;
+    }
+  }
+  std::sort(result.begin(), result.end());
+  return result;
+}
+bool Sealed(const std::vector<BYTE>& raw) {
+  return raw.size() > 4 && raw[0] == 0x47 && raw[1] == 0x4b && raw[2] == 0x50 && raw[3] == 0x31;
+}
 
 void CommitArchive(HANDLE directory, const std::wstring& name, const std::vector<BYTE>& original,
                    const ArchiveSecurity& policy) {
@@ -426,23 +621,23 @@ uint32_t ArchiveLegacy(const std::u16string& data_directory, const std::u16strin
   const size_t split = archive_path.rfind(L'\\');
   Require(split != archive_path.npos && split + 1 < archive_path.size(), ERROR_INVALID_NAME);
   std::unique_ptr<PinnedDirectory> source_chain;
-  try { source_chain = std::make_unique<PinnedDirectory>(source_path); }
+  try { source_chain = std::make_unique<PinnedDirectory>(source_path, true); }
   catch (const Failure& failure) {
     if (failure.code == ERROR_PATH_NOT_FOUND || failure.code == ERROR_FILE_NOT_FOUND) return ERROR_SUCCESS;
     throw;
   }
   const HANDLE source = source_chain->get();
-  // Avoid creating lock files or needing write permission when no migration is
-  // required. Reopen and parse under the exclusive sidecar before any change.
+  // A current/absent active store does not excuse old plaintext recovery
+  // artifacts. Enumerate before the no-write fast path and again under lock.
+  const auto initial_recovery = RecoveryLeaves(source);
+  bool active_changed = false;
   try {
     Handle probe(OpenRelative(source, kStore, GENERIC_READ, kSharing, FILE_OPEN, false));
-    bool changed = false;
-    Scrub(Read(probe.value), &changed);
-    if (!changed) return ERROR_SUCCESS;
+    Scrub(Read(probe.value), &active_changed);
   } catch (const Failure& failure) {
-    if (failure.code == ERROR_FILE_NOT_FOUND || failure.code == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
-    throw;
+    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
   }
+  if (!active_changed && initial_recovery.empty()) return ERROR_SUCCESS;
   Handle lock;
   const ULONGLONG deadline = GetTickCount64() + 5000;
   for (;;) {
@@ -457,48 +652,87 @@ uint32_t ArchiveLegacy(const std::u16string& data_directory, const std::u16strin
     }
   }
   Info(lock.value, false);
-  Handle original;
-  try { original.value = OpenRelative(source, kStore, GENERIC_READ | READ_CONTROL,
-      kSharing, FILE_OPEN, false); }
-  catch (const Failure& failure) {
-    if (failure.code == ERROR_FILE_NOT_FOUND || failure.code == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
-    throw;
+  const auto recovery = RecoveryLeaves(source);
+  std::unique_ptr<ArchiveSecurity> policy;
+  std::unique_ptr<PinnedDirectory> archive_parent;
+  Handle archive, bucket;
+  auto archive_bytes = [&](const std::vector<BYTE>& raw) {
+    if (!policy) {
+      policy = std::make_unique<ArchiveSecurity>();
+      archive_parent = std::make_unique<PinnedDirectory>(archive_path.substr(0, split == 2 ? 3 : split));
+      archive.value = OpenRelative(archive_parent->get(), archive_path.substr(split + 1),
+          FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
+          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, true, policy->descriptor.value);
+      Info(archive.value, true); policy->Verify(archive.value);
+      const std::wstring name(binding.begin(), binding.end());
+      bucket.value = OpenRelative(archive.value, name,
+          FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, true, policy->descriptor.value);
+      Info(bucket.value, true); policy->Verify(bucket.value);
+    }
+    CommitArchive(bucket.value, Hash(raw) + L".gks", raw, *policy);
+  };
+  size_t total_bytes = 0;
+  auto read_bounded = [&](HANDLE file) {
+    auto raw = Read(file);
+    Require(raw.size() <= 64 * 1024 * 1024 - total_bytes, ERROR_FILE_TOO_LARGE);
+    total_bytes += raw.size();
+    return raw;
+  };
+  auto recheck = [&](HANDLE original, const std::wstring& name, const std::vector<BYTE>& raw) {
+    Handle current(OpenRelative(source, name, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, false));
+    Info(current.value, false);
+    Require(Same(original, current.value) && Read(original) == raw, ERROR_RETRY);
+  };
+  auto replace = [&](HANDLE original, const std::wstring& original_name,
+                     const std::vector<BYTE>& raw, const std::vector<BYTE>& clean, bool recovery_only) {
+    auto descriptor = Security(original, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION);
+    Win(SetSecurityDescriptorControl(descriptor.data(), SE_DACL_PROTECTED, SE_DACL_PROTECTED));
+    Temporary replacement(source, descriptor.data());
+    Write(replacement.file.value, clean);
+    Require(Read(replacement.file.value) == clean, ERROR_CRC);
+    recheck(original, original_name, raw);
+    // Recovery may create an absent active store, never replace a concurrent one.
+    Rename(replacement.file.value, source, kStore, !recovery_only);
+    replacement.committed = true;
+  };
+  bool active_exists = false;
+  try {
+    Handle original(OpenRelative(source, kStore, GENERIC_READ | READ_CONTROL, kSharing, FILE_OPEN, false));
+    const auto info = Info(original.value, false);
+    active_exists = true;
+    const auto raw = read_bounded(original.value);
+    bool changed = false;
+    const auto clean = Scrub(raw, &changed);
+    if (changed) {
+      Require(!(info.dwFileAttributes & FILE_ATTRIBUTE_READONLY), ERROR_ACCESS_DENIED);
+      archive_bytes(raw);
+      replace(original.value, kStore, raw, clean, false);
+    }
+  } catch (const Failure& failure) {
+    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
+    // A missing source at open is ordinary; disappearance during replacement
+    // must not turn a failed transaction into a successful admission.
+    Require(!active_exists, ERROR_RETRY);
   }
-  const auto source_info = Info(original.value, false);
-  const auto raw = Read(original.value);
-  bool changed = false;
-  const auto scrubbed = Scrub(raw, &changed);
-  if (!changed) return ERROR_SUCCESS;
-  Require(!(source_info.dwFileAttributes & FILE_ATTRIBUTE_READONLY), ERROR_ACCESS_DENIED);
-  ArchiveSecurity policy;
-  PinnedDirectory archive_parent(archive_path.substr(0, split == 2 ? 3 : split));
-  Handle archive(OpenRelative(archive_parent.get(), archive_path.substr(split + 1),
-      FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, true, policy.descriptor.value));
-  Info(archive.value, true);
-  policy.Verify(archive.value);
-  const std::wstring name(binding.begin(), binding.end());
-  Handle bucket(OpenRelative(archive.value, name,
-      FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES | READ_CONTROL,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, true, policy.descriptor.value));
-  Info(bucket.value, true);
-  policy.Verify(bucket.value);
-  CommitArchive(bucket.value, Hash(raw) + L".gks", raw, policy);
-  auto descriptor = Security(original.value, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION);
-  Win(SetSecurityDescriptorControl(descriptor.data(), SE_DACL_PROTECTED, SE_DACL_PROTECTED));
-  Temporary replacement(source, descriptor.data());
-  Write(replacement.file.value, scrubbed);
-  Require(Read(replacement.file.value) == scrubbed, ERROR_CRC);
-  // Both parent handles remain pinned against rename. The per-store share0
-  // sidecar excludes provider transactions throughout this read/modify/write.
-  // Recheck the fixed no-follow leaf before publishing, without resolving a
-  // caller-controlled target path or writing through a hardlink/reparse point.
-  Handle current(OpenRelative(source, kStore, FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, false));
-  Info(current.value, false);
-  Require(Same(original.value, current.value) && Read(original.value) == raw, ERROR_RETRY);
-  Rename(replacement.file.value, source, kStore, true);
-  replacement.committed = true;
+  for (const auto& name : recovery) {
+    Handle original(OpenRelative(source, name, GENERIC_READ | READ_CONTROL | DELETE,
+        kSharing, FILE_OPEN, false));
+    Info(original.value, false);
+    const auto raw = read_bounded(original.value);
+    if (Sealed(raw)) continue;  // Already protected; retain exact recovery bytes.
+    archive_bytes(raw);  // Durable private copy precedes every visible change.
+    if (!active_exists && _wcsicmp(name.c_str(), L".gesher-keystore.tmp") == 0) {
+      bool changed = false;
+      const auto clean = Scrub(raw, &changed);  // Unknown/corrupt recovery fails closed.
+      replace(original.value, name, raw, clean, true);
+      active_exists = true;
+    }
+    recheck(original.value, name, raw);
+    FILE_DISPOSITION_INFO erase{TRUE};
+    Win(SetFileInformationByHandle(original.value, FileDispositionInfo, &erase, sizeof(erase)));
+  }
   return ERROR_SUCCESS;
 } catch (const Failure& failure) {
   return failure.code;

@@ -185,6 +185,19 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (mExactAlarmAccessRequests == null) mExactAlarmAccessRequests = new ExactAlarmAccessRequests(this);
         return mExactAlarmAccessRequests;
     }
+    private volatile PowerAllowlist mPowerAllowlist;
+    /** The user's battery optimization exemptions: durable, unless package state is transient. */
+    PowerAllowlist powerAllowlist() {
+        PowerAllowlist allowlist = mPowerAllowlist;
+        if (allowlist != null) return allowlist;
+        synchronized (this) {
+            if (mPowerAllowlist == null) {
+                mPowerAllowlist = new PowerAllowlist(this, mTransientEnabled ? null
+                        : java.nio.file.Path.of(Device.dataDir(), "system", "power-allowlist"));
+            }
+            return mPowerAllowlist;
+        }
+    }
 
     /** One policy/operation ledger shared by the Binder and all server consumers. */
     public AppOpsService appOps() {
@@ -373,6 +386,9 @@ public final class PackageManagerService extends IPackageManager.Default {
             // checks. Do not call application Binders until that outer lock is released.
             synchronized (publicationLock) { }
             if (get(name) != pkg || isRemovalPending(name)) return;
+            // Verify the new record's App Links domains; until then it has no approval.
+            DomainVerifications verifications = mDomainVerifications;
+            if (verifications != null) verifications.packageChanged(name);
             notifyDesktopLauncher(pkg);
             for (Consumer<ApkPackage> listener : mPackageChanges) {
                 if (get(name) != pkg || isRemovalPending(name)) return;
@@ -395,6 +411,9 @@ public final class PackageManagerService extends IPackageManager.Default {
         final int uid = pkg.uid();
         mPackageEventExecutor.execute(() -> {
             synchronized (publicationLock) { }
+            // Uninstalling revokes the package's domain verification and the user's choices.
+            DomainVerifications verifications = mDomainVerifications;
+            if (verifications != null) verifications.packageRemoved(name, pkg);
             Intent removed = new Intent(Intent.ACTION_PACKAGE_REMOVED, Uri.fromParts("package", name, null))
                     .putExtra(Intent.EXTRA_UID, uid).putExtra(Intent.EXTRA_REPLACING, false)
                     .putExtra(Intent.EXTRA_DATA_REMOVED, true);
@@ -680,6 +699,9 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (userId == 0 && PackageInstallerService.CONFIRM_ACTIVITY.equals(className)) {
             return mInstallerService.confirmationInfo();
         }
+        if (userId == 0 && mInstallerService != null && PackageInstallerService.INSTALL_START.equals(className)) {
+            return mInstallerService.installStartInfo();
+        }
         ApkPackage p = get(className.getPackageName());
         if (p == null && userId == 0 && ExactAlarmAccessRequests.PACKAGE.equals(className.getPackageName())) {
             ActivityInfo nativeActivity = exactAlarmAccessRequests().activityInfo(className, flags);
@@ -754,6 +776,14 @@ public final class PackageManagerService extends IPackageManager.Default {
             if (isRemovalPending(p.packageName)) continue;
             result.addAll(p.queryIntentActivities(intent, resolvedType, flags));
         }
+        // Android's package installer for ACTION_INSTALL_PACKAGE / ACTION_VIEW of an APK
+        // content URI (PackageInstallerService.startInstallIntent). As AOSP's InstallStart
+        // (priority 1, third-party filter priorities clamped to 0) it comes first; an
+        // installed app's own APK handler is still listed after it.
+        if (userId == 0 && mInstallerService != null) {
+            ResolveInfo installer = mInstallerService.resolveInstallStart(intent, resolvedType);
+            if (installer != null) result.add(0, installer);
+        }
         // The Windows default browser (BrowserPackageSupport), after the installed apps'
         // activities: an app's own http(s) filter still resolves first.
         if (intent != null && get(BrowserPackageSupport.PACKAGE) == null) {
@@ -765,7 +795,30 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (intent != null && userId == 0 && get(WindowsUriHandlers.PACKAGE) == null) {
             result.addAll(mUriHandlers.queryIntentActivities(intent, resolvedType, flags));
         }
+        // Verified App Links (docs/app-links.md): an implicit http(s) link goes to the apps
+        // approved for its host, otherwise to the browsers, as on Android 12+.
+        if (intent != null && userId == 0 && intent.getPackage() == null
+                && intent.getComponent() == null && intent.hasWebURI()) {
+            return AppLinkDomains.filter(intent, flags, result, mDomainVerifications);
+        }
         return result;
+    }
+
+    private volatile DomainVerifications mDomainVerifications;
+
+    /** Domain verification state and its verifier (docs/app-links.md), created on first use. */
+    DomainVerifications domainVerifications() {
+        DomainVerifications verifications = mDomainVerifications;
+        if (verifications != null) return verifications;
+        synchronized (this) {
+            if (mDomainVerifications == null) {
+                mDomainVerifications = new DomainVerifications(AppLinkDomains.packages(this),
+                        new AppLinkVerifier(), mTransientEnabled ? null
+                                : new java.io.File(Device.dataDir(), "system/domain-verification"),
+                        DomainVerifications.daemonScheduler());
+            }
+            return mDomainVerifications;
+        }
     }
 
     /** Visibility to an installed service, from the already authenticated caller's package. */
@@ -850,7 +903,7 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (android.provider.DocumentsContract.PROVIDER_INTERFACE.equals(intent.getAction())
                 && (intent.getPackage() == null || "android".equals(intent.getPackage()))
                 && intent.getComponent() == null) {
-            ProviderInfo docProvider = hostedProvider(DocumentsStorageProvider.AUTHORITY);
+            ProviderInfo docProvider = hostedProvider(DocumentsStorageProvider.AUTHORITY, flags);
             if (docProvider != null) {
                 ResolveInfo info = new ResolveInfo();
                 info.providerInfo = docProvider;
@@ -877,14 +930,8 @@ public final class PackageManagerService extends IPackageManager.Default {
     @Override
     public ProviderInfo resolveContentProvider(String name, long flags, int userId) {
         if (userId != 0) return null;
-        ProviderInfo hosted = hostedProvider(name);
-        if (hosted != null) {
-            if (ContactsProviderSupport.isSystemAuthority(name)
-                    && !ContactsProviderSupport.matchesProviderFlags(flags)) {
-                return null;
-            }
-            return hosted;
-        }
+        ProviderInfo hosted = hostedProvider(name, flags);
+        if (hosted != null) return hosted;
         if (mHostedProviders == null && ContactsProviderSupport.isSystemAuthority(name)
                 && ContentProviders.declaredProvider(this, name) == null) {
             ProviderInfo builtIn = ContactsProviderSupport.providerForAuthority(name, flags);
@@ -897,7 +944,7 @@ public final class PackageManagerService extends IPackageManager.Default {
 
     void setHostedProviders(ContentProviders providers) { mHostedProviders = providers; }
 
-    private ProviderInfo hostedProvider(String authority) {
+    private ProviderInfo hostedProvider(String authority, long flags) {
         ContentProviders providers = mHostedProviders;
         ContentProviders.RegisteredProvider registration = providers == null ? null
                 : providers.registeredProvider(authority);
@@ -905,6 +952,12 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (ContentProviders.declaredProvider(this, authority) != null) {
             throw new SecurityException("Conflicting hosted provider authority");
         }
+        // With no explicit Direct Boot flags, both classes are available to the unlocked user.
+        long bootFlags = flags & (PackageManager.MATCH_DIRECT_BOOT_AWARE
+                | PackageManager.MATCH_DIRECT_BOOT_UNAWARE);
+        long awareness = registration.info.directBootAware ? PackageManager.MATCH_DIRECT_BOOT_AWARE
+                : PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
+        if (bootFlags != 0 && (bootFlags & awareness) == 0) return null;
         return new ProviderInfo(registration.info);
     }
 
@@ -1206,8 +1259,8 @@ public final class PackageManagerService extends IPackageManager.Default {
     /**
      * The device's system features (docs/e2e.md): a phone-sized window with a mouse
      * (touchscreen and faketouch, matching {@link com.gesher.app.DeviceProfile#configuration()},
-     * both orientations) whose launcher could host app widgets (apps reach
-     * AppWidgetManager only on devices with app_widgets, and phone apps assume it).
+     * both orientations) and App Widgets ({@link AppWidgetService}, with Gesher Widgets as
+     * the device's host; docs/app-widgets.md).
      * FEATURE_WIFI follows the real WLAN adapters (docs/wifi.md); no Wi-Fi Direct, Aware,
      * RTT or Passpoint feature is claimed. Sensors follow the ones SensorManager lists
      * ({@link #addSensorFeatures}). Telephony (docs/telephony.md) is there only when
@@ -1239,6 +1292,8 @@ public final class PackageManagerService extends IPackageManager.Default {
             new android.util.ArrayMap<>();
 
     static {
+        // App Widgets: AppWidgetService discovers providers and binds widgets for hosts,
+        // and Gesher Widgets is the device's host (docs/app-widgets.md).
         for (String name : new String[] {PackageManager.FEATURE_APP_WIDGETS,
                 PackageManager.FEATURE_TOUCHSCREEN,
                 PackageManager.FEATURE_FAKETOUCH, PackageManager.FEATURE_SCREEN_PORTRAIT,

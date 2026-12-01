@@ -43,6 +43,7 @@ def generate(directory: Path) -> Path:
         if len(found) != 1:
             raise ValueError("missing or ambiguous signal constant: " + key)
         constants.extend(found)
+    constants.append(re.findall(r"^constexpr int kSigalrm[^\n]+", signal, re.M)[0])
     for key in ("kEPERM", "kESRCH", "kEAGAIN", "kEINVAL", "kENOSYS"):
         found = re.findall(r"^constexpr int " + key + r"[^\n]+", shim, re.M)
         if len(found) != 1:
@@ -56,12 +57,21 @@ def generate(directory: Path) -> Path:
     delivery = [function(signal, name) for name in (
         "uint64_t Bit(", "bool Valid(", "void Pop(", "bool DefaultIgnores(",
         "bool DefaultStops(", "bool ActionSupported(", "bool ClaimActionLocked(",
-        "int Run(", "int TakeDeliverable(", "int DeliverAll(", "BionicSiginfo MakeInfo(",
+        "int Run(", "void PopProcessPending(", "int TakeDeliverableLocked(",
+        "int TakeDeliverable(", "int DeliverAll(", "BionicSiginfo MakeInfo(",
         "int SendFromSelf(", "int SendToOtherThread(")]
     routing = [function(signal, name) for name in (
         "int RegisteredSignalTarget(", "int SendToThread(",
         "int BIONIC_SYSV Tgkill(", "int BIONIC_SYSV Tkill(")]
-    replacements = {"@CONSTANTS@": "\n".join(constants), "@TYPES@": "\n".join(types),
+    unistd = (ROOT / "compat/posix/src/unistd.cc").read_text()
+    tids = "std::atomic<DWORD> g_main_win_tid{0};\n"
+    tids += "\n".join(function(unistd, name) for name in (
+        "void ReserveMainThreadWinTid(", "DWORD EnsureMainThreadWinTid("))
+    tids += "\nconst DWORD kInitMainThreadWinTid = EnsureMainThreadWinTid();\n"
+    tids += "\n".join(function(unistd, name) for name in (
+        "DWORD MainThreadWinTid(", "pid_t LinuxTidFromWinTid(", "DWORD WinTidFromLinuxTid("))
+    print("production TID source SHA256 " + hashlib.sha256(unistd.encode()).hexdigest(), flush=True)
+    replacements = {"@TID@": tids, "@CONSTANTS@": "\n".join(constants), "@TYPES@": "\n".join(types),
                     "@STATE@": "\n".join(state), "@DELIVERY@": "\n".join(delivery),
                     "@ROUTING@": "\n".join(routing),
                     "@PTHREAD_LOOKUP@": function(pthread, "int PthreadSignalTargetByTid(")}
@@ -73,7 +83,7 @@ def generate(directory: Path) -> Path:
     print("extracted bodies SHA256 " + hashlib.sha256("\n".join(replacements.values()).encode()).hexdigest(), flush=True)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "gesher").mkdir(exist_ok=True)
-    for name in ("pending_signals.h", "futex_interrupt.h"):
+    for name in ("pending_signals.h", "futex_interrupt.h", "signal_stack.h", "tid.h"):
         data = (ROOT / "compat/posix/include/gesher" / name).read_bytes()
         (directory / "gesher" / name).write_bytes(data)
         print(name + " SHA256 " + hashlib.sha256(data).hexdigest(), flush=True)

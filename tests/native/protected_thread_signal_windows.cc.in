@@ -24,11 +24,16 @@
 #include <errno.h>
 #include "gesher/pending_signals.h"
 #include "gesher/futex_interrupt.h"
+#include "gesher/signal_stack.h"
+#include "gesher/tid.h"
 #define BIONIC_SYSV
 
 // Explicit process boundary: this fixture creates Windows threads in its initial
 // process. Fork restore and its deferred retirement wait have separate gates.
 namespace gesher { bool InForkedChild() { return false; } }
+namespace gesher {
+@TID@
+}
 
 std::atomic<int> queued_nodes{0};
 extern "C" bool gesher_signal_queue_acquire(bool) { ++queued_nodes; return true; }
@@ -78,6 +83,9 @@ void Dispatch(ThreadState*, int sig, const BionicSiginfo& info, const BionicSiga
 [[maybe_unused]] bool GuestContextAvailable() { return false; }
 uint32_t getuid() { return 10000; }
 void InterruptGuestThread(uint32_t) {}
+// Timer scheduling is outside this thread-routing fixture. Abort if an actual
+// SIGALRM dequeue reaches it; never report timer success from this boundary.
+void RearmRealTimerLocked() { std::abort(); }
 @DELIVERY@
 std::atomic<int> remote_calls{0}, remote_result{0}, remote_pid{0};
 int KillOtherProcess(int pid, int sig) {
@@ -353,7 +361,8 @@ struct Remote {
 };
 void MainCases() {
   // The extracted declaration lines also retain these neighboring constants.
-  static_cast<void>(kSaNodefer); static_cast<void>(kSiUser); static_cast<void>(kSiQueue);
+  static_cast<void>(kSaNodefer); static_cast<void>(kSaOnstack);
+  static_cast<void>(kSiUser); static_cast<void>(kSiQueue); static_cast<void>(kSiKernel);
   std::puts("Protected local signals: real Windows DACL/handles/waits/retirement and exact production routing/queue/claim; fixture registry population, final frame/UID, futex/ARM64 and remote authorization boundaries");
   auto restriction = Descriptor(L"D:P(A;;GA;;;SY)");
   std::wstring user;
@@ -366,7 +375,9 @@ void MainCases() {
   const DWORD initial_tid = GetCurrentThreadId();
   OnOtherThread([&] { AsRestricted(caller.get(), [&] {
     DeniedNamedOpen(initial_tid);
-    Check(Tgkill(static_cast<int>(GetCurrentProcessId()), static_cast<int>(initial_tid), 10) == 0,
+    Check(Tgkill(static_cast<int>(GetCurrentProcessId()), static_cast<int>(initial_tid), 10) == -1 && errno == kESRCH,
+        "raw leader Windows TID is not a second Linux identity");
+    Check(Tgkill(static_cast<int>(GetCurrentProcessId()), static_cast<int>(GetCurrentProcessId()), 10) == 0,
         "another thread reaches sealed initial registered thread");
   }); });
   Check(DeliverAll(initial) == 0 && delivered.count == 1 && delivered.tid == initial_tid,

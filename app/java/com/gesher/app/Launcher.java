@@ -13,9 +13,11 @@ import android.app.IActivityTaskManager;
 import android.app.WaitResult;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.IPackageManager;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.ServiceManager;
 import android.os.SystemClock;
@@ -133,6 +135,42 @@ public final class Launcher {
     static final String ERROR_FILE_ENV = "GESHER_LAUNCH_ERROR_FILE";
     /** The caller-owned file receives the failure reason as UTF-8. */
     private static String sErrorFile;
+
+    /**
+     * The launch intent, as a launcher makes it: MAIN/LAUNCHER for {@code requested}, or,
+     * without one, for the activity {@link #launchComponent} chooses (Google's MAIN/INFO
+     * "Google" entry, not its earlier "Voice Search" alias). With nothing to choose, the
+     * package alone, so the system server reports that nothing resolves.
+     */
+    public static Intent launchIntent(IPackageManager pm, String pkg, String requested)
+            throws android.os.RemoteException {
+        Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (requested != null) {
+            String cls = requested.startsWith(".") ? pkg + requested
+                    : requested.indexOf('.') < 0 ? pkg + "." + requested : requested;
+            return intent.setComponent(new ComponentName(pkg, cls));
+        }
+        ComponentName launch = launchComponent(pm, pkg);
+        return launch != null ? intent.setComponent(launch) : intent.setPackage(pkg);
+    }
+
+    /**
+     * The activity PackageManager.getLaunchIntentForPackage starts: the first MAIN/INFO
+     * match, else the first MAIN/LAUNCHER one; null when neither resolves.
+     */
+    public static ComponentName launchComponent(IPackageManager pm, String pkg)
+            throws android.os.RemoteException {
+        for (String category : new String[] {Intent.CATEGORY_INFO, Intent.CATEGORY_LAUNCHER}) {
+            Intent query = new Intent(Intent.ACTION_MAIN).addCategory(category).setPackage(pkg);
+            List<ResolveInfo> found = pm.queryIntentActivities(query, null, 0L, 0).getList();
+            if (found != null && !found.isEmpty() && found.get(0).activityInfo != null) {
+                ActivityInfo a = found.get(0).activityInfo;
+                return new ComponentName(a.packageName, a.name);
+            }
+        }
+        return null;
+    }
 
     private Launcher() {
     }
@@ -732,13 +770,15 @@ public final class Launcher {
     private static boolean waitReady(Properties state, File ready) throws IOException {
         String pid = String.valueOf(Device.pid(state, Device.SYSTEM_SERVER));
         long deadline = SystemClock.uptimeMillis() + READY_TIMEOUT_MS;
+        long sleepMs = 25;
         while (SystemClock.uptimeMillis() < deadline) {
             if (ready.isFile() && pid.equals(new String(Files.readAllBytes(ready.toPath()),
                     StandardCharsets.UTF_8).trim())) {
                 return true;
             }
             if (!Device.alive(state, Device.SYSTEM_SERVER)) return false;
-            SystemClock.sleep(200);
+            SystemClock.sleep(sleepMs);
+            sleepMs = Math.min(200, sleepMs * 2);
         }
         return false;
     }
@@ -857,10 +897,13 @@ public final class Launcher {
 
     /** The device's gesher service, waited for (it is registered with the others). */
     private static GesherService.Client gesher() {
-        for (int i = 0; i < 300; i++) {
+        long sleepMs = 20;
+        long deadline = SystemClock.uptimeMillis() + 30_000;
+        while (SystemClock.uptimeMillis() < deadline) {
             GesherService.Client c = GesherService.Client.find();
             if (c != null) return c;
-            SystemClock.sleep(100);
+            SystemClock.sleep(sleepMs);
+            sleepMs = Math.min(100, sleepMs * 2);
         }
         throw new IllegalStateException(text("no_service"));
     }
@@ -1229,14 +1272,12 @@ public final class Launcher {
             intent = AppShell.dynamicShortcutIntent(pkg, shortcutId, identity);
         }
         if (intent == null) {
-            intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            if (activity == null) {
-                intent.setPackage(pkg);
-            } else {
-                String cls = activity.startsWith(".") ? pkg + activity
-                        : activity.indexOf('.') < 0 ? pkg + "." + activity : activity;
-                intent.setComponent(new ComponentName(pkg, cls));
+            intent = launchIntent(IPackageManager.Stub.asInterface(
+                    ServiceManager.getService("package")), pkg, activity);
+            if (activity == null && shortcutId == null) {
+                // LauncherApps uses task reset for the app icon, honoring the root's
+                // and its activities' manifest policy when a matching task is reopened.
+                intent.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             }
         } else {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

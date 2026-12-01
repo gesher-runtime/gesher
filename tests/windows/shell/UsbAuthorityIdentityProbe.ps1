@@ -226,7 +226,7 @@ public sealed class GesherSystemIdentityProbe : IDisposable {
         $activeFile = Get-Item -LiteralPath $active -Force
         if (($activeFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $activeFile.Length -ne 36 -or
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($active)) -cne
-                'R0tTMgAAAAEAA29sZAEAAAAAAAAAAQADQUVTAgAAAAAAAAAA') {
+                'R0tBMQAAAAEAA29sZAEAAAAAAAAAAQADQUVTAgAAAAAAAAAA') {
             throw 'App-visible store did not retain exactly the blocked metadata with no key payload.'
         }
         $ids = @($requestData.GuestProcessIds)

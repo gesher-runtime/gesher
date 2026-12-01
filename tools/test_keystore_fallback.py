@@ -42,6 +42,23 @@ def check_process_lock(command, directory):
     subprocess.run([*command, "race-check", str(directory), str(directory.parent)], check=True, timeout=60)
 
 
+def build_crypto_library(java_home, work, cxx="cl"):
+    library = work / "libgesher_account_crypto.so"
+    if os.name == "nt":
+        native = [cxx, "/nologo", "/LD", "/W4", "/WX", "/TC",
+                    "/I" + str(java_home / "include"),
+                    "/I" + str(java_home / "include/win32"),
+                    str(ROOT / "tests/native/keystore_crypto_jni_test.c"),
+                    "/Fe:" + str(library), "/link", "crypt32.lib"]
+    else:
+        print("Isolated Linux serialization fixture; no Windows DPAPI evidence", flush=True)
+        native = ["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                  "-I" + str(java_home / "include"),
+                  "-I" + str(java_home / "include/linux"),
+                  str(ROOT / "tests/native/keystore_crypto_linux_fixture.c"), "-o", str(library)]
+    subprocess.run(native, cwd=work, check=True, timeout=60)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java-home", type=Path, required=True)
@@ -56,23 +73,10 @@ def main():
         classes = work / "classes"
         # The production provider resolves its companion from the runtime boot jar.
         # Build the actual native entry point, changing only JNI's host ABI.
-        library = work / "libgesher_account_crypto.so"
-        if os.name == "nt":
-            native = [args.cxx, "/nologo", "/LD", "/W4", "/WX", "/TC",
-                        "/I" + str(args.java_home / "include"),
-                        "/I" + str(args.java_home / "include/win32"),
-                        str(ROOT / "tests/native/keystore_crypto_jni_test.c"),
-                        "/Fe:" + str(library), "/link", "crypt32.lib"]
-        else:
-            print("Isolated Linux serialization fixture; no Windows DPAPI evidence", flush=True)
-            native = ["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-                      "-I" + str(args.java_home / "include"),
-                      "-I" + str(args.java_home / "include/linux"),
-                      str(ROOT / "tests/native/keystore_crypto_linux_fixture.c"), "-o", str(library)]
-        subprocess.run(native, cwd=work, check=True, timeout=60)
+        build_crypto_library(args.java_home, work, args.cxx)
         android = os.pathsep.join(map(str, (args.framework_classes, args.core_classes)))
         sources = [
-            ROOT / "app/java/com/gesher/app/AndroidKeyStore.java",
+            *sorted((ROOT / "app/java/com/gesher/app").glob("AndroidKeyStore*.java")),
             *FIXTURE.rglob("*.java"),
         ]
         subprocess.run(

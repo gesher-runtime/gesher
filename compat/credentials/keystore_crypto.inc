@@ -26,7 +26,7 @@ Java_com_gesher_app_AndroidKeyStore_nativeCrypt(JNIEnv* env, jclass cls,
     return NULL;
   }
   DATA_BLOB source = {(DWORD)size, bytes}, output = {0, NULL};
-  BYTE purpose[] = "Gesher AndroidKeyStore GKS3";
+  BYTE purpose[] = "Gesher AndroidKeyStore GKP1";
   DATA_BLOB entropy = {(DWORD)(sizeof(purpose) - 1), purpose};
   const BOOL ok = protect
       ? CryptProtectData(&source, L"Gesher AndroidKeyStore", &entropy, NULL, NULL,

@@ -109,9 +109,39 @@ Identity fields distinguish measured bytes from declared or unknown values:
   labelled **declared properties**, not measured Java APIs or hardware support.
   `target_sdk` is taken from the actual successful package-parser log when
   available. Neither metadata source is inferred from an app's display name.
-- The test checkout SHA is separate from the runtime source revision. The
-  latter, AOSP tag, selected app ABI, modules, providers, hardware profile and
-  Android reference stay null until a future collector can verify them.
+- The checkout SHA identifies the test code. The verified CI installer chain
+  below separately identifies the runtime source. AOSP tag, app ABI selection,
+  modules, providers and Android reference remain unmeasured.
+- The hardware profile records the system manufacturer/model, processor names,
+  and display adapter names/driver versions reported by Windows CIM. On a VM
+  these describe the Windows guest's view. The profile stays null when the
+  query is unavailable. It does not establish which adapter or provider an
+  individual app used.
+
+### CI installer and runtime provenance
+
+The package job records its checkout revision, the completed Setup executable's
+SHA-256 and 18 component fingerprints in `gesher-runtime-provenance.json`.
+The fingerprints come from the verified staging files and the launcher scripts
+used as installer inputs. The receipt travels inside the authenticated
+`gesher-setup` Actions artifact alongside Setup. The public release asset set
+continues to contain the installer, portable ZIP and their checksums.
+
+Before launching an APK, the e2e runner requires Setup to exit successfully,
+then compares Setup and the actual installed files against the package receipt.
+This covers the launcher scripts, ART, framework, the framework boot OAT,
+Binder executables, ANGLE and the ARM64 translator. The coverage reporter
+repeats these checks against the verified artifact and installed bytes and
+matches them to the invocation ledger. Missing receipts, a different
+checkout, changed Setup or component bytes, an unsuccessful install and
+recorded/observed mismatches fail the evidence gate. A retained installer
+accepted by the existing same-source Actions artifact policy is still eligible.
+
+The coverage profiles include the verified runtime revision and Setup digest.
+This verifies the named installed components, with actual ABI selection,
+loaded providers and functional coverage measured separately. Local runs
+without the CI artifact retain the existing measured component hashes and an
+unknown runtime source.
 
 ### Measured APK identity and profile rows
 
@@ -179,8 +209,8 @@ collector against valid bytes, mismatched manifest identity and modifications
 after signing, a four-ABI `multiArch` APK, source stamps with a distinct key,
 omitted version/SDK attributes, and real v3.1 key rotation. These tests establish
 metadata handling, not app compatibility.
-Signer rotation history, split-APK sets and measured runtime/provider/hardware
-selection remain follow-up work in issue #56 A01/T01/T13/T14.
+Signer rotation history, split-APK sets and per-app runtime/provider selection
+remain follow-up work in issue #56 A01/T01/T13/T14.
 
 To regenerate a report locally after a Windows run:
 
@@ -258,7 +288,7 @@ In the order the apps hit them; each with the run that showed it fixed.
 | `ConnectivityManager` absent (a mainline module) | Currency | placeholders with the module's public API: no active network, no networks, callbacks never called; registered by `ConnectivityFrameworkInitializer` (Currency shows "No connection", ci run 40066631812) | `app/java/android/net/*` |
 | No shared storage volume: `Environment.getExternalStorageDirectory()` and `isExternalStorageManager()` index an empty list | Editor | the `mount` stand-in has the primary emulated volume, `$ANDROID_DATA/media/<user>` | `Services.StorageService` |
 | Every app-compat change enabled for every app (empty `disabledCompatChanges`): apps targeting 35 lost `windowOptOutEdgeToEdgeEnforcement` and drew their content under the action bar | Currency, Editor | `app/gen/CompatChangesGen.java` reads the framework's `@ChangeId` fields (181, from the sources: the annotations have SOURCE retention) at build time; `CompatChanges.disabledFor(targetSdk)` as PlatformCompat (ci run 40069998825) | `app/gen/`, `CompatChanges.java`, `ActivityManagerService.bindApplication` |
-| No system features (`hasSystemFeature` always false): AppWidgetManager is null without `app_widgets` | Currency | the device declares `app_widgets`, `faketouch`, both screen orientations, in the package manager and in the shared memory's `SystemFeaturesCache`; later the hardware and runtime features Windows backs (docs/system-features.md lists every SDK feature) | `PackageManagerService.FEATURES` |
+| No system features (`hasSystemFeature` always false): AppWidgetManager is null without `app_widgets` | Currency | the device declared `app_widgets`, `faketouch`, both screen orientations, in the package manager and in the shared memory's `SystemFeaturesCache`; later the hardware and runtime features Windows backs (docs/system-features.md lists every SDK feature). `app_widgets` was withdrawn while nothing could host a widget and is declared again with AppWidgetService and Gesher Widgets (docs/app-widgets.md) | `PackageManagerService.FEATURES` |
 | `startActivities` (TaskStackBuilder) unanswered | Puzzles' launcher activity | ordered task history is retained; only visible activities are created, and Back creates an uninstantiated parent when needed (docs/lifecycle.md) | `ActivityTaskManagerService` |
 | No PendingIntents (`getIntentSenderWithFeature` answered null) | NoNonsense's sync scheduler | PendingIntents, lite: one IIntentSender per key, the usual flags, `send` starts the activity, broadcast or service | `PendingIntents.java`, `ActivityManagerService` |
 | `android.os.ext.SdkExtensions` missing (AndroidX BuildCompat) | NoNonsense | placeholder: every extension at 0 | `app/java/android/os/ext/SdkExtensions.java` |

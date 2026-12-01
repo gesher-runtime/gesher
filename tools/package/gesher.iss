@@ -69,6 +69,8 @@ Source: "{#BuildDir}\dalvikvm.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_account_crypto.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_install_pipe.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_webview_bridge.so"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\webview-auth-extension\manifest.json"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
+Source: "{#BuildDir}\webview-auth-extension\worker.js"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
 Source: "{#BuildDir}\core-oj.jar"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\core-libart.jar"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\core-icu4j.jar"; DestDir: "{app}"; Flags: ignoreversion
@@ -103,6 +105,7 @@ Source: "{#BuildDir}\gesher-exec.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; gesher-launch (compat/shell/gesher_launch.cc): what the apps' shortcuts, a
 ; double-clicked .apk and a toast click start: gesher-app with no console window.
 Source: "{#BuildDir}\gesher-launch.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; The .apk file type's icon handler (compat/shell/gesher_shellext.cc): an APK
 ; shows its app's icon in Explorer, which keeps it loaded: an update renames the
 ; loaded copy (PrepareToInstall) and writes the new one beside it.
@@ -120,6 +123,8 @@ Source: "{#BuildDir}\gesher-camera.apk"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\gesher-tts.apk"; DestDir: "{app}"; Flags: ignoreversion
 ; Gesher Speech Recognition (docs/speech-recognition.md): the RecognitionService, installed by the Gesher device when Windows has speech recognizers.
 Source: "{#BuildDir}\gesher-stt.apk"; DestDir: "{app}"; Flags: ignoreversion
+; Gesher Widgets (docs/app-widgets.md): the device's App Widget host, installed by the Gesher device at every start.
+Source: "{#BuildDir}\gesher-widgets.apk"; DestDir: "{app}"; Flags: ignoreversion
 ; The boot image (docs/boot-image.md): the boot class path's classes, verified
 ; and linked by dex2oat, which dalvikvm maps instead of loading them one by one.
 Source: "{#BuildDir}\framework\x86_64\*"; DestDir: "{app}\framework\x86_64"; Flags: ignoreversion
@@ -891,13 +896,49 @@ begin
   end;
 end;
 
+function SetFileAttributesW(FileName: String; Attributes: Cardinal): Integer;
+  external 'SetFileAttributesW@kernel32.dll stdcall';
+
+// Installed and staged application code is published read-only (the dynamic-code rule
+// of Android 14, patches/art/0810). [UninstallDelete] does not rely on its deleting
+// read-only files: the attribute is cleared first, without following reparse points.
+procedure ClearReadOnlyTree(Dir: String);
+var
+  Find: TFindRec;
+  Path: String;
+begin
+  if FindFirst(AddBackslash(Dir) + '*', Find) then
+  begin
+    try
+      repeat
+        if (Find.Name <> '.') and (Find.Name <> '..') and ((Find.Attributes and $400) = 0) then
+        begin
+          Path := AddBackslash(Dir) + Find.Name;
+          if (Find.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+            ClearReadOnlyTree(Path)
+          else if (Find.Attributes and FILE_ATTRIBUTE_READONLY) <> 0 then
+            if SetFileAttributesW(Path, Find.Attributes - FILE_ATTRIBUTE_READONLY) = 0 then
+              Log('Could not clear the read-only attribute of ' + Path);
+        end;
+      until not FindNext(Find);
+    finally
+      FindClose(Find);
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Path, Dir: String;
   P: Integer;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     RemoveDesktopLinks();
+    ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\system'));
+    ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\app'));
+    ClearReadOnlyTree(ExpandConstant('{localappdata}\Gesher\data\standalone-code'));
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     RemoveAppIds();
