@@ -19,6 +19,28 @@ constexpr Variant kVariants[]{
   {L"owned-matrix-fresh-station.bin", "owned-read-control-station/minimum-desktop", false, kStationMinimum | READ_CONTROL, kDesktopMinimum},
   {L"owned-matrix-fresh-desktop.bin", "owned-minimum-station/read-control-desktop", false, kStationMinimum, kDesktopMinimum | READ_CONTROL},
   {L"owned-matrix-fresh-both.bin", "owned-read-control-station/read-control-desktop", false, kStationMinimum | READ_CONTROL, kDesktopMinimum | READ_CONTROL},
+  // The later controls keep SYSTEM/administrators full access and the package
+  // at its existing station mask. Only the exact private account is varied.
+  {L"owned-matrix-native-baseline.bin", "owned-native-baseline-station/full-desktop", false,
+      kPreparedStationAccess, kDesktopAccess},
+  {L"owned-matrix-native-specific.bin", "owned-native-specific-station/full-desktop", false,
+      kPreparedStationAccess | WINSTA_CREATEDESKTOP | WINSTA_WRITEATTRIBUTES | WINSTA_EXITWINDOWS, kDesktopAccess},
+  {L"owned-matrix-native-create.bin", "owned-native-create-desktop-station/full-desktop", false,
+      kPreparedStationAccess | WINSTA_CREATEDESKTOP, kDesktopAccess},
+  {L"owned-matrix-native-write.bin", "owned-native-write-attributes-station/full-desktop", false,
+      kPreparedStationAccess | WINSTA_WRITEATTRIBUTES, kDesktopAccess},
+  {L"owned-matrix-native-exit.bin", "owned-native-exit-windows-station/full-desktop", false,
+      kPreparedStationAccess | WINSTA_EXITWINDOWS, kDesktopAccess},
+  {L"owned-matrix-native-standard.bin", "owned-native-standard-station/full-desktop", false,
+      kPreparedStationAccess | STANDARD_RIGHTS_REQUIRED, kDesktopAccess},
+  {L"owned-matrix-native-delete.bin", "owned-native-delete-station/full-desktop", false,
+      kPreparedStationAccess | DELETE, kDesktopAccess},
+  {L"owned-matrix-native-dacl.bin", "owned-native-write-dacl-station/full-desktop", false,
+      kPreparedStationAccess | WRITE_DAC, kDesktopAccess},
+  {L"owned-matrix-native-owner.bin", "owned-native-write-owner-station/full-desktop", false,
+      kPreparedStationAccess | WRITE_OWNER, kDesktopAccess},
+  {L"owned-matrix-native-full-min.bin", "owned-full-station/minimum-desktop", false,
+      kStationAccess, kDesktopMinimum},
 };
 struct Request {
   DWORD magic = kMagic, version = kVersion, size = sizeof(Request), session = 0;
@@ -67,7 +89,8 @@ void CheckToken(HANDLE token, const Request& request, bool lowbox) {
   }
 }
 void VerifyObject(HANDLE object, const Request& request, DWORD mask, DWORD all,
-                  DWORD* effective = nullptr, bool owned = true) {
+                  DWORD* effective = nullptr, bool owned = true, DWORD package_mask = MAXDWORD) {
+  if (package_mask == MAXDWORD) package_mask = mask;
   DWORD size = 0;
   SECURITY_INFORMATION information = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
   if (effective) information |= OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
@@ -79,13 +102,16 @@ void VerifyObject(HANDLE object, const Request& request, DWORD mask, DWORD all,
   PACL acl = nullptr; BOOL present = FALSE, defaulted = FALSE;
   Require(GetSecurityDescriptorDacl(data.data(), &present, &acl, &defaulted) && present && acl && IsValidAcl(acl),
       "owned-desktop-object-dacl", ERROR_INVALID_ACL);
-  if (owned) for (PSID subject : {const_cast<BYTE*>(request.private_sid), const_cast<BYTE*>(request.package_sid)}) {
+  const PSID subjects[]{const_cast<BYTE*>(request.private_sid), const_cast<BYTE*>(request.package_sid)};
+  const DWORD masks[]{mask, package_mask};
+  if (owned) for (size_t actor = 0; actor < std::size(subjects); ++actor) {
+    const PSID subject = subjects[actor];
     bool found = false;
     for (DWORD i = 0; i < acl->AceCount; ++i) {
       void* raw = nullptr; Require(GetAce(acl, i, &raw), "owned-desktop-object-ace");
       const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
       if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && EqualSid(const_cast<DWORD*>(&ace->SidStart), subject) &&
-          ace->Mask == mask) found = true;
+          ace->Mask == masks[actor]) found = true;
     }
     Require(found, "owned-desktop-object-full-access", ERROR_ACCESS_DENIED);
   }
@@ -112,7 +138,7 @@ void VerifyObject(HANDLE object, const Request& request, DWORD mask, DWORD all,
       const DWORD bit = bits & (~bits + 1u);
       effective[i] |= SessionAllowed(data.data(), token.get(), bit);
     }
-    Require(effective[i] == mask, "owned-desktop-effective-access", ERROR_ACCESS_DENIED);
+    Require(effective[i] == masks[i], "owned-desktop-effective-access", ERROR_ACCESS_DENIED);
   }
 }
 Row Probe(HANDLE token, const wchar_t* desktop, const Request& request, HANDLE child_job, bool selftest) {
@@ -224,13 +250,18 @@ Report Execute(const Request& request, bool selftest = false) {
     report.desktop_created = 1;
     Require((!station || SetProcessWindowStation(previous)) && SetThreadDesktop(previous_desktop),
         "owned-desktop-restore-before-launch");
-    const auto grant = [&](HANDLE object, DWORD mask) {
-      wchar_t access[16]{};
-      Require(std::swprintf(access, std::size(access), L"0x%08lx", mask) > 0, "owned-desktop-access-text");
-      const std::wstring ace = L"(A;;" + std::wstring(access) + L";;;";
-      const std::wstring full_policy = L"D:P" + ace + L"SY)" + ace + L"BA)" +
-          ace + SidText(const_cast<BYTE*>(request.private_sid)) + L")" +
-          ace + SidText(const_cast<BYTE*>(request.package_sid)) + L")S:(ML;;NW;;;LW)";
+    const bool private_only = request.variant >= 8;
+    const auto grant = [&](HANDLE object, DWORD mask, bool station_object = false) {
+      const auto ace = [](DWORD rights, const std::wstring& subject) {
+        wchar_t access[16]{};
+        Require(std::swprintf(access, std::size(access), L"0x%08lx", rights) > 0, "owned-desktop-access-text");
+        return L"(A;;" + std::wstring(access) + L";;;" + subject + L")";
+      };
+      const DWORD system_mask = private_only ? (station_object ? kStationAccess : kDesktopAccess) : mask;
+      const DWORD package_mask = private_only && station_object ? kPreparedStationAccess : mask;
+      const std::wstring full_policy = L"D:P" + ace(system_mask, L"SY") + ace(system_mask, L"BA") +
+          ace(mask, SidText(const_cast<BYTE*>(request.private_sid))) +
+          ace(package_mask, SidText(const_cast<BYTE*>(request.package_sid))) + L"S:(ML;;NW;;;LW)";
       PSECURITY_DESCRIPTOR raw_full = nullptr;
       Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(full_policy.c_str(), SDDL_REVISION_1, &raw_full, nullptr),
           "owned-desktop-full-security");
@@ -239,8 +270,9 @@ Report Execute(const Request& request, bool selftest = false) {
       Require(SetUserObjectSecurity(object, &info, full.get()), "owned-desktop-set-owned-security");
     };
     if (station) {
-      grant(station, variant.station);
-      VerifyObject(station, request, variant.station, kStationAccess, request.variant ? report.station_access : nullptr);
+      grant(station, variant.station, true);
+      VerifyObject(station, request, variant.station, kStationAccess, request.variant ? report.station_access : nullptr,
+          true, private_only ? kPreparedStationAccess : variant.station);
     }
     grant(desktop, variant.desktop);
     VerifyObject(desktop, request, variant.desktop, kDesktopAccess, request.variant ? report.desktop_access : nullptr);
