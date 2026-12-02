@@ -212,9 +212,12 @@ int wmain(int argc, wchar_t **argv) {
   own.port = ntohs(local.sin_port);
   own.address[0] = 127;
   own.address[3] = 1;
-  Check(storage::NativeNetworkPolicy::OwnEndpoint(package.value, own, true,
-                                                  true) == ERROR_SUCCESS,
-        "owned-endpoint-publish");
+  const DWORD published = storage::NativeNetworkPolicy::OwnEndpoint(package.value, own, true, true);
+  std::printf("WFP actual owned endpoint: publish=0x%08lx family=%lu port=%u\n",
+              published, static_cast<unsigned long>(own.family), static_cast<unsigned>(own.port));
+  std::fflush(stdout);
+  SetLastError(published);
+  Check(published == ERROR_SUCCESS, "owned-endpoint-publish");
   probe(true);
   // A normal Windows process, even under this same Windows user, cannot send
   // to the protected receiver. Its different executable is not the closed
@@ -233,9 +236,10 @@ int wmain(int argc, wchar_t **argv) {
   Check(GetExitCodeProcess(foreign_process.hProcess, &foreign_exit) && foreign_exit == 0, "foreign-client-denied");
   CloseHandle(foreign_process.hProcess);
   Check(DeleteFileW(foreign_image.c_str()), "foreign-image-cleanup");
-  Check(storage::NativeNetworkPolicy::OwnEndpoint(package.value, own, true,
-                                                  false) == ERROR_SUCCESS,
-        "owned-endpoint-revoke");
+  const DWORD revoked = storage::NativeNetworkPolicy::OwnEndpoint(package.value, own, true, false);
+  std::printf("WFP actual owned endpoint: revoke=0x%08lx\n", revoked);
+  SetLastError(revoked);
+  Check(revoked == ERROR_SUCCESS, "owned-endpoint-revoke");
   probe(false);
   configure(true, false);
   probe(true);
