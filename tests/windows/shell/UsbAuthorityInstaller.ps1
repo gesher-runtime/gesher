@@ -378,12 +378,25 @@ if ($wrongDir.ExitCode -eq 0 -or (Test-Path -LiteralPath $redirected) -or
 
 try {
     Invoke-Setup $setupPath
+    $installedService = Get-Service -Name $service
+    try {
+        $installedService.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))
+    } finally { $installedService.Dispose() }
     $configuration = Get-CimInstance Win32_Service -Filter "Name='$service'"
     if (-not $configuration -or $configuration.PathName -ine ('"' + $exe + '" service') -or
-        $configuration.StartMode -ne 'Manual' -or $configuration.StartName -ne 'LocalSystem' -or
-        $configuration.State -ne 'Stopped') {
+        $configuration.StartMode -ne 'Auto' -or $configuration.StartName -ne 'LocalSystem' -or
+        $configuration.State -ne 'Running') {
         throw "Unexpected initial configuration for $service"
     }
+    # Exercise the production desktop client against the installed SYSTEM
+    # endpoint before launching any realm. Its data access must not request
+    # FILE_CREATE_PIPE_INSTANCE, which the authority deliberately denies.
+    $nativeClient = Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($BrokerImage))) 'gesher-app.exe'
+    $privateStatus = & $nativeClient status 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $privateStatus.Trim() -cne 'stopped') {
+        throw "Installed private endpoint status failed (exit $LASTEXITCODE): $privateStatus"
+    }
+    Write-Output 'PASS: native desktop status client authenticated the installed private authority endpoint'
     $runtimeConfiguration = Get-CimInstance Win32_Service -Filter "Name='$runtimeService'"
     if (-not $runtimeConfiguration -or
         $runtimeConfiguration.PathName -ine ('"' + $exe + '" runtime-identity') -or
@@ -424,6 +437,7 @@ try {
     if (-not $queryAccess) { throw 'Authenticated users cannot query the optional service.' }
     # Represent a query-only AppContainer ACE left behind by an interrupted
     # bootstrap. Starting the authority must retire this exact ACE.
+    Stop-Authority
     $stalePackage = [Security.Principal.SecurityIdentifier]::new('S-1-15-2-400-401-402-403-404-405-406')
     $staleAce = [Security.AccessControl.CommonAce]::new(
         [Security.AccessControl.AceFlags]::None,
@@ -632,4 +646,4 @@ if (Test-Path -LiteralPath $exe) {
 if ((Test-Path -LiteralPath $ordinary) -ne $ordinaryExisted) {
     throw 'The optional installer changed the ordinary installation.'
 }
-Write-Output 'PASS: optional USB authority installation, manual start, stop and uninstall'
+Write-Output 'PASS: optional USB authority installation, automatic start, restart, stop and uninstall'

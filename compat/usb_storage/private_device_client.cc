@@ -101,7 +101,10 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   Handle pipe;
   const ULONGLONG deadline = GetTickCount64() + 10 * 60 * 1000;
   for (;;) {
-    pipe.value = CreateFileW(kPrivateDevicePipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+    // GENERIC_WRITE includes FILE_APPEND_DATA, which NPFS interprets as
+    // FILE_CREATE_PIPE_INSTANCE. The authority grants only client data access.
+    pipe.value = CreateFileW(kPrivateDevicePipe,
+        FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, 0, nullptr,
         OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     if (pipe.value != INVALID_HANDLE_VALUE) break;
     status = GetLastError();
