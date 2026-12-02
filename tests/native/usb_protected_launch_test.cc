@@ -9,6 +9,7 @@
 #include "../../compat/framework/app_container.h"
 #include "../../compat/binder/protected_file_transfer.h"
 #include "../../compat/usb_storage/file_seal_authority.h"
+#include "../../compat/usb_storage/protected_owner_jobs.h"
 #include "../../compat/posix/include/gesher/ofd_shared.h"
 #include "../../compat/posix/include/gesher/file_description.h"
 #include "usb_lowbox_iat_trace.h"
@@ -226,6 +227,7 @@ struct GuestLoaderTrace {
 struct Evidence {
   DWORD magic = 0x47504c54;
   DWORD status = ERROR_SUCCESS;
+  DWORD native_broker_completed = 0, crosssession_file_attempted = 0, crosssession_file_completed = 0;
   DWORD independent_lowbox_attempted = 0, independent_lowbox_status = ERROR_NOT_READY;
   char independent_lowbox_stage[96]{};
   DWORD cleanup = ERROR_SUCCESS;
@@ -3336,6 +3338,7 @@ void AppendGdiTrace(const GuestLoaderTrace& gdi, GuestLoaderTrace* trace) {
 
 #include "usb_owned_desktop_control.h"
 #include "usb_private_broker_network.h"
+#include "usb_crosssession_file_rpc.h"
 #include "usb_file_seal_identity.h"
 
 Evidence RunSystem() {
@@ -3427,6 +3430,10 @@ Evidence RunSystem() {
     DesktopHelper(desktop.get(), service_job.get(), identity->sid(), capability.value, desktop_snapshot);
     try {
       PrivateBrokerNetwork(*identity, capability.value, desktop_user, &evidence.guest_loader_trace);
+      evidence.native_broker_completed = 1;
+      evidence.crosssession_file_attempted = 1;
+      CrossSessionFileRpc(*identity, desktop.get(), service_job.get());
+      evidence.crosssession_file_completed = 1;
     } catch (const Failure& failure) {
       if (!config.lowbox_iat_trace || failure.status != 0xc0000142 ||
           std::strcmp(failure.stage, "private-broker-user32-initialization") != 0) throw;
@@ -3840,6 +3847,15 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
   Report(SERVICE_STOPPED, evidence.status ? evidence.status : evidence.cleanup);
 }
 DWORD Guest(const wchar_t* profile) {
+  // The real application retains its selected interactive session and cannot
+  // gain the native broker's station privilege through its private user SID.
+  DWORD session = 0;
+  if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session) return ERROR_ACCESS_DENIED;
+  SetLastError(ERROR_SUCCESS);
+  HWINSTA denied_station = OpenWindowStationW(L"WinSta0", FALSE, WINSTA_EXITWINDOWS);
+  const DWORD station_error = GetLastError();
+  if (denied_station) { CloseWindowStation(denied_station); return ERROR_ACCESS_DENIED; }
+  if (station_error != ERROR_ACCESS_DENIED) return station_error ? station_error : ERROR_INVALID_DATA;
   wchar_t value[8193]{};
   for (const wchar_t* name : {L"USERPROFILE", L"LOCALAPPDATA", L"APPDATA"}) {
     const DWORD size = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
@@ -3983,6 +3999,8 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
         static_cast<unsigned long>(evidence.system_caller_token_access));
     std::printf("Protected launch: stage=%s win32=%lu cleanup_win32=%lu cleanup_stage=%s\n", evidence.stage,
         static_cast<unsigned long>(evidence.status), static_cast<unsigned long>(evidence.cleanup), evidence.cleanup_stage);
+    std::printf("Protected headless broker: actual-station-job-TCP-UDP=%lu crosssession-file-attempted=%lu completed=%lu\n",
+        evidence.native_broker_completed, evidence.crosssession_file_attempted, evidence.crosssession_file_completed);
     if (evidence.independent_lowbox_attempted)
       std::printf("Protected independent lowbox diagnostic: stage=%.*s win32=%lu original-broker-failure-preserved=1\n",
           static_cast<int>(sizeof(evidence.independent_lowbox_stage)), evidence.independent_lowbox_stage,
@@ -4263,6 +4281,16 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+  if (argc == 4 && std::wstring_view(argv[1]) == L"--crosssession-file-broker") {
+    try { return static_cast<int>(CrossSessionFileBroker(argv[2], argv[3])); }
+    catch (const Failure& failure) { return static_cast<int>(failure.status); }
+    catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
+  }
+  if (argc == 2 && std::wstring_view(argv[1]) == L"--crosssession-file-client") {
+    try { return static_cast<int>(CrossSessionFileClient()); }
+    catch (const Failure& failure) { return static_cast<int>(failure.status); }
+    catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
+  }
   if (argc == 2 && std::wstring_view(argv[1]) == L"--private-broker-network-probe") {
     try { return static_cast<int>(PrivateBrokerNetworkProbe()); }
     catch (const Failure& failure) { return static_cast<int>(failure.status); }

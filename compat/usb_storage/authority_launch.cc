@@ -1246,6 +1246,24 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
   if (!desktop.MatchesDesktop(spec) || desktop.contained ||
       !IsWellKnownSid(desktop.Integrity(), WinMediumLabelSid) ||
       !HasOnlyTraversePrivilege(restricted)) return ERROR_ACCESS_DENIED;
+  auto child_identity_spec = spec;
+  if (private_broker) {
+    // The native broker has no desktop UI. Keep its copied private principal in
+    // the service session and let Windows connect its noninteractive logon
+    // station. GDI needs EXITWINDOWS on its own station; granting that right on
+    // the user's WinSta0 would give the broker authority over the user's session.
+    // No station/desktop handle or other authority handle is inherited.
+    if (std::any_of(spec.standard_handles.begin(), spec.standard_handles.end(),
+        [](HANDLE handle) { return handle != nullptr; })) return ERROR_INVALID_PARAMETER;
+    const LUID authentication = desktop.stats.AuthenticationId;
+    DWORD service_session = 0;
+    stage("private-broker.set-service-session");
+    if (!SetTokenInformation(restricted, TokenSessionId, &service_session, sizeof(service_session))) return GetLastError();
+    child_identity_spec.desktop_session = service_session;
+    if (!desktop.Read(restricted) || !desktop.MatchesDesktop(child_identity_spec) || desktop.contained ||
+        desktop.stats.AuthenticationId.LowPart != authentication.LowPart ||
+        desktop.stats.AuthenticationId.HighPart != authentication.HighPart) return ERROR_ACCESS_DENIED;
+  }
   if (desktop_mode) {
     HANDLE actual_raw = nullptr;
     if (!WTSQueryUserToken(spec.desktop_session, &actual_raw)) return GetLastError();
@@ -1315,7 +1333,7 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
   wchar_t desktop_name[] = L"winsta0\\default";
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
-  startup.StartupInfo.lpDesktop = desktop_name;
+  startup.StartupInfo.lpDesktop = private_broker ? nullptr : desktop_name;
   startup.lpAttributeList = attributes;
   if (standard) {
     startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
@@ -1351,7 +1369,7 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
     if (!OpenProcessToken(launch->guest_.hProcess, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
         &child_raw)) return GetLastError();
     Handle child_token(child_raw); Identity child;
-    if (!child.Read(child_raw) || !child.MatchesDesktop(spec) || child.contained ||
+    if (!child.Read(child_raw) || !child.MatchesDesktop(child_identity_spec) || child.contained ||
         !IsWellKnownSid(child.Integrity(), WinMediumLabelSid) || !HasOnlyTraversePrivilege(child_raw) ||
         child.stats.AuthenticationId.LowPart != desktop.stats.AuthenticationId.LowPart ||
         child.stats.AuthenticationId.HighPart != desktop.stats.AuthenticationId.HighPart) return ERROR_ACCESS_DENIED;

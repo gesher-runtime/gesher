@@ -7,6 +7,14 @@ with service/package ACLs. The interactive Windows user has no direct access to
 isolated packages' private data. Android permission checks and authenticated
 Binder admission remain in force. See [the keystore threat model](keystore.md).
 
+The native Binder broker uses the private service identity in Windows session
+zero, with Windows' noninteractive service-logon window station and a separate
+authority-owned job. Application and system-server windows use the selected
+interactive session. The broker's Windows initialization therefore needs no
+exit-session grant on the user's `WinSta0`; desktop operations use the WTS
+helpers described below. Both jobs are stopped before the private profile is
+unloaded.
+
 Setup installs the protected machine runtime through Windows elevation. It
 requires an all-users WebView2 Runtime. First import of an existing desktop
 profile requires elevation too: the service preserves a private recovery copy,
@@ -49,6 +57,10 @@ original selected files and directories, including writable and persistent
 DocumentsProvider URIs. The authority redeems actual disk handles; helpers never
 receive private application-process or token handles. Desktop locale, region,
 certificate and proxy settings are published from that user's identity.
+When a delegated file cannot be reopened by the private broker, the authority
+inspects its seal metadata and returns only the seal bits. Transferred data
+rights are a subset of the original handle's rights, reduced further when seals
+prohibit writing. Failed inspection refuses transfer.
 
 PC storage remains an explicit setting. Its mapped paths pass through the
 package's storage policy and a WTS rooted filesystem broker; system, credential

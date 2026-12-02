@@ -104,7 +104,21 @@ void WINAPI GuestLoaderProbeEntry(void) {
   if (!GetUserObjectInformationW(station, UOI_NAME, name, (DWORD)sizeof(name), &required)) {
     ExitProcess(WindowsError());
   }
-  if (CompareStringOrdinal(name, -1, L"WinSta0", -1, TRUE) != CSTR_EQUAL) {
+  static const wchar_t private_argument[] = L" --private-broker-station";
+  const wchar_t* command = GetCommandLineW();
+  const int command_length = lstrlenW(command);
+  const int private_length = (int)(sizeof(private_argument) / sizeof(private_argument[0])) - 1;
+  const BOOL private_broker = command_length >= private_length &&
+      CompareStringOrdinal(command + command_length - private_length, private_length,
+          private_argument, private_length, FALSE) == CSTR_EQUAL;
+  if (private_broker) {
+    DWORD session = MAXDWORD;
+    USEROBJECTFLAGS flags;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session != 0 ||
+        CompareStringOrdinal(name, 8, L"Service-", 8, TRUE) != CSTR_EQUAL ||
+        !GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), &required) ||
+        (flags.dwFlags & WSF_VISIBLE)) ExitProcess(ERROR_ACCESS_DENIED);
+  } else if (CompareStringOrdinal(name, -1, L"WinSta0", -1, TRUE) != CSTR_EQUAL) {
     ExitProcess(ERROR_INVALID_NAME);
   }
   if (!GetUserObjectInformationW(desktop, UOI_NAME, name, (DWORD)sizeof(name), &required)) {

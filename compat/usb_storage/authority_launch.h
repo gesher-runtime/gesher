@@ -135,8 +135,10 @@ class AuthorityLaunch {
       std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage = nullptr,
       bool user_default_objects = false);
   // Trusted native broker only: uses the authority's private service identity,
-  // outside AppContainer network isolation. Process, thread and token control
-  // remain SYSTEM-only and the child stays in the authority-owned job.
+  // outside AppContainer network isolation, in service session zero with its
+  // noninteractive logon station. The identity's selected WTS session stays
+  // unchanged for apps. The supplied job must be a separate session-zero job.
+  // Process/thread control remains SYSTEM-only; no handles are inherited.
   static DWORD CreatePrivateBroker(const ProtectedIdentity& identity,
       const AuthorityLaunchSpec& spec, std::unique_ptr<AuthorityLaunch>* result,
       const char** startup_stage = nullptr);

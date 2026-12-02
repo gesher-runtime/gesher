@@ -10,6 +10,21 @@ DWORD PrivateBrokerNetworkProbe() {
       "private-broker-native-token", ERROR_ACCESS_DENIED);
   auto expected = RuntimeSid(), actual = User(raw);
   Require(EqualSid(expected.data(), actual.data()), "private-broker-private-identity", ERROR_ACCESS_DENIED);
+  DWORD session = MAXDWORD;
+  TOKEN_STATISTICS statistics{};
+  Require(GetTokenInformation(raw, TokenSessionId, &session, sizeof(session), &bytes) && session == 0 &&
+      GetTokenInformation(raw, TokenStatistics, &statistics, sizeof(statistics), &bytes),
+      "private-broker-service-session", ERROR_ACCESS_DENIED);
+  wchar_t expected_station[80]{}, actual_station[80]{};
+  Require(std::swprintf(expected_station, std::size(expected_station), L"Service-0x%lx-%lx$",
+      static_cast<DWORD>(statistics.AuthenticationId.HighPart), statistics.AuthenticationId.LowPart) > 0,
+      "private-broker-station-name");
+  const HWINSTA station = GetProcessWindowStation();
+  USEROBJECTFLAGS flags{};
+  Require(station && GetUserObjectInformationW(station, UOI_NAME, actual_station, sizeof(actual_station), &bytes) &&
+      CompareStringOrdinal(actual_station, -1, expected_station, -1, TRUE) == CSTR_EQUAL &&
+      GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), &bytes) && !(flags.dwFlags & WSF_VISIBLE),
+      "private-broker-private-noninteractive-station", ERROR_ACCESS_DENIED);
   HMODULE sockets = LoadLibraryW(L"ws2_32.dll");
   Require(sockets != nullptr, "private-broker-load-winsock");
 #define BROKER_SOCKET_API(name) \
@@ -99,7 +114,7 @@ void ObservePrivateBrokerQueryControls(const storage::ProtectedIdentity& identit
     std::unique_ptr<storage::AuthorityLaunch> clone;
     try {
       auto spec = original;
-      spec.executable = image.c_str(); spec.arguments = {};
+      spec.executable = image.c_str(); spec.arguments = L"--private-broker-station";
       Check(storage::AuthorityLaunch::CreatePrivateBroker(identity, spec, &clone), "broker-query-control-create");
       const auto grant = [&](HANDLE object, DWORD mask) {
         PACL original_acl = nullptr;
@@ -242,7 +257,7 @@ DWORD BrokerNamespaceProbe(const storage::ProtectedIdentity& identity,
     Require(SUCCEEDED(CoCreateGuid(&unique)) && StringFromGUID2(unique, text, 40) > 0,
         "broker-namespace-probe-name", ERROR_GEN_FAILURE);
     arguments = L"--namespace-control=Local\\GesherBrokerNamespace-" + std::wstring(text);
-  }
+  } else arguments = L"--private-broker-station";
   auto spec = original;
   spec.executable = image.c_str(); spec.arguments = arguments;
   std::unique_ptr<storage::AuthorityLaunch> clone;
@@ -372,20 +387,23 @@ void ObservePrivateBrokerNamespace(const storage::ProtectedIdentity& identity,
 
 void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capability,
                           PSID desktop_user, GuestLoaderTrace* trace) {
+  HANDLE raw_job = nullptr;
+  Check(storage::CreateProtectedOwnerJob(&raw_job), "private-broker-owned-session-zero-job");
+  const Handle broker_job(raw_job);
   wchar_t windows[MAX_PATH]{};
   Require(GetWindowsDirectoryW(windows, MAX_PATH) != 0, "private-broker-windows-directory");
   std::wstring environment = L"SystemRoot=" + std::wstring(windows);
   environment.append(2, L'\0');
   storage::AuthorityLaunchSpec spec{config.image.c_str(), config.directory.c_str(),
       L"--private-broker-network-probe", environment, {}, identity.sid(), identity.session(),
-      nullptr, service_job.get()};
+      nullptr, broker_job.get()};
   // Exercise the identical production private-broker launch with tiny native
   // controls before the MSVC fixture. These images have no CRT dependency,
   // distinguishing Windows DLL startup from the witness's own C++ startup.
   for (const auto* name : {L"guest-kernel32.exe", L"guest-user32.exe"}) {
     const auto image = config.directory + L"\\" + name;
     auto loader_spec = spec;
-    loader_spec.executable = image.c_str(); loader_spec.arguments = {};
+    loader_spec.executable = image.c_str(); loader_spec.arguments = L"--private-broker-station";
     Check(container::Grant(image, identity.sid(), FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false),
         "private-broker-loader-image-access");
     std::unique_ptr<storage::AuthorityLaunch> loader;
@@ -418,6 +436,15 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capab
   std::unique_ptr<storage::AuthorityLaunch> broker;
   const char* stage = nullptr;
   Check(storage::AuthorityLaunch::CreatePrivateBroker(identity, spec, &broker, &stage), stage ? stage : "private-broker-create");
+  DWORD broker_session = MAXDWORD, unchanged_session = 0, token_bytes = 0;
+  Require(ProcessIdToSessionId(broker->pid(), &broker_session) && broker_session == 0 &&
+      GetTokenInformation(identity.token(), TokenSessionId, &unchanged_session, sizeof(unchanged_session), &token_bytes) &&
+      unchanged_session == config.session && unchanged_session != broker_session,
+      "private-broker-only-copied-token-moves-session", ERROR_ACCESS_DENIED);
+  BOOL own_job = FALSE, desktop_job = TRUE;
+  Require(IsProcessInJob(broker->process(), broker_job.get(), &own_job) && own_job &&
+      IsProcessInJob(broker->process(), service_job.get(), &desktop_job) && !desktop_job,
+      "private-broker-separate-closed-job", ERROR_ACCESS_DENIED);
   // Verify the production process object is closed to ordinary desktop control.
   HANDLE desktop_raw = nullptr;
   Require(WTSQueryUserToken(identity.session(), &desktop_raw), "private-broker-desktop-token");
@@ -437,5 +464,6 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capab
   DWORD exit = ERROR_INVALID_DATA;
   Require(GetExitCodeProcess(broker->process(), &exit), "private-broker-network-probe-exit");
   Check(exit, "private-broker-network-probe");
-  std::puts("PASS: actual closed private broker identity and native TCP/UDP loopback payloads; app-to-broker policy is a separate contract");
+  Check(storage::StopProtectedOwnerJob(broker_job.get()), "private-broker-job-fully-stopped");
+  std::puts("PASS: actual session-zero private broker station/job and native TCP/UDP payloads; apps retain selected WTS session");
 }
