@@ -155,6 +155,10 @@ jobs:
           if ((git rev-parse HEAD) -cne $ciSource.checkout_sha -or $LASTEXITCODE -ne 0) { throw 'Checkout source mismatch' }
           $producerAttempt = $env:GITHUB_RUN_ATTEMPT
           if ($env:GITHUB_WORKFLOW -ceq 'ci') {
+            # The dependency can start before the REST jobs inventory reflects
+            # its producer's completion. Wait, then keep every receipt check.
+            python tools/ci/wait_for_job.py --job 'union-native-blocking / compile' --timeout 180 --interval 5
+            if ($LASTEXITCODE -ne 0) { throw 'Native blocking producer did not become successful in the current run' }
             $proofJson = python tools/ci/component_producer.py stage native3-blocking
             if ($LASTEXITCODE -ne 0) { throw 'Native blocking supplier archive or producer authentication failed' }
             $proof = $proofJson | ConvertFrom-Json
