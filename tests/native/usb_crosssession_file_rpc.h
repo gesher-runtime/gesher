@@ -145,7 +145,9 @@ void CrossSessionFileRpc(const storage::ProtectedIdentity& identity,HANDLE deskt
       environment,{},sid,identity.session(),nullptr,desktop_job};
   app_spec.standard_handles={client_input.get(),null.get(),null.get()};
   std::unique_ptr<storage::AuthorityLaunch> app,broker;
-  Check(storage::AuthorityLaunch::CreateDesktop(desktop,app_spec,&app,nullptr,true),"crosssession-create-WTS-client");
+  const char* desktop_stage="crosssession-create-WTS-client";
+  const DWORD desktop_created=storage::AuthorityLaunch::CreateDesktop(desktop,app_spec,&app,&desktop_stage,true);
+  Check(desktop_created,desktop_stage?desktop_stage:"crosssession-create-WTS-client");
   const std::wstring broker_arguments=L"--crosssession-file-broker "+Quote(config_path)+L" "+std::to_wstring(GetCurrentProcessId());
   auto broker_spec=app_spec;broker_spec.arguments=broker_arguments;
   broker_spec.desktop_user=identity.sid();broker_spec.job=broker_job.get();

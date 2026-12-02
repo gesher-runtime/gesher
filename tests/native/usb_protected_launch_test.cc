@@ -16,6 +16,7 @@
 #include "usb_user32_cfg_trace.h"
 #include "usb_heap_control_wire.h"
 #include "usb_scm_profile_control.h"
+#include "usb_pipe_gate_pair_evidence.h"
 #include <aclapi.h>
 #include <securityappcontainer.h>
 #include <sddl.h>
@@ -228,6 +229,11 @@ struct Evidence {
   DWORD magic = 0x47504c54;
   DWORD status = ERROR_SUCCESS;
   DWORD native_broker_completed = 0, crosssession_file_attempted = 0, crosssession_file_completed = 0;
+  DWORD protected_lowbox_completed = 0, file_seal_identity_completed = 0;
+  DWORD wts_elevation = MAXDWORD, wts_integrity = MAXDWORD, wts_ui_access = MAXDWORD;
+  DWORD pipe_gate_status = ERROR_NOT_READY;
+  char pipe_gate_stage[96]{};
+  PipeGatePairEvidence pipe_gate_pair;
   DWORD independent_lowbox_attempted = 0, independent_lowbox_status = ERROR_NOT_READY;
   char independent_lowbox_stage[96]{};
   DWORD cleanup = ERROR_SUCCESS;
@@ -260,7 +266,8 @@ struct Evidence {
 // directory observations, and at most twelve ACEs per object. The controller
 // and trace printer validate counts/strings before using the received record.
 static_assert(std::is_trivially_copyable_v<Evidence> &&
-              std::is_standard_layout_v<Evidence> && sizeof(Evidence) <= 65536 + sizeof(GuestLoaderTrace));
+              std::is_standard_layout_v<Evidence> &&
+              sizeof(Evidence) <= 65536 + sizeof(GuestLoaderTrace) + sizeof(PipeGatePairEvidence) + 128);
 struct Configuration {
   std::wstring name, image, directory;
   DWORD session = 0;
@@ -3340,6 +3347,7 @@ void AppendGdiTrace(const GuestLoaderTrace& gdi, GuestLoaderTrace* trace) {
 #include "usb_private_broker_network.h"
 #include "usb_crosssession_file_rpc.h"
 #include "usb_file_seal_identity.h"
+#include "usb_pipe_gate_pair.h"
 
 Evidence RunSystem() {
   Evidence evidence;
@@ -3350,8 +3358,8 @@ Evidence RunSystem() {
   std::unique_ptr<storage::ProtectedIdentity> identity;
   std::unique_ptr<storage::AuthorityLaunch> child;
   SessionObjectsSnapshot session_objects, app_container_objects;
-  container::Sid package, capability, collision_package;
-  std::wstring package_name, collision_package_name;
+  container::Sid package, capability, collision_package, pipe_gate_package;
+  std::wstring package_name, collision_package_name, pipe_gate_package_name;
   const char* stage = "system.begin";
   try {
     Check(static_cast<DWORD>(RegDisablePredefinedCacheEx()), "disable-predefined-registry-cache");
@@ -3431,9 +3439,6 @@ Evidence RunSystem() {
     try {
       PrivateBrokerNetwork(*identity, capability.value, desktop_user, &evidence.guest_loader_trace);
       evidence.native_broker_completed = 1;
-      evidence.crosssession_file_attempted = 1;
-      CrossSessionFileRpc(*identity, desktop.get(), service_job.get());
-      evidence.crosssession_file_completed = 1;
     } catch (const Failure& failure) {
       if (!config.lowbox_iat_trace || failure.status != 0xc0000142 ||
           std::strcmp(failure.stage, "private-broker-user32-initialization") != 0) throw;
@@ -3724,7 +3729,39 @@ Evidence RunSystem() {
       }
     }
     Check(code, "guest-private-environment-witness");
+    evidence.protected_lowbox_completed = 1;
     FileSealIdentity(*identity, desktop.get());
+    evidence.file_seal_identity_completed = 1;
+    // Separate API-path observation: same private user and WTS session, two
+    // actual package profiles. A split name is evidence, never a gate fallback.
+    try {
+      pipe_gate_package_name = package_name + L".PipeGatePair";
+      Require(ImpersonateLoggedOnUser(identity->token()), "gate-pair-profile-context");
+      const DWORD created = container::EnsureProfile(pipe_gate_package_name, pipe_gate_package_name, &pipe_gate_package);
+      if (!RevertToSelf()) std::abort();
+      Check(created, "gate-pair-create-owned-profile-B");
+      auto sibling = spec;
+      sibling.capabilities.AppContainerSid = pipe_gate_package.value;
+      ObservePipeGatePair(identity->token(), spec, sibling, &evidence.pipe_gate_pair);
+      evidence.pipe_gate_status = ERROR_SUCCESS;
+    } catch (const Failure& failure) {
+      evidence.pipe_gate_status = failure.status;
+      std::snprintf(evidence.pipe_gate_stage, sizeof(evidence.pipe_gate_stage), "%s", failure.stage);
+    } catch (...) { evidence.pipe_gate_status = ERROR_NOT_ENOUGH_MEMORY; }
+    DWORD token_bytes = 0;
+    struct { TOKEN_MANDATORY_LABEL label; BYTE sid[SECURITY_MAX_SID_SIZE]; } integrity{};
+    Require(GetTokenInformation(desktop.get(), TokenElevation, &evidence.wts_elevation,
+        sizeof(evidence.wts_elevation), &token_bytes) &&
+        GetTokenInformation(desktop.get(), TokenUIAccess, &evidence.wts_ui_access,
+        sizeof(evidence.wts_ui_access), &token_bytes) &&
+        GetTokenInformation(desktop.get(), TokenIntegrityLevel, &integrity, sizeof(integrity), &token_bytes) &&
+        IsValidSid(integrity.label.Label.Sid) && *GetSidSubAuthorityCount(integrity.label.Label.Sid) != 0,
+        "crosssession-actual-WTS-token-diagnostics");
+    evidence.wts_integrity = *GetSidSubAuthority(integrity.label.Label.Sid,
+        *GetSidSubAuthorityCount(integrity.label.Label.Sid) - 1);
+    evidence.crosssession_file_attempted = 1;
+    CrossSessionFileRpc(*identity, desktop.get(), service_job.get());
+    evidence.crosssession_file_completed = 1;
     if (first_broker_failure.status != ERROR_SUCCESS) {
       if (!desktop_snapshot.empty())
         ObserveDesktopAccess(desktop_snapshot, identity->token(), guest_token.get(), spec, &evidence);
@@ -3760,6 +3797,13 @@ Evidence RunSystem() {
     child.reset();
   }
   record_cleanup(cleanup.profile_error.load(), "recorded-child-stop");
+  if (pipe_gate_package.value && identity && evidence.cleanup == ERROR_SUCCESS) {
+    if (ImpersonateLoggedOnUser(identity->token())) {
+      const DWORD deleted = container::DeleteContainerProfile(pipe_gate_package_name);
+      if (!RevertToSelf()) std::abort();
+      record_cleanup(deleted, "delete-owned-gate-pair-profile-B");
+    } else record_cleanup(GetLastError(), "impersonate-gate-pair-profile-cleanup");
+  }
   if (package.value && identity && evidence.cleanup == ERROR_SUCCESS) {
     if (ImpersonateLoggedOnUser(identity->token())) {
       const DWORD deleted = container::DeleteContainerProfile(package_name);
@@ -4001,6 +4045,19 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
         static_cast<unsigned long>(evidence.status), static_cast<unsigned long>(evidence.cleanup), evidence.cleanup_stage);
     std::printf("Protected headless broker: actual-station-job-TCP-UDP=%lu crosssession-file-attempted=%lu completed=%lu\n",
         evidence.native_broker_completed, evidence.crosssession_file_attempted, evidence.crosssession_file_completed);
+    std::printf("Protected WTS client token: elevated=%lu integrity-rid=%lu ui-access=%lu\n",
+        evidence.wts_elevation, evidence.wts_integrity, evidence.wts_ui_access);
+    std::printf("Protected guest contracts: actual-lowbox=%lu WTS-private-file-seals=%lu\n",
+        evidence.protected_lowbox_completed, evidence.file_seal_identity_completed);
+    const auto& gates = evidence.pipe_gate_pair;
+    std::printf("Protected pipe gate API diagnostic: setup=%lu stage=%.*s attempted=%lu completed=%lu "
+        "same-object=%lu relative-wait=%lu exact-held=%lu exact-released=%lu A=%lu B=%lu session=%lu\n",
+        evidence.pipe_gate_status, static_cast<int>(sizeof(evidence.pipe_gate_stage)), evidence.pipe_gate_stage,
+        gates.attempted, gates.completed, gates.same_object, gates.relative_wait,
+        gates.control_held_wait, gates.control_released_wait, gates.source_pid, gates.target_pid, gates.session);
+    if (gates.completed && std::wmemchr(gates.source_name, L'\0', std::size(gates.source_name)) &&
+        std::wmemchr(gates.target_name, L'\0', std::size(gates.target_name)))
+      std::printf("Protected pipe gate API diagnostic: A-name=%ls B-name=%ls\n", gates.source_name, gates.target_name);
     if (evidence.independent_lowbox_attempted)
       std::printf("Protected independent lowbox diagnostic: stage=%.*s win32=%lu original-broker-failure-preserved=1\n",
           static_cast<int>(sizeof(evidence.independent_lowbox_stage)), evidence.independent_lowbox_stage,
@@ -4281,6 +4338,11 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+  if (argc == 4 && std::wstring_view(argv[1]) == L"--pipe-gate-pair") {
+    try { return static_cast<int>(PipeGatePairChild(argv[2], argv[3])); }
+    catch (const Failure& failure) { return static_cast<int>(failure.status); }
+    catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
+  }
   if (argc == 4 && std::wstring_view(argv[1]) == L"--crosssession-file-broker") {
     try { return static_cast<int>(CrossSessionFileBroker(argv[2], argv[3])); }
     catch (const Failure& failure) { return static_cast<int>(failure.status); }
