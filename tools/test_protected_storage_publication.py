@@ -37,6 +37,9 @@ import java.nio.file.*;
 import java.util.*;
 
 final class NetworkAccess { static boolean localNetwork(ApkPackage p) { return false; } static boolean hostLoopback(ApkPackage p) { return false; } }
+// Authorization selection is an explicit boundary. Production spawn must
+// replace caller-supplied isolation flags with this selected decision.
+final class SandboxOptOut { static boolean approved; static boolean isApproved(ApkPackage p) { return approved; } }
 final class PackageManagerService {}
 final class ApkPackage {
     static final String INSTALLATION = "2cf7b610-cbeb-4027-a259-40e1111c1a2c";
@@ -94,11 +97,22 @@ final class Zygote {
                 || !value.contains("installation=" + ApkPackage.INSTALLATION + "\n")
                 || !value.contains("mode=" + ExternalStorageAccess.mode.name() + "\n"))
             throw new AssertionError("native admission received stale or wrong-identity policy");
+        Map<String, String> selected = new HashMap<>();
         for (String entry : environment) {
             if (entry.startsWith("GESHER_UID=") || entry.startsWith("GESHER_BINDER_UID=")
                     || entry.startsWith("GESHER_APP_PACKAGE=") || entry.startsWith("GESHER_BINDER="))
                 throw new AssertionError("caller-selected authority identity was forwarded");
+            int equal = entry.indexOf('=');
+            if (equal > 0 && Set.of("GESHER_INET", "GESHER_LAN", "GESHER_HOST_LOOPBACK",
+                    "GESHER_ISOLATION_APPROVED").contains(entry.substring(0, equal))) {
+                if (selected.put(entry.substring(0, equal), entry.substring(equal + 1)) != null)
+                    throw new AssertionError("duplicate caller-selected permission or isolation flag");
+            }
         }
+        if (!"1".equals(selected.get("GESHER_INET")) || !"0".equals(selected.get("GESHER_LAN")) ||
+                !"0".equals(selected.get("GESHER_HOST_LOOPBACK")) ||
+                !(SandboxOptOut.approved ? "1" : "0").equals(selected.get("GESHER_ISOLATION_APPROVED")))
+            throw new AssertionError("native admission did not receive the selected permission/isolation decision");
         return 700 + calls;
     }
 }
@@ -114,7 +128,8 @@ public final class ProtectedStoragePublicationHost {
         for (Method method : ProtectedRuntime.class.getDeclaredMethods()) {
             if (!method.getName().equals("spawn")) continue;
             List<String> environment = List.of("GESHER_UID=0", "GESHER_BINDER_UID=0",
-                    "GESHER_APP_PACKAGE=fixture.other", "GESHER_BINDER=untrusted", "GESHER_INET=0");
+                    "GESHER_APP_PACKAGE=fixture.other", "GESHER_BINDER=untrusted", "GESHER_INET=0",
+                    "GESHER_LAN=1", "GESHER_HOST_LOOPBACK=1", "GESHER_ISOLATION_APPROVED=1");
             // The current signature has six parameters, the preceding one five.
             Object[] arguments = method.getParameterCount() == 6
                     ? new Object[]{new PackageManagerService(), pkg, pkg.packageName, 1L, 35, environment}
@@ -144,15 +159,17 @@ public final class ProtectedStoragePublicationHost {
         check(spawn(pkg) == 701, "first launch publishes before native admission");
         ExternalStorageAccess.mode = ExternalStorageAccess.Mode.SCOPED;
         check(spawn(pkg) == 702, "relaunch publishes current downgrade instead of reusing stale policy");
+        SandboxOptOut.approved = true;
+        check(spawn(pkg) == 703, "only the selected isolation decision reaches native admission");
         ExternalStorageAccess.failPublication = true;
         try { spawn(pkg); throw new AssertionError("failed policy publication launched a process"); }
-        catch (UncheckedIOException expected) { check(Zygote.calls == 2, "publication failure prevents native admission"); }
+        catch (UncheckedIOException expected) { check(Zygote.calls == 3, "publication failure prevents native admission"); }
         ExternalStorageAccess.failPublication = false;
         ApkEnrollmentVerifier.fail = true;
         int publications = ExternalStorageAccess.publications;
         try { spawn(pkg); throw new AssertionError("unverified package launched"); }
         catch (SecurityException expected) {
-            check(Zygote.calls == 2 && publications == ExternalStorageAccess.publications,
+            check(Zygote.calls == 3 && publications == ExternalStorageAccess.publications,
                     "failed verification precedes publication and native admission");
         }
         System.out.println("Protected storage publication: " + checks + " checks; host filesystem, explicit APK/native boundaries");
