@@ -335,8 +335,26 @@ public final class WebViewAuthBridgeTest {
    check(f.a.nativeSessions.keySet().equals(Set.of(f.session)),"Native sessions were "+f.a.nativeSessions);
   }
  }
+ static void protocolErrorDiagnostics()throws Exception {
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   f.answer(f.take("Target.setDiscoverTargets"),object());
+   f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
+   f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
+   f.answer(f.take("Runtime.disable"),object("error",object("code",-32001,"message","private protocol details")));
+   f.answer(f.take("Runtime.enable"),object("error",object("code",-32000,"message","private protocol details")));
+   check(f.count("Runtime.addBinding")==0&&f.a.replies.isEmpty(),"Protocol diagnostics changed authentication acceptance");
+   f.queue.deadlines.remove(0).run();f.queue.pump();
+   String reason=f.a.reasons.get(0);
+   check(reason.contains("stage worker context")&&reason.contains("2 protocol errors (last method Runtime.enable, code -32000)"),
+       "Protocol error count/method/code absent from timeout summary: "+reason);
+   check(!reason.contains("private protocol details")&&!reason.contains("session-1")&&!reason.contains(WebViewAuthBridge.WORKER),
+       "Protocol diagnostics disclosed a payload or opaque target identity");
+  }
+ }
  public static void main(String[] args)throws Exception {
-  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();
+  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();protocolErrorDiagnostics();
   // A last view's owner can be destroyed and recreated without leaking the singleton.
   for(int i=0;i<3;i++)try(Fixture f=new Fixture()){f.start();}
   System.out.println("WebViewAuthBridgeTest passed: "+checks+" checks");

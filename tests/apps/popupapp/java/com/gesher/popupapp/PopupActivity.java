@@ -188,6 +188,13 @@ public class PopupActivity extends Activity {
                                     && !popupRoot.isLayoutRequested() && !list.isLayoutRequested()
                                     && row.getParent() == list && list.getPositionForView(row) == index
                                     && !row.isLayoutRequested()) {
+                                int[] inWindow = new int[2];
+                                row.getLocationInWindow(inWindow);
+                                say("PopupActivity list geometry " + what + ": root " + top(popupRoot)
+                                        + ", attributes " + popupRoot.getLayoutParams()
+                                        + ", list " + top(list) + ", first " + list.getFirstVisiblePosition()
+                                        + ", row " + top(row) + ", in-window " + inWindow[0] + "," + inWindow[1]
+                                        + ", item " + list.getItemAtPosition(index));
                                 say("PopupActivity " + what + " at " + center(row));
                             } else if (tries > 0) findList(what, index, tries - 1);
                         });
