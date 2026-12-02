@@ -18,8 +18,10 @@ std::wstring other_profile, other_image;
 void CleanupOtherProfile() {
   if (other_profile.empty()) return;
   container::Sid sid;
-  if (container::ContainerSid(other_profile, &sid) == ERROR_SUCCESS)
+  if (container::ContainerSid(other_profile, &sid) == ERROR_SUCCESS) {
+    storage::NativeNetworkPolicy::Retire(sid.value);
     container::Revoke(other_image, sid.value);
+  }
   container::DeleteContainerProfile(other_profile);
   other_profile.clear();
   other_image.clear();
@@ -143,7 +145,13 @@ int wmain(int argc, wchar_t **argv) {
       Check(found == ERROR_SUCCESS, "refresh-preserves-foreign-package-filter");
     }
   };
-  const auto probe = [&](bool allowed, PSID client_package = nullptr, bool native = false) {
+  const auto probe = [&](bool allowed, PSID client_package = nullptr, bool native = false,
+                         SOCKET destination = INVALID_SOCKET) {
+    const SOCKET selected_listener = destination == INVALID_SOCKET ? listener : destination;
+    sockaddr_in selected_address{};
+    int selected_size = sizeof(selected_address);
+    Check(!getsockname(selected_listener, reinterpret_cast<sockaddr*>(&selected_address), &selected_size),
+          "actual-selected-listener");
     SID_AND_ATTRIBUTES caps[] = {{internet.value, SE_GROUP_ENABLED},
                                  {lan.value, SE_GROUP_ENABLED}};
     const PSID selected_package = client_package ? client_package : package.value;
@@ -162,7 +170,7 @@ int wmain(int argc, wchar_t **argv) {
     startup.StartupInfo.cb = native ? sizeof(STARTUPINFOW) : sizeof(startup);
     startup.lpAttributeList = native ? nullptr : list;
     auto command = L"\"" + std::wstring(image) + L"\" --probe " +
-                   std::to_wstring(ntohs(local.sin_port)) +
+                   std::to_wstring(ntohs(selected_address.sin_port)) +
                    (allowed ? L" 1" : L" 0");
     PROCESS_INFORMATION process{};
     Check(CreateProcessW(image, command.data(), nullptr, nullptr, FALSE,
@@ -194,7 +202,7 @@ int wmain(int argc, wchar_t **argv) {
           "native-child-result");
     CloseHandle(process.hProcess);
     if (allowed) {
-      SOCKET peer = accept(listener, nullptr, nullptr);
+      SOCKET peer = accept(selected_listener, nullptr, nullptr);
       Check(peer != INVALID_SOCKET, "real-native-accept");
       char value = 0;
       Check(recv(peer, &value, 1, 0) == 1 && value == 'N',
@@ -293,12 +301,31 @@ int wmain(int argc, wchar_t **argv) {
         "other-package-has-distinct-actual-sid");
   Check(container::Grant(image, other_package.value, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false) == ERROR_SUCCESS,
         "same-image-other-package-acl");
+  std::unique_ptr<storage::NativeNetworkPolicy> other_policy;
+  const DWORD other_configured = storage::NativeNetworkPolicy::Create(
+      other_package.value, private_user, image, {true, true, true}, job, &other_policy);
+  SetLastError(other_configured);
+  Check(other_configured == ERROR_SUCCESS, "other-package-real-host-loopback-grant");
+  SOCKET ordinary_listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  Check(ordinary_listener != INVALID_SOCKET, "ordinary-positive-control-listener");
+  sockaddr_in ordinary_address = local;
+  ordinary_address.sin_port = 0;
+  Check(!setsockopt(ordinary_listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   reinterpret_cast<char*>(&exclusive), sizeof(exclusive)) &&
+            !bind(ordinary_listener, reinterpret_cast<sockaddr*>(&ordinary_address), sizeof(ordinary_address)) &&
+            !listen(ordinary_listener, 1), "ordinary-positive-control-bind");
+  probe(true, other_package.value, false, ordinary_listener);
+  Check(!closesocket(ordinary_listener), "ordinary-listener-cleanup");
   probe(false, other_package.value);
+  const DWORD other_retired = storage::NativeNetworkPolicy::Retire(other_package.value);
+  SetLastError(other_retired);
+  Check(other_retired == ERROR_SUCCESS, "other-package-policy-and-exemption-cleanup");
+  other_policy.reset();
   Check(container::Revoke(image, other_package.value) == ERROR_SUCCESS, "other-package-image-acl-cleanup");
   Check(container::DeleteContainerProfile(other_name) == ERROR_SUCCESS, "other-package-profile-cleanup");
   other_profile.clear();
   other_image.clear();
-  std::puts("WFP native package identity: same-image native broker allowed; same-image different AppContainer denied");
+  std::puts("WFP native package identity: same-image native broker allowed; different AppContainer ordinary-loopback allowed and owned-endpoint denied");
   // A normal Windows process, even under this same Windows user, cannot send
   // to the protected receiver. Its different executable is not the closed
   // broker, and it has no package SID. This is a real Winsock/WFP negative.
