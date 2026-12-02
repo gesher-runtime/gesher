@@ -95,6 +95,39 @@ void DumpFilter(const FWPM_FILTER0& filter, HANDLE token = nullptr) {
               reinterpret_cast<PRIVILEGE_SET*>(privileges), &privilege_bytes, &granted, &allowed);
           std::printf("WFP actual token AccessCheck: api=%d allowed=%d granted=%lu error=%lu\n",
               checked != FALSE, allowed != FALSE, granted, checked ? ERROR_SUCCESS : GetLastError());
+          // AccessCheck requires owner and group, unlike the WFP DACL value.
+          // Reuse the original DACL unchanged and supply only missing metadata.
+          // The requested CC bit is not an object-owner implicit access right.
+          std::vector<BYTE> user_bytes(65536); DWORD user_size = 0;
+          PSID owner = nullptr, group = nullptr; PACL dacl = nullptr, sacl = nullptr;
+          BOOL owner_default = FALSE, group_default = FALSE, dacl_present = FALSE,
+               dacl_default = FALSE, sacl_present = FALSE, sacl_default = FALSE;
+          SECURITY_DESCRIPTOR temporary{};
+          const BOOL copied = GetTokenInformation(impersonation, TokenUser, user_bytes.data(),
+                  static_cast<DWORD>(user_bytes.size()), &user_size) &&
+              GetSecurityDescriptorOwner(descriptor, &owner, &owner_default) &&
+              GetSecurityDescriptorGroup(descriptor, &group, &group_default) &&
+              GetSecurityDescriptorDacl(descriptor, &dacl_present, &dacl, &dacl_default) &&
+              GetSecurityDescriptorSacl(descriptor, &sacl_present, &sacl, &sacl_default) &&
+              InitializeSecurityDescriptor(&temporary, SECURITY_DESCRIPTOR_REVISION);
+          BOOL prepared = FALSE;
+          if (copied) {
+            const auto actual_user = reinterpret_cast<TOKEN_USER*>(user_bytes.data())->User.Sid;
+            prepared = SetSecurityDescriptorOwner(&temporary, owner ? owner : actual_user, owner_default) &&
+                SetSecurityDescriptorGroup(&temporary, group ? group : actual_user, group_default) &&
+                SetSecurityDescriptorDacl(&temporary, dacl_present, dacl, dacl_default) &&
+                SetSecurityDescriptorSacl(&temporary, sacl_present, sacl, sacl_default) &&
+                IsValidSecurityDescriptor(&temporary);
+          }
+          std::printf("WFP diagnostic SD metadata: original-owner=%d original-group=%d prepared=%d error=%lu\n",
+              owner != nullptr, group != nullptr, prepared != FALSE, prepared ? ERROR_SUCCESS : GetLastError());
+          if (prepared) {
+            privilege_bytes = sizeof(privileges); granted = 0; allowed = FALSE;
+            const BOOL normalized = AccessCheck(&temporary, impersonation, 1, &mapping,
+                reinterpret_cast<PRIVILEGE_SET*>(privileges), &privilege_bytes, &granted, &allowed);
+            std::printf("WFP actual token unchanged-DACL AccessCheck: api=%d allowed=%d granted=%lu error=%lu\n",
+                normalized != FALSE, allowed != FALSE, granted, normalized ? ERROR_SUCCESS : GetLastError());
+          }
           CloseHandle(impersonation);
         } else std::printf("WFP actual token duplicate error=%lu\n", GetLastError());
       }
