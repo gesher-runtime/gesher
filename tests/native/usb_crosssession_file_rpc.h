@@ -27,6 +27,19 @@ template<class T> void Transfer(HANDLE pipe,T* object,bool write) {
       ReadFile(pipe,object,sizeof(*object),&done,nullptr))&&done==sizeof(*object),
       "crosssession-fixed-frame");
 }
+DWORD HeldSession(HANDLE process) {
+  using Query=LONG(NTAPI*)(HANDLE,int,PVOID,ULONG,PULONG);
+  using Error=ULONG(NTAPI*)(LONG);
+  const HMODULE native=GetModuleHandleW(L"ntdll.dll");
+  const auto query=reinterpret_cast<Query>(GetProcAddress(native,"NtQueryInformationProcess"));
+  const auto error=reinterpret_cast<Error>(GetProcAddress(native,"RtlNtStatusToDosError"));
+  Require(query&&error,"crosssession-held-session-exports",ERROR_PROC_NOT_FOUND);
+  DWORD session=MAXDWORD;ULONG returned=0;
+  const LONG status=query(process,24,&session,sizeof(session),&returned);
+  Require(status>=0,"crosssession-held-peer-session",status<0?error(status):ERROR_SUCCESS);
+  Require(returned==sizeof(session),"crosssession-held-peer-session-size",ERROR_INVALID_DATA);
+  return session;
+}
 DWORD Broker(const wchar_t* control,const wchar_t* authority) {
   wchar_t* end=nullptr;const unsigned long authority_pid=std::wcstoul(authority,&end,10);
   Require(authority_pid&&authority_pid<MAXDWORD&&end&&!*end&&std::wcslen(control)<160,
@@ -44,9 +57,8 @@ DWORD Broker(const wchar_t* control,const wchar_t* authority) {
       !input.file[0]&&!input.admin_only_file[0]&&input.pipe[159]==0&&input.desktop_sid[191]==0,
       "crosssession-broker-closed-config",ERROR_INVALID_DATA);
   Handle peer(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(input.process)));
-  DWORD peer_session=0;
   Require(GetProcessId(peer.get())==input.peer_pid&&
-      ProcessIdToSessionId(input.peer_pid,&peer_session)&&peer_session==input.desktop_session&&
+      HeldSession(peer.get())==input.desktop_session&&
       WaitForSingleObject(peer.get(),0)==WAIT_TIMEOUT,"crosssession-retained-live-desktop-peer");
   auto own=RuntimeSid();
   wchar_t* own_sid=nullptr;Require(ConvertSidToStringSidW(own.data(),&own_sid),"crosssession-private-sid");
