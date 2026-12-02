@@ -268,8 +268,9 @@ public final class AccountSecurityTest {
         Class<?> atmType = Class.forName("com.gesher.server.ActivityTaskManagerService");
         Object atm = construct(atmType, new Class<?>[] {pm}, packageManager);
         Object created = construct(Class.forName("com.gesher.server.Services$Created"),
-                new Class<?>[] {pm, atmType, am, Class.forName("com.gesher.server.ClipboardService"), Map.class},
-                packageManager, atm, null, null, new java.util.HashMap<>());
+                new Class<?>[] {pm, atmType, am, Class.forName("com.gesher.server.ClipboardService"),
+                        Class.forName("com.gesher.server.UsbService"), Map.class},
+                packageManager, atm, null, null, null, new java.util.HashMap<>());
         java.lang.reflect.Field sLast = servicesType.getDeclaredField("sLast");
         sLast.setAccessible(true);
         Object previousCreated = sLast.get(null);
