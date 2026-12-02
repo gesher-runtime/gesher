@@ -3255,6 +3255,8 @@ jobs:
       - name: Verify and stage the complete core supplier bundle
         shell: pwsh
         run: |
+          python tools/ci/wait_for_job.py --job core-suppliers --timeout 180 --interval 5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/ci/artifact_receipt.py --name core-suppliers --producer core-suppliers --bundle-of tools/ci/test_shard_artifacts.json --destination ci-suppliers/core
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
