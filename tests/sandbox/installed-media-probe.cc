@@ -77,8 +77,8 @@ bool CheckSqliteAccess(const std::string& path, bool expected_write) {
 }
 
 template <typename Predicate>
-bool WaitFor(Predicate ready) {
-  const ULONGLONG deadline = GetTickCount64() + 10000;
+bool WaitFor(Predicate ready, ULONGLONG timeout = 10000) {
+  const ULONGLONG deadline = GetTickCount64() + timeout;
   do {
     if (ready()) return true;
     Sleep(10);
@@ -181,9 +181,9 @@ int Guest(const fs::path& dir, const std::wstring& mode) {
   return !ok;
 }
 
-int Wait(int pid) {
+int Wait(int pid, ULONGLONG timeout = 10000) {
   if (pid <= 0) return pid;
-  const ULONGLONG deadline = GetTickCount64() + 10000;
+  const ULONGLONG deadline = GetTickCount64() + timeout;
   while (GetTickCount64() < deadline) {
     const int exit = launch::ExitCode(pid);
     if (exit != STILL_ACTIVE) return exit;
@@ -231,9 +231,12 @@ int Server(const fs::path& dir) {
         U16(log.native()),
         {profile, U16(kPackagePath), {u"gesherBinderClient"}}, 11007, installation, ++sequence, 0, false);
     if (mode == L"media" && pid > 0) {
-      ok &= Check(WaitFor([&] { return LogContains(log, "ready to revoke image grant"); }) &&
+      // Readiness includes guest startup and its concurrent file checks. It
+      // must not share the shorter permission-observation deadline.
+      // CheckLivePolicy still requires each real grant change within 10s.
+      ok &= Check(WaitFor([&] { return LogContains(log, "ready to revoke image grant"); }, 30000) &&
           Publish(snapshot, "SCOPED", kInstallation), "publish an atomic downgrade while the guest runs");
-      ok &= Check(WaitFor([&] { return LogContains(log, "ready to restore image grant"); }) &&
+      ok &= Check(WaitFor([&] { return LogContains(log, "ready to restore image grant"); }, 30000) &&
           Publish(snapshot, "MEDIA_RO", kInstallation), "restore the same installation's live grants");
     }
     ok &= Check(pid > 0 && Wait(pid) == 0, "guest scenario");
@@ -272,7 +275,9 @@ int wmain(int argc, wchar_t** argv) {
       {u"GESHER_BINDER=" + U16(device), u"GESHER_SANDBOX=appcontainer-trusted",
        u"ANDROID_DATA=" + U16(dir.native()), u"GESHER_ANDROID_DATA_HOST_PATH=" + U16(dir.native())});
   std::wcout << dir << std::endl;
-  if (pids.size() != 3 || Wait(pids[2]) != 0) {
+  // The server runs four children, including both live-policy handshakes.
+  // Do not kill it at one child's 10s observation deadline.
+  if (pids.size() != 3 || Wait(pids[2], 120000) != 0) {
     for (const auto* log : {L"server.log", L"media.log", L"manager.log", L"scoped.log", L"stale.log"}) {
       std::ifstream input(dir / log);
       if (input.peek() != std::ifstream::traits_type::eof()) std::cout << input.rdbuf();
