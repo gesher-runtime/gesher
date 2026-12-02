@@ -217,7 +217,7 @@ struct GuestLoaderTrace {
   DWORD detach = ERROR_NOT_READY, stop = ERROR_NOT_READY, exit_code = ERROR_NOT_READY;
   DWORD registry_cleanup = ERROR_NOT_READY, image_cleanup = ERROR_NOT_READY;
   DWORD strings = 0, unreadable = 0, bytes = 0;
-  char tail[3072]{};
+  char tail[6144]{};
 };
 struct Evidence {
   DWORD magic = 0x47504c54;

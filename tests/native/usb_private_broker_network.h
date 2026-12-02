@@ -68,6 +68,68 @@ DWORD PrivateBrokerNetworkProbe() {
   return ERROR_SUCCESS;
 }
 
+void ObservePrivateBrokerQueryControls(const storage::ProtectedIdentity& identity,
+    const storage::AuthorityLaunchSpec& original, GuestLoaderTrace* trace) {
+  // Disposable diagnostic clones only. Retain the exact production token,
+  // desktop, mitigations and default DACL; vary only explicit query access to
+  // the process/initial thread. The original launch result remains authoritative.
+  const auto image = config.directory + L"\\guest-user32.exe";
+  constexpr struct { const char* name; bool process, thread; } variants[] = {
+      {"process-query", true, false}, {"thread-query", false, true}, {"both-query", true, true}};
+  for (const auto& variant : variants) {
+    DWORD status = ERROR_NOT_READY, exit = ERROR_NOT_READY, stopped = ERROR_NOT_READY;
+    std::unique_ptr<storage::AuthorityLaunch> clone;
+    try {
+      auto spec = original;
+      spec.executable = image.c_str(); spec.arguments = {};
+      Check(storage::AuthorityLaunch::CreatePrivateBroker(identity, spec, &clone), "broker-query-control-create");
+      const auto grant = [&](HANDLE object, DWORD mask) {
+        PACL original_acl = nullptr;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        Check(GetSecurityInfo(object, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &original_acl, nullptr, &descriptor), "broker-query-control-read");
+        const Local release(descriptor);
+        EXPLICIT_ACCESSW entry{};
+        entry.grfAccessPermissions = mask;
+        entry.grfAccessMode = GRANT_ACCESS;
+        entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        entry.Trustee.ptstrName = static_cast<LPWSTR>(identity.sid());
+        PACL updated = nullptr;
+        Check(SetEntriesInAclW(1, &entry, original_acl, &updated), "broker-query-control-merge");
+        const Local release_acl(updated);
+        Check(SetSecurityInfo(object, SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, updated, nullptr), "broker-query-control-write");
+      };
+      if (variant.process) grant(clone->process(), READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION);
+      if (variant.thread) {
+        const Handle thread(OpenThread(READ_CONTROL | WRITE_DAC, FALSE, clone->main_thread_id()));
+        Require(!!thread, "broker-query-control-thread");
+        grant(thread.get(), READ_CONTROL | THREAD_QUERY_LIMITED_INFORMATION);
+      }
+      Check(clone->Resume(), "broker-query-control-resume");
+      const ULONGLONG now = GetTickCount64();
+      const DWORD remaining = now < config.worker_deadline ?
+          static_cast<DWORD>(std::min<ULONGLONG>(3000, config.worker_deadline - now)) : 0;
+      Require(WaitForSingleObject(clone->process(), remaining) == WAIT_OBJECT_0,
+          "broker-query-control-wait", ERROR_TIMEOUT);
+      Require(GetExitCodeProcess(clone->process(), &exit), "broker-query-control-exit");
+      status = ERROR_SUCCESS;
+    } catch (const Failure& failure) { status = failure.status; }
+    catch (...) { status = ERROR_NOT_ENOUGH_MEMORY; }
+    if (clone) stopped = clone->Stop(500);
+    char line[192]{};
+    const int length = std::snprintf(line, sizeof(line),
+        "BROKER query control: variant=%s setup=%lu exit=0x%08lx stop=%lu\n",
+        variant.name, status, exit, stopped);
+    if (length > 0 && static_cast<size_t>(length) < sizeof(line) &&
+        static_cast<size_t>(length) <= sizeof(trace->tail) - trace->bytes) {
+      std::memcpy(trace->tail + trace->bytes, line, static_cast<size_t>(length));
+      trace->bytes += static_cast<DWORD>(length);
+    }
+  }
+}
+
 void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capability,
                           PSID desktop_user, GuestLoaderTrace* trace) {
   wchar_t windows[MAX_PATH]{};
@@ -106,6 +168,7 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capab
       ObserveGuestLoaderTrace(identity.token(), spec, *loader, identity.sid(), capability,
           desktop_user, &gdi, true, &identity);
       AppendGdiTrace(gdi, trace);
+      ObservePrivateBrokerQueryControls(identity, spec, trace);
     }
     Check(code, std::wstring_view(name) == L"guest-kernel32.exe" ?
         "private-broker-kernel32-initialization" : "private-broker-user32-initialization");
