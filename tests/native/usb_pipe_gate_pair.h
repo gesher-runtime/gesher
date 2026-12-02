@@ -40,10 +40,10 @@ DWORD Child(const wchar_t* role,const wchar_t* path) {
   Require(GetTokenInformation(raw,TokenIsAppContainer,&contained,sizeof(contained),&bytes)&&contained&&
       ProcessIdToSessionId(GetCurrentProcessId(),&session)&&session,"gate-pair-actual-WTS-lowbox",ERROR_ACCESS_DENIED);
   const std::wstring directory(path);const ULONGLONG deadline=GetTickCount64()+15000;
-  const auto config=Await<Config>(directory,L"config",deadline);
-  Require(!config.gate[32],"gate-pair-GUID-terminator",ERROR_INVALID_DATA);
+  const auto gate_config=Await<Config>(directory,L"config",deadline);
+  Require(!gate_config.gate[32],"gate-pair-GUID-terminator",ERROR_INVALID_DATA);
   std::wstring name=L"Local\\gesher-pipe-";
-  for(unsigned i=0;i<32;++i){const char digit=config.gate[i];
+  for(unsigned i=0;i<32;++i){const char digit=gate_config.gate[i];
     Require((digit>='0'&&digit<='9')||(digit>='a'&&digit<='f'),"gate-pair-GUID-digit",ERROR_INVALID_DATA);
     name+=static_cast<wchar_t>(digit);}
   const bool source=*role==L'A';
@@ -89,9 +89,9 @@ void ObservePipeGatePair(HANDLE private_token,const storage::AuthorityLaunchSpec
       "gate-pair-same-private-user-session-distinct-packages",ERROR_INVALID_PARAMETER);
   evidence->attempted=1;evidence->session=prototype_a.desktop_session;
   GUID nonce{};Require(SUCCEEDED(CoCreateGuid(&nonce)),"gate-pair-random-GUID");
-  pair::Config config;constexpr char hex[]="0123456789abcdef";
+  pair::Config gate_config;constexpr char hex[]="0123456789abcdef";
   const auto* random=reinterpret_cast<const BYTE*>(&nonce);
-  for(unsigned i=0;i<16;++i){config.gate[i*2]=hex[random[i]>>4];config.gate[i*2+1]=hex[random[i]&15];}
+  for(unsigned i=0;i<16;++i){gate_config.gate[i*2]=hex[random[i]>>4];gate_config.gate[i*2+1]=hex[random[i]&15];}
   const auto directory=std::wstring(prototype_a.directory)+L"\\gate-pair-"+std::to_wstring(GetCurrentProcessId())+
       L"-"+std::to_wstring(GetTickCount64());
   PrivateDirectory(directory,true);
@@ -101,7 +101,7 @@ void ObservePipeGatePair(HANDLE private_token,const storage::AuthorityLaunchSpec
   Check(container::Grant(directory,prototype_a.desktop_user,FILE_ALL_ACCESS,true),"gate-pair-private-user-files");
   Check(container::Grant(directory,prototype_a.capabilities.AppContainerSid,FILE_ALL_ACCESS,true),"gate-pair-package-A-files");
   Check(container::Grant(directory,prototype_b.capabilities.AppContainerSid,FILE_ALL_ACCESS,true),"gate-pair-package-B-files");
-  pair::Publish(directory,L"config",config);
+  pair::Publish(directory,L"config",gate_config);
   const std::wstring arguments_a=L"--pipe-gate-pair A "+Quote(directory),arguments_b=L"--pipe-gate-pair B "+Quote(directory);
   auto spec_a=prototype_a,spec_b=prototype_b;spec_a.arguments=arguments_a;spec_b.arguments=arguments_b;
   spec_a.standard_handles={};spec_b.standard_handles={};

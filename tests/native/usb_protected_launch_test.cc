@@ -3737,9 +3737,9 @@ Evidence RunSystem() {
     try {
       pipe_gate_package_name = package_name + L".PipeGatePair";
       Require(ImpersonateLoggedOnUser(identity->token()), "gate-pair-profile-context");
-      const DWORD created = container::EnsureProfile(pipe_gate_package_name, pipe_gate_package_name, &pipe_gate_package);
+      const DWORD gate_profile_status = container::EnsureProfile(pipe_gate_package_name, pipe_gate_package_name, &pipe_gate_package);
       if (!RevertToSelf()) std::abort();
-      Check(created, "gate-pair-create-owned-profile-B");
+      Check(gate_profile_status, "gate-pair-create-owned-profile-B");
       auto sibling = spec;
       sibling.capabilities.AppContainerSid = pipe_gate_package.value;
       ObservePipeGatePair(identity->token(), spec, sibling, &evidence.pipe_gate_pair);
