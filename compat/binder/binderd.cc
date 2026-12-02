@@ -53,6 +53,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <utility>
 
 #include <linux/android/binder.h>
 
@@ -82,6 +83,7 @@
 #include "../posix/src/record_lock_descriptors.h"
 #endif
 
+#include "../posix/include/gesher/pipe_gate.h"
 #ifdef GESHER_PROTECTED_BINDER
 #include "protected_bootstrap.h"
 #include "desktop_filesystem_client.h"
@@ -759,6 +761,8 @@ wire::FileDescription* DescriptionAt(Buffer* buffer, uint64_t offset) {
 void CloseStagingDescription(Buffer* buffer, uint64_t offset) {
   if (auto* description = DescriptionAt(buffer, offset)) {
     CloseRemoteHandle(buffer->proc, description->shared_handle);
+    CloseRemoteHandle(buffer->proc, description->pipe_gate);
+    description->pipe_gate=0;
     description->shared_handle = 0;
   }
 }
@@ -903,10 +907,10 @@ uint32_t ProcTransaction(Transaction* t, Proc* proc, Thread* thread) {
 }
 
 struct CapturedDescriptor {
-  HANDLE file = nullptr, shared = nullptr;
+  HANDLE file = nullptr, shared = nullptr,gate=nullptr;
   uint32_t kind = 0;
   uint64_t metadata = 0;
-  ~CapturedDescriptor() { if (file) CloseHandle(file); if (shared) CloseHandle(shared); }
+  ~CapturedDescriptor() { if (file) CloseHandle(file); if (shared) CloseHandle(shared);if(gate)CloseHandle(gate); }
 };
 using CapturedDescriptors = std::map<uint64_t, std::shared_ptr<CapturedDescriptor>>;
 
@@ -940,7 +944,7 @@ bool CaptureTransactionFiles(const ProtectedIdentity& protected_peer,
     auto captured = std::make_shared<CapturedDescriptor>();
     captured->metadata = uint64_t{object.flags} | (object.cookie & 0xffffffff00000000ull);
     if (description.kind == wire::kSocketFileDescription) {
-      if (description.shared_handle || !DuplicateHandle(process, reinterpret_cast<HANDLE>(object.binder),
+      if (description.shared_handle ||description.pipe_gate|| !DuplicateHandle(process, reinterpret_cast<HANDLE>(object.binder),
           GetCurrentProcess(), &captured->file, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
           !CanonicalProtectedSocket(captured->file, captured->metadata, &captured->metadata)) return false;
       captured->kind = description.kind;
@@ -948,11 +952,12 @@ bool CaptureTransactionFiles(const ProtectedIdentity& protected_peer,
       gesher::binder::ProtectedFileTransfer result;
       const DWORD status = protected_peer
           ? gesher::binder::CaptureProtectedFile(protected_peer, object.binder, description.shared_handle,
-              description.kind, object.flags, g_application_memory, &result, InspectFileSealsThroughAuthority)
+              description.kind, object.flags, g_application_memory, &result, InspectFileSealsThroughAuthority,description.pipe_gate)
           : gesher::binder::CaptureManagedFile(process, object.binder, description.shared_handle,
-              description.kind, object.flags, &result, InspectFileSealsThroughAuthority);
+              description.kind, object.flags, &result, InspectFileSealsThroughAuthority,description.pipe_gate);
       if (status != ERROR_SUCCESS) return false;
       captured->file = reinterpret_cast<HANDLE>(result.file); captured->shared = reinterpret_cast<HANDLE>(result.shared);
+      captured->gate=reinterpret_cast<HANDLE>(result.gate);
       captured->kind = result.kind;
       if (result.kind == wire::kApplicationSharedMemoryDescription) captured->metadata = 0;
     }
@@ -1008,13 +1013,18 @@ uint32_t TranslateObjectsAll(Proc* proc, Thread* thread, Proc* target_proc, Buff
             bool(proc->protected_peer) != bool(target_proc->protected_peer)) return BR_FAILED_REPLY;
         const auto& prepared = *found->second;
         peer::OwnedHandle legacy;
-        HANDLE consumer = ProcessForTransfer(target_proc, &legacy), remote_file = nullptr, remote_shared = nullptr;
+        HANDLE consumer = ProcessForTransfer(target_proc, &legacy), remote_file = nullptr, remote_shared = nullptr,remote_gate=nullptr;
         if (!consumer || !DuplicateHandle(GetCurrentProcess(), prepared.file, consumer, &remote_file,
             0, FALSE, DUPLICATE_SAME_ACCESS)) return BR_FAILED_REPLY;
         if (prepared.shared && !DuplicateHandle(GetCurrentProcess(), prepared.shared, consumer, &remote_shared,
             0, FALSE, DUPLICATE_SAME_ACCESS)) {
           CloseRemoteHandle(target_proc, reinterpret_cast<uintptr_t>(remote_file)); return BR_FAILED_REPLY;
         }
+        if(prepared.gate&&!DuplicateHandle(GetCurrentProcess(),prepared.gate,consumer,&remote_gate,0,FALSE,DUPLICATE_SAME_ACCESS)){
+          CloseRemoteHandle(target_proc,reinterpret_cast<uintptr_t>(remote_file));
+          if(remote_shared)CloseRemoteHandle(target_proc,reinterpret_cast<uintptr_t>(remote_shared));return BR_FAILED_REPLY;
+        }
+        description->pipe_gate=reinterpret_cast<uintptr_t>(remote_gate);
         fp.binder = reinterpret_cast<uintptr_t>(remote_file);
         fp.flags = static_cast<uint32_t>(prepared.metadata);
         fp.cookie = (fp.cookie & 0xffffffffu) | (prepared.metadata & 0xffffffff00000000ull);
@@ -1039,6 +1049,20 @@ uint32_t TranslateObjectsAll(Proc* proc, Thread* thread, Proc* target_proc, Buff
         CloseRemoteHandle(target_proc, dup);
         return BR_FAILED_REPLY;
       }
+      HANDLE native_file=nullptr,native_shared=nullptr,native_gate=nullptr;
+      peer::OwnedHandle legacy_source,legacy_consumer;
+      HANDLE source_process=ProcessForTransfer(proc,&legacy_source),consumer_process=ProcessForTransfer(target_proc,&legacy_consumer);
+      bool gate_ok=source_process&&consumer_process&&DuplicateHandle(consumer_process,reinterpret_cast<HANDLE>(static_cast<uintptr_t>(dup)),
+          GetCurrentProcess(),&native_file,0,FALSE,DUPLICATE_SAME_ACCESS);
+      if(gate_ok&&shared)gate_ok=DuplicateHandle(consumer_process,reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared)),
+          GetCurrentProcess(),&native_shared,0,FALSE,DUPLICATE_SAME_ACCESS)!=FALSE;
+      if(gate_ok)gate_ok=gesher::pipe_gate::Capture(source_process,native_file,native_shared,description->kind,description->pipe_gate,&native_gate)==ERROR_SUCCESS;
+      uint64_t remote_gate=0;
+      if(gate_ok&&native_gate){HANDLE installed=nullptr;gate_ok=DuplicateHandle(GetCurrentProcess(),native_gate,consumer_process,
+          &installed,0,FALSE,DUPLICATE_SAME_ACCESS)!=FALSE;remote_gate=reinterpret_cast<uintptr_t>(installed);}
+      if(native_file)CloseHandle(native_file);if(native_shared)CloseHandle(native_shared);if(native_gate)CloseHandle(native_gate);
+      if(!gate_ok){CloseRemoteHandle(target_proc,dup);if(shared)CloseRemoteHandle(target_proc,shared);return BR_FAILED_REPLY;}
+      description->pipe_gate=remote_gate;
       description->shared_handle = shared;
       TRACE("proc %u: fd handle %llx -> %llx in proc %u", proc->id,
             (unsigned long long)fp.binder, (unsigned long long)dup, target_proc->id);
@@ -2730,6 +2754,16 @@ struct RightsEntry {
   HANDLE shared;
   uint32_t kind;
   std::shared_ptr<const gesher::loopback_relay::SocketIdentity> witness{};
+  HANDLE gate=nullptr;
+  RightsEntry(HANDLE file,uint64_t data,HANDLE description,uint32_t type,
+      std::shared_ptr<const gesher::loopback_relay::SocketIdentity> identity={},HANDLE mutex=nullptr)
+      :handle(file),metadata(data),shared(description),kind(type),witness(std::move(identity)),gate(mutex){}
+  RightsEntry(const RightsEntry&)=delete;
+  RightsEntry& operator=(const RightsEntry&)=delete;
+  RightsEntry(RightsEntry&& other) noexcept
+      :handle(std::exchange(other.handle,nullptr)),metadata(other.metadata),shared(std::exchange(other.shared,nullptr)),
+       kind(other.kind),witness(std::move(other.witness)),gate(std::exchange(other.gate,nullptr)){}
+  ~RightsEntry(){if(handle)CloseHandle(handle);if(shared)CloseHandle(shared);if(gate)CloseHandle(gate);}
 };
 
 struct RightsGroup {
@@ -2980,37 +3014,50 @@ void RefreshDoorbell(uint64_t queue) {
 
 // g_rights_lock held.
 void CloseRightsGroup(RightsGroup* group) {
-  for (const RightsEntry& e : group->entries) {
-    CloseHandle(e.handle);
-    if (e.shared) CloseHandle(e.shared);
-  }
   ForgetInFlight(group);
   group->entries.clear();
 }
 
-// Delivers new handles in the caller's process; g_rights_lock held. Normal
+struct PendingRightsDelivery {
+  HANDLE process;
+  std::vector<HANDLE> handles;
+  void Reset(){for(HANDLE handle:handles)
+    DuplicateHandle(process,handle,nullptr,nullptr,0,FALSE,DUPLICATE_CLOSE_SOURCE);
+    handles.clear();}
+  ~PendingRightsDelivery(){Reset();}
+};
+// Installs broker-owned staging in the caller; g_rights_lock held. Normal
 // receives consume the group even if delivery fails. MSG_PEEK keeps it queued.
-void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply, bool consume = true) {
+// PendingRightsDelivery closes staging on explicit capture ACK or disconnect.
+void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply, bool consume = true,PendingRightsDelivery* pending=nullptr) {
+  struct Consume {
+    RightsGroup* value;bool active;
+    ~Consume(){if(active){ForgetInFlight(value);value->entries.clear();}}
+  } consumed{group,consume};
+  if(pending)pending->handles.reserve(pending->handles.size()+group->entries.size()*3);
   const DWORD options = DUPLICATE_SAME_ACCESS | (consume ? DUPLICATE_CLOSE_SOURCE : 0);
-  for (const RightsEntry& e : group->entries) {
-    HANDLE out = nullptr, shared = nullptr;
-    bool ok = DuplicateHandle(GetCurrentProcess(), e.handle, to, &out, 0, FALSE, options);
-    if (e.shared && !DuplicateHandle(GetCurrentProcess(), e.shared, to, &shared, 0, FALSE, options))
+  for (RightsEntry& e : group->entries) {
+    HANDLE out = nullptr, shared = nullptr,gate=nullptr;
+    const HANDLE file_source=consume?std::exchange(e.handle,nullptr):e.handle;
+    const HANDLE shared_source=consume?std::exchange(e.shared,nullptr):e.shared;
+    const HANDLE gate_source=consume?std::exchange(e.gate,nullptr):e.gate;
+    bool ok = DuplicateHandle(GetCurrentProcess(), file_source, to, &out, 0, FALSE, options);
+    if (shared_source && !DuplicateHandle(GetCurrentProcess(), shared_source, to, &shared, 0, FALSE, options))
       ok = false;
+    if(gate_source&&!DuplicateHandle(GetCurrentProcess(),gate_source,to,&gate,0,FALSE,options))ok=false;
     if (!ok) {
       Log("rights: DuplicateHandle into the receiver failed: %lu", GetLastError());
       if (out) DuplicateHandle(to, out, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
       if (shared) DuplicateHandle(to, shared, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
-      out = shared = nullptr;
+      if(gate)DuplicateHandle(to,gate,nullptr,nullptr,0,FALSE,DUPLICATE_CLOSE_SOURCE);
+      out = shared = gate = nullptr;
     }
+    if(pending&&out){pending->handles.push_back(out);if(shared)pending->handles.push_back(shared);if(gate)pending->handles.push_back(gate);}
     reply->Put<uint64_t>(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out)));
     reply->Put<uint64_t>(e.metadata);
     reply->Put<uint64_t>(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shared)));
     reply->Put<uint32_t>(e.kind);
-  }
-  if (consume) {
-    ForgetInFlight(group);
-    group->entries.clear();
+    reply->Put<uint64_t>(reinterpret_cast<uintptr_t>(gate));
   }
 }
 
@@ -3152,7 +3199,8 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
     return;
   }
   std::vector<uint8_t> msg;
-  while (ReadMessage(pipe, &msg, protected_peer ? 64 + wire::kRightsMaxPerMessage * 28 : kMaxMessage)) {
+  PendingRightsDelivery pending_delivery{client,{}};
+  while (ReadMessage(pipe, &msg, protected_peer ? 64 + wire::kRightsMaxPerMessage * 36 : kMaxMessage)) {
 #ifdef GESHER_PROTECTED_BINDER
     if (protected_peer && !protected_peer->live()) break;
 #endif
@@ -3161,6 +3209,13 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
     uint32_t op;
     if (!req.Get(&op)) break;
     WireReply reply;
+    if(op==wire::kRightsFinish){
+      if(req.p!=req.end)break;
+      pending_delivery.Reset();reply.Put<int32_t>(0);
+      if(!WriteMessage(pipe,reply))break;
+      continue;
+    }
+    if(!pending_delivery.handles.empty())break;
     if (op == wire::kRightsDeposit) {
       uint64_t queue, position, length, limit, socket;
       uint32_t count;
@@ -3190,14 +3245,14 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
                                 static_cast<uint16_t>(queue >> 16));
       }
       for (uint32_t i = 0; i < count && status == 0; ++i) {
-        uint64_t handle, metadata, shared_handle;
+        uint64_t handle, metadata, shared_handle,gate_handle;
         uint32_t kind;
-        if (!req.Get(&handle) || !req.Get(&metadata) || !req.Get(&shared_handle) || !req.Get(&kind) ||
-            handle == 0 || handle > UINTPTR_MAX || shared_handle > UINTPTR_MAX ||
+        if (!req.Get(&handle) || !req.Get(&metadata) || !req.Get(&shared_handle) || !req.Get(&kind) ||!req.Get(&gate_handle)||
+            handle == 0 || handle > UINTPTR_MAX || shared_handle > UINTPTR_MAX ||gate_handle>INTPTR_MAX||
             (kind == wire::kSocketFileDescription
-              ? shared_handle != 0 || (metadata & 1) == 0
+              ? shared_handle != 0 ||gate_handle|| (metadata & 1) == 0
               : kind == wire::kNativeFenceFileDescription
-              ? shared_handle != 0 || metadata != wire::kCompletedNativeFenceMetadata
+              ? shared_handle != 0 ||gate_handle|| metadata != wire::kCompletedNativeFenceMetadata
               : kind > 2 || shared_handle == 0 || metadata != 0)) {
           status = -EINVAL;
           break;
@@ -3229,8 +3284,6 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
           if (matched) {
             CloseHandle(own); own = reduced; if (shared) CloseHandle(shared); shared = nullptr;
             kind = wire::kApplicationSharedMemoryDescription; metadata = 0;
-          } else if (!gesher::binder::ValidProtectedFile(own, shared, kind)) {
-            CloseHandle(own); if (shared) CloseHandle(shared); status = -EPERM; break;
           } else if (kind == 0) {
             HANDLE sealed = nullptr;
             if (gesher::binder::ReduceSealedProtectedFile(own, &sealed, InspectFileSealsThroughAuthority) != ERROR_SUCCESS) {
@@ -3240,8 +3293,20 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
           }
         }
 #endif
+        HANDLE gate=nullptr;
+        if(gesher::pipe_gate::Capture(client,own,shared,kind,gate_handle,&gate)!=ERROR_SUCCESS){
+          CloseHandle(own);if(shared)CloseHandle(shared);status=-EPERM;break;
+        }
+#ifdef GESHER_PROTECTED_BINDER
+        if(managed_app&&kind!=wire::kSocketFileDescription&&kind!=wire::kApplicationSharedMemoryDescription&&
+            !gesher::binder::ValidProtectedFile(own,shared,kind,gate)){
+          CloseHandle(own);if(shared)CloseHandle(shared);if(gate)CloseHandle(gate);status=-EPERM;break;
+        }
+#endif
+        peer::OwnedHandle pending_file(own),pending_shared(shared),pending_gate(gate);
         auto witness = kind == wire::kSocketFileDescription ? gesher::loopback_relay::FindSocketIdentity(own) : nullptr;
-        group->entries.push_back({own, metadata, shared, kind, std::move(witness)});
+        group->entries.emplace_back(pending_file.get(),metadata,pending_shared.get(),kind,std::move(witness),pending_gate.get());
+        pending_file.release();pending_shared.release();pending_gate.release();
       }
       if (status == 0 &&
           !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(group->token),
@@ -3331,7 +3396,7 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
         reply.Put<int32_t>(0);
         reply.Put<uint32_t>(static_cast<uint32_t>(group->entries.size()));
         const bool defer = group->carrier && !peek && !group->peek_readers.empty();
-        DeliverRights(client, group.get(), &reply, !peek && !defer);
+        DeliverRights(client, group.get(), &reply, !peek && !defer,&pending_delivery);
         if (group->carrier && !peek) group->delivered = true;
         if (group->carrier && peek && group->delivered && group->peek_readers.empty()) {
           CloseRightsGroup(group.get()); g_rights_groups.erase({token[0],token[1]});
@@ -3400,13 +3465,14 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
       reply.Put<uint32_t>(count);
       for (const auto& group : groups) {
         g_rights_groups.erase({group->token[0], group->token[1]});
-        DeliverRights(client, group.get(), &reply);
+        DeliverRights(client, group.get(), &reply,true,&pending_delivery);
       }
     } else {
       break;
     }
     if (!WriteMessage(pipe, reply)) break;
   }
+  pending_delivery.Reset();
   // The process is gone (or reconnects as a new sender): its count goes,
   // and its exit may have left queues without a receiver.
   {

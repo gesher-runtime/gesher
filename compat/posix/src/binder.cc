@@ -429,7 +429,7 @@ bool SendFds(uint8_t* data, size_t data_size, const void* offsets, size_t offset
     obj.pad_flags = 0;
     obj.pad_binder = reinterpret_cast<uintptr_t>(snapshot->handle);
     descriptions->push_back({offset, reinterpret_cast<uintptr_t>(shared),
-                             static_cast<uint32_t>(snapshot->kind), 0});
+                             static_cast<uint32_t>(snapshot->kind), 0,reinterpret_cast<uintptr_t>(ShareFileDescriptionGate(snapshot))});
     pins->push_back(std::move(snapshot));
   });
   return ok;
@@ -442,7 +442,7 @@ bool ReceiveFds(uint8_t* data, size_t data_size, const void* offsets, size_t off
   ForEachFdObject(data, data_size, offsets, offsets_size, [&](uint64_t, binder_fd_object& obj) {
     const auto& description = descriptions[next++];  // validated before allocation/claim
     HANDLE staging = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(obj.pad_binder));
-    HANDLE owned = nullptr, shared = nullptr;
+    HANDLE owned = nullptr, shared = nullptr,gate=nullptr;
     int fd = -1;
     if (DuplicateHandle(GetCurrentProcess(), staging, GetCurrentProcess(), &owned,
                          0, FALSE, DUPLICATE_SAME_ACCESS)) {
@@ -468,7 +468,10 @@ bool ReceiveFds(uint8_t* data, size_t data_size, const void* offsets, size_t off
         HANDLE shared_staging = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(description.shared_handle));
         if (DuplicateHandle(GetCurrentProcess(), shared_staging, GetCurrentProcess(), &shared,
                             0, FALSE, DUPLICATE_SAME_ACCESS)) {
-          fd = AdoptFileDescription(owned, shared, static_cast<DescriptorKind>(description.kind), true);
+          const HANDLE staged_gate=reinterpret_cast<HANDLE>(static_cast<uintptr_t>(description.pipe_gate));
+          if(!staged_gate||DuplicateHandle(GetCurrentProcess(),staged_gate,GetCurrentProcess(),&gate,0,FALSE,DUPLICATE_SAME_ACCESS))
+            fd = AdoptFileDescription(owned, shared, static_cast<DescriptorKind>(description.kind), true,gate);
+          else { CloseHandle(owned);CloseHandle(shared); }
         } else {
           CloseHandle(owned);
         }

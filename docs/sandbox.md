@@ -62,6 +62,15 @@ inspects its seal metadata and returns only the seal bits. Transferred data
 rights are a subset of the original handle's rights, reduced further when seals
 prohibit writing. Failed inspection refuses transfer.
 
+Pipe descriptors transferred through Binder, Unix sockets or process startup
+carry the original pipe, shared open-file description and synchronization mutex
+as explicit handles. A `Local` mutex name alone resolves differently in separate
+AppContainers. Import validates the actual mutex and limits its rights to waiting
+and releasing; it never recreates a gate from the name. Unix-socket delivery
+keeps broker-owned staging until the receiver captures its own handles and
+acknowledges, or disconnects, so cancellation cannot strand staging handles or
+close handles the receiver has already adopted.
+
 PC storage remains an explicit setting. Its mapped paths pass through the
 package's storage policy and a WTS rooted filesystem broker; system, credential
 and Gesher-private paths remain blocked. Reparse points and hard-linked PC

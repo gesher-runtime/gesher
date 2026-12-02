@@ -119,6 +119,8 @@ struct Peer {
   unsigned duplicates = 0, opens = 0, closes = 0, closed_fds = 0, fail_duplicate = 0, fail_open = 0;
   std::array<uint32_t, 32> adopted_kinds{};
   std::array<int, 32> adopted_io_flags{};
+  std::array<bool,32> adopted_gates{};
+  uintptr_t sending_gate=0;
   // These are explicit OS/endpoint observations, not broker authorization.
   // Real process admission and handle rights have separate native Windows gates.
   bool protected_endpoint = false, fail_capture = false, fail_capture_descriptor = false;
@@ -255,7 +257,7 @@ int FixtureClose(int fd) {
 #if FIXTURE_APPLICATION_SHARED_MEMORY
   single_handle = single_handle || kind == gesher::binder_wire::kApplicationSharedMemoryDescription;
 #endif
-  fixture::Check(handles == (FIXTURE_SHARED_DESCRIPTIONS && !single_handle ? 2 : 1),
+  fixture::Check(handles == (FIXTURE_SHARED_DESCRIPTIONS && !single_handle ? (p.adopted_gates[fd-101]?3:2) : 1),
                  "fd owns all transported handles");
   ++p.closed_fds;
   return 0;
@@ -285,6 +287,7 @@ HANDLE ShareFileDescription(const DescriptorSnapshotPtr& snapshot) {
   ++fixture::peer->shares;
   return reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(snapshot->handle) + 0x10000);
 }
+HANDLE ShareFileDescriptionGate(const DescriptorSnapshotPtr&) {return reinterpret_cast<HANDLE>(fixture::peer->sending_gate);}
 const fixture::Peer* ProtectedBinderEndpoint() {
   return fixture::peer->protected_endpoint ? fixture::peer : nullptr;
 }
@@ -321,22 +324,23 @@ int AttachFileDescription(const DescriptorSnapshotPtr& snapshot, bool close_on_e
   return fd;
 }
 #endif
-int AdoptFileDescription(HANDLE file, HANDLE shared, DescriptorKind kind, bool close_on_exec) {
+int AdoptFileDescription(HANDLE file, HANDLE shared, DescriptorKind kind, bool close_on_exec,HANDLE gate=nullptr) {
   auto& p = *fixture::peer;
   fixture::Check(close_on_exec, "received descriptor is close-on-exec");
   fixture::Check(kind <= DescriptorKind::kRandom, "adoption receives a validated descriptor kind");
   if (++p.opens == p.fail_open) {
-    CloseHandle(file); CloseHandle(shared); return -1;
+    CloseHandle(file); CloseHandle(shared);if(gate)CloseHandle(gate); return -1;
   }
   if (p.opens > p.adopted_kinds.size()) std::abort();
   p.adopted_kinds[p.opens - 1] = static_cast<uint32_t>(kind);
+  p.adopted_gates[p.opens-1]=gate!=nullptr;
   const int fd = 100 + static_cast<int>(p.opens);
   unsigned handles = 0;
-  for (auto& a : p.adopted) if (a.handle == file || a.handle == shared) {
+  for (auto& a : p.adopted) if (a.handle == file || a.handle == shared||(gate&&a.handle==gate)) {
     fixture::Check(a.open && a.fd == -1, "adoption consumes two unowned duplicates");
     a.fd = fd; ++handles;
   }
-  fixture::Check(handles == 2 && file != shared, "adoption pairs file and exact shared description");
+  fixture::Check(handles == (gate?3u:2u) && file != shared, "adoption pairs file and exact shared description");
   return fd;
 }
 }
@@ -831,7 +835,7 @@ void SenderProtectedDescriptors() {
   // and reduces a matching published ApplicationSharedMemory object itself.
   // These sender checks do not establish broker admission or memory reduction.
   for (unsigned kind = 0; kind != 5; ++kind) {
-    Peer p; p.protected_endpoint = true; p.sending_kind = kind;
+    Peer p; p.protected_endpoint = true; p.sending_kind = kind; p.sending_gate=kind==0?0x20000:0;
     p.fail_capture_descriptor = kind == 4;
     SelectPeer selected(p);
     binder_fd_object object{}; object.hdr.type = BINDER_TYPE_FD;
@@ -851,7 +855,7 @@ void SenderProtectedDescriptors() {
             "protected offer pins exactly the offered file handle");
       Check(descriptions[0].object_offset == 0 &&
             descriptions[0].shared_handle == reinterpret_cast<uintptr_t>(pins[0]->handle) + 0x10000 &&
-            descriptions[0].kind == kind && descriptions[0].reserved == 0,
+            descriptions[0].kind == kind && descriptions[0].reserved == 0&&descriptions[0].pipe_gate==p.sending_gate,
             "protected offer carries its matching OFD and captured descriptor kind");
     } else {
       Check(descriptions.empty() && pins.empty() && object.pad_binder == 0,
@@ -959,9 +963,14 @@ void SenderNativeFence() {
 #endif
 
 void FdAndOwnershipFailures() {
+  for(unsigned gates=0;gates!=(FIXTURE_SHARED_DESCRIPTIONS?2u:1u);++gates)
   for (unsigned mode = 0; mode != (FIXTURE_SHARED_DESCRIPTIONS ? 13 : 9); ++mode) {
     Mapping mapping; Peer p; BeginReply(p); Payload payload(83);
-    payload.Fd(4, 0x301); payload.Fd(36, 0x302); payload.AppendTo(p);
+    payload.Fd(4, 0x301); payload.Fd(36, 0x302);
+#if FIXTURE_SHARED_DESCRIPTIONS
+    if(gates){payload.descriptions[0].pipe_gate=0x303;payload.descriptions[1].pipe_gate=0x304;}
+#endif
+    payload.AppendTo(p);
     if (mode == 1) p.fail_duplicate = 2;
     if (mode == 2) p.fail_open = 2;
     if (mode == 3) p.fail_publish = 1;
@@ -989,7 +998,7 @@ void FdAndOwnershipFailures() {
                              reinterpret_cast<const void*>(tr.data.ptr.offsets), tr.offsets_size);
       mapping.file->Free(tr.data.ptr.buffer);
       Check(p.closed_fds == 2, "caller closes each received fd");
-      Check(p.closes == (FIXTURE_SHARED_DESCRIPTIONS ? 4 : 2), "caller releases all descriptor handles");
+      Check(p.closes == (FIXTURE_SHARED_DESCRIPTIONS ? (gates?6u:4u) : 2u), "caller releases all descriptor handles");
     } else {
       const int expected = mode == 1 || mode == 2 || mode >= 9 ? EMFILE : mode == 3 || mode == 4 ? EFAULT : EBADF;
       Check(result == -1 && error == expected, "adoption/publication/claim failure errno");

@@ -160,6 +160,24 @@ bool Call(Request& request, Reply* reply) {
   return errno = EIO, false;
 }
 
+// Staging always remains broker-owned. ACK loss closes this connection and
+// leaves our separate captured descriptors intact; no numeric handle is shared
+// between two owners. A fixed frame keeps cleanup allocation-free under OOM.
+struct RightsDeliveryFinish {
+  ~RightsDeliveryFinish(){
+    const int saved=errno;
+    if(g_pipe!=INVALID_HANDLE_VALUE){
+      const uint32_t request[]{sizeof(uint32_t),wire::kRightsFinish};
+      uint32_t size=0;int32_t status=-1;
+      if(!WriteExact(g_pipe,request,sizeof(request))||!ReadExact(g_pipe,&size,sizeof(size))||
+          size!=sizeof(status)||!ReadExact(g_pipe,&status,sizeof(status))||status){
+        CloseHandle(g_pipe);g_pipe=INVALID_HANDLE_VALUE;
+      }
+    }
+    errno=saved;
+  }
+};
+
 // Sockets a discarding receive took (handle, metadata): closed after the
 // broker connection's lock is released, as their own close may call the
 // broker again (an AF_UNIX end that was in flight releases what waits for it).
@@ -197,18 +215,25 @@ bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_o
   uint32_t count;
   if (!reply.Get(&status) || !reply.Get(&count)) return errno = EIO, false;
   if (status != 0) return errno = -status, false;
-  constexpr size_t entry_size = 3 * sizeof(uint64_t) + sizeof(uint32_t);
+  constexpr size_t entry_size = 4 * sizeof(uint64_t) + sizeof(uint32_t);
   if (count > wire::kRightsMaxInFlight || reply.bytes.size() - reply.at != count * entry_size)
     return errno = EIO, false;
+  if(fds)fds->reserve(fds->size()+count);
+  if(discarded)discarded->reserve(discarded->size()+count);
   for (uint32_t i = 0; i < count; ++i) {
-    uint64_t handle;
-    uint64_t metadata, shared_handle;
-    uint32_t kind;
-    if (!reply.Get(&handle) || !reply.Get(&metadata) || !reply.Get(&shared_handle) || !reply.Get(&kind))
-      return errno = EIO, false;
-    HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle));
-    HANDLE shared = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared_handle));
-    if (!adopt && h != nullptr && kind == wire::kSocketFileDescription && shared == nullptr &&
+    uint64_t handle,metadata,shared_handle,gate_handle;uint32_t kind;
+    if(!reply.Get(&handle)||!reply.Get(&metadata)||!reply.Get(&shared_handle)||!reply.Get(&kind)||!reply.Get(&gate_handle))
+      return errno=EIO,false;
+    HANDLE h=nullptr,shared=nullptr,gate=nullptr;
+    const auto copy=[](uint64_t staging,HANDLE* owned){
+      return !staging||(staging<=INTPTR_MAX&&DuplicateHandle(GetCurrentProcess(),
+          reinterpret_cast<HANDLE>(static_cast<uintptr_t>(staging)),GetCurrentProcess(),owned,0,FALSE,DUPLICATE_SAME_ACCESS));};
+    if(!copy(handle,&h)||!copy(shared_handle,&shared)||!copy(gate_handle,&gate)){
+      if(h)CloseHandle(h);if(shared)CloseHandle(shared);if(gate)CloseHandle(gate);
+      if(adopt)fds->push_back(-1);
+      continue;
+    }
+    if (!adopt && h != nullptr && kind == wire::kSocketFileDescription && shared == nullptr &&gate==nullptr&&
         (metadata & kTransferredSocket) != 0 && discarded != nullptr) {
       discarded->emplace_back(reinterpret_cast<uintptr_t>(h), metadata);
       continue;
@@ -216,20 +241,22 @@ bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_o
     if (!adopt || h == nullptr) {
       if (h != nullptr) CloseHandle(h);
       if (shared != nullptr) CloseHandle(shared);
+      if(gate)CloseHandle(gate);
       if (adopt) fds->push_back(-1);
       continue;
     }
     const bool socket = kind == wire::kSocketFileDescription;
     const bool fence = kind == wire::kNativeFenceFileDescription;
     const bool application_memory = kind == wire::kApplicationSharedMemoryDescription;
-    if (handle > UINTPTR_MAX || shared_handle > UINTPTR_MAX ||
-        (socket ? shared != nullptr || (metadata & kTransferredSocket) == 0
-         : fence ? shared != nullptr || metadata != kTransferredCompletedFence
-         : application_memory ? !ProtectedBinderEndpoint() || shared != nullptr || metadata != 0
+    if (handle > UINTPTR_MAX || shared_handle > UINTPTR_MAX ||gate_handle>INTPTR_MAX||
+        (socket ? shared != nullptr ||gate|| (metadata & kTransferredSocket) == 0
+         : fence ? shared != nullptr ||gate|| metadata != kTransferredCompletedFence
+         : application_memory ? !ProtectedBinderEndpoint() || shared != nullptr ||gate|| metadata != 0
                  : kind > static_cast<uint32_t>(DescriptorKind::kRandom) ||
                    shared == nullptr || metadata != 0)) {
       CloseHandle(h);
       if (shared) CloseHandle(shared);
+      if(gate)CloseHandle(gate);
       fds->push_back(-1);
       continue;
     }
@@ -247,7 +274,7 @@ bool ReadDelivered(Reply& reply, std::vector<int>* fds, bool adopt, bool close_o
       CloseHandle(h);
     } else {
       // Adoption consumes both handles, including on a failed/retired group.
-      fds->push_back(AdoptFileDescription(h, shared, static_cast<DescriptorKind>(kind), close_on_exec));
+      fds->push_back(AdoptFileDescription(h, shared, static_cast<DescriptorKind>(kind), close_on_exec,gate));
     }
   }
   return true;
@@ -305,6 +332,7 @@ bool TakeQueue(uint32_t op, uint64_t queue, uint64_t limit, uintptr_t socket, st
   bool ok;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
+    RightsDeliveryFinish finish;
     Reply reply;
     ok = Call(request, &reply) &&
          ReadDelivered(reply, fds, fds != nullptr, close_on_exec, &discarded);
@@ -358,7 +386,7 @@ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t positio
   for (int fd : fds) {
     uintptr_t handle;
     uint64_t metadata;
-    bool socket = false, fence = false;
+    bool socket_descriptor = false, fence = false;
     DescriptorSnapshotPtr snapshot;
     {
       record_locks::DescriptorGuard guard;
@@ -370,8 +398,8 @@ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t positio
       // A completed native fence travels as its typed read-only event, not as
       // the NUL reservation behind its descriptor (which cannot be shared).
       fence = TransferNativeFence(fd, &handle, &metadata);
-      socket = !fence && TransferSocket(fd, &handle, &metadata);
-      if (socket || fence) {
+      socket_descriptor = !fence && TransferSocket(fd, &handle, &metadata);
+      if (socket_descriptor || fence) {
         snapshot = std::make_shared<DescriptorSnapshot>();
         if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(handle),
                              GetCurrentProcess(), &snapshot->handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
@@ -381,16 +409,17 @@ bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t positio
       }
     }
     if (!snapshot) return false;
-    const bool typed = socket || fence;
+    const bool typed = socket_descriptor || fence;
     if (!typed && snapshot->kind == DescriptorKind::kUnshareable) return errno = EINVAL, false;
     HANDLE shared = typed ? nullptr : ShareFileDescription(snapshot);
     if (!typed && !shared) return false;
     request.Put<uint64_t>(reinterpret_cast<uintptr_t>(snapshot->handle));
     request.Put<uint64_t>(typed ? metadata : 0);
     request.Put<uint64_t>(reinterpret_cast<uintptr_t>(shared));
-    request.Put<uint32_t>(socket ? wire::kSocketFileDescription
+    request.Put<uint32_t>(socket_descriptor ? wire::kSocketFileDescription
                           : fence ? wire::kNativeFenceFileDescription
                                   : static_cast<uint32_t>(snapshot->kind));
+    request.Put<uint64_t>(typed?0:reinterpret_cast<uintptr_t>(ShareFileDescriptionGate(snapshot)));
     pins.push_back(std::move(snapshot));
   }
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -416,6 +445,7 @@ static bool ReceiveDatagramRights(const ws::RightsToken& token, uint32_t op, std
   bool ok;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
+    RightsDeliveryFinish finish;
     Reply reply;
     ok = Call(request, &reply) &&
          ReadDelivered(reply, fds, fds != nullptr, close_on_exec, &discarded);

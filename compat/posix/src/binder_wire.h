@@ -41,7 +41,7 @@ namespace binder_wire {
 
 constexpr uint32_t kMagic = 0x47424452;  // "GBDR"
 // Both endpoints must change together; an old endpoint rejects the hello.
-constexpr uint32_t kVersion = 6;  // protected roles and SOCK_SEQPACKET transfer metadata
+constexpr uint32_t kVersion = 7;  // exact pipe synchronization capabilities
 
 // One entry for every FD object, in object-offset order. The file HANDLE still
 // occupies pad_binder on the wire; this side table carries the exact shared
@@ -53,6 +53,7 @@ struct FileDescription {
   uint64_t shared_handle;
   uint32_t kind;
   uint32_t reserved;
+  uint64_t pipe_gate=0;
 };
 // Socket handles carry their existing ADR 0088 metadata in the FD object,
 // not an OFD mapping. Keep this distinct from the unshareable-resource kind.
@@ -102,28 +103,32 @@ enum Op : uint32_t {
   //     sender's RLIMIT_NOFILE, its quota of descriptors in flight; socket
   //     (u64): with a queue, the sender's handle of the connection's sending
   //     end, which the broker checks against the queue's ports; count (u32);
-  //     count x {handle (u64), metadata (u64), shared_handle (u64), kind (u32)}}
+  //     count x {handle (u64), metadata (u64), shared_handle (u64), kind (u32), gate (u64)}}
   // <- {status, token (2 x u64)}. With a queue, the group also waits in that
   // connection's queue (kRightsTake), in order. -ETOOMANYREFS once more than
   // `limit` descriptors this sender deposited are in flight (Linux's
   // too_many_unix_fds, per sending process); -EPIPE once the receiving end
   // retired the queue (kRightsRetire); -EPERM if `socket` is not that end.
   kRightsDeposit = 8,
-  // Moves a deposited group into the caller (closing the broker's handles).
+  // Duplicates a deposited group into the caller as broker-owned staging.
+  // The caller captures distinct owned duplicates, then sends kRightsFinish.
   // -> {token, carrier (u64)}; bound groups require an actual receiving
   // placeholder handle plus a completed authenticated receive reservation.
-  // <- {status, count, count x {handle, metadata, shared_handle, kind}}
+  // <- {status, count, count x {handle, metadata, shared_handle, kind, gate}}
   kRightsClaim = 9,
   // Moves the groups waiting in a stream connection's queue whose position is
   // below `limit` (what the receiver has read) into the caller, in order; the
   // others keep waiting. `socket` is the caller's handle of the receiving end
   // (checked as kRightsDeposit's).
   // -> {queue, limit (u64), socket (u64)};
-  // <- {status, count, count x {handle, metadata, shared_handle, kind}}
+  // <- {status, count, count x {handle, metadata, shared_handle, kind, gate}}
   kRightsTake = 10,
   // Takes a group back out of its queue (its sendmsg failed) and closes it.
   // -> {token}; <- {status}: -ENOENT if a receiver already took it.
   kRightsCancel = 11,
+  // The receiver captured separate owned duplicates of the staged handles.
+  // -> {}; <- {status}. The broker closes all staging on ACK or disconnect.
+  kRightsFinish = 16,
 
   // Protected endpoint only. The authenticated system server publishes its
   // actual framework region. No caller-supplied PID/UID participates.
@@ -197,7 +202,7 @@ enum Op : uint32_t {
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
 // binderd and the processes that send or receive descriptors must agree on it;
 // other binder clients need not.
-constexpr uint32_t kRightsVersion = 9;  // per-sender quotas, authenticated stream queues, bounds
+constexpr uint32_t kRightsVersion = 10;  // exact pipe synchronization capabilities
 
 // The broker's doorbell for stream queues: a shared section named
 // kRightsDoorbellPrefix + device, of kRightsDoorbellSlots uint64 values, one

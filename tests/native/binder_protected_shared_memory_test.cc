@@ -8,6 +8,7 @@
 #include "../../compat/posix/include/gesher/ofd_shared.h"
 #include "../../compat/posix/include/gesher/file_description.h"
 #include "../../compat/posix/src/binder_wire.h"
+#include "../../compat/posix/include/gesher/pipe_gate.h"
 
 #include <sddl.h>
 
@@ -17,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace {
 using gesher::binder::PeerRole;
@@ -110,6 +112,68 @@ Handle Take(HANDLE process, uint64_t remote) {
       GetCurrentProcess(), &local, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE),
       "recover exact consumer access for kernel validation");
   return Handle(local);
+}
+
+void PipeGateTransfer(const ProtectedPeers::Peer& source,const ProtectedPeers::Peer& target,
+    ProtectedSharedMemory& memory,uint64_t registered_memory,uint64_t regular_file) {
+  HANDLE pipe[2]{};Require(CreatePipe(&pipe[0],&pipe[1],nullptr,0),"create real gate-transfer pipe");
+  Handle reader(pipe[0]),writer(pipe[1]);
+  Handle shared(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(gesher::OfdShared),nullptr));
+  Require(!!shared,"create real pipe OFD section");
+  auto* header=static_cast<gesher::OfdShared*>(MapViewOfFile(shared.get(),FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(gesher::OfdShared)));
+  Require(header!=nullptr,"map real pipe OFD");std::memset(header,0,sizeof(*header));
+  header->magic=gesher::ofd_transfer::kMagic;header->version=gesher::ofd_transfer::kVersion;
+  std::snprintf(header->pipe_gate,sizeof(header->pipe_gate),"%016llx%016llx",
+      static_cast<unsigned long long>(GetCurrentProcessId()),static_cast<unsigned long long>(GetTickCount64()));
+  char marker[33]{};std::memcpy(marker,header->pipe_gate,sizeof(marker));
+  std::wstring name=L"Local\\gesher-pipe-";for(size_t i=0;i<32;++i)name+=static_cast<wchar_t>(marker[i]);
+  Handle gate(CreateMutexW(nullptr,TRUE,name.c_str()));Require(!!gate,"create and own real pipe gate");
+  Require(UnmapViewOfFile(header),"publish pipe OFD marker");
+  const uint64_t file_source=Put(source->process(),reader.get()),shared_source=Put(source->process(),shared.get()),
+      gate_source=Put(source->process(),gate.get());
+  const auto reject=[&](uint64_t file,uint64_t offered,const char* stage){gesher::binder::ProtectedFileTransfer result;
+    DWORD before=0,after=0;Require(GetProcessHandleCount(GetCurrentProcess(),&before),"sample handles before rejected gate");
+    Require(gesher::binder::CaptureProtectedFile(source,file,shared_source,0,0,memory,&result,{},offered)!=ERROR_SUCCESS&&
+        !result.file&&!result.shared&&!result.gate,stage);
+    Require(GetProcessHandleCount(GetCurrentProcess(),&after)&&after==before,"rejected gate closes every captured capability");};
+  reject(file_source,0,"pipe marker cannot import without actual gate");
+  Handle event(CreateEventW(nullptr,TRUE,FALSE,nullptr));const uint64_t event_source=Put(source->process(),event.get());
+  reject(file_source,event_source,"event cannot masquerade as pipe mutex");
+  Handle other(CreateMutexW(nullptr,FALSE,(name+L"-foreign").c_str()));
+  const uint64_t other_source=Put(source->process(),other.get());
+  reject(file_source,other_source,"different mutex GUID cannot replace actual gate");
+  HANDLE raw_readonly=nullptr;Require(DuplicateHandle(GetCurrentProcess(),gate.get(),GetCurrentProcess(),&raw_readonly,
+      SYNCHRONIZE,FALSE,0),"create real insufficient-rights gate capability");Handle readonly(raw_readonly);
+  const uint64_t readonly_source=Put(source->process(),readonly.get());
+  reject(file_source,readonly_source,"gate rights cannot be upgraded by broker");
+  reject(regular_file,gate_source,"regular disk file cannot receive pipe control object");
+  reject(registered_memory,gate_source,"ApplicationSharedMemory reducer rejects third capability");
+  gesher::binder::ProtectedFileTransfer captured;
+  Require(gesher::binder::CaptureProtectedFile(source,file_source,shared_source,0,0,memory,&captured,{},gate_source)==ERROR_SUCCESS&&captured.gate,
+      "capture pins exact validated pipe gate with file and OFD");
+  Handle captured_file(reinterpret_cast<HANDLE>(captured.file)),captured_shared(reinterpret_cast<HANDLE>(captured.shared)),
+      captured_gate(reinterpret_cast<HANDLE>(captured.gate));
+  Require(gesher::pipe_gate::Valid(captured_gate.get(),marker),"captured gate has exact reduced synchronization rights");
+  gesher::binder::ProtectedFileTransfer delivered;
+  Require(gesher::binder::DuplicateProtectedFile(source,target,file_source,shared_source,0,0,memory,&delivered,{},gate_source)==ERROR_SUCCESS&&delivered.gate,
+      "duplicate exact gate into authenticated target process");
+  Handle target_file=Take(target->process(),delivered.file),target_shared=Take(target->process(),delivered.shared),
+      target_gate=Take(target->process(),delivered.gate);
+  // Retire all sender capabilities. The in-flight and receiver duplicates keep
+  // the SAME mutex alive, without opening any object by its local name.
+  Take(source->process(),file_source).reset();Take(source->process(),shared_source).reset();Take(source->process(),gate_source).reset();
+  Take(source->process(),readonly_source).reset();readonly.reset();
+  reader.reset();shared.reset();gate.reset();
+  DWORD admission=WAIT_FAILED;
+  std::thread contender([&]{admission=WaitForSingleObject(target_gate.get(),0);
+    if(admission==WAIT_OBJECT_0||admission==WAIT_ABANDONED)ReleaseMutex(target_gate.get());});contender.join();
+  Require(admission==WAIT_TIMEOUT,"transferred capability preserves original active mutex ownership");
+  Require(ReleaseMutex(captured_gate.get()),"release original ownership through exact captured gate");
+  std::thread successor([&]{admission=WaitForSingleObject(target_gate.get(),kWait);
+    if(admission==WAIT_OBJECT_0||admission==WAIT_ABANDONED)ReleaseMutex(target_gate.get());});successor.join();
+  Require(admission==WAIT_OBJECT_0,"receiver acquires actual gate after original owner release");
+  DWORD bytes=0;char payload=0;Require(WriteFile(writer.get(),"P",1,&bytes,nullptr)&&bytes==1&&
+      ReadFile(target_file.get(),&payload,1,&bytes,nullptr)&&bytes==1&&payload=='P',"gate transport preserves original pipe bytes");
 }
 
 void Run() {
@@ -283,6 +347,8 @@ void Run() {
     Require(!CreateFileMappingW(sealed.get(), nullptr, PAGE_READWRITE, 0, 0, nullptr),
         "transferred sealed file cannot create a writable native mapping");
   }
+
+  PipeGateTransfer(system,app,region,source,substitute);
 
   peers.Revoke(app);
   Require(region.Duplicate(system, app, source, &remote) == ERROR_ACCESS_DENIED && !remote,

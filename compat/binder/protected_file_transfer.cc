@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include "protected_file_transfer.h"
 #include "file_seal_inspection.h"
+#include "../posix/include/gesher/pipe_gate.h"
 #include "../posix/include/gesher/file_description.h"
 #include "../posix/include/gesher/ofd_shared.h"
 #include "../posix/src/binder_wire.h"
@@ -62,9 +63,9 @@ DWORD ReduceSealedProtectedFile(HANDLE file, HANDLE* reduced, const FileSealInsp
   return ERROR_SUCCESS;
 }
 
-bool ValidProtectedFile(HANDLE file, HANDLE shared, uint32_t kind) {
+bool ValidProtectedFile(HANDLE file, HANDLE shared, uint32_t kind,HANDLE gate) {
   if (!file || file == INVALID_HANDLE_VALUE) return false;
-  if (kind == binder_wire::kNativeFenceFileDescription) return !shared && CompletedFence(file);
+  if (kind == binder_wire::kNativeFenceFileDescription) return !shared && !gate && CompletedFence(file);
   if (kind > 2 || !shared) return false;
   const DWORD type = GetFileType(file);
   if (kind == 0) {
@@ -86,82 +87,103 @@ bool ValidProtectedFile(HANDLE file, HANDLE shared, uint32_t kind) {
   UnmapViewOfFile(view); if (!readable) return false;
   return header.magic == ofd_transfer::kMagic && header.version == ofd_transfer::kVersion &&
       Capability(header.pipe_gate) && Capability(header.revocation) &&
+      (!header.pipe_gate[0] || (kind==0&&type==FILE_TYPE_PIPE)) && pipe_gate::Valid(gate,header.pipe_gate) &&
       (header.pipe_native == 0 || header.pipe_native == 1) && (header.pipe_transition == 0 || header.pipe_transition == 1);
 }
+DWORD CaptureProtectedPipeGate(HANDLE sender,HANDLE file,HANDLE shared,uint32_t kind,uint64_t gate,HANDLE* captured) {
+  return pipe_gate::Capture(sender,file,shared,kind,gate,captured);
+}
 DWORD DuplicateManagedFile(HANDLE sender_process, HANDLE consumer_process, uint64_t file, uint64_t shared,
-    uint32_t kind, uint32_t flags, ProtectedFileTransfer* result, const FileSealInspector& inspect) {
-  if (!sender_process || !consumer_process || !file || file > INTPTR_MAX || shared > INTPTR_MAX || !result || result->file || result->shared ||
+    uint32_t kind, uint32_t flags, ProtectedFileTransfer* result, const FileSealInspector& inspect,uint64_t gate) {
+  if (!sender_process || !consumer_process || !file || file > INTPTR_MAX || shared > INTPTR_MAX || !result || result->file || result->shared || result->gate ||
       kind == binder_wire::kApplicationSharedMemoryDescription || (kind == binder_wire::kNativeFenceFileDescription ? flags != binder_wire::kCompletedNativeFenceMetadata : flags != 0)) return ERROR_INVALID_PARAMETER;
-  Owned source, metadata, sealed;
+  Owned source, metadata, sealed,owned_gate;
   if (!DuplicateHandle(sender_process, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(file)), GetCurrentProcess(), &source.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   if (shared && !DuplicateHandle(sender_process, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared)), GetCurrentProcess(), &metadata.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
-  if (!ValidProtectedFile(source.handle, metadata.handle, kind)) return ERROR_INVALID_DATA;
+  const DWORD gate_status=CaptureProtectedPipeGate(sender_process,source.handle,metadata.handle,kind,gate,&owned_gate.handle);
+  if(gate_status)return gate_status;
+  if (!ValidProtectedFile(source.handle, metadata.handle, kind,owned_gate.handle)) return ERROR_INVALID_DATA;
   if (kind == 0) { const auto status = ReduceSealedProtectedFile(source.handle, &sealed.handle, inspect); if (status) return status; }
-  HANDLE remote_file = nullptr, remote_shared = nullptr;
+  HANDLE remote_file = nullptr, remote_shared = nullptr,remote_gate=nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), sealed.handle ? sealed.handle : source.handle, consumer_process, &remote_file, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   if (metadata.handle && !DuplicateHandle(GetCurrentProcess(), metadata.handle, consumer_process, &remote_shared, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
     const DWORD status = GetLastError(); DuplicateHandle(consumer_process, remote_file, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE); return status;
   }
-  *result = {reinterpret_cast<uintptr_t>(remote_file), reinterpret_cast<uintptr_t>(remote_shared), kind}; return ERROR_SUCCESS;
+  if(owned_gate.handle&&!DuplicateHandle(GetCurrentProcess(),owned_gate.handle,consumer_process,&remote_gate,0,FALSE,DUPLICATE_SAME_ACCESS)){
+    const DWORD status=GetLastError();DuplicateHandle(consumer_process,remote_file,nullptr,nullptr,0,FALSE,DUPLICATE_CLOSE_SOURCE);
+    if(remote_shared)DuplicateHandle(consumer_process,remote_shared,nullptr,nullptr,0,FALSE,DUPLICATE_CLOSE_SOURCE);return status;
+  }
+  *result = {reinterpret_cast<uintptr_t>(remote_file), reinterpret_cast<uintptr_t>(remote_shared), kind,reinterpret_cast<uintptr_t>(remote_gate)}; return ERROR_SUCCESS;
 }
 
 DWORD DuplicateProtectedFile(const ProtectedPeers::Peer& sender, const ProtectedPeers::Peer& consumer,
     uint64_t file, uint64_t shared, uint32_t kind, uint32_t flags,
-    ProtectedSharedMemory& application_memory, ProtectedFileTransfer* result, const FileSealInspector& inspect) {
-  if (!sender || !consumer || !sender->live() || !consumer->live() || !result || result->file || result->shared ||
+    ProtectedSharedMemory& application_memory, ProtectedFileTransfer* result, const FileSealInspector& inspect,uint64_t gate) {
+  if (!sender || !consumer || !sender->live() || !consumer->live() || !result || result->file || result->shared || result->gate ||
       !file || file > INTPTR_MAX || shared > INTPTR_MAX) return ERROR_ACCESS_DENIED;
   Owned source;
   if (!DuplicateHandle(sender->process(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(file)), GetCurrentProcess(), &source.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   bool reduced = false; uint64_t read_only = 0;
   DWORD status = application_memory.TryReducePinned(sender, consumer, source.handle, &read_only, &reduced);
   if (status != ERROR_SUCCESS) return status;
-  if (reduced) { *result = {read_only, 0, binder_wire::kApplicationSharedMemoryDescription}; return ERROR_SUCCESS; }
+  if (reduced) {
+    if(gate){DuplicateHandle(consumer->process(),reinterpret_cast<HANDLE>(static_cast<uintptr_t>(read_only)),nullptr,nullptr,0,FALSE,DUPLICATE_CLOSE_SOURCE);return ERROR_ACCESS_DENIED;}
+    *result = {read_only, 0, binder_wire::kApplicationSharedMemoryDescription}; return ERROR_SUCCESS;
+  }
   if (kind == binder_wire::kApplicationSharedMemoryDescription ||
       (kind == binder_wire::kNativeFenceFileDescription ? flags != binder_wire::kCompletedNativeFenceMetadata : flags != 0)) return ERROR_ACCESS_DENIED;
-  Owned metadata;
+  Owned metadata,owned_gate;
   if (shared && !DuplicateHandle(sender->process(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared)), GetCurrentProcess(), &metadata.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
-  if (!ValidProtectedFile(source.handle, metadata.handle, kind)) return ERROR_INVALID_DATA;
+  const DWORD gate_status=CaptureProtectedPipeGate(sender->process(),source.handle,metadata.handle,kind,gate,&owned_gate.handle);
+  if(gate_status)return gate_status;
+  if (!ValidProtectedFile(source.handle, metadata.handle, kind,owned_gate.handle)) return ERROR_INVALID_DATA;
   Owned sealed;
   if (kind == 0) { status = ReduceSealedProtectedFile(source.handle, &sealed.handle, inspect); if (status != ERROR_SUCCESS) return status; }
-  HANDLE remote_file = nullptr, remote_shared = nullptr;
+  HANDLE remote_file = nullptr, remote_shared = nullptr,remote_gate=nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), sealed.handle ? sealed.handle : source.handle, consumer->process(), &remote_file, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   if (metadata.handle && !DuplicateHandle(GetCurrentProcess(), metadata.handle, consumer->process(), &remote_shared, 0, FALSE, DUPLICATE_SAME_ACCESS)) status = GetLastError();
+  if(status==ERROR_SUCCESS&&owned_gate.handle&&!DuplicateHandle(GetCurrentProcess(),owned_gate.handle,consumer->process(),&remote_gate,0,FALSE,DUPLICATE_SAME_ACCESS))status=GetLastError();
   if (!sender->live() || !consumer->live()) status = ERROR_PROCESS_ABORTED;
   if (status != ERROR_SUCCESS) {
     DuplicateHandle(consumer->process(), remote_file, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
     if (remote_shared) DuplicateHandle(consumer->process(), remote_shared, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    if (remote_gate) DuplicateHandle(consumer->process(), remote_gate, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
     return status;
   }
-  *result = {reinterpret_cast<uintptr_t>(remote_file), reinterpret_cast<uintptr_t>(remote_shared), kind}; return ERROR_SUCCESS;
+  *result = {reinterpret_cast<uintptr_t>(remote_file), reinterpret_cast<uintptr_t>(remote_shared), kind,reinterpret_cast<uintptr_t>(remote_gate)}; return ERROR_SUCCESS;
 }
 
 DWORD CaptureManagedFile(HANDLE sender_process, uint64_t file, uint64_t shared,
-    uint32_t kind, uint32_t flags, ProtectedFileTransfer* result, const FileSealInspector& inspect) {
-  return DuplicateManagedFile(sender_process, GetCurrentProcess(), file, shared, kind, flags, result, inspect);
+    uint32_t kind, uint32_t flags, ProtectedFileTransfer* result, const FileSealInspector& inspect,uint64_t gate) {
+  return DuplicateManagedFile(sender_process, GetCurrentProcess(), file, shared, kind, flags, result, inspect,gate);
 }
 
 DWORD CaptureProtectedFile(const ProtectedPeers::Peer& sender, uint64_t file,
     uint64_t shared, uint32_t kind, uint32_t flags,
-    ProtectedSharedMemory& application_memory, ProtectedFileTransfer* result, const FileSealInspector& inspect) {
+    ProtectedSharedMemory& application_memory, ProtectedFileTransfer* result, const FileSealInspector& inspect,uint64_t gate) {
   if (!sender || !sender->live() || !file || file > INTPTR_MAX || shared > INTPTR_MAX ||
-      !result || result->file || result->shared) return ERROR_ACCESS_DENIED;
-  Owned source, metadata, reduced;
+      !result || result->file || result->shared || result->gate) return ERROR_ACCESS_DENIED;
+  Owned source, metadata, reduced,owned_gate;
   if (!DuplicateHandle(sender->process(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(file)),
       GetCurrentProcess(), &source.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   bool matched = false;
   DWORD status = application_memory.ReduceOwned(sender, source.handle, &reduced.handle, &matched);
   if (status != ERROR_SUCCESS) return status;
   if (matched) {
+    if(gate)return ERROR_ACCESS_DENIED;
     *result = {reinterpret_cast<uintptr_t>(reduced.handle), 0, binder_wire::kApplicationSharedMemoryDescription};
     reduced.handle = nullptr; return ERROR_SUCCESS;
   }
   if (shared && !DuplicateHandle(sender->process(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared)),
       GetCurrentProcess(), &metadata.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+  status=CaptureProtectedPipeGate(sender->process(),source.handle,metadata.handle,kind,gate,&owned_gate.handle);
+  if(status)return status;
   status = CaptureManagedFile(GetCurrentProcess(), reinterpret_cast<uintptr_t>(source.handle),
-      reinterpret_cast<uintptr_t>(metadata.handle), kind, flags, result, inspect);
+      reinterpret_cast<uintptr_t>(metadata.handle), kind, flags, result, inspect,reinterpret_cast<uintptr_t>(owned_gate.handle));
   if (!sender->live() && status == ERROR_SUCCESS) {
     CloseHandle(reinterpret_cast<HANDLE>(result->file));
     if (result->shared) CloseHandle(reinterpret_cast<HANDLE>(result->shared));
+    if (result->gate) CloseHandle(reinterpret_cast<HANDLE>(result->gate));
     *result = {}; return ERROR_PROCESS_ABORTED;
   }
   return status;

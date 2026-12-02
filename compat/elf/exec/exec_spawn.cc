@@ -801,7 +801,7 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
   // stdio placeholders and the manifest. A bookkeeping allocation must never
   // strand a newly duplicated handle outside the cleanup owner.
   const size_t selected = std::min(fds.size(), static_cast<size_t>(count));
-  owned.values.reserve(selected * (transport ? 3 : 1) + (transport ? 4 : 0));
+  owned.values.reserve(selected * (transport ? 4 : 1) + (transport ? 4 : 0));
   std::vector<gesher::DescriptorSnapshotPtr> snapshots(static_cast<size_t>(count));
   std::vector<std::unique_ptr<gesher::NativeFileDescriptionExport>> native_exports;
   for (const ChildFd& file : fds) {
@@ -817,15 +817,15 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
     }
     snapshots[static_cast<size_t>(file.fd)] = std::move(snapshot);
   }
-  auto inheritable = [&](HANDLE source) -> HANDLE {
+  auto inheritable = [&](HANDLE source,DWORD rights=0) -> HANDLE {
     HANDLE duplicate = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), &duplicate,
-                         0, TRUE, DUPLICATE_SAME_ACCESS)) return nullptr;
+                         rights, TRUE, rights?0:DUPLICATE_SAME_ACCESS)) return nullptr;
     owned.values.push_back(duplicate);
     return duplicate;
   };
   std::vector<HANDLE> by_fd(static_cast<size_t>(count), nullptr);
-  std::unordered_map<HANDLE, HANDLE> descriptions;
+  std::unordered_map<HANDLE, HANDLE> descriptions,gates;
   std::vector<gesher::ofd_transfer::Entry> entries;
   for (int fd = 0; fd < count; ++fd) {
     const auto& snapshot = snapshots[static_cast<size_t>(fd)];
@@ -845,8 +845,18 @@ DWORD SpawnWithFds(const Launch& launch, const wchar_t* environment, const std::
       if (!inherited_description) return GetLastError();
       descriptions.emplace(shared, inherited_description);
     }
+    HANDLE inherited_gate=nullptr;
+    if(HANDLE gate=gesher::ShareFileDescriptionGate(snapshot)){
+      const auto found=gates.find(gate);
+      if(found!=gates.end())inherited_gate=found->second;
+      else {
+        inherited_gate=inheritable(gate,SYNCHRONIZE|MUTEX_MODIFY_STATE);
+        if(!inherited_gate)return GetLastError();
+        gates.emplace(gate,inherited_gate);
+      }
+    }
     entries.push_back({fd, static_cast<uint32_t>(snapshot->kind), reinterpret_cast<uintptr_t>(inherited_description),
-                       reinterpret_cast<uintptr_t>(file)});
+                       reinterpret_cast<uintptr_t>(file),reinterpret_cast<uintptr_t>(inherited_gate)});
     if (snapshot->kind == gesher::DescriptorKind::kFifo) {
       // The child inherits a reference to the FIFO's ring with its
       // description, so buffered bytes survive this process closing its

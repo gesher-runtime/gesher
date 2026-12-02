@@ -10,6 +10,7 @@
 #include <sddl.h>
 
 #include <span>
+#include "../../compat/posix/include/gesher/file_description.h"
 
 #define main protected_broker_main
 #include "../../compat/binder/binderd.cc"
@@ -34,6 +35,72 @@ void Require(bool condition, const char* message) {
   std::fprintf(stderr, "protected Binder admission: %s (Windows error %lu)\n",
       message, GetLastError());
   std::exit(1);
+}
+
+void RightsStagingContracts() {
+  // Actual production ServeRights and actual NPFS/kernel objects. This isolated
+  // same-process client exercises delivery ownership, not private peer admission.
+  HANDLE ends[2]{};Require(CreatePipe(&ends[0],&ends[1],nullptr,0),"create staging pipe capability");
+  FixtureHandle reader(ends[0]),writer(ends[1]);
+  FixtureHandle shared(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(gesher::OfdShared),nullptr));
+  Require(!!shared,"create staging OFD capability");
+  auto* state=static_cast<gesher::OfdShared*>(MapViewOfFile(shared.get(),FILE_MAP_WRITE,0,0,sizeof(gesher::OfdShared)));
+  Require(state!=nullptr,"map staging OFD");std::memset(state,0,sizeof(*state));
+  state->magic=gesher::ofd_transfer::kMagic;state->version=gesher::ofd_transfer::kVersion;
+  std::snprintf(state->pipe_gate,sizeof(state->pipe_gate),"%016llx%016llx",
+      static_cast<unsigned long long>(GetCurrentProcessId()),static_cast<unsigned long long>(GetTickCount64()));
+  std::wstring gate_name=L"Local\\gesher-pipe-";
+  for(size_t i=0;i<32;++i)gate_name+=static_cast<wchar_t>(state->pipe_gate[i]);
+  Require(UnmapViewOfFile(state),"publish staging OFD");
+  FixtureHandle mutex(CreateMutexW(nullptr,FALSE,gate_name.c_str()));Require(!!mutex,"create actual staging mutex");
+  for(bool acknowledge:{true,false}) {
+    const auto name=L"\\\\.\\pipe\\gesher-rights-staging-"+std::to_wstring(GetCurrentProcessId())+
+        L"-"+std::to_wstring(GetTickCount64())+(acknowledge?L"-ack":L"-cancel");
+    FixtureHandle server(CreateNamedPipeW(name.c_str(),PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,4096,4096,0,nullptr));
+    Require(server.get()!=INVALID_HANDLE_VALUE,"create isolated actual rights listener");
+    std::thread worker([&]{Require(ConnectNamedPipe(server.get(),nullptr)||GetLastError()==ERROR_PIPE_CONNECTED,
+        "connect actual rights listener");uint32_t version=wire::kRightsVersion;
+      ServeRights(server.get(),In{reinterpret_cast<uint8_t*>(&version),reinterpret_cast<uint8_t*>(&version)+sizeof(version)});});
+    FixtureHandle client(CreateFileW(name.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr));
+    Require(client.get()!=INVALID_HANDLE_VALUE,"connect real rights client");
+    std::vector<uint8_t> bytes;Require(ReadMessage(client.get(),&bytes)&&bytes.size()==sizeof(int32_t),"read rights hello");
+    int32_t status=-1;std::memcpy(&status,bytes.data(),sizeof(status));Require(status==0,"admit real same-process rights witness");
+    WireReply deposit;deposit.Put<uint32_t>(wire::kRightsDeposit);
+    for(uint64_t value:{uint64_t{0},uint64_t{0},uint64_t{0},uint64_t{65536},uint64_t{0}})deposit.Put(value);
+    deposit.Put<uint32_t>(1);deposit.Put<uint64_t>(reinterpret_cast<uintptr_t>(reader.get()));deposit.Put<uint64_t>(0);
+    deposit.Put<uint64_t>(reinterpret_cast<uintptr_t>(shared.get()));deposit.Put<uint32_t>(0);
+    deposit.Put<uint64_t>(reinterpret_cast<uintptr_t>(mutex.get()));
+    Require(WriteMessage(client.get(),deposit)&&ReadMessage(client.get(),&bytes),"deposit actual pipe/OFD/mutex");
+    In deposited{bytes.data(),bytes.data()+bytes.size()};uint64_t token[2]{};
+    Require(deposited.Get(&status)&&status==0&&deposited.Get(&token[0])&&deposited.Get(&token[1]),"receive deposited rights token");
+    WireReply claim;claim.Put<uint32_t>(wire::kRightsClaim);claim.Put(token[0]);claim.Put(token[1]);claim.Put<uint64_t>(0);
+    Require(WriteMessage(client.get(),claim)&&ReadMessage(client.get(),&bytes),"claim actual staged capabilities");
+    In delivered{bytes.data(),bytes.data()+bytes.size()};uint32_t count=0,kind=1;uint64_t staging[3]{},metadata=1;
+    Require(delivered.Get(&status)&&status==0&&delivered.Get(&count)&&count==1&&delivered.Get(&staging[0])&&
+        delivered.Get(&metadata)&&!metadata&&delivered.Get(&staging[1])&&delivered.Get(&kind)&&!kind&&
+        delivered.Get(&staging[2])&&delivered.p==delivered.end,"receive three real staging handles");
+    std::array<FixtureHandle,3> captured;
+    if(acknowledge){
+      for(size_t i=0;i<captured.size();++i){HANDLE own=nullptr;
+        Require(DuplicateHandle(GetCurrentProcess(),reinterpret_cast<HANDLE>(static_cast<uintptr_t>(staging[i])),
+            GetCurrentProcess(),&own,0,FALSE,DUPLICATE_SAME_ACCESS),"capture separate receiver-owned capability");captured[i].reset(own);}
+      WireReply finish;finish.Put<uint32_t>(wire::kRightsFinish);
+      Require(WriteMessage(client.get(),finish)&&ReadMessage(client.get(),&bytes)&&bytes.size()==sizeof(int32_t),"ack captured rights");
+      std::memcpy(&status,bytes.data(),sizeof(status));Require(status==0,"finish closes broker staging");
+    }
+    client.reset();worker.join();
+    for(uint64_t value:staging){DWORD flags=0;
+      Require(value&&!GetHandleInformation(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value)),&flags)&&
+          GetLastError()==ERROR_INVALID_HANDLE,"ACK/disconnect closes every broker-owned staging handle");}
+    if(acknowledge){DWORD done=0;char value=0;
+      Require(gesher::binder::ValidProtectedFile(captured[0].get(),captured[1].get(),0,captured[2].get()),
+          "ACK preserves independently captured real file/OFD/mutex");
+      Require(WriteFile(writer.get(),"A",1,&done,nullptr)&&done==1&&ReadFile(captured[0].get(),&value,1,&done,nullptr)&&
+          done==1&&value=='A',"receiver-owned pipe remains usable after staging teardown");}
+    Require(g_rights_groups.empty()&&!g_rights_in_flight&&g_rights_sender_in_flight.empty(),"staged delivery leaves no queued rights or quota");
+  }
+  std::puts("Rights staging: actual NPFS delivery, captured file/OFD/mutex, ACK and cancellation teardown passed");
 }
 
 void LocalRightsContracts() {
@@ -610,6 +677,7 @@ void Test() {
 int main(int argc, char** argv) {
   if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--contracts-only")) {
     LocalRightsContracts();
+    RightsStagingContracts();
     NetworkRegistryContracts();
     NativeResolutionContracts();
     if (argc == 1) Test();

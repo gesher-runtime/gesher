@@ -3,8 +3,8 @@
 #include "usb_pipe_gate_pair_evidence.h"
 namespace pipe_gate_pair {
 struct Config {char gate[33]{};};
-struct Receipt {uint64_t handle=0;DWORD pid=0,session=0,wait=MAXDWORD,created=0;wchar_t name[512]{};};
-struct Control {uint64_t handle=0;};
+struct Receipt {uint64_t handle=0,file=0,shared=0;DWORD pid=0,session=0,wait=MAXDWORD,created=0;wchar_t name[512]{};};
+struct Control {uint64_t handle=0,file=0,shared=0;};
 constexpr const wchar_t* kLeaves[]={L"config",L"a.ready",L"b.ready",L"control",L"b.held",L"release.a",L"a.done",L"release.b",L"b.done"};
 std::wstring Path(const std::wstring& directory,const wchar_t* leaf){return directory+L"\\"+leaf;}
 template<class T> void Publish(const std::wstring& directory,const wchar_t* leaf,const T& value) {
@@ -57,6 +57,17 @@ DWORD Child(const wchar_t* role,const wchar_t* path) {
   receipt.session=session;receipt.created=created;Name(gate.get(),receipt.name);
   if(source){
     Require(created!=ERROR_ALREADY_EXISTS,"gate-pair-source-is-app-created",ERROR_ALREADY_EXISTS);
+    HANDLE ends[2]{};Require(CreatePipe(&ends[0],&ends[1],nullptr,0),"gate-pair-source-real-pipe");
+    Handle reader(ends[0]),writer(ends[1]);
+    Handle shared(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(gesher::OfdShared),nullptr));
+    Require(!!shared,"gate-pair-source-real-OFD");
+    auto* state=static_cast<gesher::OfdShared*>(MapViewOfFile(shared.get(),FILE_MAP_WRITE,0,0,sizeof(gesher::OfdShared)));
+    Require(state!=nullptr,"gate-pair-map-source-OFD");std::memset(state,0,sizeof(*state));
+    state->magic=gesher::ofd_transfer::kMagic;state->version=gesher::ofd_transfer::kVersion;
+    std::memcpy(state->pipe_gate,gate_config.gate,sizeof(state->pipe_gate));
+    Require(UnmapViewOfFile(state),"gate-pair-publish-source-OFD");
+    DWORD sent=0;Require(WriteFile(writer.get(),"G",1,&sent,nullptr)&&sent==1,"gate-pair-source-original-payload");
+    receipt.file=reinterpret_cast<uintptr_t>(reader.get());receipt.shared=reinterpret_cast<uintptr_t>(shared.get());
     Publish(directory,L"a.ready",receipt);Await<DWORD>(directory,L"release.a",deadline);
     Require(ReleaseMutex(gate.get()),"gate-pair-source-release");Publish(directory,L"a.done",DWORD{1});
   }else{
@@ -66,13 +77,22 @@ DWORD Child(const wchar_t* role,const wchar_t* path) {
     if(receipt.wait!=WAIT_TIMEOUT)Require(ReleaseMutex(gate.get()),"gate-pair-relative-release");
     Publish(directory,L"b.ready",receipt);
     const auto offered=Await<Control>(directory,L"control",deadline);
-    Require(offered.handle&&offered.handle<=INTPTR_MAX,"gate-pair-control-handle",ERROR_INVALID_DATA);
+    Require(offered.handle&&offered.handle<=INTPTR_MAX&&offered.file&&offered.file<=INTPTR_MAX&&
+        offered.shared&&offered.shared<=INTPTR_MAX,"gate-pair-control-handles",ERROR_INVALID_DATA);
     Handle actual(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(offered.handle)));
+    Handle actual_file(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(offered.file))),
+        actual_shared(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(offered.shared)));
+    Require(GetFileType(actual_file.get())==FILE_TYPE_PIPE&&
+        gesher::binder::ValidProtectedFile(actual_file.get(),actual_shared.get(),0,actual.get()),
+        "gate-pair-target-validates-production-file-OFD-mutex-capabilities",ERROR_INVALID_DATA);
     const DWORD held=WaitForSingleObject(actual.get(),0);
     Require(held==WAIT_TIMEOUT,"gate-pair-exact-duplicate-is-held",ERROR_INVALID_DATA);
     Publish(directory,L"b.held",held);Await<DWORD>(directory,L"release.b",deadline);
     const DWORD released=WaitForSingleObject(actual.get(),1000);
     Require(released==WAIT_OBJECT_0,"gate-pair-exact-duplicate-acquires-after-release",ERROR_INVALID_DATA);
+    char payload=0;DWORD received=0;
+    Require(ReadFile(actual_file.get(),&payload,1,&received,nullptr)&&received==1&&payload=='G',
+        "gate-pair-target-retains-original-pipe-payload",ERROR_INVALID_DATA);
     Require(ReleaseMutex(actual.get()),"gate-pair-exact-duplicate-release");Publish(directory,L"b.done",released);
   }
   return ERROR_SUCCESS;
@@ -120,7 +140,8 @@ void ObservePipeGatePair(HANDLE private_token,const storage::AuthorityLaunchSpec
   verify(*source,spec_a);verify(*target,spec_b);
   const ULONGLONG deadline=GetTickCount64()+15000;Check(source->Resume(),"gate-pair-start-A");
   const auto first=pair::Await<pair::Receipt>(directory,L"a.ready",deadline,source->process());
-  Require(first.pid==source->pid()&&first.session==spec_a.desktop_session&&first.handle&&first.handle<=INTPTR_MAX,
+  Require(first.pid==source->pid()&&first.session==spec_a.desktop_session&&first.handle&&first.handle<=INTPTR_MAX&&
+      first.file&&first.file<=INTPTR_MAX&&first.shared&&first.shared<=INTPTR_MAX,
       "gate-pair-source-exact-receipt",ERROR_INVALID_DATA);
   Check(target->Resume(),"gate-pair-start-B");
   const auto second=pair::Await<pair::Receipt>(directory,L"b.ready",deadline,target->process());
@@ -130,7 +151,11 @@ void ObservePipeGatePair(HANDLE private_token,const storage::AuthorityLaunchSpec
   const auto capture=[](HANDLE process,uint64_t value){HANDLE file=nullptr;
     Require(DuplicateHandle(process,reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value)),GetCurrentProcess(),&file,
         SYNCHRONIZE|MUTEX_MODIFY_STATE,FALSE,0),"gate-pair-pin-exact-mutex");return Handle(file);};
-  Handle first_gate=capture(source->process(),first.handle),second_gate=capture(target->process(),second.handle);
+  gesher::binder::ProtectedFileTransfer prepared;
+  Check(gesher::binder::CaptureManagedFile(source->process(),first.file,first.shared,0,0,&prepared,{},first.handle),
+      "gate-pair-production-capture-actual-source-capabilities");
+  Handle first_gate(reinterpret_cast<HANDLE>(prepared.gate)),first_file(reinterpret_cast<HANDLE>(prepared.file)),
+      first_shared(reinterpret_cast<HANDLE>(prepared.shared)),second_gate=capture(target->process(),second.handle);
   Require(SessionObjectText(first_gate.get(),ObjectTypeInformation)==L"Mutant"&&
       SessionObjectText(second_gate.get(),ObjectTypeInformation)==L"Mutant","gate-pair-actual-mutant-types",ERROR_INVALID_DATA);
   evidence->same_object=SameSessionObject(first_gate.get(),second_gate.get())?1:0;
@@ -138,9 +163,21 @@ void ObservePipeGatePair(HANDLE private_token,const storage::AuthorityLaunchSpec
   pair::Name(first_gate.get(),evidence->source_name);pair::Name(second_gate.get(),evidence->target_name);
   HANDLE transferred=nullptr;Require(DuplicateHandle(GetCurrentProcess(),first_gate.get(),target->process(),&transferred,
       SYNCHRONIZE|MUTEX_MODIFY_STATE,FALSE,0),"gate-pair-duplicate-source-capability-to-target");
-  pair::Publish(directory,L"control",pair::Control{reinterpret_cast<uintptr_t>(transferred)});
+  HANDLE transferred_file=nullptr,transferred_shared=nullptr;
+  Require(DuplicateHandle(GetCurrentProcess(),first_file.get(),target->process(),&transferred_file,0,FALSE,DUPLICATE_SAME_ACCESS)&&
+      DuplicateHandle(GetCurrentProcess(),first_shared.get(),target->process(),&transferred_shared,0,FALSE,DUPLICATE_SAME_ACCESS),
+      "gate-pair-duplicate-source-file-OFD-to-target");
+  pair::Publish(directory,L"control",pair::Control{reinterpret_cast<uintptr_t>(transferred),
+      reinterpret_cast<uintptr_t>(transferred_file),reinterpret_cast<uintptr_t>(transferred_shared)});
   evidence->control_held_wait=pair::Await<DWORD>(directory,L"b.held",deadline,target->process());
   pair::Publish(directory,L"release.a",DWORD{1});pair::Await<DWORD>(directory,L"a.done",deadline,source->process());
+  const ULONGLONG retired_at=GetTickCount64();
+  const DWORD retirement_wait=retired_at<deadline?static_cast<DWORD>(deadline-retired_at):0;
+  Require(WaitForSingleObject(source->process(),retirement_wait)==WAIT_OBJECT_0,
+      "gate-pair-source-exits-before-target-uses-capabilities",ERROR_TIMEOUT);
+  DWORD source_exit=ERROR_NOT_READY;
+  Require(GetExitCodeProcess(source->process(),&source_exit),"gate-pair-retired-source-exit");
+  Check(source_exit,"gate-pair-retired-source-result");
   pair::Publish(directory,L"release.b",DWORD{1});
   evidence->control_released_wait=pair::Await<DWORD>(directory,L"b.done",deadline,target->process());
   HANDLE children[]{source->process(),target->process()};

@@ -61,7 +61,7 @@ struct OpenFileDescription {
   int Flags() const;
   void SetFlags(int flags);
   HANDLE Share();  // caller holds mutex; borrowed handle, nullptr on error
-  bool Adopt(HANDLE inherited);  // takes ownership only on success
+  bool Adopt(HANDLE inherited,HANDLE gate=nullptr);  // takes ownership only on success
   bool OwnedPipe() const;
   bool KnownPipeStatus() const;
   void ExposePipe(bool exposed);

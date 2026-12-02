@@ -58,6 +58,7 @@ def main():
     public = (ROOT / "compat/posix/include/gesher/file_description.h").read_text()
     shared = (ROOT / "compat/posix/include/gesher/ofd_shared.h").read_text()
     private = (ROOT / "compat/posix/src/ofd_internal.h").read_text()
+    gate = (ROOT / "compat/posix/include/gesher/pipe_gate.h").read_text()
     implementation = subprocess.check_output(["git", "show", args.source_ref +
         ":compat/posix/src/ofd.cc"], cwd=ROOT, text=True) if args.source_ref else (
         ROOT / "compat/posix/src/ofd.cc").read_text()
@@ -68,7 +69,7 @@ def main():
     builder = spawn[spawn.index(begin):spawn.index(end)]
     template = load_host_template()
     sections = {
-        "@OFD_DECLARATIONS@": without_includes(public) + without_includes(shared) + without_includes(private),
+        "@OFD_DECLARATIONS@": without_includes(public) + without_includes(shared) + without_includes(gate) + without_includes(private),
         "@OFD_IMPLEMENTATION@": without_includes(implementation),
         "@SPAWN_IMPLEMENTATION@": builder,
         "@ENVIRONMENT_BLOCK@": spawn[spawn.index("std::wstring EnvironmentBlock("):spawn.index("\nint ExitStatus(")],

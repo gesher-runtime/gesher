@@ -8,6 +8,9 @@ and handle duplication. Neither path replaces Binder parsing/ownership/results.
 Connection admission and AF_UNIX rights are outside this component. Its peer
 registry boundary aborts if activated: this fixture tests legacy self-process
 FD transport, never simulates a protected admission or an identity verdict.
+The metadata slot is an opaque real resource here, not an OFD mapping. Its
+absent-only gate boundary aborts on offered capabilities; exact gate admission
+and adoption run in the separate OFD and protected native fixtures.
 """
 from __future__ import annotations
 

@@ -53,9 +53,9 @@ int FileDescriptionIoFlags(const DescriptorSnapshotPtr& snapshot);
 int InitializePipeDescription(const DescriptorSnapshotPtr& snapshot, int flags);
 bool FileDescriptionIsRevocable(const DescriptorSnapshotPtr& snapshot);
 bool FileDescriptionIsMemfd(const DescriptorSnapshotPtr& snapshot);
-// Consumes both owned handles on every outcome. Used after a broker has
-// transferred the file and its exact shared description as one capability.
-int AdoptFileDescription(HANDLE file, HANDLE shared, DescriptorKind kind, bool close_on_exec);
+// Consumes file, OFD and optional exact pipe mutex on every outcome. Used
+// after a broker transferred this coupled set of owned capabilities.
+int AdoptFileDescription(HANDLE file, HANDLE shared, DescriptorKind kind, bool close_on_exec,HANDLE gate=nullptr);
 // Native Windows programs do not import Gesher metadata. Reject descriptions
 // whose current behavior cannot be supplied by the inherited kernel handle.
 int ValidateNativeFileDescription(const DescriptorSnapshotPtr& snapshot);
@@ -103,6 +103,8 @@ HANDLE FifoRingSection(const DescriptorSnapshotPtr& snapshot);
 // Returns a borrowed, noninherited shared-state handle. The snapshot keeps it
 // alive; a launcher duplicates it explicitly into its child's handle list.
 HANDLE ShareFileDescription(const DescriptorSnapshotPtr& snapshot);
+// Borrowed exact synchronization capability, pinned by the snapshot.
+HANDLE ShareFileDescriptionGate(const DescriptorSnapshotPtr& snapshot);
 
 // Initialize before guest or host application code can recycle inherited fds.
 // The executable owns the process-wide table, including calls from DLLs.
@@ -110,9 +112,9 @@ int InitializeInheritedFileDescriptions();
 
 namespace ofd_transfer {
 inline constexpr uint64_t kMagic = 0x3144464f52485347ull;  // GSHROFD1
-// Version 3 combines pipe admission metadata and revocation identity. Neither
-// standalone version-2 layout is wire-compatible with this shared structure.
-inline constexpr uint32_t kVersion = 3;
+// Version 4 transports the exact pipe mutex capability with each inherited
+// description; older manifests cannot safely reconstruct it by a local name.
+inline constexpr uint32_t kVersion = 4;
 inline constexpr uint32_t kDescriptorLimit = 8192;
 struct Header {
   uint64_t magic;
@@ -126,6 +128,7 @@ struct Entry {
   uint32_t kind;
   uint64_t shared_handle;
   uint64_t file_handle;
+  uint64_t pipe_gate=0;
 };
 // Appended after the standard UCRT inherited-fd block. A separate mapping
 // holds the variable-sized manifest without reducing the descriptor ceiling.
