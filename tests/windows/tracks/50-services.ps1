@@ -895,14 +895,10 @@ if ((Test-Path "$Dir/widgetapp.apk") -and (Test-Path "$Dir/widgethost.apk")) {
   $widgetBefore = if (Test-Path $widgetLog) { (Get-Item $widgetLog).Length } else { 0 }
   $widgetInstall = (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'install', (NoDrive "$Dir/widgetapp.apk")) 180) +
     (RunTimed "$Dir/dalvikvm.exe" ($launcher + 'install', (NoDrive "$Dir/widgethost.apk")) 180)
-  $savedUid = $env:GESHER_UID; $savedBinderUid = $env:GESHER_BINDER_UID
-  try {
-    $env:GESHER_UID = '1000'; $env:GESHER_BINDER_UID = '1000'
-    $widgetGrant = RunTimed "$Dir/dalvikvm.exe" ($dvmApp + '-cp', (NoDrive "$Dir/services-tests.dex"),
-      'gesher.services.WidgetBindGrantSetup', 'com.gesher.widgethost') 90
-  } finally {
-    $env:GESHER_UID = $savedUid; $env:GESHER_BINDER_UID = $savedBinderUid
-  }
+  # The helper pins this live device and attaches through its native owner-shell
+  # admission. Ambient UID overrides cannot authorize widget bind consent.
+  $widgetGrant = RunTimed "$Dir/dalvikvm.exe" ($dvmApp + '-cp', (NoDrive "$Dir/services-tests.dex"),
+    'gesher.services.WidgetBindGrantSetup', 'com.gesher.widgethost') 90
   $widgetOut = RunTimed "$Dir/dalvikvm.exe" ($launcher + 'launch', 'com.gesher.widgethost', '--keep-task') 400
   $widgetCode = $LASTEXITCODE
   $widgetProvider = ''
