@@ -15,6 +15,7 @@ try {
 $env:GESHER_LOCALES = 'en-US'
 $Web3RuntimeExe = (Resolve-Path -LiteralPath $Web3RuntimeExe -ErrorAction Stop).Path
 . "$PSScriptRoot/../webview/Runtime.ps1"
+. "$PSScriptRoot/../helpers/GtestProcess.ps1"
 . "$PSScriptRoot/../web3/Web3Servers.ps1"
 . "$PSScriptRoot/../web3/LocationConsent.ps1"
 & "$PSScriptRoot/../web3/LocationConsentChecks.ps1"
@@ -28,6 +29,51 @@ public static class GesherWeb3Win32 {
   [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action, uint param, IntPtr p, uint flags);
   // Windows' screen reader flag (SPI_SETSCREENREADER), as Narrator sets it.
   public static bool ScreenReader(bool on) { return SystemParametersInfoW(0x0047, on ? 1u : 0u, IntPtr.Zero, 2 /* SPIF_SENDCHANGE */); }
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint p);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint a, bool i, uint p);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr p, uint a, out IntPtr t);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr t, int c, IntPtr b, int n, out int r);
+  [DllImport("advapi32.dll")] static extern bool EqualSid(IntPtr a, IntPtr b);
+  [DllImport("kernelbase.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool DeriveCapabilitySidsFromName(string n, out IntPtr g, out uint ng, out IntPtr c, out uint nc);
+  static void FreeSids(IntPtr list, uint count) {
+    if (list == IntPtr.Zero) return;
+    for (uint i = 0; i < count; ++i) LocalFree(Marshal.ReadIntPtr(list, checked((int)i * IntPtr.Size)));
+    LocalFree(list);
+  }
+  public static void RequireNetworkCapabilities(IntPtr window) {
+    uint pid; GetWindowThreadProcessId(window, out pid);
+    IntPtr process = OpenProcess(0x101000, false, pid), token = IntPtr.Zero, data = IntPtr.Zero;
+    try {
+      if (process == IntPtr.Zero || WaitForSingleObject(process, 0) != 258 || !OpenProcessToken(process, 8, out token))
+        throw new InvalidOperationException("Cannot inspect the actual live Web3 process token");
+      int received; data = Marshal.AllocHGlobal(65536);
+      if (!GetTokenInformation(token, 29, data, 65536, out received) || received != 4 || Marshal.ReadInt32(data) != 1)
+        throw new InvalidOperationException("Web3 fixture process is not an actual AppContainer");
+      if (!GetTokenInformation(token, 30, data, 65536, out received))
+        throw new InvalidOperationException("Cannot inspect actual Web3 token capabilities");
+      uint count = unchecked((uint)Marshal.ReadInt32(data)); int offset = IntPtr.Size, stride = IntPtr.Size == 8 ? 16 : 8;
+      if (count > 256 || received < offset + count * stride) throw new InvalidOperationException("Invalid token capabilities");
+      foreach (string name in new string[] { "gesherInternet", "gesherLan", "gesherHostLoopback" }) {
+        IntPtr groups = IntPtr.Zero, capabilities = IntPtr.Zero; uint groupCount = 0, capabilityCount = 0;
+        try {
+          if (!DeriveCapabilitySidsFromName(name, out groups, out groupCount, out capabilities, out capabilityCount) || capabilityCount != 1)
+            throw new InvalidOperationException("Cannot derive the actual network capability " + name);
+          bool present = false;
+          for (uint i = 0; i < count; ++i) {
+            IntPtr entry = IntPtr.Add(data, offset + checked((int)i * stride));
+            uint flags = unchecked((uint)Marshal.ReadInt32(entry, IntPtr.Size));
+            if ((flags & 4) != 0 && (flags & 16) == 0 && EqualSid(Marshal.ReadIntPtr(entry), Marshal.ReadIntPtr(capabilities))) present = true;
+          }
+          if (!present) throw new InvalidOperationException("Actual Web3 token lacks explicit fixture consent: " + name);
+        } finally { FreeSids(groups, groupCount); FreeSids(capabilities, capabilityCount); }
+      }
+      if (WaitForSingleObject(process, 0) != 258) throw new InvalidOperationException("Web3 process exited during token inspection");
+    } finally { if (data != IntPtr.Zero) Marshal.FreeHGlobal(data); if (token != IntPtr.Zero) CloseHandle(token); if (process != IntPtr.Zero) CloseHandle(process); }
+  }
 }
 '@
 }
@@ -93,6 +139,7 @@ function Web3Run([string] $Name, [string[]] $Arguments, [string[]] $Expect, [str
   $consentResponded = $false
   $consentOwner = 0
   $consentStarted = 0L
+  $networkCapsChecked = $false
   while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
     $text = & $read
     if ($LocationConsent -and -not $consentResponded -and $text.Contains('Web3 geo requesting location permissions')) {
@@ -115,6 +162,13 @@ function Web3Run([string] $Name, [string[]] $Arguments, [string[]] $Expect, [str
     if ($hwnd -eq [IntPtr]::Zero) {
       $m = [regex]::Match($text, 'first frame drawn \((\d+) presented\), \w+, hwnd 0x([0-9a-f]+)')
       if ($m.Success) { $hwnd = [IntPtr][Convert]::ToInt64($m.Groups[2].Value, 16) }
+    }
+    if (-not $networkCapsChecked -and $hwnd -ne [IntPtr]::Zero -and $Arguments -contains 'com.gesher.app.Launcher') {
+      $networkCapsChecked = $true
+      try {
+        [GesherWeb3Win32]::RequireNetworkCapabilities($hwnd)
+        Write-Host 'PASS  web3: actual AppContainer token has INTERNET and the explicit fixture LAN/PC localhost grants'
+      } catch { $problems += "actual network token: $_" }
     }
     if ($During -and -not $ran -and $Ready -and $text.Contains($Ready) -and $hwnd -ne [IntPtr]::Zero) {
       $ran = $true
@@ -372,12 +426,30 @@ $null = Web3Run 'selected Network: real socket/process routing and DNS, bound HT
 $null = Web3Run 'arm64 NDK selected Network: socket/process source, getaddrinfo and raw DNS query/send/result/cancel/errors (single process)' @('com.gesher.app.Main', '--window', '--display', '400x800@160', '--activity', 'com.gesher.web3app.BindingActivity', (NoDrive "$Dir/web3app.apk")) ($bindingExpect + 'raw DNS poll/result/NXDOMAIN/cancel/errors abi=arm64' + 'Web3 net done') 'Web3 net done' -NativeLibrary 'web3_network_arm64.so'
 $savedData = $env:ANDROID_DATA
 $savedLogs = $env:GESHER_LOGS
+$savedWeb3Sandbox = $env:GESHER_SANDBOX
+$env:GESHER_SANDBOX = 'appcontainer-trusted'
 $env:ANDROID_DATA = NoDrive "$root/data-web3"
 $env:GESHER_LOGS = NoDrive "$root/logs-web3"
 New-Item -ItemType Directory -Force "$root/data-web3" | Out-Null
 $env:GESHER_SHORTCUTS = '0'
 $env:GESHER_WEB3_PORTS = "$web3Proxy $web3Http"
+$web3NetworkConsentAttempted = $false
+function Web3FixtureCommand([string[]] $Arguments) {
+  $result = Invoke-GtestProcess $Web3RuntimeExe (@($dvmWeb3) + $Arguments) $Dir 120
+  $text = $result.Stdout + $result.Stderr
+  Write-Host $text
+  if ($result.Problem -or $result.TimedOut -or -not $result.ProcessComplete -or -not $result.ReadersComplete -or $result.Exit -ne 0) {
+    throw "Web3 fixture setup failed: $($result.Problem); exit $($result.Exit)"
+  }
+  return $text
+}
 try {
+  $null = Web3FixtureCommand @('com.gesher.app.Launcher', 'install', (NoDrive "$Dir/web3app.apk"))
+  $networkSetupArgs = @('-cp', (NoDrive "$Dir/services-tests.dex"), 'com.gesher.server.FixtureNetworkSetup')
+  $networkData = NoDrive "$root/data-web3"
+  $web3NetworkConsentAttempted = $true
+  $grant = Web3FixtureCommand ($networkSetupArgs + @('grant', $networkData, 'com.gesher.web3app'))
+  if (-not $grant.Contains('FixtureNetworkSetup grant UID ')) { throw 'Explicit fixture network consent was not recorded' }
   $launch = @('com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/web3app.apk"), '--window')
   $deviceEnd = 'gesher-app: the process of com.gesher.web3app ended'
   $before = ([GesherWeb3Servers]::Log -split "`n").Count - 1
@@ -497,12 +569,20 @@ try {
     "gesher-net: Gesher's proxy (GESHER_PROXY=$panelProxy)",
     'Web3 net http://web3-proxied.test/net: 200 proxied by the test proxy for web3-proxied.test') $true
 } finally {
+  if ($web3NetworkConsentAttempted) {
+    try {
+      $clear = Web3FixtureCommand ($networkSetupArgs + @('clear', $networkData, 'com.gesher.web3app'))
+      if (-not $clear.Contains('FixtureNetworkSetup clear UID ')) { throw 'Fixture network consent cleanup was not recorded' }
+    } catch { Write-Host "FAIL  web3: fixture network consent cleanup: $_"; $script:failed++ }
+  }
   $shutdownLog = Join-Path $env:RUNNER_TEMP 'web3-device-shutdown.log'
   $sd = Start-Process "$Web3RuntimeExe" -ArgumentList (@($dvmWeb3) + 'com.gesher.app.Launcher', 'shutdown') `
     -NoNewWindow -PassThru -RedirectStandardOutput $shutdownLog -RedirectStandardError "$shutdownLog.err"
   if (-not $sd.WaitForExit(120000)) { $sd.Kill($true); Write-Host 'INFO  web3: the device shutdown timed out' }
   $env:ANDROID_DATA = $savedData
   $env:GESHER_LOGS = $savedLogs
+  if ($null -eq $savedWeb3Sandbox) { Remove-Item Env:GESHER_SANDBOX -ErrorAction SilentlyContinue }
+  else { $env:GESHER_SANDBOX = $savedWeb3Sandbox }
   Remove-Item Env:GESHER_SHORTCUTS, Env:GESHER_WEB3_PORTS -ErrorAction SilentlyContinue
   [GesherWeb3Servers]::Stop()
 }
