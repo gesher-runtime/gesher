@@ -71,11 +71,18 @@ DWORD PrivateBrokerNetworkProbe() {
 void ObservePrivateBrokerQueryControls(const storage::ProtectedIdentity& identity,
     const storage::AuthorityLaunchSpec& original, GuestLoaderTrace* trace) {
   // Disposable diagnostic clones only. Retain the exact production token,
-  // desktop, mitigations and default DACL; vary only explicit query access to
-  // the process/initial thread. The original launch result remains authoritative.
+  // desktop, mitigations and default DACL; vary only explicit self access to
+  // the process/initial thread/token. Full-access variants are isolated tests,
+  // never admission policy or a fallback. The original result remains authoritative.
   const auto image = config.directory + L"\\guest-user32.exe";
-  constexpr struct { const char* name; bool process, thread; } variants[] = {
-      {"process-query", true, false}, {"thread-query", false, true}, {"both-query", true, true}};
+  constexpr DWORD process_query = READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION;
+  constexpr DWORD thread_query = READ_CONTROL | THREAD_QUERY_LIMITED_INFORMATION;
+  constexpr struct { const char* name; DWORD process, thread, token; } variants[] = {
+      {"process-query", process_query, 0, 0}, {"thread-query", 0, thread_query, 0},
+      {"both-query", process_query, thread_query, 0},
+      {"process-all", PROCESS_ALL_ACCESS, 0, 0}, {"thread-all", 0, THREAD_ALL_ACCESS, 0},
+      {"both-all", PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, 0},
+      {"all-self", PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, TOKEN_ALL_ACCESS}};
   for (const auto& variant : variants) {
     DWORD status = ERROR_NOT_READY, exit = ERROR_NOT_READY, stopped = ERROR_NOT_READY;
     std::unique_ptr<storage::AuthorityLaunch> clone;
@@ -101,11 +108,18 @@ void ObservePrivateBrokerQueryControls(const storage::ProtectedIdentity& identit
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             nullptr, nullptr, updated, nullptr), "broker-query-control-write");
       };
-      if (variant.process) grant(clone->process(), READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION);
+      if (variant.process) grant(clone->process(), variant.process);
       if (variant.thread) {
         const Handle thread(OpenThread(READ_CONTROL | WRITE_DAC, FALSE, clone->main_thread_id()));
         Require(!!thread, "broker-query-control-thread");
-        grant(thread.get(), READ_CONTROL | THREAD_QUERY_LIMITED_INFORMATION);
+        grant(thread.get(), variant.thread);
+      }
+      if (variant.token) {
+        HANDLE raw = nullptr;
+        Require(OpenProcessToken(clone->process(), READ_CONTROL | WRITE_DAC, &raw),
+            "broker-query-control-token");
+        const Handle token(raw);
+        grant(token.get(), variant.token);
       }
       Check(clone->Resume(), "broker-query-control-resume");
       const ULONGLONG now = GetTickCount64();
@@ -123,9 +137,16 @@ void ObservePrivateBrokerQueryControls(const storage::ProtectedIdentity& identit
         "BROKER query control: variant=%s setup=%lu exit=0x%08lx stop=%lu\n",
         variant.name, status, exit, stopped);
     if (length > 0 && static_cast<size_t>(length) < sizeof(line) &&
-        static_cast<size_t>(length) <= sizeof(trace->tail) - trace->bytes) {
-      std::memcpy(trace->tail + trace->bytes, line, static_cast<size_t>(length));
-      trace->bytes += static_cast<DWORD>(length);
+        trace->bytes <= sizeof(trace->tail)) {
+      // Windows versions emit different loader-snap volumes. Keep the bounded
+      // tail and every final control result even when prior diagnostics fill it.
+      size_t discard = trace->bytes + static_cast<size_t>(length) > sizeof(trace->tail) ?
+          trace->bytes + static_cast<size_t>(length) - sizeof(trace->tail) : 0;
+      while (discard && discard < trace->bytes && trace->tail[discard - 1] != '\n') ++discard;
+      const size_t kept = trace->bytes - discard;
+      std::memmove(trace->tail, trace->tail + discard, kept);
+      std::memcpy(trace->tail + kept, line, static_cast<size_t>(length));
+      trace->bytes = static_cast<DWORD>(kept + length);
     }
   }
 }
