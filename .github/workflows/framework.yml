@@ -577,7 +577,8 @@ jobs:
           # Ordinary package publication events and cross-process metadata-cache observers.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/packageevents/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
-            --framework-classes out/framework/classes --core-classes out/coremod
+            --framework-classes out/framework/classes --core-classes out/coremod \
+            --app-classes out/app/gesher-app-classes.jar
           # Gesher Camera (hwsvc2, ADR 0051): ACTION_IMAGE_CAPTURE's app, shipped with Gesher.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/iconbundle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk
