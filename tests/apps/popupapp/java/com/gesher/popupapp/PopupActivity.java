@@ -158,7 +158,7 @@ public class PopupActivity extends Activity {
 
     /**
      * Reports where item {@code index} of a list in another window (a menu's, a dropdown's)
-     * is, once it is laid out there.
+     * is, once its layout and popup enter transition have settled there.
      */
     private void findList(String what, int index, int tries) {
         for (View root : WindowManagerGlobal.getInstance().getWindowViews()) {
@@ -171,23 +171,43 @@ public class PopupActivity extends Activity {
                     && list.getChildAt(child).isLaidOut()
                     && list.getChildAt(child).getWidth() > 0 && list.getChildAt(child).getHeight() > 0
                     && !list.getChildAt(child).isLayoutRequested()) {
-                // Width alone can belong to a recycled or provisional layout.
-                // Report the row after a real draw traversal, so the runner's
-                // later click uses the geometry actually displayed by this popup.
+                // PopupWindow starts its enter transition after global layout.
+                // Even pre-draw can therefore see final dimensions with an
+                // ancestor still translated toward the anchor. Location APIs
+                // include that matrix, but the runner clicks after it has gone.
+                // Keep the real transition; report only its settled geometry.
                 final View row = list.getChildAt(child);
                 final View popupRoot = root;
                 final boolean[] waiting = {true};
                 final ViewTreeObserver observer = root.getViewTreeObserver();
                 final ViewTreeObserver.OnPreDrawListener drawn = new ViewTreeObserver.OnPreDrawListener() {
+                    private int[] previous;
+                    private boolean checking;
+
                     @Override public boolean onPreDraw() {
-                        if (observer.isAlive()) observer.removeOnPreDrawListener(this);
+                        if (!waiting[0] || checking) return true;
+                        if (!settled(row, popupRoot)) {
+                            previous = null;
+                            popupRoot.postInvalidateOnAnimation();
+                            return true;
+                        }
+                        final int[] geometry = geometry(row, popupRoot);
+                        if (!java.util.Arrays.equals(previous, geometry)) {
+                            previous = geometry;
+                            popupRoot.postInvalidateOnAnimation();
+                            return true;
+                        }
+                        // Observe two separate traversals, then check after
+                        // this traversal too: a delayed transition can start
+                        // in a later pre-draw listener of the same frame.
+                        checking = true;
                         popupRoot.post(() -> {
                             if (!waiting[0]) return;
-                            waiting[0] = false;
-                            if (popupRoot.isAttachedToWindow() && row.isShown()
-                                    && !popupRoot.isLayoutRequested() && !list.isLayoutRequested()
-                                    && row.getParent() == list && list.getPositionForView(row) == index
-                                    && !row.isLayoutRequested()) {
+                            if (settled(row, popupRoot) && row.getParent() == list
+                                    && list.getPositionForView(row) == index
+                                    && java.util.Arrays.equals(geometry, geometry(row, popupRoot))) {
+                                waiting[0] = false;
+                                if (observer.isAlive()) observer.removeOnPreDrawListener(this);
                                 int[] inWindow = new int[2];
                                 row.getLocationInWindow(inWindow);
                                 say("PopupActivity list geometry " + what + ": root " + top(popupRoot)
@@ -196,7 +216,11 @@ public class PopupActivity extends Activity {
                                         + ", row " + top(row) + ", in-window " + inWindow[0] + "," + inWindow[1]
                                         + ", item " + list.getItemAtPosition(index));
                                 say("PopupActivity " + what + " at " + center(row));
-                            } else if (tries > 0) findList(what, index, tries - 1);
+                            } else {
+                                previous = null;
+                                checking = false;
+                                popupRoot.postInvalidateOnAnimation();
+                            }
                         });
                         return true;
                     }
@@ -213,6 +237,28 @@ public class PopupActivity extends Activity {
             }
         }
         if (tries > 0) mHandler.postDelayed(() -> findList(what, index, tries - 1), 200);
+    }
+
+    private static boolean settled(View row, View popupRoot) {
+        if (!popupRoot.isAttachedToWindow() || !row.isShown()) return false;
+        for (View view = row; ; ) {
+            if (!view.isLaidOut() || view.isLayoutRequested() || !view.getMatrix().isIdentity()
+                    || (view.getAnimation() != null && !view.getAnimation().hasEnded())) return false;
+            if (view == popupRoot) return row.getWidth() > 0 && row.getHeight() > 0;
+            if (!(view.getParent() instanceof View)) return false;
+            view = (View) view.getParent();
+        }
+    }
+
+    private static int[] geometry(View row, View popupRoot) {
+        int[] screen = new int[2];
+        int[] window = new int[2];
+        int[] root = new int[2];
+        row.getLocationOnScreen(screen);
+        row.getLocationInWindow(window);
+        popupRoot.getLocationOnScreen(root);
+        return new int[] {screen[0], screen[1], window[0], window[1], row.getWidth(), row.getHeight(),
+                root[0], root[1], popupRoot.getWidth(), popupRoot.getHeight()};
     }
 
     private static ListView findList(View v) {
