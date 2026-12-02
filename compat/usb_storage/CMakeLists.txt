@@ -78,6 +78,8 @@ add_executable(gesher-filesystem-host
   ../devsvc/camera_image_framing_win.cc
   ../posix/src/rooted_storage.cc
   ../posix/src/internal.cc)
+set_target_properties(gesher-filesystem-host PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 target_compile_options(gesher-filesystem-host PRIVATE -Wall -Wextra -Werror -fexceptions -municode)
 target_link_options(gesher-filesystem-host PRIVATE -municode)
 target_include_directories(gesher-filesystem-host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../posix/include)

@@ -3488,6 +3488,10 @@ jobs:
             dist/realtime-signals-evidence/**/*.json
             ${{ runner.temp }}/gesher-root/devsvc-toast-*-projection.jsonl
             ${{ runner.temp }}/gesher-root/logs/system_server.log
+            ${{ runner.temp }}/gesher-root/logs-windows3/*.log
+            ${{ runner.temp }}/gesher-root/logs-windows3-shared/*.log
+            ${{ runner.temp }}/gesher-root/logs-web3/*.log
+            ${{ runner.temp }}/web3-*.log
             ${{ runner.temp }}/clipboard-foreground-*/*.log
             ${{ runner.temp }}/clipboard-foreground-*/*.json
           if-no-files-found: error
