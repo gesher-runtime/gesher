@@ -62,8 +62,10 @@ def build_crypto_library(java_home, work, cxx="cl"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java-home", type=Path, required=True)
-    parser.add_argument("--framework-classes", type=Path, required=True)
-    parser.add_argument("--core-classes", type=Path, required=True)
+    parser.add_argument("--framework-classes", type=Path, required=True,
+                        help="Exact framework compiler classes, as a directory or ZIP/JAR archive")
+    parser.add_argument("--core-classes", type=Path, required=True,
+                        help="Exact core compiler classes, as a directory or ZIP/JAR archive")
     parser.add_argument("--cxx", default="cl", help="MSVC compiler in a configured developer shell")
     args = parser.parse_args()
 

@@ -72,15 +72,12 @@ jobs:
         with:
           name: framework-classes
           path: keystore-inputs
-      - name: Expand exact framework compiler inputs
-        shell: pwsh
-        run: |
-          Expand-Archive keystore-inputs/framework-classes.zip keystore-inputs/framework
-          Expand-Archive keystore-inputs/coremod.zip keystore-inputs/core
+      # Linux's compiler output contains case-distinct class names. Keep the
+      # exact ZIPs on the Java classpath so Windows cannot collapse those files.
       - name: Real Windows DPAPI persistence, migration, tamper and multiprocess contracts
         shell: pwsh
         run: |
-          python tools/test_keystore_fallback.py --java-home "$env:JAVA_HOME" --framework-classes keystore-inputs/framework --core-classes keystore-inputs/core --cxx cl
+          python tools/test_keystore_fallback.py --java-home "$env:JAVA_HOME" --framework-classes keystore-inputs/framework-classes.zip --core-classes keystore-inputs/coremod.zip --cxx cl
           if ($LASTEXITCODE -ne 0) { throw 'Windows keystore DPAPI contracts failed' }
 
   runner-route:
