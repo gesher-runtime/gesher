@@ -130,7 +130,9 @@ class AuthorityLaunch {
                       std::unique_ptr<AuthorityLaunch>* result,
                       const char** startup_stage = nullptr);
   // Explicit desktop-user route: trusted host brokers and consented exceptions
-  // use the real medium WTS identity; they never inherit the private identity.
+  // use the authenticated WTS account/logon, deriving a genuine ordinary LUA
+  // token at medium integrity; they never inherit the private identity or the
+  // administrator's elevated token returned by WTS on some Windows systems.
   static DWORD CreateDesktop(HANDLE desktop_token, const AuthorityLaunchSpec& spec,
       std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage = nullptr,
       bool user_default_objects = false);

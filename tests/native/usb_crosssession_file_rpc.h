@@ -6,7 +6,7 @@ constexpr char kPayload[]="actual-WTS-file-through-session-zero";
 struct Config {
   uint64_t process=0;
   DWORD peer_pid=0, desktop_session=0;
-  wchar_t pipe[160]{}, desktop_sid[192]{}, file[MAX_PATH]{};
+  wchar_t pipe[160]{}, desktop_sid[192]{}, file[MAX_PATH]{}, admin_only_file[MAX_PATH]{};
 };
 struct Offer {uint64_t file=0;DWORD pid=0,session=0;};
 template<class T> void Transfer(HANDLE pipe,T* object,bool write) {
@@ -28,7 +28,7 @@ DWORD Broker(const wchar_t* control,const wchar_t* authority) {
   Require(ProcessIdToSessionId(GetCurrentProcessId(),&session)&&!session,
       "crosssession-broker-actually-session-zero",ERROR_ACCESS_DENIED);
   Require(input.process&&input.process<=INTPTR_MAX&&input.desktop_session&&input.peer_pid&&
-      !input.file[0]&&input.pipe[159]==0&&input.desktop_sid[191]==0,
+      !input.file[0]&&!input.admin_only_file[0]&&input.pipe[159]==0&&input.desktop_sid[191]==0,
       "crosssession-broker-closed-config",ERROR_INVALID_DATA);
   Handle peer(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(input.process)));
   DWORD peer_session=0;
@@ -75,8 +75,17 @@ DWORD Broker(const wchar_t* control,const wchar_t* authority) {
 DWORD Client() {
   Config input;Transfer(GetStdHandle(STD_INPUT_HANDLE),&input,false);
   DWORD session=0;Require(ProcessIdToSessionId(GetCurrentProcessId(),&session)&&session&&
-      session==input.desktop_session&&input.peer_pid&&input.file[MAX_PATH-1]==0&&input.pipe[159]==0,
+      session==input.desktop_session&&input.peer_pid&&input.file[MAX_PATH-1]==0&&
+      input.admin_only_file[MAX_PATH-1]==0&&input.pipe[159]==0,
       "crosssession-client-actually-WTS",ERROR_ACCESS_DENIED);
+  // Exercise the derived token's real kernel access check, not just its
+  // reported elevation/integrity fields. This leaf permits only SYSTEM/admins.
+  SetLastError(ERROR_SUCCESS);
+  Handle privileged(CreateFileW(input.admin_only_file,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,
+      nullptr,OPEN_EXISTING,0,nullptr));
+  const DWORD privileged_error=GetLastError();
+  Require(privileged.get()==INVALID_HANDLE_VALUE&&privileged_error==ERROR_ACCESS_DENIED,
+      "crosssession-ordinary-client-cannot-use-admin-ACL",ERROR_INVALID_DATA);
   Handle file(CreateFileW(input.file,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
       nullptr,OPEN_EXISTING,0,nullptr));Require(file.get()!=INVALID_HANDLE_VALUE,"crosssession-open-original-desktop-file");
   Handle pipe;const ULONGLONG deadline=GetTickCount64()+8000;
@@ -102,6 +111,9 @@ void CrossSessionFileRpc(const storage::ProtectedIdentity& identity,HANDLE deskt
   namespace rpc=crosssession_file;
   HANDLE raw_job=nullptr;Check(storage::CreateProtectedOwnerJob(&raw_job),"crosssession-private-broker-job");
   Handle broker_job(raw_job);
+  const auto admin_probe=config.directory+L"\\crosssession-admin-only.bin";
+  WriteNew(admin_probe,rpc::kPayload,sizeof(rpc::kPayload));
+  struct AdminProbe {std::wstring path;~AdminProbe(){DeleteFileW(path.c_str());}} admin_cleanup{admin_probe};
   HANDLE raw_input[2]{};
   Require(CreatePipe(&raw_input[0],&raw_input[1],nullptr,0),"crosssession-client-config-pipe");
   Handle client_input(raw_input[0]),client_writer(raw_input[1]);
@@ -162,6 +174,8 @@ void CrossSessionFileRpc(const storage::ProtectedIdentity& identity,HANDLE deskt
   std::wmemcpy(broker_config.pipe,app_config.pipe,std::wcslen(app_config.pipe)+1);
   std::wmemcpy(broker_config.desktop_sid,sid_text,std::wcslen(sid_text)+1);
   std::wmemcpy(app_config.file,path,std::wcslen(path)+1);
+  Require(admin_probe.size()<std::size(app_config.admin_only_file),"crosssession-admin-probe-bound");
+  std::wmemcpy(app_config.admin_only_file,admin_probe.c_str(),admin_probe.size()+1);
   HANDLE peer_in_broker=nullptr;
   Require(DuplicateHandle(GetCurrentProcess(),app->process(),broker->process(),&peer_in_broker,
       PROCESS_DUP_HANDLE|PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,0),"crosssession-isolated-retained-peer-capability");

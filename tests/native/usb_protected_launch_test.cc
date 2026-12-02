@@ -4296,6 +4296,7 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
           }
         };
         remove_file(directory + L"\\private-data\\guest.bin", "delete-fixture-guest-file");
+        remove_file(directory + L"\\crosssession-admin-only.bin", "delete-fixture-admin-probe");
         if (!RemoveDirectoryW((directory + L"\\private-data").c_str())) {
           const DWORD error = GetLastError();
           if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) record_cleanup(error, "delete-fixture-private-data");

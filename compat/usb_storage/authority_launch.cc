@@ -70,11 +70,14 @@ struct Identity {
   PSID Integrity() const {
     return integrity.value.Label.Sid;
   }
-  bool MatchesDesktop(const AuthorityLaunchSpec& spec, TOKEN_TYPE type = TokenPrimary) const {
+  bool MatchesAccount(const AuthorityLaunchSpec& spec, TOKEN_TYPE type = TokenPrimary) const {
     return stats.TokenType == type && session == spec.desktop_session &&
-        !elevated && !ui_access && EqualSid(User(), spec.desktop_user) &&
+        EqualSid(User(), spec.desktop_user) &&
         !IsWellKnownSid(User(), WinLocalSystemSid) && !IsWellKnownSid(User(), WinLocalServiceSid) &&
         !IsWellKnownSid(User(), WinNetworkServiceSid) && !IsWellKnownSid(User(), WinAnonymousSid);
+  }
+  bool MatchesDesktop(const AuthorityLaunchSpec& spec, TOKEN_TYPE type = TokenPrimary) const {
+    return MatchesAccount(spec, type) && !elevated && !ui_access;
   }
 };
 
@@ -1235,11 +1238,41 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
   stage("launch.system-caller");
   if (!LocalSystemWorker()) return ERROR_ACCESS_DENIED;
 
+  if (desktop_mode) {
+    // WTS may return the real interactive administrator's elevated/high token.
+    // Authenticate that original account/logon before asking Windows to derive
+    // its ordinary LUA token. Never accept a caller-selected different logon.
+    stage("desktop.verify-WTS-source-account");
+    Identity supplied;
+    HANDLE actual_raw = nullptr;
+    if (!WTSQueryUserToken(spec.desktop_session, &actual_raw)) return GetLastError();
+    const Handle actual(actual_raw);
+    Identity logged_on;
+    if (!supplied.Read(desktop_token) || !logged_on.Read(actual_raw) ||
+        !supplied.MatchesAccount(spec) || !logged_on.MatchesAccount(spec) ||
+        supplied.contained || logged_on.contained || supplied.ui_access || logged_on.ui_access ||
+        supplied.stats.AuthenticationId.LowPart != logged_on.stats.AuthenticationId.LowPart ||
+        supplied.stats.AuthenticationId.HighPart != logged_on.stats.AuthenticationId.HighPart ||
+        (!IsWellKnownSid(supplied.Integrity(), WinMediumLabelSid) &&
+         !IsWellKnownSid(supplied.Integrity(), WinHighLabelSid))) return ERROR_ACCESS_DENIED;
+  }
   HANDLE restricted = nullptr;
   stage("launch.restricted-token");
-  if (!CreateRestrictedToken(desktop_token, DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr,
+  const DWORD restrictions = DISABLE_MAX_PRIVILEGE | (desktop_mode ? LUA_TOKEN : 0);
+  if (!CreateRestrictedToken(desktop_token, restrictions, 0, nullptr, 0, nullptr,
                              0, nullptr, &restricted)) return GetLastError();
   const Handle private_token(restricted);
+  if (desktop_mode) {
+    // Integrity is a real kernel access-check boundary, not a reported status.
+    // The authenticated source was medium/high; this can only retain or lower it.
+    stage("desktop.set-ordinary-integrity");
+    PSID medium = nullptr;
+    if (!ConvertStringSidToSidW(L"S-1-16-8192", &medium)) return GetLastError();
+    const LocalMemory release(medium);
+    TOKEN_MANDATORY_LABEL label{{medium, SE_GROUP_INTEGRITY}};
+    if (!SetTokenInformation(restricted, TokenIntegrityLevel, &label,
+        static_cast<DWORD>(sizeof(label)) + GetLengthSid(medium))) return GetLastError();
+  }
   Identity desktop;
   stage("launch.parent-token-identity");
   if (!desktop.Read(restricted)) return ERROR_INVALID_DATA;
@@ -1268,7 +1301,7 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
     HANDLE actual_raw = nullptr;
     if (!WTSQueryUserToken(spec.desktop_session, &actual_raw)) return GetLastError();
     Handle actual(actual_raw); Identity identity;
-    if (!identity.Read(actual_raw) || !identity.MatchesDesktop(spec) || identity.contained ||
+    if (!identity.Read(actual_raw) || !identity.MatchesAccount(spec) || identity.contained || identity.ui_access ||
         identity.stats.AuthenticationId.LowPart != desktop.stats.AuthenticationId.LowPart ||
         identity.stats.AuthenticationId.HighPart != desktop.stats.AuthenticationId.HighPart)
       return ERROR_ACCESS_DENIED;
