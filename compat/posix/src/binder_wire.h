@@ -110,7 +110,9 @@ enum Op : uint32_t {
   // retired the queue (kRightsRetire); -EPERM if `socket` is not that end.
   kRightsDeposit = 8,
   // Moves a deposited group into the caller (closing the broker's handles).
-  // -> {token}; <- {status, count, count x {handle, metadata, shared_handle, kind}}
+  // -> {token, carrier (u64)}; bound groups require an actual receiving
+  // placeholder handle plus a completed authenticated receive reservation.
+  // <- {status, count, count x {handle, metadata, shared_handle, kind}}
   kRightsClaim = 9,
   // Moves the groups waiting in a stream connection's queue whose position is
   // below `limit` (what the receiver has read) into the caller, in order; the
@@ -169,6 +171,12 @@ enum Op : uint32_t {
   kLoopbackConnect = 29,
   // Conservative same-installation native listener namespace preflight.
   kLoopbackNamespace = 30,
+  // Private SystemServer only: installs its real capture-policy pipe. The
+  // source handle is duplicated from that exact authenticated process.
+  kAttachCapturePolicy = 34,
+  kCreateLocalPair = 35,
+  kResolveName = 36,
+  kDesktopFilesystem = 37,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,
@@ -189,7 +197,7 @@ enum Op : uint32_t {
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
 // binderd and the processes that send or receive descriptors must agree on it;
 // other binder clients need not.
-constexpr uint32_t kRightsVersion = 8;  // per-sender quotas, authenticated stream queues, bounds
+constexpr uint32_t kRightsVersion = 9;  // per-sender quotas, authenticated stream queues, bounds
 
 // The broker's doorbell for stream queues: a shared section named
 // kRightsDoorbellPrefix + device, of kRightsDoorbellSlots uint64 values, one

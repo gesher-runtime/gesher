@@ -36,10 +36,12 @@ add_executable(desktop_shortcut_test EXCLUDE_FROM_ALL
 set_property(TARGET desktop_shortcut_test PROPERTY LINK_LIBRARIES "")
 target_compile_options(desktop_shortcut_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(desktop_shortcut_test PRIVATE ole32 shell32 advapi32 bcrypt)
-add_executable(gesher-app ${CMAKE_SOURCE_DIR}/compat/shell/gesher_app.cc)
-target_compile_options(gesher-app PRIVATE -Wall -Wextra -Werror -municode)
+add_executable(gesher-app ${CMAKE_SOURCE_DIR}/compat/shell/gesher_app.cc
+  ${CMAKE_SOURCE_DIR}/compat/shell/private_device_launcher.cc
+  ${CMAKE_SOURCE_DIR}/compat/usb_storage/private_device_client.cc)
+target_compile_options(gesher-app PRIVATE -Wall -Wextra -Werror -municode -fexceptions)
 target_link_options(gesher-app PRIVATE -municode)
-target_link_libraries(gesher-app PRIVATE advapi32)
+target_link_libraries(gesher-app PRIVATE advapi32 shell32 ole32 uuid user32)
 add_library(gesher_shellext SHARED
   ${CMAKE_SOURCE_DIR}/compat/shell/gesher_shellext.cc
   ${CMAKE_SOURCE_DIR}/compat/shell/gesher_shellext.def)

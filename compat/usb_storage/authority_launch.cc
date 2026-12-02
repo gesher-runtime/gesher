@@ -4,10 +4,12 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "authority_launch.h"
+#include "protected_identity.h"
 
 #include <aclapi.h>
 #include <sddl.h>
 #include <winternl.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -203,7 +205,7 @@ DWORD SortedEnvironment(std::span<const wchar_t> input, std::vector<wchar_t>* ou
   return ERROR_SUCCESS;
 }
 
-bool ValidSpec(const AuthorityLaunchSpec& spec) {
+bool ValidSpec(const AuthorityLaunchSpec& spec, bool desktop = false) {
   // Protected callers supply both independently pinned roots. An expected
   // leaf cannot turn an incomplete protected request into a legacy launch.
   if (static_cast<bool>(spec.session_objects) != static_cast<bool>(spec.app_container_objects) ||
@@ -213,7 +215,9 @@ bool ValidSpec(const AuthorityLaunchSpec& spec) {
       spec.arguments.find(L'\0') == std::wstring_view::npos &&
       CompleteEnvironment(spec.environment) && spec.desktop_user &&
       IsValidSid(spec.desktop_user) && spec.desktop_session != 0 &&
-      spec.capabilities.AppContainerSid && IsValidSid(spec.capabilities.AppContainerSid) &&
+      (desktop ? (!spec.capabilities.AppContainerSid && !spec.capabilities.CapabilityCount && !spec.session_objects &&
+        !spec.app_container_objects && !spec.expected_package_objects && spec.job) :
+        (spec.capabilities.AppContainerSid && IsValidSid(spec.capabilities.AppContainerSid))) &&
       spec.capabilities.CapabilityCount <= kMaximumCapabilities &&
       (!spec.capabilities.CapabilityCount || spec.capabilities.Capabilities) &&
       spec.capabilities.Reserved == 0)) return false;
@@ -1192,12 +1196,26 @@ DWORD AuthorityLaunch::Stop(DWORD timeout_milliseconds) {
 }
 
 DWORD AuthorityLaunch::Create(HANDLE desktop_token, const AuthorityLaunchSpec& spec,
-                              std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage) try {
+    std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage) {
+  return CreateImpl(desktop_token, spec, result, startup_stage, false);
+}
+DWORD AuthorityLaunch::CreateDesktop(HANDLE desktop_token, const AuthorityLaunchSpec& spec,
+    std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage, bool user_default_objects) {
+  return CreateImpl(desktop_token, spec, result, startup_stage, true, user_default_objects);
+}
+DWORD AuthorityLaunch::CreatePrivateBroker(const ProtectedIdentity& identity, const AuthorityLaunchSpec& spec,
+    std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage) {
+  if (!spec.desktop_user || !IsValidSid(spec.desktop_user) || !EqualSid(spec.desktop_user, identity.sid()) ||
+      spec.desktop_session != identity.session()) return ERROR_ACCESS_DENIED;
+  return CreateImpl(identity.token(), spec, result, startup_stage, false, false, true);
+}
+DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpec& spec,
+    std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage, bool desktop_mode, bool user_default_objects, bool private_broker) try {
   const auto stage = [startup_stage](const char* value) { if (startup_stage) *startup_stage = value; };
   stage("launch.arguments");
   if (spec.namespace_create_result) *spec.namespace_create_result = {};
   if (!desktop_token || desktop_token == INVALID_HANDLE_VALUE || !result || *result ||
-      !ValidSpec(spec)) return ERROR_INVALID_PARAMETER;
+      !ValidSpec(spec, desktop_mode || private_broker)) return ERROR_INVALID_PARAMETER;
   stage("launch.system-caller");
   if (!LocalSystemWorker()) return ERROR_ACCESS_DENIED;
 
@@ -1212,6 +1230,15 @@ DWORD AuthorityLaunch::Create(HANDLE desktop_token, const AuthorityLaunchSpec& s
   if (!desktop.MatchesDesktop(spec) || desktop.contained ||
       !IsWellKnownSid(desktop.Integrity(), WinMediumLabelSid) ||
       !HasOnlyTraversePrivilege(restricted)) return ERROR_ACCESS_DENIED;
+  if (desktop_mode) {
+    HANDLE actual_raw = nullptr;
+    if (!WTSQueryUserToken(spec.desktop_session, &actual_raw)) return GetLastError();
+    Handle actual(actual_raw); Identity identity;
+    if (!identity.Read(actual_raw) || !identity.MatchesDesktop(spec) || identity.contained ||
+        identity.stats.AuthenticationId.LowPart != desktop.stats.AuthenticationId.LowPart ||
+        identity.stats.AuthenticationId.HighPart != desktop.stats.AuthenticationId.HighPart)
+      return ERROR_ACCESS_DENIED;
+  }
 
   LocalMemory object_descriptor, default_descriptor;
   stage("launch.security-descriptors");
@@ -1233,7 +1260,21 @@ DWORD AuthorityLaunch::Create(HANDLE desktop_token, const AuthorityLaunchSpec& s
 
   SIZE_T needed = 0;
   stage("launch.attributes");
-  const DWORD attribute_count = spec.job ? 2 : 1;
+  const bool standard = std::any_of(spec.standard_handles.begin(), spec.standard_handles.end(),
+      [](HANDLE handle) { return handle != nullptr; });
+  std::array<Handle, 3> inherited_standard;
+  std::array<HANDLE, 3> inherited_raw{};
+  if (standard) {
+    for (size_t i = 0; i < inherited_standard.size(); ++i) {
+      HANDLE raw = nullptr;
+      if (!spec.standard_handles[i]) return ERROR_INVALID_HANDLE;
+      if (!DuplicateHandle(GetCurrentProcess(), spec.standard_handles[i],
+          GetCurrentProcess(), &raw, 0, TRUE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+      inherited_standard[i].reset(raw);
+      inherited_raw[i] = raw;
+    }
+  }
+  const DWORD attribute_count = (spec.job ? 2 : 1) + (standard ? 1 : 0);
   InitializeProcThreadAttributeList(nullptr, attribute_count, 0, &needed);
   if (!needed) return GetLastError();
   std::vector<std::byte> memory(needed);
@@ -1251,11 +1292,19 @@ DWORD AuthorityLaunch::Create(HANDLE desktop_token, const AuthorityLaunchSpec& s
   HANDLE jobs[] = {spec.job};
   if (spec.job && !UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
       jobs, sizeof(jobs), nullptr, nullptr)) return GetLastError();
+  if (standard && !UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+      inherited_raw.data(), sizeof(inherited_raw), nullptr, nullptr)) return GetLastError();
   wchar_t desktop_name[] = L"winsta0\\default";
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
   startup.StartupInfo.lpDesktop = desktop_name;
   startup.lpAttributeList = attributes;
+  if (standard) {
+    startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = inherited_raw[0];
+    startup.StartupInfo.hStdOutput = inherited_raw[1];
+    startup.StartupInfo.hStdError = inherited_raw[2];
+  }
 
   std::wstring command = std::wstring(L"\"") + spec.executable + L"\"";
   if (!spec.arguments.empty()) command.append(L" ").append(spec.arguments);
@@ -1264,6 +1313,56 @@ DWORD AuthorityLaunch::Create(HANDLE desktop_token, const AuthorityLaunchSpec& s
   stage("launch.environment-order");
   status = SortedEnvironment(spec.environment, &environment);
   if (status != ERROR_SUCCESS) return status;
+
+  if (desktop_mode || private_broker) {
+    // This is a separate, explicit identity boundary. No lowbox conversion or
+    // package namespace is attempted. The private broker route is callable
+    // only with the retained ProtectedIdentity, never a guest-supplied token.
+    stage(private_broker ? "private-broker.create-process-as-user" : "desktop.create-process-as-user");
+    if (!CreateProcessAsUserW(restricted, spec.executable, command.data(), &private_objects, &private_objects,
+        standard ? TRUE : FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
+        CREATE_SUSPENDED | CREATE_NO_WINDOW, environment.data(), spec.directory, &startup.StartupInfo, &launch->guest_))
+      return GetLastError();
+    BOOL assigned = FALSE;
+    if (!IsProcessInJob(launch->guest_.hProcess, spec.job, &assigned)) return GetLastError();
+    if (!assigned) return ERROR_ACCESS_DENIED;
+    status = VerifyObject(launch->guest_.hProcess, object_acl);
+    if (status == ERROR_SUCCESS) status = VerifyObject(launch->guest_.hThread, object_acl);
+    if (status != ERROR_SUCCESS) return status;
+    HANDLE child_raw = nullptr;
+    if (!OpenProcessToken(launch->guest_.hProcess, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+        &child_raw)) return GetLastError();
+    Handle child_token(child_raw); Identity child;
+    if (!child.Read(child_raw) || !child.MatchesDesktop(spec) || child.contained ||
+        !IsWellKnownSid(child.Integrity(), WinMediumLabelSid) || !HasOnlyTraversePrivilege(child_raw) ||
+        child.stats.AuthenticationId.LowPart != desktop.stats.AuthenticationId.LowPart ||
+        child.stats.AuthenticationId.HighPart != desktop.stats.AuthenticationId.HighPart) return ERROR_ACCESS_DENIED;
+    wchar_t* sid_text = nullptr;
+    if (!ConvertSidToStringSidW(spec.desktop_user, &sid_text)) return GetLastError();
+    LocalMemory own_sid(sid_text);
+    const std::wstring policy = user_default_objects ?
+        L"D:P(A;;GA;;;SY)(A;;GA;;;" + std::wstring(sid_text) + L")" : std::wstring(kDefaultPolicy);
+    LocalMemory guest_descriptor;
+    status = MakeDescriptor(policy.c_str(), &guest_descriptor);
+    if (status != ERROR_SUCCESS) return status;
+    TOKEN_DEFAULT_DACL guest_acl{GetAcl(guest_descriptor.get())};
+    if (!guest_acl.DefaultDacl || !SetTokenInformation(child_raw, TokenDefaultDacl, &guest_acl, sizeof(guest_acl))) return GetLastError();
+    LocalMemory token_descriptor;
+    const std::wstring token_policy = std::wstring(L"O:SYG:SYD:P(A;;0x000f01ff;;;SY)") +
+        (private_broker ? L"(A;;0x00020008;;;" + std::wstring(sid_text) + L")" : L"");
+    status = MakeDescriptor(token_policy.c_str(), &token_descriptor);
+    if (status != ERROR_SUCCESS) return status;
+    PSID token_owner = nullptr; BOOL token_defaulted = FALSE;
+    if (!GetSecurityDescriptorOwner(token_descriptor.get(), &token_owner, &token_defaulted)) return GetLastError();
+    status = SetSecurityInfo(child_raw, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+        PROTECTED_DACL_SECURITY_INFORMATION, token_owner, nullptr, GetAcl(token_descriptor.get()), nullptr);
+    if (status == ERROR_SUCCESS) status = VerifyObject(child_raw, GetAcl(token_descriptor.get()));
+    if (status != ERROR_SUCCESS) return status;
+    PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY installed{};
+    if (!GetProcessMitigationPolicy(launch->guest_.hProcess, ProcessExtensionPointDisablePolicy, &installed, sizeof(installed))) return GetLastError();
+    if (!installed.DisableExtensionPoints) return ERROR_ACCESS_DENIED;
+    *result = std::move(launch); return ERROR_SUCCESS;
+  }
 
   Handle session_objects_before;
   if (spec.session_objects) {
@@ -1365,7 +1464,7 @@ DWORD AuthorityLaunch::Create(HANDLE desktop_token, const AuthorityLaunchSpec& s
   // the SYSTEM context. Mitigation and atomic job attributes remain installed.
   stage("launch.create-process-as-user");
   if (!CreateProcessAsUserW(raw_lowbox, spec.executable, command.data(), &private_objects,
-          &private_objects, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
+          &private_objects, standard ? TRUE : FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
           CREATE_SUSPENDED | CREATE_NO_WINDOW, environment.data(), spec.directory,
           &startup.StartupInfo, &launch->guest_)) {
     const DWORD error = GetLastError();
@@ -1414,6 +1513,78 @@ DWORD AuthorityLaunch::Create(HANDLE desktop_token, const AuthorityLaunchSpec& s
 } catch (const std::bad_alloc&) {
   return ERROR_NOT_ENOUGH_MEMORY;
 }
+
+DWORD AuthorityLaunch::AdoptFork(const AuthorityLaunch& parent, HANDLE captured_child,
+    HANDLE job, std::atomic<DWORD>* termination_error, std::unique_ptr<AuthorityLaunch>* result) try {
+  if (!LocalSystemWorker() || !captured_child || !job || !result || *result ||
+      WaitForSingleObject(parent.process(), 0) != WAIT_TIMEOUT ||
+      WaitForSingleObject(captured_child, 0) != WAIT_TIMEOUT) return ERROR_ACCESS_DENIED;
+  struct Basic { NTSTATUS exit; PVOID peb; ULONG_PTR affinity; LONG priority; ULONG_PTR pid, parent; };
+  using QueryProcess = NTSTATUS (NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+  const auto query = reinterpret_cast<QueryProcess>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+  Basic basic{}; ULONG returned = 0;
+  if (!query || query(captured_child, ProcessBasicInformation, &basic, sizeof(basic), &returned) < 0 ||
+      returned != sizeof(basic) || basic.parent != parent.pid() || basic.pid != GetProcessId(captured_child) ||
+      basic.pid == parent.pid()) return ERROR_ACCESS_DENIED;
+  BOOL child_assigned = FALSE, parent_assigned = FALSE;
+  if (!IsProcessInJob(captured_child, job, &child_assigned) || !IsProcessInJob(parent.process(), job, &parent_assigned)) return GetLastError();
+  if (!child_assigned || !parent_assigned) return ERROR_ACCESS_DENIED;
+  HANDLE raw_parent = nullptr, raw_child = nullptr;
+  if (!OpenProcessToken(parent.process(), TOKEN_QUERY, &raw_parent)) return GetLastError();
+  Handle parent_token(raw_parent);
+  if (!OpenProcessToken(captured_child, TOKEN_QUERY, &raw_child)) return GetLastError();
+  Handle child_token(raw_child); Identity first, second;
+  if (!first.Read(raw_parent) || !second.Read(raw_child) || first.contained != second.contained ||
+      second.elevated || second.ui_access || first.session != second.session || !EqualSid(first.User(), second.User()) ||
+      !EqualSid(first.Integrity(), second.Integrity()) ||
+      first.stats.AuthenticationId.LowPart != second.stats.AuthenticationId.LowPart ||
+      first.stats.AuthenticationId.HighPart != second.stats.AuthenticationId.HighPart) return ERROR_ACCESS_DENIED;
+  alignas(TOKEN_APPCONTAINER_INFORMATION) BYTE first_app[sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE]{},
+      second_app[sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE]{};
+  if (!Query(raw_parent, TokenAppContainerSid, first_app, sizeof(first_app)) ||
+      !Query(raw_child, TokenAppContainerSid, second_app, sizeof(second_app))) return GetLastError();
+  PSID first_sid = reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(first_app)->TokenAppContainer,
+       second_sid = reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(second_app)->TokenAppContainer;
+  if (first.contained ? (!first_sid || !second_sid || !EqualSid(first_sid, second_sid)) :
+      (first_sid || second_sid || !IsWellKnownSid(second.Integrity(), WinMediumLabelSid) || !HasOnlyTraversePrivilege(raw_child))) return ERROR_ACCESS_DENIED;
+  const auto capabilities = [](HANDLE token, std::vector<BYTE>* data) {
+    DWORD size = 0; GetTokenInformation(token, TokenCapabilities, nullptr, 0, &size);
+    if (!size || size > 65536) return false;
+    data->resize(size); return GetTokenInformation(token, TokenCapabilities, data->data(), size, &size) != FALSE;
+  };
+  std::vector<BYTE> first_caps, second_caps;
+  if (first.contained && (!capabilities(raw_parent, &first_caps) || !capabilities(raw_child, &second_caps))) return ERROR_ACCESS_DENIED;
+  if (!first.contained) {
+    first_caps.resize(sizeof(TOKEN_GROUPS)); second_caps.resize(sizeof(TOKEN_GROUPS));
+  }
+  const auto* a = reinterpret_cast<TOKEN_GROUPS*>(first_caps.data());
+  const auto* b = reinterpret_cast<TOKEN_GROUPS*>(second_caps.data());
+  if (a->GroupCount != b->GroupCount || a->GroupCount > kMaximumCapabilities) return ERROR_ACCESS_DENIED;
+  for (DWORD i = 0; i < a->GroupCount; ++i) {
+    bool found = false;
+    for (DWORD j = 0; j < b->GroupCount; ++j) if (a->Groups[i].Attributes == b->Groups[j].Attributes &&
+        EqualSid(a->Groups[i].Sid, b->Groups[j].Sid)) found = true;
+    if (!found) return ERROR_ACCESS_DENIED;
+  }
+  LocalMemory descriptor;
+  DWORD status = MakeDescriptor(kObjectPolicy, &descriptor);
+  if (status != ERROR_SUCCESS) return status;
+  PSID owner = nullptr; BOOL defaulted = FALSE;
+  if (!GetSecurityDescriptorOwner(descriptor.get(), &owner, &defaulted)) return GetLastError();
+  PACL acl = GetAcl(descriptor.get());
+  status = SetSecurityInfo(captured_child, SE_KERNEL_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+      owner, nullptr, acl, nullptr);
+  if (status == ERROR_SUCCESS) status = VerifyObject(captured_child, acl);
+  if (status != ERROR_SUCCESS) return status;
+  auto launch = std::unique_ptr<AuthorityLaunch>(new (std::nothrow) AuthorityLaunch);
+  if (!launch) return ERROR_NOT_ENOUGH_MEMORY;
+  if (!DuplicateHandle(GetCurrentProcess(), captured_child, GetCurrentProcess(), &launch->guest_.hProcess,
+      PROCESS_ALL_ACCESS, FALSE, 0)) return GetLastError();
+  launch->guest_.dwProcessId = GetProcessId(captured_child);
+  launch->termination_error_ = termination_error; launch->resumed_ = true;
+  *result = std::move(launch); return ERROR_SUCCESS;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 
 DWORD AuthorityLaunch::Resume() {
   if (stop_attempted_) return ERROR_PROCESS_ABORTED;

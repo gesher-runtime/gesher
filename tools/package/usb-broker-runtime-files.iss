@@ -44,6 +44,8 @@
 // Device processes, guest subprocesses and packaged runtime helpers.
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "dalvikvm.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "binderd.exe", "")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-media-host.exe", "")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-filesystem-host.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "servicemanager.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-exec.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "dex2oat.exe", "")

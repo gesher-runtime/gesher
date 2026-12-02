@@ -7,8 +7,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 namespace gesher::usb_storage {
+uint32_t ProtectedResolveDesktopProxy(const std::u16string& url, std::u16string* result);
 
 // Set only by the native executable entry point, before Android/guest code.
 // The locator is a route, not a capability: the service authenticates the exact
@@ -19,6 +21,9 @@ bool ConfigureProtectedRuntimeStartup(std::string_view locator,
 bool ProtectedRuntimeEnabled();
 bool ProtectedRuntimeCredentials(uint32_t* uid, uint32_t* gid);
 bool ProtectedRuntimeIsSystemServer();
+uint32_t ProtectedOpenControlPanel();
+uint32_t ProtectedRefreshDesktopResources();
+bool ProtectedDesktopProcessAlive(uint32_t pid, uint64_t birth);
 // An owned duplicate of the executable's unnamed property-writer mutex.
 // Available only after authenticated system_server initialization.
 uint32_t ProtectedPropertyMutex(uint64_t* handle);
@@ -48,6 +53,8 @@ struct ProtectedStartupResources {
 // One-shot native bootstrap, before running any guest code. Caller installs
 // stdio in the actual runtime FD table and attaches the optional block broker.
 uint32_t ProtectedInitializeResources(ProtectedStartupResources* resources);
+uint32_t ProtectedEnrollFork(void* actual_child_process);
+uint32_t ProtectedRuntimeAfterFork(ProtectedStartupResources* resources);
 
 // Explicit optional-companion launch. Uses the fixed installed authority image
 // and Windows UAC; cancellation is returned as a Win32 error. Never starts the
@@ -64,6 +71,8 @@ struct ProtectedSpawnSpec {
   std::u16string signer_sha256;
   // Canonical UUID from the trusted installer's persistent owner record.
   std::u16string installation_owner;
+  // Every base/split archive in the verified code generation; pinned by service.
+  std::vector<std::pair<std::u16string, std::u16string>> archives;
   uint32_t uid = 0;
   uint32_t target_sdk = 0;
   uint64_t start_sequence = 0;
@@ -79,6 +88,11 @@ struct ProtectedChild {
 };
 
 uint32_t ProtectedSpawn(const ProtectedSpawnSpec& spec, ProtectedChild* child);
+uint32_t ProtectedPrepareIsolation(const std::u16string& package, const std::u16string& owner, bool desktop);
+uint32_t ProtectedCommitIsolation(const std::u16string& package, const std::u16string& owner, bool desktop);
+uint32_t ProtectedRetireInstallation(const std::u16string& package, const std::u16string& owner);
+uint32_t ProtectedChangeInstallation(const std::u16string& package, const std::u16string& owner, bool revoke);
+uint32_t ProtectedStopInstallation(const std::u16string& package, const std::u16string& owner, uint64_t stop_through);
 uint32_t ProtectedChildStatus(uint32_t pid, uint64_t start_time, uint32_t* exit_code,
                               bool* running);
 uint32_t ProtectedKill(uint32_t pid, uint64_t start_time);
@@ -92,6 +106,20 @@ uint32_t ProtectedGrantBlock(uint32_t pid, uint64_t start_time,
                              const std::u16string& device_interface,
                              bool allow_write, uint32_t lifetime_milliseconds);
 uint32_t ProtectedRevokeBlock(uint32_t pid, uint64_t start_time);
+
+struct ProtectedCompilerSpec {
+  ProtectedSpawnSpec identity;  // compile scope UUID, not an app permission grant
+  std::u16string tool;
+  std::vector<std::u16string> arguments;
+  uint32_t memory_mib = 0;
+  uint32_t cpu_rate = 0;
+};
+struct ProtectedCompilerChild {
+  uint32_t pid = 0;
+  uint64_t start_time = 0;
+  uint64_t wait_handle = 0;
+};
+uint32_t ProtectedSpawnCompiler(const ProtectedCompilerSpec& spec, ProtectedCompilerChild* child);
 
 struct ProtectedCommandSpec {
   std::vector<std::u16string> arguments;

@@ -22,7 +22,7 @@
 namespace gesher {
 struct NetlinkState;
 }  // namespace gesher
-namespace gesher::loopback_relay { class Client; }
+namespace gesher::loopback_relay { class Client; class DatagramClient; }
 
 namespace gesher::ws {
 
@@ -81,6 +81,8 @@ struct SocketDescription {
   // Only the PC-local TCP relay uses this backend; the ordinary native socket
   // retains its original AppContainer identity for all other operations.
   std::shared_ptr<gesher::loopback_relay::Client> relay;  // error_mutex
+  std::shared_ptr<gesher::loopback_relay::DatagramClient> datagram_relay;  // error_mutex
+  std::atomic<bool> broker_stream{false};
   // Confirmed retained-socket mutations survive AF_UNSPEC and native reconnect.
   std::vector<std::pair<Option, int>> relay_option_values;  // native_call_mutex
   bool relay_error_recorded = false;  // error_mutex; SO_ERROR is consumed once
@@ -161,6 +163,7 @@ struct SocketDescription {
 struct RightsToken {
   uint64_t value[2] = {};
   uint32_t count = 0;
+  uintptr_t carrier = 0;  // actual receiver-owned socket, never token authority alone
 };
 
 // A process's credentials as SCM_CREDENTIALS and SO_PEERCRED carry them.
@@ -188,6 +191,19 @@ int StartLoopbackRelay(Socket socket, const Address& target,
 bool IsLoopbackRelayTarget(const Address& target);
 int AwaitLoopbackRelay(const std::shared_ptr<SocketDescription>& description, bool nonblocking);
 bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description);
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description);
+int StartDatagramRelay(Socket socket, Family family, const std::shared_ptr<SocketDescription>& description,
+                       bool stream = false, bool attaching = false);
+int AttachDatagramRelay(Socket socket, const std::shared_ptr<SocketDescription>& description);
+int AttachLocalRelay(Socket socket, const std::shared_ptr<SocketDescription>& description, bool attaching);
+int DatagramConnect(const Address& address, const std::shared_ptr<SocketDescription>& description);
+int DatagramBind(const Address& address, const std::shared_ptr<SocketDescription>& description);
+int DatagramInterface(bool set, uint32_t* index, const std::shared_ptr<SocketDescription>& description);
+int RetainedListen(int backlog, const std::shared_ptr<SocketDescription>& description);
+Socket RetainedAccept(Socket socket, Address* peer, const std::shared_ptr<SocketDescription>& description);
+int RetainedLinger(bool set, bool* on, int* seconds, const std::shared_ptr<SocketDescription>& description);
+int RetainedNonblocking(bool set, bool* on, const std::shared_ptr<SocketDescription>& description);
+int RetainedPassCredentials(bool set, bool* on, const std::shared_ptr<SocketDescription>& description);
 int LoopbackRelayOption(const std::shared_ptr<SocketDescription>& description,
                         Option option, bool set, int* value);
 int PollLoopbackRelay(const std::shared_ptr<SocketDescription>& description, int events);
@@ -297,7 +313,7 @@ int SetLinger(Socket s, bool on, int seconds);
 // Joins or leaves a multicast group (any-source when `source` is null).
 // IPv4 addresses are 4 bytes, IPv6 16, in network order.
 int Membership(Socket s, bool join, Family family, const uint8_t* group, uint32_t ifindex,
-               const uint8_t* source);
+               const uint8_t* source, const std::shared_ptr<SocketDescription>& description);
 
 // Returns how many entries have revents set, 0 on timeout (timeout_ms < 0
 // waits forever). A `wake` socket (NewWakeSocket) is waited on too; it does
@@ -339,6 +355,7 @@ struct AddrInfo {
   std::string canonname;
 };
 
+bool BrokeredNameResolutionAvailable();
 GaiError Resolve(const char* node, const char* service, const AddrInfo* hints,
                  std::vector<AddrInfo>* results, uint32_t ifindex = UINT32_MAX);
 

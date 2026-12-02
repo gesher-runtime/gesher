@@ -10,6 +10,7 @@
 target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_natives.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_win32.cc
+  ${CMAKE_SOURCE_DIR}/compat/devsvc/document_picker.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_natives.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_winusb.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/usb_storage_observation.cc

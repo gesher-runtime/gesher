@@ -1,43 +1,86 @@
 # App isolation (AppContainer)
 
-**Ordinary Android app launches in Gesher are not isolated from Windows.** An
-app launched this way runs with the Windows user's full token. Android's permissions govern what an
-app does through Android's APIs; they do not stop its code, native code above
-all, from reading and changing the user's files, using the network or starting
-programs. Treat an `.apk` like a downloaded `.exe`: install only apps you trust.
-The optional [protected USB runtime](../tools/package/usb-broker-setup.md)
-uses a separate Windows service identity and AppContainers for its explicit
-`protected-launch` flow. It has a separate data tree and its own compatibility
-and validation requirements.
+The installed launcher uses the machine protected runtime for ordinary device
+commands. Each application runs in its own Windows AppContainer, under a separate
+service identity; its private data is under `%ProgramData%/Gesher Protected Android`
+with service/package ACLs. The interactive Windows user has no direct access to
+isolated packages' private data. Android permission checks and authenticated
+Binder admission remain in force. See [the keystore threat model](keystore.md).
 
-This document is the implementation map for isolating every package in a
-Windows AppContainer of its own ([ADR 0090](decisions/0090-appcontainer-app-isolation.md),
-issue #314), and the record of what each milestone established.
+Setup installs the protected machine runtime through Windows elevation. It
+requires an all-users WebView2 Runtime. First import of an existing desktop
+profile requires elevation too: the service preserves a private recovery copy,
+rewraps known DPAPI records and retires readable originals before app admission.
+An outstanding reader, redirected path or ambiguous recovery blocks startup.
+The launcher reports a failure if the protected service cannot start.
 
-## Qualifying the same-user AppContainer route
+Standalone APK and DEX execution use the contained supervisor and desktop-user
+data, rather than the private installed device. They do not provide the separate
+identity protection against same-user Windows malware. Portable distribution
+includes the protected-runtime installer; ordinary device commands require that
+machine component even when the desktop files are portable.
 
-The candidate route starts Android app processes in per-package AppContainers.
-Gesher's system server and Windows brokers use the Windows user account to
-provide authorized Android services and desktop operations. Use a disposable
-profile and an installed build that includes the candidate hosts.
+This is the implementation map for [ADR 0090](decisions/0090-appcontainer-app-isolation.md)
+and issues #314 and #783. The historical milestone results below are evidence for
+the specific builds named there. They do not qualify the new installed default.
+Exact-head CI and installed Windows/ART end-to-end qualification remain required.
+
+## Installed device commands
 
 ```powershell
-$env:GESHER_SANDBOX = 'appcontainer-trusted'
 gesher-app start
 gesher-app my-app.apk
+gesher-app list
+gesher-app clear-data com.example.app
+gesher-app backup com.example.app C:\Backups\example.zip
 ```
 
-The same protection applies to `gesher-app my-app.apk --single-process`,
-`gesher-app my-app.apk --system-server`, and `gesher my-program.dex my.Main`.
-For the standalone APK path, `--single-process --data-dir DIR` makes the
-selected data directory available through the protected storage broker.
+Clear-data, backup, uninstall and changes to security settings require Windows
+elevation. They run under a stopped-installation fence. Clearing data rotates the
+private directories and refreshes native storage identities before relaunch;
+backup exports only the selected package to the explicitly selected destination.
+Interrupted maintenance is recovered before application admission.
 
-If a legacy device is still running, the launch command reports that it cannot
-attach. Finish work in its apps and let the device stop, or run
-`gesher-app shutdown` when you are ready to close its apps. Re-run the
-protected command after it stops. Gesher uses the same installed package
-registry and data directories. An already protected device continues using
-its protected policy for its lifetime.
+### Desktop resources
+
+Camera, audio, document selection and external URL handlers run under the actual
+Windows desktop user through closed WTS helpers. Document operations retain the
+original selected files and directories, including writable and persistent
+DocumentsProvider URIs. The authority redeems actual disk handles; helpers never
+receive private application-process or token handles. Desktop locale, region,
+certificate and proxy settings are published from that user's identity.
+
+PC storage remains an explicit setting. Its mapped paths pass through the
+package's storage policy and a WTS rooted filesystem broker; system, credential
+and Gesher-private paths remain blocked. Reparse points and hard-linked PC
+entries are refused where their destination cannot be safely bounded. These
+unsupported cases report failure instead of selecting or modifying another file.
+
+### Network access
+
+Android `INTERNET` is required for Internet access. LAN and access to services
+running on the PC require separate installation-bound grants:
+
+```powershell
+gesher-app network-access com.example.app status
+gesher-app network-access com.example.app lan-allow
+gesher-app network-access com.example.app lan-deny
+gesher-app network-access com.example.app localhost-allow
+gesher-app network-access com.example.app localhost-deny
+```
+
+Changing a grant closes running instances and retires their existing network
+authority. Reinstalling requires new approval; signer-authorized upgrades retain
+the network grants of the installation. POSIX networking uses
+authenticated retained TCP/UDP sockets and bounded DNS workers. Native Windows
+networking, including WebView2, is constrained by service-installed per-package
+Windows Filtering Platform rules before native network capabilities are granted.
+On-link routes and PC addresses are refreshed from Windows notifications; a
+failed refresh terminates the installation job. These filters supplement the
+Windows firewall and the user's content filter. Desktop proxy settings and
+Windows certificate stores are published from the actual desktop identity into
+the private runtime; trust-store staging is confined to a writable state child
+of the otherwise immutable system view.
 
 ### App isolation settings
 
@@ -142,10 +185,10 @@ it does not establish a complete Android app launch in M1.
 |---|---|---|
 | M0 | ADR: threat model, trust split | done: ADR 0090 |
 | M1 | Proof of concept: launch path, grants, binderd admission, a real launch; collect what is denied | done, results below |
-| M2 | Runtime fixes for containers: descriptors, named objects, properties, record locks; caller UID from the container SID | next |
-| M3 | Permission → capability mapping, devices through the broker, network switches, loopback exemption policy | |
-| M4 | dex2oat, profman and `gesher-exec` in containers; LPAC where no device is needed | |
-| M5 | On by default, per-app opt-out, docs/microg.md's warning updated | |
+| M2 | Runtime fixes for containers: descriptors, named objects, properties, record locks; caller UID from the container SID | implemented; installed qualification pending |
+| M3 | Permission → capability mapping, devices through the broker, network switches, loopback exemption policy | implemented; installed qualification pending |
+| M4 | dex2oat, profman and `gesher-exec` in containers; LPAC where no device is needed | compiler admission implemented; installed qualification pending |
+| M5 | On by default, per-app opt-out, docs/microg.md's warning updated | installed launcher implemented; qualification pending |
 
 ## M1 results (2026-11-23)
 
@@ -228,3 +271,28 @@ IME and drag and drop under UIPI, Conscrypt and the user's root store
 - Clipboard, TSF and drag and drop under UIPI (Low integrity).
 - Reading `CurrentUser\Root` from a container, for content filters.
 - The cost of propagating ACEs over large data directories.
+
+## Importing saved document grants
+
+Older `com.gesher.documents` URIs beginning with `/` were relative to the
+desktop runtime's original Windows drive. A first private import containing
+such persisted document/tree grants stops instead of guessing that drive from
+the current installation. Run `gesher-app start --legacy-documents-drive D`,
+using the actual original drive letter. This requires Windows elevation and
+applies only before the first import; it cannot remap an existing private realm.
+Empty grant files, unrelated providers and explicit `/mnt/<drive>` document IDs
+do not require this option. The authority stores the selected drive in immutable
+per-profile state and supplies `GESHER_DOCUMENTS_DRIVE` to the runtime. New
+selections use explicit drive IDs. Moving the launcher later does not rewrite
+saved URI strings or change their drive.
+
+## Native loopback ownership
+
+The explicit per-app PC localhost grant is bidirectional: while enabled, PC
+processes may communicate with that app's owned loopback endpoints. With the
+grant off, kernel rules admit only the same private package and its trusted
+broker. Endpoint deny rules survive an authority crash; endpoint permits do not.
+Rules match the actual Windows account as well as the package SID, using
+[`ALE_USER_ID` and the documented endpoint conditions](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-).
+Exact numeric filter weights enforce the intended order within Gesher's
+sublayer according to [WFP filter arbitration](https://learn.microsoft.com/en-us/windows/win32/fwp/filter-arbitration).

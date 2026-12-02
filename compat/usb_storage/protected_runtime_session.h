@@ -8,6 +8,14 @@
 
 namespace gesher::usb_storage {
 struct ProtectedSessionOptions {
+  // Ordinary desktop realm: no selected APK or disk, persistent registry and
+  // multiple app installations. It uses the same private Windows identity.
+  bool persistent_device = false;
+  HANDLE service_stop = nullptr;
+  std::wstring desktop_profile;
+  bool elevated_migration_consent = false;
+  wchar_t desktop_launcher_drive = 0;
+  wchar_t legacy_documents_drive = 0;
   DWORD desktop_session = 0;
   std::wstring source_apk;
   std::wstring apk_sha256;

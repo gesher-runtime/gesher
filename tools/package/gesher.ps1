@@ -13,6 +13,7 @@ param(
   [Parameter(ValueFromRemainingArguments)] [string[]] $ProgramArgs = @()
 )
 $ErrorActionPreference = 'Stop'
+$env:GESHER_SANDBOX = 'appcontainer-trusted'
 $here = $PSScriptRoot
 if ($Dex -eq '') { $Dex = Join-Path $here 'hello.dex' }  # PowerShell 5: no $PSScriptRoot in param defaults
 

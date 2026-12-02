@@ -148,7 +148,7 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         if (documentId == null || !documentId.startsWith("/")) {
             throw new FileNotFoundException("Document ID is not an absolute guest path");
         }
-        File file = new File(documentId);
+        File file = DesktopFiles.file(documentId);
         try {
             // A grant must not start naming another object after a symlink or
             // reparse-point substitution. Canonicalize before issuing a grant.
@@ -163,9 +163,9 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
     static File selectedFile(String nativePath) throws FileNotFoundException {
         if (nativePath == null || nativePath.isEmpty()) throw new FileNotFoundException("No selection");
         try {
-            String path = Zygote.fromWindowsPath(nativePath);
+            String path = DesktopFiles.fromSelection(nativePath);
             if (!new File(path).isAbsolute()) throw new FileNotFoundException("Relative selection");
-            return file(new File(path).getCanonicalPath());
+            return file(DesktopFiles.file(path).getCanonicalPath());
         } catch (IOException | IllegalArgumentException error) { throw missing("Invalid selection", error); }
     }
 
@@ -252,6 +252,8 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
     private final class DirectoryQueries {
         final Set<ChildrenCursor> cursors = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
         WatchKey key;
+        String remoteStamp;
+        java.util.concurrent.ScheduledFuture<?> remoteWatch;
     }
 
     private static final class CursorCleaner {
@@ -264,6 +266,7 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
             DirectoryQueries queries = mChildQueries.get(parentId);
             if (queries == null || !queries.cursors.isEmpty()) return;
             mChildQueries.remove(parentId);
+            if (queries.remoteWatch != null) queries.remoteWatch.cancel(false);
             if (queries.key != null) {
                 Set<DirectoryQueries> directories = mChildWatchKeys.get(queries.key);
                 if (directories != null) {
@@ -294,7 +297,9 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
             synchronized (mChildQueries) {
                 DirectoryQueries queries = mChildQueries.computeIfAbsent(parentId, path -> new DirectoryQueries());
                 queries.cursors.add(this);
-                if (queries.key == null) watchDirectoryLocked(parent.toPath(), queries);
+                if (DesktopFiles.enabled()) {
+                    if (queries.remoteWatch == null) watchDesktopDirectory(parent, queries);
+                } else if (queries.key == null) watchDirectoryLocked(parent.toPath(), queries);
             }
             // The action must not capture this cursor (an inner-class call would, through
             // its outer reference), or the cursor could never become unreachable.
@@ -317,6 +322,33 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         }
 
         String parentId() { return parentId; }
+    }
+
+    private final java.util.concurrent.ScheduledExecutorService mDesktopWatcher =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread worker = new Thread(task, "desktop-document-changes"); worker.setDaemon(true); return worker;
+            });
+    private static String desktopStamp(File directory) {
+        File[] children = directory.listFiles();
+        if (children == null) return "unavailable";
+        java.util.Arrays.sort(children, java.util.Comparator.comparing(File::getPath));
+        StringBuilder result = new StringBuilder();
+        for (File child : children) result.append(child.getPath()).append('\0').append(child.lastModified())
+                .append(':').append(child.length()).append('\n');
+        return result.toString();
+    }
+    private void watchDesktopDirectory(File parent, DirectoryQueries queries) {
+        queries.remoteStamp = desktopStamp(parent);
+        queries.remoteWatch = mDesktopWatcher.scheduleWithFixedDelay(() -> {
+            String next;
+            try { next = desktopStamp(parent); } catch (RuntimeException unavailable) { next = "unavailable"; }
+            boolean changed;
+            synchronized (mChildQueries) {
+                if (mChildQueries.get(parent.getPath()) != queries || queries.cursors.isEmpty()) return;
+                changed = !java.util.Objects.equals(next, queries.remoteStamp); queries.remoteStamp = next;
+            }
+            if (changed) notifyChildrenChanged(parent.getPath(), false);
+        }, 1, 1, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     private void watchDirectoryLocked(Path directory, DirectoryQueries queries) {
@@ -478,6 +510,10 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         if (!file.isFile()) throw new FileNotFoundException("Only regular documents can be opened");
         int parsed = ParcelFileDescriptor.parseMode(mode);
         // A document disappearing after lookup must not be silently recreated.
+        if (DesktopFiles.enabled()) {
+            try { return ParcelFileDescriptor.adoptFd(DesktopFiles.open(file, parsed & ~ParcelFileDescriptor.MODE_CREATE)); }
+            catch (IOException failure) { throw missing("Cannot open desktop document", failure); }
+        }
         return ParcelFileDescriptor.open(file, parsed & ~ParcelFileDescriptor.MODE_CREATE);
     }
 
@@ -497,10 +533,9 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         // Android chooses MIME extensions and collision names. Atomic creation
         // closes the final name-allocation race and never truncates an existing file.
         for (int attempt = 0; attempt < 32; attempt++) {
-            File target = FileUtils.buildUniqueFile(parent, mimeType, FileUtils.buildValidFatFilename(name));
+            File target = DesktopFiles.collision(FileUtils.buildUniqueFile(parent, mimeType, FileUtils.buildValidFatFilename(name)), attempt);
             try {
-                if (Document.MIME_TYPE_DIR.equals(mimeType)) Files.createDirectory(target.toPath());
-                else Files.createFile(target.toPath());
+                DesktopFiles.create(target, Document.MIME_TYPE_DIR.equals(mimeType));
                 String createdId = file(target.getCanonicalPath()).getPath();
                 notifyChildrenChanged(parent.getPath(), true);
                 return createdId;
@@ -515,10 +550,10 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
         displayName(name);
         File source = file(documentId), parent = source.getParentFile();
         if (isFilesystemRoot(source)) throw new FileNotFoundException("Cannot rename a volume root");
-        File target = new File(parent, FileUtils.buildValidFatFilename(name));
+        File target = DesktopFiles.file(new File(parent, FileUtils.buildValidFatFilename(name)).getPath());
         if (source.equals(target)) return null;
         try {
-            Files.move(source.toPath(), target.toPath()); // No REPLACE_EXISTING.
+            DesktopFiles.move(source, target); // No REPLACE_EXISTING.
             File renamed = file(target.getCanonicalPath());
             notifyChildrenChanged(parent.getPath(), true);
             if (renamed.isDirectory()) notifyChildrenChanged(source.getPath(), false);
@@ -547,7 +582,7 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
                 revokeDocumentPermission(child.getPath());
             }
         }
-        Files.delete(file.toPath());
+        DesktopFiles.delete(file);
         if (file.getParent() != null) changedDirectories.add(file.getParent());
     }
 

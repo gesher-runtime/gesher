@@ -6,6 +6,8 @@
 #include "audio_device_state.h"
 
 #include <mutex>
+#include <functional>
+#include <vector>
 
 #include "binder_bootstrap.h"
 #include "windows_process_identity.h"
@@ -13,6 +15,7 @@
 namespace gesher::record_locks { struct LinuxFlock; }
 namespace gesher::rooted_storage_wire { struct Filesystem; struct Request; struct Reply; }
 namespace gesher::loopback_relay { struct Request; }
+namespace gesher::name_resolution { struct Request; struct Reply; }
 
 namespace gesher::binder_endpoint {
 
@@ -135,6 +138,9 @@ class Binding {
 };
 
 Binding& Current();
+bool UsesProtectedNetwork();
+bool UsesProtectedIpc();
+bool CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind);
 
 bool EnrollChild(HANDLE process);
 audio_state::Activity* OpenAudioPlaybackActivity();
@@ -143,6 +149,8 @@ int NewProtectedAudioSession();
 audio_state::DeviceState* OpenAudioDeviceControls(bool writable);
 HANDLE OpenAudioRender(const std::u16string& label);
 HANDLE OpenAudioCapture(bool info_only);
+// Exact private SystemServer publishes its live permission owner pipe.
+bool AttachCapturePolicy(HANDLE source_pipe);
 HANDLE OpenCamera(bool info_only);
 HANDLE OpenDropWorker();
 // The host retains the exact PC-local endpoint. The returned byte/half-close
@@ -150,6 +158,10 @@ HANDLE OpenDropWorker();
 HANDLE OpenLoopbackRelay(const loopback_relay::Request& request);
 // True on unknown/denied state too. This only removes relay authority.
 bool LoopbackUsesNativeNamespace();
+// Typed actual Windows resolver; never exposes arbitrary DNS packets.
+bool ResolveName(const name_resolution::Request& request, name_resolution::Reply* result);
+DWORD DesktopFilesystem(uint32_t operation, const std::vector<std::wstring>& arguments, uint32_t flags,
+    HANDLE* file, std::vector<std::wstring>* strings, const std::function<bool()>& active = {});
 int QueryAndroidDataCapacity(rooted_storage_wire::Filesystem* capacity);
 int InstalledMedia(const rooted_storage_wire::Request& operation, const std::wstring& path,
                    const std::wstring& target, rooted_storage_wire::Reply* result);

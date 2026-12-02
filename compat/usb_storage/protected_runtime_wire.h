@@ -12,7 +12,7 @@
 
 namespace gesher::usb_storage::runtime_wire {
 inline constexpr uint32_t kMagic = 0x47525054;
-inline constexpr uint32_t kVersion = 4;
+inline constexpr uint32_t kVersion = 6;
 inline constexpr uint32_t kMaximumPayload = 64 * 1024;
 template <class Character>
 inline bool ValidInstallationOwner(std::basic_string_view<Character> owner) {
@@ -30,8 +30,19 @@ inline bool ValidInstallationOwner(std::basic_string_view<Character> owner) {
 }
 enum class Operation : uint32_t {
   kSpawn = 1, kStatus, kKill, kGrantBlock, kRevokeBlock, kInitialize, kSpawnCommand, kSignal,
-  kUsbObservation, kArchiveLegacyKeys
+  kUsbObservation, kArchiveLegacyKeys, kStopInstallation, kRevokeInstallation, kRestoreInstallation, kSpawnCompiler, kRetireInstallation,
+  kEnrollFork, kPrepareIsolation, kCommitIsolation, kResolveDesktopProxy, kOpenControlPanel, kDesktopProcessAlive, kRefreshDesktopResources
 };
+// A route only. The service creates its first instance and authenticates the
+// exact child object proven by the admitted parent; guessing the name grants
+// neither a role nor a process registration.
+inline std::wstring ForkLocator(uint32_t pid, uint64_t birth) {
+  constexpr wchar_t digits[] = L"0123456789abcdef";
+  std::wstring locator = LR"(\\.\pipe\gesher-private-binder-data-f04b0000)";
+  for (int shift = 28; shift >= 0; shift -= 4) locator.push_back(digits[(pid >> shift) & 15]);
+  for (int shift = 60; shift >= 0; shift -= 4) locator.push_back(digits[(birth >> shift) & 15]);
+  return locator;
+}
 struct Request {
   uint32_t magic = kMagic;
   uint32_t version = kVersion;
@@ -113,12 +124,44 @@ class Reader {
   size_t offset_ = 0;
 };
 
+struct CodeArchive {
+  std::u16string file, digest;
+};
 struct SpawnIdentity {
   std::u16string package, process, apk, digest, signer, installation;
+  std::vector<CodeArchive> archives;
 };
+inline bool ReadArchiveSet(Reader& reader, std::vector<CodeArchive>* archives) {
+  std::u16string count;
+  if (!archives || !archives->empty() || !reader.Read(&count) || count.empty() || count.size() > 3 ||
+      (count.size() > 1 && count.front() == u'0')) return false;
+  size_t size = 0;
+  for (char16_t c : count) {
+    if (c < u'0' || c > u'9') return false;
+    size = size * 10 + c - u'0';
+  }
+  if (!size || size > 128) return false;
+  for (size_t i = 0; i < size; ++i) {
+    CodeArchive archive;
+    if (!reader.Read(&archive.file) || !reader.Read(&archive.digest) || archive.file.empty() ||
+        archive.digest.size() != 64) return false;
+    archives->push_back(std::move(archive));
+  }
+  return true;
+}
+inline bool AppendArchiveSet(std::vector<std::byte>* payload, const std::vector<CodeArchive>& archives) {
+  if (archives.empty() || archives.size() > 128) return false;
+  const auto count = std::to_wstring(archives.size());
+  if (!Append(payload, std::u16string(count.begin(), count.end()))) return false;
+  for (const auto& archive : archives)
+    if (archive.file.empty() || archive.digest.size() != 64 || !Append(payload, archive.file) ||
+        !Append(payload, archive.digest)) return false;
+  return true;
+}
 inline bool ReadSpawnIdentity(Reader& reader, SpawnIdentity* identity) {
   return identity && reader.Read(&identity->package) && reader.Read(&identity->process) &&
       reader.Read(&identity->apk) && reader.Read(&identity->digest) && reader.Read(&identity->signer) &&
-      reader.Read(&identity->installation) && ValidInstallationOwner(std::u16string_view(identity->installation));
+      reader.Read(&identity->installation) && ValidInstallationOwner(std::u16string_view(identity->installation)) &&
+      ReadArchiveSet(reader, &identity->archives);
 }
 }  // namespace gesher::usb_storage::runtime_wire

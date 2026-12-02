@@ -64,6 +64,9 @@ public final class PcStorageSettings {
     }
 
     public static PcStorageSettings load() {
+        String snapshot = System.getenv("GESHER_DESKTOP_RESOURCES");
+        if (snapshot != null && !snapshot.isEmpty())
+            return from(Device.read(new File(snapshot, "pc-storage.properties")));
         return load(new File(Device.dataDir()));
     }
 
@@ -71,7 +74,10 @@ public final class PcStorageSettings {
         if (dataDir == null) {
             return new PcStorageSettings(false, List.of());
         }
-        Properties props = Device.read(new File(dataDir, SETTINGS_RELATIVE_PATH));
+        return from(Device.read(new File(dataDir, SETTINGS_RELATIVE_PATH)));
+    }
+
+    private static PcStorageSettings from(Properties props) {
         if (props == null) {
             return new PcStorageSettings(false, List.of());
         }
@@ -111,7 +117,8 @@ public final class PcStorageSettings {
      * (see {@link #gesherPath}), or {@code null} when the variable is unset.
      */
     public static File userProfileDir() {
-        String profile = gesherPath(System.getenv("USERPROFILE"));
+        String desktop = System.getenv("GESHER_DESKTOP_USER_PROFILE");
+        String profile = gesherPath(desktop == null || desktop.isEmpty() ? System.getenv("USERPROFILE") : desktop);
         return profile == null ? null : new File(profile);
     }
 

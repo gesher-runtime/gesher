@@ -16,15 +16,17 @@ add_executable(binderd ${CMAKE_SOURCE_DIR}/compat/binder/binderd.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_bootstrap.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_peers.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_shared_memory.cc
+  ${CMAKE_SOURCE_DIR}/compat/binder/protected_file_transfer.cc
   ${CMAKE_SOURCE_DIR}/compat/framework/app_container.cc)
 target_compile_definitions(binderd PRIVATE GESHER_PROTECTED_BINDER)
 set_source_files_properties(
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_bootstrap.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_peers.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_shared_memory.cc
+  ${CMAKE_SOURCE_DIR}/compat/binder/protected_file_transfer.cc
   PROPERTIES COMPILE_OPTIONS "-fexceptions")
 target_compile_definitions(binderd PRIVATE GESHER_RECORD_LOCK_BROKER=1)
-target_compile_options(binderd PRIVATE -Wall -Wextra -Werror "SHELL:-idirafter ${_uapi}")
+target_compile_options(binderd PRIVATE -Wall -Wextra -Werror -fexceptions "SHELL:-idirafter ${_uapi}")
 # The descriptor broker's tokens (ADR 0088) come from BCryptGenRandom; the
 # sandboxed pipe's security descriptor (ADR 0090) from app_container.cc.
 # Resolve ordinary imports before mincore's umbrella API-set library. Only
@@ -39,10 +41,11 @@ add_executable(binder_protected_admission_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_bootstrap.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_peers.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_shared_memory.cc
+  ${CMAKE_SOURCE_DIR}/compat/binder/protected_file_transfer.cc
   ${CMAKE_SOURCE_DIR}/compat/framework/app_container.cc)
 target_compile_definitions(binder_protected_admission_test PRIVATE
   GESHER_PROTECTED_BINDER GESHER_BINDER_PEER_FIXTURE)
-target_compile_options(binder_protected_admission_test PRIVATE -Wall -Wextra -Werror
+target_compile_options(binder_protected_admission_test PRIVATE -Wall -Wextra -Werror -fexceptions
   "SHELL:-idirafter ${_uapi}")
 target_link_libraries(binder_protected_admission_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32)
 
@@ -53,6 +56,19 @@ add_executable(loopback_relay_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/compat/binder/loopback_relay.cc)
 set_target_properties(loopback_relay_test PROPERTIES LINK_LIBRARIES "ws2_32")
 target_compile_options(loopback_relay_test PRIVATE -Wall -Wextra -Werror)
+
+# UDP uses the production message lane, retaining one actual host socket and
+# packet boundaries, empty packets, source metadata and bounded packet credits.
+add_executable(loopback_datagram_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/loopback_datagram_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/binder/loopback_relay.cc)
+set_target_properties(loopback_datagram_test PROPERTIES LINK_LIBRARIES "ws2_32")
+target_compile_options(loopback_datagram_test PRIVATE -Wall -Wextra -Werror)
+
+add_executable(retained_socket_fork_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/retained_socket_fork_test.cc)
+target_compile_options(retained_socket_fork_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(retained_socket_fork_test PRIVATE gesher_posix ws2_32)
 
 add_executable(loopback_relay_frames_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/loopback_relay_frames_test.cc)

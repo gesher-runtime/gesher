@@ -41,6 +41,9 @@ class BinderListenerFactory final {
   // This grants connection access only; binderd still admits exact retained
   // process objects and their Android identity independently.
   DWORD AllowAppContainer(PSID package);
+  // Only an actual WTS desktop user's SID, verified by the service before an
+  // explicit desktop-identity launch. Pipe access never enrolls a process.
+  DWORD AllowDesktopUser(PSID user);
 
   // Stop vending listeners, and stop the exact process to retire all listeners
   // already offered. This is the lifetime of Binder, independent of a USB grant.
@@ -65,6 +68,7 @@ class BinderListenerFactory final {
   HANDLE guard_client_ = INVALID_HANDLE_VALUE;
   std::vector<BYTE> owner_sid_;
   std::vector<std::vector<BYTE>> package_sids_;
+  std::vector<std::vector<BYTE>> desktop_sids_;
   std::mutex mutex_;
   bool published_ = false;
   bool revoked_ = false;

@@ -18,6 +18,7 @@ struct Selection {
   uint64_t drop_alias = 0;
 
   bool IsInstalledMedia() const { return matched && area == rooted_storage_wire::kInstalledMedia; }
+  bool IsBrokeredShared() const { return matched && (area == rooted_storage_wire::kInstalledMedia || area == rooted_storage_wire::kInstalledPc); }
 
   // Failure to classify a path in a contained process also suppresses fallback.
   explicit operator bool() const { return matched || error != 0; }

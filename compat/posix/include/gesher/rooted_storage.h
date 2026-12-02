@@ -54,6 +54,11 @@ int Stat(const Roots& roots, Area area, std::wstring_view path, BY_HANDLE_FILE_I
 int MakeDirectory(const Roots& roots, Area area, std::wstring_view path);
 int Rename(const Roots& roots, Area source_area, std::wstring_view source,
            Area target_area, std::wstring_view target, bool replace);
+// Trusted desktop host only: both roots are independently opened/pinned by
+// the host. Windows enforces whether the actual objects share a filesystem.
+// Guest-selected standalone areas continue to use Rename's same-area rule.
+int RenameBetween(const Roots& roots, Area source_area, std::wstring_view source,
+                  Area target_area, std::wstring_view target, bool replace);
 int Remove(const Roots& roots, Area area, std::wstring_view path, bool directory);
 
 // Bounded batch from a directory file object returned by Open. When a batch is

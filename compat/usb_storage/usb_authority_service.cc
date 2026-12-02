@@ -24,6 +24,7 @@
 #include "binder_listener_factory.h"
 #include "protected_identity.h"
 #include "protected_runtime_session.h"
+#include "private_device_control.h"
 
 namespace {
 
@@ -279,7 +280,7 @@ DWORD ValidateRegistration(SC_HANDLE service, const std::wstring& image) {
   if (!config->lpBinaryPathName || !config->lpServiceStartName ||
       !EqualsPath(config->lpBinaryPathName, image) ||
       config->dwServiceType != SERVICE_WIN32_OWN_PROCESS ||
-      config->dwStartType != SERVICE_DEMAND_START ||
+      (config->dwStartType != SERVICE_DEMAND_START && config->dwStartType != SERVICE_AUTO_START) ||
       !EqualsPath(config->lpServiceStartName, L"LocalSystem")) return ERROR_INVALID_DATA;
   return ERROR_SUCCESS;
 }
@@ -291,7 +292,7 @@ DWORD Install(const std::wstring& image) {
   if (!manager.get()) return GetLastError();
   ScHandle created(CreateServiceW(manager.get(), kService, L"Gesher raw USB authority",
                                   WRITE_DAC | WRITE_OWNER | DELETE, SERVICE_WIN32_OWN_PROCESS,
-                                  SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+                                  SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
                                   image.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr));
   if (created.get()) {
     // Keep service configuration, start and stop with the elevated principals.
@@ -637,8 +638,8 @@ void WINAPI ServiceMain(DWORD argc, wchar_t** argv) {
     if (status == ERROR_OPERATION_ABORTED && WaitForSingleObject(stop.get(), 0) == WAIT_OBJECT_0) {
       status = ERROR_SUCCESS;
     }
-  } else if (WaitForSingleObject(stop.get(), INFINITE) != WAIT_OBJECT_0) {
-    status = GetLastError();
+  } else {
+    status = gesher::usb_storage::RunPrivateDeviceAuthority(directory, image, stop.get());
   }
   Report(service, SERVICE_STOPPED, status);
 }
@@ -686,6 +687,33 @@ int wmain(int argc, wchar_t** argv) {
     return static_cast<int>(status);
   }
   if (argc != 2) return 2;
+  if (verb == L"start-service") {
+    if (!Elevated()) return ERROR_ELEVATION_REQUIRED;
+    std::wstring image;
+    DWORD error = TrustedImage(&image);
+    if (error != ERROR_SUCCESS) return static_cast<int>(error);
+    ScHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (!manager.get()) return static_cast<int>(GetLastError());
+    ScHandle service(OpenServiceW(manager.get(), kService,
+        SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | READ_CONTROL));
+    if (!service.get()) return static_cast<int>(GetLastError());
+    error = ValidateRegistration(service.get(), image);
+    if (error != ERROR_SUCCESS) return static_cast<int>(error);
+    // No caller-controlled service arguments: ordinary private authority only.
+    if (!StartServiceW(service.get(), 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
+      return static_cast<int>(GetLastError());
+    const ULONGLONG deadline = GetTickCount64() + 30000;
+    while (GetTickCount64() < deadline) {
+      SERVICE_STATUS_PROCESS state{}; DWORD bytes = 0;
+      if (!QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO,
+          reinterpret_cast<BYTE*>(&state), sizeof(state), &bytes)) return static_cast<int>(GetLastError());
+      if (state.dwCurrentState == SERVICE_RUNNING) return 0;
+      if (state.dwCurrentState == SERVICE_STOPPED) return static_cast<int>(
+          state.dwWin32ExitCode ? state.dwWin32ExitCode : ERROR_SERVICE_NOT_ACTIVE);
+      Sleep(50);
+    }
+    return ERROR_SERVICE_REQUEST_TIMEOUT;
+  }
   if (verb != L"install-service" && verb != L"uninstall-service") return 2;
   if (!Elevated()) {
     std::fputs("The Gesher USB authority installer requires administrator elevation.\n", stderr);

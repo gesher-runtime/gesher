@@ -75,10 +75,10 @@ inline bool CanWrite(Namespace area, policy::StorageMode mode) {
 
 inline bool Valid(const wire::Request& request) {
   if (request.magic != wire::kMagic || request.version != wire::kVersion ||
-      request.source_area != wire::kInstalledMedia || request.path_units > 4096 ||
+      (request.source_area != wire::kInstalledMedia && request.source_area != wire::kInstalledPc) || request.path_units > 4096 ||
       request.target_units > 4096) return false;
   if (request.operation == wire::Op::kRename) {
-    return request.target_area == wire::kInstalledMedia && (request.flags & ~wire::kReplace) == 0;
+    return request.target_area == request.source_area && (request.flags & ~wire::kReplace) == 0;
   }
   if (request.target_units != 0 || request.target_area != wire::kCredential) return false;
   switch (request.operation) {
@@ -106,6 +106,15 @@ inline bool Load(const rooted::Roots& device, const Peer& guest, std::wstring_vi
   rooted::OpenRequest request;
   if (OpenUnder(device, std::wstring(L"system/storage-policy/") + std::wstring(package),
                 request, &snapshot)) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(snapshot.get(), &info)) return false;
+  if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+    // A private service realm publishes each package's atomically replaceable
+    // policy inside its own read-only directory grant.
+    snapshot.reset();
+    if (OpenUnder(device, std::wstring(L"system/storage-policy/") + std::wstring(package) + L"/policy",
+                  request, &snapshot)) return false;
+  }
   LARGE_INTEGER size{};
   if (!GetFileSizeEx(snapshot.get(), &size) || size.QuadPart <= 0 || size.QuadPart > 65536) return false;
   std::string content(static_cast<size_t>(size.QuadPart), '\0');

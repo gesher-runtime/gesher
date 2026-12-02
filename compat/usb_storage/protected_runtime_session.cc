@@ -4,7 +4,18 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "protected_runtime_session.h"
+#include <userenv.h>
 #include "protected_runtime_wire.h"
+#include "private_device_control.h"
+#include "private_device_wire.h"
+#include "private_data_migration.h"
+#include "compiler_worker.h"
+#include "compiler_admission.h"
+#include "desktop_resources.h"
+#include "desktop_proxy.h"
+#include "legacy_documents_drive.h"
+#include "native_network_policy.h"
+#include "private_system_view.h"
 #include "protected_legacy_archive.h"
 #include "protected_identity.h"
 #include "authority_launch.h"
@@ -43,6 +54,8 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <set>
+#include <shared_mutex>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -114,6 +127,20 @@ std::wstring SidText(PSID sid) {
   if (!ConvertSidToStringSidW(sid, &raw)) return {};
   const LocalMemory release(raw);
   return raw;
+}
+DWORD HashText(std::wstring_view text, std::wstring* digest) {
+  BCRYPT_ALG_HANDLE algorithm = nullptr; BCRYPT_HASH_HANDLE hash = nullptr;
+  if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return ERROR_GEN_FAILURE;
+  if (BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) < 0) { BCryptCloseAlgorithmProvider(algorithm, 0); return ERROR_GEN_FAILURE; }
+  std::array<BYTE, 32> bytes{};
+  bool ok = BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(text.data())),
+      static_cast<ULONG>(text.size() * sizeof(wchar_t)), 0) >= 0 &&
+      BCryptFinishHash(hash, bytes.data(), static_cast<ULONG>(bytes.size()), 0) >= 0;
+  BCryptDestroyHash(hash); BCryptCloseAlgorithmProvider(algorithm, 0);
+  if (!ok) return ERROR_GEN_FAILURE;
+  constexpr wchar_t hex[] = L"0123456789abcdef"; digest->clear();
+  for (BYTE byte : bytes) { digest->push_back(hex[byte >> 4]); digest->push_back(hex[byte & 15]); }
+  return ERROR_SUCCESS;
 }
 uint64_t CreationTime(HANDLE process) {
   FILETIME created{}, exited{}, kernel{}, user{};
@@ -273,8 +300,11 @@ DWORD PipeSecurity(HANDLE process, LocalMemory* descriptor) {
       !GetTokenInformation(raw, TokenAppContainerSid, lowbox, sizeof(lowbox), &bytes)) return GetLastError();
   const auto* logon = reinterpret_cast<const TOKEN_GROUPS*>(groups);
   const auto* app = reinterpret_cast<const TOKEN_APPCONTAINER_INFORMATION*>(lowbox);
-  if (logon->GroupCount != 1 || !app->TokenAppContainer) return ERROR_ACCESS_DENIED;
-  const std::wstring logon_sid = SidText(logon->Groups[0].Sid), app_sid = SidText(app->TokenAppContainer);
+  if (logon->GroupCount != 1) return ERROR_ACCESS_DENIED;
+  alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+  if (!app->TokenAppContainer && !GetTokenInformation(raw, TokenUser, user, sizeof(user), &bytes)) return GetLastError();
+  const std::wstring logon_sid = SidText(logon->Groups[0].Sid), app_sid = SidText(app->TokenAppContainer ?
+      app->TokenAppContainer : reinterpret_cast<TOKEN_USER*>(user)->User.Sid);
   if (logon_sid.empty() || app_sid.empty()) return ERROR_INVALID_SID;
   const std::wstring policy = L"O:SYG:SYD:P(A;;FA;;;SY)(A;;0x12018b;;;" + logon_sid +
       L")(A;;0x12018b;;;" + app_sid + L")S:(ML;;NW;;;LW)";
@@ -354,6 +384,7 @@ struct Profile {
 };
 
 struct Entry {
+  std::unique_ptr<NativeNetworkPolicy> native_network;
   std::unique_ptr<AuthorityLaunch> launch;
   std::unique_ptr<AuthorityPeer> peer;
   std::shared_ptr<Profile> profile;
@@ -364,6 +395,9 @@ struct Entry {
   uint64_t start_time = 0;
   uint32_t uid = 0;
   bool system_server = false;
+  bool operator_process = false;
+  bool fork_child = false;
+  bool unisolated = false;
   bool initialized = false;
   bool internet = false;
   bool exit_observed = false;
@@ -371,12 +405,35 @@ struct Entry {
   std::atomic<bool> finished{false};
   std::wstring package, digest, signer, apk, installation;
   Handle apk_pin;
+  Handle proxy_reply;
+  std::vector<Handle> archive_pins;
   std::array<Handle, 3> standard;
   std::shared_ptr<void> log_mutex;
-  std::unique_ptr<BlockSession> block;
+  std::shared_ptr<BlockSession> block;
   std::unique_ptr<ProtectedSignalChannel> signals;
   std::vector<std::wstring> app_environment;
   std::wstring working_directory;
+};
+
+struct CompilerResources {
+  std::shared_ptr<Profile> profile;
+  std::vector<std::pair<std::wstring, bool>> grants;
+  std::atomic<DWORD>* error = nullptr;
+  ~CompilerResources() {
+    if (!profile) return;
+    DWORD status = ERROR_SUCCESS;
+    for (const auto& [path, tree] : grants) {
+      const DWORD result = tree ? container::RevokeTree(path, profile->sid.value) : container::Revoke(path, profile->sid.value);
+      if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND && result != ERROR_PATH_NOT_FOUND) status = result;
+    }
+    profile->package_objects.reset();
+    if (ImpersonateLoggedOnUser(profile->token)) {
+      const DWORD result = container::DeleteContainerProfile(profile->name);
+      if (!RevertToSelf()) std::abort();
+      if (result != ERROR_SUCCESS) status = result;
+    } else status = GetLastError();
+    if (status != ERROR_SUCCESS && error) error->store(status);
+  }
 };
 
 struct UsbQuery {
@@ -399,7 +456,8 @@ class Session {
  public:
   Session(std::wstring directory, const ProtectedSessionOptions& options, HANDLE stop,
           ProtectedIdentityCleanup& cleanup)
-      : directory_(std::move(directory)), options_(options), stop_(stop), cleanup_(cleanup) {}
+      : directory_(std::move(directory)), options_(options), stop_(stop), cleanup_(cleanup),
+        desktop_ready_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
   ~Session() {
     SetEvent(stop_);
     DWORD users_stopped = ERROR_SUCCESS;
@@ -421,6 +479,10 @@ class Session {
         if (status != ERROR_SUCCESS) users_stopped = status;
       };
       for (const auto& [owner, job] : installation_jobs_) stop_job(job.get());
+      for (auto& [id, compiler] : compilers_) {
+        const DWORD status = compiler.worker->Stop();
+        if (status != ERROR_SUCCESS) users_stopped = status;
+      }
       stop_job(system_job_.get());
       for (auto& [id, entry] : processes_) terminate(entry->launch.get());
     }
@@ -429,6 +491,7 @@ class Session {
     if (reaper_worker_.joinable()) reaper_worker_.join();
     for (auto& [id, entry] : processes_) if (entry->worker.joinable()) entry->worker.join();
     if (listener_worker_.joinable()) listener_worker_.join();
+    if (media_worker_.joinable()) media_worker_.join();
     // TerminateProcess is asynchronous. Retain and wait on the exact creation
     // handles before unloading a hive which any guest may still be using.
     // A shared deadline bounds the wait even with many admitted commands.
@@ -443,21 +506,38 @@ class Session {
     wait_stopped(manager_.get());
     wait_stopped(broker_.get());
     processes_.clear();
+    compilers_.clear();
     CleanupOwners(true);
     manager_.reset();
     broker_.reset();
     factory_.reset();
     registration_.reset();
     listeners_.reset();
+    media_control_.reset();
+    media_processes_.clear();
+    control_panels_.clear();
     service_profile_.reset();
+    desktop_resources_.reset();
     if (identity_) identity_->UnloadProfile(users_stopped);
   }
   DWORD Run(const std::wstring& executable, std::unique_ptr<HostDisk> selected);
+  DWORD ExecuteOperator(const PrivateDeviceRequest& request, HANDLE caller_token, HANDLE caller_process, PrivateDeviceReply* reply);
+  DWORD LaunchDesktopMedia(const binder::desktop_media_wire::Request& request, HANDLE broker, HANDLE* process);
+  HANDLE ready_event() const { return desktop_ready_.get(); }
+  bool desktop_ready() const { return desktop_booted_.load(); }
+  DWORD PublishDesktopState(const Entry& server);
+  DWORD ScopeProfile(std::wstring* name) const {
+    if (!options_.persistent_device) return ERROR_SUCCESS;
+    std::wstring hash; const DWORD status = HashText(data_ + L"|" + *name, &hash);
+    if (status == ERROR_SUCCESS) *name = L"Gesher.Desktop." + hash.substr(0, 40);
+    return status;
+  }
   const char* startup_stage() const { return startup_stage_; }
   const char* launch_stage() const { return launch_stage_; }
   std::optional<DWORD> broker_exit() const { return broker_exit_; }
  private:
   DWORD PrepareData(HANDLE desktop, const std::wstring& executable);
+  DWORD MigrateDesktopData(HANDLE desktop);
   DWORD CreateProfile(const std::wstring& name, std::shared_ptr<Profile>* profile);
   DWORD StartEntry(std::unique_ptr<Entry> entry, const std::wstring& binary, std::wstring arguments,
                    std::vector<std::wstring> additions, Entry** created, const char** launch_stage = nullptr);
@@ -466,13 +546,25 @@ class Session {
   DWORD TerminateTree(Entry& entry, DWORD code);
   DWORD Dispatch(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload, wire::Reply* reply);
   DWORD ArchiveLegacyKeys(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload, wire::Reply* reply);
+  DWORD ResolveProxy(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload, wire::Reply* reply);
   DWORD Spawn(Entry& requester, const wire::Request& request, const std::vector<std::byte>& payload, wire::Reply* reply);
+  DWORD SpawnCompiler(Entry& requester, const wire::Request& request, const std::vector<std::byte>& payload, wire::Reply* reply);
+  DWORD EnrollFork(Entry& requester, const wire::Request& request, const std::vector<std::byte>& payload, wire::Reply* reply);
   DWORD SpawnCommand(Entry& requester, const wire::Request& request, const std::vector<std::byte>& payload, wire::Reply* reply);
   DWORD Initialize(Entry& entry, wire::Reply* reply);
   DWORD ValidateUsbObservation(const Entry& entry, const wire::Request& request,
                               const std::vector<std::byte>& payload, UsbQuery* query);
   DWORD ObserveUsb(const Entry& entry, const UsbQuery& query, wire::Reply* reply);
   DWORD PinApk(const std::wstring& path, const std::wstring& digest, Handle* file);
+  DWORD PinArchives(const wire::SpawnIdentity& identity, std::vector<Handle>* pins);
+  DWORD ChangeInstallation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload);
+  DWORD RetireOwner(const std::wstring& package, const std::wstring& owner);
+  DWORD Isolation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload);
+  PrivatePackageTransition Transition(const std::wstring& package, const std::wstring& owner, bool desktop);
+  DWORD DesktopGrants(const std::wstring& package, bool enabled);
+  DWORD OpenControlPanel();
+  DWORD RecoverRevocations();
+  DWORD StopInstallation(const std::wstring& package, const std::wstring& installation);
   DWORD PinOwner(const Entry& entry, Handle* marker);
   DWORD PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal);
   DWORD PrepareOwnerDirectory(const std::wstring& package, std::wstring* directory);
@@ -482,8 +574,10 @@ class Session {
   DWORD GrantAppFiles(Entry& entry);
   DWORD MakeLogs(Entry& entry);
   std::wstring Environment(uint32_t uid, const std::vector<std::wstring>& additions, const std::wstring& temporary);
+  DWORD DesktopEnvironment(uint32_t uid, const std::vector<std::wstring>& additions, const std::wstring& temporary, std::wstring* result);
   std::wstring Temporary(const Entry& entry) const {
-    return root_ + L"\\tmp\\" + (entry.system_server ? L"server" : entry.package + L"." + entry.installation);
+    return root_ + L"\\tmp\\" + (entry.system_server ? L"server" : entry.operator_process ?
+        L"operator." + std::to_wstring(entry.registration) : entry.package + L"." + entry.installation);
   }
   std::wstring VmOptions() const;
   bool AllowedEnvironment(const std::wstring& entry, bool command = false) const;
@@ -491,24 +585,39 @@ class Session {
   Entry* Root(Entry& entry);
 
   std::wstring directory_, runtime_, root_, data_, stage_, base_environment_, binder_data_, desktop_sid_, owner_state_;
+  std::wstring system_view_;
+  std::shared_ptr<void> system_view_pins_;
   ProtectedSessionOptions options_;
   HANDLE stop_;
   ProtectedIdentityCleanup& cleanup_;
   Handle ready_;
+  Handle desktop_ready_;
+  std::atomic<bool> desktop_booted_{false};
   Handle staged_apk_;
+  Handle desktop_token_;
   Handle system_job_;
   std::map<std::pair<std::wstring, std::wstring>, Handle> installation_jobs_;
+  std::map<std::pair<std::wstring, std::wstring>, uint64_t> stopped_through_;
+  std::set<std::pair<std::wstring, std::wstring>> revoked_installations_;
   std::wstring staged_path_;
+  wchar_t documents_drive_ = 0;
   std::unique_ptr<ProtectedIdentity> identity_;
+  std::unique_ptr<DesktopResources> desktop_resources_;
   container::Sid runtime_capability_;
   std::shared_ptr<Profile> service_profile_;
   std::unique_ptr<AuthorityLaunch> broker_, manager_;
-  std::unique_ptr<BinderAuthorityControl> registration_, listeners_;
+  std::vector<std::unique_ptr<AuthorityLaunch>> control_panels_;
+  std::unique_ptr<BinderAuthorityControl> registration_, listeners_, media_control_;
+  std::vector<std::unique_ptr<AuthorityLaunch>> media_processes_;
+  std::set<const AuthorityLaunch*> filesystem_helpers_;
   std::unique_ptr<BinderListenerFactory> factory_;
   std::thread listener_worker_;
+  std::thread media_worker_;
   std::thread reaper_worker_;
   std::mutex mutex_;
   std::map<uint64_t, std::unique_ptr<Entry>> processes_;
+  struct Compile { std::wstring package; std::unique_ptr<CompilerWorker> worker; };
+  std::map<uint64_t, Compile> compilers_;
   struct Exit {
     uint64_t parent, start_time;
     DWORD pid, code;
@@ -555,13 +664,34 @@ std::wstring Session::Environment(uint32_t uid, const std::vector<std::wstring>&
   result.push_back(L'\0');
   return result;
 }
+DWORD Session::DesktopEnvironment(uint32_t uid, const std::vector<std::wstring>& additions,
+    const std::wstring& temporary, std::wstring* result) {
+  const auto original = Environment(uid, additions, temporary); result->clear();
+  for (size_t at = 0; at < original.size() && original[at];) {
+    const auto end = original.find(L'\0', at);
+    const auto item = original.substr(at, end - at);
+    const auto key = item.substr(0, item.find(L'=')); bool skip = false;
+    for (const auto* profile : {L"USERPROFILE", L"APPDATA", L"LOCALAPPDATA", L"HOMEDRIVE", L"HOMEPATH", L"GESHER_DESKTOP_RESOURCES"})
+      if (Same(key, profile)) skip = true;
+    if (!skip) { *result += item; result->push_back(L'\0'); }
+    at = end + 1;
+  }
+  for (const auto& item : {std::pair{&FOLDERID_Profile, L"USERPROFILE"}, std::pair{&FOLDERID_RoamingAppData, L"APPDATA"},
+       std::pair{&FOLDERID_LocalAppData, L"LOCALAPPDATA"}}) {
+    PWSTR path = nullptr;
+    const HRESULT status = SHGetKnownFolderPath(*item.first, KF_FLAG_DONT_VERIFY, desktop_token_.get(), &path);
+    if (FAILED(status)) return HRESULT_CODE(status);
+    *result += std::wstring(item.second) + L"=" + path; result->push_back(L'\0'); CoTaskMemFree(path);
+  }
+  result->push_back(L'\0'); return ERROR_SUCCESS;
+}
 
 bool Session::AllowedEnvironment(const std::wstring& value, bool command) const {
   const size_t equal = value.find(L'=');
   if (equal == std::wstring::npos || value.find(L'\0') != std::wstring::npos || value.size() > 8192) return false;
   const auto key = std::wstring_view(value).substr(0, equal);
   for (const wchar_t* allowed : {L"GESHER_DISPLAY", L"GESHER_APP_WINDOW", L"GESHER_SEPARATE_WINDOWS",
-      L"GESHER_INET", L"GESHER_PROXY", L"HTTP_PROXY", L"HTTPS_PROXY", L"NO_PROXY", L"GESHER_APP_USER_MODEL_ID"}) {
+      L"GESHER_INET", L"GESHER_LAN", L"GESHER_HOST_LOOPBACK", L"GESHER_ISOLATION_APPROVED", L"GESHER_PROXY", L"HTTP_PROXY", L"HTTPS_PROXY", L"NO_PROXY", L"GESHER_APP_USER_MODEL_ID"}) {
     if (key == allowed) return true;
   }
   if (command) {
@@ -570,6 +700,78 @@ bool Session::AllowedEnvironment(const std::wstring& value, bool command) const 
     }
   }
   return false;
+}
+
+DWORD Session::MigrateDesktopData(HANDLE desktop) {
+  std::wstring source = options_.desktop_profile;
+  if (source.empty()) {
+    PWSTR value = nullptr;
+    const HRESULT found = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, desktop, &value);
+    if (FAILED(found)) return HRESULT_CODE(found);
+    source = value; CoTaskMemFree(value); source += L"\\Gesher";
+  }
+  if (!LocalPath(source)) return ERROR_INVALID_NAME;
+  source += L"\\data";
+  Handle fence;
+  bool owns_fence = false;
+  struct ReleaseFence { Handle& handle; bool& owned; ~ReleaseFence() { if (owned) ReleaseMutex(handle.get()); } } release{fence, owns_fence};
+  const auto stop_legacy = [&]() -> DWORD {
+    // Retain exact generation handles while terminating only this installed
+    // runtime's desktop-user processes. Other Windows programs are untouched.
+    const auto stop_processes = [&]() -> DWORD {
+      Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+      if (snapshot.get() == INVALID_HANDLE_VALUE) return GetLastError();
+      PROCESSENTRY32W item{}; item.dwSize = sizeof(item);
+      if (!Process32FirstW(snapshot.get(), &item)) return GetLastError();
+      do {
+        bool runtime_tool = false;
+        for (const auto* name : {L"dalvikvm.exe", L"binderd.exe", L"servicemanager.exe", L"gesher-exec.exe", L"dex2oat.exe", L"profman.exe"})
+          if (Same(item.szExeFile, name)) runtime_tool = true;
+        if (!runtime_tool) continue;
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, item.th32ProcessID));
+        if (!process || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) continue;
+        wchar_t image[32768]{}; DWORD length = static_cast<DWORD>(std::size(image));
+        if (!QueryFullProcessImageNameW(process.get(), 0, image, &length)) return GetLastError();
+        if (!Same(std::wstring_view(image, length), runtime_ + L"\\" + item.szExeFile)) continue;
+        HANDLE token_raw = nullptr;
+        if (!OpenProcessToken(process.get(), TOKEN_QUERY, &token_raw)) return GetLastError();
+        Handle token(token_raw); DWORD session = 0, size = 0;
+        alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+        if (!GetTokenInformation(token.get(), TokenUser, user, sizeof(user), &size) ||
+            !GetTokenInformation(token.get(), TokenSessionId, &session, sizeof(session), &size)) return GetLastError();
+        if (session != options_.desktop_session || SidText(reinterpret_cast<TOKEN_USER*>(user)->User.Sid) != desktop_sid_) continue;
+        if (!TerminateProcess(process.get(), ERROR_OPERATION_ABORTED) && WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0) return GetLastError();
+        if (WaitForSingleObject(process.get(), 15000) != WAIT_OBJECT_0) return ERROR_TIMEOUT;
+      } while (Process32NextW(snapshot.get(), &item));
+      return GetLastError() == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : GetLastError();
+    };
+    DWORD status = stop_processes();
+    if (status != ERROR_SUCCESS) return status;
+    std::wstring guest = GuestPath(source);
+    uint32_t hash = 0;
+    for (wchar_t value : guest) hash = 31 * hash + static_cast<uint16_t>(towlower(value));
+    wchar_t hex[9]{}; swprintf_s(hex, L"%x", hash);
+    const std::wstring name = L"\\Sessions\\" + std::to_wstring(options_.desktop_session) +
+        L"\\BaseNamedObjects\\gesher-" + hex + L"-device";
+    using Create = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, BOOLEAN);
+    const auto create = reinterpret_cast<Create>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateMutant"));
+    if (!create || name.size() > USHRT_MAX / 2) return ERROR_PROC_NOT_FOUND;
+    UNICODE_STRING text{static_cast<USHORT>(name.size() * 2), static_cast<USHORT>(name.size() * 2), const_cast<wchar_t*>(name.data())};
+    OBJECT_ATTRIBUTES attributes{}; attributes.Length = sizeof(attributes); attributes.ObjectName = &text;
+    attributes.Attributes = 0x80 | 0x40; // OBJ_OPENIF | OBJ_CASE_INSENSITIVE
+    HANDLE raw = nullptr; const NTSTATUS result = create(&raw, SYNCHRONIZE | MUTANT_QUERY_STATE | 0x0001, &attributes, FALSE);
+    if (result < 0) return ERROR_ACCESS_DENIED;
+    fence.reset(raw); const DWORD wait = WaitForSingleObject(raw, 15000);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return wait == WAIT_TIMEOUT ? ERROR_BUSY : GetLastError();
+    owns_fence = true;
+    return stop_processes();
+  };
+  PrivateDataMigration migration;
+  migration.source_data = source; migration.target_data = data_; migration.journal_directory = owner_state_;
+  migration.desktop_token = desktop; migration.private_token = identity_->token();
+  migration.elevated_consent = options_.elevated_migration_consent;
+  migration.system_server_sid = service_profile_->sid.value; migration.stop_legacy = stop_legacy;
+  return MigratePrivateData(migration);
 }
 
 DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
@@ -598,6 +800,65 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   status = PrivateDirectory(owner_state_, nullptr, false);
   if (status != ERROR_SUCCESS) return status;
   root_ = parent + L"\\" + desktop_sid_;
+  if (options_.persistent_device) {
+    status = PrivateDirectory(root_, identity_->sid());
+    if (status != ERROR_SUCCESS) return status;
+    std::wstring profile_hash; status = HashText(options_.desktop_profile, &profile_hash);
+    if (status != ERROR_SUCCESS) return status;
+    root_ += L"\\desktop-" + profile_hash;
+    owner_state_ += L"\\desktop-" + profile_hash;
+    status = PrivateDirectory(owner_state_, nullptr, false);
+    if (status != ERROR_SUCCESS) return status;
+    // Legacy SAF IDs beginning with '/' were relative to the desktop
+    // executable's drive. Bind that actual launch drive once, before import;
+    // moving the installed runtime later must never reinterpret saved URIs.
+    const auto path = owner_state_ + L"\\documents-drive";
+    Handle record(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (record.get() == INVALID_HANDLE_VALUE) {
+      const DWORD error = GetLastError();
+      if (error != ERROR_FILE_NOT_FOUND) return error;
+      std::wstring source = options_.desktop_profile;
+      if (source.empty()) {
+        PWSTR local = nullptr;
+        const HRESULT found = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, desktop, &local);
+        if (FAILED(found)) return HRESULT_CODE(found);
+        source = local; CoTaskMemFree(local); source += L"\\Gesher";
+      }
+      bool legacy_grants = false;
+      for (const auto* suffix : {L"\\system\\urigrants.xml", L"\\system\\urigrants.xml.bak"}) {
+        status = LegacyDocumentsNeedDrive(source + L"\\data" + suffix, desktop, &legacy_grants);
+        if (status == ERROR_SUCCESS) status = LegacyDocumentsNeedDrive(root_ + L"\\data" + suffix, nullptr, &legacy_grants);
+        if (status != ERROR_SUCCESS) return status;
+      }
+      if (legacy_grants && !options_.legacy_documents_drive) return ERROR_INVALID_DRIVE;
+      if (legacy_grants && !options_.elevated_migration_consent) return ERROR_ELEVATION_REQUIRED;
+      if (!legacy_grants && options_.legacy_documents_drive) return ERROR_INVALID_PARAMETER;
+      const wchar_t source_drive = legacy_grants ? options_.legacy_documents_drive : options_.desktop_launcher_drive;
+      if (source_drive < L'A' || source_drive > L'Z') return ERROR_INVALID_DRIVE;
+      const auto pending = path + L"." + std::to_wstring(GetTickCount64()) + L".pending";
+      struct RemovePending { std::wstring path; ~RemovePending() { DeleteFileW(path.c_str()); } } remove_pending{pending};
+      Handle created(CreateFileW(pending.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+          FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      if (created.get() == INVALID_HANDLE_VALUE) return GetLastError();
+      const char value[] = {static_cast<char>(source_drive), '\n'};
+      DWORD written = 0;
+      if (!WriteFile(created.get(), value, sizeof(value), &written, nullptr) || written != sizeof(value) ||
+          !FlushFileBuffers(created.get())) return ERROR_WRITE_FAULT;
+      created.reset();
+      if (!MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return GetLastError();
+      documents_drive_ = source_drive;
+    } else {
+      if (options_.legacy_documents_drive) return ERROR_ALREADY_INITIALIZED;
+      BY_HANDLE_FILE_INFORMATION info{}; char value[2]{}; DWORD read = 0;
+      if (!GetFileInformationByHandle(record.get(), &info) ||
+          (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+          info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow != 2 ||
+          !ReadFile(record.get(), value, sizeof(value), &read, nullptr) || read != 2 ||
+          value[0] < 'A' || value[0] > 'Z' || value[1] != '\n') return ERROR_INVALID_DATA;
+      documents_drive_ = value[0];
+    }
+  }
   startup_stage_ = "data.desktop-private-root";
   status = PrivateDirectory(root_, identity_->sid());
   if (status != ERROR_SUCCESS) return status;
@@ -605,6 +866,20 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (status != ERROR_SUCCESS) return status;
   data_ = root_ + L"\\data";
   stage_ = root_ + L"\\stage";
+  std::wstring profile_name;
+  startup_stage_ = "data.server-profile-name";
+  status = ProtectedProfileName(desktop_sid_, {}, {}, &profile_name);
+  if (status != ERROR_SUCCESS) return status;
+  status = ScopeProfile(&profile_name);
+  if (status != ERROR_SUCCESS) return status;
+  startup_stage_ = "data.server-appcontainer-profile";
+  status = CreateProfile(profile_name, &service_profile_);
+  if (status != ERROR_SUCCESS) return status;
+  if (options_.persistent_device) {
+    startup_stage_ = "data.private-migration";
+    status = MigrateDesktopData(desktop);
+    if (status != ERROR_SUCCESS) return status;
+  }
   startup_stage_ = "data.protected-directories";
   for (const auto& path : {data_, stage_, root_ + L"\\logs", root_ + L"\\tmp"}) {
     status = PrivateDirectory(path, identity_->sid());
@@ -612,13 +887,6 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     status = container::Grant(path, identity_->sid(), FILE_ALL_ACCESS, true);
     if (status != ERROR_SUCCESS) return status;
   }
-  std::wstring profile_name;
-  startup_stage_ = "data.server-profile-name";
-  status = ProtectedProfileName(desktop_sid_, {}, {}, &profile_name);
-  if (status != ERROR_SUCCESS) return status;
-  startup_stage_ = "data.server-appcontainer-profile";
-  status = CreateProfile(profile_name, &service_profile_);
-  if (status != ERROR_SUCCESS) return status;
   startup_stage_ = "data.server-acls";
   for (const auto& path : {root_, data_, stage_, root_ + L"\\logs", root_ + L"\\tmp"}) {
     // Each trusted root intentionally protects its DACL from inheritance.
@@ -633,6 +901,13 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   status = container::Grant(runtime_, identity_->sid(), FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, true);
   if (status == ERROR_SUCCESS) status = container::Grant(runtime_, runtime_capability_.value,
                                                         FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, true);
+  if (status != ERROR_SUCCESS) return status;
+  if (options_.persistent_device) {
+    status = DesktopResources::Create(desktop, options_.desktop_profile, data_, runtime_, runtime_capability_.value, &desktop_resources_);
+    if (status != ERROR_SUCCESS) return status;
+  }
+  status = PreparePrivateSystemView(runtime_, root_, identity_->sid(), service_profile_->sid.value,
+      runtime_capability_.value, &system_view_, &system_view_pins_);
   if (status != ERROR_SUCCESS) return status;
 
   // The desktop helper can only grant the distinct runtime principal access to
@@ -672,6 +947,8 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   DWORD exit_code = 0;
   if (!GetExitCodeProcess(helper.get(), &exit_code)) return GetLastError();
   if (exit_code != ERROR_SUCCESS) return exit_code;
+
+  if (options_.persistent_device) return ERROR_SUCCESS;
 
   // Open the user-selected source under that user's real token. The authority
   // cannot be used to copy an APK from a file that desktop user cannot read.
@@ -774,32 +1051,99 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
   if (!CreateDirectoryW(temporary.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
   status = container::Grant(temporary, entry->profile->sid.value, FILE_ALL_ACCESS, true);
   if (status != ERROR_SUCCESS) return status;
+  if (entry->unisolated) {
+    PSID user = nullptr;
+    if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &user)) return GetLastError();
+    LocalMemory own_user(user);
+    status = container::Grant(temporary, user, FILE_ALL_ACCESS, true);
+    if (status != ERROR_SUCCESS) return status;
+    const auto path = root_ + L"\\logs\\" + entry->package + L"." + entry->installation + L".logcat";
+    Handle log(CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (log.get() == INVALID_HANDLE_VALUE) return GetLastError();
+    status = container::Grant(path, user, FILE_GENERIC_READ | FILE_GENERIC_WRITE, false);
+    if (status != ERROR_SUCCESS) return status;
+  }
   additions.push_back(L"GESHER_LOG_FILE=" + root_ + L"\\logs\\" +
       (entry->system_server ? L"system_server" : entry->package + L"." + entry->installation) + L".logcat");
   // Freeze scoped-storage identity before any guest constructors run. The
   // sealed process record also supplies this for every shell descendant;
   // neither spawn RPC permits clients to override it through environment data.
-  if (!entry->system_server) additions.push_back(L"GESHER_APP_PACKAGE=" + entry->package);
-  const std::wstring environment = Environment(entry->uid, additions, temporary);
+  if (!entry->system_server && !entry->operator_process) additions.push_back(L"GESHER_APP_PACKAGE=" + entry->package);
+  std::wstring environment;
+  if (entry->unisolated) status = DesktopEnvironment(entry->uid, additions, temporary, &environment);
+  else environment = Environment(entry->uid, additions, temporary);
+  if (status != ERROR_SUCCESS) return status;
   container::Sid internet, network;
+  std::vector<container::Sid> hardware;
   std::vector<SID_AND_ATTRIBUTES> caps{{runtime_capability_.value, SE_GROUP_ENABLED}};
-  if (entry->internet) {
+  if (entry->system_server) {
     status = container::CapabilitySid(L"internetClient", &internet);
     if (status == ERROR_SUCCESS) status = container::CapabilitySid(L"privateNetworkClientServer", &network);
     if (status != ERROR_SUCCESS) return status;
     caps.push_back({internet.value, SE_GROUP_ENABLED});
     caps.push_back({network.value, SE_GROUP_ENABLED});
   }
-  const SECURITY_CAPABILITIES capabilities{entry->profile->sid.value, caps.data(), static_cast<DWORD>(caps.size()), 0};
+  if (!entry->system_server && !entry->operator_process) {
+    hardware.reserve(7);
+    for (const auto& grant : {std::pair{L"GESHER_INET=1", L"gesherInternet"},
+         std::pair{L"GESHER_LAN=1", L"gesherLan"}, std::pair{L"GESHER_HOST_LOOPBACK=1", L"gesherHostLoopback"}}) {
+      if (std::find(entry->app_environment.begin(), entry->app_environment.end(), grant.first) == entry->app_environment.end()) continue;
+      hardware.emplace_back();
+      status = container::CapabilitySid(grant.second, &hardware.back());
+      if (status != ERROR_SUCCESS) return status;
+      caps.push_back({hardware.back().value, SE_GROUP_ENABLED});
+    }
+  }
+  if (entry->system_server) {
+    hardware.reserve(4);
+    for (const auto* capability : {L"webcam", L"microphone", L"bluetooth", L"location"}) {
+      hardware.emplace_back();
+      status = container::CapabilitySid(capability, &hardware.back());
+      if (status != ERROR_SUCCESS) return status;
+      caps.push_back({hardware.back().value, SE_GROUP_ENABLED});
+    }
+  }
   const std::wstring& working = entry->working_directory.empty() ? runtime_ : entry->working_directory;
   HANDLE job = nullptr;
   status = InstallationJob(*entry, &job);
   if (status != ERROR_SUCCESS) return status;
-  const AuthorityLaunchSpec spec{binary.c_str(), working.c_str(), arguments, environment,
-      capabilities, identity_->sid(), identity_->session(), &cleanup_.profile_error, job,
+  if (!entry->system_server && !entry->operator_process && !entry->unisolated) {
+    const auto granted = [&](const wchar_t* value) {
+      return std::find(entry->app_environment.begin(), entry->app_environment.end(), value) != entry->app_environment.end();
+    };
+    const network_policy::Grants grants{granted(L"GESHER_INET=1"), granted(L"GESHER_LAN=1"),
+                                       granted(L"GESHER_HOST_LOOPBACK=1")};
+    if (launch_stage) *launch_stage = "launch.native-network-policy";
+    status = NativeNetworkPolicy::Create(entry->profile->sid.value, identity_->sid(), runtime_ + L"\\binderd.exe", grants, job, &entry->native_network);
+    if (status != ERROR_SUCCESS) return status;
+    if (grants.internet) {
+      status = container::CapabilitySid(L"internetClient", &internet);
+      if (status != ERROR_SUCCESS) return status;
+      caps.push_back({internet.value, SE_GROUP_ENABLED});
+      if (grants.private_network) {
+        status = container::CapabilitySid(L"privateNetworkClientServer", &network);
+        if (status != ERROR_SUCCESS) return status;
+        caps.push_back({network.value, SE_GROUP_ENABLED});
+      }
+    }
+  }
+  // caps may have grown after its initial construction. Publish only the
+  // final array, after the native endpoint policy transaction has succeeded.
+  const SECURITY_CAPABILITIES final_capabilities{entry->profile->sid.value, caps.data(), static_cast<DWORD>(caps.size()), 0};
+  AuthorityLaunchSpec spec{binary.c_str(), working.c_str(), arguments, environment,
+      final_capabilities, identity_->sid(), identity_->session(), &cleanup_.profile_error, job,
       identity_->session_objects(), identity_->app_container_objects(), entry->profile->package_objects.get()};
-  status = AuthorityLaunch::Create(identity_->token(), spec, &entry->launch, launch_stage);
-  if (status == ERROR_SUCCESS) {
+  LocalMemory desktop_sid;
+  if (entry->unisolated) {
+    PSID user = nullptr;
+    if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &user)) return GetLastError();
+    desktop_sid.reset(user);
+    spec.capabilities = {}; spec.desktop_user = user;
+    spec.session_objects = spec.app_container_objects = spec.expected_package_objects = nullptr;
+    status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &entry->launch, launch_stage, true);
+  } else status = AuthorityLaunch::Create(identity_->token(), spec, &entry->launch, launch_stage);
+  if (status == ERROR_SUCCESS && !entry->unisolated) {
     if (launch_stage) *launch_stage = "launch.pin-profile-package-namespace";
     status = entry->profile->PinPackageObjects(*entry->launch);
   }
@@ -818,11 +1162,14 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
   status = AuthorityPeer::Create(entry->launch->process(), locator.c_str(), &security, &entry->peer);
   if (status != ERROR_SUCCESS) return status;
   if (launch_stage) *launch_stage = "launch.allow-binder-listener";
-  status = factory_->AllowAppContainer(entry->profile->sid.value);
+  status = entry->unisolated ? factory_->AllowDesktopUser(desktop_sid.get()) : factory_->AllowAppContainer(entry->profile->sid.value);
   if (status != ERROR_SUCCESS) return status;
   if (launch_stage) *launch_stage = "launch.register-binder-peer";
   status = registration_->Register(entry->registration, entry->uid,
-      entry->system_server ? binder::PeerRole::kSystemServer : binder::PeerRole::kClient, *entry->launch);
+      entry->system_server ? binder::PeerRole::kSystemServer :
+          entry->operator_process ? binder::PeerRole::kOperator : binder::PeerRole::kClient, *entry->launch,
+      entry->uid >= 10000 ? std::wstring_view(entry->installation) : std::wstring_view{},
+      entry->uid >= 10000 ? std::wstring_view(entry->package) : std::wstring_view{});
   if (status != ERROR_SUCCESS) return status;
   Entry* pointer = entry.get();
   processes_.emplace(entry->registration, std::move(entry));
@@ -842,7 +1189,7 @@ Entry* Session::Find(uint32_t pid, uint64_t start_time) {
 }
 Entry* Session::Root(Entry& entry) {
   const auto found = processes_.find(entry.root_app);
-  return found == processes_.end() ? nullptr : found->second.get();
+  return found == processes_.end() ? (!entry.app_environment.empty() ? &entry : nullptr) : found->second.get();
 }
 
 DWORD Session::PinApk(const std::wstring& path, const std::wstring& digest, Handle* file) {
@@ -873,8 +1220,288 @@ DWORD Session::PinApk(const std::wstring& path, const std::wstring& digest, Hand
   return status == ERROR_SUCCESS && actual != digest ? ERROR_FILE_INVALID : status;
 }
 
+DWORD Session::PinArchives(const wire::SpawnIdentity& identity, std::vector<Handle>* pins) {
+  if (!pins || identity.archives.empty() || identity.archives.size() > 128) return ERROR_INVALID_PARAMETER;
+  const std::wstring base = Wide(identity.apk);
+  const size_t slash = base.find_last_of(L'\\');
+  if (slash == base.npos || !Same(base.substr(slash + 1), L"base.apk")) return ERROR_INVALID_NAME;
+  const std::wstring parent = base.substr(0, slash);
+  std::set<std::wstring> names;
+  bool found_base = false;
+  for (const auto& archive : identity.archives) {
+    const std::wstring file = Wide(archive.file), digest = Wide(archive.digest);
+    if (file.size() < 5 || file.size() > 255 || file.find_first_of(L"\\/:\"\0") != file.npos ||
+        file == L"." || file == L".." || file.ends_with(L" ") || file.ends_with(L".")) return ERROR_INVALID_NAME;
+    std::wstring lower = file;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) { return wchar_t(towlower(c)); });
+    if (!lower.ends_with(L".apk") || !names.insert(lower).second) return ERROR_INVALID_DATA;
+    if (lower == L"base.apk") {
+      if (found_base || !Same(digest, Wide(identity.digest))) return ERROR_INVALID_DATA;
+      found_base = true;
+    }
+    Handle pin;
+    const DWORD status = PinApk(parent + L"\\" + file, digest, &pin);
+    if (status != ERROR_SUCCESS) return status;
+    pins->push_back(std::move(pin));
+  }
+  if (!found_base) return ERROR_INVALID_DATA;
+  Handle directory(CreateFileW(parent.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (directory.get() == INVALID_HANDLE_VALUE) return GetLastError();
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(directory.get(), &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return ERROR_ACCESS_DENIED;
+  alignas(FILE_ID_BOTH_DIR_INFO) std::array<BYTE, 16384> buffer{};
+  bool restart = true; size_t scanned = 0;
+  std::set<std::wstring> actual;
+  for (;;) {
+    if (!GetFileInformationByHandleEx(directory.get(), restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo,
+        buffer.data(), static_cast<DWORD>(buffer.size()))) {
+      if (GetLastError() == ERROR_NO_MORE_FILES) break;
+      return GetLastError();
+    }
+    restart = false; size_t offset = 0;
+    for (;;) {
+      if (offset > buffer.size() - offsetof(FILE_ID_BOTH_DIR_INFO, FileName)) return ERROR_INVALID_DATA;
+      auto* leaf = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + offset);
+      if (++scanned > 4096 || leaf->FileNameLength % sizeof(wchar_t) ||
+          leaf->FileNameLength > buffer.size() - offset - offsetof(FILE_ID_BOTH_DIR_INFO, FileName)) return ERROR_INVALID_DATA;
+      std::wstring name(leaf->FileName, leaf->FileNameLength / sizeof(wchar_t));
+      std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return wchar_t(towlower(c)); });
+      if (name.ends_with(L".apk")) {
+        if (leaf->FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return ERROR_ACCESS_DENIED;
+        actual.insert(std::move(name));
+      }
+      if (!leaf->NextEntryOffset) break;
+      if (leaf->NextEntryOffset < offsetof(FILE_ID_BOTH_DIR_INFO, FileName) ||
+          leaf->NextEntryOffset > buffer.size() - offset) return ERROR_INVALID_DATA;
+      offset += leaf->NextEntryOffset;
+    }
+  }
+  if (actual != names) return ERROR_FILE_INVALID;
+  pins->push_back(std::move(directory));
+  return ERROR_SUCCESS;
+}
+
+DWORD Session::StopInstallation(const std::wstring& package, const std::wstring& installation) {
+  const auto key = std::make_pair(package, installation);
+  auto found = installation_jobs_.find(key);
+  DWORD result = found == installation_jobs_.end() ? ERROR_SUCCESS : StopOwnedJob(found->second.get());
+  for (auto& [id, compiler] : compilers_) if (compiler.package == package) {
+    const DWORD status = compiler.worker->Stop();
+    if (status != ERROR_SUCCESS) result = status;
+  }
+  for (auto& [id, child] : processes_) {
+    if (child->package != package || child->installation != installation) continue;
+    DWORD status = TerminateTree(*child, ERROR_OPERATION_ABORTED);
+    if (status != ERROR_SUCCESS) result = status;
+    if (WaitForSingleObject(child->launch->process(), 0) == WAIT_OBJECT_0) {
+      child->archive_pins.clear(); child->apk_pin.reset();
+    }
+  }
+  if (result == ERROR_SUCCESS && found != installation_jobs_.end()) installation_jobs_.erase(found);
+  return result;
+}
+DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
+    const std::vector<std::byte>& payload) {
+  if (!entry.system_server || !entry.initialized || request.pid || request.start_time || request.uid ||
+      request.target_sdk || request.flags || request.lifetime_milliseconds) return ERROR_ACCESS_DENIED;
+  if (request.operation != wire::Operation::kStopInstallation && request.start_sequence) return ERROR_INVALID_DATA;
+  wire::Reader reader(payload); std::u16string raw_package, raw_owner;
+  if (!reader.Read(&raw_package) || !reader.Read(&raw_owner) || !reader.empty()) return ERROR_INVALID_DATA;
+  const std::wstring package = Wide(raw_package), owner = Wide(raw_owner);
+  if (!PackageName(package) || !ValidInstallationOwner(owner)) return ERROR_INVALID_PARAMETER;
+  if (request.operation == wire::Operation::kRetireInstallation) return RetireOwner(package, owner);
+  Entry marker; marker.package = package; marker.installation = owner;
+  Handle owner_pin; DWORD status = PinOwner(marker, &owner_pin);
+  if (status != ERROR_SUCCESS) return status;
+  if (options_.persistent_device && request.operation == wire::Operation::kRevokeInstallation) {
+    auto transition = Transition(package, owner, false); PrivatePackageMode mode{};
+    status = QueryPrivatePackageTransition(transition, &mode);
+    if (status != ERROR_SUCCESS) return status;
+    if (mode == PrivatePackageMode::kPendingPrivate || mode == PrivatePackageMode::kPendingDesktop) return ERROR_BUSY;
+  }
+  const auto key = std::make_pair(package, owner);
+  const bool already_revoked = revoked_installations_.count(key) != 0;
+  if (request.operation == wire::Operation::kStopInstallation) {
+    auto& barrier = stopped_through_[key]; barrier = (std::max)(barrier, request.start_sequence);
+  }
+  revoked_installations_.insert(key);
+  const auto revocation_path = owner_state_ + L"\\revoked." + owner + L"." + package;
+  if (request.operation == wire::Operation::kRevokeInstallation) {
+    Handle record(CreateFileW(revocation_path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (record.get() == INVALID_HANDLE_VALUE) return GetLastError();
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(record.get(), &info)) return GetLastError();
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || info.nNumberOfLinks != 1 ||
+        info.nFileSizeLow || info.nFileSizeHigh) return ERROR_INVALID_DATA;
+    if (!FlushFileBuffers(record.get())) return GetLastError();
+  }
+  status = registration_->RevokeInstallation(owner);
+  if (status != ERROR_SUCCESS) return status;
+  status = StopInstallation(package, owner);
+  if (status != ERROR_SUCCESS) return status;
+  if (request.operation == wire::Operation::kRestoreInstallation ||
+      (request.operation == wire::Operation::kStopInstallation && !already_revoked)) {
+    if (options_.persistent_device && request.operation == wire::Operation::kRestoreInstallation) {
+      auto transition = Transition(package, owner, false);
+      status = RefreshPrivatePackageTransition(transition);
+      if (status != ERROR_SUCCESS) return status;
+      PrivatePackageMode mode{};
+      status = QueryPrivatePackageTransition(transition, &mode);
+      if (status == ERROR_SUCCESS) status = DesktopGrants(package, mode == PrivatePackageMode::kDesktop);
+      if (status != ERROR_SUCCESS) return status;
+    }
+    std::wstring owner_directory;
+    status = PrepareOwnerDirectory(package, &owner_directory);
+    if (status != ERROR_SUCCESS) return status;
+    ProtectedOwnerJournal journal;
+    status = journal.Open(owner_directory);
+    bool retired = false;
+    if (status == ERROR_SUCCESS) status = journal.Retired(owner, &retired);
+    if (status != ERROR_SUCCESS || retired) return status != ERROR_SUCCESS ? status : ERROR_ACCESS_DENIED;
+    status = registration_->RestoreInstallation(owner);
+    if (status != ERROR_SUCCESS) return status;
+    revoked_installations_.erase(key);
+    if (!DeleteFileW(revocation_path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+PrivatePackageTransition Session::Transition(const std::wstring& package, const std::wstring& owner, bool desktop) {
+  PrivatePackageTransition transition;
+  transition.data_root = data_; transition.package = package; transition.owner = owner;
+  transition.journal_directory = owner_state_; transition.private_token = identity_->token();
+  transition.desktop_token = desktop_token_.get(); transition.system_server_sid = service_profile_->sid.value;
+  transition.to_desktop = desktop;
+  transition.stop_installation = [this, package, owner] {
+    revoked_installations_.insert({package, owner});
+    DWORD status = registration_->RevokeInstallation(owner);
+    if (status == ERROR_SUCCESS) status = StopInstallation(package, owner);
+    return status;
+  };
+  return transition;
+}
+
+DWORD Session::DesktopGrants(const std::wstring& package, bool enabled) {
+  PSID desktop = nullptr;
+  if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &desktop)) return GetLastError();
+  LocalMemory own_sid(desktop);
+  for (const auto& path : {data_ + L"\\data\\" + package, data_ + L"\\user_de\\0\\" + package,
+      data_ + L"\\misc\\profiles\\cur\\0\\" + package}) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+      const DWORD error = GetLastError();
+      if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
+      return error;
+    }
+    DWORD status = enabled ? container::Grant(path, desktop, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE, true) :
+        container::RevokeTree(path, desktop);
+    if (status != ERROR_SUCCESS) return status;
+  }
+  return ERROR_SUCCESS;
+}
+
+DWORD Session::Isolation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload) {
+  if (!options_.persistent_device || !entry.system_server || !entry.initialized || request.flags > 1 ||
+      request.pid || request.start_time || request.uid || request.target_sdk || request.start_sequence || request.lifetime_milliseconds)
+    return ERROR_ACCESS_DENIED;
+  wire::Reader reader(payload); std::u16string raw_package, raw_owner;
+  if (!reader.Read(&raw_package) || !reader.Read(&raw_owner) || !reader.empty()) return ERROR_INVALID_DATA;
+  const auto package = Wide(raw_package), owner = Wide(raw_owner);
+  if (!PackageName(package) || !ValidInstallationOwner(owner)) return ERROR_INVALID_PARAMETER;
+  Entry marker; marker.package = package; marker.installation = owner;
+  Handle pin; DWORD status = PinOwner(marker, &pin);
+  if (status != ERROR_SUCCESS) return status;
+  auto transition = Transition(package, owner, request.flags != 0);
+  if (request.operation == wire::Operation::kPrepareIsolation) return PreparePrivatePackageTransition(transition);
+  PrivatePackageMode mode{};
+  status = QueryPrivatePackageTransition(transition, &mode);
+  if (status != ERROR_SUCCESS) return status;
+  const bool pending = mode == PrivatePackageMode::kPendingPrivate || mode == PrivatePackageMode::kPendingDesktop;
+  const bool desktop = mode == PrivatePackageMode::kDesktop || mode == PrivatePackageMode::kPendingDesktop;
+  if (desktop != transition.to_desktop) return ERROR_ACCESS_DENIED;
+  if (pending) {
+    status = DesktopGrants(package, desktop);
+    if (status == ERROR_SUCCESS) status = CommitPrivatePackageTransition(transition);
+    if (status != ERROR_SUCCESS) return status;
+  }
+  status = registration_->RestoreInstallation(owner);
+  if (status == ERROR_SUCCESS) revoked_installations_.erase({package, owner});
+  return status;
+}
+
+DWORD Session::RecoverRevocations() {
+  WIN32_FIND_DATAW item{};
+  HANDLE search = FindFirstFileW((owner_state_ + L"\\revoked.*").c_str(), &item);
+  if (search == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : GetLastError();
+  struct CloseSearch { HANDLE value; ~CloseSearch() { FindClose(value); } } close{search};
+  unsigned count = 0;
+  do {
+    if (++count > 256 || (item.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return ERROR_INVALID_DATA;
+    const std::wstring leaf(item.cFileName);
+    if (leaf.size() < 46 || leaf.substr(0, 8) != L"revoked." || leaf[44] != L'.') return ERROR_INVALID_DATA;
+    const auto owner = leaf.substr(8, 36), package = leaf.substr(45);
+    if (!ValidInstallationOwner(owner) || !PackageName(package)) return ERROR_INVALID_DATA;
+    Entry marker; marker.package = package; marker.installation = owner;
+    Handle pin; const DWORD present = PinOwner(marker, &pin);
+    if (present == ERROR_FILE_NOT_FOUND || present == ERROR_PATH_NOT_FOUND) {
+      const DWORD status = RetireOwner(package, owner);
+      if (status != ERROR_SUCCESS) return status;
+    } else if (present != ERROR_SUCCESS) return present;
+    // Existing marker is a rolled-back/transient maintenance fence. Its owner
+    // may be readmitted; revoked network endpoints from the old process tree
+    // were destroyed with the previous service epoch.
+  } while (FindNextFileW(search, &item));
+  return GetLastError() == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : GetLastError();
+}
+
+DWORD Session::RetireOwner(const std::wstring& package, const std::wstring& owner) {
+  // A committed removal must have removed its durable owner marker. A
+  // transient clear/backup fence cannot retire an installed identity.
+  Entry marker; marker.package = package; marker.installation = owner;
+  Handle owner_pin; DWORD status = PinOwner(marker, &owner_pin);
+  if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND)
+    return status == ERROR_SUCCESS ? ERROR_BUSY : status;
+  revoked_installations_.insert({package, owner});
+  status = registration_->RevokeInstallation(owner);
+  if (status == ERROR_SUCCESS) status = StopInstallation(package, owner);
+  if (status != ERROR_SUCCESS) return status;
+  std::wstring directory; status = PrepareOwnerDirectory(package, &directory);
+  ProtectedOwnerJournal journal;
+  if (status == ERROR_SUCCESS) status = journal.Open(directory);
+  std::vector<ProtectedOwnerRecord> profiles;
+  if (status == ERROR_SUCCESS) status = journal.Profiles(owner, &profiles);
+  if (status != ERROR_SUCCESS) return status;
+  ProtectedOwnerRecord current{}; bool exists = false;
+  status = journal.Current(&current, &exists);
+  if (status != ERROR_SUCCESS) return status;
+  if (exists && std::wstring_view(current.installation) == owner && profiles.empty()) profiles.push_back(current);
+  if (!profiles.empty()) {
+    bool retired = false; status = journal.Retired(owner, &retired);
+    if (status == ERROR_SUCCESS && !retired) status = journal.Retire(
+        exists && std::wstring_view(current.installation) == owner ? current : profiles.back());
+    if (status != ERROR_SUCCESS) return status;
+  }
+  for (const auto& record : profiles) {
+    std::wstring name;
+    status = ProtectedProfileName(desktop_sid_, package, record.signer, owner, &name);
+    if (status == ERROR_SUCCESS) status = ScopeProfile(&name);
+    if (status != ERROR_SUCCESS) return status;
+    if (std::find(retired_profiles_.begin(), retired_profiles_.end(), name) == retired_profiles_.end()) {
+      if (retired_profiles_.size() >= 256) return ERROR_NOT_ENOUGH_QUOTA;
+      retired_profiles_.push_back(std::move(name));
+    }
+  }
+  const auto record = owner_state_ + L"\\revoked." + owner + L"." + package;
+  if (!DeleteFileW(record.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return GetLastError();
+  return ERROR_SUCCESS;
+}
+
 DWORD Session::InstallationJob(const Entry& entry, HANDLE* job) {
-  if (entry.system_server) { *job = system_job_.get(); return *job ? ERROR_SUCCESS : ERROR_NOT_READY; }
+  if (entry.system_server || entry.operator_process) { *job = system_job_.get(); return *job ? ERROR_SUCCESS : ERROR_NOT_READY; }
   if (!ValidInstallationOwner(entry.installation)) return ERROR_INVALID_PARAMETER;
   const auto key = std::make_pair(entry.package, entry.installation);
   auto found = installation_jobs_.find(key);
@@ -945,10 +1572,41 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
   if (status != ERROR_SUCCESS) return status;
   // This one-run route has no installed signing-lineage transaction. A package
   // spelling and retained owner marker cannot authorize a different signer.
-  if (exists && entry.installation == previous.installation && entry.signer != previous.signer)
+  const bool rotation = exists && entry.installation == previous.installation && entry.signer != previous.signer;
+  if (rotation && !options_.persistent_device)
     return ERROR_ACCESS_DENIED;
+  if (rotation) {
+    revoked_installations_.insert({entry.package, entry.installation});
+    status = registration_->RevokeInstallation(entry.installation);
+    if (status == ERROR_SUCCESS) status = StopInstallation(entry.package, entry.installation);
+    if (status != ERROR_SUCCESS) return status;
+    std::vector<ProtectedOwnerRecord> history;
+    status = journal.Profiles(entry.installation, &history);
+    if (status != ERROR_SUCCESS) return status;
+    for (const auto& old : history) {
+      if (entry.signer == old.signer) continue;
+      std::wstring profile;
+      status = ProtectedProfileName(desktop_sid_, entry.package, old.signer, entry.installation, &profile);
+      if (status == ERROR_SUCCESS) status = ScopeProfile(&profile);
+      container::Sid sid;
+      if (status == ERROR_SUCCESS) status = container::ContainerSid(profile, &sid);
+      if (status != ERROR_SUCCESS) return status;
+      for (const auto& path : {data_ + L"\\data\\" + entry.package, data_ + L"\\user_de\\0\\" + entry.package,
+          data_ + L"\\misc\\profiles\\cur\\0\\" + entry.package}) {
+        status = container::RevokeTree(path, sid.value);
+        if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return status;
+      }
+      if (std::find(retired_profiles_.begin(), retired_profiles_.end(), profile) == retired_profiles_.end()) {
+        if (retired_profiles_.size() >= 256) return ERROR_NOT_ENOUGH_QUOTA;
+        retired_profiles_.push_back(profile);
+      }
+    }
+  }
   const bool changed = !exists || entry.installation != previous.installation;
   if (exists && changed) {
+    // Revoke transferred networking capabilities before retiring the old owner.
+    status = registration_->RevokeInstallation(previous.installation);
+    if (status != ERROR_SUCCESS) return status;
     // Persist the fence before killing anything or changing a new owner's ACLs.
     status = journal.Retire(previous);
     if (status != ERROR_SUCCESS) return status;
@@ -969,10 +1627,11 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
     for (const auto& old : old_profiles) {
       std::wstring profile;
       status = ProtectedProfileName(desktop_sid_, entry.package, old.signer, old.installation, &profile);
+      if (status == ERROR_SUCCESS) status = ScopeProfile(&profile);
       if (status != ERROR_SUCCESS) return status;
-      container::Sid retired;
-      status = container::ContainerSid(profile, &retired);
-      if (status == ERROR_SUCCESS) status = StopLegacyProfile(retired.value);
+      container::Sid retired_profile_sid;
+      status = container::ContainerSid(profile, &retired_profile_sid);
+      if (status == ERROR_SUCCESS) status = StopLegacyProfile(retired_profile_sid.value);
       if (status != ERROR_SUCCESS) return status;
       for (const auto& path : {data_ + L"\\data\\" + entry.package,
            data_ + L"\\user_de\\0\\" + entry.package}) {
@@ -983,7 +1642,7 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
         }
         // A recreated marker is not proof that existing userdata is fresh.
         // Retain old contents and fail instead of regranting them to a new SID.
-        status = container::RequireNoGrantTree(path, retired.value);
+        status = container::RequireNoGrantTree(path, retired_profile_sid.value);
         if (status != ERROR_SUCCESS) return status;
       }
       if (std::find(retired_profiles_.begin(), retired_profiles_.end(), profile) == retired_profiles_.end()) {
@@ -995,10 +1654,10 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
       if (old->installation != previous.installation || old->package != entry.package) continue;
       status = TerminateTree(*old, ERROR_OPERATION_ABORTED);
       if (status != ERROR_SUCCESS) return status;
-      old->apk_pin.reset();
+      old->apk_pin.reset(); old->archive_pins.clear();
     }
   }
-  if (changed) {
+  if (changed && !options_.persistent_device) {
     std::wstring legacy_name;
     status = LegacyProtectedApplicationProfileName(desktop_sid_, entry.package, entry.signer, &legacy_name);
     container::Sid legacy;
@@ -1040,7 +1699,10 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
   ProtectedOwnerRecord current{};
   std::copy(entry.installation.begin(), entry.installation.end(), current.installation);
   std::copy(entry.signer.begin(), entry.signer.end(), current.signer);
-  return journal.Publish(current);
+  status = journal.Publish(current, options_.persistent_device);
+  if (status == ERROR_SUCCESS && rotation) status = registration_->RestoreInstallation(entry.installation);
+  if (status == ERROR_SUCCESS && rotation) revoked_installations_.erase({entry.package, entry.installation});
+  return status;
 }
 
 void Session::CleanupOwners(bool stopping) {
@@ -1054,6 +1716,13 @@ void Session::CleanupOwners(bool stopping) {
         [&](const auto& item) { return item.second->profile && item.second->profile->name == *at; });
     if (retained) { ++at; continue; }
     DWORD status = ERROR_SUCCESS;
+    container::Sid network_sid;
+    status = container::ContainerSid(*at, &network_sid);
+    if (status == ERROR_SUCCESS) status = NativeNetworkPolicy::Retire(network_sid.value);
+    if (status != ERROR_SUCCESS) {
+      RecordStartup(directory_, "network.retired-cleanup", status);
+      ++at; continue;
+    }
     if (!ImpersonateLoggedOnUser(identity_->token())) status = GetLastError();
     else {
       status = container::DeleteContainerProfile(*at);
@@ -1086,7 +1755,201 @@ DWORD Session::GrantAppFiles(Entry& entry) {
   if (GetFileAttributesW(properties.c_str()) != INVALID_FILE_ATTRIBUTES) {
     status = container::Grant(properties, runtime_capability_.value, FILE_GENERIC_READ, true);
   }
+  if (status == ERROR_SUCCESS && entry.unisolated) {
+    PSID user = nullptr;
+    if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &user)) return GetLastError();
+    LocalMemory own_user(user);
+    status = container::Grant(code, user, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, true);
+    if (status == ERROR_SUCCESS) status = DesktopGrants(package, true);
+    if (status == ERROR_SUCCESS) status = GrantProtectedStoragePolicy(data_, package, user);
+    if (status == ERROR_SUCCESS && GetFileAttributesW(properties.c_str()) != INVALID_FILE_ATTRIBUTES)
+      status = container::Grant(properties, user, FILE_GENERIC_READ, true);
+  }
   return status;
+}
+
+DWORD Session::EnrollFork(Entry& parent, const wire::Request& request,
+    const std::vector<std::byte>& payload, wire::Reply* reply) {
+  if (!parent.initialized || parent.system_server || parent.operator_process || !payload.empty() ||
+      request.pid || request.uid || request.target_sdk || request.flags || request.start_time || request.start_sequence ||
+      request.lifetime_milliseconds || !request.standard_handles[0] || request.standard_handles[0] > UINTPTR_MAX ||
+      request.standard_handles[1] || request.standard_handles[2] || processes_.size() >= 128) return ERROR_ACCESS_DENIED;
+  Entry* root = Root(parent);
+  if (!root || revoked_installations_.count({parent.package, parent.installation})) return ERROR_ACCESS_DENIED;
+  Handle marker; DWORD status = PinOwner(parent, &marker);
+  if (status != ERROR_SUCCESS) return status;
+  HANDLE raw = nullptr;
+  if (!DuplicateHandle(parent.launch->process(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(request.standard_handles[0])),
+      GetCurrentProcess(), &raw, PROCESS_ALL_ACCESS, FALSE, 0)) return GetLastError();
+  Handle captured(raw);
+  if (Find(GetProcessId(raw), CreationTime(raw))) return ERROR_ALREADY_EXISTS;
+  HANDLE job = nullptr; status = InstallationJob(parent, &job);
+  if (status != ERROR_SUCCESS) return status;
+  auto child = std::make_unique<Entry>();
+  status = AuthorityLaunch::AdoptFork(*parent.launch, raw, job, &cleanup_.profile_error, &child->launch);
+  if (status != ERROR_SUCCESS) return status;
+  child->fork_child = true; child->unisolated = parent.unisolated; child->uid = parent.uid; child->parent = parent.registration;
+  child->root_app = parent.root_app; child->registration = next_id_++;
+  child->package = parent.package; child->signer = parent.signer; child->digest = parent.digest;
+  child->apk = parent.apk; child->installation = parent.installation;
+  child->profile = parent.profile; child->app_environment = parent.app_environment; child->internet = parent.internet;
+  child->block = root->block;
+  child->working_directory = parent.working_directory;
+  child->start_time = CreationTime(raw);
+  if (!child->start_time) return ERROR_INVALID_DATA;
+  for (const auto& pin : parent.archive_pins) {
+    HANDLE duplicated = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), pin.get(), GetCurrentProcess(), &duplicated, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+    child->archive_pins.emplace_back(duplicated);
+  }
+  if (parent.apk_pin) {
+    HANDLE duplicated = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), parent.apk_pin.get(), GetCurrentProcess(), &duplicated, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+    child->apk_pin.reset(duplicated);
+  }
+  status = MakeLogs(*child);
+  if (status == ERROR_SUCCESS) status = ProtectedSignalChannel::Create(raw, &child->signals);
+  LocalMemory descriptor;
+  if (status == ERROR_SUCCESS) status = PipeSecurity(raw, &descriptor);
+  if (status != ERROR_SUCCESS) return status;
+  SECURITY_ATTRIBUTES security{sizeof(security), descriptor.get(), FALSE};
+  const auto locator = wire::ForkLocator(child->launch->pid(), child->start_time);
+  status = AuthorityPeer::Create(raw, locator.c_str(), &security, &child->peer);
+  if (status == ERROR_SUCCESS) status = registration_->Register(child->registration, child->uid,
+      binder::PeerRole::kClient, *child->launch, child->installation, child->package);
+  if (status != ERROR_SUCCESS) return status;
+  Entry* admitted = child.get();
+  processes_.emplace(child->registration, std::move(child));
+  try { admitted->worker = std::thread([this, admitted] { Serve(*admitted); }); }
+  catch (const std::system_error&) {
+    registration_->Revoke(admitted->registration);
+    const uint64_t id = admitted->registration;
+    admitted->launch->Stop(5000); processes_.erase(id);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  reply->pid = admitted->launch->pid(); reply->start_time = admitted->start_time;
+  return ERROR_SUCCESS;
+}
+
+DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
+    const std::vector<std::byte>& payload, wire::Reply* reply) {
+  if (!requester.system_server || !requester.initialized || request.uid || request.target_sdk ||
+      request.start_sequence || request.pid || request.start_time || request.flags ||
+      request.lifetime_milliseconds || compilers_.size() >= 16) return ERROR_ACCESS_DENIED;
+  wire::Reader reader(payload); wire::SpawnIdentity identity;
+  std::u16string raw_tool, memory, cpu, count;
+  if (!wire::ReadSpawnIdentity(reader, &identity) || !reader.Read(&raw_tool) ||
+      !reader.Read(&memory) || !reader.Read(&cpu) || !reader.Read(&count)) return ERROR_INVALID_DATA;
+  const auto number = [](std::u16string_view value, uint32_t limit, uint32_t* output) {
+    if (value.empty() || value.size() > 10) return false;
+    uint64_t result = 0;
+    for (char16_t c : value) { if (c < u'0' || c > u'9') return false; result = result * 10 + c - u'0'; if (result > limit) return false; }
+    *output = static_cast<uint32_t>(result); return true;
+  };
+  uint32_t memory_mib = 0, cpu_rate = 0, arguments_count = 0;
+  if (!number(memory, 4096, &memory_mib) || !number(cpu, 10000, &cpu_rate) ||
+      !number(count, 128, &arguments_count) || !arguments_count) return ERROR_INVALID_PARAMETER;
+  std::vector<std::wstring> arguments;
+  for (uint32_t index = 0; index < arguments_count; ++index) {
+    std::u16string argument; if (!reader.Read(&argument)) return ERROR_INVALID_DATA;
+    arguments.push_back(Wide(argument));
+  }
+  const auto package = Wide(identity.package), base = Wide(identity.apk), tool = Wide(raw_tool);
+  const auto scope = Wide(identity.installation);
+  if (!reader.empty() || !PackageName(package) || !ValidInstallationOwner(scope) ||
+      !HexDigest(Wide(identity.signer)) || (tool != L"dex2oat" && tool != L"profman")) return ERROR_INVALID_PARAMETER;
+  // Installation-time compilation precedes publication of the installation
+  // owner marker. Its complete code generation is instead verified and pinned
+  // by the already authenticated package manager and this exact manifest.
+  const auto generation = base.substr(0, base.find_last_of(L'\\'));
+  const auto prefix = data_ + L"\\app\\" + package + L"-";
+  if (generation.size() <= prefix.size() || !Same(std::wstring_view(generation).substr(0, prefix.size()), prefix) ||
+      generation.find(L'\\', prefix.size()) != std::wstring::npos) return ERROR_ACCESS_DENIED;
+  std::vector<Handle> pins;
+  DWORD status = PinArchives(identity, &pins);
+  if (status != ERROR_SUCCESS) return status;
+  CompilerAdmission admission;
+  status = AdmitCompiler(runtime_, data_, package, base, tool, arguments, &admission, system_view_);
+  if (status != ERROR_SUCCESS) return status;
+  std::wstring profile_name = L"Gesher.Compile." + scope;
+  profile_name += L"." + std::to_wstring(next_id_++);
+  status = ScopeProfile(&profile_name);
+  if (status != ERROR_SUCCESS) return status;
+  std::shared_ptr<Profile> profile;
+  status = CreateProfile(profile_name, &profile);
+  if (status != ERROR_SUCCESS) return status;
+  auto resources = std::make_shared<CompilerResources>();
+  resources->profile = profile; resources->error = &cleanup_.profile_error;
+  const auto admit = [&](const std::wstring& path, bool directory, DWORD rights) -> DWORD {
+    Handle pin(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
+        directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr));
+    if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(pin.get(), &info)) return GetLastError();
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != directory || (!directory && info.nNumberOfLinks != 1)) return ERROR_ACCESS_DENIED;
+    std::wstring final(32768, L'\0');
+    const DWORD size = GetFinalPathNameByHandleW(pin.get(), final.data(), static_cast<DWORD>(final.size()), FILE_NAME_NORMALIZED);
+    if (!size || size >= final.size()) return ERROR_INVALID_DATA;
+    final.resize(size); if (!Same(final, L"\\\\?\\" + path)) return ERROR_ACCESS_DENIED;
+    const DWORD granted = container::Grant(path, profile->sid.value, rights, directory);
+    if (granted != ERROR_SUCCESS) return granted;
+    resources->grants.emplace_back(path, directory);
+    pins.push_back(std::move(pin)); return ERROR_SUCCESS;
+  };
+  for (const auto& file : admission.read_only_files) {
+    status = admit(file, false, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+    if (status != ERROR_SUCCESS) return status;
+  }
+  for (const auto& archive : identity.archives) {
+    status = admit(generation + L"\\" + Wide(archive.file), false, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+    if (status != ERROR_SUCCESS) return status;
+  }
+  for (const auto& directory : admission.writable_directories) {
+    status = admit(directory, true, FILE_ALL_ACCESS);
+    if (status != ERROR_SUCCESS) return status;
+  }
+  const auto temporary = root_ + L"\\tmp\\compiler-" + scope;
+  status = PrivateDirectory(temporary, identity_->sid());
+  if (status == ERROR_SUCCESS) status = container::Grant(temporary, profile->sid.value, FILE_ALL_ACCESS, true);
+  if (status != ERROR_SUCCESS) return status;
+  resources->grants.emplace_back(temporary, true);
+  const auto environment = Environment(1000, {}, temporary);
+  const auto executable = runtime_ + L"\\" + tool + L".exe";
+  std::wstring command;
+  for (const auto& argument : arguments) { if (!command.empty()) command += L" "; command += Quote(argument); }
+  if (command.size() >= 30000) return ERROR_BUFFER_OVERFLOW;
+  Handle input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+  Handle log(CreateFileW((root_ + L"\\logs\\dexopt.log").c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (input.get() == INVALID_HANDLE_VALUE || log.get() == INVALID_HANDLE_VALUE) return GetLastError();
+  SID_AND_ATTRIBUTES cap{runtime_capability_.value, SE_GROUP_ENABLED};
+  const SECURITY_CAPABILITIES capabilities{profile->sid.value, &cap, 1, 0};
+  AuthorityLaunchSpec spec{executable.c_str(), runtime_.c_str(), command, environment,
+      capabilities, identity_->sid(), identity_->session(), &cleanup_.profile_error, nullptr,
+      identity_->session_objects(), identity_->app_container_objects(), profile->package_objects.get()};
+  spec.standard_handles = {input.get(), log.get(), log.get()};
+  std::vector<HANDLE> raw_pins; for (const auto& pin : pins) raw_pins.push_back(pin.get());
+  std::unique_ptr<CompilerWorker> worker;
+  status = CompilerWorker::Create(identity_->token(), spec, memory_mib, cpu_rate, raw_pins, resources, &worker);
+  if (status == ERROR_SUCCESS) status = profile->PinPackageObjects(worker->launch());
+  HANDLE wait = nullptr;
+  if (status == ERROR_SUCCESS) status = worker->DuplicateWaitHandle(requester.launch->process(), &wait);
+  if (status != ERROR_SUCCESS) return status;
+  const uint64_t id = next_id_++;
+  reply->pid = worker->pid(); reply->start_time = worker->start_time();
+  auto inserted = compilers_.emplace(id, Compile{package, std::move(worker)}).first;
+  status = inserted->second.worker->Start();
+  if (status != ERROR_SUCCESS) {
+    HANDLE local = nullptr;
+    if (DuplicateHandle(requester.launch->process(), wait, GetCurrentProcess(), &local, 0, FALSE,
+        DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS)) CloseHandle(local);
+    inserted->second.worker->Stop();
+    return status;
+  }
+  reply->wait_handle = reinterpret_cast<uintptr_t>(wait);
+  return ERROR_SUCCESS;
 }
 
 DWORD Session::Spawn(Entry& requester, const wire::Request& request,
@@ -1120,7 +1983,10 @@ DWORD Session::Spawn(Entry& requester, const wire::Request& request,
     if (!AllowedEnvironment(setting) || !keys.emplace(setting.substr(0, setting.find(L'=')), true).second) return ERROR_INVALID_PARAMETER;
     environment.push_back(setting);
   }
-  DWORD status = PinApk(entry->apk, entry->digest, &entry->apk_pin);
+  const auto installation_key = std::make_pair(entry->package, entry->installation);
+  const auto stopped = stopped_through_.find(installation_key);
+  if (stopped != stopped_through_.end() && request.start_sequence <= stopped->second) return ERROR_ACCESS_DENIED;
+  DWORD status = PinArchives(identity, &entry->archive_pins);
   if (status != ERROR_SUCCESS) return status;
   // The protected marker is the installer's durable authority, not a caller's
   // UUID assertion. Keep the exact marker pinned without DELETE sharing until
@@ -1135,12 +2001,46 @@ DWORD Session::Spawn(Entry& requester, const wire::Request& request,
   if (status == ERROR_SUCCESS) status = PrepareOwner(*entry, owner_journal);
   if (status != ERROR_SUCCESS) return status;
   entry->uid = request.uid;
-  entry->internet = std::find(environment.begin(), environment.end(), L"GESHER_INET=0") == environment.end();
+  for (const auto* policy : {L"GESHER_INET", L"GESHER_LAN", L"GESHER_HOST_LOOPBACK", L"GESHER_ISOLATION_APPROVED"}) {
+    const auto zero = std::wstring(policy) + L"=0", one = std::wstring(policy) + L"=1";
+    if (std::find(environment.begin(), environment.end(), zero) == environment.end() &&
+        std::find(environment.begin(), environment.end(), one) == environment.end()) return ERROR_INVALID_PARAMETER;
+  }
+  entry->internet = std::find(environment.begin(), environment.end(), L"GESHER_INET=1") != environment.end();
+  entry->unisolated = std::find(environment.begin(), environment.end(), L"GESHER_ISOLATION_APPROVED=1") != environment.end();
+  if (entry->unisolated && !options_.persistent_device) return ERROR_ACCESS_DENIED;
+  if (options_.persistent_device) {
+    auto transition = Transition(entry->package, entry->installation, entry->unisolated);
+    PrivatePackageMode mode{};
+    status = QueryPrivatePackageTransition(transition, &mode);
+    if (status != ERROR_SUCCESS) return status;
+    // An update invalidates a generation-bound Java opt-out receipt. Restore
+    // private storage with actual old-handle retirement before running it.
+    if (mode == PrivatePackageMode::kDesktop && !entry->unisolated) {
+      status = PreparePrivatePackageTransition(transition);
+      if (status != ERROR_SUCCESS) return status;
+      mode = PrivatePackageMode::kPendingPrivate;
+    }
+    const bool desktop_mode = mode == PrivatePackageMode::kDesktop || mode == PrivatePackageMode::kPendingDesktop;
+    const bool pending = mode == PrivatePackageMode::kPendingDesktop || mode == PrivatePackageMode::kPendingPrivate;
+    if (desktop_mode != entry->unisolated) return ERROR_ACCESS_DENIED;
+    if (pending) {
+      // Only the trusted SystemServer's canonical, durable receipt can finish
+      // a matching prepared transaction after a crash.
+      status = DesktopGrants(entry->package, desktop_mode);
+      if (status == ERROR_SUCCESS) status = CommitPrivatePackageTransition(transition);
+      if (status == ERROR_SUCCESS) status = registration_->RestoreInstallation(entry->installation);
+      if (status != ERROR_SUCCESS) return status;
+      revoked_installations_.erase(installation_key);
+    }
+  }
+  if (revoked_installations_.count(installation_key)) return ERROR_ACCESS_DENIED;
   entry->app_environment = environment;
   entry->parent = requester.registration;
   entry->root_app = entry->registration = next_id_++;
   std::wstring profile_name;
   status = ProtectedProfileName(desktop_sid_, entry->package, entry->signer, entry->installation, &profile_name);
+  if (status == ERROR_SUCCESS) status = ScopeProfile(&profile_name);
   if (status == ERROR_SUCCESS) status = CreateProfile(profile_name, &entry->profile);
   if (status == ERROR_SUCCESS) status = GrantAppFiles(*entry);
   if (status == ERROR_SUCCESS) status = MakeLogs(*entry);
@@ -1156,8 +2056,10 @@ DWORD Session::Spawn(Entry& requester, const wire::Request& request,
   // The selected physical object is retained from the elevated chooser. Grant
   // it once, only to the exact verified APK's primary process.
   if (selected_package && selected_ && process_name == launched->package) {
+    std::unique_ptr<BlockSession> selected_block;
     status = BlockSession::Adopt(std::move(selected_), launched->launch->process(),
-        GetTickCount64() + 3600000, &launched->block);
+        GetTickCount64() + 3600000, &selected_block);
+    if (status == ERROR_SUCCESS) launched->block = std::move(selected_block);
     if (status != ERROR_SUCCESS) {
       registration_->Revoke(launched->registration);
       TerminateProcess(launched->launch->process(), status);
@@ -1184,14 +2086,14 @@ DWORD Session::Initialize(Entry& entry, wire::Reply* reply) {
   reply->signal_event = reinterpret_cast<uintptr_t>(signal_event);
   // No generic numeric HANDLE is accepted on this path. All transferred
   // resources were created or type-checked by this authority for this process.
-  for (size_t i = 0; i < 3; ++i) {
+  for (size_t i = 0; !entry.fork_child && i < 3; ++i) {
     HANDLE handle = nullptr;
     if (!entry.standard[i] || !DuplicateHandle(GetCurrentProcess(), entry.standard[i].get(),
         entry.launch->process(), &handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
     reply->standard_handles[i] = reinterpret_cast<uintptr_t>(handle);
   }
   Entry* root = Root(entry);
-  if (root && root->block) {
+  if (!entry.fork_child && root && root->block) {
     BlockGuestHandles handles;
     const DWORD status = root->block->AttachChild(entry.launch->process(), &handles);
     if (status != ERROR_SUCCESS) return status;
@@ -1215,7 +2117,7 @@ DWORD Session::Dispatch(Entry& entry, const wire::Request& request,
   if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
   if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
       request.payload_bytes != payload.size() || request.payload_bytes > wire::kMaximumPayload) return ERROR_INVALID_DATA;
-  if (request.operation != wire::Operation::kSpawnCommand &&
+  if (request.operation != wire::Operation::kSpawnCommand && request.operation != wire::Operation::kEnrollFork &&
       (request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2])) return ERROR_INVALID_DATA;
   if (!entry.initialized) {
     if (request.operation != wire::Operation::kInitialize || !payload.empty() || request.uid ||
@@ -1224,14 +2126,68 @@ DWORD Session::Dispatch(Entry& entry, const wire::Request& request,
     reply->pid = request.pid; reply->start_time = request.start_time;
     return Initialize(entry, reply);
   }
+  if (request.operation == wire::Operation::kStopInstallation ||
+      request.operation == wire::Operation::kRevokeInstallation || request.operation == wire::Operation::kRestoreInstallation ||
+      request.operation == wire::Operation::kRetireInstallation)
+    return ChangeInstallation(entry, request, payload);
+  if (request.operation == wire::Operation::kPrepareIsolation || request.operation == wire::Operation::kCommitIsolation)
+    return Isolation(entry, request, payload);
+  if (request.operation == wire::Operation::kDesktopProcessAlive) {
+    if (!entry.system_server || !payload.empty() || !request.pid || !request.start_time || request.uid ||
+        request.target_sdk || request.flags || request.start_sequence || request.lifetime_milliseconds)
+      return ERROR_ACCESS_DENIED;
+    reply->pid = request.pid; reply->start_time = request.start_time;
+    // Return only liveness of this exact WTS user's process generation. Never
+    // give the private server access to a desktop process or its handle table.
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, request.pid));
+    if (!process.get() || process.get() == INVALID_HANDLE_VALUE || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT)
+      return ERROR_SUCCESS;
+    FILETIME born{}, exited{}, kernel{}, user_time{};
+    if (!GetProcessTimes(process.get(), &born, &exited, &kernel, &user_time) ||
+        ((static_cast<uint64_t>(born.dwHighDateTime) << 32) | born.dwLowDateTime) != request.start_time)
+      return ERROR_SUCCESS;
+    HANDLE raw = nullptr; if (!OpenProcessToken(process.get(), TOKEN_QUERY, &raw)) return ERROR_SUCCESS;
+    Handle token(raw); DWORD size = 0, session = 0, contained = 1;
+    TOKEN_STATISTICS stats{}, desktop_stats{};
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    if (GetTokenInformation(raw, TokenUser, user, sizeof(user), &size) &&
+        GetTokenInformation(raw, TokenSessionId, &session, sizeof(session), &size) &&
+        GetTokenInformation(raw, TokenIsAppContainer, &contained, sizeof(contained), &size) &&
+        GetTokenInformation(raw, TokenStatistics, &stats, sizeof(stats), &size) &&
+        GetTokenInformation(desktop_token_.get(), TokenStatistics, &desktop_stats, sizeof(desktop_stats), &size) &&
+        !contained && session == options_.desktop_session && SidText(reinterpret_cast<TOKEN_USER*>(user)->User.Sid) == desktop_sid_ &&
+        stats.AuthenticationId.LowPart == desktop_stats.AuthenticationId.LowPart &&
+        stats.AuthenticationId.HighPart == desktop_stats.AuthenticationId.HighPart)
+      reply->running = 1;
+    return ERROR_SUCCESS;
+  }
+  if (request.operation == wire::Operation::kRefreshDesktopResources) {
+    if (!entry.system_server || !payload.empty() || request.pid || request.start_time || request.uid ||
+        request.target_sdk || request.flags || request.start_sequence || request.lifetime_milliseconds)
+      return ERROR_ACCESS_DENIED;
+    return desktop_resources_ ? desktop_resources_->RefreshNow() : ERROR_NOT_READY;
+  }
+  if (request.operation == wire::Operation::kOpenControlPanel) {
+    if (!entry.system_server || !payload.empty() || request.pid || request.start_time || request.uid ||
+        request.target_sdk || request.flags || request.start_sequence || request.lifetime_milliseconds)
+      return ERROR_ACCESS_DENIED;
+    return OpenControlPanel();
+  }
   if (request.operation == wire::Operation::kSpawn) return Spawn(entry, request, payload, reply);
+  if (request.operation == wire::Operation::kSpawnCompiler) return SpawnCompiler(entry, request, payload, reply);
   if (request.operation == wire::Operation::kSpawnCommand) return SpawnCommand(entry, request, payload, reply);
+  if (request.operation == wire::Operation::kEnrollFork) return EnrollFork(entry, request, payload, reply);
   if (request.operation == wire::Operation::kInitialize || request.uid || request.target_sdk || request.start_sequence) return ERROR_INVALID_DATA;
   // USB observation is dispatched separately, after releasing mutex_. Driver
   // I/O must not hold the process registry or delay another process's revoke.
   if (request.operation == wire::Operation::kUsbObservation) return ERROR_INVALID_FUNCTION;
   Entry* child = Find(request.pid, request.start_time);
   reply->pid = request.pid; reply->start_time = request.start_time;
+  if (!child && entry.system_server && request.operation == wire::Operation::kKill &&
+      payload.empty() && !request.flags && !request.lifetime_milliseconds) {
+    for (auto& [id, compiler] : compilers_) if (compiler.worker->pid() == request.pid &&
+        compiler.worker->start_time() == request.start_time) return compiler.worker->Stop();
+  }
   if (!child) {
     for (auto found = exits_.begin(); found != exits_.end(); ++found) {
       const Exit& exited = found->second;
@@ -1286,6 +2242,46 @@ DWORD Session::Dispatch(Entry& entry, const wire::Request& request,
     default: return ERROR_INVALID_FUNCTION;
   }
 }
+
+DWORD Session::ResolveProxy(Entry& entry, const wire::Request& request,
+    const std::vector<std::byte>& payload, wire::Reply* reply) try {
+  std::u16string raw_url;
+  {
+    std::lock_guard lock(mutex_);
+    if (!entry.initialized || (!entry.system_server && !entry.internet) || entry.operator_process ||
+        WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT ||
+        WaitForSingleObject(entry.launch->process(), 0) != WAIT_TIMEOUT ||
+        revoked_installations_.count({entry.package, entry.installation})) return ERROR_ACCESS_DENIED;
+    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+        request.operation != wire::Operation::kResolveDesktopProxy || request.payload_bytes != payload.size() ||
+        request.pid || request.uid || request.target_sdk || request.flags || request.start_time || request.start_sequence ||
+        request.lifetime_milliseconds || request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2])
+      return ERROR_INVALID_DATA;
+    wire::Reader reader(payload);
+    if (!reader.Read(&raw_url) || !reader.empty()) return ERROR_INVALID_DATA;
+  }
+  std::wstring result;
+  DWORD status = ResolveDesktopProxy(desktop_token_.get(), entry.launch->process(), stop_, options_.service_stop,
+      Wide(raw_url), &result);
+  if (status != ERROR_SUCCESS) return status;
+  std::lock_guard lock(mutex_);
+  if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT || WaitForSingleObject(entry.launch->process(), 0) != WAIT_TIMEOUT ||
+      revoked_installations_.count({entry.package, entry.installation})) return ERROR_CANCELLED;
+  if (result.empty() || result.size() > 32768) return ERROR_BUFFER_OVERFLOW;
+  const DWORD bytes = static_cast<DWORD>(result.size() * sizeof(wchar_t));
+  // One bounded response section per admitted process. A caller retaining old
+  // read handles cannot cause unbounded pagefile allocation in the service.
+  if (!entry.proxy_reply) entry.proxy_reply.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 65536, nullptr));
+  if (!entry.proxy_reply) return GetLastError();
+  void* mapped = MapViewOfFile(entry.proxy_reply.get(), FILE_MAP_WRITE, 0, 0, bytes);
+  if (!mapped) return GetLastError();
+  std::memcpy(mapped, result.data(), bytes); UnmapViewOfFile(mapped);
+  HANDLE delivered = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), entry.proxy_reply.get(), entry.launch->process(), &delivered,
+      SECTION_MAP_READ | SECTION_QUERY, FALSE, 0)) return GetLastError();
+  reply->observation_section = reinterpret_cast<uintptr_t>(delivered); reply->observation_bytes = bytes;
+  return ERROR_SUCCESS;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 
 DWORD Session::ArchiveLegacyKeys(Entry& entry, const wire::Request& request,
     const std::vector<std::byte>& payload, wire::Reply* reply) try {
@@ -1428,6 +2424,8 @@ void Session::Serve(Entry& entry) {
         reply.status = ValidateUsbObservation(entry, request, payload, &query);
       }
       if (reply.status == ERROR_SUCCESS) reply.status = ObserveUsb(entry, query, &reply);
+    } else if (request.operation == wire::Operation::kResolveDesktopProxy) {
+      reply.status = ResolveProxy(entry, request, payload, &reply);
     } else if (request.operation == wire::Operation::kArchiveLegacyKeys) {
       reply.status = ArchiveLegacyKeys(entry, request, payload, &reply);
     } else {
@@ -1448,10 +2446,13 @@ void Session::Serve(Entry& entry) {
 }
 
 DWORD Session::TerminateTree(Entry& entry, DWORD code) {
-  if (entry.block) entry.block->Revoke();
+  if (entry.block && std::none_of(processes_.begin(), processes_.end(), [&](const auto& item) {
+      return item.second.get() != &entry && item.second->fork_child && item.second->block == entry.block &&
+          WaitForSingleObject(item.second->launch->process(), 0) == WAIT_TIMEOUT;
+    })) entry.block->Revoke();
   DWORD result = ERROR_SUCCESS;
   for (auto& [id, child] : processes_) {
-    if (child->parent != entry.registration) continue;
+    if (child->parent != entry.registration || child->fork_child) continue;
     const DWORD status = TerminateTree(*child, code);
     if (status != ERROR_SUCCESS) result = status;
   }
@@ -1472,6 +2473,9 @@ void Session::Reap() {
     std::vector<std::unique_ptr<Entry>> completed;
     {
       std::lock_guard lock(mutex_);
+      for (auto item = compilers_.begin(); item != compilers_.end();) {
+        if (item->second.worker->Exited()) item = compilers_.erase(item); else ++item;
+      }
       for (auto found = processes_.begin(); found != processes_.end();) {
         Entry& entry = *found->second;
         if (entry.system_server || !entry.finished.load()) { ++found; continue; }
@@ -1508,7 +2512,7 @@ void Session::Reap() {
         // A completed protected application session releases the optional
         // authority for the next explicit launch. Never stop another live app
         // or a still-running admitted command to make room for it.
-        if (!live) SetEvent(stop_);
+        if (!live && !options_.persistent_device) SetEvent(stop_);
       }
     }
     // The workers and media brokers can finish while acquiring their own
@@ -1531,20 +2535,29 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   startup_stage_ = "runtime.wts-desktop-token";
   if (!WTSQueryUserToken(options_.desktop_session, &desktop_raw)) return GetLastError();
   const Handle desktop(desktop_raw);
+  HANDLE retained_desktop = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), desktop.get(), GetCurrentProcess(), &retained_desktop,
+      0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+  desktop_token_.reset(retained_desktop);
   DWORD status = ProtectedIdentity::Create(executable, options_.desktop_session, &identity_,
                                            &startup_stage_, &cleanup_);
   if (status != ERROR_SUCCESS) return status;
   startup_stage_ = "runtime.files-capability";
   status = container::CapabilitySid(container::kRuntimeFilesCapability, &runtime_capability_);
   if (status != ERROR_SUCCESS) return status;
-  std::wstring registration, listeners;
+  std::wstring registration, listeners, media_locator;
   startup_stage_ = "runtime.binder-locators";
   status = BinderAuthorityControl::CreateLocator(&registration);
   if (status == ERROR_SUCCESS) status = BinderAuthorityControl::CreateLocator(&listeners);
+  if (status == ERROR_SUCCESS) status = BinderAuthorityControl::CreateLocator(&media_locator);
   if (status == ERROR_SUCCESS) status = BinderListenerFactory::CreateLocator(&binder_data_);
   if (status != ERROR_SUCCESS) return status;
   status = PrepareData(desktop.get(), executable);
   if (status != ERROR_SUCCESS) return status;
+  if (options_.persistent_device && !DeleteFileW((data_ + L"\\system\\gesher-device.ready").c_str())) {
+    const DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return error;
+  }
   startup_stage_ = "runtime.open-readiness-event";
   if (!options_.ready_event.empty()) {
     ready_.reset(OpenEventW(EVENT_MODIFY_STATE, FALSE, options_.ready_event.c_str()));
@@ -1556,29 +2569,36 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   if (!length || length >= MAX_PATH) return ERROR_PATH_NOT_FOUND;
   std::vector<std::wstring> base = {
       L"PATH=" + runtime_ + L";" + windows + L"\\System32", L"SystemRoot=" + std::wstring(windows),
-      L"WINDIR=" + std::wstring(windows), L"ANDROID_ROOT=" + GuestPath(runtime_ + L"\\system"),
+      L"WINDIR=" + std::wstring(windows), L"ANDROID_ROOT=" + GuestPath(system_view_),
       L"ANDROID_ART_ROOT=" + GuestPath(runtime_ + L"\\art"), L"ANDROID_I18N_ROOT=" + GuestPath(runtime_ + L"\\i18n"),
       L"ANDROID_TZDATA_ROOT=" + GuestPath(runtime_ + L"\\tzdata"), L"ANDROID_DATA=" + GuestPath(data_),
-      L"GESHER_LOGS=" + GuestPath(root_ + L"\\logs"), L"GESHER_BINDER=protected-" + binder_data_.substr(binder_data_.size() - 32)};
+      L"GESHER_LOGS=" + GuestPath(root_ + L"\\logs"), L"GESHER_SHORTCUTS=0",
+      L"GESHER_BINDER=protected-" + binder_data_.substr(binder_data_.size() - 32)};
+  if (desktop_resources_) base.push_back(L"GESHER_DESKTOP_RESOURCES=" + desktop_resources_->directory());
+  if (documents_drive_) base.push_back(L"GESHER_DOCUMENTS_DRIVE=" + std::wstring(1, documents_drive_));
+  PWSTR desktop_profile = nullptr;
+  const HRESULT profile_status = SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, desktop.get(), &desktop_profile);
+  if (FAILED(profile_status)) return HRESULT_CODE(profile_status);
+  base.push_back(L"GESHER_DESKTOP_USER_PROFILE=" + std::wstring(desktop_profile));
+  CoTaskMemFree(desktop_profile);
   startup_stage_ = "runtime.private-profile-environment";
   status = identity_->AppendProfileEnvironment(&base);
   if (status != ERROR_SUCCESS) return status;
   for (const auto& value : base) { base_environment_ += value; base_environment_.push_back(L'\0'); }
   const std::wstring environment = Environment(1000, {}, root_ + L"\\tmp\\server");
+  const std::wstring broker_environment = Environment(1000,
+      {L"GESHER_ANDROID_DATA_HOST_PATH=" + data_}, root_ + L"\\tmp\\server");
   SID_AND_ATTRIBUTES caps[] = {{runtime_capability_.value, SE_GROUP_ENABLED}};
   const SECURITY_CAPABILITIES capabilities{service_profile_->sid.value, caps, 1, 0};
   const std::wstring broker_image = runtime_ + L"\\binderd.exe";
-  const std::wstring broker_arguments = L"--gesher-protected-binder " + registration + L" " + listeners + L" " + binder_data_;
+  const std::wstring broker_arguments = L"--gesher-protected-binder " + registration + L" " + listeners + L" " + binder_data_ + L" --desktop-media-authority " + media_locator;
   const AuthorityLaunchSpec broker_spec{broker_image.c_str(), runtime_.c_str(), broker_arguments,
-      environment, capabilities, identity_->sid(), identity_->session(), &cleanup_.profile_error, system_job_.get(),
-      identity_->session_objects(), identity_->app_container_objects(), service_profile_->package_objects.get()};
+      broker_environment, {}, identity_->sid(), identity_->session(), &cleanup_.profile_error, system_job_.get()};
   startup_stage_ = "runtime.create-binder-broker";
-  status = AuthorityLaunch::Create(identity_->token(), broker_spec, &broker_, &launch_stage_);
-  if (status == ERROR_SUCCESS) {
-    startup_stage_ = "runtime.pin-broker-package-namespace";
-    launch_stage_ = "launch.pin-profile-package-namespace";
-    status = service_profile_->PinPackageObjects(*broker_);
-  }
+  // Only this trusted native broker owns network sockets. Guest AppContainers
+  // retain custom grant SIDs only: they cannot bypass per-request authorization
+  // through native Winsock, and no profile gets a loopback exemption.
+  status = AuthorityLaunch::CreatePrivateBroker(*identity_, broker_spec, &broker_, &launch_stage_);
   if (status != ERROR_SUCCESS) return status;
   PSID packages[] = {service_profile_->sid.value};
   startup_stage_ = "runtime.binder-listener-factory";
@@ -1586,9 +2606,17 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   if (status != ERROR_SUCCESS) return status;
   startup_stage_ = "runtime.binder-authority-connect";
   status = BinderAuthorityControl::Connect(*broker_, registration, listeners, stop_, &registration_,
-                                            &listeners_, &broker_exit_);
+                                            &listeners_, &broker_exit_, media_locator, &media_control_);
+  if (status != ERROR_SUCCESS) return status;
+  status = RecoverRevocations();
   if (status != ERROR_SUCCESS) return status;
   listener_worker_ = std::thread([this] { listeners_->ServeListeners(*factory_); SetEvent(stop_); });
+  media_worker_ = std::thread([this] {
+    media_control_->ServeDesktopMedia([this](const auto& request, HANDLE broker, HANDLE* process) {
+      return LaunchDesktopMedia(request, broker, process);
+    });
+    SetEvent(stop_);
+  });
   const std::wstring manager_image = runtime_ + L"\\servicemanager.exe";
   const std::wstring manager_arguments = L"--gesher-protected-services " + binder_data_ + L" " +
       std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(options_.desktop_session);
@@ -1620,21 +2648,465 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   status = MakeLogs(*system);
   if (status != ERROR_SUCCESS) return status;
   Entry* server = nullptr;
-  const std::wstring arguments = VmOptions() + L" -Xusejit:false com.gesher.server.SystemServer --launch-initial-apk " + Quote(GuestPath(staged_path_));
+  const std::wstring arguments = VmOptions() + L" -Xusejit:false com.gesher.server.SystemServer " +
+      (options_.persistent_device ? L"--persistent --protected-launch" :
+          L"--launch-initial-apk " + Quote(GuestPath(staged_path_)));
   {
     std::lock_guard lock(mutex_);
     startup_stage_ = "runtime.create-system-server";
     status = StartEntry(std::move(system), runtime_ + L"\\dalvikvm.exe", arguments, {}, &server, &launch_stage_);
   }
   if (status != ERROR_SUCCESS) return status;
+  if (options_.persistent_device) {
+    status = PublishDesktopState(*server);
+    if (status != ERROR_SUCCESS) return status;
+  }
   RecordStartup(directory_, "runtime.system-server-created", ERROR_SUCCESS);
   startup_stage_ = "runtime.guest-lifetime";
   reaper_worker_ = std::thread([this] { Reap(); });
-  const HANDLE waits[] = {stop_, server->launch->process(), manager_->process(), broker_->process()};
-  const DWORD waited = WaitForMultipleObjects(4, waits, FALSE, INFINITE);
-  if (waited == WAIT_OBJECT_0) return ERROR_SUCCESS;
-  return waited == WAIT_FAILED ? GetLastError() : ERROR_PROCESS_ABORTED;
+  if (options_.persistent_device) {
+    const ULONGLONG deadline = GetTickCount64() + 90000;
+    const std::string expected = std::to_string(server->launch->pid());
+    const std::wstring ready_path = data_ + L"\\system\\gesher-device.ready";
+    bool found = false;
+    while (GetTickCount64() < deadline && WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT &&
+        WaitForSingleObject(server->launch->process(), 0) == WAIT_TIMEOUT) {
+      const Handle ready(CreateFileW(ready_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      if (ready.get() != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info{}; char text[32]{}; DWORD count = 0;
+        if (GetFileInformationByHandle(ready.get(), &info) && !(info.dwFileAttributes &
+            (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+            ReadFile(ready.get(), text, sizeof(text) - 1, &count, nullptr) &&
+            std::string(text, count) == expected) { found = true; break; }
+      }
+      Sleep(25);
+    }
+    if (!found) return ERROR_TIMEOUT;
+    desktop_booted_.store(true);
+    SetEvent(desktop_ready_.get());
+  }
+  const HANDLE waits[] = {stop_, server->launch->process(), manager_->process(), broker_->process(), options_.service_stop};
+  TOKEN_STATISTICS logon{}; DWORD bytes = 0;
+  if (!GetTokenInformation(desktop.get(), TokenStatistics, &logon, sizeof(logon), &bytes)) return GetLastError();
+  for (;;) {
+    const DWORD waited = WaitForMultipleObjects(options_.service_stop ? 5 : 4, waits, FALSE, 1000);
+    if (waited == WAIT_OBJECT_0 || (options_.service_stop && waited == WAIT_OBJECT_0 + 4)) return ERROR_SUCCESS;
+    if (waited != WAIT_TIMEOUT) return waited == WAIT_FAILED ? GetLastError() : ERROR_PROCESS_ABORTED;
+    HANDLE current_raw = nullptr;
+    if (!WTSQueryUserToken(options_.desktop_session, &current_raw)) return ERROR_SUCCESS;
+    Handle current(current_raw); TOKEN_STATISTICS current_logon{};
+    alignas(TOKEN_USER) BYTE current_user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    if (!GetTokenInformation(current_raw, TokenStatistics, &current_logon, sizeof(current_logon), &bytes) ||
+        !GetTokenInformation(current_raw, TokenUser, current_user, sizeof(current_user), &bytes)) return GetLastError();
+    if (current_logon.AuthenticationId.LowPart != logon.AuthenticationId.LowPart ||
+        current_logon.AuthenticationId.HighPart != logon.AuthenticationId.HighPart ||
+        SidText(reinterpret_cast<TOKEN_USER*>(current_user)->User.Sid) != desktop_sid_) return ERROR_SUCCESS;
+  }
 }
+
+
+DWORD Session::PublishDesktopState(const Entry& server) {
+  const std::wstring name = L"protected-" + binder_data_.substr(binder_data_.size() - 32);
+  std::string narrow_name;
+  for (wchar_t c : name) narrow_name.push_back(static_cast<char>(c));
+  std::string text = "device=" + narrow_name + "\nprotected_binder=true\n";
+  const auto append = [&](const char* key, HANDLE process, DWORD pid) {
+    text += std::string(key) + "=" + std::to_string(pid) + "\n" + key + ".start=" +
+        std::to_string(CreationTime(process)) + "\n";
+  };
+  append("binderd", broker_->process(), broker_->pid());
+  append("servicemanager", manager_->process(), manager_->pid());
+  append("system_server", server.launch->process(), server.launch->pid());
+  const std::wstring directory = data_ + L"\\system";
+  if (!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
+  const std::wstring temporary = directory + L"\\gesher-device.native.tmp";
+  const std::wstring target = directory + L"\\gesher-device";
+  {
+    Handle file(CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE) return GetLastError();
+    DWORD written = 0;
+    if (!WriteFile(file.get(), text.data(), static_cast<DWORD>(text.size()), &written, nullptr)) return GetLastError();
+    if (written != text.size()) return ERROR_WRITE_FAULT;
+    if (!FlushFileBuffers(file.get())) return GetLastError();
+  }
+  return MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+      ? ERROR_SUCCESS : GetLastError();
+}
+
+// Fixed desktop operation: no caller-selected command, path or inherited private
+// handles. Per-user program files run only with that user's restricted WTS token.
+DWORD Session::OpenControlPanel() try {
+  for (auto at = control_panels_.begin(); at != control_panels_.end();) {
+    if (WaitForSingleObject((*at)->process(), 0) == WAIT_OBJECT_0) at = control_panels_.erase(at);
+    else ++at;
+  }
+  // A fresh invocation activates an already hidden/minimized panel through
+  // its ordinary desktop singleton protocol, as a desktop shortcut does.
+  if (control_panels_.size() >= 8) return ERROR_NOT_ENOUGH_QUOTA;
+  std::wstring installed;
+  if (!ImpersonateLoggedOnUser(desktop_token_.get())) return GetLastError();
+  HKEY user = nullptr;
+  if (RegOpenCurrentUser(KEY_READ, &user) == ERROR_SUCCESS) {
+    wchar_t value[32768]{}; DWORD bytes = sizeof(value);
+    if (RegGetValueW(user, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6A1F3C2E-5B7D-4E8A-9C0F-1D2E3F4A5B6C}_is1",
+        L"InstallLocation", RRF_RT_REG_SZ, nullptr, value, &bytes) == ERROR_SUCCESS) installed = value;
+    RegCloseKey(user);
+  }
+  if (!RevertToSelf()) std::abort();
+  if (installed.empty()) {
+    PWSTR local = nullptr;
+    const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, desktop_token_.get(), &local);
+    if (FAILED(hr)) return HRESULT_CODE(hr);
+    installed = std::wstring(local) + L"\\Programs\\Gesher"; CoTaskMemFree(local);
+  }
+  const auto script = installed + L"\\gesher-control-panel.ps1";
+  if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
+  wchar_t windows[MAX_PATH]{}; if (!GetWindowsDirectoryW(windows, MAX_PATH)) return GetLastError();
+  const auto image = std::wstring(windows) + L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+  void* raw = nullptr;
+  if (!CreateEnvironmentBlock(&raw, desktop_token_.get(), FALSE)) return GetLastError();
+  std::wstring environment;
+  for (const wchar_t* at = static_cast<wchar_t*>(raw); *at; at += std::wcslen(at) + 1) {
+    const std::wstring item(at);
+    if (Same(item.substr(0, item.find(L'=')), L"GESHER_PROFILE")) continue;
+    environment += item; environment.push_back(L'\0');
+  }
+  DestroyEnvironmentBlock(raw);
+  if (!options_.desktop_profile.empty()) { environment += L"GESHER_PROFILE=" + options_.desktop_profile; environment.push_back(L'\0'); }
+  environment.push_back(L'\0');
+  PSID sid = nullptr; if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &sid)) return GetLastError();
+  LocalMemory own_sid(sid);
+  const auto arguments = L"-NoProfile -ExecutionPolicy Bypass -File " + Quote(script);
+  AuthorityLaunchSpec spec{image.c_str(), installed.c_str(), arguments, environment, {}, sid,
+      options_.desktop_session, &cleanup_.profile_error, system_job_.get()};
+  std::unique_ptr<AuthorityLaunch> child;
+  DWORD status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &child, nullptr, true);
+  if (status == ERROR_SUCCESS) status = child->Resume();
+  if (status == ERROR_SUCCESS) control_panels_.push_back(std::move(child));
+  return status;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
+DWORD Session::LaunchDesktopMedia(const binder::desktop_media_wire::Request& request, HANDLE broker, HANDLE* process) try {
+  namespace media = binder::desktop_media_wire;
+  if (request.kind == media::Kind::kRedeemFilesystemHandle) {
+    if (!process || *process || !request.data_handle || !request.policy_handle || request.controls_handle ||
+        request.info_only || request.owner || request.label_chars || request.stream || request.acquired)
+      return ERROR_INVALID_PARAMETER;
+    HANDLE captured = nullptr;
+    if (!DuplicateHandle(broker, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(request.data_handle)),
+        GetCurrentProcess(), &captured, SYNCHRONIZE, FALSE, 0)) return GetLastError();
+    Handle candidate(captured);
+    using Compare = BOOL (WINAPI*)(HANDLE, HANDLE);
+    const auto compare = reinterpret_cast<Compare>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
+    if (!compare) return ERROR_PROC_NOT_FOUND;
+    const AuthorityLaunch* helper = nullptr;
+    for (const auto& entry : media_processes_) if (filesystem_helpers_.contains(entry.get()) &&
+        compare(entry->process(), captured)) { helper = entry.get(); break; }
+    if (!helper || WaitForSingleObject(helper->process(), 0) != WAIT_TIMEOUT) return ERROR_ACCESS_DENIED;
+    HANDLE local = nullptr;
+    if (!DuplicateHandle(helper->process(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(request.policy_handle)),
+        GetCurrentProcess(), &local, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+    Handle file(local);
+    // The helper never receives any private process authority. Even a forged
+    // numeric offer cannot export a helper process, thread, token, pipe or key.
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(local) != FILE_TYPE_DISK || !GetFileInformationByHandle(local, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return ERROR_INVALID_HANDLE;
+    using Query = NTSTATUS (NTAPI*)(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject"));
+    PUBLIC_OBJECT_BASIC_INFORMATION basic{}; ULONG bytes = 0;
+    if (!query || query(local, ObjectBasicInformation, &basic, sizeof(basic), &bytes) < 0) return ERROR_INVALID_HANDLE;
+    constexpr DWORD allowed = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+    const DWORD access = basic.GrantedAccess & allowed;
+    if (!access) return ERROR_ACCESS_DENIED;
+    return DuplicateHandle(GetCurrentProcess(), local, broker, process, access, FALSE, 0) ? ERROR_SUCCESS : GetLastError();
+  }
+  if (request.kind == media::Kind::kNetworkEndpoint) {
+    if (!process || *process || request.stream > 1 || request.acquired > 1 || request.info_only ||
+        request.data_handle || request.policy_handle || request.controls_handle || request.owner || request.label_chars ||
+        !std::all_of(request.label.begin(), request.label.end(), [](auto c) { return c == 0; })) return ERROR_INVALID_DATA;
+    PSID package = const_cast<uint8_t*>(request.package_sid.data());
+    if (!IsValidSid(package) || GetLengthSid(package) > request.package_sid.size()) return ERROR_INVALID_SID;
+    return NativeNetworkPolicy::OwnEndpoint(package, request.endpoint, request.stream != 0, request.acquired != 0);
+  }
+  if (!process || *process || request.info_only > 1 || request.label_chars > request.label.size() ||
+      (request.kind != media::Kind::kCamera && request.kind != media::Kind::kCapture && request.kind != media::Kind::kRender &&
+       request.kind != media::Kind::kFilesystem) ||
+      !request.data_handle || !request.policy_handle)
+    return ERROR_INVALID_PARAMETER;
+  std::wstring label;
+  for (size_t i = 0; i < request.label_chars; ++i) {
+    const auto ch = request.label[i];
+    if (ch < 32 || ch == 127) return ERROR_INVALID_PARAMETER;
+    label.push_back(static_cast<wchar_t>(ch));
+  }
+  std::array<Handle, 3> channels;
+  const uint64_t values[] = {request.data_handle, request.policy_handle, request.controls_handle};
+  for (size_t i = 0; i < channels.size(); ++i) {
+    HANDLE raw = nullptr;
+    if (!values[i] && i == 2) {
+      raw = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+      if (raw == INVALID_HANDLE_VALUE) return GetLastError();
+    } else if (!values[i] || !DuplicateHandle(broker, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(values[i])),
+        GetCurrentProcess(), &raw, i == 2 ? SECTION_MAP_READ : 0, FALSE, i == 2 ? 0 : DUPLICATE_SAME_ACCESS)) return GetLastError();
+    channels[i].reset(raw);
+    if (i < 2 && GetFileType(raw) != FILE_TYPE_PIPE) return ERROR_INVALID_HANDLE;
+    if (i == 2 && values[i]) {
+      void* mapped = MapViewOfFile(raw, FILE_MAP_READ, 0, 0, 1);
+      if (!mapped) return ERROR_INVALID_HANDLE;
+      UnmapViewOfFile(mapped);
+    }
+  }
+  for (auto it = media_processes_.begin(); it != media_processes_.end();) {
+    if (WaitForSingleObject((*it)->process(), 0) == WAIT_OBJECT_0) {
+      filesystem_helpers_.erase(it->get()); it = media_processes_.erase(it);
+    }
+    else ++it;
+  }
+  if (media_processes_.size() >= 128) return ERROR_NOT_ENOUGH_QUOTA;
+  PSID desktop_sid = nullptr;
+  if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &desktop_sid)) return GetLastError();
+  LocalMemory own_sid(desktop_sid);
+  wchar_t windows[MAX_PATH]{};
+  if (!GetWindowsDirectoryW(windows, MAX_PATH)) return GetLastError();
+  // A closed native helper receives no private runtime environment or guest
+  // process handles. Its only authority consists of these media channels.
+  std::wstring environment = L"PATH=" + runtime_ + L";" + windows + L"\\System32";
+  environment.push_back(L'\0'); environment += L"SystemRoot=" + std::wstring(windows);
+  environment.push_back(L'\0'); environment.push_back(L'\0');
+  const auto image = runtime_ + (request.kind == media::Kind::kFilesystem ? L"\\gesher-filesystem-host.exe" : L"\\gesher-media-host.exe");
+  const auto arguments = request.kind == media::Kind::kFilesystem ? std::wstring() :
+      std::to_wstring(static_cast<uint32_t>(request.kind)) + L" " +
+      std::to_wstring(request.info_only) + L" " + std::to_wstring(request.owner) + L" " + Quote(label);
+  AuthorityLaunchSpec spec{image.c_str(), runtime_.c_str(), arguments, environment, {}, desktop_sid,
+      options_.desktop_session, &cleanup_.profile_error, system_job_.get()};
+  for (size_t i = 0; i < channels.size(); ++i) spec.standard_handles[i] = channels[i].get();
+  std::unique_ptr<AuthorityLaunch> child;
+  DWORD status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &child);
+  if (status != ERROR_SUCCESS) return status;
+  status = child->Resume();
+  if (status != ERROR_SUCCESS) return status;
+  // The broker can observe only the helper's lifetime, never duplicate from it.
+  if (!DuplicateHandle(GetCurrentProcess(), child->process(), broker, process, SYNCHRONIZE, FALSE, 0)) return GetLastError();
+  if (request.kind == media::Kind::kFilesystem) filesystem_helpers_.insert(child.get());
+  media_processes_.push_back(std::move(child));
+  return ERROR_SUCCESS;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
+DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE caller_token,
+    HANDLE caller_process, PrivateDeviceReply* reply) try {
+  if (!reply || !caller_token || !caller_process || !options_.persistent_device ||
+      !desktop_booted_.load() || !private_device_wire::Valid(request.operation, request.arguments.size()))
+    return ERROR_INVALID_PARAMETER;
+  if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
+  if (request.operation == PrivateDeviceOperation::kEnsureDevice || request.operation == PrivateDeviceOperation::kStatus) {
+    reply->output = "ready\n"; return ERROR_SUCCESS;
+  }
+  if (request.operation == PrivateDeviceOperation::kShutdown) { SetEvent(stop_); return ERROR_SUCCESS; }
+  std::vector<std::wstring> arguments;
+  for (const auto& value : request.arguments) arguments.emplace_back(value.begin(), value.end());
+  std::array<BYTE, 16> nonce{};
+  if (BCryptGenRandom(nullptr, nonce.data(), static_cast<ULONG>(nonce.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+    return ERROR_GEN_FAILURE;
+  constexpr wchar_t digits[] = L"0123456789abcdef";
+  std::wstring operation_id;
+  for (BYTE byte : nonce) { operation_id.push_back(digits[byte >> 4]); operation_id.push_back(digits[byte & 15]); }
+  const std::wstring work = stage_ + L"\\operator-" + operation_id;
+  DWORD status = PrivateDirectory(work, identity_->sid());
+  if (status != ERROR_SUCCESS) return status;
+  // Delete only the bounded inventory this operation creates. Ancestor pins
+  // deny renaming/replacement while file paths are used; DeleteFile and
+  // RemoveDirectory remove links themselves and never traverse unknown trees.
+  // Durable installer/maintenance recovery journals live outside this stage.
+  struct StageCleanup {
+    std::vector<std::pair<std::wstring, Handle>> directories;
+    std::vector<std::wstring> files;
+    DWORD Pin(const std::wstring& path) {
+      Handle pin(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
+      BY_HANDLE_FILE_INFORMATION info{};
+      if (!GetFileInformationByHandle(pin.get(), &info)) return GetLastError();
+      if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return ERROR_ACCESS_DENIED;
+      directories.emplace_back(path, std::move(pin)); return ERROR_SUCCESS;
+    }
+    ~StageCleanup() {
+      const ULONGLONG deadline = GetTickCount64() + 2000;
+      const auto retire = [deadline](const std::wstring& path, bool directory) {
+        for (;;) {
+          if (directory ? RemoveDirectoryW(path.c_str()) : DeleteFileW(path.c_str())) return;
+          const DWORD error = GetLastError();
+          if ((error != ERROR_SHARING_VIOLATION && error != ERROR_DIR_NOT_EMPTY && error != ERROR_ACCESS_DENIED) ||
+              GetTickCount64() >= deadline) return;
+          // The process reaper may still own the exited operator's stdout.
+          Sleep(20);
+        }
+      };
+      for (auto it = files.rbegin(); it != files.rend(); ++it) retire(*it, false);
+      for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
+        it->second.reset(); retire(it->first, true);
+      }
+    }
+  } stage_cleanup;
+  status = stage_cleanup.Pin(work);
+  if (status != ERROR_SUCCESS) return status;
+  if (status == ERROR_SUCCESS) status = container::Grant(work, service_profile_->sid.value, FILE_ALL_ACCESS, true);
+  if (status != ERROR_SUCCESS) return status;
+  std::vector<Handle> inputs;
+  const bool launch_archive = request.operation == PrivateDeviceOperation::kLaunch &&
+      !arguments.empty() && LocalPath(arguments.front());
+  if (request.operation == PrivateDeviceOperation::kInstall || launch_archive) {
+    bool confirmed = false, shortcut = false;
+    size_t files = 0;
+    for (size_t i = 0; i < (launch_archive ? size_t{1} : arguments.size()); ++i) {
+      if (arguments[i] == L"--confirmed") {
+        if (confirmed || i + 3 >= arguments.size() || !PackageName(arguments[i + 1]) ||
+            arguments[i + 2].empty() || !HexDigest(arguments[i + 3])) return ERROR_INVALID_PARAMETER;
+        for (wchar_t digit : arguments[i + 2]) if (digit < L'0' || digit > L'9') return ERROR_INVALID_PARAMETER;
+        confirmed = true; i += 3; continue;
+      }
+      if (arguments[i] == L"--desktop-shortcut") {
+        if (shortcut) return ERROR_INVALID_PARAMETER;
+        shortcut = true; continue;
+      }
+      if (++files > 128) return ERROR_INVALID_PARAMETER;
+      if (!LocalPath(arguments[i])) return ERROR_INVALID_NAME;
+      // The caller's token opens the chosen input. No service privilege is used
+      // to read an arbitrary path, and the retained source excludes changes.
+      if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
+      HANDLE source = CreateFileW(arguments[i].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+          OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      DWORD error = source == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+      if (!RevertToSelf()) std::abort();
+      Handle input(source);
+      if (error != ERROR_SUCCESS) return error;
+      BY_HANDLE_FILE_INFORMATION info{};
+      if (!GetFileInformationByHandle(source, &info) || (info.dwFileAttributes &
+          (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || info.nFileSizeHigh != 0)
+        return ERROR_ACCESS_DENIED;
+      const auto leaf = arguments[i].substr(arguments[i].find_last_of(L'\\') + 1);
+      const std::wstring slot = work + L"\\" + std::to_wstring(i);
+      status = PrivateDirectory(slot, identity_->sid());
+      if (status == ERROR_SUCCESS) status = stage_cleanup.Pin(slot);
+      if (status == ERROR_SUCCESS) status = container::Grant(slot, service_profile_->sid.value, FILE_ALL_ACCESS, true);
+      if (status != ERROR_SUCCESS) return status;
+      const std::wstring staged = slot + L"\\" + leaf;
+      stage_cleanup.files.push_back(staged);
+      Handle output(CreateFileW(staged.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+          FILE_ATTRIBUTE_NORMAL, nullptr));
+      if (output.get() == INVALID_HANDLE_VALUE) return GetLastError();
+      std::array<BYTE, 65536> bytes{};
+      for (;;) {
+        DWORD count = 0, written = 0;
+        if (!ReadFile(source, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr)) return GetLastError();
+        if (!count) break;
+        if (!WriteFile(output.get(), bytes.data(), count, &written, nullptr)) return GetLastError();
+        if (written != count) return ERROR_WRITE_FAULT;
+      }
+      if (!FlushFileBuffers(output.get())) return GetLastError();
+      output.reset();
+      Handle pin(CreateFileW(staged.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+          FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
+      inputs.push_back(std::move(pin));
+      arguments[i] = GuestPath(staged);
+    }
+    if (!files) return ERROR_INVALID_PARAMETER;
+  }
+  Handle output;
+  const bool backup = request.operation == PrivateDeviceOperation::kBackup;
+  if (backup) {
+    if (!LocalPath(arguments[1])) return ERROR_INVALID_NAME;
+    if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
+    output.reset(CreateFileW(arguments[1].c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    const DWORD error = output.get() == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (!RevertToSelf()) std::abort();
+    if (error != ERROR_SUCCESS) return error;
+    // The private operator receives only this already-open destination through
+    // stdout. It never receives permission to traverse the user's directories.
+    arguments.resize(1);
+  } else {
+    stage_cleanup.files.push_back(work + L"\\result.txt");
+    output.reset(CreateFileW((work + L"\\result.txt").c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (output.get() == INVALID_HANDLE_VALUE) return GetLastError();
+  }
+  struct BackupRollback {
+    HANDLE file; bool active; bool committed = false;
+    ~BackupRollback() {
+      if (active && !committed) {
+        FILE_DISPOSITION_INFO erase{TRUE};
+        SetFileInformationByHandle(file, FileDispositionInfo, &erase, sizeof(erase));
+      }
+    }
+  } backup_transaction{output.get(), backup};
+  HANDLE stdout_copy = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), output.get(), GetCurrentProcess(), &stdout_copy,
+      FILE_WRITE_DATA | SYNCHRONIZE, FALSE, 0)) return GetLastError();
+  Handle delivered_stdout(stdout_copy);
+  Entry* operator_entry = nullptr;
+  uint64_t operator_registration = 0;
+  Handle process;
+  {
+    std::lock_guard lock(mutex_);
+    auto entry = std::make_unique<Entry>();
+    entry->uid = 2000; entry->operator_process = true;
+    entry->registration = next_id_++;
+    entry->package = L"operator"; entry->installation = std::to_wstring(entry->registration);
+    entry->profile = service_profile_;
+    status = MakeLogs(*entry);
+    if (status != ERROR_SUCCESS) return status;
+    entry->standard[1] = std::move(delivered_stdout);
+    std::wstring command = VmOptions() + L" -Xusejit:false com.gesher.server.PrivateDeviceOperator " +
+        std::to_wstring(static_cast<uint32_t>(request.operation));
+    for (const auto& argument : arguments) command += L" " + Quote(argument);
+    if (command.size() >= 30000) return ERROR_BUFFER_OVERFLOW;
+    status = StartEntry(std::move(entry), runtime_ + L"\\dalvikvm.exe", command, {}, &operator_entry);
+    if (status != ERROR_SUCCESS) return status;
+    operator_registration = operator_entry->registration;
+    HANDLE raw = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), operator_entry->launch->process(), GetCurrentProcess(), &raw,
+        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, 0)) return GetLastError();
+    process.reset(raw);
+  }
+  const HANDLE waits[] = {stop_, options_.service_stop, caller_process, process.get()};
+  // An explicit launch --wait is owned by the retained operator/client handles;
+  // application lifetime has no arbitrary wall-clock deadline.
+  const DWORD wait = WaitForMultipleObjects(4, waits, FALSE, INFINITE);
+  if (wait != WAIT_OBJECT_0 + 3) {
+    if (!TerminateProcess(process.get(), ERROR_CANCELLED) &&
+        WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0) return GetLastError();
+    if (WaitForSingleObject(process.get(), 5000) != WAIT_OBJECT_0) return ERROR_TIMEOUT;
+    return wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED;
+  }
+  DWORD code = ERROR_PROCESS_ABORTED;
+  if (!GetExitCodeProcess(process.get(), &code)) return GetLastError();
+  {
+    std::lock_guard lock(mutex_);
+    const auto found = processes_.find(operator_registration);
+    // The completed operator's retained authority-side stdout duplicate must
+    // close before the output and its private transaction directory can retire.
+    if (found != processes_.end()) found->second->standard[1].reset();
+  }
+  if (!FlushFileBuffers(output.get())) return GetLastError();
+  if (!backup) {
+    LARGE_INTEGER size{}, zero{};
+    if (!GetFileSizeEx(output.get(), &size)) return GetLastError();
+    if (size.QuadPart < 0 || size.QuadPart > static_cast<LONGLONG>(kPrivateDeviceMaximumOutputBytes))
+      return ERROR_BUFFER_OVERFLOW;
+    if (!SetFilePointerEx(output.get(), zero, nullptr, FILE_BEGIN)) return GetLastError();
+    reply->output.resize(static_cast<size_t>(size.QuadPart));
+    DWORD count = 0;
+    if (size.QuadPart && (!ReadFile(output.get(), reply->output.data(), static_cast<DWORD>(reply->output.size()),
+        &count, nullptr) || count != reply->output.size())) return ERROR_READ_FAULT;
+  }
+  backup_transaction.committed = code == ERROR_SUCCESS;
+  return code;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 
 // Child-command handling and elevated selection are below. All command requests
 // are evaluated under the same session mutex as application registration.
@@ -1735,7 +3207,11 @@ DWORD Session::SpawnCommand(Entry& requester, const wire::Request& request,
     const std::wstring setting = Wide(value);
     if (!AllowedEnvironment(setting, true)) return ERROR_ACCESS_DENIED;
     const std::wstring key = setting.substr(0, setting.find(L'='));
-    if (key == L"GESHER_INET" && !root->internet && setting != L"GESHER_INET=0") return ERROR_ACCESS_DENIED;
+    if (key == L"GESHER_INET" || key == L"GESHER_LAN" || key == L"GESHER_HOST_LOOPBACK") {
+      if (setting != key + L"=0" && setting != key + L"=1") return ERROR_ACCESS_DENIED;
+      if (setting == key + L"=1" && std::find(root->app_environment.begin(),
+          root->app_environment.end(), setting) == root->app_environment.end()) return ERROR_ACCESS_DENIED;
+    }
     const auto found = keys.find(key);
     if (found == keys.end()) { keys.emplace(key, environment.size()); environment.push_back(setting); }
     else environment[found->second] = setting;
@@ -1748,6 +3224,8 @@ DWORD Session::SpawnCommand(Entry& requester, const wire::Request& request,
   child->profile = root->profile;
   child->log_mutex = root->log_mutex;
   child->internet = root->internet;
+  child->unisolated = root->unisolated;
+  child->block = root->block;
   child->package = root->package;
   child->digest = root->digest;
   child->signer = root->signer;
@@ -1955,6 +3433,89 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   return profile_error != ERROR_SUCCESS ? profile_error : cleanup.privilege_restore_error;
 }
 
+
+namespace {
+class DesktopRealm final : public PrivateDesktopRealm {
+ public:
+  DesktopRealm(const std::wstring& directory, const std::wstring& executable, DWORD session, HANDLE service_stop,
+      std::wstring_view profile, bool elevated_consent, wchar_t source_drive, wchar_t legacy_drive)
+      : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+        finished_(CreateEventW(nullptr, TRUE, FALSE, nullptr)), executable_(executable) {
+    ProtectedSessionOptions options; options.persistent_device = true; options.desktop_session = session; options.service_stop = service_stop;
+    options.desktop_profile = profile; options.elevated_migration_consent = elevated_consent;
+    options.desktop_launcher_drive = source_drive;
+    options.legacy_documents_drive = legacy_drive;
+    session_ = std::make_unique<Session>(directory, options, stop_.get(), cleanup_);
+  }
+  ~DesktopRealm() override { Stop(); }
+  DWORD Start(HANDLE caller_process, HANDLE service_stop) {
+    if (!stop_ || !finished_ || !session_->ready_event()) return ERROR_NOT_ENOUGH_MEMORY;
+    worker_ = std::thread([this] {
+      DWORD result = ERROR_GEN_FAILURE;
+      try { result = session_->Run(executable_, nullptr); }
+      catch (const std::bad_alloc&) { result = ERROR_NOT_ENOUGH_MEMORY; }
+      catch (const std::system_error&) { result = ERROR_NOT_READY; }
+      SetEvent(stop_.get());
+      status_.store(result);
+      SetEvent(finished_.get());
+    });
+    // Real data import can take longer than boot. Caller/service lifetimes,
+    // not a wall-clock deadline, govern this recovery-journaled operation.
+    const HANDLE waits[] = {session_->ready_event(), finished_.get(), caller_process, service_stop};
+    const DWORD wait = WaitForMultipleObjects(4, waits, FALSE, INFINITE);
+    if (wait == WAIT_OBJECT_0 && session_->desktop_ready()) return ERROR_SUCCESS;
+    if (wait == WAIT_OBJECT_0 + 2 || wait == WAIT_OBJECT_0 + 3) { SetEvent(stop_.get()); return ERROR_CANCELLED; }
+    return wait == WAIT_OBJECT_0 + 1 ? status_.load() : GetLastError();
+  }
+  bool alive() const override {
+    std::shared_lock guard(lifetime_);
+    return session_ && session_->desktop_ready() && WaitForSingleObject(finished_.get(), 0) == WAIT_TIMEOUT &&
+        WaitForSingleObject(stop_.get(), 0) == WAIT_TIMEOUT;
+  }
+  DWORD Execute(const PrivateDeviceRequest& request, HANDLE token, HANDLE caller,
+                PrivateDeviceReply* reply) override {
+    std::shared_lock guard(lifetime_);
+    if (!session_ || WaitForSingleObject(stop_.get(), 0) != WAIT_TIMEOUT ||
+        WaitForSingleObject(finished_.get(), 0) != WAIT_TIMEOUT) return ERROR_SERVICE_NOT_ACTIVE;
+    return session_->ExecuteOperator(request, token, caller, reply);
+  }
+  DWORD Stop() override {
+    SetEvent(stop_.get());
+    std::unique_lock guard(lifetime_);
+    if (!session_) return ERROR_SUCCESS;
+    if (worker_.joinable()) worker_.join();
+    session_.reset(); // Stops and joins the complete private process tree before unloading its profile.
+    const DWORD status = status_.load();
+    return status != ERROR_SUCCESS ? status : cleanup_.profile_error.load() != ERROR_SUCCESS ?
+        cleanup_.profile_error.load() : cleanup_.privilege_restore_error;
+  }
+ private:
+  Handle stop_, finished_;
+  std::wstring executable_;
+  ProtectedIdentityCleanup cleanup_;
+  std::unique_ptr<Session> session_;
+  std::thread worker_;
+  std::atomic<DWORD> status_{ERROR_NOT_READY};
+  mutable std::shared_mutex lifetime_;
+};
+} // namespace
+
+DWORD CreatePrivateDesktopRealm(const std::wstring& directory, const std::wstring& executable,
+    DWORD session, HANDLE caller_token, HANDLE service_stop, std::wstring_view profile, bool elevated_consent,
+    wchar_t source_drive, wchar_t legacy_drive, HANDLE caller_process,
+    std::unique_ptr<PrivateDesktopRealm>* result) try {
+  if (!session || !caller_token || !service_stop || !caller_process || !result || *result) return ERROR_INVALID_PARAMETER;
+  DWORD token_session = 0, bytes = 0;
+  if (!GetTokenInformation(caller_token, TokenSessionId, &token_session, sizeof(token_session), &bytes) ||
+      token_session != session) return ERROR_ACCESS_DENIED;
+  auto realm = std::make_unique<DesktopRealm>(directory, executable, session, service_stop, profile, elevated_consent, source_drive, legacy_drive);
+  const DWORD status = realm->Start(caller_process, service_stop);
+  if (status != ERROR_SUCCESS) return status;
+  *result = std::move(realm);
+  return ERROR_SUCCESS;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+  catch (const std::system_error&) { return ERROR_NOT_READY; }
+
 DWORD LaunchProtectedApk(const std::wstring& executable, const wchar_t* apk_path, bool select_storage,
     const char** startup_stage) try {
   const auto stage = [startup_stage](const char* value) { if (startup_stage) *startup_stage = value; };
@@ -2033,6 +3594,28 @@ DWORD LaunchProtectedApk(const std::wstring& executable, const wchar_t* apk_path
   if (!QueryServiceConfigW(service.get(), config, bytes, &bytes)) return GetLastError();
   if (!Same(config->lpBinaryPathName, Quote(executable) + L" service") ||
       !Same(config->lpServiceStartName, L"LocalSystem") || config->dwServiceType != SERVICE_WIN32_OWN_PROCESS) return ERROR_ACCESS_DENIED;
+  SERVICE_STATUS_PROCESS service_state{};
+  if (!QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&service_state),
+      sizeof(service_state), &bytes)) return GetLastError();
+  if (service_state.dwCurrentState == SERVICE_RUNNING) {
+    // A reservation atomically refuses every new desktop realm before STOP.
+    // It never silently terminates an ordinary running Android device.
+    PrivateDeviceRequest reservation; reservation.operation = PrivateDeviceOperation::kReserveUsbSession;
+    PrivateDeviceReply response;
+    status = CallPrivateDevice(reservation, &response);
+    if (status != ERROR_SUCCESS) return status;
+    if (response.status != ERROR_SUCCESS) return response.status;
+    SERVICE_STATUS stopping{};
+    if (!ControlService(service.get(), SERVICE_CONTROL_STOP, &stopping)) return GetLastError();
+    const ULONGLONG stopped_by = GetTickCount64() + 30000;
+    do {
+      if (!QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&service_state),
+          sizeof(service_state), &bytes)) return GetLastError();
+      if (service_state.dwCurrentState == SERVICE_STOPPED) break;
+      if (GetTickCount64() >= stopped_by) return ERROR_TIMEOUT;
+      Sleep(50);
+    } while (true);
+  } else if (service_state.dwCurrentState != SERVICE_STOPPED) return ERROR_BUSY;
   std::vector<std::wstring> arguments = {L"android-session", std::to_wstring(desktop_session), apk_path,
       digest, selected_path, std::to_wstring(GetCurrentProcessId()), std::to_wstring(created),
       std::to_wstring(reinterpret_cast<uintptr_t>(selected.get())), std::to_wstring(identity.bytes),

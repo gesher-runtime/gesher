@@ -4,6 +4,7 @@
 // Exercise the same handlers as binderd's authenticated entry point. This
 // standalone fixture gives the registry native child process handles from the
 // test launcher and never starts or installs the privileged Windows service.
+#include <winsock2.h>
 #include <windows.h>
 #include <objbase.h>
 #include <sddl.h>
@@ -33,6 +34,157 @@ void Require(bool condition, const char* message) {
   std::fprintf(stderr, "protected Binder admission: %s (Windows error %lu)\n",
       message, GetLastError());
   std::exit(1);
+}
+
+void LocalRightsContracts() {
+  using gesher::loopback_relay::LocalRights;
+  using gesher::loopback_relay::SocketIdentity;
+  WSADATA startup{};
+  Require(WSAStartup(MAKEWORD(2, 2), &startup) == 0, "initialize actual socket identity controls");
+  auto endpoint = [] {
+    SOCKET socket = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    Require(socket != INVALID_SOCKET, "create real unbound guest placeholder");
+    return reinterpret_cast<HANDLE>(socket);
+  };
+  auto duplicate = [](HANDLE handle) {
+    HANDLE copy = nullptr;
+    Require(DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS),
+        "duplicate exact carrier kernel object");
+    return copy;
+  };
+  auto first = std::make_shared<SocketIdentity>(endpoint());
+  auto second = std::make_shared<SocketIdentity>(endpoint());
+  Require(gesher::loopback_relay::SocketHandleCount(first->object) == 1, "real placeholder has one identity pin");
+  bool sender_live = true, receiver_live = true;
+  constexpr DWORD sender = 101, receiver = 202;
+  auto source = LocalRightsForCaller(sender, [&] { return sender_live; });
+  auto target = LocalRightsForCaller(receiver, [&] { return receiver_live; });
+  auto outsider = LocalRightsForCaller(303, [] { return true; });
+  auto group = std::make_shared<RightsGroup>();
+  group->token[0] = 31; group->token[1] = 47; group->sender = 1; group->sender_pid = sender;
+  group->sender_live = [&] { return sender_live; }; group->managed = true;
+  group->entries.push_back({duplicate(second->object), 0, nullptr, 2, second});
+  g_rights_groups[{31,47}] = group; g_rights_in_flight = 1; g_rights_sender_in_flight[1] = 1;
+  LocalRights token{{31,47},1,0};
+  Require(!outsider.enqueue(token, first), "another authenticated sender cannot bind a stolen group token");
+  auto wrong_count = token; ++wrong_count.count;
+  Require(!source.enqueue(wrong_count, first), "carrier binding verifies exact descriptor count");
+  Require(source.enqueue(token, first) && !source.enqueue(token, second), "only one carrier can bind a group");
+  Require(!target.receive(token, second, true), "another held endpoint cannot reserve rights");
+  Require(target.receive(token, first, true) && target.receive(token, first, true), "concurrent peeks reserve independent permits");
+  Require(group->peek_readers.at(receiver).count == 2, "peek permits are counted instead of overwritten");
+  Require(!AuthorizeLocalRightsClaim(*group, receiver, second->object, true) && group->peek_readers.at(receiver).count == 2,
+      "forged carrier proof does not consume a valid peek permit");
+  Require(!AuthorizeLocalRightsClaim(*group, 303, first->object, true), "carrier possession alone does not grant another reader's reservation");
+  receiver_live = false;
+  auto replacement = LocalRightsForCaller(receiver, [] { return true; });
+  Require(replacement.receive(token, first, true) && group->peek_readers.at(receiver).count == 1,
+      "recycled PID never inherits the exited process's earlier peek permits");
+  Require(AuthorizeLocalRightsClaim(*group, receiver, first->object, true), "replacement reader claims only its own new permit");
+  receiver_live = true;
+  Require(target.receive(token, first, true) && target.receive(token, first, true), "reserve fresh concurrent peeks for retained live reader");
+  Require(target.receive(token, first, false), "authenticated receiver reserves normal delivery");
+  Require(!AuthorizeLocalRightsClaim(*group, receiver, nullptr, false), "token-only delivery is denied");
+  Require(AuthorizeLocalRightsClaim(*group, receiver, first->object, false), "exact endpoint and retained receiver permit actual claim");
+  group->delivered = true;
+  Require(!AuthorizeLocalRightsClaim(*group, receiver, first->object, false), "normal delivery cannot repeat");
+  Require(AuthorizeLocalRightsClaim(*group, receiver, first->object, true) &&
+          AuthorizeLocalRightsClaim(*group, receiver, first->object, true) &&
+          !AuthorizeLocalRightsClaim(*group, receiver, first->object, true),
+      "both earlier concurrent peeks remain claimable after normal receive exactly once");
+  CollectLocalRightsLocked();
+  Require(g_rights_groups.empty() && g_rights_in_flight == 0, "completed delivery releases all broker descriptor pins");
+
+  // A closed cycle has only the single identity pins and in-flight entries.
+  // An active authenticated lane is a real root until its close acknowledgement.
+  auto cycle = [&](uint64_t key, auto carrier, auto carried) {
+    auto value = std::make_shared<RightsGroup>(); value->token[0] = key; value->sender = key;
+    value->carrier = carrier; value->managed = true;
+    value->entries.push_back({duplicate(carried->object),0,nullptr,2,carried});
+    g_rights_groups[{key,0}] = value; ++g_rights_in_flight; g_rights_sender_in_flight[key] = 1;
+  };
+  cycle(51, first, second); cycle(52, second, first);
+  first->lanes.store(1);
+  CollectLocalRightsLocked();
+  Require(g_rights_groups.size() == 2, "active authenticated lane keeps reachable rights cycle alive");
+  first->lanes.store(0);
+  CollectLocalRightsLocked();
+  Require(g_rights_groups.empty() && g_rights_in_flight == 0 && g_rights_sender_in_flight.empty(),
+      "last external close collects socket descriptor cycles without host lock lookup");
+  first.reset(); second.reset(); group.reset(); WSACleanup();
+  std::puts("Local rights: actual carrier proof, concurrent peeks, active-lane roots and cycle collection passed");
+}
+void NetworkRegistryContracts() {
+  std::array<uint8_t, 16> owner{}, other{}; owner[0] = 1; other[0] = 2;
+  gesher::loopback_relay::Endpoint endpoint; endpoint.family = 4;
+  endpoint.address[0] = 127; endpoint.address[3] = 2; endpoint.port = 45678;
+  bool first_live = true, second_live = true;
+  const auto first = [&] { return first_live; };
+  const auto second = [&] { return second_live; };
+  ObserveNetworkBinding(owner, 1, first, endpoint, true, true, false);
+  Require(OwnNetworkEndpoint(owner, endpoint, true, false), "actual owned TCP source admits inbound peer identity");
+  Require(!OwnNetworkEndpoint(owner, endpoint, true, true), "TCP source bind never enrolls a destination listener");
+  Require(!OwnNetworkEndpoint(owner, endpoint, false, false), "owned TCP endpoint never authorizes native PC UDP service on same port");
+  ObserveNetworkBinding(owner, 1, first, endpoint, true, true, true);
+  Require(OwnNetworkEndpoint(owner, endpoint, true, true), "actual TCP listener enrolls outbound own-app destination");
+  Require(!OwnNetworkEndpoint(other, endpoint, true, true), "another installation cannot borrow owned listener");
+  first_live = false;
+  Require(!OwnNetworkEndpoint(owner, endpoint, true, true), "retired installation epoch immediately removes own-host authority");
+  ObserveNetworkBinding(owner, 2, second, endpoint, true, false, true);
+  ObserveNetworkBinding(owner, 1, first, endpoint, false, true, true);
+  ObserveNetworkBinding(owner, 1, first, endpoint, false, true, false);
+  Require(OwnNetworkEndpoint(owner, endpoint, false, true) && !OwnNetworkEndpoint(owner, endpoint, true, true),
+      "old TCP epoch teardown cannot retire replacement UDP endpoint or grant cross-protocol access");
+  gesher::network_policy::Grants grants{true, false, false};
+  Require(!gesher::network_policy::Allow(grants, endpoint), "INTERNET alone does not exempt host-loopback services");
+  Require(gesher::network_policy::Allow(grants, endpoint, false, true), "exact own-app endpoint is admitted without broad host access");
+  grants.internet = false;
+  Require(!gesher::network_policy::Allow(grants, endpoint, false, true), "own endpoint does not grant missing INTERNET authority");
+  grants.internet = grants.host_loopback = true;
+  Require(gesher::network_policy::Allow(grants, endpoint), "explicit host consent admits real PC loopback service");
+  second_live = false;
+  Require(!OwnNetworkEndpoint(owner, endpoint, false, true), "replacement epoch retirement removes current endpoint");
+  ObserveNetworkBinding(owner, 2, second, endpoint, false, false, true);
+  std::puts("Protected network registry: protocol, listener/source, installation and epoch boundaries passed");
+}
+void NativeResolutionContracts() {
+  namespace dns = gesher::name_resolution;
+  dns::Request request{}; request.kind = dns::Kind::kForward;
+  request.node_present = request.service_present = request.hints_present = 1;
+  request.flags = AI_NUMERICHOST | AI_NUMERICSERV; request.family = AF_INET;
+  request.type = SOCK_STREAM; request.protocol = IPPROTO_TCP;
+  std::strcpy(request.node.data(), "127.0.0.2"); std::strcpy(request.service.data(), "443");
+  auto reply = std::make_unique<dns::Reply>();
+  dns::Execute(request, reply.get(), false);
+  Require(!reply->error && reply->count == 1 && reply->entries[0].family == AF_INET &&
+      reply->entries[0].type == SOCK_STREAM && reply->entries[0].protocol == IPPROTO_TCP,
+      "native resolver preserves actual requested family/type/protocol");
+  const auto address = reinterpret_cast<const sockaddr_in&>(reply->entries[0].address);
+  Require(address.sin_family == AF_INET && ntohs(address.sin_port) == 443 && ntohl(address.sin_addr.s_addr) == 0x7f000002,
+      "native numeric resolver returns exact real address and service");
+  dns::Request reverse{}; reverse.kind = dns::Kind::kReverse;
+  reverse.node_present = reverse.service_present = 1; reverse.flags = NI_NUMERICHOST | NI_NUMERICSERV;
+  reverse.address_size = sizeof(address); std::memcpy(&reverse.address, &address, sizeof(address));
+  dns::Execute(reverse, reply.get(), false);
+  Require(!reply->error && std::string_view(reply->host.data()) == "127.0.0.2" && std::string_view(reply->service.data()) == "443",
+      "native reverse numeric lookup preserves actual host and service");
+  Require(dns::PtrName(&address.sin_addr, AF_INET) == L"2.0.0.127.in-addr.arpa",
+      "restricted reverse DNS uses exact requested address in PTR namespace");
+  request.node.back() = 'x';
+  Require(!dns::Valid(request), "resolver rejects hidden trailing name bytes");
+  request.node.back() = 0; request.type = 999;
+  Require(!dns::Valid(request), "resolver rejects arbitrary native socket kinds");
+  std::vector<std::shared_ptr<ResolverPermit>> permits;
+  std::array<uint8_t, 16> owner{}; owner[0] = 73;
+  for (unsigned i = 0; i < 8; ++i) {
+    auto permit = std::make_shared<ResolverPermit>(owner);
+    Require(permit->acquired, "bounded per-owner resolver worker permit"); permits.push_back(std::move(permit));
+  }
+  Require(!ResolverPermit(owner).acquired, "one owner cannot retain unbounded timed-out native DNS workers");
+  permits.clear();
+  { ResolverPermit permit(owner); Require(permit.acquired, "a retired worker returns capacity to its owner"); }
+  Require(g_resolver_workers == 0, "actual worker retirement returns its permit");
+  std::puts("Native resolver: actual numeric forward/reverse values, closed metadata and bounded owner work passed");
 }
 
 struct Ticket {
@@ -456,8 +608,11 @@ void Test() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc == 1) {
-    Test();
+  if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--contracts-only")) {
+    LocalRightsContracts();
+    NetworkRegistryContracts();
+    NativeResolutionContracts();
+    if (argc == 1) Test();
   } else if (argc >= 3) {
     std::wstring path(argv[2], argv[2] + std::strlen(argv[2]));
     const std::string_view mode(argv[1]);

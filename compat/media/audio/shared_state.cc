@@ -13,6 +13,8 @@
 #include <cstring>
 #include <cwctype>
 #include <string>
+#include <memory>
+#include <mutex>
 
 #include "engine.h"
 #include "log.h"
@@ -24,6 +26,10 @@ using SharedAudioState = audio_state::DeviceState;
 namespace {
 
 std::atomic<SharedAudioState*> g_broker_controls{nullptr};
+std::atomic<bool> g_broker_controls_writable{true};
+using VolumeFeedback = std::function<void(int, float, bool)>;
+std::mutex g_feedback_mutex;
+std::shared_ptr<VolumeFeedback> g_broker_volume_feedback;
 
 // A device's name for its Windows objects: ANDROID_DATA's Java hashCode, as
 // com.gesher.server.Device names its mutex (here over the variable itself).
@@ -118,7 +124,8 @@ void Bump(SharedAudioState* s) { InterlockedIncrement(&s->generation); }
 
 }  // namespace
 
-void UseBrokerAudioControls(audio_state::DeviceState* controls) {
+void UseBrokerAudioControls(audio_state::DeviceState* controls, bool writable) {
+  g_broker_controls_writable.store(writable, std::memory_order_release);
   g_broker_controls.store(controls, std::memory_order_release);
 }
 
@@ -129,7 +136,7 @@ static SharedAudioState* State() {
 }
 
 void InitStreamVolume(int stream, int min_index, int max_index) {
-  if (!binder_endpoint::Current().CanWriteAudioControls() || !Valid(stream) || max_index <= min_index) return;
+  if ((!g_broker_controls_writable.load(std::memory_order_acquire) || !binder_endpoint::Current().CanWriteAudioControls()) || !Valid(stream) || max_index <= min_index) return;
   SharedAudioState* s = State();
   {
     SpinLock lock(s);
@@ -147,7 +154,7 @@ void InitStreamVolume(int stream, int min_index, int max_index) {
 }
 
 void SetStreamVolume(int stream, int index, bool muted) {
-  if (!binder_endpoint::Current().CanWriteAudioControls() || !Valid(stream)) return;
+  if ((!g_broker_controls_writable.load(std::memory_order_acquire) || !binder_endpoint::Current().CanWriteAudioControls()) || !Valid(stream)) return;
   SharedAudioState* s = State();
   {
     SpinLock lock(s);
@@ -172,8 +179,19 @@ float StreamGain(int stream) {
   return std::clamp(static_cast<float>(s->index[a]) / static_cast<float>(max), 0.0f, 1.0f);
 }
 
+void SetBrokerVolumeFeedback(std::function<void(int, float, bool)> feedback) {
+  std::lock_guard guard(g_feedback_mutex);
+  g_broker_volume_feedback = feedback ? std::make_shared<VolumeFeedback>(std::move(feedback)) : nullptr;
+}
 void SetStreamGainFromSession(int stream, float level, bool muted) {
-  if (!binder_endpoint::Current().CanWriteAudioControls() || !Valid(stream)) return;
+  if (!Valid(stream) || !std::isfinite(level) || level < 0 || level > 1) return;
+  if (!g_broker_controls_writable.load(std::memory_order_acquire)) {
+    std::shared_ptr<VolumeFeedback> feedback;
+    { std::lock_guard guard(g_feedback_mutex); feedback = g_broker_volume_feedback; }
+    if (feedback) (*feedback)(stream, level, muted);
+    return;
+  }
+  if ((!g_broker_controls_writable.load(std::memory_order_acquire) || !binder_endpoint::Current().CanWriteAudioControls()) || !Valid(stream)) return;
   SharedAudioState* s = State();
   int a = StreamAlias(stream);
   bool changed = false;
@@ -193,13 +211,13 @@ void SetStreamGainFromSession(int stream, float level, bool muted) {
 }
 
 void SetMasterVolume(float v) {
-  if (!binder_endpoint::Current().CanWriteAudioControls()) return;
+  if ((!g_broker_controls_writable.load(std::memory_order_acquire) || !binder_endpoint::Current().CanWriteAudioControls())) return;
   State()->master_volume = std::clamp(v, 0.0f, 1.0f);
   Bump(State());
 }
 float GetMasterVolume() { return State()->master_volume; }
 void SetMasterMute(bool mute) {
-  if (!binder_endpoint::Current().CanWriteAudioControls()) return;
+  if ((!g_broker_controls_writable.load(std::memory_order_acquire) || !binder_endpoint::Current().CanWriteAudioControls())) return;
   State()->master_mute = mute ? 1 : 0;
   Bump(State());
 }

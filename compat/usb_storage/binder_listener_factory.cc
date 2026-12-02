@@ -117,7 +117,7 @@ DWORD ConvertPolicy(const std::wstring& policy, LocalMemory* result) {
 }
 
 DWORD BuildPolicies(HANDLE broker, PSID owner, std::span<PSID const> packages,
-                    LocalMemory* private_guard, LocalMemory* admitted) {
+                    LocalMemory* private_guard, LocalMemory* admitted, std::span<PSID const> desktops = {}) {
   HANDLE token = nullptr;
   if (!OpenProcessToken(broker, TOKEN_QUERY, &token)) return GetLastError();
   const Handle own(token);
@@ -150,6 +150,14 @@ DWORD BuildPolicies(HANDLE broker, PSID owner, std::span<PSID const> packages,
     if (!ExactPackageSid(package)) return ERROR_INVALID_SID;
     LocalMemory text;
     status = SidString(package, &text);
+    if (status != ERROR_SUCCESS) return status;
+    clients.append(L"(A;;0x12018b;;;").append(static_cast<const wchar_t*>(text.get())).append(L")");
+  }
+  for (PSID user : desktops) {
+    if (!user || !IsValidSid(user) || IsWellKnownSid(user, WinLocalSystemSid) ||
+        IsWellKnownSid(user, WinWorldSid) || IsWellKnownSid(user, WinAuthenticatedUserSid)) return ERROR_INVALID_SID;
+    LocalMemory text;
+    status = SidString(user, &text);
     if (status != ERROR_SUCCESS) return status;
     clients.append(L"(A;;0x12018b;;;").append(static_cast<const wchar_t*>(text.get())).append(L")");
   }
@@ -269,7 +277,9 @@ DWORD BinderListenerFactory::AllowAppContainer(PSID package) try {
   identities.reserve(next.size());
   for (auto& identity : next) identities.push_back(identity.data());
   LocalMemory private_guard, admitted;
-  DWORD status = BuildPolicies(broker_, owner_sid_.data(), identities, &private_guard, &admitted);
+  std::vector<PSID> desktops;
+  for (auto& identity : desktop_sids_) desktops.push_back(identity.data());
+  DWORD status = BuildPolicies(broker_, owner_sid_.data(), identities, &private_guard, &admitted, desktops);
   if (status != ERROR_SUCCESS) return status;
   status = PublishDacl(guard_, admitted.get());
   if (status == ERROR_SUCCESS) package_sids_.swap(next);
@@ -277,6 +287,26 @@ DWORD BinderListenerFactory::AllowAppContainer(PSID package) try {
 } catch (const std::bad_alloc&) {
   return ERROR_NOT_ENOUGH_MEMORY;
 }
+
+DWORD BinderListenerFactory::AllowDesktopUser(PSID user) try {
+  if (!user || !IsValidSid(user) || IsWellKnownSid(user, WinLocalSystemSid) ||
+      IsWellKnownSid(user, WinWorldSid) || IsWellKnownSid(user, WinAuthenticatedUserSid)) return ERROR_INVALID_SID;
+  std::lock_guard lock(mutex_);
+  if (revoked_ || !published_ || WaitForSingleObject(broker_, 0) != WAIT_TIMEOUT) return ERROR_PROCESS_ABORTED;
+  for (const auto& known : desktop_sids_) if (EqualSid(const_cast<BYTE*>(known.data()), user)) return ERROR_SUCCESS;
+  if (desktop_sids_.size() >= 16) return ERROR_NOT_ENOUGH_QUOTA;
+  auto next = desktop_sids_; std::vector<BYTE> copy(GetLengthSid(user));
+  if (!CopySid(static_cast<DWORD>(copy.size()), copy.data(), user)) return GetLastError();
+  next.push_back(std::move(copy));
+  std::vector<PSID> packages, desktops;
+  for (auto& value : package_sids_) packages.push_back(value.data());
+  for (auto& value : next) desktops.push_back(value.data());
+  LocalMemory guard, admitted;
+  DWORD status = BuildPolicies(broker_, owner_sid_.data(), packages, &guard, &admitted, desktops);
+  if (status == ERROR_SUCCESS) status = PublishDacl(guard_, admitted.get());
+  if (status == ERROR_SUCCESS) desktop_sids_.swap(next);
+  return status;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 
 BinderListenerFactory::~BinderListenerFactory() {
   if (published_) Revoke();

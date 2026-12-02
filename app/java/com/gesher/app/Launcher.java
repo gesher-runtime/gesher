@@ -125,6 +125,22 @@ public final class Launcher {
     static final String DETACH_ENV = "GESHER_LAUNCH_DETACH";
     /** {@link #DETACH_ENV} as this process got it (it is not handed on to the device). */
     private static boolean sDetachRequested;
+    private static boolean sAttachedPrivateDevice;
+
+    /** Fixed service-created operator only; this never creates a legacy device. */
+    public static int runAttachedPrivateDevice(String[] arguments) throws Exception {
+        if (!com.gesher.server.ProtectedRuntime.enabled()
+                || android.os.Process.myUid() != android.os.Process.SHELL_UID
+                || arguments.length == 0) throw new SecurityException("Private operator admission required");
+        if (!java.util.Set.of("proxy", "windows", "special-access", "device-admin", "accounts",
+                "settings-closed", "settings-shown", "spell-checker", "mobile-data", "app-isolation",
+                "view", "toast-activated", "network-access", "desktop-settings").contains(arguments[0])) {
+            throw new IllegalArgumentException("Unsupported private device command");
+        }
+        sAttachedPrivateDevice = true;
+        try { return run(arguments); }
+        finally { sAttachedPrivateDevice = false; }
+    }
 
     /**
      * Set by gesher-launch and the Control Center for gesher-app.ps1. PowerShell passes
@@ -291,6 +307,13 @@ public final class Launcher {
         Main.bootstrap(TAG, buildProp, frameworkRes);
 
         switch (command) {
+            case "network-access": {
+                if (rest.size() < 1 || rest.size() > 2) return usage();
+                ensureDevice(true);
+                System.out.println("network-access\t" + rest.get(0) + "\t" +
+                        gesher().networkAccess(rest.get(0), rest.size() == 1 ? "status" : rest.get(1)));
+                return 0;
+            }
             case "launch": return launch(rest, false, buildProp, frameworkRes);
             case "launch-scoped": return launch(rest, true, buildProp, frameworkRes);
             case "cohost-owner": {
@@ -343,6 +366,12 @@ public final class Launcher {
                 return removed ? 0 : 1;
             }
             case "list": return list();
+            case "desktop-settings": {
+                if (rest.size() < 2 || rest.size() > 3) return usage();
+                if (!java.util.Set.of("camera", "storage").contains(rest.get(0))) return usage();
+                gesher().privateData("desktop-" + rest.get(0), String.join("|", rest.subList(1, rest.size())));
+                return 0;
+            }
             case "proxy": return proxy(rest);
             case "spell-checker":
                 ensureDevice(true);
@@ -689,6 +718,14 @@ public final class Launcher {
      * false.
      */
     static Properties ensureDevice(boolean start) throws Exception {
+        if (sAttachedPrivateDevice) {
+            // Discovery is already sealed by the native operator bootstrap. A
+            // stale/missing private state is an error, never a new user-token VM.
+            Properties state = Device.read(Device.stateFile());
+            if (state == null || !protectedDevice(state) || GesherService.Client.find() == null)
+                throw new IllegalStateException("The private service device is unavailable");
+            return state;
+        }
         long lock = Zygote.lock(Device.lockName(), (int) (2 * READY_TIMEOUT_MS));
         if (lock == 0) throw new IllegalStateException(text("cannot_lock", Device.lockName()));
         try {

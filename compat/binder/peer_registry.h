@@ -152,6 +152,11 @@ class Registry {
            WaitForSingleObject(peer->process.get(), 0) == WAIT_TIMEOUT;
   }
 
+  bool InstallationLive(const std::array<uint8_t, 16>& installation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_ && !revoked_installations_.count(installation);
+  }
+
   // A local TCP destination may be a native listener in another process of
   // this app. Until its listener namespace is completely accounted for, the
   // caller must keep the original AppContainer connect path. Unknown state

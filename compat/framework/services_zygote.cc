@@ -209,6 +209,7 @@ class CapturePolicyServer {
     allowed_ = std::move(allowed);
     thread_.reset(CreateThread(nullptr, 0, Serve, this, 0, nullptr));
     if (!thread_) return false;
+    if (usb_storage::ProtectedRuntimeIsSystemServer()) return binder_endpoint::AttachCapturePolicy(writer.get());
     HANDLE remote = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), writer.get(), broker, &remote,
                          0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
@@ -385,6 +386,28 @@ int SpawnProtected(const usb_storage::ProtectedSpawnSpec& spec) {
     usb_storage::ProtectedKill(child.pid, child.start_time);
     return -ERROR_NOT_ENOUGH_MEMORY;
   }
+  return static_cast<int>(child.pid);
+}
+
+int SpawnPrivateCompiler(const usb_storage::ProtectedCompilerSpec& spec) {
+  usb_storage::ProtectedCompilerChild child;
+  const DWORD status = usb_storage::ProtectedSpawnCompiler(spec, &child);
+  if (status != ERROR_SUCCESS) return -static_cast<int>(status);
+  HANDLE wait = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(child.wait_handle));
+  const auto reject = [&] { if (wait) CloseHandle(wait); usb_storage::ProtectedKill(child.pid, child.start_time); };
+  FILETIME created{}, exited{}, kernel{}, user{};
+  if (!wait || child.pid > INT_MAX || child.start_time > INT64_MAX ||
+      !GetProcessTimes(wait, &created, &exited, &kernel, &user) ||
+      ((static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime) != child.start_time ||
+      GetProcessId(wait) != child.pid || !SetHandleInformation(wait, HANDLE_FLAG_INHERIT, 0)) {
+    reject(); return -ERROR_INVALID_DATA;
+  }
+  try {
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (!g_children.emplace(static_cast<int>(child.pid), wait).second) {
+      reject(); return -ERROR_ALREADY_EXISTS;
+    }
+  } catch (const std::bad_alloc&) { reject(); return -ERROR_NOT_ENOUGH_MEMORY; }
   return static_cast<int>(child.pid);
 }
 
@@ -967,7 +990,7 @@ bool RegisterProtectedCapturePolicy(
     std::function<bool(const capture_policy::Request&)> allowed) {
   std::lock_guard<std::mutex> lock(g_bootstrap_lock);
   auto& owner = Authority();
-  if (!owner.channel || !allowed) return false;
+  if ((!owner.channel && !usb_storage::ProtectedRuntimeIsSystemServer()) || !allowed) return false;
   auto service = std::make_unique<CapturePolicyServer>();
   if (!service->Start(owner.channel.get(), owner.broker.get(), std::move(allowed))) return false;
   // This private policy endpoint lives with the protected SystemServer.

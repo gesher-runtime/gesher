@@ -151,13 +151,30 @@ same API; the package job runs it on the installed Gesher runtime
 
 ## Threat model and validation limits
 
-The ordinary runtime uses the desktop user's Windows identity. Same-user malware
-can invoke DPAPI as that user; this change alone cannot prevent that attack.
-The optional protected service runtime uses `NT SERVICE\GesherProtectedRuntime`
-and restrictive service/package ACLs, providing a separate Windows identity and
-private data tree. That route still needs complete installed-runtime qualification
-and ordinary launch/install/uninstall integration. Issue #783 remains open until
-those paths protect ordinary apps against non-admin same-user malware.
+The installed launcher requests the private service runtime for ordinary device
+commands. It uses `NT SERVICE\GesherProtectedRuntime` and restrictive
+service/package ACLs, so the desktop user cannot read another isolated package's
+files or invoke DPAPI as the private identity. This remains a software keystore:
+key operations execute in the admitted application's process, and keys are not
+claimed to be hardware backed or resistant to compromise of that application,
+the trusted service, an administrator or the Windows kernel.
+
+Existing desktop-user data is imported only through the elevated migration
+transaction. It preserves a private recovery copy, rewraps known DPAPI records
+under the destination identity, verifies the new tree and retires the original
+readable bytes before allowing startup. Retained read handles, unsupported
+directory streams and ambiguous recovery state cause migration to fail. Changing
+an individual application's isolation setting rotates that package's CE/DE data
+under a stopped-installation fence; approval exposes only the selected package's
+current data to the desktop identity. The setting intentionally removes that
+package's protection from same-user malware.
+
+Portable and explicitly retained legacy desktop-identity execution have the
+desktop user's DPAPI protection. Same-user malware can invoke DPAPI as that
+user; those routes do not establish the separate-identity protection above.
+The new installed default and its migration, update, clear-data, backup, recovery
+and opt-out paths still require complete installed-runtime qualification before
+issue #783 can be considered closed.
 
 The framework workflow retains the full opaque-key/authorization operation
 contracts and adds Windows 2022/2025 host JVM persistence tests using the real

@@ -267,6 +267,7 @@ struct ProcessIdentity {
   std::wstring media_root;
   std::wstring media_nt_root;
   std::wstring policy_path;
+  std::wstring pc_config_path;
   // Used only for accesses made through /storage/PC-* paths.
   std::wstring data_root_canonical;
   std::wstring user_profile;
@@ -289,7 +290,10 @@ extern "C" __declspec(dllexport) ProcessIdentity* gesher_storage_policy_owner_v1
     if (!value->data_root.empty())
       value->media_root = CanonicalizeWindowsPath(value->data_root + L"\\media\\0");
     value->data_root_canonical = CanonicalizeWindowsPath(value->data_root);
-    value->user_profile = CanonicalizeWindowsPath(WideEnvDirToWindows(_wgetenv(L"USERPROFILE")));
+    const wchar_t* desktop_profile = _wgetenv(L"GESHER_DESKTOP_USER_PROFILE");
+    value->user_profile = CanonicalizeWindowsPath(WideEnvDirToWindows(desktop_profile&&*desktop_profile?desktop_profile:_wgetenv(L"USERPROFILE")));
+    const wchar_t* desktop_resources = _wgetenv(L"GESHER_DESKTOP_RESOURCES");
+    value->pc_config_path = desktop_resources&&*desktop_resources?std::wstring(desktop_resources)+L"\\pc-storage.properties":value->data_root+L"\\system\\pc-storage.properties";
     // Gesher's runtime (install directory, system image, ICU, time zones, logs)
     // is never reachable through a PC volume, wherever the user keeps it.
     std::vector<std::wstring> roots;
@@ -663,7 +667,7 @@ bool CheckPcStoragePath(const ProcessIdentity& identity, const std::wstring& can
   for (const std::wstring& root : identity.runtime_roots) {
     if (IsPathUnder(canon_path, root)) return errno = EACCES, false;
   }
-  PcStorageConfig pc = LoadPcStorageConfig(identity.data_root + L"\\system\\pc-storage.properties");
+  PcStorageConfig pc = LoadPcStorageConfig(identity.pc_config_path);
   if (!pc.enabled) return errno = EACCES, false;
   const bool in_user_profile =
       !identity.user_profile.empty() && IsPathUnder(canon_path, identity.user_profile);
@@ -740,6 +744,11 @@ void NotePcStorageMapping(const std::wstring& windows_path) {
   PcStorageAccess& access = ThreadPcStorageAccess();
   access.mapped[access.next++ % 4] = windows_path;
 }
+bool HasPcStorageMapping(const std::wstring& windows_path) {
+  const auto& access = ThreadPcStorageAccess();
+  if (access.handle_pending && access.pending_path == windows_path) return true;
+  return std::any_of(std::begin(access.mapped),std::end(access.mapped),[&](const auto& path) { return !path.empty() && path == windows_path; });
+}
 
 void ForgetPcStorageMapping(const std::wstring& windows_path) {
   for (std::wstring& mapped : ThreadPcStorageAccess().mapped) {
@@ -753,7 +762,7 @@ bool PcStorageVolumeExposed(std::string_view volume) {
   while (!data_root.empty() && (data_root.back() == L'\\' || data_root.back() == L'/')) {
     data_root.pop_back();
   }
-  PcStorageConfig pc = LoadPcStorageConfig(data_root + L"\\system\\pc-storage.properties");
+  PcStorageConfig pc = LoadPcStorageConfig(Identity().pc_config_path);
   if (!pc.enabled) return false;
   if (volume == "USER") return true;
   return volume.size() == 1 && volume[0] >= 'A' && volume[0] <= 'Z' &&
@@ -899,6 +908,9 @@ std::wstring ExternalStorageChildEnvironment(const wchar_t* environment) {
 
 bool CheckExternalStorageAccess(const std::wstring& windows_path, AccessKind kind) {
   const ProcessIdentity& identity = Identity();
+  // Installed shared/PC storage is authorized on the actual WTS-opened object
+  // by the authenticated broker; a lowbox cannot preflight desktop ACLs.
+  if (!identity.package.empty() && storage_root::Lookup(windows_path).IsBrokeredShared()) return true;
   // Each path check starts an operation's authorization; only a path mapped
   // from /storage/PC-* carries the PC rules on to that operation's handle check.
   const bool via_pc = TakePcStorageMapping(windows_path);

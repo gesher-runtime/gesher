@@ -76,11 +76,23 @@ param(
   [Parameter(ValueFromRemainingArguments)] [string[]] $Arguments = @()
 )
 $ErrorActionPreference = 'Stop'
-# The installed default remains on the established route during qualification.
-# Accept only the trusted cohost candidate, and never fall back within that run.
-$trustedAppContainer = $env:GESHER_SANDBOX -ceq 'appcontainer-trusted'
-if (-not $trustedAppContainer) { Remove-Item Env:GESHER_SANDBOX -ErrorAction SilentlyContinue }
+# Ordinary installed operations use the service-owned private realm. The
+# desktop-only and explicit standalone supervisor paths remain AppContainer
+# isolated and cannot attach to that realm's private files.
+$env:GESHER_SANDBOX = 'appcontainer-trusted'
+$trustedAppContainer = $true
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
+if ($Arguments.Count -gt 0 -and $Arguments -notcontains '--single-process' -and $Arguments -notcontains '--system-server') {
+  $privateCommands = @('start','status','list','shutdown','install','uninstall','clear-data','backup','launch',
+    'proxy','windows','special-access','device-admin','accounts','settings-closed','settings-shown',
+    'spell-checker','mobile-data','app-isolation','view','toast-activated','network-access','sync-shortcuts')
+  if ($privateCommands -contains $Arguments[0] -or $Arguments[0] -match '\.(apk|apks|apkm|xapk)$') {
+    $native = Join-Path $scriptRoot 'gesher-app.exe'
+    if (-not (Test-Path -LiteralPath $native -PathType Leaf)) { throw 'The installed private Gesher launcher is required.' }
+    & $native @Arguments
+    exit $LASTEXITCODE
+  }
+}
 $script:GesherUiResolver = $null
 function Get-GesherText([string] $Key, [object[]] $Values = @()) {
   if ($null -eq $script:GesherUiResolver) {

@@ -23,6 +23,7 @@
 
 #include "../locale/ui_locale.h"
 #include "../locale/ui_messages.h"
+#include "private_device_launcher.h"
 
 namespace {
 
@@ -809,7 +810,7 @@ bool IsKnownCommand(const std::wstring& cmd) {
       L"toast-activated", L"apk-icon",       L"apk-info",     L"proxy",
       L"windows",         L"special-access", L"accounts",     L"device-admin",
       L"settings-closed", L"settings-shown", L"sync-shortcuts", L"cameras",
-      L"spell-checker",   L"mobile-data"};
+      L"spell-checker",   L"mobile-data", L"public-shell-helper"};
   for (const wchar_t* c : kCommands) {
     if (cmd == c) return true;
   }
@@ -834,6 +835,11 @@ int wmain(int argc, wchar_t* argv[]) {
   enum GesherUiLanguage lang = GesherUiCurrentLanguage();
 
   std::wstring root = SetupProfileEnv(here);
+  const bool desktop_helper = argc > 1 && Lower(argv[1]) == L"public-shell-helper";
+  if (!desktop_helper) {
+    if (const auto result = gesher::shell::RoutePrivateDevice(argc, argv)) return *result;
+    if (!SetEnvironmentVariableW(kSandboxEnv, L"appcontainer-trusted")) return 1;
+  } else SetEnvironmentVariableW(kSandboxEnv, nullptr);
   // The established protected supervisor owns its bootstrap, consent and
   // standalone routes. Preserve that production path until the native launcher
   // implements those same contracts; a requested protected run never falls back.
@@ -846,8 +852,8 @@ int wmain(int argc, wchar_t* argv[]) {
       (protected_state != state.end() && protected_state->second == L"true") ||
       FileExists(JoinPath(root, L"data\\system\\gesher-cohost-owner")) ||
       (state_exists && state.empty());
-  if (protected_requested || first == L"app-isolation" || first == L"protected-launch" ||
-      inherited_protected) {
+  if (!desktop_helper && (protected_requested || first == L"app-isolation" || first == L"protected-launch" ||
+      inherited_protected)) {
     if (inherited_protected && !SetEnvironmentVariableW(kSandboxEnv, L"appcontainer-trusted")) {
       PrintErrorLine(L"gesher-app: cannot retain the protected device policy");
       return 1;
@@ -979,6 +985,14 @@ int wmain(int argc, wchar_t* argv[]) {
       L"-Xusejit:false",
   };
   std::wstring dalvikvm = JoinPath(here, L"dalvikvm.exe");
+  if (desktop_helper) {
+    // This fixed installed class consumes only bounded public resources. It
+    // never parses an APK or starts application code under the desktop token.
+    std::vector<std::wstring> args = dvm;
+    args.push_back(L"com.gesher.app.shell.PublicAppShell");
+    args.insert(args.end(), rest.begin(), rest.end());
+    return RunProcessWait(dalvikvm, args, GetConsoleWindow() ? 0 : CREATE_NO_WINDOW);
+  }
 
   if (enable_microg) SetEnvironmentVariableW(kMicrogEnv, L"1");
   std::wstring rear_camera_file = JoinPath(root, L"camera-rear");

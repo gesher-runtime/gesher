@@ -240,7 +240,7 @@ final class DocumentPicker {
                     ? DocumentsContract.getTreeDocumentId(uri) : DocumentsContract.getDocumentId(uri);
             File file = DocumentsStorageProvider.file(id);
             File directory = file.isDirectory() ? file : file.getParentFile();
-            return directory == null ? null : Zygote.windowsPath(directory.getPath());
+            return directory == null ? null : DesktopFiles.windows(directory);
         } catch (FileNotFoundException | IllegalArgumentException ignoredHint) { return null; }
     }
 
@@ -270,13 +270,14 @@ final class DocumentPicker {
     private static void abandonCreated(File created, Object createdKey) {
         if (created == null || createdKey == null) return;
         try {
-            BasicFileAttributes now = Files.readAttributes(created.toPath(), BasicFileAttributes.class);
-            if (createdKey.equals(now.fileKey()) && now.isRegularFile() && now.size() == 0) Files.delete(created.toPath());
+            File current = DocumentsStorageProvider.file(created.getPath());
+            if (createdKey.equals(DesktopFiles.key(current)) && current.isFile() && current.length() == 0)
+                DesktopFiles.delete(current);
         } catch (IOException error) { SystemServer.log("document-picker: unused new file could not be removed: " + error); }
     }
 
     private static void requireLocal(Request request, Backend backend, File file) throws IOException {
-        if (request.localOnly && !backend.isLocal(Zygote.windowsPath(file.getPath()))) {
+        if (request.localOnly && !backend.isLocal(DesktopFiles.windows(file))) {
             throw new IOException("Selected document is not available locally");
         }
     }
@@ -303,7 +304,7 @@ final class DocumentPicker {
                 if (path == null) throw new IOException("Missing selected path");
                 File file;
                 if (request.mode == CREATE) {
-                    File chosen = new File(Zygote.fromWindowsPath(path));
+                    File chosen = DesktopFiles.file(DesktopFiles.fromSelection(path));
                     if (!chosen.isAbsolute() || chosen.getParentFile() == null) throw new IOException("Invalid save location");
                     File parent = DocumentsStorageProvider.selectedFile(chosen.getParent());
                     if (!parent.isDirectory()) throw new IOException("Save location is not a directory");
@@ -313,7 +314,7 @@ final class DocumentPicker {
                     requireLocal(request, backend, parent);
                     file = DocumentsStorageProvider.file(provider.createDocument(parent.getPath(), request.mimeType, chosen.getName()));
                     created = file;
-                    createdKey = Files.readAttributes(file.toPath(), BasicFileAttributes.class).fileKey();
+                    createdKey = DesktopFiles.key(file);
                 } else {
                     file = DocumentsStorageProvider.selectedFile(path);
                     if (!file.canRead() || (request.mode == TREE) != file.isDirectory()) {
@@ -380,7 +381,7 @@ final class DocumentPicker {
     }
 
     private static boolean sameFile(File first, File second) {
-        try { return second.exists() && Files.isSameFile(first.toPath(), second.toPath()); }
+        try { return (DesktopFiles.enabled() ? DesktopFiles.file(second.getPath()) : second).exists() && DesktopFiles.same(first, second); }
         catch (IOException unavailable) { return true; }
     }
 
@@ -389,7 +390,7 @@ final class DocumentPicker {
         // AOSP ExternalStorageProvider compares existing directory identities,
         // including aliases and the case-insensitive host filesystem.
         for (String child : new String[]{"Android/data", "Android/obb", "Android/sandbox"}) {
-            File blocked = new File(external, child);
+            File blocked = DesktopFiles.file(new File(external, child).getPath());
             if (!blocked.exists()) continue;
             for (File ancestor = file; ancestor != null; ancestor = ancestor.getParentFile()) {
                 if (sameFile(ancestor, blocked)) return true;

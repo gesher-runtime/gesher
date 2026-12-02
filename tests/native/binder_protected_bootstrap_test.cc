@@ -133,8 +133,10 @@ void Transport(bool malformed) {
       HANDLE transferred = nullptr;
       Check(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(),
           &transferred, 0, FALSE, DUPLICATE_SAME_ACCESS), "create transferred handle");
-      Write(server.value, wire::Request{wire::kMagic, wire::kVersion, wire::Operation::kRegister,
-          uid, 17, reinterpret_cast<uintptr_t>(transferred), role, 0});
+      wire::Request registration{wire::kMagic, wire::kVersion, wire::Operation::kRegister,
+          uid, 17, reinterpret_cast<uintptr_t>(transferred), role, 0};
+      if (uid >= 10000) registration.installation.back() = 1;
+      Write(server.value, registration);
       ExpectReply(server.value, 17, expected);
       Check(GetProcessId(transferred) == 0, "failed registration closes its transferred handle");
     };

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Elevated, disposable Windows contract for the actual private identity and
 // lowbox launcher. Internal service/guest modes exist only in this test image.
+#include <winsock2.h>
 #include "../../compat/usb_storage/protected_identity.h"
 #include "../../compat/usb_storage/authority_launch.h"
 #include "../../compat/usb_storage/protected_storage_policy.h"
@@ -3323,6 +3324,7 @@ void AppendGdiTrace(const GuestLoaderTrace& gdi, GuestLoaderTrace* trace) {
 }
 
 #include "usb_owned_desktop_control.h"
+#include "usb_private_broker_network.h"
 
 Evidence RunSystem() {
   Evidence evidence;
@@ -3410,6 +3412,7 @@ Evidence RunSystem() {
       }
     }
     DesktopHelper(desktop.get(), service_job.get(), identity->sid(), capability.value, desktop_snapshot);
+    PrivateBrokerNetwork(*identity);
     const std::wstring temporary = config.directory + L"\\private-data";
     PrivateDirectory(temporary, true);
     Check(container::Grant(temporary, identity->sid(), FILE_ALL_ACCESS, true), "private-data-user-acl");
@@ -4205,6 +4208,11 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+  if (argc == 2 && std::wstring_view(argv[1]) == L"--private-broker-network-probe") {
+    try { return static_cast<int>(PrivateBrokerNetworkProbe()); }
+    catch (const Failure& failure) { return static_cast<int>(failure.status); }
+    catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
+  }
   if (argc == 6 && std::wstring_view(argv[1]) == L"--owned-desktop-control") {
     try { return static_cast<int>(owned_desktop_control::Helper(argv[2], argv[3], argv[4], argv[5])); }
     catch (const Failure& failure) { return static_cast<int>(failure.status); }

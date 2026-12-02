@@ -72,7 +72,7 @@ public:
   DWORD Retire(const ProtectedOwnerRecord &record) const {
     return Immutable(std::wstring(record.installation) + L".retired", record);
   }
-  DWORD Publish(const ProtectedOwnerRecord &record) const {
+  DWORD Publish(const ProtectedOwnerRecord &record, bool verified_signer_rotation = false) const {
     if (!Valid(record))
       return ERROR_INVALID_PARAMETER;
     bool retired = false;
@@ -84,7 +84,7 @@ public:
     status = Current(&previous, &exists);
     if (status != ERROR_SUCCESS)
       return status;
-    if (exists &&
+    if (!verified_signer_rotation && exists &&
         std::wstring_view(previous.installation) == record.installation &&
         std::wstring_view(previous.signer) != record.signer)
       return ERROR_ACCESS_DENIED;

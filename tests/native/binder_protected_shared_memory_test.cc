@@ -4,10 +4,16 @@
 // substitutes the fixture account only for LocalSystem object ownership; it
 // does not install a service, open disks or advertise a production device.
 #include "../../compat/binder/protected_shared_memory.h"
+#include "../../compat/binder/protected_file_transfer.h"
+#include "../../compat/posix/include/gesher/ofd_shared.h"
+#include "../../compat/posix/include/gesher/file_description.h"
+#include "../../compat/posix/src/binder_wire.h"
 
 #include <sddl.h>
 
 #include <cstdio>
+#include <cstring>
+#include <array>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -208,6 +214,75 @@ void Run() {
   Require(*static_cast<const volatile uint32_t*>(view) == 0x72bed430,
           "consumer sees live producer changes, not a fabricated snapshot");
   Require(UnmapViewOfFile(view), "unmap real consumer view");
+
+  // Exact production generic transfer: the sender's file/OFD label never
+  // grants writable access to the published global region or a reopened alias.
+  const Handle ofd(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(gesher::OfdShared), nullptr));
+  Require(ofd != nullptr, "create actual OFD section");
+  auto* state = static_cast<gesher::OfdShared*>(MapViewOfFile(ofd.get(), FILE_MAP_WRITE, 0, 0, sizeof(gesher::OfdShared)));
+  Require(state != nullptr, "map actual OFD section"); std::memset(state, 0, sizeof(*state));
+  state->magic = gesher::ofd_transfer::kMagic; state->version = gesher::ofd_transfer::kVersion;
+  Require(UnmapViewOfFile(state), "publish OFD shape");
+  const uint64_t shared_source = Put(system->process(), ofd.get());
+  gesher::binder::ProtectedFileTransfer transfer;
+  Require(gesher::binder::DuplicateProtectedFile(system, app, source, shared_source, 0, 0, region, &transfer) == ERROR_SUCCESS &&
+      transfer.shared == 0 && transfer.kind == gesher::binder_wire::kApplicationSharedMemoryDescription,
+      "generic file label is reduced for exact global object");
+  const Handle reduced = Take(app->process(), transfer.file);
+  Require(!WriteFile(reduced.get(), &value, sizeof(value), &read, nullptr) && GetLastError() == ERROR_ACCESS_DENIED,
+      "generic metadata cannot upgrade global shared memory kernel access");
+  transfer = {};
+  Require(gesher::binder::DuplicateProtectedFile(system, app, reopened_source, shared_source, 0, 0, region, &transfer) == ERROR_SUCCESS && !transfer.shared,
+      "reopened same backing file is conservatively reduced");
+  const Handle reopened_reduced = Take(app->process(), transfer.file);
+  transfer = {};
+  Require(gesher::binder::DuplicateProtectedFile(system, app, substitute, shared_source, 0, 0, region, &transfer) == ERROR_SUCCESS && transfer.shared,
+      "ordinary actual regular file and OFD capability transfer succeeds");
+  const Handle regular = Take(app->process(), transfer.file), regular_shared = Take(app->process(), transfer.shared);
+  Require(WriteFile(regular.get(), &value, sizeof(value), &read, nullptr), "ordinary delegated writable file preserves its real operation");
+  transfer = {};
+  Require(gesher::binder::CaptureProtectedFile(system, source, shared_source, 0, 0, region, &transfer) == ERROR_SUCCESS &&
+      transfer.kind == gesher::binder_wire::kApplicationSharedMemoryDescription && !transfer.shared,
+      "pre-publication capture canonicalizes relabeled global memory to actual readonly object");
+  const Handle captured_global(reinterpret_cast<HANDLE>(transfer.file));
+  Require(!WriteFile(captured_global.get(), &value, sizeof(value), &read, nullptr) && GetLastError() == ERROR_ACCESS_DENIED,
+      "broker-owned prevalidated global capture has no write authority");
+  transfer = {};
+  Require(gesher::binder::CaptureProtectedFile(system, substitute, shared_source, 0, 0, region, &transfer) == ERROR_SUCCESS && transfer.shared,
+      "pre-publication capture pins actual writable file and OFD without target process");
+  const Handle captured_regular(reinterpret_cast<HANDLE>(transfer.file)), captured_ofd(reinterpret_cast<HANDLE>(transfer.shared));
+  Require(WriteFile(captured_regular.get(), &value, sizeof(value), &read, nullptr), "captured ordinary writable file remains usable");
+  transfer = {};
+  Require(gesher::binder::DuplicateProtectedFile(system, app, process_source, shared_source, 0, 0, region, &transfer) != ERROR_SUCCESS && !transfer.file,
+      "process control handle cannot masquerade as regular file");
+  Require(gesher::binder::DuplicateProtectedFile(system, app, event_source, shared_source, 0, 0, region, &transfer) != ERROR_SUCCESS && !transfer.file,
+      "event handle cannot masquerade as regular file");
+
+  const Handle append_only(ReOpenFile(unrelated.handle.get(), FILE_APPEND_DATA | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0));
+  Require(append_only.get() != INVALID_HANDLE_VALUE && gesher::binder::ValidProtectedFile(append_only.get(), ofd.get(), 0),
+      "real append-only shell output remains transportable without a read-data grant");
+  const Handle reserved(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0, 4096, nullptr));
+  Require(reserved != nullptr && !gesher::binder::ValidProtectedFile(unrelated.handle.get(), reserved.get(), 0),
+      "uncommitted attacker section cannot fault the broker metadata reader");
+  {
+    using SetEa = LONG(NTAPI*)(HANDLE, void*, void*, ULONG);
+    const auto set = reinterpret_cast<SetEa>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetEaFile"));
+    std::array<unsigned char, 32> attribute{};
+    const char seal_name[] = "GESHER.SEALS"; attribute[5] = sizeof(seal_name) - 1;
+    const USHORT length = 4; std::memcpy(attribute.data() + 6, &length, 2); std::memcpy(attribute.data() + 8, seal_name, sizeof(seal_name));
+    const uint32_t seal = 16; std::memcpy(attribute.data() + 8 + sizeof(seal_name), &seal, 4);
+    struct Status { void* status; ULONG_PTR bytes; } io{};
+    Require(set && set(unrelated.handle.get(), &io, attribute.data(), static_cast<ULONG>(attribute.size())) >= 0, "set actual CursorWindow future-write seal EA");
+    transfer = {};
+    Require(gesher::binder::DuplicateProtectedFile(system, app, substitute, shared_source, 0, 0, region, &transfer) == ERROR_SUCCESS,
+        "sealed ordinary memory still transfers successfully");
+    const Handle sealed = Take(app->process(), transfer.file), sealed_shared = Take(app->process(), transfer.shared);
+    Require(!WriteFile(sealed.get(), &value, sizeof(value), &read, nullptr) && GetLastError() == ERROR_ACCESS_DENIED,
+        "direct Win32 writes cannot bypass transferred CursorWindow read-only seal");
+    Require(!CreateFileMappingW(sealed.get(), nullptr, PAGE_READWRITE, 0, 0, nullptr),
+        "transferred sealed file cannot create a writable native mapping");
+  }
 
   peers.Revoke(app);
   Require(region.Duplicate(system, app, source, &remote) == ERROR_ACCESS_DENIED && !remote,

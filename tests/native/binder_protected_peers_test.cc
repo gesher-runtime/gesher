@@ -152,7 +152,8 @@ void Run() {
   Start(name, &restricted.attributes, &unrelated);
   Start(name, &broad.attributes, &wrong_acl);
   ProtectedPeers::Peer registered, result;
-  Require(peers.Register(selected.info.hProcess, 12345, PeerRole::kClient, &result) ==
+  gesher::binder::bootstrap_wire::Installation installation{}; installation.back() = 1;
+  Require(peers.Register(selected.info.hProcess, 12345, PeerRole::kClient, &result, installation) ==
               ERROR_ACCESS_DENIED && !result,
           "production rejects test user as process owner");
   Require(peers.RegisterForFixture(wrong_acl.info.hProcess, 12345, PeerRole::kClient, owner, &result) ==
@@ -197,6 +198,9 @@ void Run() {
   CheckTransfer(result);
   result.reset();
   peers.Revoke(registered);
+  const auto owner_epoch = registered->installation_lease();
+  Require(owner_epoch && owner_epoch->live() && registered->installation() == installation,
+          "process revocation preserves the verified creating owner epoch for transferred OFDs");
   Require(!registered->live() && peers.FindClient(pipe.value, &result) == ERROR_ACCESS_DENIED && !result,
           "deny admission after revocation");
   Require(peers.RegisterForFixture(selected.info.hProcess, 23456, PeerRole::kClient, owner, &result) ==
@@ -207,6 +211,10 @@ void Run() {
           "retained process object reports its original exit");
   Require(peers.RegisterForFixture(selected.info.hProcess, 12345, PeerRole::kClient, owner, &result) ==
           ERROR_PROCESS_ABORTED && !result, "reject a stale process object");
+  peers.RevokeInstallation(installation);
+  Require(!owner_epoch->live(), "installation retirement revokes endpoints even after creator exit");
+  Require(peers.RestoreInstallation(installation) == ERROR_SUCCESS && !owner_epoch->live(),
+          "restoring consent cannot resurrect an old endpoint epoch");
 }
 
 }  // namespace

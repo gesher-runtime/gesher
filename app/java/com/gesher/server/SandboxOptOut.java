@@ -40,25 +40,25 @@ final class SandboxOptOut {
 
     static synchronized boolean isApproved(ApkPackage pkg) {
         try {
-            Properties approved = Device.read(file());
+            Properties approved = PrivateStateFile.read(file().toPath());
             return approved != null && approved.containsKey(pkg.packageName)
                     && receipt(pkg).equals(approved.getProperty(pkg.packageName));
-        } catch (IllegalArgumentException | SecurityException malformed) {
+        } catch (IOException | IllegalArgumentException | SecurityException malformed) {
             return false;
         }
     }
 
     private static synchronized void write(String packageName, String receipt) throws IOException {
-        Properties approved = Device.read(file());
+        Properties approved = PrivateStateFile.read(file().toPath());
         if (approved == null) approved = new Properties();
         if (receipt == null) approved.remove(packageName);
         else approved.setProperty(packageName, receipt);
-        Device.write(file(), approved);
+        PrivateStateFile.write(file().toPath(), approved);
     }
 
     static String change(String packageName, String operation, Installer installer,
             PackageManagerService pm, ActivityTaskManagerService atm) throws IOException {
-        if (installer == null || !SystemServer.isProtectedDevice() || Zygote.nativeProtectedRuntimeEnabled()) {
+        if (installer == null || !SystemServer.isProtectedDevice()) {
             throw new UnsupportedOperationException("App isolation settings require the installed desktop sandbox");
         }
         if (packageName == null || packageName.length() > 255 ||
@@ -72,20 +72,36 @@ final class SandboxOptOut {
         }
         if ("status".equals(operation)) return isApproved(pkg) ? "unisolated" : "isolated";
         boolean unisolated = "unisolated".equals(operation);
+        boolean privateRuntime = ProtectedRuntime.enabled();
         if (!unisolated && !"isolated".equals(operation)) {
             throw new IllegalArgumentException("Unknown app isolation setting");
         }
         String verified = unisolated ? receipt(pkg) : null;
         if (unisolated) {
-            if (isApproved(pkg)) return "unisolated";
+            if (!privateRuntime && isApproved(pkg)) return "unisolated";
             AccountSecretStore.ensureLoaded();
-            if (!nativeConfirm(packageName)) return "cancelled";
+            // Private desktop commands require a real elevated Windows token
+            // at the service boundary. Its fixed frontend displays the warning.
+            if (!privateRuntime && !nativeConfirm(packageName)) return "cancelled";
         }
         synchronized (installer) {
             if (pm.get(packageName) != pkg || pm.isRemovalPending(packageName)) {
                 throw new IllegalStateException("The installed app changed. Try again to review the current app.");
             }
-            atm.withStoppedProtectedInstallation(pkg, () -> write(packageName, verified));
+            Dexopt.packageChanging(packageName); Dexopt.awaitCompiler();
+            try {
+                atm.withStoppedProtectedInstallation(pkg, () -> {
+                    if (privateRuntime) {
+                        int error = Zygote.prepareProtectedIsolation(pkg, unisolated);
+                        if (error != 0) throw new IOException("Cannot prepare app isolation transition: " + error);
+                    }
+                    write(packageName, verified);
+                    if (privateRuntime) {
+                        int error = Zygote.commitProtectedIsolation(pkg, unisolated);
+                        if (error != 0) throw new IOException("App isolation recovery is required: " + error);
+                    }
+                });
+            } finally { Dexopt.packagesChanged(); }
         }
         return operation;
     }

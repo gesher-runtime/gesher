@@ -242,7 +242,8 @@ public final class SystemServer {
         }
         if (protectedDevice) {
             System.loadLibrary("android_runtime");
-            if (adopt != null || !Zygote.nativeHasProtectedLaunchAuthority(!persistent)) {
+            if (adopt != null || !(Zygote.nativeProtectedSystemServer()
+                    || Zygote.nativeHasProtectedLaunchAuthority(!persistent))) {
                 throw new IllegalStateException("Protected system server requires a live launch authority");
             }
         }
@@ -379,6 +380,20 @@ public final class SystemServer {
         Map<String, IBinder> services = cohostOwner ? Services.create(ownerPm, true, ownerPermissions).services
                 : Services.create(packages);
         Services.Created created = Services.sLast;
+        // No application process can observe a half-cleared installation after
+        // a private authority restart. Recovery precedes on-demand admission.
+        if (ProtectedRuntime.enabled()) {
+            PrivateDataActions.recover(created.pm);
+            // A clear may commit and remove its Java journal just before the
+            // authority exits. Reconcile the durable native directory identities
+            // after Java rollback/cleanup, while no application can be admitted.
+            for (ApkPackage pkg : created.pm.packages()) {
+                if (pkg.uid() >= android.os.Process.FIRST_APPLICATION_UID &&
+                        !created.pm.isRemovalPending(pkg.packageName) &&
+                        !Zygote.changeProtectedInstallation(pkg, false))
+                    throw new IOException("Cannot recover private installation: " + pkg.packageName);
+            }
+        }
         if (persistent && protectedDevice && cohostControl == null) {
             cohostControl = new CohostOwnerService(created.pm, created.atm.permissionRequests(),
                     Zygote.vmCommandLine(SystemServer.class.getName()));
@@ -749,6 +764,33 @@ public final class SystemServer {
         public boolean uninstall(String packageName) throws Exception {
             if (mInstaller == null) throw new UnsupportedOperationException("Temporary device");
             return mInstaller.uninstall(packageName);
+        }
+
+        @Override public String privateData(String operation, String value) throws Exception {
+            if (operation.equals("desktop-camera") || operation.equals("desktop-storage")) {
+                List<String> args = new java.util.ArrayList<>();
+                args.add(operation.equals("desktop-camera") ? "camera" : "storage");
+                args.addAll(java.util.Arrays.asList(value.split("\\|", -1)));
+                DesktopControl.command(args);
+                int refreshed = Zygote.nativeRefreshDesktopResources();
+                if (refreshed != 0) throw new java.io.IOException("Desktop settings publication failed: " + refreshed);
+                return "saved";
+            }
+            return PrivateDataActions.execute(operation, value, mInstaller, mServices.pm, mServices.atm);
+        }
+
+        @Override public String networkAccess(String packageName, String operation) throws Exception {
+            return NetworkAccess.change(packageName, operation, mInstaller, mServices.pm, mServices.atm);
+        }
+        @Override public String publicShell(String packageName) throws Exception {
+            if (mInstaller == null) throw new UnsupportedOperationException("Installed device required");
+            if (packageName != null && packageName.startsWith("@")) return DesktopControl.publicState(packageName);
+            synchronized (mInstaller) {
+                ApkPackage pkg = mServices.pm.get(packageName);
+                if (pkg == null || mServices.pm.isRemovalPending(packageName))
+                    throw new IllegalArgumentException("No current installed application");
+                return com.gesher.app.shell.AppShell.publicMetadata(pkg, pkg.enabledStateOwner());
+            }
         }
 
         @Override

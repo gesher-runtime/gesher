@@ -1,4 +1,4 @@
-; The optional machine-wide USB authority. Build with Inno Setup 6.7:
+; The machine-wide protected Android runtime and optional USB authority.
 ;   ISCC /DBuildDir=<verified build outputs> /DAppVersion=<version> gesher-usb-broker.iss
 
 #ifndef BuildDir
@@ -18,7 +18,7 @@
 
 [Setup]
 AppId={{D1A18A54-DB1F-44C8-BD7E-1402AF2E9531}
-AppName=Gesher Raw USB Broker
+AppName=Gesher Protected Android Runtime
 AppVersion={#AppVersion}
 AppPublisher=Gesher
 DefaultDirName={#BrokerDir}
@@ -43,6 +43,10 @@ Source: "{#BrokerSource}"; DestDir: "{#BrokerDir}"; Flags: ignoreversion
 #undef EmitRuntimeFile
 
 [Dirs]
+; This tree contains only verified, immutable program files. The WTS media
+; helper executes these files as the desktop user; private data lives under
+; ProgramData with protected ACLs and never inherits this read/execute grant.
+Name: "{#RuntimeDir}"; Permissions: users-readexec
 Name: "{#RuntimeDir}\art"
 
 [UninstallDelete]
@@ -265,7 +269,8 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Path: String;
+  Path, Previous: String;
+  Code: Integer;
 begin
   Result := 'Setup requires its fixed, protected Program Files destination.';
   if not FixedDestination() or not ProtectOutputOwnership() then
@@ -287,8 +292,21 @@ begin
     Exit;
   if not EmptyDirectory(Path) then
   begin
-    Result := 'Uninstall the previous Gesher Raw USB Broker before installing this package.';
-    Exit;
+    // A protected previous authority stops and joins its exact workers before
+    // any binary is overwritten. Its stable virtual-account profile and app
+    // data are retained; an upgrade must not destroy DPAPI master keys.
+    Previous := Path + '\' + BrokerBinary;
+    if not ProtectedNode(Previous, False, True) then
+    begin
+      Result := 'The existing protected authority could not be authenticated.';
+      Exit;
+    end;
+    Code := -1;
+    if not Exec(Previous, 'uninstall-service', Path, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    begin
+      Result := 'The previous protected runtime could not stop safely. No runtime files were replaced.';
+      Exit;
+    end;
   end;
   Result := '';
 end;
@@ -357,6 +375,8 @@ begin
     RegistrationFailed := True;
     if VerifyRuntime() then
       RegistrationFailed := not RunBroker('install-service');
+    if not RegistrationFailed then
+      RegistrationFailed := not RunBroker('start-service');
     if RegistrationFailed then
       SuppressibleMsgBox('The protected runtime could not be verified or the USB authority service could not be registered. The protected files can be removed through Windows Installed apps.',
         mbError, MB_OK, IDOK);

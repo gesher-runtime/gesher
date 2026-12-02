@@ -273,6 +273,10 @@ int Remove(const Roots& roots, Area area, std::wstring_view path, bool directory
 int Rename(const Roots& roots, Area source_area, std::wstring_view source,
            Area target_area, std::wstring_view target, bool replace) {
   if (source_area != target_area) return EXDEV;
+  return RenameBetween(roots,source_area,source,target_area,target,replace);
+}
+int RenameBetween(const Roots& roots, Area source_area, std::wstring_view source,
+                  Area target_area, std::wstring_view target, bool replace) {
   Resolved from, to;
   int error = Resolve(roots, source_area, source, &from);
   if (error != 0) return error;

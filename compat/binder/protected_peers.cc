@@ -76,26 +76,33 @@ ProtectedPeer::~ProtectedPeer() {
 }
 
 bool ProtectedPeer::live() const {
-  return !revoked_.load(std::memory_order_acquire) && LiveStatus(process_) == ERROR_SUCCESS;
+  return !revoked_.load(std::memory_order_acquire) &&
+      (!installation_lease_ || installation_lease_->live()) && LiveStatus(process_) == ERROR_SUCCESS;
 }
 
 DWORD ProtectedPeers::Register(HANDLE launched_process, uint32_t android_uid,
-                               PeerRole role, Peer* result) {
+                               PeerRole role, Peer* result, const bootstrap_wire::Installation& installation,
+                               std::string package) {
+  if ((android_uid >= 10000) != bootstrap_wire::HasInstallation(installation))
+    return ERROR_INVALID_PARAMETER;
   alignas(DWORD) std::byte system[SECURITY_MAX_SID_SIZE];
   DWORD size = sizeof(system);
   if (!CreateWellKnownSid(WinLocalSystemSid, nullptr, system, &size)) return GetLastError();
-  return RegisterOwned(launched_process, android_uid, role, system, result);
+  return RegisterOwned(launched_process, android_uid, role, system, result, installation, std::move(package));
 }
 
 #ifdef GESHER_BINDER_PEER_FIXTURE
 DWORD ProtectedPeers::RegisterForFixture(HANDLE launched_process, uint32_t android_uid,
                                          PeerRole role, PSID fixture_owner, Peer* result) {
-  return RegisterOwned(launched_process, android_uid, role, fixture_owner, result);
+  bootstrap_wire::Installation installation{};
+  if (android_uid >= 10000) installation.back() = 1;  // Isolated fixture enrollment only.
+  return RegisterOwned(launched_process, android_uid, role, fixture_owner, result, installation);
 }
 #endif
 
 DWORD ProtectedPeers::RegisterOwned(HANDLE launched_process, uint32_t android_uid,
-                                   PeerRole role, PSID owner, Peer* result) try {
+                                   PeerRole role, PSID owner, Peer* result,
+                                   const bootstrap_wire::Installation& installation, std::string package) try {
   if (!launched_process || launched_process == INVALID_HANDLE_VALUE || !result || *result ||
       !owner || !IsValidSid(owner) ||
       android_uid > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
@@ -117,10 +124,21 @@ DWORD ProtectedPeers::RegisterOwned(HANDLE launched_process, uint32_t android_ui
   if (error != ERROR_SUCCESS) return error;
   peer->uid_ = android_uid;
   peer->role_ = role;
+  peer->package_ = std::move(package);
+  peer->installation_ = installation;
 
   std::lock_guard lock(mutex_);
   error = LiveStatus(peer->process_);
   if (error != ERROR_SUCCESS) return error;
+  if (bootstrap_wire::HasInstallation(installation)) {
+    auto found = installations_.find(installation);
+    if (found == installations_.end()) {
+      if (installations_.size() >= 32768) return ERROR_NOT_ENOUGH_QUOTA;
+      found = installations_.emplace(installation, std::make_shared<ProtectedInstallation>()).first;
+    }
+    if (!found->second->live()) return ERROR_ACCESS_DENIED;
+    peer->installation_lease_ = found->second;
+  }
   std::erase_if(peers_, [](const auto& entry) {
     return WaitForSingleObject(entry.second->process(), 0) == WAIT_OBJECT_0;
   });
@@ -157,6 +175,34 @@ void ProtectedPeers::Revoke(const Peer& peer) {
   if (it != peers_.end() && it->second == peer) {
     it->second->revoked_.store(true, std::memory_order_release);
   }
+}
+
+void ProtectedPeers::RevokeInstallation(const bootstrap_wire::Installation& installation) {
+  if (!bootstrap_wire::HasInstallation(installation)) return;
+  std::lock_guard lock(mutex_);
+  auto found = installations_.find(installation);
+  if (found == installations_.end()) {
+    if (installations_.size() >= 32768) return;  // New owner enrollment also fails at this bound.
+    // Keep a tombstone even when the last creating process already exited.
+    // Authority retirement must not be bypassed by a later attachment/enroll.
+    found = installations_.emplace(installation, std::make_shared<ProtectedInstallation>()).first;
+  }
+  found->second->revoked_.store(true, std::memory_order_release);
+}
+void ProtectedPeers::RevokeAllInstallations() {
+  std::lock_guard lock(mutex_);
+  for (auto& [id, owner] : installations_) owner->revoked_.store(true, std::memory_order_release);
+}
+DWORD ProtectedPeers::RestoreInstallation(const bootstrap_wire::Installation& installation) {
+  if (!bootstrap_wire::HasInstallation(installation)) return ERROR_INVALID_PARAMETER;
+  std::lock_guard lock(mutex_);
+  auto found = installations_.find(installation);
+  if (found != installations_.end() && found->second->live()) return ERROR_SUCCESS;
+  if (found == installations_.end() && installations_.size() >= 32768) return ERROR_NOT_ENOUGH_QUOTA;
+  // Old endpoints retain their irrevocably retired epoch. Only later verified
+  // launches may acquire the new capability ceiling after consent is restored.
+  installations_[installation] = std::make_shared<ProtectedInstallation>();
+  return ERROR_SUCCESS;
 }
 
 }  // namespace gesher::binder

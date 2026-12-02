@@ -50,6 +50,7 @@
 #include "exec_spawn.h"
 #include "spawn_actions.h"
 #include "system_cacerts.h"
+#include "../usb_storage/protected_runtime_client.h"
 
 // gesher-base: kill() of a process other than this one's children (signal
 // mailbox, compat/posix/src/process.cc).
@@ -967,7 +968,8 @@ void ForkChildProcessState() {
 // clone system call, as on Linux).
 int BIONIC_SYSV GuestFork(int exit_signal, int run_atfork, const ForkHooks* hooks) {
   if (run_atfork) RunAtforkPrepare();
-  const bool protected_guest = binder_endpoint::Current().IsGuest();
+  const bool protected_guest = binder_endpoint::Current().IsGuest() ||
+      gesher::usb_storage::ProtectedRuntimeEnabled();
   // Forked children create processes through this one (gesher/fork.h).
   gesher::StartSpawnBroker();
   gesher::PrepareFork();

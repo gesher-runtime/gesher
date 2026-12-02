@@ -35,6 +35,7 @@
 #include <gesher/fork.h>
 #endif
 #include <gesher/rooted_storage_wire.h>
+#include "../../usb_storage/protected_runtime_client.h"
 
 #include "binder_internal.h"
 #include "socket_internal.h"
@@ -42,6 +43,7 @@
 #include "binder_sg.h"
 #include "binder_transport.h"
 #include "binder_wire.h"
+#include "../../binder/native_name_resolution_wire.h"
 #include "record_lock_operation.h"
 #include "internal.h"
 #include "native_fence_internal.h"
@@ -128,6 +130,7 @@ std::wstring PipeName() {
 }
 
 std::wstring RecordPipeName() {
+  if (ProtectedBinderEndpoint()) return L"private authenticated endpoint";
   if (!binder_endpoint::Current().IsStandalone()) return PipeName();
   const DWORD pid = binder_endpoint::Current().StandaloneRecordBrokerPid();
   return pid != 0 ? wire::kStandaloneRecordPipe + std::to_wstring(pid) : std::wstring{};
@@ -383,23 +386,9 @@ bool SendFds(uint8_t* data, size_t data_size, const void* offsets, size_t offset
     {
       record_locks::DescriptorGuard guard;
       SocketFd socket_state;
-      if (LookupSocket(fd, &socket_state) && ws::HasLoopbackRelay(socket_state.description)) {
+      const bool datagram = LookupSocket(fd, &socket_state) && ws::HasDatagramRelay(socket_state.description);
+      if (ws::HasLoopbackRelay(socket_state.description) && !datagram) {
         errno = EOPNOTSUPP; ok = false; obj.pad_binder = 0; return;
-      }
-      if (ProtectedBinderEndpoint()) {
-        // Offer only the exact file object. The authenticated broker admits it
-        // only from the registered system server and only when it matches the
-        // published ApplicationSharedMemory object. Never export caller-owned
-        // writable OFD metadata on this route.
-        snapshot = CaptureDescriptor(fd);
-        if (!snapshot || snapshot->kind != DescriptorKind::kFile) {
-          ok = false; obj.pad_binder = 0; return;
-        }
-        obj.pad_flags = 0;
-        obj.pad_binder = reinterpret_cast<uintptr_t>(snapshot->handle);
-        descriptions->push_back({offset, 0, wire::kApplicationSharedMemoryDescription, 0});
-        pins->push_back(std::move(snapshot));
-        return;
       }
       uintptr_t fence_event = 0;
       uint64_t fence_metadata = 0;
@@ -870,6 +859,7 @@ int DuplicateApplicationSharedMemoryReadOnly(int fd) {
 }
 
 bool binder_endpoint::EnrollChild(HANDLE process) {
+  if (ProtectedBinderEndpoint()) return usb_storage::ProtectedEnrollFork(process) == ERROR_SUCCESS;
   const ULONGLONG deadline = GetTickCount64() + 5000;
   const std::wstring name = RecordPipeName();
   if (name.empty()) return false;
@@ -998,6 +988,21 @@ static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
   return connected;
 }
 
+bool binder_endpoint::AttachCapturePolicy(HANDLE source_pipe) {
+  if (!usb_storage::ProtectedRuntimeIsSystemServer() || !ProtectedBinderEndpoint() ||
+      !source_pipe || source_pipe == INVALID_HANDLE_VALUE || GetFileType(source_pipe) != FILE_TYPE_PIPE) return false;
+  const std::wstring name = RecordPipeName(); if (name.empty()) return false;
+  RecordPipe pipe{ConnectPipe(name)};
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return false;
+  Message request; request.Put<uint32_t>(wire::kAttachCapturePolicy); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
+  request.Put<uint64_t>(reinterpret_cast<uintptr_t>(source_pipe));
+  const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); std::memcpy(request.bytes.data(), &size, 4);
+  const auto deadline = GetTickCount64() + 5000; uint32_t reply[2]{};
+  return binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), static_cast<DWORD>(request.bytes.size()), true, deadline) &&
+      binder_bootstrap::Transfer(pipe.handle, reply, sizeof(reply), false, deadline) && reply[0] == 4 && reply[1] == ERROR_SUCCESS && Current().VerifyPipe(pipe.handle);
+}
+
 HANDLE binder_endpoint::OpenAudioCapture(bool info_only) {
   return OpenRecordDevice(wire::kAudioCapture, info_only);
 }
@@ -1023,8 +1028,26 @@ HANDLE binder_endpoint::OpenDropWorker() {
   return connected;
 }
 
+bool binder_endpoint::UsesProtectedNetwork() {
+  return Current().IsGuest() ||
+      (ProtectedBinderEndpoint() && !usb_storage::ProtectedRuntimeIsSystemServer());
+}
+bool binder_endpoint::UsesProtectedIpc() { return Current().UsesProtectedAudio() || ProtectedBinderEndpoint(); }
+bool binder_endpoint::CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind) {
+  if (!UsesProtectedIpc() || !first || !second || kind < 1 || kind > 3) return false;
+  const std::wstring name = RecordPipeName(); if (name.empty()) return false;
+  RecordPipe pipe{ConnectPipe(name)}; DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return false;
+  Message request; request.Put<uint32_t>(wire::kCreateLocalPair); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
+  request.Put<uint32_t>(kind); request.Put<uint64_t>(reinterpret_cast<uintptr_t>(first)); request.Put<uint64_t>(reinterpret_cast<uintptr_t>(second));
+  const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); std::memcpy(request.bytes.data(), &size, 4);
+  const auto deadline = GetTickCount64() + 5000; uint32_t reply[2]{};
+  return binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), static_cast<DWORD>(request.bytes.size()), true, deadline) &&
+      binder_bootstrap::Transfer(pipe.handle, reply, sizeof(reply), false, deadline) && reply[0] == 4 && !reply[1] && Current().VerifyPipe(pipe.handle);
+}
+
 HANDLE binder_endpoint::OpenLoopbackRelay(const loopback_relay::Request& operation) {
-  if (!Current().IsGuest()) return INVALID_HANDLE_VALUE;
+  if (!(operation.reserved == loopback_relay::kLocalRequest ? UsesProtectedIpc() : UsesProtectedNetwork())) return INVALID_HANDLE_VALUE;
   const std::wstring name = RecordPipeName();
   if (name.empty()) return INVALID_HANDLE_VALUE;
   RecordPipe pipe{ConnectPipe(name)};
@@ -1045,8 +1068,101 @@ HANDLE binder_endpoint::OpenLoopbackRelay(const loopback_relay::Request& operati
   return connected;
 }
 
+DWORD binder_endpoint::DesktopFilesystem(uint32_t operation, const std::vector<std::wstring>& arguments,
+    uint32_t flags, HANDLE* file, std::vector<std::wstring>* strings, const std::function<bool()>& active) {
+  if (!file || *file || !strings || arguments.size() > 16) return ERROR_INVALID_PARAMETER;
+  const auto name = RecordPipeName(); if (name.empty()) return ERROR_ACCESS_DENIED;
+  RecordPipe pipe{ConnectPipe(name)};
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return ERROR_BROKEN_PIPE;
+  const auto transfer = [&](void* data, DWORD bytes, bool writing) {
+    auto* at = static_cast<uint8_t*>(data);
+    while (bytes) {
+      if (active && !active()) return false;
+      DWORD done = 0;
+      if (writing ? WriteFile(pipe.handle, at, bytes, &done, nullptr) : ReadFile(pipe.handle, at, bytes, &done, nullptr)) {
+        if (!done) { Sleep(10); continue; }
+        at += done; bytes -= done;
+      } else {
+        const DWORD error = GetLastError();
+        if (error != ERROR_NO_DATA && error != ERROR_PIPE_BUSY) return false;
+        Sleep(10);
+      }
+    }
+    return true;
+  };
+  Message request; request.Put<uint32_t>(wire::kDesktopFilesystem); request.Put<uint32_t>(wire::kMagic);
+  request.Put<uint32_t>(wire::kVersion); request.Put(operation); request.Put(flags);
+  request.Put<uint32_t>(static_cast<uint32_t>(arguments.size()));
+  for (const auto& value : arguments) {
+    if (value.size() > 32768 || value.find(L'\0') != value.npos) return ERROR_INVALID_PARAMETER;
+    request.Put<uint32_t>(static_cast<uint32_t>(value.size()));
+    request.bytes.insert(request.bytes.end(), reinterpret_cast<const uint8_t*>(value.data()),
+        reinterpret_cast<const uint8_t*>(value.data()) + value.size() * sizeof(wchar_t));
+  }
+  if (request.bytes.size() > 65536) return ERROR_INVALID_PARAMETER;
+  const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); memcpy(request.bytes.data(), &size, 4);
+  uint32_t response_size = 0;
+  if (!transfer(request.bytes.data(), static_cast<DWORD>(request.bytes.size()), true) ||
+      !transfer(&response_size, 4, false) || response_size < 16 || response_size > 32 * 1024 * 1024) return ERROR_CANCELLED;
+  std::vector<uint8_t> response(response_size);
+  if (!transfer(response.data(), response_size, false) || !Current().VerifyPipe(pipe.handle)) return ERROR_ACCESS_DENIED;
+  size_t offset = 0;
+  const auto take = [&](void* output, size_t bytes) {
+    if (bytes > response.size() - offset) return false;
+    memcpy(output, response.data() + offset, bytes); offset += bytes; return true;
+  };
+  uint32_t status = 0, count = 0; uint64_t offered = 0;
+  if (!take(&status, 4) || !take(&count, 4) || !take(&offered, 8) || count > 65536) return ERROR_INVALID_DATA;
+  if (status) return status;
+  std::vector<std::wstring> values;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t units = 0; if (!take(&units, 4) || units > 32768) return ERROR_INVALID_DATA;
+    std::wstring value(units, L'\0');
+    if (!take(value.data(), units * sizeof(wchar_t)) || value.find(L'\0') != value.npos) return ERROR_INVALID_DATA;
+    values.push_back(std::move(value));
+  }
+  if (offset != response.size() || (operation == 7) != (offered != 0) || offered == UINT64_MAX || offered > UINTPTR_MAX)
+    return ERROR_INVALID_DATA;
+  // The offer stays sender-owned throughout. Capture an independent local
+  // reference before acknowledging it, so any final-receipt failure can close
+  // our copy without racing the sender's cleanup or leaking a committed offer.
+  struct Capture { HANDLE value = nullptr; ~Capture() { if (value) CloseHandle(value); } } captured;
+  if (offered && !DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(offered)),
+      GetCurrentProcess(), &captured.value, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
+  uint32_t ack[]{4, 1}, final[2]{};
+  if (!transfer(ack, sizeof(ack), true)) return ERROR_BROKEN_PIPE;
+  // Once the offer is acknowledged, finish the bounded ownership handoff even
+  // if the dialog's Java lifetime ends. Cancellation then closes our new file.
+  if (!binder_bootstrap::Transfer(pipe.handle, final, sizeof(final), false, GetTickCount64() + 5000) ||
+      final[0] != 4 || final[1]) return ERROR_BROKEN_PIPE;
+  if (!Current().VerifyPipe(pipe.handle) || (active && !active())) return ERROR_CANCELLED;
+  *file = captured.value; captured.value = nullptr;
+  *strings = std::move(values); return ERROR_SUCCESS;
+}
+
+bool binder_endpoint::ResolveName(const name_resolution::Request& operation, name_resolution::Reply* result) {
+  if (!result || !UsesProtectedNetwork()) return false;
+  const std::wstring name = RecordPipeName(); if (name.empty()) return false;
+  RecordPipe pipe{ConnectPipe(name)};
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return false;
+  Message request;
+  request.Put<uint32_t>(wire::kResolveName); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
+  request.Put(operation);
+  const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); std::memcpy(request.bytes.data(), &size, 4);
+  const auto deadline = GetTickCount64() + 6000; uint32_t reply_size = 0;
+  const bool received = binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), static_cast<DWORD>(request.bytes.size()), true, deadline) &&
+      binder_bootstrap::Transfer(pipe.handle, &reply_size, sizeof(reply_size), false, deadline) && reply_size == sizeof(*result) &&
+      binder_bootstrap::Transfer(pipe.handle, result, sizeof(*result), false, deadline) && Current().VerifyPipe(pipe.handle) &&
+      result->count <= name_resolution::kResults && result->alias_count <= name_resolution::kAliases &&
+      name_resolution::Text(result->host) && name_resolution::Text(result->service);
+  uint32_t receipt = 0x44534e31;
+  return received && binder_bootstrap::Transfer(pipe.handle, &receipt, sizeof(receipt), true, deadline);
+}
+
 bool binder_endpoint::LoopbackUsesNativeNamespace() {
-  if (!Current().IsGuest()) return true;
+  if (!UsesProtectedNetwork()) return true;
   const std::wstring name = RecordPipeName();
   if (name.empty()) return true;
   RecordPipe pipe{ConnectPipe(name)};

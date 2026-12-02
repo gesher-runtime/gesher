@@ -36,22 +36,27 @@ import java.lang.reflect.*;
 import java.nio.file.*;
 import java.util.*;
 
+final class NetworkAccess { static boolean localNetwork(ApkPackage p) { return false; } static boolean hostLoopback(ApkPackage p) { return false; } }
 final class PackageManagerService {}
 final class ApkPackage {
     static final String INSTALLATION = "2cf7b610-cbeb-4027-a259-40e1111c1a2c";
     final String packageName = "fixture.protected";
     final String apkPath;
+    final Parsed parsed = new Parsed();
+    static final class Parsed { String[] getSplitCodePaths() { return new String[0]; } java.util.List<String> getRequestedPermissions() { return java.util.List.of("android.permission.INTERNET"); } }
+    long versionCode() { return 1; }
     ApkPackage(String path) { apkPath = path; }
     int uid() { return 10001; }
     String enabledStateOwner() { return INSTALLATION; }
 }
 final class ApkEnrollmentVerifier {
-    record Archive(String splitName, String sha256) {}
-    record Identity(List<Archive> archives, List<String> currentSignerSha256) {}
+    record Archive(String fileName, String splitName, String sha256) {}
+    record Identity(String packageName, long versionCode, List<Archive> archives, List<String> currentSignerSha256) {}
     static boolean fail;
+    static Identity verifyInstalled(Path directory, String name) { return verify(directory, name); }
     static Identity verify(Path directory, String name) {
         if (fail) throw new SecurityException("fixture verification failure");
-        return new Identity(List.of(new Archive(null, "a".repeat(64))), List.of("b".repeat(64)));
+        return new Identity(name, 1, List.of(new Archive("base.apk", null, "a".repeat(64))), List.of("b".repeat(64)));
     }
 }
 final class AppSandbox {
@@ -66,6 +71,13 @@ final class Zygote {
     static boolean nativeProtectedRuntimeEnabled() { return protectedRole; }
     static String windowsPath(String value) { return value; }
     static int nativeStartProtectedRuntime(String value) { return 0; }
+    static int nativeSpawnProtected(String pkg, String process, String path, String digest,
+            String signer, String owner, String[] archives, int uid, int sdk, long sequence,
+            String[] environment) throws IOException {
+        if (archives.length != 2 || !"base.apk".equals(archives[0]) || !digest.equals(archives[1]))
+            throw new AssertionError("complete archive generation lost before native admission");
+        return nativeSpawnProtected(pkg, process, path, digest, signer, owner, uid, sdk, sequence, environment);
+    }
     static int nativeSpawnProtected(String pkg, String process, String path, String digest,
             String signer, String owner, int uid, int sdk, long sequence, String[] environment) throws IOException {
         if (!ApkPackage.INSTALLATION.equals(owner))
@@ -166,11 +178,12 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix='gesher-protected-policy-') as temporary:
         work = Path(temporary)
         sources = {
+            'Manifest.java': 'package android; public class Manifest { public static class permission { public static final String INTERNET = \"android.permission.INTERNET\"; } }',
             'ProtectedRuntime.java': spawn,
             'ProtectedStoragePublicationHost.java': SUPPORT,
             'Device.java': 'package com.gesher.app; public class Device { public static String root; public static String dataDir() { return root; } }',
             'ExternalStorageAccess.java': '''package com.gesher.server;
-import java.io.*; import java.nio.file.*; import java.nio.charset.StandardCharsets;
+import java.io.*; import java.nio.file.*; import java.nio.charset.StandardCharsets; import java.util.Arrays;
 import com.gesher.app.Device;
 final class ExternalStorageAccess {
     private static volatile boolean sProtectedPolicyDirectories;

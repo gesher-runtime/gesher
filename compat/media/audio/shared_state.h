@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include <gesher/audio_device_state.h>
 
@@ -39,7 +40,8 @@ uint32_t Generation();
 
 // A stream is playing (in this process) until about `until_ms` (GetTickCount64).
 void PreparePlaybackActivity();
-void UseBrokerAudioControls(audio_state::DeviceState* controls);
+void UseBrokerAudioControls(audio_state::DeviceState* controls, bool writable = true);
+void SetBrokerVolumeFeedback(std::function<void(int, float, bool)> feedback);
 void MarkStreamActive(int stream, uint64_t until_ms);
 bool StreamActive(int stream, int in_past_ms);
 

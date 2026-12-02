@@ -1291,6 +1291,8 @@ final class Installer {
                 reconcileAccountRemovalsBestEffort();
             }
         }
+        if (ProtectedRuntime.enabled() && !Zygote.retireProtectedInstallation(target))
+            throw new IOException("Package removal committed; native installation retirement remains pending for " + packageName);
         quarantine.discard(); // Locked remnants stay private and are reaped at next boot.
         Dexopt.deleteProfiles(packageName);
         AppSandbox.deleteContainer(packageName, container);

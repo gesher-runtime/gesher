@@ -390,11 +390,11 @@ int ioctl(int fd, unsigned long request, ...) {
     if (!argp && (request == FIONREAD || request == FIONBIO)) return errno = EFAULT, -1;
     if (request == FIONREAD) {
       // An AF_UNIX SOCK_SEQPACKET pair's queued record payloads (N44).
-      if (state.description->unix_seqpacket_pair.load())
+      if (state.description->unix_seqpacket_pair.load() && !gesher::ws::HasDatagramRelay(state.description))
         return gesher::ws::UnixSeqpacketAvailable(state.socket, *state.description, argp) != 0 ? -1 : 0;
       if (gesher::ws::Available(state.socket, argp, state.description) != 0) return -1;
       // An AF_UNIX datagram pair's payload, without its framing (ADR 0088).
-      if (state.description->unix_datagram_pair.load()) *argp = gesher::ws::UnixDatagramPayload(*argp);
+      if (state.description->unix_datagram_pair.load() && !gesher::ws::HasDatagramRelay(state.description)) *argp = gesher::ws::UnixDatagramPayload(*argp);
       return 0;
     }
     int result;
@@ -405,6 +405,10 @@ int ioctl(int fd, unsigned long request, ...) {
       if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
       std::lock_guard<std::mutex> lock(state.description->status_mutex);
       const bool on = *argp != 0;
+      if (gesher::ws::HasDatagramRelay(state.description)) {
+        bool mode = on;
+        return gesher::ws::RetainedNonblocking(true, &mode, state.description);
+      }
       if (!state.description->native_nonblocking_datagram &&
           gesher::ws::SetNonBlocking(state.socket, on) < 0) return -1;
       state.description->nonblocking.store(on);
@@ -500,8 +504,12 @@ int fcntl(int fd, int cmd, ...) {
           return gesher::NetlinkSetStatus(*state.description->netlink, (arg & O_NONBLOCK) != 0);
       }
       switch (cmd) {
-        case F_GETFL:
-          return O_RDWR | (state.description->nonblocking.load() ? O_NONBLOCK : 0);
+        case F_GETFL: {
+          bool mode = state.description->nonblocking.load();
+          if (gesher::ws::HasDatagramRelay(state.description) &&
+              gesher::ws::RetainedNonblocking(false, &mode, state.description) < 0) return -1;
+          return O_RDWR | (mode ? O_NONBLOCK : 0);
+        }
         case F_SETFL:
           {
             gesher::record_locks::DescriptorGuard descriptor_guard;
@@ -509,6 +517,10 @@ int fcntl(int fd, int cmd, ...) {
             if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
             std::lock_guard<std::mutex> lock(state.description->status_mutex);
             const bool on = (arg & O_NONBLOCK) != 0;
+            if (gesher::ws::HasDatagramRelay(state.description)) {
+              bool mode = on;
+              return gesher::ws::RetainedNonblocking(true, &mode, state.description);
+            }
             if (on != state.description->nonblocking.load()) {
               if (!state.description->native_nonblocking_datagram &&
                   gesher::ws::SetNonBlocking(state.socket, on) < 0) return -1;

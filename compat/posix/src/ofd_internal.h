@@ -3,6 +3,7 @@
 
 #include <fcntl.h>
 #include <gesher/file_description.h>
+#include <gesher/ofd_shared.h>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -16,19 +17,7 @@ struct RevocableFileGroup;
 namespace usb_block { struct Description; }
 struct FifoEndpoint;
 struct OpenFileDescription {
-  struct Shared {
-    uint64_t magic;
-    uint32_t version;
-    volatile LONG flags;
-    // Only runtime-created endpoints have an admission capability. This is
-    // immutable after publication and does not retain either pipe peer.
-    char pipe_gate[33];
-    volatile LONG pipe_native;
-    volatile LONG pipe_transition;
-    // Immutable after a fresh descriptor is attached, before publication.
-    // Empty for ordinary descriptors; otherwise a shared revocation group ID.
-    char revocation[33];
-  };
+  using Shared = OfdShared;
   std::atomic<DescriptorKind> kind{DescriptorKind::kFile};
   std::atomic<int> local_flags{0};
   // Native handles discovered through the CRT are initialized only after the

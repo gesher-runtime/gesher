@@ -28,6 +28,7 @@
 // Not done: fd arrays (BINDER_TYPE_FDA), security contexts
 // (BR_TRANSACTION_SEC_CTX), freezing, priority inheritance, polling; such
 // transactions fail with BR_FAILED_REPLY.
+#include <winsock2.h>
 #include <windows.h>
 #include <bcrypt.h>
 
@@ -40,6 +41,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <list>
@@ -62,7 +64,10 @@
 #include "../posix/src/binder_sg.h"
 #include "launch_channel.h"
 #include "shared_storage_broker.h"
+#include "pc_storage_broker.h"
 #include "brokered_network.h"
+#include "network_policy.h"
+#include "native_name_resolution.h"
 #include "loopback_relay.h"
 #include "../posix/include/gesher/capture_policy.h"
 #include <gesher/directory_reopen.h>
@@ -79,7 +84,9 @@
 
 #ifdef GESHER_PROTECTED_BINDER
 #include "protected_bootstrap.h"
+#include "desktop_filesystem_client.h"
 #include "protected_shared_memory.h"
+#include "protected_file_transfer.h"
 #else
 namespace gesher::binder { class ProtectedPeer; }
 #endif
@@ -91,6 +98,8 @@ using ProtectedIdentity = std::shared_ptr<const gesher::binder::ProtectedPeer>;
 
 #ifdef GESHER_PROTECTED_BINDER
 gesher::binder::ProtectedSharedMemory g_application_memory;
+bool CanonicalProtectedSocket(HANDLE owned, uint64_t requested, uint64_t* canonical);
+gesher::loopback_relay::LocalRightsHooks LocalRightsForCaller(DWORD pid, const std::function<bool()>& live);
 #endif
 namespace launch = gesher::binder_launch;
 namespace peer = gesher::binder_peer;
@@ -275,11 +284,57 @@ uint32_t g_next_proc_id = 1;
 // GESHER_SANDBOX=appcontainer (ADR 0090): set once in main, before the first client.
 bool g_sandbox = false;
 std::unique_ptr<gesher::binder_peer::Registry> g_peer_registry;
+#ifdef GESHER_PROTECTED_BINDER
+thread_local ProtectedIdentity g_connection_identity;
+std::mutex g_private_adapter_mutex;
+std::map<ProtectedIdentity, peer::Registry::Lease, std::owner_less<ProtectedIdentity>> g_private_adapters;
+#endif
+[[maybe_unused]] peer::Registry::Lease AuthenticateBroker(HANDLE pipe) {
+#ifdef GESHER_PROTECTED_BINDER
+  if (g_connection_identity) {
+    const auto identity = g_connection_identity;
+    if (!identity->live()) return {};
+    gesher::process_identity::Process generation;
+    if (!gesher::process_identity::ReadLiveProcess(identity->process(), &generation) ||
+        generation.pid != identity->pid() || generation.birth != identity->creation_time() ||
+        !gesher::process_identity::MatchPipeSender(pipe, identity->process(), generation)) return {};
+    std::lock_guard lock(g_private_adapter_mutex);
+    std::erase_if(g_private_adapters, [](const auto& item) { return !item.first->live(); });
+    const auto existing = g_private_adapters.find(identity);
+    if (existing != g_private_adapters.end()) return existing->second;
+    if (g_private_adapters.size() >= 4096) return {};
+    peer::OwnedHandle process;
+    HANDLE retained = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), identity->process(), GetCurrentProcess(), &retained,
+        0, FALSE, DUPLICATE_SAME_ACCESS)) return {};
+    process.reset(retained);
+    const auto role = identity->role() == gesher::binder::PeerRole::kSystemServer ? peer::Role::kSystemServer :
+        identity->role() == gesher::binder::PeerRole::kOperator ? peer::Role::kOperator :
+        identity->uid() >= 10000 ? peer::Role::kApplication : peer::Role::kServiceManager;
+    auto adapter = std::shared_ptr<peer::Peer>(new peer::Peer{std::move(process), generation, role,
+        identity->uid(), identity->installation(), identity->package()});
+    g_private_adapters.emplace(identity, adapter);
+    return adapter;
+  }
+#endif
+  return g_peer_registry ? g_peer_registry->Authenticate(pipe) : nullptr;
+}
+bool LiveBroker(const peer::Registry::Lease& process) {
+  if (!process) return false;
+#ifdef GESHER_PROTECTED_BINDER
+  {
+    std::lock_guard lock(g_private_adapter_mutex);
+    for (const auto& [identity, adapter] : g_private_adapters)
+      if (adapter == process) return identity->live();
+  }
+#endif
+  return g_peer_registry && g_peer_registry->Live(process);
+}
 std::mutex g_loopback_admission_mutex;
 std::map<std::array<uint8_t, 16>, unsigned> g_loopback_applications;
 std::atomic<unsigned> g_loopback_queries{0};
 struct LoopbackApplicationLane {
-  explicit LoopbackApplicationLane(const peer::Registry::Lease& peer) : installation(peer->installation) {
+  explicit LoopbackApplicationLane(const std::array<uint8_t, 16>& owner) : installation(owner) {
     std::lock_guard lock(g_loopback_admission_mutex);
     const auto found = g_loopback_applications.find(installation);
     if (found != g_loopback_applications.end() && found->second >= 32) return;
@@ -294,6 +349,116 @@ struct LoopbackApplicationLane {
   std::array<uint8_t, 16> installation;
   bool admitted = false;
 };
+#ifdef GESHER_PROTECTED_BINDER
+std::unique_ptr<gesher::binder::ProtectedBootstrap> g_desktop_media;
+std::mutex g_desktop_media_lock;
+void PublishOwnedNetworkEndpoint(const gesher::process_identity::Sid& package,
+    const gesher::loopback_relay::Endpoint& endpoint, bool stream, bool acquired) {
+  if (!package.size) return;
+  namespace media = gesher::binder::desktop_media_wire;
+  media::Request request; request.kind = media::Kind::kNetworkEndpoint;
+  std::copy(package.bytes.begin(), package.bytes.end(), request.package_sid.begin());
+  request.endpoint = endpoint; request.stream = stream; request.acquired = acquired;
+  std::lock_guard guard(g_desktop_media_lock);
+  // Legacy/cohost brokers grant no native capabilities via the authority and
+  // therefore have no native WFP exception to publish.
+  if (!g_desktop_media) return;
+  // Revocation must commit before the actual broker socket can close/reuse.
+  // Ambiguous service authority retires this broker, rather than publishing a
+  // reusable host port behind an old package's WFP exception.
+  if (g_desktop_media->PublishNetworkEndpoint(request) != ERROR_SUCCESS) std::abort();
+}
+#endif
+struct NetworkCaller {
+  HANDLE process = nullptr;
+  uint32_t uid = 0;
+  DWORD pid = 0;
+  std::array<uint8_t, 16> installation{};
+  uintptr_t owner_generation = 0;
+  std::function<bool()> live, owner_live;
+};
+NetworkCaller NetworkIdentity(HANDLE pipe, const ProtectedIdentity& protected_peer = {}) {
+  NetworkCaller result;
+#ifdef GESHER_PROTECTED_BINDER
+  if (protected_peer && protected_peer->live() &&
+      (protected_peer->role() == gesher::binder::PeerRole::kClient ||
+       protected_peer->role() == gesher::binder::PeerRole::kSystemServer)) {
+    result.process = protected_peer->process();
+    result.pid = protected_peer->pid(); result.uid = protected_peer->uid();
+    result.installation = protected_peer->installation();
+    result.live = [protected_peer] { return protected_peer->live(); };
+    const auto epoch = protected_peer->installation_lease();
+    result.owner_generation = reinterpret_cast<uintptr_t>(epoch.get());
+    result.owner_live = epoch ? std::function<bool()>([epoch] { return epoch->live(); }) : result.live;
+    return result;
+  }
+#else
+  (void)protected_peer;
+#endif
+  const auto peer = g_peer_registry ? g_peer_registry->Authenticate(pipe) : nullptr;
+  if (peer && (peer->role == peer::Role::kApplication || peer->role == peer::Role::kSystemServer)) {
+    result.process = peer->process.get(); result.installation = peer->installation;
+    result.pid = peer->generation.pid; result.uid = peer->uid;
+    result.live = [peer] { return g_peer_registry->Live(peer); };
+    result.owner_live = peer->role == peer::Role::kApplication ?
+        std::function<bool()>([owner = peer->installation] { return g_peer_registry->InstallationLive(owner); }) : result.live;
+  }
+  return result;
+}
+// Only real broker-bound sockets publish entries. Application-provided port
+// numbers never enroll a Windows service or another application's endpoint.
+struct NetworkBinding {
+  std::array<uint8_t, 16> installation;
+  gesher::loopback_relay::Endpoint endpoint;
+  size_t references = 0;
+  uintptr_t generation = 0;
+  std::function<bool()> live;
+  bool stream = false, receiving = false;
+};
+bool CanonicalProtectedSocket(HANDLE object, uint64_t requested, uint64_t* canonical) {
+  if (gesher::loopback_relay::CanonicalLocalMetadata(object, requested, canonical)) return true;
+  constexpr uint64_t brokered = uint64_t{1} << 63;
+  constexpr uint64_t allowed = brokered | 1u | 8u | 64u;
+  if (!canonical || (requested & ~allowed) || !(requested & brokered) || !(requested & 1u) ||
+      !gesher::loopback_relay::IsDatagramObject(object)) return false;
+  *canonical = requested; return true;
+}
+std::mutex g_network_bindings_mutex;
+std::vector<NetworkBinding> g_network_bindings;
+bool SameNetworkEndpoint(const gesher::loopback_relay::Endpoint& a,
+                         const gesher::loopback_relay::Endpoint& b) {
+  return a.family == b.family && a.port == b.port && a.scope == b.scope &&
+      std::memcmp(a.address, b.address, sizeof(a.address)) == 0;
+}
+void ObserveNetworkBinding(const std::array<uint8_t, 16>& owner,
+                          uintptr_t generation, const std::function<bool()>& live,
+                          const gesher::loopback_relay::Endpoint& endpoint, bool acquired,
+                          bool stream, bool receiving) {
+  std::lock_guard lock(g_network_bindings_mutex);
+  auto found = std::find_if(g_network_bindings.begin(), g_network_bindings.end(), [&](const auto& item) {
+    return item.installation == owner && item.generation == generation && item.stream == stream &&
+        item.receiving == receiving && SameNetworkEndpoint(item.endpoint, endpoint);
+  });
+  if (acquired) {
+    if (found != g_network_bindings.end()) ++found->references;
+    else g_network_bindings.push_back({owner, endpoint, 1, generation, live, stream, receiving});
+  } else if (found != g_network_bindings.end() && --found->references == 0) g_network_bindings.erase(found);
+}
+bool OwnNetworkEndpoint(const std::array<uint8_t, 16>& owner,
+                        const gesher::loopback_relay::Endpoint& endpoint, bool stream, bool receiving) {
+  SOCKADDR_INET target{};
+  if (!gesher::network_policy::Address(endpoint, &target)) return false;
+  std::lock_guard lock(g_network_bindings_mutex);
+  for (const auto& item : g_network_bindings) {
+    if (item.installation != owner || !endpoint.port || item.endpoint.port != endpoint.port ||
+        item.stream != stream || (receiving && !item.receiving) ||
+        !item.live || !item.live()) continue;
+    SOCKADDR_INET local{};
+    if (!gesher::network_policy::Address(item.endpoint, &local) || local.si_family != target.si_family) continue;
+    if (gesher::network_policy::Unspecified(local) || gesher::network_policy::SameAddress(local, target)) return true;
+  }
+  return false;
+}
 uint64_t g_next_buffer_id = 1;
 int g_next_debug_id = 1;
 
@@ -733,6 +898,14 @@ uint32_t ProcTransaction(Transaction* t, Proc* proc, Thread* thread) {
   return BR_OK;
 }
 
+struct CapturedDescriptor {
+  HANDLE file = nullptr, shared = nullptr;
+  uint32_t kind = 0;
+  uint64_t metadata = 0;
+  ~CapturedDescriptor() { if (file) CloseHandle(file); if (shared) CloseHandle(shared); }
+};
+using CapturedDescriptors = std::map<uint64_t, std::shared_ptr<CapturedDescriptor>>;
+
 struct TransactionData {
   binder_transaction_data tr;
   std::vector<uint8_t> data;
@@ -741,24 +914,68 @@ struct TransactionData {
   int32_t copy_error = 0;
   std::vector<uint8_t> extra;
   std::vector<wire::FileDescription> descriptions;
+  CapturedDescriptors captured;
 };
+
+bool ManagedIdentity(const peer::Registry::Lease& identity) {
+  return identity && (identity->role == peer::Role::kApplication || identity->role == peer::Role::kSystemServer);
+}
+
+// No Binder registry lock is held here. Retain actual source objects before
+// querying filesystems, so an SMB stall affects only its submitting thread.
+bool CaptureTransactionFiles(const ProtectedIdentity& protected_peer,
+    const peer::Registry::Lease& identity, TransactionData* td) {
+#ifdef GESHER_PROTECTED_BINDER
+  if (!protected_peer && !ManagedIdentity(identity)) return true;
+  if (!wire::ValidFileDescriptions(td->data, td->offsets, td->descriptions)) return false;
+  HANDLE process = protected_peer ? protected_peer->process() : identity->process.get();
+  for (const auto& description : td->descriptions) {
+    if (description.reserved || description.object_offset + sizeof(flat_binder_object) > td->data.size()) return false;
+    flat_binder_object object{};
+    std::memcpy(&object, td->data.data() + description.object_offset, sizeof(object));
+    auto captured = std::make_shared<CapturedDescriptor>();
+    captured->metadata = uint64_t{object.flags} | (object.cookie & 0xffffffff00000000ull);
+    if (description.kind == wire::kSocketFileDescription) {
+      if (description.shared_handle || !DuplicateHandle(process, reinterpret_cast<HANDLE>(object.binder),
+          GetCurrentProcess(), &captured->file, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+          !CanonicalProtectedSocket(captured->file, captured->metadata, &captured->metadata)) return false;
+      captured->kind = description.kind;
+    } else {
+      gesher::binder::ProtectedFileTransfer result;
+      const DWORD status = protected_peer
+          ? gesher::binder::CaptureProtectedFile(protected_peer, object.binder, description.shared_handle,
+              description.kind, object.flags, g_application_memory, &result)
+          : gesher::binder::CaptureManagedFile(process, object.binder, description.shared_handle,
+              description.kind, object.flags, &result);
+      if (status != ERROR_SUCCESS) return false;
+      captured->file = reinterpret_cast<HANDLE>(result.file); captured->shared = reinterpret_cast<HANDLE>(result.shared);
+      captured->kind = result.kind;
+      if (result.kind == wire::kApplicationSharedMemoryDescription) captured->metadata = 0;
+    }
+    td->captured.emplace(description.object_offset, std::move(captured));
+  }
+#else
+  (void)protected_peer; (void)identity; (void)td;
+#endif
+  return true;
+}
 
 // Translates the objects of a buffer from the sender's terms (proc) to the
 // receiver's (target_proc). Returns BR_OK or the error to report; on error
 // the buffer's offsets are cut to the objects translated, so that releasing
 // the buffer drops the references they took.
 uint32_t TranslateObjectsAll(Proc* proc, Thread* thread, Proc* target_proc, Buffer* buffer,
-                             size_t* translated);
+                             const CapturedDescriptors& captured, size_t* translated);
 
-uint32_t TranslateObjects(Proc* proc, Thread* thread, Proc* target_proc, Buffer* buffer) {
+uint32_t TranslateObjects(Proc* proc, Thread* thread, Proc* target_proc, Buffer* buffer, const CapturedDescriptors& captured) {
   size_t translated = 0;
-  uint32_t error = TranslateObjectsAll(proc, thread, target_proc, buffer, &translated);
+  uint32_t error = TranslateObjectsAll(proc, thread, target_proc, buffer, captured, &translated);
   if (error != BR_OK) buffer->offsets.resize(translated);
   return error;
 }
 
 uint32_t TranslateObjectsAll(Proc* proc, Thread* thread, Proc* target_proc, Buffer* buffer,
-                             size_t* translated) {
+                             const CapturedDescriptors& captured, size_t* translated) {
   for (uint64_t off : buffer->offsets) {
     if (off % 4 != 0 || off + sizeof(binder_object_header) > buffer->data.size()) {
       Log("proc %u: invalid object offset %llu", proc->id, (unsigned long long)off);
@@ -781,27 +998,26 @@ uint32_t TranslateObjectsAll(Proc* proc, Thread* thread, Proc* target_proc, Buff
     memcpy(&fp, buffer->data.data() + off, sizeof(fp));
     if (type == BINDER_TYPE_FD) {
       auto* description = DescriptionAt(buffer, off);
-      if (proc->protected_peer || target_proc->protected_peer) {
-#ifdef GESHER_PROTECTED_BINDER
-        if (!description || description->kind != wire::kApplicationSharedMemoryDescription ||
-            description->shared_handle != 0 || description->reserved != 0 || fp.flags != 0) {
-          return BR_FAILED_REPLY;
+      if (proc->protected_peer || target_proc->protected_peer || ManagedIdentity(proc->identity) || ManagedIdentity(target_proc->identity)) {
+        const auto found = captured.find(off);
+        if (!description || found == captured.end() || !ProcLive(proc) || !ProcLive(target_proc) ||
+            bool(proc->protected_peer) != bool(target_proc->protected_peer)) return BR_FAILED_REPLY;
+        const auto& prepared = *found->second;
+        peer::OwnedHandle legacy;
+        HANDLE consumer = ProcessForTransfer(target_proc, &legacy), remote_file = nullptr, remote_shared = nullptr;
+        if (!consumer || !DuplicateHandle(GetCurrentProcess(), prepared.file, consumer, &remote_file,
+            0, FALSE, DUPLICATE_SAME_ACCESS)) return BR_FAILED_REPLY;
+        if (prepared.shared && !DuplicateHandle(GetCurrentProcess(), prepared.shared, consumer, &remote_shared,
+            0, FALSE, DUPLICATE_SAME_ACCESS)) {
+          CloseRemoteHandle(target_proc, reinterpret_cast<uintptr_t>(remote_file)); return BR_FAILED_REPLY;
         }
-        uint64_t duplicate = 0;
-        const DWORD status = g_application_memory.Duplicate(proc->protected_peer,
-            target_proc->protected_peer, fp.binder, &duplicate);
-        if (status != ERROR_SUCCESS) return BR_FAILED_REPLY;
-        fp.binder = duplicate;
-        memcpy(buffer->data.data() + off, &fp, sizeof(fp));
-        ++*translated;
-        continue;
-#else
-        return BR_FAILED_REPLY;
-#endif
+        fp.binder = reinterpret_cast<uintptr_t>(remote_file);
+        fp.flags = static_cast<uint32_t>(prepared.metadata);
+        fp.cookie = (fp.cookie & 0xffffffffu) | (prepared.metadata & 0xffffffff00000000ull);
+        description->shared_handle = reinterpret_cast<uintptr_t>(remote_shared); description->kind = prepared.kind;
+        memcpy(buffer->data.data() + off, &fp, sizeof(fp)); ++*translated; continue;
       }
-      if (description && description->kind == wire::kApplicationSharedMemoryDescription) {
-        return BR_FAILED_REPLY;
-      }
+      if (description && description->kind == wire::kApplicationSharedMemoryDescription) return BR_FAILED_REPLY;
       // binder_translate_fd: fp.binder is binder_fd_object's pad_binder,
       // where the sender's /dev/binder put the fd's handle.
       if (fp.binder == 0) {
@@ -987,7 +1203,7 @@ void DoTransaction(Proc* proc, Thread* thread, TransactionData& td, bool reply) 
         (tr.flags & TF_ONE_WAY) != 0 ? " (oneway)" : "", tr.code, buffer->data.size(),
         buffer->offsets.size());
 
-  uint32_t error = TranslateObjects(proc, thread, target_proc, buffer);
+  uint32_t error = TranslateObjects(proc, thread, target_proc, buffer, td.captured);
   if (error != BR_OK) {
     FreeTransaction(t);  // and its buffer, with what was translated
     return fail(error);
@@ -1222,7 +1438,7 @@ struct WireReply : Out {
 };
 
 // binder_thread_write. Returns 0 or -errno; *consumed counts commands.
-int ThreadWrite(Proc* proc, Thread* thread, In in, uint32_t* consumed) {
+int ThreadWrite(std::unique_lock<std::mutex>& lock, Proc* proc, Thread* thread, In in, uint32_t* consumed) {
   *consumed = 0;
   while (in.p < in.end) {
     uint32_t cmd;
@@ -1321,6 +1537,13 @@ int ThreadWrite(Proc* proc, Thread* thread, In in, uint32_t* consumed) {
               !in.Read(td.descriptions.data(), td.descriptions.size() * sizeof(wire::FileDescription)))
             return -EFAULT;
         }
+        const auto protected_sender = proc->protected_peer;
+        const auto identity_sender = proc->identity;
+        lock.unlock();
+        const bool captured = td.copy_error != 0 || CaptureTransactionFiles(protected_sender, identity_sender, &td);
+        lock.lock();
+        if (thread->is_dead || !ProcLive(proc)) return -EBADF;
+        if (!captured) td.copy_error = -EINVAL;
         DoTransaction(proc, thread, td, cmd == BC_REPLY || cmd == BC_REPLY_SG);
         break;
       }
@@ -1724,7 +1947,7 @@ peer::OwnedHandle g_capture_policy;
                                         gesher::capture_policy::Attribution attribution = {}) {
   const bool finish = kind == gesher::capture_policy::Kind::kCameraFinish;
   if (!process || process->role != peer::Role::kApplication ||
-      (!finish && !g_peer_registry->Live(process))) return false;
+      (!finish && !LiveBroker(process))) return false;
   std::lock_guard<std::mutex> lock(g_capture_policy_lock);
   if (!g_capture_policy) return false;
   gesher::capture_policy::Request request{process->uid, kind, process->installation, session,
@@ -1736,7 +1959,7 @@ peer::OwnedHandle g_capture_policy;
     g_capture_policy.reset();
     return false;
   }
-  return allowed == 1 && (finish || g_peer_registry->Live(process));
+  return allowed == 1 && (finish || LiveBroker(process));
 }
 
 void ServeLaunchAuthority(HANDLE endpoint, ULONG launcher_pid,
@@ -1982,8 +2205,8 @@ void FinishRecordReply(HANDLE pipe, int error, const locks::LinuxFlock* result =
 
 void ServeAndroidDataCapacity(HANDLE pipe, In in) {
   uint32_t version = 0;
-  if (!g_peer_registry || !in.Get(&version) || version != wire::kVersion || in.p != in.end) return;
-  const auto guest = g_peer_registry->Authenticate(pipe);
+  if (!in.Get(&version) || version != wire::kVersion || in.p != in.end) return;
+  const auto guest = AuthenticateBroker(pipe);
   if (!guest || guest->role != peer::Role::kApplication ||
       guest->generation.principal.container.size == 0) return;
 
@@ -1997,7 +2220,7 @@ void ServeAndroidDataCapacity(HANDLE pipe, In in) {
   } else if (!GetDiskFreeSpaceExW(path, &available, &total, &free)) {
     status = -EIO;
   }
-  if (!g_peer_registry->Live(guest)) return;
+  if (!LiveBroker(guest)) return;
   WireReply reply;
   reply.Put<int32_t>(status);
   if (status == 0) {
@@ -2045,7 +2268,7 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   if (!in.Get(&version) || version != wire::kVersion || !in.Get(&request) || !media::Valid(request)) {
     return FinishRecordReply(pipe, EINVAL);
   }
-  const auto guest = g_peer_registry ? g_peer_registry->Authenticate(pipe) : nullptr;
+  const auto guest = AuthenticateBroker(pipe);
   if (!guest || guest->role != peer::Role::kApplication || guest->generation.principal.container.size == 0) {
     return FinishRecordReply(pipe, EACCES);
   }
@@ -2063,13 +2286,21 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
     return complete(EINVAL);
   }
   bool created = false;
-  if (!g_peer_registry->Live(guest)) return complete(EACCES);
-  const int error = media::Dispatch(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"),
-      *guest, request, path, target, &opened, &created);
-  if (error || !opened) return complete(error);
+  if (!LiveBroker(guest)) return complete(EACCES);
+  int error = EACCES;
+  if (request.source_area == storage::kInstalledPc) {
+#ifdef GESHER_PROTECTED_BINDER
+    if (g_desktop_media) error = gesher::pc_storage_broker::Dispatch(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"),
+      *guest,request,path,target,&opened,&created,[&](auto op,const auto& args,auto flags,HANDLE* file,auto* values) {
+        return gesher::binder::DesktopFilesystem(*g_desktop_media,g_desktop_media_lock,op,args,flags,file,values,[&]{return LiveBroker(guest);});
+      });
+#endif
+  } else error = media::Dispatch(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"),*guest,request,path,target,&opened,&created);
+  if (error || (request.operation == storage::Op::kOpen && !opened)) return complete(error);
+  if (request.operation != storage::Op::kOpen) return complete(0);
 
   HANDLE remote = nullptr;
-  if (!g_peer_registry->Live(guest)) return complete(EACCES);
+  if (!LiveBroker(guest)) return complete(EACCES);
   if (!DuplicateHandle(GetCurrentProcess(), opened.get(), guest->process.get(), &remote,
       0, FALSE, DUPLICATE_SAME_ACCESS)) return complete(EIO);
   opened.reset();  // Only the pending guest-owned offer remains.
@@ -2086,12 +2317,61 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   reply.Put<uint32_t>(created ? storage::kCreated : 0);
   reply.Put<uint64_t>(launch::EncodeHandle(remote));
   if (!WriteMessage(pipe, reply) || !WaitRecordClient(pipe, true) ||
-      g_peer_registry->Authenticate(pipe) != guest) return;
+      AuthenticateBroker(pipe) != guest) return;
   if (!ReplyRecordLock(pipe, 0)) return;
   pending.value = nullptr;
   budget.Release();
   WaitRecordClient(pipe, false);
 }
+
+#ifdef GESHER_PROTECTED_BINDER
+void ServeDesktopMedia(HANDLE pipe, gesher::binder::desktop_media_wire::Kind kind, bool info,
+    const std::function<bool()>& live,
+    const std::function<bool(gesher::binder::desktop_media_wire::Check, const gesher::capture_policy::Attribution&)>& allowed,
+    HANDLE controls = nullptr, uint32_t owner = 0, const std::u16string& label = {}) {
+  namespace media = gesher::binder::desktop_media_wire;
+  peer::OwnedHandle policy, writer;
+  if (!live() || label.size() > 120 || !launch::PrivatePipe(&policy, &writer)) return;
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (!SetNamedPipeHandleState(policy.get(), &mode, nullptr, nullptr)) return;
+  media::Request request; request.kind = kind; request.info_only = info;
+  request.data_handle = launch::EncodeHandle(pipe); request.policy_handle = launch::EncodeHandle(writer.get());
+  request.controls_handle = launch::EncodeHandle(controls); request.owner = owner;
+  request.label_chars = static_cast<uint32_t>(label.size());
+  std::copy(label.begin(), label.end(), request.label.begin());
+  HANDLE raw = nullptr;
+  {
+    std::lock_guard guard(g_desktop_media_lock);
+    if (!g_desktop_media || g_desktop_media->StartDesktopMedia(request, &raw) != ERROR_SUCCESS) return;
+  }
+  peer::OwnedHandle helper(raw);
+  writer.reset();
+  while (live() && WaitForSingleObject(helper.get(), 0) == WAIT_TIMEOUT) {
+    DWORD bytes = 0;
+    if (!PeekNamedPipe(policy.get(), nullptr, 0, nullptr, &bytes, nullptr)) break;
+    if (bytes < sizeof(media::Policy)) { Sleep(2); continue; }
+    media::Policy query{};
+    auto deadline = GetTickCount64() + 1500;
+    if (!launch::Transfer(policy.get(), &query, sizeof(query), false, deadline) || query.magic != media::kMagic) break;
+    uint32_t answer = 0;
+    if (query.check == media::Check::kLive) answer = live();
+    else if (query.check >= media::Check::kMicrophone && query.check <= media::Check::kCameraFinish)
+      answer = allowed(query.check, query.attribution);
+#ifdef GESHER_AUDIO_RENDER_BROKER
+    else if (query.check == media::Check::kSessionVolume && kind == media::Kind::kRender &&
+        query.stream >= 0 && query.stream < gesher::audio_state::kStreamCount &&
+        std::isfinite(query.volume) && query.volume >= 0 && query.volume <= 1 && query.muted <= 1 && live()) {
+      gesher::media::SetStreamGainFromSession(query.stream, query.volume, query.muted != 0);
+      answer = 1;
+    }
+#endif
+    else break;
+    if (!launch::Transfer(policy.get(), &answer, sizeof(answer), true, GetTickCount64() + 1500)) break;
+  }
+  // Closing the callback channel makes all future hardware checks fail. The
+  // SYSTEM-owned job controls process lifetime; no helper control right leaks.
+}
+#endif
 
 namespace playback = gesher::audio_state;
 
@@ -2143,9 +2423,9 @@ bool AudioPeer(const peer::Registry::Lease& process) {
 
 void ServeAudioPlayback(HANDLE pipe, In in, uint32_t op) {
   uint32_t version = 0, stream = 0, in_past_ms = 0;
-  if (!g_peer_registry || !in.Get(&version) || version != wire::kVersion ||
+  if (!in.Get(&version) || version != wire::kVersion ||
       !in.Get(&stream) || !in.Get(&in_past_ms) || in.p != in.end) return;
-  const auto process = g_peer_registry->Authenticate(pipe);
+  const auto process = AuthenticateBroker(pipe);
   int32_t status = -EACCES;
   uint64_t result = 0;
   if (AudioPeer(process)) {
@@ -2154,10 +2434,10 @@ void ServeAudioPlayback(HANDLE pipe, In in, uint32_t op) {
     // behind. A retained identity refers to this exact process generation.
     for (auto at = g_audio_activity.begin(); at != g_audio_activity.end();) {
       auto owner = at->first.lock();
-      if (!owner || !g_peer_registry->Live(owner)) at = g_audio_activity.erase(at);
+      if (!owner || !LiveBroker(owner)) at = g_audio_activity.erase(at);
       else ++at;
     }
-    if (g_peer_registry->Live(process)) {
+    if (LiveBroker(process)) {
       status = 0;
       if (op == wire::kAudioPlaybackPublish) {
         auto& region = g_audio_activity[process];
@@ -2220,17 +2500,25 @@ std::set<std::pair<DWORD, uint64_t>> g_audio_capturers;
 
 void ServeAudioCapture(HANDLE pipe, In in) {
   uint32_t version = 0, info_only = 0;
-  if (!g_peer_registry || !in.Get(&version) || version != wire::kVersion ||
+  if (!in.Get(&version) || version != wire::kVersion ||
       !in.Get(&info_only) || info_only > 1 || in.p != in.end) return;
-  const auto process = g_peer_registry->Authenticate(pipe);
+  const auto process = AuthenticateBroker(pipe);
   if (!process || process->role != peer::Role::kApplication) return;
   const auto id = std::pair{process->generation.pid, process->generation.birth};
   if (!info_only) {
     std::lock_guard<std::mutex> lock(g_audio_lock);
     if (!g_audio_capturers.insert(id).second) return;
   }
+#ifdef GESHER_PROTECTED_BINDER
+  if (g_desktop_media) {
+    namespace media = gesher::binder::desktop_media_wire;
+    ServeDesktopMedia(pipe, media::Kind::kCapture, info_only != 0, [&] { return LiveBroker(process); },
+        [&](media::Check check, const auto&) { return check == media::Check::kMicrophone &&
+            CaptureAuthorized(process, gesher::capture_policy::Kind::kMicrophone); });
+  } else
+#endif
   gesher::media::ServeBrokeredCapture(pipe, info_only != 0,
-      [&] { return g_peer_registry->Live(process); },
+      [&] { return LiveBroker(process); },
       [&] { return CaptureAuthorized(process, gesher::capture_policy::Kind::kMicrophone); });
   if (!info_only) {
     std::lock_guard<std::mutex> lock(g_audio_lock);
@@ -2240,10 +2528,10 @@ void ServeAudioCapture(HANDLE pipe, In in) {
 
 void ServeAudioRender(HANDLE pipe, In in) {
   uint32_t version = 0, length = 0;
-  if (!g_peer_registry || !in.Get(&version) || version != wire::kVersion ||
+  if (!in.Get(&version) || version != wire::kVersion ||
       !in.Get(&length) || length > gesher::media::kAudioRenderLabelChars ||
       static_cast<size_t>(in.end - in.p) != length * sizeof(char16_t)) return;
-  const auto process = g_peer_registry->Authenticate(pipe);
+  const auto process = AuthenticateBroker(pipe);
   if (!process || process->role != peer::Role::kApplication) return;
   std::u16string label(length, u'\0');
   if (!in.Read(label.data(), length * sizeof(char16_t))) return;
@@ -2256,8 +2544,15 @@ void ServeAudioRender(HANDLE pipe, In in) {
     if (!PrepareAudioDeviceControls() || !g_audio_renderers.insert(id).second) return;
     gesher::media::UseBrokerAudioControls(g_audio_controls_view);
   }
+#ifdef GESHER_PROTECTED_BINDER
+  if (g_desktop_media) {
+    namespace media = gesher::binder::desktop_media_wire;
+    ServeDesktopMedia(pipe, media::Kind::kRender, false, [&] { return LiveBroker(process); },
+        [](auto, const auto&) { return false; }, g_audio_device_controls.get(), process->generation.pid, label);
+  } else
+#endif
   gesher::media::ServeBrokeredAudio(pipe, label, process->generation.pid, [&] {
-    return g_peer_registry->Live(process);
+    return LiveBroker(process);
   });
   {
     std::lock_guard<std::mutex> lock(g_audio_lock);
@@ -2273,9 +2568,9 @@ uint64_t g_camera_next_session = 1;
 
 void ServeCamera(HANDLE pipe, In in) {
   uint32_t version = 0, info_only = 0;
-  if (!g_peer_registry || !in.Get(&version) || version != wire::kVersion ||
+  if (!in.Get(&version) || version != wire::kVersion ||
       !in.Get(&info_only) || info_only > 1 || in.p != in.end) return;
-  const auto process = g_peer_registry->Authenticate(pipe);
+  const auto process = AuthenticateBroker(pipe);
   if (!process || process->role != peer::Role::kApplication) return;
   const auto identity = std::pair{process->generation.pid, process->generation.birth};
   uint64_t session = 0;
@@ -2295,8 +2590,21 @@ void ServeCamera(HANDLE pipe, In in) {
     session = 0;
     return stopped;
   };
+#ifdef GESHER_PROTECTED_BINDER
+  if (g_desktop_media) {
+    namespace media = gesher::binder::desktop_media_wire;
+    if (info_only || session) ServeDesktopMedia(pipe, media::Kind::kCamera, info_only != 0,
+        [&] { return LiveBroker(process); }, [&](media::Check check, const auto& attribution) {
+          if (check == media::Check::kCameraFinish) return finish();
+          if (!session) return false;
+          if (check == media::Check::kCameraStart && attribution.valid())
+            return CaptureAuthorized(process, Kind::kCameraStart, session, attribution);
+          return check == media::Check::kCameraCheck && CaptureAuthorized(process, Kind::kCameraCheck, session);
+        });
+  } else
+#endif
   gesher::devices::camera::ServeBrokeredCamera(pipe, info_only != 0,
-      [&] { return g_peer_registry->Live(process); },
+      [&] { return LiveBroker(process); },
       [&](const auto& attribution) {
         return CaptureAuthorized(process, Kind::kCameraStart, session, attribution);
       },
@@ -2310,7 +2618,7 @@ void ServeReopenDirectory(HANDLE pipe, In in) {
   uint64_t source = 0;
   if (!in.Get(&version) || version != wire::kVersion || !in.Get(&source) ||
       !source || source > UINTPTR_MAX || in.p != in.end) return FinishRecordReply(pipe, EINVAL);
-  const auto caller = g_peer_registry ? g_peer_registry->Authenticate(pipe) : nullptr;
+  const auto caller = AuthenticateBroker(pipe);
   if (!caller || caller->role != peer::Role::kApplication) return FinishRecordReply(pipe, EACCES);
   peer::OwnedHandle original, file;
   HandleDeliveryBudget lane(caller->generation);
@@ -2334,7 +2642,7 @@ void ServeReopenDirectory(HANDLE pipe, In in) {
     return complete(error);
   }
   file.reset(opened);
-  if (!g_peer_registry->Live(caller)) return complete(EACCES);
+  if (!LiveBroker(caller)) return complete(EACCES);
   HANDLE remote = nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), file.get(), caller->process.get(), &remote,
       0, FALSE, DUPLICATE_SAME_ACCESS)) return complete(EIO);
@@ -2351,7 +2659,7 @@ void ServeReopenDirectory(HANDLE pipe, In in) {
   reply.Put<int32_t>(0);
   reply.Put<uint64_t>(launch::EncodeHandle(remote));
   if (!WriteMessage(pipe, reply) || !WaitRecordClient(pipe, true) ||
-      g_peer_registry->Authenticate(pipe) != caller) return;
+      AuthenticateBroker(pipe) != caller) return;
   if (!ReplyRecordLock(pipe, 0)) return;
   pending.value = nullptr;
   lane.Release();
@@ -2369,7 +2677,7 @@ void ServeFileRecordLock(HANDLE pipe, In in, bool close) {
           !in.Get(&input.start) || !in.Get(&input.length) || !in.Get(&input.pid))) || in.p != in.end) {
     return FinishRecordReply(pipe, EINVAL);
   }
-  const auto caller_peer = g_peer_registry ? g_peer_registry->Authenticate(pipe) : nullptr;
+  const auto caller_peer = AuthenticateBroker(pipe);
   if (!caller_peer || caller_peer->role != peer::Role::kApplication) return FinishRecordReply(pipe, EACCES);
   RecordLane lane(caller_peer->generation);
   if (!lane.active) return FinishRecordReply(pipe, EBUSY);
@@ -2383,7 +2691,7 @@ void ServeFileRecordLock(HANDLE pipe, In in, bool close) {
     return complete(EBADF);
   }
   peer::OwnedHandle file(duplicate);
-  if (!g_peer_registry->Live(caller_peer)) return complete(EACCES);
+  if (!LiveBroker(caller_peer)) return complete(EACCES);
   const locks::ProcessIdentity caller{caller_peer->generation.pid, 0, caller_peer->generation.birth};
   if (!close) {
     locks::LinuxFlock result{};
@@ -2397,7 +2705,7 @@ void ServeFileRecordLock(HANDLE pipe, In in, bool close) {
   if (error) return complete(error);
   if (!ReplyRecordLock(pipe, 0) || !WaitRecordClient(pipe, true)) return;
   file.reset();  // Neither temporary pin should be counted as an OFD user alias.
-  if (g_peer_registry->Authenticate(pipe) != caller_peer) return complete(EACCES);
+  if (AuthenticateBroker(pipe) != caller_peer) return complete(EACCES);
   complete(locks::BrokerDescriptorClosed(identity, caller));
 }
 #endif
@@ -2417,6 +2725,7 @@ struct RightsEntry {
   uint64_t metadata;
   HANDLE shared;
   uint32_t kind;
+  std::shared_ptr<const gesher::loopback_relay::SocketIdentity> witness{};
 };
 
 struct RightsGroup {
@@ -2427,6 +2736,12 @@ struct RightsGroup {
   uint64_t sender = 0;  // the depositing connection, whose quota the group counts against
   uint64_t deposit = 0;  // its number among deposits (SweepDeadQueues)
   std::vector<RightsEntry> entries;
+  DWORD sender_pid = 0, delivery_pid = 0;
+  bool managed = false, delivered = false;
+  std::function<bool()> sender_live, delivery_live;
+  struct Peek { std::function<bool()> live; uint32_t count = 0; };
+  std::map<DWORD, Peek> peek_readers;
+  std::shared_ptr<const gesher::loopback_relay::SocketIdentity> carrier;
 };
 
 std::mutex g_rights_lock;
@@ -2695,7 +3010,111 @@ void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply, bool consume
   }
 }
 
-void ServeRights(HANDLE pipe, In in) {
+
+// All graph operations use witnesses captured before g_rights_lock. No host or
+// local-pair lookup occurs while holding this lock, preventing lock inversion.
+void CollectLocalRightsLocked() {
+  using Identity = gesher::loopback_relay::SocketIdentity;
+  struct Vertex { std::shared_ptr<const Identity> witness; uint32_t entries = 0; bool reachable = false; };
+  for (auto it = g_rights_groups.begin(); it != g_rights_groups.end();) {
+    auto& group = *it->second;
+    std::erase_if(group.peek_readers, [](const auto& reader) { return !reader.second.live || !reader.second.live(); });
+    if (group.delivery_pid && (!group.delivery_live || !group.delivery_live())) group.delivered = true;
+    if ((group.delivered && group.peek_readers.empty()) ||
+        (!group.carrier && group.managed && group.sender_live && !group.sender_live())) {
+      CloseRightsGroup(&group); it = g_rights_groups.erase(it);
+    } else ++it;
+  }
+  std::map<const Identity*, Vertex> vertices;
+  for (const auto& [token, group] : g_rights_groups) {
+    if (group->carrier) vertices[group->carrier.get()].witness = group->carrier;
+    for (const auto& entry : group->entries) if (entry.witness) {
+      auto& vertex = vertices[entry.witness.get()]; vertex.witness = entry.witness; ++vertex.entries;
+    }
+  }
+  for (auto& [identity, vertex] : vertices) {
+    const auto count = gesher::loopback_relay::SocketHandleCount(vertex.witness->object);
+    // One actual identity pin plus the in-flight entry handles are internal.
+    // Unknown counts are conservative roots, never evidence of no holders.
+    vertex.reachable = count == 0 || vertex.witness->lanes.load(std::memory_order_acquire) != 0 || count > uint64_t{vertex.entries} + 1;
+  }
+  bool changed;
+  do {
+    changed = false;
+    for (const auto& [token, group] : g_rights_groups) {
+      if (group->carrier && !vertices[group->carrier.get()].reachable) continue;
+      for (const auto& entry : group->entries) if (entry.witness) {
+        auto& vertex = vertices[entry.witness.get()]; if (!vertex.reachable) { vertex.reachable = true; changed = true; }
+      }
+    }
+  } while (changed);
+  for (auto it = g_rights_groups.begin(); it != g_rights_groups.end();) {
+    if (it->second->carrier && !vertices[it->second->carrier.get()].reachable) { CloseRightsGroup(it->second.get()); it = g_rights_groups.erase(it); }
+    else ++it;
+  }
+}
+
+void MaybeCollectLocalRightsLocked(bool force) {
+  static ULONGLONG previous = 0; const auto now = GetTickCount64();
+  if (!force && now - previous < 100) return;
+  previous = now; CollectLocalRightsLocked();
+}
+
+// The authenticated receiving lane reserves delivery; the claim must also
+// prove possession of that exact kernel endpoint. A token alone is no grant.
+// g_rights_lock held. Consume one permit only after every proof succeeds.
+bool AuthorizeLocalRightsClaim(RightsGroup& group, DWORD pid, HANDLE carrier, bool peek) {
+  using Compare = BOOL(WINAPI*)(HANDLE,HANDLE);
+  static const auto compare = reinterpret_cast<Compare>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
+  if (!group.carrier || !carrier || !compare || !compare(carrier, group.carrier->object)) return false;
+  if (!peek) return !group.delivered && group.delivery_pid == pid && group.delivery_live && group.delivery_live();
+  const auto reader = group.peek_readers.find(pid);
+  if (reader == group.peek_readers.end() || !reader->second.count || !reader->second.live || !reader->second.live()) return false;
+  if (--reader->second.count == 0) group.peek_readers.erase(reader);
+  return true;
+}
+
+gesher::loopback_relay::LocalRightsHooks LocalRightsForCaller(DWORD pid, const std::function<bool()>& live) {
+  using gesher::loopback_relay::LocalRights; using gesher::loopback_relay::SocketIdentity;
+  gesher::loopback_relay::LocalRightsHooks hooks;
+  hooks.enqueue = [pid, live](const LocalRights& rights, std::shared_ptr<const SocketIdentity> receiver) {
+    if (!pid || !live || !live() || !receiver || rights.reserved) return false;
+    std::lock_guard lock(g_rights_lock); const auto found = g_rights_groups.find({rights.value[0],rights.value[1]});
+    if (found == g_rights_groups.end()) return false; auto& group = *found->second;
+    if (group.sender_pid != pid || group.queue || group.carrier || group.entries.size() != rights.count ||
+        (group.sender_live && !group.sender_live())) return false;
+    group.carrier = std::move(receiver); group.managed = true; return true;
+  };
+  hooks.receive = [pid, live](const LocalRights& rights, std::shared_ptr<const SocketIdentity> receiver, bool peek) {
+    if (!pid || !live || !live() || !receiver || rights.reserved) return false;
+    std::lock_guard lock(g_rights_lock); const auto found = g_rights_groups.find({rights.value[0],rights.value[1]});
+    if (found == g_rights_groups.end()) return false; auto& group = *found->second;
+    if (group.carrier != receiver || group.entries.size() != rights.count || group.delivery_pid) return false;
+    if (peek) {
+      if (group.peek_readers.size() >= 64 && !group.peek_readers.contains(pid)) return false;
+      auto& reader = group.peek_readers[pid];
+      // A recycled Windows PID must not inherit an exited reader's permits.
+      if (!reader.live || !reader.live()) reader.count = 0;
+      if (reader.count >= 8192) return false;
+      reader.live = live; ++reader.count;
+    } else { group.delivery_pid = pid; group.delivery_live = live; }
+    return true;
+  };
+  hooks.discard = [](const LocalRights& rights) {
+    std::lock_guard lock(g_rights_lock); const auto found = g_rights_groups.find({rights.value[0],rights.value[1]});
+    if (found != g_rights_groups.end()) { CloseRightsGroup(found->second.get()); g_rights_groups.erase(found); }
+  };
+  hooks.retire = [](std::shared_ptr<const SocketIdentity> carrier) {
+    if (!carrier) return; std::lock_guard lock(g_rights_lock);
+    for (auto it=g_rights_groups.begin();it!=g_rights_groups.end();) {
+      if(it->second->carrier==carrier){CloseRightsGroup(it->second.get());it=g_rights_groups.erase(it);}else ++it;
+    }
+  };
+  hooks.collect = [] { std::lock_guard lock(g_rights_lock); MaybeCollectLocalRightsLocked(false); };
+  return hooks;
+}
+
+void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {}) {
   uint32_t version;
   ULONG client_pid = 0;
   peer::Registry::Lease identity;
@@ -2707,6 +3126,11 @@ void ServeRights(HANDLE pipe, In in) {
     sender_id = ++g_rights_next_sender;
   }
   if (in.Get(&version) && version == wire::kRightsVersion) {
+#ifdef GESHER_PROTECTED_BINDER
+    if (protected_peer && protected_peer->live()) {
+      client_pid = protected_peer->pid(); client = protected_peer->process();
+    } else
+#endif
     if (g_peer_registry) {
       identity = g_peer_registry->Authenticate(pipe);
       if (identity) {
@@ -2724,7 +3148,10 @@ void ServeRights(HANDLE pipe, In in) {
     return;
   }
   std::vector<uint8_t> msg;
-  while (ReadMessage(pipe, &msg)) {
+  while (ReadMessage(pipe, &msg, protected_peer ? 64 + wire::kRightsMaxPerMessage * 28 : kMaxMessage)) {
+#ifdef GESHER_PROTECTED_BINDER
+    if (protected_peer && !protected_peer->live()) break;
+#endif
     if (g_peer_registry && g_peer_registry->Authenticate(pipe) != identity) break;
     In req{msg.data(), msg.data() + msg.size()};
     uint32_t op;
@@ -2742,11 +3169,19 @@ void ServeRights(HANDLE pipe, In in) {
       group->queue = queue;
       group->position = position;
       group->length = length;
-      group->sender = sender_id;
+      group->sender = sender_id; group->sender_pid = client_pid;
+#ifdef GESHER_PROTECTED_BINDER
+      if (protected_peer) { group->managed = true; group->sender_live = [protected_peer] { return protected_peer->live(); }; }
+#endif
+      if (!group->sender_live && identity) {
+        group->managed = identity->role == peer::Role::kApplication || identity->role == peer::Role::kSystemServer;
+        group->sender_live = [identity] { return WaitForSingleObject(identity->process.get(), 0) == WAIT_TIMEOUT; };
+      }
       int32_t status = 0;
+      if (protected_peer && queue) status = -EOPNOTSUPP;
       // A stream queue is its connection's: only a holder of the sending end
       // (whose port is the key's low half) deposits into it.
-      if (queue != 0) {
+      if (queue != 0 && status == 0) {
         status = CheckStreamEnd(client, socket, static_cast<uint16_t>(queue),
                                 static_cast<uint16_t>(queue >> 16));
       }
@@ -2777,7 +3212,32 @@ void ServeRights(HANDLE pipe, In in) {
           status = -EBADF;
           break;
         }
-        group->entries.push_back({own, metadata, shared, kind});
+        const bool managed_app = protected_peer || (identity && (identity->role == peer::Role::kApplication || identity->role == peer::Role::kSystemServer));
+        if (managed_app && kind == wire::kSocketFileDescription &&
+            (shared || !CanonicalProtectedSocket(own, metadata, &metadata))) {
+          CloseHandle(own); if (shared) CloseHandle(shared); status = -EPERM; break;
+        }
+#ifdef GESHER_PROTECTED_BINDER
+        if (managed_app && kind != wire::kSocketFileDescription) {
+          HANDLE reduced = nullptr; bool matched = false;
+          const DWORD reduction = protected_peer ? g_application_memory.ReduceOwned(protected_peer, own, &reduced, &matched) : ERROR_SUCCESS;
+          if (reduction != ERROR_SUCCESS) { CloseHandle(own); if (shared) CloseHandle(shared); status = -EPERM; break; }
+          if (matched) {
+            CloseHandle(own); own = reduced; if (shared) CloseHandle(shared); shared = nullptr;
+            kind = wire::kApplicationSharedMemoryDescription; metadata = 0;
+          } else if (!gesher::binder::ValidProtectedFile(own, shared, kind)) {
+            CloseHandle(own); if (shared) CloseHandle(shared); status = -EPERM; break;
+          } else if (kind == 0) {
+            HANDLE sealed = nullptr;
+            if (gesher::binder::ReduceSealedProtectedFile(own, &sealed) != ERROR_SUCCESS) {
+              CloseHandle(own); if (shared) CloseHandle(shared); status = -EPERM; break;
+            }
+            if (sealed) { CloseHandle(own); own = sealed; }
+          }
+        }
+#endif
+        auto witness = kind == wire::kSocketFileDescription ? gesher::loopback_relay::FindSocketIdentity(own) : nullptr;
+        group->entries.push_back({own, metadata, shared, kind, std::move(witness)});
       }
       if (status == 0 &&
           !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(group->token),
@@ -2799,6 +3259,7 @@ void ServeRights(HANDLE pipe, In in) {
           sweep = status == 0 && over();
         }
         if (sweep) SweepDeadQueues(false);
+        { std::lock_guard lock(g_rights_lock); MaybeCollectLocalRightsLocked(over() || g_rights_in_flight + group->entries.size() > wire::kRightsMaxInFlight); }
         std::lock_guard<std::mutex> lock(g_rights_lock);
         group->deposit = g_rights_deposits++;
         if (status == 0 && over()) status = -ETOOMANYREFS;
@@ -2823,14 +3284,23 @@ void ServeRights(HANDLE pipe, In in) {
       reply.Put<uint64_t>(status == 0 ? group->token[1] : 0);
     } else if (op == wire::kRightsClaim || op == wire::kRightsCancel || op == wire::kRightsPeek) {
       const bool peek = op == wire::kRightsPeek;
-      uint64_t token[2];
-      if (!req.Get(&token[0]) || !req.Get(&token[1])) break;
+      uint64_t token[2], carrier = 0;
+      if (!req.Get(&token[0]) || !req.Get(&token[1]) || !req.Get(&carrier) || req.p != req.end) break;
+      peer::OwnedHandle carrier_pin;
+      if (carrier && carrier <= INTPTR_MAX) {
+        HANDLE actual = nullptr;
+        if (DuplicateHandle(client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(carrier)), GetCurrentProcess(), &actual, 0, FALSE, DUPLICATE_SAME_ACCESS)) carrier_pin.reset(actual);
+      }
       std::lock_guard<std::mutex> lock(g_rights_lock);
       auto it = g_rights_groups.find({token[0], token[1]});
       std::shared_ptr<RightsGroup> group;
       if (it != g_rights_groups.end()) {
         group = it->second;
-        if (group->queue != 0) {
+        if (group->carrier) {
+          if (op == wire::kRightsCancel || !AuthorizeLocalRightsClaim(*group, client_pid, carrier_pin.get(), peek)) group = nullptr;
+        } else if ((protected_peer || (identity && (identity->role == peer::Role::kApplication || identity->role == peer::Role::kSystemServer))) && op != wire::kRightsCancel) group = nullptr;
+        if (group && op == wire::kRightsCancel && group->sender != sender_id) group = nullptr;
+        if (group && group->queue != 0) {
           // A queued group leaves by its queue (take) or its sender's cancel.
           auto q = g_rights_queues.find(group->queue);
           bool queued = false;
@@ -2845,7 +3315,7 @@ void ServeRights(HANDLE pipe, In in) {
           }
           if (!queued) group = nullptr;
         }
-        if (group != nullptr && !peek) g_rights_groups.erase(it);
+        if (group != nullptr && !peek && (!group->carrier || group->peek_readers.empty())) g_rights_groups.erase(it);
       }
       if (group == nullptr) {
         reply.Put<int32_t>(-ENOENT);
@@ -2856,7 +3326,12 @@ void ServeRights(HANDLE pipe, In in) {
       } else {
         reply.Put<int32_t>(0);
         reply.Put<uint32_t>(static_cast<uint32_t>(group->entries.size()));
-        DeliverRights(client, group.get(), &reply, !peek);
+        const bool defer = group->carrier && !peek && !group->peek_readers.empty();
+        DeliverRights(client, group.get(), &reply, !peek && !defer);
+        if (group->carrier && !peek) group->delivered = true;
+        if (group->carrier && peek && group->delivered && group->peek_readers.empty()) {
+          CloseRightsGroup(group.get()); g_rights_groups.erase({token[0],token[1]});
+        }
       }
     } else if (op == wire::kRightsBound) {
       uint64_t queue, socket;
@@ -2932,7 +3407,13 @@ void ServeRights(HANDLE pipe, In in) {
   // and its exit may have left queues without a receiver.
   {
     std::lock_guard<std::mutex> lock(g_rights_lock);
+    for (auto it=g_rights_groups.begin();it!=g_rights_groups.end();) {
+      const auto& group=it->second;
+      if(group->sender==sender_id && group->managed && !group->carrier && !group->queue) { CloseRightsGroup(group.get()); it=g_rights_groups.erase(it); }
+      else ++it;
+    }
     g_rights_sender_in_flight.erase(sender_id);
+    MaybeCollectLocalRightsLocked(true);
   }
   SweepDeadQueues(true);
 }
@@ -3047,7 +3528,7 @@ void ServeThread(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
       uint32_t first, non_block;
       if (!req.Get(&read_size) || !req.Get(&first) || !req.Get(&non_block)) break;
       uint32_t consumed = 0;
-      int ret = thread->pending_buffer == 0 ? ThreadWrite(proc, thread, req, &consumed) : -EINVAL;
+      int ret = thread->pending_buffer == 0 ? ThreadWrite(lock, proc, thread, req, &consumed) : -EINVAL;
       reply.Put<int32_t>(ret);
       reply.Put<uint32_t>(consumed);
       ReadStream rs(reply);
@@ -3180,6 +3661,102 @@ void ServeDropWorker(HANDLE pipe, In in) {
   settle();
 }
 
+void ServeCreateLocalPair(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {}) {
+  const auto caller = NetworkIdentity(pipe, protected_peer);
+  uint32_t version = 0, kind = 0; uint64_t first = 0, second = 0;
+  if (!caller.process || !in.Get(&version) || version != wire::kVersion || !in.Get(&kind) ||
+      !in.Get(&first) || !in.Get(&second) || in.p != in.end || kind < 1 || kind > 3 ||
+      !first || !second || first > INTPTR_MAX || second > INTPTR_MAX || !caller.live()) return;
+  peer::OwnedHandle left, right; HANDLE copy = nullptr;
+  if (!DuplicateHandle(caller.process, reinterpret_cast<HANDLE>(first), GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+  left = peer::OwnedHandle(copy); copy = nullptr;
+  if (!DuplicateHandle(caller.process, reinterpret_cast<HANDLE>(second), GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+  right = peer::OwnedHandle(copy);
+  const int status = gesher::loopback_relay::CreateLocalPair(left.release(), right.release(), kind,
+      {static_cast<int32_t>(caller.pid), caller.uid, caller.uid}, caller.installation, caller.owner_live, LocalRightsForCaller(0, {}));
+  WireReply reply; reply.Put<uint32_t>(static_cast<uint32_t>(status)); WriteMessage(pipe, reply);
+}
+void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& protected_peer = {}) {
+  uint32_t version = 0;
+  const auto caller = NetworkIdentity(pipe, protected_peer);
+  if (!caller.process || !in.Get(&version) || version != wire::kVersion) return;
+  LoopbackApplicationLane lane(caller.installation);
+  if (!lane.admitted) return;
+  if (query) {
+    if (in.p != in.end) return;
+    if (g_loopback_queries.fetch_add(1) >= 128) { g_loopback_queries.fetch_sub(1); return; }
+    struct Query { ~Query() { g_loopback_queries.fetch_sub(1); } } pending;
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) return;
+    WireReply reply;
+    // Private realms use per-installation authorization, never a blanket
+    // localhost exemption. The old cohost route retains its collision check.
+    const auto peer = g_peer_registry ? g_peer_registry->Authenticate(pipe) : nullptr;
+    reply.Put<uint32_t>(peer && g_peer_registry->HasOtherApplicationPeer(peer) ? 1 : 0);
+    if (WriteMessage(pipe, reply)) {
+      uint32_t receipt[2]{};
+      launch::Transfer(pipe, receipt, sizeof(receipt), false, GetTickCount64() + 250);
+    }
+    return;
+  }
+  gesher::loopback_relay::Request request{};
+  if (!in.Get(&request) || in.p != in.end) return;
+  const auto grants = gesher::network_broker::ReadGrants(caller.process);
+  const bool stream = request.reserved != gesher::loopback_relay::kDatagramRequest;
+  const auto authorize = [grants, owner = caller.installation, stream](const auto& endpoint, bool binding) {
+    return gesher::network_policy::Allow(grants, endpoint, binding, OwnNetworkEndpoint(owner, endpoint, stream, true));
+  };
+  const auto inbound = [grants, owner = caller.installation, stream](const auto& endpoint) {
+#ifdef GESHER_PROTECTED_BINDER
+    // Every receive endpoint in this lane is published through the retained
+    // authority before delivery. WFP rejects foreign loopback senders using
+    // the endpoint, exact private user and package (or exact trusted broker).
+    // Raw native clients need no POSIX registration of their ephemeral source.
+    if (g_desktop_media && grants.internet &&
+        gesher::network_policy::Classify(endpoint) == gesher::network_policy::Destination::kHost) return true;
+#endif
+    return gesher::network_policy::Allow(grants, endpoint, false, OwnNetworkEndpoint(owner, endpoint, stream, false));
+  };
+  if (request.reserved == gesher::loopback_relay::kDatagramRequest ||
+      request.reserved == gesher::loopback_relay::kStreamRequest || request.reserved == gesher::loopback_relay::kLocalRequest) {
+    const bool local = request.reserved == gesher::loopback_relay::kLocalRequest;
+    const auto object = gesher::loopback_relay::DatagramObject(request);
+    HANDLE retained = nullptr;
+    if (!object || (!local && !grants.internet) || !caller.live() ||
+        !DuplicateHandle(caller.process, reinterpret_cast<HANDLE>(object), GetCurrentProcess(),
+                         &retained, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
+    gesher::process_identity::Sid native_package;
+#ifdef GESHER_PROTECTED_BINDER
+    gesher::process_identity::Process native_identity;
+    if (!local && gesher::process_identity::ReadLiveProcess(caller.process, &native_identity))
+      native_package = native_identity.principal.container;
+#endif
+    gesher::loopback_relay::ServeDatagram(pipe, request, caller.live, authorize,
+        [owner = caller.installation, generation = caller.owner_generation, live = caller.owner_live, stream](const auto& endpoint, bool acquired) {
+          ObserveNetworkBinding(owner, generation, live, endpoint, acquired, stream, false);
+        }, retained, caller.owner_live,
+        [process = caller.process, live = caller.live](uintptr_t source) -> HANDLE {
+          if (!source || source > INTPTR_MAX || !live()) return nullptr;
+          HANDLE copy = nullptr;
+          return DuplicateHandle(process, reinterpret_cast<HANDLE>(source), GetCurrentProcess(),
+              &copy, 0, FALSE, DUPLICATE_SAME_ACCESS) ? copy : nullptr;
+        }, caller.installation, {static_cast<int32_t>(caller.pid), caller.uid, caller.uid}, LocalRightsForCaller(caller.pid, caller.live), inbound,
+        [owner = caller.installation, generation = caller.owner_generation, live = caller.owner_live, stream, native_package](const auto& endpoint, bool acquired) {
+          ObserveNetworkBinding(owner, generation, live, endpoint, acquired, stream, true);
+#ifdef GESHER_PROTECTED_BINDER
+          PublishOwnedNetworkEndpoint(native_package, endpoint, stream, acquired);
+#endif
+        });
+  } else {
+    const bool allowed = !request.reserved && authorize(request.target, false);
+    gesher::loopback_relay::Serve(pipe, request,
+        [allowed, live = caller.live, owner_live = caller.owner_live] { return allowed && live() && owner_live(); });
+  }
+}
+
+#include "name_resolution_host.inc"
+#include "desktop_filesystem_host.inc"
+
 void Serve(HANDLE pipe) {
   std::vector<uint8_t> msg;
   if (g_record_only ? ReadStandaloneRequest(pipe, &msg) : ReadMessage(pipe, &msg)) {
@@ -3188,42 +3765,18 @@ void Serve(HANDLE pipe) {
     if (in.Get(&op) && in.Get(&magic) && magic == wire::kMagic) {
       if (op == wire::kEnrollChild) {
         ServeEnrollChild(pipe, in);
+      } else if (op == wire::kCreateLocalPair) {
+        ServeCreateLocalPair(pipe, in);
       } else if (op == wire::kDropWorker) {
         ServeDropWorker(pipe, in);
+      } else if (op == wire::kDesktopFilesystem) {
+        ServeDesktopFilesystem(pipe, in);
+      } else if (op == wire::kResolveName) {
+        ServeNameResolution(pipe, in);
       } else if (op == wire::kLoopbackNamespace) {
-        uint32_t version = 0;
-        const auto caller = g_peer_registry ? g_peer_registry->Authenticate(pipe) : nullptr;
-        if (caller && caller->role == peer::Role::kApplication &&
-            in.Get(&version) && version == wire::kVersion && in.p == in.end) {
-          if (g_loopback_queries.fetch_add(1) < 128) {
-            struct Query { ~Query() { g_loopback_queries.fetch_sub(1); } } query;
-            LoopbackApplicationLane lane(caller);
-            DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
-            if (lane.admitted && SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
-              WireReply reply;
-              reply.Put<uint32_t>(g_peer_registry->HasOtherApplicationPeer(caller) ? 1 : 0);
-              if (WriteMessage(pipe, reply)) {
-                uint32_t receipt[2]{};
-                launch::Transfer(pipe, receipt, sizeof(receipt), false, GetTickCount64() + 250);
-              }
-            }
-          } else g_loopback_queries.fetch_sub(1);  // overload closes immediately
-        }
+        ServeNetwork(pipe, in, true);
       } else if (op == wire::kLoopbackConnect) {
-        uint32_t version = 0;
-        gesher::loopback_relay::Request request{};
-        const auto caller = g_peer_registry ? g_peer_registry->Authenticate(pipe) : nullptr;
-        if (caller && caller->role == peer::Role::kApplication &&
-            in.Get(&version) && version == wire::kVersion &&
-            in.Get(&request) && in.p == in.end) {
-          LoopbackApplicationLane lane(caller);
-          if (lane.admitted) {
-            const bool internet = gesher::network_broker::HasInternetCapabilities(caller->process.get()) &&
-                !g_peer_registry->HasOtherApplicationPeer(caller);
-            gesher::loopback_relay::Serve(pipe, request,
-                [&] { return internet && g_peer_registry->Live(caller); });
-          }
-        }
+        ServeNetwork(pipe, in, false);
 #ifdef GESHER_RECORD_LOCK_BROKER
       } else if (op == wire::kReopenDirectory) {
         ServeReopenDirectory(pipe, in);
@@ -3262,10 +3815,14 @@ void Serve(HANDLE pipe) {
   CloseHandle(pipe);
 }
 
-void ServeUsbProtectedConnection(HANDLE pipe, ProtectedIdentity protected_peer) {
+[[maybe_unused]] void ServeUsbProtectedConnection(HANDLE pipe, ProtectedIdentity protected_peer) {
+#ifdef GESHER_PROTECTED_BINDER
+  g_connection_identity = protected_peer;
+  struct ConnectionIdentity { ~ConnectionIdentity() { g_connection_identity.reset(); } } connection_identity;
+#endif
   std::vector<uint8_t> msg;
   // The largest protected hello is op, magic, version, proc id, key and tid.
-  constexpr uint32_t kProtectedHelloLimit = 7 * sizeof(uint32_t);
+  constexpr uint32_t kProtectedHelloLimit = 64 * 1024;
   if (ReadMessage(pipe, &msg, protected_peer ? kProtectedHelloLimit : kMaxMessage) &&
       !msg.empty()) {
     In in{msg.data(), msg.data() + msg.size()};
@@ -3275,7 +3832,62 @@ void ServeUsbProtectedConnection(HANDLE pipe, ProtectedIdentity protected_peer) 
         ServeProc(pipe, in, false, protected_peer);
       } else if (op == wire::kHelloThread) {
         ServeThread(pipe, in, protected_peer);
+      } else if (op == wire::kHelloRights && protected_peer) {
+        ServeRights(pipe, in, protected_peer);
+      } else if (op == wire::kDesktopFilesystem) {
+        ServeDesktopFilesystem(pipe, in);
+      } else if (op == wire::kResolveName) {
+        ServeNameResolution(pipe, in, protected_peer);
+      } else if (op == wire::kLoopbackNamespace || op == wire::kLoopbackConnect) {
+        ServeNetwork(pipe, in, op == wire::kLoopbackNamespace, protected_peer);
+      } else if (op == wire::kCreateLocalPair) {
+        ServeCreateLocalPair(pipe, in, protected_peer);
+#ifdef GESHER_RECORD_LOCK_BROKER
+      } else if (op == wire::kReopenDirectory) {
+        ServeReopenDirectory(pipe, in);
+      } else if (op == wire::kFileRecordLock || op == wire::kFileRecordClose) {
+        ServeFileRecordLock(pipe, in, op == wire::kFileRecordClose);
+      } else if (op == wire::kAndroidDataCapacity) {
+        ServeAndroidDataCapacity(pipe, in);
+      } else if (op == wire::kInstalledMedia) {
+        ServeInstalledMedia(pipe, in);
+      } else if (op == wire::kAudioPlaybackPublish || op == wire::kAudioPlaybackQuery ||
+                 op == wire::kAudioPlaybackSession || op == wire::kAudioDeviceControls) {
+        ServeAudioPlayback(pipe, in, op);
+#ifdef GESHER_AUDIO_RENDER_BROKER
+      } else if (op == wire::kAudioRender) {
+        ServeAudioRender(pipe, in);
+      } else if (op == wire::kAudioCapture) {
+        ServeAudioCapture(pipe, in);
+#endif
+#ifdef GESHER_CAMERA_BROKER_HOST
+      } else if (op == wire::kCamera) {
+        ServeCamera(pipe, in);
+#endif
+#endif
 #ifdef GESHER_PROTECTED_BINDER
+      } else if (op == wire::kAttachCapturePolicy && protected_peer &&
+                 protected_peer->role() == gesher::binder::PeerRole::kSystemServer) {
+        uint32_t version = 0; uint64_t handle = 0;
+        DWORD status = ERROR_ACCESS_DENIED;
+        const auto caller = AuthenticateBroker(pipe);
+        if (caller && in.Get(&version) && version == wire::kVersion && in.Get(&handle) &&
+            handle && handle <= UINTPTR_MAX && in.p == in.end) {
+          HANDLE copied = nullptr;
+          if (DuplicateHandle(caller->process.get(), launch::DecodeHandle(handle), GetCurrentProcess(),
+              &copied, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            peer::OwnedHandle policy(copied); DWORD flags = 0;
+            if (GetFileType(copied) == FILE_TYPE_PIPE && GetNamedPipeInfo(copied, &flags, nullptr, nullptr, nullptr) &&
+                !(flags & (PIPE_SERVER_END | PIPE_TYPE_MESSAGE))) {
+              std::lock_guard lock(g_capture_policy_lock);
+              if (!g_capture_policy && LiveBroker(caller)) {
+                g_capture_policy = std::move(policy); status = ERROR_SUCCESS;
+              } else status = ERROR_ALREADY_EXISTS;
+            } else status = ERROR_INVALID_HANDLE;
+          } else status = GetLastError();
+        }
+        WireReply reply; reply.Put<uint32_t>(status);
+        if (WriteMessage(pipe, reply)) FlushFileBuffers(pipe);
       } else if (op == wire::kPublishApplicationSharedMemory && protected_peer) {
         uint32_t version = 0;
         uint64_t handle = 0, size = 0;
@@ -3310,13 +3922,17 @@ std::wstring ProtectedLocator(std::string_view value) {
 }
 
 int RunProtected(int argc, char** argv) {
-  if (argc != 5) return 1;
+  if (argc != 5 && argc != 7) return 1;
   using gesher::binder::ProtectedBootstrap;
   std::unique_ptr<ProtectedBootstrap> registration, listeners;
   DWORD status = ProtectedBootstrap::Connect(ProtectedLocator(argv[2]), &registration);
   if (status == ERROR_SUCCESS) {
     status = ProtectedBootstrap::ConnectListeners(ProtectedLocator(argv[3]),
         ProtectedLocator(argv[4]), &listeners);
+  }
+  if (status == ERROR_SUCCESS && argc == 7) {
+    if (std::string_view(argv[5]) != "--desktop-media-authority") return 1;
+    status = ProtectedBootstrap::ConnectDesktopMedia(ProtectedLocator(argv[6]), &g_desktop_media);
   }
   if (status != ERROR_SUCCESS) {
     Log("protected authority connection failed: %lu", status);

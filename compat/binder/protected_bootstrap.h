@@ -4,6 +4,7 @@
 
 #include "protected_peers.h"
 #include "protected_bootstrap_wire.h"
+#include "desktop_media_wire.h"
 
 #include <memory>
 #include <string>
@@ -33,6 +34,9 @@ class ProtectedBootstrap final {
   // listener handle. A transport, authority, or validation error permanently
   // closes this connection. The protected broker must exit on such an error.
   DWORD TakeListener(HANDLE* listener);
+  static DWORD ConnectDesktopMedia(std::wstring_view locator, std::unique_ptr<ProtectedBootstrap>* result);
+  DWORD StartDesktopMedia(const desktop_media_wire::Request& request, HANDLE* process);
+  DWORD PublishNetworkEndpoint(const desktop_media_wire::Request& request);
 
   // Consume registration frames on the same connection, once. On any fatal
   // error or EOF, revoke every registration made over this connection before

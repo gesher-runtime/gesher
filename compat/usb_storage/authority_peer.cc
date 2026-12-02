@@ -21,25 +21,25 @@ DWORD QueryToken(HANDLE token, TOKEN_INFORMATION_CLASS kind, T* value,
 struct TokenIdentity {
   TOKEN_STATISTICS statistics{};
   DWORD session = 0;
-  alignas(TOKEN_USER) std::byte user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-  alignas(TOKEN_APPCONTAINER_INFORMATION)
-      std::byte container[sizeof(TOKEN_APPCONTAINER_INFORMATION) + SECURITY_MAX_SID_SIZE];
+  struct UserStorage { TOKEN_USER value; BYTE sid[SECURITY_MAX_SID_SIZE]; } user{};
+  struct ContainerStorage { TOKEN_APPCONTAINER_INFORMATION value; BYTE sid[SECURITY_MAX_SID_SIZE]; } container{};
 
-  PSID UserSid() const { return reinterpret_cast<const TOKEN_USER*>(user)->User.Sid; }
+  PSID UserSid() const { return user.value.User.Sid; }
   PSID ContainerSid() const {
-    return reinterpret_cast<const TOKEN_APPCONTAINER_INFORMATION*>(container)->TokenAppContainer;
+    return container.value.TokenAppContainer;
   }
 
   DWORD Read(HANDLE token) {
     DWORD contained = 0;
     DWORD status = QueryToken(token, TokenIsAppContainer, &contained);
     if (status != ERROR_SUCCESS) return status;
-    if (contained != TRUE) return ERROR_ACCESS_DENIED;
-    status = QueryToken(token, TokenUser, user, sizeof(user));
+    if (contained > TRUE) return ERROR_ACCESS_DENIED;
+    status = QueryToken(token, TokenUser, &user, sizeof(user));
     if (status != ERROR_SUCCESS) return status;
-    status = QueryToken(token, TokenAppContainerSid, container, sizeof(container));
+    status = QueryToken(token, TokenAppContainerSid, &container, sizeof(container));
     if (status != ERROR_SUCCESS) return status;
-    if (!IsValidSid(UserSid()) || !IsValidSid(ContainerSid())) return ERROR_INVALID_SID;
+    if (!IsValidSid(UserSid()) || (contained && !IsValidSid(ContainerSid())) ||
+        (!contained && ContainerSid())) return ERROR_INVALID_SID;
     status = QueryToken(token, TokenSessionId, &session);
     if (status != ERROR_SUCCESS) return status;
     return QueryToken(token, TokenStatistics, &statistics);
@@ -161,7 +161,8 @@ DWORD AuthorityPeer::Authenticate() const {
       expected.session != session_ || actual.session != expected.session ||
       actual_auth.LowPart != expected_auth.LowPart || actual_auth.HighPart != expected_auth.HighPart ||
       !EqualSid(actual.UserSid(), expected.UserSid()) ||
-      !EqualSid(actual.ContainerSid(), expected.ContainerSid())) {
+      bool(actual.ContainerSid()) != bool(expected.ContainerSid()) ||
+      (actual.ContainerSid() && !EqualSid(actual.ContainerSid(), expected.ContainerSid()))) {
     return ERROR_ACCESS_DENIED;
   }
   return CheckPipeIdentity();

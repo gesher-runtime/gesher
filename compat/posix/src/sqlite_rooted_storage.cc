@@ -54,7 +54,7 @@ extern "C" int gesher_sqlite_rooted_access_w(LPCWSTR name, int access) {
   if (access != SQLITE_ACCESS_READWRITE) return 1;
   const auto path = storage::Lookup(name);
   if (path.error != 0) return 0;
-  if (!path.IsInstalledMedia()) return 1;
+  if (!path.IsBrokeredShared()) return 1;
   // xAccess reads filesystem attributes through the broker afterward. Those
   // attributes cannot express an app's current read-only Android grant.
   // Match POSIX access(W_OK): its metadata-only request works for directories

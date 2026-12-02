@@ -1,15 +1,17 @@
-# Optional Windows raw USB authority
+# Protected Windows runtime and raw USB authority
 
-The separate Gesher Raw USB Broker installer requires a Windows administrator.
-Ordinary Gesher installation and updates continue to run per user.
+The desktop launcher is installed per user. Ordinary installed device commands
+require the machine protected runtime, installed by Gesher Setup through Windows
+elevation. The same service also supports the optional raw USB flow below.
+The standalone protected-runtime installer requires a Windows administrator.
 The protected account also requires Microsoft's WebView2 Runtime installed for
 all users. If it is missing, Setup reports that prerequisite before installing
 files. Run Microsoft's Evergreen WebView2 installer as administrator to supply
 it; a runtime registered only for the desktop user does not satisfy this check.
 
-The optional companion supplies a protected Android runtime, an explicit media
-selection and consent flow, and a process-bound USB block broker. It is independent
-of the ordinary per-user installation. The original application APK is installed
+The machine component supplies the protected Android runtime for ordinary
+installed applications, plus an optional explicit USB media selection and consent
+flow and a process-bound USB block broker. The original application APK is installed
 and run; the companion does not replace the application or its Android APIs.
 
 Install the companion from the corresponding verified Gesher build. Compare the

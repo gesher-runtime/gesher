@@ -33,11 +33,15 @@ public final class Zygote {
     static native int nativeSpawn(String commandLine, String[] setEnv, String[] unsetEnv,
             String logPath, boolean breakaway);
     static native boolean nativeProtectedRuntimeEnabled();
+    public static native boolean nativeProtectedSystemServer();
     static native int nativeStartProtectedRuntime(String apkPath);
+    static native boolean nativeOpenControlPanel();
+    static native int nativeRefreshDesktopResources();
+    private static native boolean nativeDesktopProcessAlive(int pid, long birth);
     /** The host pins the data directory and archive ACL. No key bytes cross JNI. */
     static native int nativeArchiveLegacyKeys(String dataDirectory, String archiveRoot, String binding);
     static native int nativeSpawnProtected(String packageName, String processName, String apkPath,
-            String apkSha256, String signerSetSha256, String installationOwner, int uid, int targetSdk, long startSeq,
+            String apkSha256, String signerSetSha256, String installationOwner, String[] archives, int uid, int targetSdk, long startSeq,
             String[] environment);
     static native int nativeSpawnInAppContainer(String commandLine, String[] setEnv,
             String[] unsetEnv, String logPath, String container, String displayName,
@@ -63,9 +67,12 @@ public final class Zygote {
             String[] unsetEnv, String logPath, String container, String displayName,
             String[] capabilities, int uid, long installHigh, long installLow, long startSeq,
             long codePin, boolean unisolatedApproved);
-    private static native boolean nativeChangeProtectedInstallation(long installHigh,
+    private static native int nativePrepareProtectedIsolation(String packageName, long high, long low, boolean desktop);
+    private static native int nativeCommitProtectedIsolation(String packageName, long high, long low, boolean desktop);
+    private static native boolean nativeRetireProtectedInstallation(String packageName, long high, long low);
+    private static native boolean nativeChangeProtectedInstallation(String packageName, long installHigh,
             long installLow, boolean revoke);
-    private static native boolean nativeStopProtectedInstallation(long installHigh,
+    private static native boolean nativeStopProtectedInstallation(String packageName, long installHigh,
             long installLow, long stopThrough);
     static native int nativeEnsureAppContainer(String container, String displayName);
     static native int nativeGrantToAppContainer(String path, String container, int access,
@@ -81,6 +88,9 @@ public final class Zygote {
     static native int nativeDeleteAppContainer(String container);
     static native int nativeSpawnCompiler(String commandLine, String[] setEnv, String[] unsetEnv,
             String logPath, int memoryMiB, int cpuRate);
+    static native int nativeSpawnPrivateCompiler(String packageName, String apkPath, String apkSha256,
+            String signerSha256, String scopeOwner, String[] archives, String tool, String[] arguments,
+            int memoryMiB, int cpuRate);
     static native int nativeWaitChild(int pid, long identity, int timeoutMs, long cancel,
             boolean stopOnLowMemory);
     static native long nativeAvailableMemory();
@@ -269,15 +279,29 @@ public final class Zygote {
         return pid;
     }
 
+    static int prepareProtectedIsolation(ApkPackage pkg, boolean desktop) {
+        UUID owner = UUID.fromString(pkg.enabledStateOwner());
+        return nativePrepareProtectedIsolation(pkg.packageName, owner.getMostSignificantBits(), owner.getLeastSignificantBits(), desktop);
+    }
+    static int commitProtectedIsolation(ApkPackage pkg, boolean desktop) {
+        UUID owner = UUID.fromString(pkg.enabledStateOwner());
+        return nativeCommitProtectedIsolation(pkg.packageName, owner.getMostSignificantBits(), owner.getLeastSignificantBits(), desktop);
+    }
+
+    static boolean retireProtectedInstallation(ApkPackage pkg) {
+        UUID owner = UUID.fromString(pkg.enabledStateOwner());
+        return nativeRetireProtectedInstallation(pkg.packageName, owner.getMostSignificantBits(), owner.getLeastSignificantBits());
+    }
+
     static boolean changeProtectedInstallation(ApkPackage pkg, boolean revoke) {
         UUID owner = UUID.fromString(pkg.enabledStateOwner());
-        return nativeChangeProtectedInstallation(owner.getMostSignificantBits(),
+        return nativeChangeProtectedInstallation(pkg.packageName, owner.getMostSignificantBits(),
                 owner.getLeastSignificantBits(), revoke);
     }
 
     static void stopProtectedInstallation(ApkPackage pkg, long stopThrough) {
         UUID owner = UUID.fromString(pkg.enabledStateOwner());
-        if (!nativeStopProtectedInstallation(owner.getMostSignificantBits(),
+        if (!nativeStopProtectedInstallation(pkg.packageName, owner.getMostSignificantBits(),
                 owner.getLeastSignificantBits(), stopThrough)) {
             throw new IllegalStateException("Could not stop contained processes for "
                     + pkg.packageName);
@@ -292,7 +316,9 @@ public final class Zygote {
     /** Whether {@code pid} runs and is the process created at {@code startTime}. */
     public static boolean alive(int pid, long startTime) {
         long t = startTime(pid);
-        return t != 0 && (startTime == 0 || t == startTime);
+        return t != 0 && (startTime == 0 || t == startTime)
+                || t == 0 && startTime != 0 && nativeProtectedSystemServer()
+                && nativeDesktopProcessAlive(pid, startTime);
     }
 
     /** The exit code of a process this one started: STILL_ACTIVE, or -1 if unknown. */

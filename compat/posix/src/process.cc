@@ -234,6 +234,10 @@ __declspec(dllexport) DWORD gesher_install_protected_signal_resources(HANDLE sec
   g_mailbox_section = owned_section;
   g_mailbox_event = owned_event;
   g_protected_mailbox = true;
+  if (gesher::InForkedChild()) {
+    return gesher::StartHelperThread(MailboxThread, g_mailbox_event, 64 * 1024)
+        ? ERROR_SUCCESS : GetLastError();
+  }
   return RegisterWaitForSingleObject(&g_mailbox_wait, g_mailbox_event, OnSignal, nullptr,
       INFINITE, WT_EXECUTEDEFAULT) ? ERROR_SUCCESS : GetLastError();
 }
@@ -1407,6 +1411,7 @@ void PrepareChildMailbox(DWORD pid, HANDLE process) {
 }  // namespace
 
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, g_child_mailboxes_mutex);
+GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, g_mailbox_mutex);
 
 namespace gesher {
 
@@ -1521,8 +1526,30 @@ bool ReinitializeAfterFork() {
   if (HMODULE imm = GetModuleHandleW(L"imm32.dll")) DisableThreadLibraryCalls(imm);
   // The parent's mailbox view is shared memory: the child must not take the
   // parent's signals. Its own mailbox is named by its own pid.
-  g_mailbox = nullptr;
-  if (!OpenMailbox(false)) return false;
+  if (g_mailbox) UnmapViewOfFile(g_mailbox);
+  if (g_mailbox_section) CloseHandle(g_mailbox_section);
+  if (g_mailbox_event) CloseHandle(g_mailbox_event);
+  g_mailbox = nullptr; g_mailbox_section = g_mailbox_event = nullptr;
+  g_mailbox_wait = nullptr; g_protected_mailbox = false;
+  if (usb_storage::ProtectedRuntimeEnabled()) {
+    usb_storage::ProtectedStartupResources resources;
+    if (usb_storage::ProtectedRuntimeAfterFork(&resources) != ERROR_SUCCESS) return false;
+    struct CloseResource {
+      usb_storage::ProtectedStartupResources& value;
+      ~CloseResource() {
+        for (const uint64_t handle : {value.signal_section, value.signal_event, value.standard_handles[0],
+            value.standard_handles[1], value.standard_handles[2], value.block_pipe, value.block_gate, value.block_revoked})
+          if (handle) CloseHandle(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)));
+      }
+    } owned{resources};
+    // A clone retains its actual file/USB open descriptions. Initialization
+    // supplies only this child's new authenticated signal and logging route.
+    if (resources.standard_handles[0] || resources.standard_handles[1] || resources.standard_handles[2] ||
+        resources.block_pipe || resources.block_gate || resources.block_revoked ||
+        gesher_install_protected_signal_resources(reinterpret_cast<HANDLE>(resources.signal_section),
+            reinterpret_cast<HANDLE>(resources.signal_event)) != ERROR_SUCCESS) return false;
+    InterlockedExchange(&g_mailbox->forked, 1);
+  } else if (!OpenMailbox(false)) return false;
   // Its limits, inherited with the clone's memory, in force again; its own
   // children's usage starts at zero (Linux's fork).
   RearmResourceLimitsAfterFork();

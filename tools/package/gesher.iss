@@ -65,7 +65,13 @@ Name: "he"; MessagesFile: "compiler:Languages\Hebrew.isl"; InfoBeforeFile: "secu
 #include "ui-messages.iss"
 
 [Files]
+; Every installed app uses the protected machine runtime. The separate signed
+; elevation boundary retains its Program Files ACL and stable service profile.
+Source: "{#BuildDir}\protected-runtime-setup.exe"; Flags: dontcopy
+Source: "{#BuildDir}\protected-runtime-setup.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\dalvikvm.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-media-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-filesystem-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_account_crypto.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_install_pipe.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\libgesher_webview_bridge.so"; DestDir: "{app}"; Flags: ignoreversion
@@ -658,6 +664,18 @@ begin
     Exec(ExpandConstant('{cmd}'), '/d /c ""' + Launcher + '" shutdown"', '', SW_HIDE,
       ewWaitUntilTerminated, Code);
   MoveShellExtAside();
+  if not IsPortableInstall() then
+  begin
+    ExtractTemporaryFile('protected-runtime-setup.exe');
+    Code := -1;
+    if not ShellExec('runas', ExpandConstant('{tmp}\protected-runtime-setup.exe'),
+        '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    begin
+      Result := 'The protected Android runtime was not installed (Windows/Setup error ' + IntToStr(Code) + '). ' +
+        'Gesher requires the machine runtime and all-users WebView2; retry after completing Windows consent.';
+      Exit;
+    end;
+  end;
   Result := '';
 end;
 

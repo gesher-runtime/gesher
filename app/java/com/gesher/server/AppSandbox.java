@@ -36,8 +36,8 @@ final class AppSandbox {
     static final String ENV = "GESHER_SANDBOX";
     static final String RUNTIME_FILES = "gesherRuntimeFiles";
     static final String BINDER_CLIENT = "gesherBinderClient";
-    static final String INTERNET_CLIENT = "internetClient";
-    static final String PRIVATE_NETWORK = "privateNetworkClientServer";
+    static final String INTERNET_CLIENT = "gesherInternet";
+    static final String PRIVATE_NETWORK = "gesherLan";
 
     // Windows file ACL masks. Modify excludes WRITE_DAC and WRITE_OWNER.
     static final int READ = 0x00120089;
@@ -92,14 +92,13 @@ final class AppSandbox {
 
     /**
      * The capabilities of the package's token. INTERNET is Android's whole network
-     * access, the Internet and the local network both; nothing else maps to a
-     * capability in this milestone (devices stay with the system server's services).
+     * access. Separate desktop grants control LAN and host services. Custom
+     * capabilities authorize the broker without opening a native Winsock bypass.
      */
     static List<String> capabilities(boolean internet) {
         List<String> caps = new ArrayList<>(List.of(RUNTIME_FILES, BINDER_CLIENT));
         if (internet) {
             caps.add(INTERNET_CLIENT);
-            caps.add(PRIVATE_NETWORK);
         }
         return caps;
     }
@@ -185,6 +184,8 @@ final class AppSandbox {
         // storage grants through the same path as permission/AppOp changes.
         ExternalStorageAccess.syncPackage(pm, pkg);
         List<String> caps = capabilities(internet);
+        if (internet && NetworkAccess.localNetwork(pkg)) caps.add(PRIVATE_NETWORK);
+        if (internet && NetworkAccess.hostLoopback(pkg)) caps.add(NetworkAccess.HOST_CAPABILITY);
         SystemServer.log("sandbox: " + packageName + " in AppContainer " + container
                 + " with " + caps);
         if (SystemServer.isProtectedDevice()) {
@@ -201,6 +202,17 @@ final class AppSandbox {
      */
     static void prepareStoragePolicyFile(ApkPackage pkg, File stagedFile) throws IOException {
         if (!enabled()) return;
+        if (Zygote.nativeProtectedSystemServer()) {
+            File root = new File(Device.dataDir(), "system/storage-policy/" + pkg.packageName).getCanonicalFile();
+            File staged = stagedFile.getCanonicalFile();
+            if (!root.equals(staged.getParentFile()) || !staged.isFile()) {
+                throw new IOException("Private storage policy outside its package directory");
+            }
+            // The authority grants only this package SID on this exact directory.
+            // Atomic replacements inherit that read ACL; the lowbox server must
+            // not create the unrelated same-user AppContainer profile here.
+            return;
+        }
         File policyRoot = new File(Device.dataDir(), "system/storage-policy").getCanonicalFile();
         File staged = stagedFile.getCanonicalFile();
         if (!policyRoot.equals(staged.getParentFile()) || !staged.isFile()) {

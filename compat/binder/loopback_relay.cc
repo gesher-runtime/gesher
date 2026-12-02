@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
+#include <mstcpip.h>
 #include "loopback_relay.h"
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <new>
 
@@ -26,6 +29,11 @@ constexpr DWORD kPollMs = 10;
 constexpr unsigned kMaxSessions = 96;
 constexpr uint32_t kVersion = 1;
 std::atomic<unsigned> worker_count{0}, client_count{0};
+std::atomic<unsigned> datagram_worker_count{0}, datagram_client_count{0};
+bool TryLockDatagramsForFork();
+void UnlockDatagramsForFork();
+void ResetDatagramsAfterFork();
+std::atomic<unsigned> server_sessions{0};
 std::mutex fork_creation_gate;
 
 enum ReplyPhase : uint32_t { kSourceReady = 1, kCompleted };
@@ -48,11 +56,16 @@ struct NativeWinsock {
   decltype(&::getsockname) getsockname = nullptr;
   decltype(&::connect) connect = nullptr;
   decltype(&::bind) bind = nullptr;
+  decltype(&::listen) listen = nullptr;
+  decltype(&::accept) accept = nullptr;
   decltype(&::select) select = nullptr;
   decltype(&::getsockopt) getsockopt = nullptr;
   decltype(&::send) send = nullptr;
   decltype(&::shutdown) shutdown = nullptr;
   decltype(&::recv) recv = nullptr;
+  decltype(&::sendto) sendto = nullptr;
+  decltype(&::recvfrom) recvfrom = nullptr;
+  decltype(&::WSAIoctl) ioctl = nullptr;
   decltype(&::ioctlsocket) ioctlsocket = nullptr;
   decltype(&::setsockopt) setsockopt = nullptr;
   NativeWinsock() {
@@ -67,17 +80,22 @@ struct NativeWinsock {
     LOAD(getsockname);
     LOAD(connect);
     LOAD(bind);
+    LOAD(listen);
+    LOAD(accept);
     LOAD(select);
     LOAD(getsockopt);
     LOAD(send);
     LOAD(shutdown);
     LOAD(recv);
+    LOAD(sendto);
+    LOAD(recvfrom);
+    ioctl = reinterpret_cast<decltype(ioctl)>(reinterpret_cast<void*>(GetProcAddress(module, "WSAIoctl")));
     LOAD(ioctlsocket);
     LOAD(setsockopt);
 #undef LOAD
     ready = closesocket && htons && htonl && ntohs && getpeername && getsockname &&
-        connect && bind && select && getsockopt && send && shutdown &&
-        recv && ioctlsocket && setsockopt;
+        connect && bind && listen && accept && select && getsockopt && send && shutdown &&
+        recv && sendto && recvfrom && ioctl && ioctlsocket && setsockopt;
   }
 };
 
@@ -492,12 +510,14 @@ bool HasProcessLocalState() {
 }
 bool TryLockForkGate() {
   if (!fork_creation_gate.try_lock()) return false;
-  if (!HasProcessLocalState()) return true;
+  if (client_count.load(std::memory_order_acquire) == datagram_client_count.load(std::memory_order_acquire) &&
+      worker_count.load(std::memory_order_acquire) == datagram_worker_count.load(std::memory_order_acquire) &&
+      TryLockDatagramsForFork()) return true;
   fork_creation_gate.unlock();
   return false;
 }
-void UnlockForkGate() { fork_creation_gate.unlock(); }
-void ResetForkGateAfterChild() { new (&fork_creation_gate) std::mutex; }
+void UnlockForkGate() { UnlockDatagramsForFork(); fork_creation_gate.unlock(); }
+void ResetForkGateAfterChild() { ResetDatagramsAfterFork(); new (&fork_creation_gate) std::mutex; }
 
 bool IsLoopback(const Endpoint& endpoint) {
   if (!endpoint.port || endpoint.reserved || endpoint.scope) return false;
@@ -925,9 +945,8 @@ void Serve(HANDLE pipe, const Request& request, const std::function<bool()>& liv
   if (!Prepare(pipe)) return;
   const auto deadline = GetTickCount64() + kConnectMs;
   Reply reply;
-  static std::atomic<unsigned> sessions{0};
-  if (sessions.fetch_add(1) >= kMaxSessions) { sessions.fetch_sub(1); return; }
-  struct Slot { std::atomic<unsigned>& count; ~Slot() { count.fetch_sub(1); } } slot{sessions};
+  if (server_sessions.fetch_add(1) >= kMaxSessions) { server_sessions.fetch_sub(1); return; }
+  struct Slot { std::atomic<unsigned>& count; ~Slot() { count.fetch_sub(1); } } slot{server_sessions};
   auto send_reply = [&] {
     const auto response_deadline = GetTickCount64() + 250;
     return Exchange(pipe, reply, true, response_deadline) && ReplyAck(pipe, false, response_deadline);
@@ -991,5 +1010,7 @@ void Serve(HANDLE pipe, const Request& request, const std::function<bool()>& liv
   if (!send_reply() || reply.error || !live()) return;
   RelayHost(pipe, socket.value, live);
 }
+
+#include "loopback_datagram.inc"
 
 }  // namespace gesher::loopback_relay

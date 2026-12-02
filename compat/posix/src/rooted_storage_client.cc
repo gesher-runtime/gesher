@@ -54,8 +54,8 @@ int Call(wire::Op operation, const Selection& path, const Selection& target, uin
   if (path.error != 0) return path.error;
   if (target.error != 0) return target.error;
   if (!path.matched || (operation == wire::Op::kRename && !target.matched)) return EXDEV;
-  if (path.IsInstalledMedia() || target.IsInstalledMedia()) {
-    if (!path.IsInstalledMedia() || (operation == wire::Op::kRename && !target.IsInstalledMedia())) return EXDEV;
+  if (path.IsBrokeredShared() || target.IsBrokeredShared()) {
+    if (!path.IsBrokeredShared() || (operation == wire::Op::kRename && (!target.IsBrokeredShared() || target.area != path.area))) return EXDEV;
     wire::Request request;
     request.operation = operation;
     request.source_area = path.area;
@@ -154,12 +154,13 @@ Selection Lookup(const std::wstring& mapped) {
   const auto& state = cohost_bootstrap::Current();
   if (!state || state.storage_pipe.empty()) {
     const auto& binding = binder_endpoint::Current();
-    if (!binding.IsGuest() || binding.IsStandalone() || usb_storage::ProtectedRuntimeEnabled()) return {};
+    if (!binding.IsGuest() || binding.IsStandalone()) return {};
     static const bool isolated = [] {
       process_identity::Process self;
       return process_identity::ReadLiveProcess(GetCurrentProcess(), &self) && self.principal.container.size != 0;
     }();
     if (!isolated) return {};
+    if (HasPcStorageMapping(mapped)) return {true,0,wire::kInstalledPc,AbsoluteDosPath(mapped)};
     static const std::wstring media = [] {
       const auto data = ExternalStorageDataRoot();
       return data.empty() ? std::wstring{} : AbsoluteDosPath(data + L"\\media\\0");

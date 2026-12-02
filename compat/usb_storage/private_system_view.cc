@@ -1,0 +1,109 @@
+﻿// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+#include "private_system_view.h"
+#include "private_assets_internal.h"
+#include "../framework/app_container.h"
+#include <aclapi.h>
+#include <sddl.h>
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <string_view>
+namespace gesher::usb_storage {
+namespace {
+struct Failure { DWORD code; };
+void Need(bool ok, DWORD code = ERROR_INVALID_DATA) { if (!ok) throw Failure{code ? code : ERROR_GEN_FAILURE}; }
+void Win(bool ok) { if (!ok) { const DWORD code = GetLastError(); throw Failure{code ? code : ERROR_GEN_FAILURE}; } }
+void Check(DWORD status) { Need(status == ERROR_SUCCESS, status); }
+struct Owned { HANDLE file = INVALID_HANDLE_VALUE; ~Owned() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); } };
+struct Local { void* data = nullptr; ~Local() { if (data) LocalFree(data); } };
+std::wstring Sid(PSID sid) { Local text; Win(ConvertSidToStringSidW(sid, reinterpret_cast<wchar_t**>(&text.data))); return static_cast<wchar_t*>(text.data); }
+constexpr DWORD read_only = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+constexpr DWORD write_rights = GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD;
+bool Omit(std::wstring_view path) {
+  constexpr std::wstring_view ca = L"etc\\security\\cacerts";
+  return path == ca || (path.starts_with(ca) && path.size() > ca.size() && path[ca.size()] == L'\\') || path.starts_with(L"etc\\security\\.gesher-cacerts") || path == L"etc\\security\\.gesher-trust-state" || path.starts_with(L"etc\\security\\.gesher-trust-state\\");
+}
+void Verify(HANDLE file, PSID private_sid, PSID server_sid, bool source, bool ca = false) {
+  PSID owner = nullptr; PACL dacl = nullptr; Local descriptor;
+  Check(GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+      &owner, nullptr, &dacl, nullptr, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.data)));
+  Need(owner && (IsWellKnownSid(owner, WinLocalSystemSid) || (source && IsWellKnownSid(owner, WinBuiltinAdministratorsSid))) && dacl && IsValidAcl(dacl), ERROR_ACCESS_DENIED);
+  for (DWORD i = 0; i < dacl->AceCount; ++i) {
+    void* pointer = nullptr; Win(GetAce(dacl, i, &pointer)); const auto* header = static_cast<ACE_HEADER*>(pointer);
+    if (header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+    Need(header->AceType == ACCESS_ALLOWED_ACE_TYPE, ERROR_ACCESS_DENIED);
+    const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(pointer); const PSID trustee = const_cast<DWORD*>(&ace->SidStart);
+    Need(IsValidSid(trustee), ERROR_INVALID_SID);
+    if (!(ace->Mask & write_rights)) continue;
+    Need(IsWellKnownSid(trustee, WinLocalSystemSid) || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) ||
+        EqualSid(trustee, private_sid) || (ca && EqualSid(trustee, server_sid)), ERROR_ACCESS_DENIED);
+  }
+}
+std::wstring Hex(const std::array<BYTE,32>& bytes) { constexpr wchar_t digits[]=L"0123456789abcdef"; std::wstring result; for (BYTE b:bytes) { result+=digits[b>>4]; result+=digits[b&15]; } return result; }
+struct Pins {
+  private_assets::Snapshot source, assets;
+  std::shared_ptr<void> parent;
+  std::shared_ptr<Owned> ca, trust_state;
+};
+void CaDirectory(const std::wstring& path, PSID private_sid, PSID server_sid, PSID runtime_capability, std::shared_ptr<Owned>* result) {
+  const auto sddl = L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+Sid(private_sid)+L")(A;OICI;FA;;;"+Sid(server_sid)+L")(A;OICI;RC;;;OW)S:(ML;OICI;NW;;;LW)";
+  Local descriptor; Win(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.data), nullptr));
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor.data, FALSE};
+  if (!CreateDirectoryW(path.c_str(), &attributes)) Need(GetLastError() == ERROR_ALREADY_EXISTS, GetLastError());
+  auto pin=std::make_shared<Owned>(); pin->file=CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES|READ_CONTROL|WRITE_DAC|WRITE_OWNER,
+      FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+  Need(pin->file != INVALID_HANDLE_VALUE, GetLastError()); BY_HANDLE_FILE_INFORMATION info{}; Win(GetFileInformationByHandle(pin->file,&info));
+  Need((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&!(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT),ERROR_CANT_ACCESS_FILE);
+  Verify(pin->file,private_sid,server_sid,false,true);
+  Check(appcontainer::Grant(path, server_sid, FILE_ALL_ACCESS, true));
+  Check(appcontainer::Grant(path, runtime_capability, read_only, true));
+  *result=std::move(pin);
+}
+void BoundGenerations(const std::wstring& path) {
+  Owned directory; directory.file=CreateFileW(path.c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+  Need(directory.file!=INVALID_HANDLE_VALUE,GetLastError()); std::array<BYTE,4096> buffer{}; bool restart=true; unsigned count=0;
+  for (;;) {
+    if (!GetFileInformationByHandleEx(directory.file,restart?FileIdBothDirectoryRestartInfo:FileIdBothDirectoryInfo,buffer.data(),static_cast<DWORD>(buffer.size()))) { Need(GetLastError()==ERROR_NO_MORE_FILES,GetLastError()); break; }
+    restart=false; size_t at=0;
+    for (;;) { Need(at<=buffer.size()-offsetof(FILE_ID_BOTH_DIR_INFO,FileName)); const auto* item=reinterpret_cast<FILE_ID_BOTH_DIR_INFO*>(buffer.data()+at);
+      Need(item->FileNameLength%2==0&&item->FileNameLength<=buffer.size()-at-offsetof(FILE_ID_BOTH_DIR_INFO,FileName));
+      std::wstring_view name(item->FileName,item->FileNameLength/2); if(name!=L"."&&name!=L"..")Need(++count<=32,ERROR_NOT_ENOUGH_QUOTA);
+      if(!item->NextEntryOffset)break;Need(item->NextEntryOffset>=offsetof(FILE_ID_BOTH_DIR_INFO,FileName)&&item->NextEntryOffset<=buffer.size()-at);at+=item->NextEntryOffset;
+    }
+  }
+}
+}
+DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& realm,
+    PSID private_sid, PSID server_sid, PSID runtime_capability,
+    std::wstring* view, std::shared_ptr<void>* lifetime) try {
+  Need(view && view->empty() && lifetime && !*lifetime && private_sid && server_sid && runtime_capability &&
+      IsValidSid(private_sid)&&IsValidSid(server_sid)&&IsValidSid(runtime_capability),ERROR_INVALID_PARAMETER);
+  auto pins=std::make_shared<Pins>(); Check(private_assets::Pin(runtime+L"\\system",Omit,&pins->source));
+  for(const auto& entry:pins->source.entries) Verify(entry.file,private_sid,server_sid,true);
+  Need(std::any_of(pins->source.entries.begin(),pins->source.entries.end(),[](const auto& entry){return entry.directory&&entry.relative==L"etc\\security";}),ERROR_PATH_NOT_FOUND);
+  std::array<BYTE,32> identity{},content{};Check(private_assets::Hash(pins->source,true,&identity));Check(private_assets::Hash(pins->source,false,&content));
+  const auto parent=realm+L"\\system-views";Check(private_assets::Directory(parent,private_sid,server_sid,&pins->parent));
+  const auto name=Hex(identity),target=parent+L"\\system-"+name,stage=parent+L"\\building-"+name;
+  const DWORD existing=GetFileAttributesW(target.c_str());
+  if(existing==INVALID_FILE_ATTRIBUTES) {
+    Need(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND,GetLastError());BoundGenerations(parent);
+    Check(private_assets::Copy(pins->source,stage,private_sid,Omit));
+    private_assets::Snapshot copied;Check(private_assets::Pin(stage,Omit,&copied));std::array<BYTE,32> actual{},after{};
+    Check(private_assets::Hash(copied,false,&actual));Check(private_assets::Hash(pins->source,true,&after));Need(actual==content&&after==identity,ERROR_CRC);
+    copied={};
+    Win(MoveFileExW(stage.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH));
+  }
+  Check(private_assets::Pin(target,Omit,&pins->assets));std::array<BYTE,32> actual{};Check(private_assets::Hash(pins->assets,false,&actual));Need(actual==content,ERROR_CRC);
+  // Final name is published before exposing any read capability. A crash can
+  // finish these idempotent ACL grants without rewriting published asset data.
+  for(const auto& entry:pins->assets.entries) {
+    Verify(entry.file,private_sid,server_sid,false);
+    const auto path=entry.relative.empty()?target:target+L"\\"+entry.relative;
+    Check(appcontainer::Grant(path,runtime_capability,read_only,entry.directory));
+    Check(appcontainer::Grant(path,server_sid,read_only,entry.directory));
+  }
+  CaDirectory(target+L"\\etc\\security\\cacerts",private_sid,server_sid,runtime_capability,&pins->ca);
+  CaDirectory(target+L"\\etc\\security\\.gesher-trust-state",private_sid,server_sid,runtime_capability,&pins->trust_state);
+  *view=target;*lifetime=std::move(pins);return ERROR_SUCCESS;
+} catch(const Failure& failure){return failure.code;}catch(...){return ERROR_NOT_ENOUGH_MEMORY;}
+}

@@ -25,7 +25,7 @@ bool Decode(const std::vector<std::byte>& bytes) {
   return wire::ReadSpawnIdentity(reader, &identity);
 }
 int main() {
-  Check(wire::kVersion == 4, "new owner shape has explicit wire version");
+  Check(wire::kVersion == 6, "complete archive set and protected fork have explicit wire version");
   auto absent = Prefix();
   Check(!Decode(absent), "old five-field spawn cannot omit owner");
   for (const auto owner :
@@ -39,7 +39,11 @@ int main() {
   auto valid = Prefix();
   Check(wire::Append(&valid, u"11111111-2222-3333-4444-555555555555"),
         "encode canonical owner");
-  Check(Decode(valid), "canonical installed owner decodes");
+  Check(!Decode(valid), "old owner-only shape cannot omit archive set");
+  const std::vector<wire::CodeArchive> archives{{u"base.apk", std::u16string(64, u'a')},
+      {u"split_feature.apk", std::u16string(64, u'b')}};
+  Check(wire::AppendArchiveSet(&valid, archives), "encode complete base and split generation");
+  Check(Decode(valid), "canonical installed owner and full archive set decode");
   valid.pop_back();
   Check(!Decode(valid), "truncated owner payload fails before admission");
   auto embedded = Prefix();
@@ -48,7 +52,7 @@ int main() {
   Check(!wire::Append(&embedded, owner),
         "embedded owner NUL cannot enter wire");
   std::puts(
-      "PASS actual production v4 owner decoder: "
+      "PASS actual production v5 owner and complete archive decoder: "
       "old/missing/zero/noncanonical/truncated/env-spoof controls and "
       "canonical identity");
   return 0;

@@ -30,6 +30,13 @@ class ProtectedSharedMemory final {
                   const ProtectedPeers::Peer& consumer, uint64_t source_handle,
                   uint64_t* remote_handle);
 
+  // Check the actual kernel object before considering any claimed FD kind.
+  // Forwarded handles remain read-only even when relabeled as a regular file.
+  DWORD ReduceOwned(const ProtectedPeers::Peer& sender, HANDLE pinned,
+                    HANDLE* read_only, bool* matched);
+  DWORD TryReducePinned(const ProtectedPeers::Peer& sender, const ProtectedPeers::Peer& consumer,
+                        HANDLE pinned, uint64_t* remote_handle, bool* matched);
+
  private:
   std::mutex mutex_;
   ProtectedPeers::Peer producer_;

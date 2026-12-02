@@ -94,7 +94,7 @@ DWORD CheckPipeSecurity(HANDLE pipe) {
   SECURITY_DESCRIPTOR_CONTROL control = 0;
   DWORD revision = 0;
   if (!owner || !IsWellKnownSid(owner, WinLocalSystemSid) || !dacl ||
-      !IsValidAcl(dacl) || dacl->AceCount != 3 || !label || !IsValidAcl(label) ||
+      !IsValidAcl(dacl) || (dacl->AceCount != 2 && dacl->AceCount != 3) || !label || !IsValidAcl(label) ||
       label->AceCount != 1 || !GetSecurityDescriptorControl(descriptor, &control, &revision) ||
       !(control & SE_DACL_PROTECTED)) return ERROR_ACCESS_DENIED;
 
@@ -112,10 +112,15 @@ DWORD CheckPipeSecurity(HANDLE pipe) {
   PSID user_sid = reinterpret_cast<const TOKEN_USER*>(user)->User.Sid;
   PSID container_sid =
       reinterpret_cast<const TOKEN_APPCONTAINER_INFORMATION*>(container)->TokenAppContainer;
-  if (!user_sid || !container_sid || !IsValidSid(user_sid) || !IsValidSid(container_sid) ||
-      EqualSid(owner, user_sid) || EqualSid(owner, container_sid) || EqualSid(user_sid, container_sid)) {
+  if (!user_sid || !IsValidSid(user_sid) || EqualSid(owner, user_sid) ||
+      (container_sid && (!IsValidSid(container_sid) || EqualSid(owner, container_sid) ||
+                        EqualSid(user_sid, container_sid)))) {
     return ERROR_ACCESS_DENIED;
   }
+  // Native private brokers have no package. Admit precisely the two expected
+  // principals; lowbox brokers continue to require all three.
+  const size_t count = container_sid ? 3 : 2;
+  if (dacl->AceCount != count) return ERROR_ACCESS_DENIED;
   PSID expected[] = {owner, user_sid, container_sid};
   const DWORD expected_access[] = {FILE_ALL_ACCESS, wire::kPipeClientAccess, wire::kPipeClientAccess};
   bool seen[3]{};
@@ -131,8 +136,8 @@ DWORD CheckPipeSecurity(HANDLE pipe) {
       return ERROR_ACCESS_DENIED;
     }
     size_t match = 0;
-    while (match < 3 && !EqualSid(sid, expected[match])) ++match;
-    if (match == 3 || seen[match] || ace->Mask != expected_access[match]) return ERROR_ACCESS_DENIED;
+    while (match < count && !EqualSid(sid, expected[match])) ++match;
+    if (match == count || seen[match] || ace->Mask != expected_access[match]) return ERROR_ACCESS_DENIED;
     seen[match] = true;
   }
   void* raw_label = nullptr;
@@ -203,10 +208,17 @@ namespace {
 
 bool ValidRegistration(const wire::Request& request) {
   if (request.magic != wire::kMagic || request.version != wire::kVersion ||
-      request.registration_id == 0 || request.reserved != 0) return false;
+      request.reserved != 0 || !wire::ValidPackage(request.package,
+          request.operation == wire::Operation::kRegister && request.uid >= 10000)) return false;
+  if (request.operation != wire::Operation::kRegister && request.package[0]) return false;
+  if (request.operation == wire::Operation::kRevokeInstallation ||
+      request.operation == wire::Operation::kRestoreInstallation)
+    return !request.registration_id && !request.uid && !request.process_handle &&
+        request.peer_role == PeerRole::kClient && wire::HasInstallation(request.installation);
+  if (!request.registration_id) return false;
   if (request.operation == wire::Operation::kRevoke) {
     return request.uid == 0 && request.process_handle == 0 &&
-        request.peer_role == PeerRole::kClient;
+        request.peer_role == PeerRole::kClient && !wire::HasInstallation(request.installation);
   }
   return request.operation == wire::Operation::kRegister &&
          request.uid <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) &&
@@ -216,9 +228,18 @@ bool ValidRegistration(const wire::Request& request) {
 struct Registrations {
   ProtectedPeers& peers;
   std::map<uint64_t, ProtectedPeers::Peer> entries;
-  ~Registrations() { for (const auto& [id, peer] : entries) peers.Revoke(peer); }
+  ~Registrations() {
+    for (const auto& [id, peer] : entries) peers.Revoke(peer);
+    peers.RevokeAllInstallations();
+  }
 
   DWORD Apply(const wire::Request& request) {
+    if (request.operation == wire::Operation::kRevokeInstallation) {
+      peers.RevokeInstallation(request.installation);
+      return ERROR_SUCCESS;
+    }
+    if (request.operation == wire::Operation::kRestoreInstallation)
+      return peers.RestoreInstallation(request.installation);
     if (request.operation == wire::Operation::kRevoke) {
       const auto it = entries.find(request.registration_id);
       if (it == entries.end()) return ERROR_NOT_FOUND;
@@ -236,7 +257,7 @@ struct Registrations {
     // Allocate bookkeeping before granting the peer admission.
     auto slot = entries.emplace(request.registration_id, ProtectedPeers::Peer{}).first;
     const DWORD status = peers.Register(transferred.get(), request.uid, request.peer_role,
-                                        &slot->second);
+                                        &slot->second, request.installation, std::string(request.package.data()));
     if (status != ERROR_SUCCESS) entries.erase(slot);
     return status;
   }
@@ -263,6 +284,48 @@ DWORD ProtectedBootstrap::Connect(std::wstring_view locator,
 DWORD ProtectedBootstrap::ConnectListeners(std::wstring_view locator, std::wstring_view data_locator,
                                            std::unique_ptr<ProtectedBootstrap>* result) {
   return ConnectRole(locator, wire::Role::kListeners, data_locator, result);
+}
+
+DWORD ProtectedBootstrap::ConnectDesktopMedia(std::wstring_view locator,
+    std::unique_ptr<ProtectedBootstrap>* result) {
+  return ConnectRole(locator, wire::Role::kDesktopMedia, {}, result);
+}
+DWORD ProtectedBootstrap::StartDesktopMedia(const desktop_media_wire::Request& request, HANDLE* process) {
+  namespace media = desktop_media_wire;
+  if (role_ != wire::Role::kDesktopMedia || !process || *process) return ERROR_INVALID_PARAMETER;
+  DWORD status = CheckLiveAuthority();
+  auto frame = request;
+  if (status == ERROR_SUCCESS) status = Transfer(&frame, sizeof(frame), true, 15000);
+  media::Reply reply{};
+  if (status == ERROR_SUCCESS) status = Transfer(&reply, sizeof(reply), false, 15000);
+  if (status == ERROR_SUCCESS) status = CheckLiveAuthority();
+  if (status != ERROR_SUCCESS) { ClosePipe(); return status; }
+  if (reply.magic != media::kMagic || reply.version != media::kVersion || reply.reserved ||
+      reply.process_handle > INTPTR_MAX || bool(reply.process_handle) != (reply.status == ERROR_SUCCESS)) {
+    ClosePipe(); return ERROR_INVALID_DATA;
+  }
+  if (reply.status != ERROR_SUCCESS) return reply.status;
+  HANDLE raw = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(reply.process_handle));
+  DWORD flags = 0;
+  const bool file_offer = request.kind == media::Kind::kRedeemFilesystemHandle;
+  if (!GetHandleInformation(raw, &flags) || flags ||
+      (file_offer ? GetFileType(raw) != FILE_TYPE_DISK : WaitForSingleObject(raw, 0) == WAIT_FAILED)) {
+    CloseHandle(raw); ClosePipe(); return ERROR_INVALID_HANDLE;
+  }
+  *process = raw; return ERROR_SUCCESS;
+}
+DWORD ProtectedBootstrap::PublishNetworkEndpoint(const desktop_media_wire::Request& request) {
+  namespace media = desktop_media_wire;
+  if (role_ != wire::Role::kDesktopMedia || request.kind != media::Kind::kNetworkEndpoint) return ERROR_INVALID_PARAMETER;
+  DWORD status = CheckLiveAuthority(); auto frame = request; media::Reply reply{};
+  if (!status) status = Transfer(&frame, sizeof(frame), true, 15000);
+  if (!status) status = Transfer(&reply, sizeof(reply), false, 15000);
+  if (!status) status = CheckLiveAuthority();
+  if (status) { ClosePipe(); return status; }
+  if (reply.magic != media::kMagic || reply.version != media::kVersion || reply.reserved || reply.process_handle) {
+    ClosePipe(); return ERROR_INVALID_DATA;
+  }
+  return reply.status;
 }
 
 DWORD ProtectedBootstrap::ConnectRole(std::wstring_view locator, wire::Role role,
@@ -337,7 +400,8 @@ DWORD ProtectedBootstrap::Handshake() {
   if (ready.magic != wire::kMagic || ready.version != wire::kVersion ||
       ready.operation != wire::Operation::kReady || ready.uid != 0 ||
       ready.registration_id != 0 || ready.process_handle != 0 ||
-      ready.peer_role != PeerRole::kClient || ready.reserved != 0) return ERROR_INVALID_DATA;
+      ready.peer_role != PeerRole::kClient || ready.reserved != 0 ||
+      wire::HasInstallation(ready.installation) || ready.package != wire::Package{}) return ERROR_INVALID_DATA;
   return Reply(0, ERROR_SUCCESS);
 }
 

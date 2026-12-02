@@ -47,6 +47,15 @@ public final class ApkEnrollmentVerifier {
     }
 
     public static Identity verify(Path stagingDirectory, String expectedPackage) throws Exception {
+        return verify(stagingDirectory, expectedPackage, false);
+    }
+
+    /** Installed code generations also contain compiler output and extracted libraries. */
+    public static Identity verifyInstalled(Path codeDirectory, String expectedPackage) throws Exception {
+        return verify(codeDirectory, expectedPackage, true);
+    }
+
+    private static Identity verify(Path stagingDirectory, String expectedPackage, boolean installed) throws Exception {
         Path directory = stagingDirectory.toAbsolutePath();
         if (!directory.equals(directory.toFile().getCanonicalFile().toPath())
                 || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
@@ -55,7 +64,8 @@ public final class ApkEnrollmentVerifier {
         Path base = directory.resolve("base.apk");
         List<Path> files;
         try (var entries = Files.list(directory)) {
-            files = entries.sorted().toList();
+            files = entries.filter(path -> !installed || path.getFileName().toString().endsWith(".apk"))
+                    .sorted().toList();
         }
         if (!files.contains(base)) throw new IOException("Missing enrollment base.apk");
 

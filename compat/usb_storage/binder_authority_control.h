@@ -6,10 +6,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "../binder/protected_bootstrap_wire.h"
+#include "../binder/desktop_media_wire.h"
 
 namespace gesher::usb_storage {
 
@@ -29,15 +32,21 @@ class BinderAuthorityControl {
                        const std::wstring& listener_locator, HANDLE stop,
                        std::unique_ptr<BinderAuthorityControl>* registration,
                        std::unique_ptr<BinderAuthorityControl>* listeners,
-                       std::optional<DWORD>* broker_exit = nullptr);
+                       std::optional<DWORD>* broker_exit = nullptr,
+                       const std::wstring& media_locator = {},
+                       std::unique_ptr<BinderAuthorityControl>* media = nullptr);
   ~BinderAuthorityControl();
   BinderAuthorityControl(const BinderAuthorityControl&) = delete;
   BinderAuthorityControl& operator=(const BinderAuthorityControl&) = delete;
 
-  DWORD Register(uint64_t id, uint32_t uid, binder::PeerRole role, const AuthorityLaunch& process);
+  DWORD Register(uint64_t id, uint32_t uid, binder::PeerRole role, const AuthorityLaunch& process,
+                 std::wstring_view installation = {}, std::wstring_view package = {});
   DWORD Revoke(uint64_t id);
+  DWORD RevokeInstallation(std::wstring_view installation);
+  DWORD RestoreInstallation(std::wstring_view installation);
   // Dedicated worker. Connection failure retires the endpoint and its broker.
   DWORD ServeListeners(BinderListenerFactory& factory);
+  DWORD ServeDesktopMedia(const std::function<DWORD(const binder::desktop_media_wire::Request&, HANDLE, HANDLE*)>& launch);
 
  private:
   BinderAuthorityControl() = default;
@@ -47,7 +56,9 @@ class BinderAuthorityControl {
   DWORD Handshake();
   DWORD Transfer(void* data, DWORD bytes, bool writing, bool wait_idle = false);
   DWORD Exchange(binder::bootstrap_wire::Operation op, uint64_t id,
-                 uint32_t uid, binder::PeerRole role, HANDLE remote_handle);
+                 uint32_t uid, binder::PeerRole role, HANDLE remote_handle,
+                 const binder::bootstrap_wire::Installation& installation = {},
+                 const binder::bootstrap_wire::Package& package = {});
   DWORD FailClosed(DWORD status);
 
   // This retained handle can retire the exact broker on an ambiguous exchange.

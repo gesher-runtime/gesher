@@ -16,12 +16,16 @@
 #include <mutex>
 #include <new>
 #include <string>
+#if __has_include(<gesher/fork.h>)
+#include <gesher/fork.h>
+#endif
 
 namespace gesher::usb_storage {
 namespace {
 namespace wire = runtime_wire;
 struct State {
   std::mutex mutex;
+  DWORD owner_pid = GetCurrentProcessId();
   std::wstring locator;
   DWORD authority = 0;
   DWORD session = 0;
@@ -100,13 +104,15 @@ uint32_t Exchange(State& state, const wire::Request& request, const void* payloa
       reply->reserved3 || reply->reserved4)) {
     status = ERROR_INVALID_DATA;
   }
-  const bool spawn = request.operation == wire::Operation::kSpawn || request.operation == wire::Operation::kSpawnCommand;
+  const bool spawn = request.operation == wire::Operation::kSpawn || request.operation == wire::Operation::kSpawnCommand ||
+      request.operation == wire::Operation::kSpawnCompiler || request.operation == wire::Operation::kEnrollFork;
   if (status == ERROR_SUCCESS && reply->status == ERROR_SUCCESS &&
       (spawn ? (!reply->pid || !reply->start_time) :
                (reply->pid != request.pid || reply->start_time != request.start_time))) status = ERROR_INVALID_DATA;
   if (status == ERROR_SUCCESS && reply->status == ERROR_SUCCESS &&
       request.operation == wire::Operation::kInitialize && !reply->log_mutex) status = ERROR_INVALID_DATA;
-  const bool observation = request.operation == wire::Operation::kUsbObservation && reply->status == ERROR_SUCCESS;
+  const bool observation = (request.operation == wire::Operation::kUsbObservation ||
+      request.operation == wire::Operation::kResolveDesktopProxy) && reply->status == ERROR_SUCCESS;
   if (status == ERROR_SUCCESS && (observation ?
       (!reply->observation_section || !reply->observation_bytes || reply->observation_bytes > kUsbObservationLimit) :
       (reply->observation_section || reply->observation_bytes))) status = ERROR_INVALID_DATA;
@@ -120,6 +126,34 @@ uint32_t Exchange(State& state, const wire::Request& request, const void* payloa
 }  // namespace
 
 extern "C" __declspec(dllexport) void gesher_protected_runtime_anchor() {}
+extern "C" __declspec(dllexport) uint32_t gesher_protected_resolve_proxy(
+    const char16_t* url, uint32_t length, char16_t* output, uint32_t capacity, uint32_t* written) try {
+  if (!url || !length || length > 8192 || !output || !written || capacity > 32768) return ERROR_INVALID_PARAMETER;
+  auto& state = Local();
+  std::lock_guard lock(state.mutex);
+  if (!state.configured || !state.initialized || state.failed) return ERROR_ACCESS_DENIED;
+  std::vector<std::byte> payload;
+  if (!wire::Append(&payload, std::u16string_view(url, length))) return ERROR_INVALID_PARAMETER;
+  wire::Request request{}; request.operation = wire::Operation::kResolveDesktopProxy;
+  request.payload_bytes = static_cast<uint32_t>(payload.size());
+  wire::Reply reply{};
+  const DWORD status = Exchange(state, request, payload.data(), &reply);
+  if (status != ERROR_SUCCESS) return status;
+  struct Close { HANDLE value; ~Close() { if (value) CloseHandle(value); } } section{
+      reinterpret_cast<HANDLE>(static_cast<uintptr_t>(reply.observation_section))};
+  if (!section.value || reply.observation_bytes < sizeof(char16_t) ||
+      reply.observation_bytes > 65536 || reply.observation_bytes % sizeof(char16_t)) return ERROR_INVALID_DATA;
+  const auto count = reply.observation_bytes / sizeof(char16_t);
+  if (count > capacity) return ERROR_INSUFFICIENT_BUFFER;
+  const auto* view = static_cast<const char16_t*>(MapViewOfFile(section.value, FILE_MAP_READ, 0, 0, reply.observation_bytes));
+  if (!view) return GetLastError();
+  struct Unmap { const void* value; ~Unmap() { UnmapViewOfFile(value); } } mapped{view};
+  if (std::u16string_view(view, count).find(u'\0') != std::u16string_view::npos) return ERROR_INVALID_DATA;
+  // Keep the shared RPC lock until copying the bounded reusable service
+  // section. Concurrent SDK requests cannot mix one URL's proxy with another.
+  std::memcpy(output, view, reply.observation_bytes); *written = static_cast<uint32_t>(count);
+  return ERROR_SUCCESS;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 extern "C" __declspec(dllexport) bool gesher_protected_runtime_enabled() {
   auto& state = Local();
   std::lock_guard lock(state.mutex);
@@ -138,6 +172,23 @@ extern "C" __declspec(dllexport) bool gesher_protected_runtime_system_server() {
   auto& state = Local();
   std::lock_guard lock(state.mutex);
   return state.initialized && state.system_server;
+}
+extern "C" __declspec(dllexport) uint32_t gesher_protected_runtime_after_fork() {
+  auto& state = Local();
+  std::lock_guard lock(state.mutex);
+  if (!state.configured || state.owner_pid == GetCurrentProcessId() || state.system_server)
+    return ERROR_ACCESS_DENIED;
+  FILETIME created{}, exited{}, kernel{}, user{};
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return GetLastError();
+  const uint64_t birth = (uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime;
+  if (state.pipe) CloseHandle(state.pipe);
+  if (state.property_mutex) CloseHandle(state.property_mutex);
+  if (state.log_mutex) CloseHandle(state.log_mutex);
+  state.pipe = state.property_mutex = state.log_mutex = nullptr;
+  state.locator = wire::ForkLocator(GetCurrentProcessId(), birth);
+  state.owner_pid = GetCurrentProcessId(); state.initialized = state.failed = false;
+  state.uid = state.gid = 0; state.system_server = false; state.children.clear();
+  return ERROR_SUCCESS;
 }
 
 extern "C" __declspec(dllexport) uint32_t gesher_protected_property_mutex(uint64_t* result) {
@@ -180,7 +231,8 @@ extern "C" __declspec(dllexport) uint32_t gesher_protected_runtime_rpc(
   if ((!state.initialized) != (request->operation == wire::Operation::kInitialize)) {
     return ERROR_ACCESS_DENIED;
   }
-  const bool spawn = request->operation == wire::Operation::kSpawn || request->operation == wire::Operation::kSpawnCommand;
+  const bool spawn = request->operation == wire::Operation::kSpawn || request->operation == wire::Operation::kSpawnCommand ||
+      request->operation == wire::Operation::kEnrollFork;
   if (spawn && state.children.size() >= 128) {
     for (auto child = state.children.begin(); child != state.children.end();) {
       wire::Request query{};
@@ -337,6 +389,34 @@ uint32_t ProtectedUsbObservation(UsbObservationKind kind, std::wstring_view path
   return ERROR_SUCCESS;
 } catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 
+uint32_t ProtectedResolveDesktopProxy(const std::u16string& url, std::u16string* result) try {
+  if (!result || url.empty() || url.size() > 8192 || url.find(u'\0') != url.npos) return ERROR_INVALID_PARAMETER;
+  using Resolve = uint32_t (*)(const char16_t*, uint32_t, char16_t*, uint32_t, uint32_t*);
+  const auto resolve = reinterpret_cast<Resolve>(GetProcAddress(GetModuleHandleW(nullptr), "gesher_protected_resolve_proxy"));
+  if (!resolve) return ERROR_ACCESS_DENIED;
+  std::u16string buffer(32768, u'\0'); uint32_t written = 0;
+  const DWORD status = resolve(url.data(), static_cast<uint32_t>(url.size()), buffer.data(), static_cast<uint32_t>(buffer.size()), &written);
+  if (status == ERROR_SUCCESS) { if (written > buffer.size()) return ERROR_INVALID_DATA; buffer.resize(written); *result = std::move(buffer); }
+  return status;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
+bool ProtectedDesktopProcessAlive(uint32_t pid, uint64_t birth) {
+  if (!pid || !birth) return false;
+  wire::Request request{}; request.operation = wire::Operation::kDesktopProcessAlive;
+  request.pid = pid; request.start_time = birth;
+  wire::Reply reply{}; return Call(request, {}, &reply) == ERROR_SUCCESS && reply.running == 1;
+}
+
+uint32_t ProtectedRefreshDesktopResources() {
+  wire::Request request{}; request.operation = wire::Operation::kRefreshDesktopResources;
+  wire::Reply reply{}; return Call(request, {}, &reply);
+}
+
+uint32_t ProtectedOpenControlPanel() {
+  wire::Request request{}; request.operation = wire::Operation::kOpenControlPanel;
+  wire::Reply reply{}; return Call(request, {}, &reply);
+}
+
 uint32_t ProtectedInitializeResources(ProtectedStartupResources* resources) {
   if (!resources) return ERROR_INVALID_PARAMETER;
   FILETIME created{}, exited{}, kernel{}, user{};
@@ -356,6 +436,27 @@ uint32_t ProtectedInitializeResources(ProtectedStartupResources* resources) {
     resources->signal_event = reply.signal_event;
   }
   return result;
+}
+uint32_t ProtectedEnrollFork(void* process) {
+  if (!process || process == INVALID_HANDLE_VALUE) return ERROR_INVALID_PARAMETER;
+  FILETIME created{}, exited{}, kernel{}, user{};
+  const DWORD pid = GetProcessId(process);
+  if (!pid || !GetProcessTimes(process, &created, &exited, &kernel, &user)) return GetLastError();
+  const uint64_t birth = (uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime;
+  wire::Request request{}; request.operation = wire::Operation::kEnrollFork;
+  request.standard_handles[0] = reinterpret_cast<uintptr_t>(process);
+  wire::Reply reply{};
+  const DWORD status = Call(request, {}, &reply);
+  if (status != ERROR_SUCCESS) return status;
+  return reply.pid == pid && reply.start_time == birth ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+uint32_t ProtectedRuntimeAfterFork(ProtectedStartupResources* resources) {
+  using Reset = uint32_t (*)();
+  const auto reset = reinterpret_cast<Reset>(GetProcAddress(GetModuleHandleW(nullptr),
+      "gesher_protected_runtime_after_fork"));
+  if (!reset) return ERROR_ACCESS_DENIED;
+  const DWORD status = reset();
+  return status == ERROR_SUCCESS ? ProtectedInitializeResources(resources) : status;
 }
 
 uint32_t StartProtectedRuntime(const std::u16string& apk_path) {
@@ -400,6 +501,9 @@ uint32_t ProtectedSpawn(const ProtectedSpawnSpec& spec, ProtectedChild* child) t
                             &spec.apk_sha256, &spec.signer_sha256, &spec.installation_owner}) {
     if (!wire::Append(&payload, *value)) return ERROR_INVALID_PARAMETER;
   }
+  std::vector<wire::CodeArchive> archives;
+  for (const auto& [file, digest] : spec.archives) archives.push_back({file, digest});
+  if (!wire::AppendArchiveSet(&payload, archives)) return ERROR_INVALID_PARAMETER;
   for (const auto& entry : spec.environment) {
     if (!wire::Append(&payload, entry)) return ERROR_INVALID_PARAMETER;
   }
@@ -413,6 +517,67 @@ uint32_t ProtectedSpawn(const ProtectedSpawnSpec& spec, ProtectedChild* child) t
   if (status == ERROR_SUCCESS) *child = {reply.pid, reply.start_time};
   return status;
 } catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
+uint32_t ProtectedSpawnCompiler(const ProtectedCompilerSpec& spec, ProtectedCompilerChild* child) try {
+  if (!ProtectedRuntimeIsSystemServer() || !child || child->pid || child->wait_handle ||
+      child->start_time || spec.arguments.empty() || spec.arguments.size() > 128 ||
+      !wire::ValidInstallationOwner(std::u16string_view(spec.identity.installation_owner)) ||
+      (spec.tool != u"dex2oat" && spec.tool != u"profman")) return ERROR_INVALID_PARAMETER;
+  std::vector<std::byte> payload;
+  for (const auto* value : {&spec.identity.package_name, &spec.identity.process_name, &spec.identity.apk_path,
+      &spec.identity.apk_sha256, &spec.identity.signer_sha256, &spec.identity.installation_owner})
+    if (!wire::Append(&payload, *value)) return ERROR_INVALID_PARAMETER;
+  std::vector<wire::CodeArchive> archives;
+  for (const auto& [file, digest] : spec.identity.archives) archives.push_back({file, digest});
+  if (!wire::AppendArchiveSet(&payload, archives) || !wire::Append(&payload, spec.tool)) return ERROR_INVALID_PARAMETER;
+  const auto append_number = [&](uint32_t number) {
+    const auto wide = std::to_wstring(number);
+    return wire::Append(&payload, std::u16string(wide.begin(), wide.end()));
+  };
+  if (!append_number(spec.memory_mib) || !append_number(spec.cpu_rate) ||
+      !append_number(static_cast<uint32_t>(spec.arguments.size()))) return ERROR_INVALID_PARAMETER;
+  for (const auto& argument : spec.arguments)
+    if (!wire::Append(&payload, argument)) return ERROR_INVALID_PARAMETER;
+  wire::Request request{}; request.operation = wire::Operation::kSpawnCompiler;
+  wire::Reply reply{};
+  const DWORD status = Call(request, payload, &reply);
+  if (status != ERROR_SUCCESS) return status;
+  if (!reply.wait_handle || reply.wait_handle > UINTPTR_MAX || !reply.pid || !reply.start_time)
+    return ERROR_INVALID_DATA;
+  *child = {reply.pid, reply.start_time, reply.wait_handle};
+  return ERROR_SUCCESS;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
+namespace {
+uint32_t InstallationRequest(wire::Operation operation, const std::u16string& package,
+    const std::u16string& owner, uint64_t stop_through, uint32_t flags = 0) {
+  if (!ProtectedRuntimeIsSystemServer() || !wire::ValidInstallationOwner(std::u16string_view(owner)))
+    return ERROR_ACCESS_DENIED;
+  std::vector<std::byte> payload;
+  if (!wire::Append(&payload, package) || !wire::Append(&payload, owner)) return ERROR_INVALID_PARAMETER;
+  wire::Request request{};
+  request.operation = operation;
+  request.start_sequence = stop_through; request.flags = flags;
+  wire::Reply reply{};
+  return Call(request, payload, &reply);
+}
+}
+uint32_t ProtectedPrepareIsolation(const std::u16string& package, const std::u16string& owner, bool desktop) {
+  return InstallationRequest(wire::Operation::kPrepareIsolation, package, owner, 0, desktop ? 1u : 0u);
+}
+uint32_t ProtectedCommitIsolation(const std::u16string& package, const std::u16string& owner, bool desktop) {
+  return InstallationRequest(wire::Operation::kCommitIsolation, package, owner, 0, desktop ? 1u : 0u);
+}
+uint32_t ProtectedRetireInstallation(const std::u16string& package, const std::u16string& owner) {
+  return InstallationRequest(wire::Operation::kRetireInstallation, package, owner, 0);
+}
+uint32_t ProtectedChangeInstallation(const std::u16string& package, const std::u16string& owner, bool revoke) {
+  return InstallationRequest(revoke ? wire::Operation::kRevokeInstallation : wire::Operation::kRestoreInstallation,
+      package, owner, 0);
+}
+uint32_t ProtectedStopInstallation(const std::u16string& package, const std::u16string& owner, uint64_t stop_through) {
+  return InstallationRequest(wire::Operation::kStopInstallation, package, owner, stop_through);
+}
 
 uint32_t ProtectedChildStatus(uint32_t pid, uint64_t start_time, uint32_t* exit_code, bool* running) {
   if (!pid || !start_time || !exit_code || !running) return ERROR_INVALID_PARAMETER;
@@ -513,3 +678,7 @@ uint32_t ProtectedSpawnCommand(const ProtectedCommandSpec& spec, ProtectedComman
   return status;
 } catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 }  // namespace gesher::usb_storage
+
+#ifdef GESHER_FORK_LOCK
+GESHER_FORK_LOCK(gesher::kForkOrderSubsystem, std::mutex, gesher::usb_storage::Local().mutex);
+#endif

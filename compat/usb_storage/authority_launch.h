@@ -4,12 +4,15 @@
 
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <span>
 #include <string_view>
 
 namespace gesher::usb_storage {
+
+class ProtectedIdentity;
 
 // Identifies the last check reached by the unchanged namespace policy verifier.
 // This is diagnostic output, never a policy selector or a reason to retry.
@@ -111,6 +114,9 @@ struct AuthorityLaunchSpec {
   HANDLE expected_package_objects = nullptr;
   // Borrowed, optional output. Never a guest pointer, callback or policy input.
   AuthorityNamespaceCreateResult* namespace_create_result = nullptr;
+  // Optional authority-created compiler stdio only. Duplicated into an exact
+  // HANDLE_LIST; no other service handle is inherited. Empty preserves default.
+  std::array<HANDLE, 3> standard_handles{};
 };
 
 class AuthorityLaunch {
@@ -123,6 +129,22 @@ class AuthorityLaunch {
   static DWORD Create(HANDLE desktop_token, const AuthorityLaunchSpec& spec,
                       std::unique_ptr<AuthorityLaunch>* result,
                       const char** startup_stage = nullptr);
+  // Explicit desktop-user route: trusted host brokers and consented exceptions
+  // use the real medium WTS identity; they never inherit the private identity.
+  static DWORD CreateDesktop(HANDLE desktop_token, const AuthorityLaunchSpec& spec,
+      std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage = nullptr,
+      bool user_default_objects = false);
+  // Trusted native broker only: uses the authority's private service identity,
+  // outside AppContainer network isolation. Process, thread and token control
+  // remain SYSTEM-only and the child stays in the authority-owned job.
+  static DWORD CreatePrivateBroker(const ProtectedIdentity& identity,
+      const AuthorityLaunchSpec& spec, std::unique_ptr<AuthorityLaunch>* result,
+      const char** startup_stage = nullptr);
+  // Adopts only a retained actual clone child in the parent's existing job.
+  // No PID lookup, token authority, resume or arbitrary code admission occurs.
+  static DWORD AdoptFork(const AuthorityLaunch& parent, HANDLE captured_child,
+      HANDLE installation_job, std::atomic<DWORD>* termination_error,
+      std::unique_ptr<AuthorityLaunch>* result);
   ~AuthorityLaunch();
   AuthorityLaunch(const AuthorityLaunch&) = delete;
   AuthorityLaunch& operator=(const AuthorityLaunch&) = delete;
@@ -145,6 +167,9 @@ class AuthorityLaunch {
   DWORD Stop(DWORD timeout_milliseconds);
 
  private:
+  static DWORD CreateImpl(HANDLE token, const AuthorityLaunchSpec& spec,
+      std::unique_ptr<AuthorityLaunch>* result, const char** startup_stage, bool desktop,
+      bool user_default_objects = false, bool private_broker = false);
   AuthorityLaunch() = default;
   PROCESS_INFORMATION guest_{};
   HANDLE package_objects_ = nullptr;

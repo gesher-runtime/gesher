@@ -1,5 +1,30 @@
 # PR 644 desktop AppContainer qualification
 
+## Service-owned installed continuation
+
+The newer installed-device implementation uses a separate service identity,
+per-package AppContainers, private data migration/maintenance and WTS desktop
+helpers. The results below describe the earlier same-user candidate only.
+They do not establish execution of the new installed default. See
+[the current contracts and limits](../sandbox.md) and [keystore.md](../keystore.md).
+
+Continuation checks on 2026-12-02 distinguish the following evidence:
+
+| Check | Boundary |
+| --- | --- |
+| Java integration compilation | Current application/server sources against available framework and Android core classes; not an installed ART run. |
+| Native authority/helper linkage and strict syntax checks | Actual Windows production sources; no service installation or hardware activation. |
+| Filesystem helper subprocess, independently repeated | Actual pipes and original disk handles, persistent metadata, read/write/append, creation/collision, move/delete, identity, symlink policy and EOF cleanup. The fixture's process-duplication handle replaces SYSTEM redemption only in this isolated test. |
+| Private migration primitives | Actual Windows DPAPI purposes/tamper, retained-reader refusal, streams and metadata-handle retirement; not a distinct-account installed migration. |
+| Retained network transport | Actual TCP/UDP/UNIX operations with explicit admission/policy fixture boundaries. Native WFP execution needs an elevated Windows token; local setup returned access denied. |
+| Desktop settings/document namespace/camera host contracts | Production Java logic with isolated OS/UI boundaries; not physical capture or interactive WTS picker qualification. |
+
+CI includes the native WFP and desktop-helper regressions and installed
+private-runtime data/backup/restart/clear/isolation checks. Exact-head CI,
+installed SYSTEM/WTS/ART execution, interactive desktop workflows and physical
+media remain required qualification. Code readiness for review does not establish
+that those checks passed or authorize merge.
+
 ## Local Windows results
 
 These checks exercised the desktop candidate with `GESHER_SANDBOX=appcontainer-trusted`

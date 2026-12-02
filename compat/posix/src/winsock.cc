@@ -18,6 +18,7 @@
 #include <pthread.h>
 
 #include <mutex>
+#include <algorithm>
 #include <atomic>
 #include <new>
 #include <vector>
@@ -28,6 +29,7 @@
 #include "socket_internal.h"
 #include "socket_user_copy.h"
 #include "../../binder/loopback_relay.h"
+#include "../../binder/native_name_resolution.h"
 #if __has_include(<gesher/fork.h>)
 #include <gesher/fork.h>
 #endif
@@ -314,6 +316,11 @@ bool Startup() {
 }
 
 namespace {
+std::shared_ptr<loopback_relay::DatagramClient> Datagram(const std::shared_ptr<SocketDescription>& description) {
+  if (!description) return {};
+  std::lock_guard lock(description->error_mutex);
+  return description->datagram_relay;
+}
 std::shared_ptr<loopback_relay::Client> Relay(const std::shared_ptr<SocketDescription>& description) {
   if (!description) return {};
   std::lock_guard lock(description->error_mutex);
@@ -347,6 +354,16 @@ bool RelayAddress(const loopback_relay::Endpoint& endpoint, Address* result) {
   return true;
 }
 void RefreshRelay(const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) {
+    const auto state = datagram->State();
+    std::lock_guard lock(description->error_mutex);
+    if (description->datagram_relay == datagram) {
+      if (state.error && description->broker_stream.load()) description->connect_result = ErrnoFromWsa(state.error);
+      description->state.store(state.connecting ? ConnectState::kConnecting : state.peer.family ? ConnectState::kConnected :
+          description->broker_stream.load() && description->connect_result ? ConnectState::kFailed : ConnectState::kInitial);
+    }
+    return;
+  }
   auto relay = Relay(description);
   if (!relay) return;
   const auto state = relay->State();
@@ -366,7 +383,10 @@ void ReleaseRelayWait(void* raw) {
 }
 }  // namespace
 
-bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) { return Relay(description) != nullptr; }
+bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) {
+  return Relay(description) != nullptr || Datagram(description) != nullptr;
+}
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) { return Datagram(description) != nullptr; }
 namespace {
 bool RelayOption(Option option, loopback_relay::Option* mapped) {
   using R = loopback_relay::Option;
@@ -394,6 +414,46 @@ bool RelayOption(Option option, loopback_relay::Option* mapped) {
 
 int LoopbackRelayOption(const std::shared_ptr<SocketDescription>& description,
                         Option option, bool set, int* value) {
+  if (auto datagram = Datagram(description)) {
+    using D = loopback_relay::DatagramOption;
+    D mapped;
+    switch (option) {
+      case Option::kBroadcast: mapped = D::kBroadcast; break;
+      case Option::kRcvBuf: mapped = D::kReceiveBuffer; break;
+      case Option::kSndBuf: mapped = D::kSendBuffer; break;
+      case Option::kIpTtl: mapped = D::kIpTtl; break;
+      case Option::kIpTos: mapped = D::kIpTos; break;
+      case Option::kIpv6V6Only: mapped = D::kIpv6Only; break;
+      case Option::kIpv6UnicastHops: mapped = D::kIpv6Hops; break;
+      case Option::kIpv6TClass: mapped = D::kIpv6TrafficClass; break;
+      case Option::kError: mapped = D::kError; break;
+      case Option::kIpMulticastIf: mapped = D::kMulticastIf; break;
+      case Option::kIpMulticastTtl: mapped = D::kMulticastTtl; break;
+      case Option::kIpMulticastLoop: mapped = D::kMulticastLoop; break;
+      case Option::kIpv6MulticastIf: mapped = D::kIpv6MulticastIf; break;
+      case Option::kIpv6MulticastHops: mapped = D::kIpv6MulticastHops; break;
+      case Option::kIpv6MulticastLoop: mapped = D::kIpv6MulticastLoop; break;
+      case Option::kTcpNoDelay: mapped = D::kNoDelay; break;
+      case Option::kKeepAlive: mapped = D::kKeepAlive; break;
+      case Option::kOobInline: mapped = D::kOobInline; break;
+      case Option::kDontRoute: mapped = D::kDontRoute; break;
+      case Option::kRcvLowat: mapped = D::kReceiveLowWater; break;
+      case Option::kSndLowat: mapped = D::kSendLowWater; break;
+      case Option::kTcpKeepIdle: mapped = D::kKeepIdle; break;
+      case Option::kTcpKeepIntvl: mapped = D::kKeepInterval; break;
+      case Option::kTcpKeepCnt: mapped = D::kKeepCount; break;
+      case Option::kAcceptConn: mapped = D::kAcceptConnection; break;
+      default: return errno = EOPNOTSUPP, -1;
+    }
+    int32_t actual = *value;
+    const int error = datagram->Control(mapped, set, &actual);
+    if (error) return errno = ErrnoFromWsa(error), -1;
+    if (!set && option == Option::kError && actual && description->broker_stream.load()) {
+      std::lock_guard lock(description->error_mutex); description->connect_result = ErrnoFromWsa(actual);
+    }
+    if (!set && option == Option::kError && actual) actual = ErrnoFromWsa(actual);
+    *value = actual; return 0;
+  }
   std::lock_guard native(description->native_call_mutex);
   auto relay = Relay(description);
   if (!relay) return errno = ENOTCONN, -1;
@@ -419,7 +479,7 @@ int LoopbackRelayOption(const std::shared_ptr<SocketDescription>& description,
 bool IsLoopbackRelayTarget(const Address& target) {
   loopback_relay::Endpoint endpoint{};
   return RelayEndpoint(target, &endpoint) && loopback_relay::IsLoopback(endpoint) &&
-      binder_endpoint::Current().IsGuest();
+      binder_endpoint::UsesProtectedNetwork();
 }
 
 bool NativeListenerMatches(Socket socket, const Address& target,
@@ -461,7 +521,7 @@ int StartLoopbackRelay(Socket socket, const Address& target,
                         const std::shared_ptr<SocketDescription>& description) {
   loopback_relay::Request request{};
   if (!RelayEndpoint(target, &request.target) || !loopback_relay::IsLoopback(request.target) ||
-      !description->relay_eligible || !binder_endpoint::Current().IsGuest()) return 0;
+      !description->relay_eligible || !binder_endpoint::UsesProtectedNetwork()) return 0;
   HANDLE token = nullptr; DWORD contained = 0, bytes = 0;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return errno = EACCES, -1;
   const BOOL inspected = GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof(contained), &bytes);
@@ -595,6 +655,29 @@ int DisconnectLoopbackRelay(Socket socket, const std::shared_ptr<SocketDescripti
 }
 
 int PollLoopbackRelay(const std::shared_ptr<SocketDescription>& description, int events) {
+  if (auto datagram = Datagram(description)) {
+    RefreshRelay(description);
+    const auto state = datagram->State();
+    std::lock_guard lock(description->error_mutex);
+    if (description->native_closed || description->native_closing) return kPollNval;
+    int result = 0;
+    if ((events & kPollIn) && (state.packets || state.read_eof || state.error)) result |= kPollIn;
+    if ((events & kPollOut) && state.writable) result |= kPollOut;
+    if (state.error) result |= kPollErr;
+    const bool local = description->unix_stream_pair.load() || description->unix_datagram_pair.load();
+    if (description->broker_stream.load() || local) {
+      if (state.connecting) return state.error ? kPollErr : 0;
+      if (state.read_eof && (events & kPollRdHup)) result |= kPollRdHup;
+      if ((events & kPollOut) && state.write_closed) result |= kPollOut;
+      if (state.read_eof && state.write_closed) result |= kPollHup;
+      if ((description->broker_stream.load() || description->unix_seqpacket_pair.load()) &&
+          (state.error || description->state.load() == ConnectState::kFailed)) {
+        result |= kPollHup;
+        if (events & kPollOut) result |= kPollOut;
+      }
+    }
+    return result;
+  }
   auto relay = Relay(description);
   if (!relay) return 0;
   RefreshRelay(description);
@@ -804,8 +887,11 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
   }
   if (!description) return closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
   if (auto relay = Relay(description)) relay->Close();
-  if (description->unix_seqpacket_pair.load()) SeqpacketBeforeCloseImpl(s, *description);
-  else UnixPairBeforeClose(s, *description);
+  auto retained = Datagram(description);
+  if (!retained) {
+    if (description->unix_seqpacket_pair.load()) SeqpacketBeforeCloseImpl(s, *description);
+    else UnixPairBeforeClose(s, *description);
+  }
   {
     std::lock_guard<std::mutex> lock(description->error_mutex);
     description->native_closing = true;
@@ -813,13 +899,20 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
   std::unique_lock<std::mutex> native_call(description->native_call_mutex);
   // SO_LINGER may wait. Never make a finite poll wait for this native call
   // while trying to refresh its completion metadata.
-  const int result = closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
-  const int saved = errno;
+  const int physical_result = closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
+  int result = physical_result, saved = errno;
+  if (retained) {
+    if (!physical_result) {
+      const int error = retained->CommitClose();
+      if (error) { result = -1; saved = ErrnoFromWsa(error); }
+    }
+    retained->Close();
+  }
   {
     std::lock_guard<std::mutex> lock(description->error_mutex);
     // closesocket cancels pending operations. Its event/OVERLAPPED remain owned
     // by the worker until actual completion, including when the number is reused.
-    if (result == 0) description->native_closed = true;
+    if (physical_result == 0) description->native_closed = true;
     else if (retain_failure) {
       // No allocation after ownership was removed from the fd table. A failed
       // physical close retains both actual handle and description explicitly.
@@ -1216,6 +1309,7 @@ Socket Accept(Socket s, Address* peer) {
 }
 
 int GetSockName(Socket s, Address* address, const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) return RelayAddress(datagram->State().local, address) ? 0 : -1;
   if (auto relay = Relay(description)) {
     auto state = relay->State();
     const ULONGLONG deadline = GetTickCount64() + 5000;
@@ -1244,6 +1338,7 @@ int GetSockName(Socket s, Address* address, const std::shared_ptr<SocketDescript
 }
 
 int GetPeerName(Socket s, Address* address, const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) return RelayAddress(datagram->State().peer, address) ? 0 : -1;
   if (auto relay = Relay(description)) {
     const auto state = relay->State();
     if (!state.connected) return errno = ENOTCONN, -1;
@@ -1259,6 +1354,9 @@ int GetPeerName(Socket s, Address* address, const std::shared_ptr<SocketDescript
 }
 
 int Shutdown(Socket s, bool read, bool write, const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) {
+    const int error = datagram->Shutdown(read, write); return error ? (errno = ErrnoFromWsa(error), -1) : 0;
+  }
   if (auto relay = Relay(description)) {
     const int error = relay->Shutdown(read, write);
     return error ? (errno = ErrnoFromWsa(error), -1) : 0;
@@ -1268,6 +1366,7 @@ int Shutdown(Socket s, bool read, bool write, const std::shared_ptr<SocketDescri
 }
 
 int Available(Socket s, int* bytes, const std::shared_ptr<SocketDescription>& description) {
+  if (auto datagram = Datagram(description)) { *bytes = static_cast<int>(datagram->State().readable); return 0; }
   if (auto relay = Relay(description)) {
     *bytes = static_cast<int>(std::min<size_t>(relay->State().readable, INT_MAX));
     return 0;
@@ -2546,6 +2645,8 @@ bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint
   return true;
 }
 
+#include "winsock_datagram.inc"
+
 namespace {
 struct RelayIoReferences {
   std::shared_ptr<loopback_relay::Client>* relay;
@@ -2642,6 +2743,10 @@ static ptrdiff_t SendOwnedBody(Socket s, const Buffer* buffers, size_t count, in
     if (rights != nullptr && rights->count != 0) return errno = EOPNOTSUPP, -1;
     return gesher::NetlinkSend(*description->netlink, buffers, count, 0, nullptr, 0);
   }
+  if (Datagram(description)) {
+    return DatagramIoOwned(s, const_cast<Buffer*>(buffers), count, flags, true, to,
+        nullptr, description, dont_wait, nullptr, nullptr, nullptr, rights);
+  }
   if (HasLoopbackRelay(description)) {
     if (to || (rights && rights->count)) return errno = EOPNOTSUPP, -1;
     return RelayIo(s, const_cast<Buffer*>(buffers), count, flags, true, description, dont_wait);
@@ -2674,6 +2779,12 @@ static ptrdiff_t RecvOwnedBody(Socket s, Buffer* buffers, size_t count, int flag
     if (credentials != nullptr) *credentials = {};
     return gesher::NetlinkRecv(description, buffers, count, 0, nullptr, nullptr,
                                dont_wait, result_flags);
+  }
+  if (Datagram(description)) {
+    if (rights) *rights = {};
+    if (credentials) *credentials = {};
+    return DatagramIoOwned(s, buffers, count, flags, false, nullptr, from,
+        description, dont_wait, result_flags, credentials, rights);
   }
   if (HasLoopbackRelay(description)) {
     if (rights) *rights = {};
@@ -2915,8 +3026,18 @@ int SetLinger(Socket s, bool on, int seconds) {
 }
 
 int Membership(Socket s, bool join, Family family, const uint8_t* group, uint32_t ifindex,
-               const uint8_t* source) {
+               const uint8_t* source, const std::shared_ptr<SocketDescription>& description) {
   if (family != Family::kInet && family != Family::kInet6) return errno = EAFNOSUPPORT, -1;
+  if (auto datagram = Datagram(description)) {
+    loopback_relay::Endpoint group_endpoint, source_endpoint;
+    group_endpoint.family = family == Family::kInet ? 4 : 6;
+    source_endpoint.family = group_endpoint.family;
+    const size_t size = family == Family::kInet ? 4 : 16;
+    memcpy(group_endpoint.address, group, size);
+    if (source) memcpy(source_endpoint.address, source, size);
+    const int error = datagram->Membership(join, group_endpoint, ifindex, source ? &source_endpoint : nullptr);
+    return error ? (errno = ErrnoFromWsa(error), -1) : 0;
+  }
   auto fill = [family](const uint8_t* address, SOCKADDR_STORAGE* out) {
     memset(out, 0, sizeof(*out));
     if (family == Family::kInet) {
@@ -3417,6 +3538,7 @@ bool CopyLegacyService(const servent* source, LegacyService* result) {
 GaiError FromWinGai(int error) {
   switch (error) {
     case 0: return GaiError::kOk;
+    case name_resolution::kOverflow: return GaiError::kOverflow;
     case WSATRY_AGAIN: return GaiError::kAgain;
     case WSAEINVAL: return GaiError::kBadFlags;
     case WSANO_RECOVERY: return GaiError::kFail;
@@ -3442,25 +3564,64 @@ int ToWinAiFlags(int flags) {
   return result;
 }
 
-// UTF-16 to UTF-8 into a caller's buffer; false if it does not fit.
-bool NarrowInto(const wchar_t* utf16, char* out, size_t out_len) {
-  int n = WideCharToMultiByte(CP_UTF8, 0, utf16, -1, out, static_cast<int>(out_len), nullptr,
-                              nullptr);
-  return n > 0;
-}
-
 }  // namespace
 
+namespace {
+template<size_t N> bool ResolverText(const char* source, std::array<char, N>* destination) {
+  if (!source) return true;
+  const size_t size = strnlen(source, N);
+  if (size == N) return false;
+  memcpy(destination->data(), source, size + 1); return true;
+}
+bool ExecuteNameQuery(const name_resolution::Request& request, name_resolution::Reply* reply, bool network) {
+  if (network && binder_endpoint::UsesProtectedNetwork()) {
+    if (!binder_endpoint::ResolveName(request, reply)) { errno = EIO; return false; }
+  } else name_resolution::Execute(request, reply);
+  return true;
+}
+HostError BrokeredLegacyHost(const name_resolution::Request& request, LegacyHost* result) {
+  auto reply = std::make_unique<name_resolution::Reply>();
+  if (!ExecuteNameQuery(request, reply.get(), true)) return HostError::kInternal;
+  if (reply->error == name_resolution::kOverflow) { errno = EOVERFLOW; return HostError::kInternal; }
+  if (reply->error) return FromLegacyError(reply->error);
+  if (!reply->count) return HostError::kNoData;
+  std::array<char*, name_resolution::kAliases + 1> aliases{};
+  std::array<char*, name_resolution::kResults + 1> addresses{};
+  for (uint32_t i = 0; i < reply->alias_count; ++i) {
+    if (!name_resolution::Text(reply->aliases[i])) return HostError::kNoRecovery;
+    aliases[i] = reply->aliases[i].data();
+  }
+  const int family = reply->entries[0].family;
+  const int length = family == AF_INET ? 4 : family == AF_INET6 ? 16 : 0;
+  if (!length) return HostError::kNoRecovery;
+  for (uint32_t i = 0; i < reply->count; ++i) {
+    if (reply->entries[i].family != family || reply->entries[i].address_size != static_cast<uint32_t>(length))
+      return HostError::kNoRecovery;
+    addresses[i] = reinterpret_cast<char*>(&reply->entries[i].address);
+  }
+  hostent host{reply->host.data(), aliases.data(), static_cast<short>(family), static_cast<short>(length), addresses.data()};
+  return CopyLegacyHost(&host, result);
+}
+}  // namespace
+bool BrokeredNameResolutionAvailable() { return binder_endpoint::UsesProtectedNetwork(); }
 HostError LegacyHostByName(const char* name, LegacyHost* result) {
   if (!Startup()) return HostError::kInternal;
-  return CopyLegacyHost(Api().gethostbyname(name), result);
+  unsigned char numeric[16];
+  if (!binder_endpoint::UsesProtectedNetwork() || Pton(Family::kInet, name, numeric) == 1 || Pton(Family::kInet6, name, numeric) == 1)
+    return CopyLegacyHost(Api().gethostbyname(name), result);
+  name_resolution::Request request{}; request.kind = name_resolution::Kind::kHostName; request.node_present = 1;
+  if (!ResolverText(name, &request.node)) { errno = EOVERFLOW; return HostError::kInternal; }
+  return BrokeredLegacyHost(request, result);
 }
-
-HostError LegacyHostByAddress(const void* address, size_t length, Family family,
-                             LegacyHost* result) {
+HostError LegacyHostByAddress(const void* address, size_t length, Family family, LegacyHost* result) {
   if (!Startup()) return HostError::kInternal;
-  return CopyLegacyHost(Api().gethostbyaddr(static_cast<const char*>(address),
+  if (!binder_endpoint::UsesProtectedNetwork()) return CopyLegacyHost(Api().gethostbyaddr(static_cast<const char*>(address),
       static_cast<int>(length), ToWinFamily(family)), result);
+  name_resolution::Request request{}; request.kind = name_resolution::Kind::kHostAddress;
+  request.family = ToWinFamily(family); request.address_size = static_cast<uint32_t>(length);
+  if (length > sizeof(request.address)) { errno = EINVAL; return HostError::kInternal; }
+  memcpy(&request.address, address, length);
+  return BrokeredLegacyHost(request, result);
 }
 
 bool LegacyServiceByName(const char* name, const char* protocol, LegacyService* result) {
@@ -3473,132 +3634,57 @@ bool LegacyServiceByPort(int port, const char* protocol, LegacyService* result) 
   return CopyLegacyService(Api().getservbyport(port, protocol), result);
 }
 
-GaiError ResolveDefault(const char* node, const char* service, const AddrInfo* hints,
-                       std::vector<AddrInfo>* results) {
-  if (!Startup()) return GaiError::kSystem;
-  ADDRINFOW win_hints = {};
-  if (hints != nullptr) {
-    int family = ToWinFamily(hints->family);
-    if (family < 0) return GaiError::kFamily;
-    win_hints.ai_flags = ToWinAiFlags(hints->flags);
-    win_hints.ai_family = family;
-    win_hints.ai_socktype = hints->type == Type::kOther ? 0 : ToWinType(hints->type);
-    win_hints.ai_protocol = hints->protocol;
-  }
-  std::wstring wnode = node != nullptr ? Widen(node) : std::wstring();
-  std::wstring wservice = service != nullptr ? Widen(service) : std::wstring();
-  ADDRINFOW* list = nullptr;
-  int rc = GetAddrInfoW(node != nullptr ? wnode.c_str() : nullptr,
-                        service != nullptr ? wservice.c_str() : nullptr,
-                        hints != nullptr ? &win_hints : nullptr, &list);
-  if (rc != 0) return FromWinGai(rc);
-  for (ADDRINFOW* ai = list; ai != nullptr; ai = ai->ai_next) {
-    AddrInfo info;
-    info.flags = hints != nullptr ? hints->flags : 0;
-    info.family = FromWinFamily(ai->ai_family);
-    info.type = FromWinType(ai->ai_socktype);
-    info.protocol = ai->ai_protocol;
-    if (info.family == Family::kOther || ai->ai_addr == nullptr) continue;
-    FromWin(ai->ai_addr, static_cast<int>(ai->ai_addrlen), &info.address);
-    if (ai->ai_canonname != nullptr) {
-      char name[NI_MAXHOST];
-      if (NarrowInto(ai->ai_canonname, name, sizeof(name))) info.canonname = name;
-    }
-    results->push_back(std::move(info));
-  }
-  FreeAddrInfoW(list);
-  return results->empty() ? GaiError::kNoData : GaiError::kOk;
-}
-
-// mingw-w64 has DNS_QUERY_RESULT but omits DNS_QUERY_REQUEST/DnsQueryEx.
-// This is Windows' version-1 request layout, with synchronous completion.
-struct InterfaceDnsRequest {
-  ULONG version;
-  PCWSTR name;
-  WORD type;
-  ULONG64 options;
-  void* servers;
-  ULONG ifindex;
-  PDNS_QUERY_COMPLETION_ROUTINE completion;
-  void* context;
-};
-
 GaiError Resolve(const char* node, const char* service, const AddrInfo* hints,
                  std::vector<AddrInfo>* results, uint32_t ifindex) {
-  if (ifindex == UINT32_MAX) ifindex = ProcessInterface();
-  if (ifindex != 0 && ValidateInterface(ifindex) != 0) return GaiError::kSystem;
-  unsigned char numeric[16];
-  if (ifindex == 0 || node == nullptr || (hints != nullptr && (hints->flags & kAiNumericHost)) ||
-      Pton(Family::kInet, node, numeric) == 1 || Pton(Family::kInet6, node, numeric) == 1) {
-    return ResolveDefault(node, service, hints, results);
-  }
-  using Query = DNS_STATUS (WINAPI*)(InterfaceDnsRequest*, PDNS_QUERY_RESULT, void*);
-  struct DnsApi {
-    Query query;
-    decltype(&DnsFree) release;
-  };
-  static const DnsApi dns = [] {
-    HMODULE module = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    DnsApi api{};
-    LoadProc(module, "DnsQueryEx", &api.query);
-    LoadProc(module, "DnsFree", &api.release);
-    return api;
-  }();
-  std::wstring name = Widen(node);
-  Family family = hints != nullptr ? hints->family : Family::kUnspec;
-  if (family != Family::kUnspec && family != Family::kInet && family != Family::kInet6) {
-    return GaiError::kFamily;
-  }
-  bool mapped = hints != nullptr && (hints->flags & kAiV4Mapped);
-  const WORD types[] = {DNS_TYPE_AAAA, DNS_TYPE_A};
-  for (WORD type : types) {
-    if (type == DNS_TYPE_AAAA && family == Family::kInet) continue;
-    if (type == DNS_TYPE_A && family == Family::kInet6 && !mapped) continue;
-    if (type == DNS_TYPE_A && family == Family::kInet6 && !results->empty() &&
-        !(hints->flags & kAiAll)) continue;
-    InterfaceDnsRequest request{DNS_QUERY_REQUEST_VERSION1, name.c_str(), type,
-                               DNS_QUERY_BYPASS_CACHE, nullptr, ifindex, nullptr, nullptr};
-    DNS_QUERY_RESULT answer{};
-    answer.Version = DNS_QUERY_RESULTS_VERSION1;
-    DNS_STATUS status = dns.query(&request, &answer, nullptr);
-    if (status == ERROR_SUCCESS) {
-      for (auto* record = answer.pQueryRecords; record != nullptr; record = record->pNext) {
-        if (record->wType != type) continue;
-        char address[64];
-        const void* bytes = type == DNS_TYPE_A ? static_cast<const void*>(&record->Data.A.IpAddress)
-                                              : static_cast<const void*>(&record->Data.AAAA.Ip6Address);
-        if (!Ntop(type == DNS_TYPE_A ? Family::kInet : Family::kInet6, bytes,
-                  address, sizeof(address))) continue;
-        AddrInfo numeric_hints = hints != nullptr ? *hints : AddrInfo();
-        numeric_hints.flags |= kAiNumericHost;
-        ResolveDefault(address, service, &numeric_hints, results);
-      }
-    }
-    if (answer.pQueryRecords != nullptr) dns.release(answer.pQueryRecords, DnsFreeRecordList);
-  }
-  return results->empty() ? GaiError::kNoName : GaiError::kOk;
-}
-
-GaiError ReverseResolve(const Address& address, char* host, size_t host_len, char* serv,
-                     size_t serv_len, int flags) {
   if (!Startup()) return GaiError::kSystem;
-  sockaddr_storage ss;
-  int len;
-  if (!ToWin(address, &ss, &len)) return GaiError::kFamily;
-  int win_flags = 0;
-  if (flags & kNiNumericHost) win_flags |= NI_NUMERICHOST;
-  if (flags & kNiNumericServ) win_flags |= NI_NUMERICSERV;
-  if (flags & kNiNoFqdn) win_flags |= NI_NOFQDN;
-  if (flags & kNiNameReqd) win_flags |= NI_NAMEREQD;
-  if (flags & kNiDgram) win_flags |= NI_DGRAM;
-  wchar_t whost[NI_MAXHOST];
-  wchar_t wserv[NI_MAXSERV];
-  int rc = GetNameInfoW(reinterpret_cast<sockaddr*>(&ss), len, host != nullptr ? whost : nullptr,
-                        host != nullptr ? NI_MAXHOST : 0, serv != nullptr ? wserv : nullptr,
-                        serv != nullptr ? NI_MAXSERV : 0, win_flags);
-  if (rc != 0) return FromWinGai(WSAGetLastError());
-  if (host != nullptr && !NarrowInto(whost, host, host_len)) return GaiError::kOverflow;
-  if (serv != nullptr && !NarrowInto(wserv, serv, serv_len)) return GaiError::kOverflow;
+  if (ifindex == UINT32_MAX) ifindex = ProcessInterface();
+  if (ifindex && ValidateInterface(ifindex)) return GaiError::kSystem;
+  name_resolution::Request request{}; request.kind = name_resolution::Kind::kForward;
+  request.node_present = node != nullptr; request.service_present = service != nullptr;
+  request.hints_present = hints != nullptr; request.interface_index = ifindex;
+  if (!ResolverText(node, &request.node) || !ResolverText(service, &request.service)) return GaiError::kOverflow;
+  if (hints) {
+    request.flags = ToWinAiFlags(hints->flags); request.family = ToWinFamily(hints->family);
+    if (request.family < 0) return GaiError::kFamily;
+    request.type = hints->type == Type::kOther ? 0 : ToWinType(hints->type); request.protocol = hints->protocol;
+  }
+  unsigned char numeric[16];
+  const bool network = node && !(hints && (hints->flags & kAiNumericHost)) &&
+      Pton(Family::kInet, node, numeric) != 1 && Pton(Family::kInet6, node, numeric) != 1;
+  auto reply = std::make_unique<name_resolution::Reply>();
+  if (!ExecuteNameQuery(request, reply.get(), network)) return GaiError::kSystem;
+  if (reply->error) return FromWinGai(reply->error);
+  for (uint32_t i = 0; i < reply->count; ++i) {
+    const auto& entry = reply->entries[i];
+    const int size = entry.family == AF_INET ? sizeof(sockaddr_in) : entry.family == AF_INET6 ? sizeof(sockaddr_in6) : 0;
+    if (!size || entry.address_size != static_cast<uint32_t>(size) || !name_resolution::Text(entry.canonical))
+      return errno = EIO, GaiError::kSystem;
+    AddrInfo info; info.flags = hints ? hints->flags : 0; info.family = FromWinFamily(entry.family);
+    info.type = FromWinType(entry.type); info.protocol = entry.protocol;
+    FromWin(reinterpret_cast<const sockaddr*>(&entry.address), size, &info.address);
+    info.canonname = entry.canonical.data(); results->push_back(std::move(info));
+  }
+  return results->empty() ? GaiError::kNoData : GaiError::kOk;
+}
+GaiError ReverseResolve(const Address& address, char* host, size_t host_len, char* serv,
+                       size_t serv_len, int flags) {
+  if (!Startup()) return GaiError::kSystem;
+  name_resolution::Request request{}; request.kind = name_resolution::Kind::kReverse;
+  sockaddr_storage native{}; int size = 0;
+  if (!ToWin(address, &native, &size)) return GaiError::kFamily;
+  memcpy(&request.address, &native, static_cast<size_t>(size)); request.address_size = static_cast<uint32_t>(size);
+  request.node_present = host != nullptr; request.service_present = serv != nullptr;
+  if (flags & kNiNumericHost) request.flags |= NI_NUMERICHOST;
+  if (flags & kNiNumericServ) request.flags |= NI_NUMERICSERV;
+  if (flags & kNiNoFqdn) request.flags |= NI_NOFQDN;
+  if (flags & kNiNameReqd) request.flags |= NI_NAMEREQD;
+  if (flags & kNiDgram) request.flags |= NI_DGRAM;
+  auto reply = std::make_unique<name_resolution::Reply>();
+  if (!ExecuteNameQuery(request, reply.get(), host && !(flags & kNiNumericHost))) return GaiError::kSystem;
+  if (reply->error) return FromWinGai(reply->error);
+  if ((host && strlen(reply->host.data()) >= host_len) || (serv && strlen(reply->service.data()) >= serv_len)) return GaiError::kOverflow;
+  if (host) strcpy(host, reply->host.data());
+  if (serv) strcpy(serv, reply->service.data());
   return GaiError::kOk;
 }
 

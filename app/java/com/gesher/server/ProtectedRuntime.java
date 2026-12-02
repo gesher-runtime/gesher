@@ -19,19 +19,45 @@ public final class ProtectedRuntime {
         return Zygote.nativeProtectedRuntimeEnabled();
     }
 
-    /** The service keeps the staged APK pinned while this verifier reads it and apps run. */
+    /** The authority reopens and pins every archive in this exact verified generation. */
     static ApkEnrollmentVerifier.Identity verify(ApkPackage pkg) throws Exception {
         Path apk = Path.of(pkg.apkPath).toAbsolutePath();
-        ApkEnrollmentVerifier.Identity identity = ApkEnrollmentVerifier.verify(
-                apk.getParent(), pkg.packageName);
         if (!"base.apk".equals(apk.getFileName().toString())
-                || identity.archives().size() != 1
-                || identity.archives().get(0).splitName() != null) {
-            // Enrollment of split archives requires pins for the complete set. Never
-            // authorize a partial package using only the base archive's digest.
-            throw new SecurityException("Protected launch requires a complete single-APK enrollment");
+                || !apk.equals(apk.toFile().getCanonicalFile().toPath())) {
+            throw new SecurityException("Protected package needs a canonical base.apk");
+        }
+        ApkEnrollmentVerifier.Identity identity = ApkEnrollmentVerifier.verifyInstalled(
+                apk.getParent(), pkg.packageName);
+        java.util.Set<String> expected = new java.util.HashSet<>();
+        expected.add("base.apk");
+        String[] splitPaths = pkg.parsed.getSplitCodePaths();
+        if (splitPaths != null) for (String split : splitPaths) {
+            Path path = Path.of(split).toAbsolutePath();
+            if (!path.getParent().equals(apk.getParent())
+                    || !path.equals(path.toFile().getCanonicalFile().toPath())
+                    || !expected.add(path.getFileName().toString())) {
+                throw new SecurityException("Protected package has an inconsistent split generation");
+            }
+        }
+        java.util.Set<String> actual = identity.archives().stream()
+                .map(ApkEnrollmentVerifier.Archive::fileName).collect(java.util.stream.Collectors.toSet());
+        if (!actual.equals(expected) || identity.versionCode() != pkg.versionCode()) {
+            throw new SecurityException("Protected package does not match its complete code generation");
         }
         return identity;
+    }
+
+    static String[] archiveIdentity(ApkEnrollmentVerifier.Identity identity) {
+        java.util.ArrayList<String> fields = new java.util.ArrayList<>();
+        for (ApkEnrollmentVerifier.Archive archive : identity.archives()) {
+            fields.add(archive.fileName()); fields.add(archive.sha256());
+        }
+        return fields.toArray(String[]::new);
+    }
+
+    static String signerDigest(ApkEnrollmentVerifier.Identity identity) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(
+                String.join("\n", identity.currentSignerSha256()).getBytes(StandardCharsets.UTF_8)));
     }
 
     static int spawn(PackageManagerService pm, ApkPackage pkg, String processName, long startSeq, int targetSdk,
@@ -40,13 +66,24 @@ public final class ProtectedRuntime {
         // Publication is required before authority admission. A failed write
         // must prevent launch, including reuse of a previously enrolled profile.
         ExternalStorageAccess.syncPackage(pm, pkg);
-        String signerSet = String.join("\n", identity.currentSignerSha256());
-        String signerDigest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                .digest(signerSet.getBytes(StandardCharsets.UTF_8)));
+        String signerDigest = signerDigest(identity);
         String installationOwner = java.util.UUID.fromString(pkg.enabledStateOwner()).toString();
+        java.util.ArrayList<String> authorizedEnvironment = new java.util.ArrayList<>();
+        for (String value : environment) {
+            String key = value.substring(0, value.indexOf('=') < 0 ? value.length() : value.indexOf('='));
+            if (key.equalsIgnoreCase("GESHER_INET") || key.equalsIgnoreCase("GESHER_LAN")
+                    || key.equalsIgnoreCase("GESHER_HOST_LOOPBACK")
+                    || key.equalsIgnoreCase("GESHER_ISOLATION_APPROVED")) continue;
+            authorizedEnvironment.add(value);
+        }
+        boolean internet = pkg.parsed.getRequestedPermissions().contains(android.Manifest.permission.INTERNET);
+        authorizedEnvironment.add("GESHER_INET=" + (internet ? "1" : "0"));
+        authorizedEnvironment.add("GESHER_LAN=" + (internet && NetworkAccess.localNetwork(pkg) ? "1" : "0"));
+        authorizedEnvironment.add("GESHER_HOST_LOOPBACK=" + (internet && NetworkAccess.hostLoopback(pkg) ? "1" : "0"));
+        authorizedEnvironment.add("GESHER_ISOLATION_APPROVED=" + (SandboxOptOut.isApproved(pkg) ? "1" : "0"));
         int pid = Zygote.nativeSpawnProtected(pkg.packageName, processName,
                 Zygote.windowsPath(pkg.apkPath), identity.archives().get(0).sha256(), signerDigest,
-                installationOwner, pkg.uid(), targetSdk, startSeq, environment.stream()
+                installationOwner, archiveIdentity(identity), pkg.uid(), targetSdk, startSeq, authorizedEnvironment.stream()
                         // These are derived from the service's sealed realm and exact
                         // process record. The remaining presentation/network settings
                         // pass through its independently enforced allowlist.

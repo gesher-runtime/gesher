@@ -32,7 +32,7 @@ public static class GesherInstalledIsolation {
     [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
     public static string Warning(IntPtr dialog) {
         var text = new StringBuilder(1024);
-        ReadText(GetDlgItem(dialog, 1901), 0x000d, new IntPtr(text.Capacity), text);
+        ReadText(GetDlgItem(dialog, 65535), 0x000d, new IntPtr(text.Capacity), text);
         return text.ToString();
     }
     public static IntPtr Retain(int pid) {
@@ -80,9 +80,9 @@ function Start-AppAndCheckToken([string] $Label, [bool] $Contained) {
     $run = Start-InstalledCommand $Label "launch $package --hidden-window"
     $until = [DateTime]::UtcNow.AddSeconds(60)
     while ([DateTime]::UtcNow -lt $until -and -not $run.Process.HasExited) {
-        $text = "$(Get-Content -Raw $run.Log -ErrorAction SilentlyContinue)"
-        $frame = [regex]::Match($text, 'first frame drawn \(\d+ presented\), \w+, hwnd 0x([0-9a-f]+)')
-        $appProcess = [regex]::Match($text, "app process for $($packagePattern): pid (\d+)")
+        $text = "$(Get-Content -Raw $run.Log -ErrorAction SilentlyContinue)" + (Get-PrivateAppLog $package) + (Get-Content -Raw (Join-Path $script:PrivateRealm 'logs/system_server.log*') -ErrorAction SilentlyContinue | Out-String)
+        $frame = [regex]::Matches($text, 'first frame drawn \(\d+ presented\), \w+, hwnd 0x([0-9a-f]+)') | Select-Object -Last 1
+        $appProcess = [regex]::Matches($text, "app process for $($packagePattern): pid (\d+)") | Select-Object -Last 1
         if ($frame.Success -and $appProcess.Success) {
             $run.Window = [IntPtr][Convert]::ToInt64($frame.Groups[1].Value, 16)
             $owner = 0
@@ -110,35 +110,42 @@ function Choose-Override([string] $Label, [int] $Button, [string] $Result) {
     $dialog = [IntPtr]::Zero
     try {
         while ([DateTime]::UtcNow -lt $until -and -not $run.Process.HasExited) {
-            $dialog = [GesherInstalledIsolation]::FindWindow('#32770', 'Disable isolation for this app?')
+            $dialog = [GesherInstalledIsolation]::FindWindow('#32770', 'Gesher app isolation')
             if ($dialog -ne [IntPtr]::Zero -and [GesherInstalledIsolation]::IsWindowVisible($dialog)) {
                 $owner = 0
                 $null = [GesherInstalledIsolation]::GetWindowThreadProcessId($dialog, [ref]$owner)
-                if ($owner -ne $serverId) { throw 'The warning belongs to a different runtime process.' }
+                $ancestor = $owner
+                for ($depth = 0; $depth -lt 8 -and $ancestor -ne $run.Process.Id -and $ancestor; ++$depth) {
+                    $ancestor = (Get-CimInstance Win32_Process -Filter "ProcessId=$ancestor").ParentProcessId
+                }
+                if ($ancestor -ne $run.Process.Id) { throw 'The warning does not belong to this launch command.' }
                 $defaultId = [GesherInstalledIsolation]::Send($dialog, 0x400, [IntPtr]::Zero, [IntPtr]::Zero).ToInt64() -band 0xffff
                 $text = [GesherInstalledIsolation]::Warning($dialog)
-                if ($defaultId -ne 2 -or $text -notmatch $packagePattern -or
-                    -not $text.Contains('full access of your Windows account')) {
+                if ($defaultId -ne 7 -or $text -notmatch $packagePattern -or
+                    -not $text.Contains("this Windows user's files")) {
                     throw 'The warning omitted the Windows access or package, or Cancel was not the default.'
                 }
                 if (-not [GesherInstalledIsolation]::PostMessage($dialog, 0x0111, [IntPtr]$Button, [IntPtr]::Zero)) {
                     throw 'Could not activate the verified warning button.'
                 }
                 $dialog = [IntPtr]::Zero
-                Wait-Command $run $Result
+                if ($Result -eq 'cancelled') {
+                    if (-not $run.Process.WaitForExit(60000) -or $run.Process.ExitCode -ne 1223) { throw 'Cancelling the warning did not cancel the command.' }
+                } else { Wait-Command $run $Result }
                 return
             }
             Start-Sleep -Milliseconds 100
         }
         throw "The native isolation warning did not appear. See $($run.Log)"
     } finally {
-        if ($dialog -ne [IntPtr]::Zero -and $owner -eq $serverId) {
+        if ($dialog -ne [IntPtr]::Zero -and $ancestor -eq $run.Process.Id) {
             $null = [GesherInstalledIsolation]::PostMessage($dialog, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
         }
     }
 }
 
-$state = Get-Content -Raw (Join-Path $ProfileDirectory 'data/system/gesher-device')
+. $PSScriptRoot/InstalledPrivateDeviceHelpers.ps1
+$state = Get-Content -Raw $device
 if ($state -notmatch '(?m)^protected_binder=true\r?$' -or $state -notmatch '(?m)^system_server=(\d+)\r?$') {
     throw 'The desktop device did not start on the isolated route.'
 }
@@ -150,7 +157,7 @@ $needsRestore = $false
 try {
     Wait-Command (Start-InstalledCommand initial-status "app-isolation $package") isolated
     $initial = Start-AppAndCheckToken initial-launch $true
-    Choose-Override cancel-warning 2 cancelled
+    Choose-Override cancel-warning 7 cancelled
     Wait-Command (Start-InstalledCommand cancelled-status "app-isolation $package") isolated
     if ([GesherInstalledIsolation]::Exited($initial.App, 0)) { throw 'Cancelling the warning stopped the running app.' }
     $needsRestore = $true

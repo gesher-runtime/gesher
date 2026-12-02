@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace gesher::usb_storage { struct ProtectedSpawnSpec; }
+namespace gesher::usb_storage { struct ProtectedSpawnSpec; struct ProtectedCompilerSpec; }
 #include "../posix/include/gesher/capture_policy.h"
 #include "../posix/include/gesher/rooted_storage_wire.h"
 
@@ -30,6 +30,7 @@ int Spawn(const std::u16string& command_line, const std::vector<std::u16string>&
 // The optional authority owns these children's process handles. Their exact
 // creation identities are retained here for the ordinary Android lifecycle API.
 int SpawnProtected(const usb_storage::ProtectedSpawnSpec& spec);
+int SpawnPrivateCompiler(const usb_storage::ProtectedCompilerSpec& spec);
 
 // Compiler-only wait. Pins the retained creation identity, waits without g_lock,
 // and reaps before returning. -2 deadline, -3 cancellation/low memory, -1 failure.
