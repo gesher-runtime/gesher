@@ -37,6 +37,141 @@ void Require(bool condition, const char* message) {
   std::exit(1);
 }
 
+struct LauncherStdio {
+  uint64_t files[3]{}, shared[3]{};
+};
+
+void LauncherStdioChild(HANDLE input, HANDLE output) {
+  LauncherStdio received{};
+  Require(ReadExact(input, &received, sizeof(received)), "receive actual translated stdio handles");
+  const auto file = [&](size_t i) { return reinterpret_cast<HANDLE>(received.files[i]); };
+  Require(GetFileType(file(0)) == FILE_TYPE_CHAR, "translated stdin remains the real NUL device");
+  for (size_t i = 0; i < 3; ++i) {
+    auto* metadata = MapViewOfFile(reinterpret_cast<HANDLE>(received.shared[i]), FILE_MAP_READ, 0, 0, sizeof(gesher::OfdShared));
+    Require(metadata != nullptr, "translated stdio retains actual OFD metadata");
+    Require(static_cast<gesher::OfdShared*>(metadata)->magic == gesher::ofd_transfer::kMagic,
+        "translated stdio metadata is the retained source description");
+    UnmapViewOfFile(metadata);
+  }
+  for (size_t i : {size_t{1}, size_t{2}}) {
+    char denied = 0; DWORD count = 0;
+    Require(!ReadFile(file(i), &denied, 1, &count, nullptr) && GetLastError() == ERROR_ACCESS_DENIED,
+        "write-only launcher output gains no file read access");
+    constexpr char text[] = "launcher-stdio\n";
+    Require(WriteFile(file(i), text, sizeof(text) - 1, &count, nullptr) && count == sizeof(text) - 1,
+        "actual system-server receiver writes original output file");
+  }
+  for (size_t i = 0; i < 3; ++i) {
+    CloseHandle(file(i)); CloseHandle(reinterpret_cast<HANDLE>(received.shared[i]));
+  }
+  const uint32_t result = 1;
+  Require(WriteExact(output, &result, sizeof(result)), "acknowledge real stdio use and retirement");
+}
+
+void LauncherStdioContracts() {
+  gesher::process_identity::Process self;
+  Require(gesher::process_identity::ReadLiveProcess(GetCurrentProcess(), &self), "inspect actual launcher identity");
+  g_peer_registry = std::make_unique<peer::Registry>(self.principal);
+  HANDLE retained = nullptr;
+  constexpr DWORD rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE | SYNCHRONIZE;
+  Require(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &retained, rights, FALSE, 0),
+      "retain actual launcher process");
+  Require(g_peer_registry->Enroll(peer::OwnedHandle(retained), self.pid, self.birth, peer::Role::kLauncher, 2000, {}, nullptr),
+      "enroll actual launcher through production authority validation");
+  auto source_identity = g_peer_registry->FindGeneration(self.pid, self.birth, peer::Role::kLauncher);
+  Require(!!source_identity, "retain authenticated launcher lease");
+  const FixtureHandle job(CreateJobObjectW(nullptr, nullptr));
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  Require(job && SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)),
+      "own stdio receiver lifetime");
+  SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+  HANDLE request_in = nullptr, request_out = nullptr, result_in = nullptr, result_out = nullptr;
+  Require(CreatePipe(&request_in, &request_out, &inherit, 0) && CreatePipe(&result_in, &result_out, &inherit, 0),
+      "create closed stdio fixture control channels");
+  FixtureHandle incoming(request_in), requests(request_out), results(result_in), outgoing(result_out);
+  Require(SetHandleInformation(requests.get(), HANDLE_FLAG_INHERIT, 0) &&
+      SetHandleInformation(results.get(), HANDLE_FLAG_INHERIT, 0), "keep parent channels private");
+  SIZE_T bytes = 0;
+  InitializeProcThreadAttributeList(nullptr, 2, 0, &bytes);
+  std::vector<BYTE> attributes(bytes);
+  STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup);
+  startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+  HANDLE handles[]{incoming.get(), outgoing.get()}, owned_job = job.get();
+  Require(InitializeProcThreadAttributeList(startup.lpAttributeList, 2, 0, &bytes) &&
+      UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof(handles), nullptr, nullptr) &&
+      UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &owned_job, sizeof(owned_job), nullptr, nullptr),
+      "bind receiver job and exact inherited control handles");
+  wchar_t image[32768]{};
+  const DWORD length = GetModuleFileNameW(nullptr, image, 32768);
+  Require(length && length < 32768, "locate real stdio receiver image");
+  auto command = std::wstring(L"\"") + image + L"\" --launcher-stdio-child " +
+      std::to_wstring(reinterpret_cast<uintptr_t>(incoming.get())) + L" " + std::to_wstring(reinterpret_cast<uintptr_t>(outgoing.get()));
+  PROCESS_INFORMATION created{};
+  const BOOL started = CreateProcessW(image, command.data(), nullptr, nullptr, TRUE,
+      CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &created);
+  DeleteProcThreadAttributeList(startup.lpAttributeList);
+  Require(started, "create actual system-server stdio receiver");
+  FixtureHandle child(created.hProcess), thread(created.hThread);
+  incoming.reset(); outgoing.reset();
+  gesher::process_identity::Process receiver;
+  Require(gesher::process_identity::ReadLiveProcess(child.get(), &receiver) &&
+      DuplicateHandle(GetCurrentProcess(), child.get(), GetCurrentProcess(), &retained, rights, FALSE, 0),
+      "pin actual receiver generation");
+  Require(g_peer_registry->Enroll(peer::OwnedHandle(retained), receiver.pid, receiver.birth,
+      peer::Role::kSystemServer, 1000, {}, nullptr), "enroll actual receiver with original system-server rules");
+  Proc source, target;
+  source.pid = self.pid; source.uid = 2000; source.identity = source_identity;
+  target.pid = receiver.pid; target.uid = 1000;
+  target.identity = g_peer_registry->FindGeneration(receiver.pid, receiver.birth, peer::Role::kSystemServer);
+  wchar_t temporary[32768]{};
+  Require(GetTempPathW(32768, temporary) != 0, "locate disposable output file");
+  const auto path = std::wstring(temporary) + L"gesher-launcher-stdio-" + std::to_wstring(self.pid) + L".log";
+  FixtureHandle log(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+  FixtureHandle nul(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+  Require(log.get() != INVALID_HANDLE_VALUE && nul.get() != INVALID_HANDLE_VALUE, "open actual write-only output and NUL input");
+  std::array<FixtureHandle, 3> metadata;
+  TransactionData transaction;
+  for (size_t i = 0; i < 3; ++i) {
+    metadata[i].reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(gesher::OfdShared), nullptr));
+    auto* mapped = static_cast<gesher::OfdShared*>(MapViewOfFile(metadata[i].get(), FILE_MAP_WRITE, 0, 0, sizeof(gesher::OfdShared)));
+    Require(mapped != nullptr, "create exact stdio OFD capability");
+    std::memset(mapped, 0, sizeof(*mapped)); mapped->magic = gesher::ofd_transfer::kMagic;
+    mapped->version = gesher::ofd_transfer::kVersion;
+    UnmapViewOfFile(mapped);
+    const uint64_t offset = transaction.data.size();
+    flat_binder_object object{}; object.hdr.type = BINDER_TYPE_FD;
+    object.binder = reinterpret_cast<uintptr_t>(i ? log.get() : nul.get());
+    const auto* object_bytes = reinterpret_cast<const uint8_t*>(&object);
+    transaction.data.insert(transaction.data.end(), object_bytes, object_bytes + sizeof(object));
+    transaction.offsets.push_back(offset);
+    transaction.descriptions.push_back({offset, reinterpret_cast<uintptr_t>(metadata[i].get()), i ? 0u : 1u, 0, 0});
+  }
+  auto malformed = transaction; malformed.descriptions[1].shared_handle = 0;
+  Require(CaptureTransactionFiles({}, source_identity, &transaction),
+      "capture all launcher stdio before managed receiver translation");
+  log.reset(); nul.reset(); for (auto& mapping : metadata) mapping.reset();
+  Buffer buffer; buffer.data = transaction.data; buffer.offsets = transaction.offsets; buffer.descriptions = transaction.descriptions;
+  const auto translated = TranslateObjects(&source, nullptr, &target, &buffer, transaction.captured);
+  std::printf("Launcher stdio: captured=%zu translated=%08x\n", transaction.captured.size(), translated);
+  Require(translated == BR_OK && transaction.captured.size() == 3,
+      "translate authenticated launcher FDs to actual managed system-server process");
+  Require(!CaptureTransactionFiles({}, source_identity, &malformed), "authenticated launcher cannot send missing OFD metadata");
+  LauncherStdio transferred;
+  for (size_t i = 0; i < 3; ++i) {
+    flat_binder_object object{}; std::memcpy(&object, buffer.data.data() + buffer.offsets[i], sizeof(object));
+    transferred.files[i] = object.binder; transferred.shared[i] = buffer.descriptions[i].shared_handle;
+  }
+  Require(ResumeThread(thread.get()) == 1 && WriteExact(requests.get(), &transferred, sizeof(transferred)), "deliver translated capability values to exact receiver");
+  Require(WaitForSingleObject(child.get(), kWait) == WAIT_OBJECT_0, "bounded real stdio receiver exit");
+  DWORD exit = STILL_ACTIVE; uint32_t used = 0;
+  Require(GetExitCodeProcess(child.get(), &exit) && !exit && ReadExact(results.get(), &used, sizeof(used)) && used == 1,
+      "real receiver used write-only stdio and closed every translated handle");
+  g_peer_registry->CloseAuthority(); g_peer_registry.reset();
+  std::puts("Launcher stdio: actual authenticated launcher to managed server capture, write-only rights and retained ownership passed");
+}
+
 void RightsStagingContracts() {
   // Actual production ServeRights and actual NPFS/kernel objects. This isolated
   // same-process client exercises delivery ownership, not private peer admission.
@@ -890,11 +1025,17 @@ void Test() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 4 && std::string_view(argv[1]) == "--launcher-stdio-child") {
+    LauncherStdioChild(reinterpret_cast<HANDLE>(std::strtoull(argv[2], nullptr, 10)),
+        reinterpret_cast<HANDLE>(std::strtoull(argv[3], nullptr, 10))); return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--launcher-stdio-only") { LauncherStdioContracts(); return 0; }
   if(argc==2&&std::string_view(argv[1])=="--local-pair-only") {LocalPairRpcContracts();return 0;}
   if(argc==5&&std::string_view(argv[1])=="--pair-rpc-client") {
     const std::wstring name(argv[2],argv[2]+std::strlen(argv[2]));LocalPairClient(name.c_str(),std::atoi(argv[3]),reinterpret_cast<HANDLE>(std::strtoull(argv[4],nullptr,10)));return 0;
   }
   if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--contracts-only")) {
+    LauncherStdioContracts();
     LocalPairRpcContracts();
     LocalRightsContracts();
     RightsStagingContracts();

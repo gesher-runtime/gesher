@@ -934,7 +934,10 @@ bool ManagedIdentity(const peer::Registry::Lease& identity) {
 bool CaptureTransactionFiles(const ProtectedIdentity& protected_peer,
     const peer::Registry::Lease& identity, TransactionData* td) {
 #ifdef GESHER_PROTECTED_BINDER
-  if (!protected_peer && !ManagedIdentity(identity)) return true;
+  // Host launchers/operators can send real stdio to a managed system server.
+  // Translation requires captured objects whenever either endpoint is managed,
+  // so retain every authenticated registry sender, including those host roles.
+  if (!protected_peer && !identity) return true;
   if (!wire::ValidFileDescriptions(td->data, td->offsets, td->descriptions)) return false;
   HANDLE process = protected_peer ? protected_peer->process() : identity->process.get();
   for (const auto& description : td->descriptions) {

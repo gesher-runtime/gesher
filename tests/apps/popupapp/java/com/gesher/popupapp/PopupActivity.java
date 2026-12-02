@@ -164,9 +164,44 @@ public class PopupActivity extends Activity {
         for (View root : WindowManagerGlobal.getInstance().getWindowViews()) {
             if (root == getWindow().getDecorView() || !root.isAttachedToWindow()) continue;
             ListView list = findList(root);
-            if (list != null && list.getChildCount() > index
-                    && list.getChildAt(index).getWidth() > 0) {
-                say("PopupActivity " + what + " at " + center(list.getChildAt(index)));
+            int child = list == null ? -1 : index - list.getFirstVisiblePosition();
+            if (list != null && list.getFirstVisiblePosition() >= 0 && child >= 0 && list.getChildCount() > child
+                    && list.isShown() && root.isLaidOut() && !root.isLayoutRequested()
+                    && list.isLaidOut() && !list.isLayoutRequested()
+                    && list.getChildAt(child).isLaidOut()
+                    && list.getChildAt(child).getWidth() > 0 && list.getChildAt(child).getHeight() > 0
+                    && !list.getChildAt(child).isLayoutRequested()) {
+                // Width alone can belong to a recycled or provisional layout.
+                // Report the row after a real draw traversal, so the runner's
+                // later click uses the geometry actually displayed by this popup.
+                final View row = list.getChildAt(child);
+                final View popupRoot = root;
+                final boolean[] waiting = {true};
+                final ViewTreeObserver observer = root.getViewTreeObserver();
+                final ViewTreeObserver.OnPreDrawListener drawn = new ViewTreeObserver.OnPreDrawListener() {
+                    @Override public boolean onPreDraw() {
+                        if (observer.isAlive()) observer.removeOnPreDrawListener(this);
+                        popupRoot.post(() -> {
+                            if (!waiting[0]) return;
+                            waiting[0] = false;
+                            if (popupRoot.isAttachedToWindow() && row.isShown()
+                                    && !popupRoot.isLayoutRequested() && !list.isLayoutRequested()
+                                    && row.getParent() == list && list.getPositionForView(row) == index
+                                    && !row.isLayoutRequested()) {
+                                say("PopupActivity " + what + " at " + center(row));
+                            } else if (tries > 0) findList(what, index, tries - 1);
+                        });
+                        return true;
+                    }
+                };
+                observer.addOnPreDrawListener(drawn);
+                root.invalidate();
+                mHandler.postDelayed(() -> {
+                    if (!waiting[0]) return;
+                    waiting[0] = false;
+                    if (observer.isAlive()) observer.removeOnPreDrawListener(drawn);
+                    if (tries > 0) findList(what, index, tries - 1);
+                }, 200);
                 return;
             }
         }
