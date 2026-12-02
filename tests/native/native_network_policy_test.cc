@@ -8,8 +8,20 @@
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <fwpmu.h>
 namespace storage = gesher::usb_storage;
 namespace container = gesher::appcontainer;
+namespace {
+HANDLE foreign_engine = nullptr;
+UINT64 foreign_filter = 0;
+void CleanupForeignFilter() {
+  if (foreign_filter && foreign_engine)
+    FwpmFilterDeleteById0(foreign_engine, foreign_filter);
+  if (foreign_engine) FwpmEngineClose0(foreign_engine);
+  foreign_filter = 0;
+  foreign_engine = nullptr;
+}
+}
 void Check(bool result, const char *label) {
   if (!result) {
     std::fprintf(stderr, "FAIL %s win32=%lu winsock=%d\n", label,
@@ -42,6 +54,27 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
   Check(argc == 1, "arguments");
+  {
+    HANDLE engine = nullptr, enumeration = nullptr;
+    const DWORD opened = FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, nullptr, &engine);
+    SetLastError(opened);
+    Check(opened == ERROR_SUCCESS, "real-enumeration-engine");
+    FWPM_FILTER_ENUM_TEMPLATE0 invalid{};
+    invalid.enumType = FWP_FILTER_ENUM_FULLY_CONTAINED;
+    invalid.actionMask = ~UINT32{0};
+    const DWORD old_status = FwpmFilterCreateEnumHandle0(engine, &invalid, &enumeration);
+    if (enumeration) FwpmFilterDestroyEnumHandle0(engine, enumeration);
+    enumeration = nullptr;
+    const DWORD corrected = FwpmFilterCreateEnumHandle0(engine, nullptr, &enumeration);
+    if (enumeration) FwpmFilterDestroyEnumHandle0(engine, enumeration);
+    FwpmEngineClose0(engine);
+    SetLastError(old_status);
+    Check(old_status == static_cast<DWORD>(FWP_E_LAYER_NOT_FOUND), "old-null-layer-template-rejected");
+    SetLastError(corrected);
+    Check(corrected == ERROR_SUCCESS, "actual-all-layer-enumeration");
+    std::printf("WFP actual enumeration: old-null-layer=0x%08lx corrected-null-template=0x%08lx\n",
+                old_status, corrected);
+  }
   wchar_t image[32768]{};
   Check(GetModuleFileNameW(nullptr, image, 32768), "image");
   const auto name =
@@ -92,6 +125,13 @@ int wmain(int argc, wchar_t **argv) {
         package.value, private_user, image, {true, private_network, host}, job, &policy);
     SetLastError(status);
     Check(status == ERROR_SUCCESS, "actual-WFP-configure");
+    if (foreign_filter) {
+      FWPM_FILTER0* retained = nullptr;
+      const DWORD found = FwpmFilterGetById0(foreign_engine, foreign_filter, &retained);
+      if (retained) FwpmFreeMemory0(reinterpret_cast<void**>(&retained));
+      SetLastError(found);
+      Check(found == ERROR_SUCCESS, "refresh-preserves-foreign-package-filter");
+    }
   };
   const auto probe = [&](bool allowed) {
     SID_AND_ATTRIBUTES caps[] = {{internet.value, SE_GROUP_ENABLED},
@@ -138,6 +178,32 @@ int wmain(int argc, wchar_t **argv) {
     }
   };
   configure(false, false);
+  // A persistent rule in Gesher's sublayer for a different package must
+  // survive every refresh and retirement. It targets an unused derived SID.
+  Check(std::atexit(CleanupForeignFilter) == 0, "foreign-filter-cleanup-registration");
+  const DWORD foreign_opened = FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, nullptr, &foreign_engine);
+  SetLastError(foreign_opened);
+  Check(foreign_opened == ERROR_SUCCESS, "foreign-filter-engine");
+  container::Sid foreign_package;
+  Check(container::ContainerSid(name + L".Foreign", &foreign_package) == ERROR_SUCCESS, "foreign-package-sid");
+  const GUID connect4{0xc38d57d1,0x05a7,0x4c33,{0x90,0x4f,0x7f,0xbc,0xee,0xe6,0x0e,0x82}};
+  const GUID sublayer{0x930bc2d6,0x906a,0x46ad,{0x98,0xf4,0xb8,0x8e,0xf2,0x2a,0x17,0x67}};
+  FWPM_FILTER_CONDITION0 foreign_condition{};
+  foreign_condition.fieldKey = GUID{0x71bc78fa,0xf17c,0x4997,{0xa6,0x02,0x6a,0xbb,0x26,0x1f,0x35,0x1c}};
+  foreign_condition.matchType = FWP_MATCH_EQUAL;
+  foreign_condition.conditionValue.type = FWP_SID;
+  foreign_condition.conditionValue.sid = reinterpret_cast<SID*>(foreign_package.value);
+  FWPM_FILTER0 sentinel{};
+  sentinel.displayData.name = const_cast<wchar_t*>(L"Gesher isolated foreign package preservation control");
+  sentinel.flags = 1; // FWPM_FILTER_FLAG_PERSISTENT
+  sentinel.layerKey = connect4;
+  sentinel.subLayerKey = sublayer;
+  sentinel.action.type = FWP_ACTION_BLOCK;
+  sentinel.numFilterConditions = 1;
+  sentinel.filterCondition = &foreign_condition;
+  const DWORD added = FwpmFilterAdd0(foreign_engine, &sentinel, nullptr, &foreign_filter);
+  SetLastError(added);
+  Check(added == ERROR_SUCCESS, "foreign-persistent-filter");
   probe(false);
   configure(false, true);
   probe(false); // Even a Windows LAN cap cannot bypass the host boundary.
@@ -177,6 +243,17 @@ int wmain(int argc, wchar_t **argv) {
   probe(false);
   Check(storage::NativeNetworkPolicy::Retire(package.value) == ERROR_SUCCESS,
         "WFP-and-exemption-retirement");
+  FWPM_FILTER0* retained = nullptr;
+  const DWORD retained_status = FwpmFilterGetById0(foreign_engine, foreign_filter, &retained);
+  if (retained) FwpmFreeMemory0(reinterpret_cast<void**>(&retained));
+  SetLastError(retained_status);
+  Check(retained_status == ERROR_SUCCESS, "retirement-preserves-foreign-package-filter");
+  const DWORD removed = FwpmFilterDeleteById0(foreign_engine, foreign_filter);
+  SetLastError(removed);
+  Check(removed == ERROR_SUCCESS, "foreign-persistent-filter-cleanup");
+  foreign_filter = 0;
+  CleanupForeignFilter();
+  std::puts("WFP ownership: unrelated persistent package filter survived refresh and retirement");
   policy.reset();
   closesocket(listener);
   CloseHandle(job);

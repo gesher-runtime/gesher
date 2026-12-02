@@ -258,10 +258,10 @@ struct NativeNetworkPolicy::State {
   }
   DWORD RemoveOld(bool include_owned = false) {
     HANDLE enumeration = nullptr;
-    FWPM_FILTER_ENUM_TEMPLATE0 query{};
-    query.enumType = FWP_FILTER_ENUM_FULLY_CONTAINED;
-    query.actionMask = ~UINT32{0};
-    DWORD status = FwpmFilterCreateEnumHandle0(engine, &query, &enumeration);
+    // A non-null template requires a real layerKey. GUID_NULL selects no
+    // existing layer; only a null template requests all layers. Ownership is
+    // still checked below before any persistent filter is removed.
+    DWORD status = FwpmFilterCreateEnumHandle0(engine, nullptr, &enumeration);
     if (status)
       return status;
     std::vector<UINT64> ids;
