@@ -1,14 +1,26 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // Disposable actual-SCM fixture only. The retained desktop-process capability
 // given to the tiny native witness is an isolated test boundary, not an app RPC.
+#include "usb_crosssession_file_evidence.h"
 namespace crosssession_file {
 constexpr char kPayload[]="actual-WTS-file-through-session-zero";
 struct Config {
-  uint64_t process=0;
+  uint64_t process=0,receipt=0;
   DWORD peer_pid=0, desktop_session=0;
   wchar_t pipe[160]{}, desktop_sid[192]{}, file[MAX_PATH]{}, admin_only_file[MAX_PATH]{};
 };
 struct Offer {uint64_t file=0;DWORD pid=0,session=0;};
+struct Diagnostic {DWORD magic=0,pid=0,status=ERROR_NOT_READY;char stage[96]{};};
+void Report(const Config& input,DWORD status,const char* stage) noexcept {
+  if(!input.receipt||input.receipt>INTPTR_MAX)return;
+  Handle section(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(input.receipt)));
+  auto* frame=static_cast<Diagnostic*>(MapViewOfFile(section.get(),FILE_MAP_WRITE,0,0,sizeof(Diagnostic)));
+  if(!frame)return;
+  frame->pid=GetCurrentProcessId();frame->status=status;
+  std::snprintf(frame->stage,sizeof(frame->stage),"%s",stage);
+  MemoryBarrier();frame->magic=0x31445343;
+  UnmapViewOfFile(frame);
+}
 template<class T> void Transfer(HANDLE pipe,T* object,bool write) {
   DWORD done=0;
   Require((write?WriteFile(pipe,object,sizeof(*object),&done,nullptr):
@@ -24,6 +36,7 @@ DWORD Broker(const wchar_t* control,const wchar_t* authority) {
   ULONG config_pid=0;Require(GetNamedPipeServerProcessId(configuration.get(),&config_pid)&&config_pid==authority_pid,
       "crosssession-authenticate-authority-config",ERROR_ACCESS_DENIED);
   Config input;Transfer(configuration.get(),&input,false);configuration.reset();
+  try {
   DWORD session=MAXDWORD;
   Require(ProcessIdToSessionId(GetCurrentProcessId(),&session)&&!session,
       "crosssession-broker-actually-session-zero",ERROR_ACCESS_DENIED);
@@ -70,10 +83,13 @@ DWORD Broker(const wchar_t* control,const wchar_t* authority) {
   Require(!mapping,"crosssession-no-added-writable-map",ERROR_INVALID_DATA);
   Require(WaitForSingleObject(peer.get(),0)==WAIT_TIMEOUT,"crosssession-source-retained-until-ack");
   DWORD ack=0x31465343;Transfer(server.get(),&ack,true);
-  return ERROR_SUCCESS;
+  Report(input,ERROR_SUCCESS,"complete");return ERROR_SUCCESS;
+  }catch(const Failure& failure){Report(input,failure.status,failure.stage);return failure.status;}
+  catch(...){Report(input,ERROR_NOT_ENOUGH_MEMORY,"broker-exception");return ERROR_NOT_ENOUGH_MEMORY;}
 }
 DWORD Client() {
   Config input;Transfer(GetStdHandle(STD_INPUT_HANDLE),&input,false);
+  try {
   DWORD session=0;Require(ProcessIdToSessionId(GetCurrentProcessId(),&session)&&session&&
       session==input.desktop_session&&input.peer_pid&&input.file[MAX_PATH-1]==0&&
       input.admin_only_file[MAX_PATH-1]==0&&input.pipe[159]==0,
@@ -102,12 +118,15 @@ DWORD Client() {
   Offer offer{reinterpret_cast<uintptr_t>(file.get()),GetCurrentProcessId(),session};Transfer(pipe.get(),&offer,true);
   DWORD ack=0;Transfer(pipe.get(),&ack,false);
   Require(ack==0x31465343,"crosssession-original-file-ack",ERROR_INVALID_DATA);
-  return ERROR_SUCCESS;
+  Report(input,ERROR_SUCCESS,"complete");return ERROR_SUCCESS;
+  }catch(const Failure& failure){Report(input,failure.status,failure.stage);return failure.status;}
+  catch(...){Report(input,ERROR_NOT_ENOUGH_MEMORY,"client-exception");return ERROR_NOT_ENOUGH_MEMORY;}
 }
 }
 DWORD CrossSessionFileBroker(const wchar_t* control,const wchar_t* authority){return crosssession_file::Broker(control,authority);}
 DWORD CrossSessionFileClient(){return crosssession_file::Client();}
-void CrossSessionFileRpc(const storage::ProtectedIdentity& identity,HANDLE desktop,HANDLE desktop_job) {
+void CrossSessionFileRpc(const storage::ProtectedIdentity& identity,HANDLE desktop,HANDLE desktop_job,
+    CrossSessionFileEvidence* observation=nullptr) {
   namespace rpc=crosssession_file;
   HANDLE raw_job=nullptr;Check(storage::CreateProtectedOwnerJob(&raw_job),"crosssession-private-broker-job");
   Handle broker_job(raw_job);
@@ -166,6 +185,14 @@ void CrossSessionFileRpc(const storage::ProtectedIdentity& identity,HANDLE deskt
   broker_spec.standard_handles={};
   Check(storage::AuthorityLaunch::CreatePrivateBroker(identity,broker_spec,&broker),"crosssession-create-native-broker");
   rpc::Config app_config,broker_config;
+  Handle broker_receipt(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(rpc::Diagnostic),nullptr));
+  Handle client_receipt(CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(rpc::Diagnostic),nullptr));
+  Require(broker_receipt&&client_receipt,"crosssession-anonymous-diagnostic-sections");
+  const auto offer_receipt=[](HANDLE section,HANDLE process){HANDLE offered=nullptr;
+    Require(DuplicateHandle(GetCurrentProcess(),section,process,&offered,FILE_MAP_WRITE,FALSE,0),
+        "crosssession-exact-diagnostic-capability");return reinterpret_cast<uintptr_t>(offered);};
+  broker_config.receipt=offer_receipt(broker_receipt.get(),broker->process());
+  app_config.receipt=offer_receipt(client_receipt.get(),app->process());
   app_config.peer_pid=broker->pid();broker_config.peer_pid=app->pid();
   app_config.desktop_session=broker_config.desktop_session=identity.session();
   Require(std::swprintf(app_config.pipe,std::size(app_config.pipe),L"\\\\.\\pipe\\gesher-crosssession-%lu-%lu-%llu",
@@ -206,9 +233,23 @@ void CrossSessionFileRpc(const storage::ProtectedIdentity& identity,HANDLE deskt
   Require(configured==sizeof(broker_config),"crosssession-config-exact-frame",ERROR_INVALID_DATA);
   broker_input.reset();Check(app->Resume(),"crosssession-resume-WTS-client");
   HANDLE processes[]{broker->process(),app->process()};
-  Require(WaitForMultipleObjects(2,processes,TRUE,10000)==WAIT_OBJECT_0,"crosssession-bounded-RPC-completion",ERROR_TIMEOUT);
-  for(HANDLE process:processes){DWORD code=ERROR_NOT_READY;Require(GetExitCodeProcess(process,&code),"crosssession-child-exit");
-    Check(code,"crosssession-real-file-RPC");}
+  const DWORD completed=WaitForMultipleObjects(2,processes,TRUE,10000);
+  DWORD exits[2]{ERROR_NOT_READY,ERROR_NOT_READY};
+  for(size_t i=0;i<2;++i)Require(GetExitCodeProcess(processes[i],&exits[i]),"crosssession-child-exit");
+  if(observation){
+    observation->broker_exit=exits[0];observation->client_exit=exits[1];
+    const auto collect=[](HANDLE section,DWORD expected,DWORD exit,DWORD* valid,char (&stage)[96]){
+      auto* frame=static_cast<const rpc::Diagnostic*>(MapViewOfFile(section,FILE_MAP_READ,0,0,sizeof(rpc::Diagnostic)));
+      if(!frame)return;
+      if(frame->magic==0x31445343&&frame->pid==expected&&frame->status==exit&&
+          std::memchr(frame->stage,0,sizeof(frame->stage))){std::memcpy(stage,frame->stage,sizeof(stage));*valid=1;}
+      UnmapViewOfFile(frame);};
+    collect(broker_receipt.get(),broker->pid(),exits[0],&observation->broker_receipt,observation->broker_stage);
+    collect(client_receipt.get(),app->pid(),exits[1],&observation->client_receipt,observation->client_stage);
+  }
+  Require(completed==WAIT_OBJECT_0,"crosssession-bounded-RPC-completion",ERROR_TIMEOUT);
+  Check(exits[0],"crosssession-broker-real-file-RPC");
+  Check(exits[1],"crosssession-client-real-file-RPC");
   Check(storage::StopProtectedOwnerJob(broker_job.get()),"crosssession-private-job-empty");
   std::puts("PASS: actual session-zero private native broker and different-SID WTS client, authenticated NPFS peer PIDs, retained exact file capability, original payload and read-only kernel rights; isolated process-capability fixture");
 }

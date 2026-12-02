@@ -17,6 +17,7 @@
 #include "usb_heap_control_wire.h"
 #include "usb_scm_profile_control.h"
 #include "usb_pipe_gate_pair_evidence.h"
+#include "usb_crosssession_file_evidence.h"
 #include <aclapi.h>
 #include <securityappcontainer.h>
 #include <sddl.h>
@@ -234,6 +235,7 @@ struct Evidence {
   DWORD pipe_gate_status = ERROR_NOT_READY;
   char pipe_gate_stage[96]{};
   PipeGatePairEvidence pipe_gate_pair;
+  CrossSessionFileEvidence crosssession_file;
   DWORD independent_lowbox_attempted = 0, independent_lowbox_status = ERROR_NOT_READY;
   char independent_lowbox_stage[96]{};
   DWORD cleanup = ERROR_SUCCESS;
@@ -267,7 +269,8 @@ struct Evidence {
 // and trace printer validate counts/strings before using the received record.
 static_assert(std::is_trivially_copyable_v<Evidence> &&
               std::is_standard_layout_v<Evidence> &&
-              sizeof(Evidence) <= 65536 + sizeof(GuestLoaderTrace) + sizeof(PipeGatePairEvidence) + 128);
+              sizeof(Evidence) <= 65536 + sizeof(GuestLoaderTrace) + sizeof(PipeGatePairEvidence) +
+              sizeof(CrossSessionFileEvidence) + 128);
 struct Configuration {
   std::wstring name, image, directory;
   DWORD session = 0;
@@ -3760,7 +3763,7 @@ Evidence RunSystem() {
     evidence.wts_integrity = *GetSidSubAuthority(integrity.label.Label.Sid,
         *GetSidSubAuthorityCount(integrity.label.Label.Sid) - 1);
     evidence.crosssession_file_attempted = 1;
-    CrossSessionFileRpc(*identity, desktop.get(), service_job.get());
+    CrossSessionFileRpc(*identity, desktop.get(), service_job.get(), &evidence.crosssession_file);
     evidence.crosssession_file_completed = 1;
     if (first_broker_failure.status != ERROR_SUCCESS) {
       if (!desktop_snapshot.empty())
@@ -4047,6 +4050,10 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
         evidence.native_broker_completed, evidence.crosssession_file_attempted, evidence.crosssession_file_completed);
     std::printf("Protected WTS client token: elevated=%lu integrity-rid=%lu ui-access=%lu\n",
         evidence.wts_elevation, evidence.wts_integrity, evidence.wts_ui_access);
+    const auto& file_rpc=evidence.crosssession_file;
+    std::printf("Protected crosssession file child: broker-exit=%lu receipt=%lu stage=%.*s client-exit=%lu receipt=%lu stage=%.*s\n",
+        file_rpc.broker_exit,file_rpc.broker_receipt,static_cast<int>(sizeof(file_rpc.broker_stage)),file_rpc.broker_stage,
+        file_rpc.client_exit,file_rpc.client_receipt,static_cast<int>(sizeof(file_rpc.client_stage)),file_rpc.client_stage);
     std::printf("Protected guest contracts: actual-lowbox=%lu WTS-private-file-seals=%lu\n",
         evidence.protected_lowbox_completed, evidence.file_seal_identity_completed);
     const auto& gates = evidence.pipe_gate_pair;
