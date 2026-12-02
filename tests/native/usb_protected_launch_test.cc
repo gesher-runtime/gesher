@@ -222,6 +222,8 @@ struct GuestLoaderTrace {
 struct Evidence {
   DWORD magic = 0x47504c54;
   DWORD status = ERROR_SUCCESS;
+  DWORD independent_lowbox_attempted = 0, independent_lowbox_status = ERROR_NOT_READY;
+  char independent_lowbox_stage[96]{};
   DWORD cleanup = ERROR_SUCCESS;
   DWORD profile_identity_created = 0, profile_unload_attempted = 0;
   DWORD profile_unload_status = ERROR_NOT_READY, profile_privilege_restore_status = ERROR_NOT_READY;
@@ -3333,6 +3335,7 @@ void AppendGdiTrace(const GuestLoaderTrace& gdi, GuestLoaderTrace* trace) {
 
 Evidence RunSystem() {
   Evidence evidence;
+  Failure first_broker_failure{ERROR_SUCCESS, nullptr};
   bool installed = false;
   bool production_attempted = false;
   storage::ProtectedIdentityCleanup cleanup;
@@ -3417,7 +3420,17 @@ Evidence RunSystem() {
       }
     }
     DesktopHelper(desktop.get(), service_job.get(), identity->sid(), capability.value, desktop_snapshot);
-    PrivateBrokerNetwork(*identity, capability.value, desktop_user, &evidence.guest_loader_trace);
+    try {
+      PrivateBrokerNetwork(*identity, capability.value, desktop_user, &evidence.guest_loader_trace);
+    } catch (const Failure& failure) {
+      if (!config.lowbox_iat_trace || failure.status != 0xc0000142 ||
+          std::strcmp(failure.stage, "private-broker-user32-initialization") != 0) throw;
+      // Explicit diagnostics only: retain this failed production contract and
+      // independently exercise the existing lowbox/owned-desktop observations.
+      // A later success can never replace this original failure.
+      first_broker_failure = failure;
+      evidence.independent_lowbox_attempted = 1;
+    }
     const std::wstring temporary = config.directory + L"\\private-data";
     PrivateDirectory(temporary, true);
     Check(container::Grant(temporary, identity->sid(), FILE_ALL_ACCESS, true), "private-data-user-acl");
@@ -3705,6 +3718,13 @@ Evidence RunSystem() {
     evidence.status = failure.status;
     std::snprintf(evidence.stage, sizeof(evidence.stage), "%s", failure.stage);
   } catch (...) { evidence.status = ERROR_NOT_ENOUGH_MEMORY; }
+  if (first_broker_failure.status != ERROR_SUCCESS) {
+    evidence.independent_lowbox_status = evidence.status;
+    std::snprintf(evidence.independent_lowbox_stage, sizeof(evidence.independent_lowbox_stage),
+        "%s", evidence.stage);
+    evidence.status = first_broker_failure.status;
+    std::snprintf(evidence.stage, sizeof(evidence.stage), "%s", first_broker_failure.stage);
+  }
   const auto record_cleanup = [&evidence](DWORD error, const char* operation) {
     if (error != ERROR_SUCCESS && evidence.cleanup == ERROR_SUCCESS) {
       evidence.cleanup = error;
@@ -3947,6 +3967,10 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
         static_cast<unsigned long>(evidence.system_caller_token_access));
     std::printf("Protected launch: stage=%s win32=%lu cleanup_win32=%lu cleanup_stage=%s\n", evidence.stage,
         static_cast<unsigned long>(evidence.status), static_cast<unsigned long>(evidence.cleanup), evidence.cleanup_stage);
+    if (evidence.independent_lowbox_attempted)
+      std::printf("Protected independent lowbox diagnostic: stage=%.*s win32=%lu original-broker-failure-preserved=1\n",
+          static_cast<int>(sizeof(evidence.independent_lowbox_stage)), evidence.independent_lowbox_stage,
+          static_cast<unsigned long>(evidence.independent_lowbox_status));
     for (size_t i = 0; i < std::size(kGuestLoaderProbes); ++i) {
       const auto& probe = evidence.guest_loader[i];
       if (probe.attempted)
