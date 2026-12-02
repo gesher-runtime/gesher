@@ -824,9 +824,12 @@ void ApplicationSharedMemoryMetadata() {
   }
 }
 
-void SenderApplicationSharedMemory() {
-  // This tests the sender's offer, not broker admission. Exact producer and
-  // file-object authentication remain exercised by native broker tests.
+void SenderProtectedDescriptors() {
+  // Protected IPC carries ordinary file/zero/random OFDs as well as the
+  // broker's reduced ApplicationSharedMemory replies. The sender offers its
+  // exact handle plus OFD; the native broker authenticates and validates both,
+  // and reduces a matching published ApplicationSharedMemory object itself.
+  // These sender checks do not establish broker admission or memory reduction.
   for (unsigned kind = 0; kind != 5; ++kind) {
     Peer p; p.protected_endpoint = true; p.sending_kind = kind;
     p.fail_capture_descriptor = kind == 4;
@@ -838,16 +841,18 @@ void SenderApplicationSharedMemory() {
     std::vector<gesher::DescriptorSnapshotPtr> pins;
     const bool result = gesher::SendFds(reinterpret_cast<uint8_t*>(&object), sizeof(object),
         &offset, sizeof(offset), &descriptions, &pins);
-    Check(result == (kind == 0), "protected sender offers only a captured ordinary file kind");
-    Check(p.shares == 0, "protected offer never exposes writable OFD metadata");
+    const bool supported = kind <= static_cast<unsigned>(gesher::DescriptorKind::kRandom);
+    Check(result == supported, "protected sender offers only captured transferable descriptor kinds");
+    Check(p.shares == (supported ? 1u : 0u), "protected offer pairs one captured handle with its exact OFD");
     Check(object.cookie == 0xaabbccdd00000001ULL, "protected offer preserves Android ownership cookie");
-    if (kind == 0) {
+    if (supported) {
       Check(pins.size() == 1 && descriptions.size() == 1 &&
             object.pad_binder == reinterpret_cast<uintptr_t>(pins[0]->handle) && object.pad_flags == 0,
             "protected offer pins exactly the offered file handle");
-      Check(descriptions[0].object_offset == 0 && descriptions[0].shared_handle == 0 &&
-            descriptions[0].kind == gesher::binder_wire::kApplicationSharedMemoryDescription &&
-            descriptions[0].reserved == 0, "protected offer carries only its typed metadata");
+      Check(descriptions[0].object_offset == 0 &&
+            descriptions[0].shared_handle == reinterpret_cast<uintptr_t>(pins[0]->handle) + 0x10000 &&
+            descriptions[0].kind == kind && descriptions[0].reserved == 0,
+            "protected offer carries its matching OFD and captured descriptor kind");
     } else {
       Check(descriptions.empty() && pins.empty() && object.pad_binder == 0,
             "unsupported protected offer has no transferable capability");
@@ -1130,7 +1135,7 @@ int main(int argc, char** argv) {
 #endif
 #if FIXTURE_APPLICATION_SHARED_MEMORY
   fixture::ApplicationSharedMemoryMetadata();
-  fixture::SenderApplicationSharedMemory();
+  fixture::SenderProtectedDescriptors();
 #endif
   fixture::FdAndOwnershipFailures();
   fixture::MixedCommands();
