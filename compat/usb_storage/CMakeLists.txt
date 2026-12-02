@@ -43,7 +43,7 @@ set_target_properties(native_network_policy_test PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 target_compile_options(native_network_policy_test PRIVATE -Wall -Wextra -Werror -fexceptions)
 target_link_options(native_network_policy_test PRIVATE -municode -static)
-target_link_libraries(native_network_policy_test PRIVATE fwpuclnt iphlpapi ws2_32 advapi32 userenv bcrypt ole32 shell32 uuid)
+target_link_libraries(native_network_policy_test PRIVATE fwpuclnt iphlpapi ws2_32 advapi32 userenv bcrypt ole32 shell32 uuid netapi32)
 
 # Full launch validation needs a disposable LocalSystem test host with an
 # ordinary desktop user logged on. The default invocation tests refusal.

@@ -11,6 +11,8 @@
 #include <ws2tcpip.h>
 #include <fwpmu.h>
 #include <sddl.h>
+#include <lm.h>
+#include <bcrypt.h>
 namespace storage = gesher::usb_storage;
 namespace container = gesher::appcontainer;
 namespace {
@@ -158,7 +160,8 @@ void DumpOwnedPort(USHORT port, HANDLE token) {
   }
   FwpmFilterDestroyEnumHandle0(foreign_engine, enumeration);
 }
-void DumpDrops(FILETIME started, USHORT port) {
+bool DumpDrops(FILETIME started, USHORT port) {
+  bool owned_block = false;
   const ULONGLONG deadline = GetTickCount64() + 2000;
   bool matched = false;
   do {
@@ -166,7 +169,7 @@ void DumpDrops(FILETIME started, USHORT port) {
     query.startTime = started; GetSystemTimeAsFileTime(&query.endTime);
     HANDLE enumeration = nullptr;
     const DWORD opened = FwpmNetEventCreateEnumHandle0(foreign_engine, &query, &enumeration);
-    if (opened) { std::printf("WFP drop enumeration error=%lu\n", opened); return; }
+    if (opened) { std::printf("WFP drop enumeration error=%lu\n", opened); return false; }
     for (unsigned page = 0; page < 64 && GetTickCount64() < deadline; ++page) {
       FWPM_NET_EVENT1** events = nullptr; UINT32 count = 0;
       const DWORD status = FwpmNetEventEnum1(foreign_engine, enumeration, 256, &events, &count);
@@ -186,7 +189,15 @@ void DumpDrops(FILETIME started, USHORT port) {
               static_cast<unsigned long long>(drop.filterId), drop.layerId, static_cast<unsigned long>(drop.msFwpDirection), drop.isLoopback != FALSE);
           FWPM_FILTER0* filter = nullptr;
           const DWORD found = FwpmFilterGetById0(foreign_engine, drop.filterId, &filter);
-          if (!found) DumpFilter(*filter);
+          if (!found) {
+            DumpFilter(*filter);
+            const GUID own_sublayer{0x930bc2d6,0x906a,0x46ad,{0x98,0xf4,0xb8,0x8e,0xf2,0x2a,0x17,0x67}};
+            const GUID connect_layer{0xc38d57d1,0x05a7,0x4c33,{0x90,0x4f,0x7f,0xbc,0xee,0xe6,0x0e,0x82}};
+            owned_block = owned_block || (!std::memcmp(&filter->subLayerKey, &own_sublayer, sizeof(GUID)) &&
+                !std::memcmp(&filter->layerKey, &connect_layer, sizeof(GUID)) &&
+                filter->action.type == FWP_ACTION_BLOCK && filter->weight.type == FWP_UINT64 &&
+                filter->weight.uint64 && *filter->weight.uint64 == 32);
+          }
           else std::printf("WFP dropped-filter lookup error=%lu\n", found);
           FwpmFreeMemory0(reinterpret_cast<void**>(&filter));
         }
@@ -195,10 +206,11 @@ void DumpDrops(FILETIME started, USHORT port) {
       if (status || !count) break;
     }
     FwpmNetEventDestroyEnumHandle0(foreign_engine, enumeration);
-    if (!matched) Sleep(100);
-  } while (!matched && GetTickCount64() < deadline);
+    if (!owned_block) Sleep(100);
+  } while (!owned_block && GetTickCount64() < deadline);
   std::printf("WFP bounded actual tuple events: matched=%d\n", matched);
   std::fflush(stdout);
+  return owned_block;
 }
 }
 void Check(bool result, const char *label) {
@@ -208,6 +220,229 @@ void Check(bool result, const char *label) {
     std::exit(1);
   }
 }
+
+namespace {
+std::wstring alternate_account;
+HANDLE alternate_logon = nullptr, alternate_lowbox = nullptr, alternate_impersonation = nullptr;
+HANDLE previous_thread_token = nullptr;
+bool alternate_active = false;
+UINT64 alternate_filters[2]{};
+void CleanupAlternateUser() {
+  // Check exits the process: cleanup cannot rely on automatic destructors.
+  if (alternate_active) {
+    const BOOL restored = previous_thread_token ? SetThreadToken(nullptr, previous_thread_token) : RevertToSelf();
+    if (!restored && !RevertToSelf()) TerminateProcess(GetCurrentProcess(), GetLastError());
+    alternate_active = false;
+  }
+  for (auto& filter : alternate_filters) {
+    if (filter && foreign_engine) FwpmFilterDeleteById0(foreign_engine, filter);
+    filter = 0;
+  }
+  for (HANDLE* token : {&alternate_impersonation, &alternate_lowbox, &alternate_logon, &previous_thread_token}) {
+    if (*token) CloseHandle(*token);
+    *token = nullptr;
+  }
+  if (!alternate_account.empty()) NetUserDel(nullptr, alternate_account.c_str());
+  alternate_account.clear();
+}
+void AlternateUserControl(PSID package, PSID private_user, PSID internet, PSID lan, USHORT owned_port) {
+  Check(std::atexit(CleanupAlternateUser) == 0, "alternate-user-cleanup-registration");
+  BYTE random[24]{};
+  Check(BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0,
+        "alternate-account-random");
+  const wchar_t hex[] = L"0123456789abcdef";
+  std::wstring account = L"GshWfp";
+  for (unsigned i = 0; i < 6; ++i) {
+    account += hex[random[i] >> 4]; account += hex[random[i] & 15];
+  }
+  std::wstring password = L"G!7a";
+  for (BYTE value : random) { password += hex[value >> 4]; password += hex[value & 15]; }
+  SecureZeroMemory(random, sizeof(random));
+  USER_INFO_1 info{};
+  info.usri1_name = account.data(); info.usri1_password = password.data();
+  info.usri1_priv = USER_PRIV_USER; info.usri1_flags = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD;
+  DWORD parameter = 0;
+  const DWORD created = NetUserAdd(nullptr, 1, reinterpret_cast<BYTE*>(&info), &parameter);
+  SetLastError(created);
+  Check(created == NERR_Success, "actual-alternate-account-create");
+  alternate_account = account;
+  const BOOL logged_on = LogonUserW(account.c_str(), L".", password.c_str(), LOGON32_LOGON_INTERACTIVE,
+                                    LOGON32_PROVIDER_DEFAULT, &alternate_logon);
+  const DWORD logon_status = logged_on ? ERROR_SUCCESS : GetLastError();
+  SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
+  SetLastError(logon_status);
+  Check(logged_on, "actual-alternate-account-logon");
+  using CreateLowbox = LONG(NTAPI*)(PHANDLE, HANDLE, ACCESS_MASK, PVOID, PSID, DWORD,
+                                   PSID_AND_ATTRIBUTES, DWORD, PHANDLE);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto create = ntdll ? reinterpret_cast<CreateLowbox>(
+      reinterpret_cast<void*>(GetProcAddress(ntdll, "NtCreateLowBoxToken"))) : nullptr;
+  Check(create != nullptr, "actual-alternate-lowbox-api");
+  SID_AND_ATTRIBUTES caps[]{{internet, SE_GROUP_ENABLED}, {lan, SE_GROUP_ENABLED}};
+  const LONG lowbox_status = create(&alternate_lowbox, alternate_logon, TOKEN_ALL_ACCESS,
+                                    nullptr, package, 2, caps, 0, nullptr);
+  std::printf("WFP actual alternate user lowbox: ntstatus=0x%08lx\n", static_cast<unsigned long>(lowbox_status));
+  SetLastError(static_cast<DWORD>(lowbox_status));
+  Check(lowbox_status >= 0 && alternate_lowbox, "actual-alternate-lowbox-token");
+  Check(DuplicateTokenEx(alternate_lowbox, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr,
+                        SecurityImpersonation, TokenImpersonation, &alternate_impersonation),
+        "actual-alternate-impersonation-token");
+  std::vector<BYTE> actual_user(65536), actual_package(65536);
+  DWORD moved = 0, contained = 0;
+  Check(GetTokenInformation(alternate_impersonation, TokenUser, actual_user.data(),
+          static_cast<DWORD>(actual_user.size()), &moved) &&
+        !EqualSid(reinterpret_cast<TOKEN_USER*>(actual_user.data())->User.Sid, private_user),
+        "actual-alternate-windows-user-differs");
+  const PSID wrong_user = reinterpret_cast<TOKEN_USER*>(actual_user.data())->User.Sid;
+  Check(GetTokenInformation(alternate_impersonation, TokenIsAppContainer, &contained, sizeof(contained), &moved) && contained &&
+        GetTokenInformation(alternate_impersonation, TokenAppContainerSid, actual_package.data(),
+          static_cast<DWORD>(actual_package.size()), &moved) &&
+        EqualSid(reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(actual_package.data())->TokenAppContainer, package),
+        "actual-alternate-user-same-AppContainer");
+  wchar_t *user_text = nullptr, *package_text = nullptr;
+  Check(ConvertSidToStringSidW(wrong_user, &user_text) && ConvertSidToStringSidW(package, &package_text),
+        "alternate-control-sid-text");
+  const auto sddl = L"O:SYG:SYD:(A;;CC;;;" + std::wstring(user_text) + L")(A;;CC;;;" + package_text + L")";
+  LocalFree(user_text); LocalFree(package_text);
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  Check(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr),
+        "alternate-control-user-and-package-descriptor");
+  SOCKET ordinary = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  Check(ordinary != INVALID_SOCKET, "alternate-ordinary-listener");
+  BOOL exclusive = TRUE;
+  sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  Check(!setsockopt(ordinary, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&exclusive), sizeof(exclusive)) &&
+        !bind(ordinary, reinterpret_cast<sockaddr*>(&address), sizeof(address)) && !listen(ordinary, 1),
+        "alternate-ordinary-listener-bind");
+  int address_size = sizeof(address);
+  Check(!getsockname(ordinary, reinterpret_cast<sockaddr*>(&address), &address_size), "alternate-control-port");
+  FWPM_FILTER_CONDITION0 conditions[6]{};
+  conditions[0].fieldKey = GUID{0x632ce23b,0x5167,0x435c,{0x86,0xd7,0xe9,0x03,0x68,0x4a,0xa8,0x0c}};
+  conditions[0].matchType = FWP_MATCH_FLAGS_ALL_SET;
+  conditions[0].conditionValue.type = FWP_UINT32; conditions[0].conditionValue.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;
+  conditions[1].fieldKey = GUID{0xb235ae9a,0x1d64,0x49b8,{0xa4,0x4c,0x5f,0xf3,0xd9,0x09,0x50,0x45}};
+  conditions[1].matchType = FWP_MATCH_EQUAL;
+  FWP_V4_ADDR_AND_MASK loopback{0x7f000001, 0xffffffff};
+  conditions[1].conditionValue.type = FWP_V4_ADDR_MASK; conditions[1].conditionValue.v4AddrMask = &loopback;
+  conditions[2].fieldKey = GUID{0xc35a604d,0xd22b,0x4e1a,{0x91,0xb4,0x68,0xf6,0x74,0xee,0x67,0x4b}};
+  conditions[2].matchType = FWP_MATCH_EQUAL;
+  conditions[2].conditionValue.type = FWP_UINT16; conditions[2].conditionValue.uint16 = ntohs(address.sin_port);
+  conditions[3].fieldKey = GUID{0x3971ef2b,0x623e,0x4f9a,{0x8c,0xb1,0x6e,0x79,0xb8,0x06,0xb9,0xa7}};
+  conditions[3].matchType = FWP_MATCH_EQUAL;
+  conditions[3].conditionValue.type = FWP_UINT8; conditions[3].conditionValue.uint8 = IPPROTO_TCP;
+  conditions[4].fieldKey = GUID{0x71bc78fa,0xf17c,0x4997,{0xa6,0x02,0x6a,0xbb,0x26,0x1f,0x35,0x1c}};
+  conditions[4].matchType = FWP_MATCH_EQUAL;
+  conditions[4].conditionValue.type = FWP_SID; conditions[4].conditionValue.sid = reinterpret_cast<SID*>(package);
+  conditions[5].fieldKey = GUID{0xaf043a0a,0xb34d,0x4f86,{0x97,0x9c,0xc9,0x03,0x71,0xaf,0x6e,0x66}};
+  conditions[5].matchType = FWP_MATCH_EQUAL;
+  FWP_BYTE_BLOB sd{GetSecurityDescriptorLength(descriptor), reinterpret_cast<BYTE*>(descriptor)};
+  conditions[5].conditionValue.type = FWP_SECURITY_DESCRIPTOR_TYPE; conditions[5].conditionValue.sd = &sd;
+  FWPM_FILTER0 control{};
+  control.layerKey = GUID{0xc38d57d1,0x05a7,0x4c33,{0x90,0x4f,0x7f,0xbc,0xee,0xe6,0x0e,0x82}};
+  control.subLayerKey = GUID{0x930bc2d6,0x906a,0x46ad,{0x98,0xf4,0xb8,0x8e,0xf2,0x2a,0x17,0x67}};
+  control.filterCondition = conditions; control.numFilterConditions = 4;
+  UINT64 weight = 20; control.weight.type = FWP_UINT64; control.weight.uint64 = &weight;
+  control.action.type = FWP_ACTION_BLOCK;
+  control.displayData.name = const_cast<wchar_t*>(L"Gesher CI alternate effective identity block control");
+  DWORD added = FwpmFilterAdd0(foreign_engine, &control, nullptr, &alternate_filters[0]);
+  SetLastError(added); Check(added == ERROR_SUCCESS, "alternate-control-block20");
+  weight = 24; control.numFilterConditions = 6; control.action.type = FWP_ACTION_PERMIT;
+  control.displayData.name = const_cast<wchar_t*>(L"Gesher CI exact alternate effective user and package positive");
+  added = FwpmFilterAdd0(foreign_engine, &control, nullptr, &alternate_filters[1]);
+  LocalFree(descriptor);
+  SetLastError(added); Check(added == ERROR_SUCCESS, "alternate-control-permit24");
+  if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_IMPERSONATE, TRUE, &previous_thread_token))
+    Check(GetLastError() == ERROR_NO_TOKEN, "retain-original-thread-token");
+  const auto connect_as_alternate = [&](USHORT port, bool expected) {
+    Check(SetThreadToken(nullptr, alternate_impersonation), "set-actual-alternate-lowbox-impersonation");
+    alternate_active = true;
+    // Every actual socket is CREATED while the verified foreign lowbox token
+    // is effective; an inherited socket would not establish this boundary.
+    SOCKET client = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, 0);
+    int failure = client == INVALID_SOCKET ? WSAGetLastError() : 0;
+    bool connected = false; int sent = 0;
+    FILETIME started{}; GetSystemTimeAsFileTime(&started);
+    if (client != INVALID_SOCKET) {
+      u_long nonblocking = 1;
+      if (!ioctlsocket(client, FIONBIO, &nonblocking)) {
+        sockaddr_in remote{}; remote.sin_family = AF_INET;
+        remote.sin_addr.s_addr = htonl(INADDR_LOOPBACK); remote.sin_port = htons(port);
+        connected = !connect(client, reinterpret_cast<sockaddr*>(&remote), sizeof(remote));
+        failure = connected ? 0 : WSAGetLastError();
+        if (!connected && failure == WSAEWOULDBLOCK) {
+          fd_set writable, errors; FD_ZERO(&writable); FD_ZERO(&errors);
+          FD_SET(client, &writable); FD_SET(client, &errors);
+          timeval limit{5, 0};
+          const int ready = select(0, nullptr, &writable, &errors, &limit);
+          int bytes = sizeof(failure);
+          if (ready > 0 && !getsockopt(client, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&failure), &bytes))
+            connected = !failure;
+          else failure = ready == 0 ? WSAETIMEDOUT : WSAGetLastError();
+        }
+        if (connected) sent = send(client, "N", 1, 0);
+      } else failure = WSAGetLastError();
+    }
+    const BOOL restored = previous_thread_token ? SetThreadToken(nullptr, previous_thread_token) : RevertToSelf();
+    if (!restored) {
+      const DWORD restore_error = GetLastError();
+      // Never run account/filter cleanup with foreign authority.
+      if (!RevertToSelf()) TerminateProcess(GetCurrentProcess(), restore_error);
+      alternate_active = false;
+      SetLastError(restore_error); Check(false, "restore-original-thread-authority");
+    }
+    alternate_active = false;
+    HANDLE restored_token = nullptr;
+    const BOOL has_token = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &restored_token);
+    const DWORD restored_error = has_token ? ERROR_SUCCESS : GetLastError();
+    bool same_token = false;
+    if (previous_thread_token && has_token) {
+      TOKEN_STATISTICS before{}, after{}; DWORD token_bytes = 0;
+      same_token = GetTokenInformation(previous_thread_token, TokenStatistics, &before, sizeof(before), &token_bytes) &&
+          GetTokenInformation(restored_token, TokenStatistics, &after, sizeof(after), &token_bytes) &&
+          before.TokenId.LowPart == after.TokenId.LowPart && before.TokenId.HighPart == after.TokenId.HighPart;
+    }
+    if (restored_token) CloseHandle(restored_token);
+    Check(previous_thread_token ? same_token : (!has_token && restored_error == ERROR_NO_TOKEN),
+          "checked-original-thread-token-restoration");
+    std::printf("WFP actual alternate-user socket: expected=%d connected=%d error=%d port=%u same-package=1 different-user=1\n",
+                expected, connected, failure, port);
+    if (client != INVALID_SOCKET) Check(!closesocket(client), "alternate-actual-client-close");
+    if (!expected) Check(DumpDrops(started, port), "alternate-user-denied-by-owned-block32");
+    Check(connected == expected && (connected ? sent == 1 : failure == WSAEACCES), "actual-alternate-effective-identity-policy");
+    if (expected) {
+      fd_set readable; FD_ZERO(&readable); FD_SET(ordinary, &readable);
+      timeval acceptance_limit{5, 0};
+      Check(select(0, &readable, nullptr, nullptr, &acceptance_limit) > 0,
+            "alternate-positive-accept-ready");
+      SOCKET accepted = accept(ordinary, nullptr, nullptr);
+      Check(accepted != INVALID_SOCKET, "alternate-positive-accept");
+      const DWORD receive_limit = 5000;
+      Check(!setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<const char*>(&receive_limit), sizeof(receive_limit)),
+            "alternate-positive-bounded-receive");
+      char value = 0;
+      Check(recv(accepted, &value, 1, 0) == 1 && value == 'N', "alternate-positive-actual-payload");
+      Check(!closesocket(accepted), "alternate-accepted-close");
+    }
+  };
+  connect_as_alternate(ntohs(address.sin_port), true);
+  connect_as_alternate(owned_port, false);
+  Check(!closesocket(ordinary), "alternate-ordinary-listener-close");
+  for (auto& filter : alternate_filters) {
+    const DWORD removed = FwpmFilterDeleteById0(foreign_engine, filter);
+    SetLastError(removed); Check(removed == ERROR_SUCCESS, "alternate-exact-filter-cleanup"); filter = 0;
+  }
+  for (HANDLE* handle : {&alternate_impersonation, &alternate_lowbox, &alternate_logon, &previous_thread_token}) {
+    if (*handle) Check(CloseHandle(*handle), "alternate-token-close");
+    *handle = nullptr;
+  }
+  const DWORD deleted = NetUserDel(nullptr, alternate_account.c_str());
+  SetLastError(deleted); Check(deleted == NERR_Success, "actual-alternate-account-delete");
+  alternate_account.clear();
+  std::puts("WFP actual effective-token intersection: foreign Windows user/same package ordinary positive, owned block32 negative; no foreign-user process launch claimed");
+}
+}
+
 int wmain(int argc, wchar_t **argv) {
   WSADATA data{};
   Check(!WSAStartup(MAKEWORD(2, 2), &data), "winsock");
@@ -504,6 +739,7 @@ int wmain(int argc, wchar_t **argv) {
   other_profile.clear();
   other_image.clear();
   std::puts("WFP native package identity: same-image native broker allowed; different AppContainer ordinary-loopback allowed and owned-endpoint denied");
+  AlternateUserControl(package.value, private_user, internet.value, lan.value, own.port);
   // A normal Windows process, even under this same Windows user, cannot send
   // to the protected receiver. Its different executable is not the closed
   // broker, and it has no package SID. This is a real Winsock/WFP negative.

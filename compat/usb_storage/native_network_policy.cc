@@ -194,7 +194,7 @@ struct NativeNetworkPolicy::State {
   HANDLE engine = nullptr, own_engine = nullptr, job = nullptr,
          routes = nullptr, addresses = nullptr;
   std::vector<UINT64> own_filters;
-  std::vector<BYTE> sid, user_sid, user_descriptor, broker_application;
+  std::vector<BYTE> sid, user_sid, user_descriptor, app_user_descriptor, broker_application;
   network_policy::Grants grants;
   bool retired = false, own_permitted = false, own_host_allowed = false;
   std::mutex mutex;
@@ -305,6 +305,7 @@ struct NativeNetworkPolicy::State {
   DWORD AddOwned(Owned &own, bool denies) {
     const bool specific = std::any_of(std::begin(own.endpoint.address), std::end(own.endpoint.address), [](auto c) { return c != 0; });
     FWP_BYTE_BLOB user{static_cast<UINT32>(user_descriptor.size()), user_descriptor.data()};
+    FWP_BYTE_BLOB app_user{static_cast<UINT32>(app_user_descriptor.size()), app_user_descriptor.data()};
     FWP_BYTE_BLOB application{static_cast<UINT32>(broker_application.size()), broker_application.data()};
     alignas(SID) std::array<BYTE, SECURITY_MAX_SID_SIZE> no_package{};
     DWORD no_package_bytes = static_cast<DWORD>(no_package.size());
@@ -335,7 +336,7 @@ struct NativeNetworkPolicy::State {
           }
         }
         if (principal && principal != 3) {
-          condition(kUser, FWP_SECURITY_DESCRIPTOR_TYPE).conditionValue.sd = &user;
+          condition(kUser, FWP_SECURITY_DESCRIPTOR_TYPE).conditionValue.sd = principal == 1 ? &app_user : &user;
           if (principal == 1) condition(kPackage, FWP_SID).conditionValue.sid = reinterpret_cast<SID*>(sid.data());
           else {
             // Only the actual non-AppContainer private broker image may use
@@ -472,12 +473,28 @@ DWORD NativeNetworkPolicy::Create(
   if (!CopySid(static_cast<DWORD>(state->user_sid.size()), state->user_sid.data(), private_user)) return GetLastError();
   wchar_t* user_text = nullptr;
   if (!ConvertSidToStringSidW(private_user, &user_text)) return GetLastError();
-  const auto descriptor_text = std::wstring(L"D:(A;;CC;;;") + user_text + L")";
-  LocalFree(user_text);
-  PSECURITY_DESCRIPTOR descriptor = nullptr;
-  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor_text.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) return GetLastError();
-  const auto* descriptor_bytes = static_cast<const BYTE*>(descriptor);
-  state->user_descriptor.assign(descriptor_bytes, descriptor_bytes + GetSecurityDescriptorLength(descriptor)); LocalFree(descriptor);
+  struct LocalAllocation { void* value; ~LocalAllocation() { LocalFree(value); } } user_allocation{user_text};
+  const std::wstring actual_user(user_text);
+  const auto descriptor_text = std::wstring(L"O:SYG:SYD:(A;;CC;;;") + actual_user + L")";
+  const auto descriptor = [](const std::wstring& text, std::vector<BYTE>* bytes) {
+    PSECURITY_DESCRIPTOR value = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(text.c_str(), SDDL_REVISION_1, &value, nullptr)) return GetLastError();
+    LocalAllocation allocation{value};
+    const auto* begin = static_cast<const BYTE*>(value);
+    bytes->assign(begin, begin + GetSecurityDescriptorLength(value));
+    return DWORD{ERROR_SUCCESS};
+  };
+  DWORD descriptor_status = descriptor(descriptor_text, &state->user_descriptor);
+  if (descriptor_status) return descriptor_status;
+  wchar_t* package_text = nullptr;
+  if (!ConvertSidToStringSidW(package, &package_text)) return GetLastError();
+  LocalAllocation package_allocation{package_text};
+  const std::wstring app_descriptor = descriptor_text + L"(A;;CC;;;" + package_text + L")";
+  // AppContainer access is an intersection: the ordinary user/group pass
+  // must match the exact private user, and the separate lowbox pass must
+  // match this exact package. No general AppContainer/capability ACE is used.
+  descriptor_status = descriptor(app_descriptor, &state->app_user_descriptor);
+  if (descriptor_status) return descriptor_status;
   FWP_BYTE_BLOB* application = nullptr;
   DWORD application_status = FwpmGetAppIdFromFileName0(broker_image.c_str(), &application);
   if (application_status) return application_status;
