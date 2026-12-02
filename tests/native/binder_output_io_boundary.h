@@ -14,6 +14,7 @@
 using HANDLE = void*;
 using DWORD = unsigned long;
 constexpr int FALSE = 0;
+constexpr DWORD ERROR_SUCCESS = 0;
 constexpr DWORD PROCESS_DUP_HANDLE = 1, DUPLICATE_SAME_ACCESS = 2, DUPLICATE_CLOSE_SOURCE = 4;
 inline HANDLE HostHandle(int fd) { return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(fd)); }
 inline int HostFd(HANDLE handle) { return static_cast<int>(reinterpret_cast<uintptr_t>(handle)); }

@@ -1020,9 +1020,11 @@ uint32_t TranslateObjectsAll(Proc* proc, Thread* thread, Proc* target_proc, Buff
             0, FALSE, DUPLICATE_SAME_ACCESS)) {
           CloseRemoteHandle(target_proc, reinterpret_cast<uintptr_t>(remote_file)); return BR_FAILED_REPLY;
         }
-        if(prepared.gate&&!DuplicateHandle(GetCurrentProcess(),prepared.gate,consumer,&remote_gate,0,FALSE,DUPLICATE_SAME_ACCESS)){
-          CloseRemoteHandle(target_proc,reinterpret_cast<uintptr_t>(remote_file));
-          if(remote_shared)CloseRemoteHandle(target_proc,reinterpret_cast<uintptr_t>(remote_shared));return BR_FAILED_REPLY;
+        if (prepared.gate && !DuplicateHandle(GetCurrentProcess(), prepared.gate, consumer, &remote_gate,
+            0, FALSE, DUPLICATE_SAME_ACCESS)) {
+          CloseRemoteHandle(target_proc, reinterpret_cast<uintptr_t>(remote_file));
+          if (remote_shared) CloseRemoteHandle(target_proc, reinterpret_cast<uintptr_t>(remote_shared));
+          return BR_FAILED_REPLY;
         }
         description->pipe_gate=reinterpret_cast<uintptr_t>(remote_gate);
         fp.binder = reinterpret_cast<uintptr_t>(remote_file);
@@ -1060,8 +1062,14 @@ uint32_t TranslateObjectsAll(Proc* proc, Thread* thread, Proc* target_proc, Buff
       uint64_t remote_gate=0;
       if(gate_ok&&native_gate){HANDLE installed=nullptr;gate_ok=DuplicateHandle(GetCurrentProcess(),native_gate,consumer_process,
           &installed,0,FALSE,DUPLICATE_SAME_ACCESS)!=FALSE;remote_gate=reinterpret_cast<uintptr_t>(installed);}
-      if(native_file)CloseHandle(native_file);if(native_shared)CloseHandle(native_shared);if(native_gate)CloseHandle(native_gate);
-      if(!gate_ok){CloseRemoteHandle(target_proc,dup);if(shared)CloseRemoteHandle(target_proc,shared);return BR_FAILED_REPLY;}
+      if (native_file) CloseHandle(native_file);
+      if (native_shared) CloseHandle(native_shared);
+      if (native_gate) CloseHandle(native_gate);
+      if (!gate_ok) {
+        CloseRemoteHandle(target_proc, dup);
+        if (shared) CloseRemoteHandle(target_proc, shared);
+        return BR_FAILED_REPLY;
+      }
       description->pipe_gate=remote_gate;
       description->shared_handle = shared;
       TRACE("proc %u: fd handle %llx -> %llx in proc %u", proc->id,
