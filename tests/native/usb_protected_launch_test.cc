@@ -3225,7 +3225,8 @@ void ReadGuestLoaderEvents(const storage::AuthorityLaunch& probe, ULONGLONG dead
 
 void ObserveGuestLoaderTrace(HANDLE token, const storage::AuthorityLaunchSpec& original,
                              const storage::AuthorityLaunch& first, PSID private_user, PSID capability,
-                             PSID desktop_user, GuestLoaderTrace* trace, bool gdi = false) {
+                             PSID desktop_user, GuestLoaderTrace* trace, bool gdi = false,
+                             const storage::ProtectedIdentity* native_identity = nullptr) {
   trace->attempted = 1;
   const ULONGLONG now = GetTickCount64();
   if (now >= config.worker_deadline) {
@@ -3277,8 +3278,12 @@ void ObserveGuestLoaderTrace(HANDLE token, const storage::AuthorityLaunchSpec& o
     spec.executable = image.c_str();
     spec.arguments = L"--wait-for-loader-debugger";
     spec.termination_error = nullptr;
-    spec.expected_package_objects = first.package_objects();
-    trace->launch = storage::AuthorityLaunch::Create(token, spec, &probe);
+    if (native_identity) {
+      trace->launch = storage::AuthorityLaunch::CreatePrivateBroker(*native_identity, spec, &probe);
+    } else {
+      spec.expected_package_objects = first.package_objects();
+      trace->launch = storage::AuthorityLaunch::Create(token, spec, &probe);
+    }
     if (trace->launch == ERROR_SUCCESS && probe) {
       trace->resume = probe->Resume();
       if (trace->resume == ERROR_SUCCESS) {
@@ -3412,7 +3417,7 @@ Evidence RunSystem() {
       }
     }
     DesktopHelper(desktop.get(), service_job.get(), identity->sid(), capability.value, desktop_snapshot);
-    PrivateBrokerNetwork(*identity);
+    PrivateBrokerNetwork(*identity, capability.value, desktop_user, &evidence.guest_loader_trace);
     const std::wstring temporary = config.directory + L"\\private-data";
     PrivateDirectory(temporary, true);
     Check(container::Grant(temporary, identity->sid(), FILE_ALL_ACCESS, true), "private-data-user-acl");

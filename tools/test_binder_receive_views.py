@@ -50,7 +50,9 @@ def main() -> int:
     print("Binder wire SHA256 " + hashlib.sha256(wire).hexdigest(), flush=True)
     if descriptions is not None:
         print("Binder FD descriptions SHA256 " + hashlib.sha256(descriptions).hexdigest(), flush=True)
-    text = source.decode("utf-8")
+    # Keep the byte-exact source receipt above; extraction markers use logical
+    # lines on both LF CI checkouts and ordinary CRLF Windows checkouts.
+    text = source.decode("utf-8").replace("\r\n", "\n")
     substitutions = {
         "@SHARED_DESCRIPTIONS@": str(int(shared_descriptions)),
         "@SOCKET_DESCRIPTIONS@": str(int(b"kSocketFileDescription" in wire)),

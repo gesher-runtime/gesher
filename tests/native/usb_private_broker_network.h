@@ -68,7 +68,8 @@ DWORD PrivateBrokerNetworkProbe() {
   return ERROR_SUCCESS;
 }
 
-void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity) {
+void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capability,
+                          PSID desktop_user, GuestLoaderTrace* trace) {
   wchar_t windows[MAX_PATH]{};
   Require(GetWindowsDirectoryW(windows, MAX_PATH) != 0, "private-broker-windows-directory");
   std::wstring environment = L"SystemRoot=" + std::wstring(windows);
@@ -94,6 +95,18 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity) {
         "private-broker-loader-wait", ERROR_TIMEOUT);
     DWORD code = ERROR_INVALID_DATA;
     Require(GetExitCodeProcess(loader->process(), &code), "private-broker-loader-exit");
+    if (code == 0xc0000142 && config.lowbox_iat_trace &&
+        std::wstring_view(name) == L"guest-user32.exe") {
+      // Diagnose only disposable copies through the unchanged native broker
+      // launch. Preserve the failed eager-import result as the contract result.
+      // In particular, the debugger and late import are never a launch fallback.
+      ObserveGuestLoaderTrace(identity.token(), spec, *loader, identity.sid(), capability,
+          desktop_user, trace, false, &identity);
+      GuestLoaderTrace gdi{};
+      ObserveGuestLoaderTrace(identity.token(), spec, *loader, identity.sid(), capability,
+          desktop_user, &gdi, true, &identity);
+      AppendGdiTrace(gdi, trace);
+    }
     Check(code, std::wstring_view(name) == L"guest-kernel32.exe" ?
         "private-broker-kernel32-initialization" : "private-broker-user32-initialization");
   }
