@@ -45,7 +45,10 @@ def main():
             '@USB_HANDLER_REFERENCE@', '(void)&ServeUsbProtectedConnection;' if usb_handler_present else ''))
         binary = args.output.resolve() if args.output else work / 'lifetime.exe'
         binary.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(shlex.split(args.cxx) + ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fno-exceptions', '-static', '-pthread',
+        # Match binderd's exception-enabled target: its real bounded resolver
+        # worker catches allocation/thread failures even though this lifecycle
+        # fixture exercises only Binder pipes and transactions.
+        subprocess.run(shlex.split(args.cxx) + ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fexceptions', '-static', '-pthread',
                        '-D_WIN32_WINNT=0x0A00',
                        '-I' + str(ROOT / 'compat/posix/include'), '-idirafter', str(args.aosp_dir / 'bionic/libc/kernel/uapi'),
                        # binderd's sandbox mode (ADR 0090): its pipe descriptor and client checks.

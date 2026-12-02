@@ -55,7 +55,8 @@ void Read(HANDLE pipe, T* message) {
   DWORD remaining = sizeof(T);
   while (remaining) {
     DWORD bytes = 0;
-    Check(ReadFile(pipe, cursor, remaining, &bytes, nullptr) && bytes != 0, "read complete frame");
+    if (!ReadFile(pipe, cursor, remaining, &bytes, nullptr) || bytes == 0)
+      throw std::runtime_error("read complete frame: win32=" + std::to_string(GetLastError()));
     remaining -= bytes;
     cursor += bytes;
   }
@@ -114,6 +115,7 @@ void Transport(bool malformed) {
   auto broker = std::async(std::launch::async, [pipe = client.Release(), &peers]() {
     std::unique_ptr<ProtectedBootstrap> session;
     const DWORD status = ProtectedBootstrap::AdoptFixturePipe(pipe, &session);
+    if (status != ERROR_SUCCESS) std::fprintf(stderr, "registration fixture handshake: win32=%lu\n", status);
     return status == ERROR_SUCCESS ? session->Serve(peers) : status;
   });
   try {
@@ -135,7 +137,11 @@ void Transport(bool malformed) {
           &transferred, 0, FALSE, DUPLICATE_SAME_ACCESS), "create transferred handle");
       wire::Request registration{wire::kMagic, wire::kVersion, wire::Operation::kRegister,
           uid, 17, reinterpret_cast<uintptr_t>(transferred), role, 0};
-      if (uid >= 10000) registration.installation.back() = 1;
+      if (uid >= 10000) {
+        registration.installation.back() = 1;
+        constexpr std::string_view package = "com.gesher.bootstrapfixture";
+        std::copy(package.begin(), package.end(), registration.package.begin());
+      }
       Write(server.value, registration);
       ExpectReply(server.value, 17, expected);
       Check(GetProcessId(transferred) == 0, "failed registration closes its transferred handle");
@@ -182,6 +188,7 @@ void ListenerTransport(ListenerCase test) {
     std::unique_ptr<ProtectedBootstrap> session;
     const DWORD status = ProtectedBootstrap::AdoptFixtureListenerPipe(pipe, data_locator,
                                                                       &session);
+    if (status != ERROR_SUCCESS) std::fprintf(stderr, "listener fixture handshake: win32=%lu\n", status);
     if (status != ERROR_SUCCESS) return status;
     ProtectedPeers peers;
     Check(session->Serve(peers) == ERROR_INVALID_PARAMETER, "registration role is isolated");

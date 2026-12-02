@@ -8,14 +8,18 @@
 
 namespace gesher::usb_storage {
 
-// Authenticates the one AppContainer process created by the trusted launcher.
+// Authenticates one process created by the trusted launcher. Containment is
+// required by default; only explicit trusted-native/approved opt-out launches
+// may use a non-AppContainer process.
 // The launcher may leave the process suspended until Create succeeds. It must
 // supply the process handle from creation, never one looked up from a hello.
 class AuthorityPeer {
  public:
+  enum class Kind { kAppContainer, kTrustedLaunch };
   static DWORD Create(HANDLE launched_process, const wchar_t* local_pipe_name,
                       SECURITY_ATTRIBUTES* pipe_security,
-                      std::unique_ptr<AuthorityPeer>* result);
+                      std::unique_ptr<AuthorityPeer>* result,
+                      Kind kind = Kind::kAppContainer);
   ~AuthorityPeer();
   AuthorityPeer(const AuthorityPeer&) = delete;
   AuthorityPeer& operator=(const AuthorityPeer&) = delete;

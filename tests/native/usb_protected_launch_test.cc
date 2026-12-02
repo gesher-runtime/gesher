@@ -3863,10 +3863,15 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
     const std::wstring controller_image = Image();
     const auto binary = Read(controller_image, 64 * 1024 * 1024);
     WriteNew(image, binary.data(), static_cast<DWORD>(binary.size()));
+    const std::wstring source = controller_image.substr(0, controller_image.find_last_of(L'\\') + 1);
+    // These are required private-broker startup witnesses in both observed
+    // and observer-free runs; neither installs a debugger or tracing hook.
+    for (const auto* name : {kGuestLoaderProbes[0], kGuestLoaderProbes[1]}) {
+      const auto probe = Read(source + name, 1024 * 1024);
+      WriteNew(directory + L"\\" + name, probe.data(), static_cast<DWORD>(probe.size()));
+    }
     if (explicit_lowbox_trace) {
-      const std::wstring source = controller_image.substr(0, controller_image.find_last_of(L'\\') + 1);
-      for (const auto* name : {kGuestLoaderProbes[0], kGuestLoaderProbes[1],
-                              kGuestLoaderProbes[2], L"user32-cfg.bin", L"gdi32full-cfg.bin"}) {
+      for (const auto* name : {kGuestLoaderProbes[2], L"user32-cfg.bin", L"gdi32full-cfg.bin"}) {
         try {
           const auto probe = Read(source + name, 1024 * 1024);
           WriteNew(directory + L"\\" + name, probe.data(), static_cast<DWORD>(probe.size()));

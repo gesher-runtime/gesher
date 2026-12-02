@@ -18,6 +18,7 @@ constexpr DWORD PROCESS_DUP_HANDLE = 1, DUPLICATE_SAME_ACCESS = 2, DUPLICATE_CLO
 inline HANDLE HostHandle(int fd) { return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(fd)); }
 inline int HostFd(HANDLE handle) { return static_cast<int>(reinterpret_cast<uintptr_t>(handle)); }
 inline HANDLE HostProcess() { return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(-2)); }
+inline HANDLE GetCurrentProcess() { return HostProcess(); }
 inline DWORD GetLastError() { return static_cast<DWORD>(errno); }
 inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(getpid()); }
 inline HANDLE OpenProcess(DWORD, int, DWORD pid) {

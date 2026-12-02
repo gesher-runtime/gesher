@@ -246,9 +246,12 @@ DWORD MakePrivateBrokerDefaultDescriptor(PSID user, LocalMemory* output) {
   // The closed native broker must be able to use/reopen objects its Windows
   // runtime creates during DLL initialization. The interactive user is a
   // different SID; contained applications have no package grant on these
-  // objects. Keep owner DACL/take-ownership rights denied and keep the actual
-  // authority-owned process, initial thread and token descriptors separate.
-  const auto policy = std::wstring(L"D:P(D;;WDWO;;;OW)(A;;GA;;;SY)(A;;GA;;;") + text + L")";
+  // objects. A deny on OWNER RIGHTS also denies the STANDARD_RIGHTS_REQUIRED
+  // portion of *_ALL_ACCESS requests made by Windows DLL initialization, even
+  // when this user has an allow ACE. This default applies only to the trusted
+  // native broker's own new objects; authority-owned process, initial thread
+  // and token descriptors remain separate and SYSTEM-controlled.
+  const auto policy = std::wstring(L"D:P(A;;GA;;;SY)(A;;GA;;;") + text + L")";
   return MakeDescriptor(policy.c_str(), output);
 }
 

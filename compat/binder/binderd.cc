@@ -3725,8 +3725,8 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
     if (!object || (!local && !grants.internet) || !caller.live() ||
         !DuplicateHandle(caller.process, reinterpret_cast<HANDLE>(object), GetCurrentProcess(),
                          &retained, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
-    gesher::process_identity::Sid native_package;
 #ifdef GESHER_PROTECTED_BINDER
+    gesher::process_identity::Sid native_package;
     gesher::process_identity::Process native_identity;
     if (!local && gesher::process_identity::ReadLiveProcess(caller.process, &native_identity))
       native_package = native_identity.principal.container;
@@ -3741,7 +3741,11 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
           return DuplicateHandle(process, reinterpret_cast<HANDLE>(source), GetCurrentProcess(),
               &copy, 0, FALSE, DUPLICATE_SAME_ACCESS) ? copy : nullptr;
         }, caller.installation, {static_cast<int32_t>(caller.pid), caller.uid, caller.uid}, LocalRightsForCaller(caller.pid, caller.live), inbound,
-        [owner = caller.installation, generation = caller.owner_generation, live = caller.owner_live, stream, native_package](const auto& endpoint, bool acquired) {
+        [owner = caller.installation, generation = caller.owner_generation, live = caller.owner_live, stream
+#ifdef GESHER_PROTECTED_BINDER
+         , native_package
+#endif
+        ](const auto& endpoint, bool acquired) {
           ObserveNetworkBinding(owner, generation, live, endpoint, acquired, stream, true);
 #ifdef GESHER_PROTECTED_BINDER
           PublishOwnedNetworkEndpoint(native_package, endpoint, stream, acquired);

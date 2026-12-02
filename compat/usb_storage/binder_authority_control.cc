@@ -324,7 +324,7 @@ DWORD BinderAuthorityControl::Prepare(AuthorityLaunch& broker, const std::wstrin
     return GetLastError();
   }
   const DWORD status = AuthorityPeer::Create(broker.process(), locator.c_str(), &security,
-                                             &control->peer_);
+                                             &control->peer_, AuthorityPeer::Kind::kTrustedLaunch);
   if (status != ERROR_SUCCESS) return status;
   *result = std::move(control);
   return ERROR_SUCCESS;

@@ -51,6 +51,9 @@ $script:OnAppUninstall = { param($pkg) $script:Uninstalled = $pkg }
 $script:OnAppDetails = { param($pkg) $script:Detailed = $pkg }
 $script:OnAppProxy = { param($pkg) $script:ProxyEdited = $pkg }
 $savedSandbox = $env:GESHER_SANDBOX
+$here = Join-Path ([IO.Path]::GetTempPath()) ('gesher-panel-virtualization-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $here
+try {
 foreach ($language in 'en', 'he') {
     foreach ($height in 600, 820) {
         $contained = -not $SourceRef -and $height -eq 820
@@ -80,6 +83,11 @@ foreach ($language in 'en', 'he') {
             })
             foreach ($name in 'BtnEnableMicrog', 'BtnInstallStore') { $window.FindName($name).Visibility = 'Collapsed' }
             $env:GESHER_SANDBOX = if ($contained) { 'appcontainer-trusted' } else { $null }
+            # Production detects the installed private bridge at this path.
+            # Only its presence is under test; routed actions are captured below.
+            $privateBridge = Join-Path $here 'gesher-app.exe'
+            if ($contained) { [IO.File]::WriteAllBytes($privateBridge, [byte[]]@()) }
+            elseif (Test-Path -LiteralPath $privateBridge) { Remove-Item -LiteralPath $privateBridge }
             . $handler
             # The routed test records the requested package at the menu boundary.
             function Show-AppIsolationMenu($button, [string] $pkg) { $script:IsolationEdited = $pkg }
@@ -134,5 +142,10 @@ foreach ($language in 'en', 'he') {
             Assert-List ((Count-Containers) -eq 0) 'Empty list retained row containers'
         } finally { $env:GESHER_SANDBOX = $savedSandbox; $window.Close() }
     }
+}
+} finally {
+    $env:GESHER_SANDBOX = $savedSandbox
+    [IO.File]::Delete((Join-Path $here 'gesher-app.exe'))
+    [IO.Directory]::Delete($here)
 }
 "PASS: control panel virtualization ($script:Checks checks)"

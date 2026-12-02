@@ -1159,7 +1159,8 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
   status = PipeSecurity(entry->launch->process(), &descriptor);
   if (status != ERROR_SUCCESS) return status;
   SECURITY_ATTRIBUTES security{sizeof(security), descriptor.get(), FALSE};
-  status = AuthorityPeer::Create(entry->launch->process(), locator.c_str(), &security, &entry->peer);
+  status = AuthorityPeer::Create(entry->launch->process(), locator.c_str(), &security, &entry->peer,
+      entry->unisolated ? AuthorityPeer::Kind::kTrustedLaunch : AuthorityPeer::Kind::kAppContainer);
   if (status != ERROR_SUCCESS) return status;
   if (launch_stage) *launch_stage = "launch.allow-binder-listener";
   status = entry->unisolated ? factory_->AllowDesktopUser(desktop_sid.get()) : factory_->AllowAppContainer(entry->profile->sid.value);
@@ -1814,7 +1815,8 @@ DWORD Session::EnrollFork(Entry& parent, const wire::Request& request,
   if (status != ERROR_SUCCESS) return status;
   SECURITY_ATTRIBUTES security{sizeof(security), descriptor.get(), FALSE};
   const auto locator = wire::ForkLocator(child->launch->pid(), child->start_time);
-  status = AuthorityPeer::Create(raw, locator.c_str(), &security, &child->peer);
+  status = AuthorityPeer::Create(raw, locator.c_str(), &security, &child->peer,
+      child->unisolated ? AuthorityPeer::Kind::kTrustedLaunch : AuthorityPeer::Kind::kAppContainer);
   if (status == ERROR_SUCCESS) status = registration_->Register(child->registration, child->uid,
       binder::PeerRole::kClient, *child->launch, child->installation, child->package);
   if (status != ERROR_SUCCESS) return status;

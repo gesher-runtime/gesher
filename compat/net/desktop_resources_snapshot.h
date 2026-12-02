@@ -41,9 +41,20 @@ inline bool Generation(std::string_view state) {
 // files. Never combine a new user root set with an older disallowed list.
 inline Result Snapshot(std::initializer_list<const wchar_t*> names,
                        std::map<std::wstring, std::string>* output) {
-  const wchar_t* directory = _wgetenv(L"GESHER_DESKTOP_RESOURCES");
-  if (!directory || !*directory) return Result::kAbsent;
-  const std::wstring root(directory);
+  constexpr const wchar_t* variable = L"GESHER_DESKTOP_RESOURCES";
+  SetLastError(ERROR_SUCCESS);
+  const DWORD capacity = GetEnvironmentVariableW(variable, nullptr, 0);
+  if (!capacity) {
+    const DWORD error = GetLastError();
+    return error == ERROR_SUCCESS || error == ERROR_ENVVAR_NOT_FOUND ? Result::kAbsent : Result::kInvalid;
+  }
+  if (capacity > 32768) return Result::kInvalid;
+  std::wstring root(capacity, L'\0');
+  const DWORD length = GetEnvironmentVariableW(variable, root.data(), capacity);
+  // A concurrently changed or unrepresentable publication root is invalid;
+  // it must never enable fallback to the private account's desktop settings.
+  if (!length || length >= capacity) return Result::kInvalid;
+  root.resize(length);
   for (unsigned attempt = 0; attempt < 3; ++attempt) {
     std::string before, after;
     std::map<std::wstring, std::string> files;

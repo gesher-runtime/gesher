@@ -73,7 +73,7 @@ AuthorityPeer::~AuthorityPeer() {
 
 DWORD AuthorityPeer::Create(HANDLE launched_process, const wchar_t* local_pipe_name,
                             SECURITY_ATTRIBUTES* pipe_security,
-                            std::unique_ptr<AuthorityPeer>* result) {
+                            std::unique_ptr<AuthorityPeer>* result, Kind kind) {
   if (!launched_process || launched_process == INVALID_HANDLE_VALUE ||
       !local_pipe_name || !pipe_security || pipe_security->nLength != sizeof(*pipe_security) ||
       !pipe_security->lpSecurityDescriptor ||
@@ -111,7 +111,9 @@ DWORD AuthorityPeer::Create(HANDLE launched_process, const wchar_t* local_pipe_n
   TokenIdentity expected;
   status = expected.Read(peer->token_);
   if (status != ERROR_SUCCESS) return status;
-  if (expected.statistics.TokenType != TokenPrimary || expected.session != peer->session_) {
+  if (expected.statistics.TokenType != TokenPrimary || expected.session != peer->session_ ||
+      (kind != Kind::kAppContainer && kind != Kind::kTrustedLaunch) ||
+      (kind == Kind::kAppContainer && !expected.ContainerSid())) {
     return ERROR_ACCESS_DENIED;
   }
   peer->pipe_ = CreateNamedPipeW(local_pipe_name,

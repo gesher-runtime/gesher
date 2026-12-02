@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 */
 // The complete production broker, including real Windows byte-mode pipes,
 // connection handlers, transaction ownership and condition-variable waits.
+#include <winsock2.h>
 #include <windows.h>
 #include <atomic>
 #include <cstdlib>
