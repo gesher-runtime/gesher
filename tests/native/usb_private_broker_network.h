@@ -234,7 +234,7 @@ struct BrokerNamespaceLease {
 };
 
 DWORD BrokerNamespaceProbe(const storage::ProtectedIdentity& identity,
-    const storage::AuthorityLaunchSpec& original, bool mutex) {
+    const storage::AuthorityLaunchSpec& original, bool mutex, bool logon_default = false) {
   const auto image = config.directory + (mutex ? L"\\guest-user32-late.exe" : L"\\guest-user32.exe");
   std::wstring arguments;
   if (mutex) {
@@ -247,6 +247,35 @@ DWORD BrokerNamespaceProbe(const storage::ProtectedIdentity& identity,
   spec.executable = image.c_str(); spec.arguments = arguments;
   std::unique_ptr<storage::AuthorityLaunch> clone;
   Check(storage::AuthorityLaunch::CreatePrivateBroker(identity, spec, &clone), "broker-namespace-probe-create");
+  if (logon_default) {
+    HANDLE raw = nullptr;
+    Require(OpenProcessToken(clone->process(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &raw),
+        "broker-logon-default-token");
+    const Handle token(raw);
+    struct { TOKEN_GROUPS groups; BYTE sid[SECURITY_MAX_SID_SIZE]; } logon{};
+    DWORD bytes = 0;
+    Require(GetTokenInformation(raw, TokenLogonSid, &logon, sizeof(logon), &bytes) &&
+        logon.groups.GroupCount == 1 && bytes <= sizeof(logon) &&
+        (logon.groups.Groups[0].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID &&
+        IsValidSid(logon.groups.Groups[0].Sid), "broker-logon-default-identity", ERROR_INVALID_SID);
+    GetTokenInformation(raw, TokenDefaultDacl, nullptr, 0, &bytes);
+    Require(bytes && bytes <= 65536, "broker-logon-default-dacl-size", ERROR_INVALID_DATA);
+    std::vector<BYTE> storage(bytes);
+    Require(GetTokenInformation(raw, TokenDefaultDacl, storage.data(), bytes, &bytes),
+        "broker-logon-default-dacl");
+    const auto* current = reinterpret_cast<const TOKEN_DEFAULT_DACL*>(storage.data());
+    EXPLICIT_ACCESSW entry{};
+    entry.grfAccessPermissions = GENERIC_ALL;
+    entry.grfAccessMode = GRANT_ACCESS;
+    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    entry.Trustee.ptstrName = static_cast<LPWSTR>(logon.groups.Groups[0].Sid);
+    PACL updated = nullptr;
+    Check(SetEntriesInAclW(1, &entry, current->DefaultDacl, &updated), "broker-logon-default-merge");
+    const Local release(updated);
+    TOKEN_DEFAULT_DACL replacement{updated};
+    Require(SetTokenInformation(raw, TokenDefaultDacl, &replacement, sizeof(replacement)),
+        "broker-logon-default-install");
+  }
   Check(clone->Resume(), "broker-namespace-probe-resume");
   const ULONGLONG now = GetTickCount64();
   const DWORD remaining = now < config.worker_deadline ?
@@ -257,6 +286,59 @@ DWORD BrokerNamespaceProbe(const storage::ProtectedIdentity& identity,
   Require(GetExitCodeProcess(clone->process(), &exit), "broker-namespace-probe-exit");
   Check(clone->Stop(500), "broker-namespace-probe-stop");
   return exit;
+}
+
+void ObservePrivateBrokerDefaults(const storage::ProtectedIdentity& identity,
+    const storage::AuthorityLaunchSpec& original, GuestLoaderTrace* trace) {
+  DWORD status = ERROR_NOT_READY, profile = ERROR_NOT_READY, logon = ERROR_NOT_READY;
+  DWORD profile_logon = ERROR_NOT_READY, combined = ERROR_NOT_READY, restored = ERROR_NOT_READY;
+  DWORD profile_create = ERROR_NOT_READY, profile_logon_create = ERROR_NOT_READY;
+  DWORD temporary_cleanup = ERROR_NOT_READY;
+  const auto temporary = config.directory + L"\\broker-profile-tmp";
+  bool temporary_created = false;
+  BrokerNamespaceLease lease;
+  try {
+    wchar_t windows[MAX_PATH]{};
+    Require(GetWindowsDirectoryW(windows, MAX_PATH) != 0, "broker-profile-environment-windows");
+    // An authority-owned fixture directory, never the interactive user's TEMP.
+    PrivateDirectory(temporary, true);
+    temporary_created = true;
+    Check(container::Grant(temporary, identity.sid(), FILE_ALL_ACCESS, true),
+        "broker-profile-environment-private-temp");
+    std::vector<std::wstring> entries{L"SystemRoot=" + std::wstring(windows),
+        L"WINDIR=" + std::wstring(windows), L"PATH=" + std::wstring(windows) + L"\\System32",
+        L"TEMP=" + temporary, L"TMP=" + temporary};
+    Check(identity.AppendProfileEnvironment(&entries), "broker-profile-environment");
+    std::wstring environment;
+    for (const auto& entry : entries) { environment += entry; environment.push_back(L'\0'); }
+    environment.push_back(L'\0');
+    auto profile_spec = original;
+    profile_spec.environment = environment;
+    profile = BrokerNamespaceProbe(identity, profile_spec, false);
+    logon = BrokerNamespaceProbe(identity, original, false, true);
+    profile_logon = BrokerNamespaceProbe(identity, profile_spec, false, true);
+    if (profile != ERROR_SUCCESS || logon != ERROR_SUCCESS || profile_logon != ERROR_SUCCESS) {
+      lease.Grant(identity, 0x000c);
+      combined = BrokerNamespaceProbe(identity, original, false, true);
+      profile_create = BrokerNamespaceProbe(identity, profile_spec, false);
+      profile_logon_create = BrokerNamespaceProbe(identity, profile_spec, false, true);
+      restored = lease.Restore();
+      Check(restored, "broker-logon-namespace-restore");
+    }
+    status = ERROR_SUCCESS;
+  } catch (const Failure& failure) { status = failure.status; }
+  catch (...) { status = ERROR_NOT_ENOUGH_MEMORY; }
+  if (lease.dirty) restored = lease.Restore();
+  if (temporary_created)
+    temporary_cleanup = RemoveDirectoryW(temporary.c_str()) ? ERROR_SUCCESS : GetLastError();
+  char line[384]{};
+  const int length = std::snprintf(line, sizeof(line),
+      "BROKER default control: setup=%lu profile-env=0x%08lx logon-default=0x%08lx "
+      "profile-plus-logon=0x%08lx logon-plus-create=0x%08lx profile-plus-create=0x%08lx "
+      "profile-logon-create=0x%08lx restore=%lu temp-cleanup=%lu\n", status, profile, logon,
+      profile_logon, combined, profile_create, profile_logon_create, restored, temporary_cleanup);
+  if (length > 0 && static_cast<size_t>(length) < sizeof(line))
+    AppendBrokerDiagnostic(trace, {line, static_cast<size_t>(length)});
 }
 
 void ObservePrivateBrokerNamespace(const storage::ProtectedIdentity& identity,
@@ -328,6 +410,7 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capab
       AppendGdiTrace(gdi, trace);
       ObservePrivateBrokerQueryControls(identity, spec, trace);
       ObservePrivateBrokerNamespace(identity, spec, trace);
+      ObservePrivateBrokerDefaults(identity, spec, trace);
     }
     Check(code, std::wstring_view(name) == L"guest-kernel32.exe" ?
         "private-broker-kernel32-initialization" : "private-broker-user32-initialization");

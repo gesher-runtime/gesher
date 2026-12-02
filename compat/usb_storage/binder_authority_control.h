@@ -46,7 +46,8 @@ class BinderAuthorityControl {
   DWORD RestoreInstallation(std::wstring_view installation);
   // Dedicated worker. Connection failure retires the endpoint and its broker.
   DWORD ServeListeners(BinderListenerFactory& factory);
-  DWORD ServeDesktopMedia(const std::function<DWORD(const binder::desktop_media_wire::Request&, HANDLE, HANDLE*)>& launch);
+  DWORD ServeDesktopMedia(const std::function<DWORD(const binder::desktop_media_wire::Request&, HANDLE, HANDLE*)>& launch,
+      const std::function<DWORD(const binder::desktop_media_wire::Request&, HANDLE, uint32_t*)>& inspect = {});
 
  private:
   BinderAuthorityControl() = default;

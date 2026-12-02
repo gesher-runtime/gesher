@@ -327,6 +327,23 @@ DWORD ProtectedBootstrap::PublishNetworkEndpoint(const desktop_media_wire::Reque
   }
   return reply.status;
 }
+DWORD ProtectedBootstrap::InspectFileSeals(HANDLE file, uint32_t* seals) {
+  namespace media = desktop_media_wire;
+  if (role_ != wire::Role::kDesktopMedia || !file || file == INVALID_HANDLE_VALUE || !seals)
+    return ERROR_INVALID_PARAMETER;
+  *seals = 0;
+  media::Request request; request.kind = media::Kind::kInspectFileSeals;
+  request.data_handle = reinterpret_cast<uintptr_t>(file);
+  DWORD status = CheckLiveAuthority(); media::Reply reply{};
+  if (!status) status = Transfer(&request, sizeof(request), true, 15000);
+  if (!status) status = Transfer(&reply, sizeof(reply), false, 15000);
+  if (!status) status = CheckLiveAuthority();
+  if (status) { ClosePipe(); return status; }
+  if (reply.magic != media::kMagic || reply.version != media::kVersion || reply.process_handle ||
+      (reply.status && reply.reserved)) { ClosePipe(); return ERROR_INVALID_DATA; }
+  if (!reply.status) *seals = reply.reserved;
+  return reply.status;
+}
 
 DWORD ProtectedBootstrap::ConnectRole(std::wstring_view locator, wire::Role role,
                                       std::wstring_view data_locator,

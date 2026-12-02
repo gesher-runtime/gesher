@@ -1,5 +1,6 @@
-﻿// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include "protected_file_transfer.h"
+#include "file_seal_inspection.h"
 #include "../posix/include/gesher/file_description.h"
 #include "../posix/include/gesher/ofd_shared.h"
 #include "../posix/src/binder_wire.h"
@@ -40,33 +41,19 @@ bool CompletedFence(HANDLE file) {
   return text.size() == std::wstring_view(L"Gesher.NativeFence.v1.").size() + 32 && text.starts_with(L"Gesher.NativeFence.v1.");
 }
 }
-DWORD ReduceSealedProtectedFile(HANDLE file, HANDLE* reduced) {
+DWORD ReduceSealedProtectedFile(HANDLE file, HANDLE* reduced, const FileSealInspector& inspect) {
   if (!reduced || *reduced) return ERROR_INVALID_PARAMETER;
   if (GetFileType(file) != FILE_TYPE_DISK) return ERROR_SUCCESS;
   FILE_STANDARD_INFO standard{};
   if (!GetFileInformationByHandleEx(file, FileStandardInfo, &standard, sizeof(standard))) return GetLastError();
   if (standard.Directory) return ERROR_SUCCESS;
-  using QueryEa = LONG(NTAPI*)(HANDLE, IO_STATUS_BLOCK*, void*, ULONG, BOOLEAN, void*, ULONG, ULONG*, BOOLEAN);
+  uint32_t seals = 0;
+  DWORD inspected = InspectFileSeals(file, &seals);
+  if (inspected != ERROR_SUCCESS && inspect) inspected = inspect(file, &seals);
+  if (inspected != ERROR_SUCCESS) return inspected;
   using QueryObject = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*);
-  const auto query = reinterpret_cast<QueryEa>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryEaFile"));
   const auto object_query = reinterpret_cast<QueryObject>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject"));
-  if (!query || !object_query) return ERROR_NOT_SUPPORTED;
-  // Read only the security-relevant EA of the exact pinned file. A write-only
-  // Android FD need not itself carry READ_EA; this metadata handle never leaves
-  // the authority and is never used to read application data.
-  Owned metadata; metadata.handle = ReOpenFile(file, FILE_READ_EA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-  if (metadata.handle == INVALID_HANDLE_VALUE) { metadata.handle = nullptr; return GetLastError(); }
-  constexpr char name[] = "GESHER.SEALS";
-  struct GetEa { ULONG next = 0; UCHAR length = sizeof(name) - 1; char name[sizeof("GESHER.SEALS")]{}; } selected;
-  std::memcpy(selected.name, name, sizeof(name)); alignas(8) std::array<BYTE, 64> out{}; IO_STATUS_BLOCK io{};
-  const LONG status = query(metadata.handle, &io, out.data(), static_cast<ULONG>(out.size()), TRUE, &selected, sizeof(selected), nullptr, TRUE);
-  // No EAs / unsupported EA filesystem cannot contain a Gesher memfd seal.
-  if (status == static_cast<LONG>(0xc0000052u) || status == static_cast<LONG>(0xc000004fu) || status == static_cast<LONG>(0xc00000bbu)) return ERROR_SUCCESS;
-  if (status < 0 || io.Information < 8) return ERROR_INVALID_DATA;
-  USHORT bytes = 0; std::memcpy(&bytes, out.data() + 6, 2); if (!bytes) return ERROR_SUCCESS;
-  const size_t length = out[5], value = 8 + length + 1;
-  if (bytes != 4 || length != sizeof(name) - 1 || value + bytes > io.Information || std::memcmp(out.data() + 8, name, sizeof(name))) return ERROR_INVALID_DATA;
-  uint32_t seals = 0; std::memcpy(&seals, out.data() + value, 4);
+  if (!object_query) return ERROR_NOT_SUPPORTED;
   if (!(seals & (8u | 16u))) return ERROR_SUCCESS; // F_SEAL_WRITE / F_SEAL_FUTURE_WRITE
   struct Object { ULONG attributes, access, handles, pointers; ULONG reserved[10]; } object{};
   if (object_query(file, 0, &object, sizeof(object), nullptr) < 0) return ERROR_INVALID_HANDLE;
@@ -102,14 +89,14 @@ bool ValidProtectedFile(HANDLE file, HANDLE shared, uint32_t kind) {
       (header.pipe_native == 0 || header.pipe_native == 1) && (header.pipe_transition == 0 || header.pipe_transition == 1);
 }
 DWORD DuplicateManagedFile(HANDLE sender_process, HANDLE consumer_process, uint64_t file, uint64_t shared,
-    uint32_t kind, uint32_t flags, ProtectedFileTransfer* result) {
+    uint32_t kind, uint32_t flags, ProtectedFileTransfer* result, const FileSealInspector& inspect) {
   if (!sender_process || !consumer_process || !file || file > INTPTR_MAX || shared > INTPTR_MAX || !result || result->file || result->shared ||
       kind == binder_wire::kApplicationSharedMemoryDescription || (kind == binder_wire::kNativeFenceFileDescription ? flags != binder_wire::kCompletedNativeFenceMetadata : flags != 0)) return ERROR_INVALID_PARAMETER;
   Owned source, metadata, sealed;
   if (!DuplicateHandle(sender_process, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(file)), GetCurrentProcess(), &source.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   if (shared && !DuplicateHandle(sender_process, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared)), GetCurrentProcess(), &metadata.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   if (!ValidProtectedFile(source.handle, metadata.handle, kind)) return ERROR_INVALID_DATA;
-  if (kind == 0) { const auto status = ReduceSealedProtectedFile(source.handle, &sealed.handle); if (status) return status; }
+  if (kind == 0) { const auto status = ReduceSealedProtectedFile(source.handle, &sealed.handle, inspect); if (status) return status; }
   HANDLE remote_file = nullptr, remote_shared = nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), sealed.handle ? sealed.handle : source.handle, consumer_process, &remote_file, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   if (metadata.handle && !DuplicateHandle(GetCurrentProcess(), metadata.handle, consumer_process, &remote_shared, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
@@ -120,7 +107,7 @@ DWORD DuplicateManagedFile(HANDLE sender_process, HANDLE consumer_process, uint6
 
 DWORD DuplicateProtectedFile(const ProtectedPeers::Peer& sender, const ProtectedPeers::Peer& consumer,
     uint64_t file, uint64_t shared, uint32_t kind, uint32_t flags,
-    ProtectedSharedMemory& application_memory, ProtectedFileTransfer* result) {
+    ProtectedSharedMemory& application_memory, ProtectedFileTransfer* result, const FileSealInspector& inspect) {
   if (!sender || !consumer || !sender->live() || !consumer->live() || !result || result->file || result->shared ||
       !file || file > INTPTR_MAX || shared > INTPTR_MAX) return ERROR_ACCESS_DENIED;
   Owned source;
@@ -135,7 +122,7 @@ DWORD DuplicateProtectedFile(const ProtectedPeers::Peer& sender, const Protected
   if (shared && !DuplicateHandle(sender->process(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared)), GetCurrentProcess(), &metadata.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   if (!ValidProtectedFile(source.handle, metadata.handle, kind)) return ERROR_INVALID_DATA;
   Owned sealed;
-  if (kind == 0) { status = ReduceSealedProtectedFile(source.handle, &sealed.handle); if (status != ERROR_SUCCESS) return status; }
+  if (kind == 0) { status = ReduceSealedProtectedFile(source.handle, &sealed.handle, inspect); if (status != ERROR_SUCCESS) return status; }
   HANDLE remote_file = nullptr, remote_shared = nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), sealed.handle ? sealed.handle : source.handle, consumer->process(), &remote_file, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   if (metadata.handle && !DuplicateHandle(GetCurrentProcess(), metadata.handle, consumer->process(), &remote_shared, 0, FALSE, DUPLICATE_SAME_ACCESS)) status = GetLastError();
@@ -149,13 +136,13 @@ DWORD DuplicateProtectedFile(const ProtectedPeers::Peer& sender, const Protected
 }
 
 DWORD CaptureManagedFile(HANDLE sender_process, uint64_t file, uint64_t shared,
-    uint32_t kind, uint32_t flags, ProtectedFileTransfer* result) {
-  return DuplicateManagedFile(sender_process, GetCurrentProcess(), file, shared, kind, flags, result);
+    uint32_t kind, uint32_t flags, ProtectedFileTransfer* result, const FileSealInspector& inspect) {
+  return DuplicateManagedFile(sender_process, GetCurrentProcess(), file, shared, kind, flags, result, inspect);
 }
 
 DWORD CaptureProtectedFile(const ProtectedPeers::Peer& sender, uint64_t file,
     uint64_t shared, uint32_t kind, uint32_t flags,
-    ProtectedSharedMemory& application_memory, ProtectedFileTransfer* result) {
+    ProtectedSharedMemory& application_memory, ProtectedFileTransfer* result, const FileSealInspector& inspect) {
   if (!sender || !sender->live() || !file || file > INTPTR_MAX || shared > INTPTR_MAX ||
       !result || result->file || result->shared) return ERROR_ACCESS_DENIED;
   Owned source, metadata, reduced;
@@ -171,7 +158,7 @@ DWORD CaptureProtectedFile(const ProtectedPeers::Peer& sender, uint64_t file,
   if (shared && !DuplicateHandle(sender->process(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared)),
       GetCurrentProcess(), &metadata.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   status = CaptureManagedFile(GetCurrentProcess(), reinterpret_cast<uintptr_t>(source.handle),
-      reinterpret_cast<uintptr_t>(metadata.handle), kind, flags, result);
+      reinterpret_cast<uintptr_t>(metadata.handle), kind, flags, result, inspect);
   if (!sender->live() && status == ERROR_SUCCESS) {
     CloseHandle(reinterpret_cast<HANDLE>(result->file));
     if (result->shared) CloseHandle(reinterpret_cast<HANDLE>(result->shared));

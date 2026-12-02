@@ -7,6 +7,10 @@
 #include "../../compat/usb_storage/authority_launch.h"
 #include "../../compat/usb_storage/protected_storage_policy.h"
 #include "../../compat/framework/app_container.h"
+#include "../../compat/binder/protected_file_transfer.h"
+#include "../../compat/usb_storage/file_seal_authority.h"
+#include "../../compat/posix/include/gesher/ofd_shared.h"
+#include "../../compat/posix/include/gesher/file_description.h"
 #include "usb_lowbox_iat_trace.h"
 #include "usb_user32_cfg_trace.h"
 #include "usb_heap_control_wire.h"
@@ -3332,6 +3336,7 @@ void AppendGdiTrace(const GuestLoaderTrace& gdi, GuestLoaderTrace* trace) {
 
 #include "usb_owned_desktop_control.h"
 #include "usb_private_broker_network.h"
+#include "usb_file_seal_identity.h"
 
 Evidence RunSystem() {
   Evidence evidence;
@@ -3712,6 +3717,17 @@ Evidence RunSystem() {
       }
     }
     Check(code, "guest-private-environment-witness");
+    FileSealIdentity(*identity, desktop.get());
+    if (first_broker_failure.status != ERROR_SUCCESS) {
+      if (!desktop_snapshot.empty())
+        ObserveDesktopAccess(desktop_snapshot, identity->token(), guest_token.get(), spec, &evidence);
+      ObservePrivateLoader(identity->token(), guest_token.get(), spec, evidence.private_loader);
+      // The lowbox has completed successfully. These existing disposable
+      // desktop controls separately diagnose the retained native-broker failure.
+      for (DWORD row = 0; row < std::size(owned_desktop_control::kVariants); ++row)
+        owned_desktop_control::Observe(identity->token(), guest_token.get(), spec,
+            identity->sid(), package.value, &evidence.guest_loader_trace, row);
+    }
     Check(child->Stop(0), "idempotent-exited-stop");
     Require(child->Resume() == ERROR_PROCESS_ABORTED, "deny-resume-after-stop", ERROR_INVALID_DATA);
   } catch (const Failure& failure) {
@@ -4208,6 +4224,11 @@ DWORD Controller(bool explicit_scm_control, bool explicit_lowbox_trace) {
         if (!RemoveDirectoryW((directory + L"\\private-data").c_str())) {
           const DWORD error = GetLastError();
           if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) record_cleanup(error, "delete-fixture-private-data");
+        }
+        if (!RemoveDirectoryW((directory + L"\\broker-profile-tmp").c_str())) {
+          const DWORD error = GetLastError();
+          if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            record_cleanup(error, "delete-fixture-broker-profile-temp");
         }
         remove_file(directory + L"\\result.bin", "delete-fixture-evidence");
         remove_file(directory + L"\\" + kDesktopAccessFile, "delete-fixture-desktop-snapshot");

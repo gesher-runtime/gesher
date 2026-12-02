@@ -37,6 +37,7 @@ class ProtectedBootstrap final {
   static DWORD ConnectDesktopMedia(std::wstring_view locator, std::unique_ptr<ProtectedBootstrap>* result);
   DWORD StartDesktopMedia(const desktop_media_wire::Request& request, HANDLE* process);
   DWORD PublishNetworkEndpoint(const desktop_media_wire::Request& request);
+  DWORD InspectFileSeals(HANDLE pinned_file, uint32_t* seals);
 
   // Consume registration frames on the same connection, once. On any fatal
   // error or EOF, revoke every registration made over this connection before

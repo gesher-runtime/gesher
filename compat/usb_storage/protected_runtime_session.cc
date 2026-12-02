@@ -21,6 +21,7 @@
 #include "authority_launch.h"
 #include "authority_peer.h"
 #include "binder_authority_control.h"
+#include "file_seal_authority.h"
 #include "binder_listener_factory.h"
 #include "block_session.h"
 #include "protected_signal.h"
@@ -2616,6 +2617,15 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   media_worker_ = std::thread([this] {
     media_control_->ServeDesktopMedia([this](const auto& request, HANDLE broker, HANDLE* process) {
       return LaunchDesktopMedia(request, broker, process);
+    }, [this](const auto& request,HANDLE broker,uint32_t* seals) -> DWORD {
+      if (!request.data_handle || request.policy_handle || request.controls_handle || request.info_only ||
+          request.owner || request.label_chars || request.stream || request.acquired ||
+          !std::all_of(request.label.begin(),request.label.end(),[](auto c){return c==0;}) ||
+          !std::all_of(request.package_sid.begin(),request.package_sid.end(),[](auto c){return c==0;}) ||
+          request.endpoint.family || request.endpoint.port || request.endpoint.scope || request.endpoint.reserved ||
+          !std::all_of(std::begin(request.endpoint.address),std::end(request.endpoint.address),[](auto c){return c==0;}))
+        return ERROR_INVALID_PARAMETER;
+      return InspectBrokerFileSeals(broker,request.data_handle,desktop_token_.get(),seals);
     });
     SetEvent(stop_);
   });

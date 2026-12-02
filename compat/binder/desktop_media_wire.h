@@ -5,10 +5,11 @@
 #include <array>
 #include "loopback_relay.h"
 namespace gesher::binder::desktop_media_wire {
-constexpr uint32_t kMagic = 0x314d4447, kVersion = 1;
+constexpr uint32_t kMagic = 0x314d4447, kVersion = 2;
 enum class Kind : uint32_t {
   kCamera = 1, kCapture = 2, kRender = 3, kNetworkEndpoint = 4,
   kFilesystem = 5, kRedeemFilesystemHandle = 6,
+  kInspectFileSeals = 7,
 };
 struct Request {
   uint32_t magic = kMagic, version = kVersion;
@@ -22,6 +23,8 @@ struct Request {
   uint32_t stream = 0, acquired = 0;
 };
 struct Reply {
+  // Only kInspectFileSeals uses reserved, for its scalar EA seal bits. Every
+  // other operation requires zero; inspection never returns a native handle.
   uint32_t magic = kMagic, version = kVersion, status = 0, reserved = 0;
   uint64_t process_handle = 0;
 };

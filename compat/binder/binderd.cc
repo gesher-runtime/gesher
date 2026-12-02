@@ -352,6 +352,10 @@ struct LoopbackApplicationLane {
 #ifdef GESHER_PROTECTED_BINDER
 std::unique_ptr<gesher::binder::ProtectedBootstrap> g_desktop_media;
 std::mutex g_desktop_media_lock;
+DWORD InspectFileSealsThroughAuthority(HANDLE file, uint32_t* seals) {
+  std::lock_guard guard(g_desktop_media_lock);
+  return g_desktop_media ? g_desktop_media->InspectFileSeals(file,seals) : ERROR_NOT_SUPPORTED;
+}
 void PublishOwnedNetworkEndpoint(const gesher::process_identity::Sid& package,
     const gesher::loopback_relay::Endpoint& endpoint, bool stream, bool acquired) {
   if (!package.size) return;
@@ -944,9 +948,9 @@ bool CaptureTransactionFiles(const ProtectedIdentity& protected_peer,
       gesher::binder::ProtectedFileTransfer result;
       const DWORD status = protected_peer
           ? gesher::binder::CaptureProtectedFile(protected_peer, object.binder, description.shared_handle,
-              description.kind, object.flags, g_application_memory, &result)
+              description.kind, object.flags, g_application_memory, &result, InspectFileSealsThroughAuthority)
           : gesher::binder::CaptureManagedFile(process, object.binder, description.shared_handle,
-              description.kind, object.flags, &result);
+              description.kind, object.flags, &result, InspectFileSealsThroughAuthority);
       if (status != ERROR_SUCCESS) return false;
       captured->file = reinterpret_cast<HANDLE>(result.file); captured->shared = reinterpret_cast<HANDLE>(result.shared);
       captured->kind = result.kind;
@@ -3229,7 +3233,7 @@ void ServeRights(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {
             CloseHandle(own); if (shared) CloseHandle(shared); status = -EPERM; break;
           } else if (kind == 0) {
             HANDLE sealed = nullptr;
-            if (gesher::binder::ReduceSealedProtectedFile(own, &sealed) != ERROR_SUCCESS) {
+            if (gesher::binder::ReduceSealedProtectedFile(own, &sealed, InspectFileSealsThroughAuthority) != ERROR_SUCCESS) {
               CloseHandle(own); if (shared) CloseHandle(shared); status = -EPERM; break;
             }
             if (sealed) { CloseHandle(own); own = sealed; }

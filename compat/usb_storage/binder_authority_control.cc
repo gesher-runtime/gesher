@@ -470,7 +470,8 @@ DWORD BinderAuthorityControl::RestoreInstallation(std::wstring_view installation
   return Exchange(wire::Operation::kRestoreInstallation, 0, 0, binder::PeerRole::kClient, nullptr, owner);
 }
 
-DWORD BinderAuthorityControl::ServeDesktopMedia(const std::function<DWORD(const binder::desktop_media_wire::Request&, HANDLE, HANDLE*)>& launch) {
+DWORD BinderAuthorityControl::ServeDesktopMedia(const std::function<DWORD(const binder::desktop_media_wire::Request&, HANDLE, HANDLE*)>& launch,
+    const std::function<DWORD(const binder::desktop_media_wire::Request&, HANDLE, uint32_t*)>& inspect) {
   namespace media = binder::desktop_media_wire;
   if (!peer_ || role_ != wire::Role::kDesktopMedia || !launch) return ERROR_INVALID_PARAMETER;
   for (;;) {
@@ -485,7 +486,10 @@ DWORD BinderAuthorityControl::ServeDesktopMedia(const std::function<DWORD(const 
     if (status != ERROR_SUCCESS) return FailClosed(status);
     media::Reply reply;
     HANDLE process = nullptr;
-    reply.status = launch(request, broker_, &process);
+    if (request.kind == media::Kind::kInspectFileSeals && inspect)
+      reply.status = inspect(request, broker_, &reply.reserved);
+    else reply.status = launch(request, broker_, &process);
+    if (reply.status) reply.reserved = 0;
     reply.process_handle = reinterpret_cast<uintptr_t>(process);
     status = Transfer(&reply, sizeof(reply), true);
     if (status != ERROR_SUCCESS) return FailClosed(status);
