@@ -68,6 +68,17 @@ DWORD PrivateBrokerNetworkProbe() {
   return ERROR_SUCCESS;
 }
 
+void AppendBrokerDiagnostic(GuestLoaderTrace* trace, std::string_view line) {
+  if (line.size() > sizeof(trace->tail) || trace->bytes > sizeof(trace->tail)) return;
+  size_t discard = trace->bytes + line.size() > sizeof(trace->tail) ?
+      trace->bytes + line.size() - sizeof(trace->tail) : 0;
+  while (discard && discard < trace->bytes && trace->tail[discard - 1] != '\n') ++discard;
+  const size_t kept = trace->bytes - discard;
+  std::memmove(trace->tail, trace->tail + discard, kept);
+  std::memcpy(trace->tail + kept, line.data(), line.size());
+  trace->bytes = static_cast<DWORD>(kept + line.size());
+}
+
 void ObservePrivateBrokerQueryControls(const storage::ProtectedIdentity& identity,
     const storage::AuthorityLaunchSpec& original, GuestLoaderTrace* trace) {
   // Disposable diagnostic clones only. Retain the exact production token,
@@ -136,18 +147,144 @@ void ObservePrivateBrokerQueryControls(const storage::ProtectedIdentity& identit
     const int length = std::snprintf(line, sizeof(line),
         "BROKER query control: variant=%s setup=%lu exit=0x%08lx stop=%lu\n",
         variant.name, status, exit, stopped);
-    if (length > 0 && static_cast<size_t>(length) < sizeof(line) &&
-        trace->bytes <= sizeof(trace->tail)) {
-      // Windows versions emit different loader-snap volumes. Keep the bounded
-      // tail and every final control result even when prior diagnostics fill it.
-      size_t discard = trace->bytes + static_cast<size_t>(length) > sizeof(trace->tail) ?
-          trace->bytes + static_cast<size_t>(length) - sizeof(trace->tail) : 0;
-      while (discard && discard < trace->bytes && trace->tail[discard - 1] != '\n') ++discard;
-      const size_t kept = trace->bytes - discard;
-      std::memmove(trace->tail, trace->tail + discard, kept);
-      std::memcpy(trace->tail + kept, line, static_cast<size_t>(length));
-      trace->bytes = static_cast<DWORD>(kept + length);
+    if (length > 0 && static_cast<size_t>(length) < sizeof(line))
+      AppendBrokerDiagnostic(trace, {line, static_cast<size_t>(length)});
+  }
+}
+
+struct BrokerNamespaceLease {
+  Handle object;
+  Local original;
+  std::vector<std::vector<BYTE>> expected;
+  bool dirty = false;
+
+  static PACL Dacl(PSECURITY_DESCRIPTOR descriptor) {
+    PACL acl = nullptr; BOOL present = FALSE, defaulted = FALSE;
+    Require(GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted) && present && acl,
+        "broker-namespace-control-dacl", ERROR_INVALID_ACL);
+    return acl;
+  }
+  static std::wstring Text(PSECURITY_DESCRIPTOR descriptor) {
+    LPWSTR text = nullptr;
+    Require(ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+        LABEL_SECURITY_INFORMATION, &text, nullptr), "broker-namespace-control-text");
+    const Local release(text);
+    return text;
+  }
+  void Grant(const storage::ProtectedIdentity& identity, DWORD mask) {
+    const auto path = L"\\Sessions\\" + std::to_wstring(identity.session()) + L"\\BaseNamedObjects";
+    DWORD opened = 0;
+    object = OpenSessionDirectory(path, READ_CONTROL | WRITE_DAC | 0x0003, nullptr, &opened);
+    Require(opened == 0 && object &&
+        SessionObjectText(object.get(), ObjectTypeInformation) == L"Directory" &&
+        SessionObjectText(object.get(), static_cast<OBJECT_INFORMATION_CLASS>(1)) == path,
+        "broker-namespace-control-pin", ERROR_NOT_SAME_OBJECT);
+    original = SessionObjectSecurity(object.get());
+    PACL before = Dacl(original.get());
+    ACL_SIZE_INFORMATION information{};
+    Require(GetAclInformation(before, &information, sizeof(information), AclSizeInformation) &&
+        information.AclBytesInUse <= 16384 && before->AceCount < 128,
+        "broker-namespace-control-size", ERROR_INVALID_ACL);
+    const DWORD capacity = information.AclBytesInUse +
+        static_cast<DWORD>(offsetof(ACCESS_ALLOWED_ACE, SidStart)) + GetLengthSid(identity.sid());
+    std::vector<DWORD> storage((capacity + sizeof(DWORD) - 1) / sizeof(DWORD));
+    PACL updated = reinterpret_cast<PACL>(storage.data());
+    Require(InitializeAcl(updated, capacity, before->AclRevision), "broker-namespace-control-initialize");
+    for (DWORD i = 0; i < before->AceCount; ++i) {
+      void* ace = nullptr;
+      Require(GetAce(before, i, &ace) && AddAce(updated, before->AclRevision, MAXDWORD,
+          ace, static_cast<ACE_HEADER*>(ace)->AceSize), "broker-namespace-control-copy");
     }
+    Require(AddAccessAllowedAceEx(updated, before->AclRevision, 0, mask, identity.sid()),
+        "broker-namespace-control-append");
+    expected = SessionAclBytes(updated);
+    const auto current = SessionObjectSecurity(object.get());
+    Require(Text(current.get()) == Text(original.get()), "broker-namespace-control-recheck", ERROR_RETRY);
+    SECURITY_DESCRIPTOR descriptor{};
+    SECURITY_DESCRIPTOR_CONTROL control{}; DWORD revision = 0;
+    constexpr WORD flags = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+    Require(GetSecurityDescriptorControl(original.get(), &control, &revision) &&
+        InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) &&
+        SetSecurityDescriptorDacl(&descriptor, TRUE, updated, (control & SE_DACL_DEFAULTED) != 0) &&
+        SetSecurityDescriptorControl(&descriptor, flags, static_cast<WORD>(control & flags)),
+        "broker-namespace-control-descriptor");
+    Require(SecuritySetter()(object.get(), DACL_SECURITY_INFORMATION, &descriptor) >= 0,
+        "broker-namespace-control-grant", ERROR_ACCESS_DENIED);
+    dirty = true;
+    const auto installed = SessionObjectSecurity(object.get());
+    Require(SessionAclBytes(Dacl(installed.get())) == expected,
+        "broker-namespace-control-readback", ERROR_INVALID_ACL);
+  }
+  DWORD Restore() noexcept {
+    if (!dirty) return ERROR_SUCCESS;
+    try {
+      const auto current = SessionObjectSecurity(object.get());
+      // Never overwrite an independently changed shared namespace descriptor.
+      if (SessionAclBytes(Dacl(current.get())) != expected) return ERROR_RETRY;
+      if (SecuritySetter()(object.get(), DACL_SECURITY_INFORMATION, original.get()) < 0)
+        return ERROR_ACCESS_DENIED;
+      dirty = false;
+      const auto restored = SessionObjectSecurity(object.get());
+      return Text(restored.get()) == Text(original.get()) ? ERROR_SUCCESS : ERROR_INVALID_SECURITY_DESCR;
+    } catch (const Failure& failure) { return failure.status; }
+    catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
+  }
+  ~BrokerNamespaceLease() { if (dirty && Restore() != ERROR_SUCCESS) std::abort(); }
+};
+
+DWORD BrokerNamespaceProbe(const storage::ProtectedIdentity& identity,
+    const storage::AuthorityLaunchSpec& original, bool mutex) {
+  const auto image = config.directory + (mutex ? L"\\guest-user32-late.exe" : L"\\guest-user32.exe");
+  std::wstring arguments;
+  if (mutex) {
+    GUID unique{}; wchar_t text[40]{};
+    Require(SUCCEEDED(CoCreateGuid(&unique)) && StringFromGUID2(unique, text, 40) > 0,
+        "broker-namespace-probe-name", ERROR_GEN_FAILURE);
+    arguments = L"--namespace-control=Local\\GesherBrokerNamespace-" + std::wstring(text);
+  }
+  auto spec = original;
+  spec.executable = image.c_str(); spec.arguments = arguments;
+  std::unique_ptr<storage::AuthorityLaunch> clone;
+  Check(storage::AuthorityLaunch::CreatePrivateBroker(identity, spec, &clone), "broker-namespace-probe-create");
+  Check(clone->Resume(), "broker-namespace-probe-resume");
+  const ULONGLONG now = GetTickCount64();
+  const DWORD remaining = now < config.worker_deadline ?
+      static_cast<DWORD>(std::min<ULONGLONG>(3000, config.worker_deadline - now)) : 0;
+  Require(WaitForSingleObject(clone->process(), remaining) == WAIT_OBJECT_0,
+      "broker-namespace-probe-wait", ERROR_TIMEOUT);
+  DWORD exit = ERROR_NOT_READY;
+  Require(GetExitCodeProcess(clone->process(), &exit), "broker-namespace-probe-exit");
+  Check(clone->Stop(500), "broker-namespace-probe-stop");
+  return exit;
+}
+
+void ObservePrivateBrokerNamespace(const storage::ProtectedIdentity& identity,
+    const storage::AuthorityLaunchSpec& original, GuestLoaderTrace* trace) {
+  for (DWORD mask : {0x0004u, 0x000cu}) {
+    DWORD status = ERROR_NOT_READY, before = ERROR_NOT_READY, after = ERROR_NOT_READY;
+    DWORD user32 = ERROR_NOT_READY, restored = ERROR_NOT_READY, final_mutex = ERROR_NOT_READY;
+    BrokerNamespaceLease lease;
+    try {
+      before = BrokerNamespaceProbe(identity, original, true);
+      lease.Grant(identity, mask);
+      after = BrokerNamespaceProbe(identity, original, true);
+      user32 = BrokerNamespaceProbe(identity, original, false);
+      restored = lease.Restore();
+      Check(restored, "broker-namespace-control-restore");
+      final_mutex = BrokerNamespaceProbe(identity, original, true);
+      status = ERROR_SUCCESS;
+    } catch (const Failure& failure) { status = failure.status; }
+    catch (...) { status = ERROR_NOT_ENOUGH_MEMORY; }
+    if (lease.dirty) restored = lease.Restore();
+    char line[256]{};
+    const int length = std::snprintf(line, sizeof(line),
+        "BROKER namespace control: grant=0x%08lx setup=%lu mutex-before=%lu mutex-after=%lu "
+        "user32=0x%08lx restore=%lu mutex-restored=%lu\n",
+        mask, status, before, after, user32, restored, final_mutex);
+    if (length > 0 && static_cast<size_t>(length) < sizeof(line))
+      AppendBrokerDiagnostic(trace, {line, static_cast<size_t>(length)});
+    if (status != ERROR_SUCCESS || user32 == ERROR_SUCCESS) break;
   }
 }
 
@@ -190,6 +327,7 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capab
           desktop_user, &gdi, true, &identity);
       AppendGdiTrace(gdi, trace);
       ObservePrivateBrokerQueryControls(identity, spec, trace);
+      ObservePrivateBrokerNamespace(identity, spec, trace);
     }
     Check(code, std::wstring_view(name) == L"guest-kernel32.exe" ?
         "private-broker-kernel32-initialization" : "private-broker-user32-initialization");

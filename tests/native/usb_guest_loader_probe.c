@@ -33,6 +33,20 @@ void WINAPI GuestLoaderProbeEntry(void) {
   } else {
     while (*arguments && *arguments != L' ' && *arguments != L'\t') ++arguments;
   }
+  static const wchar_t namespace_argument[] = L" --namespace-control=";
+  const int namespace_length = (int)(sizeof(namespace_argument) / sizeof(namespace_argument[0])) - 1;
+  if (lstrlenW(arguments) > namespace_length &&
+      CompareStringOrdinal(arguments, namespace_length, namespace_argument, namespace_length, FALSE) == CSTR_EQUAL) {
+    // A separate disposable native broker tests its ordinary Windows namespace.
+    // The random Local name comes from the authority fixture; no existing
+    // object is accepted and closing the sole handle deletes our test mutex.
+    SetLastError(ERROR_SUCCESS);
+    const HANDLE object = CreateMutexW(NULL, FALSE, arguments + namespace_length);
+    if (!object) ExitProcess(WindowsError());
+    const DWORD status = GetLastError();
+    if (!CloseHandle(object)) ExitProcess(WindowsError());
+    ExitProcess(status);
+  }
   if (lstrlenW(arguments) > heap_length &&
       CompareStringOrdinal(arguments, heap_length, heap_argument, heap_length, FALSE) == CSTR_EQUAL) {
     GesherHeapControlReport report = {0};
