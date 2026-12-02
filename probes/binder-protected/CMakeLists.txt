@@ -51,6 +51,7 @@ set_tests_properties(binder_protected_data PROPERTIES TIMEOUT 20)
 
 add_executable(binder_protected_shared_memory_test
   ../../compat/binder/protected_shared_memory.cc
+  ../../compat/binder/protected_file_transfer.cc
   ../../compat/binder/protected_peers.cc
   ../../tests/native/binder_protected_shared_memory_test.cc)
 target_compile_features(binder_protected_shared_memory_test PRIVATE cxx_std_20)

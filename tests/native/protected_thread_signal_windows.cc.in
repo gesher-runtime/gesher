@@ -22,6 +22,13 @@
 #include <unordered_map>
 #include <vector>
 #include <errno.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+// Compiler/ABI boundary only: production uses Linux pid_t and Clang's bit
+// intrinsic. Keep the exact pending-queue and TID bodies under MSVC as well.
+#include <bit>
+using pid_t = int;
+#define __builtin_ctzll(value) std::countr_zero(static_cast<unsigned long long>(value))
+#endif
 #include "gesher/pending_signals.h"
 #include "gesher/futex_interrupt.h"
 #include "gesher/signal_stack.h"

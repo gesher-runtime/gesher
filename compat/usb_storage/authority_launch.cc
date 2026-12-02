@@ -239,6 +239,19 @@ DWORD MakeDescriptor(const wchar_t* policy, LocalMemory* output) {
   return ERROR_SUCCESS;
 }
 
+DWORD MakePrivateBrokerDefaultDescriptor(PSID user, LocalMemory* output) {
+  wchar_t* text = nullptr;
+  if (!ConvertSidToStringSidW(user, &text)) return GetLastError();
+  const LocalMemory release(text);
+  // The closed native broker must be able to use/reopen objects its Windows
+  // runtime creates during DLL initialization. The interactive user is a
+  // different SID; contained applications have no package grant on these
+  // objects. Keep owner DACL/take-ownership rights denied and keep the actual
+  // authority-owned process, initial thread and token descriptors separate.
+  const auto policy = std::wstring(L"D:P(D;;WDWO;;;OW)(A;;GA;;;SY)(A;;GA;;;") + text + L")";
+  return MakeDescriptor(policy.c_str(), output);
+}
+
 DWORD MakeGuestDefaultDescriptor(HANDLE token, PSID package, LocalMemory* output) {
   struct LogonGroup {
     TOKEN_GROUPS groups;
@@ -1244,6 +1257,8 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
   stage("launch.security-descriptors");
   DWORD status = MakeDescriptor(kObjectPolicy, &object_descriptor);
   if (status == ERROR_SUCCESS) status = MakeDescriptor(kDefaultPolicy, &default_descriptor);
+  if (status == ERROR_SUCCESS && private_broker)
+    status = MakePrivateBrokerDefaultDescriptor(spec.desktop_user, &default_descriptor);
   if (status != ERROR_SUCCESS) return status;
   PACL object_acl = GetAcl(object_descriptor.get());
   PACL default_acl = GetAcl(default_descriptor.get());
@@ -1343,7 +1358,8 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
     const std::wstring policy = user_default_objects ?
         L"D:P(A;;GA;;;SY)(A;;GA;;;" + std::wstring(sid_text) + L")" : std::wstring(kDefaultPolicy);
     LocalMemory guest_descriptor;
-    status = MakeDescriptor(policy.c_str(), &guest_descriptor);
+    status = private_broker ? MakePrivateBrokerDefaultDescriptor(spec.desktop_user, &guest_descriptor) :
+        MakeDescriptor(policy.c_str(), &guest_descriptor);
     if (status != ERROR_SUCCESS) return status;
     TOKEN_DEFAULT_DACL guest_acl{GetAcl(guest_descriptor.get())};
     if (!guest_acl.DefaultDacl || !SetTokenInformation(child_raw, TokenDefaultDacl, &guest_acl, sizeof(guest_acl))) return GetLastError();

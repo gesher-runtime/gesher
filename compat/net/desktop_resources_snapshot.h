@@ -27,7 +27,7 @@ inline bool Read(const std::wstring& path, size_t limit, std::string* output) {
   CloseHandle(file); return okay;
 }
 inline bool Generation(std::string_view state) {
-  if (!state.starts_with("ready=true\n")) return false;
+  if (state.substr(0, sizeof("ready=true\n") - 1) != "ready=true\n") return false;
   constexpr std::string_view prefix = "generation=";
   const auto at = state.find(prefix);
   if (at == std::string_view::npos) return false;

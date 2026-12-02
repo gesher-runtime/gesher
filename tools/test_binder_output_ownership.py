@@ -31,6 +31,22 @@ def section(source: str, begin: str, end: str) -> str:
 
 def generated(source: str) -> str:
     core = section(source, 'namespace {\n\nnamespace wire =', '// --- connections ')
+    # Network admission/endpoint publication is not Binder transaction/output
+    # ownership. Its declarations now sit between the driver's globals. Keep
+    # both surrounding core sections verbatim, without importing or simulating
+    # the network authority into this self-process transport fixture. Historical
+    # comparison refs predate this block; validate unique boundaries when it is
+    # present, and retain the original extraction for those older sources.
+    network_begin = 'std::mutex g_loopback_admission_mutex;'
+    network_end = 'uint64_t g_next_buffer_id = 1;'
+    if network_begin in core:
+        core = core.replace(section(core, network_begin, network_end), '', 1)
+    live_broker = 'bool LiveBroker(const peer::Registry::Lease& process) {'
+    if core.count(live_broker) > 1:
+        raise RuntimeError('Broker admission liveness boundary is not unique')
+    # Its connection-admission callers are excluded, as AuthenticateBroker's
+    # are. Retain the actual body and all warnings for the exercised core.
+    core = core.replace(live_broker, '[[maybe_unused]] ' + live_broker)
     # Only ServeProc's excluded AppContainer handshake uses this new main flag.
     # Keep its actual declaration/value while retaining -Werror for this fixture.
     sandbox_flag = 'bool g_sandbox = false;'

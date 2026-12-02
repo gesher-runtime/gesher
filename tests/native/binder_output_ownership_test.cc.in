@@ -112,7 +112,7 @@ struct HandleCloser {
   void operator()(void* handle) const { if (handle) CloseHandle(handle); }
 };
 using OwnedHandle = std::unique_ptr<void, HandleCloser>;
-enum class Role { kServiceManager };
+enum class Role { kServiceManager, kApplication, kSystemServer };
 struct Peer {
   const OwnedHandle process;
   const Role role;

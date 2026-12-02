@@ -25,7 +25,8 @@ class PortablePackageTests(unittest.TestCase):
         self.out = self.root / 'output [literal]'
         self.build.mkdir()
         names = (
-            'dalvikvm.exe libgesher_account_crypto.so libgesher_install_pipe.so '
+            'dalvikvm.exe protected-runtime-setup.exe gesher-media-host.exe gesher-filesystem-host.exe '
+            'libgesher_account_crypto.so libgesher_install_pipe.so '
             'libgesher_webview_bridge.so core-oj.jar core-libart.jar core-icu4j.jar '
             'webview-auth-extension/manifest.json webview-auth-extension/worker.js '
             'icudt68l.dat hello.dex framework.jar framework-res.apk build.prop gesher-app.jar '
@@ -72,6 +73,7 @@ class PortablePackageTests(unittest.TestCase):
             prefix = 'GesherPortable/'
             for name in ('Gesher.exe', 'portable.marker', 'Data/', 'README.txt', 'security-notice.txt',
                          'security-notice.he.txt', 'App/gesher-panel-native.ps1', 'App/gesher-drop-worker.exe',
+                         'App/protected-runtime-setup.exe', 'App/gesher-media-host.exe', 'App/gesher-filesystem-host.exe',
                          'App/licenses/ANGLE-NOTICES.txt', 'App/licenses/APKSIG-LICENSE.txt',
                          'App/etc/permissions/org.apache.http.legacy.xml',
                          'App/tzdata/etc/tz/tzdata', 'App/media/audio/notifications/Test.ogg',

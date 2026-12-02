@@ -76,6 +76,27 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity) {
   storage::AuthorityLaunchSpec spec{config.image.c_str(), config.directory.c_str(),
       L"--private-broker-network-probe", environment, {}, identity.sid(), identity.session(),
       nullptr, service_job.get()};
+  // Exercise the identical production private-broker launch with tiny native
+  // controls before the MSVC fixture. These images have no CRT dependency,
+  // distinguishing Windows DLL startup from the witness's own C++ startup.
+  for (const auto* name : {L"guest-kernel32.exe", L"guest-user32.exe"}) {
+    const auto image = config.directory + L"\\" + name;
+    auto loader_spec = spec;
+    loader_spec.executable = image.c_str(); loader_spec.arguments = {};
+    Check(container::Grant(image, identity.sid(), FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false),
+        "private-broker-loader-image-access");
+    std::unique_ptr<storage::AuthorityLaunch> loader;
+    const char* loader_stage = nullptr;
+    Check(storage::AuthorityLaunch::CreatePrivateBroker(identity, loader_spec, &loader, &loader_stage),
+        loader_stage ? loader_stage : "private-broker-loader-create");
+    Check(loader->Resume(), "private-broker-loader-resume");
+    Require(WaitForSingleObject(loader->process(), 10000) == WAIT_OBJECT_0,
+        "private-broker-loader-wait", ERROR_TIMEOUT);
+    DWORD code = ERROR_INVALID_DATA;
+    Require(GetExitCodeProcess(loader->process(), &code), "private-broker-loader-exit");
+    Check(code, std::wstring_view(name) == L"guest-kernel32.exe" ?
+        "private-broker-kernel32-initialization" : "private-broker-user32-initialization");
+  }
   std::unique_ptr<storage::AuthorityLaunch> broker;
   const char* stage = nullptr;
   Check(storage::AuthorityLaunch::CreatePrivateBroker(identity, spec, &broker, &stage), stage ? stage : "private-broker-create");

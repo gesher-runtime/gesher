@@ -660,7 +660,7 @@ int DescriptorFcntlWait(int descriptor, int command, void* user_flock, volatile 
           const bool blocked = held || deferred;
           if (!blocked) {
             bool mutated = false;
-            error = ApplyOperation(state, owner, prepared, &mutated);
+            error = ApplyOperation(state, owner, prepared, nullptr, &mutated);
             changed |= mutated;
             if (!error) { done = true; changed |= RemoveWait(state, request); }
           } else if (!prepared.ofd && Deadlock(*state, request.requested)) {
