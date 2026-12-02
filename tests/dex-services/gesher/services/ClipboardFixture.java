@@ -134,6 +134,7 @@ public final class ClipboardFixture implements AutoCloseable {
                     case "available": return true;
                     case "foregroundProcess": return foreground == null ? null : foreground.clone();
                     case "sessionLockState": return lockState;
+                    case "sequence": return sequence;
                     case "sample":
                         int generation = sequence;
                         if (generation == 0 || generation == (int)args[0]) return null;
