@@ -14,6 +14,16 @@ namespace container = gesher::appcontainer;
 namespace {
 HANDLE foreign_engine = nullptr;
 UINT64 foreign_filter = 0;
+std::wstring other_profile, other_image;
+void CleanupOtherProfile() {
+  if (other_profile.empty()) return;
+  container::Sid sid;
+  if (container::ContainerSid(other_profile, &sid) == ERROR_SUCCESS)
+    container::Revoke(other_image, sid.value);
+  container::DeleteContainerProfile(other_profile);
+  other_profile.clear();
+  other_image.clear();
+}
 void CleanupForeignFilter() {
   if (foreign_filter && foreign_engine)
     FwpmFilterDeleteById0(foreign_engine, foreign_filter);
@@ -133,10 +143,11 @@ int wmain(int argc, wchar_t **argv) {
       Check(found == ERROR_SUCCESS, "refresh-preserves-foreign-package-filter");
     }
   };
-  const auto probe = [&](bool allowed) {
+  const auto probe = [&](bool allowed, PSID client_package = nullptr, bool native = false) {
     SID_AND_ATTRIBUTES caps[] = {{internet.value, SE_GROUP_ENABLED},
                                  {lan.value, SE_GROUP_ENABLED}};
-    SECURITY_CAPABILITIES capabilities{package.value, caps, 2, 0};
+    const PSID selected_package = client_package ? client_package : package.value;
+    SECURITY_CAPABILITIES capabilities{selected_package, caps, 2, 0};
     SIZE_T bytes = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
     std::vector<BYTE> attributes(bytes);
@@ -148,18 +159,32 @@ int wmain(int argc, wchar_t **argv) {
               &capabilities, sizeof(capabilities), nullptr, nullptr),
           "lowbox-attributes");
     STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.lpAttributeList = list;
+    startup.StartupInfo.cb = native ? sizeof(STARTUPINFOW) : sizeof(startup);
+    startup.lpAttributeList = native ? nullptr : list;
     auto command = L"\"" + std::wstring(image) + L"\" --probe " +
                    std::to_wstring(ntohs(local.sin_port)) +
                    (allowed ? L" 1" : L" 0");
     PROCESS_INFORMATION process{};
     Check(CreateProcessW(image, command.data(), nullptr, nullptr, FALSE,
-                         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                         (native ? 0 : EXTENDED_STARTUPINFO_PRESENT) | CREATE_SUSPENDED,
                          nullptr, nullptr, &startup.StartupInfo, &process),
-          "actual-AppContainer-process");
+          native ? "actual-native-broker-process" : "actual-AppContainer-process");
     DeleteProcThreadAttributeList(list);
     Check(AssignProcessToJobObject(job, process.hProcess), "child-job");
+    HANDLE child_token = nullptr;
+    Check(OpenProcessToken(process.hProcess, TOKEN_QUERY, &child_token), "retained-child-token");
+    DWORD contained = 0, token_bytes = 0;
+    Check(GetTokenInformation(child_token, TokenIsAppContainer, &contained, sizeof(contained), &token_bytes)
+              && bool(contained) == !native, "actual-child-container-kind");
+    std::vector<BYTE> child_user(65536), child_package(65536);
+    Check(GetTokenInformation(child_token, TokenUser, child_user.data(), static_cast<DWORD>(child_user.size()), &token_bytes)
+              && EqualSid(reinterpret_cast<TOKEN_USER*>(child_user.data())->User.Sid, private_user),
+          "actual-child-private-user");
+    if (!native)
+      Check(GetTokenInformation(child_token, TokenAppContainerSid, child_package.data(), static_cast<DWORD>(child_package.size()), &token_bytes)
+                && EqualSid(reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(child_package.data())->TokenAppContainer, selected_package),
+            "actual-selected-child-package");
+    Check(CloseHandle(child_token), "child-token-close");
     Check(ResumeThread(process.hThread) != DWORD(-1), "resume");
     CloseHandle(process.hThread);
     Check(WaitForSingleObject(process.hProcess, 15000) == WAIT_OBJECT_0,
@@ -204,6 +229,43 @@ int wmain(int argc, wchar_t **argv) {
   const DWORD added = FwpmFilterAdd0(foreign_engine, &sentinel, nullptr, &foreign_filter);
   SetLastError(added);
   Check(added == ERROR_SUCCESS, "foreign-persistent-filter");
+  {
+    // Compare the old invalid package field and the typed native null SID
+    // inside an aborted transaction. Port zero prevents a probe rule from
+    // matching an actual connection even if a platform accepted the old type.
+    FWPM_FILTER_CONDITION0 conditions[2]{};
+    conditions[0] = foreign_condition;
+    conditions[0].conditionValue = {};
+    conditions[0].conditionValue.type = FWP_EMPTY;
+    conditions[1].fieldKey = GUID{0xc35a604d,0xd22b,0x4e1a,{0x91,0xb4,0x68,0xf6,0x74,0xee,0x67,0x4b}};
+    conditions[1].matchType = FWP_MATCH_EQUAL;
+    conditions[1].conditionValue.type = FWP_UINT16;
+    conditions[1].conditionValue.uint16 = 0;
+    FWPM_FILTER0 probe_filter = sentinel;
+    probe_filter.numFilterConditions = 2;
+    probe_filter.filterCondition = conditions;
+    alignas(SID) BYTE native_sid[SECURITY_MAX_SID_SIZE]{};
+    DWORD native_bytes = sizeof(native_sid);
+    Check(CreateWellKnownSid(WinNullSid, nullptr, native_sid, &native_bytes), "actual-native-null-sid");
+    DWORD transaction = FwpmTransactionBegin0(foreign_engine, 0);
+    SetLastError(transaction);
+    Check(transaction == ERROR_SUCCESS, "package-type-control-transaction");
+    UINT64 probe_id = 0;
+    const DWORD empty_status = FwpmFilterAdd0(foreign_engine, &probe_filter, nullptr, &probe_id);
+    conditions[0].conditionValue.type = FWP_SID;
+    conditions[0].conditionValue.sid = reinterpret_cast<SID*>(native_sid);
+    probe_id = 0;
+    const DWORD typed_status = FwpmFilterAdd0(foreign_engine, &probe_filter, nullptr, &probe_id);
+    const DWORD aborted = FwpmTransactionAbort0(foreign_engine);
+    std::printf("WFP actual package type: old-empty=0x%08lx typed-null-sid=0x%08lx abort=0x%08lx\n",
+                empty_status, typed_status, aborted);
+    SetLastError(empty_status);
+    Check(empty_status == static_cast<DWORD>(FWP_E_TYPE_MISMATCH), "old-empty-package-type-rejected");
+    SetLastError(typed_status);
+    Check(typed_status == ERROR_SUCCESS, "typed-native-package-condition");
+    SetLastError(aborted);
+    Check(aborted == ERROR_SUCCESS, "package-type-controls-rolled-back");
+  }
   probe(false);
   configure(false, true);
   probe(false); // Even a Windows LAN cap cannot bypass the host boundary.
@@ -219,6 +281,24 @@ int wmain(int argc, wchar_t **argv) {
   SetLastError(published);
   Check(published == ERROR_SUCCESS, "owned-endpoint-publish");
   probe(true);
+  probe(true, nullptr, true);
+  Check(std::atexit(CleanupOtherProfile) == 0, "other-package-cleanup-registration");
+  const auto other_name = name + L".OtherClient";
+  container::Sid other_package;
+  Check(container::EnsureProfile(other_name, other_name, &other_package) == ERROR_SUCCESS,
+        "other-AppContainer-profile");
+  other_profile = other_name;
+  other_image = image;
+  Check(!EqualSid(other_package.value, package.value) && !EqualSid(other_package.value, foreign_package.value),
+        "other-package-has-distinct-actual-sid");
+  Check(container::Grant(image, other_package.value, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false) == ERROR_SUCCESS,
+        "same-image-other-package-acl");
+  probe(false, other_package.value);
+  Check(container::Revoke(image, other_package.value) == ERROR_SUCCESS, "other-package-image-acl-cleanup");
+  Check(container::DeleteContainerProfile(other_name) == ERROR_SUCCESS, "other-package-profile-cleanup");
+  other_profile.clear();
+  other_image.clear();
+  std::puts("WFP native package identity: same-image native broker allowed; same-image different AppContainer denied");
   // A normal Windows process, even under this same Windows user, cannot send
   // to the protected receiver. Its different executable is not the closed
   // broker, and it has no package SID. This is a real Winsock/WFP negative.

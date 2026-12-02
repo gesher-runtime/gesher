@@ -306,6 +306,9 @@ struct NativeNetworkPolicy::State {
     const bool specific = std::any_of(std::begin(own.endpoint.address), std::end(own.endpoint.address), [](auto c) { return c != 0; });
     FWP_BYTE_BLOB user{static_cast<UINT32>(user_descriptor.size()), user_descriptor.data()};
     FWP_BYTE_BLOB application{static_cast<UINT32>(broker_application.size()), broker_application.data()};
+    alignas(SID) std::array<BYTE, SECURITY_MAX_SID_SIZE> no_package{};
+    DWORD no_package_bytes = static_cast<DWORD>(no_package.size());
+    if (!CreateWellKnownSid(WinNullSid, nullptr, no_package.data(), &no_package_bytes)) return GetLastError();
     size_t issued = 0;
     for (bool incoming : {false, true}) {
       const auto& layer = own.endpoint.family == 4 ? (incoming ? kReceive4 : kLayer4) : (incoming ? kReceive6 : kLayer6);
@@ -337,7 +340,9 @@ struct NativeNetworkPolicy::State {
           else {
             // Only the actual non-AppContainer private broker image may use
             // this lane. Executing that same image inside an app is insufficient.
-            condition(kPackage, FWP_EMPTY);
+            // ALE_PACKAGE_ID always has SID type. Native non-AppContainer
+            // sockets carry S-1-0-0, rather than an empty/untyped field.
+            condition(kPackage, FWP_SID).conditionValue.sid = reinterpret_cast<SID*>(no_package.data());
             condition(kApplication, FWP_BYTE_BLOB_TYPE).conditionValue.byteBlob = &application;
           }
         }
