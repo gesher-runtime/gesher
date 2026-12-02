@@ -3,17 +3,26 @@
 #include "../../compat/usb_storage/native_network_policy.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <fwpmu.h>
+#include <sddl.h>
 namespace storage = gesher::usb_storage;
 namespace container = gesher::appcontainer;
 namespace {
 HANDLE foreign_engine = nullptr;
 UINT64 foreign_filter = 0;
+FWP_VALUE0* previous_events = nullptr;
+DWORD RestoreNetEvents() {
+  if (!previous_events) return ERROR_SUCCESS;
+  const DWORD status = FwpmEngineSetOption0(foreign_engine, FWPM_ENGINE_COLLECT_NET_EVENTS, previous_events);
+  if (!status) FwpmFreeMemory0(reinterpret_cast<void**>(&previous_events));
+  return status;
+}
 std::wstring other_profile, other_image;
 void CleanupOtherProfile() {
   if (other_profile.empty()) return;
@@ -27,11 +36,130 @@ void CleanupOtherProfile() {
   other_image.clear();
 }
 void CleanupForeignFilter() {
+  RestoreNetEvents();
+  if (previous_events) FwpmFreeMemory0(reinterpret_cast<void**>(&previous_events));
   if (foreign_filter && foreign_engine)
     FwpmFilterDeleteById0(foreign_engine, foreign_filter);
   if (foreign_engine) FwpmEngineClose0(foreign_engine);
   foreign_filter = 0;
   foreign_engine = nullptr;
+}
+void DumpFilter(const FWPM_FILTER0& filter, HANDLE token = nullptr) {
+  const unsigned long long weight = filter.weight.type == FWP_UINT64 && filter.weight.uint64 ?
+      *filter.weight.uint64 : filter.weight.type == FWP_UINT8 ? filter.weight.uint8 : 0;
+  std::printf("WFP filter: id=%llu layer=%08lx sublayer=%08lx action=%lu weight-type=%u weight=%llu name=%ls\n",
+      static_cast<unsigned long long>(filter.filterId), static_cast<unsigned long>(filter.layerKey.Data1),
+      static_cast<unsigned long>(filter.subLayerKey.Data1), static_cast<unsigned long>(filter.action.type),
+      static_cast<unsigned>(filter.weight.type), weight, filter.displayData.name ? filter.displayData.name : L"");
+  for (UINT32 i = 0; i < filter.numFilterConditions; ++i) {
+    const auto& condition = filter.filterCondition[i];
+    std::printf("WFP condition: field=%08lx type=%u match=%u\n", static_cast<unsigned long>(condition.fieldKey.Data1),
+        static_cast<unsigned>(condition.conditionValue.type), static_cast<unsigned>(condition.matchType));
+    if (condition.conditionValue.type == FWP_SID && condition.conditionValue.sid) {
+      wchar_t* sid_text = nullptr;
+      if (ConvertSidToStringSidW(condition.conditionValue.sid, &sid_text)) {
+        std::printf("WFP condition SID: %ls\n", sid_text); LocalFree(sid_text);
+      }
+      if (token) for (TOKEN_INFORMATION_CLASS group_class : {TokenGroups, TokenRestrictedSids}) {
+        std::vector<BYTE> bytes(65536); DWORD moved = 0; bool contains = false;
+        const BOOL queried = GetTokenInformation(token, group_class, bytes.data(), static_cast<DWORD>(bytes.size()), &moved);
+        if (queried) {
+          const auto* groups = reinterpret_cast<TOKEN_GROUPS*>(bytes.data());
+          for (DWORD group = 0; group < groups->GroupCount; ++group)
+            if (EqualSid(groups->Groups[group].Sid, condition.conditionValue.sid)) contains = true;
+        }
+        std::printf("WFP actual token SID membership: class=%u query=%d contains=%d\n",
+            static_cast<unsigned>(group_class), queried != FALSE, contains);
+      }
+    }
+    if (condition.conditionValue.type == FWP_SECURITY_DESCRIPTOR_TYPE && condition.conditionValue.sd) {
+      auto* descriptor = condition.conditionValue.sd->data;
+      wchar_t* text = nullptr;
+      if (ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &text, nullptr)) {
+        std::printf("WFP condition SD: %ls\n", text); LocalFree(text);
+      }
+      if (token) {
+        HANDLE impersonation = nullptr;
+        const BOOL duplicated = DuplicateToken(token, SecurityImpersonation, &impersonation);
+        if (duplicated) {
+          GENERIC_MAPPING mapping{1, 1, 1, 1};
+          alignas(PRIVILEGE_SET) BYTE privileges[1024]{};
+          DWORD privilege_bytes = sizeof(privileges), granted = 0; BOOL allowed = FALSE;
+          const BOOL checked = AccessCheck(descriptor, impersonation, 1, &mapping,
+              reinterpret_cast<PRIVILEGE_SET*>(privileges), &privilege_bytes, &granted, &allowed);
+          std::printf("WFP actual token AccessCheck: api=%d allowed=%d granted=%lu error=%lu\n",
+              checked != FALSE, allowed != FALSE, granted, checked ? ERROR_SUCCESS : GetLastError());
+          CloseHandle(impersonation);
+        } else std::printf("WFP actual token duplicate error=%lu\n", GetLastError());
+      }
+    }
+  }
+}
+void DumpOwnedPort(USHORT port, HANDLE token) {
+  const GUID sublayer{0x930bc2d6,0x906a,0x46ad,{0x98,0xf4,0xb8,0x8e,0xf2,0x2a,0x17,0x67}};
+  HANDLE enumeration = nullptr;
+  DWORD status = FwpmFilterCreateEnumHandle0(foreign_engine, nullptr, &enumeration);
+  if (status) { std::printf("WFP owned filter enumeration error=%lu\n", status); return; }
+  for (unsigned page = 0; page < 64; ++page) {
+    FWPM_FILTER0** filters = nullptr; UINT32 count = 0;
+    status = FwpmFilterEnum0(foreign_engine, enumeration, 256, &filters, &count);
+    if (!status) for (UINT32 i = 0; i < count; ++i) {
+      const auto& filter = *filters[i];
+      if (std::memcmp(&filter.subLayerKey, &sublayer, sizeof(sublayer))) continue;
+      bool selected = false;
+      for (UINT32 j = 0; j < filter.numFilterConditions; ++j) {
+        const auto& c = filter.filterCondition[j];
+        if ((c.fieldKey.Data1 == 0xc35a604d || c.fieldKey.Data1 == 0x0c1ba1af) &&
+            c.conditionValue.type == FWP_UINT16 && c.conditionValue.uint16 == port) selected = true;
+      }
+      if (selected) DumpFilter(filter, token);
+    }
+    FwpmFreeMemory0(reinterpret_cast<void**>(&filters));
+    if (status || !count) break;
+  }
+  FwpmFilterDestroyEnumHandle0(foreign_engine, enumeration);
+}
+void DumpDrops(FILETIME started, USHORT port) {
+  const ULONGLONG deadline = GetTickCount64() + 2000;
+  bool matched = false;
+  do {
+    FWPM_NET_EVENT_ENUM_TEMPLATE0 query{};
+    query.startTime = started; GetSystemTimeAsFileTime(&query.endTime);
+    HANDLE enumeration = nullptr;
+    const DWORD opened = FwpmNetEventCreateEnumHandle0(foreign_engine, &query, &enumeration);
+    if (opened) { std::printf("WFP drop enumeration error=%lu\n", opened); return; }
+    for (unsigned page = 0; page < 64 && GetTickCount64() < deadline; ++page) {
+      FWPM_NET_EVENT1** events = nullptr; UINT32 count = 0;
+      const DWORD status = FwpmNetEventEnum1(foreign_engine, enumeration, 256, &events, &count);
+      if (!status) for (UINT32 i = 0; i < count; ++i) {
+        const auto& event = *events[i]; const auto& h = event.header;
+        if (h.ipVersion != FWP_IP_VERSION_V4 || h.ipProtocol != IPPROTO_TCP ||
+            (h.localPort != port && h.remotePort != port && ntohs(h.localPort) != port && ntohs(h.remotePort) != port) ||
+            (h.localAddrV4 != 0x7f000001 && h.localAddrV4 != 0x0100007f &&
+             h.remoteAddrV4 != 0x7f000001 && h.remoteAddrV4 != 0x0100007f)) continue;
+        matched = true;
+        std::printf("WFP actual tuple event: type=%u local=%08lx:%u remote=%08lx:%u\n",
+            static_cast<unsigned>(event.type), static_cast<unsigned long>(h.localAddrV4), h.localPort,
+            static_cast<unsigned long>(h.remoteAddrV4), h.remotePort);
+        if (event.type == FWPM_NET_EVENT_TYPE_CLASSIFY_DROP && event.classifyDrop) {
+          const auto& drop = *event.classifyDrop;
+          std::printf("WFP actual classify drop: filter=%llu layer-id=%u direction=%lu loopback=%d\n",
+              static_cast<unsigned long long>(drop.filterId), drop.layerId, static_cast<unsigned long>(drop.msFwpDirection), drop.isLoopback != FALSE);
+          FWPM_FILTER0* filter = nullptr;
+          const DWORD found = FwpmFilterGetById0(foreign_engine, drop.filterId, &filter);
+          if (!found) DumpFilter(*filter);
+          else std::printf("WFP dropped-filter lookup error=%lu\n", found);
+          FwpmFreeMemory0(reinterpret_cast<void**>(&filter));
+        }
+      }
+      FwpmFreeMemory0(reinterpret_cast<void**>(&events));
+      if (status || !count) break;
+    }
+    FwpmNetEventDestroyEnumHandle0(foreign_engine, enumeration);
+    if (!matched) Sleep(100);
+  } while (!matched && GetTickCount64() < deadline);
+  std::printf("WFP bounded actual tuple events: matched=%d\n", matched);
+  std::fflush(stdout);
 }
 }
 void Check(bool result, const char *label) {
@@ -180,7 +308,7 @@ int wmain(int argc, wchar_t **argv) {
     DeleteProcThreadAttributeList(list);
     Check(AssignProcessToJobObject(job, process.hProcess), "child-job");
     HANDLE child_token = nullptr;
-    Check(OpenProcessToken(process.hProcess, TOKEN_QUERY, &child_token), "retained-child-token");
+    Check(OpenProcessToken(process.hProcess, TOKEN_QUERY | TOKEN_DUPLICATE, &child_token), "retained-child-token");
     DWORD contained = 0, token_bytes = 0;
     Check(GetTokenInformation(child_token, TokenIsAppContainer, &contained, sizeof(contained), &token_bytes)
               && bool(contained) == !native, "actual-child-container-kind");
@@ -192,14 +320,18 @@ int wmain(int argc, wchar_t **argv) {
       Check(GetTokenInformation(child_token, TokenAppContainerSid, child_package.data(), static_cast<DWORD>(child_package.size()), &token_bytes)
                 && EqualSid(reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(child_package.data())->TokenAppContainer, selected_package),
             "actual-selected-child-package");
+    std::printf("WFP actual probe: expected=%d native=%d port=%u\n", allowed, native, ntohs(selected_address.sin_port));
+    if (allowed) DumpOwnedPort(ntohs(selected_address.sin_port), child_token);
     Check(CloseHandle(child_token), "child-token-close");
+    FILETIME started{}; GetSystemTimeAsFileTime(&started);
     Check(ResumeThread(process.hThread) != DWORD(-1), "resume");
     CloseHandle(process.hThread);
     Check(WaitForSingleObject(process.hProcess, 15000) == WAIT_OBJECT_0,
           "native-child-exit");
     DWORD exit = 1;
-    Check(GetExitCodeProcess(process.hProcess, &exit) && exit == 0,
-          "native-child-result");
+    const BOOL obtained = GetExitCodeProcess(process.hProcess, &exit);
+    if (!obtained || exit != 0) DumpDrops(started, ntohs(selected_address.sin_port));
+    Check(obtained && exit == 0, "native-child-result");
     CloseHandle(process.hProcess);
     if (allowed) {
       SOCKET peer = accept(selected_listener, nullptr, nullptr);
@@ -217,6 +349,13 @@ int wmain(int argc, wchar_t **argv) {
   const DWORD foreign_opened = FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, nullptr, &foreign_engine);
   SetLastError(foreign_opened);
   Check(foreign_opened == ERROR_SUCCESS, "foreign-filter-engine");
+  const DWORD option_read = FwpmEngineGetOption0(foreign_engine, FWPM_ENGINE_COLLECT_NET_EVENTS, &previous_events);
+  SetLastError(option_read);
+  Check(option_read == ERROR_SUCCESS, "capture-original-net-event-option");
+  FWP_VALUE0 collect{}; collect.type = FWP_UINT32; collect.uint32 = 1;
+  const DWORD collecting = FwpmEngineSetOption0(foreign_engine, FWPM_ENGINE_COLLECT_NET_EVENTS, &collect);
+  SetLastError(collecting);
+  Check(collecting == ERROR_SUCCESS, "actual-net-event-collection");
   container::Sid foreign_package;
   Check(container::ContainerSid(name + L".Foreign", &foreign_package) == ERROR_SUCCESS, "foreign-package-sid");
   const GUID connect4{0xc38d57d1,0x05a7,0x4c33,{0x90,0x4f,0x7f,0xbc,0xee,0xe6,0x0e,0x82}};
@@ -288,8 +427,8 @@ int wmain(int argc, wchar_t **argv) {
   std::fflush(stdout);
   SetLastError(published);
   Check(published == ERROR_SUCCESS, "owned-endpoint-publish");
-  probe(true);
   probe(true, nullptr, true);
+  probe(true);
   Check(std::atexit(CleanupOtherProfile) == 0, "other-package-cleanup-registration");
   const auto other_name = name + L".OtherClient";
   container::Sid other_package;
@@ -363,6 +502,9 @@ int wmain(int argc, wchar_t **argv) {
   SetLastError(removed);
   Check(removed == ERROR_SUCCESS, "foreign-persistent-filter-cleanup");
   foreign_filter = 0;
+  const DWORD restored_events = RestoreNetEvents();
+  SetLastError(restored_events);
+  Check(restored_events == ERROR_SUCCESS, "restore-original-net-event-option");
   CleanupForeignFilter();
   std::puts("WFP ownership: unrelated persistent package filter survived refresh and retirement");
   policy.reset();
