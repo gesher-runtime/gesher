@@ -434,8 +434,14 @@ New-Item -ItemType Directory -Force "$root/data-web3" | Out-Null
 $env:GESHER_SHORTCUTS = '0'
 $env:GESHER_WEB3_PORTS = "$web3Proxy $web3Http"
 $web3NetworkConsentAttempted = $false
-function Web3FixtureCommand([string[]] $Arguments) {
-  $result = Invoke-GtestProcess $Web3RuntimeExe (@($dvmWeb3) + $Arguments) $Dir 120
+function Web3FixtureCommand([string[]] $Arguments, [switch] $BootFixture) {
+  $vm = @($dvmWeb3)
+  if ($BootFixture) {
+    # Java runtime packages include their defining loader. This isolated helper
+    # reads package-private control state, using the established fixture loader.
+    $vm[0] = "-Xbootclasspath:${bcpWeb3}:$(NoDrive "$Dir/services-tests.dex")"
+  }
+  $result = Invoke-GtestProcess $Web3RuntimeExe ($vm + $Arguments) $Dir 120
   $text = $result.Stdout + $result.Stderr
   Write-Host $text
   if ($result.Problem -or $result.TimedOut -or -not $result.ProcessComplete -or -not $result.ReadersComplete -or $result.Exit -ne 0) {
@@ -445,10 +451,10 @@ function Web3FixtureCommand([string[]] $Arguments) {
 }
 try {
   $null = Web3FixtureCommand @('com.gesher.app.Launcher', 'install', (NoDrive "$Dir/web3app.apk"))
-  $networkSetupArgs = @('-cp', (NoDrive "$Dir/services-tests.dex"), 'com.gesher.server.FixtureNetworkSetup')
+  $networkSetupArgs = @('com.gesher.server.FixtureNetworkSetup')
   $networkData = NoDrive "$root/data-web3"
   $web3NetworkConsentAttempted = $true
-  $grant = Web3FixtureCommand ($networkSetupArgs + @('grant', $networkData, 'com.gesher.web3app'))
+  $grant = Web3FixtureCommand ($networkSetupArgs + @('grant', $networkData, 'com.gesher.web3app')) -BootFixture
   if (-not $grant.Contains('FixtureNetworkSetup grant UID ')) { throw 'Explicit fixture network consent was not recorded' }
   $launch = @('com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/web3app.apk"), '--window')
   $deviceEnd = 'gesher-app: the process of com.gesher.web3app ended'
@@ -571,7 +577,7 @@ try {
 } finally {
   if ($web3NetworkConsentAttempted) {
     try {
-      $clear = Web3FixtureCommand ($networkSetupArgs + @('clear', $networkData, 'com.gesher.web3app'))
+      $clear = Web3FixtureCommand ($networkSetupArgs + @('clear', $networkData, 'com.gesher.web3app')) -BootFixture
       if (-not $clear.Contains('FixtureNetworkSetup clear UID ')) { throw 'Fixture network consent cleanup was not recorded' }
     } catch { Write-Host "FAIL  web3: fixture network consent cleanup: $_"; $script:failed++ }
   }
