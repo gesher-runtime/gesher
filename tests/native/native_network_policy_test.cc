@@ -20,7 +20,10 @@ FWP_VALUE0* previous_events = nullptr;
 DWORD RestoreNetEvents() {
   if (!previous_events) return ERROR_SUCCESS;
   const DWORD status = FwpmEngineSetOption0(foreign_engine, FWPM_ENGINE_COLLECT_NET_EVENTS, previous_events);
-  if (!status) FwpmFreeMemory0(reinterpret_cast<void**>(&previous_events));
+  if (!status) {
+    FwpmFreeMemory0(reinterpret_cast<void**>(&previous_events));
+    previous_events = nullptr;
+  }
   return status;
 }
 std::wstring other_profile, other_image;
@@ -37,7 +40,10 @@ void CleanupOtherProfile() {
 }
 void CleanupForeignFilter() {
   RestoreNetEvents();
-  if (previous_events) FwpmFreeMemory0(reinterpret_cast<void**>(&previous_events));
+  if (previous_events) {
+    FwpmFreeMemory0(reinterpret_cast<void**>(&previous_events));
+    previous_events = nullptr;
+  }
   if (foreign_filter && foreign_engine)
     FwpmFilterDeleteById0(foreign_engine, foreign_filter);
   if (foreign_engine) FwpmEngineClose0(foreign_engine);
