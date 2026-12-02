@@ -152,7 +152,12 @@ int main(int argc, char** argv) {
   SOCKET peer = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0, 0);
   sockaddr_in destination{}; destination.sin_family = AF_INET; destination.sin_port = htons(address.port); destination.sin_addr.s_addr = htonl(0x7f000001);
   const std::byte first{31}, second{32}; size_t sent = 0;
-  Require(sendto(peer, reinterpret_cast<const char*>(&first), 1, 0, reinterpret_cast<sockaddr*>(&destination), sizeof(destination)) == 1 &&
+  // This peer is a native Winsock socket, outside the POSIX descriptor table.
+  // sendto is replaced by the production POSIX library linked into this test.
+  WSABUF native_payload{1, const_cast<char*>(reinterpret_cast<const char*>(&first))};
+  DWORD native_sent = 0;
+  Require(WSASendTo(peer, &native_payload, 1, &native_sent, 0,
+      reinterpret_cast<sockaddr*>(&destination), sizeof(destination), nullptr, nullptr) == 0 && native_sent == 1 &&
       !b->SendLocal(std::span(&first, 1), nullptr, &sent) && sent == 1, "queue native UDP and IPC records before cloning");
   // Pull in the production Winsock owner and its one fork registration.
   // Registering the same relay gate twice would prevent every fork.
