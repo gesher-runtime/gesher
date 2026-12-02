@@ -211,7 +211,14 @@ final class WebViewAuthBridge {
                     session = attached.getString("sessionId");
                     owner.transport.session(session, workerTarget);
                     stage = "worker context";
-                    command(owner, session, "Runtime.enable", object(), enabled -> bind(attempt));
+                    // Runtime.enable is idempotent: an already enabled worker
+                    // does not repeat its executionContextCreated notifications.
+                    // Reset only this authenticated session before discovering
+                    // its context, while no bindings or requests belong to it.
+                    command(owner, session, "Runtime.disable", object(), disabled -> {
+                        context = 0;
+                        command(owner, session, "Runtime.enable", object(), enabled -> bind(attempt));
+                    });
                 });
             });
         }

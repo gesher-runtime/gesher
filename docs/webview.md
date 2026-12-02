@@ -87,6 +87,11 @@ app-writable profile directory. The manifest public key gives it the stable ID
 runtime folder once per process. Only that worker's verified session and default
 execution context receive a unique per-owner native binding. A readiness and
 target-registration handshake precedes release of queued application loads.
+Each newly authenticated worker session resets its Runtime domain before enabling
+context notifications: an already enabled domain does not repeat its existing
+contexts. The reset is confined to that worker session; the packaged origin and
+default-context checks still establish the binding, and page sessions retain
+their own console subscriptions.
 
 Owners sharing one browser profile have separate channels, epochs, bindings and
 pending responses. Stop and Destroy invalidate view generations; each actual
@@ -107,6 +112,10 @@ or fall back to a second application consent prompt.
 
 Host tests exercise the production worker and Java coordinator, including
 identical URLs, multiple owners, asynchronous registration and stale replies.
+The isolated native `webview_auth_context_test` uses the real packaged worker and
+WebView2 to seed an already enabled domain, confirm that re-enabling loses the
+context notification, and verify recovery through the scoped reset. It does not
+replace the Windows/ART authentication and download checks.
 The Windows/ART fixture additionally covers real credential retries, cancellation,
 POST bodies, redirects, retained live DOM state, Stop and Destroy. Passing host
 tests does not by itself establish installed WebView2 extension/session behavior.
