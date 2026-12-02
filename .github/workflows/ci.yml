@@ -1492,7 +1492,7 @@ jobs:
           ninja -C out thread_watch_clock_test dlopen_errors_test
           ninja -C out
           # Native fixtures are CI-only; none is installed by gesher.iss.
-          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test binder_protected_admission_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test
+          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test binder_protected_admission_test binder_legacy_name_resolution_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test
           ninja -C out arm64_numeric_return_host arm64_numeric_fenv_test
           ninja -C out font_environment_test
 
@@ -2056,6 +2056,8 @@ jobs:
           & .\dist\private_data_migration_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\dist\binder_protected_admission_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\binder_legacy_name_resolution_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\dist\loopback_relay_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

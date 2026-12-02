@@ -67,7 +67,15 @@ void ServeNameResolution(HANDLE pipe, In in, const ProtectedIdentity& protected_
   const uint32_t size = sizeof(result);
   const auto deadline = GetTickCount64() + 1000;
   if (!launch::Transfer(pipe, const_cast<uint32_t*>(&size), sizeof(size), true, deadline)) return;
-  if (!launch::Transfer(pipe, &result, sizeof(result), true, deadline)) return;
+  // PIPE_NOWAIT may accept zero bytes when a single write exceeds its output
+  // buffer. The fixed reply is larger than the 64 KiB production pipe buffer;
+  // bounded chunks let the real reader drain it within the same whole deadline.
+  auto* bytes = reinterpret_cast<uint8_t*>(&result);
+  for (DWORD offset = 0; offset < sizeof(result);) {
+    const DWORD count = std::min<DWORD>(32 * 1024, sizeof(result) - offset);
+    if (!caller.live() || !launch::Transfer(pipe, bytes + offset, count, true, deadline)) return;
+    offset += count;
+  }
   // DisconnectNamedPipe discards unread reply tails. The receipt proves that
   // the caller consumed the whole bounded result before this lane retires.
   uint32_t receipt = 0;

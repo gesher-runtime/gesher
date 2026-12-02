@@ -3752,7 +3752,26 @@ void ServeCreateLocalPair(HANDLE pipe, In in, const ProtectedIdentity& protected
   right = peer::OwnedHandle(copy);
   const int status = gesher::loopback_relay::CreateLocalPair(left.release(), right.release(), kind,
       {static_cast<int32_t>(caller.pid), caller.uid, caller.uid}, caller.installation, caller.owner_live, LocalRightsForCaller(0, {}));
-  WireReply reply; reply.Put<uint32_t>(static_cast<uint32_t>(status)); WriteMessage(pipe, reply);
+  WireReply reply; reply.Put<uint32_t>(static_cast<uint32_t>(status));
+  // DisconnectNamedPipe discards an unread status even after WriteFile
+  // succeeds. Keep this bounded lane until the exact caller captures its
+  // complete reply.
+  if (!WriteMessage(pipe, reply))
+    return;
+  const ULONGLONG deadline = GetTickCount64() + 5000;
+  while (caller.live() && GetTickCount64() < deadline) {
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr))
+      return;
+    if (available >= 2 * sizeof(uint32_t)) {
+      uint32_t captured[2]{};
+      if (!ReadExact(pipe, captured, sizeof(captured)) ||
+          captured[0] != sizeof(uint32_t) || captured[1] != 1)
+        return;
+      return;
+    }
+    Sleep(1);
+  }
 }
 void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& protected_peer = {}) {
   uint32_t version = 0;

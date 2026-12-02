@@ -324,7 +324,138 @@ int32_t Ioctl(HANDLE pipe, uint32_t request) {
   return result;
 }
 
-void RegisteredClient(const wchar_t* name, HANDLE ticket_pipe, HANDLE resume) {
+void LocalPairClient(const wchar_t *name, int mode, HANDLE diagnostic) {
+  namespace relay = gesher::loopback_relay;
+  const auto observe = [&](const char *stage, int32_t detail) {
+    struct Record {
+      char stage[96];
+      int32_t detail;
+      DWORD error;
+    } record{};
+    std::snprintf(record.stage, sizeof(record.stage), "%s", stage);
+    record.detail = detail;
+    record.error = GetLastError();
+    if (diagnostic)
+      WriteExact(diagnostic, &record, sizeof(record));
+  };
+  const auto check = [&](bool value, const char *stage) {
+    observe(stage, value ? 0 : -1);
+    Require(value, stage);
+  };
+  WSADATA data{};
+  check(WSAStartup(MAKEWORD(2, 2), &data) == 0,
+        "start actual local-pair caller");
+  SOCKET left = WSASocketW(AF_INET, SOCK_STREAM, 0, nullptr, 0,
+                           WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  SOCKET right = WSASocketW(AF_INET, SOCK_STREAM, 0, nullptr, 0,
+                            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+  check(left != INVALID_SOCKET && right != INVALID_SOCKET,
+        "create real seqpacket placeholders");
+  auto pipe = Connect(name);
+  WireReply message;
+  message.Put<uint32_t>(wire::kCreateLocalPair);
+  message.Put<uint32_t>(wire::kMagic);
+  message.Put<uint32_t>(wire::kVersion);
+  message.Put<uint32_t>(3);
+  message.Put<uint64_t>(left);
+  message.Put<uint64_t>(right);
+  check(WriteMessage(pipe.get(), message),
+        "send actual authenticated local-pair opcode");
+  // The real caller can be descheduled after writing. Delay only this fixture.
+  Sleep(50);
+  if (mode != 1) {
+    int32_t status = -1;
+    const bool read = ReadStatus(pipe.get(), &status);
+    observe("opcode35-status",
+            read ? status : -static_cast<int32_t>(GetLastError()));
+    check(read && status == 0,
+          "delayed client receives actual local-pair creation status");
+    if (mode == 0) {
+      WireReply captured;
+      captured.Put<uint32_t>(1);
+      check(WriteMessage(pipe.get(), captured),
+            "acknowledge complete local-pair status");
+    }
+  }
+  if (mode == 2) {
+    const ULONGLONG began = GetTickCount64(), deadline = began + 5500;
+    DWORD available = 0;
+    bool connected = true;
+    while ((connected = PeekNamedPipe(pipe.get(), nullptr, 0, nullptr, &available, nullptr) != FALSE) &&
+           GetTickCount64() < deadline) Sleep(1);
+    const DWORD pipe_error = GetLastError();
+    check(!connected && GetTickCount64() < deadline &&
+              (pipe_error == ERROR_BROKEN_PIPE || pipe_error == ERROR_PIPE_NOT_CONNECTED),
+          "unacknowledged live client is retired within bounded deadline");
+  }
+  pipe.reset();
+  if (mode == 0) {
+    const std::wstring endpoint(name);
+    const auto attach = [&](SOCKET socket) {
+      relay::Request request;
+      relay::SetLocalObject(&request, socket);
+      auto client = relay::DatagramClient::Start(
+          request,
+          [endpoint, observe](const auto &operation) {
+            auto lane = Connect(endpoint.c_str());
+            DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+            const bool prepared =
+                SetNamedPipeHandleState(lane.get(), &mode, nullptr, nullptr) !=
+                FALSE;
+            observe("attach-pipe-prepare",
+                    prepared ? 0 : static_cast<int32_t>(GetLastError()));
+            WireReply begin;
+            begin.Put<uint32_t>(wire::kLoopbackConnect);
+            begin.Put<uint32_t>(wire::kMagic);
+            begin.Put<uint32_t>(wire::kVersion);
+            begin.Put(operation);
+            Require(WriteMessage(lane.get(), begin),
+                    "send actual authenticated local attach opcode");
+            return lane.release();
+          },
+          [] {}, nullptr);
+      const int ready = client ? client->Ready() : WSAENOBUFS;
+      observe("attach-ready", ready);
+      check(client && ready == 0, "actual protected local relay attaches");
+      check(client->State().local_kind == 3 &&
+                client->State().peer_pid ==
+                    static_cast<int32_t>(GetCurrentProcessId()),
+            "actual seqpacket attachment preserves creator identity");
+      return client;
+    };
+    auto sender = attach(left), receiver = attach(right);
+    constexpr char payload[] = "actual-opcode35-seqpacket";
+    size_t sent = 0;
+    check(sender->SendLocal(
+              {reinterpret_cast<const std::byte *>(payload), sizeof(payload)},
+              nullptr, &sent) == 0 &&
+              sent == sizeof(payload),
+          "actual seqpacket sends original payload");
+    std::array<std::byte, 64> received{};
+    relay::DatagramPacket packet;
+    size_t copied = 0, complete = 0;
+    check(receiver->Recv(received, &packet, &copied, &complete, false) == 0 &&
+              copied == sizeof(payload) && complete == sizeof(payload) &&
+              packet.boundary &&
+              !std::memcmp(received.data(), payload, sizeof(payload)),
+          "actual seqpacket receives complete original record");
+    closesocket(left);
+    left = INVALID_SOCKET;
+    sender->CommitClose();
+    sender->Close();
+    closesocket(right);
+    right = INVALID_SOCKET;
+    receiver->CommitClose();
+    receiver->Close();
+  }
+  if (left != INVALID_SOCKET)
+    closesocket(left);
+  if (right != INVALID_SOCKET)
+    closesocket(right);
+  WSACleanup();
+}
+
+void RegisteredClient(const wchar_t *name, HANDLE ticket_pipe, HANDLE resume) {
   int32_t result = 0;
   const DWORD pid = GetCurrentProcessId();
   {
@@ -339,7 +470,7 @@ void RegisteredClient(const wchar_t* name, HANDLE ticket_pipe, HANDLE resume) {
   }
   {
     const auto pipe = Connect(name);
-    const uint32_t oversize = 29;
+    const uint32_t oversize = 64*1024+1;
     Require(WriteExact(pipe.get(), &oversize, sizeof(oversize)), "send oversized hello header");
     Require(!ReadStatus(pipe.get(), &result), "close before reading oversized hello body");
   }
@@ -481,6 +612,9 @@ bool ObserveSealedRegistration(HANDLE job, UserPolicy& owner, PSID fixture_sid,
     return created && IsProcessInJob(child->hProcess, job, &bound) && bound;
   };
   if (!create(&owner.security, false, &target.child) || !create(nullptr, true, &caller.child)) return false;
+  if (!gesher::name_resolution::RequiresBrokerForProcess(caller.child.hProcess) ||
+      gesher::name_resolution::RequiresBrokerForProcess(target.child.hProcess) ||
+      !gesher::name_resolution::RequiresBrokerForProcess(nullptr)) return false;
   HANDLE raw = nullptr;
   if (!OpenProcessToken(caller.child.hProcess, TOKEN_QUERY | TOKEN_DUPLICATE, &raw)) return false;
   const FixtureHandle lowbox(raw);
@@ -588,7 +722,88 @@ void Finished(HANDLE child, const char* operation) {
       GetExitCodeProcess(child, &result) && result == 0, operation);
 }
 
-bool IsWaiting(const Ticket& ticket) {
+void LocalPairRpcContracts() {
+  namespace relay = gesher::loopback_relay;
+  const FixtureHandle job(CreateJobObjectW(nullptr, nullptr));
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  Require(job && SetInformationJobObject(job.get(),
+                                         JobObjectExtendedLimitInformation,
+                                         &limits, sizeof(limits)),
+          "bound local-pair child lifetime");
+  UserPolicy owner;
+  for (int mode : {0, 1, 2}) {
+    ProtectedPeers peers;
+    ProtectedIdentity selected;
+    const std::wstring name = L"\\\\.\\pipe\\gesher-pair-RPC-" +
+                              std::to_wstring(GetCurrentProcessId()) + L"-" +
+                              std::to_wstring(mode);
+    std::thread server([&] {
+      std::vector<std::thread> workers;
+      for (int i = 0; i < (mode == 0 ? 3 : 1); ++i) {
+        HANDLE listener =
+            CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX,
+                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+                                 PIPE_REJECT_REMOTE_CLIENTS,
+                             PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, nullptr);
+        Require(listener != INVALID_HANDLE_VALUE,
+                "create isolated local-pair listener");
+        Require(ConnectNamedPipe(listener, nullptr) ||
+                    GetLastError() == ERROR_PIPE_CONNECTED,
+                "accept actual local-pair peer");
+        auto peer = AdmitProtected(listener, peers);
+        Require(!!peer, "authenticate retained actual local-pair process");
+        workers.emplace_back(ServeUsbProtectedConnection, listener,
+                             std::move(peer));
+      }
+      for (auto &worker : workers)
+        worker.join();
+    });
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    HANDLE incoming = nullptr, outgoing = nullptr;
+    Require(CreatePipe(&incoming, &outgoing, &inherit, 0) &&
+                SetHandleInformation(incoming, HANDLE_FLAG_INHERIT, 0),
+            "create bounded local-pair observations");
+    FixtureHandle observations(incoming), report(outgoing);
+    HANDLE inherited[]{report.get()};
+    auto child = StartChild(
+        job.get(),
+        L"--pair-rpc-client " + name + L" " + std::to_wstring(mode) + L" " +
+            std::to_wstring(reinterpret_cast<uintptr_t>(report.get())),
+        owner, &peers, &selected, inherited);
+    report.reset();
+    DWORD exit = ERROR_NOT_READY;
+    Require(WaitForSingleObject(child.get(), kWait) == WAIT_OBJECT_0 &&
+                GetExitCodeProcess(child.get(), &exit),
+            "bounded local-pair process completion");
+    struct Record {
+      char stage[96];
+      int32_t detail;
+      DWORD error;
+    } record{};
+    while (ReadExact(observations.get(), &record, sizeof(record))) {
+      Require(record.stage[95] == 0, "bounded local-pair observation text");
+      std::printf("Local-pair actual: mode=%d stage=%s result=%ld win32=%lu\n",
+                  mode, record.stage, static_cast<long>(record.detail),
+                  static_cast<unsigned long>(record.error));
+    }
+    Require(exit == 0,
+            "actual opcode35 create/attach/payload or disconnect completed");
+    server.join();
+    peers.Revoke(selected);
+    const ULONGLONG deadline = GetTickCount64() + kWait;
+    while (relay::LocalPairEndpointCountForFixture() &&
+           GetTickCount64() < deadline)
+      Sleep(1);
+    Require(!relay::LocalPairEndpointCountForFixture(),
+            "ACK/disconnect leaves no orphaned local-pair endpoints");
+  }
+  std::puts(
+      "Local-pair RPC: authenticated opcode35 delayed reply, both relay "
+      "attachments, seqpacket payload and no-ACK/disconnect retirement passed");
+}
+
+bool IsWaiting(const Ticket &ticket) {
   std::lock_guard lock(g_lock);
   const auto proc = g_procs.find(ticket.id);
   if (proc == g_procs.end() || proc->second->key != ticket.key) return false;
@@ -675,7 +890,12 @@ void Test() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if(argc==2&&std::string_view(argv[1])=="--local-pair-only") {LocalPairRpcContracts();return 0;}
+  if(argc==5&&std::string_view(argv[1])=="--pair-rpc-client") {
+    const std::wstring name(argv[2],argv[2]+std::strlen(argv[2]));LocalPairClient(name.c_str(),std::atoi(argv[3]),reinterpret_cast<HANDLE>(std::strtoull(argv[4],nullptr,10)));return 0;
+  }
   if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--contracts-only")) {
+    LocalPairRpcContracts();
     LocalRightsContracts();
     RightsStagingContracts();
     NetworkRegistryContracts();

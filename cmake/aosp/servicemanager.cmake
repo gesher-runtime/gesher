@@ -49,6 +49,16 @@ target_compile_options(binder_protected_admission_test PRIVATE -Wall -Wextra -We
   "SHELL:-idirafter ${_uapi}")
 target_link_libraries(binder_protected_admission_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32)
 
+add_executable(binder_legacy_name_resolution_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/binder_legacy_name_resolution_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/binder/brokered_network.cc
+  ${CMAKE_SOURCE_DIR}/compat/binder/loopback_relay.cc
+  ${CMAKE_SOURCE_DIR}/compat/framework/app_container.cc)
+target_compile_options(binder_legacy_name_resolution_test PRIVATE -Wall -Wextra -Werror -fexceptions
+  "SHELL:-idirafter ${_uapi}")
+target_link_options(binder_legacy_name_resolution_test PRIVATE -municode)
+target_link_libraries(binder_legacy_name_resolution_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32)
+
 # The production relay retains its TCP endpoint and exchanges data over a real
 # named pipe. This transport fixture is separate from actual ART integration.
 add_executable(loopback_relay_test EXCLUDE_FROM_ALL

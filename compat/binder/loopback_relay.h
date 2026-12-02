@@ -115,6 +115,10 @@ struct LocalRightsHooks {
 int CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind, LocalCredentials creator,
     const std::array<uint8_t, 16>& installation, const std::function<bool()>& owner_live,
     const LocalRightsHooks& lifecycle);
+#ifdef GESHER_BINDER_PEER_FIXTURE
+// Isolated native fixture observation; ordinary builds expose no test API.
+size_t LocalPairEndpointCountForFixture();
+#endif
 bool IsLocalSocket(HANDLE owned_object);
 bool CanonicalLocalMetadata(HANDLE owned_object, uint64_t requested, uint64_t* canonical);
 enum class DatagramOperation : uint32_t { kSend = 1, kBind, kConnect, kShutdown, kOption, kInterface, kMembership, kReceive, kListen, kAccept, kLinger, kStatusFlags, kClose };

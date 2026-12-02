@@ -9,6 +9,18 @@
 #include "native_name_resolution_wire.h"
 
 namespace gesher::name_resolution {
+// Ordinary developer guests and explicitly approved unisolated applications
+// retain their real Windows account's resolver. Contained applications must
+// use authenticated broker grants; failure to inspect the actual kernel token
+// never selects a direct resolver path.
+inline bool RequiresBrokerForProcess(HANDLE process) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return true;
+  DWORD contained = 0, bytes = 0;
+  const BOOL inspected = GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof(contained), &bytes);
+  CloseHandle(token);
+  return !inspected || bytes != sizeof(contained) || contained != 0;
+}
 inline bool Valid(const Request& r) {
   if (!Text(r.node) || !Text(r.service) || r.node_present > 1 || r.service_present > 1 || r.hints_present > 1 ||
       (r.family != AF_UNSPEC && r.family != AF_INET && r.family != AF_INET6)) return false;

@@ -1044,9 +1044,19 @@ bool binder_endpoint::CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind
   Message request; request.Put<uint32_t>(wire::kCreateLocalPair); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
   request.Put<uint32_t>(kind); request.Put<uint64_t>(reinterpret_cast<uintptr_t>(first)); request.Put<uint64_t>(reinterpret_cast<uintptr_t>(second));
   const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); std::memcpy(request.bytes.data(), &size, 4);
-  const auto deadline = GetTickCount64() + 5000; uint32_t reply[2]{};
-  return binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), static_cast<DWORD>(request.bytes.size()), true, deadline) &&
-      binder_bootstrap::Transfer(pipe.handle, reply, sizeof(reply), false, deadline) && reply[0] == 4 && !reply[1] && Current().VerifyPipe(pipe.handle);
+  const auto deadline = GetTickCount64() + 5000;
+  uint32_t reply[2]{};
+  if (!binder_bootstrap::Transfer(pipe.handle, request.bytes.data(),
+                                  static_cast<DWORD>(request.bytes.size()),
+                                  true, deadline) ||
+      !binder_bootstrap::Transfer(pipe.handle, reply, sizeof(reply), false,
+                                  deadline) ||
+      reply[0] != 4 || !Current().VerifyPipe(pipe.handle))
+    return false;
+  uint32_t acknowledgment[]{sizeof(uint32_t), 1};
+  return binder_bootstrap::Transfer(pipe.handle, acknowledgment,
+                                    sizeof(acknowledgment), true, deadline) &&
+         !reply[1];
 }
 
 HANDLE binder_endpoint::OpenLoopbackRelay(const loopback_relay::Request& operation) {

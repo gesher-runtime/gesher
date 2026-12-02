@@ -993,6 +993,12 @@ int CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind, LocalCredentials
   if (!StartDatagramMonitorLocked()) { udp_hosts.pop_back(); udp_hosts.pop_back(); return WSAENOBUFS; }
   return 0;
 }
+#ifdef GESHER_BINDER_PEER_FIXTURE
+size_t LocalPairEndpointCountForFixture() {
+  std::lock_guard lock(udp_hosts_mutex);
+  return static_cast<size_t>(std::count_if(udp_hosts.begin(),udp_hosts.end(),[](const auto& host){return bool(host->local);}));
+}
+#endif
 bool IsLocalSocket(HANDLE object) {
   std::shared_ptr<DatagramHost> found;
   { std::lock_guard lock(udp_hosts_mutex); for (const auto& host : udp_hosts)

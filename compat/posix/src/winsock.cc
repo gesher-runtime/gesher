@@ -3574,7 +3574,7 @@ template<size_t N> bool ResolverText(const char* source, std::array<char, N>* de
   memcpy(destination->data(), source, size + 1); return true;
 }
 bool ExecuteNameQuery(const name_resolution::Request& request, name_resolution::Reply* reply, bool network) {
-  if (network && binder_endpoint::UsesProtectedNetwork()) {
+  if (network && BrokeredNameResolutionAvailable()) {
     if (!binder_endpoint::ResolveName(request, reply)) { errno = EIO; return false; }
   } else name_resolution::Execute(request, reply);
   return true;
@@ -3603,11 +3603,14 @@ HostError BrokeredLegacyHost(const name_resolution::Request& request, LegacyHost
   return CopyLegacyHost(&host, result);
 }
 }  // namespace
-bool BrokeredNameResolutionAvailable() { return binder_endpoint::UsesProtectedNetwork(); }
+bool BrokeredNameResolutionAvailable() {
+  return binder_endpoint::UsesProtectedNetwork() &&
+      name_resolution::RequiresBrokerForProcess(GetCurrentProcess());
+}
 HostError LegacyHostByName(const char* name, LegacyHost* result) {
   if (!Startup()) return HostError::kInternal;
   unsigned char numeric[16];
-  if (!binder_endpoint::UsesProtectedNetwork() || Pton(Family::kInet, name, numeric) == 1 || Pton(Family::kInet6, name, numeric) == 1)
+  if (!BrokeredNameResolutionAvailable() || Pton(Family::kInet, name, numeric) == 1 || Pton(Family::kInet6, name, numeric) == 1)
     return CopyLegacyHost(Api().gethostbyname(name), result);
   name_resolution::Request request{}; request.kind = name_resolution::Kind::kHostName; request.node_present = 1;
   if (!ResolverText(name, &request.node)) { errno = EOVERFLOW; return HostError::kInternal; }
@@ -3615,7 +3618,7 @@ HostError LegacyHostByName(const char* name, LegacyHost* result) {
 }
 HostError LegacyHostByAddress(const void* address, size_t length, Family family, LegacyHost* result) {
   if (!Startup()) return HostError::kInternal;
-  if (!binder_endpoint::UsesProtectedNetwork()) return CopyLegacyHost(Api().gethostbyaddr(static_cast<const char*>(address),
+  if (!BrokeredNameResolutionAvailable()) return CopyLegacyHost(Api().gethostbyaddr(static_cast<const char*>(address),
       static_cast<int>(length), ToWinFamily(family)), result);
   name_resolution::Request request{}; request.kind = name_resolution::Kind::kHostAddress;
   request.family = ToWinFamily(family); request.address_size = static_cast<uint32_t>(length);
