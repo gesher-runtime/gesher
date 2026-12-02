@@ -41,7 +41,8 @@ def main():
         boundary = boundary.replace(name + "(", "Host" + name + "(")
     resolver = rest.split("@OFD_IMPLEMENTATION@", 1)[1].split("namespace gesher::exec {", 1)[0]
     declarations = "\n".join(no_includes((ROOT / name).read_text()) for name in (
-        "compat/posix/include/gesher/file_description.h", "compat/posix/src/ofd_internal.h",
+        "compat/posix/include/gesher/file_description.h", "compat/posix/include/gesher/ofd_shared.h",
+        "compat/posix/src/ofd_internal.h",
         "compat/posix/include/gesher/revocable_file.h", "compat/posix/src/revocable_internal.h"))
     implementations = []
     for name in ("compat/posix/src/ofd.cc", "compat/posix/src/revocable_file.cc"):
