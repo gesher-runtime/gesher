@@ -25,6 +25,7 @@ public final class FixtureNetworkSetup {
     public static void main(String[] args) throws Exception {
         require(args.length == 3 && (args[0].equals("grant") || args[0].equals("clear")),
                 "Pass grant|clear, exact fixture data root and installed package");
+        System.loadLibrary("android_runtime");
         Path data = new java.io.File(Device.dataDir()).getCanonicalFile().toPath();
         require(data.equals(new java.io.File(args[1]).getCanonicalFile().toPath())
                 && data.getFileName().toString().equals("data-web3"), "Wrong isolated Web3 profile");
