@@ -558,6 +558,12 @@ jobs:
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/microgprobe/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
+          # Native enrollment needs a verified signer; metadata mutation tests
+          # deliberately retain the distinct original unsigned fixture above.
+          SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/microgprobe/build.sh out/app/native-security \
+            --framework-res out/framework-res/framework-res.apk \
+            --framework-classes out/framework/classes --core-classes out/coremod
+          cp out/app/native-security/microgprobe.apk out/app/microgprobe-native-security.apk
           # Actual service-first foreground delegation and selective background window probes.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/windowpromotion/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
@@ -1088,6 +1094,7 @@ jobs:
           cp out/app/web3app.apk dist-framework/
           cp out/app/services-tests.dex dist-framework/
           cp out/app/microgprobe.apk dist-framework/
+          cp out/app/microgprobe-native-security.apk dist-framework/
           cp out/app/windowpromotion-target.apk out/app/windowpromotion-source.apk out/app/windowpromotion-control.dex dist-framework/
           cp out/app/orderedbroadcast-source.apk out/app/orderedbroadcast-target.apk dist-framework/
           cp out/app/webviewlifecycle.apk dist-framework/

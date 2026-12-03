@@ -13,6 +13,7 @@ param(
     [string] $ServicesDex,
     [string] $DevsvcApk,
     [string] $ProbeApk,
+    [string] $NativeProbeApk,
     [string] $SigningFixtures,
     [string] $ShellIconFixtures,
     [string] $WebViewApk,
@@ -34,9 +35,11 @@ if ($Dir -notmatch '^[A-Za-z]:\\') { throw 'Dir must be a local Windows runtime 
 if (-not $ServicesDex) { $ServicesDex = Join-Path $Dir 'services-tests.dex' }
 if (-not $DevsvcApk) { $DevsvcApk = Join-Path $Dir 'devsvc.apk' }
 if (-not $ProbeApk) { $ProbeApk = Join-Path $Dir 'microgprobe.apk' }
+if (-not $NativeProbeApk) { $NativeProbeApk = Join-Path $Dir 'microgprobe-native-security.apk' }
 $ServicesDex = ExistingPath $ServicesDex
 $DevsvcApk = ExistingPath $DevsvcApk
 $ProbeApk = ExistingPath $ProbeApk
+$NativeProbeApk = ExistingPath $NativeProbeApk
 $SigningFixtures = ExistingPath $SigningFixtures
 if ($GmsCoreApk) { $GmsCoreApk = ExistingPath $GmsCoreApk }
 if ($RequireMetadataSuites -and -not $GmsCoreApk) {
@@ -474,7 +477,9 @@ try {
     $null = RememberDevice
     $null = Launcher 'install-owner' @('install', (AndroidPath $DevsvcApk))
     $firstState = RememberDevice
-    $null = Launcher 'install-probe' @('install', (AndroidPath $ProbeApk))
+    # This fresh real device uses the signed native-enrollment fixture. The
+    # earlier metadata replacement tests keep their unsigned fixture intact.
+    $null = Launcher 'install-probe' @('install', (AndroidPath $NativeProbeApk))
     UseDevice
     $packageText = Tool 'installed-fixtures' @('pm', 'list', 'packages')
     # pm can expose legacy synthetic packages; check the actual installed-code registry.
