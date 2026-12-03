@@ -13,13 +13,13 @@ class DesktopResources {
  public:
   static DWORD Create(HANDLE verified_wts_token, const std::wstring& desktop_profile,
       const std::wstring& private_data, const std::wstring& runtime, PSID runtime_capability,
-      std::unique_ptr<DesktopResources>* result);
+      std::unique_ptr<DesktopResources>* result, const char** startup_stage = nullptr);
   ~DesktopResources();
   const std::wstring& directory() const { return directory_; }
-  DWORD RefreshNow() { std::lock_guard lock(refresh_mutex_); return Refresh(); }
+  DWORD RefreshNow(const char** startup_stage = nullptr) { std::lock_guard lock(refresh_mutex_); return Refresh(startup_stage); }
  private:
   DesktopResources() = default;
-  DWORD Refresh();
+  DWORD Refresh(const char** startup_stage);
   DWORD LocaleSnapshot(std::string* output);
   DWORD Write(const std::wstring& name, const std::string& bytes);
   HANDLE token_ = nullptr, stop_ = nullptr;

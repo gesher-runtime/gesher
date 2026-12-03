@@ -223,24 +223,31 @@ DWORD DesktopResources::LocaleSnapshot(std::string* output) {
       !values.contains("uiLanguages")) return ERROR_INVALID_DATA;
   return ERROR_SUCCESS;
 }
-DWORD DesktopResources::Refresh() {
+DWORD DesktopResources::Refresh(const char** startup_stage) {
+  const auto stage = [startup_stage](const char* name) { if (startup_stage) *startup_stage = name; };
+  stage("data.desktop-resources.locale-snapshot");
   std::string locale;
   DWORD status = LocaleSnapshot(&locale);
   if (status != ERROR_SUCCESS) return status;
   const auto generation = std::to_string(++generation_);
+  stage("data.desktop-resources.state-pending");
   status = Write(L"state.properties", "ready=false\ngeneration=" + generation + "\n");
   if (status != ERROR_SUCCESS) return status;
+  stage("data.desktop-resources.locale-publication");
   status = Write(L"locale.properties", locale);
   if (status != ERROR_SUCCESS) return status;
   for (const auto* name : {L"ROOT", L"CA", L"AuthRoot", L"Disallowed"}) {
+    stage("data.desktop-resources.certificates");
     std::string pem, microsoft;
     status = Certificates(sid_, name, &pem, std::wstring_view(name) == L"ROOT" ? &microsoft : nullptr);
     if (status == ERROR_SUCCESS) status = Write(std::wstring(name) + L".pem", pem);
     if (status == ERROR_SUCCESS && std::wstring_view(name) == L"ROOT") status = Write(L"MicrosoftRootSha1.txt", microsoft);
     if (status != ERROR_SUCCESS) return status;
   }
+  stage("data.desktop-resources.proxy-impersonation");
   if (!ImpersonateLoggedOnUser(token_)) return GetLastError();
   WINHTTP_CURRENT_USER_IE_PROXY_CONFIG proxy{};
+  stage("data.desktop-resources.proxy-query");
   const BOOL configured = WinHttpGetIEProxyConfigForCurrentUser(&proxy);
   const DWORD proxy_error = configured ? ERROR_SUCCESS : GetLastError();
   if (!RevertToSelf()) std::abort();
@@ -256,15 +263,19 @@ DWORD DesktopResources::Refresh() {
     if (value.size() > 8192) return ERROR_INVALID_DATA;
     Property(&properties, item.first, std::string_view(item.first) == "bypass" ? std::wstring(value) : PublicProxyValue(std::wstring(value)));
   }
+  stage("data.desktop-resources.proxy-publication");
   status = Write(L"proxy.properties", properties);
   if (status != ERROR_SUCCESS) return status;
   PWSTR profile = nullptr;
+  stage("data.desktop-resources.user-profile");
   if (FAILED(SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, token_, &profile))) return ERROR_PATH_NOT_FOUND;
   properties.clear(); Property(&properties, "userProfile", profile); CoTaskMemFree(profile);
   Property(&properties, "userSid", sid_);
+  stage("data.desktop-resources.desktop-publication");
   status = Write(L"desktop.properties", properties);
   if (status != ERROR_SUCCESS) return status;
   for (const auto* file : {L"camera.properties", L"pc-storage.properties"}) {
+    stage("data.desktop-resources.settings-snapshot");
     std::string source;
     status = ReadFixed(data_ + L"\\system\\" + file, &source);
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) status = ERROR_SUCCESS;
@@ -274,6 +285,7 @@ DWORD DesktopResources::Refresh() {
     if (status != ERROR_SUCCESS) return status;
   }
   std::string camera;
+  stage("data.desktop-resources.camera-snapshot");
   status = ReadFixed(data_.substr(0, data_.find_last_of(L'\\')) + L"\\camera-rear", &camera);
   if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
     if (!ImpersonateLoggedOnUser(token_)) return GetLastError();
@@ -283,47 +295,60 @@ DWORD DesktopResources::Refresh() {
   if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) status = ERROR_SUCCESS;
   if (status == ERROR_SUCCESS) status = Write(L"camera-rear", camera);
   if (status != ERROR_SUCCESS) return status;
+  stage("data.desktop-resources.state-ready");
   return Write(L"state.properties", "ready=true\ngeneration=" + generation + "\n");
 }
 DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_profile,
-    const std::wstring& data, const std::wstring& runtime, PSID capability, std::unique_ptr<DesktopResources>* result) try {
+    const std::wstring& data, const std::wstring& runtime, PSID capability,
+    std::unique_ptr<DesktopResources>* result, const char** startup_stage) try {
+  const auto stage = [startup_stage](const char* name) { if (startup_stage) *startup_stage = name; };
+  stage("data.desktop-resources.arguments");
   if (!desktop || !capability || !IsValidSid(capability) || !result || *result || data.size() < 3 ||
       data[1] != L':' || data[2] != L'\\' || data.find_first_of(L"/*?\"") != data.npos) return ERROR_INVALID_PARAMETER;
   auto value = std::unique_ptr<DesktopResources>(new DesktopResources);
   alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
   DWORD size = 0, session = 0;
+  stage("data.desktop-resources.desktop-token");
   if (!GetTokenInformation(desktop, TokenUser, user, sizeof(user), &size) ||
       !GetTokenInformation(desktop, TokenSessionId, &session, sizeof(session), &size) || !session) return ERROR_ACCESS_DENIED;
   value->sid_ = Sid(reinterpret_cast<TOKEN_USER*>(user)->User.Sid);
   value->data_ = data; value->runtime_ = runtime; value->desktop_profile_ = selected_profile;
   if (value->desktop_profile_.empty()) {
+    stage("data.desktop-resources.local-appdata");
     PWSTR path = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, desktop, &path))) return ERROR_PATH_NOT_FOUND;
     value->desktop_profile_ = path; CoTaskMemFree(path); value->desktop_profile_ += L"\\Gesher";
   }
   HANDLE actual_raw = nullptr;
+  stage("data.desktop-resources.wts-token");
   if (!WTSQueryUserToken(session, &actual_raw)) return GetLastError();
   Handle actual{actual_raw}; TOKEN_STATISTICS expected{}, found{};
+  stage("data.desktop-resources.authentication-id");
   if (!GetTokenInformation(desktop, TokenStatistics, &expected, sizeof(expected), &size) ||
       !GetTokenInformation(actual_raw, TokenStatistics, &found, sizeof(found), &size) ||
       expected.AuthenticationId.LowPart != found.AuthenticationId.LowPart ||
       expected.AuthenticationId.HighPart != found.AuthenticationId.HighPart) return ERROR_ACCESS_DENIED;
+  stage("data.desktop-resources.retain-token");
   if (!DuplicateTokenEx(desktop, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation,
       TokenImpersonation, &value->token_)) return GetLastError();
+  stage("data.desktop-resources.stop-event");
   value->stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!value->stop_) return GetLastError();
   value->directory_ = data + L"\\system\\desktop-resources";
   for (size_t end = 3; end <= value->directory_.size();) {
     if (end > 3) {
+      stage("data.desktop-resources.create-directory");
       const auto path = value->directory_.substr(0, end);
       if (!CreateDirectoryW(path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
     }
     const auto path = value->directory_.substr(0, end);
+    stage("data.desktop-resources.pin-directory");
     HANDLE pin = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (pin == INVALID_HANDLE_VALUE) return GetLastError();
     Handle owner{pin}; BY_HANDLE_FILE_INFORMATION info{};
+    stage("data.desktop-resources.inspect-directory");
     if (!GetFileInformationByHandle(pin, &info)) return GetLastError();
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return ERROR_ACCESS_DENIED;
     value->directories_.push_back(pin); owner.value = nullptr;
@@ -331,18 +356,22 @@ DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_prof
     end = value->directory_.find(L'\\', end + (end == 3 ? 0 : 1));
     if (end == std::wstring::npos) end = value->directory_.size();
   }
+  stage("data.desktop-resources.capability-sid");
   const auto cap = Sid(capability);
   if (cap.empty()) return ERROR_INVALID_SID;
   const auto policy = L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;" + cap + L")";
   PSECURITY_DESCRIPTOR descriptor = nullptr;
+  stage("data.desktop-resources.security-descriptor");
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(policy.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) return GetLastError();
   Local release{descriptor}; PSID owner = nullptr; PACL acl = nullptr; BOOL defaulted = FALSE, present = FALSE;
   if (!GetSecurityDescriptorOwner(descriptor, &owner, &defaulted) || !GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted) || !present || !acl) return ERROR_INVALID_ACL;
+  stage("data.desktop-resources.directory-acl");
   DWORD status = SetNamedSecurityInfoW(value->directory_.data(), SE_FILE_OBJECT,
       OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
       owner, nullptr, acl, nullptr);
-  if (status == ERROR_SUCCESS) status = value->RefreshNow();
+  if (status == ERROR_SUCCESS) status = value->RefreshNow(startup_stage);
   if (status != ERROR_SUCCESS) return status;
+  stage("data.desktop-resources.worker-start");
   DesktopResources* worker = value.get();
   value->worker_ = std::thread([worker] {
     while (WaitForSingleObject(worker->stop_, 60000) == WAIT_TIMEOUT) {

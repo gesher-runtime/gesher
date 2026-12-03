@@ -8,5 +8,5 @@ namespace gesher::usb_storage {
 // by the exact trusted SystemServer. Pins live until all realm jobs have exited.
 DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& realm,
     PSID private_sid, PSID server_sid, PSID runtime_capability,
-    std::wstring* view, std::shared_ptr<void>* lifetime);
+    std::wstring* view, std::shared_ptr<void>* lifetime, const char** startup_stage = nullptr);
 }

@@ -75,35 +75,49 @@ void BoundGenerations(const std::wstring& path) {
 }
 DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& realm,
     PSID private_sid, PSID server_sid, PSID runtime_capability,
-    std::wstring* view, std::shared_ptr<void>* lifetime) try {
+    std::wstring* view, std::shared_ptr<void>* lifetime, const char** startup_stage) try {
+  const auto step = [startup_stage](const char* name) { if (startup_stage) *startup_stage = name; };
+  step("data.private-system-view.arguments");
   Need(view && view->empty() && lifetime && !*lifetime && private_sid && server_sid && runtime_capability &&
       IsValidSid(private_sid)&&IsValidSid(server_sid)&&IsValidSid(runtime_capability),ERROR_INVALID_PARAMETER);
-  auto pins=std::make_shared<Pins>(); Check(private_assets::Pin(runtime+L"\\system",Omit,&pins->source));
+  auto pins=std::make_shared<Pins>();
+  step("data.private-system-view.source-pin");
+  Check(private_assets::Pin(runtime+L"\\system",Omit,&pins->source));
+  step("data.private-system-view.source-security");
   for(const auto& entry:pins->source.entries) Verify(entry.file,private_sid,server_sid,true);
   Need(std::any_of(pins->source.entries.begin(),pins->source.entries.end(),[](const auto& entry){return entry.directory&&entry.relative==L"etc\\security";}),ERROR_PATH_NOT_FOUND);
-  std::array<BYTE,32> identity{},content{};Check(private_assets::Hash(pins->source,true,&identity));Check(private_assets::Hash(pins->source,false,&content));
-  const auto parent=realm+L"\\system-views";Check(private_assets::Directory(parent,private_sid,server_sid,&pins->parent));
+  std::array<BYTE,32> identity{},content{};
+  step("data.private-system-view.source-identity-hash");Check(private_assets::Hash(pins->source,true,&identity));
+  step("data.private-system-view.source-content-hash");Check(private_assets::Hash(pins->source,false,&content));
+  const auto parent=realm+L"\\system-views";
+  step("data.private-system-view.parent-directory");Check(private_assets::Directory(parent,private_sid,server_sid,&pins->parent));
   const auto name=Hex(identity),target=parent+L"\\system-"+name,stage=parent+L"\\building-"+name;
-  const DWORD existing=GetFileAttributesW(target.c_str());
+  step("data.private-system-view.target-existence");const DWORD existing=GetFileAttributesW(target.c_str());
   if(existing==INVALID_FILE_ATTRIBUTES) {
-    Need(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND,GetLastError());BoundGenerations(parent);
+    Need(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND,GetLastError());
+    step("data.private-system-view.generation-limit");BoundGenerations(parent);
+    step("data.private-system-view.copy");
     Check(private_assets::Copy(pins->source,stage,private_sid,Omit));
-    private_assets::Snapshot copied;Check(private_assets::Pin(stage,Omit,&copied));std::array<BYTE,32> actual{},after{};
-    Check(private_assets::Hash(copied,false,&actual));Check(private_assets::Hash(pins->source,true,&after));Need(actual==content&&after==identity,ERROR_CRC);
+    private_assets::Snapshot copied;
+    step("data.private-system-view.copy-pin");Check(private_assets::Pin(stage,Omit,&copied));std::array<BYTE,32> actual{},after{};
+    step("data.private-system-view.copy-hash");Check(private_assets::Hash(copied,false,&actual));
+    step("data.private-system-view.source-recheck");Check(private_assets::Hash(pins->source,true,&after));Need(actual==content&&after==identity,ERROR_CRC);
     copied={};
-    Win(MoveFileExW(stage.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH));
+    step("data.private-system-view.publish");Win(MoveFileExW(stage.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH));
   }
-  Check(private_assets::Pin(target,Omit,&pins->assets));std::array<BYTE,32> actual{};Check(private_assets::Hash(pins->assets,false,&actual));Need(actual==content,ERROR_CRC);
+  step("data.private-system-view.target-pin");Check(private_assets::Pin(target,Omit,&pins->assets));std::array<BYTE,32> actual{};
+  step("data.private-system-view.target-hash");Check(private_assets::Hash(pins->assets,false,&actual));Need(actual==content,ERROR_CRC);
   // Final name is published before exposing any read capability. A crash can
   // finish these idempotent ACL grants without rewriting published asset data.
   for(const auto& entry:pins->assets.entries) {
+    step("data.private-system-view.target-security");
     Verify(entry.file,private_sid,server_sid,false);
     const auto path=entry.relative.empty()?target:target+L"\\"+entry.relative;
-    Check(appcontainer::Grant(path,runtime_capability,read_only,entry.directory));
-    Check(appcontainer::Grant(path,server_sid,read_only,entry.directory));
+    step("data.private-system-view.capability-grant");Check(appcontainer::Grant(path,runtime_capability,read_only,entry.directory));
+    step("data.private-system-view.server-grant");Check(appcontainer::Grant(path,server_sid,read_only,entry.directory));
   }
-  CaDirectory(target+L"\\etc\\security\\cacerts",private_sid,server_sid,runtime_capability,&pins->ca);
-  CaDirectory(target+L"\\etc\\security\\.gesher-trust-state",private_sid,server_sid,runtime_capability,&pins->trust_state);
+  step("data.private-system-view.ca-directory");CaDirectory(target+L"\\etc\\security\\cacerts",private_sid,server_sid,runtime_capability,&pins->ca);
+  step("data.private-system-view.trust-state-directory");CaDirectory(target+L"\\etc\\security\\.gesher-trust-state",private_sid,server_sid,runtime_capability,&pins->trust_state);
   *view=target;*lifetime=std::move(pins);return ERROR_SUCCESS;
 } catch(const Failure& failure){return failure.code;}catch(...){return ERROR_NOT_ENOUGH_MEMORY;}
 }

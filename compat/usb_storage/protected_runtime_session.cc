@@ -940,11 +940,14 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     return status;
   }
   if (options_.persistent_device) {
-    status = DesktopResources::Create(desktop, options_.desktop_profile, data_, runtime_, runtime_capability_.value, &desktop_resources_);
+    startup_stage_ = "data.desktop-resources-create";
+    status = DesktopResources::Create(desktop, options_.desktop_profile, data_, runtime_, runtime_capability_.value,
+                                      &desktop_resources_, &startup_stage_);
     if (status != ERROR_SUCCESS) return status;
   }
+  startup_stage_ = "data.private-system-view";
   status = PreparePrivateSystemView(runtime_, root_, identity_->sid(), service_profile_->sid.value,
-      runtime_capability_.value, &system_view_, &system_view_pins_);
+      runtime_capability_.value, &system_view_, &system_view_pins_, &startup_stage_);
   if (status != ERROR_SUCCESS) return status;
 
   // The desktop helper can only grant the distinct runtime principal access to
