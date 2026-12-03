@@ -196,6 +196,18 @@ std::wstring CachedString(IUIAutomationElement* e, PROPERTYID id,
   return out;
 }
 
+bool DiagnosticAsciiMatch(const std::wstring& text, const wchar_t* word, bool contains = false) {
+  const size_t size = std::char_traits<wchar_t>::length(word);
+  if (text.size() < size || (!contains && text.size() != size)) return false;
+  const auto lower = [](wchar_t c) { return c >= L'A' && c <= L'Z' ? c + (L'a' - L'A') : c; };
+  for (size_t at = 0; at <= (contains ? text.size() - size : 0); ++at) {
+    size_t i = 0;
+    while (i < size && lower(text[at + i]) == lower(word[i])) ++i;
+    if (i == size) return true;
+  }
+  return false;
+}
+
 // Node flags, as uia_bridge.cc's (and UiaClient.java's).
 enum : uint32_t {
   kEnabled = 1, kFocusable = 2, kFocused = 4, kClickable = 8, kCheckable = 16, kChecked = 32,
@@ -235,6 +247,7 @@ struct PendingSnapshot {
 };
 
 std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
+  static unsigned diagnostic_count = 0;  // Only accessed on the UIA thread.
   g_phase.store("snapshot setup");
   auto failed = [hwnd](HRESULT hr) {
     std::fprintf(stderr, "gesher-a11y: UIA snapshot of %p failed at %s (0x%08x)\n",
@@ -267,6 +280,18 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
   for (PROPERTYID p : props) {
     hr = cache->AddProperty(p);
     if (FAILED(hr)) return failed(hr);
+  }
+  // These diagnostics distinguish native UIA, MSAA proxies and our Android
+  // bridge. Their strings never leave this function. Once the finite receipt
+  // budget is spent, stop requesting these additional cached properties.
+  bool provider_diagnostics = diagnostic_count < 64;
+  HRESULT provider_cache_status = S_OK;
+  if (provider_diagnostics) {
+    for (PROPERTYID p : {UIA_FrameworkIdPropertyId, UIA_ProviderDescriptionPropertyId,
+                        UIA_ProcessIdPropertyId, UIA_NativeWindowHandlePropertyId}) {
+      provider_cache_status = cache->AddProperty(p);
+      if (FAILED(provider_cache_status)) { provider_diagnostics = false; break; }
+    }
   }
   IUIAutomationTreeWalker* raw_walker = nullptr;
   g_phase.store("get_ControlViewWalker");
@@ -339,10 +364,19 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     // A missing property and a failing provider currently share the same
     // fallback. Valid control types can also omit heading metadata. Record
     // only bounded scalar receipts; never export page text, names, values,
-    // roles or URLs. All observations come from the existing cached queries.
-    static unsigned diagnostic_count = 0;  // Only accessed on the UIA thread.
+    // roles or URLs. Provider-route fields are additional cached observations,
+    // never inputs to node selection, Android metadata or actions.
     if (diagnostic_count < 64) {
       ++diagnostic_count;
+      CachedObservation framework_observation, provider_observation, pid_observation, window_observation;
+      std::wstring framework, provider;
+      int provider_pid = 0, provider_window = 0;
+      if (provider_diagnostics) {
+        framework = CachedString(e, UIA_FrameworkIdPropertyId, &framework_observation);
+        provider = CachedString(e, UIA_ProviderDescriptionPropertyId, &provider_observation);
+        provider_pid = CachedInt(e, UIA_ProcessIdPropertyId, 0, &pid_observation);
+        provider_window = CachedInt(e, UIA_NativeWindowHandlePropertyId, 0, &window_observation);
+      }
       std::fprintf(stderr,
           "gesher-a11y: cached-property receipt pid=%lu node=%d parent=%d control=%d name-length=%u name-hr=0x%08x control-hr=0x%08x heading-hr=0x%08x heading-vt=%u heading-level=%d aria-hr=0x%08x aria-vt=%u aria-length=%llu is-heading=%d\n",
           GetCurrentProcessId(), id, item.parent, type, name ? SysStringLen(name) : 0,
@@ -350,6 +384,17 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
           static_cast<unsigned>(heading_observation.status), static_cast<unsigned>(heading_observation.type),
           heading_level, static_cast<unsigned>(aria_observation.status),
           static_cast<unsigned>(aria_observation.type), static_cast<unsigned long long>(aria_role.size()), heading);
+      std::fprintf(stderr,
+          "gesher-a11y: provider-route receipt pid=%lu node=%d cached=%d cache-hr=0x%08x chrome=%d android=%d win32=%d msaa=%d proxy=%d server=%d provider-pid=%u provider-hwnd=0x%08x framework-hr=0x%08x framework-vt=%u provider-hr=0x%08x provider-vt=%u pid-hr=0x%08x pid-vt=%u hwnd-hr=0x%08x hwnd-vt=%u\n",
+          GetCurrentProcessId(), id, provider_diagnostics, static_cast<unsigned>(provider_cache_status),
+          DiagnosticAsciiMatch(framework, L"Chrome"), DiagnosticAsciiMatch(framework, L"Android"),
+          DiagnosticAsciiMatch(framework, L"Win32"), DiagnosticAsciiMatch(provider, L"MSAA", true),
+          DiagnosticAsciiMatch(provider, L"Proxy", true), DiagnosticAsciiMatch(provider, L"Server", true),
+          static_cast<unsigned>(provider_pid), static_cast<unsigned>(provider_window),
+          static_cast<unsigned>(framework_observation.status), static_cast<unsigned>(framework_observation.type),
+          static_cast<unsigned>(provider_observation.status), static_cast<unsigned>(provider_observation.type),
+          static_cast<unsigned>(pid_observation.status), static_cast<unsigned>(pid_observation.type),
+          static_cast<unsigned>(window_observation.status), static_cast<unsigned>(window_observation.type));
     }
     if (CachedBool(e, UIA_SelectionItemIsSelectedPropertyId)) flags |= kSelected;
     std::wstring v = value ? CachedString(e, UIA_ValueValuePropertyId) : std::wstring();
