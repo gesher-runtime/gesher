@@ -55,6 +55,11 @@
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "libEGL.dll", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "libGLESv2.dll", "")
 
+// The trusted HTTP-authentication extension is loaded beside dalvikvm.exe.
+// Include its actual build outputs in the same installed ACL and digest checks.
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "webview-auth-extension\manifest.json", "\webview-auth-extension")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "webview-auth-extension\worker.js", "\webview-auth-extension")
+
 // ART boot class path. Preserve this order in the launcher.
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "core-oj.jar", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "core-libart.jar", "")
