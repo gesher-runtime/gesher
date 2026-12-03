@@ -386,7 +386,25 @@ function Read-SharedText([string]$Path) {
     try { $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
-function Read-ActualJournalSnapshot {
+function Read-ActualOwnerRecord([string]$Path) {
+    # The production ProtectedOwnerRecord contains two uint32 fields followed
+    # by fixed UTF-16 installation-owner and signing-digest arrays.
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -ne 212 -or [BitConverter]::ToUInt32($bytes, 0) -ne 0x47534f57 -or
+        [BitConverter]::ToUInt32($bytes, 4) -ne 1 -or
+        $bytes[80] -ne 0 -or $bytes[81] -ne 0 -or $bytes[210] -ne 0 -or $bytes[211] -ne 0) {
+        throw 'The actual production owner journal has an invalid record.'
+    }
+    $owner = [Text.Encoding]::Unicode.GetString($bytes, 8, 72)
+    $signer = [Text.Encoding]::Unicode.GetString($bytes, 82, 128)
+    if ($owner -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -or
+        $signer -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'The actual production owner journal has invalid ownership fields.'
+    }
+    [pscustomobject]@{ Owner=$owner; Signer=$signer }
+}
+
+function Read-ActualJournalSnapshot([string]$ExpectedOwner) {
     $state = Join-Path $folder 'installation-state'
     $stateObject = Get-Item -LiteralPath $state -Force -ErrorAction Stop
     if (-not $stateObject.PSIsContainer -or ($stateObject.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -402,8 +420,26 @@ function Read-ActualJournalSnapshot {
         Assert-ProtectedOwner $directory.FullName
         Assert-DesktopDenied $directory.FullName
     }
-    $journals = @($entries | Where-Object { -not $_.PSIsContainer -and $_.Name -cmatch '^(data-migration|package-identity)-[0-9a-f]+\.journal$' })
-    if (-not $journals.Count) { throw 'Real protected startup produced no production journal; no synthetic substitute is allowed.' }
+    # This original-APK launch is not a desktop-data migration. Its real
+    # durable journal is ProtectedOwnerJournal's current/profile pair. Require
+    # the admitted installation's actual records, plus any migration journals
+    # that production created; never fabricate a migration to satisfy a name.
+    $heads = @($entries | Where-Object { -not $_.PSIsContainer -and $_.Name -ceq 'current' })
+    if ($heads.Count -ne 1) { throw 'Original APK startup did not publish exactly one production owner journal.' }
+    $record = Read-ActualOwnerRecord $heads[0].FullName
+    if ($record.Owner -cne $ExpectedOwner) { throw 'The production owner journal belongs to another installation.' }
+    $profileName = "$($record.Owner).$($record.Signer).profile"
+    $profiles = @($entries | Where-Object {
+        -not $_.PSIsContainer -and $_.DirectoryName -ceq $heads[0].DirectoryName -and $_.Name -ceq $profileName
+    })
+    if ($profiles.Count -ne 1) { throw 'The actual admitted owner journal has no matching immutable profile record.' }
+    $profile = Read-ActualOwnerRecord $profiles[0].FullName
+    if ($profile.Owner -cne $record.Owner -or $profile.Signer -cne $record.Signer) {
+        throw 'The production current and immutable profile journal records disagree.'
+    }
+    $journals = @($heads[0], $profiles[0]) + @($entries | Where-Object {
+        -not $_.PSIsContainer -and $_.Name -cmatch '^(data-migration|package-identity)-[0-9a-f]+\.journal$'
+    })
     foreach ($journal in $journals) {
         Assert-ProtectedOwner $journal.FullName
         Assert-DesktopDenied $journal.FullName
@@ -769,7 +805,7 @@ try {
             if ((Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash -ine $expectedHash) { throw 'The original APK changed during execution.' }
             Write-Output 'PASS: original pinned CardWake APK, protected native boot, real desktop frame and original WebView asset load; production Android data rejects ordinary desktop writes'
             Write-Output 'LIMITATION: no storage grant was issued; physical reader/card, media write, disconnect, card replacement and real-card revocation were not exercised.'
-            $journalSnapshot = @(Read-ActualJournalSnapshot)
+            $journalSnapshot = @(Read-ActualJournalSnapshot $installationOwner)
         }
     } else {
         Write-Output 'LIMITATION: no original CardWake APK was supplied; protected ART/activity/WebView startup was not exercised.'
