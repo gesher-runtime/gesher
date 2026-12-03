@@ -23,6 +23,19 @@ bool Omit(std::wstring_view path) {
   constexpr std::wstring_view ca = L"etc\\security\\cacerts";
   return path == ca || (path.starts_with(ca) && path.size() > ca.size() && path[ca.size()] == L'\\') || path.starts_with(L"etc\\security\\.gesher-cacerts") || path == L"etc\\security\\.gesher-trust-state" || path.starts_with(L"etc\\security\\.gesher-trust-state\\");
 }
+bool IsTrustedInstaller(PSID principal) {
+  // The same exact machine-installer SID accepted by the installed runtime's
+  // ProtectedAcl check. No other service SID or service-group membership fits.
+  constexpr SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+  constexpr std::array<DWORD, 6> subauthorities{
+      80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464};
+  if (!principal || !IsValidSid(principal) || static_cast<size_t>(*GetSidSubAuthorityCount(principal)) != subauthorities.size() ||
+      std::memcmp(GetSidIdentifierAuthority(principal), &nt, sizeof(nt)) != 0) return false;
+  for (DWORD i = 0; i < subauthorities.size(); ++i) {
+    if (*GetSidSubAuthority(principal, i) != subauthorities[i]) return false;
+  }
+  return true;
+}
 void Verify(HANDLE file, PSID private_sid, PSID server_sid, bool source, bool ca = false,
             const char** failure_stage = nullptr) {
   const auto rejected = [failure_stage](const char* other, const char* installer, PSID principal) {
@@ -30,10 +43,7 @@ void Verify(HANDLE file, PSID private_sid, PSID server_sid, bool source, bool ca
     *failure_stage = other;
     // Classify only an already-public machine installer SID. Diagnostics
     // neither export arbitrary identities nor change the rejected ACL.
-    try {
-      if (principal && IsValidSid(principal) && Sid(principal) ==
-          L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") *failure_stage = installer;
-    } catch (...) {}
+    if (IsTrustedInstaller(principal)) *failure_stage = installer;
   };
   PSID owner = nullptr; PACL dacl = nullptr; Local descriptor;
   if (failure_stage) *failure_stage = "data.private-system-view.source-security-query";
@@ -62,7 +72,7 @@ void Verify(HANDLE file, PSID private_sid, PSID server_sid, bool source, bool ca
     }
     if (!(ace->Mask & write_rights)) continue;
     if (!(IsWellKnownSid(trustee, WinLocalSystemSid) || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) ||
-        EqualSid(trustee, private_sid) || (ca && EqualSid(trustee, server_sid)))) {
+        EqualSid(trustee, private_sid) || (ca && EqualSid(trustee, server_sid)) || (source && IsTrustedInstaller(trustee)))) {
       if (failure_stage && (header->AceFlags & INHERIT_ONLY_ACE))
         *failure_stage = "data.private-system-view.source-writer-inherit-only";
       else rejected("data.private-system-view.source-writer-other", "data.private-system-view.source-writer-trusted-installer", trustee);

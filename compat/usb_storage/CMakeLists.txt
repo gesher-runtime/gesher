@@ -75,6 +75,17 @@ target_compile_options(private_data_migration_test PRIVATE -Wall -Wextra -Werror
 target_link_options(private_data_migration_test PRIVATE -municode)
 target_link_libraries(private_data_migration_test PRIVATE advapi32 bcrypt crypt32)
 
+# Actual NTFS DACLs and the production immutable-source verifier. No service
+# installation or token-privilege changes are part of this isolated fixture.
+add_executable(private_system_view_acl_test EXCLUDE_FROM_ALL
+  ${CMAKE_CURRENT_LIST_DIR}/../../tests/native/private_system_view_acl_test.cc
+  private_data_migration.cc ../framework/app_container.cc)
+set_target_properties(private_system_view_acl_test PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_compile_options(private_system_view_acl_test PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_options(private_system_view_acl_test PRIVATE -municode)
+target_link_libraries(private_system_view_acl_test PRIVATE advapi32 bcrypt crypt32 ole32 shell32)
+
 # Original desktop files and user selection stay under the WTS identity. The
 # service redeems only disk handles; this helper has no private process access.
 add_executable(gesher-filesystem-host
