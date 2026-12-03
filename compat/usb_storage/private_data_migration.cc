@@ -407,34 +407,45 @@ void ClearReadOnly(HANDLE file) {
 // are never copied. The source handles remain exclusive throughout verification.
 void CopyTree(const std::vector<Node>& nodes, HANDLE root, const Security& security,
     const PrivateDataMigration& migration, bool rewrap, const std::function<bool(std::wstring_view)>& omit = {}) {
+  const auto mark = [&migration](const char* phase) { if (migration.diagnostic_stage) *migration.diagnostic_stage = phase; };
+  mark("data.private-migration.copy.root-duplicate");
   std::vector<Handle> destinations; HANDLE duplicate = nullptr;
   Win(DuplicateHandle(GetCurrentProcess(), root, GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)); destinations.emplace_back(duplicate);
   for (size_t i = 1; i < nodes.size(); ++i) {
     const auto& node = nodes[i];
     const DWORD access = node.directory ? FILE_ALL_ACCESS : GENERIC_READ | GENERIC_WRITE | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | READ_CONTROL;
     // Reopen an interrupted read-only staging object for attribute reset first.
+    mark("data.private-migration.copy.interrupted-metadata");
     try { Handle old(Open(destinations[node.parent].value, node.leaf, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL, FILE_OPEN, node.directory)); security.Verify(old.value); ClearReadOnly(old.value); }
     catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; }
+    mark("data.private-migration.copy.output-open");
     Handle output(Open(destinations[node.parent].value, node.leaf, access, FILE_OPEN_IF, node.directory,
         FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
+    mark("data.private-migration.copy.output-security");
     Info(output.value, node.directory); security.Verify(output.value);
     if (!node.directory) {
       if (rewrap && Encrypted(node.file.value, node.relative)) {
+        mark("data.private-migration.copy.rewrap");
         const auto raw = ReadSmall(node.file.value); std::vector<BYTE> rewrapped;
         const auto status = RewrapPrivateDataBlob(SourceCrypto(migration), TargetCrypto(migration), raw, &rewrapped); Need(status == ERROR_SUCCESS, status); Write(output.value, rewrapped);
-      } else CopyStream(node.file.value, output.value);
+      } else { mark("data.private-migration.copy.stream"); CopyStream(node.file.value, output.value); }
       for (const auto& stream : node.streams) {
+        mark("data.private-migration.copy.alternate-stream");
         Handle output_stream(Open(destinations[node.parent].value, node.leaf + stream.name, GENERIC_READ | GENERIC_WRITE,
             FILE_OPEN_IF, false, FILE_SHARE_READ | FILE_SHARE_WRITE)); CopyStream(stream.file.value, output_stream.value);
       }
+      mark("data.private-migration.copy.stream-inventory");
       const auto streams = Streams(output.value); Need(streams.size() == node.streams.size(), ERROR_CRC);
       for (size_t n = 0; n < streams.size(); ++n) Need(streams[n] == node.streams[n].name, ERROR_CRC);
     }
+    mark("data.private-migration.copy.extended-attributes");
     CopyEas(node.file.value, output.value); destinations.push_back(std::move(output));
   }
+  mark("data.private-migration.copy.root-extended-attributes");
   CopyEas(nodes[0].file.value, root);
   for (size_t i = nodes.size(); i-- > 0;) {
     if (nodes[i].directory) {
+      mark("data.private-migration.copy.directory-inventory");
       auto source = Children(nodes[i].file.value), destination = Children(destinations[i].value);
       if (omit) {
         const auto ignored = [&](const std::wstring& name) { return omit(nodes[i].relative.empty() ? name : nodes[i].relative + L"\\" + name); };
@@ -442,8 +453,10 @@ void CopyTree(const std::vector<Node>& nodes, HANDLE root, const Security& secur
       }
       Need(source == destination, ERROR_RETRY);
     }
+    mark("data.private-migration.copy.basic-metadata-query");
     FILE_BASIC_INFO basic{}; Win(GetFileInformationByHandleEx(nodes[i].file.value, FileBasicInfo, &basic, sizeof(basic)));
     if (nodes[i].readonly_snapshot) basic.FileAttributes |= FILE_ATTRIBUTE_READONLY;
+    mark("data.private-migration.copy.basic-metadata-publish");
     Win(SetFileInformationByHandle(destinations[i].value, FileBasicInfo, &basic, sizeof(basic)));
   }
 }
@@ -579,13 +592,17 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
   }
   mark("data.private-migration.stop-legacy");
   Need(bool(migration.stop_legacy), ERROR_INVALID_PARAMETER); const auto stopped = migration.stop_legacy(); Need(stopped == ERROR_SUCCESS, stopped);
+  mark("data.private-migration.journal-create");
   if (journal.value == INVALID_HANDLE_VALUE) journal.value = Open(journal_root.get(), name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_CREATE, false, 0, security.sd.value);
   security.Verify(journal.value);
   const auto recovery_name = L"migration-originals-" + suffix, manifest_name = L"migration-identities-" + suffix;
+  mark("data.private-migration.recovery-directory");
   Handle recovery(Open(journal_root.get(), recovery_name, FILE_ALL_ACCESS, fresh || state.phase == 1 ? FILE_OPEN_IF : FILE_OPEN,
       true, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value)); security.Verify(recovery.value);
+  mark("data.private-migration.manifest-open");
   Handle manifest(Open(journal_root.get(), manifest_name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
       fresh || state.phase == 1 ? FILE_OPEN_IF : FILE_OPEN, false, 0, security.sd.value)); security.Verify(manifest.value);
+  mark("data.private-migration.readonly-journal");
   Handle readonly_file(Open(journal_root.get(), L"migration-readonly-" + suffix, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_OPEN_IF, false, 0, security.sd.value)); security.Verify(readonly_file.value);
   const auto readonly_raw = ReadSmall(readonly_file.value);
   auto readonly_records = readonly_raw.empty() ? std::vector<Original>{} : ReadManifest(readonly_raw);
@@ -608,20 +625,28 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
   };
   if (fresh) state.source = Id(source->get());
   if (fresh || state.phase == 1) {
+    mark("data.private-migration.source-inventory");
     auto nodes = Inventory(source->get(), {}, true, readonly_intent, fresh ? SourceAuthorization(migration) : nullptr); const auto inventory = InventoryDigest(nodes);
     if (fresh) { state.source = Id(source->get()); state.inventory = inventory; Save(journal.value, state); }
     else Need(Same(state.source, Id(source->get())) && state.inventory == inventory, ERROR_RETRY);
+    mark("data.private-migration.source-seal");
     for (const auto& node : nodes) { security.Seal(node.file.value); security.Verify(node.file.value); }
-    CopyTree(nodes, recovery.value, security, migration, false); Write(manifest.value, Manifest(nodes));
+    CopyTree(nodes, recovery.value, security, migration, false);
+    mark("data.private-migration.manifest-write");
+    Write(manifest.value, Manifest(nodes));
+    mark("data.private-migration.recovery-inventory");
     auto saved = Inventory(recovery.value); Need(InventoryDigest(nodes, false) == InventoryDigest(saved, false), ERROR_CRC);
     Need(InventoryDigest(nodes) == state.inventory, ERROR_RETRY);
+    mark("data.private-migration.recovery-journal");
     state.recovery = Id(recovery.value); state.content = InventoryDigest(saved, false); state.manifest = HashFile(manifest.value); state.phase = 2; Save(journal.value, state);
   }
+  mark("data.private-migration.recovery-verify");
   Need(Same(state.source, Id(source->get())) && Same(state.recovery, Id(recovery.value)), ERROR_NOT_SAME_OBJECT);
   Need(HashFile(manifest.value) == state.manifest, ERROR_CRC);
   const auto originals = ReadManifest(ReadSmall(manifest.value));
   auto saved = Inventory(recovery.value); Need(InventoryDigest(saved, false) == state.content, ERROR_CRC);
   if (state.phase == 2) {
+    mark("data.private-migration.target-stage");
     const auto stage_name = L"migration-" + suffix;
     Handle stage;
     bool published = false;
@@ -632,9 +657,11 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     if (!published) stage.value = Open(target_parent.get(), stage_name, FILE_ALL_ACCESS, FILE_OPEN_IF, true, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value);
     security.Verify(stage.value);
     CopyTree(saved, stage.value, security, migration, true);
+    mark("data.private-migration.target-publish");
     if (!published) Rename(stage.value, target_parent.get(), target_path.substr(slash + 1));
     state.target = Id(stage.value); state.phase = 3; Save(journal.value, state);
   }
+  mark("data.private-migration.target-verify");
   Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL, FILE_OPEN, true));
   security.Verify(target.value); Need(Same(state.target, Id(target.value)), ERROR_NOT_SAME_OBJECT);
   // Phase3 recovery also revalidates the published generation before any
@@ -653,9 +680,11 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
       for (size_t n = 0; n < before.streams.size(); ++n) Need(before.streams[n].name == after.streams[n].name && HashFile(before.streams[n].file.value) == HashFile(after.streams[n].file.value), ERROR_CRC);
     }
   }
+  mark("data.private-migration.source-retire");
   auto remaining = Inventory(source->get(), [&](std::wstring_view relative) {
     return std::any_of(originals.begin(), originals.end(), [&](const Original& original) { return !original.directory && original.relative == relative; });
   }, true, readonly_intent); Retire(&remaining, originals, saved);
+  mark("data.private-migration.complete-journal");
   state.phase = 4; Save(journal.value, state); return ERROR_SUCCESS;
 } catch (const Failure& failure) { return failure.code; }
   catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
