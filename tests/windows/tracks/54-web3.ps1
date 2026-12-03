@@ -7,7 +7,7 @@
 # (tests/windows/web3/Web3Servers.ps1) are a proxy that serves hosts nothing else resolves
 # and a PAC script. Dot-sourced by run-tests.ps1: Check, NoDrive, $Dir, $root and $failed
 # are its.
-param([string] $Web3RuntimeExe = (Join-Path $Dir 'dalvikvm.exe'))
+param([string] $Web3RuntimeExe = (Join-Path $Dir 'dalvikvm.exe'), [string] $Web3FixtureApk = '')
 # The teardown PID parser consumes English launcher diagnostics. Keep this
 # synthetic track deterministic without changing the invoking user's UI locale.
 $web3SavedUiLocale = $env:GESHER_LOCALES
@@ -19,6 +19,24 @@ $Web3RuntimeExe = (Resolve-Path -LiteralPath $Web3RuntimeExe -ErrorAction Stop).
 . "$PSScriptRoot/../web3/Web3Servers.ps1"
 . "$PSScriptRoot/../web3/LocationConsent.ps1"
 & "$PSScriptRoot/../web3/LocationConsentChecks.ps1"
+. "$PSScriptRoot/../web3/NativeNetworkEvidence.ps1"
+Initialize-Web3NativeNetworkEvidence
+# Fixture inputs have already passed the suite's supplier receipt checks. Keep
+# them immutable and derive a separately identified APK with its actual native
+# test libraries as assets. The app extracts them into its own code cache.
+if (-not $Web3FixtureApk) { $Web3FixtureApk = Join-Path $Dir 'web3app.apk' }
+$Web3FixtureApk = (Resolve-Path -LiteralPath $Web3FixtureApk -ErrorAction Stop).Path
+$web3NativeFixture = Join-Path $root ('web3-native-fixture-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $web3NativeFixture -ErrorAction Stop | Out-Null
+$web3Apk = Join-Path $web3NativeFixture 'web3app-native.apk'
+$web3NativeEvidence = Join-Path $web3NativeFixture 'native-assets.json'
+python "$PSScriptRoot/../web3/package_native_assets.py" --apk $Web3FixtureApk `
+  --x86 "$Dir/web3_network.so" --arm64 "$Dir/web3_network_arm64.so" `
+  --output $web3Apk --evidence $web3NativeEvidence
+if ($LASTEXITCODE -ne 0) { throw 'Web3 native fixture APK publication failed' }
+$web3Publication = Get-Content -LiteralPath $web3NativeEvidence -Raw | ConvertFrom-Json
+if ($web3Publication.publication -ne 'published') { throw 'Web3 native fixture APK was not published' }
+Write-Host "INFO web3: distinct native fixture APK $web3Apk; evidence $web3NativeEvidence"
 if (-not ('GesherWeb3Win32' -as [type])) {
   Add-Type -TypeDefinition @'
 using System;
@@ -115,7 +133,7 @@ function Web3Run([string] $Name, [string[]] $Arguments, [string[]] $Expect, [str
                  [string] $Ready = '', [scriptblock] $During = $null, [int] $Seconds = 400,
                  [string] $NativeLibrary = 'web3_network.so',
                  [ValidateSet('', 'Allow', 'Deny')] [string] $LocationConsent = '') {
-  if (-not (Test-Path "$Dir/web3app.apk")) {
+  if (-not (Test-Path -LiteralPath $web3Apk)) {
     Write-Host "FAIL  web3: $Name (web3app.apk is missing)"
     $script:failed++
     return ''
@@ -140,6 +158,7 @@ function Web3Run([string] $Name, [string[]] $Arguments, [string[]] $Expect, [str
   $consentOwner = 0
   $consentStarted = 0L
   $networkCapsChecked = $false
+  $nativeNetworkCapture = $null
   while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
     $text = & $read
     if ($LocationConsent -and -not $consentResponded -and $text.Contains('Web3 geo requesting location permissions')) {
@@ -165,6 +184,7 @@ function Web3Run([string] $Name, [string[]] $Arguments, [string[]] $Expect, [str
     }
     if (-not $networkCapsChecked -and $hwnd -ne [IntPtr]::Zero -and $Arguments -contains 'com.gesher.app.Launcher') {
       $networkCapsChecked = $true
+      $nativeNetworkCapture = Start-Web3NativeNetworkEvidence $hwnd
       try {
         [GesherWeb3Win32]::RequireNetworkCapabilities($hwnd)
         Write-Host 'PASS  web3: actual AppContainer token has INTERNET and the explicit fixture LAN/PC localhost grants'
@@ -194,6 +214,7 @@ function Web3Run([string] $Name, [string[]] $Arguments, [string[]] $Expect, [str
     }
   }
   $text = & $read
+  Receive-Web3NativeNetworkEvidence $nativeNetworkCapture
   ($text -split "`n" | Where-Object { $_ -match 'ACTUAL_QUERY_FIXTURE_MODULE' } |
     ForEach-Object { "INFO  web3 actual fixture executable: $_" }) | Out-Host
   $processExit = $p.ExitCode
@@ -274,7 +295,7 @@ function CompatProxied([string] $Name, [int] $Before) {
 
 $before = ([GesherWeb3Servers]::Log -split "`n").Count - 1
 $null = Web3Run "$compatName (single process)" @('com.gesher.app.Main', '--window', '--display', '400x800@160',
-  '--activity', 'com.gesher.web3app.CompatActivity', (NoDrive "$Dir/web3app.apk")) ($compatExpect + 'gesher-app: done') 'Web3 compat done'
+  '--activity', 'com.gesher.web3app.CompatActivity', (NoDrive $web3Apk)) ($compatExpect + 'gesher-app: done') 'Web3 compat done'
 CompatProxied 'the single process''s WebView' $before
 
 # --- navigator.geolocation ---------------------------------------------------------
@@ -292,7 +313,7 @@ $env:ANDROID_DATA = NoDrive $geoData
 New-Item -ItemType Directory -Path $geoData | Out-Null
 try {
 $geoArgs = @('com.gesher.app.Main', '--window', '--display', '400x800@160', '--activity',
-  'com.gesher.web3app.GeoActivity', (NoDrive "$Dir/web3app.apk"))
+  'com.gesher.web3app.GeoActivity', (NoDrive $web3Apk))
 $denied = Web3Run 'geolocation fixture: denying runtime location consent finishes without starting providers or WebViews' `
   $geoArgs @('Web3 geo location permissions denied', 'Web3 geo done', 'gesher-app: done') 'Web3 geo done' -LocationConsent Deny
 if ($denied.Contains('Web3 geo test location set:') -or $denied.Contains('Web3 geo onGeolocationPermissionsShowPrompt:')) {
@@ -301,7 +322,7 @@ if ($denied.Contains('Web3 geo test location set:') -or $denied.Contains('Web3 g
 }
 $null = Web3Run 'web3app.apk''s GeoActivity: navigator.geolocation in a WebView answered from LocationManager (test providers): getCurrentPosition after onGeolocationPermissionsShowPrompt, watchPosition following the test location, error 1 with geolocation disabled (single process)' @(
   'com.gesher.app.Main', '--window', '--display', '400x800@160', '--activity', 'com.gesher.web3app.GeoActivity',
-  (NoDrive "$Dir/web3app.apk")) ($geoExpect + 'gesher-app: done') 'Web3 geo done' -LocationConsent Allow
+  (NoDrive $web3Apk)) ($geoExpect + 'gesher-app: done') 'Web3 geo done' -LocationConsent Allow
 } finally { $env:ANDROID_DATA = $geoSavedData }
 
 # --- Accessibility -------------------------------------------------------------------
@@ -410,7 +431,7 @@ function Web3ScreenReader([bool] $On) {
 Web3ScreenReader $true
 try {
 $null = Web3Run "$a11yName (single process)" @('com.gesher.app.Main', '--window', '--display', '400x800@160',
-  '--activity', 'com.gesher.web3app.A11yActivity', (NoDrive "$Dir/web3app.apk")) ($a11yExpect + 'gesher-app: done') 'Web3 a11y done' 'Web3 a11y ready for UI Automation' $uiaClient
+  '--activity', 'com.gesher.web3app.A11yActivity', (NoDrive $web3Apk)) ($a11yExpect + 'gesher-app: done') 'Web3 a11y done' 'Web3 a11y ready for UI Automation' $uiaClient
 } finally { Web3ScreenReader $false }
 
 # --- The Gesher device: app processes of a system server ------------------------------
@@ -422,8 +443,8 @@ $bindingExpect = @(
   'Web3 net process socket and DNS binding, invalid network preservation, unbind true',
   'Web3 net missing-network DNS refused fallback true',
   'Web3 net NDK: PASS selected-network sockets/process/DNS, raw DNS poll/result/NXDOMAIN/cancel/errors')
-$null = Web3Run 'selected Network: real socket/process routing and DNS, bound HTTP, NDK raw DNS completion and cancellation (single process)' @('com.gesher.app.Main', '--window', '--display', '400x800@160', '--activity', 'com.gesher.web3app.BindingActivity', (NoDrive "$Dir/web3app.apk")) ($bindingExpect + 'raw DNS poll/result/NXDOMAIN/cancel/errors abi=x86_64' + 'Web3 net done') 'Web3 net done'
-$null = Web3Run 'arm64 NDK selected Network: socket/process source, getaddrinfo and raw DNS query/send/result/cancel/errors (single process)' @('com.gesher.app.Main', '--window', '--display', '400x800@160', '--activity', 'com.gesher.web3app.BindingActivity', (NoDrive "$Dir/web3app.apk")) ($bindingExpect + 'raw DNS poll/result/NXDOMAIN/cancel/errors abi=arm64' + 'Web3 net done') 'Web3 net done' -NativeLibrary 'web3_network_arm64.so'
+$null = Web3Run 'selected Network: real socket/process routing and DNS, bound HTTP, NDK raw DNS completion and cancellation (single process)' @('com.gesher.app.Main', '--window', '--display', '400x800@160', '--activity', 'com.gesher.web3app.BindingActivity', (NoDrive $web3Apk)) ($bindingExpect + 'raw DNS poll/result/NXDOMAIN/cancel/errors abi=x86_64' + 'Web3 net done') 'Web3 net done'
+$null = Web3Run 'arm64 NDK selected Network: socket/process source, getaddrinfo and raw DNS query/send/result/cancel/errors (single process)' @('com.gesher.app.Main', '--window', '--display', '400x800@160', '--activity', 'com.gesher.web3app.BindingActivity', (NoDrive $web3Apk)) ($bindingExpect + 'raw DNS poll/result/NXDOMAIN/cancel/errors abi=arm64' + 'Web3 net done') 'Web3 net done' -NativeLibrary 'web3_network_arm64.so'
 $savedData = $env:ANDROID_DATA
 $savedLogs = $env:GESHER_LOGS
 $savedWeb3Sandbox = $env:GESHER_SANDBOX
@@ -454,13 +475,13 @@ function Web3FixtureCommand([string[]] $Arguments, [switch] $BootFixture) {
   return $text
 }
 try {
-  $null = Web3FixtureCommand @('com.gesher.app.Launcher', 'install', (NoDrive "$Dir/web3app.apk"))
+  $null = Web3FixtureCommand @('com.gesher.app.Launcher', 'install', (NoDrive $web3Apk))
   $networkSetupArgs = @('com.gesher.server.FixtureNetworkSetup')
   $networkData = NoDrive "$root/data-web3"
   $web3NetworkConsentAttempted = $true
   $grant = Web3FixtureCommand ($networkSetupArgs + @('grant', $networkData, 'com.gesher.web3app')) -BootFixture
   if (-not $grant.Contains('FixtureNetworkSetup grant UID ')) { throw 'Explicit fixture network consent was not recorded' }
-  $launch = @('com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/web3app.apk"), '--window')
+  $launch = @('com.gesher.app.Launcher', 'launch', (NoDrive $web3Apk), '--window')
   $deviceEnd = 'gesher-app: the process of com.gesher.web3app ended'
   $before = ([GesherWeb3Servers]::Log -split "`n").Count - 1
   $null = Web3Run "the Gesher device: $compatName (web3app.apk's app process)" ($launch + '--activity', 'com.gesher.web3app.CompatActivity') ($compatExpect + 'gesher-app: app process for com.gesher.web3app: pid ') 'Web3 compat done'

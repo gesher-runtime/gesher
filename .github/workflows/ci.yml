@@ -3508,6 +3508,7 @@ jobs:
             ${{ runner.temp }}/gesher-root/logs-windows3/*.log
             ${{ runner.temp }}/gesher-root/logs-windows3-shared/*.log
             ${{ runner.temp }}/gesher-root/logs-web3/*.log
+            ${{ runner.temp }}/gesher-root/web3-native-fixture-*/native-assets.json
             ${{ runner.temp }}/web3-*.log
             ${{ runner.temp }}/clipboard-foreground-*/*.log
             ${{ runner.temp }}/clipboard-foreground-*/*.json
@@ -3591,6 +3592,7 @@ jobs:
             ${{ runner.temp }}/web3-query-component-${{ github.run_id }}/*.log
             ${{ runner.temp }}/web3-query-component-${{ github.run_id }}/logs/**
             ${{ runner.temp }}/web3-query-component-${{ github.run_id }}/logs-query-device/**
+            ${{ runner.temp }}/web3-query-component-${{ github.run_id }}/web3-native-fixture-*/native-assets.json
           if-no-files-found: warn
 
   # Ordinary Binder scope is mandatory and separate from production installer
