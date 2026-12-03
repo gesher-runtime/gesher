@@ -91,6 +91,11 @@ void RawDnsClient(const wchar_t* name, uint32_t index, int mode) {
     Require(launch::Transfer(pipe.get(), answer.data() + offset, count, false, deadline), "actual raw-DNS answer bytes");
     offset += count;
   }
+  std::fprintf(stderr, "Raw DNS wire result: mode=%d interface=%lu error=%ld length=%lu id=%d flags=%d rcode=%d expected_id=%u expected_rcode=%d\n",
+      mode, static_cast<unsigned long>(index), static_cast<long>(reply.error), static_cast<unsigned long>(reply.length),
+      answer.size() >= 2 ? (static_cast<int>(answer[0]) << 8) | answer[1] : -1,
+      answer.size() >= 3 ? answer[2] : -1, answer.size() >= 4 ? answer[3] & 15 : -1,
+      (static_cast<unsigned>(packet[0]) << 8) | packet[1], mode == 5 ? 3 : 0);
   uint32_t receipt = 0x52444e31;
   Require(launch::Transfer(pipe.get(), &receipt, sizeof(receipt), true, deadline), "retain complete actual raw-DNS response before disconnect");
   if (mode == 1) Require(reply.error == WSAEACCES && answer.empty(), "actual INTERNET denial without native/default fallback");
