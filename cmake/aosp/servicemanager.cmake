@@ -32,7 +32,7 @@ target_compile_options(binderd PRIVATE -Wall -Wextra -Werror -fexceptions "SHELL
 # Resolve ordinary imports before mincore's umbrella API-set library. Only
 # precise interrupt-time APIs require mincore; keep the broker's explicit
 # system-DLL contract identical to the rest of gesher_posix.
-target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32 shell32 uuid kernel32 powrprof ws2_32 mincore)
+target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32 shell32 uuid kernel32 powrprof ws2_32 iphlpapi mincore)
 
 add_executable(binder_protected_admission_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/binder_protected_admission_test.cc
@@ -47,7 +47,17 @@ target_compile_definitions(binder_protected_admission_test PRIVATE
   GESHER_PROTECTED_BINDER GESHER_BINDER_PEER_FIXTURE)
 target_compile_options(binder_protected_admission_test PRIVATE -Wall -Wextra -Werror -fexceptions
   "SHELL:-idirafter ${_uapi}")
-target_link_libraries(binder_protected_admission_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32)
+target_link_libraries(binder_protected_admission_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32 iphlpapi)
+
+add_executable(raw_dns_probe EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/native/raw_dns_probe.cc)
+target_compile_options(raw_dns_probe PRIVATE -Wall -Wextra -Werror)
+set_target_properties(raw_dns_probe PROPERTIES LINK_LIBRARIES "kernel32")
+add_dependencies(binder_protected_admission_test raw_dns_probe)
+
+add_executable(raw_dns_transport_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/raw_dns_transport_test.cc)
+target_compile_options(raw_dns_transport_test PRIVATE -Wall -Wextra -Werror)
+set_target_properties(raw_dns_transport_test PROPERTIES LINK_LIBRARIES "ws2_32;iphlpapi")
 
 add_executable(binder_legacy_name_resolution_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/binder_legacy_name_resolution_test.cc
@@ -57,7 +67,7 @@ add_executable(binder_legacy_name_resolution_test EXCLUDE_FROM_ALL
 target_compile_options(binder_legacy_name_resolution_test PRIVATE -Wall -Wextra -Werror -fexceptions
   "SHELL:-idirafter ${_uapi}")
 target_link_options(binder_legacy_name_resolution_test PRIVATE -municode)
-target_link_libraries(binder_legacy_name_resolution_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32)
+target_link_libraries(binder_legacy_name_resolution_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32 iphlpapi)
 
 # Read-only cross-package APK resources use the production broker/rooted APIs.
 # This host fixture has no ART dependency; actual widget inflation remains an ART gate.

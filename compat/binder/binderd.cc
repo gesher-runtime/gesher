@@ -70,6 +70,7 @@
 #include "brokered_network.h"
 #include "network_policy.h"
 #include "native_name_resolution.h"
+#include "raw_dns.h"
 #include "loopback_relay.h"
 #include "../posix/include/gesher/capture_policy.h"
 #include <gesher/directory_reopen.h>
@@ -3873,6 +3874,7 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
 }
 
 #include "name_resolution_host.inc"
+#include "raw_dns_host.inc"
 #include "desktop_filesystem_host.inc"
 
 void Serve(HANDLE pipe) {
@@ -3891,6 +3893,8 @@ void Serve(HANDLE pipe) {
         ServeDesktopFilesystem(pipe, in);
       } else if (op == wire::kResolveName) {
         ServeNameResolution(pipe, in);
+      } else if (op == wire::kRawDns) {
+        ServeRawDns(pipe, in);
       } else if (op == wire::kLoopbackNamespace) {
         ServeNetwork(pipe, in, true);
       } else if (op == wire::kLoopbackConnect) {
@@ -3956,6 +3960,8 @@ void Serve(HANDLE pipe) {
         ServeDesktopFilesystem(pipe, in);
       } else if (op == wire::kResolveName) {
         ServeNameResolution(pipe, in, protected_peer);
+      } else if (op == wire::kRawDns) {
+        ServeRawDns(pipe, in, protected_peer);
       } else if (op == wire::kLoopbackNamespace || op == wire::kLoopbackConnect) {
         ServeNetwork(pipe, in, op == wire::kLoopbackNamespace, protected_peer);
       } else if (op == wire::kCreateLocalPair) {

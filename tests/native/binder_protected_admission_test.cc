@@ -910,6 +910,8 @@ void Finished(HANDLE child, const char* operation) {
       GetExitCodeProcess(child, &result) && result == 0, operation);
 }
 
+#include "binder_raw_dns_test.h"
+
 void LocalPairRpcContracts() {
   namespace relay = gesher::loopback_relay;
   const FixtureHandle job(CreateJobObjectW(nullptr, nullptr));
@@ -1078,6 +1080,7 @@ void Test() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--raw-dns-only") { RawDnsRpcContracts(); return 0; }
   if (argc == 4 && std::string_view(argv[1]) == "--launcher-stdio-child") {
     LauncherStdioChild(reinterpret_cast<HANDLE>(std::strtoull(argv[2], nullptr, 10)),
         reinterpret_cast<HANDLE>(std::strtoull(argv[3], nullptr, 10))); return 0;

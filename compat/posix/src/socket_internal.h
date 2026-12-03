@@ -239,6 +239,9 @@ int SetProcessInterface(uint32_t ifindex);
 uint32_t ProcessInterface();
 int ValidateInterface(uint32_t ifindex);
 int DnsServers(uint32_t ifindex, std::vector<Address>* servers, uint32_t* selected = nullptr);
+bool RawDnsUsesBroker();
+int RawDnsQuery(uint32_t index, const uint8_t* packet, size_t size, uint32_t flags,
+                uint32_t budget_ms, const std::atomic<bool>& cancelled, std::vector<uint8_t>* answer);
 
 // Gather/scatter I/O; `to`/`from` may be null.
 ptrdiff_t Send(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to);

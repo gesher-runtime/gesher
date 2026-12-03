@@ -44,6 +44,7 @@
 #include "binder_transport.h"
 #include "binder_wire.h"
 #include "../../binder/native_name_resolution_wire.h"
+#include "../../binder/raw_dns_wire.h"
 #include "record_lock_operation.h"
 #include "internal.h"
 #include "native_fence_internal.h"
@@ -1172,6 +1173,57 @@ bool binder_endpoint::ResolveName(const name_resolution::Request& operation, nam
       name_resolution::Text(result->host) && name_resolution::Text(result->service);
   uint32_t receipt = 0x44534e31;
   return received && binder_bootstrap::Transfer(pipe.handle, &receipt, sizeof(receipt), true, deadline);
+}
+
+bool binder_endpoint::ResolveRawDns(const raw_dns::Request& operation, const uint8_t* packet,
+    raw_dns::Reply* result, std::vector<uint8_t>* answer, const std::function<bool()>& active) {
+  if (!result || !answer || !active || !active() || !UsesProtectedNetwork() ||
+      !raw_dns::Valid(operation, packet, operation.length)) return false;
+  const auto deadline = GetTickCount64() + operation.budget_ms;
+  const std::wstring name = RecordPipeName(); if (name.empty()) return false;
+  RecordPipe pipe{ConnectPipe(name)};
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return false;
+  const auto transfer = [&](void* bytes, size_t size, bool writing) {
+    auto* cursor = static_cast<uint8_t*>(bytes);
+    while (size) {
+      if (!active() || GetTickCount64() >= deadline) return false;
+      DWORD moved = 0;
+      const DWORD count = static_cast<DWORD>((std::min<size_t>)(32768, size));
+      const BOOL ok = writing ? WriteFile(pipe.handle, cursor, count, &moved, nullptr)
+                              : ReadFile(pipe.handle, cursor, count, &moved, nullptr);
+      if (ok && moved) { cursor += moved; size -= moved; }
+      else if (!ok && GetLastError() != ERROR_NO_DATA) return false;
+      else Sleep(1);
+    }
+    return true;
+  };
+  Message request;
+  request.Put<uint32_t>(wire::kRawDns); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
+  auto bounded = operation;
+  const auto now = GetTickCount64(); if (now >= deadline || !active()) return false;
+  bounded.budget_ms = static_cast<uint32_t>(deadline - now);
+  request.Put(bounded);
+  const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4);
+  std::memcpy(request.bytes.data(), &size, 4);
+  uint32_t reply_size = 0;
+  int32_t ready = 0;
+  if (!transfer(request.bytes.data(), request.bytes.size(), true) ||
+      !transfer(&ready, sizeof(ready), false) || !Current().VerifyPipe(pipe.handle)) return false;
+  if (ready) {
+    *result = {ready, 0}; answer->clear();
+    uint32_t receipt = 0x52444e31;
+    return transfer(&receipt, sizeof(receipt), true);
+  }
+  if (!transfer(const_cast<uint8_t*>(packet), operation.length, true) ||
+      !transfer(&reply_size, sizeof(reply_size), false) || reply_size < sizeof(*result) ||
+      reply_size > sizeof(*result) + raw_dns::kMaxPacket || !transfer(result, sizeof(*result), false) ||
+      result->length != reply_size - sizeof(*result) || (result->error && result->length) ||
+      (!result->error && result->length < 12)) return false;
+  answer->resize(result->length);
+  if (!transfer(answer->data(), answer->size(), false) || !active() || !Current().VerifyPipe(pipe.handle)) return false;
+  uint32_t receipt = 0x52444e31;
+  return transfer(&receipt, sizeof(receipt), true);
 }
 
 bool binder_endpoint::LoopbackUsesNativeNamespace() {

@@ -30,6 +30,7 @@
 #include "socket_user_copy.h"
 #include "../../binder/loopback_relay.h"
 #include "../../binder/native_name_resolution.h"
+#include "../../binder/raw_dns_wire.h"
 #if __has_include(<gesher/fork.h>)
 #include <gesher/fork.h>
 #endif
@@ -791,6 +792,26 @@ int DnsServers(uint32_t ifindex, std::vector<Address>* servers, uint32_t* select
     break;
   }
   return servers->empty() ? (errno = ENONET, -1) : 0;
+}
+
+bool RawDnsUsesBroker() {
+  return binder_endpoint::UsesProtectedNetwork() &&
+      name_resolution::RequiresBrokerForProcess(GetCurrentProcess());
+}
+int RawDnsQuery(uint32_t index, const uint8_t* packet, size_t size, uint32_t flags,
+                uint32_t budget_ms, const std::atomic<bool>& cancelled, std::vector<uint8_t>* answer) {
+  raw_dns::Request request;
+  request.interface_index = index; request.flags = flags;
+  request.length = static_cast<uint32_t>(size); request.budget_ms = budget_ms;
+  raw_dns::Reply reply;
+  const auto deadline = GetTickCount64() + budget_ms;
+  if (!binder_endpoint::ResolveRawDns(request, packet, &reply, answer, [&] { return !cancelled.load(); }))
+    return cancelled ? ECANCELED : GetTickCount64() >= deadline ? ETIMEDOUT : EIO;
+  if (reply.error == raw_dns::kNoNetwork) return ENONET;
+  if (reply.error == raw_dns::kIoError) return EIO;
+  if (reply.error == raw_dns::kBadMessage) return EBADMSG;
+  if (reply.error == WSATRY_AGAIN) return EAGAIN;
+  return reply.error ? ErrnoFromWsa(reply.error) : 0;
 }
 
 int SocketFamily(Socket s) {

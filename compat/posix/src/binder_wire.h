@@ -182,6 +182,7 @@ enum Op : uint32_t {
   kCreateLocalPair = 35,
   kResolveName = 36,
   kDesktopFilesystem = 37,
+  kRawDns = 38,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,

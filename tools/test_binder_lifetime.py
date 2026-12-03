@@ -55,7 +55,7 @@ def main():
                        str(source), str(ROOT / 'compat/framework/app_container.cc'),
                        str(ROOT / 'compat/binder/brokered_network.cc'),
                        str(ROOT / 'compat/binder/loopback_relay.cc'), '-o', str(binary),
-                       '-lbcrypt', '-ladvapi32', '-lole32', '-lws2_32'], check=True, timeout=90)
+                       '-lbcrypt', '-ladvapi32', '-lole32', '-lws2_32', '-liphlpapi'], check=True, timeout=90)
         if not args.compile_only:
             subprocess.run([str(binary)], check=True, timeout=45)
 
