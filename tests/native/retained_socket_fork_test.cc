@@ -104,6 +104,13 @@ std::shared_ptr<relay::DatagramClient> Client(DWORD broker, SOCKET object, bool 
   else { request.target.family = 4; relay::SetDatagramObject(&request, object); }
   auto client = relay::DatagramClient::Start(request, [broker](const auto& operation) {
     HANDLE pipe = Connect(broker); uint32_t tag = 1;
+    // Configure the fixture lane before publishing its request. A fast broker
+    // may already have queued Ready when the relay prepares the returned pipe;
+    // switching a busy byte pipe from PIPE_WAIT can fail with ERROR_PIPE_BUSY.
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+    if (pipe != INVALID_HANDLE_VALUE && !SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
+      CloseHandle(pipe); return INVALID_HANDLE_VALUE;
+    }
     auto request = operation;
     if (pipe != INVALID_HANDLE_VALUE && Transfer(pipe, &tag, sizeof(tag), true) && Transfer(pipe, &request, sizeof(request), true)) return pipe;
     if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
