@@ -750,6 +750,7 @@ DWORD Session::MigrateDesktopData(HANDLE desktop) {
     // Retain exact generation handles while terminating only this installed
     // runtime's desktop-user processes. Other Windows programs are untouched.
     const auto stop_processes = [&]() -> DWORD {
+      startup_stage_ = "data.private-migration.stop-legacy.snapshot";
       Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
       if (snapshot.get() == INVALID_HANDLE_VALUE) return GetLastError();
       PROCESSENTRY32W item{}; item.dwSize = sizeof(item);
@@ -761,18 +762,31 @@ DWORD Session::MigrateDesktopData(HANDLE desktop) {
         if (!runtime_tool) continue;
         Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, item.th32ProcessID));
         if (!process || WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT) continue;
+        // The process can retire between the liveness check and inspection.
+        // Wait only on this retained object; no unverified process is stopped.
+        const auto retired = [&] { return WaitForSingleObject(process.get(), 15000) == WAIT_OBJECT_0; };
         wchar_t image[32768]{}; DWORD length = static_cast<DWORD>(std::size(image));
-        if (!QueryFullProcessImageNameW(process.get(), 0, image, &length)) return GetLastError();
+        startup_stage_ = "data.private-migration.stop-legacy.image";
+        if (!QueryFullProcessImageNameW(process.get(), 0, image, &length)) {
+          const DWORD error = GetLastError(); if (retired()) continue; return error;
+        }
         if (!Same(std::wstring_view(image, length), runtime_ + L"\\" + item.szExeFile)) continue;
         HANDLE token_raw = nullptr;
-        if (!OpenProcessToken(process.get(), TOKEN_QUERY, &token_raw)) return GetLastError();
+        startup_stage_ = "data.private-migration.stop-legacy.token";
+        if (!OpenProcessToken(process.get(), TOKEN_QUERY, &token_raw)) {
+          const DWORD error = GetLastError(); if (retired()) continue; return error;
+        }
         Handle token(token_raw); DWORD session = 0, size = 0;
         alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+        startup_stage_ = "data.private-migration.stop-legacy.identity";
         if (!GetTokenInformation(token.get(), TokenUser, user, sizeof(user), &size) ||
-            !GetTokenInformation(token.get(), TokenSessionId, &session, sizeof(session), &size)) return GetLastError();
+            !GetTokenInformation(token.get(), TokenSessionId, &session, sizeof(session), &size)) {
+          const DWORD error = GetLastError(); if (retired()) continue; return error;
+        }
         if (session != options_.desktop_session || SidText(reinterpret_cast<TOKEN_USER*>(user)->User.Sid) != desktop_sid_) continue;
-        if (!TerminateProcess(process.get(), ERROR_OPERATION_ABORTED) && WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0) return GetLastError();
-        if (WaitForSingleObject(process.get(), 15000) != WAIT_OBJECT_0) return ERROR_TIMEOUT;
+        startup_stage_ = "data.private-migration.stop-legacy.terminate";
+        const DWORD stopped = StopRetainedProcess(process.get(), ERROR_OPERATION_ABORTED, 15000);
+        if (stopped != ERROR_SUCCESS) return stopped;
       } while (Process32NextW(snapshot.get(), &item));
       return GetLastError() == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : GetLastError();
     };
@@ -786,12 +800,14 @@ DWORD Session::MigrateDesktopData(HANDLE desktop) {
         L"\\BaseNamedObjects\\gesher-" + hex + L"-device";
     using Create = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, BOOLEAN);
     const auto create = reinterpret_cast<Create>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateMutant"));
+    startup_stage_ = "data.private-migration.stop-legacy.fence-create";
     if (!create || name.size() > USHRT_MAX / 2) return ERROR_PROC_NOT_FOUND;
     UNICODE_STRING text{static_cast<USHORT>(name.size() * 2), static_cast<USHORT>(name.size() * 2), const_cast<wchar_t*>(name.data())};
     OBJECT_ATTRIBUTES attributes{}; attributes.Length = sizeof(attributes); attributes.ObjectName = &text;
     attributes.Attributes = 0x80 | 0x40; // OBJ_OPENIF | OBJ_CASE_INSENSITIVE
     HANDLE raw = nullptr; const NTSTATUS result = create(&raw, SYNCHRONIZE | MUTANT_QUERY_STATE | 0x0001, &attributes, FALSE);
     if (result < 0) return ERROR_ACCESS_DENIED;
+    startup_stage_ = "data.private-migration.stop-legacy.fence-wait";
     fence.reset(raw); const DWORD wait = WaitForSingleObject(raw, 15000);
     if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return wait == WAIT_TIMEOUT ? ERROR_BUSY : GetLastError();
     owns_fence = true;
