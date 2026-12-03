@@ -133,6 +133,43 @@ public final class AppShell {
                 java.nio.file.StandardOpenOption.CREATE, java.nio.file.LinkOption.NOFOLLOW_LINKS);
     }
 
+    /** Complete only installed-version fields from the authenticated private service's public receipt. */
+    public static void completeInstalledApkInfo(java.nio.file.Path report, java.nio.file.Path receipt) throws Exception {
+        byte[] factsBytes, metadataBytes;
+        try (var input = java.nio.file.Files.newInputStream(report, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            factsBytes = input.readNBytes(65537);
+        }
+        try (var input = java.nio.file.Files.newInputStream(receipt, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            metadataBytes = input.readNBytes(4 * 1024 * 1024 + 1);
+        }
+        if (factsBytes.length > 65536 || metadataBytes.length > 4 * 1024 * 1024)
+            throw new IllegalArgumentException("Excessive public package report");
+        Properties metadata = new Properties();
+        metadata.load(new java.io.StringReader(new String(metadataBytes, java.nio.charset.StandardCharsets.UTF_8)));
+        StringBuilder result = new StringBuilder(); String pkg = null;
+        for (String line : new String(factsBytes, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+            if (line.startsWith("package=")) {
+                if (pkg != null) throw new IllegalArgumentException("Duplicate inspected package");
+                pkg = line.substring(8);
+            }
+            if (!line.startsWith("installed_version_code=") && !line.startsWith("installed_version_name="))
+                result.append(line).append('\n');
+        }
+        if (pkg == null || !pkg.equals(metadata.getProperty("package")) ||
+                !"Gesher public shell v1".equals(metadata.getProperty("format")))
+            throw new IllegalArgumentException("Installed metadata does not match the inspected package");
+        if (!"false".equals(metadata.getProperty("installed"))) {
+            String code = metadata.getProperty("version_code");
+            long version = Long.parseLong(code);
+            if (version < 0 || !Long.toString(version).equals(code)) throw new IllegalArgumentException("Invalid installed version");
+            result.append("installed_version_code=").append(code).append('\n');
+            result.append("installed_version_name=").append(metadata.getProperty("version_name", "").replace('\r', ' ').replace('\n', ' ')).append('\n');
+        }
+        java.nio.file.Files.write(report, result.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
+
     /** Public package resources only; no data path, host path or private state is exported. */
     public static String publicMetadata(ApkPackage pkg, String installationOwner) throws java.io.IOException {
         ActivityInfo launcher = launcherActivity(pkg);
@@ -1170,9 +1207,7 @@ public final class AppShell {
         // The launcher reads this private report only after this command exits successfully.
         java.nio.file.Files.write(target.toPath(),
                 text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        log("apk-info: " + facts.packageName + " " + values.get("version_code")
-                + (installed != null ? ", installed " + values.get("installed_version_code")
-                        : ", not installed"));
+        log("apk-info: " + facts.packageName + " " + values.get("version_code"));
     }
 
     /**

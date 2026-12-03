@@ -81,7 +81,8 @@ bool ApkPath(const std::u16string& value) {
   const auto dot = path.find_last_of(L'.');
   return dot != std::wstring::npos && AnyOf(path.substr(dot), {L".apk", L".apks", L".apkm", L".xapk", L".apk+"});
 }
-DWORD DesktopShell(const std::wstring& operation, const std::wstring& value, bool desktop) {
+DWORD DesktopShell(const std::wstring& operation, const std::wstring& value, bool desktop,
+                   const std::wstring& receipt = {}) {
   std::vector<wchar_t> module(32768);
   const DWORD count = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
   if (!count || count >= module.size()) return ERROR_INVALID_NAME;
@@ -95,6 +96,7 @@ DWORD DesktopShell(const std::wstring& operation, const std::wstring& value, boo
   const std::wstring executable(module.data(), count);
   std::wstring command = Quote(executable) + L" public-shell-helper " + operation + L" " +
       Quote(value) + L" " + Quote(cache) + (desktop ? L" --desktop-shortcut" : L"");
+  if (!receipt.empty()) command += L" " + Quote(receipt);
   STARTUPINFOW startup{}; startup.cb = sizeof(startup);
   const HANDLE standard_output = GetStdHandle(STD_OUTPUT_HANDLE);
   const HANDLE standard_error = GetStdHandle(STD_ERROR_HANDLE);
@@ -170,6 +172,80 @@ bool PrintObservedExit(const std::string& output, DWORD status) {
   }
   return observed;
 }
+}
+int CompletePrivateApkInfo(const std::wstring& report) {
+  HANDLE input = CreateFileW(report.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (input == INVALID_HANDLE_VALUE) return static_cast<int>(GetLastError());
+  BY_HANDLE_FILE_INFORMATION info{}; DWORD count = 0;
+  std::string contents;
+  DWORD status = ERROR_INVALID_DATA;
+  if (GetFileInformationByHandle(input, &info) &&
+      !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+      info.nNumberOfLinks == 1 && !info.nFileSizeHigh && info.nFileSizeLow && info.nFileSizeLow <= 65536) {
+    contents.resize(info.nFileSizeLow);
+    if (ReadFile(input, contents.data(), info.nFileSizeLow, &count, nullptr) && count == info.nFileSizeLow)
+      status = ERROR_SUCCESS;
+  }
+  CloseHandle(input);
+  if (status) return static_cast<int>(status);
+  std::string package; bool identified = false;
+  for (size_t at = 0; at < contents.size();) {
+    const auto end = contents.find('\n', at);
+    const auto line = contents.substr(at, end == contents.npos ? end : end - at);
+    at = end == contents.npos ? contents.size() : end + 1;
+    if (!line.starts_with("package=")) continue;
+    if (identified) return ERROR_INVALID_DATA;
+    package = line.substr(8); identified = true;
+  }
+  if (package.empty() || package.size() > 255 || package.find_first_not_of(
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") != package.npos) return ERROR_INVALID_DATA;
+  usb_storage::PrivateDeviceRequest request;
+  request.operation = usb_storage::PrivateDeviceOperation::kList;
+  const auto profile = Profile(); request.profile.assign(profile.begin(), profile.end());
+  usb_storage::PrivateDeviceReply reply;
+  status = usb_storage::CallPrivateDevice(request, &reply);
+  if (status == ERROR_SERVICE_NOT_ACTIVE) {
+    status = StartAuthority();
+    if (!status) status = usb_storage::CallPrivateDevice(request, &reply);
+  }
+  if (!status) status = reply.status;
+  if (status == ERROR_ELEVATION_REQUIRED) {
+    std::vector<wchar_t> executable(32768);
+    const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (!length || length >= executable.size()) return ERROR_INVALID_NAME;
+    status = ElevatedRun(std::wstring(executable.data(), length),
+        L"--private-elevated --private-profile " + Quote(profile) + L" start");
+    if (!status) {
+      reply = {}; status = usb_storage::CallPrivateDevice(request, &reply);
+      if (!status) status = reply.status;
+    }
+  }
+  if (status) return static_cast<int>(status);
+  const auto packages = ReceiptPackages(reply.output);
+  const std::u16string name(package.begin(), package.end());
+  const bool installed = std::find(packages.begin(), packages.end(), name) != packages.end();
+  std::string metadata = "format=Gesher public shell v1\npackage=" + package + "\ninstalled=false\n";
+  if (installed) {
+    request.operation = usb_storage::PrivateDeviceOperation::kPublicShell;
+    request.arguments = {name}; reply = {};
+    status = usb_storage::CallPrivateDevice(request, &reply);
+    if (!status) status = reply.status;
+    if (status) return static_cast<int>(status);
+    metadata = std::move(reply.output);
+  }
+  wchar_t temporary[32768]{}, path[32768]{};
+  if (!GetTempPathW(32768, temporary) || !GetTempFileNameW(temporary, L"gsi", 0, path))
+    return static_cast<int>(GetLastError());
+  HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) { status = GetLastError(); DeleteFileW(path); return static_cast<int>(status); }
+  DWORD written = 0;
+  if (!WriteFile(file, metadata.data(), static_cast<DWORD>(metadata.size()), &written, nullptr) ||
+      written != metadata.size() || !FlushFileBuffers(file)) status = ERROR_WRITE_FAULT;
+  else status = DesktopShell(L"report-installed", report, false, path);
+  CloseHandle(file); DeleteFileW(path);
+  return static_cast<int>(status);
 }
 std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   if (argc <= 1) return std::nullopt;

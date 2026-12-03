@@ -576,7 +576,12 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
   if (!fresh) {
     Info(journal.value, false); security.Verify(journal.value); const auto raw = ReadSmall(journal.value);
     if (raw.empty()) fresh = true; // Interrupted before the first durable phase.
-    else { Need(raw.size() == sizeof(state)); std::memcpy(&state, raw.data(), sizeof(state)); Need(state.magic == 0x314d4447 && state.version == 2 && state.reserved == 0 && state.phase >= 1 && state.phase <= 4); }
+    else {
+      Need(raw.size() == sizeof(state)); std::memcpy(&state, raw.data(), sizeof(state));
+      Need(state.magic == 0x314d4447 && state.phase >= 1 && state.phase <= 4 &&
+          ((state.version == 2 && state.reserved == 0) ||
+           (state.version == 3 && state.reserved == 1 && (state.phase == 1 || state.phase == 4))));
+    }
   }
   mark("data.private-migration.target-parent");
   const size_t slash = target_path.rfind(L'\\'); Need(slash > 2, ERROR_INVALID_NAME);
@@ -586,10 +591,46 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL, FILE_OPEN, true));
     security.Verify(target.value); Need(Same(state.target, Id(target.value)), ERROR_NOT_SAME_OBJECT); return ERROR_SUCCESS;
   }
+  const auto initialize_empty = [&] {
+    // The first absence decision is durable before creating the target. A
+    // later desktop-only metadata directory must never be imported over a
+    // private device which has already admitted applications.
+    mark("data.private-migration.empty-intent");
+    if (fresh) {
+      try {
+        Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES, FILE_OPEN, true));
+        throw Failure{ERROR_ALREADY_EXISTS};
+      } catch (const Failure& failure) {
+        if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
+      }
+      if (journal.value == INVALID_HANDLE_VALUE)
+        journal.value = Open(journal_root.get(), name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+            FILE_CREATE, false, 0, security.sd.value);
+      Info(journal.value, false); security.Verify(journal.value);
+      state.version = 3; state.reserved = 1; Save(journal.value, state);
+    }
+    mark("data.private-migration.empty-target");
+    Handle target(Open(target_parent.get(), target_path.substr(slash + 1),
+        FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL,
+        FILE_OPEN_IF, true, FILE_SHARE_READ, security.sd.value));
+    security.Verify(target.value);
+    // Recovery from an interrupted intent accepts only the still-empty,
+    // protected directory. Existing data without a completed receipt stays
+    // ambiguous and fails closed; it is never silently adopted or replaced.
+    Need(Children(target.value).empty() && Eas(target.value).empty() && Streams(target.value).empty(), ERROR_DIR_NOT_EMPTY);
+    state.target = Id(target.value); state.phase = 4;
+    mark("data.private-migration.empty-commit");
+    Save(journal.value, state);
+  };
+  if (!fresh && state.version == 3) { initialize_empty(); return ERROR_SUCCESS; }
   mark("data.private-migration.source-root");
   std::unique_ptr<Chain> source;
   try { source = std::make_unique<Chain>(source_path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | DELETE); }
-  catch (const Failure& failure) { if (failure.code != ERROR_PATH_NOT_FOUND && failure.code != ERROR_FILE_NOT_FOUND) throw; if (fresh) return ERROR_SUCCESS; Need(state.phase == 4, ERROR_PATH_NOT_FOUND); }
+  catch (const Failure& failure) {
+    if (failure.code != ERROR_PATH_NOT_FOUND && failure.code != ERROR_FILE_NOT_FOUND) throw;
+    if (fresh) { initialize_empty(); return ERROR_SUCCESS; }
+    Need(state.phase == 4, ERROR_PATH_NOT_FOUND);
+  }
   Need(source != nullptr, ERROR_PATH_NOT_FOUND);
   Need(migration.elevated_consent, ERROR_ELEVATION_REQUIRED);
   mark("data.private-migration.source-authorization");

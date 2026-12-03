@@ -545,7 +545,13 @@ class Session {
     control_panels_.clear();
     service_profile_.reset();
     desktop_resources_.reset();
-    if (identity_) identity_->UnloadProfile(users_stopped);
+    const DWORD prior_cleanup = cleanup_.profile_error.load();
+    const DWORD unloaded = identity_ ? identity_->UnloadProfile(users_stopped) : ERROR_SUCCESS;
+    if (users_stopped != ERROR_SUCCESS || unloaded != ERROR_SUCCESS) {
+      RecordStartup(directory_, users_stopped != ERROR_SUCCESS ? "runtime.stop-users" :
+          prior_cleanup != ERROR_SUCCESS ? "runtime.prior-owner-stop" : "runtime.unload-profile",
+          users_stopped != ERROR_SUCCESS ? users_stopped : unloaded, cleanup_);
+    }
   }
   DWORD Run(const std::wstring& executable, std::unique_ptr<HostDisk> selected);
   DWORD ExecuteOperator(const PrivateDeviceRequest& request, HANDLE caller_token, HANDLE caller_process, PrivateDeviceReply* reply, const char** operation_stage);
@@ -724,12 +730,15 @@ bool Session::AllowedEnvironment(const std::wstring& value, bool command) const 
   const size_t equal = value.find(L'=');
   if (equal == std::wstring::npos || value.find(L'\0') != std::wstring::npos || value.size() > 8192) return false;
   const auto key = std::wstring_view(value).substr(0, equal);
+  // SystemServer selects this existing ABI adaptation from the installed APK.
+  // It changes guest Build properties, never the authority's native executable.
+  if (key == L"GESHER_APP_ABI") return !command && value == L"GESHER_APP_ABI=arm64-v8a";
   for (const wchar_t* allowed : {L"GESHER_DISPLAY", L"GESHER_APP_WINDOW", L"GESHER_SEPARATE_WINDOWS",
       L"GESHER_INET", L"GESHER_LAN", L"GESHER_HOST_LOOPBACK", L"GESHER_ISOLATION_APPROVED", L"GESHER_PROXY", L"HTTP_PROXY", L"HTTPS_PROXY", L"NO_PROXY", L"GESHER_APP_USER_MODEL_ID"}) {
     if (key == allowed) return true;
   }
   if (command) {
-    for (const wchar_t* allowed : {L"LANG", L"LC_ALL", L"LC_CTYPE", L"TZ", L"HOME", L"PWD", L"TMPDIR"}) {
+    for (const wchar_t* allowed : {L"LANG", L"LC_ALL", L"LC_CTYPE", L"TZ", L"HOME", L"PWD", L"TMPDIR", L"LD_LIBRARY_PATH"}) {
       if (key == allowed) return true;
     }
   }
@@ -3418,8 +3427,11 @@ DWORD Session::SpawnCommand(Entry& requester, const wire::Request& request,
   child->working_directory = Wide(working);
   if (!child->working_directory.empty()) {
     if (!LocalPath(child->working_directory)) return ERROR_INVALID_PARAMETER;
-    const std::array<std::wstring, 4> permitted = {runtime_, data_ + L"\\data\\" + root->package,
-        data_ + L"\\user_de\\0\\" + root->package, Temporary(*root)};
+    // An Android executable may run beside its installed native libraries.
+    // This code generation was already pinned at app admission and is read-only
+    // to the package; chdir grants no access beyond its existing lowbox rights.
+    const std::array<std::wstring, 5> permitted = {runtime_, data_ + L"\\data\\" + root->package,
+        data_ + L"\\user_de\\0\\" + root->package, Temporary(*root), root->apk.substr(0, root->apk.find_last_of(L'\\'))};
     bool allowed = false;
     for (const auto& path : permitted) {
       if (Same(child->working_directory, path) || (child->working_directory.size() > path.size() &&
@@ -3686,6 +3698,9 @@ class DesktopRealm final : public PrivateDesktopRealm {
     if (worker_.joinable()) worker_.join();
     session_.reset(); // Stops and joins the complete private process tree before unloading its profile.
     const DWORD status = status_.load();
+    if (status != ERROR_SUCCESS) RecordStartup(directory_, "desktop.stop-worker", status, cleanup_);
+    else if (cleanup_.profile_error.load() == ERROR_SUCCESS && cleanup_.privilege_restore_error != ERROR_SUCCESS)
+      RecordStartup(directory_, "desktop.stop-privilege-restore", cleanup_.privilege_restore_error, cleanup_);
     return status != ERROR_SUCCESS ? status : cleanup_.profile_error.load() != ERROR_SUCCESS ?
         cleanup_.profile_error.load() : cleanup_.privilege_restore_error;
   }

@@ -1004,9 +1004,11 @@ int wmain(int argc, wchar_t* argv[]) {
     // file operands; the remove operation's package name is not a path.
     auto helper_args = rest;
     if (helper_args.size() >= 3) {
-      if (helper_args[0] == L"sync" || helper_args[0] == L"identify")
+      if (helper_args[0] == L"sync" || helper_args[0] == L"identify" || helper_args[0] == L"report-installed")
         helper_args[1] = user_path(FullPath(helper_args[1]));
       helper_args[2] = user_path(FullPath(helper_args[2]));
+      if (helper_args[0] == L"report-installed" && helper_args.size() == 4)
+        helper_args[3] = user_path(FullPath(helper_args[3]));
     }
     args.insert(args.end(), helper_args.begin(), helper_args.end());
     return RunProcessWait(dalvikvm, args, GetConsoleWindow() ? 0 : CREATE_NO_WINDOW);
@@ -1059,7 +1061,13 @@ int wmain(int argc, wchar_t* argv[]) {
   };
 
   if (IsKnownCommand(cmd_lower)) {
-    return RunProcessWait(dalvikvm, build_launcher_args(cmd_lower));
+    const int result = RunProcessWait(dalvikvm, build_launcher_args(cmd_lower));
+    if (result == 0 && cmd_lower == L"apk-info") {
+      const int installed = gesher::shell::CompletePrivateApkInfo(apk_info_out);
+      if (installed) PrintErrorLine(L"Gesher could not query the installed private package (Windows error " + std::to_wstring(installed) + L").");
+      return installed;
+    }
+    return result;
   }
 
   bool has_single_process = HasFlag(rest, L"--single-process");

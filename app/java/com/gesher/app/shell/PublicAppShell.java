@@ -26,6 +26,10 @@ public final class PublicAppShell {
                 AppShell.publicIdentify(new File(args[1]), Path.of(args[2]));
                 System.exit(0);
             }
+            if (args[0].equals("report-installed") && args.length == 4) {
+                AppShell.completeInstalledApkInfo(Path.of(args[1]), Path.of(args[3]));
+                System.exit(0);
+            }
             AppShell.usePublicShellCache(new File(args[2]));
             if (args[0].equals("sync")) {
                 if (args.length == 4 && !args[3].equals("--desktop-shortcut")) throw new IllegalArgumentException("Invalid desktop choice");

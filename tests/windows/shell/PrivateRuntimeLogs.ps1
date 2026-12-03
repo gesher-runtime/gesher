@@ -31,6 +31,11 @@ function Get-GesherPrivateAppLogForTest([string]$Package, [string]$Profile = $en
 }
 
 function Write-GesherPrivateOperatorFailureForTest([string]$Profile = $env:GESHER_PROFILE) {
+    $native = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-startup.log'
+    if (Test-Path -LiteralPath $native -PathType Leaf) {
+        Write-Host '--- privileged fixture native lifecycle evidence'
+        Get-Content -LiteralPath $native -Tail 5 -ErrorAction SilentlyContinue | Write-Host
+    }
     $logs = Join-Path (Get-GesherPrivateRealmForTest $Profile) 'logs'
     if (Test-Path -LiteralPath $logs -PathType Container) {
         Get-ChildItem -LiteralPath $logs -File -Filter 'operator.*.log' |

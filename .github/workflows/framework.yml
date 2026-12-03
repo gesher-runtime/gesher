@@ -638,6 +638,9 @@ jobs:
       - name: Protected storage publication before native application admission
         run: python3 tools/test_protected_storage_publication.py --java-home "$JAVA_HOME"
 
+      - name: Authenticated installed APK report boundary contracts
+        run: python3 tools/test_installed_apk_report.py --java-home "$JAVA_HOME"
+
       - name: Package UID admission, permission and interruption contracts
         run: |
           python3 tools/test_package_uid_isolation.py --java-home "$JAVA_HOME" \

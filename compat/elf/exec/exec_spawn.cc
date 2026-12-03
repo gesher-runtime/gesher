@@ -666,7 +666,7 @@ bool CommandEnvironment(std::wstring_view entry) {
   if (!equal || equal == std::wstring_view::npos) return false;
   std::wstring key(entry.substr(0, equal));
   for (wchar_t& c : key) if (c >= L'a' && c <= L'z') c -= L'a' - L'A';
-  for (const wchar_t* allowed : {L"LANG", L"LC_ALL", L"LC_CTYPE", L"TZ", L"HOME", L"PWD", L"TMPDIR",
+  for (const wchar_t* allowed : {L"LANG", L"LC_ALL", L"LC_CTYPE", L"TZ", L"HOME", L"PWD", L"TMPDIR", L"LD_LIBRARY_PATH",
       L"GESHER_DISPLAY", L"GESHER_APP_WINDOW", L"GESHER_SEPARATE_WINDOWS", L"GESHER_INET",
       L"GESHER_PROXY", L"HTTP_PROXY", L"HTTPS_PROXY", L"NO_PROXY", L"GESHER_APP_USER_MODEL_ID"}) {
     if (key == allowed) return true;
