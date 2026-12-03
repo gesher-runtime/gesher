@@ -108,9 +108,9 @@ try {
                           [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
     throw 'Mapped Main did not identify the exact hook runtime'
   }
-  $env:ANDROID_DATA = NoDrive "$root/data-query-device"
+  $env:ANDROID_DATA = NoDrive "$root/query-device/data-web3"
   $env:GESHER_LOGS = NoDrive "$root/logs-query-device"
-  New-Item -ItemType Directory -Force "$root/data-query-device" | Out-Null
+  New-Item -ItemType Directory -Force "$root/query-device/data-web3" | Out-Null
   $env:GESHER_SHORTCUTS = '0'
   # This is a new persistent device, after track54 restored its environment.
   # Give it the same real isolation and explicit consent as the original cases;
@@ -121,7 +121,7 @@ try {
   $null = Web3FixtureCommand @('com.gesher.app.Launcher', 'install', (NoDrive "$Dir/web3app.apk"))
   $mappedConsentAttempted = $true
   $grant = Web3FixtureCommand @('com.gesher.server.FixtureNetworkSetup', 'grant',
-    (NoDrive "$root/data-query-device"), 'com.gesher.web3app') -BootFixture
+    (NoDrive "$root/query-device/data-web3"), 'com.gesher.web3app') -BootFixture
   if (-not $grant.Contains('FixtureNetworkSetup grant UID ')) { throw 'Mapped fixture network consent was not recorded' }
   $mapped = Web3Run 'real mapped Dialog: actual positive/canceled/stale actions twice (device app process)' `
     @('com.gesher.app.Launcher','launch',(NoDrive "$Dir/web3app.apk"),'--window','--activity','com.gesher.web3app.QueryBoundaryActivity') `
@@ -138,7 +138,7 @@ try {
   if ($mappedConsentAttempted) {
     try {
       $clear = Web3FixtureCommand @('com.gesher.server.FixtureNetworkSetup', 'clear',
-        (NoDrive "$root/data-query-device"), 'com.gesher.web3app') -BootFixture
+        (NoDrive "$root/query-device/data-web3"), 'com.gesher.web3app') -BootFixture
       if (-not $clear.Contains('FixtureNetworkSetup clear UID ')) { throw 'Mapped fixture network consent cleanup was not recorded' }
     } catch { Write-Host "FAIL web3 query: mapped fixture consent cleanup: $_"; $failed++ }
   }
