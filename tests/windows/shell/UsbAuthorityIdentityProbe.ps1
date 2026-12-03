@@ -43,7 +43,7 @@ try {
         $exitCode = 0
         exit $exitCode
     }
-    if ($requestData.Operation -notin 'WriteRuntimeFixture', 'QueryGuestUsers', 'VerifyLegacyArchive') {
+    if ($requestData.Operation -notin 'WriteRuntimeFixture', 'QueryGuestUsers', 'VerifyLegacyArchive', 'QueryPrivateTokenAccess') {
         throw 'Unknown identity-probe operation.'
     }
     $serviceName = 'GesherProtectedRuntime'
@@ -159,6 +159,19 @@ public sealed class GesherSystemIdentityProbe : IDisposable {
             if (!RevertToSelf()) Environment.FailFast("RevertToSelf(private SCM token) failed");
         }
     }
+    public int QueryGuestToken(GesherSystemIdentityProbe guest) {
+        if (!canImpersonate) throw new InvalidOperationException("This probe has no primary-token duplicate right.");
+        VerifyLive(); guest.VerifyLive();
+        Require(ImpersonateLoggedOnUser(token), "ImpersonateLoggedOnUser(private SCM token query)");
+        try {
+            IntPtr queried;
+            if (!OpenProcessToken(guest.process, 0x8, out queried)) return Marshal.GetLastWin32Error();
+            CloseHandle(queried);
+            return 0;
+        } finally {
+            if (!RevertToSelf()) Environment.FailFast("RevertToSelf(private token query) failed");
+        }
+    }
     public int OpenAsAppContainer(string path, uint access) {
         if (!canImpersonate) throw new InvalidOperationException("This probe has no primary-token duplicate right.");
         VerifyLive();
@@ -197,7 +210,8 @@ public sealed class GesherSystemIdentityProbe : IDisposable {
 
     $service = Read-Holder
     $write = $requestData.Operation -eq 'WriteRuntimeFixture'
-    $holder = [GesherSystemIdentityProbe]::new([uint32]$service.ProcessId, $holderImage, $write)
+    $queryPrivateToken = $requestData.Operation -eq 'QueryPrivateTokenAccess'
+    $holder = [GesherSystemIdentityProbe]::new([uint32]$service.ProcessId, $holderImage, ($write -or $queryPrivateToken))
     if ($holder.UserSid -ne $expectedSid) { throw 'The SCM holder TokenUser is not its configured private virtual account.' }
     $result = @{
         Success = $true
@@ -278,7 +292,8 @@ public sealed class GesherSystemIdentityProbe : IDisposable {
         $result.LegacyArchiveVerified = $true
     } else {
         $ids = @($requestData.GuestProcessIds)
-        if ($ids.Count -lt 2 -or $ids.Count -gt 64 -or @($ids | Select-Object -Unique).Count -ne $ids.Count) {
+        $minimum = if ($queryPrivateToken) { 1 } else { 2 }
+        if ($ids.Count -lt $minimum -or $ids.Count -gt 64 -or @($ids | Select-Object -Unique).Count -ne $ids.Count) {
             throw 'The protected guest probe requires a distinct bounded process set including server and app.'
         }
         $guests = @()
@@ -291,6 +306,7 @@ public sealed class GesherSystemIdentityProbe : IDisposable {
                     CreationTime = $guest.CreationTime
                     UserSid = $guest.UserSid
                     Image = $guest.Image
+                    PrivateAccountTokenQuery = $(if ($queryPrivateToken) { $holder.QueryGuestToken($guest) } else { $null })
                 }
                 $guest.VerifyLive()
             } finally { $guest.Dispose() }

@@ -830,6 +830,12 @@ try {
         }
         Assert-ActualJournals $journalSnapshot
         Write-Output 'PASS: real desktop native launcher installed the original APK through the persistent private realm after reinstall'
+        $liveGuestIds = @(Get-CimInstance Win32_Process | Where-Object {
+            $_.ExecutablePath -ieq (Join-Path $folder 'runtime\dalvikvm.exe')
+        } | ForEach-Object { [uint32]$_.ProcessId })
+        $currentHolder = Get-CimInstance Win32_Service -Filter "Name='$runtimeService'"
+        $privateTokenAccess = Invoke-SystemIdentityProbe 'QueryPrivateTokenAccess' ([uint32]$currentHolder.ProcessId) '' $liveGuestIds
+        Write-Output ('Actual private-account guest token query: ' + ($privateTokenAccess.Guests | ConvertTo-Json -Compress))
         $launched = & $nativeClient launch com.cardwake.otgroot --window --detach 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0 -or $launched -notmatch 'launched\s+com\.cardwake\.otgroot\s+\d+') {
             throw "Actual persistent private activity launch failed: $launched"
