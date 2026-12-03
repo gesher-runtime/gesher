@@ -388,8 +388,12 @@ DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inhe
   const auto failed = [&path, failure](DWORD error, const char* phase) {
     if (error != ERROR_SUCCESS && failure) {
       failure->phase = phase;
+#if defined(__cpp_exceptions)
+      // Diagnostic path allocation must never replace the original Win32
+      // failure. Exception-free clients still retain the literal phase.
       try { failure->path = path; }
       catch (...) { failure->path.clear(); }
+#endif
     }
     return error;
   };
