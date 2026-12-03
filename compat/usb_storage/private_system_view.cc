@@ -70,6 +70,10 @@ void Verify(HANDLE file, PSID private_sid, PSID server_sid, bool source, bool ca
       if (failure_stage) *failure_stage = "data.private-system-view.source-ace-sid";
       Need(false, ERROR_INVALID_SID);
     }
+    // An inheritance-only allow template grants nothing on this source
+    // object. Every pinned child is verified separately for effective grants.
+    // Private destination ACLs retain their stricter policy.
+    if (source && (header->AceFlags & INHERIT_ONLY_ACE)) continue;
     if (!(ace->Mask & write_rights)) continue;
     if (!(IsWellKnownSid(trustee, WinLocalSystemSid) || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) ||
         EqualSid(trustee, private_sid) || (ca && EqualSid(trustee, server_sid)) || (source && IsTrustedInstaller(trustee)))) {
