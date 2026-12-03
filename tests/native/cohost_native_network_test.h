@@ -62,10 +62,11 @@ void CohostNetworkContracts() {
   cleanup.profile = L"Gesher.CohostNative.CI." + std::to_wstring(self.pid) + L"." + std::to_wstring(GetTickCount64());
   cleanup.image = probe_image;
   Require(std::atexit(CleanupCohostNetwork) == 0, "register exact cohost fixture cleanup");
-  container::Sid package, logical, native, host;
+  container::Sid package, logical, native, native_lan, host;
   Require(container::EnsureProfile(cleanup.profile, cleanup.profile, &package) == ERROR_SUCCESS &&
       container::CapabilitySid(L"gesherInternet", &logical) == ERROR_SUCCESS &&
       container::CapabilitySid(L"internetClient", &native) == ERROR_SUCCESS &&
+      container::CapabilitySid(L"privateNetworkClientServer", &native_lan) == ERROR_SUCCESS &&
       container::CapabilitySid(L"gesherHostLoopback", &host) == ERROR_SUCCESS,
       "prepare actual isolated fixture package and capabilities");
   Require(container::Grant(probe_image, package.value, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false) == ERROR_SUCCESS,
@@ -135,10 +136,28 @@ void CohostNetworkContracts() {
         identity::ReadLiveProcess(result.process.get(), &result.generation) &&
         result.generation.principal.container.Matches(package.value) &&
         result.generation.principal.account == self.principal.account, "actual retained child package/user/job proof");
+    std::vector<BYTE> actual_capabilities;
+    Require(identity::ReadCapabilities(result.process.get(), &actual_capabilities), "read retained actual child capabilities");
+    const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(actual_capabilities.data());
+    Require(groups->GroupCount <= 256 && actual_capabilities.size() >= offsetof(TOKEN_GROUPS, Groups) +
+        groups->GroupCount * sizeof(SID_AND_ATTRIBUTES), "bounded actual child capability layout");
+    bool native_internet = false, native_private = false;
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+      const auto& group = groups->Groups[i];
+      if (!(group.Attributes & SE_GROUP_ENABLED) || (group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)) continue;
+      Require(IsValidSid(group.Sid), "actual native capability SID");
+      native_internet |= EqualSid(group.Sid, native.value) != FALSE;
+      native_private |= EqualSid(group.Sid, native_lan.value) != FALSE;
+    }
+    Require(native_internet == windows_capability && !native_private, "actual child Windows Internet/LAN capability premise");
+    const auto grants = gesher::network_broker::ReadGrants(result.process.get());
+    Require(grants.internet == android_internet && grants.host_loopback == host_grant && !grants.private_network,
+        "actual retained child logical Internet/host/LAN grants match fixture premise");
     return result;
   };
   const auto complete = [&](Child& process, bool expected) {
     Require(ResumeThread(process.thread.get()) == 1, "resume only after actual admission result");
+    const ULONGLONG stop_deadline = GetTickCount64() + kWait;
     DWORD result = 1;
     const DWORD waited = WaitForSingleObject(process.process.get(), kWait);
     const BOOL inspected = GetExitCodeProcess(process.process.get(), &result);
@@ -170,6 +189,21 @@ void CohostNetworkContracts() {
       Require(recv(accepted, &value, 1, 0) == 1 && value == 'N', "original actual native payload survives");
       Require(!closesocket(accepted), "close native cohost accepted socket");
     }
+    return stop_deadline;
+  };
+  const auto stopped_job = [&](ULONGLONG stop_deadline) {
+    for (;;) {
+      Require(GetTickCount64() <= stop_deadline, "job retirement uses original child completion deadline");
+      JOBOBJECT_BASIC_ACCOUNTING_INFORMATION usage{};
+      Require(QueryInformationJobObject(cleanup.job.get(), JobObjectBasicAccountingInformation,
+          &usage, sizeof(usage), nullptr), "query actual job retirement accounting");
+      if (!usage.ActiveProcesses) {
+        Require(GetTickCount64() <= stop_deadline, "zero job accounting observed within original completion budget");
+        break;
+      }
+      Sleep(2);
+    }
+    std::puts("Cohost native actual stopped-job receipt: ActiveProcesses=0 within original completion budget");
   };
   auto baseline = child(true, false, false, true, true);
   complete(baseline, false);
@@ -270,28 +304,34 @@ void CohostNetworkContracts() {
       "exact cohost native endpoint grant revoked");
   auto consented = child(true, true, true);
   Require(enroll(consented, cleanup.job.get()) == ERROR_SUCCESS, "actual explicit custom localhost grant selects native policy");
-  complete(consented, true);
+  const auto consented_stop_deadline = complete(consented, true);
   Require(CohostLoopbackExemption(package.value), "actual opt-in package exemption exists before retirement");
   // No new app admission and no enablement field: the trusted stop wire
   // cleans the prior generation independently of a caller's current flag.
+  stopped_job(consented_stop_deadline);
   Require(retire() == ERROR_SUCCESS && !CohostLoopbackExemption(package.value) &&
       !g_cohost_native_networks.Contains(package_copy, installation),
       "trusted stop without enablement metadata retires old opt-in policy with no subsequent admission");
   auto prior_natural_exit = child(true, true, true);
   Require(enroll(prior_natural_exit, cleanup.job.get()) == ERROR_SUCCESS, "restore opt-in generation for independent fallback cleanup");
-  complete(prior_natural_exit, true);
+  const auto natural_stop_deadline = complete(prior_natural_exit, true);
   Require(CohostLoopbackExemption(package.value), "actual prior natural-exit exemption before fallback cleanup");
+  stopped_job(natural_stop_deadline);
   cleanup.job = new_job();
-  auto ordinary = child(false, false, false);
+  auto ordinary = child(false, false, false, true, true);
   Require(enroll(ordinary, nullptr) == ERROR_SUCCESS &&
       !g_cohost_native_networks.Contains(package_copy, installation) && !CohostLoopbackExemption(package.value),
       "default no-native admission retires stopped prior opt-in host grant and exemption");
   complete(ordinary, false);
+  FD_ZERO(&queued); FD_SET(listener, &queued);
+  Require(select(0, &queued, nullptr, nullptr, &immediate) == 0,
+      "retired default no-native policy produced no actual listener arrival");
+  std::puts("Cohost native default downgrade: actual nativeInternet=0 nativeLAN=0, no policy/exemption, bounded no-connection/noarrival observation; no explicit WFP denial claim");
   client.reset(); authority.join(); g_peer_registry.reset();
   Require(!closesocket(listener), "close exact native cohost listener");
   Require(gesher::usb_storage::NativeNetworkPolicy::Retire(package.value) == ERROR_SUCCESS &&
       container::Revoke(probe_image, package.value) == ERROR_SUCCESS &&
       container::DeleteContainerProfile(cleanup.profile) == ERROR_SUCCESS, "checked policy/exemption/ACL/profile retirement");
   cleanup.profile.clear(); cleanup.job.reset(); WSACleanup();
-  std::puts("PASS cohost native network: bounded unconfigured lowbox no-connection baseline, explicit WFP WSAEACCES denial, authenticated pending-child/job/WFP ACK, unauthorized denial, owned native payload, consent and stopped-job default downgrade. Chromium is a separate gate.");
+  std::puts("PASS cohost native network: bounded unconfigured/default lowbox no-connection controls, explicit active-policy WFP WSAEACCES denial, authenticated pending-child/job/WFP ACK, unauthorized denial, owned native payload, consent, stopped-job retirement and default downgrade. Chromium is a separate gate.");
 }
