@@ -476,6 +476,15 @@ try {
     Assert-DesktopDenied $folder
     Assert-DesktopDenied $exe
     Assert-DesktopDenied (Join-Path $folder 'runtime\dalvikvm.exe')
+    $securityNamespace = Join-Path $folder 'runtime\system\etc\security'
+    $securityDirectory = Get-Item -LiteralPath $securityNamespace -Force -ErrorAction Stop
+    if (-not $securityDirectory.PSIsContainer -or
+        ($securityDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'The installed immutable system security namespace is missing or redirected.'
+    }
+    Assert-ProtectedOwner $securityNamespace
+    Assert-DesktopDenied $securityNamespace
+    Write-Output 'PASS: installed system security namespace exists with a trusted owner and denies desktop mutation'
 
     # The protected ancestor also denies desktop DELETE_CHILD. A fixture under
     # the desktop user's own temp directory would not prove deletion denial.

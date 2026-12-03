@@ -48,6 +48,9 @@ Source: "{#BrokerSource}"; DestDir: "{#BrokerDir}"; Flags: ignoreversion
 ; ProgramData with protected ACLs and never inherits this read/execute grant.
 Name: "{#RuntimeDir}"; Permissions: users-readexec
 Name: "{#RuntimeDir}\art"
+; Preserve this empty system namespace even when no immutable security files
+; are packaged. The private system view creates its own controlled CA leaves.
+Name: "{#RuntimeDir}\system\etc\security"
 
 [UninstallDelete]
 Type: files; Name: "{#BrokerDir}\protected-startup.log"

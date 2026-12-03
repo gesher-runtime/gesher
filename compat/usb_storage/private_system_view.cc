@@ -130,6 +130,7 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   Check(private_assets::Pin(runtime+L"\\system",Omit,&pins->source));
   step("data.private-system-view.source-security");
   for(const auto& entry:pins->source.entries) Verify(entry.file,private_sid,server_sid,true,false,startup_stage);
+  step("data.private-system-view.source-security-namespace");
   Need(std::any_of(pins->source.entries.begin(),pins->source.entries.end(),[](const auto& entry){return entry.directory&&entry.relative==L"etc\\security";}),ERROR_PATH_NOT_FOUND);
   std::array<BYTE,32> identity{},content{};
   step("data.private-system-view.source-identity-hash");Check(private_assets::Hash(pins->source,true,&identity));
