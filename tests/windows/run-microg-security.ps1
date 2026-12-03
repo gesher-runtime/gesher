@@ -268,7 +268,13 @@ function Launcher([string] $Label, [string[]] $Arguments) {
 }
 
 function Tool([string] $Label, [string[]] $Arguments) {
-    InvokeVm $Label (@('com.gesher.server.RuntimeCommands') + $Arguments)
+    $toolArguments = @('com.gesher.server.RuntimeCommands')
+    $state = DeviceState
+    if ($state['protected_binder'] -ceq 'true') {
+        # Use the production operator bootstrap before this new VM opens Binder.
+        $toolArguments += '--device-operator'
+    }
+    InvokeVm $Label ($toolArguments + $Arguments)
 }
 
 function WaitLog([string] $Label, [string] $Path, [int] $Offset, [string[]] $Expected,
