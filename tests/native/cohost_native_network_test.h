@@ -93,7 +93,8 @@ void CohostNetworkContracts() {
     identity::Process generation;
     bool windows_capability, host_grant, android_internet;
   };
-  const auto child = [&](bool windows_capability, bool host_grant, bool expected, bool android_internet = true) {
+  const auto child = [&](bool windows_capability, bool host_grant, bool expected, bool android_internet = true,
+                         bool isolation_baseline = false) {
     SID_AND_ATTRIBUTES caps[3]{};
     DWORD count = 0;
     if (android_internet) caps[count++] = {logical.value, SE_GROUP_ENABLED};
@@ -120,7 +121,8 @@ void CohostNetworkContracts() {
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = null_input.get();
     startup.StartupInfo.hStdOutput = report.get(); startup.StartupInfo.hStdError = report.get();
-    auto command = L"\"" + probe_image + L"\" --probe " + std::to_wstring(ntohs(local.sin_port)) + (expected ? L" 1" : L" 0");
+    auto command = L"\"" + probe_image + (isolation_baseline ? L"\" --isolation-baseline " : L"\" --probe ") +
+        std::to_wstring(ntohs(local.sin_port)) + (expected ? L" 1" : L" 0");
     PROCESS_INFORMATION process{};
     const BOOL created = CreateProcessW(probe_image.c_str(), command.data(), nullptr, nullptr, TRUE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup.StartupInfo, &process);
@@ -169,9 +171,12 @@ void CohostNetworkContracts() {
       Require(!closesocket(accepted), "close native cohost accepted socket");
     }
   };
-  auto baseline = child(true, false, false);
+  auto baseline = child(true, false, false, true, true);
   complete(baseline, false);
-  std::puts("Cohost native network: actual unconfigured Windows-capability loopback baseline denied");
+  fd_set queued; FD_ZERO(&queued); FD_SET(listener, &queued); timeval immediate{};
+  Require(select(0, &queued, nullptr, nullptr, &immediate) == 0,
+      "unconfigured bounded baseline produced no actual listener arrival");
+  std::puts("Cohost native network: bounded unconfigured Windows-capability baseline observed no connection or listener arrival; no universal WSAEACCES claim");
 
   gesher::binder_peer::OwnedHandle server, client;
   Require(launch::PrivatePipe(&server, &client), "real authenticated launch authority pipe");
@@ -271,5 +276,5 @@ void CohostNetworkContracts() {
       container::Revoke(probe_image, package.value) == ERROR_SUCCESS &&
       container::DeleteContainerProfile(cleanup.profile) == ERROR_SUCCESS, "checked policy/exemption/ACL/profile retirement");
   cleanup.profile.clear(); cleanup.job.reset(); WSACleanup();
-  std::puts("PASS cohost native network: actual lowbox baseline denial, authenticated pending-child/job/WFP ACK, unauthorized denial, owned native payload, consent and stopped-job default downgrade. Chromium is a separate gate.");
+  std::puts("PASS cohost native network: bounded unconfigured lowbox no-connection baseline, explicit WFP WSAEACCES denial, authenticated pending-child/job/WFP ACK, unauthorized denial, owned native payload, consent and stopped-job default downgrade. Chromium is a separate gate.");
 }

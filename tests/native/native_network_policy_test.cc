@@ -446,7 +446,8 @@ void AlternateUserControl(PSID package, PSID private_user, PSID internet, PSID l
 int wmain(int argc, wchar_t **argv) {
   WSADATA data{};
   Check(!WSAStartup(MAKEWORD(2, 2), &data), "winsock");
-  if (argc == 4 && std::wstring_view(argv[1]) == L"--probe") {
+  const bool isolation_baseline = argc == 4 && std::wstring_view(argv[1]) == L"--isolation-baseline";
+  if (argc == 4 && (std::wstring_view(argv[1]) == L"--probe" || isolation_baseline)) {
     SOCKET socket =
         WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, 0);
     Check(socket != INVALID_SOCKET, "actual-native-child-socket");
@@ -455,6 +456,37 @@ int wmain(int argc, wchar_t **argv) {
     remote.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     remote.sin_port =
         htons(static_cast<u_short>(wcstoul(argv[2], nullptr, 10)));
+    if (isolation_baseline) {
+      Check(std::wstring_view(argv[3]) == L"0", "unconfigured-baseline-expects-no-connection");
+      u_long nonblocking = 1;
+      Check(!ioctlsocket(socket, FIONBIO, &nonblocking), "unconfigured-baseline-native-nonblocking-socket");
+      const ULONGLONG started = GetTickCount64();
+      bool connected = connect(socket, reinterpret_cast<sockaddr*>(&remote), sizeof(remote)) == 0;
+      int error = connected ? 0 : WSAGetLastError();
+      bool pending_timeout = false;
+      if (!connected && error == WSAEWOULDBLOCK) {
+        fd_set writable, failed;
+        FD_ZERO(&writable); FD_SET(socket, &writable);
+        FD_ZERO(&failed); FD_SET(socket, &failed);
+        timeval timeout{4, 0};
+        const int ready = select(0, nullptr, &writable, &failed, &timeout);
+        Check(ready != SOCKET_ERROR, "unconfigured-baseline-select-completes-within-budget");
+        pending_timeout = ready == 0;
+        if (ready > 0) {
+          int bytes = sizeof(error);
+          Check(!getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &bytes) &&
+              bytes == static_cast<int>(sizeof(error)), "unconfigured-baseline-actual-completion-error");
+          connected = FD_ISSET(socket, &writable) && error == 0;
+        }
+      }
+      std::printf("Unconfigured lowbox actual bounded connect: connected=%d error=%d pending_timeout=%d elapsed_ms=%llu port=%u\n",
+          connected, error, pending_timeout, static_cast<unsigned long long>(GetTickCount64() - started), ntohs(remote.sin_port));
+      std::fflush(stdout);
+      Check(!connected && (error == WSAEACCES || pending_timeout), "unconfigured-baseline-no-connection-observed");
+      Check(!closesocket(socket), "unconfigured-baseline-pending-socket-closed-before-exit");
+      WSACleanup();
+      return 0;
+    }
     std::printf("WFP actual native child before connect: port=%u\n", ntohs(remote.sin_port));
     std::fflush(stdout);
     const bool allowed = connect(socket, reinterpret_cast<sockaddr *>(&remote),
