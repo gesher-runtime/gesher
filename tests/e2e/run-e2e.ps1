@@ -71,6 +71,9 @@ if (-not (Test-Path "$app\gesher-app.cmd")) { throw "Gesher is not installed in 
 Set-E2eRuntime $app
 if ($RequireRuntimeProvenance) { Set-E2eRuntimeProvenance $app $setupExe }
 Report "INFO  e2e: Gesher installed in $app"
+. (Join-Path $root 'tests\windows\shell\PrivateRuntimeLogs.ps1')
+$script:PrivateRuntimeAppLogReader = { param($package) Get-GesherPrivateAppLogForTest $package -AllowMissing }
+$script:PrivateRuntimeLauncherLogs = @{}
 
 $apks = Join-Path $env:TEMP 'gesher-e2e'  # on Gesher's drive
 New-Item -ItemType Directory -Force $apks | Out-Null
@@ -180,7 +183,7 @@ foreach ($a in $manifestData.apps) {
   foreach ($l in $info) { Report "INFO  e2e: ${pkg}: $l" }
   $log = ReadText (Join-Path $OutDir "$pkg.launch.log")
   $appLog = AppLogPath $pkg
-  if (Test-Path $appLog) { Copy-Item $appLog (Join-Path $OutDir "$pkg.app.log") -Force }
+  if ($appLog -and (Test-Path $appLog)) { Copy-Item $appLog (Join-Path $OutDir "$pkg.app.log") -Force }
   # "expectLog": lines the launch's or the app's log must contain (e.g. that its WebView
   # got a WebView2, docs/webview.md).
   foreach ($want in @($a.expectLog | Where-Object { $_ })) {
@@ -231,7 +234,7 @@ foreach ($a in $manifestData.apps) {
     }
     $tracedLog = ReadText (Join-Path $OutDir "$pkg.surface-trace.log")
     $tracedApp = ReadText $appLog
-    if (Test-Path $appLog) { Copy-Item $appLog (Join-Path $OutDir "$pkg.surface-trace.app.log") -Force }
+    if ($appLog -and (Test-Path $appLog)) { Copy-Item $appLog (Join-Path $OutDir "$pkg.surface-trace.app.log") -Force }
     foreach ($line in $traced.Info) { Report "INFO  e2e surface trace: ${pkg}: $line" }
     (($tracedApp + "`n" + $tracedLog) -split "`n") |
       Where-Object { $_ -match 'GesherSurface invalidation|Win32Surface:|EGL child' } |

@@ -91,7 +91,11 @@ function PixelDiff($a, $b) {
 
 # The app's own log (its process writes there and, while the launch runs, to the
 # launch's log too).
-function AppLogPath([string] $pkg) { return "$env:LOCALAPPDATA\Gesher\logs\$pkg.log" }
+function AppLogPath([string] $pkg) {
+  $reader = Get-Variable PrivateRuntimeAppLogReader -Scope Script -ErrorAction SilentlyContinue
+  if ($reader -and $reader.Value) { return & $reader.Value $pkg }
+  return "$env:LOCALAPPDATA\Gesher\logs\$pkg.log"
+}
 
 # How long the launch's and the app's logs are: taken before an action, so that only
 # what the logs gained after it counts as the action's result.
@@ -189,7 +193,18 @@ function StartLogged([string] $commandLine, [string] $log) {
   return [Diagnostics.Process]::Start($psi)
 }
 
-function ReadText([string] $file) { return "$(Get-Content -Raw $file -ErrorAction SilentlyContinue)" }
+function ReadText([string] $file) {
+  if (-not $file) { return '' }
+  $text = "$(Get-Content -Raw $file -ErrorAction SilentlyContinue)"
+  $privateLogs = Get-Variable PrivateRuntimeLauncherLogs -Scope Script -ErrorAction SilentlyContinue
+  if ($privateLogs -and $privateLogs.Value -is [Collections.IDictionary] -and $privateLogs.Value.ContainsKey($file)) {
+    # The elevated test host reads the current installation's own real log.
+    # Ordinary desktop callers continue to receive public launch receipts only.
+    $path = AppLogPath $privateLogs.Value[$file]
+    if ($path) { $text += "`n$(Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue)" }
+  }
+  return $text
+}
 
 # The owned-job adapter waits for the parent's live membership verification before
 # any measured window interaction. Ordinary E2E does not enable this protocol.
@@ -383,6 +398,8 @@ function CloseAndWait([IntPtr] $hwnd, $p, [string] $log, [string] $pkg) {
 function RunWindow($a, [string] $commandLine, [string] $tag, [switch] $NoInput, [switch] $Measure) {
   $pkg = $a.package
   $log = Join-Path $OutDir "$pkg.$tag.log"
+  $privateLogs = Get-Variable PrivateRuntimeLauncherLogs -Scope Script -ErrorAction SilentlyContinue
+  if ($privateLogs) { $privateLogs.Value[$log] = $pkg }
   $res = @{ Problems = @(); Info = @() }
   if ($Measure) {
     $script:PerfVerifiedWindowProcesses = @{}

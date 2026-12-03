@@ -1572,6 +1572,13 @@ int RunBareFile(const Runner& runner, const std::wstring& here, const std::wstri
   // 2. This version is installed: opening the file opens the app.
   const std::vector<std::wstring> launch = {L"launch", info.package};
   if (GesherApkInfoSameVersion(info)) {
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (output && output != INVALID_HANDLE_VALUE) {
+      const std::string message = "gesher-launch: launching the installed package " +
+          std::string(info.package.begin(), info.package.end()) + "\n";
+      DWORD written = 0;
+      WriteFile(output, message.data(), static_cast<DWORD>(message.size()), &written, nullptr);
+    }
     snapshot.Reset();
     g_handover = progress;
     result = RunLaunch(runner, L"launch " + info.package, launch, detached, true);

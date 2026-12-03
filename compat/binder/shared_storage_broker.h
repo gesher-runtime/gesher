@@ -6,6 +6,7 @@
 #include <gesher/shared_storage_policy.h>
 
 #include <cerrno>
+#include <algorithm>
 #include "peer_registry.h"
 
 namespace gesher::shared_storage_broker {
@@ -31,6 +32,16 @@ inline bool ValidPackage(std::string_view package) {
   return component;
 }
 
+// Legacy broker peers encode Java UUID's two longs in little-endian order.
+// The native authority's bootstrap UUID is in canonical byte order instead.
+// Convert exactly once at that authenticated peer-adapter boundary; never
+// change the authority's enrollment/revocation identity or accept a second ID.
+inline std::array<uint8_t, 16> InstallationFromAuthority(const std::array<uint8_t, 16>& id) {
+  auto result = id;
+  std::reverse(result.begin(), result.begin() + 8);
+  std::reverse(result.begin() + 8, result.end());
+  return result;
+}
 inline std::string InstallationString(const std::array<uint8_t, 16>& id) {
   constexpr char kHex[] = "0123456789abcdef";
   std::string result;

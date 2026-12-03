@@ -2,6 +2,7 @@
 // Isolated host qualification of the actual broker and rooted Windows operations.
 // ART widgets and cross-AppContainer Binder admission remain separate CI gates.
 #include "../../compat/binder/package_resources_broker.h"
+#include "../../compat/binder/protected_bootstrap_wire.h"
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
@@ -111,8 +112,12 @@ int Run() {
   auto split_file = fixture.File(source_dir + L"/split_config.en.apk", "provider-split");
   fixture.File(source_dir + L"/app.metadata", "private-installer-metadata");
   auto private_file = fixture.File(L"outside/secret", "private-not-an-APK");
-  std::array<uint8_t, 16> installation{}; installation[0] = 17;
-  const auto owner = gesher::shared_storage_broker::InstallationString(installation);
+  constexpr char owner[] = "01234567-89ab-4cde-8fed-cba987654321";
+  gesher::binder::bootstrap_wire::Installation authority_owner{};
+  Require(gesher::binder::bootstrap_wire::ParseInstallation(Wide(owner), &authority_owner), "parse actual native authority owner");
+  const auto installation = gesher::shared_storage_broker::InstallationFromAuthority(authority_owner);
+  Require(gesher::shared_storage_broker::InstallationString(installation) == owner,
+      "authenticated authority identity matches the independent canonical package owner");
   fixture.File(L"system/package-enabled-owners/" + Wide(kReader), owner);
   fixture.File(L"system/package-enabled-owners/" + Wide(kSource), kSourceOwner);
   const auto reader_archive = ArchiveRow(L"base.apk", reader_file);

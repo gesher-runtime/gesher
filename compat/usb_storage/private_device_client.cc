@@ -74,6 +74,10 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
     return ERROR_INVALID_PARAMETER;
   if (!runtime_wire::Append(&payload, request.legacy_documents_drive ? std::u16string(1, request.legacy_documents_drive) : u""))
     return ERROR_INVALID_PARAMETER;
+  if (!private_device_wire::ValidDisplay(request.presentation.display) ||
+      !runtime_wire::Append(&payload, request.presentation.display) ||
+      !runtime_wire::Append(&payload, request.presentation.surface_trace ? u"1" : u"0") ||
+      !runtime_wire::Append(&payload, request.presentation.window_debug ? u"1" : u"0")) return ERROR_INVALID_PARAMETER;
   for (const auto& value : request.arguments) {
     if (!runtime_wire::Append(&payload, value)) return ERROR_INVALID_PARAMETER;
   }

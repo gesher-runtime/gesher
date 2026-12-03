@@ -12,10 +12,15 @@ enum class PrivateDeviceOperation : uint32_t {
   kEnsureDevice = 1, kStatus, kList, kInstall, kLaunch, kUninstall,
   kClearData, kBackup, kShutdown, kCommand, kPublicShell, kReserveUsbSession,
 };
+struct PrivateDevicePresentation {
+  std::u16string display;
+  bool surface_trace = false, window_debug = false;
+};
 struct PrivateDeviceRequest {
   PrivateDeviceOperation operation{};
   std::u16string profile;
   char16_t legacy_documents_drive = 0;
+  PrivateDevicePresentation presentation;
   std::vector<std::u16string> arguments;
 };
 struct PrivateDeviceReply {
@@ -47,6 +52,6 @@ class PrivateDesktopRealm {
 DWORD CreatePrivateDesktopRealm(const std::wstring& directory,
     const std::wstring& executable, DWORD session, HANDLE caller_token, HANDLE service_stop,
     std::wstring_view profile, bool elevated_consent, wchar_t desktop_launcher_drive,
-    wchar_t legacy_documents_drive, HANDLE caller_process,
+    wchar_t legacy_documents_drive, const PrivateDevicePresentation& presentation, HANDLE caller_process,
     std::unique_ptr<PrivateDesktopRealm>* result);
 }  // namespace gesher::usb_storage

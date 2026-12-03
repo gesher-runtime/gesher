@@ -153,7 +153,10 @@ public final class PrivateDeviceOperator {
         if (!wait) return 0;
         for (;;) {
             GesherService.LaunchExit exit = service.launchExit(launch.exitReceipt);
-            if (exit.hasExitCode) return exit.exitCode;
+            if (exit.hasExitCode) {
+                System.out.println("exited\t" + pkg + "\t" + exit.exitCode);
+                return exit.exitCode;
+            }
             if (exit.state == GesherService.EXIT_UNAVAILABLE)
                 throw new IllegalStateException("Launched process identity is no longer available");
             SystemClock.sleep(100);

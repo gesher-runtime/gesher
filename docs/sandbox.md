@@ -357,6 +357,15 @@ such persisted document/tree grants stops instead of guessing that drive from
 the current installation. Run `gesher-app start --legacy-documents-drive D`,
 using the actual original drive letter. This requires Windows elevation and
 applies only before the first import; it cannot remap an existing private realm.
+
+The desktop CLI also passes three explicit presentation controls when starting a
+private realm: `GESHER_DISPLAY` (`WIDTHxHEIGHT[@DPI]`, dimensions 1–16384 and
+density 1–4096), and the opt-in `GESHER_SURFACE_TRACE_INVALIDATION` and
+`GESHER_WINDOW_DEBUG` diagnostics. They apply to the newly started realm and its
+applications; stop that profile's device before changing them. The authority
+validates a closed display field and two booleans, rather than accepting an
+arbitrary caller environment. These controls grant no additional access to
+private files or Windows resources.
 Empty grant files, unrelated providers and explicit `/mnt/<drive>` document IDs
 do not require this option. The authority stores the selected drive in immutable
 per-profile state and supplies `GESHER_DOCUMENTS_DRIVE` to the runtime. New

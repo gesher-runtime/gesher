@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cwctype>
 #include <string>
@@ -149,6 +150,26 @@ std::vector<std::u16string> ReceiptPackages(const std::string& output) {
   }
   return packages;
 }
+bool PrintObservedExit(const std::string& output, DWORD status) {
+  bool observed = false;
+  for (size_t at = 0; at < output.size();) {
+    const auto end = output.find('\n', at);
+    const auto line = output.substr(at, end == output.npos ? end : end - at);
+    at = end == output.npos ? output.size() : end + 1;
+    if (!line.starts_with("exited\t")) continue;
+    const auto separator = line.find('\t', 7);
+    if (separator == line.npos) continue;
+    const auto package = line.substr(7, separator - 7), code = line.substr(separator + 1);
+    if (package.empty() || package.size() > 255 ||
+        package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") != package.npos) continue;
+    int32_t exited = 0;
+    const auto parsed = std::from_chars(code.data(), code.data() + code.size(), exited);
+    if (parsed.ec != std::errc{} || parsed.ptr != code.data() + code.size() || static_cast<DWORD>(exited) != status) continue;
+    std::printf("the process of %s ended (exit code %d)\n", package.c_str(), exited);
+    observed = true;
+  }
+  return observed;
+}
 }
 std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   if (argc <= 1) return std::nullopt;
@@ -179,6 +200,13 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   using usb_storage::PrivateDeviceOperation;
   usb_storage::PrivateDeviceRequest request;
   request.profile.assign(reinterpret_cast<const char16_t*>(profile.data()), profile.size());
+  wchar_t display[25]{};
+  const DWORD display_length = GetEnvironmentVariableW(L"GESHER_DISPLAY", display, std::size(display));
+  if (display_length >= std::size(display)) return ERROR_INVALID_PARAMETER;
+  request.presentation.display.assign(reinterpret_cast<const char16_t*>(display), display_length);
+  if (!usb_storage::private_device_wire::ValidDisplay(request.presentation.display)) return ERROR_INVALID_PARAMETER;
+  request.presentation.surface_trace = GetEnvironmentVariableW(L"GESHER_SURFACE_TRACE_INVALIDATION", nullptr, 0) != 0;
+  request.presentation.window_debug = GetEnvironmentVariableW(L"GESHER_WINDOW_DEBUG", nullptr, 0) != 0;
   int first_argument = start + 1;
   if (command == L"start") request.operation = PrivateDeviceOperation::kEnsureDevice;
   else if (command == L"status") request.operation = PrivateDeviceOperation::kStatus;
@@ -293,7 +321,8 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
     }
     if (integrated != ERROR_SUCCESS) std::fprintf(stderr, "Gesher desktop integration failed (Windows error %lu).\n", static_cast<unsigned long>(integrated));
   }
-  if (status != ERROR_SUCCESS) std::fprintf(stderr,
+  const bool application_exit = request.operation == PrivateDeviceOperation::kLaunch && PrintObservedExit(reply.output, status);
+  if (status != ERROR_SUCCESS && !application_exit) std::fprintf(stderr,
       "Gesher private device failed (Windows error %lu). The installed protected runtime is required.\n",
       static_cast<unsigned long>(status));
   if (status == ERROR_INVALID_DRIVE) std::fputs(

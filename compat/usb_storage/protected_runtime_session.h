@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include "host_disk.h"
+#include "private_device_control.h"
 
 namespace gesher::usb_storage {
 struct ProtectedSessionOptions {
@@ -16,6 +17,7 @@ struct ProtectedSessionOptions {
   bool elevated_migration_consent = false;
   wchar_t desktop_launcher_drive = 0;
   wchar_t legacy_documents_drive = 0;
+  PrivateDevicePresentation presentation;
   DWORD desktop_session = 0;
   std::wstring source_apk;
   std::wstring apk_sha256;

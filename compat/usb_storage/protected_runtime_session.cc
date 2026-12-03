@@ -2704,6 +2704,10 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
       L"GESHER_STORAGE_MEDIA_NT_PATH=" + media_nt_root_,
       L"GESHER_LOGS=" + GuestPath(root_ + L"\\logs"), L"GESHER_SHORTCUTS=0",
       L"GESHER_BINDER=protected-" + binder_data_.substr(binder_data_.size() - 32)};
+  if (!options_.presentation.display.empty()) base.push_back(L"GESHER_DISPLAY=" +
+      std::wstring(options_.presentation.display.begin(), options_.presentation.display.end()));
+  if (options_.presentation.surface_trace) base.push_back(L"GESHER_SURFACE_TRACE_INVALIDATION=1");
+  if (options_.presentation.window_debug) base.push_back(L"GESHER_WINDOW_DEBUG=1");
   startup_stage_ = "runtime.machine-environment";
   status = AppendWindowsMachineEnvironment(&base);
   if (status != ERROR_SUCCESS) return status;
@@ -3622,13 +3626,15 @@ namespace {
 class DesktopRealm final : public PrivateDesktopRealm {
  public:
   DesktopRealm(const std::wstring& directory, const std::wstring& executable, DWORD session, HANDLE service_stop,
-      std::wstring_view profile, bool elevated_consent, wchar_t source_drive, wchar_t legacy_drive)
+      std::wstring_view profile, bool elevated_consent, wchar_t source_drive, wchar_t legacy_drive,
+      const PrivateDevicePresentation& presentation)
       : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
         finished_(CreateEventW(nullptr, TRUE, FALSE, nullptr)), directory_(directory), executable_(executable) {
     ProtectedSessionOptions options; options.persistent_device = true; options.desktop_session = session; options.service_stop = service_stop;
     options.desktop_profile = profile; options.elevated_migration_consent = elevated_consent;
     options.desktop_launcher_drive = source_drive;
     options.legacy_documents_drive = legacy_drive;
+    options.presentation = presentation;
     session_ = std::make_unique<Session>(directory, options, stop_.get(), cleanup_);
   }
   ~DesktopRealm() override { Stop(); }
@@ -3696,13 +3702,14 @@ class DesktopRealm final : public PrivateDesktopRealm {
 
 DWORD CreatePrivateDesktopRealm(const std::wstring& directory, const std::wstring& executable,
     DWORD session, HANDLE caller_token, HANDLE service_stop, std::wstring_view profile, bool elevated_consent,
-    wchar_t source_drive, wchar_t legacy_drive, HANDLE caller_process,
+    wchar_t source_drive, wchar_t legacy_drive, const PrivateDevicePresentation& presentation, HANDLE caller_process,
     std::unique_ptr<PrivateDesktopRealm>* result) try {
   if (!session || !caller_token || !service_stop || !caller_process || !result || *result) return ERROR_INVALID_PARAMETER;
   DWORD token_session = 0, bytes = 0;
   if (!GetTokenInformation(caller_token, TokenSessionId, &token_session, sizeof(token_session), &bytes) ||
       token_session != session) return ERROR_ACCESS_DENIED;
-  auto realm = std::make_unique<DesktopRealm>(directory, executable, session, service_stop, profile, elevated_consent, source_drive, legacy_drive);
+  auto realm = std::make_unique<DesktopRealm>(directory, executable, session, service_stop, profile, elevated_consent,
+      source_drive, legacy_drive, presentation);
   const DWORD status = realm->Start(caller_process, service_stop);
   if (status != ERROR_SUCCESS) return status;
   *result = std::move(realm);

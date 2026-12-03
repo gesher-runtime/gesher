@@ -211,7 +211,7 @@ class Authority {
         }
       }
       DWORD status = CreatePrivateDesktopRealm(directory_, executable_, session, raw, stop_, profile, elevated,
-          source_drive, request.legacy_documents_drive, client, &created);
+          source_drive, request.legacy_documents_drive, request.presentation, client, &created);
       if (status != ERROR_SUCCESS) return status;
       state->realm = std::move(created);
       state->session = session; state->logon = stats.AuthenticationId;
@@ -266,6 +266,13 @@ class Authority {
       if (status == ERROR_SUCCESS && (!reader.Read(&legacy_drive) || legacy_drive.size() > 1 ||
           (!legacy_drive.empty() && (legacy_drive[0] < u'A' || legacy_drive[0] > u'Z')))) status = ERROR_INVALID_DATA;
       if (status == ERROR_SUCCESS && !legacy_drive.empty()) request.legacy_documents_drive = legacy_drive[0];
+      std::u16string surface_trace, window_debug;
+      if (status == ERROR_SUCCESS && (!reader.Read(&request.presentation.display) ||
+          !wire::ValidDisplay(request.presentation.display) || !reader.Read(&surface_trace) ||
+          !reader.Read(&window_debug) || (surface_trace != u"0" && surface_trace != u"1") ||
+          (window_debug != u"0" && window_debug != u"1"))) status = ERROR_INVALID_DATA;
+      request.presentation.surface_trace = surface_trace == u"1";
+      request.presentation.window_debug = window_debug == u"1";
       for (uint32_t i = 0; status == ERROR_SUCCESS && i < header.count; ++i) {
         std::u16string arg;
         if (!reader.Read(&arg)) { status = ERROR_INVALID_DATA; break; }

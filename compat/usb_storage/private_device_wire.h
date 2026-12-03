@@ -4,7 +4,28 @@
 #include "protected_runtime_wire.h"
 namespace gesher::usb_storage::private_device_wire {
 inline constexpr uint32_t kMagic = 0x31504447; // GDP1
-inline constexpr uint32_t kVersion = 3;
+inline constexpr uint32_t kVersion = 4;
+// Only explicit desktop presentation and diagnostic controls cross this wire.
+// No caller-supplied environment keys, paths or security controls are accepted.
+inline bool ValidDisplay(std::u16string_view display) {
+  if (display.empty()) return true;
+  if (display.size() > 24) return false;
+  size_t at = 0;
+  const auto number = [&](uint32_t maximum) {
+    uint32_t value = 0;
+    const size_t first = at;
+    while (at < display.size() && display[at] >= u'0' && display[at] <= u'9') {
+      value = value * 10 + (display[at++] - u'0');
+      if (value > maximum) return false;
+    }
+    return at > first && value != 0;
+  };
+  if (!number(16384) || at == display.size() || (display[at] != u'x' && display[at] != u'X')) return false;
+  ++at;
+  if (!number(16384)) return false;
+  if (at == display.size()) return true;
+  return display[at++] == u'@' && number(4096) && at == display.size();
+}
 struct Request {
   uint32_t magic = kMagic, version = kVersion;
   PrivateDeviceOperation operation{};
