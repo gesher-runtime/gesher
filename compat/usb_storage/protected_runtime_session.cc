@@ -235,7 +235,7 @@ DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = nullptr, bo
 void RecordStartup(const std::wstring& directory, const char* stage, DWORD status,
                    const ProtectedIdentityCleanup& cleanup = {}, const char* launch_stage = "none",
                    std::optional<DWORD> broker_exit = std::nullopt,
-                   std::string_view runtime_acl_detail = {}) noexcept {
+                   std::string_view runtime_acl_detail = {}, const char* runtime_acl_phase = nullptr) noexcept {
   struct PreserveError {
     DWORD value = GetLastError();
     ~PreserveError() { SetLastError(value); }
@@ -278,9 +278,10 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
     }
     char record[1024]{};
     const int length = std::snprintf(record, sizeof(record),
-        "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu launch_stage=%s%s%.*s\r\n",
+        "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu launch_stage=%s%s%s%s%.*s\r\n",
         stage, static_cast<unsigned long>(status), static_cast<unsigned long>(cleanup.profile_error.load()),
         static_cast<unsigned long>(cleanup.privilege_restore_error), launch_stage, broker,
+        runtime_acl_phase ? " runtime_acl_phase=" : "", runtime_acl_phase ? runtime_acl_phase : "",
         static_cast<int>(runtime_acl_detail.size()), runtime_acl_detail.empty() ? "" : runtime_acl_detail.data());
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(record)) return;
     LARGE_INTEGER zero{};
@@ -537,6 +538,7 @@ class Session {
     return status;
   }
   const char* startup_stage() const { return startup_stage_; }
+  const char* runtime_acl_phase() const { return runtime_acl_phase_; }
   void TakeRuntimeAclDetail(std::string* detail) { detail->swap(runtime_acl_detail_); }
   const char* launch_stage() const { return launch_stage_; }
   std::optional<DWORD> broker_exit() const { return broker_exit_; }
@@ -639,6 +641,7 @@ class Session {
   std::optional<DWORD> broker_exit_;
   const char* startup_stage_ = "runtime.begin";
   std::string runtime_acl_detail_;
+  const char* runtime_acl_phase_ = nullptr;
   const char* launch_stage_ = "none";
 };
 
@@ -913,16 +916,25 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
                               FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, true, &acl_failure);
   }
   if (status != ERROR_SUCCESS) {
+    runtime_acl_phase_ = acl_failure.phase ? acl_failure.phase : "unavailable";
     // Grant itself never logs paths. Export only a bounded name within the
     // validated immutable runtime, never names from the private Android tree.
     try {
       std::wstring relative;
       if (acl_failure.path == runtime_) relative = L".";
       else if (acl_failure.path.starts_with(runtime_ + L"\\")) relative = acl_failure.path.substr(runtime_.size() + 1);
-      if (acl_failure.phase && !relative.empty() && relative.size() <= 160 &&
-          std::all_of(relative.begin(), relative.end(), [](wchar_t value) { return value >= 32 && value < 127; })) {
-        runtime_acl_detail_ = std::string(" runtime_acl_phase=") + acl_failure.phase +
-            " runtime_acl_relative=\"" + std::string(relative.begin(), relative.end()) + "\"";
+      if (relative.empty()) {
+        runtime_acl_detail_ = acl_failure.path.empty() ? " runtime_acl_path=unavailable" : " runtime_acl_path=outside-runtime";
+      } else {
+        // Keep the phase even when the complete relative name cannot be
+        // printed. The prefix is bounded; length and hash identify that name.
+        std::string prefix;
+        for (wchar_t value : std::wstring_view(relative).substr(0, 160)) {
+          prefix += value >= 32 && value < 127 && value != L'"' ? static_cast<char>(value) : '?';
+        }
+        runtime_acl_detail_ = " runtime_acl_relative=\"" + prefix + "\" runtime_acl_relative_chars=" + std::to_string(relative.size());
+        std::wstring hash;
+        if (HashText(relative, &hash) == ERROR_SUCCESS) runtime_acl_detail_ += " runtime_acl_relative_sha256=" + std::string(hash.begin(), hash.end());
       }
     } catch (...) {}  // Optional diagnostics must not replace the original status.
     return status;
@@ -3447,6 +3459,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   const char* launch_stage = "none";
   std::optional<DWORD> broker_exit;
   std::string runtime_acl_detail;
+  const char* runtime_acl_phase = nullptr;
   DWORD status = ERROR_SUCCESS;
   try {
     std::unique_ptr<HostDisk> selected;
@@ -3458,6 +3471,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
       launch_stage = session.launch_stage();
       broker_exit = session.broker_exit();
       session.TakeRuntimeAclDetail(&runtime_acl_detail);
+      runtime_acl_phase = session.runtime_acl_phase();
     }  // Guest teardown and profile unload finish before reporting the status.
   } catch (const std::bad_alloc&) {
     stage = "runtime.allocation-failure";
@@ -3468,7 +3482,7 @@ DWORD RunProtectedAndroid(const std::wstring& directory, const std::wstring& exe
   }
   if (status != ERROR_SUCCESS || cleanup.profile_error.load() != ERROR_SUCCESS ||
       cleanup.privilege_restore_error != ERROR_SUCCESS) {
-    RecordStartup(directory, stage, status, cleanup, launch_stage, broker_exit, runtime_acl_detail);
+    RecordStartup(directory, stage, status, cleanup, launch_stage, broker_exit, runtime_acl_detail, runtime_acl_phase);
   }
   if (status != ERROR_SUCCESS) return status;
   const DWORD profile_error = cleanup.profile_error.load();

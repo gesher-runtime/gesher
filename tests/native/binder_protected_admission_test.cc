@@ -615,8 +615,35 @@ void RegisteredClient(const wchar_t *name, HANDLE ticket_pipe, HANDLE resume) {
     message.Put<uint32_t>(wire::kHelloRights);
     message.Put<uint32_t>(wire::kMagic);
     message.Put<uint32_t>(wire::kRightsVersion);
-    Require(WriteMessage(pipe.get(), message), "request ordinary rights from protected pipe");
-    Require(!ReadStatus(pipe.get(), &result), "protected pipe refuses SCM_RIGHTS");
+    Require(WriteMessage(pipe.get(), message), "request authenticated rights from protected pipe");
+    Require(ReadStatus(pipe.get(), &result) && result == 0,
+            "live selected peer opens the managed descriptor transport");
+    // Managed SCM_RIGHTS is supported. Its legacy TCP queue addressing must
+    // still be unavailable to a protected peer; that caller uses retained
+    // authenticated AF_UNIX carrier capabilities instead.
+    const FixtureHandle fence(CreateEventW(nullptr, TRUE, TRUE, nullptr));
+    Require(fence != nullptr, "create actual completed fence offer");
+    WireReply deposit;
+    deposit.Put<uint32_t>(wire::kRightsDeposit);
+    deposit.Put<uint64_t>(1);  // legacy stream queue, never a managed carrier
+    deposit.Put<uint64_t>(0);
+    deposit.Put<uint64_t>(1);
+    deposit.Put<uint64_t>(100);
+    deposit.Put<uint64_t>(0);
+    deposit.Put<uint32_t>(1);
+    deposit.Put<uint64_t>(reinterpret_cast<uintptr_t>(fence.get()));
+    deposit.Put<uint64_t>(wire::kCompletedNativeFenceMetadata);
+    deposit.Put<uint64_t>(0);
+    deposit.Put<uint32_t>(wire::kNativeFenceFileDescription);
+    deposit.Put<uint64_t>(0);
+    Require(WriteMessage(pipe.get(), deposit), "attempt legacy queue addressing on managed rights transport");
+    std::vector<uint8_t> response;
+    Require(ReadMessage(pipe.get(), &response), "receive protected legacy queue denial");
+    In reply{response.data(), response.data() + response.size()};
+    uint64_t first = 1, second = 1;
+    Require(reply.Get(&result) && result == -EOPNOTSUPP && reply.Get(&first) && reply.Get(&second)
+            && first == 0 && second == 0 && reply.p == reply.end,
+            "protected peer cannot publish a legacy queue or receive capability tokens");
   }
   {
     const auto pipe = Connect(name);

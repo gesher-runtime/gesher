@@ -387,8 +387,9 @@ DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inhe
                  bool descendant, GrantFailure* failure) {
   const auto failed = [&path, failure](DWORD error, const char* phase) {
     if (error != ERROR_SUCCESS && failure) {
-      try { failure->path = path; failure->phase = phase; }
-      catch (...) { failure->path.clear(); failure->phase = nullptr; }
+      failure->phase = phase;
+      try { failure->path = path; }
+      catch (...) { failure->path.clear(); }
     }
     return error;
   };
