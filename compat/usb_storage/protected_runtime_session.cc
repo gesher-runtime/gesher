@@ -619,6 +619,8 @@ class Session {
   Handle desktop_ready_;
   std::atomic<bool> desktop_booted_{false};
   Handle staged_apk_;
+  Handle media_root_pin_;
+  std::wstring media_nt_root_;
   Handle desktop_token_;
   Handle system_job_;
   Handle broker_job_;
@@ -909,14 +911,16 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     if (status != ERROR_SUCCESS) return status;
   }
   startup_stage_ = "data.protected-directories";
-  for (const auto& path : {data_, stage_, root_ + L"\\logs", root_ + L"\\tmp"}) {
+  for (const auto& path : {data_, stage_, root_ + L"\\logs", root_ + L"\\tmp",
+                          data_ + L"\\media", data_ + L"\\media\\0"}) {
     status = PrivateDirectory(path, identity_->sid());
     if (status != ERROR_SUCCESS) return status;
     status = container::Grant(path, identity_->sid(), FILE_ALL_ACCESS, true);
     if (status != ERROR_SUCCESS) return status;
   }
   startup_stage_ = "data.server-acls";
-  for (const auto& path : {root_, data_, stage_, root_ + L"\\logs", root_ + L"\\tmp"}) {
+  for (const auto& path : {root_, data_, stage_, root_ + L"\\logs", root_ + L"\\tmp",
+                          data_ + L"\\media", data_ + L"\\media\\0"}) {
     // Each trusted root intentionally protects its DACL from inheritance.
     // Give the server its explicit lowbox grant on every such boundary.
     status = container::Grant(path, service_profile_->sid.value, FILE_ALL_ACCESS, true);
@@ -925,6 +929,25 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   status = container::Grant(parent, service_profile_->sid.value,
       FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false);
   if (status != ERROR_SUCCESS) return status;
+  // A lowbox can open a runtime file while DOS-volume name translation fails.
+  // Supply the same real NT media-root identity as the developer launcher so
+  // the post-open storage policy can distinguish that file from shared media.
+  // Keep the root pinned, and never grant applications direct media access.
+  startup_stage_ = "data.media-kernel-path";
+  media_root_pin_.reset(CreateFileW((data_ + L"\\media\\0").c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (media_root_pin_.get() == INVALID_HANDLE_VALUE) return GetLastError();
+  BY_HANDLE_FILE_INFORMATION media_info{};
+  if (!GetFileInformationByHandle(media_root_pin_.get(), &media_info)) return GetLastError();
+  if (!(media_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (media_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return ERROR_ACCESS_DENIED;
+  wchar_t media_name[32768]{};
+  const DWORD media_units = GetFinalPathNameByHandleW(media_root_pin_.get(), media_name,
+      static_cast<DWORD>(std::size(media_name)), FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+  if (!media_units || media_units >= std::size(media_name)) return ERROR_PATH_NOT_FOUND;
+  media_nt_root_.assign(media_name, media_units);
+  if (!media_nt_root_.starts_with(L"\\Device\\")) return ERROR_INVALID_NAME;
   container::GrantFailure acl_failure;
   startup_stage_ = "data.runtime-private-read-execute-acls";
   status = container::Grant(runtime_, identity_->sid(), FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, true, &acl_failure);
@@ -2642,6 +2665,7 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
       L"WINDIR=" + std::wstring(windows), L"ANDROID_ROOT=" + GuestPath(system_view_),
       L"ANDROID_ART_ROOT=" + GuestPath(runtime_ + L"\\art"), L"ANDROID_I18N_ROOT=" + GuestPath(runtime_ + L"\\i18n"),
       L"ANDROID_TZDATA_ROOT=" + GuestPath(runtime_ + L"\\tzdata"), L"ANDROID_DATA=" + GuestPath(data_),
+      L"GESHER_STORAGE_MEDIA_NT_PATH=" + media_nt_root_,
       L"GESHER_LOGS=" + GuestPath(root_ + L"\\logs"), L"GESHER_SHORTCUTS=0",
       L"GESHER_BINDER=protected-" + binder_data_.substr(binder_data_.size() - 32)};
   startup_stage_ = "runtime.machine-environment";
