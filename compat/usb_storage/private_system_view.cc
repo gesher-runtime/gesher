@@ -160,7 +160,11 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   for(const auto& entry:pins->assets.entries) {
     step("data.private-system-view.target-security");
     Verify(entry.file,private_sid,server_sid,false);
-    const auto path=entry.relative.empty()?target:target+L"\\"+entry.relative;
+    // Pin walks the tree relative to held directories and therefore accepts
+    // assets beyond MAX_PATH. Grant reopens each exact object through Win32;
+    // use its extended local name too. Snapshot::path is already an absolute,
+    // normalized drive path, and the pinned inventory rejects reparse points.
+    const auto path=L"\\\\?\\"+pins->assets.path+(entry.relative.empty()?L"":L"\\"+entry.relative);
     step("data.private-system-view.capability-grant");Check(appcontainer::Grant(path,runtime_capability,read_only,entry.directory));
     step("data.private-system-view.server-grant");Check(appcontainer::Grant(path,server_sid,read_only,entry.directory));
   }
