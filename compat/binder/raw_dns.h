@@ -13,6 +13,41 @@
 
 namespace gesher::raw_dns {
 struct Server { sockaddr_storage address{}; int length = 0; };
+// The broker also links Gesher's POSIX socket symbols. Resolve every native
+// socket/byte-order call from the actual system Winsock DLL, as the retained
+// relay does, so import-library aliases cannot bind these calls to POSIX fds.
+struct NativeWinsock {
+  decltype(&::connect) connect = nullptr;
+  decltype(&::select) select = nullptr;
+  decltype(&::getsockopt) getsockopt = nullptr;
+  decltype(&::setsockopt) setsockopt = nullptr;
+  decltype(&::send) send = nullptr;
+  decltype(&::recv) recv = nullptr;
+  decltype(&::htons) htons = nullptr;
+  decltype(&::htonl) htonl = nullptr;
+  decltype(&::closesocket) closesocket = nullptr;
+  decltype(&::ioctlsocket) ioctlsocket = nullptr;
+  bool ready = false;
+  NativeWinsock() {
+    HMODULE module = GetModuleHandleW(L"ws2_32.dll");
+    if (!module) module = LoadLibraryExW(L"ws2_32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) return;
+#define GESHER_RAW_DNS_LOAD(name) name = reinterpret_cast<decltype(name)>(reinterpret_cast<void*>(GetProcAddress(module, #name)))
+    GESHER_RAW_DNS_LOAD(connect);
+    GESHER_RAW_DNS_LOAD(select);
+    GESHER_RAW_DNS_LOAD(getsockopt);
+    GESHER_RAW_DNS_LOAD(setsockopt);
+    GESHER_RAW_DNS_LOAD(send);
+    GESHER_RAW_DNS_LOAD(recv);
+    GESHER_RAW_DNS_LOAD(htons);
+    GESHER_RAW_DNS_LOAD(htonl);
+    GESHER_RAW_DNS_LOAD(closesocket);
+    GESHER_RAW_DNS_LOAD(ioctlsocket);
+#undef GESHER_RAW_DNS_LOAD
+    ready = connect && select && getsockopt && setsockopt && send && recv && htons && htonl && closesocket && ioctlsocket;
+  }
+};
+inline const NativeWinsock& Net() { static const NativeWinsock api; return api; }
 inline int Startup() {
   static std::once_flag once;
   static int status = WSASYSNOTREADY;
@@ -26,8 +61,9 @@ inline int ServerTimeout(size_t index, size_t count) {
 // The caller never supplies an endpoint. Retain the actual selected interface's
 // ordered configured servers; never try another interface when this one fails.
 inline int Discover(uint32_t* index, std::vector<Server>* servers) {
+  if (!Net().ready) return WSASYSNOTREADY;
   if (!*index) {
-    sockaddr_in route{}; route.sin_family = AF_INET; route.sin_addr.s_addr = htonl(0x08080808);
+    sockaddr_in route{}; route.sin_family = AF_INET; route.sin_addr.s_addr = Net().htonl(0x08080808);
     DWORD best = 0;
     if (GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&route), &best) != NO_ERROR) return kNoNetwork;
     *index = best;
@@ -53,11 +89,11 @@ inline int Discover(uint32_t* index, std::vector<Server>* servers) {
       if (!length || dns->Address.iSockaddrLength < length) continue;
       Server server; server.length = length;
       std::memcpy(&server.address, dns->Address.lpSockaddr, static_cast<size_t>(length));
-      if (family == AF_INET) reinterpret_cast<sockaddr_in*>(&server.address)->sin_port = htons(53);
+      if (family == AF_INET) reinterpret_cast<sockaddr_in*>(&server.address)->sin_port = Net().htons(53);
       else {
         auto* v6 = reinterpret_cast<sockaddr_in6*>(&server.address);
         if (v6->sin6_addr.s6_addr[0] == 0xfe && v6->sin6_addr.s6_addr[1] == 0xc0) continue;
-        v6->sin6_port = htons(53);
+        v6->sin6_port = Net().htons(53);
       }
       servers->push_back(server);
     }
@@ -75,11 +111,11 @@ inline int Wait(SOCKET socket, bool writing, ULONGLONG deadline, const std::func
     if (writing) FD_SET(socket, &writable); else FD_SET(socket, &readable);
     const auto milliseconds = (std::min<ULONGLONG>)(25, deadline - now);
     timeval timeout{0, static_cast<long>(milliseconds * 1000)};
-    const int ready = select(0, &readable, &writable, &errors, &timeout);
+    const int ready = Net().select(0, &readable, &writable, &errors, &timeout);
     if (ready == SOCKET_ERROR) return WSAGetLastError();
     if (ready) {
       int error = 0, size = sizeof(error);
-      if (getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size)) return WSAGetLastError();
+      if (Net().getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size)) return WSAGetLastError();
       return error;
     }
   }
@@ -88,8 +124,8 @@ inline int Transfer(SOCKET socket, uint8_t* bytes, size_t size, bool writing,
                     ULONGLONG deadline, const std::function<bool()>& active) {
   while (size) {
     const int wait = Wait(socket, writing, deadline, active); if (wait) return wait;
-    const int count = writing ? send(socket, reinterpret_cast<const char*>(bytes), static_cast<int>(size), 0)
-                              : recv(socket, reinterpret_cast<char*>(bytes), static_cast<int>(size), 0);
+    const int count = writing ? Net().send(socket, reinterpret_cast<const char*>(bytes), static_cast<int>(size), 0)
+                              : Net().recv(socket, reinterpret_cast<char*>(bytes), static_cast<int>(size), 0);
     if (!count) return WSAECONNRESET;
     if (count == SOCKET_ERROR) {
       const int error = WSAGetLastError(); if (error == WSAEWOULDBLOCK) continue;
@@ -105,19 +141,20 @@ inline int Exchange(const Server& server, uint32_t index, const std::vector<uint
   if (!active()) return WSAEINTR;
   if (GetTickCount64() >= deadline) return WSAETIMEDOUT;
   const int started = Startup(); if (started) return started;
-  struct Socket { SOCKET value; ~Socket() { if (value != INVALID_SOCKET) closesocket(value); } } socket{
+  if (!Net().ready) return WSASYSNOTREADY;
+  struct Socket { SOCKET value; ~Socket() { if (value != INVALID_SOCKET) Net().closesocket(value); } } socket{
       WSASocketW(server.address.ss_family, tcp ? SOCK_STREAM : SOCK_DGRAM, 0, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT)};
   if (socket.value == INVALID_SOCKET) return WSAGetLastError();
   const bool ipv4 = server.address.ss_family == AF_INET;
-  DWORD interface_value = ipv4 ? htonl(index) : index;
-  if (setsockopt(socket.value, ipv4 ? IPPROTO_IP : IPPROTO_IPV6,
+  DWORD interface_value = ipv4 ? Net().htonl(index) : index;
+  if (Net().setsockopt(socket.value, ipv4 ? IPPROTO_IP : IPPROTO_IPV6,
                  ipv4 ? IP_UNICAST_IF : IPV6_UNICAST_IF,
                  reinterpret_cast<const char*>(&interface_value), sizeof(interface_value))) return WSAGetLastError();
   u_long nonblocking = 1;
-  if (ioctlsocket(socket.value, FIONBIO, &nonblocking)) return WSAGetLastError();
+  if (Net().ioctlsocket(socket.value, FIONBIO, &nonblocking)) return WSAGetLastError();
   if (!active()) return WSAEINTR;
   if (GetTickCount64() >= deadline) return WSAETIMEDOUT;
-  int error = connect(socket.value, reinterpret_cast<const sockaddr*>(&server.address), server.length);
+  int error = Net().connect(socket.value, reinterpret_cast<const sockaddr*>(&server.address), server.length);
   if (error == SOCKET_ERROR) {
     error = WSAGetLastError();
     if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS && error != WSAEALREADY) return error;
@@ -134,7 +171,7 @@ inline int Exchange(const Server& server, uint32_t index, const std::vector<uint
   } else {
     for (;;) {
       error = Wait(socket.value, true, deadline, active); if (error) return error;
-      const int sent = send(socket.value, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0);
+      const int sent = Net().send(socket.value, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0);
       if (sent == static_cast<int>(packet.size())) break;
       if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
       return sent == SOCKET_ERROR ? WSAGetLastError() : WSAEMSGSIZE;
@@ -142,7 +179,7 @@ inline int Exchange(const Server& server, uint32_t index, const std::vector<uint
     answer->resize(kMaxPacket);
     for (;;) {
       error = Wait(socket.value, false, deadline, active); if (error) return error;
-      const int size = recv(socket.value, reinterpret_cast<char*>(answer->data()), kMaxPacket, 0);
+      const int size = Net().recv(socket.value, reinterpret_cast<char*>(answer->data()), kMaxPacket, 0);
       if (size == SOCKET_ERROR) { if (WSAGetLastError() == WSAEWOULDBLOCK) continue; return WSAGetLastError(); }
       if (size >= 12 && (*answer)[0] == packet[0] && (*answer)[1] == packet[1] && ((*answer)[2] & 0x80)) {
         answer->resize(static_cast<size_t>(size)); break;
