@@ -2543,7 +2543,9 @@ void Session::Serve(Entry& entry) {
   }
   {
     std::lock_guard lock(mutex_);
-    if (TerminateTree(entry, status) != ERROR_SUCCESS || entry.system_server) SetEvent(stop_);
+    const DWORD stopped = TerminateTree(entry, status);
+    if (stopped != ERROR_SUCCESS) RecordStartup(root_ + L"\\logs", "runtime.peer-termination", stopped);
+    if (stopped != ERROR_SUCCESS || entry.system_server) SetEvent(stop_);
     // These are service-side duplicates of the child's pipe writers. Holding
     // them after exit would keep ProcessBuilder readers from ever seeing EOF.
     for (auto& standard : entry.standard) standard.reset();
@@ -3218,10 +3220,21 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
   phase("operator.wait-process");
   const DWORD wait = WaitForMultipleObjects(4, waits, FALSE, INFINITE);
   if (wait != WAIT_OBJECT_0 + 3) {
+    const DWORD wait_error = wait == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+    phase(wait == WAIT_OBJECT_0 ? "operator.session-stopped" :
+        wait == WAIT_OBJECT_0 + 1 ? "operator.service-stopped" :
+        wait == WAIT_OBJECT_0 + 2 ? "operator.caller-exited" : "operator.wait-failed");
+    if (wait == WAIT_FAILED) {
+      constexpr const char* failed[] = {"operator.wait-session-handle", "operator.wait-service-handle",
+          "operator.wait-caller-handle", "operator.wait-process-handle"};
+      for (size_t i = 0; i < std::size(waits); ++i) {
+        if (WaitForSingleObject(waits[i], 0) == WAIT_FAILED) { phase(failed[i]); break; }
+      }
+    }
     if (!TerminateProcess(process.get(), ERROR_CANCELLED) &&
         WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0) return GetLastError();
     if (WaitForSingleObject(process.get(), 5000) != WAIT_OBJECT_0) return ERROR_TIMEOUT;
-    return wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED;
+    return wait == WAIT_FAILED ? wait_error : wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED;
   }
   phase("operator.process-result");
   DWORD code = ERROR_PROCESS_ABORTED;
