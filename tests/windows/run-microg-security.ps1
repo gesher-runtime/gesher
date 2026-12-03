@@ -618,8 +618,13 @@ try {
     $null = Launcher 'shutdown-first-system-server' @('shutdown')
     $script:deviceLogs = Join-Path $run 'device-second-boot'
     SetProfile $script:deviceRoot $script:deviceLogs
-    $null = Launcher 'restart-system-server' @('start')
+    $restartText = InvokeVm 'restart-system-server' @('com.gesher.server.UnattachedSecurityDevice', 'launch') -BootFixture
+    RequireOutput 'restarted genuine protected security fixture device' $restartText @(
+        'UnattachedSecurityDevice: genuine protected device ready')
     $secondState = RememberDevice
+    if ($secondState['protected_binder'] -cne 'true') {
+        throw 'The account restart test did not retain native protected Binder admission.'
+    }
     if ($firstState['system_server'] -eq $secondState['system_server'] -and
             $firstState['system_server.start'] -eq $secondState['system_server.start']) {
         throw 'The account restart test did not start a second SystemServer process.'
