@@ -117,7 +117,17 @@ class Binding {
     // Standalone hosts retain their separate permission-dialog entry point;
     // they never acquire system-server authority through this query.
     if (standalone_) return -1;
-    return system_ ? 1 : 0;
+    if (!system_) return 0;
+    // Startup metadata alone cannot grant authority to a native lowbox child.
+    // The developer supervisor/server use the same unrestricted Windows
+    // principal; installed private servers use their stronger native role.
+    process_identity::Process self, broker;
+    if (!process_identity::ReadLiveProcess(GetCurrentProcess(), &self) ||
+        !process_identity::ReadLiveProcess(broker_, &broker) ||
+        self.principal.restricted || self.principal.container.size != 0 ||
+        self.principal.integrity < SECURITY_MANDATORY_MEDIUM_RID ||
+        !(self.principal == broker.principal)) return 0;
+    return 1;
   }
   bool IsStandalone() const { return standalone_; }
   bool UsesProtectedAudio() const { return guest_ || system_; }
