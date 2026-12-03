@@ -276,6 +276,7 @@ var
   Code: Integer;
 begin
   Result := 'Setup requires its fixed, protected Program Files destination.';
+  Log('Protected runtime preparation: fixed destination and output owner');
   if not FixedDestination() or not ProtectOutputOwnership() then
     Exit;
   if not MachineWebView2Installed() then
@@ -286,6 +287,7 @@ begin
     Exit;
   end;
   Path := BrokerDirectory();
+  Log('Protected runtime preparation: destination directory');
   if GetFileAttributesW(Path) = InvalidAttributes then
   begin
     if (DLLGetLastError() <> 2) or not CreateDir(Path) then
@@ -293,24 +295,28 @@ begin
   end;
   if not ProtectedNode(Path, True, True) then
     Exit;
+  Log('Protected runtime preparation: existing directory contents');
   if not EmptyDirectory(Path) then
   begin
     // A protected previous authority stops and joins its exact workers before
     // any binary is overwritten. Its stable virtual-account profile and app
     // data are retained; an upgrade must not destroy DPAPI master keys.
     Previous := Path + '\' + BrokerBinary;
+    Log('Protected runtime preparation: authenticate previous authority');
     if not ProtectedNode(Previous, False, True) then
     begin
       Result := 'The existing protected authority could not be authenticated.';
       Exit;
     end;
     Code := -1;
+    Log('Protected runtime preparation: stop previous authority');
     if not Exec(Previous, 'uninstall-service', Path, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     begin
       Result := 'The previous protected runtime could not stop safely. No runtime files were replaced.';
       Exit;
     end;
   end;
+  Log('Protected runtime preparation: complete');
   Result := '';
 end;
 

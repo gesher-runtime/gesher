@@ -645,8 +645,10 @@ end;
 // An update replaces files a running Gesher device uses: it is stopped first.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Launcher: String;
-  Code: Integer;
+  Launcher, RuntimeLog: String;
+  RuntimeLines: TArrayOfString;
+  Code, I, FirstLine: Integer;
+  RuntimeInstalled: Boolean;
 begin
   Result := '';
   if IsPortableInstall() and FileExists(ExpandConstant('{app}\unins000.exe')) then
@@ -667,9 +669,21 @@ begin
   if not IsPortableInstall() then
   begin
     ExtractTemporaryFile('protected-runtime-setup.exe');
+    RuntimeLog := ExpandConstant('{tmp}\protected-runtime-setup.log');
     Code := -1;
-    if not ShellExec('runas', ExpandConstant('{tmp}\protected-runtime-setup.exe'),
-        '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    RuntimeInstalled := ShellExec('runas', ExpandConstant('{tmp}\protected-runtime-setup.exe'),
+        '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="' + RuntimeLog + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, Code);
+    // Preserve the elevated child's actual failure before Setup removes its
+    // temporary directory. This log is diagnostic, never admission evidence.
+    if LoadStringsFromFile(RuntimeLog, RuntimeLines) then
+    begin
+      FirstLine := GetArrayLength(RuntimeLines) - 120;
+      if FirstLine < 0 then FirstLine := 0;
+      for I := FirstLine to GetArrayLength(RuntimeLines) - 1 do
+        Log('Protected runtime Setup: ' + RuntimeLines[I]);
+    end;
+    if not RuntimeInstalled or (Code <> 0) then
     begin
       Result := 'The protected Android runtime was not installed (Windows/Setup error ' + IntToStr(Code) + '). ' +
         'Gesher requires the machine runtime and all-users WebView2; retry after completing Windows consent.';
