@@ -761,3 +761,23 @@ not installed SCM/Binder/ART or complete #314/#783 qualification. The original
 installed-application and accessibility gates remain required.
 The reusable CI fixture, including SYSTEM identity validation and cleanup,
 passes on both Windows versions in personal-fork run `47097255445`.
+
+Follow-up installed-service diagnostic `47099544860` uses the entire fresh
+native supplier from run `47097589709` (producer `144222669128`, source
+`8a3e296586307517a0020d309d71bd65a0c8ac25`) with the deliberately retained
+Java/boot suppliers. Its receipts bind and disclose the exact old/current
+AndroidKeyStore.java and SystemServer.java differences; it does not qualify
+the current Java runtime. On both Windows versions CardWake now passes APK
+admission and starts an application PID. The child then fails to read the
+installed boot image and core/framework JARs with permission denied. Cleanup
+also fails when the desktop fixture attempts to remove the SYSTEM-owned
+legacy-key-archive. Neither failure was waived or repaired in this change.
+
+The preceding full-fork candidate run `47092686424` also retains two distinct
+failures: the original Web3 accessibility assertion fails on both Windows
+versions (bounded provider receipts report MSAA proxies with empty names and
+no heading metadata), and the Windows 2025 real-account-authenticator fails
+while saving protected account storage after authenticator registration.
+The inner persistence cause is not present in the Binder exception log; it
+must be diagnosed before changing account storage or authorization. These
+results do not establish readiness of either issue or approval of the PR.
