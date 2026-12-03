@@ -1,7 +1,12 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
 // Included only by the disposable actual-SCM launch fixture.
-DWORD PrivateBrokerNetworkProbe() {
+struct BrokerProgramDataEvidence {
+  HRESULT verified = E_UNEXPECTED, located = E_UNEXPECTED;
+  DWORD volume = 0, index_high = 0, index_low = 0, directory = 0;
+};
+
+DWORD PrivateBrokerNetworkProbe(const wchar_t* expected_program_data) {
   HANDLE raw = nullptr;
   Require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw), "private-broker-self-token-query");
   Handle token(raw);
@@ -25,6 +30,34 @@ DWORD PrivateBrokerNetworkProbe() {
       CompareStringOrdinal(actual_station, -1, expected_station, -1, TRUE) == CSTR_EQUAL &&
       GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), &bytes) && !(flags.dwFlags & WSF_VISIBLE),
       "private-broker-private-noninteractive-station", ERROR_ACCESS_DENIED);
+  BrokerProgramDataEvidence program_data;
+  PWSTR verified = nullptr, located = nullptr;
+  program_data.verified = SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &verified);
+  CoTaskMemFree(verified);
+  program_data.located = SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, nullptr, &located);
+  Require(SUCCEEDED(program_data.located) && located && expected_program_data &&
+      CompareStringOrdinal(located, -1, expected_program_data, -1, TRUE) == CSTR_EQUAL,
+      "private-broker-global-programdata-location",
+      FAILED(program_data.located) ? HRESULT_CODE(program_data.located) : ERROR_INVALID_DATA);
+  Handle shared(CreateFileW(located, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  CoTaskMemFree(located);
+  BY_HANDLE_FILE_INFORMATION info{};
+  Require(shared.get() != INVALID_HANDLE_VALUE && GetFileInformationByHandle(shared.get(), &info) &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
+      "private-broker-existing-programdata-pin");
+  program_data.volume = info.dwVolumeSerialNumber;
+  program_data.index_high = info.nFileIndexHigh;
+  program_data.index_low = info.nFileIndexLow;
+  program_data.directory = 1;
+  const auto image = Image();
+  const auto report = image.substr(0, image.find_last_of(L'\\')) + L"\\private-broker-programdata.bin";
+  Handle output(CreateFileW(report.c_str(), FILE_WRITE_DATA | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  DWORD written = 0;
+  Require(output.get() != INVALID_HANDLE_VALUE && WriteFile(output.get(), &program_data, sizeof(program_data), &written, nullptr) &&
+      written == sizeof(program_data), "private-broker-programdata-evidence");
+  output.reset();
   HMODULE sockets = LoadLibraryW(L"ws2_32.dll");
   Require(sockets != nullptr, "private-broker-load-winsock");
 #define BROKER_SOCKET_API(name) \
@@ -394,8 +427,33 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capab
   Require(GetWindowsDirectoryW(windows, MAX_PATH) != 0, "private-broker-windows-directory");
   std::wstring environment = L"SystemRoot=" + std::wstring(windows);
   environment.append(2, L'\0');
+  PWSTR program_data = nullptr;
+  const HRESULT located = SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, nullptr, &program_data);
+  Require(SUCCEEDED(located) && program_data, "system-global-programdata-location",
+      FAILED(located) ? HRESULT_CODE(located) : ERROR_INVALID_DATA);
+  const std::wstring expected_program_data(program_data);
+  CoTaskMemFree(program_data);
+  Handle shared(CreateFileW(expected_program_data.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  BY_HANDLE_FILE_INFORMATION expected{};
+  Require(shared.get() != INVALID_HANDLE_VALUE && GetFileInformationByHandle(shared.get(), &expected) &&
+      (expected.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(expected.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
+      "system-existing-programdata-pin");
+  BrokerProgramDataEvidence initial;
+  const auto report = config.directory + L"\\private-broker-programdata.bin";
+  {
+    const Local descriptor = Security(true);
+    SECURITY_ATTRIBUTES security{sizeof(security), descriptor.get(), FALSE};
+    Handle output(CreateFileW(report.c_str(), FILE_WRITE_DATA, FILE_SHARE_READ, &security,
+        CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    DWORD written = 0;
+    Require(output.get() != INVALID_HANDLE_VALUE && WriteFile(output.get(), &initial, sizeof(initial), &written, nullptr) &&
+        written == sizeof(initial), "system-programdata-evidence-create");
+  }
+  Check(container::Grant(report, identity.sid(), FILE_WRITE_DATA | SYNCHRONIZE, false),
+      "private-broker-programdata-evidence-only-write");
   storage::AuthorityLaunchSpec spec{config.image.c_str(), config.directory.c_str(),
-      L"--private-broker-network-probe", environment, {}, identity.sid(), identity.session(),
+      L"--private-broker-network-probe " + Quote(expected_program_data), environment, {}, identity.sid(), identity.session(),
       nullptr, broker_job.get()};
   // Exercise the identical production private-broker launch with tiny native
   // controls before the MSVC fixture. These images have no CRT dependency,
@@ -465,5 +523,19 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capab
   Require(GetExitCodeProcess(broker->process(), &exit), "private-broker-network-probe-exit");
   Check(exit, "private-broker-network-probe");
   Check(storage::StopProtectedOwnerJob(broker_job.get()), "private-broker-job-fully-stopped");
+  const auto captured = Read(report, sizeof(BrokerProgramDataEvidence));
+  Require(captured.size() == sizeof(BrokerProgramDataEvidence), "private-broker-programdata-evidence-size");
+  BrokerProgramDataEvidence evidence;
+  std::memcpy(&evidence, captured.data(), sizeof(evidence));
+  Require(SUCCEEDED(evidence.located) && evidence.directory == 1 && evidence.volume == expected.dwVolumeSerialNumber &&
+      evidence.index_high == expected.nFileIndexHigh && evidence.index_low == expected.nFileIndexLow,
+      "private-broker-same-system-global-programdata-object", ERROR_INVALID_DATA);
+  char receipt[160]{};
+  const int used = std::snprintf(receipt, sizeof(receipt),
+      "Private broker ProgramData: default=0x%08lx dont_verify=0x%08lx existing_same_global_object=1\n",
+      static_cast<DWORD>(evidence.verified), static_cast<DWORD>(evidence.located));
+  Require(used > 0 && static_cast<size_t>(used) < sizeof(receipt), "private-broker-programdata-receipt");
+  AppendBrokerDiagnostic(trace, std::string_view(receipt, static_cast<size_t>(used)));
+  std::fputs(receipt, stdout);
   std::puts("PASS: actual session-zero private broker station/job and native TCP/UDP payloads; apps retain selected WTS session");
 }

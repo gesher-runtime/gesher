@@ -4361,8 +4361,8 @@ int wmain(int argc, wchar_t** argv) {
     catch (const Failure& failure) { return static_cast<int>(failure.status); }
     catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
   }
-  if (argc == 2 && std::wstring_view(argv[1]) == L"--private-broker-network-probe") {
-    try { return static_cast<int>(PrivateBrokerNetworkProbe()); }
+  if (argc == 3 && std::wstring_view(argv[1]) == L"--private-broker-network-probe") {
+    try { return static_cast<int>(PrivateBrokerNetworkProbe(argv[2])); }
     catch (const Failure& failure) { return static_cast<int>(failure.status); }
     catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
   }

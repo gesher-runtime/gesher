@@ -139,7 +139,11 @@ int CanonicalPath(HANDLE handle, wchar_t* path, size_t count) {
 // failed namespace/ACL operation is an error, never a per-session fallback.
 int MetadataPath(wchar_t* path, size_t count, SECURITY_ATTRIBUTES* security, ParentDirectories* parents) {
   PWSTR program_data = nullptr;
-  HRESULT result = SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &program_data);
+  // Discover the common location without the shell's profile-dependent folder
+  // verification. The private service account may have no initialized shell
+  // profile. Directory(false) below still opens and pins the actual existing
+  // non-reparse directory before CanonicalPath and the global metadata walk.
+  HRESULT result = SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, nullptr, &program_data);
   if (FAILED(result)) {
     diagnostics::Report(diagnostics::Phase::kRegistryKnownFolder, EACCES, static_cast<DWORD>(result));
     return EACCES;
