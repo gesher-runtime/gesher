@@ -1,7 +1,7 @@
 # Runs on a Windows machine against the CI build output.
 #   pwsh tests/windows/run-tests.ps1 <dir with *.exe, hello.dex, hello.apk>
 param([Parameter(Mandatory)] [string] $Dir, [string] $Web3Observer = '',
-  [switch] $FrameworkContractsOnly,
+  [switch] $FrameworkContractsOnly, [switch] $Web3CohostNativeNetwork,
   [ValidateSet('all', 'native', 'desktop', 'windowing', 'services', 'contracts', 'media', 'compilation')]
   [string] $Shard = 'all', [switch] $ListTracks)
 
@@ -276,7 +276,19 @@ foreach ($shardTrack in $testTracks) {
   try {
     $trackClock = [Diagnostics.Stopwatch]::StartNew()
     Write-Host "TRACK_START shard=$Shard track=$($shardTrack.Name)"
-    . $shardTrack.FullName
+    if ($Web3CohostNativeNetwork -and $shardTrack.Name -ceq '54-web3.ps1') {
+      $savedCohostNativeNetwork = $env:GESHER_COHOST_NATIVE_NETWORK
+      try {
+        # Explicit CI/operator configuration, scoped to this isolated Web3 track.
+        # The first Launcher install starts its device; set the flag beforehand.
+        $env:GESHER_COHOST_NATIVE_NETWORK = '1'
+        Write-Host 'INFO web3: explicit operator native Windows networking enabled for this track only'
+        . $shardTrack.FullName
+      } finally {
+        if ($null -eq $savedCohostNativeNetwork) { Remove-Item Env:GESHER_COHOST_NATIVE_NETWORK -ErrorAction SilentlyContinue }
+        else { $env:GESHER_COHOST_NATIVE_NETWORK = $savedCohostNativeNetwork }
+      }
+    } else { . $shardTrack.FullName }
     Write-Host "TRACK_END shard=$Shard track=$($shardTrack.Name) elapsedMs=$($trackClock.ElapsedMilliseconds)"
   } catch {
     Write-Host "FAIL  test script $($shardTrack.Name): $_"

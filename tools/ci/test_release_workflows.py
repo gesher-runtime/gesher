@@ -643,6 +643,26 @@ class E2eRuntimeProvenanceWorkflowContract(unittest.TestCase):
             r'\$\{\{ runner\.temp \}\}/' + root_name[1] + r'\$\{\{ github\.run_id \}\}/(\S+)', text))
         self.assertEqual(uploaded, expected)
 
+    def test_default_web3_network_upload_matches_its_fresh_driver_and_shared_track(self):
+        root = Path(__file__).resolve().parents[2]
+        text = (root / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        driver = (root / 'tests/windows/run-web3-default-network.ps1').read_text(encoding='utf-8')
+        track = (root / 'tests/windows/tracks/54-web3.ps1').read_text(encoding='utf-8')
+        root_name = re.search(r'\$root = Join-Path \$env:RUNNER_TEMP "(web3-default-network-)\$env:GITHUB_RUN_ID"', driver)
+        self.assertIsNotNone(root_name)
+        self.assertIn('-DefaultNetworkOnly', driver)
+        self.assertIn("Join-Path $Dir 'dalvikvm.exe'", driver)
+        self.assertIn("$role.test_hook_compiled -ne $false", driver)
+        fixture = re.search(r"\$web3NativeFixture = Join-Path \$root \('([^']+)' \+ \[guid\]::NewGuid\(\)\.ToString\('N'\)\)", track)
+        evidence = re.search(r"\$web3NativeEvidence = Join-Path \$web3NativeFixture '([^']+)'", track)
+        self.assertIsNotNone(fixture)
+        self.assertIsNotNone(evidence)
+        expected = {'logs/**', fixture[1] + '*/' + evidence[1]}
+        expected.update(m + '/**' for m in re.findall(r'\$env:GESHER_LOGS = NoDrive "\$root/([\w-]+)"', track))
+        uploaded = set(re.findall(
+            r'\$\{\{ runner\.temp \}\}/' + root_name[1] + r'\$\{\{ github\.run_id \}\}/(\S+)', text))
+        self.assertEqual(uploaded, expected)
+
     def test_package_job_captures_the_receipt_it_uploads(self):
         text = (Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml').read_text(encoding='utf-8')
         self.assertIn('tests/e2e/runtime_provenance.py capture', text)
