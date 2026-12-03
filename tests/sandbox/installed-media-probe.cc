@@ -30,8 +30,10 @@ constexpr wchar_t kPackagePath[] = L"gesher.fixture.media";
 std::u16string U16(const std::wstring& value) { return {value.begin(), value.end()}; }
 std::u16string Quote(const fs::path& path) { return u"\"" + U16(path.native()) + u"\""; }
 bool Check(bool passed, const char* message) {
-  std::cout << (passed ? "ok " : "FAIL ") << message << " errno=" << errno
-            << " win32=" << GetLastError() << std::endl;
+  const DWORD native_error = GetLastError();
+  const int error = errno;
+  std::cout << (passed ? "ok " : "FAIL ") << message << " errno=" << error
+            << " win32=" << native_error << std::endl;
   return passed;
 }
 bool Read(const std::string& path, char expected) {
@@ -198,12 +200,34 @@ bool Publish(const fs::path& snapshot, const char* mode, const char* installatio
   staged += L".tmp";
   {
     std::ofstream output(staged, std::ios::binary | std::ios::trunc);
+    if (!output) {
+      const DWORD native_error = GetLastError();
+      const int error = errno;
+      const auto state = output.rdstate();
+      std::cout << "policy publication failure phase=open mode=" << mode
+                << " stream_state=" << state << " errno=" << error
+                << " win32=" << native_error << std::endl;
+      return false;
+    }
     output << "v=1\npkg=" << kPackage << "\nuid=11007\ninstallation=" << installation
            << "\nmode=" << mode << "\nmedia_mask=1\n";
     output.close();
-    if (!output) return false;
+    if (!output) {
+      const DWORD native_error = GetLastError();
+      const int error = errno;
+      const auto state = output.rdstate();
+      std::cout << "policy publication failure phase=write-close mode=" << mode
+                << " stream_state=" << state << " errno=" << error
+                << " win32=" << native_error << std::endl;
+      return false;
+    }
   }
-  return MoveFileExW(staged.c_str(), snapshot.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  if (MoveFileExW(staged.c_str(), snapshot.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+  const DWORD native_error = GetLastError();
+  const int error = errno;
+  std::cout << "policy publication failure phase=replace mode=" << mode
+            << " errno=" << error << " win32=" << native_error << std::endl;
+  return false;
 }
 
 int Server(const fs::path& dir) {
@@ -234,9 +258,13 @@ int Server(const fs::path& dir) {
       // Readiness includes guest startup and its concurrent file checks. It
       // must not share the shorter permission-observation deadline.
       // CheckLivePolicy still requires each real grant change within 10s.
-      ok &= Check(WaitFor([&] { return LogContains(log, "ready to revoke image grant"); }, 30000) &&
+      const bool revoke_ready = WaitFor([&] { return LogContains(log, "ready to revoke image grant"); }, 30000);
+      std::cout << "policy publication readiness phase=revoke observed=" << revoke_ready << std::endl;
+      ok &= Check(revoke_ready &&
           Publish(snapshot, "SCOPED", kInstallation), "publish an atomic downgrade while the guest runs");
-      ok &= Check(WaitFor([&] { return LogContains(log, "ready to restore image grant"); }, 30000) &&
+      const bool restore_ready = WaitFor([&] { return LogContains(log, "ready to restore image grant"); }, 30000);
+      std::cout << "policy publication readiness phase=restore observed=" << restore_ready << std::endl;
+      ok &= Check(restore_ready &&
           Publish(snapshot, "MEDIA_RO", kInstallation), "restore the same installation's live grants");
     }
     ok &= Check(pid > 0 && Wait(pid) == 0, "guest scenario");
