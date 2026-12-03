@@ -204,17 +204,25 @@ std::wstring CachedString(IUIAutomationElement* e, PROPERTYID id,
 // QueryService(IAccessible, ...) is Chromium's native interface service.
 // Child-ID objects must not accidentally acquire their parent's heading role.
 bool NativeHeading(IUIAutomationElement* element, std::wstring* name) {
+  static unsigned receipts = 0;  // The UIA thread only; no page content.
+  const auto unavailable = [&](const char* phase, HRESULT status, int child = -1) {
+    if (receipts++ < 64) std::fprintf(stderr,
+        "gesher-a11y: native semantics unavailable pid=%lu phase=%s hr=0x%08x child=%d\n",
+        GetCurrentProcessId(), phase, static_cast<unsigned>(status), child);
+    return false;
+  };
   IUIAutomationLegacyIAccessiblePattern* raw_pattern = nullptr;
   HRESULT status = element->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId,
       __uuidof(IUIAutomationLegacyIAccessiblePattern), reinterpret_cast<void**>(&raw_pattern));
   UiaPtr<IUIAutomationLegacyIAccessiblePattern> pattern(raw_pattern);
-  if (FAILED(status) || !pattern) return false;
+  if (FAILED(status) || !pattern) return unavailable("legacy-pattern", status);
   int child = -1;
-  if (FAILED(pattern->get_CurrentChildId(&child)) || child != 0) return false;
+  status = pattern->get_CurrentChildId(&child);
+  if (FAILED(status) || child != 0) return unavailable("legacy-child", status, child);
   IAccessible* raw_accessible = nullptr;
   status = pattern->GetIAccessible(&raw_accessible);
   UiaPtr<IAccessible> accessible(raw_accessible);
-  if (FAILED(status) || !accessible) return false;
+  if (FAILED(status) || !accessible) return unavailable("legacy-accessible", status, child);
   IRawElementProviderSimple* raw_provider = nullptr;
   status = accessible->QueryInterface(__uuidof(IRawElementProviderSimple), reinterpret_cast<void**>(&raw_provider));
   UiaPtr<IRawElementProviderSimple> provider(raw_provider);
@@ -251,7 +259,6 @@ bool NativeHeading(IUIAutomationElement* element, std::wstring* name) {
       VariantClear(&value);
     }
   }
-  static unsigned receipts = 0;  // The UIA thread only; no page content.
   if (receipts++ < 64) std::fprintf(stderr,
       "gesher-a11y: native semantics pid=%lu query-hr=0x%08x heading-hr=0x%08x aria-hr=0x%08x heading=%d name-length=%llu\n",
       GetCurrentProcessId(), static_cast<unsigned>(status), static_cast<unsigned>(heading_status),
@@ -382,6 +389,7 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     stack.push_back({std::move(*it), -1, 0});
   }
   root.reset();
+  unsigned legacy_available = 0, legacy_grouping = 0, legacy_text = 0, legacy_unknown = 0, heading_nodes = 0;
   while (!stack.empty() && static_cast<int>(elements.size()) < max_nodes) {
     g_phase.store("element properties");
     Item item = std::move(stack.back());
@@ -425,10 +433,16 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     std::wstring native_heading_name;
     // Chromium maps a heading to MSAA grouping, which alone is not evidence
     // of a heading. Only its native provider's actual role/level can add it.
-    if (!heading && CachedBool(e, UIA_IsLegacyIAccessiblePatternAvailablePropertyId) &&
-        CachedInt(e, UIA_LegacyIAccessibleRolePropertyId, 0) == ROLE_SYSTEM_GROUPING) {
+    const bool has_legacy = CachedBool(e, UIA_IsLegacyIAccessiblePatternAvailablePropertyId);
+    const int legacy_role = CachedInt(e, UIA_LegacyIAccessibleRolePropertyId, 0);
+    legacy_available += has_legacy;
+    legacy_grouping += legacy_role == ROLE_SYSTEM_GROUPING;
+    legacy_text += legacy_role == 0x29;  // ROLE_SYSTEM_TEXT.
+    legacy_unknown += legacy_role == 0;
+    if (!heading && has_legacy && legacy_role == ROLE_SYSTEM_GROUPING) {
       heading = NativeHeading(e, &native_heading_name);
     }
+    heading_nodes += heading;
     if (heading) {
       flags |= kHeading;
     }
@@ -486,6 +500,11 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     }
   }
   g_phase.store("idle");
+  static unsigned shape_receipts = 0;
+  if (shape_receipts++ < 64) std::fprintf(stderr,
+      "gesher-a11y: snapshot semantics pid=%lu hwnd=%p nodes=%llu legacy-available=%u legacy-grouping=%u legacy-text=%u legacy-unknown=%u headings=%u\n",
+      GetCurrentProcessId(), static_cast<void*>(hwnd), static_cast<unsigned long long>(elements.size()),
+      legacy_available, legacy_grouping, legacy_text, legacy_unknown, heading_nodes);
   return snapshot;
 }
 
