@@ -325,22 +325,31 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     // (older WebView2 runtimes, including 131, have no heading-level value).
     CachedObservation heading_observation, aria_observation;
     int heading_level = CachedInt(e, UIA_HeadingLevelPropertyId, 80050, &heading_observation);
-    if ((heading_level >= 80051 && heading_level <= 80059) ||
-        CachedString(e, UIA_AriaRolePropertyId, &aria_observation) == L"heading") {
+    std::wstring aria_role;
+    bool heading = heading_level >= 80051 && heading_level <= 80059;
+    if (!heading) {
+      // Preserve the existing short circuit: no ARIA query when HeadingLevel
+      // already identifies the element as a heading.
+      aria_role = CachedString(e, UIA_AriaRolePropertyId, &aria_observation);
+      heading = aria_role == L"heading";
+    }
+    if (heading) {
       flags |= kHeading;
     }
     // A missing property and a failing provider currently share the same
-    // fallback. Record only bounded scalar receipts for invalid control types;
-    // never export page text, names, values, roles or URLs.
+    // fallback. Valid control types can also omit heading metadata. Record
+    // only bounded scalar receipts; never export page text, names, values,
+    // roles or URLs. All observations come from the existing cached queries.
     static unsigned diagnostic_count = 0;  // Only accessed on the UIA thread.
-    if ((type == 0 || FAILED(name_status) || FAILED(type_status)) && diagnostic_count < 32) {
+    if (diagnostic_count < 64) {
       ++diagnostic_count;
       std::fprintf(stderr,
-          "gesher-a11y: cached-property receipt pid=%lu node=%d control=%d name-hr=0x%08x control-hr=0x%08x heading-hr=0x%08x heading-vt=%u aria-hr=0x%08x aria-vt=%u\n",
-          GetCurrentProcessId(), id, type, static_cast<unsigned>(name_status),
-          static_cast<unsigned>(type_status), static_cast<unsigned>(heading_observation.status),
-          static_cast<unsigned>(heading_observation.type), static_cast<unsigned>(aria_observation.status),
-          static_cast<unsigned>(aria_observation.type));
+          "gesher-a11y: cached-property receipt pid=%lu node=%d parent=%d control=%d name-length=%u name-hr=0x%08x control-hr=0x%08x heading-hr=0x%08x heading-vt=%u heading-level=%d aria-hr=0x%08x aria-vt=%u aria-length=%llu is-heading=%d\n",
+          GetCurrentProcessId(), id, item.parent, type, name ? SysStringLen(name) : 0,
+          static_cast<unsigned>(name_status), static_cast<unsigned>(type_status),
+          static_cast<unsigned>(heading_observation.status), static_cast<unsigned>(heading_observation.type),
+          heading_level, static_cast<unsigned>(aria_observation.status),
+          static_cast<unsigned>(aria_observation.type), static_cast<unsigned long long>(aria_role.size()), heading);
     }
     if (CachedBool(e, UIA_SelectionItemIsSelectedPropertyId)) flags |= kSelected;
     std::wstring v = value ? CachedString(e, UIA_ValueValuePropertyId) : std::wstring();
