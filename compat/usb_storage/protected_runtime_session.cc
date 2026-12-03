@@ -32,6 +32,7 @@
 #include "protected_storage_policy.h"
 #include "protected_tool_paths.h"
 #include "protected_usb_observation.h"
+#include "windows_machine_environment.h"
 #include "../framework/app_container.h"
 #include "../framework/legacy_keystore_archive.h"
 
@@ -2637,6 +2638,9 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
       L"ANDROID_TZDATA_ROOT=" + GuestPath(runtime_ + L"\\tzdata"), L"ANDROID_DATA=" + GuestPath(data_),
       L"GESHER_LOGS=" + GuestPath(root_ + L"\\logs"), L"GESHER_SHORTCUTS=0",
       L"GESHER_BINDER=protected-" + binder_data_.substr(binder_data_.size() - 32)};
+  startup_stage_ = "runtime.machine-environment";
+  status = AppendWindowsMachineEnvironment(&base);
+  if (status != ERROR_SUCCESS) return status;
   if (desktop_resources_) base.push_back(L"GESHER_DESKTOP_RESOURCES=" + desktop_resources_->directory());
   if (documents_drive_) base.push_back(L"GESHER_DOCUMENTS_DRIVE=" + std::wstring(1, documents_drive_));
   PWSTR desktop_profile = nullptr;

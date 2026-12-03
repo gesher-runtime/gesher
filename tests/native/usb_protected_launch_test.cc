@@ -10,6 +10,7 @@
 #include "../../compat/binder/protected_file_transfer.h"
 #include "../../compat/usb_storage/file_seal_authority.h"
 #include "../../compat/usb_storage/protected_owner_jobs.h"
+#include "../../compat/usb_storage/windows_machine_environment.h"
 #include "../../compat/posix/include/gesher/ofd_shared.h"
 #include "../../compat/posix/include/gesher/file_description.h"
 #include "usb_lowbox_iat_trace.h"
