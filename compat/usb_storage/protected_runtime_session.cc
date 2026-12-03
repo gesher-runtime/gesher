@@ -2369,8 +2369,14 @@ DWORD Session::ArchiveLegacyKeys(Entry& entry, const wire::Request& request,
   DWORD status = entry.peer->Authenticate();
   if (status == ERROR_SUCCESS && WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT)
     status = ERROR_OPERATION_ABORTED;
-  if (status == ERROR_SUCCESS)
-    status = gesher::keystore::ArchiveLegacy(admitted, archive, binding);
+  if (status == ERROR_SUCCESS) {
+    const char* phase = "legacy-archive.begin";
+    status = gesher::keystore::ArchiveLegacy(admitted, archive, binding, &phase);
+    if (status != ERROR_SUCCESS) {
+      try { RecordStartup(root_ + L"\\logs", phase, status); }
+      catch (...) {}  // Optional diagnostics must preserve the archive result.
+    }
+  }
   if (status == ERROR_SUCCESS) status = entry.peer->Authenticate();
   if (status == ERROR_SUCCESS && WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT)
     status = ERROR_OPERATION_ABORTED;

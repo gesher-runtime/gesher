@@ -215,22 +215,26 @@ struct ArchiveSecurity {
     Win(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
         reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.value), nullptr));
   }
-  void Verify(HANDLE file) const {
+  void Verify(HANDLE file, const char** phase = nullptr) const {
+    if (phase) *phase = "legacy-archive.security-query";
     const auto actual = Security(file, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
     SECURITY_DESCRIPTOR_CONTROL control{};
     DWORD revision = 0;
     Win(GetSecurityDescriptorControl(const_cast<BYTE*>(actual.data()), &control, &revision));
+    if (phase) *phase = "legacy-archive.security-protected";
     Require((control & SE_DACL_PROTECTED) != 0, ERROR_ACCESS_DENIED);
     PSID owner = nullptr;
     BOOL defaulted = FALSE;
     Win(GetSecurityDescriptorOwner(const_cast<BYTE*>(actual.data()), &owner, &defaulted));
     const PSID expected_owner = reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid;
+    if (phase) *phase = "legacy-archive.security-owner";
     Require(owner && EqualSid(owner, expected_owner), ERROR_ACCESS_DENIED);
     PACL wanted = nullptr, found = nullptr;
     BOOL present = FALSE;
     Win(GetSecurityDescriptorDacl(descriptor.value, &present, &wanted, &defaulted));
     Require(present && wanted, ERROR_INVALID_ACL);
     Win(GetSecurityDescriptorDacl(const_cast<BYTE*>(actual.data()), &present, &found, &defaulted));
+    if (phase) *phase = "legacy-archive.security-ace-count";
     Require(present && found && IsValidAcl(found) && found->AceCount == wanted->AceCount, ERROR_ACCESS_DENIED);
     for (DWORD i = 0; i < found->AceCount; ++i) {
       void* a = nullptr;
@@ -239,6 +243,7 @@ struct ArchiveSecurity {
       Win(GetAce(wanted, i, &b));
       const auto* first = static_cast<const ACE_HEADER*>(a);
       const auto* second = static_cast<const ACE_HEADER*>(b);
+      if (phase) *phase = "legacy-archive.security-ace-bytes";
       Require(first->AceSize == second->AceSize && std::memcmp(a, b, first->AceSize) == 0, ERROR_ACCESS_DENIED);
     }
   }
@@ -592,12 +597,15 @@ bool Sealed(const std::vector<BYTE>& raw) {
 }
 
 void CommitArchive(HANDLE directory, const std::wstring& name, const std::vector<BYTE>& original,
-                   const ArchiveSecurity& policy) {
+                   const ArchiveSecurity& policy, const char** phase) {
+  if (phase) *phase = "legacy-archive.temporary-create";
   Temporary pending(directory, policy.descriptor.value);
-  policy.Verify(pending.file.value);
+  policy.Verify(pending.file.value, phase);
+  if (phase) *phase = "legacy-archive.temporary-write";
   Write(pending.file.value, original);
   Require(Read(pending.file.value) == original, ERROR_CRC);
   try {
+    if (phase) *phase = "legacy-archive.commit-rename";
     Rename(pending.file.value, directory, name, false);
     pending.committed = true;
   } catch (const Failure& failure) {
@@ -605,14 +613,16 @@ void CommitArchive(HANDLE directory, const std::wstring& name, const std::vector
     Handle existing(OpenRelative(directory, name, GENERIC_READ | READ_CONTROL,
         FILE_SHARE_READ, FILE_OPEN, false));
     Info(existing.value, false);
-    policy.Verify(existing.value);
+    policy.Verify(existing.value, phase);
     Require(Read(existing.value) == original, ERROR_CRC);
   }
 }
 }  // namespace
 
 uint32_t ArchiveLegacy(const std::u16string& data_directory, const std::u16string& archive_root,
-                       const std::u16string& binding) try {
+                       const std::u16string& binding, const char** failure_phase) try {
+  const auto phase = [failure_phase](const char* value) { if (failure_phase) *failure_phase = value; };
+  phase("legacy-archive.paths");
   Require(binding.size() == 64 && std::all_of(binding.begin(), binding.end(), [](char16_t c) {
     return (c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'f');
   }), ERROR_INVALID_NAME);
@@ -621,6 +631,7 @@ uint32_t ArchiveLegacy(const std::u16string& data_directory, const std::u16strin
   const size_t split = archive_path.rfind(L'\\');
   Require(split != archive_path.npos && split + 1 < archive_path.size(), ERROR_INVALID_NAME);
   std::unique_ptr<PinnedDirectory> source_chain;
+  phase("legacy-archive.source-pin");
   try { source_chain = std::make_unique<PinnedDirectory>(source_path, true); }
   catch (const Failure& failure) {
     if (failure.code == ERROR_PATH_NOT_FOUND || failure.code == ERROR_FILE_NOT_FOUND) return ERROR_SUCCESS;
@@ -629,9 +640,11 @@ uint32_t ArchiveLegacy(const std::u16string& data_directory, const std::u16strin
   const HANDLE source = source_chain->get();
   // A current/absent active store does not excuse old plaintext recovery
   // artifacts. Enumerate before the no-write fast path and again under lock.
+  phase("legacy-archive.source-enumeration");
   const auto initial_recovery = RecoveryLeaves(source);
   bool active_changed = false;
   try {
+    phase("legacy-archive.source-probe");
     Handle probe(OpenRelative(source, kStore, GENERIC_READ, kSharing, FILE_OPEN, false));
     Scrub(Read(probe.value), &active_changed);
   } catch (const Failure& failure) {
@@ -642,6 +655,7 @@ uint32_t ArchiveLegacy(const std::u16string& data_directory, const std::u16strin
   const ULONGLONG deadline = GetTickCount64() + 5000;
   for (;;) {
     try {
+      phase("legacy-archive.provider-lock");
       lock.value = OpenRelative(source, kLock, GENERIC_WRITE | FILE_READ_ATTRIBUTES,
           0, FILE_OPEN_IF, false);
       break;
@@ -658,19 +672,23 @@ uint32_t ArchiveLegacy(const std::u16string& data_directory, const std::u16strin
   Handle archive, bucket;
   auto archive_bytes = [&](const std::vector<BYTE>& raw) {
     if (!policy) {
+      phase("legacy-archive.security-build");
       policy = std::make_unique<ArchiveSecurity>();
+      phase("legacy-archive.parent-pin");
       archive_parent = std::make_unique<PinnedDirectory>(archive_path.substr(0, split == 2 ? 3 : split));
+      phase("legacy-archive.directory-create");
       archive.value = OpenRelative(archive_parent->get(), archive_path.substr(split + 1),
           FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
           FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, true, policy->descriptor.value);
-      Info(archive.value, true); policy->Verify(archive.value);
+      Info(archive.value, true); policy->Verify(archive.value, failure_phase);
       const std::wstring name(binding.begin(), binding.end());
+      phase("legacy-archive.bucket-create");
       bucket.value = OpenRelative(archive.value, name,
           FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES | READ_CONTROL,
           FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, true, policy->descriptor.value);
-      Info(bucket.value, true); policy->Verify(bucket.value);
+      Info(bucket.value, true); policy->Verify(bucket.value, failure_phase);
     }
-    CommitArchive(bucket.value, Hash(raw) + L".gks", raw, *policy);
+    CommitArchive(bucket.value, Hash(raw) + L".gks", raw, *policy, failure_phase);
   };
   size_t total_bytes = 0;
   auto read_bounded = [&](HANDLE file) {
@@ -687,18 +705,23 @@ uint32_t ArchiveLegacy(const std::u16string& data_directory, const std::u16strin
   };
   auto replace = [&](HANDLE original, const std::wstring& original_name,
                      const std::vector<BYTE>& raw, const std::vector<BYTE>& clean, bool recovery_only) {
+    phase("legacy-archive.source-security");
     auto descriptor = Security(original, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION);
     Win(SetSecurityDescriptorControl(descriptor.data(), SE_DACL_PROTECTED, SE_DACL_PROTECTED));
+    phase("legacy-archive.source-temporary");
     Temporary replacement(source, descriptor.data());
+    phase("legacy-archive.source-write");
     Write(replacement.file.value, clean);
     Require(Read(replacement.file.value) == clean, ERROR_CRC);
     recheck(original, original_name, raw);
     // Recovery may create an absent active store, never replace a concurrent one.
+    phase("legacy-archive.source-replace");
     Rename(replacement.file.value, source, kStore, !recovery_only);
     replacement.committed = true;
   };
   bool active_exists = false;
   try {
+    phase("legacy-archive.source-open");
     Handle original(OpenRelative(source, kStore, GENERIC_READ | READ_CONTROL, kSharing, FILE_OPEN, false));
     const auto info = Info(original.value, false);
     active_exists = true;
