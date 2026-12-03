@@ -453,7 +453,11 @@ void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn)
   // https://chromium.googlesource.com/chromium/src/+/main/docs/accessibility/browser/uiautomation.md
   std::wstring all = L"--disable-features=CalculateNativeWinOcclusion "
                      L"--disable-backgrounding-occluded-windows "
-                     L"--enable-features=UiaProvider";
+                     L"--enable-features=UiaProvider "
+                     // Gesher itself consumes the page's accessibility tree.
+                     // Do not depend on Chromium detecting an external screen
+                     // reader before generating its full native semantics.
+                     L"--force-renderer-accessibility=complete";
   if (!args.empty()) all += L" " + args;
   Com<ICoreWebView2EnvironmentOptions> options(new EnvironmentOptions(all), false);
   auto finish = [](HRESULT hr, ICoreWebView2Environment* env) {
