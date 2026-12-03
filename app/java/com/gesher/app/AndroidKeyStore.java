@@ -440,15 +440,20 @@ public final class AndroidKeyStore extends Provider {
          */
         private static Snapshot load(File file, Snapshot cached) throws KeyStoreException {
             Snapshot read;
-            try {
+            boolean recoverLegacy;
+            // Windows' classic atomic replacement cannot replace an open target.
+            // Readers must share the writers' lock, including the metadata/cache
+            // path. Release it before update() can acquire it for migration.
+            try (StoreLock ignored = lock(file.toPath())) {
                 read = read(file, cached);
+                recoverLegacy = read.revision() == null && read.entries().isEmpty() && !file.exists()
+                        && new File(file.getAbsoluteFile().getParentFile(), FILE + ".tmp").exists();
             } catch (UnreadableStore unreadable) {
                 return update(file, entries -> false);  // quarantines it under the lock
             } catch (IOException failure) {
                 throw new KeyStoreException("Cannot read AndroidKeyStore", failure);
             }
-            if (read.revision() == null && read.entries().isEmpty() && !file.exists()
-                    && new File(file.getAbsoluteFile().getParentFile(), FILE + ".tmp").exists()) {
+            if (recoverLegacy) {
                 // No store, but format GKS1's temporary: its writer died between deleting the
                 // store and renaming the new version in. The sweep under the lock adopts it.
                 return update(file, entries -> false);

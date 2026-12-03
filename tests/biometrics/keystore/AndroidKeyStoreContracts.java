@@ -127,6 +127,23 @@ public final class AndroidKeyStoreContracts {
                 for (String alias : new String[]{"first", "second", "pending"}) check(store.getKey(alias, null) != null, "Lost concurrent key " + alias);
                 check(!store.containsAlias("remove-target"), "Lost deletion");
             }
+            case "read-lock-holder" -> {
+                try (FileChannel channel = FileChannel.open(dir.resolve(FILE + ".lock"), StandardOpenOption.WRITE);
+                     FileLock lock = channel.lock()) {
+                    Files.createFile(dir.resolve("read-lock-held")); await(dir.resolve("read-release"));
+                }
+            }
+            case "read-fresh", "read-cached" -> {
+                KeyStore store = open();
+                if (phase.equals("read-cached")) check(store.containsAlias("first"), "Prime the actual production read cache");
+                Files.createFile(dir.resolve("read-ready")); await(dir.resolve("read-go"));
+                Files.createFile(dir.resolve("read-attempt"));
+                for (String alias : new String[]{"first", "second", "pending"}) {
+                    check(store.getKey(alias, null) != null, "Actual reader lost published key " + alias);
+                }
+                check(!store.containsAlias("remove-target"), "Reader lost published deletion");
+                Files.createFile(dir.resolve("read-finished"));
+            }
             default -> throw new IllegalArgumentException(phase);
         }
         System.out.println("PASS AndroidKeyStore " + phase);

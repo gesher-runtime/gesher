@@ -2,6 +2,7 @@
 """Run the production software keystore with only the app data directory supplied by a fixture."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -40,6 +41,49 @@ def check_process_lock(command, directory):
                 child.kill()
                 child.wait(timeout=15)
     subprocess.run([*command, "race-check", str(directory), str(directory.parent)], check=True, timeout=60)
+
+
+def check_read_lock(command, directory):
+    """Real fresh/cached readers must not open the publication while a writer owns its lock."""
+    for phase in ("read-fresh", "read-cached"):
+        for marker in ("read-lock-held", "read-release", "read-ready", "read-go", "read-attempt", "read-finished"):
+            (directory / marker).unlink(missing_ok=True)
+        sealed = hashlib.sha256((directory / ".gesher-keystore").read_bytes()).digest()
+        children = []
+        try:
+            reader = subprocess.Popen([*command, phase, str(directory), str(directory.parent)])
+            children.append(reader)
+
+            def await_marker(name):
+                deadline = time.monotonic() + 6
+                while not (directory / name).exists():
+                    if time.monotonic() >= deadline or any(child.poll() is not None for child in children):
+                        raise AssertionError(f"{phase}: real processes did not reach {name}")
+                    time.sleep(0.01)
+
+            await_marker("read-ready")
+            children.append(subprocess.Popen([*command, "read-lock-holder", str(directory), str(directory.parent)]))
+            await_marker("read-lock-held")
+            (directory / "read-go").touch()
+            await_marker("read-attempt")
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                if (directory / "read-finished").exists() or reader.poll() is not None:
+                    raise AssertionError(f"{phase}: reader completed while the real store lock was held")
+                time.sleep(0.01)
+            (directory / "read-release").touch()
+            for child in children:
+                if child.wait(timeout=15) != 0:
+                    raise AssertionError(f"{phase}: actual keystore reader/lock-holder failed")
+            if not (directory / "read-finished").exists():
+                raise AssertionError(f"{phase}: reader did not complete after lock release")
+            if hashlib.sha256((directory / ".gesher-keystore").read_bytes()).digest() != sealed:
+                raise AssertionError(f"{phase}: read-only lock control changed sealed bytes")
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=15)
 
 
 def build_crypto_library(java_home, work, cxx="cl"):
@@ -93,6 +137,7 @@ def main():
                 [*command, phase, str(work), str(work)], check=True, timeout=60
             )
         check_process_lock(command, work / "second-process")
+        check_read_lock(command, work / "second-process")
 
 
 if __name__ == "__main__":
