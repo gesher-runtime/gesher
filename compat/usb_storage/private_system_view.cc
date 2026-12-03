@@ -23,20 +23,51 @@ bool Omit(std::wstring_view path) {
   constexpr std::wstring_view ca = L"etc\\security\\cacerts";
   return path == ca || (path.starts_with(ca) && path.size() > ca.size() && path[ca.size()] == L'\\') || path.starts_with(L"etc\\security\\.gesher-cacerts") || path == L"etc\\security\\.gesher-trust-state" || path.starts_with(L"etc\\security\\.gesher-trust-state\\");
 }
-void Verify(HANDLE file, PSID private_sid, PSID server_sid, bool source, bool ca = false) {
+void Verify(HANDLE file, PSID private_sid, PSID server_sid, bool source, bool ca = false,
+            const char** failure_stage = nullptr) {
+  const auto rejected = [failure_stage](const char* other, const char* installer, PSID principal) {
+    if (!failure_stage) return;
+    *failure_stage = other;
+    // Classify only an already-public machine installer SID. Diagnostics
+    // neither export arbitrary identities nor change the rejected ACL.
+    try {
+      if (principal && IsValidSid(principal) && Sid(principal) ==
+          L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") *failure_stage = installer;
+    } catch (...) {}
+  };
   PSID owner = nullptr; PACL dacl = nullptr; Local descriptor;
+  if (failure_stage) *failure_stage = "data.private-system-view.source-security-query";
   Check(GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
       &owner, nullptr, &dacl, nullptr, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.data)));
-  Need(owner && (IsWellKnownSid(owner, WinLocalSystemSid) || (source && IsWellKnownSid(owner, WinBuiltinAdministratorsSid))) && dacl && IsValidAcl(dacl), ERROR_ACCESS_DENIED);
+  if (failure_stage) *failure_stage = "data.private-system-view.source-security";
+  if (!owner || !(IsWellKnownSid(owner, WinLocalSystemSid) || (source && IsWellKnownSid(owner, WinBuiltinAdministratorsSid)))) {
+    rejected("data.private-system-view.source-owner-other", "data.private-system-view.source-owner-trusted-installer", owner);
+    Need(false, ERROR_ACCESS_DENIED);
+  }
+  if (!dacl || !IsValidAcl(dacl)) {
+    if (failure_stage) *failure_stage = "data.private-system-view.source-invalid-acl";
+    Need(false, ERROR_ACCESS_DENIED);
+  }
   for (DWORD i = 0; i < dacl->AceCount; ++i) {
     void* pointer = nullptr; Win(GetAce(dacl, i, &pointer)); const auto* header = static_cast<ACE_HEADER*>(pointer);
     if (header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
-    Need(header->AceType == ACCESS_ALLOWED_ACE_TYPE, ERROR_ACCESS_DENIED);
+    if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+      if (failure_stage) *failure_stage = "data.private-system-view.source-ace-type";
+      Need(false, ERROR_ACCESS_DENIED);
+    }
     const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(pointer); const PSID trustee = const_cast<DWORD*>(&ace->SidStart);
-    Need(IsValidSid(trustee), ERROR_INVALID_SID);
+    if (!IsValidSid(trustee)) {
+      if (failure_stage) *failure_stage = "data.private-system-view.source-ace-sid";
+      Need(false, ERROR_INVALID_SID);
+    }
     if (!(ace->Mask & write_rights)) continue;
-    Need(IsWellKnownSid(trustee, WinLocalSystemSid) || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) ||
-        EqualSid(trustee, private_sid) || (ca && EqualSid(trustee, server_sid)), ERROR_ACCESS_DENIED);
+    if (!(IsWellKnownSid(trustee, WinLocalSystemSid) || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) ||
+        EqualSid(trustee, private_sid) || (ca && EqualSid(trustee, server_sid)))) {
+      if (failure_stage && (header->AceFlags & INHERIT_ONLY_ACE))
+        *failure_stage = "data.private-system-view.source-writer-inherit-only";
+      else rejected("data.private-system-view.source-writer-other", "data.private-system-view.source-writer-trusted-installer", trustee);
+      Need(false, ERROR_ACCESS_DENIED);
+    }
   }
 }
 std::wstring Hex(const std::array<BYTE,32>& bytes) { constexpr wchar_t digits[]=L"0123456789abcdef"; std::wstring result; for (BYTE b:bytes) { result+=digits[b>>4]; result+=digits[b&15]; } return result; }
@@ -84,7 +115,7 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   step("data.private-system-view.source-pin");
   Check(private_assets::Pin(runtime+L"\\system",Omit,&pins->source));
   step("data.private-system-view.source-security");
-  for(const auto& entry:pins->source.entries) Verify(entry.file,private_sid,server_sid,true);
+  for(const auto& entry:pins->source.entries) Verify(entry.file,private_sid,server_sid,true,false,startup_stage);
   Need(std::any_of(pins->source.entries.begin(),pins->source.entries.end(),[](const auto& entry){return entry.directory&&entry.relative==L"etc\\security";}),ERROR_PATH_NOT_FOUND);
   std::array<BYTE,32> identity{},content{};
   step("data.private-system-view.source-identity-hash");Check(private_assets::Hash(pins->source,true,&identity));
