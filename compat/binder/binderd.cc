@@ -295,7 +295,7 @@ thread_local ProtectedIdentity g_connection_identity;
 std::mutex g_private_adapter_mutex;
 std::map<ProtectedIdentity, peer::Registry::Lease, std::owner_less<ProtectedIdentity>> g_private_adapters;
 #endif
-void RecordPrivateResourceFailure(const char* phase, DWORD status) {
+[[maybe_unused]] void RecordPrivateResourceFailure(const char* phase, DWORD status) {
 #ifdef GESHER_PROTECTED_BINDER
   if (!g_connection_identity) return;
   // A bounded, private diagnostic: no package names, paths, tokens or contents.
