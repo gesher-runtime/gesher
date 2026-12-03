@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -18,7 +19,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import types
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -36,6 +39,13 @@ TOOLS = {
 }
 PORT_FILES = ("exfat_capabilities.h", "port_exfat.py", "test_exfat_port.py")
 RECIPE_FILES = ("build.py", "sources.json", "README.md", *PORT_FILES)
+SOURCE_RETRY_DELAYS = (1, 2, 4)
+
+
+def transient_download_error(error: urllib.error.URLError) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in {500, 502, 503, 504}
+    return isinstance(error.reason, OSError) and error.reason.errno == errno.ENETUNREACH
 
 
 def digest(path: Path) -> str:
@@ -63,15 +73,26 @@ def fetch(cache: Path, spec: dict) -> Path:
     path = cache / spec["filename"]
     if not path.exists():
         temporary = path.with_name(path.name + f".download-{os.getpid()}")
-        try:
-            request = urllib.request.Request(spec["url"], headers={"User-Agent": "Gesher-source-builder/1"})
-            with urllib.request.urlopen(request, timeout=120) as response, temporary.open("xb") as output:
-                require(response.url.startswith("https://"), "Source download left HTTPS")
-                shutil.copyfileobj(response, output)
-            authenticate(temporary, spec)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        for attempt in range(len(SOURCE_RETRY_DELAYS) + 1):
+            try:
+                request = urllib.request.Request(spec["url"], headers={"User-Agent": "Gesher-source-builder/1"})
+                with urllib.request.urlopen(request, timeout=120) as response, temporary.open("xb") as output:
+                    require(response.url.startswith("https://"), "Source download left HTTPS")
+                    shutil.copyfileobj(response, output)
+                authenticate(temporary, spec)
+                temporary.replace(path)
+                break
+            except urllib.error.URLError as error:
+                if not transient_download_error(error) or attempt == len(SOURCE_RETRY_DELAYS):
+                    raise
+                if isinstance(error, urllib.error.HTTPError):
+                    error.close()
+                print(f"filesystem-tools: transient download failure for {spec['filename']}; "
+                      f"retry {attempt + 1}/{len(SOURCE_RETRY_DELAYS)} "
+                      f"in {SOURCE_RETRY_DELAYS[attempt]}s", file=sys.stderr)
+            finally:
+                temporary.unlink(missing_ok=True)
+            time.sleep(SOURCE_RETRY_DELAYS[attempt])
     authenticate(path, spec)
     return path
 
