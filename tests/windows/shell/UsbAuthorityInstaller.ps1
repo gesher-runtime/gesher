@@ -787,13 +787,17 @@ try {
                 Get-Content -LiteralPath $_.FullName -Tail 150 -ErrorAction SilentlyContinue
             }
     }
-    [GesherIdentityProbe]::Dispose()
-    if (Test-Path -LiteralPath $uninstall -PathType Leaf) {
-        Invoke-Setup $uninstall
-    }
-    if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }
-    if (-not $privateRootExisted -and (Test-Path -LiteralPath $privateRoot)) {
-        Remove-Item -LiteralPath $privateRoot -Recurse -Force
+    try {
+        if (Test-Path -LiteralPath $uninstall -PathType Leaf) {
+            Invoke-Setup $uninstall
+        }
+        if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }
+        if (-not $privateRootExisted -and (Test-Path -LiteralPath $privateRoot)) {
+            $cleanup = Invoke-SystemIdentityProbe 'RemoveFreshFixtureRoot' 0 $privateRoot
+            if (-not $cleanup.FreshRootRemoved) { throw 'SYSTEM did not remove the fresh fixture root.' }
+        }
+    } finally {
+        [GesherIdentityProbe]::Dispose()
     }
 }
 $deadline = [DateTime]::UtcNow.AddSeconds(20)

@@ -110,6 +110,15 @@ class Binding {
   }
 
   bool IsGuest() const { return guest_; }
+  int SystemServerRole() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!required_) return -1;
+    if (!broker_ || WaitForSingleObject(broker_, 0) != WAIT_TIMEOUT) return 0;
+    // Standalone hosts retain their separate permission-dialog entry point;
+    // they never acquire system-server authority through this query.
+    if (standalone_) return -1;
+    return system_ ? 1 : 0;
+  }
   bool IsStandalone() const { return standalone_; }
   bool UsesProtectedAudio() const { return guest_ || system_; }
   bool CanWriteAudioControls() const { return !guest_ || standalone_; }

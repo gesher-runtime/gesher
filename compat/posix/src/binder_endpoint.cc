@@ -26,6 +26,10 @@ Binding& Current() {
   binding->Initialize();
   return *binding;
 }
+
+extern "C" __declspec(dllexport) int gesher_binder_system_server_role_v1() {
+  return Current().SystemServerRole();
+}
 }  // namespace gesher::binder_endpoint
 
 #ifdef GESHER_FORK_LOCK

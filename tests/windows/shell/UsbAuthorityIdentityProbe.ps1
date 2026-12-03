@@ -15,6 +15,34 @@ try {
         throw 'The private-token probe requires the production authority caller, LocalSystem.'
     }
     $requestData = Get-Content -LiteralPath $Request -Raw | ConvertFrom-Json
+    if ($requestData.Operation -eq 'RemoveFreshFixtureRoot') {
+        # Only the parent fixture, which required this root absent before boot,
+        # issues this trusted request after uninstall. Never widen archive ACLs.
+        $expected = [IO.Path]::GetFullPath((Join-Path $env:ProgramData 'Gesher Protected Android'))
+        $target = [IO.Path]::GetFullPath([string]$requestData.FixturePath)
+        if ($target -ine $expected -or (Get-Service -Name 'GesherUsbAuthority', 'GesherProtectedRuntime' -ErrorAction SilentlyContinue)) {
+            throw 'Fresh-root cleanup requires the exact disposable root and absent services.'
+        }
+        function Remove-OwnedEntry([string]$Path) {
+            $full = [IO.Path]::GetFullPath($Path)
+            if ($full -ine $expected -and -not $full.StartsWith($expected + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Fresh-root cleanup escaped its owned root.'
+            }
+            $entry = Get-Item -LiteralPath $full -Force
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Fresh-root cleanup refuses reparse points.'
+            }
+            if ($entry.PSIsContainer) {
+                foreach ($child in Get-ChildItem -LiteralPath $full -Force) { Remove-OwnedEntry $child.FullName }
+            }
+            Remove-Item -LiteralPath $full -Force
+        }
+        if (Test-Path -LiteralPath $target) { Remove-OwnedEntry $target }
+        if (Test-Path -LiteralPath $target) { throw 'Fresh-root cleanup did not remove its owned root.' }
+        $result = @{ Success = $true; Nonce = [string]$requestData.Nonce; FreshRootRemoved = $true }
+        $exitCode = 0
+        exit $exitCode
+    }
     if ($requestData.Operation -notin 'WriteRuntimeFixture', 'QueryGuestUsers', 'VerifyLegacyArchive') {
         throw 'Unknown identity-probe operation.'
     }
