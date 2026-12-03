@@ -167,20 +167,31 @@ bool CachedBool(IUIAutomationElement* e, PROPERTYID id) {
   return on;
 }
 
-int CachedInt(IUIAutomationElement* e, PROPERTYID id, int fallback) {
+struct CachedObservation {
+  HRESULT status = E_PENDING;
+  VARTYPE type = VT_EMPTY;
+};
+
+int CachedInt(IUIAutomationElement* e, PROPERTYID id, int fallback,
+              CachedObservation* observation = nullptr) {
   VARIANT v;
   VariantInit(&v);
   int out = fallback;
-  if (SUCCEEDED(e->GetCachedPropertyValue(id, &v)) && v.vt == VT_I4) out = v.lVal;
+  const HRESULT status = e->GetCachedPropertyValue(id, &v);
+  if (observation != nullptr) *observation = {status, v.vt};
+  if (SUCCEEDED(status) && v.vt == VT_I4) out = v.lVal;
   VariantClear(&v);
   return out;
 }
 
-std::wstring CachedString(IUIAutomationElement* e, PROPERTYID id) {
+std::wstring CachedString(IUIAutomationElement* e, PROPERTYID id,
+                          CachedObservation* observation = nullptr) {
   VARIANT v;
   VariantInit(&v);
   std::wstring out;
-  if (SUCCEEDED(e->GetCachedPropertyValue(id, &v)) && v.vt == VT_BSTR) out = Clean(v.bstrVal);
+  const HRESULT status = e->GetCachedPropertyValue(id, &v);
+  if (observation != nullptr) *observation = {status, v.vt};
+  if (SUCCEEDED(status) && v.vt == VT_BSTR) out = Clean(v.bstrVal);
   VariantClear(&v);
   return out;
 }
@@ -290,11 +301,11 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     int id = static_cast<int>(elements.size());
     elements.push_back(std::move(item.element));
     BSTR name = nullptr;
-    e->get_CachedName(&name);
+    const HRESULT name_status = e->get_CachedName(&name);
     RECT r = {0, 0, 0, 0};
     e->get_CachedBoundingRectangle(&r);
     int type = 0;
-    e->get_CachedControlType(&type);
+    const HRESULT type_status = e->get_CachedControlType(&type);
     uint32_t flags = 0;
     if (CachedBool(e, UIA_IsEnabledPropertyId)) flags |= kEnabled;
     if (CachedBool(e, UIA_IsKeyboardFocusablePropertyId)) flags |= kFocusable;
@@ -312,10 +323,24 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     // HeadingLevel_None is 80050 (not in mingw-w64's header).
     // Chromium exposed ARIA heading roles before implementing HeadingLevel
     // (older WebView2 runtimes, including 131, have no heading-level value).
-    int heading_level = CachedInt(e, UIA_HeadingLevelPropertyId, 80050);
+    CachedObservation heading_observation, aria_observation;
+    int heading_level = CachedInt(e, UIA_HeadingLevelPropertyId, 80050, &heading_observation);
     if ((heading_level >= 80051 && heading_level <= 80059) ||
-        CachedString(e, UIA_AriaRolePropertyId) == L"heading") {
+        CachedString(e, UIA_AriaRolePropertyId, &aria_observation) == L"heading") {
       flags |= kHeading;
+    }
+    // A missing property and a failing provider currently share the same
+    // fallback. Record only bounded scalar receipts for invalid control types;
+    // never export page text, names, values, roles or URLs.
+    static unsigned diagnostic_count = 0;  // Only accessed on the UIA thread.
+    if ((type == 0 || FAILED(name_status) || FAILED(type_status)) && diagnostic_count < 32) {
+      ++diagnostic_count;
+      std::fprintf(stderr,
+          "gesher-a11y: cached-property receipt pid=%lu node=%d control=%d name-hr=0x%08x control-hr=0x%08x heading-hr=0x%08x heading-vt=%u aria-hr=0x%08x aria-vt=%u\n",
+          GetCurrentProcessId(), id, type, static_cast<unsigned>(name_status),
+          static_cast<unsigned>(type_status), static_cast<unsigned>(heading_observation.status),
+          static_cast<unsigned>(heading_observation.type), static_cast<unsigned>(aria_observation.status),
+          static_cast<unsigned>(aria_observation.type));
     }
     if (CachedBool(e, UIA_SelectionItemIsSelectedPropertyId)) flags |= kSelected;
     std::wstring v = value ? CachedString(e, UIA_ValueValuePropertyId) : std::wstring();
