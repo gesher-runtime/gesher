@@ -63,6 +63,7 @@ public final class ProtectedRuntime {
     static int spawn(PackageManagerService pm, ApkPackage pkg, String processName, long startSeq, int targetSdk,
             List<String> environment) throws Exception {
         ApkEnrollmentVerifier.Identity identity = verify(pkg);
+        pm.preparePackageResources(pkg);
         // Publication is required before authority admission. A failed write
         // must prevent launch, including reuse of a previously enrolled profile.
         ExternalStorageAccess.syncPackage(pm, pkg);

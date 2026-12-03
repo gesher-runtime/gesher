@@ -910,6 +910,7 @@ if ((Test-Path "$Dir/widgetapp.apk") -and (Test-Path "$Dir/widgethost.apk")) {
   $widgetAll = $widgetInstall + "`n" + $widgetGrant + "`n" + $widgetOut
   $ok = CheckOrdered 'services: App Widgets on the device: discovery, bind, RemoteViews, size, click, collection, partial update, data change, configuration, removal' $widgetAll @(
     'WidgetBindGrantSetup live bind grant package com.gesher.widgethost uid ',
+    'widgethost: public APK supplied ApplicationInfo label Widget fixture before provider discovery',
     'widgethost: providers [.ConfiguredProvider, .CounterProvider, .SimpleProvider]',
     'widgethost: counter info Counter min ', 'widgethost: bound ', 'widgethost: applied [count 0 size ',
     'widgethost: size reported ', 'widgethost: clicked [count 1 size ', 'widgethost: items [alpha0, beta0, gamma0]',

@@ -49,6 +49,25 @@ private directories and refreshes native storage identities before relaunch;
 backup exports only the selected package to the explicitly selected destination.
 Interrupted maintenance is recovered before application admission.
 
+Installed APKs are public read-only code on Android, including resources opened
+through an `ApplicationInfo` supplied by another application. Gesher preserves
+that operation through file capabilities for authenticated current applications;
+package visibility continues to govern metadata discovery. The protected policy
+indexes only current base and split APKs, with their installation owners, file
+identities and code generations. Updates and removals invalidate old source paths
+before publication. The broker opens the indexed archive without
+following reparse points, rechecks the current policy before delivery, and transfers
+a read-only handle that permits Windows deletion. An already delivered resource
+handle can finish reading during an update; it cannot prevent provider replacement
+or uninstall. Sensitive `app.metadata` sidecars, app data, compiler output and native
+libraries are outside this path. This follows Android 16's
+[supplied-ApplicationInfo resource loading](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r4/core/java/android/app/ApplicationPackageManager.java#2178),
+[public APK and private metadata modes](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r4/services/core/java/com/android/server/pm/PackageInstallerSession.java#2156)
+and [APK read/map policy](https://android.googlesource.com/platform/system/sepolicy/+/android-16.0.0_r4/private/app.te#460).
+Widget state records both installations' owner UUIDs. Older state without that
+provenance requires the user to bind widgets again; a reused package UID cannot
+recover another installation's consent.
+
 ### Desktop resources
 
 Camera, audio, document selection and external URL handlers run under the actual

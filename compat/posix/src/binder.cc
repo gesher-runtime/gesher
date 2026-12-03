@@ -1300,16 +1300,20 @@ int binder_endpoint::InstalledMedia(const rooted_storage_wire::Request& operatio
       !binder_bootstrap::Transfer(pipe.handle, &offered, sizeof(offered), false, deadline)) return EPROTO;
   if (offered == 0 || offered == UINT64_MAX || offered > UINTPTR_MAX || (flags & ~storage::kCreated) ||
       !Current().VerifyPipe(pipe.handle)) return EPROTO;
+  struct Capture {
+    HANDLE handle = nullptr;
+    ~Capture() { if (handle) CloseHandle(handle); }
+  } captured;
+  if (!DuplicateHandle(GetCurrentProcess(), binder_bootstrap::DecodeHandle(offered), GetCurrentProcess(),
+      &captured.handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return EIO;
   uint32_t acknowledge[] = {sizeof(uint32_t), 1};
   if (!binder_bootstrap::Transfer(pipe.handle, acknowledge, sizeof(acknowledge), true, deadline) ||
       !binder_bootstrap::Transfer(pipe.handle, &reply, sizeof(reply), false, deadline) ||
       reply.size != sizeof(reply.status) || reply.status != 0) return EIO;
-  if (!Current().VerifyPipe(pipe.handle)) {
-    CloseHandle(binder_bootstrap::DecodeHandle(offered));
-    return EACCES;
-  }
+  if (!Current().VerifyPipe(pipe.handle)) return EACCES;
   result->flags = flags;
-  result->handle = offered;
+  result->handle = binder_bootstrap::EncodeHandle(captured.handle);
+  captured.handle = nullptr;
   return 0;
 }
 

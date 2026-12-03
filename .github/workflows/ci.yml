@@ -1492,7 +1492,7 @@ jobs:
           ninja -C out thread_watch_clock_test dlopen_errors_test
           ninja -C out
           # Native fixtures are CI-only; none is installed by gesher.iss.
-          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test binder_protected_admission_test binder_legacy_name_resolution_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test
+          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test binder_protected_admission_test binder_legacy_name_resolution_test package_resources_broker_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test
           ninja -C out arm64_numeric_return_host arm64_numeric_fenv_test
           ninja -C out font_environment_test
 
@@ -2045,6 +2045,13 @@ jobs:
 
       # Each runtime gate remains a hard failure. Independent gates continue
       # after a failure so an ELF issue cannot hide installer or APK evidence.
+      - name: Readonly indexed APK resource capabilities
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          & .\dist\package_resources_broker_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Protected Binder, USB ownership and Android locale execution
         if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
         shell: pwsh

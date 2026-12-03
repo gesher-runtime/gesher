@@ -24,6 +24,7 @@ constexpr uint32_t kAreaCount = kFirstExternalArea + kExternalAreaCount;
 // The installed media broker admits this area separately from standalone roots.
 constexpr uint32_t kInstalledMedia = kAreaCount;
 constexpr uint32_t kInstalledPc = kAreaCount + 1;
+constexpr uint32_t kInstalledResources = kAreaCount + 2;
 
 // For kOpen the low bits name the requested access. The remaining bits are
 // booleans. kRemove accepts only kDirectory, and kRename only kReplace.

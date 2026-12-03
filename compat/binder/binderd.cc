@@ -65,6 +65,7 @@
 #include "../posix/src/binder_sg.h"
 #include "launch_channel.h"
 #include "shared_storage_broker.h"
+#include "package_resources_broker.h"
 #include "pc_storage_broker.h"
 #include "brokered_network.h"
 #include "network_policy.h"
@@ -2302,13 +2303,16 @@ struct HandleDeliveryBudget {
 void ServeInstalledMedia(HANDLE pipe, In in) {
   namespace media = gesher::shared_storage_broker;
   namespace storage = gesher::rooted_storage_wire;
+  namespace resources = gesher::package_resources_broker;
   storage::Request request;
   uint32_t version = 0;
-  if (!in.Get(&version) || version != wire::kVersion || !in.Get(&request) || !media::Valid(request)) {
+  if (!in.Get(&version) || version != wire::kVersion || !in.Get(&request) ||
+      !(request.source_area == resources::kArea ? resources::Valid(request) : media::Valid(request))) {
     return FinishRecordReply(pipe, EINVAL);
   }
   const auto guest = AuthenticateBroker(pipe);
-  if (!guest || guest->role != peer::Role::kApplication || guest->generation.principal.container.size == 0) {
+  if (!guest || guest->role != peer::Role::kApplication ||
+      (request.source_area != resources::kArea && guest->generation.principal.container.size == 0)) {
     return FinishRecordReply(pipe, EACCES);
   }
   peer::OwnedHandle opened;
@@ -2327,7 +2331,13 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   bool created = false;
   if (!LiveBroker(guest)) return complete(EACCES);
   int error = EACCES;
-  if (request.source_area == storage::kInstalledPc) {
+  if (request.source_area == resources::kArea) {
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    error = resources::Dispatch(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"), *guest, request, path, target, &opened, &created, [&] {
+      DWORD available = 0;
+      return GetTickCount64() < deadline && LiveBroker(guest) && PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr);
+    });
+  } else if (request.source_area == storage::kInstalledPc) {
 #ifdef GESHER_PROTECTED_BINDER
     if (g_desktop_media) error = gesher::pc_storage_broker::Dispatch(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"),
       *guest,request,path,target,&opened,&created,[&](auto op,const auto& args,auto flags,HANDLE* file,auto* values) {
@@ -2345,11 +2355,13 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   opened.reset();  // Only the pending guest-owned offer remains.
   struct Pending {
     HANDLE process, value;
-    ~Pending() {
+    void Close() {
       HANDLE recovered = nullptr;
       if (value && DuplicateHandle(process, value, GetCurrentProcess(), &recovered,
           0, FALSE, DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS)) CloseHandle(recovered);
+      value = nullptr;
     }
+    ~Pending() { Close(); }
   } pending{guest->process.get(), remote};
   WireReply reply;
   reply.Put<int32_t>(0);
@@ -2358,7 +2370,9 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   if (!WriteMessage(pipe, reply) || !WaitRecordClient(pipe, true) ||
       AuthenticateBroker(pipe) != guest) return;
   if (!ReplyRecordLock(pipe, 0)) return;
-  pending.value = nullptr;
+  // The guest captured a separate owned copy before acknowledging. This
+  // original offer remains broker-owned until ACK completion or disconnect.
+  pending.Close();
   budget.Release();
   WaitRecordClient(pipe, false);
 }

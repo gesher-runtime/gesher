@@ -151,6 +151,23 @@ int StatAndroidData(wire::Filesystem* filesystem) {
 Selection Lookup(const std::wstring& mapped) {
   auto drop = drop_mount::Lookup(mapped);
   if (drop.matched) return {true, drop.error, wire::kCredential, std::move(drop.relative), drop.alias};
+  const auto& installed = binder_endpoint::Current();
+  if (installed.IsGuest() && !installed.IsStandalone()) {
+    static const std::wstring code_root = [] {
+      const auto data = ExternalStorageDataRoot();
+      return data.empty() ? std::wstring{} : AbsoluteDosPath(data + L"\\app");
+    }();
+    const std::wstring absolute = AbsoluteDosPath(mapped);
+    if (!code_root.empty() && Within(absolute, code_root) && absolute.size() > code_root.size() + 1) {
+      auto relative = absolute.substr(code_root.size() + 1);
+      const auto separator = relative.find(L'\\');
+      if (separator != relative.npos && relative.find(L'\\', separator + 1) == relative.npos &&
+          relative.ends_with(L".apk")) {
+        std::replace(relative.begin(), relative.end(), L'\\', L'/');
+        return {true, 0, wire::kInstalledResources, std::move(relative)};
+      }
+    }
+  }
   const auto& state = cohost_bootstrap::Current();
   if (!state || state.storage_pipe.empty()) {
     const auto& binding = binder_endpoint::Current();

@@ -59,6 +59,18 @@ target_compile_options(binder_legacy_name_resolution_test PRIVATE -Wall -Wextra 
 target_link_options(binder_legacy_name_resolution_test PRIVATE -municode)
 target_link_libraries(binder_legacy_name_resolution_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32)
 
+# Read-only cross-package APK resources use the production broker/rooted APIs.
+# This host fixture has no ART dependency; actual widget inflation remains an ART gate.
+add_executable(package_resources_broker_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/package_resources_broker_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/posix/src/rooted_storage.cc
+  ${CMAKE_SOURCE_DIR}/compat/posix/src/internal.cc)
+target_include_directories(package_resources_broker_test PRIVATE ${CMAKE_SOURCE_DIR}/compat/posix/include)
+target_compile_options(package_resources_broker_test PRIVATE -Wall -Wextra -Werror -fexceptions
+  -ffunction-sections -fdata-sections)
+target_link_options(package_resources_broker_test PRIVATE -Wl,--gc-sections)
+target_link_libraries(package_resources_broker_test PRIVATE bcrypt advapi32)
+
 # The production relay retains its TCP endpoint and exchanges data over a real
 # named pipe. This transport fixture is separate from actual ART integration.
 add_executable(loopback_relay_test EXCLUDE_FROM_ALL

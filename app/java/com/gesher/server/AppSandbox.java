@@ -110,6 +110,7 @@ final class AppSandbox {
     static int spawn(String commandLine, List<String> env, File logFile,
             PackageManagerService pm, ApkPackage pkg,
             String packageName, boolean internet, long startSeq, Zygote.StandaloneInput input) {
+        pm.preparePackageResources(pkg);
         if (SystemServer.isProtectedDevice() && input == null && SandboxOptOut.isApproved(pkg)) {
             ExternalStorageAccess.syncPackage(pm, pkg);
             SystemServer.log("sandbox: explicit operator opt-out for " + packageName);

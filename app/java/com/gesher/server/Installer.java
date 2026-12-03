@@ -119,6 +119,38 @@ final class Installer {
         return digests;
     }
 
+    /** Read the existing immutable install digests without acquiring Installer under PM. */
+    static Map<String, String[]> resourceCodeRows() throws IOException {
+        var path = new File(new File(Device.dataDir()).getCanonicalFile(), REGISTRY).toPath();
+        if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return Map.of();
+        if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                || !path.equals(path.toFile().getCanonicalFile().toPath()))
+            throw new IOException("Invalid installed code registry");
+        try {
+            var before = android.system.Os.lstat(path.toString());
+            if (before.st_nlink != 1 || before.st_size < 0 || before.st_size > 512 * 1024 * 1024)
+                throw new IOException("Invalid installed code registry object");
+            byte[] bytes;
+            try (var input = Files.newInputStream(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                bytes = input.readNBytes((int) before.st_size + 1);
+            }
+            var after = android.system.Os.lstat(path.toString());
+            if (bytes.length != before.st_size || before.st_dev != after.st_dev || before.st_ino != after.st_ino
+                    || before.st_size != after.st_size || after.st_nlink != 1
+                    || before.st_mtim.tv_sec != after.st_mtim.tv_sec || before.st_mtim.tv_nsec != after.st_mtim.tv_nsec)
+                throw new IOException("Installed code registry changed during resource publication");
+            String text = StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+            Map<String, String[]> result = new LinkedHashMap<>();
+            for (String line : text.split("\\r?\\n")) {
+                if (!line.startsWith(CODE_DIGEST)) continue;
+                String[] fields = line.substring(CODE_DIGEST.length()).split("\t", -1);
+                if (fields.length != 3 || result.put(fields[0], new String[] {fields[1], fields[2]}) != null)
+                    throw new IOException("Malformed installed code registry digest");
+            }
+            return result;
+        } catch (android.system.ErrnoException failure) { throw new IOException(failure); }
+    }
+
     /** "base.apk=SHA-256;split_x.apk=SHA-256" over the APKs a package runs from. */
     private static String codeManifest(String codePath) throws IOException {
         // Set only by tests (reflection) to stand for a file that cannot be read right now,
