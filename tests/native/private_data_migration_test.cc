@@ -32,6 +32,31 @@ int wmain() try {
   }
   wchar_t temp[MAX_PATH]; Check(GetTempPathW(MAX_PATH, temp) != 0, "temp");
   const std::wstring base = std::wstring(temp) + L"gesher-migration-" + std::to_wstring(GetCurrentProcessId());
+  // Publication must stay relative to the retained parent and refuse to replace
+  // an existing generation. Exercise the production directory rename itself.
+  const auto publish_parent = base + L"-publish";
+  Check(CreateDirectoryW(publish_parent.c_str(), nullptr), "publication parent");
+  {
+    auto parent = File(publish_parent, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    Handle stage(Open(parent.value, L"stage", FILE_ALL_ACCESS, FILE_CREATE, true,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE));
+    const auto identity = Id(stage.value);
+    Rename(stage.value, parent.value, L"published");
+    stage.close();
+    Handle published(Open(parent.value, L"published", FILE_ALL_ACCESS, FILE_OPEN, true,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE));
+    Check(Same(identity, Id(published.value)), "publication retains directory identity");
+    Handle other(Open(parent.value, L"other", FILE_ALL_ACCESS, FILE_CREATE, true,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE));
+    bool collision = false;
+    try { Rename(other.value, parent.value, L"published"); }
+    catch (const Failure& failure) { collision = failure.code == ERROR_ALREADY_EXISTS || failure.code == ERROR_FILE_EXISTS; }
+    Check(collision && Same(identity, Id(published.value)), "publication refuses replacement");
+  }
+  Check(RemoveDirectoryW((publish_parent + L"\\published").c_str()), "remove published");
+  Check(RemoveDirectoryW((publish_parent + L"\\other").c_str()), "remove other generation");
+  Check(RemoveDirectoryW(publish_parent.c_str()), "remove publication parent");
   const auto source = base + L"-source", recovery = base + L"-recovery";
   Check(CreateDirectoryW(source.c_str(), nullptr), "source dir"); Check(CreateDirectoryW(recovery.c_str(), nullptr), "recovery dir");
   const std::vector<BYTE> original{1, 20, 30, 0, 255}; const auto leaf = source + L"\\secret", saved = recovery + L"\\secret";

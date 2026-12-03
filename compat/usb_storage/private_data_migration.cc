@@ -360,11 +360,22 @@ std::array<BYTE, 32> InventoryDigest(const std::vector<Node>& nodes, bool identi
   return hash.Finish();
 }
 void Rename(HANDLE file, HANDLE parent, const std::wstring& leaf) {
+  Need(!leaf.empty() && leaf.size() <= 255 && leaf != L"." && leaf != L".." &&
+      leaf.find_first_of(L"\\/:\0", 0, 4) == leaf.npos, ERROR_INVALID_NAME);
+  using Set = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+  const auto set = reinterpret_cast<Set>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile"));
+  Need(set != nullptr, ERROR_NOT_SUPPORTED);
   const size_t bytes = offsetof(FILE_RENAME_INFO, FileName) + leaf.size() * sizeof(wchar_t);
   std::vector<BYTE> buffer(bytes); auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
   info->ReplaceIfExists = FALSE; info->RootDirectory = parent; info->FileNameLength = static_cast<DWORD>(leaf.size() * 2);
   std::memcpy(info->FileName, leaf.data(), leaf.size() * 2);
-  Win(SetFileInformationByHandle(file, FileRenameInfo, info, static_cast<DWORD>(buffer.size())));
+  // The Win32 wrapper rejects this relative target with ERROR_INVALID_PARAMETER.
+  // Keep the already authenticated parent handle rather than reconstructing a
+  // DOS path that could resolve through a replaced directory.
+  IO_STATUS_BLOCK io{};
+  const auto status = set(file, &io, info, static_cast<ULONG>(buffer.size()),
+      static_cast<FILE_INFORMATION_CLASS>(10));  // FileRenameInformation.
+  if (status < 0) throw Failure{NativeError(status)};
 }
 struct Journal { uint32_t magic = 0x314d4447, version = 2, phase = 1, reserved = 0; FILE_ID_INFO source{}, recovery{}, target{}; std::array<BYTE, 32> inventory{}, content{}, manifest{}; };
 std::wstring Hex(const BYTE* bytes, size_t count) {
