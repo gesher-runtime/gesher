@@ -526,18 +526,25 @@ void Retire(std::vector<Node>* remaining, const std::vector<Original>& originals
 } // namespace
 
 DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
+  const auto mark = [&migration](const char* phase) { if (migration.diagnostic_stage) *migration.diagnostic_stage = phase; };
+  mark("data.private-migration.tokens");
   Need(migration.desktop_token && migration.private_token, ERROR_INVALID_PARAMETER);
   const auto desktop = User(migration.desktop_token), private_user = User(migration.private_token);
   const PSID private_sid = reinterpret_cast<const TOKEN_USER*>(private_user.data())->User.Sid;
   Need(!EqualSid(reinterpret_cast<const TOKEN_USER*>(desktop.data())->User.Sid, private_sid), ERROR_ACCESS_DENIED);
+  mark("data.private-migration.paths");
   const auto source_path = Full(migration.source_data), target_path = Full(migration.target_data);
   Need(!Under(source_path, target_path) && !Under(target_path, source_path), ERROR_INVALID_NAME);
+  mark("data.private-migration.security-descriptor");
   Security security(private_sid, migration.system_server_sid);
+  mark("data.private-migration.journal-root");
   Chain journal_root(Full(migration.journal_directory), FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES);
   security.Verify(journal_root.get());
+  mark("data.private-migration.binding");
   Digest binding; binding.Add(source_path.c_str(), (source_path.size() + 1) * 2); binding.Add(target_path.c_str(), (target_path.size() + 1) * 2);
   const auto digest = binding.Finish(); const auto suffix = Hex(digest.data(), 16);
   const auto name = L"data-migration-" + Hex(digest.data(), digest.size()) + L".journal";
+  mark("data.private-migration.journal-open");
   Handle journal; bool fresh = false;
   try { journal.value = Open(journal_root.get(), name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_OPEN, false, 0); }
   catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; fresh = true; }
@@ -547,6 +554,7 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     if (raw.empty()) fresh = true; // Interrupted before the first durable phase.
     else { Need(raw.size() == sizeof(state)); std::memcpy(&state, raw.data(), sizeof(state)); Need(state.magic == 0x314d4447 && state.version == 2 && state.reserved == 0 && state.phase >= 1 && state.phase <= 4); }
   }
+  mark("data.private-migration.target-parent");
   const size_t slash = target_path.rfind(L'\\'); Need(slash > 2, ERROR_INVALID_NAME);
   Chain target_parent(target_path.substr(0, slash), FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL);
   security.Verify(target_parent.get());
@@ -554,11 +562,13 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL, FILE_OPEN, true));
     security.Verify(target.value); Need(Same(state.target, Id(target.value)), ERROR_NOT_SAME_OBJECT); return ERROR_SUCCESS;
   }
+  mark("data.private-migration.source-root");
   std::unique_ptr<Chain> source;
   try { source = std::make_unique<Chain>(source_path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | DELETE); }
   catch (const Failure& failure) { if (failure.code != ERROR_PATH_NOT_FOUND && failure.code != ERROR_FILE_NOT_FOUND) throw; if (fresh) return ERROR_SUCCESS; Need(state.phase == 4, ERROR_PATH_NOT_FOUND); }
   Need(source != nullptr, ERROR_PATH_NOT_FOUND);
   Need(migration.elevated_consent, ERROR_ELEVATION_REQUIRED);
+  mark("data.private-migration.source-authorization");
   if (fresh) {
     Win(ImpersonateLoggedOnUser(SourceAuthorization(migration)));
     try { Chain readable(source_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE); Need(Same(Id(readable.get()), Id(source->get())), ERROR_NOT_SAME_OBJECT); }
@@ -567,6 +577,7 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     try { Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES, FILE_OPEN, true)); throw Failure{ERROR_ALREADY_EXISTS}; }
     catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; }
   }
+  mark("data.private-migration.stop-legacy");
   Need(bool(migration.stop_legacy), ERROR_INVALID_PARAMETER); const auto stopped = migration.stop_legacy(); Need(stopped == ERROR_SUCCESS, stopped);
   if (journal.value == INVALID_HANDLE_VALUE) journal.value = Open(journal_root.get(), name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_CREATE, false, 0, security.sd.value);
   security.Verify(journal.value);

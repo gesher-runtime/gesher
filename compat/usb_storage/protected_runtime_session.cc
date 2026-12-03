@@ -733,6 +733,7 @@ bool Session::AllowedEnvironment(const std::wstring& value, bool command) const 
 }
 
 DWORD Session::MigrateDesktopData(HANDLE desktop) {
+  startup_stage_ = "data.private-migration.desktop-location";
   std::wstring source = options_.desktop_profile;
   if (source.empty()) {
     PWSTR value = nullptr;
@@ -801,6 +802,7 @@ DWORD Session::MigrateDesktopData(HANDLE desktop) {
   migration.desktop_token = desktop; migration.private_token = identity_->token();
   migration.elevated_consent = options_.elevated_migration_consent;
   migration.system_server_sid = service_profile_->sid.value; migration.stop_legacy = stop_legacy;
+  migration.diagnostic_stage = &startup_stage_;
   return MigratePrivateData(migration);
 }
 

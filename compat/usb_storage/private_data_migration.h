@@ -20,6 +20,8 @@ struct PrivateDataMigration {
   // Stops exact old-runtime jobs and retains their native launch fence until
   // MigratePrivateData returns. Failure forbids sealing/copying/admission.
   std::function<DWORD()> stop_legacy;
+  // Optional authority-owned literal phase receipt. Never contains user data.
+  const char** diagnostic_stage = nullptr;
 };
 // Originals are copied exactly to a sealed private recovery archive; source
 // leaves are retired with classical delete-pending only after verified publish.
