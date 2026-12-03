@@ -272,7 +272,7 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   // Explicit standalone modes retain their isolated supervisor. They cannot
   // attach to or read the installed private device's data.
   for (int i = start + 1; i < argc; ++i)
-    if (AnyOf(argv[i], {L"--single-process", L"--system-server"})) return std::nullopt;
+    if (AnyOf(Lower(argv[i]), {L"--single-process", L"--system-server"})) return std::nullopt;
   using usb_storage::PrivateDeviceOperation;
   usb_storage::PrivateDeviceRequest request;
   request.profile.assign(reinterpret_cast<const char16_t*>(profile.data()), profile.size());

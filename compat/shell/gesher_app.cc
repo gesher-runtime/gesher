@@ -883,7 +883,13 @@ int wmain(int argc, wchar_t* argv[]) {
     for (int i = 1; i < argc; ++i) arguments.emplace_back(argv[i]);
     // Explorer starts the native launcher without a console. Do not allocate
     // a new PowerShell console in that case; redirected/inherited I/O remains.
-    return RunProcessWait(powershell, arguments, GetConsoleWindow() ? 0 : CREATE_NO_WINDOW);
+    const int result = RunProcessWait(powershell, arguments, GetConsoleWindow() ? 0 : CREATE_NO_WINDOW);
+    if (result == 0 && first == L"apk-info" && argc >= 4) {
+      const int installed = gesher::shell::CompletePrivateApkInfo(FullPath(argv[3]));
+      if (installed) PrintErrorLine(L"Gesher could not query the installed private package (Windows error " + std::to_wstring(installed) + L").");
+      return installed;
+    }
+    return result;
   }
   SetEnvironmentVariableW(kSandboxEnv, nullptr);
   bool enable_microg = Env(kMicrogEnv).empty() && FileExists(JoinPath(root, L"microg.enabled"));
