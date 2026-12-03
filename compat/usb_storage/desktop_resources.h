@@ -20,7 +20,7 @@ class DesktopResources {
  private:
   DesktopResources() = default;
   DWORD Refresh(const char** startup_stage);
-  DWORD LocaleSnapshot(std::string* output);
+  DWORD LocaleSnapshot(std::string* output, const char** startup_stage);
   DWORD Write(const std::wstring& name, const std::string& bytes);
   HANDLE token_ = nullptr, stop_ = nullptr;
   std::vector<HANDLE> directories_;

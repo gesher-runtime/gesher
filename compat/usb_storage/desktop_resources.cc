@@ -178,7 +178,7 @@ DWORD DesktopResources::Write(const std::wstring& name, const std::string& bytes
   CloseHandle(file.value); file.value = nullptr;
   return MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? ERROR_SUCCESS : GetLastError();
 }
-DWORD DesktopResources::LocaleSnapshot(std::string* output) {
+DWORD DesktopResources::LocaleSnapshot(std::string* output, const char** startup_stage) {
   HANDLE job_raw = nullptr;
   DWORD status = CreateProtectedOwnerJob(&job_raw);
   if (status != ERROR_SUCCESS) return status;
@@ -204,7 +204,7 @@ DWORD DesktopResources::LocaleSnapshot(std::string* output) {
       {}, sid, session, nullptr, job.value};
   spec.standard_handles = {empty.value, writer.value, empty.value};
   std::unique_ptr<AuthorityLaunch> child;
-  status = AuthorityLaunch::CreateDesktop(token_, spec, &child);
+  status = AuthorityLaunch::CreateDesktop(token_, spec, &child, startup_stage);
   if (status == ERROR_SUCCESS) status = child->Resume();
   if (status != ERROR_SUCCESS) return status;
   const HANDLE waits[] = {stop_, child->process()};
@@ -227,7 +227,7 @@ DWORD DesktopResources::Refresh(const char** startup_stage) {
   const auto stage = [startup_stage](const char* name) { if (startup_stage) *startup_stage = name; };
   stage("data.desktop-resources.locale-snapshot");
   std::string locale;
-  DWORD status = LocaleSnapshot(&locale);
+  DWORD status = LocaleSnapshot(&locale, startup_stage);
   if (status != ERROR_SUCCESS) return status;
   const auto generation = std::to_string(++generation_);
   stage("data.desktop-resources.state-pending");
@@ -331,9 +331,12 @@ DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_prof
   stage("data.desktop-resources.retain-token");
   // The locale helper's authenticated desktop launcher accepts a primary WTS
   // token and derives its ordinary restricted child. A primary token also
-  // supports ImpersonateLoggedOnUser for the fixed proxy/settings queries;
-  // retain only query/duplicate rights and never inherit it into a child.
-  if (!DuplicateTokenEx(desktop, TOKEN_QUERY | TOKEN_DUPLICATE, nullptr, SecurityImpersonation,
+  // supports ImpersonateLoggedOnUser for the fixed proxy/settings queries.
+  // CreateRestrictedToken preserves handle rights: its private working copy
+  // needs ADJUST_DEFAULT for integrity/default-DACL restriction and ASSIGN_PRIMARY
+  // for CreateProcessAsUser. No token handle is inherited into a child.
+  constexpr DWORD rights = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY;
+  if (!DuplicateTokenEx(desktop, rights, nullptr, SecurityImpersonation,
       TokenPrimary, &value->token_)) return GetLastError();
   stage("data.desktop-resources.stop-event");
   value->stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
