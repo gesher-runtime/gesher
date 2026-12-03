@@ -59,16 +59,31 @@ void RawDnsRpcContracts() {
     Require(server != INVALID_HANDLE_VALUE, "real raw-DNS NPFS endpoint");
     SID_AND_ATTRIBUTES capability{internet.value, SE_GROUP_ENABLED};
     SECURITY_CAPABILITIES caps{package.value, mode == 1 ? nullptr : &capability, mode == 1 ? 0u : 1u, 0};
-    SIZE_T bytes = 0; InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes); std::vector<BYTE> storage(bytes);
+    SECURITY_ATTRIBUTES inherited{sizeof(inherited), nullptr, TRUE};
+    HANDLE report_read = nullptr, report_write = nullptr;
+    Require(CreatePipe(&report_read, &report_write, &inherited, 0), "private raw-DNS child diagnostic pipe");
+    FixtureHandle observations(report_read), report(report_write);
+    Require(SetHandleInformation(observations.get(), HANDLE_FLAG_INHERIT, 0), "retain diagnostic reader only in controller");
+    FixtureHandle null_input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &inherited, OPEN_EXISTING, 0, nullptr));
+    Require(null_input.get() != INVALID_HANDLE_VALUE, "real raw-DNS probe stdin");
+    HANDLE handles[]{null_input.get(), report.get()};
+    SIZE_T bytes = 0; InitializeProcThreadAttributeList(nullptr, 2, 0, &bytes); std::vector<BYTE> storage(bytes);
     auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    Require(InitializeProcThreadAttributeList(list, 1, 0, &bytes) && UpdateProcThreadAttribute(list, 0,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps), nullptr, nullptr), "actual lowbox DNS token attributes");
+    Require(InitializeProcThreadAttributeList(list, 2, 0, &bytes) && UpdateProcThreadAttribute(list, 0,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps), nullptr, nullptr) &&
+        UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof(handles), nullptr, nullptr),
+        "actual lowbox DNS token attributes and exact diagnostic handles");
     STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup); startup.lpAttributeList = list;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = null_input.get();
+    startup.StartupInfo.hStdOutput = report.get(); startup.StartupInfo.hStdError = report.get();
     auto command = L"\"" + raw_dns_image + L"\" " + name + L" " + std::to_wstring(index) + L" " + std::to_wstring(mode);
     PROCESS_INFORMATION child{};
-    const BOOL created = CreateProcessW(raw_dns_image.c_str(), command.data(), nullptr, nullptr, FALSE,
+    const BOOL created = CreateProcessW(raw_dns_image.c_str(), command.data(), nullptr, nullptr, TRUE,
         CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &child);
     DeleteProcThreadAttributeList(list); Require(created != FALSE, "actual custom-only AppContainer DNS client");
+    report.reset();
     FixtureHandle process(child.hProcess), thread(child.hThread);
     Require(AssignProcessToJobObject(raw_dns_job.get(), process.get()), "own exact DNS child process");
     identity::Process actual;
@@ -108,7 +123,24 @@ void RawDnsRpcContracts() {
     });
     Require(ResumeThread(thread.get()) == 1, "resume exact enrolled lowbox DNS caller");
     DWORD result = 1;
-    Require(WaitForSingleObject(process.get(), 25000) == WAIT_OBJECT_0 && GetExitCodeProcess(process.get(), &result) && !result,
+    const DWORD waited = WaitForSingleObject(process.get(), 25000);
+    const BOOL exited = GetExitCodeProcess(process.get(), &result);
+    std::printf("Raw DNS actual child receipt: mode=%d pid=%lu birth=%llu wait=0x%08lx exit=0x%08lx inspected=%d\n",
+        mode, actual.pid, static_cast<unsigned long long>(actual.birth), waited, result, exited != FALSE);
+    if (waited != WAIT_OBJECT_0) {
+      TerminateProcess(process.get(), ERROR_TIMEOUT);
+      WaitForSingleObject(process.get(), 6000);
+    }
+    char diagnostic[8193]{}; DWORD available = 0;
+    if (PeekNamedPipe(observations.get(), nullptr, 0, nullptr, &available, nullptr) && available) {
+      DWORD received = 0;
+      Require(ReadFile(observations.get(), diagnostic, (std::min<DWORD>)(available, 8192), &received, nullptr),
+          "read bounded actual raw-DNS child stderr");
+      diagnostic[received] = 0;
+      std::printf("Raw DNS actual child diagnostics: %s\n", diagnostic);
+    }
+    std::fflush(stdout);
+    Require(waited == WAIT_OBJECT_0 && exited && !result,
         "actual opcode38 lowbox configured-DNS result or exact denial");
     serving.join(); occupied.clear();
     if (mode != 6) Require(g_peer_registry->Retire(actual.pid, actual.birth), "retire exact raw-DNS caller generation");
