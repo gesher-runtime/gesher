@@ -2449,7 +2449,7 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
 }
 
 #ifdef GESHER_PROTECTED_BINDER
-void ServeDesktopMedia(HANDLE pipe, gesher::binder::desktop_media_wire::Kind kind, bool info,
+[[maybe_unused]] void ServeDesktopMedia(HANDLE pipe, gesher::binder::desktop_media_wire::Kind kind, bool info,
     const std::function<bool()>& live,
     const std::function<bool(gesher::binder::desktop_media_wire::Check, const gesher::capture_policy::Attribution&)>& allowed,
     HANDLE controls = nullptr, uint32_t owner = 0, const std::u16string& label = {}) {
