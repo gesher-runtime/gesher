@@ -136,7 +136,7 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   step("data.private-system-view.source-identity-hash");Check(private_assets::Hash(pins->source,true,&identity));
   step("data.private-system-view.source-content-hash");Check(private_assets::Hash(pins->source,false,&content));
   const auto parent=realm+L"\\system-views";
-  step("data.private-system-view.parent-directory");Check(private_assets::Directory(parent,private_sid,server_sid,&pins->parent));
+  step("data.private-system-view.parent-directory");Check(private_assets::Directory(parent,private_sid,server_sid,&pins->parent,startup_stage));
   const auto name=Hex(identity),target=parent+L"\\system-"+name,stage=parent+L"\\building-"+name;
   step("data.private-system-view.target-existence");const DWORD existing=GetFileAttributesW(target.c_str());
   if(existing==INVALID_FILE_ATTRIBUTES) {

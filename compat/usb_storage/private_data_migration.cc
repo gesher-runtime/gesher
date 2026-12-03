@@ -161,19 +161,31 @@ struct Security {
         owner, nullptr, acl, nullptr);
     Need(status == ERROR_SUCCESS, status);
   }
-  void Verify(HANDLE file, bool fresh_private_object = false) const {
+  void Verify(HANDLE file, bool fresh_private_object = false,
+              const char** startup_stage = nullptr, bool parent = false) const {
+    const auto mark = [startup_stage](const char* name) { if (startup_stage) *startup_stage = name; };
     Local descriptor; PSID owner = nullptr; PACL acl = nullptr;
+    mark(parent ? "data.private-system-view.parent-directory.parent-security-query" : "data.private-system-view.parent-directory.child-security-query");
     const auto status = GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
         &owner, nullptr, &acl, nullptr, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.value));
     Need(status == ERROR_SUCCESS, status);
-    Need(owner && (IsWellKnownSid(owner, WinLocalSystemSid) || (fresh_private_object && EqualSid(owner, private_sid))) && acl && IsValidAcl(acl), ERROR_ACCESS_DENIED);
+    mark(parent ? "data.private-system-view.parent-directory.parent-owner" : "data.private-system-view.parent-directory.child-owner");
+    Need(owner && (IsWellKnownSid(owner, WinLocalSystemSid) || (fresh_private_object && EqualSid(owner, private_sid))), ERROR_ACCESS_DENIED);
+    mark(parent ? "data.private-system-view.parent-directory.parent-acl" : "data.private-system-view.parent-directory.child-acl");
+    Need(acl && IsValidAcl(acl), ERROR_ACCESS_DENIED);
     SECURITY_DESCRIPTOR_CONTROL control{}; DWORD revision = 0;
-    Win(GetSecurityDescriptorControl(descriptor.value, &control, &revision)); Need(fresh_private_object || (control & SE_DACL_PROTECTED), ERROR_ACCESS_DENIED);
+    mark(parent ? "data.private-system-view.parent-directory.parent-control-query" : "data.private-system-view.parent-directory.child-control-query");
+    Win(GetSecurityDescriptorControl(descriptor.value, &control, &revision));
+    mark(parent ? "data.private-system-view.parent-directory.parent-protection" : "data.private-system-view.parent-directory.child-protection");
+    Need(fresh_private_object || (control & SE_DACL_PROTECTED), ERROR_ACCESS_DENIED);
     for (DWORD i = 0; i < acl->AceCount; ++i) {
+      mark(parent ? "data.private-system-view.parent-directory.parent-ace-query" : "data.private-system-view.parent-directory.child-ace-query");
       void* raw = nullptr; Win(GetAce(acl, i, &raw)); const auto* header = static_cast<ACE_HEADER*>(raw);
       if (header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+      mark(parent ? "data.private-system-view.parent-directory.parent-ace-type" : "data.private-system-view.parent-directory.child-ace-type");
       Need(header->AceType == ACCESS_ALLOWED_ACE_TYPE, ERROR_ACCESS_DENIED);
       const PSID trustee = const_cast<DWORD*>(&static_cast<const ACCESS_ALLOWED_ACE*>(raw)->SidStart);
+      mark(parent ? "data.private-system-view.parent-directory.parent-ace-principal" : "data.private-system-view.parent-directory.child-ace-principal");
       Need(IsValidSid(trustee) && (IsWellKnownSid(trustee, WinLocalSystemSid) ||
           IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) || IsWellKnownSid(trustee, WinCreatorOwnerRightsSid) ||
           EqualSid(trustee, private_sid) || (server_sid && EqualSid(trustee, server_sid))), ERROR_ACCESS_DENIED);
@@ -828,14 +840,24 @@ DWORD Hash(const Snapshot& source, bool identity, std::array<BYTE,32>* result) t
   }
   *result = hash.Finish(); return ERROR_SUCCESS;
 } catch (const Failure& failure) { return failure.code; } catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
-DWORD Directory(const std::wstring& path, PSID private_sid, PSID parent_server_sid, std::shared_ptr<void>* pin) try {
+DWORD Directory(const std::wstring& path, PSID private_sid, PSID parent_server_sid, std::shared_ptr<void>* pin,
+                const char** startup_stage) try {
+  const auto mark = [startup_stage](const char* name) { if (startup_stage) *startup_stage = name; };
+  mark("data.private-system-view.parent-directory.arguments");
   Need(private_sid && IsValidSid(private_sid) && pin && !*pin, ERROR_INVALID_PARAMETER);
   const auto full = Full(path); const auto slash = full.rfind(L'\\'); Need(slash > 2, ERROR_INVALID_NAME);
   auto tree = std::make_shared<Tree>();
+  mark("data.private-system-view.parent-directory.open-parent");
   tree->ancestors = std::make_unique<Chain>(full.substr(0, slash), FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES);
-  Security parent_security(private_sid, parent_server_sid); parent_security.Verify(tree->ancestors->get());
-  Security security(private_sid); Handle root(Open(tree->ancestors->get(), full.substr(slash + 1), FILE_ALL_ACCESS, FILE_OPEN_IF, true, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
-  Info(root.value, true); security.Verify(root.value); tree->ancestors->pins.push_back(std::move(root)); *pin = std::move(tree); return ERROR_SUCCESS;
+  mark("data.private-system-view.parent-directory.parent-security-descriptor");
+  Security parent_security(private_sid, parent_server_sid); parent_security.Verify(tree->ancestors->get(), false, startup_stage, true);
+  mark("data.private-system-view.parent-directory.child-security-descriptor");
+  Security security(private_sid);
+  mark("data.private-system-view.parent-directory.create-child");
+  Handle root(Open(tree->ancestors->get(), full.substr(slash + 1), FILE_ALL_ACCESS, FILE_OPEN_IF, true, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
+  mark("data.private-system-view.parent-directory.child-type");
+  Info(root.value, true); security.Verify(root.value, false, startup_stage);
+  tree->ancestors->pins.push_back(std::move(root)); *pin = std::move(tree); return ERROR_SUCCESS;
 } catch (const Failure& failure) { return failure.code; } catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
 DWORD Copy(const Snapshot& source, const std::wstring& destination, PSID private_sid, const Omit& omit) try {
   Need(source.owner && private_sid && IsValidSid(private_sid), ERROR_INVALID_PARAMETER);

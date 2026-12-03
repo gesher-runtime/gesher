@@ -14,5 +14,6 @@ using Omit = std::function<bool(std::wstring_view)>;
 DWORD Pin(const std::wstring& path, const Omit&, Snapshot*);
 DWORD Hash(const Snapshot&, bool identity, std::array<BYTE,32>*);
 DWORD Copy(const Snapshot&, const std::wstring& destination, PSID private_sid, const Omit&);
-DWORD Directory(const std::wstring& path, PSID private_sid, PSID parent_server_sid, std::shared_ptr<void>* pin);
+DWORD Directory(const std::wstring& path, PSID private_sid, PSID parent_server_sid, std::shared_ptr<void>* pin,
+                const char** startup_stage = nullptr);
 }
