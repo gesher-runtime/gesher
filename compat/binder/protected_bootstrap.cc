@@ -74,7 +74,7 @@ DWORD CheckServiceConfig(SC_HANDLE service) {
   const std::wstring image = L"\"" + std::wstring(folder.get()) +
       LR"(\Gesher Raw USB Broker\gesher-usb-authority.exe" service)";
   if (config->dwServiceType != SERVICE_WIN32_OWN_PROCESS ||
-      config->dwStartType != SERVICE_DEMAND_START ||
+      (config->dwStartType != SERVICE_DEMAND_START && config->dwStartType != SERVICE_AUTO_START) ||
       !SameText(config->lpServiceStartName, L"LocalSystem") ||
       !SameText(config->lpBinaryPathName, image.c_str())) {
     return ERROR_ACCESS_DENIED;
