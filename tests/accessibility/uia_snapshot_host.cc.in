@@ -38,9 +38,14 @@ constexpr HRESULT E_PENDING = static_cast<HRESULT>(0x8000000au);
 constexpr int COINIT_MULTITHREADED = 0, CLSCTX_INPROC_SERVER = 0;
 constexpr VARTYPE VT_EMPTY = 0, VT_I4 = 3, VT_BSTR = 8, VT_BOOL = 11;
 constexpr int ToggleState_On = 1, ROLE_SYSTEM_GROUPING = 0x14;
+constexpr int CHILDID_SELF = 0, UIA_PaneControlTypeId = 50033, UIA_GroupControlTypeId = 50026,
+              UIA_TextControlTypeId = 50020, UIA_HeaderControlTypeId = 50034;
 #define SUCCEEDED(value) ((value) >= 0)
 #define FAILED(value) ((value) < 0)
 #define WINAPI
+#ifdef __uuidof
+#undef __uuidof
+#endif
 #define __uuidof(...) 0
 struct CLSID { uint32_t a; uint16_t b, c; uint8_t d[8]; };
 struct RECT { int left, top, right, bottom; };
@@ -112,7 +117,11 @@ struct IUIAutomationSelectionItemPattern : Ref { HRESULT Select() { return E_FAI
 // and native provider interfaces are qualified by the unchanged Windows track.
 struct IRawElementProviderSimple : Ref { HRESULT GetPropertyValue(int, VARIANT*) { return E_FAIL; } };
 struct IServiceProvider : Ref { HRESULT QueryService(int, int, void**) { return E_FAIL; } };
-struct IAccessible : Ref { HRESULT QueryInterface(int, void**) { return E_FAIL; } };
+struct IDispatch : Ref { HRESULT QueryInterface(int, void**) { return E_FAIL; } };
+struct IAccessible : Ref {
+  HRESULT QueryInterface(int, void**) { return E_FAIL; }
+  HRESULT get_accChild(VARIANT, IDispatch**) { return E_FAIL; }
+};
 struct IUIAutomationLegacyIAccessiblePattern : Ref {
   HRESULT DoDefaultAction() { return E_FAIL; }
   HRESULT get_CurrentChildId(int*) { return E_FAIL; }

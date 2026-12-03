@@ -218,11 +218,25 @@ bool NativeHeading(IUIAutomationElement* element, std::wstring* name) {
   if (FAILED(status) || !pattern) return unavailable("legacy-pattern", status);
   int child = -1;
   status = pattern->get_CurrentChildId(&child);
-  if (FAILED(status) || child != 0) return unavailable("legacy-child", status, child);
+  if (FAILED(status)) return unavailable("legacy-child", status, child);
   IAccessible* raw_accessible = nullptr;
   status = pattern->GetIAccessible(&raw_accessible);
   UiaPtr<IAccessible> accessible(raw_accessible);
   if (FAILED(status) || !accessible) return unavailable("legacy-accessible", status, child);
+  if (child != CHILDID_SELF) {
+    VARIANT id;
+    VariantInit(&id);
+    id.vt = VT_I4;
+    id.lVal = child;
+    IDispatch* raw_child = nullptr;
+    status = accessible->get_accChild(id, &raw_child);
+    UiaPtr<IDispatch> dispatch(raw_child);
+    if (FAILED(status) || !dispatch) return unavailable("legacy-child-object", status, child);
+    raw_accessible = nullptr;
+    status = dispatch->QueryInterface(__uuidof(IAccessible), reinterpret_cast<void**>(&raw_accessible));
+    accessible.reset(raw_accessible);
+    if (FAILED(status) || !accessible) return unavailable("legacy-child-accessible", status, child);
+  }
   IRawElementProviderSimple* raw_provider = nullptr;
   status = accessible->QueryInterface(__uuidof(IRawElementProviderSimple), reinterpret_cast<void**>(&raw_provider));
   UiaPtr<IRawElementProviderSimple> provider(raw_provider);
@@ -439,7 +453,11 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     legacy_grouping += legacy_role == ROLE_SYSTEM_GROUPING;
     legacy_text += legacy_role == 0x29;  // ROLE_SYSTEM_TEXT.
     legacy_unknown += legacy_role == 0;
-    if (!heading && has_legacy && legacy_role == ROLE_SYSTEM_GROUPING) {
+    // MSAA proxies need not retain the provider's native grouping role. Ask
+    // the exact accessible object for heading metadata rather than guessing
+    // its semantics from the proxy's control/legacy role or displayed text.
+    if (!heading && has_legacy && (type == UIA_PaneControlTypeId || type == UIA_GroupControlTypeId ||
+        type == UIA_TextControlTypeId || type == UIA_HeaderControlTypeId)) {
       heading = NativeHeading(e, &native_heading_name);
     }
     heading_nodes += heading;
