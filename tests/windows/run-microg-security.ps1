@@ -543,8 +543,12 @@ try {
         'PASS private authenticator continuation denied across UIDs', 'all passed'
     ) 'all passed'
     $null = Tool 'stop-continuation-probe' @('am', 'force-stop', $probe)
+    $grantOperator = @()
+    if ((DeviceState)['protected_binder'] -ceq 'true') {
+        $grantOperator = @('probe-ungranted', '--device-operator')
+    }
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'explicit-account-grant' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'true')
+    $text = InvokeVm 'explicit-account-grant' (@('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'true') + $grantOperator)
     RequireOutput 'explicit host credential grant' $text @('AccountSecurityTest all passed')
     $env:GESHER_BINDER_UID = $null
     $null = Activity 'attached-explicit-token-grant' $probe '.ProbeActivity' @('--ez', 'expect-token', 'true') @(
@@ -552,7 +556,7 @@ try {
     ) 'all passed'
     $null = Tool 'stop-granted-probe' @('am', 'force-stop', $probe)
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'explicit-account-revoke' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'false')
+    $text = InvokeVm 'explicit-account-revoke' (@('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'false') + $grantOperator)
     RequireOutput 'explicit host credential revoke' $text @('AccountSecurityTest all passed')
     $env:GESHER_BINDER_UID = $null
     $null = Activity 'attached-probe-after-revoke' $probe '.ProbeActivity' @() $probeExpected 'all passed'

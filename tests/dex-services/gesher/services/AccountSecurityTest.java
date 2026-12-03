@@ -804,6 +804,18 @@ public final class AccountSecurityTest {
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
         if (args.length > 0 && args[0].equals("grant-probe")) {
+            if (args.length > 3 && args[3].equals("--device-operator")) {
+                // Use the same native-owned operator admission as RuntimeCommands.
+                // An environment UID alone must never authorize a protected device.
+                Properties state = com.gesher.server.Device.read(com.gesher.server.Device.stateFile());
+                require(state != null && "true".equals(state.getProperty(com.gesher.server.Device.STATE_PROTECTED))
+                        && java.util.Objects.equals(System.getenv("GESHER_BINDER"),
+                                state.getProperty(com.gesher.server.Device.STATE_DEVICE))
+                        && com.gesher.server.Zygote.nativePrepareProtectedOperator(
+                                com.gesher.server.Device.pid(state, com.gesher.server.Device.BINDERD),
+                                com.gesher.server.Device.startTime(state, com.gesher.server.Device.BINDERD)),
+                        "Could not verify the protected fixture operator device");
+            }
             android.content.pm.IPackageManager packages = android.content.pm.IPackageManager.Stub.asInterface(
                     ServiceManager.getService("package"));
             IAccountManager accounts = IAccountManager.Stub.asInterface(ServiceManager.getService("account"));
