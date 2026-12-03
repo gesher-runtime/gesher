@@ -29,3 +29,15 @@ function Get-GesherPrivateAppLogForTest([string]$Package, [string]$Profile = $en
         $owner -eq '00000000-0000-0000-0000-000000000000') { throw 'Invalid current installation owner.' }
     Join-Path $realm "logs\$Package.$owner.log"
 }
+
+function Write-GesherPrivateOperatorFailureForTest([string]$Profile = $env:GESHER_PROFILE) {
+    $logs = Join-Path (Get-GesherPrivateRealmForTest $Profile) 'logs'
+    if (Test-Path -LiteralPath $logs -PathType Container) {
+        Get-ChildItem -LiteralPath $logs -File -Filter 'operator.*.log' |
+            Where-Object { $_.Name -match '^operator\.[0-9]+\.log$' } |
+            Sort-Object LastWriteTimeUtc | Select-Object -Last 3 | ForEach-Object {
+                Write-Host "--- privileged fixture operator evidence: $($_.Name)"
+                Get-Content -LiteralPath $_.FullName -Tail 40 -ErrorAction SilentlyContinue | Write-Host
+            }
+    }
+}

@@ -304,7 +304,9 @@ public final class Launcher {
         if (androidRoot == null || androidRoot.isEmpty()) androidRoot = "/system";
         if (buildProp == null) buildProp = androidRoot + "/build.prop";
         if (frameworkRes == null) frameworkRes = androidRoot + "/framework/framework-res.apk";
-        Main.bootstrap(TAG, buildProp, frameworkRes);
+        // The service-created private operator has already bootstrapped this
+        // process. In particular, its main Looper must not be prepared twice.
+        if (!sAttachedPrivateDevice) Main.bootstrap(TAG, buildProp, frameworkRes);
 
         switch (command) {
             case "network-access": {

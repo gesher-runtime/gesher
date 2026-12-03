@@ -99,6 +99,7 @@ try {
     $events
     'Windows launcher reset and explicit component and URI launches verified'
 } catch {
+    Write-GesherPrivateOperatorFailureForTest $profile
     if (Test-Path -LiteralPath $serverLog) { Get-Content -LiteralPath $serverLog -Tail 60 | Write-Host }
     throw
 } finally {
