@@ -1059,7 +1059,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   HANDLE output = CreateFileW(staged_path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
       nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (output == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS) {
-    output = CreateFileW(staged_path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    output = CreateFileW(staged_path_.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   } else if (output != INVALID_HANDLE_VALUE) {
     Handle writer(output);
@@ -1073,15 +1073,32 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     }
     if (!FlushFileBuffers(output)) return GetLastError();
     writer.reset();
-    output = CreateFileW(staged_path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    output = CreateFileW(staged_path_.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   }
   staged_apk_.reset(output);
   if (output == INVALID_HANDLE_VALUE) return GetLastError();
+  BY_HANDLE_FILE_INFORMATION staged_info{};
+  if (!GetFileInformationByHandle(output, &staged_info)) return GetLastError();
+  if ((staged_info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+      staged_info.nNumberOfLinks != 1) return ERROR_ACCESS_DENIED;
   std::wstring staged_digest;
   startup_stage_ = "data.apk-staged-digest";
   status = Hash(output, &staged_digest);
-  return status == ERROR_SUCCESS && staged_digest != source_digest ? ERROR_FILE_INVALID : status;
+  if (status != ERROR_SUCCESS) return status;
+  if (staged_digest != source_digest) return ERROR_FILE_INVALID;
+  // ART loads this copied source for the initial Activity as well as the
+  // installed APK. Seal the actual pinned file before either process starts;
+  // a sharing lock alone does not make access(W_OK) report read-only.
+  startup_stage_ = "data.apk-staged-read-only";
+  FILE_BASIC_INFO basic{};
+  if (!GetFileInformationByHandleEx(output, FileBasicInfo, &basic, sizeof(basic))) return GetLastError();
+  if (!(basic.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
+    basic.FileAttributes = (basic.FileAttributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_READONLY;
+    if (!SetFileInformationByHandle(output, FileBasicInfo, &basic, sizeof(basic))) return GetLastError();
+  }
+  if (!GetFileInformationByHandleEx(output, FileBasicInfo, &basic, sizeof(basic))) return GetLastError();
+  return (basic.FileAttributes & FILE_ATTRIBUTE_READONLY) ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
 }
 
 DWORD Session::MakeLogs(Entry& entry) {
