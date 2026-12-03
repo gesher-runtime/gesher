@@ -184,10 +184,15 @@ public final class SystemServer {
     }
 
     public static void main(String[] args) {
+        main(args, SystemServer.class);
+    }
+
+    /** Internal supervisors retain their real VM entry token and the same server lifecycle. */
+    static void main(String[] args, Class<?> entryClass) {
         // stdout/stderr are system_server.log: no credentials (docs/logging.md).
         com.gesher.app.LogRedaction.installStandardStreams();
         try {
-            run(args);
+            run(args, java.util.Objects.requireNonNull(entryClass));
         } catch (Throwable t) {
             System.out.flush();
             System.err.println(TAG + ": failed: " + t);
@@ -203,7 +208,7 @@ public final class SystemServer {
         return protectedDevice;
     }
 
-    private static void run(String[] args) throws Exception {
+    private static void run(String[] args, Class<?> entryClass) throws Exception {
         String buildProp = null;
         String frameworkRes = null;
         boolean persistent = false;
@@ -258,6 +263,7 @@ public final class SystemServer {
         if (frameworkRes == null) frameworkRes = androidRoot + "/framework/framework-res.apk";
 
         Main.bootstrap(TAG, buildProp, frameworkRes);
+        final String vmCommandLine = Zygote.vmCommandLine(entryClass.getName());
         if (ProtectedRuntime.enabled()) ExternalStorageAccess.configureProtectedRuntime();
         if (launchInitialApk && (!ProtectedRuntime.enabled() || apks.size() != 1)) {
             throw new SecurityException("Initial protected launch needs one authority-staged APK");
@@ -362,7 +368,7 @@ public final class SystemServer {
             // configured IME before the rest of the device services are published.
             new SettingsProvider();
             cohostControl = new CohostOwnerService(ownerPm, ownerPermissions,
-                    Zygote.vmCommandLine(SystemServer.class.getName()));
+                    vmCommandLine);
             cohostControl.publish();
             startBinderThreads(TAG, 31);
             DeviceControl.writeReady(Device.cohostOwnerReadyFile());
@@ -396,14 +402,14 @@ public final class SystemServer {
         }
         if (persistent && protectedDevice && cohostControl == null) {
             cohostControl = new CohostOwnerService(created.pm, created.atm.permissionRequests(),
-                    Zygote.vmCommandLine(SystemServer.class.getName()));
+                    vmCommandLine);
             cohostControl.publish();
         }
         // Host installation can precede the first application bind. Initialize the
         // server's writable region and real package-cache nonce before publishing APIs.
         created.am.invalidatePermissionCaches();
         ExternalStorageAccess.syncAll(created.pm);
-        startAppProcessesOnDemand(created.atm, created.pm, pinnedInputs);
+        startAppProcessesOnDemand(created.atm, created.pm, pinnedInputs, vmCommandLine);
         Installer installer = persistent ? Installer.create(created.pm, created.atm) : null;
         if (!persistent) {
             Installer.attachMetadata(created.pm, created.atm);
@@ -492,11 +498,12 @@ public final class SystemServer {
      * log.
      */
     private static void startAppProcessesOnDemand(ActivityTaskManagerService atm,
-            PackageManagerService pm, Map<ApkPackage, Zygote.StandaloneInput> pinnedInputs) {
+            PackageManagerService pm, Map<ApkPackage, Zygote.StandaloneInput> pinnedInputs,
+            String vmCommandLine) {
         final String vm;
         try {
             // With the JIT and its profile saver, as Android's app processes (ADR 0054).
-            vm = Dexopt.appVmOptions(Zygote.vmCommandLine(SystemServer.class.getName()));
+            vm = Dexopt.appVmOptions(vmCommandLine);
         } catch (Throwable t) {
             log("app processes are not started on demand (" + t + "): they attach by"
                     + " themselves");

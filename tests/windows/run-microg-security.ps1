@@ -125,13 +125,20 @@ function ReadLog([string] $Path) {
     }
 }
 
-function InvokeVm([string] $Label, [string[]] $Arguments, [int] $TimeoutSeconds = 120) {
+function InvokeVm([string] $Label, [string[]] $Arguments, [int] $TimeoutSeconds = 120, [switch] $BootFixture) {
     $script:sequence++
     $base = Join-Path $run ('{0:D3}-{1}' -f $script:sequence, ($Label -replace '[^A-Za-z0-9.-]', '-'))
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = Join-Path $Dir 'dalvikvm.exe'
     $start.WorkingDirectory = $Dir
-    $start.Arguments = (($script:vm + $Arguments | ForEach-Object { QuoteArgument $_ }) -join ' ')
+    $options = @($script:vm)
+    if ($BootFixture) {
+        # Same runtime package/loader as SystemServer and Zygote, only in this
+        # isolated test device. Ordinary application command lines are unchanged.
+        if ($options.Count -eq 0 -or $options[0] -notlike '-Xbootclasspath:*') { throw 'Missing fixture boot class path.' }
+        $options[0] += ':' + (AndroidPath $ServicesDex)
+    }
+    $start.Arguments = (($options + $Arguments | ForEach-Object { QuoteArgument $_ }) -join ' ')
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
@@ -462,6 +469,9 @@ try {
         Get-ChildItem -LiteralPath "$Dir/fonts" -Filter '*.ttf' -File |
             Copy-Item -Destination "$script:deviceRoot/system/fonts"
     }
+    $startText = InvokeVm 'start-unattached-security-device' @('com.gesher.server.UnattachedSecurityDevice', 'launch') -BootFixture
+    RequireOutput 'genuine protected security fixture device' $startText @('UnattachedSecurityDevice: genuine protected device ready')
+    $null = RememberDevice
     $null = Launcher 'install-owner' @('install', (AndroidPath $DevsvcApk))
     $firstState = RememberDevice
     $null = Launcher 'install-probe' @('install', (AndroidPath $ProbeApk))
@@ -498,14 +508,16 @@ try {
         'account: prepared hidden and visible-but-ungranted attached-probe fixtures'
     ) 'prepared hidden and visible-but-ungranted'
 
-    # Unknown Binder PID is deliberately not an attached application, despite a claimed UID.
-    $env:GESHER_UID = '12345'
-    $env:GESHER_BINDER_UID = '12345'
-    $text = InvokeVm 'unattached-account-denied' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'remote-denied')
-    RequireOutput 'unattached Binder account access denied' $text @('AccountSecurityTest all passed')
-    $text = InvokeVm 'unattached-identity-denied' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.IdentitySecurityTest',
-        'remote-denied', $probe, 'android.permission.POST_NOTIFICATIONS')
-    RequireOutput 'real Binder forged attach and permission mutation denied' $text @('IdentitySecurityTest all passed')
+    # The real SystemServer enrolls an ordinary installed-package AppContainer,
+    # without recording an Android start or attachment. The owner-shell control
+    # process never serves as the negative caller, and no UID environment claim
+    # substitutes for native enrollment or the actual service SecurityExceptions.
+    $text = InvokeVm 'unattached-account-denied' @('com.gesher.server.UnattachedSecurityDevice', 'account') -BootFixture
+    RequireOutput 'unattached Binder account access denied' $text @('UnattachedSecurityDevice: native-enrolled',
+        'javaAttached=false', 'AccountSecurityTest all passed')
+    $text = InvokeVm 'unattached-identity-denied' @('com.gesher.server.UnattachedSecurityDevice', 'identity') -BootFixture
+    RequireOutput 'real Binder forged attach and permission mutation denied' $text @('UnattachedSecurityDevice: native-enrolled',
+        'javaAttached=false', 'IdentitySecurityTest all passed')
     $env:GESHER_UID = $null
     $env:GESHER_BINDER_UID = $null
 

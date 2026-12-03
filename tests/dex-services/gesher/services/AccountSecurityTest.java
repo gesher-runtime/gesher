@@ -356,8 +356,16 @@ public final class AccountSecurityTest {
     }
 
     private static void remoteDenied(String[] args) throws Exception {
-        IAccountManager manager = IAccountManager.Stub.asInterface(ServiceManager.getService("account"));
+        require(android.os.Process.myUid() >= android.os.Process.FIRST_APPLICATION_UID
+                        && android.os.Binder.getCallingUid() == android.os.Process.myUid(),
+                "Remote denial requires the enrolled ordinary application UID");
+        android.os.IBinder accountBinder = ServiceManager.getService("account");
+        require(accountBinder != null && accountBinder.getClass().getName().equals("android.os.BinderProxy"),
+                "Actual remote account service required");
+        IAccountManager manager = IAccountManager.Stub.asInterface(accountBinder);
         require(manager != null, "A real system server is required");
+        System.out.println("AccountSecurityTest: remote caller uid=" + android.os.Process.myUid()
+                + " pid=" + android.os.Process.myPid());
         Account account = new Account(args.length > 1 ? args[1] : "retained-account@example.test",
                 args.length > 2 ? args[2] : "com.gesher.devsvc.account");
         denied(() -> manager.getPassword(account));
