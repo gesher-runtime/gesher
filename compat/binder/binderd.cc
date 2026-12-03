@@ -2280,7 +2280,7 @@ void ServeAndroidDataCapacity(HANDLE pipe, In in) {
   uint32_t version = 0;
   if (!in.Get(&version) || version != wire::kVersion || in.p != in.end) return;
   const auto guest = AuthenticateBroker(pipe);
-  if (!guest || guest->role != peer::Role::kApplication ||
+  if (!guest || (guest->role != peer::Role::kApplication && guest->role != peer::Role::kSystemServer) ||
       guest->generation.principal.container.size == 0) return;
 
   // The trusted launcher converts the active profile's Android data directory

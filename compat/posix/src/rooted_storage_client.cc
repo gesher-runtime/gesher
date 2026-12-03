@@ -132,6 +132,7 @@ int Call(wire::Op operation, const Selection& path, const Selection& target, uin
 }  // namespace
 
 bool HasBroker() {
+  if (usb_storage::ProtectedRuntimeEnabled()) return true;
   const auto& binding = binder_endpoint::Current();
   if (binding.IsGuest() && !binding.IsStandalone()) return true;
   const auto& state = cohost_bootstrap::Current();
@@ -141,7 +142,7 @@ bool HasBroker() {
 int StatAndroidData(wire::Filesystem* filesystem) {
   if (filesystem == nullptr) return EFAULT;
   const auto& binding = binder_endpoint::Current();
-  if (binding.IsGuest() && !binding.IsStandalone()) {
+  if (usb_storage::ProtectedRuntimeEnabled() || (binding.IsGuest() && !binding.IsStandalone())) {
     return binder_endpoint::QueryAndroidDataCapacity(filesystem);
   }
   wire::Reply reply;
@@ -151,8 +152,7 @@ int StatAndroidData(wire::Filesystem* filesystem) {
 Selection Lookup(const std::wstring& mapped) {
   auto drop = drop_mount::Lookup(mapped);
   if (drop.matched) return {true, drop.error, wire::kCredential, std::move(drop.relative), drop.alias};
-  const auto& installed = binder_endpoint::Current();
-  if (installed.IsGuest() && !installed.IsStandalone()) {
+  if (binder_endpoint::IsInstalledApplication()) {
     static const std::wstring code_root = [] {
       const auto data = ExternalStorageDataRoot();
       return data.empty() ? std::wstring{} : AbsoluteDosPath(data + L"\\app");
@@ -170,8 +170,7 @@ Selection Lookup(const std::wstring& mapped) {
   }
   const auto& state = cohost_bootstrap::Current();
   if (!state || state.storage_pipe.empty()) {
-    const auto& binding = binder_endpoint::Current();
-    if (!binding.IsGuest() || binding.IsStandalone()) return {};
+    if (!binder_endpoint::IsInstalledApplication()) return {};
     static const bool isolated = [] {
       process_identity::Process self;
       return process_identity::ReadLiveProcess(GetCurrentProcess(), &self) && self.principal.container.size != 0;

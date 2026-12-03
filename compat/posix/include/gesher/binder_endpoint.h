@@ -159,6 +159,9 @@ class Binding {
 
 Binding& Current();
 bool UsesProtectedNetwork();
+// Both developer-device applications and installed private applications;
+// excludes standalone hosts and SystemServer.
+bool IsInstalledApplication();
 bool UsesProtectedIpc();
 bool UsesProtectedRecordLocks();
 bool CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind);

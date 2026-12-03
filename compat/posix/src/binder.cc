@@ -1037,6 +1037,14 @@ bool binder_endpoint::UsesProtectedNetwork() {
   return Current().IsGuest() ||
       (ProtectedBinderEndpoint() && !usb_storage::ProtectedRuntimeIsSystemServer());
 }
+bool binder_endpoint::IsInstalledApplication() {
+  // Installed private guests have a distinct authenticated bootstrap, not
+  // the developer device's inherited Startup record used by IsGuest().
+  if (Current().IsGuest()) return !Current().IsStandalone();
+  uint32_t uid = 0, gid = 0;
+  return ProtectedBinderEndpoint() && !usb_storage::ProtectedRuntimeIsSystemServer() &&
+      usb_storage::ProtectedRuntimeCredentials(&uid, &gid) && uid >= 10000 && uid <= 19999;
+}
 bool binder_endpoint::UsesProtectedIpc() { return Current().UsesProtectedAudio() || ProtectedBinderEndpoint(); }
 bool binder_endpoint::UsesProtectedRecordLocks() {
   // Private-runtime applications and SystemServer use a different sealed
@@ -1255,7 +1263,7 @@ bool binder_endpoint::LoopbackUsesNativeNamespace() {
 int binder_endpoint::QueryAndroidDataCapacity(rooted_storage_wire::Filesystem* capacity) {
   if (capacity == nullptr) return EFAULT;
   auto& binding = binder_endpoint::Current();
-  if (!binding.IsGuest() || binding.IsStandalone()) return EACCES;
+  if (!IsInstalledApplication() && !ProtectedBinderEndpoint()) return EACCES;
   const std::wstring name = RecordPipeName();
   if (name.empty()) return EACCES;
   RecordPipe pipe{ConnectPipe(name)};
@@ -1285,7 +1293,7 @@ int binder_endpoint::QueryAndroidDataCapacity(rooted_storage_wire::Filesystem* c
 int binder_endpoint::ReopenDirectory(HANDLE source, HANDLE* result) {
   if (!result || !source || source == INVALID_HANDLE_VALUE) return EBADF;
   *result = INVALID_HANDLE_VALUE;
-  if (!Current().IsGuest()) return EACCES;
+  if (!Current().IsGuest() && !IsInstalledApplication()) return EACCES;
   const std::wstring name = RecordPipeName();
   if (name.empty()) return EACCES;
   RecordPipe pipe{ConnectPipe(name)};
@@ -1327,7 +1335,7 @@ int binder_endpoint::InstalledMedia(const rooted_storage_wire::Request& operatio
                                     const std::wstring& path, const std::wstring& target,
                                     rooted_storage_wire::Reply* result) {
   namespace storage = rooted_storage_wire;
-  if (!result || !Current().IsGuest() || Current().IsStandalone()) return EACCES;
+  if (!result || !IsInstalledApplication()) return EACCES;
   if (path.size() > 4096 || target.size() > 4096) return ENAMETOOLONG;
   const std::wstring name = PipeName();
   if (name.empty()) return EACCES;
