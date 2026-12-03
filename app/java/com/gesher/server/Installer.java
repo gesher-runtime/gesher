@@ -696,7 +696,18 @@ final class Installer {
         // thereby turn recoverable old data into a committed deletion.
         recoverRemovals();
         File source = new File(apk);
-        if (!source.isFile()) throw new IllegalArgumentException("no such file: " + apk);
+        if (!source.isFile()) {
+            // File.isFile also returns false for metadata/access failures.
+            // Preserve the actual native cause instead of claiming absence.
+            final android.system.StructStat metadata;
+            try { metadata = android.system.Os.stat(apk); }
+            catch (android.system.ErrnoException failure) {
+                throw new IllegalArgumentException("cannot inspect APK source (stat errno "
+                        + failure.errno + "): " + apk, failure);
+            }
+            throw new IllegalArgumentException("APK source failed regular-file check (stat mode "
+                    + Integer.toOctalString(metadata.st_mode) + "): " + apk);
+        }
         final File original = source;
         // Explicit installs verify supplied bytes, including a same-size/time replacement.
         // An ordinary launch may reuse the recorded source without restoring a removed exemption.

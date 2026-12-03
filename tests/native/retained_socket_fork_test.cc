@@ -109,7 +109,9 @@ std::shared_ptr<relay::DatagramClient> Client(DWORD broker, SOCKET object, bool 
     if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
     return INVALID_HANDLE_VALUE;
   }, [] {}, &gesher::ThreadLeaving);
-  Require(client && !client->Ready(), "attach actual retained endpoint"); return client;
+  const int error = client ? client->Ready() : WSAENOBUFS;
+  if (error) std::fprintf(stderr, "retained endpoint readiness: local=%d error=%d\n", local, error);
+  Require(client && !error, "attach actual retained endpoint"); return client;
 }
 bool Receive(const std::shared_ptr<relay::DatagramClient>& client, std::byte expected) {
   std::byte value{}; size_t copied = 0, full = 0; relay::DatagramPacket packet;
