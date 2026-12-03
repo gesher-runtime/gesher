@@ -113,8 +113,13 @@ public final class UnattachedSecurityDevice {
         require(services != null && SystemServer.isProtectedDevice(), "Genuine SystemServer services required");
         ApkPackage pkg = services.pm.get(PACKAGE);
         require(pkg != null && pkg.uid() >= Process.FIRST_APPLICATION_UID && pkg.uid() <= 19999
-                        && pkg.hasVerifiedSigningIdentity() && pkg.enabledStateOwner() != null
-                        && !SandboxOptOut.isApproved(pkg), "Current installed ordinary fixture package required");
+                        && pkg.hasVerifiedSigningIdentity(), "Current installed ordinary fixture package required");
+        // Normal AppSandbox.spawn publishes/binds the real resource owner before
+        // inspecting it. Perform that same preparation before retaining this
+        // fixture's owner; a newly installed, never-started package may be lazy.
+        services.pm.preparePackageResources(pkg);
+        require(pkg.enabledStateOwner() != null && !SandboxOptOut.isApproved(pkg),
+                "Prepared current isolated installation owner required");
         String owner = pkg.enabledStateOwner();
         int uid = pkg.uid();
         long sequence;
