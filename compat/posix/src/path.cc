@@ -30,6 +30,9 @@
 #include "startup_null.h"
 #include "standalone_input.h"
 #include "rooted_storage_client.h"
+#include "../../usb_storage/protected_runtime_client.h"
+#include <atomic>
+#include <cstdio>
 #include <gesher/drop_mount.h>
 
 #include <string>
@@ -51,6 +54,22 @@
 
 namespace gesher {
 namespace {
+
+// Bounded failure-only receipts: never log application paths or file contents.
+void ProtectedOpenFailure(const char* phase, int flags, DWORD win32 = 0) {
+  const int saved_errno = errno;
+  const DWORD saved_error = GetLastError();
+  const bool protected_runtime = usb_storage::ProtectedRuntimeEnabled();
+  errno = saved_errno;
+  SetLastError(saved_error);
+  if (!protected_runtime) return;
+  static std::atomic<unsigned> receipts{0};
+  if (receipts.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+  std::fprintf(stderr, "gesher-file: protected open phase=%s flags=0x%x errno=%d win32=%lu\n",
+      phase, static_cast<unsigned>(flags), saved_errno, static_cast<unsigned long>(win32));
+  errno = saved_errno;
+  SetLastError(saved_error);
+}
 
 bool IsDriveLetter(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 
@@ -255,6 +274,7 @@ int OpenFile(const std::wstring& path, int flags, mode_t mode) {
   const AccessKind access_kind =
       is_path_only ? AccessKind::kStat : (is_write ? AccessKind::kWrite : AccessKind::kRead);
   if (!CheckExternalStorageAccess(path, access_kind)) {
+    ProtectedOpenFailure("storage-path", flags);
     return -1;
   }
   if ((flags & O_PATH) == 0) flags |= O_LARGEFILE;
@@ -277,7 +297,7 @@ int OpenFile(const std::wstring& path, int flags, mode_t mode) {
     }
     HANDLE owned;
     const int error = storage_root::OpenBootstrap(*bootstrap, &owned);
-    if (error != 0) return errno = error, -1;
+    if (error != 0) { errno = error; ProtectedOpenFailure("bootstrap", flags); return -1; }
     if ((flags & O_CLOEXEC) == 0 && !SetHandleInformation(owned, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
       const int result = FailWithLastError();
       CloseHandle(owned);
@@ -305,7 +325,7 @@ int OpenFile(const std::wstring& path, int flags, mode_t mode) {
     if ((flags & O_DIRECTORY) != 0) access |= wire::kDirectory;
     HANDLE owned;
     const int error = storage_root::Open(rooted, access, &owned);
-    if (error != 0) return errno = error, -1;
+    if (error != 0) { errno = error; ProtectedOpenFailure("rooted", flags); return -1; }
     if ((flags & O_CLOEXEC) == 0 && !SetHandleInformation(owned, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
       const int result = FailWithLastError();
       CloseHandle(owned);
@@ -394,6 +414,7 @@ int OpenFile(const std::wstring& path, int flags, mode_t mode) {
       return errno = EISDIR, -1;
     }
     SetLastError(error);
+    ProtectedOpenFailure("windows-open", flags, error);
     return FailWithLastError();
   }
   if ((flags & (O_NOFOLLOW | O_PATH)) == O_NOFOLLOW && IsSymlinkHandle(h)) {
@@ -402,6 +423,8 @@ int OpenFile(const std::wstring& path, int flags, mode_t mode) {
   }
   if (!CheckExternalStorageHandle(h, access_kind)) {
     CloseHandle(h);
+    errno = EACCES;
+    ProtectedOpenFailure("storage-handle", flags);
     return errno = EACCES, -1;
   }
   BY_HANDLE_FILE_INFORMATION info;

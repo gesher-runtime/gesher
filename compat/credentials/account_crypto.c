@@ -15,6 +15,7 @@
 #include <wincrypt.h>
 #include <shellapi.h>
 #include <jni.h>
+#include <stdio.h>
 #include "../locale/ui_locale.h"
 #include "../usb_storage/protected_runtime_role.h"
 
@@ -93,9 +94,12 @@ static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
                          CRYPTPROTECT_UI_FORBIDDEN, &output)
       : CryptUnprotectData(&source, NULL, &entropy, NULL, NULL,
                            CRYPTPROTECT_UI_FORBIDDEN, &output);
+  const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
   SecureZeroMemory(bytes, (SIZE_T)size);
   HeapFree(GetProcessHeap(), 0, bytes);
   if (!ok) {
+    fprintf(stderr, "account-store: DPAPI operation=%s win32=%lu\n",
+        protect ? "protect" : "unprotect", (unsigned long)error);
     Fail(env, "java/lang/SecurityException", "Windows account protection failed");
     return NULL;
   }
