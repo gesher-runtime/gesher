@@ -541,6 +541,12 @@ try {
             $freshData = Join-Path $freshAndroidRoot 'data'
             foreach ($path in $privateRoot, $freshAndroidRoot, $freshData) {
                 [GesherIdentityProbe]::CreatePrivateDirectory($path, $true)
+                $seedAcl = Get-Acl -LiteralPath $path
+                if ($seedAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or
+                    -not $seedAcl.AreAccessRulesProtected) {
+                    throw 'The fixture must begin with an actual Administrators-owned protected private root.'
+                }
+                Assert-DesktopDenied $path
             }
             $legacyAppData = Join-Path $freshData 'data\com.cardwake.otgroot'
             $null = New-Item -ItemType Directory -Path $legacyAppData
@@ -555,6 +561,15 @@ try {
                 if (-not $launch.WaitForExit(120000)) {
                     $launch.Kill()
                     throw 'The elevated original-APK launch did not finish within its bounded readiness interval.'
+                }
+                foreach ($path in $privateRoot, $freshAndroidRoot, $freshData) {
+                    $rootAcl = Get-Acl -LiteralPath $path
+                    $systemOwned = $rootAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18'
+                    Write-Output "EVIDENCE: seeded private root SYSTEM owner=$systemOwned protected=$($rootAcl.AreAccessRulesProtected)"
+                    if ($launch.ExitCode -eq 0 -and (-not $systemOwned -or -not $rootAcl.AreAccessRulesProtected)) {
+                        throw 'The authority did not normalize the trusted imported root to SYSTEM without losing DACL protection.'
+                    }
+                    Assert-DesktopDenied $path
                 }
                 if ($launch.ExitCode -ne 0) { throw "Protected original APK native startup failed with Win32 status $($launch.ExitCode)." }
             } finally { $launch.Dispose() }

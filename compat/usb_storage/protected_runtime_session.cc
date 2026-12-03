@@ -189,7 +189,7 @@ DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = nullptr, bo
   const LocalMemory security(raw);
   SECURITY_ATTRIBUTES attributes{sizeof(attributes), raw, FALSE};
   if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
-  const Handle directory(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
+  const Handle directory(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (directory.get() == INVALID_HANDLE_VALUE) return GetLastError();
@@ -223,6 +223,23 @@ DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = nullptr, bo
         *GetSidSubAuthorityCount(principal) < 2 || *GetSidSubAuthority(principal, 0) != SECURITY_APP_PACKAGE_BASE_RID) {
       return ERROR_ACCESS_DENIED;
     }
+  }
+  if (IsWellKnownSid(owner, WinBuiltinAdministratorsSid)) {
+    // A trusted elevated importer may have created this private root. Only
+    // after validating its entire ACL, normalize its owner on the pinned
+    // object to the broker's SYSTEM identity. Do not replace its DACL.
+    PSID system_owner = nullptr; BOOL defaulted = FALSE;
+    if (!GetSecurityDescriptorOwner(raw, &system_owner, &defaulted) ||
+        !system_owner || !IsWellKnownSid(system_owner, WinLocalSystemSid)) return ERROR_INVALID_OWNER;
+    status = SetSecurityInfo(directory.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+        system_owner, nullptr, nullptr, nullptr);
+    if (status != ERROR_SUCCESS) return status;
+    PSID checked_owner = nullptr; PSECURITY_DESCRIPTOR checked = nullptr;
+    status = GetSecurityInfo(directory.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+        &checked_owner, nullptr, nullptr, nullptr, &checked);
+    const LocalMemory checked_security(checked);
+    if (status != ERROR_SUCCESS) return status;
+    if (!checked_owner || !IsWellKnownSid(checked_owner, WinLocalSystemSid)) return ERROR_ACCESS_DENIED;
   }
   return ERROR_SUCCESS;
 }
