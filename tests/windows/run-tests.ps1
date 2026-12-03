@@ -20,6 +20,10 @@ if ($ListTracks) {
   exit 0
 }
 
+# Tracks may launch a child with this directory as its working directory.
+# Resolve it before constructing classpaths so relative inputs do not double it.
+$Dir = (Resolve-Path -LiteralPath $Dir -ErrorAction Stop).Path
+
 if ($Web3Observer) {
   $script:web3Observer = (Resolve-Path -LiteralPath $Web3Observer).Path
   . "$PSScriptRoot/web3/Observer.ps1"
