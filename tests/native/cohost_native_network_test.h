@@ -234,10 +234,27 @@ void CohostNetworkContracts() {
   auto denied = child(true, false, false);
   Require(enroll(denied, cleanup.job.get()) == ERROR_SUCCESS, "actual WFP policy commits before child admission ACK");
   complete(denied, false);
+  unsigned retirement_sequence = 0;
   const auto retire = [&] {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION before{}, after{};
+    const BOOL before_read = QueryInformationJobObject(cleanup.job.get(), JobObjectBasicAccountingInformation,
+        &before, sizeof(before), nullptr);
+    const DWORD before_error = before_read ? ERROR_SUCCESS : GetLastError();
     launch::Request request; request.action = launch::Action::kRetireNativeNetworkInstallation;
     request.installation = installation;
-    return exchange(request);
+    const auto status = exchange(request);
+    const BOOL after_read = QueryInformationJobObject(cleanup.job.get(), JobObjectBasicAccountingInformation,
+        &after, sizeof(after), nullptr);
+    const DWORD after_error = after_read ? ERROR_SUCCESS : GetLastError();
+    identity::Sid observed_package;
+    Require(observed_package.CopyFrom(package.value), "retain exact retirement diagnostic package");
+    const bool exemption = CohostLoopbackExemption(package.value);
+    const bool contained = g_cohost_native_networks.Contains(observed_package, installation);
+    std::printf("Cohost native actual retirement receipt: sequence=%u wire=%lu before_read=%d before_error=%lu before_active=%lu after_read=%d after_error=%lu after_active=%lu exemption=%d contains=%d\n",
+        ++retirement_sequence, static_cast<unsigned long>(status), before_read != FALSE, before_error, before.ActiveProcesses,
+        after_read != FALSE, after_error, after.ActiveProcesses, exemption, contained);
+    std::fflush(stdout);
+    return status;
   };
   auto owned = child(true, false, true);
   Require(enroll(owned, cleanup.job.get()) == ERROR_SUCCESS, "same exact job and package policy readmitted");

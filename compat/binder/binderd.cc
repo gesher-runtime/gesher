@@ -2092,7 +2092,10 @@ void ServeLaunchAuthority(HANDLE endpoint, ULONG launcher_pid,
       case launch::Action::kRetireNativeNetworkInstallation:
         if (system && request.installation != std::array<uint8_t, 16>{}) {
 #ifdef GESHER_PROTECTED_BINDER
-          accepted = g_cohost_native_networks.RetireInstallation(request.installation) == ERROR_SUCCESS;
+          const DWORD retired = g_cohost_native_networks.RetireInstallation(request.installation);
+          if (retired != ERROR_SUCCESS)
+            std::fprintf(stderr, "binderd: native network installation retirement failed: %lu\n", retired);
+          accepted = retired == ERROR_SUCCESS;
 #else
           accepted = true;  // This build issues no native Windows capability.
 #endif
