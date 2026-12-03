@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using HRESULT = int32_t;
@@ -24,6 +25,7 @@ using UINT = unsigned;
 using HWND = void*;
 using HANDLE = void*;
 using PROPERTYID = int;
+using VARTYPE = uint16_t;
 using BSTR = wchar_t*;
 using jchar = wchar_t;  // The host adapter observes text, not JNI's UTF-16 encoding.
 using jsize = int;
@@ -32,15 +34,20 @@ using jint = int;
 using jclass = void*;
 using jstring = std::wstring*;
 constexpr HRESULT S_OK = 0, E_FAIL = -1, E_UNEXPECTED = -2;
+constexpr HRESULT E_PENDING = static_cast<HRESULT>(0x8000000au);
 constexpr int COINIT_MULTITHREADED = 0, CLSCTX_INPROC_SERVER = 0;
-constexpr int VT_BOOL = 1, VT_I4 = 2, VT_BSTR = 3, ToggleState_On = 1;
+constexpr VARTYPE VT_EMPTY = 0, VT_I4 = 3, VT_BSTR = 8, VT_BOOL = 11;
+constexpr int ToggleState_On = 1;
 #define SUCCEEDED(value) ((value) >= 0)
 #define FAILED(value) ((value) < 0)
 #define WINAPI
 #define __uuidof(...) 0
 struct CLSID { uint32_t a; uint16_t b, c; uint8_t d[8]; };
 struct RECT { int left, top, right, bottom; };
-struct VARIANT { int vt = 0; int boolVal = 0; int lVal = 0; BSTR bstrVal = nullptr; };
+struct VARIANT { VARTYPE vt = VT_EMPTY; int boolVal = 0; int lVal = 0; BSTR bstrVal = nullptr; };
+// Diagnostic receipt only: use the real host PID, with Windows' printf-facing
+// unsigned-long return spelling. No Windows process identity is simulated.
+unsigned long GetCurrentProcessId() { return static_cast<unsigned long>(::getpid()); }
 void VariantInit(VARIANT* v) { *v = {}; }
 void VariantClear(VARIANT* v) { if (v->vt == VT_BSTR) delete[] v->bstrVal; }
 unsigned SysStringLen(BSTR s) { return static_cast<unsigned>(std::wcslen(s)); }
