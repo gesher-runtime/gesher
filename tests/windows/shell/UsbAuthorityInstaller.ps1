@@ -818,7 +818,19 @@ try {
     } else {
         Write-Output 'LIMITATION: no original CardWake APK was supplied; protected ART/activity/WebView startup was not exercised.'
     }
-    if ($journalSnapshot) { Test-RetainedStateReinstall $journalSnapshot }
+    if ($journalSnapshot) {
+        Test-RetainedStateReinstall $journalSnapshot
+        # The ordinary installed launcher uses a persistent private realm, a
+        # different production path from the original one-APK USB session.
+        $installed = & $nativeClient install $apk 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { throw "Actual persistent private installation failed: $installed" }
+        $privateStatus = & $nativeClient status 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -or $privateStatus.Trim() -cne 'ready') {
+            throw "Persistent private installation did not retain a ready realm: $privateStatus"
+        }
+        Assert-ActualJournals $journalSnapshot
+        Write-Output 'PASS: real desktop native launcher installed the original APK through the persistent private realm after reinstall'
+    }
     # Exercise the uninstall stop path with the service still running.
 } finally {
     Write-StartupEvidence $launchStdout

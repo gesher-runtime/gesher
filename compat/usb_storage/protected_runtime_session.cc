@@ -3567,7 +3567,7 @@ class DesktopRealm final : public PrivateDesktopRealm {
   DesktopRealm(const std::wstring& directory, const std::wstring& executable, DWORD session, HANDLE service_stop,
       std::wstring_view profile, bool elevated_consent, wchar_t source_drive, wchar_t legacy_drive)
       : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-        finished_(CreateEventW(nullptr, TRUE, FALSE, nullptr)), executable_(executable) {
+        finished_(CreateEventW(nullptr, TRUE, FALSE, nullptr)), directory_(directory), executable_(executable) {
     ProtectedSessionOptions options; options.persistent_device = true; options.desktop_session = session; options.service_stop = service_stop;
     options.desktop_profile = profile; options.elevated_migration_consent = elevated_consent;
     options.desktop_launcher_drive = source_drive;
@@ -3578,10 +3578,17 @@ class DesktopRealm final : public PrivateDesktopRealm {
   DWORD Start(HANDLE caller_process, HANDLE service_stop) {
     if (!stop_ || !finished_ || !session_->ready_event()) return ERROR_NOT_ENOUGH_MEMORY;
     worker_ = std::thread([this] {
+      RecordStartup(directory_, "desktop.begin", ERROR_SUCCESS);
       DWORD result = ERROR_GEN_FAILURE;
       try { result = session_->Run(executable_, nullptr); }
       catch (const std::bad_alloc&) { result = ERROR_NOT_ENOUGH_MEMORY; }
       catch (const std::system_error&) { result = ERROR_NOT_READY; }
+      if (result != ERROR_SUCCESS) {
+        // Static phase and Windows status only, as for one-APK startup. Never
+        // log caller arguments, profile names, paths or private account values.
+        RecordStartup(directory_, session_->startup_stage(), result, cleanup_,
+            session_->launch_stage(), session_->broker_exit());
+      }
       SetEvent(stop_.get());
       status_.store(result);
       SetEvent(finished_.get());
@@ -3618,7 +3625,7 @@ class DesktopRealm final : public PrivateDesktopRealm {
   }
  private:
   Handle stop_, finished_;
-  std::wstring executable_;
+  std::wstring directory_, executable_;
   ProtectedIdentityCleanup cleanup_;
   std::unique_ptr<Session> session_;
   std::thread worker_;
