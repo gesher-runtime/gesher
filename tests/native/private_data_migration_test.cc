@@ -3,6 +3,7 @@
 #include "../../compat/usb_storage/private_data_migration.cc"
 #include <cstdio>
 using namespace gesher::usb_storage;
+const char* primitive_phase = "DPAPI rewrap";
 namespace {
 void Check(bool ok, const char* message) { if (!ok) { std::fprintf(stderr, "%s (%lu)\n", message, GetLastError()); std::exit(1); } }
 Handle File(const std::wstring& path, DWORD access, DWORD share, DWORD create = OPEN_EXISTING, DWORD flags = 0) {
@@ -31,21 +32,23 @@ int wmain() try {
     record.back() ^= 1; result.clear(); Check(RewrapPrivateDataBlob(token.value, token.value, record, &result) != 0 && result.empty(), "tamper rejected");
   }
   wchar_t temp[MAX_PATH]; Check(GetTempPathW(MAX_PATH, temp) != 0, "temp");
+  primitive_phase = "retained-parent publication";
   const std::wstring base = std::wstring(temp) + L"gesher-migration-" + std::to_wstring(GetCurrentProcessId());
   // Publication must stay relative to the retained parent and refuse to replace
   // an existing generation. Exercise the production directory rename itself.
   const auto publish_parent = base + L"-publish";
   Check(CreateDirectoryW(publish_parent.c_str(), nullptr), "publication parent");
   {
-    auto parent = File(publish_parent, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    auto parent = File(publish_parent, FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE,
                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
     Handle stage(Open(parent.value, L"stage", FILE_ALL_ACCESS, FILE_CREATE, true,
                       FILE_SHARE_READ | FILE_SHARE_WRITE));
     const auto identity = Id(stage.value);
     Rename(stage.value, parent.value, L"published");
     stage.close();
-    Handle published(Open(parent.value, L"published", FILE_ALL_ACCESS, FILE_OPEN, true,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE));
+    Handle published(Open(parent.value, L"published", FILE_READ_ATTRIBUTES, FILE_OPEN, true,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE));
     Check(Same(identity, Id(published.value)), "publication retains directory identity");
     Handle other(Open(parent.value, L"other", FILE_ALL_ACCESS, FILE_CREATE, true,
                       FILE_SHARE_READ | FILE_SHARE_WRITE));
@@ -57,7 +60,9 @@ int wmain() try {
   Check(RemoveDirectoryW((publish_parent + L"\\published").c_str()), "remove published");
   Check(RemoveDirectoryW((publish_parent + L"\\other").c_str()), "remove other generation");
   Check(RemoveDirectoryW(publish_parent.c_str()), "remove publication parent");
+  std::puts("retained-parent publication, stable FileID and nonreplacement passed");
   const auto source = base + L"-source", recovery = base + L"-recovery";
+  primitive_phase = "data inventory and retirement";
   Check(CreateDirectoryW(source.c_str(), nullptr), "source dir"); Check(CreateDirectoryW(recovery.c_str(), nullptr), "recovery dir");
   const std::vector<BYTE> original{1, 20, 30, 0, 255}; const auto leaf = source + L"\\secret", saved = recovery + L"\\secret";
   Put(leaf, original); Put(saved, original); PutEa(leaf); PutEa(saved); Put(leaf + L":named", original); Put(saved + L":named", original);
@@ -91,4 +96,4 @@ int wmain() try {
   std::puts("private data primitives passed: real DPAPI purposes/tamper, exclusive read denial, ADS snapshot, scrubbed metadata-handle retirement"); return 0;
 }
 
-catch (const Failure& failure) { std::fprintf(stderr, "production primitive failure: %lu\n", failure.code); return 1; }
+catch (const Failure& failure) { std::fprintf(stderr, "production primitive failure (%s): %lu\n", primitive_phase, failure.code); return 1; }

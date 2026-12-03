@@ -741,6 +741,15 @@ int RunProcessWait(const std::wstring& exe, const std::vector<std::wstring>& arg
   std::wstring cmd = BuildCommandLine(exe, args);
   STARTUPINFOW si = {};
   si.cb = sizeof(si);
+  const HANDLE standard_output = GetStdHandle(STD_OUTPUT_HANDLE);
+  const HANDLE standard_error = GetStdHandle(STD_ERROR_HANDLE);
+  if (standard_output && standard_output != INVALID_HANDLE_VALUE &&
+      standard_error && standard_error != INVALID_HANDLE_VALUE) {
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = standard_output;
+    si.hStdError = standard_error;
+  }
   PROCESS_INFORMATION pi = {};
   if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr, &si,
                       &pi)) {
@@ -990,7 +999,16 @@ int wmain(int argc, wchar_t* argv[]) {
     // never parses an APK or starts application code under the desktop token.
     std::vector<std::wstring> args = dvm;
     args.push_back(L"com.gesher.app.shell.PublicAppShell");
-    args.insert(args.end(), rest.begin(), rest.end());
+    // These arguments originate in the Windows desktop client. ART's Unix
+    // File/Path implementations need the same drive mapping as other CLI
+    // file operands; the remove operation's package name is not a path.
+    auto helper_args = rest;
+    if (helper_args.size() >= 3) {
+      if (helper_args[0] == L"sync" || helper_args[0] == L"identify")
+        helper_args[1] = user_path(FullPath(helper_args[1]));
+      helper_args[2] = user_path(FullPath(helper_args[2]));
+    }
+    args.insert(args.end(), helper_args.begin(), helper_args.end());
     return RunProcessWait(dalvikvm, args, GetConsoleWindow() ? 0 : CREATE_NO_WINDOW);
   }
 

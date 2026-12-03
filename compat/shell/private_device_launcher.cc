@@ -95,6 +95,15 @@ DWORD DesktopShell(const std::wstring& operation, const std::wstring& value, boo
   std::wstring command = Quote(executable) + L" public-shell-helper " + operation + L" " +
       Quote(value) + L" " + Quote(cache) + (desktop ? L" --desktop-shortcut" : L"");
   STARTUPINFOW startup{}; startup.cb = sizeof(startup);
+  const HANDLE standard_output = GetStdHandle(STD_OUTPUT_HANDLE);
+  const HANDLE standard_error = GetStdHandle(STD_ERROR_HANDLE);
+  if (standard_output && standard_output != INVALID_HANDLE_VALUE &&
+      standard_error && standard_error != INVALID_HANDLE_VALUE) {
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = standard_output;
+    startup.hStdError = standard_error;
+  }
   PROCESS_INFORMATION process{};
   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
       GetConsoleWindow() ? 0 : CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) return GetLastError();

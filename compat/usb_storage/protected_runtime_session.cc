@@ -2034,6 +2034,7 @@ DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
   }
   const auto temporary = root_ + L"\\tmp\\compiler-" + scope;
   status = PrivateDirectory(temporary, identity_->sid());
+  if (status == ERROR_SUCCESS) status = container::Grant(temporary, identity_->sid(), FILE_ALL_ACCESS, true);
   if (status == ERROR_SUCCESS) status = container::Grant(temporary, profile->sid.value, FILE_ALL_ACCESS, true);
   if (status != ERROR_SUCCESS) return status;
   resources->grants.emplace_back(temporary, true);
@@ -3083,8 +3084,9 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
     ~StageCleanup() {
       const ULONGLONG deadline = GetTickCount64() + 2000;
       const auto retire = [deadline](const std::wstring& path, bool directory) {
+        const auto native_path = L"\\\\?\\" + path;
         for (;;) {
-          if (directory ? RemoveDirectoryW(path.c_str()) : DeleteFileW(path.c_str())) return;
+          if (directory ? RemoveDirectoryW(native_path.c_str()) : DeleteFileW(native_path.c_str())) return;
           const DWORD error = GetLastError();
           if ((error != ERROR_SHARING_VIOLATION && error != ERROR_DIR_NOT_EMPTY && error != ERROR_ACCESS_DENIED) ||
               GetTickCount64() >= deadline) return;
@@ -3134,7 +3136,8 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       phase("operator.input-impersonation");
       if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
       phase("operator.open-input");
-      HANDLE source = CreateFileW(arguments[i].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+      const auto source_name = L"\\\\?\\" + arguments[i];
+      HANDLE source = CreateFileW(source_name.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
       DWORD error = source == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
       if (!RevertToSelf()) std::abort();
@@ -3153,9 +3156,10 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       if (status == ERROR_SUCCESS) status = container::Grant(slot, service_profile_->sid.value, FILE_ALL_ACCESS, true);
       if (status != ERROR_SUCCESS) return status;
       const std::wstring staged = slot + L"\\" + leaf;
+      const std::wstring staged_native = L"\\\\?\\" + staged;
       stage_cleanup.files.push_back(staged);
       phase("operator.stage-input");
-      Handle output(CreateFileW(staged.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+      Handle output(CreateFileW(staged_native.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
           FILE_ATTRIBUTE_NORMAL, nullptr));
       if (output.get() == INVALID_HANDLE_VALUE) return GetLastError();
       std::array<BYTE, 65536> bytes{};
@@ -3168,7 +3172,7 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       }
       if (!FlushFileBuffers(output.get())) return GetLastError();
       output.reset();
-      Handle pin(CreateFileW(staged.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      Handle pin(CreateFileW(staged_native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
           FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
       if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
       inputs.push_back(std::move(pin));
