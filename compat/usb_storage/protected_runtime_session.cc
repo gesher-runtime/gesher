@@ -3101,8 +3101,14 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
   phase("operator.pin-work-directory");
   status = stage_cleanup.Pin(work);
   if (status != ERROR_SUCCESS) return status;
+  // PrivateDirectory validates its trustees but does not grant runtime_user.
+  // A lowbox needs both its underlying private account and package SID to
+  // access newly created files; a package-only grant fails the user check.
+  phase("operator.grant-work-account");
+  status = container::Grant(work, identity_->sid(), FILE_ALL_ACCESS, true);
+  if (status != ERROR_SUCCESS) return status;
   phase("operator.grant-work-directory");
-  if (status == ERROR_SUCCESS) status = container::Grant(work, service_profile_->sid.value, FILE_ALL_ACCESS, true);
+  status = container::Grant(work, service_profile_->sid.value, FILE_ALL_ACCESS, true);
   if (status != ERROR_SUCCESS) return status;
   std::vector<Handle> inputs;
   const bool launch_archive = request.operation == PrivateDeviceOperation::kLaunch &&
@@ -3143,6 +3149,7 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       phase("operator.input-slot");
       status = PrivateDirectory(slot, identity_->sid());
       if (status == ERROR_SUCCESS) status = stage_cleanup.Pin(slot);
+      if (status == ERROR_SUCCESS) status = container::Grant(slot, identity_->sid(), FILE_ALL_ACCESS, true);
       if (status == ERROR_SUCCESS) status = container::Grant(slot, service_profile_->sid.value, FILE_ALL_ACCESS, true);
       if (status != ERROR_SUCCESS) return status;
       const std::wstring staged = slot + L"\\" + leaf;
