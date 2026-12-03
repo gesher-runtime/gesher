@@ -277,6 +277,16 @@ function Launcher([string] $Label, [string[]] $Arguments) {
     InvokeVm $Label (@('com.gesher.app.Launcher') + $Arguments)
 }
 
+function StartSecurityDevice([string] $Label, [string] $Check) {
+    $text = InvokeVm $Label @('com.gesher.server.UnattachedSecurityDevice', 'launch') -BootFixture
+    RequireOutput $Check $text @('UnattachedSecurityDevice: genuine protected device ready')
+    $state = RememberDevice
+    if ($state['protected_binder'] -cne 'true') {
+        throw 'The account security fixture did not retain native protected Binder admission.'
+    }
+    return $state
+}
+
 function Tool([string] $Label, [string[]] $Arguments) {
     $toolArguments = @('com.gesher.server.RuntimeCommands')
     $state = DeviceState
@@ -472,9 +482,7 @@ try {
         Get-ChildItem -LiteralPath "$Dir/fonts" -Filter '*.ttf' -File |
             Copy-Item -Destination "$script:deviceRoot/system/fonts"
     }
-    $startText = InvokeVm 'start-unattached-security-device' @('com.gesher.server.UnattachedSecurityDevice', 'launch') -BootFixture
-    RequireOutput 'genuine protected security fixture device' $startText @('UnattachedSecurityDevice: genuine protected device ready')
-    $null = RememberDevice
+    $null = StartSecurityDevice 'start-unattached-security-device' 'genuine protected security fixture device'
     $null = Launcher 'install-owner' @('install', (AndroidPath $DevsvcApk))
     $firstState = RememberDevice
     # This fresh real device uses the signed native-enrollment fixture. The
@@ -618,13 +626,7 @@ try {
     $null = Launcher 'shutdown-first-system-server' @('shutdown')
     $script:deviceLogs = Join-Path $run 'device-second-boot'
     SetProfile $script:deviceRoot $script:deviceLogs
-    $restartText = InvokeVm 'restart-system-server' @('com.gesher.server.UnattachedSecurityDevice', 'launch') -BootFixture
-    RequireOutput 'restarted genuine protected security fixture device' $restartText @(
-        'UnattachedSecurityDevice: genuine protected device ready')
-    $secondState = RememberDevice
-    if ($secondState['protected_binder'] -cne 'true') {
-        throw 'The account restart test did not retain native protected Binder admission.'
-    }
+    $secondState = StartSecurityDevice 'restart-system-server' 'restarted genuine protected security fixture device'
     if ($firstState['system_server'] -eq $secondState['system_server'] -and
             $firstState['system_server.start'] -eq $secondState['system_server.start']) {
         throw 'The account restart test did not start a second SystemServer process.'
@@ -657,8 +659,7 @@ try {
     $null = Launcher 'shutdown-after-authenticator-removal' @('shutdown')
     $script:deviceLogs = Join-Path $run 'device-third-boot'
     SetProfile $script:deviceRoot $script:deviceLogs
-    $null = Launcher 'restart-after-authenticator-removal' @('start')
-    $null = RememberDevice
+    $null = StartSecurityDevice 'restart-after-authenticator-removal' 'restarted protected device after authenticator removal'
     $null = Launcher 'reinstall-identical-authenticator' @('install', (AndroidPath $DevsvcApk))
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
