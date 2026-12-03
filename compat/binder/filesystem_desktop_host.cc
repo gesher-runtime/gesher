@@ -107,9 +107,20 @@ DWORD Checked(const std::wstring &path, DWORD access, File *result) {
     return GetLastError();
   if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
     return ERROR_CANT_ACCESS_FILE;
+  // GetFinalPathNameByHandle expands DOS 8.3 components. Expand only those
+  // names in the requested path before comparing; unlike final-path lookup,
+  // GetLongPathName keeps junction/symlink spellings, so redirected ancestors
+  // still fail the same canonical-target check.
+  DWORD size = GetLongPathNameW(expected.c_str(), nullptr, 0);
+  if (!size || size > 32768) return size ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
+  std::wstring long_name(size, L'\0');
+  DWORD used = GetLongPathNameW(expected.c_str(), long_name.data(), size);
+  if (!used || used >= size) return used ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
+  long_name.resize(used);
+  while (long_name.size() > 3 && long_name.back() == L'\\') long_name.pop_back();
   const auto canonical = Canonical(opened.get());
   if (canonical.empty() ||
-      CompareStringOrdinal(expected.c_str(), -1, canonical.c_str(), -1, TRUE) !=
+      CompareStringOrdinal(long_name.c_str(), -1, canonical.c_str(), -1, TRUE) !=
           CSTR_EQUAL)
     return ERROR_CANT_ACCESS_FILE;
   *result = std::move(opened);

@@ -639,7 +639,10 @@ void WINAPI ServiceMain(DWORD argc, wchar_t** argv) {
       status = ERROR_SUCCESS;
     }
   } else {
-    status = gesher::usb_storage::RunPrivateDeviceAuthority(directory, image, stop.get());
+    // TrustedImage returns the quoted SCM command line, not an executable
+    // path. Realm identity validation and child launch require the same exact
+    // trusted file path used by the one-APK route above.
+    status = gesher::usb_storage::RunPrivateDeviceAuthority(directory, directory + L"\\" + kImage, stop.get());
   }
   Report(service, SERVICE_STOPPED, status);
 }
