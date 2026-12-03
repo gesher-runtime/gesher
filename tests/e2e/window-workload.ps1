@@ -200,10 +200,25 @@ function ReadText([string] $file) {
   if ($privateLogs -and $privateLogs.Value -is [Collections.IDictionary] -and $privateLogs.Value.ContainsKey($file)) {
     # The elevated test host reads the current installation's own real log.
     # Ordinary desktop callers continue to receive public launch receipts only.
-    $path = AppLogPath $privateLogs.Value[$file]
-    if ($path) { $text += "`n$(Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue)" }
+    $observation = $privateLogs.Value[$file]
+    $path = AppLogPath $observation.Package
+    if ($path) {
+      $body = "$(Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue)"
+      $from = if ($path -ceq $observation.Path -and $body.Length -ge $observation.Mark) { $observation.Mark } else { 0 }
+      $text += "`n" + $body.Substring($from)
+    }
   }
   return $text
+}
+
+function ObservePrivateAppLaunch([string] $log, [string] $pkg) {
+  $privateLogs = Get-Variable PrivateRuntimeLauncherLogs -Scope Script -ErrorAction SilentlyContinue
+  if ($privateLogs) {
+    # Private stdout is appended across launches of the same installation.
+    # Observe only output added after this command, so old PIDs/frames cannot qualify it.
+    $path = AppLogPath $pkg
+    $privateLogs.Value[$log] = @{ Package = $pkg; Path = $path; Mark = (ReadText $path).Length }
+  }
 }
 
 # The owned-job adapter waits for the parent's live membership verification before
@@ -398,8 +413,7 @@ function CloseAndWait([IntPtr] $hwnd, $p, [string] $log, [string] $pkg) {
 function RunWindow($a, [string] $commandLine, [string] $tag, [switch] $NoInput, [switch] $Measure) {
   $pkg = $a.package
   $log = Join-Path $OutDir "$pkg.$tag.log"
-  $privateLogs = Get-Variable PrivateRuntimeLauncherLogs -Scope Script -ErrorAction SilentlyContinue
-  if ($privateLogs) { $privateLogs.Value[$log] = $pkg }
+  ObservePrivateAppLaunch $log $pkg
   $res = @{ Problems = @(); Info = @() }
   if ($Measure) {
     $script:PerfVerifiedWindowProcesses = @{}
