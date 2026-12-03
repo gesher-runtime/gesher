@@ -193,7 +193,16 @@ void Positive(const wchar_t* executable, DWORD session) {
     const Impersonation identity(desktop.get());
     CheckThread(secondary);
   }
-  Require(WaitForSingleObject(launch->process(), kWait) == WAIT_OBJECT_0, "wait for test guest");
+  HANDLE read_only_raw = nullptr;
+  Require(DuplicateHandle(GetCurrentProcess(), launch->process(), GetCurrentProcess(), &read_only_raw,
+      SYNCHRONIZE, FALSE, 0), "retain an exact wait-only process handle");
+  const Handle read_only(read_only_raw);
+  Require(gesher::usb_storage::StopRetainedProcess(read_only.get(), 99, 0) == ERROR_ACCESS_DENIED &&
+      WaitForSingleObject(launch->process(), 0) == WAIT_TIMEOUT,
+      "termination denial cannot report success while the exact guest is alive");
+  Require(gesher::usb_storage::StopRetainedProcess(read_only.get(), 99, kWait) == ERROR_SUCCESS &&
+      WaitForSingleObject(launch->process(), 0) == WAIT_OBJECT_0,
+      "termination denial still waits for the exact guest's real natural exit");
   DWORD code = 0;
   Require(GetExitCodeProcess(launch->process(), &code) && code == 0, "run trusted environment witness", code);
   std::atomic<DWORD> cleanup{ERROR_SUCCESS};

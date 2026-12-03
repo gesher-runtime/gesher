@@ -14,6 +14,10 @@ namespace gesher::usb_storage {
 
 class ProtectedIdentity;
 
+// The caller retains this exact process handle through the bounded wait.
+// A failed termination request is not success; only observed exit is.
+DWORD StopRetainedProcess(HANDLE process, DWORD exit_code, DWORD timeout_milliseconds);
+
 // Identifies the last check reached by the unchanged namespace policy verifier.
 // This is diagnostic output, never a policy selector or a reason to retry.
 enum class AuthorityNamespacePolicyStage : DWORD {

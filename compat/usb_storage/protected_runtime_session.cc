@@ -2565,14 +2565,8 @@ DWORD Session::TerminateTree(Entry& entry, DWORD code) {
     if (status != ERROR_SUCCESS) result = status;
   }
   registration_->Revoke(entry.registration);
-  const DWORD state = WaitForSingleObject(entry.launch->process(), 0);
-  if (state == WAIT_TIMEOUT) {
-    if (!TerminateProcess(entry.launch->process(), code)) return GetLastError();
-    const DWORD waited = WaitForSingleObject(entry.launch->process(), 5000);
-    if (waited != WAIT_OBJECT_0) return waited == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
-  } else if (state != WAIT_OBJECT_0) {
-    return GetLastError();
-  }
+  const DWORD stopped = StopRetainedProcess(entry.launch->process(), code, 5000);
+  if (stopped != ERROR_SUCCESS) return stopped;
   return result;
 }
 
@@ -3231,9 +3225,8 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
         if (WaitForSingleObject(waits[i], 0) == WAIT_FAILED) { phase(failed[i]); break; }
       }
     }
-    if (!TerminateProcess(process.get(), ERROR_CANCELLED) &&
-        WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0) return GetLastError();
-    if (WaitForSingleObject(process.get(), 5000) != WAIT_OBJECT_0) return ERROR_TIMEOUT;
+    const DWORD stopped = StopRetainedProcess(process.get(), ERROR_CANCELLED, 5000);
+    if (stopped != ERROR_SUCCESS) { SetEvent(stop_); return stopped; }
     return wait == WAIT_FAILED ? wait_error : wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED;
   }
   phase("operator.process-result");

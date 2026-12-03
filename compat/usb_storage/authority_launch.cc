@@ -1192,21 +1192,25 @@ AuthorityLaunch::~AuthorityLaunch() {
   if (package_pipe_objects_) CloseHandle(package_pipe_objects_);
 }
 
+DWORD StopRetainedProcess(HANDLE process, DWORD exit_code, DWORD timeout_milliseconds) {
+  DWORD wait = WaitForSingleObject(process, 0);
+  if (wait == WAIT_OBJECT_0) return ERROR_SUCCESS;
+  if (wait != WAIT_TIMEOUT) return wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+  const BOOL terminated = TerminateProcess(process, exit_code);
+  const DWORD termination_error = terminated ? ERROR_SUCCESS : GetLastError();
+  // Windows can reject termination while a process is already exiting but
+  // not yet signaled. Observe the same retained object within the caller's
+  // existing cleanup bound before treating that race as a control failure.
+  wait = WaitForSingleObject(process, timeout_milliseconds);
+  if (wait == WAIT_OBJECT_0) return ERROR_SUCCESS;
+  if (wait == WAIT_FAILED) return GetLastError();
+  return terminated ? ERROR_TIMEOUT : termination_error;
+}
+
 DWORD AuthorityLaunch::Stop(DWORD timeout_milliseconds) {
   if (stop_attempted_ || !guest_.hProcess) return stop_status_;
   stop_attempted_ = true;
-  DWORD wait = WaitForSingleObject(guest_.hProcess, 0);
-  if (wait == WAIT_TIMEOUT) {
-    if (!TerminateProcess(guest_.hProcess, ERROR_OPERATION_ABORTED)) {
-      const DWORD error = GetLastError();
-      if (WaitForSingleObject(guest_.hProcess, 0) != WAIT_OBJECT_0) stop_status_ = error;
-    } else {
-      wait = WaitForSingleObject(guest_.hProcess, timeout_milliseconds);
-      if (wait != WAIT_OBJECT_0) stop_status_ = wait == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT;
-    }
-  } else if (wait != WAIT_OBJECT_0) {
-    stop_status_ = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
-  }
+  stop_status_ = StopRetainedProcess(guest_.hProcess, ERROR_OPERATION_ABORTED, timeout_milliseconds);
   if (stop_status_ != ERROR_SUCCESS && termination_error_) {
     DWORD expected = ERROR_SUCCESS;
     termination_error_->compare_exchange_strong(expected, stop_status_);
