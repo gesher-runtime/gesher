@@ -470,8 +470,9 @@ void PrivateBrokerNetwork(const storage::ProtectedIdentity& identity, PSID capab
   }
   Check(container::Grant(report, identity.sid(), FILE_WRITE_DATA | SYNCHRONIZE, false),
       "private-broker-programdata-evidence-only-write");
+  const std::wstring broker_arguments = L"--private-broker-network-probe " + Quote(expected_program_data);
   storage::AuthorityLaunchSpec spec{config.image.c_str(), config.directory.c_str(),
-      L"--private-broker-network-probe " + Quote(expected_program_data), environment, {}, identity.sid(), identity.session(),
+      broker_arguments, environment, {}, identity.sid(), identity.session(),
       nullptr, broker_job.get()};
   // Exercise the identical production private-broker launch with tiny native
   // controls before the MSVC fixture. These images have no CRT dependency,
