@@ -628,7 +628,17 @@ class E2eRuntimeProvenanceWorkflowContract(unittest.TestCase):
             r'\$env:GESHER_LOGS = NoDrive "\$root/([\w-]+)"', script)}
         if any(d not in explicit_for for d in data_dirs):
             expected.add('logs/**')   # Device.java: default logs directory next to ANDROID_DATA
-        self.assertGreaterEqual(len(expected), 3, expected)
+        # The shared real Web3 track publishes its native-asset derivation
+        # evidence beside the derived APK. Derive its exact bounded layout,
+        # rather than permitting arbitrary uploads below the test root.
+        track = (root / 'tests/windows/tracks/54-web3.ps1').read_text(encoding='utf-8')
+        fixture = re.search(r"\$web3NativeFixture = Join-Path \$root \('([^']+)' \+ \[guid\]::NewGuid\(\)\.ToString\('N'\)\)", track)
+        evidence = re.search(r"\$web3NativeEvidence = Join-Path \$web3NativeFixture '([^']+)'", track)
+        self.assertIsNotNone(fixture)
+        self.assertIsNotNone(evidence)
+        self.assertIn('tracks/54-web3.ps1', script)
+        expected.add(fixture[1] + '*/' + evidence[1])
+        self.assertGreaterEqual(len(expected), 4, expected)
         uploaded = set(re.findall(
             r'\$\{\{ runner\.temp \}\}/' + root_name[1] + r'\$\{\{ github\.run_id \}\}/(\S+)', text))
         self.assertEqual(uploaded, expected)
