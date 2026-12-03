@@ -1418,8 +1418,13 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
     TOKEN_DEFAULT_DACL guest_acl{GetAcl(guest_descriptor.get())};
     if (!guest_acl.DefaultDacl || !SetTokenInformation(child_raw, TokenDefaultDacl, &guest_acl, sizeof(guest_acl))) return GetLastError();
     LocalMemory token_descriptor;
+    // Native Windows DLLs query their own process token during initialization.
+    // Desktop helpers run as the real desktop account, just as the private
+    // broker runs as its private account. Grant query/read-control only; token
+    // duplication, assignment, adjustment and every process-control right stay
+    // outside this self-query grant.
     const std::wstring token_policy = std::wstring(L"O:SYG:SYD:P(A;;0x000f01ff;;;SY)") +
-        (private_broker ? L"(A;;0x00020008;;;" + std::wstring(sid_text) + L")" : L"");
+        ((private_broker || desktop_mode) ? L"(A;;0x00020008;;;" + std::wstring(sid_text) + L")" : L"");
     status = MakeDescriptor(token_policy.c_str(), &token_descriptor);
     if (status != ERROR_SUCCESS) return status;
     PSID token_owner = nullptr; BOOL token_defaulted = FALSE;
