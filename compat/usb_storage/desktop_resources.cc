@@ -329,8 +329,12 @@ DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_prof
       expected.AuthenticationId.LowPart != found.AuthenticationId.LowPart ||
       expected.AuthenticationId.HighPart != found.AuthenticationId.HighPart) return ERROR_ACCESS_DENIED;
   stage("data.desktop-resources.retain-token");
-  if (!DuplicateTokenEx(desktop, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation,
-      TokenImpersonation, &value->token_)) return GetLastError();
+  // The locale helper's authenticated desktop launcher accepts a primary WTS
+  // token and derives its ordinary restricted child. A primary token also
+  // supports ImpersonateLoggedOnUser for the fixed proxy/settings queries;
+  // retain only query/duplicate rights and never inherit it into a child.
+  if (!DuplicateTokenEx(desktop, TOKEN_QUERY | TOKEN_DUPLICATE, nullptr, SecurityImpersonation,
+      TokenPrimary, &value->token_)) return GetLastError();
   stage("data.desktop-resources.stop-event");
   value->stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!value->stop_) return GetLastError();
