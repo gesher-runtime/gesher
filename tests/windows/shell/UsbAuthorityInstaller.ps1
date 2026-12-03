@@ -178,8 +178,16 @@ public static class GesherIdentityProbe {
             return true;
         } finally { Require(CloseServiceHandle(manager), "CloseServiceHandle(actual fixture SCM)"); }
     }
+    static string NativePath(string path) {
+        // Production owner journal leaf names can exceed MAX_PATH. Preserve the
+        // actual local absolute object for both positive and negative probes.
+        string full = System.IO.Path.GetFullPath(path);
+        if (full.Length < 3 || !Char.IsLetter(full[0]) || full[1] != ':' || full[2] != '\\')
+            throw new InvalidOperationException("Expected an absolute local fixture path");
+        return @"\\?\" + full;
+    }
     public static string JournalIdentity(string path) {
-        IntPtr file = CreateFile(path, 0x80, 7, IntPtr.Zero, 3, 0x200000, IntPtr.Zero);
+        IntPtr file = CreateFile(NativePath(path), 0x80, 7, IntPtr.Zero, 3, 0x200000, IntPtr.Zero);
         Require(file != new IntPtr(-1), "Open actual retained production journal attributes");
         try {
             FileIdentity identity;
@@ -226,7 +234,7 @@ public static class GesherIdentityProbe {
     public static int OpenAsDesktop(string path, uint access) {
         Require(ImpersonateLoggedOnUser(desktopToken), "ImpersonateLoggedOnUser(filtered desktop)");
         try {
-            IntPtr file = CreateFile(path, access, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+            IntPtr file = CreateFile(NativePath(path), access, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
             if (file == new IntPtr(-1)) return Marshal.GetLastWin32Error();
             CloseHandle(file); return 0;
         } finally { if (!RevertToSelf()) Environment.FailFast("RevertToSelf(filtered desktop) failed"); }
