@@ -13,6 +13,7 @@ FRAMEWORK = ROOT / "compat/framework"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cxx", default="cl")
+    parser.add_argument("--system", action="store_true", help="Also exercise the real SYSTEM token (requires elevation)")
     args = parser.parse_args()
     # The real archive path contains two SHA-256 names. Keep the test prefix short.
     with tempfile.TemporaryDirectory(prefix="gka-") as directory:
@@ -30,6 +31,11 @@ def main():
                        "-ladvapi32", "-lbcrypt", "-luserenv", "-o", str(executable)]
         subprocess.run(command, cwd=work, check=True, timeout=90)
         subprocess.run([str(executable), str(work / "sandbox")], cwd=work, check=True, timeout=60)
+        if args.system:
+            subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                            str(ROOT / "tests/windows/shell/LegacyKeystoreSystem.ps1"),
+                            "-Executable", str(executable), "-Directory", str(work)],
+                           cwd=work, check=True, timeout=110)
         # This second fixture calls the actual sealed-path parser. It makes no
         # claim to authenticate a peer or execute the elevated service RPC.
         parser_executable = work / "protected_legacy_archive_wire_test.exe"

@@ -137,9 +137,10 @@ Bytes MainMixedStore(uint32_t magic) {
   return unknown;
 }
 uint32_t Migrate(const fs::path& data, const fs::path& archive, char16_t tag) {
+  const char* phase = "begin";
   const uint32_t result = gesher::keystore::ArchiveLegacy(data.u16string(), archive.u16string(),
-                                                         std::u16string(64, tag));
-  if (result != ERROR_SUCCESS) std::printf("ArchiveLegacy Win32 %lu\n", static_cast<unsigned long>(result));
+      std::u16string(64, tag), &phase);
+  if (result != ERROR_SUCCESS) std::printf("ArchiveLegacy phase=%s Win32 %lu\n", phase, static_cast<unsigned long>(result));
   return result;
 }
 fs::path ExactArchive(const fs::path& archive, wchar_t tag, const Bytes& expected) {

@@ -740,3 +740,24 @@ GitHub created no check runs for the first follow-up head, and two explicit
 workflow dispatch attempts returned HTTP 500. The maintainer confirmed that
 hosted validation will be possible when runs resume. No final integrated
 hosted-CI or end-to-end success is claimed in this record.
+
+## SYSTEM legacy archive regression (2026-12-03)
+
+The personal-fork diagnostic run `47095985321` executes the same production
+archive source and original native assertions as both the runner and SYSTEM
+on Windows 2022 and 2025. Runner execution passes; SYSTEM fails the first
+GKS1 migration with Win32 5 at `legacy-archive.security-ace-count`. The old
+descriptor adds identical full-access trustees for SYSTEM and TokenUser when
+TokenUser is SYSTEM. NTFS coalesces these entries, so exact ACL verification
+rejects its own archive. Constructing that trustee only once preserves the
+allowed identities, rights and exact verification. Run `47096327567` passes
+all original archive assertions under both identities on both Windows versions.
+
+The regular Windows host CI now also runs the archive fixture under actual
+SYSTEM using an owned, bounded scheduled task. That task removes its own
+protected scratch archive before returning to the runner; archive permissions
+are not widened for test cleanup. This is native production-source evidence,
+not installed SCM/Binder/ART or complete #314/#783 qualification. The original
+installed-application and accessibility gates remain required.
+The reusable CI fixture, including SYSTEM identity validation and cleanup,
+passes on both Windows versions in personal-fork run `47097255445`.

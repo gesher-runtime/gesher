@@ -199,8 +199,13 @@ struct ArchiveSecurity {
     Handle token;
     Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value));
     user = TokenInfo(token.value, TokenUser);
-    std::wstring trustees = L"(A;OICI;FA;;;SY)(A;OICI;FA;;;" +
-        SidString(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid) + L")";
+    const PSID owner = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
+    std::wstring trustees = L"(A;OICI;FA;;;SY)";
+    // NTFS coalesces identical SYSTEM/user ACEs when the broker itself runs
+    // as SYSTEM. Build that same policy once, so exact verification also
+    // succeeds under the service identity without accepting extra trustees.
+    if (!IsWellKnownSid(owner, WinLocalSystemSid))
+      trustees += L"(A;OICI;FA;;;" + SidString(owner) + L")";
     DWORD contained = 0, size = 0;
     Win(GetTokenInformation(token.value, TokenIsAppContainer, &contained, sizeof(contained), &size));
     if (contained) {
