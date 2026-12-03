@@ -1114,7 +1114,9 @@ jobs:
 
       - name: Android HttpEngine requests over real HTTP sockets
         if: matrix.group == 'java'
-        run: python3 tools/test_http_engine.py --java-home "$JAVA_HOME"
+        run: |
+          python3 -m unittest discover -s tools/tests -p test_android_all_download.py
+          python3 tools/test_http_engine.py --java-home "$JAVA_HOME"
 
       - name: DownloadManager provider, queue and transfer over real HTTP sockets
         if: matrix.group == 'java'
