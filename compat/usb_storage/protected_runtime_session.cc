@@ -3007,7 +3007,10 @@ DWORD Session::LaunchDesktopMedia(const binder::desktop_media_wire::Request& req
       options_.desktop_session, &cleanup_.profile_error, system_job_.get()};
   for (size_t i = 0; i < channels.size(); ++i) spec.standard_handles[i] = channels[i].get();
   std::unique_ptr<AuthorityLaunch> child;
-  DWORD status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &child);
+  // These closed native Windows helpers run as the ordinary desktop user.
+  // Their own runtime-created objects need that user's normal DACL, as for
+  // the other desktop helpers; no private process/token authority is granted.
+  DWORD status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &child, nullptr, true);
   if (status != ERROR_SUCCESS) return status;
   status = child->Resume();
   if (status != ERROR_SUCCESS) return status;

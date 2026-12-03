@@ -204,7 +204,10 @@ DWORD DesktopResources::LocaleSnapshot(std::string* output, const char** startup
       {}, sid, session, nullptr, job.value};
   spec.standard_handles = {empty.value, writer.value, empty.value};
   std::unique_ptr<AuthorityLaunch> child;
-  status = AuthorityLaunch::CreateDesktop(token_, spec, &child, startup_stage);
+  // Windows DLLs must reopen the helper's own new objects as its real desktop
+  // user. This is the ordinary desktop helper boundary, not the private user;
+  // process, initial thread and token-control descriptors stay SYSTEM-owned.
+  status = AuthorityLaunch::CreateDesktop(token_, spec, &child, startup_stage, true);
   if (status == ERROR_SUCCESS) status = child->Resume();
   if (status != ERROR_SUCCESS) return status;
   const HANDLE waits[] = {stop_, child->process()};
