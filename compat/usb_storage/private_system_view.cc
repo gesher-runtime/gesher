@@ -168,8 +168,9 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
     step("data.private-system-view.capability-grant");Check(appcontainer::Grant(path,runtime_capability,read_only,entry.directory));
     step("data.private-system-view.server-grant");Check(appcontainer::Grant(path,server_sid,read_only,entry.directory));
   }
-  step("data.private-system-view.ca-directory");CaDirectory(target+L"\\etc\\security\\cacerts",private_sid,server_sid,runtime_capability,&pins->ca);
-  step("data.private-system-view.trust-state-directory");CaDirectory(target+L"\\etc\\security\\.gesher-trust-state",private_sid,server_sid,runtime_capability,&pins->trust_state);
+  const auto native_target=L"\\\\?\\"+pins->assets.path;
+  step("data.private-system-view.ca-directory");CaDirectory(native_target+L"\\etc\\security\\cacerts",private_sid,server_sid,runtime_capability,&pins->ca);
+  step("data.private-system-view.trust-state-directory");CaDirectory(native_target+L"\\etc\\security\\.gesher-trust-state",private_sid,server_sid,runtime_capability,&pins->trust_state);
   *view=target;*lifetime=std::move(pins);return ERROR_SUCCESS;
 } catch(const Failure& failure){return failure.code;}catch(...){return ERROR_NOT_ENOUGH_MEMORY;}
 }
