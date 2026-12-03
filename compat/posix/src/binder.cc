@@ -1037,6 +1037,12 @@ bool binder_endpoint::UsesProtectedNetwork() {
       (ProtectedBinderEndpoint() && !usb_storage::ProtectedRuntimeIsSystemServer());
 }
 bool binder_endpoint::UsesProtectedIpc() { return Current().UsesProtectedAudio() || ProtectedBinderEndpoint(); }
+bool binder_endpoint::UsesProtectedRecordLocks() {
+  // Private-runtime applications and SystemServer use a different sealed
+  // bootstrap from the developer device. Both must avoid the host registry.
+  // The broker still validates the exact enrolled role and held file per call.
+  return UsesProtectedIpc();
+}
 bool binder_endpoint::CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind) {
   if (!UsesProtectedIpc() || !first || !second || kind < 1 || kind > 3) return false;
   const std::wstring name = RecordPipeName(); if (name.empty()) return false;
@@ -1370,7 +1376,7 @@ int binder_endpoint::InstalledMedia(const rooted_storage_wire::Request& operatio
 }
 
 int binder_endpoint::FileRecordLock(HANDLE file, int command, record_locks::LinuxFlock* flock) {
-  if (!binder_endpoint::Current().IsGuest() || !flock) return EACCES;
+  if (!binder_endpoint::UsesProtectedRecordLocks() || !flock) return EACCES;
   const std::wstring name = RecordPipeName();
   if (name.empty()) return EACCES;
   RecordPipe pipe{ConnectPipe(name)};
@@ -1397,7 +1403,7 @@ int binder_endpoint::FileRecordLock(HANDLE file, int command, record_locks::Linu
 }
 
 int binder_endpoint::FileRecordClosed(HANDLE* pin) {
-  if (!binder_endpoint::Current().IsGuest() || !pin || !*pin) return EACCES;
+  if (!binder_endpoint::UsesProtectedRecordLocks() || !pin || !*pin) return EACCES;
   const std::wstring name = RecordPipeName();
   if (name.empty()) return EACCES;
   RecordPipe pipe{ConnectPipe(name)};

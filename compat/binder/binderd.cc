@@ -2760,7 +2760,7 @@ void ServeFileRecordLock(HANDLE pipe, In in, bool close) {
     return FinishRecordReply(pipe, EINVAL);
   }
   const auto caller_peer = AuthenticateBroker(pipe);
-  if (!caller_peer || caller_peer->role != peer::Role::kApplication) return FinishRecordReply(pipe, EACCES);
+  if (!ManagedIdentity(caller_peer)) return FinishRecordReply(pipe, EACCES);
   RecordLane lane(caller_peer->generation);
   if (!lane.active) return FinishRecordReply(pipe, EBUSY);
   auto complete = [&](int error, const locks::LinuxFlock* result = nullptr) {

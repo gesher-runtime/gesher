@@ -141,6 +141,7 @@ class Binding {
 Binding& Current();
 bool UsesProtectedNetwork();
 bool UsesProtectedIpc();
+bool UsesProtectedRecordLocks();
 bool CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind);
 
 bool EnrollChild(HANDLE process);

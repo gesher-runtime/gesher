@@ -29,6 +29,7 @@
 #include "cohost_permission_server.h"
 #include "rooted_storage_server.h"
 #include "../../compat/bionic/abi_types.h"
+#include "../../compat/posix/src/record_lock_operation.h"
 
 namespace {
 namespace launch = gesher::zygote;
@@ -234,6 +235,31 @@ int Server(const fs::path& dir) {
                                     U16(log.native()), {profile, package, {u"gesherBinderClient"}},
                                     uid, id, ++start_sequence, 0, false);
   };
+  // This process is enrolled through the real SystemServer startup lane, not
+  // through an application UID or an environment-selected role. Exercise the
+  // same broker operation as contained apps, on a descriptor it actually owns.
+  gesher::binder_bootstrap::Startup startup;
+  if (!Check(gesher::binder_bootstrap::ReadStartupRecord(&startup) &&
+             startup.endpoint == gesher::binder_bootstrap::Endpoint::kSystemServer &&
+             !gesher::binder_endpoint::Current().IsGuest(),
+             "record-lock caller is the sealed system-server role")) return 1;
+  const int server_file = OpenData(dir);
+  gesher::record_locks::LinuxFlock server_lock{F_WRLCK, SEEK_SET, 4, 8, 0};
+  if (!Check(server_file >= 0 && gesher::binder_endpoint::FileRecordLock(
+                 reinterpret_cast<HANDLE>(_get_osfhandle(server_file)), F_SETLK, &server_lock) == 0,
+             "system server obtains a real held-file record lock through the broker")) return 1;
+  const int server_observer = start(u" --observe " + U16(std::to_wstring(GetCurrentProcessId())),
+      dir / L"server-lock-observer.log", observer, 11002, observer_id);
+  auto unlock = Range(F_UNLCK);
+  auto relock = Range(F_WRLCK);
+  if (!Check(server_observer > 0 && WaitExit(server_observer) &&
+             fcntl(server_file, F_SETLK, &unlock) == 0 &&
+             fcntl(server_file, F_SETLK, &relock) == 0 && close(server_file) == 0,
+             "system server releases, reacquires and closes through production fcntl")) return 1;
+  const int closed_observer = start(u" --observe 0", dir / L"server-close-observer.log",
+      observer, 11002, observer_id);
+  if (!Check(closed_observer > 0 && WaitExit(closed_observer),
+             "system-server descriptor close releases the broker's process owner")) return 1;
   const int fork = start(u" --fork-exec", dir / L"fork-exec.log", owner, 11001, owner_id);
   if (!Check(fork > 0 && WaitExit(fork), "protected fork and exec use the exact Binder enrollment")) return 1;
   const int holder = start(u" --hold", owner_log, owner, 11001, owner_id);

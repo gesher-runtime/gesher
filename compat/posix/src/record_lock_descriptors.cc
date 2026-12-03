@@ -385,7 +385,7 @@ int DescriptorFcntl(int descriptor, int command, void* user_flock) {
   PreparedOperation prepared{};
   int error = PrepareOperation(file, command, user_flock, &prepared);
   if (error) return errno = error, -1;
-  if (binder_endpoint::Current().IsGuest()) {
+  if (binder_endpoint::UsesProtectedRecordLocks()) {
     LinuxFlock output;
     std::memcpy(&output, &prepared.input, sizeof(output));
     error = binder_endpoint::FileRecordLock(file, command, &output);
@@ -421,7 +421,7 @@ int BrokerDescriptorClosed(const File& file, const ProcessIdentity& caller) {
 ClosingDescriptor::ClosingDescriptor(int descriptor) : descriptor_(descriptor) {
   error_ = DrainPrivateReservations();
   if (error_) return;
-  brokered_ = binder_endpoint::Current().IsGuest();
+  brokered_ = binder_endpoint::UsesProtectedRecordLocks();
   if (brokered_ ? !guest_record_locks : !local) return;
   if (!brokered_) error_ = CloseCommitted();
   if (error_) return;
