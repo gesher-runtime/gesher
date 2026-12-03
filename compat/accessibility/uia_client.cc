@@ -14,6 +14,8 @@
 #include <windows.h>
 #include <ole2.h>
 #include <oleauto.h>
+#include <oleacc.h>
+#include <servprov.h>
 #include <uiautomation.h>
 
 #include <chrono>
@@ -196,6 +198,67 @@ std::wstring CachedString(IUIAutomationElement* e, PROPERTYID id,
   return out;
 }
 
+// A lowbox UIA client can be routed through the MSAA proxy even when the
+// original server also implements UIA. Read the *same* native object's extra
+// semantics; never infer roles from its text or generic MSAA control type.
+// QueryService(IAccessible, ...) is Chromium's native interface service.
+// Child-ID objects must not accidentally acquire their parent's heading role.
+bool NativeHeading(IUIAutomationElement* element, std::wstring* name) {
+  IUIAutomationLegacyIAccessiblePattern* raw_pattern = nullptr;
+  HRESULT status = element->GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId,
+      __uuidof(IUIAutomationLegacyIAccessiblePattern), reinterpret_cast<void**>(&raw_pattern));
+  UiaPtr<IUIAutomationLegacyIAccessiblePattern> pattern(raw_pattern);
+  if (FAILED(status) || !pattern) return false;
+  int child = -1;
+  if (FAILED(pattern->get_CurrentChildId(&child)) || child != 0) return false;
+  IAccessible* raw_accessible = nullptr;
+  status = pattern->GetIAccessible(&raw_accessible);
+  UiaPtr<IAccessible> accessible(raw_accessible);
+  if (FAILED(status) || !accessible) return false;
+  IRawElementProviderSimple* raw_provider = nullptr;
+  status = accessible->QueryInterface(__uuidof(IRawElementProviderSimple), reinterpret_cast<void**>(&raw_provider));
+  UiaPtr<IRawElementProviderSimple> provider(raw_provider);
+  if (FAILED(status) || !provider) {
+    IServiceProvider* raw_services = nullptr;
+    status = accessible->QueryInterface(__uuidof(IServiceProvider), reinterpret_cast<void**>(&raw_services));
+    UiaPtr<IServiceProvider> services(raw_services);
+    if (SUCCEEDED(status) && services) {
+      raw_provider = nullptr;
+      status = services->QueryService(__uuidof(IAccessible), __uuidof(IRawElementProviderSimple),
+          reinterpret_cast<void**>(&raw_provider));
+      provider.reset(raw_provider);
+    }
+  }
+  bool heading = false;
+  HRESULT heading_status = E_PENDING, aria_status = E_PENDING;
+  if (SUCCEEDED(status) && provider) {
+    VARIANT value;
+    VariantInit(&value);
+    heading_status = provider->GetPropertyValue(UIA_HeadingLevelPropertyId, &value);
+    heading = SUCCEEDED(heading_status) && value.vt == VT_I4 && value.lVal >= 80051 && value.lVal <= 80059;
+    VariantClear(&value);
+    if (!heading) {
+      VariantInit(&value);
+      aria_status = provider->GetPropertyValue(UIA_AriaRolePropertyId, &value);
+      heading = SUCCEEDED(aria_status) && value.vt == VT_BSTR && Clean(value.bstrVal) == L"heading";
+      VariantClear(&value);
+    }
+    if (heading) {
+      VariantInit(&value);
+      if (SUCCEEDED(provider->GetPropertyValue(UIA_NamePropertyId, &value)) && value.vt == VT_BSTR) {
+        *name = Clean(value.bstrVal);
+      }
+      VariantClear(&value);
+    }
+  }
+  static unsigned receipts = 0;  // The UIA thread only; no page content.
+  if (receipts++ < 64) std::fprintf(stderr,
+      "gesher-a11y: native semantics pid=%lu query-hr=0x%08x heading-hr=0x%08x aria-hr=0x%08x heading=%d name-length=%llu\n",
+      GetCurrentProcessId(), static_cast<unsigned>(status), static_cast<unsigned>(heading_status),
+      static_cast<unsigned>(aria_status), heading, static_cast<unsigned long long>(name->size()));
+  return heading;
+}
+
 bool DiagnosticAsciiMatch(const std::wstring& text, const wchar_t* word, bool contains = false) {
   const size_t size = std::char_traits<wchar_t>::length(word);
   if (text.size() < size || (!contains && text.size() != size)) return false;
@@ -273,7 +336,8 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
       UIA_IsTogglePatternAvailablePropertyId, UIA_ToggleToggleStatePropertyId,
       UIA_IsValuePatternAvailablePropertyId, UIA_ValueValuePropertyId,
       UIA_ValueIsReadOnlyPropertyId, UIA_HeadingLevelPropertyId,
-      UIA_AriaRolePropertyId,
+      UIA_AriaRolePropertyId, UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
+      UIA_LegacyIAccessibleRolePropertyId,
       UIA_IsScrollPatternAvailablePropertyId, UIA_SelectionItemIsSelectedPropertyId,
   };
   g_phase.store("AddProperty");
@@ -358,6 +422,13 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
       aria_role = CachedString(e, UIA_AriaRolePropertyId, &aria_observation);
       heading = aria_role == L"heading";
     }
+    std::wstring native_heading_name;
+    // Chromium maps a heading to MSAA grouping, which alone is not evidence
+    // of a heading. Only its native provider's actual role/level can add it.
+    if (!heading && CachedBool(e, UIA_IsLegacyIAccessiblePatternAvailablePropertyId) &&
+        CachedInt(e, UIA_LegacyIAccessibleRolePropertyId, 0) == ROLE_SYSTEM_GROUPING) {
+      heading = NativeHeading(e, &native_heading_name);
+    }
     if (heading) {
       flags |= kHeading;
     }
@@ -399,7 +470,7 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     if (CachedBool(e, UIA_SelectionItemIsSelectedPropertyId)) flags |= kSelected;
     std::wstring v = value ? CachedString(e, UIA_ValueValuePropertyId) : std::wstring();
     out += std::to_wstring(id) + L"\t" + std::to_wstring(item.parent) + L"\t" +
-           std::to_wstring(type) + L"\t" + Clean(name) + L"\t" + v + L"\t" +
+           std::to_wstring(type) + L"\t" + (native_heading_name.empty() ? Clean(name) : native_heading_name) + L"\t" + v + L"\t" +
            std::to_wstring(r.left) + L" " + std::to_wstring(r.top) + L" " +
            std::to_wstring(r.right) + L" " + std::to_wstring(r.bottom) + L"\t" +
            std::to_wstring(flags) + L"\t" + CachedString(e, UIA_AutomationIdPropertyId) + L"\t" +

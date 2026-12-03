@@ -37,7 +37,7 @@ constexpr HRESULT S_OK = 0, E_FAIL = -1, E_UNEXPECTED = -2;
 constexpr HRESULT E_PENDING = static_cast<HRESULT>(0x8000000au);
 constexpr int COINIT_MULTITHREADED = 0, CLSCTX_INPROC_SERVER = 0;
 constexpr VARTYPE VT_EMPTY = 0, VT_I4 = 3, VT_BSTR = 8, VT_BOOL = 11;
-constexpr int ToggleState_On = 1;
+constexpr int ToggleState_On = 1, ROLE_SYSTEM_GROUPING = 0x14;
 #define SUCCEEDED(value) ((value) >= 0)
 #define FAILED(value) ((value) < 0)
 #define WINAPI
@@ -108,7 +108,16 @@ void capture_pause() {
 struct IUIAutomationInvokePattern : Ref { HRESULT Invoke() { return E_FAIL; } };
 struct IUIAutomationTogglePattern : Ref { HRESULT Toggle() { return E_FAIL; } };
 struct IUIAutomationSelectionItemPattern : Ref { HRESULT Select() { return E_FAIL; } };
-struct IUIAutomationLegacyIAccessiblePattern : Ref { HRESULT DoDefaultAction() { return E_FAIL; } };
+// Explicit unavailable native-COM boundary. Actual cross-process semantics
+// and native provider interfaces are qualified by the unchanged Windows track.
+struct IRawElementProviderSimple : Ref { HRESULT GetPropertyValue(int, VARIANT*) { return E_FAIL; } };
+struct IServiceProvider : Ref { HRESULT QueryService(int, int, void**) { return E_FAIL; } };
+struct IAccessible : Ref { HRESULT QueryInterface(int, void**) { return E_FAIL; } };
+struct IUIAutomationLegacyIAccessiblePattern : Ref {
+  HRESULT DoDefaultAction() { return E_FAIL; }
+  HRESULT get_CurrentChildId(int*) { return E_FAIL; }
+  HRESULT GetIAccessible(IAccessible**) { return E_FAIL; }
+};
 struct IUIAutomationValuePattern : Ref { HRESULT SetValue(BSTR) { return E_FAIL; } };
 struct IUIAutomationScrollItemPattern : Ref { HRESULT ScrollIntoView() { return E_FAIL; } };
 struct IUIAutomationElement : Ref {
