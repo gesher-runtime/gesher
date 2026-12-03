@@ -46,7 +46,9 @@ std::atomic<const char*> g_phase{"starting"};
 
 DWORD WINAPI UiaMain(void*) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  const CLSID clsid = {0xff48dba4, 0x60ef, 0x4201, {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
+  // Gesher requires Windows 10. Use its modern proxy providers rather than
+  // CUIAutomation's compatibility proxies for pre-Windows-8 controls.
+  const CLSID clsid = {0xe22ad333, 0xb25f, 0x460c, {0x83, 0xd0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xc9}};
   CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
                    reinterpret_cast<void**>(&g_uia));
   while (true) {
