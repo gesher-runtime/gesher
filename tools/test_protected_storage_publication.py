@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Run actual protected admission and policy-path/publication source on host Java.
 
-APK verification, permission snapshot selection, native authenticated role and
-Windows spawn/ACL application are explicit boundaries. Production spawn order,
+APK verification, resource-index generation, permission snapshot selection,
+native authenticated role and Windows spawn/ACL application are explicit boundaries.
+The synthetic resource sink records the prepared installation and host-file output;
+it does not substitute for the separate native APK-resource qualification.
+Production spawn order,
 environment filtering, layout selection and atomic file publication are real.
 The Windows launch fixture independently checks policy ACLs and replacement.
 """
@@ -40,7 +43,30 @@ final class NetworkAccess { static boolean localNetwork(ApkPackage p) { return f
 // Authorization selection is an explicit boundary. Production spawn must
 // replace caller-supplied isolation flags with this selected decision.
 final class SandboxOptOut { static boolean approved; static boolean isApproved(ApkPackage p) { return approved; } }
-final class PackageManagerService {}
+final class PackageManagerService {
+    void preparePackageResources(ApkPackage pkg) { ResourcePublication.publish(pkg); }
+}
+// Synthetic publication sink: the real production spawn method calls this
+// boundary. Its identity/output/order are consumed by the native-admission sink.
+final class ResourcePublication {
+    record Published(String pkg, int uid, String owner, String code, Path output) {}
+    static boolean fail;
+    static int publications;
+    static Published published;
+    static final List<String> order = new ArrayList<>();
+    static void publish(ApkPackage pkg) {
+        if (fail) throw new IllegalStateException("fixture resource publication failure", new IOException("fixture write failure"));
+        Path output = Path.of(com.gesher.app.Device.root, "fixture-resource-sink", pkg.packageName);
+        try {
+            Files.createDirectories(output.getParent());
+            Files.writeString(output, "pkg=" + pkg.packageName + "\nuid=" + pkg.uid()
+                    + "\nowner=" + pkg.enabledStateOwner() + "\ncode=" + pkg.apkPath + "\n");
+        } catch (IOException failure) { throw new IllegalStateException("fixture resource publication failure", failure); }
+        published = new Published(pkg.packageName, pkg.uid(), pkg.enabledStateOwner(), pkg.apkPath, output);
+        ++publications;
+        order.add("resources");
+    }
+}
 final class ApkPackage {
     static final String INSTALLATION = "2cf7b610-cbeb-4027-a259-40e1111c1a2c";
     final String packageName = "fixture.protected";
@@ -97,6 +123,14 @@ final class Zygote {
                 || !value.contains("installation=" + ApkPackage.INSTALLATION + "\n")
                 || !value.contains("mode=" + ExternalStorageAccess.mode.name() + "\n"))
             throw new AssertionError("native admission received stale or wrong-identity policy");
+        ResourcePublication.Published resources = ResourcePublication.published;
+        if (resources == null || !resources.pkg().equals(pkg) || resources.uid() != uid
+                || !resources.owner().equals(ApkPackage.INSTALLATION) || !resources.code().equals(path)
+                || !Files.readString(resources.output()).contains("owner=" + ApkPackage.INSTALLATION + "\n"))
+            throw new AssertionError("native admission ran without this attempt's installed resource publication");
+        if (!ResourcePublication.order.equals(List.of("resources", "storage")))
+            throw new AssertionError("resource/storage publication order changed: " + ResourcePublication.order);
+        ResourcePublication.order.add("native");
         Map<String, String> selected = new HashMap<>();
         for (String entry : environment) {
             if (entry.startsWith("GESHER_UID=") || entry.startsWith("GESHER_BINDER_UID=")
@@ -123,6 +157,10 @@ public final class ProtectedStoragePublicationHost {
         if (!value) throw new AssertionError(message);
     }
     static int spawn(ApkPackage pkg) throws Exception {
+        // Each attempt must invoke resource preparation; an earlier successful
+        // launch cannot hide a removed, reordered or skipped boundary call.
+        ResourcePublication.published = null;
+        ResourcePublication.order.clear();
         // Also run the prior production method as a semantic negative control.
         // Its old signature must still reach the native admission boundary.
         for (Method method : ProtectedRuntime.class.getDeclaredMethods()) {
@@ -161,18 +199,43 @@ public final class ProtectedStoragePublicationHost {
         check(spawn(pkg) == 702, "relaunch publishes current downgrade instead of reusing stale policy");
         SandboxOptOut.approved = true;
         check(spawn(pkg) == 703, "only the selected isolation decision reaches native admission");
+        check(ResourcePublication.publications == 3
+                && ResourcePublication.order.equals(List.of("resources", "storage", "native")),
+                "every launch publishes its installed resource identity before storage and native admission");
+        String policyBeforeFailure = Files.readString(ExternalStorageAccess.policyFile(pkg.packageName).toPath());
+        int resourcePublications = ResourcePublication.publications;
+        int storagePublications = ExternalStorageAccess.publications;
+        ResourcePublication.fail = true;
+        ExternalStorageAccess.mode = ExternalStorageAccess.Mode.MANAGER;
+        try { spawn(pkg); throw new AssertionError("failed resource publication launched a process"); }
+        catch (IllegalStateException expected) {
+            check(Zygote.calls == 3 && ResourcePublication.publications == resourcePublications
+                    && ExternalStorageAccess.publications == storagePublications
+                    && ResourcePublication.order.isEmpty(),
+                    "resource publication failure prevents storage publication and native admission");
+            check(policyBeforeFailure.equals(Files.readString(ExternalStorageAccess.policyFile(pkg.packageName).toPath())),
+                    "resource publication failure leaves the actual external storage policy unchanged");
+        }
+        ResourcePublication.fail = false;
+        ExternalStorageAccess.mode = ExternalStorageAccess.Mode.SCOPED;
         ExternalStorageAccess.failPublication = true;
         try { spawn(pkg); throw new AssertionError("failed policy publication launched a process"); }
-        catch (UncheckedIOException expected) { check(Zygote.calls == 3, "publication failure prevents native admission"); }
+        catch (UncheckedIOException expected) {
+            check(Zygote.calls == 3 && ResourcePublication.publications == resourcePublications + 1
+                    && ResourcePublication.order.equals(List.of("resources")),
+                    "storage publication failure follows resource publication but prevents native admission");
+        }
         ExternalStorageAccess.failPublication = false;
         ApkEnrollmentVerifier.fail = true;
         int publications = ExternalStorageAccess.publications;
+        resourcePublications = ResourcePublication.publications;
         try { spawn(pkg); throw new AssertionError("unverified package launched"); }
         catch (SecurityException expected) {
-            check(Zygote.calls == 3 && publications == ExternalStorageAccess.publications,
-                    "failed verification precedes publication and native admission");
+            check(Zygote.calls == 3 && publications == ExternalStorageAccess.publications
+                    && resourcePublications == ResourcePublication.publications && ResourcePublication.order.isEmpty(),
+                    "failed verification precedes both publications and native admission");
         }
-        System.out.println("Protected storage publication: " + checks + " checks; host filesystem, explicit APK/native boundaries");
+        System.out.println("Protected storage publication: " + checks + " checks; host filesystem, explicit APK/resource-index/native boundaries");
     }
 }
 '''
@@ -214,7 +277,7 @@ final class ExternalStorageAccess {
     // storage contracts. Here the actual atomic writer runs at this boundary.
     static void syncPackage(PackageManagerService pm, ApkPackage pkg) {
         if (failPublication) throw new UncheckedIOException(new IOException("fixture write failure"));
-        try { writeAtomically(pkg, new Policy(mode, 0), policyFile(pkg.packageName)); ++publications; }
+        try { writeAtomically(pkg, new Policy(mode, 0), policyFile(pkg.packageName)); ++publications; ResourcePublication.order.add("storage"); }
         catch (IOException error) { throw new UncheckedIOException(error); }
     }
 ''' + methods + '\n}',
