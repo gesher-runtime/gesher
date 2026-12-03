@@ -30,12 +30,19 @@ if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or
     throw 'The disposable installer test requires an empty machine installation.'
 }
 
-function Invoke-Setup([string]$Image) {
+function Invoke-Setup([string]$Image, [string]$RejectedReason = '') {
     $setupLogRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
     $setupLog = Join-Path $setupLogRoot ('gesher-authority-setup-' + [guid]::NewGuid().ToString('N') + '.log')
     Write-Output "INFO: authority setup log: $setupLog"
     $process = Start-Process -FilePath $Image -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$setupLog`"" `
         -PassThru -Wait -WindowStyle Hidden
+    if ($RejectedReason) {
+        $body = Get-Content -LiteralPath $setupLog -Raw
+        if ($process.ExitCode -ne 7 -or -not $body.Contains($RejectedReason)) {
+            throw "Setup did not reject the exact retained-state negative control: exit $($process.ExitCode); log $setupLog"
+        }
+        return
+    }
     if ($process.ExitCode -ne 0) {
         Get-Content -LiteralPath $setupLog -Tail 100 -ErrorAction SilentlyContinue | Out-Host
         throw "$Image returned $($process.ExitCode); full log: $setupLog"
@@ -118,8 +125,16 @@ using System.Security.Principal;
 public static class GesherIdentityProbe {
     [StructLayout(LayoutKind.Sequential)] struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
     [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int Size; public IntPtr Descriptor; public int Inherit; }
+    [StructLayout(LayoutKind.Sequential)] struct FileIdentity {
+        public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetFileInformationByHandle(IntPtr file, out FileIdentity identity);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr OpenSCManager(string machine, string database, uint access);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool CloseServiceHandle(IntPtr handle);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool CreateRestrictedToken(IntPtr token, uint flags, uint disableCount, [In] SidAndAttributes[] disabled, uint deleteCount, IntPtr deleted, uint restrictedCount, IntPtr restricted, out IntPtr result);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool ImpersonateLoggedOnUser(IntPtr token);
@@ -147,6 +162,31 @@ public static class GesherIdentityProbe {
                 (lowIntegrity ? "S:(ML;OICI;NW;;;LW)" : ""),
             1, out descriptor, IntPtr.Zero), "ConvertStringSecurityDescriptorToSecurityDescriptor(test fixture)");
         return new SecurityAttributes { Size=Marshal.SizeOf(typeof(SecurityAttributes)), Descriptor=descriptor, Inherit=0 };
+    }
+    public static bool ServicePresent(string name) {
+        IntPtr manager = OpenSCManager(null, null, 1);
+        Require(manager != IntPtr.Zero, "OpenSCManager(actual fixture absence check)");
+        try {
+            IntPtr service = OpenService(manager, name, 4);
+            if (service == IntPtr.Zero) {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 1060) return false;
+                if (error == 1072) return true; // Still registered, pending deletion; never absence.
+                throw new Win32Exception(error, "OpenService(actual fixture absence check)");
+            }
+            Require(CloseServiceHandle(service), "CloseServiceHandle(actual fixture service)");
+            return true;
+        } finally { Require(CloseServiceHandle(manager), "CloseServiceHandle(actual fixture SCM)"); }
+    }
+    public static string JournalIdentity(string path) {
+        IntPtr file = CreateFile(path, 0x80, 7, IntPtr.Zero, 3, 0x200000, IntPtr.Zero);
+        Require(file != new IntPtr(-1), "Open actual retained production journal attributes");
+        try {
+            FileIdentity identity;
+            Require(GetFileInformationByHandle(file, out identity), "Read actual retained production journal FileID");
+            if ((identity.Attributes & 0x410) != 0 || identity.Links != 1) throw new InvalidOperationException("Journal is redirected or not single-link");
+            return identity.Volume.ToString("X8") + ":" + identity.IndexHigh.ToString("X8") + identity.IndexLow.ToString("X8");
+        } finally { CloseHandle(file); }
     }
     public static void CreatePrivateDirectory(string path, bool lowIntegrity = false) {
         var security = ProbeSecurity(true, lowIntegrity);
@@ -346,6 +386,98 @@ function Read-SharedText([string]$Path) {
     try { $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
+function Read-ActualJournalSnapshot {
+    $state = Join-Path $folder 'installation-state'
+    $stateObject = Get-Item -LiteralPath $state -Force -ErrorAction Stop
+    if (-not $stateObject.PSIsContainer -or ($stateObject.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'Production installation-state is missing or redirected.'
+    }
+    $entries = @(Get-ChildItem -LiteralPath $state -Recurse -Force -ErrorAction Stop)
+    if ($entries.Count -gt 4096 -or @($entries | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0) {
+        throw 'Unexpected production installation-state tree in the disposable fixture.'
+    }
+    Assert-ProtectedOwner $state
+    Assert-DesktopDenied $state
+    foreach ($directory in @($entries | Where-Object PSIsContainer)) {
+        Assert-ProtectedOwner $directory.FullName
+        Assert-DesktopDenied $directory.FullName
+    }
+    $journals = @($entries | Where-Object { -not $_.PSIsContainer -and $_.Name -cmatch '^(data-migration|package-identity)-[0-9a-f]+\.journal$' })
+    if (-not $journals.Count) { throw 'Real protected startup produced no production journal; no synthetic substitute is allowed.' }
+    foreach ($journal in $journals) {
+        Assert-ProtectedOwner $journal.FullName
+        Assert-DesktopDenied $journal.FullName
+        [pscustomobject]@{ Path=$journal.FullName; Identity=[GesherIdentityProbe]::JournalIdentity($journal.FullName);
+            Hash=(Get-FileHash -LiteralPath $journal.FullName -Algorithm SHA256).Hash;
+            Security=(Get-Acl -LiteralPath $journal.FullName).Sddl }
+    }
+}
+
+function Assert-ActualJournals($Snapshot) {
+    foreach ($journal in $Snapshot) {
+        if ([GesherIdentityProbe]::JournalIdentity($journal.Path) -cne $journal.Identity -or
+            (Get-FileHash -LiteralPath $journal.Path -Algorithm SHA256).Hash -cne $journal.Hash -or
+            (Get-Acl -LiteralPath $journal.Path).Sddl -cne $journal.Security) {
+            throw 'Uninstall/reinstall changed a real production journal identity, bytes or security.'
+        }
+    }
+}
+
+function Wait-RetainedUninstalledState {
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        $present = [GesherIdentityProbe]::ServicePresent($service)
+        $runtimePresent = [GesherIdentityProbe]::ServicePresent($runtimeService)
+        $remaining = @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction Stop)
+        if (-not $present -and -not $runtimePresent -and $remaining.Count -eq 1 -and
+            $remaining[0].Name -ceq 'installation-state' -and $remaining[0].PSIsContainer -and
+            ($remaining[0].Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { return }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Actual uninstall did not retire both services and leave only protected installation-state.'
+}
+
+function Test-RetainedStateReinstall($Snapshot) {
+    Invoke-Setup $uninstall
+    Wait-RetainedUninstalledState
+    Assert-ActualJournals $Snapshot
+    $unknown = Join-Path $folder ('unknown-retained-entry-' + [guid]::NewGuid().ToString('N'))
+    try {
+        [GesherIdentityProbe]::WritePrivateFile($unknown, [byte[]]@(71,83,72))
+        Invoke-Setup $setupPath 'The existing protected authority could not be authenticated.'
+        if (Test-Path -LiteralPath $exe) { throw 'Unknown retained entry authorized runtime replacement.' }
+        Assert-ActualJournals $Snapshot
+    } finally { if (Test-Path -LiteralPath $unknown) { Remove-Item -LiteralPath $unknown -Force } }
+    foreach ($name in $service, $runtimeService) {
+        & sc.exe create $name binPath= ('"' + [IO.Path]::GetFullPath($BrokerImage) + '" fixture-never-start') start= demand | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the exact never-started SCM negative-control entry.' }
+        try {
+            if (-not [GesherIdentityProbe]::ServicePresent($name)) { throw 'SCM control entry was not actually registered.' }
+            Invoke-Setup $setupPath 'Retained installation state requires both protected services to be absent.'
+            if (Test-Path -LiteralPath $exe) { throw 'Existing SCM service authorized state-only runtime replacement.' }
+            Assert-ActualJournals $Snapshot
+        } finally {
+            & sc.exe delete $name | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Exact never-started SCM control entry could not be deleted.' }
+            Wait-RetainedUninstalledState
+        }
+    }
+    Invoke-Setup $setupPath
+    Assert-ActualJournals $Snapshot
+    $restored = Get-Service -Name $service -ErrorAction Stop
+    try {
+        $restored.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))
+    } finally { $restored.Dispose() }
+    if (-not [GesherIdentityProbe]::ServicePresent($runtimeService)) {
+        throw 'Actual state-only reinstall did not restore both real services.'
+    }
+    $status = & $nativeClient status 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or $status.Trim() -cne 'stopped') {
+        throw 'Reinstalled private authority did not accept the actual native desktop status client.'
+    }
+    Write-Output 'PASS: actual uninstall/reinstall retained production journal bytes, FileID and ACL; unknown entries and either existing SCM service refused replacement'
+}
+
 function Write-StartupEvidence([string]$Path) {
     # Startup evidence must not hide the original launch failure. Read only a
     # bounded record before uninstall removes the installed diagnostics file.
@@ -382,6 +514,7 @@ if ($wrongDir.ExitCode -eq 0 -or (Test-Path -LiteralPath $redirected) -or
     throw 'The installer accepted a redirected service destination.'
 }
 
+$journalSnapshot = $null
 try {
     Invoke-Setup $setupPath
     $installedService = Get-Service -Name $service
@@ -636,10 +769,12 @@ try {
             if ((Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash -ine $expectedHash) { throw 'The original APK changed during execution.' }
             Write-Output 'PASS: original pinned CardWake APK, protected native boot, real desktop frame and original WebView asset load; production Android data rejects ordinary desktop writes'
             Write-Output 'LIMITATION: no storage grant was issued; physical reader/card, media write, disconnect, card replacement and real-card revocation were not exercised.'
+            $journalSnapshot = @(Read-ActualJournalSnapshot)
         }
     } else {
         Write-Output 'LIMITATION: no original CardWake APK was supplied; protected ART/activity/WebView startup was not exercised.'
     }
+    if ($journalSnapshot) { Test-RetainedStateReinstall $journalSnapshot }
     # Exercise the uninstall stop path with the service still running.
 } finally {
     Write-StartupEvidence $launchStdout

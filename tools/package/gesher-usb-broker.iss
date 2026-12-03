@@ -82,6 +82,12 @@ type
   TTokenOwner = record
     Sid: Cardinal;
   end;
+  TNativeFindData = record
+    Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh,
+      WriteLow, WriteHigh, SizeHigh, SizeLow, Reserved0, Reserved1: Cardinal;
+    Name: array[0..259] of Char;
+    AlternateName: array[0..13] of Char;
+  end;
 
 // Inno Setup 6's installer and script engine are 32-bit, including in 64-bit install mode.
 function GetFileAttributesW(Path: String): Cardinal;
@@ -112,6 +118,18 @@ function EqualSid(First, Second: Cardinal): Boolean;
   external 'EqualSid@advapi32.dll stdcall';
 function LocalFree(Memory: Cardinal): Cardinal;
   external 'LocalFree@kernel32.dll stdcall';
+function OpenSCManagerW(Machine, Database, Access: Cardinal): Cardinal;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function OpenServiceW(Manager: Cardinal; Name: String; Access: Cardinal): Cardinal;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function CloseServiceHandle(Handle: Cardinal): Boolean;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
+function FindFirstFileW(Path: String; var Data: TNativeFindData): Cardinal;
+  external 'FindFirstFileW@kernel32.dll stdcall';
+function FindNextFileW(Search: Cardinal; var Data: TNativeFindData): Boolean;
+  external 'FindNextFileW@kernel32.dll stdcall';
+function CloseFileSearch(Search: Cardinal): Boolean;
+  external 'FindClose@kernel32.dll stdcall';
 
 var
   RegistrationFailed: Boolean;
@@ -254,6 +272,81 @@ begin
   end;
 end;
 
+function UninstalledStateOnly(Path: String): Boolean;
+var
+  Item: TNativeFindData;
+  Name: String;
+  Index: Integer;
+  Seen: Boolean;
+  Error, Search: Cardinal;
+begin
+  Result := False;
+  Seen := False;
+  if SizeOf(Item) <> 592 then  // Exact WIN32_FIND_DATAW layout.
+    Exit;
+  Search := FindFirstFileW(Path + '\*', Item);
+  if Search = InvalidAttributes then
+    Exit;
+  try
+    repeat
+      Name := '';
+      for Index := 0 to 259 do
+      begin
+        if Item.Name[Index] = #0 then
+          Break;
+        Name := Name + Item.Name[Index];
+      end;
+      if (Name <> '.') and (Name <> '..') then
+      begin
+        if Seen or (CompareText(Name, 'installation-state') <> 0) or
+            not ProtectedNode(Path + '\' + Name, True, True) then
+          Exit;
+        Seen := True;
+      end;
+    until not FindNextFileW(Search, Item);
+    // This is an external DLL call, so Inno caches its exact failure status.
+    // Capture it before closing the search or making any other DLL call.
+    Error := DLLGetLastError();
+    Result := Seen and (Error = 18);  // ERROR_NO_MORE_FILES, never a partial scan.
+  finally
+    if not CloseFileSearch(Search) then
+      Result := False;
+  end;
+end;
+
+function ServiceAbsent(Manager: Cardinal; Name: String): Boolean;
+var
+  Service, Error: Cardinal;
+begin
+  Result := False;
+  Service := OpenServiceW(Manager, Name, $4);  // SERVICE_QUERY_STATUS
+  if Service <> 0 then
+  begin
+    CloseServiceHandle(Service);
+    Exit;
+  end;
+  Error := DLLGetLastError();
+  Log('Retained-state service absence: ' + Name + ' Windows ' + IntToStr(Error));
+  Result := Error = 1060;  // ERROR_SERVICE_DOES_NOT_EXIST only, including no access-error fallback.
+end;
+
+function FixedServicesAbsent(): Boolean;
+var
+  Manager: Cardinal;
+begin
+  Result := False;
+  Manager := OpenSCManagerW(0, 0, $1);  // Local SERVICES_ACTIVE_DATABASE, SC_MANAGER_CONNECT.
+  if Manager = 0 then
+    Exit;
+  try
+    Result := ServiceAbsent(Manager, 'GesherUsbAuthority') and
+      ServiceAbsent(Manager, 'GesherProtectedRuntime');
+  finally
+    if not CloseServiceHandle(Manager) then
+      Result := False;
+  end;
+end;
+
 // The protected runtime has its own Windows account. A WebView2 installation
 // registered only in the desktop user's HKCU is not available to that account.
 // Microsoft documents the HKLM pv registration and elevated installation at:
@@ -298,6 +391,19 @@ begin
   Log('Protected runtime preparation: existing directory contents');
   if not EmptyDirectory(Path) then
   begin
+    if UninstalledStateOnly(Path) then
+    begin
+      // Uninstall deliberately retains SYSTEM-owned installation journals and
+      // the separate private account/DPAPI data. Do not delete or recreate them.
+      Log('Protected runtime preparation: retained installation-state only');
+      if not FixedServicesAbsent() then
+      begin
+        Result := 'Retained installation state requires both protected services to be absent. No runtime files were replaced.';
+        Exit;
+      end;
+    end
+    else
+    begin
     // A protected previous authority stops and joins its exact workers before
     // any binary is overwritten. Its stable virtual-account profile and app
     // data are retained; an upgrade must not destroy DPAPI master keys.
@@ -314,6 +420,7 @@ begin
     begin
       Result := 'The previous protected runtime could not stop safely. No runtime files were replaced.';
       Exit;
+    end;
     end;
   end;
   Log('Protected runtime preparation: complete');
