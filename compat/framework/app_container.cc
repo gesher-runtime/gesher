@@ -385,7 +385,7 @@ DWORD ApplyDacl(HANDLE file, PSECURITY_DESCRIPTOR current, PACL dacl, PSID trust
 
 DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inherit,
                  bool descendant, GrantFailure* failure) {
-  const auto failed = [&path, failure](DWORD error, const char* phase) {
+  const auto failed = [&](DWORD error, const char* phase) {
     if (error != ERROR_SUCCESS && failure) {
       failure->phase = phase;
 #if defined(__cpp_exceptions)
