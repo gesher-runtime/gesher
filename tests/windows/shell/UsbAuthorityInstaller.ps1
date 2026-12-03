@@ -830,6 +830,11 @@ try {
         }
         Assert-ActualJournals $journalSnapshot
         Write-Output 'PASS: real desktop native launcher installed the original APK through the persistent private realm after reinstall'
+        $launched = & $nativeClient launch com.cardwake.otgroot --window --detach 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0 -or $launched -notmatch 'launched\s+com\.cardwake\.otgroot\s+\d+') {
+            throw "Actual persistent private activity launch failed: $launched"
+        }
+        Write-Output 'PASS: native desktop operator launched the original installed APK through the persistent private realm'
         $longName = Join-Path ([IO.Path]::GetTempPath()) ('gesher-selected-' + [guid]::NewGuid().ToString('N') + '-' + ('x' * 100) + '.apk')
         try {
             [IO.File]::Copy($apk, $longName, $false)
@@ -839,11 +844,6 @@ try {
         } finally {
             if (Test-Path -LiteralPath $longName) { Remove-Item -LiteralPath $longName -Force }
         }
-        $launched = & $nativeClient launch com.cardwake.otgroot --window --detach 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0 -or $launched -notmatch 'launched\s+com\.cardwake\.otgroot\s+\d+') {
-            throw "Actual persistent private activity launch failed: $launched"
-        }
-        Write-Output 'PASS: native desktop operator launched the original installed APK through the persistent private realm'
     }
     # Exercise the uninstall stop path with the service still running.
 } finally {
