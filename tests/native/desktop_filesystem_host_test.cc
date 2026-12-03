@@ -176,6 +176,15 @@ int wmain(int argc, wchar_t **argv) {
        "no-open-create");
   Need(query(fs::kMove, {a, b}, 0, nullptr, &result) == 0, "move");
   Need(query(fs::kCreate, {dir}, 1, nullptr, &result) == 0, "create-directory");
+  const auto redirected = root + L"\\redirected";
+  Need(CreateSymbolicLinkW(redirected.c_str(), dir.c_str(), 3),
+       "actual-directory-symlink-negative-control");
+  const auto escaped = redirected + L"\\must-not-create.bin";
+  Need(query(fs::kCreate, {escaped}, 0, nullptr, &result) == ERROR_CANT_ACCESS_FILE,
+       "reject-redirected-ancestor-before-create");
+  Need(GetFileAttributesW((dir + L"\\must-not-create.bin").c_str()) == INVALID_FILE_ATTRIBUTES &&
+       GetLastError() == ERROR_FILE_NOT_FOUND, "redirected-create-did-not-happen");
+  Need(RemoveDirectoryW(redirected.c_str()), "remove-owned-directory-link");
   Need(query(fs::kList, {root}, 0, nullptr, &result) == 0 && result.size() == 2,
        "list-real-directory");
   Need(query(fs::kStat, {L"\\\\.\\NUL"}, 0, nullptr, &result) != 0,
