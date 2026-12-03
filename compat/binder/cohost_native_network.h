@@ -77,7 +77,7 @@ class CohostNativeNetworks {
     }
     for (auto it = policies_.begin(); it != policies_.end();) {
       if (it->second.installation != installation) { ++it; continue; }
-      const DWORD error = usb_storage::NativeNetworkPolicy::Retire(it->first.data());
+      const DWORD error = usb_storage::NativeNetworkPolicy::Retire(const_cast<BYTE*>(it->first.data()));
       if (error) return error;
       it = policies_.erase(it);
     }
@@ -139,7 +139,7 @@ class CohostNativeNetworks {
       if (!QueryInformationJobObject(it->second.job.get(), JobObjectBasicAccountingInformation,
                                      &usage, sizeof(usage), nullptr)) return GetLastError();
       if (usage.ActiveProcesses) { ++it; continue; }
-      const DWORD error = usb_storage::NativeNetworkPolicy::Retire(it->first.data());
+      const DWORD error = usb_storage::NativeNetworkPolicy::Retire(const_cast<BYTE*>(it->first.data()));
       if (error) return error;
       it = policies_.erase(it);
     }
