@@ -455,10 +455,15 @@ int wmain(int argc, wchar_t **argv) {
     remote.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     remote.sin_port =
         htons(static_cast<u_short>(wcstoul(argv[2], nullptr, 10)));
+    std::printf("WFP actual native child before connect: port=%u\n", ntohs(remote.sin_port));
+    std::fflush(stdout);
     const bool allowed = connect(socket, reinterpret_cast<sockaddr *>(&remote),
                                  sizeof(remote)) == 0;
     const int status = WSAGetLastError();
     const bool expected = std::wstring_view(argv[3]) == L"1";
+    std::printf("WFP actual native child connect: expected=%d connected=%d error=%d port=%u\n",
+                expected, allowed, allowed ? 0 : status, ntohs(remote.sin_port));
+    std::fflush(stdout);
     Check(allowed == expected && (allowed || status == WSAEACCES),
           "kernel-native-connect-policy");
     if (allowed)

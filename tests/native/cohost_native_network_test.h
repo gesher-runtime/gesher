@@ -89,8 +89,9 @@ void CohostNetworkContracts() {
   int local_size = sizeof(local);
   Require(!getsockname(listener, reinterpret_cast<sockaddr*>(&local), &local_size), "actual cohost receiver port");
   struct Child {
-    FixtureHandle process, thread;
+    FixtureHandle process, thread, observations;
     identity::Process generation;
+    bool windows_capability, host_grant, android_internet;
   };
   const auto child = [&](bool windows_capability, bool host_grant, bool expected, bool android_internet = true) {
     SID_AND_ATTRIBUTES caps[3]{};
@@ -99,20 +100,35 @@ void CohostNetworkContracts() {
     if (windows_capability) caps[count++] = {native.value, SE_GROUP_ENABLED};
     if (host_grant) caps[count++] = {host.value, SE_GROUP_ENABLED};
     SECURITY_CAPABILITIES security{package.value, caps, count, 0};
-    SIZE_T bytes = 0; InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+    SECURITY_ATTRIBUTES inherited{sizeof(inherited), nullptr, TRUE};
+    HANDLE report_read = nullptr, report_write = nullptr;
+    Require(CreatePipe(&report_read, &report_write, &inherited, 0), "private cohost child diagnostic pipe");
+    FixtureHandle observations(report_read), report(report_write);
+    Require(SetHandleInformation(observations.get(), HANDLE_FLAG_INHERIT, 0), "retain cohost diagnostic reader only in controller");
+    FixtureHandle null_input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &inherited, OPEN_EXISTING, 0, nullptr));
+    Require(null_input.get() != INVALID_HANDLE_VALUE, "real cohost probe stdin");
+    HANDLE handles[]{null_input.get(), report.get()};
+    SIZE_T bytes = 0; InitializeProcThreadAttributeList(nullptr, 2, 0, &bytes);
     std::vector<BYTE> storage(bytes);
     auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    Require(InitializeProcThreadAttributeList(list, 1, 0, &bytes) &&
-        UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &security, sizeof(security), nullptr, nullptr),
-        "actual child AppContainer capability attribute");
+    Require(InitializeProcThreadAttributeList(list, 2, 0, &bytes) &&
+        UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &security, sizeof(security), nullptr, nullptr) &&
+        UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof(handles), nullptr, nullptr),
+        "actual child AppContainer capability and exact diagnostic handle attributes");
     STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup); startup.lpAttributeList = list;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = null_input.get();
+    startup.StartupInfo.hStdOutput = report.get(); startup.StartupInfo.hStdError = report.get();
     auto command = L"\"" + probe_image + L"\" --probe " + std::to_wstring(ntohs(local.sin_port)) + (expected ? L" 1" : L" 0");
     PROCESS_INFORMATION process{};
-    const BOOL created = CreateProcessW(probe_image.c_str(), command.data(), nullptr, nullptr, FALSE,
+    const BOOL created = CreateProcessW(probe_image.c_str(), command.data(), nullptr, nullptr, TRUE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup.StartupInfo, &process);
     DeleteProcThreadAttributeList(list);
     Require(created != FALSE, "create real suspended AppContainer native client");
-    Child result{FixtureHandle(process.hProcess), FixtureHandle(process.hThread), {}};
+    report.reset();
+    Child result{FixtureHandle(process.hProcess), FixtureHandle(process.hThread), std::move(observations), {},
+        windows_capability, host_grant, android_internet};
     Require(AssignProcessToJobObject(cleanup.job.get(), result.process.get()) &&
         identity::ReadLiveProcess(result.process.get(), &result.generation) &&
         result.generation.principal.container.Matches(package.value) &&
@@ -121,7 +137,26 @@ void CohostNetworkContracts() {
   };
   const auto complete = [&](Child& process, bool expected) {
     Require(ResumeThread(process.thread.get()) == 1, "resume only after actual admission result");
-    Finished(process.process.get(), "actual cohost native Winsock policy result");
+    DWORD result = 1;
+    const DWORD waited = WaitForSingleObject(process.process.get(), kWait);
+    const BOOL inspected = GetExitCodeProcess(process.process.get(), &result);
+    std::printf("Cohost native actual child receipt: pid=%lu birth=%llu native=%d host=%d internet=%d expected=%d wait=0x%08lx exit=0x%08lx inspected=%d\n",
+        process.generation.pid, static_cast<unsigned long long>(process.generation.birth),
+        process.windows_capability, process.host_grant, process.android_internet, expected, waited, result, inspected != FALSE);
+    if (waited != WAIT_OBJECT_0) {
+      TerminateProcess(process.process.get(), ERROR_TIMEOUT);
+      WaitForSingleObject(process.process.get(), kWait);
+    }
+    char diagnostic[8193]{}; DWORD available = 0;
+    if (PeekNamedPipe(process.observations.get(), nullptr, 0, nullptr, &available, nullptr) && available) {
+      DWORD received = 0;
+      Require(ReadFile(process.observations.get(), diagnostic, (std::min<DWORD>)(available, 8192), &received, nullptr),
+          "read bounded actual cohost child stdout and stderr");
+      diagnostic[received] = 0;
+      std::printf("Cohost native actual child diagnostics: %s\n", diagnostic);
+    }
+    std::fflush(stdout);
+    Require(waited == WAIT_OBJECT_0 && inspected && result == 0, "actual cohost native Winsock policy result");
     if (expected) {
       fd_set ready; FD_ZERO(&ready); FD_SET(listener, &ready); timeval timeout{5, 0};
       Require(select(0, &ready, nullptr, nullptr, &timeout) == 1, "bounded actual cohost payload arrival");
