@@ -910,6 +910,7 @@ void Finished(HANDLE child, const char* operation) {
       GetExitCodeProcess(child, &result) && result == 0, operation);
 }
 
+#include "cohost_native_network_test.h"
 #include "binder_raw_dns_test.h"
 
 void LocalPairRpcContracts() {
@@ -1081,6 +1082,7 @@ void Test() {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "--raw-dns-only") { RawDnsRpcContracts(); return 0; }
+  if (argc == 2 && std::string_view(argv[1]) == "--cohost-native-network-only") { CohostNetworkContracts(); return 0; }
   if (argc == 4 && std::string_view(argv[1]) == "--launcher-stdio-child") {
     LauncherStdioChild(reinterpret_cast<HANDLE>(std::strtoull(argv[2], nullptr, 10)),
         reinterpret_cast<HANDLE>(std::strtoull(argv[3], nullptr, 10))); return 0;
@@ -1097,7 +1099,7 @@ int main(int argc, char** argv) {
     RightsStagingContracts();
     NetworkRegistryContracts();
     NativeResolutionContracts();
-    if (argc == 1) Test();
+    if (argc == 1) { CohostNetworkContracts(); Test(); }
   } else if (argc >= 3) {
     std::wstring path(argv[2], argv[2] + std::strlen(argv[2]));
     const std::string_view mode(argv[1]);

@@ -88,6 +88,7 @@
 #include "../posix/include/gesher/pipe_gate.h"
 #ifdef GESHER_PROTECTED_BINDER
 #include "protected_bootstrap.h"
+#include "cohost_native_network.h"
 #include "desktop_filesystem_client.h"
 #include "protected_shared_memory.h"
 #include "protected_file_transfer.h"
@@ -356,21 +357,24 @@ struct LoopbackApplicationLane {
 #ifdef GESHER_PROTECTED_BINDER
 std::unique_ptr<gesher::binder::ProtectedBootstrap> g_desktop_media;
 std::mutex g_desktop_media_lock;
+gesher::binder::CohostNativeNetworks g_cohost_native_networks;
 DWORD InspectFileSealsThroughAuthority(HANDLE file, uint32_t* seals) {
   std::lock_guard guard(g_desktop_media_lock);
   return g_desktop_media ? g_desktop_media->InspectFileSeals(file,seals) : ERROR_NOT_SUPPORTED;
 }
 void PublishOwnedNetworkEndpoint(const gesher::process_identity::Sid& package,
-    const gesher::loopback_relay::Endpoint& endpoint, bool stream, bool acquired) {
+    const gesher::loopback_relay::Endpoint& endpoint, bool stream, bool acquired,
+    const std::array<uint8_t, 16>& installation) {
   if (!package.size) return;
   namespace media = gesher::binder::desktop_media_wire;
   media::Request request; request.kind = media::Kind::kNetworkEndpoint;
   std::copy(package.bytes.begin(), package.bytes.end(), request.package_sid.begin());
   request.endpoint = endpoint; request.stream = stream; request.acquired = acquired;
   std::lock_guard guard(g_desktop_media_lock);
-  // Legacy/cohost brokers grant no native capabilities via the authority and
-  // therefore have no native WFP exception to publish.
-  if (!g_desktop_media) return;
+  if (!g_desktop_media) {
+    if (g_cohost_native_networks.OwnEndpoint(package, endpoint, stream, acquired, installation) != ERROR_SUCCESS) std::abort();
+    return;
+  }
   // Revocation must commit before the actual broker socket can close/reuse.
   // Ambiguous service authority retires this broker, rather than publishing a
   // reusable host port behind an old package's WFP exception.
@@ -2011,11 +2015,13 @@ void ServeLaunchAuthority(HANDLE endpoint, ULONG launcher_pid,
   launch::Request request;
   while (launch::Transfer(endpoint, &request, sizeof(request), false)) {
     gesher::process_identity::Principal sender;
-    if (request.magic != 0x474c4152 || request.version != 1 ||
+    if (request.magic != 0x474c4152 || request.version != 2 ||
         !gesher::process_identity::ReadPipePrincipal(endpoint, &sender) || !(sender == authority) ||
         (system && !g_peer_registry->Live(system))) {
       break;
     }
+    peer::OwnedHandle network_job(launch::DecodeHandle(request.network_job));
+    if (network_job && request.action != launch::Action::kEnroll) break;
     bool accepted = false;
     switch (request.action) {
       case launch::Action::kEnroll: {
@@ -2036,10 +2042,24 @@ void ServeLaunchAuthority(HANDLE endpoint, ULONG launcher_pid,
             (package.empty() || (system && (isolated_app || unisolated_app) &&
               gesher::shared_storage_broker::ValidPackage(package)));
         if (role_allowed && sid_matches && package_allowed &&
+            (!network_job || (isolated_app && !g_record_only)) &&
             (request.role != peer::Role::kLauncher || request.pid == launcher_pid)) {
           accepted = g_peer_registry->Enroll(std::move(process), request.pid, request.birth,
               request.role, request.uid, request.installation,
               isolated_app ? container : nullptr, package);
+#ifdef GESHER_PROTECTED_BINDER
+          if (accepted && isolated_app && !g_record_only) {
+            const auto admitted = g_peer_registry->FindGeneration(request.pid, request.birth, peer::Role::kApplication);
+            const DWORD error = g_cohost_native_networks.Admit(admitted, std::move(network_job));
+            if (error != ERROR_SUCCESS) {
+              Log("native network admission failed for %s: %lu", package.c_str(), error);
+              g_peer_registry->Retire(request.pid, request.birth);
+              accepted = false;
+            }
+          } else if (network_job) accepted = false;
+#else
+          if (network_job) accepted = false;
+#endif
           if (g_record_only && accepted) admitted_standalone = true;
         }
         break;
@@ -2068,6 +2088,15 @@ void ServeLaunchAuthority(HANDLE endpoint, ULONG launcher_pid,
           accepted = g_peer_registry->RestoreInstallation(request.installation);
         }
         break;
+      case launch::Action::kRetireNativeNetworkInstallation:
+        if (system && request.installation != std::array<uint8_t, 16>{}) {
+#ifdef GESHER_PROTECTED_BINDER
+          accepted = g_cohost_native_networks.RetireInstallation(request.installation) == ERROR_SUCCESS;
+#else
+          accepted = true;  // This build issues no native Windows capability.
+#endif
+        }
+        break;
       case launch::Action::kAttachJob: {
         peer::OwnedHandle job(launch::DecodeHandle(request.process));
         if (system || g_record_only) accepted = g_peer_registry->AttachJob(std::move(job));
@@ -2090,7 +2119,6 @@ void ServeLaunchAuthority(HANDLE endpoint, ULONG launcher_pid,
   }
   g_peer_registry->CloseAuthority();
   ReapRevokedPeers();
-  ExitProcess(ERROR_BROKEN_PIPE);
 }
 
 void ServeProc(HANDLE pipe, In in, bool operator_hello,
@@ -3818,16 +3846,28 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
   if (!in.Get(&request) || in.p != in.end) return;
   const auto grants = gesher::network_broker::ReadGrants(caller.process);
   const bool stream = request.reserved != gesher::loopback_relay::kDatagramRequest;
+#ifdef GESHER_PROTECTED_BINDER
+  gesher::process_identity::Sid native_package;
+  gesher::process_identity::Process native_identity;
+  if (request.reserved != gesher::loopback_relay::kLocalRequest &&
+      gesher::process_identity::ReadLiveProcess(caller.process, &native_identity))
+    native_package = native_identity.principal.container;
+  const bool native_network = g_desktop_media || g_cohost_native_networks.Contains(native_package, caller.installation);
+#endif
   const auto authorize = [grants, owner = caller.installation, stream](const auto& endpoint, bool binding) {
     return gesher::network_policy::Allow(grants, endpoint, binding, OwnNetworkEndpoint(owner, endpoint, stream, true));
   };
-  const auto inbound = [grants, owner = caller.installation, stream](const auto& endpoint) {
+  const auto inbound = [grants, owner = caller.installation, stream
+#ifdef GESHER_PROTECTED_BINDER
+                        , native_network
+#endif
+                       ](const auto& endpoint) {
 #ifdef GESHER_PROTECTED_BINDER
     // Every receive endpoint in this lane is published through the retained
     // authority before delivery. WFP rejects foreign loopback senders using
     // the endpoint, exact private user and package (or exact trusted broker).
     // Raw native clients need no POSIX registration of their ephemeral source.
-    if (g_desktop_media && grants.internet &&
+    if (native_network && grants.internet &&
         gesher::network_policy::Classify(endpoint) == gesher::network_policy::Destination::kHost) return true;
 #endif
     return gesher::network_policy::Allow(grants, endpoint, false, OwnNetworkEndpoint(owner, endpoint, stream, false));
@@ -3840,12 +3880,6 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
     if (!object || (!local && !grants.internet) || !caller.live() ||
         !DuplicateHandle(caller.process, reinterpret_cast<HANDLE>(object), GetCurrentProcess(),
                          &retained, 0, FALSE, DUPLICATE_SAME_ACCESS)) return;
-#ifdef GESHER_PROTECTED_BINDER
-    gesher::process_identity::Sid native_package;
-    gesher::process_identity::Process native_identity;
-    if (!local && gesher::process_identity::ReadLiveProcess(caller.process, &native_identity))
-      native_package = native_identity.principal.container;
-#endif
     gesher::loopback_relay::ServeDatagram(pipe, request, caller.live, authorize,
         [owner = caller.installation, generation = caller.owner_generation, live = caller.owner_live, stream](const auto& endpoint, bool acquired) {
           ObserveNetworkBinding(owner, generation, live, endpoint, acquired, stream, false);
@@ -3863,7 +3897,7 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
         ](const auto& endpoint, bool acquired) {
           ObserveNetworkBinding(owner, generation, live, endpoint, acquired, stream, true);
 #ifdef GESHER_PROTECTED_BINDER
-          PublishOwnedNetworkEndpoint(native_package, endpoint, stream, acquired);
+          PublishOwnedNetworkEndpoint(native_package, endpoint, stream, acquired, owner);
 #endif
         });
   } else {
@@ -4191,7 +4225,10 @@ int main(int argc, char** argv) {
       return EXIT_FAILURE;
     }
     g_peer_registry = std::make_unique<peer::Registry>(process.principal);
-    std::thread(ServeLaunchAuthority, endpoint, launcher_pid, process.principal).detach();
+    std::thread([endpoint, launcher_pid, principal = process.principal] {
+      ServeLaunchAuthority(endpoint, launcher_pid, principal);
+      ExitProcess(ERROR_BROKEN_PIPE);
+    }).detach();
   }
   g_sandbox = g_peer_registry || gesher::appcontainer::Enabled();
   if (g_sandbox && !g_record_only) {

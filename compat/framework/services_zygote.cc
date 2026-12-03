@@ -50,6 +50,7 @@ struct Enrollment {
   std::array<uint8_t, 16> installation{};
   bool* channel_failed = nullptr;
   std::u16string_view package{};
+  HANDLE native_network_job = nullptr;
 };
 
 struct DeviceLifetime {
@@ -187,6 +188,18 @@ bool EnrollProcess(const Enrollment& enrollment, HANDLE process,
   if (!DuplicateHandle(GetCurrentProcess(), process, enrollment.broker, &remote,
                        kProcessRights, FALSE, 0)) return false;
   request.process = launch::EncodeHandle(remote);
+  if (enrollment.native_network_job) {
+    HANDLE network_job = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), enrollment.native_network_job, enrollment.broker, &network_job,
+                         JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, FALSE, 0)) {
+      // No bytes have been sent: reclaim the unoffered process duplicate.
+      HANDLE discard = nullptr;
+      if (DuplicateHandle(enrollment.broker, remote, GetCurrentProcess(), &discard, 0, FALSE, DUPLICATE_CLOSE_SOURCE))
+        CloseHandle(discard);
+      return false;
+    }
+    request.network_job = launch::EncodeHandle(network_job);
+  }
   return SubmitLaunchRequest(enrollment.channel, request, enrollment.channel_failed);
 }
 
@@ -436,7 +449,7 @@ std::wstring Wide(const std::u16string& s) {
   return std::wstring(reinterpret_cast<const wchar_t*>(s.data()), s.size());
 }
 
-DWORD PrepareContainer(const AppContainerSpec& spec, Container* out) {
+DWORD PrepareContainer(const AppContainerSpec& spec, Container* out, bool native_network = false) {
   DWORD error = appcontainer::EnsureProfile(Wide(spec.name), Wide(spec.display_name), &out->sid);
   if (error != ERROR_SUCCESS) return error;
   for (const auto& capability : spec.capabilities) {
@@ -444,6 +457,18 @@ DWORD PrepareContainer(const AppContainerSpec& spec, Container* out) {
     error = appcontainer::CapabilitySid(Wide(capability), &sid);
     if (error != ERROR_SUCCESS) return error;
     out->capability_sids.push_back(std::move(sid));
+  }
+  if (native_network) {
+    // This child stays suspended until binderd authenticates the exact token
+    // and retained job and commits WFP from its logical custom capabilities.
+    for (const auto& pair : {std::pair{u"gesherInternet", L"internetClient"},
+                            std::pair{u"gesherLan", L"privateNetworkClientServer"}}) {
+      if (std::find(spec.capabilities.begin(), spec.capabilities.end(), pair.first) == spec.capabilities.end()) continue;
+      appcontainer::Sid sid;
+      error = appcontainer::CapabilitySid(pair.second, &sid);
+      if (error != ERROR_SUCCESS) return error;
+      out->capability_sids.push_back(std::move(sid));
+    }
   }
   for (const auto& sid : out->capability_sids) {
     out->capabilities.push_back({sid.value, SE_GROUP_ENABLED});
@@ -504,7 +529,7 @@ int SpawnImpl(const std::u16string& command_line, std::vector<std::u16string> se
   }
   Container container;
   if (sandbox != nullptr) {
-    DWORD error = PrepareContainer(*sandbox, &container);
+    DWORD error = PrepareContainer(*sandbox, &container, enrollment && enrollment->native_network_job);
     if (error != ERROR_SUCCESS) return -static_cast<int>(error);
     auto temporary = ContainerEnvironment(container);
     set.insert(set.end(), temporary.begin(), temporary.end());
@@ -892,6 +917,7 @@ struct Writer {
   peer::OwnedHandle channel;
   peer::OwnedHandle broker;
   bool scoped = false;
+  bool native_network = false;  // explicit operator opt-in, never an Android grant
   StandardHandles stdio;
   std::map<std::array<uint8_t, 16>, peer::OwnedHandle> installations;
   std::map<std::array<uint8_t, 16>, uint64_t> stopped_through;
@@ -921,6 +947,9 @@ Writer ReadWriter() {
   peer::OwnedHandle job(launch::DecodeHandle(delivered.job));
   peer::OwnedHandle supervisor(launch::DecodeHandle(delivered.supervisor));
   writer.scoped = delivered.supervisor != 0;
+  wchar_t native_network[2]{};
+  writer.native_network = GetEnvironmentVariableW(L"GESHER_COHOST_NATIVE_NETWORK", native_network, 2) == 1 &&
+      native_network[0] == L'1';
   for (size_t i = 0; i < writer.stdio.size(); ++i) {
     const bool has_streams = delivered.stdio[0] != 0;
     if ((delivered.stdio[i] != 0) != has_streams || (has_streams && !writer.scoped)) return {};
@@ -984,6 +1013,20 @@ bool StopInstallation(Writer& authority, const std::array<uint8_t, 16>& installa
   }
 }
 
+bool RetireNativeNetworkInstallation(Writer& authority, const std::array<uint8_t, 16>& installation) {
+  // Cleanup is independent of the current enablement flag: an old opt-in
+  // generation may have left state behind. With no exact entry the broker
+  // performs a no-op, with no WFP call or elevation prerequisite.
+  launch::Request request;
+  request.action = launch::Action::kRetireNativeNetworkInstallation;
+  request.installation = installation;
+  if (!SubmitLaunchRequest(authority.channel.get(), request)) {
+    authority = {};
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 bool RegisterProtectedCapturePolicy(
@@ -1036,7 +1079,10 @@ int SpawnProtectedApp(const std::u16string& command_line, const std::vector<std:
   bool channel_failed = false;
   const auto role = unisolated_approved ? peer::Role::kUnisolatedApplication : peer::Role::kApplication;
   const Enrollment enrollment{authority.channel.get(), authority.broker.get(),
-                              role, uid, installation, &channel_failed, sandbox.display_name};
+                              role, uid, installation, &channel_failed, sandbox.display_name,
+      authority.native_network && !unisolated_approved &&
+      std::find(sandbox.capabilities.begin(), sandbox.capabilities.end(), u"gesherInternet") !=
+          sandbox.capabilities.end() ? job->second.get() : nullptr};
   std::unique_ptr<PinnedChildInput> input;
   if (code_pin != 0) {
     input = std::make_unique<PinnedChildInput>();
@@ -1089,7 +1135,7 @@ bool StopProtectedInstallation(const std::array<uint8_t, 16>& installation,
   }
   auto& previous = authority.stopped_through[installation];
   previous = (std::max)(previous, stop_through);
-  return StopInstallation(authority, installation);
+  return StopInstallation(authority, installation) && RetireNativeNetworkInstallation(authority, installation);
 }
 
 bool ChangeProtectedInstallation(const std::array<uint8_t, 16>& installation, bool revoke) {
@@ -1104,7 +1150,8 @@ bool ChangeProtectedInstallation(const std::array<uint8_t, 16>& installation, bo
   bool channel_failed = false;
   bool accepted = SubmitLaunchRequest(authority.channel.get(), request, &channel_failed);
   if (channel_failed) authority = {};
-  if (accepted && revoke && !StopInstallation(authority, installation)) {
+  if (accepted && revoke && (!StopInstallation(authority, installation) ||
+      !RetireNativeNetworkInstallation(authority, installation))) {
     // A broken sandbox lifetime cannot safely keep serving the old install.
     authority = {};
     return false;

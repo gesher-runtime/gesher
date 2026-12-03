@@ -25,14 +25,15 @@ using binder_bootstrap::Transfer;
 
 enum class Action : uint32_t { kEnroll = 1, kHandoff, kRetire, kRevokeInstallation,
                               kRestoreInstallation, kAttachJob,
-                              kAttachCaptureSessions = 9 };
+                              kAttachCaptureSessions = 9, kRetireNativeNetworkInstallation };
 
 struct Request {
   uint32_t magic = 0x474c4152;  // GLAR
-  uint32_t version = 1;
+  uint32_t version = 2;
   Action action{};
   binder_peer::Role role{};
   uint64_t process = 0;  // a handle duplicated into binderd
+  uint64_t network_job = 0;  // exact cohost installation job, duplicated into binderd
   uint64_t birth = 0;
   uint32_t pid = 0;
   uint32_t uid = 0;

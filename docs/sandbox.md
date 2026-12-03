@@ -164,6 +164,41 @@ directories, Windows owner cleanup, and readability of successive atomically
 replaced policy files. This tests Windows ACLs and the native grant functions;
 it does not establish a complete Android app launch in M1.
 
+## Optional native Windows networking in a developer cohost
+
+The closed developer cohost can explicitly enable native Windows network clients
+with `GESHER_COHOST_NATIVE_NETWORK=1` before the device starts. The setting is
+captured only by the authenticated native system-server bootstrap; changing a
+later launcher's environment does not change an existing device. This is a
+developer/operator option, not an Android permission or a default for ordinary
+single-process, standalone or private-service launches. The default remains off,
+so Java-only cohosts do not acquire a WFP/elevation prerequisite.
+
+When enabled, an INTERNET app receives native Windows network capabilities only
+in a suspended child whose exact retained process, AppContainer SID, Windows user
+and installation job are authenticated by binderd. Binderd commits the same WFP
+policy used by the private service before acknowledging admission and before the
+launcher resumes that child. Actual custom token capabilities still select
+INTERNET, LAN and PC-localhost consent. The setting cannot grant any of them.
+The cohost must have Windows permission to manage WFP and loopback exemptions;
+a failure rejects native admission with no unrestricted fallback. This option
+must not be used to run arbitrary untrusted applications as an elevated user.
+
+Native own-endpoint publication uses that broker's policy instance. Its receive
+exception requires the same live installation and active retained job. A stopped
+job cannot authorize another generation. Trusted stop/uninstall retires its exact
+policy and exemption after independently confirming that every retained job is
+empty, even when the current enablement setting is off. A later authenticated
+application admission also retires stopped state left by a natural exit, including
+an admission with no native capability. The admitted child and its inherited native token remain tied to that job. The
+installed private service retains its existing authority and launch path.
+
+The isolated `binder_protected_admission_test --cohost-native-network-only`
+fixture exercises actual Windows AppContainer sockets, the authenticated pending
+child/job handshake, native policy denial and owned-endpoint delivery, and return
+to a default/no-native generation. It does not qualify Chromium's network process
+or ART/WebView integration; those remain separate end-to-end gates.
+
 ## M1 design
 
 | Process | Token |
@@ -193,9 +228,11 @@ it does not establish a complete Android app launch in M1.
   | `TEMP`/`TMP` | the container's own folder (`GetAppContainerFolderPath`) | (owner) |
 
 - **Capabilities**: `gesherRuntimeFiles` and `gesherBinderClient` always;
-  INTERNET adds `internetClient` and `privateNetworkClientServer` (Android's
-  INTERNET covers the local network too). Nothing else yet: devices stay with
-  the system server's services.
+  INTERNET selects the custom `gesherInternet` broker capability. Explicit LAN
+  and PC-localhost consent select `gesherLan` and `gesherHostLoopback`. Native
+  Windows capabilities in the optional cohost path above require authenticated
+  WFP admission; the custom capabilities alone do not open that native route.
+  Devices continue through the system server's services.
 - **External storage** (when this experiment is enabled): policy publication
   updates the package's live storage ACEs, including downgrades and revocation.
   Shared grants inherit into newly created files. `Android/data` and

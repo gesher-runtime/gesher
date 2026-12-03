@@ -17,7 +17,8 @@ add_executable(binderd ${CMAKE_SOURCE_DIR}/compat/binder/binderd.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_peers.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_shared_memory.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_file_transfer.cc
-  ${CMAKE_SOURCE_DIR}/compat/framework/app_container.cc)
+  ${CMAKE_SOURCE_DIR}/compat/framework/app_container.cc
+  ${CMAKE_SOURCE_DIR}/compat/usb_storage/native_network_policy.cc)
 target_compile_definitions(binderd PRIVATE GESHER_PROTECTED_BINDER)
 set_source_files_properties(
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_bootstrap.cc
@@ -32,7 +33,7 @@ target_compile_options(binderd PRIVATE -Wall -Wextra -Werror -fexceptions "SHELL
 # Resolve ordinary imports before mincore's umbrella API-set library. Only
 # precise interrupt-time APIs require mincore; keep the broker's explicit
 # system-DLL contract identical to the rest of gesher_posix.
-target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32 shell32 uuid kernel32 powrprof ws2_32 iphlpapi mincore)
+target_link_libraries(binderd PRIVATE bcrypt advapi32 ole32 shell32 uuid kernel32 powrprof ws2_32 fwpuclnt iphlpapi mincore)
 
 add_executable(binder_protected_admission_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/binder_protected_admission_test.cc
@@ -42,12 +43,14 @@ add_executable(binder_protected_admission_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_peers.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_shared_memory.cc
   ${CMAKE_SOURCE_DIR}/compat/binder/protected_file_transfer.cc
-  ${CMAKE_SOURCE_DIR}/compat/framework/app_container.cc)
+  ${CMAKE_SOURCE_DIR}/compat/framework/app_container.cc
+  ${CMAKE_SOURCE_DIR}/compat/usb_storage/native_network_policy.cc)
 target_compile_definitions(binder_protected_admission_test PRIVATE
   GESHER_PROTECTED_BINDER GESHER_BINDER_PEER_FIXTURE)
 target_compile_options(binder_protected_admission_test PRIVATE -Wall -Wextra -Werror -fexceptions
   "SHELL:-idirafter ${_uapi}")
-target_link_libraries(binder_protected_admission_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32 iphlpapi)
+target_link_libraries(binder_protected_admission_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32 fwpuclnt iphlpapi)
+add_dependencies(binder_protected_admission_test native_network_policy_test)
 
 add_executable(raw_dns_probe EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/native/raw_dns_probe.cc)
 target_compile_options(raw_dns_probe PRIVATE -Wall -Wextra -Werror)
