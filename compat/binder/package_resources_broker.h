@@ -231,12 +231,15 @@ inline bool Valid(const wire::Request& request) {
 }
 template<class Live> inline int Dispatch(const wchar_t* data, const Peer& guest, const wire::Request& request,
                     const std::wstring& path, const std::wstring& target, OwnedHandle* result, bool* created,
-                    const Live& live) {
+                    const Live& live, const char** phase = nullptr) {
+  const auto mark = [phase](const char* value) { if (phase) *phase = value; };
+  mark("admission");
   if (!result || !created) return EINVAL;
   result->reset();
   *created = false;
   if (!live() || !data || !*data || !Valid(request) || !target.empty() ||
       guest.role != binder_peer::Role::kApplication || !shared_storage_broker::ValidPackage(guest.package)) return EACCES;
+  mark("archive-path");
   const auto slash = path.find(L'/');
   if (slash == path.npos || path.find(L'/', slash + 1) != path.npos) return EACCES;
   const auto directory = path.substr(0, slash), leaf = path.substr(slash + 1);
@@ -248,6 +251,7 @@ template<class Live> inline int Dispatch(const wchar_t* data, const Peer& guest,
     source_package += static_cast<char>(c);
   }
   if (!shared_storage_broker::ValidPackage(source_package) || !Directory(directory, source_package)) return EACCES;
+  mark("data-root");
   OwnedHandle root(CreateFileW(data, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -258,13 +262,20 @@ template<class Live> inline int Dispatch(const wchar_t* data, const Peer& guest,
       (root_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return EACCES;
   rooted::Roots roots{root.get(), INVALID_HANDLE_VALUE};
   Policy reader, source; Snapshot reader_snapshot, source_snapshot;
-  if (!ReadPolicy(roots, guest.package, &reader, &reader_snapshot) || reader.uid != guest.uid ||
-      reader.owner != shared_storage_broker::InstallationString(guest.installation) ||
-      !ReadPolicy(roots, source_package, &source, &source_snapshot) || source.directory != directory ||
-      !Owner(roots, reader.package, reader.owner) || !Owner(roots, source.package, source.owner)) return EACCES;
+  mark("reader-policy");
+  if (!ReadPolicy(roots, guest.package, &reader, &reader_snapshot)) return EACCES;
+  mark("reader-identity");
+  if (reader.uid != guest.uid || reader.owner != shared_storage_broker::InstallationString(guest.installation)) return EACCES;
+  mark("source-policy");
+  if (!ReadPolicy(roots, source_package, &source, &source_snapshot) || source.directory != directory) return EACCES;
+  mark("reader-owner");
+  if (!Owner(roots, reader.package, reader.owner)) return EACCES;
+  mark("source-owner");
+  if (!Owner(roots, source.package, source.owner)) return EACCES;
   // Android's installed APKs are public read-only code. Package visibility
   // limits discovery, not opening a known current publicSourceDir. Enrollment
   // and current installation indexes remain mandatory on both sides.
+  mark("archive-index");
   const auto archive = source.archives.find(leaf);
   if (archive == source.archives.end()) return EACCES;
   const std::wstring relative = L"app/" + directory + L"/" + leaf;
@@ -274,10 +285,12 @@ template<class Live> inline int Dispatch(const wchar_t* data, const Peer& guest,
   metadata.access = (request.flags & wire::kAccessMask) == wire::kMetadata ? rooted::Access::kMetadata : rooted::Access::kRead;
   metadata.share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
   Snapshot pinned, opened;
+  mark("archive-open-identity");
   if (Open(roots, relative, metadata, &pin) || !Inspect(pin.get(), &pinned) ||
       pinned.info.dwVolumeSerialNumber != archive->second.volume ||
       ((uint64_t{pinned.info.nFileIndexHigh} << 32) | pinned.info.nFileIndexLow) != archive->second.file_id ||
       ((uint64_t{pinned.info.nFileSizeHigh} << 32) | pinned.info.nFileSizeLow) != archive->second.size) return EACCES;
+  mark("archive-digest");
   if ((request.flags & wire::kAccessMask) == wire::kRead && !Digest(pin.get(), archive->second.digest, live)) return EACCES;
   rooted::OpenRequest read;
   read.access = (request.flags & wire::kAccessMask) == wire::kMetadata ? rooted::Access::kMetadata : rooted::Access::kRead;
@@ -285,10 +298,12 @@ template<class Live> inline int Dispatch(const wchar_t* data, const Peer& guest,
   read.write_through = (request.flags & wire::kWriteThrough) != 0;
   read.share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
   OwnedHandle offered;
+  mark("offered-archive");
   const int error = Open(roots, relative, read, &offered);
   if (error) return error;
   if (!Inspect(offered.get(), &opened) || !Same(pinned, opened)) return EACCES;
   Policy current_reader, current_source; Snapshot reader_after, source_after;
+  mark("publication-recheck");
   if (!ReadPolicy(roots, reader.package, &current_reader, &reader_after) || !Same(reader_snapshot, reader_after) ||
       !ReadPolicy(roots, source.package, &current_source, &source_after) || !Same(source_snapshot, source_after) ||
       current_reader.owner != reader.owner || current_reader.generation != reader.generation ||
@@ -296,6 +311,7 @@ template<class Live> inline int Dispatch(const wchar_t* data, const Peer& guest,
       current_source.generation != source.generation || current_source.authorization != source.authorization ||
       !Owner(roots, reader.package, reader.owner) || !Owner(roots, source.package, source.owner) || !live()) return EACCES;
   *result = std::move(offered);
+  mark("complete");
   return 0;
 }
 } // namespace gesher::package_resources_broker

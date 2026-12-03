@@ -295,15 +295,51 @@ thread_local ProtectedIdentity g_connection_identity;
 std::mutex g_private_adapter_mutex;
 std::map<ProtectedIdentity, peer::Registry::Lease, std::owner_less<ProtectedIdentity>> g_private_adapters;
 #endif
+void RecordPrivateResourceFailure(const char* phase, DWORD status) {
+#ifdef GESHER_PROTECTED_BINDER
+  if (!g_connection_identity) return;
+  // A bounded, private diagnostic: no package names, paths, tokens or contents.
+  // Only the authenticated service's environment selects this data directory.
+  static std::atomic<unsigned> records{0};
+  unsigned count = records.load(std::memory_order_relaxed);
+  while (count < 64 && !records.compare_exchange_weak(count, count + 1, std::memory_order_relaxed)) {}
+  if (count >= 64) return;
+  const wchar_t* data = _wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH");
+  if (!data || !*data) return;
+  const std::wstring path = L"\\\\?\\" + std::wstring(data) + L"\\system\\native-resource-broker.log";
+  HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
+      !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+    char message[160];
+    const int length = std::snprintf(message, sizeof(message), "resource failure: phase=%s status=%lu\n", phase,
+        static_cast<unsigned long>(status));
+    DWORD written = 0;
+    if (length > 0 && static_cast<size_t>(length) < sizeof(message))
+      WriteFile(file, message, static_cast<DWORD>(length), &written, nullptr);
+  }
+  CloseHandle(file);
+#else
+  (void)phase; (void)status;
+#endif
+}
 [[maybe_unused]] peer::Registry::Lease AuthenticateBroker(HANDLE pipe) {
 #ifdef GESHER_PROTECTED_BINDER
   if (g_connection_identity) {
     const auto identity = g_connection_identity;
     if (!identity->live()) return {};
     gesher::process_identity::Process generation;
-    if (!gesher::process_identity::ReadLiveProcess(identity->process(), &generation) ||
-        generation.pid != identity->pid() || generation.birth != identity->creation_time() ||
-        !gesher::process_identity::MatchPipeSender(pipe, identity->process(), generation)) return {};
+    if (!gesher::process_identity::ReadLiveProcess(identity->process(), &generation)) {
+      RecordPrivateResourceFailure("peer-process-token", GetLastError()); return {};
+    }
+    if (generation.pid != identity->pid() || generation.birth != identity->creation_time()) {
+      RecordPrivateResourceFailure("peer-generation", ERROR_ACCESS_DENIED); return {};
+    }
+    if (!gesher::process_identity::MatchPipeSender(pipe, identity->process(), generation)) {
+      RecordPrivateResourceFailure("peer-pipe-sender", GetLastError()); return {};
+    }
     std::lock_guard lock(g_private_adapter_mutex);
     std::erase_if(g_private_adapters, [](const auto& item) { return !item.first->live(); });
     const auto existing = g_private_adapters.find(identity);
@@ -2366,10 +2402,12 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   int error = EACCES;
   if (request.source_area == resources::kArea) {
     const ULONGLONG deadline = GetTickCount64() + 5000;
+    const char* phase = "dispatch";
     error = resources::Dispatch(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"), *guest, request, path, target, &opened, &created, [&] {
       DWORD available = 0;
       return GetTickCount64() < deadline && LiveBroker(guest) && PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr);
-    });
+    }, &phase);
+    if (error) RecordPrivateResourceFailure(phase, static_cast<DWORD>(error));
   } else if (request.source_area == storage::kInstalledPc) {
 #ifdef GESHER_PROTECTED_BINDER
     if (g_desktop_media) error = gesher::pc_storage_broker::Dispatch(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"),

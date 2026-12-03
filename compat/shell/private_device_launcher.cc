@@ -273,7 +273,13 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
       }
     }
   }
-  if (!reply.output.empty()) std::fwrite(reply.output.data(), 1, reply.output.size(), stdout);
+  if (status == ERROR_SUCCESS && request.operation == PrivateDeviceOperation::kInstall &&
+      reply.output.starts_with("installed\t")) {
+    // The private operator's bounded receipt is for native integration. Keep
+    // the ordinary CLI's readable installation confirmation for its callers.
+    for (const auto& package : ReceiptPackages(reply.output))
+      std::printf("installed %s\n", std::string(package.begin(), package.end()).c_str());
+  } else if (!reply.output.empty()) std::fwrite(reply.output.data(), 1, reply.output.size(), stdout);
   if (status == ERROR_SUCCESS && !elevated_retry) {
     DWORD integrated = ERROR_SUCCESS;
     if (request.operation == PrivateDeviceOperation::kUninstall && request.arguments.size() == 1) {
