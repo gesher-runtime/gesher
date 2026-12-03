@@ -112,14 +112,15 @@ public final class UnattachedSecurityDevice {
         Services.Created services = Services.sLast;
         require(services != null && SystemServer.isProtectedDevice(), "Genuine SystemServer services required");
         ApkPackage pkg = services.pm.get(PACKAGE);
-        require(pkg != null && pkg.uid() >= Process.FIRST_APPLICATION_UID && pkg.uid() <= 19999
-                        && pkg.hasVerifiedSigningIdentity(), "Current installed ordinary fixture package required");
-        // Normal AppSandbox.spawn publishes/binds the real resource owner before
-        // inspecting it. Perform that same preparation before retaining this
-        // fixture's owner; a newly installed, never-started package may be lazy.
+        require(pkg != null, "Installed ordinary fixture package is missing from the live registry");
+        require(pkg.uid() >= Process.FIRST_APPLICATION_UID && pkg.uid() <= 19999,
+                "Fixture package has a nonapplication UID: " + pkg.uid());
+        require(pkg.hasVerifiedSigningIdentity(), "Fixture package has no verified signing identity");
+        // Use the same real preparation as normal AppSandbox admission before
+        // retaining this test's exact package/owner and starting its child.
         services.pm.preparePackageResources(pkg);
-        require(pkg.enabledStateOwner() != null && !SandboxOptOut.isApproved(pkg),
-                "Prepared current isolated installation owner required");
+        require(pkg.enabledStateOwner() != null, "Fixture package has no current installation owner");
+        require(!SandboxOptOut.isApproved(pkg), "Fixture package unexpectedly has an isolation opt-out");
         String owner = pkg.enabledStateOwner();
         int uid = pkg.uid();
         long sequence;
