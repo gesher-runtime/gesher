@@ -61,7 +61,11 @@ DWORD LocalAppDataPath(std::wstring* path);
 
 // Adds an allow ACE for `trustee` to the DACL of `path` (merged with what is
 // there; inherited by children and propagated to existing ones when `inherit`).
-DWORD Grant(const std::wstring& path, PSID trustee, DWORD access, bool inherit);
+// Optional failure evidence is returned to the caller; this function never logs
+// paths, which may refer to private application data.
+struct GrantFailure { std::wstring path; const char* phase = nullptr; };
+DWORD Grant(const std::wstring& path, PSID trustee, DWORD access, bool inherit,
+            GrantFailure* failure = nullptr);
 
 // Removes any explicit ACE for `trustee` from the DACL of `path`.
 DWORD Revoke(const std::wstring& path, PSID trustee);

@@ -31,9 +31,15 @@ if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or
 }
 
 function Invoke-Setup([string]$Image) {
-    $process = Start-Process -FilePath $Image -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' `
+    $setupLogRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+    $setupLog = Join-Path $setupLogRoot ('gesher-authority-setup-' + [guid]::NewGuid().ToString('N') + '.log')
+    Write-Output "INFO: authority setup log: $setupLog"
+    $process = Start-Process -FilePath $Image -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$setupLog`"" `
         -PassThru -Wait -WindowStyle Hidden
-    if ($process.ExitCode -ne 0) { throw "$Image returned $($process.ExitCode)" }
+    if ($process.ExitCode -ne 0) {
+        Get-Content -LiteralPath $setupLog -Tail 100 -ErrorAction SilentlyContinue | Out-Host
+        throw "$Image returned $($process.ExitCode); full log: $setupLog"
+    }
 }
 
 $trustedOwners = @('S-1-5-18', 'S-1-5-32-544',

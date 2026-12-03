@@ -433,6 +433,10 @@ $env:GESHER_LOGS = NoDrive "$root/logs-web3"
 New-Item -ItemType Directory -Force "$root/data-web3" | Out-Null
 $env:GESHER_SHORTCUTS = '0'
 $env:GESHER_WEB3_PORTS = "$web3Proxy $web3Http"
+# The persistent fixture device inherits the first launcher's environment.
+# Later Web3Run environment changes cannot supply its native fixture path.
+$savedWeb3Native = $env:GESHER_WEB3_NATIVE
+$env:GESHER_WEB3_NATIVE = NoDrive ([IO.Path]::GetFullPath((Join-Path $Dir 'web3_network.so')))
 $web3NetworkConsentAttempted = $false
 function Web3FixtureCommand([string[]] $Arguments, [switch] $BootFixture) {
   $vm = @($dvmWeb3)
@@ -589,6 +593,8 @@ try {
   $env:GESHER_LOGS = $savedLogs
   if ($null -eq $savedWeb3Sandbox) { Remove-Item Env:GESHER_SANDBOX -ErrorAction SilentlyContinue }
   else { $env:GESHER_SANDBOX = $savedWeb3Sandbox }
+  if ($null -eq $savedWeb3Native) { Remove-Item Env:GESHER_WEB3_NATIVE -ErrorAction SilentlyContinue }
+  else { $env:GESHER_WEB3_NATIVE = $savedWeb3Native }
   Remove-Item Env:GESHER_SHORTCUTS, Env:GESHER_WEB3_PORTS -ErrorAction SilentlyContinue
   [GesherWeb3Servers]::Stop()
 }

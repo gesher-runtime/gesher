@@ -292,14 +292,18 @@ struct HeldFile {
 };
 
 DWORD OpenGrantTarget(const std::wstring& path, DWORD share, bool descendant,
-                      HeldFile* open, bool* directory) {
+                      HeldFile* open, bool* directory, const char** phase = nullptr) {
+  const auto stage = [phase](const char* name) { if (phase) *phase = name; };
+  stage("target-path");
   if (path.empty()) return ERROR_INVALID_PARAMETER;
+  stage("open-target");
   const HANDLE file = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
       share, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (file == INVALID_HANDLE_VALUE) return GetLastError();
   HeldFile held{file};
   BY_HANDLE_FILE_INFORMATION info{};
+  stage("inspect-target");
   if (!GetFileInformationByHandle(file, &info)) return GetLastError();
   if (GetFileType(file) != FILE_TYPE_DISK) return ERROR_ACCESS_DENIED;
   *directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -313,10 +317,12 @@ DWORD OpenGrantTarget(const std::wstring& path, DWORD share, bool descendant,
   // Compare the held object's normalized name with the lexical request to
   // detect redirected parent directories, then change only the held object.
   std::wstring opened(32768, L'\0'), expected(32768, L'\0'), long_path(32768, L'\0');
+  stage("normalized-target-name");
   DWORD count = GetFinalPathNameByHandleW(file, opened.data(), static_cast<DWORD>(opened.size()),
                                           FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
   if (count == 0 || count >= opened.size()) return ERROR_ACCESS_DENIED;
   opened.resize(count);
+  stage("absolute-request-name");
   count = GetFullPathNameW(path.c_str(), static_cast<DWORD>(expected.size()), expected.data(), nullptr);
   if (count == 0 || count >= expected.size()) return ERROR_ACCESS_DENIED;
   expected.resize(count);
@@ -331,6 +337,7 @@ DWORD OpenGrantTarget(const std::wstring& path, DWORD share, bool descendant,
   };
   opened = normalize(std::move(opened));
   expected = normalize(std::move(expected));
+  stage("compare-target-name");
   if (expected.size() <= 3 ||
       (expected.compare(0, 2, L"\\\\") == 0 &&
        std::count(expected.begin(), expected.end(), L'\\') < 4) ||
@@ -343,7 +350,7 @@ DWORD OpenGrantTarget(const std::wstring& path, DWORD share, bool descendant,
 }
 
 DWORD ApplyDacl(HANDLE file, PSECURITY_DESCRIPTOR current, PACL dacl, PSID trustee, DWORD access,
-                ACCESS_MODE mode, bool inheritable) {
+                ACCESS_MODE mode, bool inheritable, const char** phase) {
   EXPLICIT_ACCESS_W entry{};
   entry.grfAccessPermissions = access;
   entry.grfAccessMode = mode;
@@ -352,6 +359,7 @@ DWORD ApplyDacl(HANDLE file, PSECURITY_DESCRIPTOR current, PACL dacl, PSID trust
   entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
   entry.Trustee.ptstrName = static_cast<LPWSTR>(trustee);
   PACL updated = nullptr;
+  *phase = "merge-dacl";
   DWORD result = SetEntriesInAclW(1, &entry, dacl, &updated);
   if (result == ERROR_SUCCESS) {
     // Touch only the pinned object. New children inherit the ACE and existing
@@ -360,12 +368,15 @@ DWORD ApplyDacl(HANDLE file, PSECURITY_DESCRIPTOR current, PACL dacl, PSID trust
     SECURITY_DESCRIPTOR_CONTROL control = 0;
     DWORD revision = 0;
     constexpr SECURITY_DESCRIPTOR_CONTROL preserved = SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+    *phase = "prepare-dacl";
     if (!GetSecurityDescriptorControl(current, &control, &revision) ||
         !InitializeSecurityDescriptor(&replacement, SECURITY_DESCRIPTOR_REVISION) ||
         !SetSecurityDescriptorDacl(&replacement, TRUE, updated, (control & SE_DACL_DEFAULTED) != 0) ||
-        !SetSecurityDescriptorControl(&replacement, preserved, control & preserved) ||
-        !SetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, &replacement)) {
+        !SetSecurityDescriptorControl(&replacement, preserved, control & preserved)) {
       result = GetLastError();
+    } else {
+      *phase = "set-dacl";
+      if (!SetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION, &replacement)) result = GetLastError();
     }
     LocalFree(updated);
   }
@@ -373,22 +384,30 @@ DWORD ApplyDacl(HANDLE file, PSECURITY_DESCRIPTOR current, PACL dacl, PSID trust
 }
 
 DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inherit,
-                 bool descendant) {
-  if (trustee == nullptr || access == 0) return ERROR_INVALID_PARAMETER;
+                 bool descendant, GrantFailure* failure) {
+  const auto failed = [&path, failure](DWORD error, const char* phase) {
+    if (error != ERROR_SUCCESS && failure) {
+      try { failure->path = path; failure->phase = phase; }
+      catch (...) { failure->path.clear(); failure->phase = nullptr; }
+    }
+    return error;
+  };
+  if (trustee == nullptr || access == 0) return failed(ERROR_INVALID_PARAMETER, "arguments");
   HeldFile held;
   bool directory = false;
+  const char* phase = nullptr;
   DWORD error = OpenGrantTarget(path, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                 descendant, &held, &directory);
-  if (error != ERROR_SUCCESS || held.handle == nullptr) return error;
+                                 descendant, &held, &directory, &phase);
+  if (error != ERROR_SUCCESS || held.handle == nullptr) return failed(error, phase);
   HANDLE file = held.handle;
   PACL dacl = nullptr;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   error = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
                           &dacl, nullptr, &descriptor);
-  if (error != ERROR_SUCCESS) return error;
+  if (error != ERROR_SUCCESS) return failed(error, "query-dacl");
   if (dacl == nullptr) {
     LocalFree(descriptor);
-    return ERROR_ACCESS_DENIED;
+    return failed(ERROR_ACCESS_DENIED, "require-dacl");
   }
   const bool inheritable = inherit && directory;
   const BYTE flags = inheritable ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : 0;
@@ -402,6 +421,7 @@ DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inhe
     WIN32_FIND_DATAW entry{};
     const std::wstring prefix = path.back() == L'\\' ? path : path + L'\\';
     const HANDLE search = FindFirstFileW((prefix + L"*").c_str(), &entry);
+    phase = "enumerate-descendants";
     if (search == INVALID_HANDLE_VALUE) {
       error = GetLastError();
       if (error == ERROR_FILE_NOT_FOUND) error = ERROR_SUCCESS;
@@ -410,7 +430,7 @@ DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inhe
         const std::wstring name(entry.cFileName);
         if (name != L"." && name != L".." &&
             (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-          error = GrantExact(prefix + name, trustee, access, true, true);
+          error = GrantExact(prefix + name, trustee, access, true, true, failure);
         }
         if (error != ERROR_SUCCESS) break;
       } while (FindNextFileW(search, &entry));
@@ -419,19 +439,20 @@ DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inhe
     }
     if (error != ERROR_SUCCESS) {
       LocalFree(descriptor);
-      return error;
+      return failure && failure->phase ? error : failed(error, phase);
     }
   }
-  error = ApplyDacl(file, descriptor, dacl, trustee, access, GRANT_ACCESS, inheritable);
+  error = ApplyDacl(file, descriptor, dacl, trustee, access, GRANT_ACCESS, inheritable, &phase);
   LocalFree(descriptor);
-  return error;
+  return failed(error, phase);
 }
 
 }  // namespace
 
-DWORD Grant(const std::wstring& path, PSID trustee, DWORD access, bool inherit) {
+DWORD Grant(const std::wstring& path, PSID trustee, DWORD access, bool inherit, GrantFailure* failure) {
   std::lock_guard<std::mutex> lock(g_acl_lock);
-  return GrantExact(path, trustee, access, inherit, false);
+  if (failure) *failure = {};
+  return GrantExact(path, trustee, access, inherit, false, failure);
 }
 
 namespace {

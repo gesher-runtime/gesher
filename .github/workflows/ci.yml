@@ -2149,8 +2149,16 @@ jobs:
           # image (docs/boot-image.md): without it the runtime fails instead of
           # falling back to imageless running, and it says what it loaded.
           $env:GESHER_REQUIRE_BOOT_IMAGE = '1'
-          Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          $installLog = Join-Path $env:RUNNER_TEMP 'gesher-standard-install.log'
+          $installation = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$installLog`"" -Wait -PassThru
+          if ($installation.ExitCode -ne 0) {
+            Get-Content -LiteralPath $installLog -Tail 100 -ErrorAction SilentlyContinue | Out-Host
+            throw "Standard installer failed with exit $($installation.ExitCode); full log: $installLog"
+          }
           $app = Join-Path $env:LOCALAPPDATA 'Programs\Gesher'
+          if (-not (Test-Path -LiteralPath "$app\gesher-launch.exe" -PathType Leaf)) {
+            throw "Successful standard installer did not publish gesher-launch.exe; full log: $installLog"
+          }
           python tools/test_app_crash_diagnostics.py --launcher "$app\gesher-launch.exe"
           if ($LASTEXITCODE -ne 0) { throw 'Crash dialog host/Windows checks failed' }
           python tools/test_app_crash_runtime.py --runtime "$app" --fixture dist/crashnotice.apk --output out/crash-notice-art
@@ -3084,6 +3092,8 @@ jobs:
           name: portable-runtime-windows-2022
           path: |
             ${{ runner.temp }}/gesher-portable-runtime-*/logs/**
+            ${{ runner.temp }}/gesher-standard-install.log
+            ${{ runner.temp }}/gesher-authority-setup-*.log
             out/installed-isolation/**
           if-no-files-found: warn
 
