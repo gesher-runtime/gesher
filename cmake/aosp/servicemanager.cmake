@@ -49,7 +49,9 @@ target_compile_definitions(binder_protected_admission_test PRIVATE
   GESHER_PROTECTED_BINDER GESHER_BINDER_PEER_FIXTURE)
 target_compile_options(binder_protected_admission_test PRIVATE -Wall -Wextra -Werror -fexceptions
   "SHELL:-idirafter ${_uapi}")
-target_link_libraries(binder_protected_admission_test PRIVATE bcrypt advapi32 ole32 shell32 uuid ws2_32 fwpuclnt iphlpapi)
+# This Win32-only fixture must not inherit the directory-wide gesher_posix link,
+# whose replacement symbols reject its real Winsock controls.
+set_target_properties(binder_protected_admission_test PROPERTIES LINK_LIBRARIES "bcrypt;advapi32;ole32;shell32;uuid;ws2_32;fwpuclnt;iphlpapi")
 add_dependencies(binder_protected_admission_test native_network_policy_test)
 
 add_executable(raw_dns_probe EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/native/raw_dns_probe.cc)
