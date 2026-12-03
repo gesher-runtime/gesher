@@ -13,6 +13,12 @@
 
 namespace gesher::raw_dns {
 struct Server { sockaddr_storage address{}; int length = 0; };
+// Winsock's FIONBIO expands lazily through _IOW. Binder's Linux ioctl headers
+// redefine that helper with Linux direction bits. Keep the native SDK command
+// independent of those macros; the mixed-header transport fixture compares it
+// with the real SDK expansion captured before the Linux headers are included.
+inline constexpr long kNativeFionbio = static_cast<long>(0x8004667eu);
+static_assert(sizeof(u_long) == 4 && sizeof(long) == 4);
 // The broker also links Gesher's POSIX socket symbols. Resolve every native
 // socket/byte-order call from the actual system Winsock DLL, as the retained
 // relay does, so import-library aliases cannot bind these calls to POSIX fds.
@@ -151,7 +157,7 @@ inline int Exchange(const Server& server, uint32_t index, const std::vector<uint
                  ipv4 ? IP_UNICAST_IF : IPV6_UNICAST_IF,
                  reinterpret_cast<const char*>(&interface_value), sizeof(interface_value))) return WSAGetLastError();
   u_long nonblocking = 1;
-  if (Net().ioctlsocket(socket.value, FIONBIO, &nonblocking)) return WSAGetLastError();
+  if (Net().ioctlsocket(socket.value, kNativeFionbio, &nonblocking)) return WSAGetLastError();
   if (!active()) return WSAEINTR;
   if (GetTickCount64() >= deadline) return WSAETIMEDOUT;
   int error = Net().connect(socket.value, reinterpret_cast<const sockaddr*>(&server.address), server.length);

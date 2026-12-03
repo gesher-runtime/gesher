@@ -4,10 +4,25 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
 #include <vector>
+
+constexpr uint32_t sdk_fionbio = static_cast<uint32_t>(FIONBIO);
+static_assert(sdk_fionbio == 0x8004667eu, "actual WinSDK nonblocking ioctl");
+// Reproduce binderd's Winsock-before-Linux Binder include boundary. These
+// undefinitions avoid redefinition warnings in this isolated fixture only;
+// production keeps every Linux ioctl macro unchanged.
+#undef _IO
+#undef _IOR
+#undef _IOW
+#include "../../compat/posix/include/linux/ioctl.h"
+static_assert(static_cast<uint32_t>(FIONBIO) == 0x4004667eu,
+              "lazy Winsock macro now uses the real Linux ioctl encoding");
+static_assert(_IOW('x', 7, unsigned int) == 0x40047807u,
+              "Linux ioctl requests retain their actual encoding");
 
 void Check(bool ok, const char* stage) {
   if (!ok) { std::fprintf(stderr, "raw DNS transport: %s win32=%lu wsa=%d\n", stage, GetLastError(), WSAGetLastError()); std::exit(1); }
@@ -29,6 +44,11 @@ SOCKET ObserveSocket(int family, int type, int protocol, LPWSAPROTOCOL_INFOW inf
 #undef WSASocketW
 
 namespace dns = gesher::raw_dns;
+static_assert(static_cast<uint32_t>(dns::kNativeFionbio) == sdk_fionbio,
+              "native DNS ioctl remains the SDK value after Linux includes");
+static_assert(AF_INET == 2 && AF_INET6 == 23 && SOL_SOCKET == 0xffff && SO_ERROR == 0x1007 &&
+              IP_UNICAST_IF == 31 && IPV6_UNICAST_IF == 31,
+              "other native socket constants retain their SDK values");
 struct Socket {
   SOCKET value = INVALID_SOCKET;
   ~Socket() { if (value != INVALID_SOCKET) closesocket(value); }
@@ -55,6 +75,17 @@ void Closed() {
 }
 int main() {
   WSADATA data{}; Check(!WSAStartup(MAKEWORD(2, 2), &data), "Winsock startup");
+  {
+    Socket control{socket(AF_INET, SOCK_DGRAM, 0)};
+    Check(control.value != INVALID_SOCKET, "actual mixed-header ioctl control socket");
+    u_long nonblocking = 1;
+    const int result = ioctlsocket(control.value, FIONBIO, &nonblocking);
+    const int error = WSAGetLastError();
+    std::printf("Raw DNS actual ioctl control: sdk=0x%08lx mixed=0x%08lx result=%d error=%d\n",
+        static_cast<unsigned long>(sdk_fionbio), static_cast<unsigned long>(FIONBIO), result, error);
+    Check(result == SOCKET_ERROR && error == WSAEOPNOTSUPP,
+          "old mixed-header command reproduces actual unsupported ioctl");
+  }
   sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   DWORD index = 0;
   Check(!GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&local), &index) && index, "actual loopback interface");
@@ -127,5 +158,5 @@ int main() {
           observed.empty(), "expired budget opens no native socket or TCP connection");
   }
   WSACleanup();
-  std::puts("PASS raw DNS real Windows UDP/TCP exact bytes, selected source, truncation/65535 payload, cancellation, deadline and noninheritable socket retirement; isolated server configuration");
+  std::puts("PASS raw DNS real Windows UDP/TCP exact bytes, selected source, truncation/65535 payload, cancellation, deadline and noninheritable socket retirement with mixed Winsock/Linux ioctl headers; isolated server configuration");
 }
