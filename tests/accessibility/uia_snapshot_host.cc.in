@@ -178,7 +178,7 @@ struct IUIAutomation : Ref {
     *out = failure == Failure::CacheNull ? nullptr : new IUIAutomationCacheRequest;
     return S_OK;
   }
-  HRESULT get_ControlViewWalker(IUIAutomationTreeWalker** out) {
+  HRESULT get_RawViewWalker(IUIAutomationTreeWalker** out) {
     *out = failure == Failure::WalkerNull ? nullptr : new IUIAutomationTreeWalker;
     return failure == Failure::Walker ? E_FAIL : S_OK;
   }

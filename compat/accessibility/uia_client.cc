@@ -381,8 +381,11 @@ std::unique_ptr<PendingSnapshot> Snapshot(HWND hwnd, int max_nodes) {
     }
   }
   IUIAutomationTreeWalker* raw_walker = nullptr;
-  g_phase.store("get_ControlViewWalker");
-  hr = g_uia->get_ControlViewWalker(&raw_walker);
+  // Android's virtual tree includes static content as well as interactive
+  // controls. Preserve native provider nodes that the control-view filter can
+  // remove; the existing node/depth/query bounds still apply to the full tree.
+  g_phase.store("get_RawViewWalker");
+  hr = g_uia->get_RawViewWalker(&raw_walker);
   UiaPtr<IUIAutomationTreeWalker> walker(raw_walker);
   if (FAILED(hr) || walker == nullptr) return failed(FAILED(hr) ? hr : E_UNEXPECTED);
   IUIAutomationElement* raw_root = nullptr;
