@@ -216,6 +216,10 @@ DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = nullptr, bo
     PSID principal = const_cast<DWORD*>(&ace->SidStart);
     if (IsWellKnownSid(principal, WinLocalSystemSid) || IsWellKnownSid(principal, WinBuiltinAdministratorsSid) ||
         (runtime_user && EqualSid(principal, runtime_user))) continue;
+    // Migrated generations deliberately suppress the owner's implicit WRITE_DAC
+    // with an OWNER RIGHTS ACE. Accept that read-control-only restriction;
+    // broader OWNER RIGHTS grants still fail the trusted-root validation.
+    if (IsWellKnownSid(principal, WinCreatorOwnerRightsSid) && ace->Mask == READ_CONTROL) continue;
     if (!allow_packages) return ERROR_ACCESS_DENIED;
     // Previously enrolled exact lowbox packages may own their access. No
     // ordinary desktop user/group ACE is accepted on the protected root.
