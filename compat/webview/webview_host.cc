@@ -447,8 +447,13 @@ void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn)
   }
   // Chromium stops drawing windows it thinks are covered or off the desktop
   // (tests show windows off it); an app's WebView draws whenever it is shown.
+  // Android's accessibility bridge consumes Chromium's native UIA provider.
+  // Its MSAA proxy omits heading/ARIA metadata on the AppContainer route.
+  // Explicitly request the real provider on runtimes where it is opt-in:
+  // https://chromium.googlesource.com/chromium/src/+/main/docs/accessibility/browser/uiautomation.md
   std::wstring all = L"--disable-features=CalculateNativeWinOcclusion "
-                     L"--disable-backgrounding-occluded-windows";
+                     L"--disable-backgrounding-occluded-windows "
+                     L"--enable-features=UiaProvider";
   if (!args.empty()) all += L" " + args;
   Com<ICoreWebView2EnvironmentOptions> options(new EnvironmentOptions(all), false);
   auto finish = [](HRESULT hr, ICoreWebView2Environment* env) {
