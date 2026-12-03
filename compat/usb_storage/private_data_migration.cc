@@ -854,7 +854,10 @@ DWORD Directory(const std::wstring& path, PSID private_sid, PSID parent_server_s
   mark("data.private-system-view.parent-directory.child-security-descriptor");
   Security security(private_sid);
   mark("data.private-system-view.parent-directory.create-child");
-  Handle root(Open(tree->ancestors->get(), full.substr(slash + 1), FILE_ALL_ACCESS, FILE_OPEN_IF, true, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
+  // This opaque lifetime pin is only inspected and closed. Do not request
+  // unused DELETE access, which conflicts with later Copy/Pin reopens. Its
+  // own sharing mode still excludes every deletion or rename of this object.
+  Handle root(Open(tree->ancestors->get(), full.substr(slash + 1), FILE_ALL_ACCESS & ~DELETE, FILE_OPEN_IF, true, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
   mark("data.private-system-view.parent-directory.child-type");
   Info(root.value, true); security.Verify(root.value, false, startup_stage);
   tree->ancestors->pins.push_back(std::move(root)); *pin = std::move(tree); return ERROR_SUCCESS;

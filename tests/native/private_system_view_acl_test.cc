@@ -133,6 +133,28 @@ int wmain(int argc, wchar_t** argv) try {
     VerifyCase("trusted-source", directory->file, private_sid, server_sid, true, true);
     VerifyCase("private-output-stays-system-owned", directory->file, private_sid, server_sid, false, false);
   }
+  {
+    const auto path = root + L"\\generation-enumeration";
+    tree.Create(path, trusted);
+    auto pin = std::make_unique<Owned>();
+    pin->file = CreateFileW(path.c_str(), FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    RequireAcl(pin->file != INVALID_HANDLE_VALUE, "retain actual all-access generation pin without delete sharing");
+    BoundGenerations(path);
+    auto deletion = std::make_unique<Owned>();
+    deletion->file = CreateFileW(path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const DWORD delete_error = GetLastError();
+    RequireAcl(deletion->file == INVALID_HANDLE_VALUE && delete_error == ERROR_SHARING_VIOLATION,
+        "generation pin still rejects a concurrent DELETE open");
+    const auto renamed = root + L"\\renamed-generation";
+    const BOOL moved = MoveFileExW(path.c_str(), renamed.c_str(), 0);
+    const DWORD move_error = GetLastError();
+    if (moved) tree.created.push_back(renamed);
+    RequireAcl(!moved && move_error == ERROR_SHARING_VIOLATION,
+        "generation pin still rejects an actual rename");
+    std::puts("System-view generations: read-only enumeration succeeded; retained pin denied DELETE and rename");
+  }
   if (mode == L"--all" || mode == L"--inherit-only") {
     const auto creator = root + L"\\creator-owner-template";
     tree.Create(creator, trusted + L"(A;OICIIO;GA;;;CO)");

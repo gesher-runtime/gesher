@@ -105,7 +105,9 @@ void CaDirectory(const std::wstring& path, PSID private_sid, PSID server_sid, PS
   *result=std::move(pin);
 }
 void BoundGenerations(const std::wstring& path) {
-  Owned directory; directory.file=CreateFileW(path.c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+  // A caller may retain a DELETE-access pin. This read-only opener must share
+  // that access; the pin's own sharing still excludes deletion and renaming.
+  Owned directory; directory.file=CreateFileW(path.c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
   Need(directory.file!=INVALID_HANDLE_VALUE,GetLastError()); std::array<BYTE,4096> buffer{}; bool restart=true; unsigned count=0;
   for (;;) {
     if (!GetFileInformationByHandleEx(directory.file,restart?FileIdBothDirectoryRestartInfo:FileIdBothDirectoryInfo,buffer.data(),static_cast<DWORD>(buffer.size()))) { Need(GetLastError()==ERROR_NO_MORE_FILES,GetLastError()); break; }
