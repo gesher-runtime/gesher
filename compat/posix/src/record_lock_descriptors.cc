@@ -1,5 +1,6 @@
 #include "record_lock_descriptors.h"
 #include "record_lock_duplicate.h"
+#include "record_lock_diagnostics.h"
 #include "internal.h"
 #include <gesher/binder_endpoint.h>
 #include <bcrypt.h>
@@ -384,16 +385,21 @@ int DescriptorFcntl(int descriptor, int command, void* user_flock) {
   if (file == INVALID_HANDLE_VALUE) return errno = EBADF, -1;
   PreparedOperation prepared{};
   int error = PrepareOperation(file, command, user_flock, &prepared);
-  if (error) return errno = error, -1;
+  if (error) {
+    diagnostics::Report(diagnostics::Phase::kClientPrepare, error);
+    return errno = error, -1;
+  }
   if (binder_endpoint::UsesProtectedRecordLocks()) {
     LinuxFlock output;
     std::memcpy(&output, &prepared.input, sizeof(output));
     error = binder_endpoint::FileRecordLock(file, command, &output);
+    if (error) diagnostics::Report(diagnostics::Phase::kClientBroker, error);
     if (!error && prepared.query) error = CopyQueryResult(output, user_flock);
     if (!error && !prepared.query && prepared.input.type != 2) guest_record_locks = true;
   } else {
     error = Initialize();
     if (!error) error = RunOperation(file, local->process, prepared, nullptr, user_flock);
+    if (error) diagnostics::Report(diagnostics::Phase::kClientLocal, error);
   }
   if (error) return errno = error, -1;
   errno = saved_errno;

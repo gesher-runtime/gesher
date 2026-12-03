@@ -46,6 +46,7 @@
 #include "../../binder/native_name_resolution_wire.h"
 #include "../../binder/raw_dns_wire.h"
 #include "record_lock_operation.h"
+#include "record_lock_diagnostics.h"
 #include "internal.h"
 #include "native_fence_internal.h"
 #include "../../binder/loopback_relay.h"
@@ -1376,11 +1377,24 @@ int binder_endpoint::InstalledMedia(const rooted_storage_wire::Request& operatio
 }
 
 int binder_endpoint::FileRecordLock(HANDLE file, int command, record_locks::LinuxFlock* flock) {
-  if (!binder_endpoint::UsesProtectedRecordLocks() || !flock) return EACCES;
+  using record_locks::diagnostics::Phase;
+  using record_locks::diagnostics::Report;
+  if (!binder_endpoint::UsesProtectedRecordLocks() || !flock) {
+    Report(Phase::kClientSelector, EACCES);
+    return EACCES;
+  }
   const std::wstring name = RecordPipeName();
-  if (name.empty()) return EACCES;
+  if (name.empty()) {
+    Report(Phase::kClientLocator, EACCES);
+    return EACCES;
+  }
   RecordPipe pipe{ConnectPipe(name)};
-  if (pipe.handle == INVALID_HANDLE_VALUE) return gesher::ErrnoFromWin32(GetLastError());
+  if (pipe.handle == INVALID_HANDLE_VALUE) {
+    const DWORD native_error = GetLastError();
+    const int error = gesher::ErrnoFromWin32(native_error);
+    Report(Phase::kClientConnect, error, native_error);
+    return error;
+  }
   Message request;
   request.Put<uint32_t>(wire::kFileRecordLock);
   request.Put<uint32_t>(wire::kMagic);
@@ -1393,9 +1407,15 @@ int binder_endpoint::FileRecordLock(HANDLE file, int command, record_locks::Linu
   request.Put<int64_t>(flock->length);
   request.Put<int32_t>(flock->pid);
   std::vector<uint8_t> reply;
-  if (!Send(pipe.handle, request)) return EIO;
+  if (!Send(pipe.handle, request)) {
+    Report(Phase::kClientSend, EIO);
+    return EIO;
+  }
   int error = ReceiveRecordStatus(pipe.handle, &reply);
-  if (error) return error;
+  if (error) {
+    Report(Phase::kClientReply, error);
+    return error;
+  }
   if (command != 5 && command != 36) return reply.size() == sizeof(int32_t) ? 0 : EPROTO;
   Reader in{reply.data() + sizeof(int32_t), reply.data() + reply.size()};
   return in.Get(&flock->type) && in.Get(&flock->whence) && in.Get(&flock->start) &&

@@ -83,6 +83,7 @@
 #endif
 #ifdef GESHER_RECORD_LOCK_BROKER
 #include "../posix/src/record_lock_descriptors.h"
+#include "../posix/src/record_lock_diagnostics.h"
 #endif
 
 #include "../posix/include/gesher/pipe_gate.h"
@@ -2760,7 +2761,10 @@ void ServeFileRecordLock(HANDLE pipe, In in, bool close) {
     return FinishRecordReply(pipe, EINVAL);
   }
   const auto caller_peer = AuthenticateBroker(pipe);
-  if (!ManagedIdentity(caller_peer)) return FinishRecordReply(pipe, EACCES);
+  if (!ManagedIdentity(caller_peer)) {
+    locks::diagnostics::Report(locks::diagnostics::Phase::kBrokerAuthentication, EACCES);
+    return FinishRecordReply(pipe, EACCES);
+  }
   RecordLane lane(caller_peer->generation);
   if (!lane.active) return FinishRecordReply(pipe, EBUSY);
   auto complete = [&](int error, const locks::LinuxFlock* result = nullptr) {
@@ -2770,14 +2774,19 @@ void ServeFileRecordLock(HANDLE pipe, In in, bool close) {
   HANDLE duplicate = nullptr;
   if (!DuplicateHandle(caller_peer->process.get(), launch::DecodeHandle(source), GetCurrentProcess(),
                        &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    locks::diagnostics::Report(locks::diagnostics::Phase::kBrokerDuplicate, EBADF, GetLastError());
     return complete(EBADF);
   }
   peer::OwnedHandle file(duplicate);
-  if (!LiveBroker(caller_peer)) return complete(EACCES);
+  if (!LiveBroker(caller_peer)) {
+    locks::diagnostics::Report(locks::diagnostics::Phase::kBrokerLiveness, EACCES);
+    return complete(EACCES);
+  }
   const locks::ProcessIdentity caller{caller_peer->generation.pid, 0, caller_peer->generation.birth};
   if (!close) {
     locks::LinuxFlock result{};
     int error = locks::BrokerDescriptorFcntl(file.get(), caller, command, input, &result);
+    if (error) locks::diagnostics::Report(locks::diagnostics::Phase::kBrokerEngine, error);
     file.reset();
     return complete(error, command == 5 || command == 36 ? &result : nullptr);
   }
