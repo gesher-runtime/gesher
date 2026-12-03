@@ -2,6 +2,7 @@
 // Isolated host qualification of the actual broker and rooted Windows operations.
 // ART widgets and cross-AppContainer Binder admission remain separate CI gates.
 #include "../../compat/binder/package_resources_broker.h"
+#include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -153,7 +154,7 @@ int Run() {
   Require(view && !std::memcmp(view, "provider-resource-v1", 20), "mapped provider resource bytes");
   Handle rejected;
   Require(open(relative, wire::kReadWrite, &rejected) != 0 && !rejected, "write-capability request denied");
-  Require(open(relative, wire::kRead | wire::kShareOverride | wire::kShareRead, &rejected) != 0, "delete-blocking share request denied");
+  Require(open(relative, wire::kRead | wire::kShareOverride | (FILE_SHARE_READ << wire::kShareShift), &rejected) != 0, "delete-blocking share request denied");
   Require(open(Wide(kSource) + L"-1/../outside/secret", wire::kRead, &rejected) != 0, "traversal denied");
   Require(open(Wide(kSource) + L"-1/native.dll", wire::kRead, &rejected) != 0, "native library denied");
   Require(open(Wide(kSource) + L"-1/base.odex", wire::kRead, &rejected) != 0, "compiler output denied");

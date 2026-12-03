@@ -3,6 +3,7 @@
 #pragma once
 
 #include "shared_storage_broker.h"
+#include <algorithm>
 #include <bcrypt.h>
 #include <charconv>
 #include <cstring>
