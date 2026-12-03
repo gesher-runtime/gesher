@@ -543,12 +543,12 @@ try {
         'PASS private authenticator continuation denied across UIDs', 'all passed'
     ) 'all passed'
     $null = Tool 'stop-continuation-probe' @('am', 'force-stop', $probe)
-    $grantOperator = @()
+    $fixtureOperator = @()
     if ((DeviceState)['protected_binder'] -ceq 'true') {
-        $grantOperator = @('probe-ungranted', '--device-operator')
+        $fixtureOperator = @('--device-operator')
     }
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'explicit-account-grant' (@('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'true') + $grantOperator)
+    $text = InvokeVm 'explicit-account-grant' (@('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'true') + $fixtureOperator)
     RequireOutput 'explicit host credential grant' $text @('AccountSecurityTest all passed')
     $env:GESHER_BINDER_UID = $null
     $null = Activity 'attached-explicit-token-grant' $probe '.ProbeActivity' @('--ez', 'expect-token', 'true') @(
@@ -556,7 +556,7 @@ try {
     ) 'all passed'
     $null = Tool 'stop-granted-probe' @('am', 'force-stop', $probe)
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'explicit-account-revoke' (@('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'false') + $grantOperator)
+    $text = InvokeVm 'explicit-account-revoke' (@('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'false') + $fixtureOperator)
     RequireOutput 'explicit host credential revoke' $text @('AccountSecurityTest all passed')
     $env:GESHER_BINDER_UID = $null
     $null = Activity 'attached-probe-after-revoke' $probe '.ProbeActivity' @() $probeExpected 'all passed'
@@ -574,8 +574,8 @@ try {
     # in the same live process uses Android's test-only revoke that skips that kill.
     $env:GESHER_UID = '2000'
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'revoke-notifications-without-kill' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.IdentitySecurityTest', 'revoke-post-without-kill', $probe)
+    $text = InvokeVm 'revoke-notifications-without-kill' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.IdentitySecurityTest', 'revoke-post-without-kill', $probe) + $fixtureOperator)
     RequireOutput 'test-only POST revoke without kill' $text @('IdentitySecurityTest all passed')
     $env:GESHER_UID = $null
     $env:GESHER_BINDER_UID = $null
@@ -587,8 +587,8 @@ try {
     # fixture VM. Retire only the synthetic client, then reinstall identical code.
     $null = Tool 'stop-permission-probe-before-removal' @('am', 'force-stop', $probe)
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'prepare-client-removal-grants' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'prepare')
+    $text = InvokeVm 'prepare-client-removal-grants' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'prepare') + $fixtureOperator)
     RequireOutput 'real server client-removal grant preparation' $text @('AccountClientRemovalProbe READY_GRANTED uid=')
     if ($text -notmatch 'AccountClientRemovalProbe READY_GRANTED uid=(\d+)') { throw 'Missing original client UID.' }
     $removedClientUid = $Matches[1]
@@ -598,11 +598,11 @@ try {
     ) 'all passed'
     $null = Tool 'stop-probe-before-client-removal' @('am', 'force-stop', $probe)
     $null = Launcher 'uninstall-synthetic-account-client' @('uninstall', $probe)
-    $null = Launcher 'reinstall-identical-account-client' @('install', (AndroidPath $ProbeApk))
+    $null = Launcher 'reinstall-identical-account-client' @('install', (AndroidPath $NativeProbeApk))
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'client-removal-grants-persisted' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'after', $removedClientUid)
+    $text = InvokeVm 'client-removal-grants-persisted' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'after', $removedClientUid) + $fixtureOperator)
     RequireOutput 'real server client grants retired across identical reinstall' $text @(
         'AccountClientRemovalProbe PASS_AFTER uid-stable=true visibility-revoked=true enumeration-empty=true provider-intact=true')
     $env:GESHER_BINDER_UID = $null
@@ -626,8 +626,8 @@ try {
     }
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'client-removal-grants-after-server-restart' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'restart', $removedClientUid)
+    $text = InvokeVm 'client-removal-grants-after-server-restart' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'restart', $removedClientUid) + $fixtureOperator)
     RequireOutput 'native protected restart does not revive removed client grants' $text @(
         'AccountClientRemovalProbe PASS_RESTART uid-stable=true visibility-revoked=true enumeration-empty=true provider-intact=true')
     $env:GESHER_BINDER_UID = $null
@@ -637,15 +637,15 @@ try {
     # Actual Installer and protected storage: leave a live account, uninstall its
     # authenticator, then prove that an identical APK cannot reacquire the account.
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'prepare-authenticator-owner-removal' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'owner-prepare')
+    $text = InvokeVm 'prepare-authenticator-owner-removal' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'owner-prepare') + $fixtureOperator)
     RequireOutput 'real authenticator owns a live account' $text @('AccountClientRemovalProbe PASS_owner-prepare')
     $env:GESHER_BINDER_UID = $null
     $null = Launcher 'uninstall-active-authenticator' @('uninstall', $owner)
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'check-committed-authenticator-removal' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'owner-after')
+    $text = InvokeVm 'check-committed-authenticator-removal' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'owner-after') + $fixtureOperator)
     RequireOutput 'uninstall purges provider accounts and client access' $text @('AccountClientRemovalProbe PASS_owner-after')
     $env:GESHER_BINDER_UID = $null
     $null = RememberDevice
@@ -657,8 +657,8 @@ try {
     $null = Launcher 'reinstall-identical-authenticator' @('install', (AndroidPath $DevsvcApk))
     UseDevice
     $env:GESHER_BINDER_UID = '2000'
-    $text = InvokeVm 'check-reinstalled-authenticator-retirement' @('-cp', (AndroidPath $ServicesDex),
-        'gesher.services.AccountClientRemovalProbe', 'owner-reinstall')
+    $text = InvokeVm 'check-reinstalled-authenticator-retirement' (@('-cp', (AndroidPath $ServicesDex),
+        'gesher.services.AccountClientRemovalProbe', 'owner-reinstall') + $fixtureOperator)
     RequireOutput 'same-signer reinstall after restart leaves accounts retired' $text @('AccountClientRemovalProbe PASS_owner-reinstall')
     $env:GESHER_BINDER_UID = $null
     Passed 'offline microG security integration complete'

@@ -321,6 +321,7 @@ public final class IdentitySecurityTest {
 
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
+        args = FixtureProtectedOperator.prepare(args);
         if (args.length == 3 && args[0].equals("remote-denied")) {
             remoteDenied(args[1], args[2]);
         } else if (args.length == 2 && args[0].equals("revoke-post-without-kill")) {
