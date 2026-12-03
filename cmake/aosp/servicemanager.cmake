@@ -69,7 +69,7 @@ target_include_directories(package_resources_broker_test PRIVATE ${CMAKE_SOURCE_
 target_compile_options(package_resources_broker_test PRIVATE -Wall -Wextra -Werror -fexceptions
   -ffunction-sections -fdata-sections)
 target_link_options(package_resources_broker_test PRIVATE -Wl,--gc-sections)
-set_target_properties(package_resources_broker_test PROPERTIES LINK_LIBRARIES "bcrypt;advapi32")
+set_target_properties(package_resources_broker_test PROPERTIES LINK_LIBRARIES "bcrypt;advapi32;kernel32;mincore")
 
 # The production relay retains its TCP endpoint and exchanges data over a real
 # named pipe. This transport fixture is separate from actual ART integration.
