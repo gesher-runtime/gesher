@@ -1309,7 +1309,7 @@ public final class TaskStackContractTest {
                             && crossPackage.api.getAppTasks(PKG).size() == 1,
                     "Explicit-task replacement transferred the retained AppTask owner or capability");
             task.finishAndRemoveTask();
-            check(task.getTaskInfo() == null, "Original AppTask capability could not remove its replacement activity");
+            rejects(IllegalArgumentException.class, () -> task.getTaskInfo());
         });
     }
 
@@ -1607,8 +1607,8 @@ public final class TaskStackContractTest {
         h.asApp(() -> {
             IAppTask task = retained[0];
             task.finishAndRemoveTask();
-            check(task.getTaskInfo() == null && h.api.getAppTasks(PKG).size() == 1,
-                    "removed task remains accessible through live or retained handle");
+            rejects(IllegalArgumentException.class, () -> task.getTaskInfo());
+            check(h.api.getAppTasks(PKG).size() == 1, "removed task remains accessible through a live handle");
             rejects(IllegalArgumentException.class, () -> task.setExcludeFromRecents(true));
             rejects(IllegalArgumentException.class, () -> task.startActivity(h.thread.asBinder(), PKG,
                     null, launch("Top"), null, null));

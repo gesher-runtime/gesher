@@ -2431,12 +2431,14 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         @Override public ActivityManager.RecentTaskInfo getTaskInfo() {
             boolean system = checkCaller();
             synchronized (ActivityTaskManagerService.this) {
-                if (mAppTasks.get(mTask.id) != mTask || !mTask.available(mPm)) return null;
+                if (mAppTasks.get(mTask.id) != mTask || !mTask.available(mPm))
+                    throw new IllegalArgumentException("Unable to find task ID " + mTask.id);
                 TaskActivities members = new TaskActivities();
                 for (ActivityRecord activity : mActivities) {
                     if (activity.taskId == mTask.id && isLiveTaskActivity(activity)) members.add(activity);
                 }
-                return members.top == null ? null : recentTaskInfoLocked(mTask, members, false, system);
+                if (members.top == null) throw new IllegalArgumentException("Unable to find task ID " + mTask.id);
+                return recentTaskInfoLocked(mTask, members, false, system);
             }
         }
 

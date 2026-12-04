@@ -259,6 +259,11 @@ final class WebViewAuthBridge {
                     "contextId", context), result -> {
                 if (result.has("exceptionDetails")) {
                     if (starting) scheduler.later(this::hello, 100); else unavailable("worker dispatch raised an exception");
+                } else if (starting && message.optString("op").equals("hello")
+                        && (result.optJSONObject("result") == null
+                            || !result.optJSONObject("result").optBoolean("value", false))) {
+                    stage = "worker listener initialization";
+                    scheduler.later(this::hello, 100);
                 }
             });
         }

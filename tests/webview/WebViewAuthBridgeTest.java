@@ -42,7 +42,8 @@ public final class WebViewAuthBridgeTest {
    answer(take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-B")));
    acknowledgeEvaluations();message("registered","target-B",null);check(b.ready.contains(true),"Second native target not registered");
   }
-  void handshake()throws Exception {
+  void handshake()throws Exception {handshake(false);}
+  void handshake(boolean delayedListeners)throws Exception {
    answer(take("Target.setDiscoverTargets"),object());
    answer(take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
    answer(take("Target.attachToTarget"),object("sessionId",session));
@@ -51,7 +52,18 @@ public final class WebViewAuthBridgeTest {
    answer(take("Runtime.enable"),object());
    Call add=take("Runtime.addBinding");binding=add.params.getString("name");answer(add,object());
    Call hello=take("Runtime.evaluate");JSONObject command=hello.dispatch();check(command.getString("op").equals("hello"),"Worker handshake missing hello");
-   epoch=command.getString("epoch");channel=command.optString("channel");answer(hello,object("result",object("type","boolean","value",true)));
+   epoch=command.getString("epoch");channel=command.optString("channel");
+   if(delayedListeners){
+    int timeouts=Collections.frequency(queue.delays,10000L);
+    answer(hello,object("result",object("type","boolean","value",false)));
+    check(a.ready.isEmpty(),"Incomplete worker listeners released a native target");
+    check(queue.delays.get(queue.delays.size()-1)==100L,"Incomplete listeners were not retried promptly");
+    queue.deadlines.remove(queue.deadlines.size()-1).run();queue.pump();
+    hello=take("Runtime.evaluate");
+    check(hello.dispatch().getString("op").equals("hello"),"Listener retry did not repeat the handshake");
+    check(Collections.frequency(queue.delays,10000L)==timeouts,"Listener retry extended the handshake deadline");
+   }
+   answer(hello,object("result",object("type","boolean","value",true)));
    message("ready",null,null);acknowledgeEvaluations();message("registered","target-A",null);check(a.ready.contains(true),"Native target released before registration");
   }
   void acknowledgeEvaluations()throws Exception {
@@ -354,6 +366,11 @@ public final class WebViewAuthBridgeTest {
   }
  }
  public static void main(String[] args)throws Exception {
+  try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   f.handshake(true);
+  }
   unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();protocolErrorDiagnostics();
   // A last view's owner can be destroyed and recreated without leaking the singleton.
   for(int i=0;i<3;i++)try(Fixture f=new Fixture()){f.start();}

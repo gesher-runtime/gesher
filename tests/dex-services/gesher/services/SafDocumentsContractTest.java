@@ -1465,8 +1465,7 @@ public final class SafDocumentsContractTest {
                     as(UID, PID, () -> handle[0].finishAndRemoveTask());
                     check(!active.getAsBoolean(), "Removing the task retires the pending native session");
                     as(UID, PID, () -> h.thread.controller.activityDestroyed((IBinder)get(origin, "token")));
-                    as(UID, PID, () -> check(handle[0].getTaskInfo() == null,
-                            "Destroy acknowledgment completes removal before the fixture reuses its id"));
+                    as(UID, PID, () -> rejects(IllegalArgumentException.class, () -> handle[0].getTaskInfo()));
                     check(!(boolean)get(h.process, "exiting") && !(boolean)get(h.process, "dead"),
                             "The caller process remains live while its selected task is removed");
                     replacement = h.activity("Origin", "RESUMED");
