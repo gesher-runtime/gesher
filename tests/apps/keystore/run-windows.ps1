@@ -57,6 +57,7 @@ function Invoke-Launcher([string] $Command, [string] $Label, [int] $Seconds = 12
         }
     } catch {
         Get-Content -LiteralPath $out,$err -Tail 30 -ErrorAction SilentlyContinue | Write-Host
+        Write-GesherPrivateOperatorFailureForTest $profile
         throw
     } finally {
         $process.Dispose()

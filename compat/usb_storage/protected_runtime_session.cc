@@ -494,14 +494,13 @@ class Session {
     SetEvent(stop_);
     DWORD users_stopped = ERROR_SUCCESS;
     const ULONGLONG job_deadline = GetTickCount64() + 15000;
-    const auto terminate = [&users_stopped](const AuthorityLaunch* launch) {
+    const auto terminate = [](const AuthorityLaunch* launch) {
       if (!launch || WaitForSingleObject(launch->process(), 0) == WAIT_OBJECT_0) return;
-      if (!TerminateProcess(launch->process(), ERROR_OPERATION_ABORTED)) {
-        const DWORD error = GetLastError();
-        if (WaitForSingleObject(launch->process(), 0) != WAIT_OBJECT_0 && users_stopped == ERROR_SUCCESS) {
-          users_stopped = error;
-        }
-      }
+      // Initiate all exits before joining workers. Windows can return access
+      // denied while an already-exiting process is not signaled yet. The
+      // mandatory retained-process Stop/wait below decides success or failure
+      // within the existing deadline; do not latch this provisional error.
+      TerminateProcess(launch->process(), ERROR_OPERATION_ABORTED);
     };
     {
       std::lock_guard lock(mutex_);
