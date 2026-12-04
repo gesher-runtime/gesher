@@ -199,6 +199,7 @@ function WebAppCheck([string] $Name, [string[]] $Arguments, [string[]] $Expect, 
   $psi.Environment['GESHER_TRACE_FAULTS'] = '1'
   $psi.Environment['GESHER_WINDOW_DEBUG'] = '1'
   $psi.Environment['GESHER_WEBVIEW_DEBUG'] = '1'
+  $psi.Environment['GESHER_TRACE_WEBVIEW_NAVIGATION'] = '1'
   $psi.UseShellExecute = $false
   $p = [Diagnostics.Process]::Start($psi)
   $problems = @()

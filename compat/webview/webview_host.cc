@@ -2202,6 +2202,13 @@ void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
       || id.str() != kAuthExtensionId || FAILED(extension->get_IsEnabled(&enabled)) || !enabled)) {
     hr = E_ACCESSDENIED;
   }
+  if (FAILED(hr) && NavigationTracing()) {
+    const auto manifest = AuthExtensionDirectory() + L"\\manifest.json";
+    const DWORD attributes = GetFileAttributesW(manifest.c_str());
+    const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    TraceNavigation(0, "event=auth-extension-install hr=%ld manifest-attributes=%lu manifest-error=%lu",
+                    static_cast<long>(hr), static_cast<unsigned long>(attributes), static_cast<unsigned long>(error));
+  }
   g_auth_install = SUCCEEDED(hr) ? AuthInstall::kReady : AuthInstall::kFailed;
   g_auth_install_error = hr;
   auto waiting = std::move(g_auth_install_waiters);
@@ -2263,6 +2270,9 @@ void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
 
 void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
                   ICoreWebView2Controller* controller) {
+  TraceNavigation(impl->trace_id, "event=controller-callback hr=%ld controller=%d destroyed=%d thread=%lu",
+                  static_cast<long>(hr), controller != nullptr, impl->destroyed,
+                  static_cast<unsigned long>(GetCurrentThreadId()));
   if (impl->destroyed) {
     if (controller != nullptr) controller->Close();
     return;
@@ -2345,6 +2355,9 @@ void Start(const std::shared_ptr<Impl>& impl) {
         ControllerDone();
         return;
       }
+      TraceNavigation(impl->trace_id, "event=controller-create queued=%llu thread=%lu",
+                      static_cast<unsigned long long>(g_controller_queue.size()),
+                      static_cast<unsigned long>(GetCurrentThreadId()));
       HRESULT created = impl->env->CreateCoreWebView2Controller(
           impl->container,
           GESHER_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
@@ -2354,6 +2367,7 @@ void Start(const std::shared_ptr<Impl>& impl) {
                             return S_OK;
                           })
               .get());
+      TraceNavigation(impl->trace_id, "event=controller-return hr=%ld", static_cast<long>(created));
       if (FAILED(created)) {
         Fail(impl.get(), created, L"CreateCoreWebView2Controller");
         ControllerDone();
