@@ -77,8 +77,15 @@ function Assert-FixtureOnly {
         throw 'Refusing transfer: unexpected app userdata in the dedicated synthetic profile.'
     }
     $listing = Invoke-TransferApp @('list') 'inspect-current-private-apk-path'
-    $match = [regex]::Match($listing, '(?m)^package:com\.gesher\.portablefixture version .*? \(\d+\) (.+?), \d+ activities,')
-    if (-not $match.Success) { throw 'The actual package service did not report the synthetic APK.' }
+    if ($listing -notmatch "(?m)^package`tcom\.gesher\.portablefixture`t\d+\s*$") {
+        throw 'The actual package service did not report the synthetic APK.'
+    }
+    # The public list receipt deliberately does not disclose private code paths.
+    # Observe ApplicationInfo from the fixture that actually ran, using the
+    # elevated CI host's private log, rather than inventing a relocated path.
+    $trace = Get-Content -LiteralPath (Get-GesherPrivateAppLogForTest $package $profile) -Raw
+    $match = [regex]::Match($trace, '(?m)PortableTransfer code path: (.+?)\r?$')
+    if (-not $match.Success) { throw 'The actual app did not report its loaded ApplicationInfo source path.' }
     $code = $match.Groups[1].Value.Replace('/', '\')
     if ($code -match '^\\mnt\\([a-zA-Z])\\(.*)$') { $code = $Matches[1] + ':\' + $Matches[2] }
     elseif ($code.StartsWith('\')) { $code = [IO.Path]::GetPathRoot($runtime).TrimEnd('\') + $code }

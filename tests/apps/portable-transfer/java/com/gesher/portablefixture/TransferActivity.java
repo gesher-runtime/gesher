@@ -23,6 +23,7 @@ public final class TransferActivity extends Activity {
         super.onCreate(state);
         new Thread(() -> {
             try {
+                Log.i(TAG, "PortableTransfer code path: " + getApplicationInfo().sourceDir);
                 SharedPreferences prefs = getSharedPreferences("transfer", MODE_PRIVATE);
                 boolean seeded = prefs.getBoolean("seeded", false);
                 if (!seeded) seed(prefs);
