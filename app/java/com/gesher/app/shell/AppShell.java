@@ -234,7 +234,26 @@ public final class AppShell {
                     java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         } finally { java.nio.file.Files.deleteIfExists(state); }
         writeLauncherRecord(pkg, launcher.equals("true"));
-        if (!desktopIntegration) return;
+        if (!desktopIntegration) {
+            if (portableMode()) {
+                // Keep portable presentation in the desktop cache without
+                // adopting a copied profile's authority over host shortcuts.
+                Properties record = new Properties();
+                record.setProperty("package", pkg); record.setProperty("label", label);
+                record.setProperty("icon", icon.length != 0 ? Zygote.windowsPath(ico.getPath()) : "");
+                record.setProperty("code", owner); record.setProperty("target", "portable");
+                record.setProperty("app_user_model_id", appUserModelId(pkg));
+                record.setProperty("ui_language", UiText.language());
+                record.setProperty("version_code", metadata.getProperty("version_code", ""));
+                record.setProperty("version_name", metadata.getProperty("version_name", ""));
+                Device.write(new File(dir, RECORD), record);
+                Properties protocols = new Properties(); protocols.setProperty("package", pkg);
+                protocols.setProperty("code", owner); protocols.setProperty("target", "portable");
+                protocols.setProperty("schemes", ""); Device.write(new File(dir, PROTOCOLS), protocols);
+            }
+            if (desktop && launcher.equals("true")) createDesktopLink(pkg); // Explains the user's disabled host integration.
+            return;
+        }
         Properties old = shortcutOf(pkg), oldProtocols = urlProtocolsOf(pkg);
         String gesher = installDir(), executable = gesher + "\\gesher-launch.exe";
         if (!Shell.exists(executable)) throw new IllegalStateException("Installed desktop launcher is unavailable");
