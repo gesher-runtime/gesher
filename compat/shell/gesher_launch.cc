@@ -995,6 +995,11 @@ bool StartChild(const Runner& runner, const std::wstring& arguments, bool error_
     }
   }
   STARTUPINFOW si = runner.si;
+  // CREATE_NO_WINDOW already suppresses the native command's console. A
+  // startup SW_HIDE also hides its first GUI dialog, including the portable
+  // password/consent prompt, leaving the command waiting for an invisible UI.
+  // Keep the PowerShell fallback hidden, but let native dialogs show normally.
+  if (use_native) si.dwFlags &= ~STARTF_USESHOWWINDOW;
   if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr,
                       runner.inherit ? TRUE : FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
                       &child->pi)) {

@@ -471,6 +471,7 @@ namespace Gesher {
     Assert-PortableRuntime (-not (Test-Path -LiteralPath (Join-Path $copyRuntime 'portable.marker'))) 'App update created a second portable root inside App'
     Assert-PortableRuntime ((File-Hash (Join-Path $copyPrivateData 'data\com.gesher.lifecycle\portable-check.txt')) -ceq $userHash) 'App-layout update changed private app data'
     $afterUpdate = Invoke-CheckedProcess (Join-Path $copy 'Gesher.exe') @('list') $copy 'updated-public-launcher-list'
+    Assert-PortableRuntime ($script:lastPasswordPrompts -eq 1) 'The updated public launcher did not show the real portable unlock dialog'
     Assert-PackageProfile $afterUpdate $copy $copyRuntime
     if ($ComponentsApk) {
         $null = Invoke-App $copyRuntime @('uninstall', 'com.gesher.components') 'copy-remove-components'
