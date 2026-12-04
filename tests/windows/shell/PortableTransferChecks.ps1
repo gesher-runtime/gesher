@@ -88,7 +88,7 @@ function Assert-FixtureOnly {
     if (-not $match.Success) { throw 'The actual app did not report its loaded ApplicationInfo source path.' }
     $code = $match.Groups[1].Value.Replace('/', '\')
     if ($code -match '^\\mnt\\([a-zA-Z])\\(.*)$') { $code = $Matches[1] + ':\' + $Matches[2] }
-    elseif ($code.StartsWith('\')) { $code = [IO.Path]::GetPathRoot($runtime).TrimEnd('\') + $code }
+    elseif ($code.StartsWith('\')) { $code = [IO.Path]::GetPathRoot($data).TrimEnd('\') + $code }
     $code = [PortablePasswordAutomation]::FullPath($code)
     if (-not $code.StartsWith(([IO.Path]::GetFullPath($data).TrimEnd('\') + '\app\'), [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Synthetic transfer APK code is outside its new private profile.'
