@@ -204,7 +204,9 @@ public final class UnattachedSecurityDevice {
                 // The readiness file is written only after the real main thread
                 // loads the framework natives and publishes production services.
                 long deadline = System.nanoTime() + 60_000_000_000L;
-                while (!Device.readyFile().isFile() && System.nanoTime() < deadline) Thread.sleep(10);
+                // File creation precedes writing its PID. Seeing an empty file
+                // must not terminate a genuine server during that write.
+                while (!ready(Process.myPid()) && System.nanoTime() < deadline) Thread.sleep(10);
                 require(ready(Process.myPid()), "Genuine SystemServer readiness unavailable");
                 ServiceManager.addService(SERVICE, new Binder() {
                     @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
