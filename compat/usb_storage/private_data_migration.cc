@@ -977,6 +977,9 @@ class PortableTreeSource {
  public:
   PortableTreeSource(std::vector<Node> nodes, HANDLE token) : nodes_(std::move(nodes)), token_(token) {
     Need(!nodes_.empty() && nodes_.size() <= 100000);
+    names_.resize(nodes_.size());
+    for (size_t i = 1; i < nodes_.size(); ++i) names_[nodes_[i].parent].push_back(nodes_[i].leaf);
+    for (auto& names : names_) std::sort(names.begin(), names.end());
     const char magic[] = "GSHRDT01";
     literal_.assign(magic, magic + 8); ArchiveNumber(literal_, nodes_.size(), 4); ArchiveNumber(literal_, 0, 4);
   }
@@ -1012,6 +1015,11 @@ class PortableTreeSource {
       }
       if (node_ != nodes_.size()) { Entry(); continue; }
       if (!ended_) {
+        // Retained files refuse new writers and every name is pinned against
+        // replacement. A directory can still gain a child; never seal a footer
+        // which silently omits an entry created during the snapshot.
+        for (size_t i = 0; i < nodes_.size(); ++i)
+          if (nodes_[i].directory) Need(Children(nodes_[i].file.value) == names_[i], ERROR_RETRY);
         const char end[] = "GSHREND1"; literal_.assign(end, end + 8);
         ArchiveNumber(literal_, nodes_.size(), 4); ended_ = true; continue;
       }
@@ -1047,6 +1055,7 @@ class PortableTreeSource {
     payload_ = active_->file.value; if (!active_->directory) Rewind(payload_);
   }
   std::vector<Node> nodes_;
+  std::vector<std::vector<std::wstring>> names_;
   HANDLE token_, payload_ = INVALID_HANDLE_VALUE;
   Node* active_ = nullptr;
   size_t node_ = 0, stream_ = 0, literal_at_ = 0;
