@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../../compat/framework/app_container.h"
+#include "../../compat/usb_storage/protected_revocation_marker.h"
 namespace {
 void Check(bool v, const char *what) {
   if (!v) {
@@ -106,6 +107,25 @@ int wmain(int argc, wchar_t **argv) {
         "normal root revokes actual long descendants without skipping them");
   Check(container::RequireNoGrantTree(root + L"/current", old) == 0,
         "long descendant grant is actually absent after revocation");
+  const auto marker = gesher::usb_storage::ProtectedRevocationPath(extended,
+      L"12345678-1234-1234-1234-123456789abc", L"com.gesher.fixture");
+  Check(marker.size() > MAX_PATH, "actual long protected-state marker path");
+  Check(gesher::usb_storage::ProtectedRevocationMarker(marker, false) == 0,
+        "missing optional long marker does not invent missing-parent failure");
+  Check(gesher::usb_storage::ProtectedRevocationMarker(marker, true) == 0,
+        "create and flush actual long revocation marker");
+  Check(gesher::usb_storage::ProtectedRevocationMarker(marker, false) == 0,
+        "retire exact long marker by its retained handle");
+  Check(GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND,
+        "long marker actually removed");
+  Check(gesher::usb_storage::ProtectedRevocationMarker(extended + L"\\absent-parent\\marker", false) == ERROR_PATH_NOT_FOUND,
+        "missing protected state parent remains an error");
+  Check(CreateHardLinkW(marker.c_str(), (root + L"\\foreign-canary").c_str(), nullptr),
+        "actual redirected marker hardlink control");
+  Check(gesher::usb_storage::ProtectedRevocationMarker(marker, true) == ERROR_INVALID_DATA &&
+        gesher::usb_storage::ProtectedRevocationMarker(marker, false) == ERROR_INVALID_DATA,
+        "create/clear refuse an ambiguous nonempty linked marker");
+  Check(DeleteFileW(marker.c_str()) != FALSE, "remove only fixture-owned marker link");
   const auto before = Dacl(root + L"/foreign-canary");
   Check(CreateHardLinkW((root + L"/current/child/alias").c_str(),
                         (root + L"/foreign-canary").c_str(), nullptr),

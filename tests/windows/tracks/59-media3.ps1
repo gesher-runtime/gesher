@@ -247,6 +247,7 @@ if (Test-Path "$Dir/recordapp.apk") {
   # Single process.
   $recOut = Invoke-FixtureProcess $captureRuntime ($dvmRecTrace + @('com.gesher.app.Main', (NoDrive "$Dir/recordapp.apk"))) 600 $recordIdentity
   $recCode = $LASTEXITCODE
+  [IO.File]::WriteAllText((Join-Path $m3Tmp 'record-single.txt'), $recOut)
   Write-Host "INFO  media3: $((($recOut -split "`n") | Where-Object { $_ -match 'GesherMedia.*(encoders:|capture:)|RecordTest codec list encoders' } | Select-Object -First 4 | ForEach-Object { $_.Trim() }) -join '; ')"
   RecordChecks 'single process' $recOut $recCode
 
@@ -289,6 +290,7 @@ if (Test-Path "$Dir/recordapp.apk") {
     $devOut = & $captureRuntime @($launcherRec + 'launch', (NoDrive "$Dir/recordapp.apk"), '--window', '--keep-task') 2>&1 | Out-String
     $devCode = $LASTEXITCODE
     $devOut += "`n" + (Get-Content -LiteralPath $recordDeviceLog -Raw -ErrorAction SilentlyContinue)
+    [IO.File]::WriteAllText((Join-Path $m3Tmp 'record-device.txt'), $devOut)
     RecordChecks 'Gesher device' $devOut $devCode
   } finally {
     $null = & $captureRuntime @($launcherRec + 'shutdown') 2>&1 | Out-String

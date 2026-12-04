@@ -10,6 +10,7 @@
 #include "private_device_wire.h"
 #include "private_data_migration.h"
 #include "portable_profile.h"
+#include "protected_revocation_marker.h"
 #include "compiler_worker.h"
 #include "compiler_admission.h"
 #include "desktop_resources.h"
@@ -1486,16 +1487,10 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     auto& barrier = stopped_through_[key]; barrier = (std::max)(barrier, request.start_sequence);
   }
   revoked_installations_.insert(key);
-  const auto revocation_path = owner_state_ + L"\\revoked." + owner + L"." + package;
+  const auto revocation_path = ProtectedRevocationPath(owner_state_, owner, package);
   if (request.operation == wire::Operation::kRevokeInstallation) {
-    Handle record(CreateFileW(revocation_path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (record.get() == INVALID_HANDLE_VALUE) return GetLastError();
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(record.get(), &info)) return GetLastError();
-    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || info.nNumberOfLinks != 1 ||
-        info.nFileSizeLow || info.nFileSizeHigh) return ERROR_INVALID_DATA;
-    if (!FlushFileBuffers(record.get())) return GetLastError();
+    status = ProtectedRevocationMarker(revocation_path, true);
+    if (status != ERROR_SUCCESS) return failure(status, "installation.write-revoke-marker");
   }
   status = registration_->RevokeInstallation(owner);
   if (status != ERROR_SUCCESS) return failure(status, "installation.revoke-binder");
@@ -1524,7 +1519,9 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     status = registration_->RestoreInstallation(owner);
     if (status != ERROR_SUCCESS) return failure(status, "installation.restore-binder");
     revoked_installations_.erase(key);
-    if (!DeleteFileW(revocation_path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return GetLastError();
+    status = ProtectedRevocationMarker(revocation_path, false);
+    if (status != ERROR_SUCCESS) return failure(status, "installation.clear-revoke-marker");
+    RecordStartup(directory_, "installation.restored", ERROR_SUCCESS, {}, "none", std::nullopt, {}, nullptr, LifecycleLog::kInstallation);
   }
   return ERROR_SUCCESS;
 }
@@ -1594,7 +1591,7 @@ DWORD Session::Isolation(Entry& entry, const wire::Request& request, const std::
 
 DWORD Session::RecoverRevocations() {
   WIN32_FIND_DATAW item{};
-  HANDLE search = FindFirstFileW((owner_state_ + L"\\revoked.*").c_str(), &item);
+  HANDLE search = FindFirstFileW(ProtectedStateFilePath(owner_state_, L"revoked.*").c_str(), &item);
   if (search == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : GetLastError();
   struct CloseSearch { HANDLE value; ~CloseSearch() { FindClose(value); } } close{search};
   unsigned count = 0;
@@ -1654,9 +1651,7 @@ DWORD Session::RetireOwner(const std::wstring& package, const std::wstring& owne
       retired_profiles_.push_back(std::move(name));
     }
   }
-  const auto record = owner_state_ + L"\\revoked." + owner + L"." + package;
-  if (!DeleteFileW(record.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return GetLastError();
-  return ERROR_SUCCESS;
+  return ProtectedRevocationMarker(ProtectedRevocationPath(owner_state_, owner, package), false);
 }
 
 DWORD Session::InstallationJob(const Entry& entry, HANDLE* job) {

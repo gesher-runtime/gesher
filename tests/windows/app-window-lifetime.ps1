@@ -71,6 +71,7 @@ public static class GesherAppTaskMenu {
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    $start.Environment['GESHER_TASK_MENU_TRACE'] = '1'
     foreach ($word in (@($dvmW3) + @('com.gesher.app.Launcher') + $Words)) {
       [void]$start.ArgumentList.Add($word)
     }
