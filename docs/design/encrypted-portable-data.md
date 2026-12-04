@@ -113,6 +113,14 @@ records between genuinely distinct Windows identities/PCs and verify the real
 software key and account operations after import. A same-account roundtrip or
 an isolated CNG fixture is insufficient for cross-PC qualification.
 
+The file archive preserves WebView2's app-local user-data folder as opaque
+files. Its browser-managed credential formats are not decoded by the GKP1/GAC2
+conversion, and the key/account fixture below does not qualify browser sign-in
+state on another Windows identity. Preserve that distinction in release claims;
+browser-session portability needs its own real cross-PC evidence and, where
+necessary, verified format conversion. Disabling browser encryption is not a
+portability mechanism.
+
 The required `portable-transfer-source` (Windows 2022) and
 `portable-transfer-target` (Windows 2025) jobs now exercise a separate, initially
 absent private profile containing exactly one signed synthetic fixture APK.
