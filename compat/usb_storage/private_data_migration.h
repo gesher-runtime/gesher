@@ -4,6 +4,8 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <span>
+#include <cstddef>
 namespace gesher::usb_storage {
 struct PrivateDataMigration {
   // Trusted authority derives these from the actual desktop token/profile and
@@ -33,6 +35,13 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration);
 // probes. No plaintext file or machine-scope protection is used.
 DWORD RewrapPrivateDataBlob(HANDLE desktop_token, HANDLE private_token,
     const std::vector<BYTE>& record, std::vector<BYTE>* result);
+
+// LocalSystem authority only, after stopping every writer of this private
+// profile. Source is derived by the authority, never a desktop-selected dump
+// path. The output is already opened under the desktop token and receives only
+// ciphertext. This creates a snapshot; the caller owns atomic publication.
+DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_token, PSID system_server_sid,
+    HANDLE encrypted_output, std::span<const std::byte> password);
 enum class PrivatePackageMode { kPrivate, kDesktop, kPendingPrivate, kPendingDesktop };
 struct PrivatePackageTransition {
   std::wstring data_root, package, owner, journal_directory;

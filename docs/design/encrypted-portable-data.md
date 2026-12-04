@@ -1,0 +1,74 @@
+# Encrypted portable application data
+
+Maintainer direction, 2026-12-04: retain full data portability with encryption.
+Copying a stopped portable installation must copy its applications and data;
+the target PC must unlock it explicitly. Runtime-only portability and an
+automatic unprotected portable mode do not satisfy this decision.
+
+This document describes implementation requirements. It is not a claim that
+portable save/unlock/restore is already implemented or qualified.
+
+## Required behavior
+
+- Store an authenticated encrypted profile in the portable Data folder. Use a
+  password which works on another PC, rather than relying on the originating
+  Windows account's DPAPI identity. Never store its password beside the data.
+- Run unlocked applications in the existing private service and package
+  AppContainers. The portable drive must never receive a plaintext working
+  profile. Record the portable mode in authority-owned state so an ordinary
+  client cannot bypass unlock by omitting a request flag.
+- Stop every user of the source profile before saving. Flush a new encrypted
+  snapshot, then publish it atomically without replacing an unverified object.
+  Shutdown reports success only after the portable save commits. A removed or
+  full drive leaves the previous committed snapshot and recoverable private
+  state, and reports the save failure. Copy/remove the folder after shutdown.
+- Restore into a new authority-private generation. Check the entire envelope,
+  archive structure and completion marker before admission. Rebase installed
+  code paths to that generation even while the original populated copy exists.
+  Copying the portable folder must produce independent mutable profiles.
+- Convert known DPAPI account/keystore records under the source service token
+  directly into the encrypted stream, and protect them under the destination
+  token on import. An encrypted ZIP containing unchanged machine-bound DPAPI
+  blobs is not cross-PC portability. Do not silently discard grants or keys
+  which cannot be restored; surface the actual limitation.
+- Keep secrets out of argv, environment variables, logs and public receipts.
+  Password entry has the Windows desktop's credential-entry threat boundary;
+  it does not claim protection against compromised input software or Windows.
+  Access to the password grants access to the portable snapshot's contents.
+
+## Envelope primitive
+
+`portable_data_cipher.cc` provides a bounded file-envelope primitive using
+Windows CNG AES-256-GCM and PBKDF2-HMAC-SHA256, including streaming archive
+callbacks which do not require plaintext staging files. It is not yet connected to
+portable profile lifecycle or password entry. Its focused Windows fixture also
+checks independent Java crypto interoperability; that does not qualify actual
+private-account profile transfer.
+
+Version 1 starts with a 64-byte header: ASCII `GSHRPV01`, little-endian u32
+version 1, PBKDF2 iterations 600000, chunk limit 1048576, reserved zero,
+32-byte random salt and 8-byte random nonce prefix. Password input is exact
+UTF-8 bytes. Each frame contains little-endian u32 sequence, plaintext size,
+and final flag, followed by ciphertext and a 16-byte GCM tag. The nonce is the
+prefix followed by the frame's four sequence bytes. Header and frame together
+are the authenticated additional data. The supported work factor is validated
+before derivation, and plaintext is bounded to 512 GiB.
+
+Every data frame is nonempty. A separately authenticated empty final frame is
+mandatory; missing final frames, wrong order, oversized frames and trailing
+bytes fail. Decrypting a verified prefix does not make an archive valid: callers
+must finish authentication and roll back all private staging on any failure.
+The streaming archive integration must avoid plaintext temporary key material
+and validate names, duplicates, lengths, links, alternate streams and extended
+attributes before publishing a generation.
+
+## Qualification
+
+Keep the populated-copy, original-profile isolation, update preservation,
+installation consent, actual Android execution and host-integration assertions
+in PortableRuntimeChecks. Adapt observation to privileged private state and
+encrypted persistence, not to missing application data. Add wrong-password,
+tamper, truncation, interrupted save/import and recovery cases. Transfer DPAPI
+records between genuinely distinct Windows identities/PCs and verify the real
+software key and account operations after import. A same-account roundtrip or
+an isolated CNG fixture is insufficient for cross-PC qualification.

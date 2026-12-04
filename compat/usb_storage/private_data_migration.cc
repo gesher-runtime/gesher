@@ -2,6 +2,7 @@
 #include "private_data_migration.h"
 #include "protected_runtime_wire.h"
 #include "private_assets_internal.h"
+#include "portable_data_cipher.h"
 #include <aclapi.h>
 #include <bcrypt.h>
 #include <sddl.h>
@@ -964,5 +965,112 @@ DWORD Copy(const Snapshot& source, const std::wstring& destination, PSID private
   CopyTree(tree->nodes, root.value, security, unused, false, omit); return ERROR_SUCCESS;
 } catch (const Failure& failure) { return failure.code; } catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
 } // namespace private_assets
+
+namespace {
+void ArchiveNumber(std::vector<BYTE>& bytes, uint64_t value, size_t width) {
+  for (size_t i = 0; i != width; ++i) bytes.push_back(static_cast<BYTE>(value >> (i * 8)));
+}
+// The only plaintext key representation lives in Secret's scrubbed DPAPI
+// allocation while its bytes enter the authenticated cipher callback. No
+// temporary plaintext archive is created, including on a removable volume.
+class PortableTreeSource {
+ public:
+  PortableTreeSource(std::vector<Node> nodes, HANDLE token) : nodes_(std::move(nodes)), token_(token) {
+    Need(!nodes_.empty() && nodes_.size() <= 100000);
+    const char magic[] = "GSHRDT01";
+    literal_.assign(magic, magic + 8); ArchiveNumber(literal_, nodes_.size(), 4); ArchiveNumber(literal_, 0, 4);
+  }
+  DWORD Read(std::span<std::byte> output, size_t* count) try {
+    *count = 0;
+    while (*count < output.size()) {
+      if (literal_at_ != literal_.size()) {
+        const auto length = std::min(output.size() - *count, literal_.size() - literal_at_);
+        std::memcpy(output.data() + *count, literal_.data() + literal_at_, length);
+        literal_at_ += length; *count += length; continue;
+      }
+      if (remaining_) {
+        const DWORD length = static_cast<DWORD>(std::min<uint64_t>(output.size() - *count, remaining_));
+        if (plaintext_) {
+          const auto offset = plaintext_->blob.cbData - remaining_;
+          std::memcpy(output.data() + *count, plaintext_->blob.pbData + offset, length);
+        } else {
+          DWORD read = 0; Win(ReadFile(payload_, output.data() + *count, length, &read, nullptr));
+          Need(read == length, ERROR_HANDLE_EOF);
+        }
+        *count += length; remaining_ -= length; continue;
+      }
+      plaintext_.reset();
+      literal_.clear(); literal_at_ = 0;
+      if (active_ && stream_ != active_->streams.size()) {
+        auto& stream = active_->streams[stream_++];
+        Need(stream.name.size() <= 32768);
+        ArchiveNumber(literal_, stream.name.size(), 4); remaining_ = Size(stream.file.value);
+        ArchiveNumber(literal_, remaining_, 8);
+        const auto* name = reinterpret_cast<const BYTE*>(stream.name.data());
+        literal_.insert(literal_.end(), name, name + stream.name.size() * 2);
+        payload_ = stream.file.value; Rewind(payload_); continue;
+      }
+      if (node_ != nodes_.size()) { Entry(); continue; }
+      if (!ended_) {
+        const char end[] = "GSHREND1"; literal_.assign(end, end + 8);
+        ArchiveNumber(literal_, nodes_.size(), 4); ended_ = true; continue;
+      }
+      break;
+    }
+    return ERROR_SUCCESS;
+  } catch (const Failure& failure) { return failure.code; }
+    catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+ private:
+  void Entry() {
+    active_ = &nodes_[node_++]; stream_ = 0;
+    FILE_BASIC_INFO basic{}; Win(GetFileInformationByHandleEx(active_->file.value, FileBasicInfo, &basic, sizeof(basic)));
+    Need(active_->leaf.size() <= 255 && active_->streams.size() <= 1024);
+    const auto ea = Eas(active_->file.value); Need(ea.size() <= 65536);
+    DWORD crypto = 0;
+    remaining_ = active_->directory ? 0 : Size(active_->file.value);
+    if (!active_->directory && Encrypted(active_->file.value, active_->relative)) {
+      const auto record = ReadSmall(active_->file.value);
+      crypto = !std::memcmp(record.data(), "GKP1", 4) ? 1 : 2;
+      plaintext_ = std::make_unique<Secret>(); Unprotect(token_, record, plaintext_.get());
+      Need(plaintext_->blob.cbData <= 16 * 1024 * 1024); remaining_ = plaintext_->blob.cbData;
+    }
+    std::vector<BYTE> metadata;
+    ArchiveNumber(metadata, active_->parent, 4); ArchiveNumber(metadata, active_->directory ? 1 : 0, 4);
+    ArchiveNumber(metadata, active_->leaf.size(), 4); ArchiveNumber(metadata, basic.FileAttributes, 4);
+    for (const auto time : {basic.CreationTime, basic.LastAccessTime, basic.LastWriteTime, basic.ChangeTime})
+      ArchiveNumber(metadata, static_cast<uint64_t>(time.QuadPart), 8);
+    ArchiveNumber(metadata, remaining_, 8); ArchiveNumber(metadata, crypto, 4);
+    ArchiveNumber(metadata, ea.size(), 4); ArchiveNumber(metadata, active_->streams.size(), 4);
+    const auto* leaf = reinterpret_cast<const BYTE*>(active_->leaf.data());
+    metadata.insert(metadata.end(), leaf, leaf + active_->leaf.size() * 2); metadata.insert(metadata.end(), ea.begin(), ea.end());
+    ArchiveNumber(literal_, metadata.size(), 4); literal_.insert(literal_.end(), metadata.begin(), metadata.end());
+    payload_ = active_->file.value; if (!active_->directory) Rewind(payload_);
+  }
+  std::vector<Node> nodes_;
+  HANDLE token_, payload_ = INVALID_HANDLE_VALUE;
+  Node* active_ = nullptr;
+  size_t node_ = 0, stream_ = 0, literal_at_ = 0;
+  uint64_t remaining_ = 0;
+  bool ended_ = false;
+  std::vector<BYTE> literal_;
+  std::unique_ptr<Secret> plaintext_;
+};
+}
+
+DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_token, PSID system_server_sid,
+    HANDLE encrypted_output, std::span<const std::byte> password) try {
+  HANDLE raw = nullptr; Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)); Handle process_token(raw);
+  const auto authority = User(raw);
+  Need(IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(authority.data())->User.Sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
+  const auto private_user = User(private_token);
+  const PSID sid = reinterpret_cast<const TOKEN_USER*>(private_user.data())->User.Sid;
+  Need(!IsWellKnownSid(sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
+  Chain source(Full(source_data), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL);
+  Security security(sid, system_server_sid); security.Verify(source.get());
+  PortableTreeSource stream(Inventory(source.get(), {}, false, {}, nullptr, true), private_token);
+  return EncryptPortableDataStream(encrypted_output, password,
+      [&](std::span<std::byte> bytes, size_t* count) { return stream.Read(bytes, count); });
+} catch (const Failure& failure) { return failure.code; }
+  catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 
 }  // namespace gesher::usb_storage
