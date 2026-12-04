@@ -54,7 +54,8 @@ const response=(epoch,targetId,ticket,more={})=>({op:'respond',epoch,targetId,ti
 
 test('incomplete extension bindings cannot publish readiness and recover on a later hello',()=>{
  const f=fixture({delayedBindings:true});
- assert.equal(f.dispatch({op:'hello',epoch:'epoch-1'}),false);
+ assert.deepEqual(JSON.parse(JSON.stringify(f.dispatch({op:'hello',epoch:'epoch-1'}))),
+  {ready:false,reason:'listener-onBeforeRequest-unavailable'});
  assert.deepEqual(f.emitted,[]);
  assert.deepEqual(Object.keys(f.handlers),[],'Partially available APIs must not start listener registration');
  f.initializeBindings();f.start();

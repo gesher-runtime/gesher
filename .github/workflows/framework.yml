@@ -518,7 +518,8 @@ jobs:
           done
           python3 tools/test_device_admin_runtime.py --fixtures-only --aapt2 "$PWD/work/build-tools-36.1/aapt2" --android-jar "$PWD/out/framework-res/framework-res.apk" --java-home "$JAVA_HOME" --output out/app/deviceadmin
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/sharedlibraryapp/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
-          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/lifecycle/build.sh out/app \
+          # The bundled demo must meet the ordinary protected APK signature contract.
+          SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/lifecycle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
           SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/uiapp/build.sh out/app \

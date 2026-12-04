@@ -4,6 +4,7 @@
 (() => {
   const owners = new Map(), registrations = new Map(), pending = new Map(), requests = new Map();
   const installedListeners = new Set();
+  let listenerState = 'listeners-uninitialized';
   let sequence = 0;
   function emit(owner, event, fields = {}) {
     const binding = globalThis[owner.binding];
@@ -58,10 +59,10 @@
       // In particular, do not publish readiness after an interrupted startup
       // left only gesherAuthDispatch initialized. The host retries this hello
       // within its existing handshake deadline.
-      if (!installListeners()) return false;
+      if (!installListeners()) return {ready: false, reason: listenerState};
       if (typeof command.epoch !== 'string' || !command.epoch
-          || typeof command.binding !== 'string' || !/^gesherAuth_[a-zA-Z0-9_]+$/.test(command.binding)
-          || typeof globalThis[command.binding] !== 'function') return false;
+          || typeof command.binding !== 'string' || !/^gesherAuth_[a-zA-Z0-9_]+$/.test(command.binding)) return false;
+      if (typeof globalThis[command.binding] !== 'function') return {ready: false, reason: 'binding-unavailable'};
       if (!owner) {
         if (owners.size >= 256) {
           lookup(list => {
@@ -188,15 +189,21 @@
   function installListeners() {
     const listeners = [['onBeforeRequest', before], ['onAuthRequired', auth],
       ['onCompleted', ended], ['onErrorOccurred', ended]];
-    if (!chrome.webRequest || listeners.some(([name]) =>
-      typeof chrome.webRequest[name]?.addListener !== 'function')) return false;
+    if (!chrome.webRequest) { listenerState = 'web-request-unavailable'; return false; }
+    for (const [name] of listeners) {
+      if (typeof chrome.webRequest[name]?.addListener !== 'function') {
+        listenerState = 'listener-' + name + '-unavailable'; return false;
+      }
+    }
     try {
       for (const [name, handler] of listeners) {
         if (installedListeners.has(name)) continue;
+        listenerState = 'listener-' + name + '-registration-failed';
         chrome.webRequest[name].addListener(handler, {urls: ['http://*/*', 'https://*/*']},
           ...(name === 'onAuthRequired' ? [['asyncBlocking']] : []));
         installedListeners.add(name);
       }
+      listenerState = 'ready';
       return true;
     } catch (_) { return false; }
   }

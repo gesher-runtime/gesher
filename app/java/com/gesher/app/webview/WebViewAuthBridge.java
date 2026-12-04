@@ -140,8 +140,7 @@ final class WebViewAuthBridge {
         final Map<String, Endpoint> targets = new HashMap<>();
         final Map<Long, Command> commands = new HashMap<>();
         Endpoint owner;
-        final String channel = UUID.randomUUID().toString();
-        final String binding = "gesherAuth_" + channel.replace("-", "");
+        String channel = "", binding = "";
         String epoch = "", session = "", workerTarget = "";
         long token, round;
         int context, wakeAttempts, retries;
@@ -178,6 +177,12 @@ final class WebViewAuthBridge {
             if (owner == null) return;
             starting = true; ready = false;
             wakeAttempts = 0; serviceWorkerEnabled = false;
+            // A timed-out session's fire-and-forget removeBinding can finish
+            // after the next session attaches to the same live worker. Give
+            // each admission its own binding and channel so old cleanup cannot
+            // remove or unregister the new session's authenticated endpoint.
+            channel = UUID.randomUUID().toString();
+            binding = "gesherAuth_" + channel.replace("-", "");
             epoch = UUID.randomUUID().toString(); session = ""; workerTarget = ""; context = 0;
             stage = "discovery"; startedAt = System.nanoTime();
             polls = wakes = wakeAnswers = wakeStatus = lastTargets = lastWorkers = lastOwnTargets = workerContexts = otherContexts = workerEvents = 0;
@@ -263,6 +268,15 @@ final class WebViewAuthBridge {
                         && (result.optJSONObject("result") == null
                             || !result.optJSONObject("result").optBoolean("value", false))) {
                     stage = "worker listener initialization";
+                    JSONObject remote = result.optJSONObject("result");
+                    JSONObject state = remote == null ? null : remote.optJSONObject("value");
+                    String reason = state == null ? "" : state.optString("reason");
+                    // Only fixed diagnostic states, never extension exceptions,
+                    // credentials, request URLs or other arbitrary worker data.
+                    if (reason.equals("binding-unavailable") || reason.equals("web-request-unavailable")
+                            || reason.matches("listener-on(BeforeRequest|AuthRequired|Completed|ErrorOccurred)-(unavailable|registration-failed)")) {
+                        stage = "worker " + reason;
+                    }
                     scheduler.later(this::hello, 100);
                 }
             });

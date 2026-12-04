@@ -55,7 +55,8 @@ public final class WebViewAuthBridgeTest {
    epoch=command.getString("epoch");channel=command.optString("channel");
    if(delayedListeners){
     int timeouts=Collections.frequency(queue.delays,10000L);
-    answer(hello,object("result",object("type","boolean","value",false)));
+    answer(hello,object("result",object("type","object","value",object("ready",false,
+            "reason","listener-onBeforeRequest-unavailable"))));
     check(a.ready.isEmpty(),"Incomplete worker listeners released a native target");
     check(queue.delays.get(queue.delays.size()-1)==100L,"Incomplete listeners were not retried promptly");
     queue.deadlines.remove(queue.deadlines.size()-1).run();queue.pump();
@@ -114,7 +115,15 @@ public final class WebViewAuthBridgeTest {
  static void restart()throws Exception {
   try(Fixture f=new Fixture()){f.start();f.binding(f.a,f.auth("target-A","old"),f.session,f.context,f.binding);
    WebViewAuthBridge.Reply reply=f.a.replies.get(0);String oldSession=f.session,oldEpoch=f.epoch;
+   String oldBinding=f.binding,oldChannel=f.channel;
    f.event(f.a,"Runtime.executionContextsCleared",object(),oldSession);f.session="session-2";f.context=88;f.handshake();
+   check(!f.binding.equals(oldBinding)&&!f.channel.equals(oldChannel),
+           "A new worker admission reused identifiers that old asynchronous cleanup can retire");
+   Call cleanup=f.calls.stream().filter(c->c.method.equals("Runtime.removeBinding"))
+           .findFirst().orElseThrow(()->new AssertionError("Old binding cleanup missing"));
+   check(cleanup.params.getString("name").equals(oldBinding),"Retirement targeted the replacement binding");
+   f.binding(f.a,f.auth("target-A","late-binding"),f.session,f.context,oldBinding);
+   check(f.a.replies.size()==1,"An old binding reached the replacement admission");
    reply.answer(true,"old","old");f.queue.pump();check(f.responses()==0,"Old worker context reply survived restart");
    JSONObject stale=f.auth("target-A","stale").put("epoch",oldEpoch);f.binding(f.a,stale,oldSession,77,f.binding);
    check(f.a.replies.size()==1,"Detached worker session created a new prompt");
@@ -365,13 +374,35 @@ public final class WebViewAuthBridgeTest {
        "Protocol diagnostics disclosed a payload or opaque target identity");
   }
  }
+ static void workerReadinessDiagnostics()throws Exception {
+  for(String state:List.of("binding-unavailable","listener-onAuthRequired-registration-failed","private protocol password")) {
+   try(Fixture f=new Fixture()){
+    f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+    f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+    f.answer(f.take("Target.setDiscoverTargets"),object());
+    f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
+    f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
+    f.answer(f.take("Runtime.disable"),object());
+    f.event(f.a,"Runtime.executionContextCreated",object("context",object("id",f.context,"origin",WebViewAuthBridge.WORKER)),f.session);
+    f.answer(f.take("Runtime.enable"),object());
+    f.answer(f.take("Runtime.addBinding"),object());
+    f.answer(f.take("Runtime.evaluate"),object("result",object("type","object","value",object("ready",false,"reason",state))));
+    check(f.a.ready.isEmpty(),"A diagnostic readiness object admitted a target");
+    f.queue.deadlines.remove(0).run();f.queue.pump();
+    String reason=f.a.reasons.get(0);
+    check(reason.contains(state.equals("private protocol password")?"stage worker listener initialization":"stage worker "+state),
+            "Worker readiness state missing from bounded timeout diagnostic: "+reason);
+    check(!reason.contains("private protocol password"),"Worker readiness leaked arbitrary data");
+   }
+  }
+ }
  public static void main(String[] args)throws Exception {
   try(Fixture f=new Fixture()){
    f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
    f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
    f.handshake(true);
   }
-  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();protocolErrorDiagnostics();
+  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();protocolErrorDiagnostics();workerReadinessDiagnostics();
   // A last view's owner can be destroyed and recreated without leaking the singleton.
   for(int i=0;i<3;i++)try(Fixture f=new Fixture()){f.start();}
   System.out.println("WebViewAuthBridgeTest passed: "+checks+" checks");
