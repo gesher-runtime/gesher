@@ -18,6 +18,7 @@ struct ProtectedSessionOptions {
   wchar_t desktop_launcher_drive = 0;
   wchar_t legacy_documents_drive = 0;
   PrivateDevicePresentation presentation;
+  std::shared_ptr<PortableUnlockSecret> portable_unlock;
   DWORD desktop_session = 0;
   std::wstring source_apk;
   std::wstring apk_sha256;

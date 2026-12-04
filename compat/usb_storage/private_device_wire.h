@@ -4,9 +4,9 @@
 #include "protected_runtime_wire.h"
 namespace gesher::usb_storage::private_device_wire {
 inline constexpr uint32_t kMagic = 0x31504447; // GDP1
-inline constexpr uint32_t kVersion = 4;
-// Only explicit desktop presentation and diagnostic controls cross this wire.
-// No caller-supplied environment keys, paths or security controls are accepted.
+inline constexpr uint32_t kVersion = 5;
+// Explicit desktop presentation/diagnostic controls and a bounded portable
+// unlock secret cross this wire. No arbitrary environment or security controls.
 inline bool ValidDisplay(std::u16string_view display) {
   if (display.empty()) return true;
   if (display.size() > 24) return false;
@@ -34,6 +34,8 @@ struct Request {
 struct Reply {
   uint32_t magic = kMagic, version = kVersion;
   uint32_t status = 0, output_bytes = 0;
+  PortableUnlockPrompt portable_prompt = PortableUnlockPrompt::kNone;
+  uint32_t reserved = 0;
 };
 inline bool Valid(PrivateDeviceOperation op, size_t count) {
   switch (op) {

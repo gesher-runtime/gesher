@@ -1,5 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include "private_device_launcher.h"
+#include "portable_password_dialog.h"
 #include "../usb_storage/private_device_control.h"
 #include "../usb_storage/private_device_wire.h"
 #include <shellapi.h>
@@ -116,13 +117,28 @@ DWORD DesktopShell(const std::wstring& operation, const std::wstring& value, boo
     if (!GetExitCodeProcess(process.hProcess, &status)) status = GetLastError();
   CloseHandle(process.hProcess); return status;
 }
+DWORD CallDesktop(usb_storage::PrivateDeviceRequest& request, usb_storage::PrivateDeviceReply* reply) {
+  using usb_storage::PortableUnlockPrompt;
+  for (unsigned attempt = 0;; ++attempt) {
+    *reply = {};
+    const DWORD status = usb_storage::CallPrivateDevice(request, reply);
+    if (status != ERROR_SUCCESS || reply->portable_prompt == PortableUnlockPrompt::kNone) return status;
+    const bool setup = reply->portable_prompt == PortableUnlockPrompt::kSetup;
+    if (reply->status != (setup ? ERROR_PASSWORD_RESTRICTION : ERROR_INVALID_PASSWORD)) return ERROR_INVALID_DATA;
+    if (attempt == 3) return ERROR_INVALID_PASSWORD;
+    request.portable_unlock.reset();
+    const DWORD prompted = PromptPortablePassword(setup, attempt != 0,
+        std::wstring(request.profile.begin(), request.profile.end()), &request.portable_unlock);
+    if (prompted != ERROR_SUCCESS) return prompted;
+  }
+}
 DWORD SyncPublicPackage(const usb_storage::PrivateDeviceRequest& operation, const std::u16string& package,
                         bool desktop) {
   usb_storage::PrivateDeviceRequest request;
   request.operation = usb_storage::PrivateDeviceOperation::kPublicShell;
   request.profile = operation.profile; request.arguments.push_back(package);
   usb_storage::PrivateDeviceReply reply;
-  DWORD status = usb_storage::CallPrivateDevice(request, &reply);
+  DWORD status = CallDesktop(request, &reply);
   if (status != ERROR_SUCCESS) return status;
   if (reply.status) return reply.status;
   wchar_t directory[32768]{}, path[32768]{};
@@ -204,10 +220,10 @@ int CompletePrivateApkInfo(const std::wstring& report) {
   request.operation = usb_storage::PrivateDeviceOperation::kList;
   const auto profile = Profile(); request.profile.assign(profile.begin(), profile.end());
   usb_storage::PrivateDeviceReply reply;
-  status = usb_storage::CallPrivateDevice(request, &reply);
+  status = CallDesktop(request, &reply);
   if (status == ERROR_SERVICE_NOT_ACTIVE) {
     status = StartAuthority();
-    if (!status) status = usb_storage::CallPrivateDevice(request, &reply);
+    if (!status) status = CallDesktop(request, &reply);
   }
   if (!status) status = reply.status;
   if (status == ERROR_ELEVATION_REQUIRED) {
@@ -217,7 +233,7 @@ int CompletePrivateApkInfo(const std::wstring& report) {
     status = ElevatedRun(std::wstring(executable.data(), length),
         L"--private-elevated --private-profile " + Quote(profile) + L" start");
     if (!status) {
-      reply = {}; status = usb_storage::CallPrivateDevice(request, &reply);
+      reply = {}; status = CallDesktop(request, &reply);
       if (!status) status = reply.status;
     }
   }
@@ -229,7 +245,7 @@ int CompletePrivateApkInfo(const std::wstring& report) {
   if (installed) {
     request.operation = usb_storage::PrivateDeviceOperation::kPublicShell;
     request.arguments = {name}; reply = {};
-    status = usb_storage::CallPrivateDevice(request, &reply);
+    status = CallDesktop(request, &reply);
     if (!status) status = reply.status;
     if (status) return static_cast<int>(status);
     metadata = std::move(reply.output);
@@ -352,10 +368,10 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
     if (request.arguments[1].empty()) return ERROR_INVALID_NAME;
   }
   usb_storage::PrivateDeviceReply reply;
-  DWORD status = usb_storage::CallPrivateDevice(request, &reply);
+  DWORD status = CallDesktop(request, &reply);
   if (!elevated_retry && status == ERROR_SERVICE_NOT_ACTIVE) {
     status = StartAuthority();
-    if (status == ERROR_SUCCESS) status = usb_storage::CallPrivateDevice(request, &reply);
+    if (status == ERROR_SUCCESS) status = CallDesktop(request, &reply);
   }
   if (status == ERROR_SUCCESS) status = reply.status;
   if (!elevated_retry && status == ERROR_ELEVATION_REQUIRED) {
@@ -372,7 +388,7 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
       else for (int i = start; i < argc; ++i) arguments += L" " + Quote(argv[i]);
       status = ElevatedRun(std::wstring(path.data(), length), arguments);
       if (status == ERROR_SUCCESS && prepare_only) {
-        status = usb_storage::CallPrivateDevice(request, &reply);
+        status = CallDesktop(request, &reply);
         if (status == ERROR_SUCCESS) status = reply.status;
       }
     }

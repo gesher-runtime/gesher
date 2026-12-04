@@ -68,6 +68,9 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   if (!reply || !private_device_wire::Valid(request.operation, request.arguments.size()))
     return ERROR_INVALID_PARAMETER;
   std::vector<std::byte> payload;
+  struct Erase { std::vector<std::byte>& bytes; ~Erase() { if (!bytes.empty()) SecureZeroMemory(bytes.data(), bytes.size()); } } erase{payload};
+  // Prevent vector growth from leaving a freed allocation containing a secret.
+  payload.reserve(runtime_wire::kMaximumPayload);
   if (request.profile.size() > 256 || !runtime_wire::Append(&payload, request.profile))
     return ERROR_INVALID_PARAMETER;
   if (request.legacy_documents_drive && (request.legacy_documents_drive < u'A' || request.legacy_documents_drive > u'Z'))
@@ -78,6 +81,8 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
       !runtime_wire::Append(&payload, request.presentation.display) ||
       !runtime_wire::Append(&payload, request.presentation.surface_trace ? u"1" : u"0") ||
       !runtime_wire::Append(&payload, request.presentation.window_debug ? u"1" : u"0")) return ERROR_INVALID_PARAMETER;
+  const std::u16string_view secret = request.portable_unlock ? std::u16string_view(request.portable_unlock->value) : std::u16string_view{};
+  if (secret.size() > 2048 || !runtime_wire::Append(&payload, secret)) return ERROR_INVALID_PARAMETER;
   for (const auto& value : request.arguments) {
     if (!runtime_wire::Append(&payload, value)) return ERROR_INVALID_PARAMETER;
   }
@@ -138,6 +143,9 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   status = Transfer(pipe.value, server.value, &header, sizeof(header), true, deadline);
   if (status == ERROR_SUCCESS && !payload.empty()) status = Transfer(pipe.value, server.value,
       payload.data(), static_cast<DWORD>(payload.size()), true, deadline);
+  if (!payload.empty()) SecureZeroMemory(payload.data(), payload.size());
+  payload.clear();
+  if (request.portable_unlock) request.portable_unlock->Clear();
   private_device_wire::Reply result;
   // User operations (including a large installation or backup) have no
   // arbitrary wall-clock expiration after their bounded request transfer.
@@ -146,7 +154,8 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   if (status == ERROR_SUCCESS) status = Transfer(pipe.value, server.value,
       &result, sizeof(result), false, reply_deadline);
   if (status != ERROR_SUCCESS) return status;
-  if (result.magic != private_device_wire::kMagic || result.version != private_device_wire::kVersion ||
+  if (result.magic != private_device_wire::kMagic || result.version != private_device_wire::kVersion || result.reserved ||
+      static_cast<uint32_t>(result.portable_prompt) > static_cast<uint32_t>(PortableUnlockPrompt::kUnlock) ||
       result.output_bytes > kPrivateDeviceMaximumOutputBytes) return ERROR_INVALID_DATA;
   std::string output(result.output_bytes, '\0');
   if (!output.empty()) status = Transfer(pipe.value, server.value, output.data(),
@@ -154,6 +163,7 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   if (status == ERROR_SUCCESS) status = authenticate();
   if (status != ERROR_SUCCESS) return status;
   reply->status = result.status;
+  reply->portable_prompt = result.portable_prompt;
   reply->output = std::move(output);
   return ERROR_SUCCESS;
 } catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }

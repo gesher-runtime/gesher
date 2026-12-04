@@ -130,6 +130,10 @@ class Authority {
   }
   DWORD Execute(const PrivateDeviceRequest& request, HANDLE primary, HANDLE client, bool elevated,
                 PrivateDeviceReply* reply) {
+    struct ClearUnlock {
+      const PrivateDeviceRequest& request;
+      ~ClearUnlock() { if (request.portable_unlock) request.portable_unlock->Clear(); }
+    } clear_unlock{request};
     DWORD session = 0, bytes = 0;
     if (!GetTokenInformation(primary, TokenSessionId, &session, sizeof(session), &bytes) || !session)
       return ERROR_ACCESS_DENIED;
@@ -217,6 +221,7 @@ class Authority {
       state->session = session; state->logon = stats.AuthenticationId;
     }
     const auto realm = state->realm;
+    if (request.portable_unlock) request.portable_unlock->Clear();
     state_lock.unlock();
     return realm->Execute(request, raw, client, reply);
   }
@@ -236,6 +241,7 @@ class Authority {
         header.reserved || header.payload_bytes > kPrivateDeviceMaximumBytes ||
         !wire::Valid(header.operation, header.count))) status = ERROR_INVALID_DATA;
     std::vector<std::byte> payload;
+    struct Erase { std::vector<std::byte>& bytes; ~Erase() { if (!bytes.empty()) SecureZeroMemory(bytes.data(), bytes.size()); } } erase{payload};
     if (status == ERROR_SUCCESS) {
       payload.resize(header.payload_bytes);
       if (!payload.empty()) status = Transfer(pipe, stop_, client.value, payload.data(), header.payload_bytes, false);
@@ -273,16 +279,25 @@ class Authority {
           (window_debug != u"0" && window_debug != u"1"))) status = ERROR_INVALID_DATA;
       request.presentation.surface_trace = surface_trace == u"1";
       request.presentation.window_debug = window_debug == u"1";
+      if (status == ERROR_SUCCESS) {
+        request.portable_unlock = std::make_shared<PortableUnlockSecret>();
+        if (!reader.Read(&request.portable_unlock->value) || request.portable_unlock->value.size() > 2048)
+          status = ERROR_INVALID_DATA;
+        if (request.portable_unlock->value.empty()) request.portable_unlock.reset();
+      }
       for (uint32_t i = 0; status == ERROR_SUCCESS && i < header.count; ++i) {
         std::u16string arg;
         if (!reader.Read(&arg)) { status = ERROR_INVALID_DATA; break; }
         request.arguments.push_back(std::move(arg));
       }
       if (status == ERROR_SUCCESS && !reader.empty()) status = ERROR_INVALID_DATA;
+      if (!payload.empty()) SecureZeroMemory(payload.data(), payload.size());
+      payload.clear();
       if (status == ERROR_SUCCESS) status = Execute(request, raw, client.value, elevated, &result);
     }
     if (result.output.size() > kPrivateDeviceMaximumOutputBytes) { result.output.clear(); status = ERROR_BUFFER_OVERFLOW; }
     wire::Reply response; response.status = status; response.output_bytes = static_cast<uint32_t>(result.output.size());
+    response.portable_prompt = result.portable_prompt;
     if (Transfer(pipe, stop_, client.value, &response, sizeof(response), true) == ERROR_SUCCESS && !result.output.empty())
       Transfer(pipe, stop_, client.value, result.output.data(), response.output_bytes, true);
   }

@@ -8,6 +8,15 @@
     }
   },
   "messages": {
+    "portable_setup_title": {"en": "Encrypt portable data", "he": "הצפנת נתונים ניידים"},
+    "portable_unlock_title": {"en": "Unlock portable data", "he": "פתיחת הנתונים הניידים"},
+    "portable_setup_note": {"en": "Choose a password to open these apps and their data on another PC. Keep it safe: Gesher cannot recover it.", "he": "בחר סיסמה לפתיחת האפליקציות והנתונים שלהן גם במחשב אחר. שמור אותה: גשר אינו יכול לשחזר אותה."},
+    "portable_unlock_note": {"en": "Enter the password for these portable apps and their data.", "he": "הזן את הסיסמה של האפליקציות הניידות והנתונים שלהן."},
+    "portable_password": {"en": "Password", "he": "סיסמה"},
+    "portable_confirm_password": {"en": "Confirm password", "he": "אימות הסיסמה"},
+    "portable_password_mismatch": {"en": "The passwords do not match.", "he": "הסיסמאות אינן זהות."},
+    "portable_password_empty": {"en": "Enter a password.", "he": "יש להזין סיסמה."},
+    "portable_unlock_failed": {"en": "The data could not be authenticated. Check the password and the portable data file.", "he": "לא ניתן לאמת את הנתונים. בדוק את הסיסמה ואת קובץ הנתונים הניידים."},
     "device_admin_app_explanation": {"en": "Information supplied by the app:", "he": "מידע שנמסר על ידי האפליקציה:"},
     "device_admin_title": {"en": "Device administration", "he": "ניהול מכשיר"},
     "cp_admin_revoke": {"en": "Revoke device administrator access", "he": "ביטול הרשאת מנהל מכשיר"},
