@@ -87,6 +87,10 @@ app-writable profile directory. The manifest public key gives it the stable ID
 runtime folder once per process. Only that worker's verified session and default
 execution context receive a unique per-owner native binding. A readiness and
 target-registration handshake precedes release of queued application loads.
+The worker acknowledges readiness only after all four network metadata listeners
+are installed. If its extension API bindings are not initialized yet, hello is
+retried within the existing handshake deadline; a partially initialized worker
+cannot release queued loads as though authentication were available.
 Each newly authenticated worker session resets its Runtime domain before enabling
 context notifications: an already enabled domain does not repeat its existing
 contexts. The reset is confined to that worker session; the packaged origin and

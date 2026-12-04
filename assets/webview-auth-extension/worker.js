@@ -3,6 +3,7 @@
 'use strict';
 (() => {
   const owners = new Map(), registrations = new Map(), pending = new Map(), requests = new Map();
+  const installedListeners = new Set();
   let sequence = 0;
   function emit(owner, event, fields = {}) {
     const binding = globalThis[owner.binding];
@@ -53,6 +54,11 @@
     if (!command || typeof command.channel !== 'string' || !command.channel) return false;
     let owner = owners.get(command.channel);
     if (command.op === 'hello') {
+      // A discovered worker context can precede usable extension API bindings.
+      // In particular, do not publish readiness after an interrupted startup
+      // left only gesherAuthDispatch initialized. The host retries this hello
+      // within its existing handshake deadline.
+      if (!installListeners()) return false;
       if (typeof command.epoch !== 'string' || !command.epoch
           || typeof command.binding !== 'string' || !/^gesherAuth_[a-zA-Z0-9_]+$/.test(command.binding)
           || typeof globalThis[command.binding] !== 'function') return false;
@@ -128,13 +134,13 @@
     }
     return false;
   };
-  chrome.webRequest.onBeforeRequest.addListener(details => {
+  function before(details) {
     const registration = registrations.get(details.tabId);
     if (!registration || requests.has(details.requestId) || requests.size >= 4096) return;
     requests.set(details.requestId, {owner: registration.owner, targetId: registration.targetId,
       generation: registration.generation, epoch: registration.owner.epoch});
-  }, {urls: ['http://*/*', 'https://*/*']});
-  chrome.webRequest.onAuthRequired.addListener((details, callback) => {
+  }
+  function auth(details, callback) {
     const registration = registrations.get(details.tabId);
     if (!registration || typeof globalThis[registration.owner.binding] !== 'function') { callback({}); return; }
     const request = requests.get(details.requestId);
@@ -171,7 +177,7 @@
         settle(ticket, {cancel: true});
       }
     });
-  }, {urls: ['http://*/*', 'https://*/*']}, ['asyncBlocking']);
+  }
   function ended(details) {
     requests.delete(details.requestId);
     for (const [ticket, item] of [...pending]) {
@@ -179,6 +185,22 @@
       pending.delete(ticket); emit(item.owner, 'ended', {targetId: item.targetId, ticket});
     }
   }
-  chrome.webRequest.onCompleted.addListener(ended, {urls: ['http://*/*', 'https://*/*']});
-  chrome.webRequest.onErrorOccurred.addListener(ended, {urls: ['http://*/*', 'https://*/*']});
+  function installListeners() {
+    const listeners = [['onBeforeRequest', before], ['onAuthRequired', auth],
+      ['onCompleted', ended], ['onErrorOccurred', ended]];
+    if (!chrome.webRequest || listeners.some(([name]) =>
+      typeof chrome.webRequest[name]?.addListener !== 'function')) return false;
+    try {
+      for (const [name, handler] of listeners) {
+        if (installedListeners.has(name)) continue;
+        chrome.webRequest[name].addListener(handler, {urls: ['http://*/*', 'https://*/*']},
+          ...(name === 'onAuthRequired' ? [['asyncBlocking']] : []));
+        installedListeners.add(name);
+      }
+      return true;
+    } catch (_) { return false; }
+  }
+  // Subscribe synchronously when Chrome's bindings are already initialized,
+  // so normal service-worker event delivery can wake the worker.
+  installListeners();
 })();
