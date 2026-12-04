@@ -112,3 +112,23 @@ tamper, truncation, interrupted save/import and recovery cases. Transfer DPAPI
 records between genuinely distinct Windows identities/PCs and verify the real
 software key and account operations after import. A same-account roundtrip or
 an isolated CNG fixture is insufficient for cross-PC qualification.
+
+The required `portable-transfer-source` (Windows 2022) and
+`portable-transfer-target` (Windows 2025) jobs now exercise a separate, initially
+absent private profile containing exactly one signed synthetic fixture APK.
+The source creates AES/HMAC keys and an account through public Android APIs,
+then approves the real isolation transition and verifies the same keys again.
+Export of this dedicated fixture requires its single-package and code-digest
+guards; the populated runtime-test profile is never exported. The target must
+unlock the ciphertext, decrypt the original message, reproduce its HMAC,
+retain key authorizations and read the original account password/token/data.
+The old isolation receipt must remain stored but inactive. Evidence uses the
+same commit, independent CI job identities and distinct Windows builds; it
+does not publish Windows host/account identifiers. These jobs are wired but
+have not yet passed on the integrated candidate.
+
+Export first proves the ordinary private DPAPI identity. A GKP1 key which was
+moved to the desktop by an approved isolation transition requires an exact
+protected installation owner and committed desktop-mode journal before using
+the retained desktop token. Missing ownership state is an error; there is no
+blind token fallback. Accounts always use the private service identity.

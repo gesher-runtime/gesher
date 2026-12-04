@@ -513,7 +513,7 @@ jobs:
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/exitstatusapp" tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/crashnotice" tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           # Signed fixtures the package job runs on the installed runtime (run-windows.ps1).
-          for fixture in activity-launch-reset-signed activity-restore-signed service-rebind-signed storage-migration-signed keystore; do
+          for fixture in activity-launch-reset-signed activity-restore-signed service-rebind-signed storage-migration-signed keystore portable-transfer; do
             BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/$fixture" SIGN_TEST_APK=1 tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           done
           python3 tools/test_device_admin_runtime.py --fixtures-only --aapt2 "$PWD/work/build-tools-36.1/aapt2" --android-jar "$PWD/out/framework-res/framework-res.apk" --java-home "$JAVA_HOME" --output out/app/deviceadmin
@@ -1082,6 +1082,7 @@ jobs:
             out/app/lifecycle.apk out/app/components.apk out/app/peer.apk out/app/uiapp.apk out/app/dbapp.apk out/app/devsvc.apk out/app/devices.apk out/app/nodevices.apk out/app/gmsapp.apk dist-framework/
           cp out/framework-res-after/framework-res.apk dist-framework/framework-res-after.apk
           cp out/app/popupapp.apk dist-framework/
+          cp out/app/portable-transfer.apk dist-framework/
           cp out/app/split-package-fixtures.zip dist-framework/
           cp out/app/gesher-camera.apk dist-framework/
           cp out/app/gesher-tts.apk dist-framework/

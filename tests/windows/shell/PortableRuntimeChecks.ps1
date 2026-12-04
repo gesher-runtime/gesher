@@ -394,6 +394,21 @@ namespace Gesher {
     $originalRegistryHash = File-Hash (Join-Path $originalPrivateData 'system\packages.list')
     $snapshot = Join-Path $original 'Data\portable-data.gsh'
     $originalSnapshotHash = File-Hash $snapshot
+
+    $null = Invoke-App $originalRuntime @('launch', 'com.gesher.lifecycle', '--headless', '--wait') 'open-before-save-failure'
+    [IO.File]::WriteAllText($userFile, 'Latest unsaved fixture ' + [guid]::NewGuid().ToString('N'))
+    $userHash = File-Hash $userFile
+    $snapshotAttributes = [IO.File]::GetAttributes($snapshot)
+    try {
+        [IO.File]::SetAttributes($snapshot, $snapshotAttributes -bor [IO.FileAttributes]::ReadOnly)
+        $null = Invoke-App $originalRuntime @('shutdown') 'refuse-readonly-portable-save' 90 -ExpectFailure
+        Assert-PortableRuntime ((File-Hash $snapshot) -ceq $originalSnapshotHash -and (File-Hash $userFile) -ceq $userHash) 'Failed portable save changed the committed snapshot or lost latest private data'
+        $null = Invoke-App $originalRuntime @('shutdown') 'unsaved-stopped-realm-shutdown' -ExpectFailure
+    } finally { [IO.File]::SetAttributes($snapshot, $snapshotAttributes) }
+    $recoveredSave = Invoke-App $originalRuntime @('launch', 'com.gesher.lifecycle', '--headless', '--wait') 'recover-private-data-after-save-failure'
+    Assert-PortableRuntime ($recoveredSave.Contains('LifecycleActivity onResume') -and (File-Hash $userFile) -ceq $userHash) 'Retry replaced latest private data with the older portable snapshot'
+    Stop-PortableDevice $original $originalRuntime 'commit-recovered-portable-data'
+    $originalSnapshotHash = File-Hash $snapshot
     $context = [Convert]::ToHexString([IO.File]::ReadAllBytes((Join-Path $originalPrivateData 'system\portable-context')))
     $null = Invoke-App $originalRuntime @('list') 'wrong-portable-password' -ExpectFailure -PasswordResponse wrong
     Assert-PortableRuntime ($script:lastProcessExit -eq 86 -and $script:lastPasswordPrompts -eq 3) 'Wrong password was not refused by actual authority authentication'

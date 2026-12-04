@@ -207,10 +207,14 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
     }
 
     private static void row(MatrixCursor result, File file) {
+        row(result, file, id(file));
+    }
+
+    private static void row(MatrixCursor result, File file, String documentId) {
         MatrixCursor.RowBuilder row = result.newRow();
         for (String column : result.getColumnNames()) {
             switch (column) {
-                case Document.COLUMN_DOCUMENT_ID: row.add(id(file)); break;
+                case Document.COLUMN_DOCUMENT_ID: row.add(documentId); break;
                 case Document.COLUMN_DISPLAY_NAME:
                     row.add(file.getName().isEmpty() ? file.getPath() : file.getName()); break;
                 case Document.COLUMN_MIME_TYPE: row.add(mimeType(file)); break;
@@ -248,7 +252,7 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
     @Override public Cursor queryDocument(String documentId, String[] projection)
             throws FileNotFoundException {
         MatrixCursor result = new MatrixCursor(projection == null ? DOCUMENT_COLUMNS : projection);
-        row(result, file(documentId));
+        row(result, file(documentId), documentId);
         return result;
     }
 
@@ -507,8 +511,9 @@ public final class DocumentsStorageProvider extends DocumentsProvider {
             throw new FileNotFoundException("Document is outside the requested root");
         }
         List<String> path = new ArrayList<>();
+        boolean legacyIds = (parentId != null ? parentId : childId).startsWith("/");
         for (File current = child; current != null; current = current.getParentFile()) {
-            path.add(0, parentId != null && parentId.startsWith("/") ? current.getPath() : id(current));
+            path.add(0, legacyIds ? current.getPath() : id(current));
             if (current.equals(parent)) break;
         }
         return new DocumentsContract.Path(parentId == null ? ROOT_ID : null, path);

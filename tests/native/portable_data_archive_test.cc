@@ -50,10 +50,26 @@ int wmain() try {
   wchar_t temporary[32768]{}; Win(GetTempPathW(static_cast<DWORD>(std::size(temporary)), temporary));
   const auto base = std::wstring(temporary) + L"gesher-portable-archive-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
   auto root = Directory(base, security), source = Directory(base + L"\\source", security);
+  {
+    auto created = Directory(base + L"\\pin-contract", security); created.close();
+    {
+      Handle parent(Open(root.value, L"pin-contract", kPortableParentAccess, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
+      Handle reader(Open(root.value, L"pin-contract", FILE_LIST_DIRECTORY | READ_CONTROL, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
+      Check(Same(Id(parent.value), Id(reader.value)));
+      try { Handle replacement(Open(root.value, L"pin-contract", DELETE, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE)); Check(false); }
+      catch (const Failure& failure) { Check(failure.code == ERROR_SHARING_VIOLATION); }
+    }
+    {
+      Handle excessive(Open(root.value, L"pin-contract", FILE_ALL_ACCESS, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
+      try { Handle reader(Open(root.value, L"pin-contract", FILE_LIST_DIRECTORY, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE)); Check(false); }
+      catch (const Failure& failure) { Check(failure.code == ERROR_SHARING_VIOLATION); }
+    }
+    Check(RemoveDirectoryW((base + L"\\pin-contract").c_str()) != FALSE);
+  }
   auto system = Directory(base + L"\\source\\system", security);
   const std::vector<BYTE> payload{0, 1, 255, 17, 19};
   Put(source.value, L"ordinary", payload, security); Put(source.value, L"ordinary:named:$DATA", payload, security);
-  Put(source.value, L".gesher-keystore", Protected("GKP1", payload), security);
+  Put(source.value, L".GESHER-KEYSTORE", Protected("GKP1", payload), security);
   Put(system.value, L"accounts.sealed", Protected("GAC2", payload), security); system.close();
   std::vector<BYTE> archive;
   {

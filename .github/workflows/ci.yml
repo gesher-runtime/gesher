@@ -3969,10 +3969,63 @@ jobs:
         shell: pwsh
         run: tools/net-tcp-priority/run-component.ps1 -ForkDiagnostic:($env:TCP_EVIDENCE_SCOPE -ceq 'fork-diagnostic')
 
+  portable-transfer-source:
+    needs: [plan, source-identity, package, framework]
+    if: ${{ contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-source') }}
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify same-run packaged runtime and signed synthetic fixture
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python tools/ci/artifact_receipt.py --name gesher-setup --producer package --destination transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/ci/artifact_receipt.py --name framework --producer "framework / framework" --destination transfer-framework
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Seed a fresh single-APK synthetic profile through actual Android APIs
+        shell: pwsh
+        run: |
+          tests/windows/shell/PortableTransferChecks.ps1 -Mode Source -InstallerDirectory transfer-installer -FixtureApk transfer-framework/portable-transfer.apk -TransferDirectory "$env:RUNNER_TEMP/gesher-synthetic-transfer-export"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-synthetic-transfer
+          path: ${{ runner.temp }}/gesher-synthetic-transfer-export/
+          if-no-files-found: error
+          retention-days: 3
+
+  portable-transfer-target:
+    needs: [plan, source-identity, package, portable-transfer-source]
+    if: ${{ contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-target') }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify same-run runtime and dedicated synthetic source snapshot
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python tools/ci/artifact_receipt.py --name gesher-setup --producer package --destination transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/ci/artifact_receipt.py --name portable-synthetic-transfer --producer portable-transfer-source --destination transfer-input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Unlock on another Windows host and use the original keys and account
+        shell: pwsh
+        run: tests/windows/shell/PortableTransferChecks.ps1 -Mode Target -InstallerDirectory transfer-installer -TransferDirectory transfer-input
+
   ci-required:
     name: ci-required
     if: always()
-    needs: [plan, source-identity, automerge-script, network-cost-client, windows-host-contracts, windows-protected-launch-unobserved, api37-report-tests, union-tsf, union-services, union-native-blocking, artifact-preflight, build-framework-assets, build, native3-locks-reference, native3-locks-regression, framework, native-libs, bluetooth, exec, libs, arm64, native2, posix, graphics, angle, webview, boot-image, media, surfaces, asm-port, package, e2e, core-suppliers, test-shards, test, web3-query-regression, binder2-sg-fixtures, binder2-sg-regression, compile, linux-reference, supplier-correlation, windows]
+    needs: [plan, source-identity, automerge-script, network-cost-client, windows-host-contracts, windows-protected-launch-unobserved, api37-report-tests, union-tsf, union-services, union-native-blocking, artifact-preflight, build-framework-assets, build, native3-locks-reference, native3-locks-regression, framework, native-libs, bluetooth, exec, libs, arm64, native2, posix, graphics, angle, webview, boot-image, media, surfaces, asm-port, package, portable-transfer-source, portable-transfer-target, e2e, core-suppliers, test-shards, test, web3-query-regression, binder2-sg-fixtures, binder2-sg-regression, compile, linux-reference, supplier-correlation, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

@@ -280,12 +280,20 @@ void Unprotect(HANDLE token, const std::vector<BYTE>& record, Secret* plaintext)
   if (!RevertToSelf()) std::abort(); Need(ok, error);
 }
 bool CryptoName(std::wstring_view relative) {
+  const auto lower = [](std::wstring_view text) {
+    std::wstring value(text);
+    for (auto& ch : value) if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
+    return value;
+  };
   const auto slash = relative.find_last_of(L'\\');
-  const auto leaf = relative.substr(slash == relative.npos ? 0 : slash + 1);
+  const auto leaf = lower(relative.substr(slash == relative.npos ? 0 : slash + 1));
+  // Windows filename aliases must not turn a known DPAPI store into an opaque
+  // copy that cannot be opened under the destination private identity.
+  const auto system = relative.size() <= 32 ? lower(relative) : std::wstring{};
   return leaf == L".gesher-keystore" || leaf.starts_with(L".gesher-keystore.") ||
       (leaf.starts_with(L".gesher-keystore-") && leaf.ends_with(L".tmp")) ||
       (leaf.starts_with(L".gesher-key-") && leaf.ends_with(L".tmp")) ||
-      relative == L"system\\accounts.sealed" || relative == L"system\\accounts.sealed.tmp";
+      system == L"system\\accounts.sealed" || system == L"system\\accounts.sealed.tmp";
 }
 bool Encrypted(HANDLE file, std::wstring_view relative) {
   if (!CryptoName(relative)) return false;
@@ -979,7 +987,9 @@ constexpr DWORD kPortableAttributes = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_H
     FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 class PortableTreeSource {
  public:
-  PortableTreeSource(std::vector<Node> nodes, HANDLE token) : nodes_(std::move(nodes)), token_(token) {
+  PortableTreeSource(std::vector<Node> nodes, HANDLE token,
+      std::function<DWORD(std::wstring_view, HANDLE*)> key_identity = {})
+      : nodes_(std::move(nodes)), token_(token), key_identity_(std::move(key_identity)) {
     Need(!nodes_.empty() && nodes_.size() <= 100000);
     names_.resize(nodes_.size());
     for (size_t i = 1; i < nodes_.size(); ++i) names_[nodes_[i].parent].push_back(nodes_[i].leaf);
@@ -1045,7 +1055,19 @@ class PortableTreeSource {
     if (!active_->directory && Encrypted(active_->file.value, active_->relative)) {
       const auto record = ReadSmall(active_->file.value);
       crypto = !std::memcmp(record.data(), "GKP1", 4) ? 1 : 2;
-      plaintext_ = std::make_unique<Secret>(); Unprotect(token_, record, plaintext_.get());
+      plaintext_ = std::make_unique<Secret>();
+      try { Unprotect(token_, record, plaintext_.get()); }
+      catch (const Failure& failure) {
+        // Ordinary and newly migrated keys must prove private-user DPAPI as
+        // before. A desktop-key exception is considered only after that proof
+        // fails, and requires the authority's exact committed isolation owner.
+        // Missing/invalid journals remain fatal; no data is published here.
+        if (crypto != 1 || !key_identity_ || failure.code != ERROR_INVALID_DATA) throw;
+        HANDLE source = nullptr;
+        const DWORD status = key_identity_(active_->relative, &source); Need(status == ERROR_SUCCESS, status);
+        Need(source != nullptr && source != INVALID_HANDLE_VALUE && source != token_, ERROR_ACCESS_DENIED);
+        plaintext_ = std::make_unique<Secret>(); Unprotect(source, record, plaintext_.get());
+      }
       Need(plaintext_->blob.cbData <= 16 * 1024 * 1024); remaining_ = plaintext_->blob.cbData;
     }
     std::vector<BYTE> metadata;
@@ -1063,6 +1085,7 @@ class PortableTreeSource {
   std::vector<Node> nodes_;
   std::vector<std::vector<std::wstring>> names_;
   HANDLE token_, payload_ = INVALID_HANDLE_VALUE;
+  std::function<DWORD(std::wstring_view, HANDLE*)> key_identity_;
   Node* active_ = nullptr;
   size_t node_ = 0, stream_ = 0, literal_at_ = 0;
   uint64_t remaining_ = 0;
@@ -1276,7 +1299,8 @@ void DecodePortableTree(HANDLE input, const PortableDataKey& key, HANDLE token, 
 }
 
 DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_token, PSID system_server_sid,
-    HANDLE encrypted_output, const PortableDataKey& key, const std::function<bool()>& cancelled) try {
+    HANDLE encrypted_output, const PortableDataKey& key, const std::function<bool()>& cancelled,
+    const std::function<DWORD(std::wstring_view, HANDLE*)>& key_identity) try {
   HANDLE raw = nullptr; Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)); Handle process_token(raw);
   const auto authority = User(raw);
   Need(IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(authority.data())->User.Sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
@@ -1285,7 +1309,7 @@ DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_t
   Need(!IsWellKnownSid(sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
   Chain source(Full(source_data), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL);
   Security security(sid, system_server_sid); security.Verify(source.get());
-  PortableTreeSource stream(Inventory(source.get(), {}, false, {}, nullptr, true, {}, cancelled), private_token);
+  PortableTreeSource stream(Inventory(source.get(), {}, false, {}, nullptr, true, {}, cancelled), private_token, key_identity);
   return EncryptPortableDataStream(encrypted_output, key,
       [&](std::span<std::byte> bytes, size_t* count) { return cancelled && cancelled() ? DWORD(ERROR_CANCELLED) : stream.Read(bytes, count); });
 } catch (const Failure& failure) { return failure.code; }

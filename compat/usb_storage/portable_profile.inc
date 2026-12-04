@@ -3,6 +3,8 @@
 namespace {
 constexpr wchar_t kPortableJournal[] = L"portable-profile.journal";
 constexpr wchar_t kPortableSnapshot[] = L"portable-data.gsh";
+constexpr DWORD kPortableParentAccess = FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY |
+    FILE_READ_ATTRIBUTES | READ_CONTROL;
 constexpr uint32_t kPortableInitial = 0, kPortableClean = 1, kPortableOpen = 2,
     kPortableImporting = 3, kPortableVerified = 4, kPortableOldMoved = 5, kPortableSaving = 6;
 struct PortableJournal {
@@ -89,8 +91,8 @@ struct PortableProfile::State {
       : spec(input), authority_user(PortableAuthorityUser()), private_user(User(input.private_token)),
         authority_security(reinterpret_cast<const TOKEN_USER*>(authority_user.data())->User.Sid),
         data_security(reinterpret_cast<const TOKEN_USER*>(private_user.data())->User.Sid, input.system_server_sid),
-        journal_root(Full(input.journal_directory), FILE_ALL_ACCESS),
-        private_parent(Full(input.private_data).substr(0, Full(input.private_data).find_last_of(L'\\')), FILE_ALL_ACCESS) {
+        journal_root(Full(input.journal_directory), kPortableParentAccess),
+        private_parent(Full(input.private_data).substr(0, Full(input.private_data).find_last_of(L'\\')), kPortableParentAccess) {
     Need(input.desktop_token && input.private_token && input.initial_migration, ERROR_INVALID_PARAMETER);
     Need(!IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(private_user.data())->User.Sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
     Need(Full(input.private_data).ends_with(L"\\data"), ERROR_INVALID_NAME);
@@ -112,7 +114,8 @@ struct PortableProfile::State {
     Handle output(gesher::usb_storage::Open(journal_root.get(), leaf, FILE_ALL_ACCESS, FILE_CREATE,
         false, FILE_SHARE_READ, authority_security.sd.value));
     Write(output.value, PortableEncode(journal));
-    Rename(output.value, journal_root.get(), kPortableJournal, true); recorded = true;
+    Rename(output.value, journal_root.get(), kPortableJournal, true);
+    Win(FlushFileBuffers(output.value)); recorded = true;
   }
   Handle Snapshot() const {
     Handle file;
@@ -140,6 +143,7 @@ struct PortableProfile::State {
       bytes.insert(bytes.end(), nonce.begin(), nonce.end()); ArchiveNumber(bytes, legacy ? 1 : 0, 4); ArchiveNumber(bytes, 0, 4);
       Write(output.value, bytes); authority_security.Verify(output.value);
       Rename(output.value, system.value, L"portable-context", true);
+      Win(FlushFileBuffers(output.value));
     }
     Handle input(gesher::usb_storage::Open(system.value, L"portable-context", GENERIC_READ | READ_CONTROL,
         FILE_OPEN, false, FILE_SHARE_READ));
@@ -211,6 +215,37 @@ struct PortableProfile::State {
     journal.output_leaf.clear(); journal.output = {}; journal.candidate = {};
   }
   void Commit(bool opening = false);
+  DWORD KeyIdentity(std::wstring_view relative, HANDLE* token) const try {
+    *token = nullptr;
+    size_t start;
+    if (relative.starts_with(L"data\\")) start = 5;
+    else if (relative.starts_with(L"user_de\\0\\")) start = 10;
+    else return ERROR_ACCESS_DENIED;
+    const auto end = relative.find(L'\\', start); Need(end != relative.npos, ERROR_INVALID_NAME);
+    const std::wstring package(relative.substr(start, end - start));
+    auto data = Data(FILE_LIST_DIRECTORY | READ_CONTROL);
+    Handle system(gesher::usb_storage::Open(data.value, L"system", FILE_LIST_DIRECTORY | READ_CONTROL,
+        FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
+    data_security.Verify(system.value, true);
+    Handle owners(gesher::usb_storage::Open(system.value, L"package-enabled-owners", FILE_LIST_DIRECTORY | READ_CONTROL,
+        FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
+    data_security.Verify(owners.value, true);
+    Handle marker(gesher::usb_storage::Open(owners.value, package, GENERIC_READ | READ_CONTROL,
+        FILE_OPEN, false, FILE_SHARE_READ));
+    Info(marker.value, false); data_security.Verify(marker.value, true); Need(Size(marker.value) == 36);
+    const auto bytes = ReadSmall(marker.value); const std::wstring owner(bytes.begin(), bytes.end());
+    Need(runtime_wire::ValidInstallationOwner(std::wstring_view(owner)), ERROR_INVALID_DATA);
+    PrivatePackageTransition transition;
+    transition.data_root = spec.private_data; transition.package = package; transition.owner = owner;
+    transition.journal_directory = spec.journal_directory; transition.private_token = spec.private_token;
+    transition.desktop_token = spec.desktop_token; transition.system_server_sid = spec.system_server_sid;
+    PrivatePackageMode mode{}; const DWORD status = QueryPrivatePackageTransition(transition, &mode);
+    Need(status == ERROR_SUCCESS, status);
+    Need(mode == PrivatePackageMode::kDesktop, ERROR_ACCESS_DENIED);
+    *token = spec.desktop_token;
+    return ERROR_SUCCESS;
+  } catch (const Failure& failure) { return failure.code; }
+    catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
   void Import(HANDLE snapshot, const std::array<BYTE, 32>& hash);
   void RecoverImport();
   void Unlock(PortableUnlockPrompt* prompt);
@@ -231,7 +266,7 @@ void PortableProfile::State::Commit(bool opening) {
       FILE_ALL_ACCESS, FILE_CREATE, false, 0)); Info(output.value, false); });
   journal.output = Id(output.value); journal.phase = kPortableSaving; journal.candidate = {}; Save();
   const DWORD status = WritePortablePrivateData(spec.private_data, spec.private_token, spec.system_server_sid,
-      output.value, *key, cancelled);
+      output.value, *key, cancelled, [this](std::wstring_view relative, HANDLE* token) { return KeyIdentity(relative, token); });
   Need(status == ERROR_SUCCESS, status);
   journal.candidate = HashFile(output.value, cancelled); Save();
   // The pinned input refused concurrent writers throughout export. Replacement
@@ -239,6 +274,7 @@ void PortableProfile::State::Commit(bool opening) {
   // Publication itself also runs with that desktop token, never SYS's rights.
   original.close();
   Desktop([&] { Rename(output.value, desktop->get(), kPortableSnapshot, true); });
+  Win(FlushFileBuffers(output.value));
   journal.committed = journal.candidate; journal.candidate = {}; journal.output = {}; journal.output_leaf.clear();
   journal.phase = kPortableClean; Save();
 }
@@ -320,7 +356,10 @@ void PortableProfile::State::Unlock(PortableUnlockPrompt* prompt) {
     RemovePendingOutput(); journal.phase = kPortableInitial; Save();
     Derive(INVALID_HANDLE_VALUE, prompt);
     const DWORD migrated = spec.initial_migration(); Need(migrated == ERROR_SUCCESS, migrated);
-    auto data = Data(); Context(data.value, true, true); journal.data = Id(data.value); Save();
+    {
+      auto data = Data(); Context(data.value, true, true); journal.data = Id(data.value);
+    } // Release DELETE access before the snapshot opens its read-only root pin.
+    Save();
     active = true; Commit(true); journal.phase = kPortableOpen; Save(); *prompt = PortableUnlockPrompt::kNone; return;
   }
   const auto hash = HashFile(snapshot.value, spec.cancelled);

@@ -8,11 +8,12 @@ import java.util.Properties;
 final class PortableContext {
     private PortableContext() {}
     private static final String CONTEXT = System.getenv("GESHER_PORTABLE_CONTEXT");
+    private static final boolean VALID = CONTEXT == null || CONTEXT.matches("[0-9a-f]{32}");
     private static final boolean LEGACY = "1".equals(System.getenv("GESHER_PORTABLE_LEGACY_CONTEXT"));
 
     static String current() {
         if (CONTEXT == null) return null;
-        if (!CONTEXT.matches("[0-9a-f]{32}")) throw new SecurityException("Invalid portable consent context");
+        if (!VALID) throw new SecurityException("Invalid portable consent context");
         return CONTEXT;
     }
     static boolean acceptsLegacy() { return current() == null || LEGACY; }
