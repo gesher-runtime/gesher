@@ -1164,6 +1164,10 @@ public final class WindowSession extends IWindowSession.Stub {
                     || !w.focusable() || !shownOnDesktop(w)) return;
             android.app.Activity a = activity(activityToken);
             if (a == null || !a.isResumed() || a.isFinishing() || a.isDestroyed()) return;
+            // The first presented frame can precede ActivityThread's activity
+            // association. Refresh after resume even if the HWND already owns
+            // focus, so a skipped initial menu query is not permanent.
+            updateTaskMenu(w);
             if (w.minimized) {
                 w.minimized = false;
                 nativeWindow.restore();
@@ -2441,7 +2445,8 @@ public final class WindowSession extends IWindowSession.Stub {
                 List<android.app.ActivityManager.RecentTaskInfo> infos = new ArrayList<>();
                 for (android.app.ActivityManager.AppTask task : am.getAppTasks()) {
                     try {
-                        infos.add(task.getTaskInfo());
+                        android.app.ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                        if (info != null) infos.add(info);
                     } catch (RuntimeException e) {
                         // The task went meanwhile.
                     }
