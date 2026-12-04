@@ -317,6 +317,7 @@ public final class WindowSession extends IWindowSession.Stub {
         boolean minimized;
         /** The tasks of its window menu's list, by item (-1: close this task; ADR 0088). */
         volatile int[] taskMenu;
+        String taskMenuTrace;
         /**
          * Hidden as another task of the app took the app's window, before its Activity
          * stopped (ADR 0088): shown again if its Activity resumes without stopping.
@@ -2431,32 +2432,57 @@ public final class WindowSession extends IWindowSession.Stub {
      * checked, then "Close this task"; nothing with fewer than two tasks or with a window
      * for each task. The tasks are asked for off the window's thread (getAppTasks).
      */
+    private void traceTaskMenu(AppWindow w, String state) {
+        if (!"1".equals(System.getenv("GESHER_TASK_MENU_TRACE"))) return;
+        synchronized (w) {
+            if (state.equals(w.taskMenuTrace)) return;
+            w.taskMenuTrace = state;
+        }
+        log("task-menu task=" + w.taskId + " " + state);
+    }
+
     private void updateTaskMenu(AppWindow w) {
         if (!mOneWindow || w.popup || w.taskId < 0 || w.nativeWindow == null
-                || w.attrs.type != WindowManager.LayoutParams.TYPE_BASE_APPLICATION) return;
+                || w.attrs.type != WindowManager.LayoutParams.TYPE_BASE_APPLICATION) {
+            traceTaskMenu(w, "ineligible shared=" + mOneWindow + " popup=" + w.popup
+                    + " native=" + (w.nativeWindow != null) + " type=" + w.attrs.type);
+            return;
+        }
         final android.app.Activity a = activity(w.attrs.token);
-        if (a == null) return;
+        // Task enumeration belongs to this package, not to a particular Activity
+        // record's publication timing. Its real Application is already attached
+        // when a ViewRoot creates its first HWND. Never borrow another package's
+        // Application in the explicit single-process developer host.
+        android.app.Application app = ActivityThread.currentApplication();
+        final Context context = a != null ? a : app != null && app.getPackageName().equals(w.attrs.packageName) ? app : null;
+        if (context == null) { traceTaskMenu(w, "context-pending"); return; }
+        traceTaskMenu(w, "query-submitted activity=" + (a != null));
         sTaskMenus.execute(() -> {
+            traceTaskMenu(w, "query-begin");
             List<Integer> ids = new ArrayList<>();
             List<String> labels = new ArrayList<>();
             try {
                 android.app.ActivityManager am =
-                        a.getSystemService(android.app.ActivityManager.class);
+                        context.getSystemService(android.app.ActivityManager.class);
                 List<android.app.ActivityManager.RecentTaskInfo> infos = new ArrayList<>();
-                for (android.app.ActivityManager.AppTask task : am.getAppTasks()) {
+                List<android.app.ActivityManager.AppTask> tasks = am.getAppTasks();
+                int stale = 0;
+                for (android.app.ActivityManager.AppTask task : tasks) {
                     try {
                         android.app.ActivityManager.RecentTaskInfo info = task.getTaskInfo();
                         if (info != null) infos.add(info);
-                    } catch (RuntimeException e) {
+                    } catch (IllegalArgumentException e) {
                         // The task went meanwhile.
+                        stale++;
                     }
                 }
                 // By when they were made, so the items keep their places.
                 infos.sort((x, y) -> Integer.compare(x.taskId, y.taskId));
                 for (android.app.ActivityManager.RecentTaskInfo info : infos) {
                     ids.add(info.taskId);
-                    labels.add(taskLabel(info, a.getPackageManager()));
+                    labels.add(taskLabel(info, context.getPackageManager()));
                 }
+                traceTaskMenu(w, "query-complete handles=" + tasks.size() + " live=" + ids.size() + " stale=" + stale);
             } catch (RuntimeException e) {
                 log("window \"" + w.title() + "\": no task list: " + e);
                 return;
@@ -2500,6 +2526,7 @@ public final class WindowSession extends IWindowSession.Stub {
             w.taskMenu = menu;
             try {
                 nw.setTaskMenu(labels, checked);
+                traceTaskMenu(w, "native-submitted items=" + labels.length + " checked=" + checked);
             } catch (RuntimeException e) {
                 log("window \"" + w.title() + "\": task list: " + e);
             }

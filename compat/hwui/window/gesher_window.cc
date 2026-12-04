@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
@@ -35,6 +36,12 @@ namespace {
 std::atomic<Window::RetireCallback> g_retire_callback{nullptr};
 
 constexpr wchar_t kClassName[] = L"GesherWindow";
+
+void TaskMenuTrace(const char* phase, int items, DWORD error = ERROR_SUCCESS, bool failure = false) {
+  wchar_t enabled[2]{};
+  if (!failure && (GetEnvironmentVariableW(L"GESHER_TASK_MENU_TRACE", enabled, 2) != 1 || enabled[0] != L'1')) return;
+  std::fprintf(stderr, "Gesher task-menu: %s items=%d win32=%lu\n", phase, items, static_cast<unsigned long>(error));
+}
 
 std::wstring Widen(const std::string& s) {
   if (s.empty()) return std::wstring();
@@ -605,12 +612,15 @@ void Window::SetTaskMenu(const std::vector<std::string>& labels_utf8, int checke
     }
     task_menu_checked_ = checked;
   }
-  if (hwnd_ != nullptr) PostMessageW(static_cast<HWND>(hwnd_), kMsgTaskMenu, 0, 0);
+  if (hwnd_ != nullptr) {
+    const BOOL posted = PostMessageW(static_cast<HWND>(hwnd_), kMsgTaskMenu, 0, 0);
+    TaskMenuTrace("post", static_cast<int>(labels_utf8.size()), posted ? ERROR_SUCCESS : GetLastError(), !posted);
+  }
 }
 
 void Window::ApplyTaskMenu() {
   HMENU menu = GetSystemMenu(static_cast<HWND>(hwnd_), FALSE);
-  if (menu == nullptr) return;
+  if (menu == nullptr) { TaskMenuTrace("system-menu-unavailable", 0, GetLastError(), true); return; }
   for (int i = 0; i < task_menu_shown_; i++) {
     DeleteMenu(menu, kTaskMenuFirst + 16 * i, MF_BYCOMMAND);
   }
@@ -623,14 +633,18 @@ void Window::ApplyTaskMenu() {
     labels = task_menu_;
     checked = task_menu_checked_;
   }
-  if (labels.empty()) return;
+  if (labels.empty()) { TaskMenuTrace("cleared", GetMenuItemCount(menu)); return; }
   int n = static_cast<int>(labels.size());
   for (int i = 0; i < n; i++) {
     UINT flags = MF_BYPOSITION | MF_STRING | (i == checked ? MF_CHECKED : MF_UNCHECKED);
-    InsertMenuW(menu, i, flags, kTaskMenuFirst + 16 * i, labels[i].c_str());
+    if (!InsertMenuW(menu, i, flags, kTaskMenuFirst + 16 * i, labels[i].c_str())) {
+      TaskMenuTrace("insert-failed", i, GetLastError(), true); return;
+    }
+    task_menu_shown_++;
   }
-  InsertMenuW(menu, n, MF_BYPOSITION | MF_SEPARATOR, kTaskMenuSeparator, nullptr);
-  task_menu_shown_ = n;
+  if (!InsertMenuW(menu, n, MF_BYPOSITION | MF_SEPARATOR, kTaskMenuSeparator, nullptr))
+    TaskMenuTrace("separator-failed", n, GetLastError(), true);
+  TaskMenuTrace("applied", GetMenuItemCount(menu));
 }
 
 void Window::ResizeBuffer(int width, int height) {

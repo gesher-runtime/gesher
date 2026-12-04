@@ -3494,6 +3494,7 @@ jobs:
           path: |
             ${{ runner.temp }}/gesher-media/**/*.wav
             ${{ runner.temp }}/gesher-media/**/*.txt
+            ${{ runner.temp }}/gesher-media3/record-*.txt
           if-no-files-found: warn
           retention-days: 7
 
@@ -3530,6 +3531,7 @@ jobs:
             ${{ runner.temp }}/gesher-root/devsvc-toast-*-projection.jsonl
             ${{ runner.temp }}/gesher-root/logs/system_server.log
             ${{ runner.temp }}/gesher-root/logs-windows3/*.log
+            ${{ runner.temp }}/gesher-root/logs-app-window-lifetime-*/*.log
             ${{ runner.temp }}/gesher-root/logs-windows3-shared/*.log
             ${{ runner.temp }}/gesher-root/logs-web3/*.log
             ${{ runner.temp }}/gesher-root/web3-native-fixture-*/native-assets.json
