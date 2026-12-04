@@ -74,6 +74,36 @@ void ErasePortableTree(HANDLE parent, const std::wstring& leaf, const FILE_ID_IN
     nodes[i].file.close();
   }
 }
+std::pair<std::wstring, bool> PortableConsentContext(HANDLE data, bool create, bool legacy,
+    const Security& data_security, const Security& authority_security,
+    const std::function<void(const char*)>& phase = {}) {
+  if (phase) phase("portable.context.system");
+  Handle system(gesher::usb_storage::Open(data, L"system", kPortableParentAccess,
+      create ? FILE_OPEN_IF : FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      create ? data_security.sd.value : nullptr));
+  Info(system.value, true); data_security.Verify(system.value, true);
+  if (create) {
+    if (phase) phase("portable.context.create");
+    const auto leaf = L"portable-context-" + PortableNonce() + L".pending";
+    Handle output(gesher::usb_storage::Open(system.value, leaf, FILE_ALL_ACCESS,
+        FILE_CREATE, false, FILE_SHARE_READ, authority_security.sd.value));
+    std::vector<BYTE> bytes{'G','S','H','R','P','C','0','1'};
+    std::array<BYTE, 16> nonce{};
+    Need(BCryptGenRandom(nullptr, nonce.data(), static_cast<ULONG>(nonce.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0);
+    bytes.insert(bytes.end(), nonce.begin(), nonce.end()); ArchiveNumber(bytes, legacy ? 1 : 0, 4); ArchiveNumber(bytes, 0, 4);
+    Write(output.value, bytes); authority_security.Verify(output.value);
+    if (phase) phase("portable.context.publish");
+    Rename(output.value, system.value, L"portable-context", true);
+    Win(FlushFileBuffers(output.value));
+  }
+  if (phase) phase("portable.context.read");
+  Handle input(gesher::usb_storage::Open(system.value, L"portable-context", GENERIC_READ | READ_CONTROL,
+      FILE_OPEN, false, FILE_SHARE_READ));
+  Info(input.value, false); authority_security.Verify(input.value); Need(Size(input.value) == 32);
+  const auto bytes = ReadSmall(input.value);
+  Need(!std::memcmp(bytes.data(), "GSHRPC01", 8) && ArchiveValue(bytes, 24, 4) <= 1 && ArchiveValue(bytes, 28, 4) == 0);
+  return {Hex(bytes.data() + 8, 16), ArchiveValue(bytes, 24, 4) == 1};
+}
 } // namespace
 
 struct PortableProfile::State {
@@ -129,29 +159,8 @@ struct PortableProfile::State {
     Info(data.value, true); data_security.Verify(data.value); return data;
   }
   void Context(HANDLE data, bool create, bool legacy = false) {
-    if (spec.phase) spec.phase("portable.context");
-    Handle system(gesher::usb_storage::Open(data, L"system", FILE_ALL_ACCESS,
-        create ? FILE_OPEN_IF : FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        create ? data_security.sd.value : nullptr));
-    Info(system.value, true); data_security.Verify(system.value, true);
-    if (create) {
-      const auto leaf = L"portable-context-" + PortableNonce() + L".pending";
-      Handle output(gesher::usb_storage::Open(system.value, leaf, FILE_ALL_ACCESS,
-          FILE_CREATE, false, FILE_SHARE_READ, authority_security.sd.value));
-      std::vector<BYTE> bytes{'G','S','H','R','P','C','0','1'};
-      std::array<BYTE, 16> nonce{};
-      Need(BCryptGenRandom(nullptr, nonce.data(), static_cast<ULONG>(nonce.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0);
-      bytes.insert(bytes.end(), nonce.begin(), nonce.end()); ArchiveNumber(bytes, legacy ? 1 : 0, 4); ArchiveNumber(bytes, 0, 4);
-      Write(output.value, bytes); authority_security.Verify(output.value);
-      Rename(output.value, system.value, L"portable-context", true);
-      Win(FlushFileBuffers(output.value));
-    }
-    Handle input(gesher::usb_storage::Open(system.value, L"portable-context", GENERIC_READ | READ_CONTROL,
-        FILE_OPEN, false, FILE_SHARE_READ));
-    Info(input.value, false); authority_security.Verify(input.value); Need(Size(input.value) == 32);
-    const auto bytes = ReadSmall(input.value);
-    Need(!std::memcmp(bytes.data(), "GSHRPC01", 8) && ArchiveValue(bytes, 24, 4) <= 1 && ArchiveValue(bytes, 28, 4) == 0);
-    context = Hex(bytes.data() + 8, 16); legacy_context = ArchiveValue(bytes, 24, 4) == 1;
+    auto value = PortableConsentContext(data, create, legacy, data_security, authority_security, spec.phase);
+    context = std::move(value.first); legacy_context = value.second;
   }
   bool Detect() {
     if (spec.phase) spec.phase("portable.detect");

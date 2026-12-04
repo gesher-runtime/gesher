@@ -60,6 +60,26 @@ int wmain() try {
   const auto base = std::wstring(temporary) + L"gesher-portable-archive-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
   auto root = Directory(base, security), source = Directory(base + L"\\source", security);
   {
+    // The real consent-metadata operation needs to create/replace its child,
+    // never delete the containing system directory. Retained readers must
+    // continue to pin that directory against replacement during the operation.
+    auto context = Directory(base + L"\\context", security);
+    auto system = Directory(base + L"\\context\\system", security); system.close();
+    Handle reader(Open(context.value, L"system", FILE_LIST_DIRECTORY | READ_CONTROL, FILE_OPEN, true,
+        FILE_SHARE_READ | FILE_SHARE_WRITE));
+    alignas(SID) BYTE system_sid[SECURITY_MAX_SID_SIZE]{}; DWORD size = sizeof(system_sid);
+    Win(CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid, &size)); Security authority(system_sid);
+    const auto first = PortableConsentContext(context.value, true, true, security, authority);
+    Check(first.first.size() == 32 && first.second);
+    Check(PortableConsentContext(context.value, false, false, security, authority) == first);
+    const auto imported = PortableConsentContext(context.value, true, false, security, authority);
+    Check(imported.first.size() == 32 && imported.first != first.first && !imported.second);
+    reader.close(); context.close();
+    Win(DeleteFileW((base + L"\\context\\system\\portable-context").c_str()));
+    Win(RemoveDirectoryW((base + L"\\context\\system").c_str()));
+    Win(RemoveDirectoryW((base + L"\\context").c_str()));
+  }
+  {
     auto created = Directory(base + L"\\pin-contract", security); created.close();
     {
       Handle parent(Open(root.value, L"pin-contract", kPortableParentAccess, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));

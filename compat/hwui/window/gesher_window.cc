@@ -396,6 +396,13 @@ void Window::Run(std::wstring title, int width, int height) {
                               GetModuleHandleW(nullptr), this);
   const DWORD create_error = hwnd == nullptr ? GetLastError() : 0;
   if (hwnd != nullptr && !popup_) {
+    // GetSystemMenu creates the window's mutable menu on first use. Initialize
+    // it on its own UI thread before publishing the HWND to desktop observers;
+    // an external observer must only borrow the already-created native menu.
+    HMENU menu = GetSystemMenu(hwnd, FALSE);
+    const bool valid_menu = menu != nullptr && IsMenu(menu);
+    TaskMenuTrace("initialized", valid_menu ? GetMenuItemCount(menu) : 0,
+        valid_menu ? ERROR_SUCCESS : ERROR_INVALID_MENU_HANDLE, !valid_menu);
     if (GesherDesktopRtl()) {
       GesherSetNonclientRtl(hwnd, TRUE);
       SetPropW(hwnd, kRtlFrameProp, reinterpret_cast<HANDLE>(1));
