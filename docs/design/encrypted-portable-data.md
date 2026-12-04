@@ -71,6 +71,16 @@ The streaming archive integration must avoid plaintext temporary key material
 and validate names, duplicates, lengths, links, alternate streams and extended
 attributes before publishing a generation.
 
+The archive reader now restores a verified stream into an empty authority-private
+staging tree. It checks parent order, leaf and stream names, duplicate object
+creation, entry/metadata/payload limits and the archive footer; new objects use
+the destination identity's ACL. Known account and keystore plaintext is protected
+with destination DPAPI directly from scrubbed RAM. Extended attributes, alternate
+streams and basic metadata must restore successfully. Its public entry point
+requires LocalSystem and never publishes the staging tree. The lifecycle journal,
+password UI, portable snapshot publication and cross-PC grant handling remain
+unimplemented; this reader alone does not make a portable profile ready.
+
 ## Qualification
 
 Keep the populated-copy, original-profile isolation, update preservation,

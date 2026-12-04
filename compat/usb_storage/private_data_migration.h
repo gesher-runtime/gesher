@@ -7,6 +7,7 @@
 #include <span>
 #include <cstddef>
 namespace gesher::usb_storage {
+class PortableDataKey;
 struct PrivateDataMigration {
   // Trusted authority derives these from the actual desktop token/profile and
   // sealed private realm. None is a guest-controlled privileged source path.
@@ -41,7 +42,12 @@ DWORD RewrapPrivateDataBlob(HANDLE desktop_token, HANDLE private_token,
 // path. The output is already opened under the desktop token and receives only
 // ciphertext. This creates a snapshot; the caller owns atomic publication.
 DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_token, PSID system_server_sid,
-    HANDLE encrypted_output, std::span<const std::byte> password);
+    HANDLE encrypted_output, const PortableDataKey& key);
+// Destination is a fresh, empty authority-private staging directory. Success
+// authenticates the complete archive but does not publish or admit it. Failure
+// invalidates the whole staging generation, including any verified prefix.
+DWORD ReadPortablePrivateData(HANDLE encrypted_input, const PortableDataKey& key, HANDLE private_token,
+    PSID system_server_sid, const std::wstring& staging_data);
 enum class PrivatePackageMode { kPrivate, kDesktop, kPendingPrivate, kPendingDesktop };
 struct PrivatePackageTransition {
   std::wstring data_root, package, owner, journal_directory;

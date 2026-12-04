@@ -95,6 +95,13 @@ target_compile_options(portable_data_cipher_test PRIVATE -Wall -Wextra -Werror -
 target_link_options(portable_data_cipher_test PRIVATE -municode)
 target_link_libraries(portable_data_cipher_test PRIVATE bcrypt)
 
+add_executable(portable_data_archive_test EXCLUDE_FROM_ALL
+  ${CMAKE_CURRENT_LIST_DIR}/../../tests/native/portable_data_archive_test.cc portable_data_cipher.cc)
+set_target_properties(portable_data_archive_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_compile_options(portable_data_archive_test PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_options(portable_data_archive_test PRIVATE -municode)
+target_link_libraries(portable_data_archive_test PRIVATE advapi32 bcrypt crypt32)
+
 # Original desktop files and user selection stay under the WTS identity. The
 # service redeems only disk handles; this helper has no private process access.
 add_executable(gesher-filesystem-host

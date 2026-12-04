@@ -973,6 +973,8 @@ void ArchiveNumber(std::vector<BYTE>& bytes, uint64_t value, size_t width) {
 // The only plaintext key representation lives in Secret's scrubbed DPAPI
 // allocation while its bytes enter the authenticated cipher callback. No
 // temporary plaintext archive is created, including on a removable volume.
+constexpr DWORD kPortableAttributes = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+    FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 class PortableTreeSource {
  public:
   PortableTreeSource(std::vector<Node> nodes, HANDLE token) : nodes_(std::move(nodes)), token_(token) {
@@ -1033,6 +1035,8 @@ class PortableTreeSource {
     active_ = &nodes_[node_++]; stream_ = 0;
     FILE_BASIC_INFO basic{}; Win(GetFileInformationByHandleEx(active_->file.value, FileBasicInfo, &basic, sizeof(basic)));
     Need(active_->leaf.size() <= 255 && active_->streams.size() <= 1024);
+    Need(!(basic.FileAttributes & ~kPortableAttributes), ERROR_NOT_SUPPORTED);
+    Need(active_->leaf.empty() || (active_->leaf.back() != L'.' && active_->leaf.back() != L' '), ERROR_NOT_SUPPORTED);
     const auto ea = Eas(active_->file.value); Need(ea.size() <= 65536);
     DWORD crypto = 0;
     remaining_ = active_->directory ? 0 : Size(active_->file.value);
@@ -1064,10 +1068,206 @@ class PortableTreeSource {
   std::vector<BYTE> literal_;
   std::unique_ptr<Secret> plaintext_;
 };
+
+uint64_t ArchiveValue(std::span<const BYTE> bytes, size_t at, size_t width) {
+  Need(width <= 8 && at <= bytes.size() && width <= bytes.size() - at);
+  uint64_t value = 0; for (size_t i = 0; i < width; ++i) value |= uint64_t(bytes[at + i]) << (8 * i);
+  return value;
+}
+std::wstring ArchiveText(std::span<const BYTE> bytes) {
+  Need(bytes.size() % 2 == 0); std::wstring text(bytes.size() / 2, 0);
+  if (!bytes.empty()) std::memcpy(text.data(), bytes.data(), bytes.size());
+  Need(text.find(L'\0') == text.npos, ERROR_INVALID_NAME); return text;
+}
+void AppendArchivePayload(HANDLE file, std::span<const BYTE> bytes) {
+  while (!bytes.empty()) {
+    DWORD written = 0; Win(WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr));
+    Need(written && written <= bytes.size(), ERROR_WRITE_FAULT); bytes = bytes.subspan(written);
+  }
+}
+// This sink never publishes a name outside the authority's new staging tree.
+// Its caller must still verify the envelope's final tag and EOF before Finish.
+class PortableTreeSink {
+ public:
+  PortableTreeSink(HANDLE root, HANDLE token, const Security& security)
+      : root_(root), token_(token), security_(security) { Need(Children(root).empty() && Streams(root).empty()); }
+  DWORD Feed(std::span<const std::byte> input) try {
+    auto bytes = std::span<const BYTE>(reinterpret_cast<const BYTE*>(input.data()), input.size());
+    while (!bytes.empty()) {
+      Need(phase_ != Phase::kDone);
+      if (phase_ == Phase::kPayload) {
+        const size_t count = static_cast<size_t>(std::min<uint64_t>(bytes.size(), remaining_));
+        Need(count != 0);
+        if (secret_) std::memcpy(secret_->blob.pbData + payload_size_ - remaining_, bytes.data(), count);
+        else AppendArchivePayload(output_, bytes.first(count));
+        remaining_ -= count; bytes = bytes.subspan(count);
+        if (!remaining_) EndPayload();
+        continue;
+      }
+      const size_t count = std::min(needed_ - metadata_.size(), bytes.size());
+      metadata_.insert(metadata_.end(), bytes.begin(), bytes.begin() + count); bytes = bytes.subspan(count);
+      if (metadata_.size() == needed_) Advance();
+    }
+    return ERROR_SUCCESS;
+  } catch (const Failure& failure) { return failure.code; }
+    catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+  void Finish() {
+    Need(phase_ == Phase::kDone && nodes_.size() == entries_);
+    for (size_t i = nodes_.size(); i-- > 0;) {
+      auto& node = nodes_[i];
+      if (!node.directory) Win(FlushFileBuffers(node.file.value));
+      Win(SetFileInformationByHandle(node.file.value, FileBasicInfo, &node.basic, sizeof(node.basic)));
+      FILE_BASIC_INFO actual{};
+      Win(GetFileInformationByHandleEx(node.file.value, FileBasicInfo, &actual, sizeof(actual)));
+      Need(actual.FileAttributes == node.basic.FileAttributes, ERROR_NOT_SUPPORTED);
+      Need(actual.CreationTime.QuadPart == node.basic.CreationTime.QuadPart &&
+          actual.LastAccessTime.QuadPart == node.basic.LastAccessTime.QuadPart &&
+          actual.LastWriteTime.QuadPart == node.basic.LastWriteTime.QuadPart &&
+          actual.ChangeTime.QuadPart == node.basic.ChangeTime.QuadPart, ERROR_NOT_SUPPORTED);
+      security_.Verify(node.file.value);
+    }
+  }
+ private:
+  enum class Phase { kHeader, kEntrySize, kEntry, kStreamHeader, kStreamName, kPayload, kFooter, kDone };
+  struct Imported {
+    Handle file;
+    std::wstring leaf, relative;
+    uint32_t parent = 0, depth = 0;
+    bool directory = true;
+    FILE_BASIC_INFO basic{};
+  };
+  void Next(Phase phase, size_t needed) { phase_ = phase; needed_ = needed; metadata_.clear(); }
+  void BeginPayload(HANDLE file, uint64_t length, bool main) {
+    Need(length <= (512ULL << 30) - total_, ERROR_FILE_TOO_LARGE); total_ += length;
+    output_ = file; remaining_ = payload_size_ = length; main_ = main;
+    Next(Phase::kPayload, 0);
+    if (!length) EndPayload();
+  }
+  void EndPayload() {
+    if (main_ && crypto_) {
+      Need(secret_ != nullptr);
+      std::vector<BYTE> record = crypto_ == 1 ? std::vector<BYTE>{'G','K','P','1'} : std::vector<BYTE>{'G','A','C','2'};
+      const char* purpose = crypto_ == 1 ? "Gesher AndroidKeyStore GKP1" : "Gesher account store v1";
+      DATA_BLOB entropy{static_cast<DWORD>(std::strlen(purpose)), reinterpret_cast<BYTE*>(const_cast<char*>(purpose))};
+      Secret encrypted;
+      Win(ImpersonateLoggedOnUser(token_));
+      const BOOL ok = CryptProtectData(&secret_->blob, L"Gesher portable private data", &entropy,
+          nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &encrypted.blob);
+      const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+      if (!RevertToSelf()) std::abort(); Need(ok, error);
+      Need(encrypted.blob.cbData <= 16 * 1024 * 1024 - 4, ERROR_FILE_TOO_LARGE);
+      record.insert(record.end(), encrypted.blob.pbData, encrypted.blob.pbData + encrypted.blob.cbData);
+      Secret verified; Unprotect(token_, record, &verified);
+      Need(verified.blob.cbData == secret_->blob.cbData &&
+          (!verified.blob.cbData || !std::memcmp(verified.blob.pbData, secret_->blob.pbData, verified.blob.cbData)), ERROR_CRC);
+      Write(output_, record); secret_.reset();
+    }
+    if (!main_) { Win(FlushFileBuffers(stream_.value)); stream_.close(); }
+    if (streams_remaining_) Next(Phase::kStreamHeader, 12);
+    else Next(nodes_.size() == entries_ ? Phase::kFooter : Phase::kEntrySize, nodes_.size() == entries_ ? 12 : 4);
+  }
+  void Entry() {
+    const std::span<const BYTE> data(metadata_);
+    Imported node;
+    node.parent = static_cast<uint32_t>(ArchiveValue(data, 0, 4));
+    const auto kind = ArchiveValue(data, 4, 4), leaf_size = ArchiveValue(data, 8, 4);
+    node.basic.FileAttributes = static_cast<DWORD>(ArchiveValue(data, 12, 4));
+    Need(kind <= 1 && leaf_size <= 255 && !(node.basic.FileAttributes & ~kPortableAttributes), ERROR_NOT_SUPPORTED);
+    node.directory = kind != 0;
+    Need(bool(node.basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == node.directory);
+    node.basic.CreationTime.QuadPart = static_cast<LONGLONG>(ArchiveValue(data, 16, 8));
+    node.basic.LastAccessTime.QuadPart = static_cast<LONGLONG>(ArchiveValue(data, 24, 8));
+    node.basic.LastWriteTime.QuadPart = static_cast<LONGLONG>(ArchiveValue(data, 32, 8));
+    node.basic.ChangeTime.QuadPart = static_cast<LONGLONG>(ArchiveValue(data, 40, 8));
+    const auto length = ArchiveValue(data, 48, 8), ea_size = ArchiveValue(data, 60, 4);
+    crypto_ = static_cast<uint32_t>(ArchiveValue(data, 56, 4));
+    streams_remaining_ = static_cast<uint32_t>(ArchiveValue(data, 64, 4));
+    Need(crypto_ <= 2 && streams_remaining_ <= 1024 && ea_size <= 65536 &&
+        metadata_.size() == 68 + leaf_size * 2 + ea_size);
+    Need(streams_remaining_ <= 100000 - handles_, ERROR_BUFFER_OVERFLOW); handles_ += streams_remaining_;
+    Need(!node.directory || (!length && !crypto_ && !streams_remaining_));
+    Need(!crypto_ || length <= 16 * 1024 * 1024, ERROR_FILE_TOO_LARGE);
+    node.leaf = ArchiveText(data.subspan(68, static_cast<size_t>(leaf_size * 2)));
+    if (nodes_.empty()) {
+      Need(node.parent == 0 && node.leaf.empty() && node.directory);
+      HANDLE copy = nullptr; Win(DuplicateHandle(GetCurrentProcess(), root_, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS));
+      node.file = Handle(copy);
+    } else {
+      Need(node.parent < nodes_.size() && nodes_[node.parent].directory && !node.leaf.empty() &&
+          node.leaf != L"." && node.leaf != L".." && node.leaf.find_first_of(L"\\/:") == node.leaf.npos &&
+          node.leaf.back() != L'.' && node.leaf.back() != L' ', ERROR_INVALID_NAME);
+      node.depth = nodes_[node.parent].depth + 1; Need(node.depth <= 129, ERROR_BUFFER_OVERFLOW);
+      node.relative = nodes_[node.parent].relative.empty() ? node.leaf : nodes_[node.parent].relative + L"\\" + node.leaf;
+      node.file = Handle(Open(nodes_[node.parent].file.value, node.leaf, FILE_ALL_ACCESS,
+          FILE_CREATE, node.directory, FILE_SHARE_READ | FILE_SHARE_WRITE, security_.sd.value));
+      Info(node.file.value, node.directory); security_.Verify(node.file.value);
+    }
+    Need(!crypto_ || CryptoName(node.relative));
+    const auto ea = data.last(static_cast<size_t>(ea_size));
+    if (!ea.empty()) {
+      using Set = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG);
+      const auto set = reinterpret_cast<Set>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetEaFile"));
+      Need(set != nullptr, ERROR_NOT_SUPPORTED); IO_STATUS_BLOCK io{};
+      const auto status = set(node.file.value, &io, const_cast<BYTE*>(ea.data()), static_cast<ULONG>(ea.size()));
+      Need(status >= 0, NativeError(status));
+    }
+    const auto saved_ea = Eas(node.file.value);
+    Need(saved_ea.size() == ea.size() && std::equal(saved_ea.begin(), saved_ea.end(), ea.begin()), ERROR_CRC);
+    nodes_.push_back(std::move(node));
+    if (crypto_) {
+      secret_ = std::make_unique<Secret>(); secret_->blob.cbData = static_cast<DWORD>(length);
+      secret_->blob.pbData = static_cast<BYTE*>(LocalAlloc(LMEM_FIXED, static_cast<SIZE_T>(std::max<uint64_t>(length, 1))));
+      Need(secret_->blob.pbData != nullptr, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    BeginPayload(nodes_.back().file.value, length, true);
+  }
+  void Advance() {
+    const std::span<const BYTE> data(metadata_);
+    switch (phase_) {
+      case Phase::kHeader:
+        Need(!std::memcmp(data.data(), "GSHRDT01", 8) && ArchiveValue(data, 12, 4) == 0);
+        entries_ = static_cast<uint32_t>(ArchiveValue(data, 8, 4)); Need(entries_ && entries_ <= 100000);
+        nodes_.reserve(entries_); handles_ = entries_; Next(Phase::kEntrySize, 4); break;
+      case Phase::kEntrySize: {
+        const auto size = ArchiveValue(data, 0, 4); Need(size >= 68 && size <= 68 + 510 + 65536);
+        Next(Phase::kEntry, static_cast<size_t>(size)); break;
+      }
+      case Phase::kEntry: Entry(); break;
+      case Phase::kStreamHeader:
+        stream_name_size_ = static_cast<uint32_t>(ArchiveValue(data, 0, 4)); stream_size_ = ArchiveValue(data, 4, 8);
+        Need(streams_remaining_ && stream_name_size_ >= 8 && stream_name_size_ <= 32768);
+        Next(Phase::kStreamName, stream_name_size_ * 2); break;
+      case Phase::kStreamName: {
+        const auto name = ArchiveText(data);
+        Need(name.starts_with(L":") && name.ends_with(L":$DATA") && name != L"::$DATA" &&
+            name.find_first_of(L"\\/") == name.npos && name.find(L':', 1) == name.size() - 6, ERROR_INVALID_NAME);
+        auto& node = nodes_.back(); Need(!node.directory);
+        stream_ = Handle(Open(nodes_[node.parent].file.value, node.leaf + name,
+            GENERIC_READ | GENERIC_WRITE, FILE_CREATE, false, FILE_SHARE_READ | FILE_SHARE_WRITE));
+        Info(stream_.value, false); --streams_remaining_; BeginPayload(stream_.value, stream_size_, false); break;
+      }
+      case Phase::kFooter:
+        Need(!std::memcmp(data.data(), "GSHREND1", 8) && ArchiveValue(data, 8, 4) == entries_);
+        Next(Phase::kDone, 0); break;
+      default: throw Failure{ERROR_INVALID_DATA};
+    }
+  }
+  HANDLE root_, token_, output_ = INVALID_HANDLE_VALUE;
+  const Security& security_;
+  Phase phase_ = Phase::kHeader;
+  size_t needed_ = 16;
+  std::vector<BYTE> metadata_;
+  std::vector<Imported> nodes_;
+  std::unique_ptr<Secret> secret_;
+  Handle stream_;
+  uint32_t entries_ = 0, crypto_ = 0, streams_remaining_ = 0, stream_name_size_ = 0, handles_ = 0;
+  uint64_t remaining_ = 0, payload_size_ = 0, stream_size_ = 0, total_ = 0;
+  bool main_ = false;
+};
 }
 
 DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_token, PSID system_server_sid,
-    HANDLE encrypted_output, std::span<const std::byte> password) try {
+    HANDLE encrypted_output, const PortableDataKey& key) try {
   HANDLE raw = nullptr; Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)); Handle process_token(raw);
   const auto authority = User(raw);
   Need(IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(authority.data())->User.Sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
@@ -1077,8 +1277,24 @@ DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_t
   Chain source(Full(source_data), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL);
   Security security(sid, system_server_sid); security.Verify(source.get());
   PortableTreeSource stream(Inventory(source.get(), {}, false, {}, nullptr, true), private_token);
-  return EncryptPortableDataStream(encrypted_output, password,
+  return EncryptPortableDataStream(encrypted_output, key,
       [&](std::span<std::byte> bytes, size_t* count) { return stream.Read(bytes, count); });
+} catch (const Failure& failure) { return failure.code; }
+  catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
+DWORD ReadPortablePrivateData(HANDLE input, const PortableDataKey& key, HANDLE private_token,
+    PSID system_server_sid, const std::wstring& staging_data) try {
+  HANDLE raw = nullptr; Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)); Handle process_token(raw);
+  const auto authority = User(raw);
+  Need(IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(authority.data())->User.Sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
+  const auto private_user = User(private_token);
+  const PSID sid = reinterpret_cast<const TOKEN_USER*>(private_user.data())->User.Sid;
+  Need(!IsWellKnownSid(sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
+  Chain staging(Full(staging_data), FILE_ALL_ACCESS); Security security(sid, system_server_sid);
+  security.Verify(staging.get()); PortableTreeSink sink(staging.get(), private_token, security);
+  const DWORD status = DecryptPortableDataStream(input, key,
+      [&](std::span<const std::byte> bytes) { return sink.Feed(bytes); });
+  Need(status == ERROR_SUCCESS, status); sink.Finish(); return ERROR_SUCCESS;
 } catch (const Failure& failure) { return failure.code; }
   catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 

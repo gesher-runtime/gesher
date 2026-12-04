@@ -1,0 +1,108 @@
+// Isolated archive/NTFS/DPAPI contracts. This does not enroll a private account
+// or qualify cross-PC lifecycle. The production entry points still require SYS.
+#include "../../compat/usb_storage/private_data_migration.cc"
+#include <cstdio>
+
+using namespace gesher::usb_storage;
+namespace {
+int checks = 0;
+void Check(bool okay) { ++checks; Need(okay, ERROR_ASSERTION_FAILURE); }
+struct RestorePrivilege {
+  Handle token;
+  TOKEN_PRIVILEGES previous{};
+  bool adjusted = false;
+  RestorePrivilege() {
+    HANDLE raw = nullptr; Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &raw)); token = Handle(raw);
+    TOKEN_PRIVILEGES request{}; request.PrivilegeCount = 1;
+    Win(LookupPrivilegeValueW(nullptr, SE_RESTORE_NAME, &request.Privileges[0].Luid));
+    request.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    DWORD size = sizeof(previous); SetLastError(ERROR_SUCCESS);
+    Win(AdjustTokenPrivileges(token.value, FALSE, &request, size, &previous, &size));
+    Need(GetLastError() != ERROR_NOT_ALL_ASSIGNED, ERROR_PRIVILEGE_NOT_HELD); adjusted = true;
+  }
+  ~RestorePrivilege() { if (adjusted) AdjustTokenPrivileges(token.value, FALSE, &previous, 0, nullptr, nullptr); }
+};
+Handle Directory(const std::wstring& path, const Security& security) {
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), security.sd.value, FALSE};
+  Win(CreateDirectoryW(path.c_str(), &attributes));
+  Handle file(CreateFileW(path.c_str(), FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  Win(file.value != INVALID_HANDLE_VALUE); security.Verify(file.value); return file;
+}
+void Put(HANDLE parent, const std::wstring& name, std::span<const BYTE> bytes, const Security& security) {
+  Handle file(Open(parent, name, FILE_ALL_ACCESS, FILE_CREATE, false, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
+  Write(file.value, bytes);
+}
+std::vector<BYTE> Protected(const char* magic, const std::vector<BYTE>& plain) {
+  const char* purpose = !std::memcmp(magic, "GKP1", 4) ? "Gesher AndroidKeyStore GKP1" : "Gesher account store v1";
+  DATA_BLOB input{static_cast<DWORD>(plain.size()), const_cast<BYTE*>(plain.data())};
+  DATA_BLOB entropy{static_cast<DWORD>(std::strlen(purpose)), reinterpret_cast<BYTE*>(const_cast<char*>(purpose))};
+  Secret encrypted; Win(CryptProtectData(&input, L"synthetic archive fixture", &entropy, nullptr, nullptr,
+      CRYPTPROTECT_UI_FORBIDDEN, &encrypted.blob));
+  std::vector<BYTE> result(magic, magic + 4); result.insert(result.end(), encrypted.blob.pbData, encrypted.blob.pbData + encrypted.blob.cbData);
+  return result;
+}
+}
+int wmain() try {
+  RestorePrivilege privilege; // Existing elevated CI privilege, restored on exit.
+  HANDLE raw = nullptr; Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, &raw));
+  Handle token(raw); const auto user = User(raw); Security security(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid);
+  wchar_t temporary[32768]{}; Win(GetTempPathW(static_cast<DWORD>(std::size(temporary)), temporary));
+  const auto base = std::wstring(temporary) + L"gesher-portable-archive-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+  auto root = Directory(base, security), source = Directory(base + L"\\source", security);
+  auto system = Directory(base + L"\\source\\system", security);
+  const std::vector<BYTE> payload{0, 1, 255, 17, 19};
+  Put(source.value, L"ordinary", payload, security); Put(source.value, L"ordinary:named:$DATA", payload, security);
+  Put(source.value, L".gesher-keystore", Protected("GKP1", payload), security);
+  Put(system.value, L"accounts.sealed", Protected("GAC2", payload), security); system.close();
+  std::vector<BYTE> archive;
+  {
+    PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), raw);
+    std::array<std::byte, 137> buffer{};
+    for (;;) { size_t count = 0; Check(encoder.Read(buffer, &count) == ERROR_SUCCESS);
+      if (!count) break;
+      const auto* at = reinterpret_cast<const BYTE*>(buffer.data()); archive.insert(archive.end(), at, at + count);
+    }
+  }
+  {
+    auto target = Directory(base + L"\\target", security); PortableTreeSink decoder(target.value, raw, security);
+    for (BYTE byte : archive) Check(decoder.Feed({reinterpret_cast<const std::byte*>(&byte), 1}) == ERROR_SUCCESS);
+    decoder.Finish();
+    auto restored = Inventory(target.value, {}, false, {}, nullptr, true);
+    Check(restored.size() == 5);
+    for (const auto& node : restored) {
+      if (node.directory) continue;
+      if (CryptoName(node.relative)) { Secret plain; Unprotect(raw, ReadSmall(node.file.value), &plain);
+        Check(plain.blob.cbData == payload.size() && !std::memcmp(plain.blob.pbData, payload.data(), payload.size()));
+      } else { Check(ReadSmall(node.file.value) == payload); Check(node.streams.size() == 1 && ReadSmall(node.streams[0].file.value) == payload); }
+    }
+  }
+  {
+    auto target = Directory(base + L"\\incomplete", security); PortableTreeSink decoder(target.value, raw, security);
+    Check(decoder.Feed({reinterpret_cast<const std::byte*>(archive.data()), archive.size() - 12}) == ERROR_SUCCESS);
+    bool rejected = false; try { decoder.Finish(); } catch (const Failure&) { rejected = true; }
+    Check(rejected);
+  }
+  {
+    auto target = Directory(base + L"\\invalid-parent", security); PortableTreeSink decoder(target.value, raw, security);
+    auto corrupt = archive; const size_t second = 20 + static_cast<size_t>(ArchiveValue(archive, 16, 4));
+    Check(second + 8 < corrupt.size()); std::fill_n(corrupt.data() + second + 4, 4, BYTE(255));
+    Check(decoder.Feed({reinterpret_cast<const std::byte*>(corrupt.data()), corrupt.size()}) != ERROR_SUCCESS);
+  }
+  // This host fixture does not weaken the role check to exercise the public API.
+  std::unique_ptr<PortableDataKey> key;
+  const char password[] = "synthetic fixture password";
+  Check(CreatePortableDataKey({reinterpret_cast<const std::byte*>(password), sizeof(password) - 1}, &key) == ERROR_SUCCESS);
+  Check(ReadPortablePrivateData(INVALID_HANDLE_VALUE, *key, raw, nullptr, base + L"\\absent") == ERROR_ACCESS_DENIED);
+  // All paths above are exclusively-created children of this one owned temp
+  // root. Remove known leaves only; never enumerate or delete another profile.
+  source.close(); root.close();
+  for (const auto* directory : {L"source", L"target", L"incomplete", L"invalid-parent"}) {
+    const auto path = base + L"\\" + directory;
+    for (const auto* leaf : {L"ordinary", L".gesher-keystore", L"system\\accounts.sealed"}) DeleteFileW((path + L"\\" + leaf).c_str());
+    RemoveDirectoryW((path + L"\\system").c_str()); Check(RemoveDirectoryW(path.c_str()) != FALSE);
+  }
+  Check(RemoveDirectoryW(base.c_str()) != FALSE);
+  std::printf("PASS: %d archive checks; real NTFS/DPAPI, byte fragmentation, incomplete/footer/parent refusal, SYS role boundary\n", checks);
+  return 0;
+} catch (const Failure& failure) { std::fprintf(stderr, "Portable archive fixture failed: %lu\n", failure.code); return 1; }
