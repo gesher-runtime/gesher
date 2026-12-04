@@ -39,6 +39,7 @@ public class LifecycleActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         report("LifecycleActivity onCreate, savedInstanceState=" + savedInstanceState);
+        report("LifecycleActivity sourceDir: " + getApplicationInfo().sourceDir);
         if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_USB_SERVICE", false)) {
             UsbManager usb = (UsbManager) getSystemService(USB_SERVICE);
             if (usb == null || usb.getDeviceList() == null) {

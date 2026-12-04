@@ -290,16 +290,18 @@ function Invoke-PortableSetup([string] $Runtime, [string] $Name, [switch] $Expec
         ('/DIR=' + $Runtime), ('/LOG=' + (Join-Path $logs ($Name + '-setup.log')))) $work $Name 240 -ExpectFailure:$ExpectFailure
 }
 function Assert-PackageProfile([string] $Listing, [string] $Root, [string] $Runtime) {
-    $match = [regex]::Match($Listing, '(?m)^package:com\.gesher\.lifecycle version .*? \(\d+\) (.+?), \d+ activities,')
-    Assert-PortableRuntime $match.Success 'The real package list does not contain lifecycle.apk'
+    Assert-PortableRuntime ($Listing -match '(?m)^package\tcom\.gesher\.lifecycle\t\d+\s*$') 'The real package list does not contain lifecycle.apk'
+    $privateData = Join-Path (Get-GesherPrivateRealmForTest (Join-Path $Root 'Data')) 'data'
+    $trace = Get-Content -LiteralPath (Get-GesherPrivateAppLogForTest 'com.gesher.lifecycle' (Join-Path $Root 'Data')) -Raw
+    $match = [regex]::Match($trace, '(?m)LifecycleActivity sourceDir: (.+?)\r?$')
+    Assert-PortableRuntime $match.Success 'The actual lifecycle activity did not report its loaded ApplicationInfo source path'
     $path = $match.Groups[1].Value.Replace('/', '\')
     if ($path -match '^\\mnt\\([a-zA-Z])\\(.*)$') { $path = $Matches[1] + ':\' + $Matches[2] }
-    elseif ($path.StartsWith('\')) { $path = [IO.Path]::GetPathRoot($Runtime).TrimEnd('\') + $path }
+    elseif ($path.StartsWith('\')) { $path = [IO.Path]::GetPathRoot($privateData).TrimEnd('\') + $path }
     Assert-PortableRuntime (Test-Path -LiteralPath $path -PathType Leaf) "The package service reported a missing APK: $path"
     $long = [Text.StringBuilder]::new(32768)
     $length = [Gesher.PortableRuntimePaths]::GetLongPathName($path, $long, $long.Capacity)
     Assert-PortableRuntime ($length -gt 0 -and $length -lt $long.Capacity) 'Could not resolve the package service APK path'
-    $privateData = Join-Path (Get-GesherPrivateRealmForTest (Join-Path $Root 'Data')) 'data'
     Assert-PortableRuntime (Is-InDirectory $long.ToString() (Join-Path $privateData 'app')) "The copied profile is still executing APK code from another profile: $long"
     $record = Join-Path $Root 'Data\public-shell\com.gesher.lifecycle\shortcut.properties'
     Assert-PortableRuntime (Test-Path -LiteralPath $record -PathType Leaf) 'Portable public app metadata was not written in Data'
