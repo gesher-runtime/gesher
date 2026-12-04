@@ -3973,7 +3973,7 @@ jobs:
 
   portable-transfer-source:
     needs: [plan, source-identity, package, framework]
-    if: ${{ contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-source') }}
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-source') }}
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
@@ -4003,7 +4003,7 @@ jobs:
 
   portable-transfer-target:
     needs: [plan, source-identity, package, portable-transfer-source]
-    if: ${{ contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-target') }}
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-target') }}
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
