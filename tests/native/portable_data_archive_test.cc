@@ -14,7 +14,7 @@ struct RestorePrivilege {
   RestorePrivilege() {
     HANDLE raw = nullptr; Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &raw)); token = Handle(raw);
     TOKEN_PRIVILEGES request{}; request.PrivilegeCount = 1;
-    Win(LookupPrivilegeValueW(nullptr, SE_RESTORE_NAME, &request.Privileges[0].Luid));
+    Win(LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &request.Privileges[0].Luid));
     request.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
     DWORD size = sizeof(previous); SetLastError(ERROR_SUCCESS);
     Win(AdjustTokenPrivileges(token.value, FALSE, &request, size, &previous, &size));
