@@ -72,6 +72,15 @@ uint32_t InitializeProtectedProcessResources() try {
     if (fcntl(fd, F_SETFD, 0) < 0 || _setmode(fd, _O_BINARY) < 0) return ERROR_INVALID_HANDLE;
     if (!SetStdHandle(standard[fd], reinterpret_cast<HANDLE>(_get_osfhandle(fd)))) return GetLastError();
   }
+  using LogInitializer = DWORD (*)();
+  auto initialize_log = reinterpret_cast<LogInitializer>(GetProcAddress(GetModuleHandleW(nullptr),
+      "gesher_initialize_protected_log_output"));
+  // Non-guest helpers need not link the bionic shim. Guest hosts bind its
+  // immutable diagnostic duplicate after the authenticated handle admission.
+  if (initialize_log) {
+    const DWORD logged = initialize_log();
+    if (logged != ERROR_SUCCESS) return logged;
+  }
   const bool any_block = block_pipe || block_gate || block_revoked;
   if (any_block && (!block_pipe || !block_gate || !block_revoked)) return ERROR_INVALID_DATA;
   if (any_block && usb_block::AttachBroker(block_pipe.get(), block_gate.get(), block_revoked.get()) != 0) {
