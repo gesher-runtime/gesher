@@ -2083,10 +2083,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\dist\private_data_migration_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/test_portable_data_cipher.py --fixture dist/portable_data_cipher_test.exe --java-home "$env:JAVA_HOME"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\dist\portable_data_archive_test.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $ownerTree = Join-Path $env:RUNNER_TEMP ('gesher-owner-tree-' + [guid]::NewGuid().ToString('N'))
           & .\dist\protected_owner_revocation_test.exe $ownerTree
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -3977,6 +3973,37 @@ jobs:
         shell: pwsh
         run: tools/net-tcp-priority/run-component.ps1 -ForkDiagnostic:($env:TCP_EVIDENCE_SCOPE -ceq 'fork-diagnostic')
 
+  portable-primitives:
+    needs: [plan, source-identity, build]
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-primitives') }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify this run's native primitive producer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python tools/ci/artifact_receipt.py --name windows-x64 --producer build --destination portable-primitives-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual Windows CNG, independent Java interoperability and NTFS archive contracts
+        shell: pwsh
+        run: |
+          python tools/test_portable_data_cipher.py --fixture portable-primitives-native/portable_data_cipher_test.exe --java-home "$env:JAVA_HOME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./portable-primitives-native/portable_data_archive_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   portable-transfer-source:
     needs: [plan, source-identity, package, framework]
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'portable-transfer-source') }}
@@ -4033,7 +4060,7 @@ jobs:
   ci-required:
     name: ci-required
     if: always()
-    needs: [plan, source-identity, automerge-script, network-cost-client, windows-host-contracts, windows-protected-launch-unobserved, api37-report-tests, union-tsf, union-services, union-native-blocking, artifact-preflight, build-framework-assets, build, native3-locks-reference, native3-locks-regression, framework, native-libs, bluetooth, exec, libs, arm64, native2, posix, graphics, angle, webview, boot-image, media, surfaces, asm-port, package, portable-transfer-source, portable-transfer-target, e2e, core-suppliers, test-shards, test, web3-query-regression, binder2-sg-fixtures, binder2-sg-regression, compile, linux-reference, supplier-correlation, windows]
+    needs: [plan, source-identity, automerge-script, network-cost-client, windows-host-contracts, windows-protected-launch-unobserved, api37-report-tests, union-tsf, union-services, union-native-blocking, artifact-preflight, build-framework-assets, build, native3-locks-reference, native3-locks-regression, framework, native-libs, bluetooth, exec, libs, arm64, native2, posix, graphics, angle, webview, boot-image, media, surfaces, asm-port, package, portable-primitives, portable-transfer-source, portable-transfer-target, e2e, core-suppliers, test-shards, test, web3-query-regression, binder2-sg-fixtures, binder2-sg-regression, compile, linux-reference, supplier-correlation, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

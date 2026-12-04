@@ -129,6 +129,7 @@ struct PortableProfile::State {
     Info(data.value, true); data_security.Verify(data.value); return data;
   }
   void Context(HANDLE data, bool create, bool legacy = false) {
+    if (spec.phase) spec.phase("portable.context");
     Handle system(gesher::usb_storage::Open(data, L"system", FILE_ALL_ACCESS,
         create ? FILE_OPEN_IF : FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE,
         create ? data_security.sd.value : nullptr));
@@ -153,6 +154,7 @@ struct PortableProfile::State {
     context = Hex(bytes.data() + 8, 16); legacy_context = ArchiveValue(bytes, 24, 4) == 1;
   }
   bool Detect() {
+    if (spec.phase) spec.phase("portable.detect");
     if (spec.desktop_profile.empty()) { Need(!recorded, ERROR_INVALID_NAME); return false; }
     const auto profile = Full(spec.desktop_profile);
     const auto slash = profile.find_last_of(L'\\');
@@ -252,6 +254,7 @@ struct PortableProfile::State {
 };
 
 void PortableProfile::State::Commit(bool opening) {
+  if (spec.phase) spec.phase("portable.commit.data");
   Need(active && key && desktop, ERROR_INVALID_STATE);
   auto data = Data(FILE_READ_ATTRIBUTES | READ_CONTROL);
   Need(Same(Id(data.value), journal.data), ERROR_NOT_SAME_OBJECT);
@@ -260,11 +263,13 @@ void PortableProfile::State::Commit(bool opening) {
   try { original = Snapshot(); Need(HashFile(original.value, cancelled) == journal.committed, ERROR_REVISION_MISMATCH); }
   catch (const Failure& failure) { if (!PortableMissing(failure) || !PortableZero(journal.committed)) throw; }
   RemovePendingOutput();
+  if (spec.phase) spec.phase("portable.commit.output");
   journal.output_leaf = L"portable-data-" + PortableNonce() + L".pending";
   Handle output;
   Desktop([&] { output = Handle(gesher::usb_storage::Open(desktop->get(), journal.output_leaf,
       FILE_ALL_ACCESS, FILE_CREATE, false, 0)); Info(output.value, false); });
   journal.output = Id(output.value); journal.phase = kPortableSaving; journal.candidate = {}; Save();
+  if (spec.phase) spec.phase("portable.commit.archive");
   const DWORD status = WritePortablePrivateData(spec.private_data, spec.private_token, spec.system_server_sid,
       output.value, *key, cancelled, [this](std::wstring_view relative, HANDLE* token) { return KeyIdentity(relative, token); });
   Need(status == ERROR_SUCCESS, status);
@@ -273,6 +278,7 @@ void PortableProfile::State::Commit(bool opening) {
   // changes only a directory entry in the retained, desktop-authorized parent.
   // Publication itself also runs with that desktop token, never SYS's rights.
   original.close();
+  if (spec.phase) spec.phase("portable.commit.publish");
   Desktop([&] { Rename(output.value, desktop->get(), kPortableSnapshot, true); });
   Win(FlushFileBuffers(output.value));
   journal.committed = journal.candidate; journal.candidate = {}; journal.output = {}; journal.output_leaf.clear();
@@ -347,6 +353,7 @@ void PortableProfile::State::Import(HANDLE snapshot, const std::array<BYTE, 32>&
 }
 
 void PortableProfile::State::Unlock(PortableUnlockPrompt* prompt) {
+  if (spec.phase) spec.phase("portable.unlock");
   RecoverImport();
   Handle snapshot;
   try { snapshot = Snapshot(); }

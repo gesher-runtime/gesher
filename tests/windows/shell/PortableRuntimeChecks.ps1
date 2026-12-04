@@ -171,6 +171,18 @@ function Invoke-CheckedProcess([string] $Executable, [string[]] $Arguments, [str
         $outputClosed = $output.Wait(5000); $errorsClosed = $errors.Wait(5000)
         if ($outputClosed) { [IO.File]::WriteAllText(($log + '.out.log'), $output.Result) }
         if ($errorsClosed) { [IO.File]::WriteAllText(($log + '.err.log'), $errors.Result) }
+        # Capture the actual native preparation phase before shutdown or another
+        # portable command replaces the machine authority's last-startup log.
+        if (-not $finished -or $process.ExitCode -ne 0) {
+            try {
+                $native = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-startup.log'
+                if (Test-Path -LiteralPath $native -PathType Leaf) {
+                    $evidence = @(Get-Content -LiteralPath $native -Tail 10 -ErrorAction Stop)
+                    [IO.File]::WriteAllLines(($log + '.native.log'), [string[]]$evidence)
+                    $evidence | Write-Host
+                }
+            } catch { Write-Warning "Could not capture native failure evidence: $_" }
+        }
         if (-not $finished) { throw "$Name exceeded ${TimeoutSeconds}s; its own process tree was stopped. Evidence: $log" }
         if (-not $outputClosed -or -not $errorsClosed) { throw "$Name output pipes did not close within 5s" }
         $passwords.Dispose()

@@ -2,11 +2,20 @@
 // or qualify cross-PC lifecycle. The production entry points still require SYS.
 #include "../../compat/usb_storage/private_data_migration.cc"
 #include <cstdio>
+#include <source_location>
 
 using namespace gesher::usb_storage;
 namespace {
 int checks = 0;
-void Check(bool okay) { ++checks; Need(okay, ERROR_ASSERTION_FAILURE); }
+void Check(bool okay, const std::source_location& where = std::source_location::current()) {
+  ++checks;
+  if (!okay) std::fprintf(stderr, "Archive assertion: line %u, check %d\n", where.line(), checks);
+  Need(okay, ERROR_ASSERTION_FAILURE);
+}
+void Success(DWORD status, const std::source_location& where = std::source_location::current()) {
+  if (status != ERROR_SUCCESS) std::fprintf(stderr, "Archive operation: line %u, win32 %lu\n", where.line(), status);
+  Check(status == ERROR_SUCCESS, where);
+}
 struct RestorePrivilege {
   Handle token;
   TOKEN_PRIVILEGES previous{};
@@ -75,15 +84,18 @@ int wmain() try {
   {
     PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), raw);
     std::array<std::byte, 137> buffer{};
-    for (;;) { size_t count = 0; Check(encoder.Read(buffer, &count) == ERROR_SUCCESS);
+    for (;;) { size_t count = 0; Success(encoder.Read(buffer, &count));
       if (!count) break;
       const auto* at = reinterpret_cast<const BYTE*>(buffer.data()); archive.insert(archive.end(), at, at + count);
     }
   }
   {
-    auto target = Directory(base + L"\\target", security); PortableTreeSink decoder(target.value, raw, security);
-    for (BYTE byte : archive) Check(decoder.Feed({reinterpret_cast<const std::byte*>(&byte), 1}) == ERROR_SUCCESS);
-    decoder.Finish();
+    auto target = Directory(base + L"\\target", security);
+    {
+      PortableTreeSink decoder(target.value, raw, security);
+      for (BYTE byte : archive) Success(decoder.Feed({reinterpret_cast<const std::byte*>(&byte), 1}));
+      decoder.Finish();
+    } // The verifier's immutable readers must not overlap the import writers.
     auto restored = Inventory(target.value, {}, false, {}, nullptr, true);
     Check(restored.size() == 5);
     for (const auto& node : restored) {
@@ -95,7 +107,7 @@ int wmain() try {
   }
   {
     auto target = Directory(base + L"\\incomplete", security); PortableTreeSink decoder(target.value, raw, security);
-    Check(decoder.Feed({reinterpret_cast<const std::byte*>(archive.data()), archive.size() - 12}) == ERROR_SUCCESS);
+    Success(decoder.Feed({reinterpret_cast<const std::byte*>(archive.data()), archive.size() - 12}));
     bool rejected = false; try { decoder.Finish(); } catch (const Failure&) { rejected = true; }
     Check(rejected);
   }

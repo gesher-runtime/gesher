@@ -1223,7 +1223,10 @@ class PortableTreeSink {
           node.leaf.back() != L'.' && node.leaf.back() != L' ', ERROR_INVALID_NAME);
       node.depth = nodes_[node.parent].depth + 1; Need(node.depth <= 129, ERROR_BUFFER_OVERFLOW);
       node.relative = nodes_[node.parent].relative.empty() ? node.leaf : nodes_[node.parent].relative + L"\\" + node.leaf;
-      node.file = Handle(Open(nodes_[node.parent].file.value, node.leaf, FILE_ALL_ACCESS,
+      // The retained no-delete sharing pins each created name. DELETE access
+      // on the main file would prevent opening its ADS with the same no-delete
+      // sharing, even though the stream belongs to this authenticated entry.
+      node.file = Handle(Open(nodes_[node.parent].file.value, node.leaf, FILE_ALL_ACCESS & ~DELETE,
           FILE_CREATE, node.directory, FILE_SHARE_READ | FILE_SHARE_WRITE, security_.sd.value));
       Info(node.file.value, node.directory); security_.Verify(node.file.value);
     }

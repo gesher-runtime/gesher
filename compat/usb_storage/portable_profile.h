@@ -17,6 +17,7 @@ struct PortableProfileSpec {
   std::shared_ptr<PortableUnlockSecret> unlock;
   std::function<DWORD()> initial_migration;
   std::function<bool()> cancelled;
+  std::function<void(const char*)> phase;
 };
 class PortableProfile final {
  public:

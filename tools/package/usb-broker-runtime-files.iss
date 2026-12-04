@@ -48,6 +48,8 @@
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-filesystem-host.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "servicemanager.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-exec.exe", "")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher_arm64.dll", "")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "DYNARMIC-NOTICES.txt", "\licenses")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "dex2oat.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "profman.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "libgesher_webview_bridge.so", "")

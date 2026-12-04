@@ -561,6 +561,12 @@ if ($wrongDir.ExitCode -eq 0 -or (Test-Path -LiteralPath $redirected) -or
 $journalSnapshot = $null
 try {
     Invoke-Setup $setupPath
+    $translator = Join-Path $folder 'runtime\gesher_arm64.dll'
+    $translatorSource = Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($BrokerImage))) 'gesher_arm64.dll'
+    if ((Get-FileHash -LiteralPath $translator -Algorithm SHA256).Hash -cne
+        (Get-FileHash -LiteralPath $translatorSource -Algorithm SHA256).Hash) {
+        throw 'The protected runtime did not install the actual packaged ARM64 translator.'
+    }
     $installedService = Get-Service -Name $service
     try {
         $installedService.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))

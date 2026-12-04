@@ -239,7 +239,7 @@ DWORD ValidateRuntime(const std::wstring& directory) {
   // The elevated installer verifies every packaged digest. Check the core boot
   // files also exist before announcing the installed authority as ready.
   constexpr const wchar_t* required[] = {
-      L"dalvikvm.exe", L"binderd.exe", L"servicemanager.exe", L"gesher-exec.exe",
+      L"dalvikvm.exe", L"binderd.exe", L"servicemanager.exe", L"gesher-exec.exe", L"gesher_arm64.dll",
       L"core-oj.jar", L"core-libart.jar", L"core-icu4j.jar", L"framework.jar",
       L"gesher-app.jar", L"framework\\x86_64\\boot.art", L"framework\\x86_64\\boot.oat",
       L"framework\\x86_64\\boot.vdex", L"system\\framework\\framework-res.apk",
