@@ -126,7 +126,9 @@ if ($Mode -eq 'Source') {
     # Only after proving the exact single synthetic APK, exercise a real
     # consented desktop/private DPAPI transition in this disposable CI VM.
     $override = Invoke-TransferApp @('app-isolation', $package, 'unisolated') 'approve-synthetic-key-identity-transition' -ApproveSyntheticIsolation
-    if ($script:isolationPrompts -ne 1 -or $override -notmatch 'unisolated') { throw 'The real synthetic isolation approval did not commit.' }
+    if ($script:isolationPrompts -ne 1 -or $override -notmatch '(?m)^app-isolation\tcom\.gesher\.portablefixture\tunisolated\s*$') {
+        throw 'The real synthetic isolation approval did not commit.'
+    }
     $null = Invoke-TransferApp @('launch', $package, '--headless', '--keep-task', '--wait') 'verify-keys-after-real-isolation-transition'
     $text = Get-Content -LiteralPath $appLog -Raw
     if (-not $text.Contains('VERIFY PASS: original AES/HMAC, authorizations, account password/token/data')) {
@@ -134,7 +136,9 @@ if ($Mode -eq 'Source') {
     }
 } else {
     $isolation = Invoke-TransferApp @('app-isolation', $package, 'status') 'require-local-isolation-approval'
-    if ($isolation.Trim() -cne 'isolated') { throw 'A copied source-PC approval enabled desktop access on the target.' }
+    if ($isolation -notmatch '(?m)^app-isolation\tcom\.gesher\.portablefixture\tisolated\s*$') {
+        throw 'A copied source-PC approval enabled desktop access on the target.'
+    }
     $approval = Get-Content -LiteralPath (Join-Path $data 'system/sandbox-opt-outs.properties') -Raw
     if (-not $approval.Contains($package)) { throw 'Import silently discarded the source approval record.' }
 }
