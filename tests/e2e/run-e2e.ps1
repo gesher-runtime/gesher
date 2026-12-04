@@ -75,6 +75,22 @@ Report "INFO  e2e: Gesher installed in $app"
 $script:PrivateRuntimeAppLogReader = { param($package) Get-GesherPrivateAppLogForTest $package -AllowMissing }
 $script:PrivateRuntimeLauncherLogs = @{}
 
+function Save-PrivateRuntimeFailure([string]$Name) {
+  # The elevated CI host observes only lifecycle logs of its own fixture realm.
+  # Capture before shutdown/retry can replace the native failure phase.
+  try {
+    $native = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-startup.log'
+    $server = Join-Path (Get-GesherPrivateRealmForTest) 'logs\system_server.log'
+    foreach ($item in @(@('native', $native), @('system-server', $server))) {
+      if (Test-Path -LiteralPath $item[1] -PathType Leaf) {
+        $tail = Get-Content -LiteralPath $item[1] -Tail 240 -ErrorAction Stop
+        $tail | Set-Content -LiteralPath (Join-Path $OutDir "$Name.$($item[0]).log")
+        $tail | Select-Object -Last 35 | ForEach-Object { Report "INFO  e2e private lifecycle ${Name}: $_" }
+      }
+    }
+  } catch { Report "INFO  e2e private lifecycle capture failed: $($_.Exception.GetType().Name)" }
+}
+
 $apks = Join-Path $env:TEMP 'gesher-e2e'  # on Gesher's drive
 New-Item -ItemType Directory -Force $apks | Out-Null
 $env:GESHER_SHORTCUTS = $null
@@ -166,6 +182,7 @@ foreach ($a in $manifestData.apps) {
     try {
       $ranWindow = $true
       $r = RunWindow $a "`"$app\gesher-app.cmd`" `"$apk`" --hidden-window" 'launch'
+      if ($r.Problems.Count) { Save-PrivateRuntimeFailure "$pkg.launch" }
     } finally {
       if ($ownDevice) {
         & "$app\gesher-app.cmd" shutdown 2>&1 | Out-Null
@@ -226,6 +243,7 @@ foreach ($a in $manifestData.apps) {
     $env:GESHER_DISPLAY = [string]$a.display
     try {
       $traced = RunWindow $a "`"$app\gesher-app.cmd`" `"$apk`" --hidden-window" 'surface-trace'
+      if ($traced.Problems.Count) { Save-PrivateRuntimeFailure "$pkg.surface-trace" }
     } finally {
       & "$app\gesher-app.cmd" shutdown 2>&1 | Out-Null
       $env:GESHER_SURFACE_TRACE_INVALIDATION = $surfaceTraceBefore
