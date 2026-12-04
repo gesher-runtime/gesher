@@ -291,6 +291,25 @@ struct HeldFile {
   ~HeldFile() { if (handle != nullptr) CloseHandle(handle); }
 };
 
+// Android app data can create real names beyond Win32's legacy MAX_PATH.
+// Normalize the root once, then retain extended-length spelling throughout
+// enumeration and exact-object checks. Never truncate or omit a descendant.
+DWORD AclTreePath(const std::wstring& path, std::wstring* result) {
+  if (path.empty()) return ERROR_INVALID_PARAMETER;
+  std::wstring input = path;
+  std::replace(input.begin(), input.end(), L'/', L'\\');
+  std::wstring full(32768, L'\0');
+  const DWORD size = GetFullPathNameW(input.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+  if (!size) return GetLastError();
+  if (size >= full.size()) return ERROR_FILENAME_EXCED_RANGE;
+  full.resize(size);
+  if (full.starts_with(L"\\\\?\\")) *result = std::move(full);
+  else if (full.starts_with(L"\\\\") && !full.starts_with(L"\\\\.\\")) *result = L"\\\\?\\UNC\\" + full.substr(2);
+  else if (full.size() >= 3 && full[1] == L':' && full[2] == L'\\') *result = L"\\\\?\\" + full;
+  else return ERROR_INVALID_NAME;
+  return result->size() < 32768 ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
+}
+
 DWORD OpenGrantTarget(const std::wstring& path, DWORD share, bool descendant,
                       HeldFile* open, bool* directory, const char** phase = nullptr) {
   const auto stage = [phase](const char* name) { if (phase) *phase = name; };
@@ -457,7 +476,15 @@ DWORD GrantExact(const std::wstring& path, PSID trustee, DWORD access, bool inhe
 DWORD Grant(const std::wstring& path, PSID trustee, DWORD access, bool inherit, GrantFailure* failure) {
   std::lock_guard<std::mutex> lock(g_acl_lock);
   if (failure) *failure = {};
-  return GrantExact(path, trustee, access, inherit, false, failure);
+  std::wstring full;
+  const DWORD status = AclTreePath(path, &full);
+  if (status != ERROR_SUCCESS) {
+    if (failure) { failure->phase = "target-path"; failure->path = path; }
+    return status;
+  }
+  const DWORD granted = GrantExact(full, trustee, access, inherit, false, failure);
+  if (failure && !failure->path.empty()) failure->path = WithoutExtendedPrefix(std::move(failure->path));
+  return granted;
 }
 
 namespace {
@@ -563,14 +590,16 @@ DWORD RevokeTree(const std::wstring& path, PSID trustee) {
   if (!trustee || !IsValidSid(trustee)) return ERROR_INVALID_PARAMETER;
   std::lock_guard<std::mutex> lock(g_acl_lock);
   unsigned remaining = 100000;
-  return RevokeTreeExact(path, trustee, 64, &remaining, true);
+  std::wstring full; const DWORD status = AclTreePath(path, &full);
+  return status == ERROR_SUCCESS ? RevokeTreeExact(full, trustee, 64, &remaining, true) : status;
 }
 
 DWORD RequireNoGrantTree(const std::wstring& path, PSID trustee) {
   if (!trustee || !IsValidSid(trustee)) return ERROR_INVALID_PARAMETER;
   std::lock_guard<std::mutex> lock(g_acl_lock);
   unsigned remaining = 100000;
-  return RevokeTreeExact(path, trustee, 64, &remaining, false);
+  std::wstring full; const DWORD status = AclTreePath(path, &full);
+  return status == ERROR_SUCCESS ? RevokeTreeExact(full, trustee, 64, &remaining, false) : status;
 }
 
 DWORD RequireAppTrusteesTree(const std::wstring& path, const std::vector<PSID>& allowed) {
@@ -578,7 +607,8 @@ DWORD RequireAppTrusteesTree(const std::wstring& path, const std::vector<PSID>& 
     return ERROR_INVALID_PARAMETER;
   std::lock_guard<std::mutex> lock(g_acl_lock);
   unsigned remaining = 100000;
-  return RevokeTreeExact(path, nullptr, 64, &remaining, false, &allowed);
+  std::wstring full; const DWORD status = AclTreePath(path, &full);
+  return status == ERROR_SUCCESS ? RevokeTreeExact(full, nullptr, 64, &remaining, false, &allowed) : status;
 }
 
 DWORD Revoke(const std::wstring& path, PSID trustee) {

@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <vector>
 
 #include "../../compat/framework/app_container.h"
@@ -89,6 +90,22 @@ int wmain(int argc, wchar_t **argv) {
         "old leaf cannot hide beneath a fresh root");
   Check(container::RevokeTree(root + L"/current", old) == 0,
         "clear owned stale-leaf control");
+  std::wstring extended = root;
+  std::replace(extended.begin(), extended.end(), L'/', L'\\');
+  extended = L"\\\\?\\" + extended + L"\\current";
+  for (int i = 0; i < 4; ++i) {
+    extended += L"\\" + std::wstring(70, static_cast<wchar_t>(L'a' + i));
+    Directory(extended);
+  }
+  File(extended + L"\\long-private");
+  Check(container::Grant(extended + L"\\long-private", old, FILE_GENERIC_READ, false) == 0,
+        "actual stale grant beyond MAX_PATH");
+  Check(container::Grant(root + L"/current", old, FILE_GENERIC_READ, true) == 0,
+        "normal root grants actual long descendants without skipping them");
+  Check(container::RevokeTree(root + L"/current", old) == 0,
+        "normal root revokes actual long descendants without skipping them");
+  Check(container::RequireNoGrantTree(root + L"/current", old) == 0,
+        "long descendant grant is actually absent after revocation");
   const auto before = Dacl(root + L"/foreign-canary");
   Check(CreateHardLinkW((root + L"/current/child/alias").c_str(),
                         (root + L"/foreign-canary").c_str(), nullptr),

@@ -75,6 +75,14 @@ target_compile_options(private_data_migration_test PRIVATE -Wall -Wextra -Werror
 target_link_options(private_data_migration_test PRIVATE -municode)
 target_link_libraries(private_data_migration_test PRIVATE advapi32 bcrypt crypt32)
 
+add_executable(protected_owner_revocation_test EXCLUDE_FROM_ALL
+  ${CMAKE_CURRENT_LIST_DIR}/../../tests/native/protected_owner_revocation_test.cc
+  ../framework/app_container.cc)
+set_target_properties(protected_owner_revocation_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_compile_options(protected_owner_revocation_test PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_options(protected_owner_revocation_test PRIVATE -municode)
+target_link_libraries(protected_owner_revocation_test PRIVATE advapi32 ole32)
+
 # Actual NTFS DACLs and the production immutable-source verifier. No service
 # installation or token-privilege changes are part of this isolated fixture.
 add_executable(private_system_view_acl_test EXCLUDE_FROM_ALL
