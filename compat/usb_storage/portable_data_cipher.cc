@@ -8,6 +8,14 @@
 #include <vector>
 
 namespace gesher::usb_storage {
+struct PortableDataCipherAccess {
+  static std::unique_ptr<PortableDataKey> Make() { return std::unique_ptr<PortableDataKey>(new PortableDataKey); }
+  static auto& Salt(PortableDataKey& key) { return key.salt_; }
+  static const auto& Salt(const PortableDataKey& key) { return key.salt_; }
+  static auto& Secret(PortableDataKey& key) { return key.secret_; }
+  static const auto& Secret(const PortableDataKey& key) { return key.secret_; }
+};
+PortableDataKey::~PortableDataKey() { SecureZeroMemory(secret_.data(), secret_.size()); }
 namespace {
 constexpr DWORD kChunk = 1024 * 1024, kIterations = 600000;
 constexpr ULONGLONG kMaximum = 512ULL << 30;
@@ -30,7 +38,7 @@ struct Key {
 };
 // Explicit little-endian fields; no native structure, padding or pointer is
 // serialized. The complete header and frame are authenticated by every tag.
-using Header = std::array<BYTE, 64>;
+using Header = std::array<BYTE, 96>;
 using Frame = std::array<BYTE, 12>;
 void Put(BYTE* destination, DWORD value) {
   for (unsigned i = 0; i != 4; ++i) destination[i] = static_cast<BYTE>(value >> (8 * i));
@@ -66,14 +74,30 @@ void Files(HANDLE input, HANDLE output, ULONGLONG* size) {
   Win(GetFileSizeEx(input, &length)); Need(length.QuadPart >= 0);
   *size = static_cast<ULONGLONG>(length.QuadPart);
 }
-void Derive(const Header& header, std::span<const std::byte> password, Algorithm& aes, Key& key) {
+void Validate(const Header& header) {
+  Need(!std::memcmp(header.data(), "GSHRPV02", 8) && Get(header.data() + 8) == 2 &&
+      Get(header.data() + 12) == kIterations && Get(header.data() + 16) == kChunk && Get(header.data() + 20) == 0);
+}
+void DeriveMaster(std::span<const std::byte> password, PortableDataKey& master) {
   Need(!password.empty() && password.size() <= 4096, ERROR_INVALID_PARAMETER);
   Algorithm hash;
   Crypto(BCryptOpenAlgorithmProvider(&hash.value, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG));
-  Secret material(32);
   Crypto(BCryptDeriveKeyPBKDF2(hash.value, reinterpret_cast<PUCHAR>(const_cast<std::byte*>(password.data())),
-      static_cast<ULONG>(password.size()), const_cast<PUCHAR>(header.data() + 24), 32,
-      kIterations, material.bytes.data(), static_cast<ULONG>(material.bytes.size()), 0));
+      static_cast<ULONG>(password.size()), PortableDataCipherAccess::Salt(master).data(), 32,
+      kIterations, PortableDataCipherAccess::Secret(master).data(), 32, 0));
+}
+void Derive(const Header& header, const PortableDataKey& master, Algorithm& aes, Key& key) {
+  Need(std::equal(PortableDataCipherAccess::Salt(master).begin(),
+      PortableDataCipherAccess::Salt(master).end(), header.begin() + 24), ERROR_INVALID_PASSWORD);
+  Algorithm hash;
+  Crypto(BCryptOpenAlgorithmProvider(&hash.value, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG));
+  constexpr char domain[] = "Gesher portable data snapshot key v2";
+  std::array<BYTE, sizeof(domain) - 1 + 32> info{};
+  std::memcpy(info.data(), domain, sizeof(domain) - 1);
+  std::copy_n(header.data() + 64, 32, info.data() + sizeof(domain) - 1);
+  Secret material(32);
+  Crypto(BCryptHash(hash.value, const_cast<PUCHAR>(PortableDataCipherAccess::Secret(master).data()), 32,
+      info.data(), static_cast<ULONG>(info.size()), material.bytes.data(), 32));
   Crypto(BCryptOpenAlgorithmProvider(&aes.value, BCRYPT_AES_ALGORITHM, nullptr, 0));
   Crypto(BCryptSetProperty(aes.value, BCRYPT_CHAINING_MODE, reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
       sizeof(BCRYPT_CHAIN_MODE_GCM), 0));
@@ -83,8 +107,8 @@ void Transform(bool encrypt, const Header& header, const Frame& frame, Key& key,
     BYTE* input, BYTE* output, DWORD size, std::array<BYTE, 16>& tag) {
   std::array<BYTE, 12> nonce{};
   std::copy_n(header.data() + 56, 8, nonce.data()); std::copy_n(frame.data(), 4, nonce.data() + 8);
-  std::array<BYTE, 76> aad{};
-  std::copy(header.begin(), header.end(), aad.begin()); std::copy(frame.begin(), frame.end(), aad.begin() + 64);
+  std::array<BYTE, 108> aad{};
+  std::copy(header.begin(), header.end(), aad.begin()); std::copy(frame.begin(), frame.end(), aad.begin() + header.size());
   BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth; BCRYPT_INIT_AUTH_MODE_INFO(auth);
   auth.pbNonce = nonce.data(); auth.cbNonce = static_cast<ULONG>(nonce.size());
   auth.pbAuthData = aad.data(); auth.cbAuthData = static_cast<ULONG>(aad.size());
@@ -96,7 +120,8 @@ void Transform(bool encrypt, const Header& header, const Frame& frame, Key& key,
   Need(produced == size);
 }
 DWORD Run(bool encrypt, HANDLE input, HANDLE output, std::span<const std::byte> password,
-    const PortableDataSource* source = nullptr, const PortableDataSink* sink = nullptr) try {
+    const PortableDataSource* source = nullptr, const PortableDataSink* sink = nullptr,
+    const PortableDataKey* cached = nullptr) try {
   ULONGLONG input_size = 0;
   if (source || sink) {
     Need((source && encrypt && bool(*source)) || (sink && !encrypt && bool(*sink)), ERROR_INVALID_PARAMETER);
@@ -111,19 +136,25 @@ DWORD Run(bool encrypt, HANDLE input, HANDLE output, std::span<const std::byte> 
     else input_size = static_cast<ULONGLONG>(size.QuadPart);
     Win(SetFilePointerEx(file, zero, nullptr, FILE_BEGIN));
   } else Files(input, output, &input_size);
-  Need(input_size <= kMaximum + (kMaximum / kChunk + 1) * 28 + 64, ERROR_FILE_TOO_LARGE);
+  Need(input_size <= kMaximum + (kMaximum / kChunk + 1) * 28 + sizeof(Header), ERROR_FILE_TOO_LARGE);
   Header header{};
   if (encrypt) {
     Need(input_size <= kMaximum, ERROR_FILE_TOO_LARGE);
-    std::memcpy(header.data(), "GSHRPV01", 8);
-    Put(header.data() + 8, 1); Put(header.data() + 12, kIterations); Put(header.data() + 16, kChunk);
-    Crypto(BCryptGenRandom(nullptr, header.data() + 24, 40, BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+    std::memcpy(header.data(), "GSHRPV02", 8);
+    Put(header.data() + 8, 2); Put(header.data() + 12, kIterations); Put(header.data() + 16, kChunk);
+    Crypto(BCryptGenRandom(nullptr, header.data() + 24, 72, BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+    if (cached) std::copy(PortableDataCipherAccess::Salt(*cached).begin(), PortableDataCipherAccess::Salt(*cached).end(), header.begin() + 24);
   } else {
     Read(input, header.data(), static_cast<DWORD>(header.size()));
-    Need(!std::memcmp(header.data(), "GSHRPV01", 8) && Get(header.data() + 8) == 1 &&
-        Get(header.data() + 12) == kIterations && Get(header.data() + 16) == kChunk && Get(header.data() + 20) == 0);
+    Validate(header);
   }
-  Algorithm aes; Key key; Derive(header, password, aes, key);
+  std::unique_ptr<PortableDataKey> derived;
+  if (!cached) {
+    derived = PortableDataCipherAccess::Make();
+    std::copy_n(header.data() + 24, 32, PortableDataCipherAccess::Salt(*derived).data());
+    DeriveMaster(password, *derived); cached = derived.get();
+  }
+  Algorithm aes; Key key; Derive(header, *cached, aes, key);
   if (encrypt) Write(output, header.data(), static_cast<DWORD>(header.size()));
   Secret plain(kChunk); std::vector<BYTE> cipher(kChunk);
   ULONGLONG total = 0;
@@ -171,8 +202,26 @@ DWORD Run(bool encrypt, HANDLE input, HANDLE output, std::span<const std::byte> 
 } catch (const Failure& failure) { return failure.status; }
   catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 }
+DWORD CreatePortableDataKey(std::span<const std::byte> password, std::unique_ptr<PortableDataKey>* result) try {
+  Need(result && !*result, ERROR_INVALID_PARAMETER);
+  auto key = PortableDataCipherAccess::Make();
+  Crypto(BCryptGenRandom(nullptr, PortableDataCipherAccess::Salt(*key).data(), 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+  DeriveMaster(password, *key); *result = std::move(key); return ERROR_SUCCESS;
+} catch (const Failure& failure) { return failure.status; }
+  catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+DWORD DerivePortableDataKey(HANDLE input, std::span<const std::byte> password, std::unique_ptr<PortableDataKey>* result) try {
+  Need(result && !*result, ERROR_INVALID_PARAMETER);
+  LARGE_INTEGER zero{}; Win(SetFilePointerEx(input, zero, nullptr, FILE_BEGIN));
+  Header header{}; Read(input, header.data(), static_cast<DWORD>(header.size())); Validate(header);
+  auto key = PortableDataCipherAccess::Make();
+  std::copy_n(header.data() + 24, 32, PortableDataCipherAccess::Salt(*key).data());
+  DeriveMaster(password, *key); *result = std::move(key); return ERROR_SUCCESS;
+} catch (const Failure& failure) { return failure.status; }
+  catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 DWORD EncryptPortableData(HANDLE input, HANDLE output, std::span<const std::byte> password) { return Run(true, input, output, password); }
 DWORD DecryptPortableData(HANDLE input, HANDLE output, std::span<const std::byte> password) { return Run(false, input, output, password); }
 DWORD EncryptPortableDataStream(HANDLE output, std::span<const std::byte> password, const PortableDataSource& source) { return Run(true, nullptr, output, password, &source); }
 DWORD DecryptPortableDataStream(HANDLE input, std::span<const std::byte> password, const PortableDataSink& sink) { return Run(false, input, nullptr, password, nullptr, &sink); }
+DWORD EncryptPortableDataStream(HANDLE output, const PortableDataKey& key, const PortableDataSource& source) { return Run(true, nullptr, output, {}, &source, nullptr, &key); }
+DWORD DecryptPortableDataStream(HANDLE input, const PortableDataKey& key, const PortableDataSink& sink) { return Run(false, input, nullptr, {}, nullptr, &sink, &key); }
 }

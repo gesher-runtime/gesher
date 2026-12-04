@@ -9,15 +9,19 @@ JAVA = r'''
 import java.nio.*;
 import java.nio.file.*;
 import java.util.*;
+import java.nio.charset.StandardCharsets;
 import javax.crypto.*;
 import javax.crypto.spec.*;
 public class PortableCipherInterop {
   static byte[] transform(boolean encrypt, byte[] header, byte[] frame, byte[] input) throws Exception {
     byte[] salt = Arrays.copyOfRange(header, 24, 56);
     var spec = new PBEKeySpec("Portable test password".toCharArray(), salt, 600000, 256);
-    byte[] key;
-    try { key = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded(); }
+    byte[] master;
+    try { master = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded(); }
     finally { spec.clearPassword(); }
+    Mac hmac = Mac.getInstance("HmacSHA256"); hmac.init(new SecretKeySpec(master, "HmacSHA256"));
+    hmac.update("Gesher portable data snapshot key v2".getBytes(StandardCharsets.US_ASCII));
+    byte[] key = hmac.doFinal(Arrays.copyOfRange(header, 64, 96)); Arrays.fill(master, (byte)0);
     byte[] nonce = new byte[12]; System.arraycopy(header, 56, nonce, 0, 8); System.arraycopy(frame, 0, nonce, 8, 4);
     Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
     cipher.init(encrypt ? Cipher.ENCRYPT_MODE : Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
@@ -26,7 +30,7 @@ public class PortableCipherInterop {
   }
   public static void main(String[] args) throws Exception {
     Path root = Path.of(args[0]); byte[] bytes = Files.readAllBytes(root.resolve("native.enc"));
-    byte[] header = Arrays.copyOf(bytes, 64); int at = 64, sequence = 0;
+    byte[] header = Arrays.copyOf(bytes, 96); int at = 96, sequence = 0;
     var plain = new java.io.ByteArrayOutputStream();
     while (true) {
       byte[] frame = Arrays.copyOfRange(bytes, at, at + 12); at += 12;
@@ -39,8 +43,8 @@ public class PortableCipherInterop {
     }
     if (at != bytes.length || !Arrays.equals(plain.toByteArray(), Files.readAllBytes(root.resolve("plain.bin")))) throw new AssertionError("CNG/Java mismatch");
     // Use a fresh salt/nonce, never reuse the native envelope's key/nonce pair.
-    var random = new java.security.SecureRandom(); byte[] fresh = new byte[40]; random.nextBytes(fresh);
-    System.arraycopy(fresh, 0, header, 24, 40);
+    var random = new java.security.SecureRandom(); byte[] fresh = new byte[72]; random.nextBytes(fresh);
+    System.arraycopy(fresh, 0, header, 24, 72);
     var result = new java.io.ByteArrayOutputStream(); result.write(header);
     byte[] source = plain.toByteArray(); int offset = 0; sequence = 0;
     while (true) {

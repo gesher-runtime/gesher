@@ -45,10 +45,19 @@ portable profile lifecycle or password entry. Its focused Windows fixture also
 checks independent Java crypto interoperability; that does not qualify actual
 private-account profile transfer.
 
-Version 1 starts with a 64-byte header: ASCII `GSHRPV01`, little-endian u32
-version 1, PBKDF2 iterations 600000, chunk limit 1048576, reserved zero,
-32-byte random salt and 8-byte random nonce prefix. Password input is exact
-UTF-8 bytes. Each frame contains little-endian u32 sequence, plaintext size,
+Version 2 starts with a 96-byte header: ASCII `GSHRPV02`, little-endian u32
+version 2, PBKDF2 iterations 600000, chunk limit 1048576, reserved zero,
+32-byte password salt, 8-byte random nonce prefix and 32-byte random snapshot
+salt. Password input is exact UTF-8 bytes. PBKDF2 derives a 256-bit master key;
+HMAC-SHA256 with that key over ASCII `Gesher portable data snapshot key v2`
+followed by the snapshot salt derives each snapshot's AES key. An unlocked
+authority session can retain the master key and public password salt, erase the
+password, and save new snapshots with fresh independent keys. The owning key
+object erases its secret on destruction. Deriving a key does not authenticate
+the password: full snapshot authentication still precedes profile admission.
+Version 1 was an unshipped primitive used only with synthetic temporary files.
+
+Each frame contains little-endian u32 sequence, plaintext size,
 and final flag, followed by ciphertext and a 16-byte GCM tag. The nonce is the
 prefix followed by the frame's four sequence bytes. Header and frame together
 are the authenticated additional data. The supported work factor is validated

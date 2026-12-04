@@ -50,6 +50,39 @@ int wmain(int argc, wchar_t** argv) {
     Check(cipher != Bytes(root + L"second.enc"), "fresh salt and nonce for each envelope");
     Check(Decode(root + L"native.enc", root + L"decoded.bin") == 0 && Bytes(root + L"decoded.bin") == plain, "multi-chunk roundtrip");
     {
+      std::unique_ptr<PortableDataKey> master;
+      Check(CreatePortableDataKey(Password(password), &master) == 0 && bool(master), "create password-derived session key");
+      for (const auto* name : {L"cached.enc", L"cached-second.enc"}) {
+        File output(root + name, true); size_t offset = 0;
+        Check(EncryptPortableDataStream(output.handle, *master, [&](std::span<std::byte> destination, size_t* count) {
+          *count = std::min(destination.size(), plain.size() - offset);
+          std::memcpy(destination.data(), plain.data() + offset, *count); offset += *count; return DWORD(ERROR_SUCCESS);
+        }) == 0, "save with derived key without retaining password");
+      }
+      const auto first = Bytes(root + L"cached.enc"), second = Bytes(root + L"cached-second.enc");
+      Check(std::equal(first.begin() + 24, first.begin() + 56, second.begin() + 24), "session password salt stable");
+      Check(!std::equal(first.begin() + 64, first.begin() + 96, second.begin() + 64), "every save gets a fresh 256-bit snapshot salt");
+      Check(Decode(root + L"cached.enc", root + L"cached-decoded.bin") == 0 && Bytes(root + L"cached-decoded.bin") == plain,
+          "password can open a snapshot written with a cached key");
+      master.reset();
+      File input(root + L"cached.enc", false);
+      Check(DerivePortableDataKey(input.handle, Password(password), &master) == 0, "derive session key from encrypted header");
+      size_t received = 0;
+      Check(DecryptPortableDataStream(input.handle, *master, [&](std::span<const std::byte> block) {
+        Check(std::equal(block.begin(), block.end(), reinterpret_cast<const std::byte*>(plain.data()) + received), "derived key recovers exact content");
+        received += block.size(); return DWORD(ERROR_SUCCESS);
+      }) == 0 && received == plain.size(), "derived key authenticates complete snapshot");
+      std::unique_ptr<PortableDataKey> wrong;
+      Check(DerivePortableDataKey(input.handle, Password("wrong"), &wrong) == 0, "key derivation alone is not an unlock proof");
+      received = 0;
+      Check(DecryptPortableDataStream(input.handle, *wrong, [&](std::span<const std::byte> block) {
+        received += block.size(); return DWORD(ERROR_SUCCESS);
+      }) != 0 && received == 0, "wrong derived key cannot authenticate or emit private content");
+      File unrelated(root + L"native.enc", false);
+      Check(DecryptPortableDataStream(unrelated.handle, *master, [](std::span<const std::byte>) { return DWORD(ERROR_SUCCESS); }) != 0,
+          "cached key cannot unlock another password salt");
+    }
+    {
       File output(root + L"stream.enc", true); size_t offset = 0;
       const PortableDataSource source = [&](std::span<std::byte> destination, size_t* count) {
         *count = std::min({destination.size(), size_t(137), plain.size() - offset});
@@ -66,7 +99,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     Check(Decode(root + L"native.enc", root + L"wrong.bin", "wrong password") != 0, "wrong password rejected");
     Check(Bytes(root + L"wrong.bin").empty(), "first authentication failure releases no plaintext");
-    auto corrupt = cipher; corrupt[64 + 12 + 1024 * 1024 + 16 + 12] ^= 1;
+    auto corrupt = cipher; corrupt[96 + 12 + 1024 * 1024 + 16 + 12] ^= 1;
     Put(root + L"corrupt.enc", corrupt);
     Check(Decode(root + L"corrupt.enc", root + L"corrupt.bin") != 0, "later chunk tamper rejected");
     auto truncated = cipher; truncated.resize(truncated.size() - 28);
@@ -86,7 +119,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     auto trailing = cipher; trailing.push_back(1); Put(root + L"trailing.enc", trailing);
     Check(Decode(root + L"trailing.enc", root + L"trailing.bin") != 0, "trailing bytes rejected");
-    auto reordered = cipher; reordered[64] = 1; Put(root + L"reordered.enc", reordered);
+    auto reordered = cipher; reordered[96] = 1; Put(root + L"reordered.enc", reordered);
     Check(Decode(root + L"reordered.enc", root + L"reordered.bin") != 0, "wrong sequence rejected");
     auto header = cipher; header[12] ^= 1; Put(root + L"header.enc", header);
     Check(Decode(root + L"header.enc", root + L"header.bin") != 0, "unsupported KDF work factor rejected before derivation");
