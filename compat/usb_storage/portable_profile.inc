@@ -353,6 +353,7 @@ void PortableProfile::State::Unlock(PortableUnlockPrompt* prompt) {
   catch (const Failure& failure) { if (!PortableMissing(failure)) throw; }
   if (snapshot.value == INVALID_HANDLE_VALUE) {
     Need(PortableZero(journal.committed) && (journal.phase == kPortableInitial || journal.phase == kPortableSaving), ERROR_FILE_NOT_FOUND);
+    Need(spec.elevated_setup_consent, ERROR_ELEVATION_REQUIRED);
     RemovePendingOutput(); journal.phase = kPortableInitial; Save();
     Derive(INVALID_HANDLE_VALUE, prompt);
     const DWORD migrated = spec.initial_migration(); Need(migrated == ERROR_SUCCESS, migrated);

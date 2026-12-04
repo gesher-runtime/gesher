@@ -32,6 +32,10 @@ portable save/unlock/restore is already implemented or qualified.
   blobs is not cross-PC portability. Do not silently discard grants or keys
   which cannot be restored; surface the actual limitation.
 - Keep secrets out of argv, environment variables, logs and public receipts.
+  First password setup requires the authenticated elevated administrator
+  consent already used for private backup/migration: selecting a new password
+  can otherwise export a previously protected custom profile. Later unlock of
+  an existing snapshot proves its password without another setup elevation.
   Password entry has the Windows desktop's credential-entry threat boundary;
   it does not claim protection against compromised input software or Windows.
   Access to the password grants access to the portable snapshot's contents.

@@ -10,6 +10,10 @@ struct PortableProfileSpec {
   std::wstring desktop_profile, private_data, journal_directory;
   HANDLE desktop_token = nullptr, private_token = nullptr;
   PSID system_server_sid = nullptr;
+  // Verified elevated administrator token of the requesting desktop process,
+  // never a request flag. Choosing a first password can export existing private
+  // data, so it needs the same consent boundary as private backup/migration.
+  bool elevated_setup_consent = false;
   std::shared_ptr<PortableUnlockSecret> unlock;
   std::function<DWORD()> initial_migration;
   std::function<bool()> cancelled;

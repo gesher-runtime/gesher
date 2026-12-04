@@ -958,6 +958,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     PortableProfileSpec spec;
     spec.desktop_profile = options_.desktop_profile; spec.private_data = data_; spec.journal_directory = owner_state_;
     spec.desktop_token = desktop_token_.get(); spec.private_token = identity_->token(); spec.system_server_sid = service_profile_->sid.value;
+    spec.elevated_setup_consent = options_.elevated_migration_consent;
     spec.unlock = options_.portable_unlock;
     spec.initial_migration = [this, desktop] { return MigrateDesktopData(desktop); };
     spec.cancelled = [this] { return WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT; };
