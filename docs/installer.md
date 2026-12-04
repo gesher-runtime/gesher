@@ -31,8 +31,9 @@ Public presentation metadata is kept separately in `Data/public-shell`.
 A `portable.marker` file declares the mode; an unrelated folder named
 `Data` does not. `GESHER_PROFILE` remains an explicit profile override. Stop the
 Gesher device with `gesher-app shutdown` and wait for success before copying the
-folder or removing a drive. The first app operation asks you to set a password;
-opening a stopped profile or a copy asks for that password. Gesher cannot
+folder or removing a drive. First password setup also requires Windows
+administrator consent, since it can encrypt/export an existing private profile.
+Opening a stopped profile or a copy asks for its password. Gesher cannot
 recover a forgotten password. A failed save keeps the prior snapshot and the
 latest private working data on this PC; reconnect/fix the drive and retry before
 moving the folder.
