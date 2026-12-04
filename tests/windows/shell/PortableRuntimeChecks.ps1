@@ -119,6 +119,8 @@ function Host-State {
         UninstallerDataHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'unins000.dat')
         InstalledVersionHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'gesher-version.ini')
         NormalPackagesHash = File-Hash (Join-Path $env:LOCALAPPDATA 'Gesher\data\system\packages.list')
+        NormalPrivatePackagesHash = File-Hash (Join-Path (Get-GesherPrivateRealmForTest '') 'data\system\packages.list')
+        NormalPublicLifecycleHash = File-Hash (Join-Path $env:LOCALAPPDATA 'Gesher\public-shell\com.gesher.lifecycle\shortcut.properties')
     } | ConvertTo-Json -Depth 30 -Compress
 }
 function Assert-HostUnchanged([string] $Phase) {
@@ -503,10 +505,23 @@ namespace Gesher {
 } finally {
     foreach ($root in $ownedRoots) {
         try {
+            if (-not (Is-InDirectory $root $work)) { throw 'Refusing cleanup outside the unique test workspace' }
+            if (Test-Path -LiteralPath $root) {
+                $privateRealm = Get-GesherPrivateRealmForTest (Join-Path $root 'Data')
+                $runtime = if (Test-Path -LiteralPath (Join-Path $root 'App\gesher-app.ps1')) { Join-Path $root 'App' } else { $root }
+                if (Test-Path -LiteralPath $privateRealm) {
+                    $privateLogs = Join-Path $privateRealm 'logs'
+                    if (Test-Path -LiteralPath $privateLogs) {
+                        Copy-Item -LiteralPath $privateLogs -Destination (Join-Path $logs ((Split-Path $root -Leaf) + '-private-device')) -Recurse -Force
+                    }
+                    # The private device uses immutable Program Files images,
+                    # so killing only portable-folder processes cannot stop it.
+                    $null = Invoke-App $runtime @('shutdown') 'cleanup-owned-private-portable-profile' 90
+                }
+            }
             Stop-OwnedProcesses $root
             if (@(Owned-Processes $root).Count) { throw "Runtime processes remain under $root" }
             if (Test-Path -LiteralPath $root) {
-                if (-not (Is-InDirectory $root $work)) { throw 'Refusing cleanup outside the unique test workspace' }
                 $profileLogs = Join-Path $root 'Data\logs'
                 if (Test-Path -LiteralPath $profileLogs) {
                     Copy-Item -LiteralPath $profileLogs -Destination (Join-Path $logs ((Split-Path $root -Leaf) + '-device')) -Recurse -Force
