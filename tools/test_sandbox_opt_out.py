@@ -130,7 +130,8 @@ with tempfile.TemporaryDirectory(prefix="gesher-sandbox-opt-out-") as temporary:
                          "public record Signature(int id) { public byte[] toByteArray(){return new byte[]{(byte)id};}}")
     process = work / "Process.java"
     process.write_text("package android.os; public class Process { public static final int FIRST_APPLICATION_UID=10000; }")
-    subprocess.run(["javac", "-d", str(work), str(app), str(host), str(signature), str(process)],
+    subprocess.run(["javac", "-d", str(work), str(app), str(host), str(signature), str(process),
+                    str(ROOT / "app/java/com/gesher/server/PortableContext.java")],
                    check=True, timeout=60)
     subprocess.run(["java", "-cp", str(work), "com.gesher.server.SandboxOptOutHost", str(work)],
                    check=True, timeout=30)

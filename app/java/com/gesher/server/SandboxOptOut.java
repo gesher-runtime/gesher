@@ -42,7 +42,7 @@ final class SandboxOptOut {
         try {
             Properties approved = PrivateStateFile.read(file().toPath());
             return approved != null && approved.containsKey(pkg.packageName)
-                    && receipt(pkg).equals(approved.getProperty(pkg.packageName));
+                    && PortableContext.matchesReceipt(approved.getProperty(pkg.packageName), receipt(pkg));
         } catch (IOException | IllegalArgumentException | SecurityException malformed) {
             return false;
         }
@@ -76,7 +76,7 @@ final class SandboxOptOut {
         if (!unisolated && !"isolated".equals(operation)) {
             throw new IllegalArgumentException("Unknown app isolation setting");
         }
-        String verified = unisolated ? receipt(pkg) : null;
+        String verified = unisolated ? PortableContext.receipt(receipt(pkg)) : null;
         if (unisolated) {
             if (!privateRuntime && isApproved(pkg)) return "unisolated";
             AccountSecretStore.ensureLoaded();

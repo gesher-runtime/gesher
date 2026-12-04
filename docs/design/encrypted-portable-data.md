@@ -40,8 +40,8 @@ portable save/unlock/restore is already implemented or qualified.
 
 `portable_data_cipher.cc` provides a bounded file-envelope primitive using
 Windows CNG AES-256-GCM and PBKDF2-HMAC-SHA256, including streaming archive
-callbacks which do not require plaintext staging files. It is not yet connected to
-portable profile lifecycle or password entry. Its focused Windows fixture also
+callbacks which do not require plaintext staging files. The authority's private
+profile lifecycle and structured password entry now use this primitive. Its focused Windows fixture also
 checks independent Java crypto interoperability; that does not qualify actual
 private-account profile transfer.
 
@@ -80,10 +80,27 @@ streams and basic metadata must restore successfully. Its public entry point
 requires LocalSystem and never publishes the staging tree. `PortableProfile`
 adds an authority-owned mode/recovery journal, explicit password proof for a
 cached profile, protected staging publication and desktop-authorized encrypted
-snapshot replacement. Its integration with session teardown and cross-PC grant
-handling remains incomplete. The localized password dialog and secret IPC
-channel are present but have not been driven through that lifecycle. These
-pieces do not yet make a portable profile ready.
+snapshot replacement. Session teardown joins profile writers before committing;
+failed saves retain the old snapshot and private cache and return an error,
+including a later shutdown after the realm has already stopped. Open/import
+streaming observes service cancellation. Saves on shutdown finish before the
+identity is unloaded; a maintenance worker keeps other profiles' IPC available.
+The localized password dialog and secret IPC channel are present. They still
+require actual desktop and cross-PC qualification before the feature is ready.
+
+## Windows consents after copying
+
+Each fresh import creates a new random Windows consent context in an
+authority-owned private file. The same local generation keeps its context
+across restart. Android app data, accounts and keys are preserved. Windows
+document IDs, PC storage selections and per-app isolation approvals belong to
+their original context, since the same drive letter/path on another PC can
+name entirely different files. Their stored records are retained, but the
+copied profile requires a fresh real Windows selection/approval. The password
+dialog explains this requirement. The initial encryption of an existing local
+profile accepts its existing local approvals; importing any snapshot mints a
+new context and never imports that exception. Desktop request environment
+overrides cannot select the authority's context.
 
 ## Qualification
 

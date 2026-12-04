@@ -21,8 +21,8 @@
       "he": "בחר סיסמה לפתיחת האפליקציות והנתונים שלהן גם במחשב אחר. שמור אותה: גשר אינו יכול לשחזר אותה."
     },
     "portable_unlock_note": {
-      "en": "Enter the password for these portable apps and their data.",
-      "he": "הזן את הסיסמה של האפליקציות הניידות והנתונים שלהן."
+      "en": "Enter the password for these apps and their data. In a copied profile, grant Windows file access and isolation exceptions again.",
+      "he": "הזן את הסיסמה לאפליקציות ולנתונים שלהן. בפרופיל מועתק יש לאשר מחדש גישה לקובצי Windows וחריגות בידוד."
     },
     "portable_password": {
       "en": "Password",

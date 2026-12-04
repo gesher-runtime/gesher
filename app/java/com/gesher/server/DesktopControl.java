@@ -28,6 +28,8 @@ public final class DesktopControl {
         StringBuilder out = new StringBuilder();
         for (String name : List.of("camera.properties", "pc-storage.properties", "app-windows.properties", "proxy.properties")) {
             Properties source = PrivateStateFile.read(system().resolve(name)), clean = new Properties();
+            if (name.equals("pc-storage.properties") && source != null && !PortableContext.acceptsSettings(source))
+                source = null;
             if (source != null) for (String key : source.stringPropertyNames()) {
                 String value = source.getProperty(key);
                 boolean allowed = switch (name) {
@@ -83,6 +85,7 @@ public final class DesktopControl {
                 values.setProperty("pc_drives", args.get(2).equals("-") ? "" : args.get(2)); break;
             default: throw new IllegalArgumentException("Unknown desktop setting");
         }
+        if (name.equals("pc-storage.properties")) PortableContext.bindSettings(values);
         PrivateStateFile.write(system().resolve(name), values);
         return 0;
     }

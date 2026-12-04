@@ -209,9 +209,9 @@ std::vector<BYTE> ReadSmall(HANDLE file) {
   while (at < result.size()) { DWORD read = 0; Win(ReadFile(file, result.data() + at, static_cast<DWORD>(result.size() - at), &read, nullptr)); Need(read != 0, ERROR_HANDLE_EOF); at += read; }
   return result;
 }
-std::array<BYTE, 32> HashFile(HANDLE file) {
+std::array<BYTE, 32> HashFile(HANDLE file, const std::function<bool()>& cancelled = {}) {
   Rewind(file); Digest hash; std::array<BYTE, 65536> buffer{};
-  for (;;) { DWORD read = 0; Win(ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr)); if (!read) break; hash.Add(buffer.data(), read); }
+  for (;;) { Need(!cancelled || !cancelled(), ERROR_CANCELLED); DWORD read = 0; Win(ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr)); if (!read) break; hash.Add(buffer.data(), read); }
   return hash.Finish();
 }
 void Write(HANDLE file, std::span<const BYTE> bytes) {
@@ -296,7 +296,7 @@ struct Stream { std::wstring name; Handle file; };
 struct Node { Handle file; std::vector<Stream> streams; size_t parent = 0; std::wstring leaf, relative; bool directory = true; FILE_ID_INFO id{}; bool readonly_snapshot = false; };
 std::vector<Node> Inventory(HANDLE root, const std::function<bool(std::wstring_view)>& retired = {}, bool writable = false,
     const std::function<bool(HANDLE, std::wstring_view, std::wstring_view)>& readonly_intent = {}, HANDLE authorize_token = nullptr,
-    bool immutable = false, const std::function<bool(std::wstring_view)>& omit = {}) {
+    bool immutable = false, const std::function<bool(std::wstring_view)>& omit = {}, const std::function<bool()>& cancelled = {}) {
   std::vector<Node> result;
   // Directory streams are unsupported throughout the tree, including its
   // retained root. Never commit a migration that leaves an old root ADS behind.
@@ -308,6 +308,7 @@ std::vector<Node> Inventory(HANDLE root, const std::function<bool(std::wstring_v
     if (!result[parent].directory) continue;
     const auto names = Children(result[parent].file.value);
     for (const auto& leaf : names) {
+      Need(!cancelled || !cancelled(), ERROR_CANCELLED);
       Need(result.size() < 100000, ERROR_BUFFER_OVERFLOW);
       const auto relative = result[parent].relative.empty() ? leaf : result[parent].relative + L"\\" + leaf;
       Need(std::count(relative.begin(), relative.end(), L'\\') <= 128, ERROR_BUFFER_OVERFLOW);
@@ -1265,16 +1266,17 @@ class PortableTreeSink {
   uint64_t remaining_ = 0, payload_size_ = 0, stream_size_ = 0, total_ = 0;
   bool main_ = false;
 };
-void DecodePortableTree(HANDLE input, const PortableDataKey& key, HANDLE token, const Security& security, HANDLE root) {
+void DecodePortableTree(HANDLE input, const PortableDataKey& key, HANDLE token, const Security& security, HANDLE root,
+    const std::function<bool()>& cancelled = {}) {
   PortableTreeSink sink(root, token, security);
   const DWORD status = DecryptPortableDataStream(input, key,
-      [&](std::span<const std::byte> bytes) { return sink.Feed(bytes); });
+      [&](std::span<const std::byte> bytes) { return cancelled && cancelled() ? DWORD(ERROR_CANCELLED) : sink.Feed(bytes); });
   Need(status == ERROR_SUCCESS, status); sink.Finish();
 }
 }
 
 DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_token, PSID system_server_sid,
-    HANDLE encrypted_output, const PortableDataKey& key) try {
+    HANDLE encrypted_output, const PortableDataKey& key, const std::function<bool()>& cancelled) try {
   HANDLE raw = nullptr; Win(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)); Handle process_token(raw);
   const auto authority = User(raw);
   Need(IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(authority.data())->User.Sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
@@ -1283,9 +1285,9 @@ DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_t
   Need(!IsWellKnownSid(sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
   Chain source(Full(source_data), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL);
   Security security(sid, system_server_sid); security.Verify(source.get());
-  PortableTreeSource stream(Inventory(source.get(), {}, false, {}, nullptr, true), private_token);
+  PortableTreeSource stream(Inventory(source.get(), {}, false, {}, nullptr, true, {}, cancelled), private_token);
   return EncryptPortableDataStream(encrypted_output, key,
-      [&](std::span<std::byte> bytes, size_t* count) { return stream.Read(bytes, count); });
+      [&](std::span<std::byte> bytes, size_t* count) { return cancelled && cancelled() ? DWORD(ERROR_CANCELLED) : stream.Read(bytes, count); });
 } catch (const Failure& failure) { return failure.code; }
   catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 

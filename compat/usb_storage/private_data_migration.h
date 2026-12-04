@@ -42,7 +42,7 @@ DWORD RewrapPrivateDataBlob(HANDLE desktop_token, HANDLE private_token,
 // path. The output is already opened under the desktop token and receives only
 // ciphertext. This creates a snapshot; the caller owns atomic publication.
 DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_token, PSID system_server_sid,
-    HANDLE encrypted_output, const PortableDataKey& key);
+    HANDLE encrypted_output, const PortableDataKey& key, const std::function<bool()>& cancelled = {});
 // Destination is a fresh, empty authority-private staging directory. Success
 // authenticates the complete archive but does not publish or admit it. Failure
 // invalidates the whole staging generation, including any verified prefix.

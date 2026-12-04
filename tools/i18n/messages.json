@@ -11,7 +11,7 @@
     "portable_setup_title": {"en": "Encrypt portable data", "he": "הצפנת נתונים ניידים"},
     "portable_unlock_title": {"en": "Unlock portable data", "he": "פתיחת הנתונים הניידים"},
     "portable_setup_note": {"en": "Choose a password to open these apps and their data on another PC. Keep it safe: Gesher cannot recover it.", "he": "בחר סיסמה לפתיחת האפליקציות והנתונים שלהן גם במחשב אחר. שמור אותה: גשר אינו יכול לשחזר אותה."},
-    "portable_unlock_note": {"en": "Enter the password for these portable apps and their data.", "he": "הזן את הסיסמה של האפליקציות הניידות והנתונים שלהן."},
+    "portable_unlock_note": {"en": "Enter the password for these apps and their data. In a copied profile, grant Windows file access and isolation exceptions again.", "he": "הזן את הסיסמה לאפליקציות ולנתונים שלהן. בפרופיל מועתק יש לאשר מחדש גישה לקובצי Windows וחריגות בידוד."},
     "portable_password": {"en": "Password", "he": "סיסמה"},
     "portable_confirm_password": {"en": "Confirm password", "he": "אימות הסיסמה"},
     "portable_password_mismatch": {"en": "The passwords do not match.", "he": "הסיסמאות אינן זהות."},

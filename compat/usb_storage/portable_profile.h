@@ -12,18 +12,22 @@ struct PortableProfileSpec {
   PSID system_server_sid = nullptr;
   std::shared_ptr<PortableUnlockSecret> unlock;
   std::function<DWORD()> initial_migration;
+  std::function<bool()> cancelled;
 };
 class PortableProfile final {
  public:
   // A null successful result means this is an ordinary installed profile.
   // No application may start until Open has completed authentication/recovery.
   static DWORD Open(const PortableProfileSpec&, std::unique_ptr<PortableProfile>*, PortableUnlockPrompt*);
+  static DWORD CheckCommitted(const std::wstring& journal_directory);
   ~PortableProfile();
   PortableProfile(const PortableProfile&) = delete;
   PortableProfile& operator=(const PortableProfile&) = delete;
   // Stop and join every profile writer before calling this. A failed commit
   // preserves the prior portable snapshot and the recoverable private cache.
   DWORD Commit();
+  const std::wstring& context() const;
+  bool accepts_legacy_context() const;
  private:
   struct State;
   PortableProfile();

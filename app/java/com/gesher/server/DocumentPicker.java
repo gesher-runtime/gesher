@@ -270,7 +270,7 @@ final class DocumentPicker {
     private static void abandonCreated(File created, Object createdKey) {
         if (created == null || createdKey == null) return;
         try {
-            File current = DocumentsStorageProvider.file(created.getPath());
+            File current = DocumentsStorageProvider.canonicalFile(created.getPath());
             if (createdKey.equals(DesktopFiles.key(current)) && current.isFile() && current.length() == 0)
                 DesktopFiles.delete(current);
         } catch (IOException error) { SystemServer.log("document-picker: unused new file could not be removed: " + error); }
@@ -312,7 +312,7 @@ final class DocumentPicker {
                     // Recheck the resolved parent before the provider's atomic
                     // creation: a remote or unverifiable choice must not create a file.
                     requireLocal(request, backend, parent);
-                    file = DocumentsStorageProvider.file(provider.createDocument(parent.getPath(), request.mimeType, chosen.getName()));
+                    file = DocumentsStorageProvider.file(provider.createDocument(DocumentsStorageProvider.id(parent), request.mimeType, chosen.getName()));
                     created = file;
                     createdKey = DesktopFiles.key(file);
                 } else {
@@ -337,8 +337,8 @@ final class DocumentPicker {
             Set<String> mimeTypes = new LinkedHashSet<>();
             for (File file : files) {
                 uris.add(request.mode == TREE
-                        ? DocumentsContract.buildTreeDocumentUri(DocumentsStorageProvider.AUTHORITY, file.getPath())
-                        : DocumentsContract.buildDocumentUri(DocumentsStorageProvider.AUTHORITY, file.getPath()));
+                        ? DocumentsContract.buildTreeDocumentUri(DocumentsStorageProvider.AUTHORITY, DocumentsStorageProvider.id(file))
+                        : DocumentsContract.buildDocumentUri(DocumentsStorageProvider.AUTHORITY, DocumentsStorageProvider.id(file)));
                 if (request.pickImages) mimeTypes.add(DocumentsStorageProvider.mimeType(file));
             }
             Result result = new Result(resultIntent(request, uris, mimeTypes), uris, created, createdKey);

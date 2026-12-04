@@ -284,7 +284,7 @@ DWORD DesktopResources::Refresh(const char** startup_stage) {
     if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) status = ERROR_SUCCESS;
     if (status != ERROR_SUCCESS) return status;
     status = Write(file, std::wstring_view(file) == L"camera.properties" ? FixedProperties(source, {"image_picker_fallback"}) :
-        FixedProperties(source, {"pc_storage_enabled", "pc_drives"}));
+        FixedProperties(source, {"pc_storage_enabled", "pc_drives", "portable_context"}));
     if (status != ERROR_SUCCESS) return status;
   }
   std::string camera;

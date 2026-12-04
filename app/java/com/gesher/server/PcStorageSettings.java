@@ -78,7 +78,7 @@ public final class PcStorageSettings {
     }
 
     private static PcStorageSettings from(Properties props) {
-        if (props == null) {
+        if (props == null || !PortableContext.acceptsSettings(props)) {
             return new PcStorageSettings(false, List.of());
         }
         boolean enabled = Boolean.parseBoolean(

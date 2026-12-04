@@ -711,6 +711,9 @@ jobs:
             --app-classes out/app/gesher-app-classes.jar \
             --apksig "$RUNNER_TEMP/gesher-apksig.jar"
 
+      - name: Portable Windows consent context contracts
+        run: python3 tools/test_portable_context.py --java-home "$JAVA_HOME"
+
       - name: External storage consent, publication and directory contracts
         run: |
           python3 tools/test_external_storage.py --java-home "$JAVA_HOME" \

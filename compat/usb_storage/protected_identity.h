@@ -22,6 +22,7 @@ DWORD PrepareRuntimeDesktop(const wchar_t* runtime_sid, const wchar_t* capabilit
 // an earlier startup error. These contain status codes, never token resources.
 struct ProtectedIdentityCleanup {
   std::atomic<DWORD> profile_error{ERROR_SUCCESS};
+  std::atomic<DWORD> portable_commit_error{ERROR_SUCCESS};
   DWORD privilege_restore_error = ERROR_SUCCESS;
 };
 

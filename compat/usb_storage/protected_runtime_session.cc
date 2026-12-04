@@ -9,6 +9,7 @@
 #include "private_device_control.h"
 #include "private_device_wire.h"
 #include "private_data_migration.h"
+#include "portable_profile.h"
 #include "compiler_worker.h"
 #include "compiler_admission.h"
 #include "desktop_resources.h"
@@ -303,9 +304,9 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
     }
     char record[1024]{};
     const int length = std::snprintf(record, sizeof(record),
-        "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu launch_stage=%s%s%s%s%.*s\r\n",
+        "Gesher protected startup: stage=%s win32=%lu profile_cleanup_win32=%lu privilege_restore_win32=%lu portable_commit_win32=%lu launch_stage=%s%s%s%s%.*s\r\n",
         stage, static_cast<unsigned long>(status), static_cast<unsigned long>(cleanup.profile_error.load()),
-        static_cast<unsigned long>(cleanup.privilege_restore_error), launch_stage, broker,
+        static_cast<unsigned long>(cleanup.privilege_restore_error), static_cast<unsigned long>(cleanup.portable_commit_error.load()), launch_stage, broker,
         runtime_acl_phase ? " runtime_acl_phase=" : "", runtime_acl_phase ? runtime_acl_phase : "",
         static_cast<int>(runtime_acl_detail.size()), runtime_acl_detail.empty() ? "" : runtime_acl_detail.data());
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(record)) return;
@@ -546,6 +547,14 @@ class Session {
     media_control_.reset();
     media_processes_.clear();
     control_panels_.clear();
+    desktop_resources_.reset();
+    system_view_pins_.reset();
+    if (portable_) {
+      const DWORD committed = users_stopped == ERROR_SUCCESS ? portable_->Commit() : users_stopped;
+      cleanup_.portable_commit_error.store(committed);
+      if (committed != ERROR_SUCCESS) RecordStartup(directory_, "runtime.portable-data-save", committed, cleanup_);
+      portable_.reset(); // Erase the session key before unloading its Windows identity.
+    }
     service_profile_.reset();
     desktop_resources_.reset();
     const DWORD prior_cleanup = cleanup_.profile_error.load();
@@ -569,6 +578,7 @@ class Session {
     return status;
   }
   const char* startup_stage() const { return startup_stage_; }
+  PortableUnlockPrompt portable_prompt() const { return portable_prompt_.load(); }
   const char* runtime_acl_phase() const { return runtime_acl_phase_; }
   void TakeRuntimeAclDetail(std::string* detail) { detail->swap(runtime_acl_detail_); }
   const char* launch_stage() const { return launch_stage_; }
@@ -625,6 +635,8 @@ class Session {
   std::wstring directory_, runtime_, root_, data_, stage_, base_environment_, binder_data_, desktop_sid_, owner_state_;
   std::wstring system_view_;
   std::shared_ptr<void> system_view_pins_;
+  std::unique_ptr<PortableProfile> portable_;
+  std::atomic<PortableUnlockPrompt> portable_prompt_{PortableUnlockPrompt::kNone};
   ProtectedSessionOptions options_;
   HANDLE stop_;
   ProtectedIdentityCleanup& cleanup_;
@@ -941,7 +953,15 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (status != ERROR_SUCCESS) return status;
   if (options_.persistent_device) {
     startup_stage_ = "data.private-migration";
-    status = MigrateDesktopData(desktop);
+    PortableProfileSpec spec;
+    spec.desktop_profile = options_.desktop_profile; spec.private_data = data_; spec.journal_directory = owner_state_;
+    spec.desktop_token = desktop_token_.get(); spec.private_token = identity_->token(); spec.system_server_sid = service_profile_->sid.value;
+    spec.unlock = options_.portable_unlock;
+    spec.initial_migration = [this, desktop] { return MigrateDesktopData(desktop); };
+    spec.cancelled = [this] { return WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT; };
+    PortableUnlockPrompt prompt = PortableUnlockPrompt::kNone;
+    status = PortableProfile::Open(spec, &portable_, &prompt); portable_prompt_.store(prompt);
+    if (status == ERROR_SUCCESS && !portable_) status = MigrateDesktopData(desktop);
     if (status != ERROR_SUCCESS) return status;
   }
   startup_stage_ = "data.protected-directories";
@@ -2726,6 +2746,10 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
       std::wstring(options_.presentation.display.begin(), options_.presentation.display.end()));
   if (options_.presentation.surface_trace) base.push_back(L"GESHER_SURFACE_TRACE_INVALIDATION=1");
   if (options_.presentation.window_debug) base.push_back(L"GESHER_WINDOW_DEBUG=1");
+  if (portable_) {
+    base.push_back(L"GESHER_PORTABLE_CONTEXT=" + portable_->context());
+    base.push_back(portable_->accepts_legacy_context() ? L"GESHER_PORTABLE_LEGACY_CONTEXT=1" : L"GESHER_PORTABLE_LEGACY_CONTEXT=0");
+  }
   startup_stage_ = "runtime.machine-environment";
   status = AppendWindowsMachineEnvironment(&base);
   if (status != ERROR_SUCCESS) return status;
@@ -3655,7 +3679,7 @@ class DesktopRealm final : public PrivateDesktopRealm {
  public:
   DesktopRealm(const std::wstring& directory, const std::wstring& executable, DWORD session, HANDLE service_stop,
       std::wstring_view profile, bool elevated_consent, wchar_t source_drive, wchar_t legacy_drive,
-      const PrivateDevicePresentation& presentation)
+      const PrivateDevicePresentation& presentation, const std::shared_ptr<PortableUnlockSecret>& unlock)
       : stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
         finished_(CreateEventW(nullptr, TRUE, FALSE, nullptr)), directory_(directory), executable_(executable) {
     ProtectedSessionOptions options; options.persistent_device = true; options.desktop_session = session; options.service_stop = service_stop;
@@ -3663,6 +3687,7 @@ class DesktopRealm final : public PrivateDesktopRealm {
     options.desktop_launcher_drive = source_drive;
     options.legacy_documents_drive = legacy_drive;
     options.presentation = presentation;
+    options.portable_unlock = unlock;
     session_ = std::make_unique<Session>(directory, options, stop_.get(), cleanup_);
   }
   ~DesktopRealm() override { Stop(); }
@@ -3697,6 +3722,12 @@ class DesktopRealm final : public PrivateDesktopRealm {
     return session_ && session_->desktop_ready() && WaitForSingleObject(finished_.get(), 0) == WAIT_TIMEOUT &&
         WaitForSingleObject(stop_.get(), 0) == WAIT_TIMEOUT;
   }
+  PortableUnlockPrompt portable_prompt() const { return session_ ? session_->portable_prompt() : PortableUnlockPrompt::kNone; }
+  bool recoverable_stop_error(DWORD status) const override {
+    return status_.load() == ERROR_SUCCESS && status != ERROR_SUCCESS &&
+        status == cleanup_.portable_commit_error.load() && cleanup_.profile_error.load() == ERROR_SUCCESS &&
+        cleanup_.privilege_restore_error == ERROR_SUCCESS;
+  }
   DWORD Execute(const PrivateDeviceRequest& request, HANDLE token, HANDLE caller,
                 PrivateDeviceReply* reply) override {
     std::shared_lock guard(lifetime_);
@@ -3720,7 +3751,7 @@ class DesktopRealm final : public PrivateDesktopRealm {
     if (status != ERROR_SUCCESS) RecordStartup(directory_, failed_stage, status, cleanup_, failed_launch, broker_exit);
     else if (cleanup_.profile_error.load() == ERROR_SUCCESS && cleanup_.privilege_restore_error != ERROR_SUCCESS)
       RecordStartup(directory_, "desktop.stop-privilege-restore", cleanup_.privilege_restore_error, cleanup_);
-    return status != ERROR_SUCCESS ? status : cleanup_.profile_error.load() != ERROR_SUCCESS ?
+    return status != ERROR_SUCCESS ? status : cleanup_.portable_commit_error.load() != ERROR_SUCCESS ? cleanup_.portable_commit_error.load() : cleanup_.profile_error.load() != ERROR_SUCCESS ?
         cleanup_.profile_error.load() : cleanup_.privilege_restore_error;
   }
  private:
@@ -3734,17 +3765,27 @@ class DesktopRealm final : public PrivateDesktopRealm {
 };
 } // namespace
 
+DWORD CheckPrivateDesktopPortableCommit(const std::wstring& directory,
+    const std::wstring& desktop_sid, std::wstring_view profile) {
+  if (!protected_profile_name_detail::DesktopSid(desktop_sid)) return ERROR_INVALID_SID;
+  std::wstring hash; const DWORD status = HashText(profile, &hash);
+  if (status != ERROR_SUCCESS) return status;
+  return PortableProfile::CheckCommitted(directory + L"\\installation-state\\" + desktop_sid + L"\\desktop-" + hash);
+}
+
 DWORD CreatePrivateDesktopRealm(const std::wstring& directory, const std::wstring& executable,
     DWORD session, HANDLE caller_token, HANDLE service_stop, std::wstring_view profile, bool elevated_consent,
     wchar_t source_drive, wchar_t legacy_drive, const PrivateDevicePresentation& presentation, HANDLE caller_process,
+    const std::shared_ptr<PortableUnlockSecret>& unlock, PortableUnlockPrompt* prompt,
     std::unique_ptr<PrivateDesktopRealm>* result) try {
-  if (!session || !caller_token || !service_stop || !caller_process || !result || *result) return ERROR_INVALID_PARAMETER;
+  if (!session || !caller_token || !service_stop || !caller_process || !result || *result || !prompt) return ERROR_INVALID_PARAMETER;
   DWORD token_session = 0, bytes = 0;
   if (!GetTokenInformation(caller_token, TokenSessionId, &token_session, sizeof(token_session), &bytes) ||
       token_session != session) return ERROR_ACCESS_DENIED;
   auto realm = std::make_unique<DesktopRealm>(directory, executable, session, service_stop, profile, elevated_consent,
-      source_drive, legacy_drive, presentation);
+      source_drive, legacy_drive, presentation, unlock);
   const DWORD status = realm->Start(caller_process, service_stop);
+  *prompt = realm->portable_prompt();
   if (status != ERROR_SUCCESS) return status;
   *result = std::move(realm);
   return ERROR_SUCCESS;

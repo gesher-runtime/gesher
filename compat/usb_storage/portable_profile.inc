@@ -83,6 +83,8 @@ struct PortableProfile::State {
   std::unique_ptr<PortableDataKey> key;
   PortableJournal journal;
   bool recorded = false, active = false;
+  std::wstring context;
+  bool legacy_context = false;
   explicit State(const PortableProfileSpec& input)
       : spec(input), authority_user(PortableAuthorityUser()), private_user(User(input.private_token)),
         authority_security(reinterpret_cast<const TOKEN_USER*>(authority_user.data())->User.Sid),
@@ -122,6 +124,29 @@ struct PortableProfile::State {
     Handle data(gesher::usb_storage::Open(private_parent.get(), L"data", access,
         FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE));
     Info(data.value, true); data_security.Verify(data.value); return data;
+  }
+  void Context(HANDLE data, bool create, bool legacy = false) {
+    Handle system(gesher::usb_storage::Open(data, L"system", FILE_ALL_ACCESS,
+        create ? FILE_OPEN_IF : FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        create ? data_security.sd.value : nullptr));
+    Info(system.value, true); data_security.Verify(system.value, true);
+    if (create) {
+      const auto leaf = L"portable-context-" + PortableNonce() + L".pending";
+      Handle output(gesher::usb_storage::Open(system.value, leaf, FILE_ALL_ACCESS,
+          FILE_CREATE, false, FILE_SHARE_READ, authority_security.sd.value));
+      std::vector<BYTE> bytes{'G','S','H','R','P','C','0','1'};
+      std::array<BYTE, 16> nonce{};
+      Need(BCryptGenRandom(nullptr, nonce.data(), static_cast<ULONG>(nonce.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0);
+      bytes.insert(bytes.end(), nonce.begin(), nonce.end()); ArchiveNumber(bytes, legacy ? 1 : 0, 4); ArchiveNumber(bytes, 0, 4);
+      Write(output.value, bytes); authority_security.Verify(output.value);
+      Rename(output.value, system.value, L"portable-context", true);
+    }
+    Handle input(gesher::usb_storage::Open(system.value, L"portable-context", GENERIC_READ | READ_CONTROL,
+        FILE_OPEN, false, FILE_SHARE_READ));
+    Info(input.value, false); authority_security.Verify(input.value); Need(Size(input.value) == 32);
+    const auto bytes = ReadSmall(input.value);
+    Need(!std::memcmp(bytes.data(), "GSHRPC01", 8) && ArchiveValue(bytes, 24, 4) <= 1 && ArchiveValue(bytes, 28, 4) == 0);
+    context = Hex(bytes.data() + 8, 16); legacy_context = ArchiveValue(bytes, 24, 4) == 1;
   }
   bool Detect() {
     if (spec.desktop_profile.empty()) { Need(!recorded, ERROR_INVALID_NAME); return false; }
@@ -185,18 +210,19 @@ struct PortableProfile::State {
     });
     journal.output_leaf.clear(); journal.output = {}; journal.candidate = {};
   }
-  void Commit();
+  void Commit(bool opening = false);
   void Import(HANDLE snapshot, const std::array<BYTE, 32>& hash);
   void RecoverImport();
   void Unlock(PortableUnlockPrompt* prompt);
 };
 
-void PortableProfile::State::Commit() {
+void PortableProfile::State::Commit(bool opening) {
   Need(active && key && desktop, ERROR_INVALID_STATE);
   auto data = Data(FILE_READ_ATTRIBUTES | READ_CONTROL);
   Need(Same(Id(data.value), journal.data), ERROR_NOT_SAME_OBJECT);
   Handle original;
-  try { original = Snapshot(); Need(HashFile(original.value) == journal.committed, ERROR_REVISION_MISMATCH); }
+  const std::function<bool()> cancelled = opening ? spec.cancelled : std::function<bool()>{};
+  try { original = Snapshot(); Need(HashFile(original.value, cancelled) == journal.committed, ERROR_REVISION_MISMATCH); }
   catch (const Failure& failure) { if (!PortableMissing(failure) || !PortableZero(journal.committed)) throw; }
   RemovePendingOutput();
   journal.output_leaf = L"portable-data-" + PortableNonce() + L".pending";
@@ -205,9 +231,9 @@ void PortableProfile::State::Commit() {
       FILE_ALL_ACCESS, FILE_CREATE, false, 0)); Info(output.value, false); });
   journal.output = Id(output.value); journal.phase = kPortableSaving; journal.candidate = {}; Save();
   const DWORD status = WritePortablePrivateData(spec.private_data, spec.private_token, spec.system_server_sid,
-      output.value, *key);
+      output.value, *key, cancelled);
   Need(status == ERROR_SUCCESS, status);
-  journal.candidate = HashFile(output.value); Save();
+  journal.candidate = HashFile(output.value, cancelled); Save();
   // The pinned input refused concurrent writers throughout export. Replacement
   // changes only a directory entry in the retained, desktop-authorized parent.
   // Publication itself also runs with that desktop token, never SYS's rights.
@@ -275,7 +301,11 @@ void PortableProfile::State::Import(HANDLE snapshot, const std::array<BYTE, 32>&
     Handle stage(gesher::usb_storage::Open(private_parent.get(), journal.stage_leaf, FILE_ALL_ACCESS,
         FILE_CREATE, true, FILE_SHARE_READ | FILE_SHARE_WRITE, data_security.sd.value));
     data_security.Verify(stage.value); journal.stage = Id(stage.value); Save();
-    DecodePortableTree(snapshot, *key, spec.private_token, data_security, stage.value);
+    DecodePortableTree(snapshot, *key, spec.private_token, data_security, stage.value, spec.cancelled);
+    // A copied Windows path or prior desktop approval must not authorize a
+    // different PC/user's resource. Keep the app's records, but mint this
+    // generation's Windows consent domain after complete authentication.
+    Context(stage.value, true, false);
   }
   journal.phase = kPortableVerified; Save(); RecoverImport();
 }
@@ -290,10 +320,10 @@ void PortableProfile::State::Unlock(PortableUnlockPrompt* prompt) {
     RemovePendingOutput(); journal.phase = kPortableInitial; Save();
     Derive(INVALID_HANDLE_VALUE, prompt);
     const DWORD migrated = spec.initial_migration(); Need(migrated == ERROR_SUCCESS, migrated);
-    auto data = Data(FILE_READ_ATTRIBUTES | READ_CONTROL); journal.data = Id(data.value); Save();
-    active = true; Commit(); journal.phase = kPortableOpen; Save(); *prompt = PortableUnlockPrompt::kNone; return;
+    auto data = Data(); Context(data.value, true, true); journal.data = Id(data.value); Save();
+    active = true; Commit(true); journal.phase = kPortableOpen; Save(); *prompt = PortableUnlockPrompt::kNone; return;
   }
-  const auto hash = HashFile(snapshot.value);
+  const auto hash = HashFile(snapshot.value, spec.cancelled);
   Derive(snapshot.value, prompt);
   bool cached = hash == journal.committed;
   if (journal.phase == kPortableSaving && !PortableZero(journal.candidate) && hash == journal.candidate) {
@@ -303,7 +333,7 @@ void PortableProfile::State::Unlock(PortableUnlockPrompt* prompt) {
     auto data = Data(FILE_READ_ATTRIBUTES | READ_CONTROL);
     Need(Same(Id(data.value), journal.data), ERROR_NOT_SAME_OBJECT);
     const DWORD status = DecryptPortableDataStream(snapshot.value, *key,
-        [](std::span<const std::byte>) { return DWORD(ERROR_SUCCESS); });
+        [&](std::span<const std::byte>) { return spec.cancelled && spec.cancelled() ? DWORD(ERROR_CANCELLED) : DWORD(ERROR_SUCCESS); });
     Need(status == ERROR_SUCCESS, status); // Password proof, even with a local DPAPI cache.
     RemovePendingOutput();
   } else {
@@ -322,11 +352,14 @@ void PortableProfile::State::Unlock(PortableUnlockPrompt* prompt) {
       ErasePortableTree(private_parent.get(), journal.previous_leaf, journal.previous, data_security);
     journal.previous_leaf.clear(); journal.previous = {};
   }
+  auto data = Data(); Context(data.value, false);
   journal.phase = kPortableOpen; Save(); active = true; *prompt = PortableUnlockPrompt::kNone;
 }
 
 PortableProfile::PortableProfile() = default;
 PortableProfile::~PortableProfile() = default;
+const std::wstring& PortableProfile::context() const { return state_->context; }
+bool PortableProfile::accepts_legacy_context() const { return state_->legacy_context; }
 DWORD PortableProfile::Open(const PortableProfileSpec& spec, std::unique_ptr<PortableProfile>* result, PortableUnlockPrompt* prompt) try {
   struct Erase { const PortableProfileSpec& spec; ~Erase() { if (spec.unlock) spec.unlock->Clear(); } } erase{spec};
   Need(result && !*result && prompt, ERROR_INVALID_PARAMETER); *prompt = PortableUnlockPrompt::kNone;
@@ -342,3 +375,12 @@ DWORD PortableProfile::Open(const PortableProfileSpec& spec, std::unique_ptr<Por
 DWORD PortableProfile::Commit() try { Need(state_ && state_->active, ERROR_INVALID_STATE); state_->Commit(); return ERROR_SUCCESS; }
 catch (const Failure& failure) { return failure.code; }
 catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+DWORD PortableProfile::CheckCommitted(const std::wstring& directory) try {
+  const auto authority = PortableAuthorityUser(); Security security(reinterpret_cast<const TOKEN_USER*>(authority.data())->User.Sid);
+  Chain root(Full(directory), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES); security.Verify(root.get());
+  Handle file(gesher::usb_storage::Open(root.get(), kPortableJournal, GENERIC_READ | READ_CONTROL, FILE_OPEN, false, FILE_SHARE_READ));
+  Info(file.value, false); security.Verify(file.value); Need(Size(file.value) <= 668);
+  const auto state = PortableDecode(ReadSmall(file.value));
+  return state.phase == kPortableClean ? ERROR_SUCCESS : ERROR_NOT_READY;
+} catch (const Failure& failure) { return PortableMissing(failure) ? ERROR_SUCCESS : failure.code; }
+  catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
