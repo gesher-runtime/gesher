@@ -31,6 +31,15 @@ public final class UnattachedSecurityDevice {
         return file.isFile() && Integer.toString(pid).equals(Files.readString(file.toPath()).trim());
     }
 
+    private static File fixtureReadyFile() {
+        return new File(Device.dataDir(), "system/unattached-security.ready");
+    }
+
+    private static boolean fixtureReady(int pid, long birth) throws Exception {
+        File file = fixtureReadyFile();
+        return file.isFile() && (pid + " " + birth).equals(Files.readString(file.toPath()).trim());
+    }
+
     private static void record(Properties state, String name, int pid, long birth) {
         require(pid > 0 && birth > 0, "Owned device process has no live creation identity");
         state.setProperty(name, Integer.toString(pid));
@@ -50,8 +59,10 @@ public final class UnattachedSecurityDevice {
                 Zygote.quote(directory + "binderd.exe") + " " + device,
                 Zygote.quote(directory + "servicemanager.exe"),
                 Zygote.commandLine(vm, UnattachedSecurityDevice.class.getName(), List.of("server"))),
-                List.of(new File(logs, "binderd.log"), new File(logs, "servicemanager.log"),
-                        new File(logs, "system_server.log")), List.of("GESHER_BINDER=" + device));
+                // Keep the original fixture's logs if a failing later launcher
+                // starts a replacement device in the same log directory.
+                List.of(new File(logs, device + "-binderd.log"), new File(logs, device + "-servicemanager.log"),
+                        new File(logs, device + "-system_server.log")), List.of("GESHER_BINDER=" + device));
         try {
             // Capture every native-owned generation before any record validation
             // or filesystem publication can fail. Cleanup never depends on how
@@ -67,12 +78,13 @@ public final class UnattachedSecurityDevice {
             record(state, Device.SYSTEM_SERVER, children[2], births[2]);
             Device.write(Device.stateFile(), state);
             long deadline = System.nanoTime() + 60_000_000_000L;
-            while (!ready(children[2]) && System.nanoTime() < deadline) {
+            while ((!ready(children[2]) || !fixtureReady(children[2], births[2])) && System.nanoTime() < deadline) {
                 require(Device.alive(state, Device.SYSTEM_SERVER) && Device.alive(state, Device.BINDERD),
                         "Genuine fixture SystemServer exited before readiness");
                 Thread.sleep(10);
             }
-            require(ready(children[2]), "Genuine fixture SystemServer readiness timed out");
+            require(ready(children[2]) && fixtureReady(children[2], births[2]),
+                    "Genuine fixture SystemServer/control-service readiness timed out");
         } catch (Throwable failure) {
             for (int i = children.length - 1; i >= 0; --i) {
                 try {
@@ -214,6 +226,10 @@ public final class UnattachedSecurityDevice {
                         return true;
                     }
                 });
+                // Main's readiness precedes this worker's registration. Do not
+                // report a usable fixture until its actual service is published.
+                Files.writeString(fixtureReadyFile().toPath(), Process.myPid() + " " +
+                        Zygote.startTime(Process.myPid()) + "\n", StandardCharsets.UTF_8);
             } catch (Throwable failure) {
                 failure.printStackTrace();
                 System.exit(1);

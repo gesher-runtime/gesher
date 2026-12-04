@@ -93,6 +93,7 @@ $script:checks = 0
 $script:knownProcesses = @{}
 $script:deviceRoot = $null
 $script:deviceLogs = $null
+$script:fixtureDeviceState = $null
 $script:failed = $false
 $script:vm = @()
 
@@ -274,7 +275,16 @@ function UseDevice {
 }
 
 function Launcher([string] $Label, [string[]] $Arguments) {
-    InvokeVm $Label (@('com.gesher.app.Launcher') + $Arguments)
+    $result = InvokeVm $Label (@('com.gesher.app.Launcher') + $Arguments)
+    if ($script:fixtureDeviceState -and $Arguments -and $Arguments[0] -ne 'shutdown') {
+        $current = DeviceState
+        foreach ($key in 'device', 'protected_binder', 'binderd', 'binderd.start', 'system_server', 'system_server.start') {
+            if ($current[$key] -cne $script:fixtureDeviceState[$key]) {
+                throw "$Label replaced the genuine security fixture device ($key); inspect its uniquely named startup logs."
+            }
+        }
+    }
+    return $result
 }
 
 function StartSecurityDevice([string] $Label, [string] $Check) {
@@ -284,6 +294,7 @@ function StartSecurityDevice([string] $Label, [string] $Check) {
     if ($state['protected_binder'] -cne 'true') {
         throw 'The account security fixture did not retain native protected Binder admission.'
     }
+    $script:fixtureDeviceState = $state.Clone()
     return $state
 }
 
