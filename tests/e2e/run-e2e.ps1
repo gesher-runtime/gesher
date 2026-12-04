@@ -80,8 +80,9 @@ function Save-PrivateRuntimeFailure([string]$Name) {
   # Capture before shutdown/retry can replace the native failure phase.
   try {
     $native = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-startup.log'
+    $installation = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-installation.log'
     $server = Join-Path (Get-GesherPrivateRealmForTest) 'logs\system_server.log'
-    foreach ($item in @(@('native', $native), @('system-server', $server))) {
+    foreach ($item in @(@('native', $native), @('installation', $installation), @('system-server', $server))) {
       if (Test-Path -LiteralPath $item[1] -PathType Leaf) {
         $tail = Get-Content -LiteralPath $item[1] -Tail 240 -ErrorAction Stop
         $tail | Set-Content -LiteralPath (Join-Path $OutDir "$Name.$($item[0]).log")

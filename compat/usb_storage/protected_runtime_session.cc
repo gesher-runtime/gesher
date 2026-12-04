@@ -254,10 +254,12 @@ DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = nullptr, bo
 // last-startup record is outside the guest runtime/data and is never an input.
 // Do not accept a caller-selected filename, export resources, or change the
 // actual startup result if writing diagnostics fails.
+enum class LifecycleLog { kStartup, kInstallation };
 void RecordStartup(const std::wstring& directory, const char* stage, DWORD status,
                    const ProtectedIdentityCleanup& cleanup = {}, const char* launch_stage = "none",
                    std::optional<DWORD> broker_exit = std::nullopt,
-                   std::string_view runtime_acl_detail = {}, const char* runtime_acl_phase = nullptr) noexcept {
+                   std::string_view runtime_acl_detail = {}, const char* runtime_acl_phase = nullptr,
+                   LifecycleLog log = LifecycleLog::kStartup) noexcept {
   struct PreserveError {
     DWORD value = GetLastError();
     ~PreserveError() { SetLastError(value); }
@@ -268,7 +270,8 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
         L"O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &raw, nullptr)) return;
     const LocalMemory security(raw);
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), raw, FALSE};
-    const Handle file(CreateFileW((directory + L"\\protected-startup.log").c_str(),
+    const auto path = directory + (log == LifecycleLog::kInstallation ? L"\\protected-installation.log" : L"\\protected-startup.log");
+    const Handle file(CreateFileW(path.c_str(),
         FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ,
         &attributes, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (file.get() == INVALID_HANDLE_VALUE) return;
@@ -1435,6 +1438,10 @@ DWORD Session::StopInstallation(const std::wstring& package, const std::wstring&
 }
 DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     const std::vector<std::byte>& payload) {
+  const auto failure = [this](DWORD status, const char* phase) {
+    RecordStartup(directory_, phase, status, {}, "none", std::nullopt, {}, nullptr, LifecycleLog::kInstallation);
+    return status;
+  };
   if (!entry.system_server || !entry.initialized || request.pid || request.start_time || request.uid ||
       request.target_sdk || request.flags || request.lifetime_milliseconds) return ERROR_ACCESS_DENIED;
   if (request.operation != wire::Operation::kStopInstallation && request.start_sequence) return ERROR_INVALID_DATA;
@@ -1443,9 +1450,10 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
   const std::wstring package = Wide(raw_package), owner = Wide(raw_owner);
   if (!PackageName(package) || !ValidInstallationOwner(owner)) return ERROR_INVALID_PARAMETER;
   if (request.operation == wire::Operation::kRetireInstallation) return RetireOwner(package, owner);
+  RecordStartup(directory_, "installation.begin", ERROR_SUCCESS, {}, "none", std::nullopt, {}, nullptr, LifecycleLog::kInstallation);
   Entry marker; marker.package = package; marker.installation = owner;
   Handle owner_pin; DWORD status = PinOwner(marker, &owner_pin);
-  if (status != ERROR_SUCCESS) return status;
+  if (status != ERROR_SUCCESS) return failure(status, "installation.pin-owner");
   if (options_.persistent_device && request.operation == wire::Operation::kRevokeInstallation) {
     auto transition = Transition(package, owner, false); PrivatePackageMode mode{};
     status = QueryPrivatePackageTransition(transition, &mode);
@@ -1470,30 +1478,31 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     if (!FlushFileBuffers(record.get())) return GetLastError();
   }
   status = registration_->RevokeInstallation(owner);
-  if (status != ERROR_SUCCESS) return status;
+  if (status != ERROR_SUCCESS) return failure(status, "installation.revoke-binder");
   status = StopInstallation(package, owner);
-  if (status != ERROR_SUCCESS) return status;
+  if (status != ERROR_SUCCESS) return failure(status, "installation.stop-users");
   if (request.operation == wire::Operation::kRestoreInstallation ||
       (request.operation == wire::Operation::kStopInstallation && !already_revoked)) {
     if (options_.persistent_device && request.operation == wire::Operation::kRestoreInstallation) {
       auto transition = Transition(package, owner, false);
       status = RefreshPrivatePackageTransition(transition);
-      if (status != ERROR_SUCCESS) return status;
+      if (status != ERROR_SUCCESS) return failure(status, "installation.refresh-data-identities");
       PrivatePackageMode mode{};
       status = QueryPrivatePackageTransition(transition, &mode);
+      if (status != ERROR_SUCCESS) return failure(status, "installation.query-data-mode");
       if (status == ERROR_SUCCESS) status = DesktopGrants(package, mode == PrivatePackageMode::kDesktop);
-      if (status != ERROR_SUCCESS) return status;
+      if (status != ERROR_SUCCESS) return failure(status, "installation.restore-data-acls");
     }
     std::wstring owner_directory;
     status = PrepareOwnerDirectory(package, &owner_directory);
-    if (status != ERROR_SUCCESS) return status;
+    if (status != ERROR_SUCCESS) return failure(status, "installation.owner-directory");
     ProtectedOwnerJournal journal;
     status = journal.Open(owner_directory);
     bool retired = false;
     if (status == ERROR_SUCCESS) status = journal.Retired(owner, &retired);
-    if (status != ERROR_SUCCESS || retired) return status != ERROR_SUCCESS ? status : ERROR_ACCESS_DENIED;
+    if (status != ERROR_SUCCESS || retired) return failure(status != ERROR_SUCCESS ? status : ERROR_ACCESS_DENIED, "installation.owner-journal");
     status = registration_->RestoreInstallation(owner);
-    if (status != ERROR_SUCCESS) return status;
+    if (status != ERROR_SUCCESS) return failure(status, "installation.restore-binder");
     revoked_installations_.erase(key);
     if (!DeleteFileW(revocation_path.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) return GetLastError();
   }
@@ -2837,7 +2846,14 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
       }
       Sleep(25);
     }
-    if (!found) return ERROR_TIMEOUT;
+    if (!found) {
+      if (WaitForSingleObject(server->launch->process(), 0) == WAIT_OBJECT_0) {
+        startup_stage_ = "runtime.system-server-exited-before-ready";
+        return ERROR_PROCESS_ABORTED;
+      }
+      if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_CANCELLED;
+      return ERROR_TIMEOUT;
+    }
     desktop_booted_.store(true);
     SetEvent(desktop_ready_.get());
   }

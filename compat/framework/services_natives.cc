@@ -453,8 +453,11 @@ static jboolean Zygote_retireProtectedInstallation(JNIEnv* env, jclass, jstring 
 static jboolean Zygote_changeProtectedInstallation(JNIEnv* env, jclass, jstring package,
                                                      jlong high, jlong low, jboolean revoke) {
     if (gesher::usb_storage::ProtectedRuntimeEnabled()) {
-        return gesher::usb_storage::ProtectedChangeInstallation(ZygoteString(env, package),
-            ZygoteOwner(high, low), revoke == JNI_TRUE) == ERROR_SUCCESS;
+        const DWORD status = gesher::usb_storage::ProtectedChangeInstallation(ZygoteString(env, package),
+            ZygoteOwner(high, low), revoke == JNI_TRUE);
+        if (status != ERROR_SUCCESS) std::fprintf(stderr, "gesher-zygote: private installation %s failed (Windows error %lu)\n",
+            revoke == JNI_TRUE ? "revoke" : "restore", static_cast<unsigned long>(status));
+        return status == ERROR_SUCCESS;
     }
     return gesher::zygote::ChangeProtectedInstallation(ZygoteInstallation(high, low), revoke == JNI_TRUE);
 }
