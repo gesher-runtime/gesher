@@ -2,6 +2,7 @@
 // authentication, private application execution and consent run in installed CI.
 #include "../../compat/shell/private_device_launcher.h"
 #include "../../compat/usb_storage/private_device_control.h"
+#include "../../compat/usb_storage/protected_process_environment.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -30,6 +31,18 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
 }
 }
 int wmain() {
+  const auto block = [](std::initializer_list<const wchar_t*> entries) {
+    std::wstring value;
+    for (const auto* entry : entries) { value += entry; value.push_back(L'\0'); }
+    return value;
+  };
+  const auto base = block({L"ANDROID_DATA=authority-private", L"GESHER_DISPLAY=800x400", L"SystemRoot=C:\\Windows"});
+  Check(PrivateProcessEnvironmentBase(base, {}) == base, "server and compiler retain the initial realm display");
+  Check(PrivateProcessEnvironmentBase(base, {L"GESHER_DISPLAY=800x400@160"}) ==
+      block({L"ANDROID_DATA=authority-private", L"SystemRoot=C:\\Windows"}),
+      "the app's actual display replaces its inherited presentation without a duplicate name");
+  Check(PrivateProcessEnvironmentBase(base, {L"ANDROID_DATA=caller-selected"}) == base,
+      "process additions cannot replace trusted filesystem identity");
   // Child-process-only environment; no service, real profile, VM or app is used.
   SetEnvironmentVariableW(L"GESHER_PROFILE", L"C:\\Isolated Route Fixture");
   for (const auto* key : {L"GESHER_DISPLAY", L"GESHER_SURFACE_TRACE_INVALIDATION", L"GESHER_WINDOW_DEBUG",

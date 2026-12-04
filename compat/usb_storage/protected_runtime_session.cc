@@ -11,6 +11,7 @@
 #include "private_data_migration.h"
 #include "portable_profile.h"
 #include "protected_revocation_marker.h"
+#include "protected_process_environment.h"
 #include "compiler_worker.h"
 #include "compiler_admission.h"
 #include "desktop_resources.h"
@@ -710,7 +711,7 @@ std::wstring Session::VmOptions() const {
 }
 std::wstring Session::Environment(uint32_t uid, const std::vector<std::wstring>& additions,
                                  const std::wstring& temporary) {
-  std::wstring result = base_environment_;
+  std::wstring result = PrivateProcessEnvironmentBase(base_environment_, additions);
   for (const auto& value : {L"GESHER_UID=" + std::to_wstring(uid),
                            L"GESHER_BINDER_UID=" + std::to_wstring(uid),
                            L"TEMP=" + temporary, L"TMP=" + temporary}) {
