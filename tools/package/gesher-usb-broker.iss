@@ -54,6 +54,7 @@ Name: "{#RuntimeDir}\system\etc\security"
 
 [UninstallDelete]
 Type: files; Name: "{#BrokerDir}\protected-startup.log"
+Type: files; Name: "{#BrokerDir}\protected-installation.log"
 Type: dirifempty; Name: "{#BrokerDir}"
 
 [Code]
