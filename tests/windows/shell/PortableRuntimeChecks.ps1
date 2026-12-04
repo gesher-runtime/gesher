@@ -20,6 +20,9 @@ Set-StrictMode -Version Latest
 if (-not ('PortablePasswordAutomation' -as [type])) {
     Add-Type -Path (Join-Path $PSScriptRoot '../helpers/PortablePasswordAutomation.cs')
 }
+if (-not ('PortableRuntimeProcess' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot '../helpers/PortableRuntimeProcess.cs')
+}
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $PSVersionTable.PSVersion.Major -lt 7) {
     throw 'PortableRuntimeChecks requires Windows and pwsh 7; it is not a host-only fixture.'
 }
@@ -247,30 +250,28 @@ function Stop-OwnedProcesses([string] $Root) {
 function Stop-PortableDevice([string] $Root, [string] $Runtime, [string] $Name) {
     $stateFile = Join-Path (Get-GesherPrivateRealmForTest (Join-Path $Root 'Data')) 'data\system\gesher-device'
     $running = @()
-    if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
-        $state = @{}
-        foreach ($line in Get-Content -LiteralPath $stateFile) {
-            if ($line -match '^(binderd|servicemanager|system_server)(\.start)?=(\d+)$') { $state[$Matches[1] + $Matches[2]] = $Matches[3] }
+    try {
+        if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+            $state = @{}
+            foreach ($line in Get-Content -LiteralPath $stateFile) {
+                if ($line -match '^(binderd|servicemanager|system_server)(\.start)?=(\d+)$') { $state[$Matches[1] + $Matches[2]] = $Matches[3] }
+            }
+            foreach ($role in 'binderd', 'servicemanager', 'system_server') {
+                if (-not $state.ContainsKey($role)) { continue }
+                Assert-PortableRuntime ($state.ContainsKey($role + '.start')) 'Portable state omitted the process birth identity'
+                $process = [PortableRuntimeProcess]::Retain([uint32]$state[$role], [long]$state[$role + '.start'])
+                if (-not $process) { continue }
+                try {
+                    Assert-PortableRuntime ((Is-InDirectory $process.Image (Join-Path $env:ProgramFiles 'Gesher Raw USB Broker\runtime')) -and $process.Birth -ge $testStarted.ToFileTimeUtc()) 'Refusing to shut down a portable state file that names a foreign process'
+                    $running += $process
+                } catch { $process.Dispose(); throw }
+            }
         }
-        foreach ($role in 'binderd', 'servicemanager', 'system_server') {
-            if (-not $state.ContainsKey($role)) { continue }
-            $process = Get-Process -Id ([int]$state[$role]) -ErrorAction SilentlyContinue
-            if (-not $process) { continue }
-            try {
-                if ($state.ContainsKey($role + '.start') -and $process.StartTime.ToFileTimeUtc() -ne [long]$state[$role + '.start']) { continue }
-                Assert-PortableRuntime ((Is-InDirectory $process.Path (Join-Path $env:ProgramFiles 'Gesher Raw USB Broker\runtime')) -and $process.StartTime.ToUniversalTime() -ge $testStarted) 'Refusing to shut down a portable state file that names a foreign process'
-                $running += @{ Id=$process.Id; Start=$process.StartTime.ToFileTimeUtc() }
-            } finally { $process.Dispose() }
+        $null = Invoke-App $Runtime @('shutdown') $Name 45
+        foreach ($process in $running) {
+            Assert-PortableRuntime $process.HasExited 'Private portable runtime process survived shutdown'
         }
-    }
-    $null = Invoke-App $Runtime @('shutdown') $Name 45
-    foreach ($owned in $running) {
-        $process = Get-Process -Id $owned.Id -ErrorAction SilentlyContinue
-        if ($process) {
-            try { Assert-PortableRuntime ($process.StartTime.ToFileTimeUtc() -ne $owned.Start) 'Private portable runtime process survived shutdown' }
-            finally { $process.Dispose() }
-        }
-    }
+    } finally { foreach ($process in $running) { $process.Dispose() } }
     Assert-PortableRuntime (Test-Path -LiteralPath (Join-Path $Root 'Data\portable-data.gsh') -PathType Leaf) 'Shutdown did not publish the encrypted portable snapshot'
     Assert-PortableRuntime (-not (Test-Path -LiteralPath (Join-Path $Root 'Data\data\app'))) 'Portable drive contains plaintext installed application code/data'
     Assert-PortableRuntime (@(Owned-Processes $Root).Count -eq 0) "Portable device still running after shutdown: $Root"
