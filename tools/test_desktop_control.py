@@ -71,6 +71,7 @@ def main():
         classes.mkdir()
         sources = [support, ROOT / 'app/java/com/gesher/server/DesktopControl.java',
                    ROOT / 'app/java/com/gesher/server/PrivateStateFile.java',
+                   ROOT / 'app/java/com/gesher/server/PortableContext.java',
                    ROOT / 'app/java/com/gesher/net/ProxySetting.java']
         # Device is public because the production proxy class is another package.
         text = support.read_text(encoding='utf-8').replace('class Device { static String root; public static String dataDir() { return root; } }', '')
