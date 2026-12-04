@@ -1268,6 +1268,10 @@ final class Installer {
         if (e == null) return false;
         ApkPackage target = mPm.get(packageName);
         if (!ordinaryInstalled(target)) throw new SecurityException("System or nonpersistent package");
+        // removePrepared clears the package's enabled state after publication.
+        // Native retirement must still name this exact installation generation.
+        final java.util.UUID removalOwner = ProtectedRuntime.enabled()
+                ? java.util.UUID.fromString(target.enabledStateOwner()) : null;
         String container = AppSandbox.installationContainer(target);
         PackageRemovalStorage quarantine = new PackageRemovalStorage(packageName, e.codePath);
         mPm.beginPackageRemoval(target);
@@ -1334,7 +1338,7 @@ final class Installer {
                 reconcileAccountRemovalsBestEffort();
             }
         }
-        if (ProtectedRuntime.enabled() && !Zygote.retireProtectedInstallation(target))
+        if (removalOwner != null && !Zygote.retireProtectedInstallation(packageName, removalOwner))
             throw new IOException("Package removal committed; native installation retirement remains pending for " + packageName);
         quarantine.discard(); // Locked remnants stay private and are reaped at next boot.
         Dexopt.deleteProfiles(packageName);

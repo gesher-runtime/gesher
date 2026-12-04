@@ -288,9 +288,8 @@ public final class Zygote {
         return nativeCommitProtectedIsolation(pkg.packageName, owner.getMostSignificantBits(), owner.getLeastSignificantBits(), desktop);
     }
 
-    static boolean retireProtectedInstallation(ApkPackage pkg) {
-        UUID owner = UUID.fromString(pkg.enabledStateOwner());
-        return nativeRetireProtectedInstallation(pkg.packageName, owner.getMostSignificantBits(), owner.getLeastSignificantBits());
+    static boolean retireProtectedInstallation(String packageName, UUID owner) {
+        return nativeRetireProtectedInstallation(packageName, owner.getMostSignificantBits(), owner.getLeastSignificantBits());
     }
 
     static boolean changeProtectedInstallation(ApkPackage pkg, boolean revoke) {

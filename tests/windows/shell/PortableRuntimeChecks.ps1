@@ -475,6 +475,9 @@ namespace Gesher {
     Assert-PackageProfile $afterUpdate $copy $copyRuntime
     if ($ComponentsApk) {
         $null = Invoke-App $copyRuntime @('uninstall', 'com.gesher.components') 'copy-remove-components'
+        $remaining = Invoke-App $copyRuntime @('list') 'copy-list-after-component-removal'
+        Assert-PortableRuntime ($remaining -notmatch '(?m)^package\tcom\.gesher\.components\t' -and $remaining -match '(?m)^package\tcom\.gesher\.lifecycle\t') 'Copied-profile uninstall did not remove exactly the selected app'
+        Assert-PortableRuntime ((File-Hash (Join-Path $originalPrivateData 'system\packages.list')) -ceq $originalRegistryHash -and (File-Hash $userFile) -ceq $userHash -and (File-Hash $snapshot) -ceq $originalSnapshotHash) 'Uninstalling from the copy changed the original private profile or encrypted snapshot'
         Assert-HostUnchanged 'portable-protocol-removal'
     }
     # An APK dropped on the portable Gesher.exe (Explorer's bare form): the
