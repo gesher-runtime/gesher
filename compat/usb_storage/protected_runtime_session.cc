@@ -3696,9 +3696,12 @@ class DesktopRealm final : public PrivateDesktopRealm {
     std::unique_lock guard(lifetime_);
     if (!session_) return ERROR_SUCCESS;
     if (worker_.joinable()) worker_.join();
+    const char* failed_stage = session_->startup_stage();
+    const char* failed_launch = session_->launch_stage();
+    const auto broker_exit = session_->broker_exit();
     session_.reset(); // Stops and joins the complete private process tree before unloading its profile.
     const DWORD status = status_.load();
-    if (status != ERROR_SUCCESS) RecordStartup(directory_, "desktop.stop-worker", status, cleanup_);
+    if (status != ERROR_SUCCESS) RecordStartup(directory_, failed_stage, status, cleanup_, failed_launch, broker_exit);
     else if (cleanup_.profile_error.load() == ERROR_SUCCESS && cleanup_.privilege_restore_error != ERROR_SUCCESS)
       RecordStartup(directory_, "desktop.stop-privilege-restore", cleanup_.privilege_restore_error, cleanup_);
     return status != ERROR_SUCCESS ? status : cleanup_.profile_error.load() != ERROR_SUCCESS ?

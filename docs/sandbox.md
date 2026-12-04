@@ -22,6 +22,12 @@ rewraps known DPAPI records and retires readable originals before app admission.
 An outstanding reader, redirected path or ambiguous recovery blocks startup.
 The launcher reports a failure if the protected service cannot start.
 
+First initialization also records when no desktop data exists, and binds that
+decision to the private data directory's Windows file identity before admitting
+applications. Desktop-only metadata created later is not imported over an
+established private device. An interrupted empty initialization accepts only its
+still-empty protected directory; an ambiguous existing data tree blocks startup.
+
 Standalone APK and DEX execution use the contained supervisor and desktop-user
 data, rather than the private installed device. They do not provide the separate
 identity protection against same-user Windows malware. Portable distribution

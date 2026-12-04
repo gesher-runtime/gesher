@@ -850,6 +850,56 @@ try {
         } finally {
             if (Test-Path -LiteralPath $longName) { Remove-Item -LiteralPath $longName -Force }
         }
+        # A new private device with no legacy source must retain that decision
+        # when desktop-only metadata appears later. Exercise the installed
+        # service and original APK, under a separately owned disposable profile.
+        $restartProfile = Join-Path $fixtureRoot 'initially-empty-profile'
+        $priorProfile = $env:GESHER_PROFILE
+        try {
+            $env:GESHER_PROFILE = $restartProfile
+            $lateData = Join-Path $restartProfile 'data'
+            if (Test-Path -LiteralPath $restartProfile) { throw 'The empty-device regression requires a fresh owned profile.' }
+            $newInstall = & $nativeClient install $apk 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "Empty private device installation failed: $newInstall" }
+            $hash = [Security.Cryptography.SHA256]::Create()
+            try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::Unicode.GetBytes($restartProfile.ToLowerInvariant()))).Replace('-', '').ToLowerInvariant() }
+            finally { $hash.Dispose() }
+            $realmName = 'desktop-' + $digest
+            $stateRoot = Join-Path $folder ("installation-state\" + $identity.User.Value + '\' + $realmName)
+            $records = @(Get-ChildItem -LiteralPath $stateRoot -File -Filter 'data-migration-*.journal')
+            if ($records.Count -ne 1) { throw 'The empty device has no unique durable migration decision.' }
+            $record = [IO.File]::ReadAllBytes($records[0].FullName)
+            if ($record.Length -lt 16 -or [BitConverter]::ToUInt32($record, 0) -ne 0x314d4447 -or
+                [BitConverter]::ToUInt32($record, 4) -ne 3 -or [BitConverter]::ToUInt32($record, 8) -ne 4 -or
+                [BitConverter]::ToUInt32($record, 12) -ne 1) { throw 'Initial absence was not committed before application admission.' }
+            $decisionHash = (Get-FileHash -LiteralPath $records[0].FullName).Hash
+            $realm = Join-Path $privateRoot ($identity.User.Value + '\' + $realmName)
+            $ownerPath = Join-Path $realm 'data\system\package-enabled-owners\com.cardwake.otgroot'
+            $originalOwner = [IO.File]::ReadAllText($ownerPath)
+            $stopped = & $nativeClient shutdown 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "Empty private device shutdown failed: $stopped" }
+            [void][IO.Directory]::CreateDirectory($lateData)
+            $lateMarker = Join-Path $lateData 'late-desktop-metadata.txt'
+            [IO.File]::WriteAllText($lateMarker, 'Owned desktop-only restart regression')
+            $restarted = & $nativeClient start 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "Late desktop metadata blocked private restart: $restarted" }
+            $resumed = & $nativeClient launch com.cardwake.otgroot --window --detach 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $resumed -notmatch 'launched\s+com\.cardwake\.otgroot\s+\d+') {
+                throw "Original installed application did not survive private restart: $resumed"
+            }
+            if ([IO.File]::ReadAllText($ownerPath) -cne $originalOwner -or
+                (Get-FileHash -LiteralPath $records[0].FullName).Hash -cne $decisionHash -or
+                [IO.File]::ReadAllText($lateMarker) -cne 'Owned desktop-only restart regression' -or
+                (Test-Path -LiteralPath (Join-Path $realm 'data\late-desktop-metadata.txt'))) {
+                throw 'Restart replaced the private generation or imported later desktop metadata.'
+            }
+            Write-Output 'PASS: actual initially empty private device retained its committed generation and installed APK across late desktop metadata and restart'
+        } finally {
+            try {
+                $stopped = & $nativeClient shutdown 2>&1 | Out-String
+                if ($LASTEXITCODE -ne 0) { throw "Empty-device regression cleanup failed: $stopped" }
+            } finally { $env:GESHER_PROFILE = $priorProfile }
+        }
     }
     # Exercise the uninstall stop path with the service still running.
 } finally {
