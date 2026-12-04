@@ -256,7 +256,11 @@ try {
     $holder = [IO.File]::Open($dstJar, 'Open', 'Read', 'Read')
     try {
         $r = Invoke-NativeApp $exe @('apk-icon', $apk)
-        Assert-NativeApp ($r.Code -ne 0 -and $r.Args.Count -eq 0 -and $r.Output.Contains($dstJar)) "a held optional library jar fails synchronization before the VM starts: $($r.Code) $($r.Output)"
+        # PowerShell formats long exception paths over multiple console lines.
+        # Preserve the copy-failure, owned file and no-VM conditions across wrapping.
+        $failureText = $r.Output -replace '\s+', ''
+        Assert-NativeApp ($r.Code -ne 0 -and $r.Args.Count -eq 0 -and
+            $failureText.Contains('org.apache.http.legacy.jar') -and $failureText.Contains('System.IO.IOException')) "a held optional library jar fails synchronization before the VM starts: $($r.Code) $($r.Output)"
         Assert-NativeApp ((Get-Item -LiteralPath $dstJar).IsReadOnly) 'a failed copy leaves the held optional library jar ReadOnly'
     } finally { $holder.Dispose() }
     $r = Invoke-NativeApp $exe @('apk-icon', $apk)
@@ -323,7 +327,9 @@ try {
     # A VM that cannot start fails, with a message.
     Remove-Item -LiteralPath (Join-Path $install 'dalvikvm.exe')
     $r = Invoke-NativeApp $exe @('apk-icon', $apk)
-    Assert-NativeApp ($r.Code -ne 0 -and $r.Args.Count -eq 0 -and $r.Output.Contains((Join-Path $install 'dalvikvm.exe'))) "a missing VM fails and identifies the missing executable: $($r.Code) $($r.Output)"
+    $failureText = $r.Output -replace '\s+', ''
+    Assert-NativeApp ($r.Code -ne 0 -and $r.Args.Count -eq 0 -and $failureText.Contains('dalvikvm.exe') -and
+        $failureText.Contains('CommandNotFoundException')) "a missing VM fails and identifies the missing executable: $($r.Code) $($r.Output)"
     Copy-Item -LiteralPath $standIn (Join-Path $install 'dalvikvm.exe') -Force
 
     # gesher-launch.exe runs gesher-app.exe (not PowerShell) when it is installed.
