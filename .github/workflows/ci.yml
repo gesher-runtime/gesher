@@ -1894,6 +1894,7 @@ jobs:
             tools/surface
             tools/web3
             tests/windows/shell
+            tests/windows/helpers
             tests/windows/graphics
             tests/e2e
             tools/toolchain
@@ -1907,6 +1908,11 @@ jobs:
             tests/apps/service-rebind-signed
             tests/apps/storage-migration-signed
             tests/apps/keystore
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - name: Verify the optional filesystem tool and ABI test suppliers
         shell: pwsh

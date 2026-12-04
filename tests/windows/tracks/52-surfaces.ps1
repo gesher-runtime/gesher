@@ -9,6 +9,7 @@
 # both with GESHER_CAMERA_TEST's camera for the preview phases.
 . "$PSScriptRoot/../graphics/WindowChecks.ps1"
 . "$PSScriptRoot/../helpers/FixturePermissions.ps1"
+. "$PSScriptRoot/../helpers/SharedLogBytes.ps1"
 if (-not ('GesherSurfWin32' -as [type])) {
   Add-Type @'
 using System;
@@ -433,7 +434,7 @@ if (-not (Test-Path "$Dir/surfaceapp.apk")) {
       (NoDrive "$Dir/surfaceapp.apk"), '--activity', 'com.gesher.surfaceapp.BitmapSharedActivity', '--headless', '--keep-task')) 180
     $sharedBitmapCode = $LASTEXITCODE
     if (Test-Path -LiteralPath $sharedBitmapLog) {
-      $sharedBitmapBytes = [IO.File]::ReadAllBytes($sharedBitmapLog)
+      $sharedBitmapBytes = Read-SharedLogBytes $sharedBitmapLog
       if ($sharedBitmapBytes.Length -ge $sharedBitmapOffset) {
         $sharedBitmapOut += "`n" + [Text.Encoding]::UTF8.GetString($sharedBitmapBytes, [int]$sharedBitmapOffset,
           [int]($sharedBitmapBytes.Length - $sharedBitmapOffset))
