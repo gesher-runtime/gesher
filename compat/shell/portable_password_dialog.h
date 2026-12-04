@@ -61,6 +61,12 @@ inline INT_PTR CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPAR
   if (message == WM_COMMAND && LOWORD(wparam) == IDOK) {
     auto password = Read(window, 100);
     const char* error = !password || password->value.empty() ? "portable_password_empty" : nullptr;
+    if (!error) {
+      const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+          reinterpret_cast<const wchar_t*>(password->value.data()), static_cast<int>(password->value.size()),
+          nullptr, 0, nullptr, nullptr);
+      if (bytes <= 0 || bytes > 4096) error = "portable_password_invalid";
+    }
     if (!error && state->setup) {
       auto confirmation = Read(window, 101);
       if (!confirmation || password->value != confirmation->value) error = "portable_password_mismatch";

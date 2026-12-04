@@ -3,6 +3,7 @@
 #include "protected_runtime_wire.h"
 #include "private_assets_internal.h"
 #include "portable_data_cipher.h"
+#include "portable_profile.h"
 #include <aclapi.h>
 #include <bcrypt.h>
 #include <sddl.h>
@@ -360,7 +361,7 @@ std::array<BYTE, 32> InventoryDigest(const std::vector<Node>& nodes, bool identi
   }
   return hash.Finish();
 }
-void Rename(HANDLE file, HANDLE parent, const std::wstring& leaf) {
+void Rename(HANDLE file, HANDLE parent, const std::wstring& leaf, bool replace = false) {
   Need(!leaf.empty() && leaf.size() <= 255 && leaf != L"." && leaf != L".." &&
       leaf.find_first_of(L"\\/:\0", 0, 4) == leaf.npos, ERROR_INVALID_NAME);
   using Set = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
@@ -368,7 +369,7 @@ void Rename(HANDLE file, HANDLE parent, const std::wstring& leaf) {
   Need(set != nullptr, ERROR_NOT_SUPPORTED);
   const size_t bytes = offsetof(FILE_RENAME_INFO, FileName) + leaf.size() * sizeof(wchar_t);
   std::vector<BYTE> buffer(bytes); auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
-  info->ReplaceIfExists = FALSE; info->RootDirectory = parent; info->FileNameLength = static_cast<DWORD>(leaf.size() * 2);
+  info->ReplaceIfExists = replace ? TRUE : FALSE; info->RootDirectory = parent; info->FileNameLength = static_cast<DWORD>(leaf.size() * 2);
   std::memcpy(info->FileName, leaf.data(), leaf.size() * 2);
   // The Win32 wrapper rejects this relative target with ERROR_INVALID_PARAMETER.
   // Keep the already authenticated parent handle rather than reconstructing a
@@ -1264,6 +1265,12 @@ class PortableTreeSink {
   uint64_t remaining_ = 0, payload_size_ = 0, stream_size_ = 0, total_ = 0;
   bool main_ = false;
 };
+void DecodePortableTree(HANDLE input, const PortableDataKey& key, HANDLE token, const Security& security, HANDLE root) {
+  PortableTreeSink sink(root, token, security);
+  const DWORD status = DecryptPortableDataStream(input, key,
+      [&](std::span<const std::byte> bytes) { return sink.Feed(bytes); });
+  Need(status == ERROR_SUCCESS, status); sink.Finish();
+}
 }
 
 DWORD WritePortablePrivateData(const std::wstring& source_data, HANDLE private_token, PSID system_server_sid,
@@ -1291,11 +1298,9 @@ DWORD ReadPortablePrivateData(HANDLE input, const PortableDataKey& key, HANDLE p
   const PSID sid = reinterpret_cast<const TOKEN_USER*>(private_user.data())->User.Sid;
   Need(!IsWellKnownSid(sid, WinLocalSystemSid), ERROR_ACCESS_DENIED);
   Chain staging(Full(staging_data), FILE_ALL_ACCESS); Security security(sid, system_server_sid);
-  security.Verify(staging.get()); PortableTreeSink sink(staging.get(), private_token, security);
-  const DWORD status = DecryptPortableDataStream(input, key,
-      [&](std::span<const std::byte> bytes) { return sink.Feed(bytes); });
-  Need(status == ERROR_SUCCESS, status); sink.Finish(); return ERROR_SUCCESS;
+  security.Verify(staging.get()); DecodePortableTree(input, key, private_token, security, staging.get()); return ERROR_SUCCESS;
 } catch (const Failure& failure) { return failure.code; }
   catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 
+#include "portable_profile.inc"
 }  // namespace gesher::usb_storage

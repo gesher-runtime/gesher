@@ -40,6 +40,10 @@
       "en": "Enter a password.",
       "he": "יש להזין סיסמה."
     },
+    "portable_password_invalid": {
+      "en": "The password is too long or contains invalid text.",
+      "he": "הסיסמה ארוכה מדי או מכילה טקסט לא תקין."
+    },
     "portable_unlock_failed": {
       "en": "The data could not be authenticated. Check the password and the portable data file.",
       "he": "לא ניתן לאמת את הנתונים. בדוק את הסיסמה ואת קובץ הנתונים הניידים."

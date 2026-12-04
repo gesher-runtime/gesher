@@ -77,9 +77,13 @@ creation, entry/metadata/payload limits and the archive footer; new objects use
 the destination identity's ACL. Known account and keystore plaintext is protected
 with destination DPAPI directly from scrubbed RAM. Extended attributes, alternate
 streams and basic metadata must restore successfully. Its public entry point
-requires LocalSystem and never publishes the staging tree. The lifecycle journal,
-password UI, portable snapshot publication and cross-PC grant handling remain
-unimplemented; this reader alone does not make a portable profile ready.
+requires LocalSystem and never publishes the staging tree. `PortableProfile`
+adds an authority-owned mode/recovery journal, explicit password proof for a
+cached profile, protected staging publication and desktop-authorized encrypted
+snapshot replacement. Its integration with session teardown and cross-PC grant
+handling remains incomplete. The localized password dialog and secret IPC
+channel are present but have not been driven through that lifecycle. These
+pieces do not yet make a portable profile ready.
 
 ## Qualification
 
