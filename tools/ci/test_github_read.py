@@ -51,7 +51,7 @@ class GitHubReadTest(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_each_observed_http_status_recovers_without_changing_identity(self):
-        for status in (502, 503, 504):
+        for status in (500, 502, 503, 504):
             with self.subTest(status=status):
                 self.run.reset_mock()
                 self.sleep.reset_mock()
@@ -113,7 +113,8 @@ class GitHubReadTest(unittest.TestCase):
         self.assertEqual(self.sleep.call_args_list, [call(1), call(2), call(4)])
 
     def test_transient_failure_without_retry_raises_at_once_for_a_caller_fallback(self):
-        for stderr in ('gh: Server Error (HTTP 502)', 'gh: Server Error (HTTP 504)',
+        for stderr in ('gh: Server Error (HTTP 500)', 'gh: HTTP 500\r\n',
+                       'gh: Server Error (HTTP 502)', 'gh: Server Error (HTTP 504)',
                        DIAL_TIMEOUT, GH_JSON_EOF):
             with self.subTest(stderr=stderr):
                 self.run.reset_mock(); self.sleep.reset_mock()
@@ -130,7 +131,7 @@ class GitHubReadTest(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, GitHubTransientError)
 
     def test_permanent_and_unobserved_errors_fail_without_retry(self):
-        permanent = (400, 401, 403, 404, 408, 429, 500, 501)
+        permanent = (400, 401, 403, 404, 408, 429, 501)
         errors = [f'gh: rejected (HTTP {status})' for status in permanent]
         errors += [f'gh: HTTP {status}\r\n' for status in permanent]
         errors += ['connection reset by peer', 'context deadline exceeded',
