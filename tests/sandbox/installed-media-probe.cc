@@ -222,7 +222,11 @@ bool Publish(const fs::path& snapshot, const char* mode, const char* installatio
       return false;
     }
   }
-  if (MoveFileExW(staged.c_str(), snapshot.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+  // Match ExternalStorageAccess's production POSIX atomic replacement. The
+  // legacy Win32 replacement rejects an open target even when its legitimate
+  // policy reader shares deletion; the existing POSIX rename preserves it.
+  const auto from = staged.generic_string(), to = snapshot.generic_string();
+  if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), 0) == 0) return true;
   const DWORD native_error = GetLastError();
   const int error = errno;
   std::cout << "policy publication failure phase=replace mode=" << mode
@@ -260,8 +264,17 @@ int Server(const fs::path& dir) {
       // CheckLivePolicy still requires each real grant change within 10s.
       const bool revoke_ready = WaitFor([&] { return LogContains(log, "ready to revoke image grant"); }, 30000);
       std::cout << "policy publication readiness phase=revoke observed=" << revoke_ready << std::endl;
+      HANDLE policy_reader = CreateFileW(snapshot.c_str(), GENERIC_READ,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
       ok &= Check(revoke_ready &&
           Publish(snapshot, "SCOPED", kInstallation), "publish an atomic downgrade while the guest runs");
+      std::array<char, 512> original{};
+      DWORD original_bytes = 0;
+      const bool retained = policy_reader != INVALID_HANDLE_VALUE &&
+          ReadFile(policy_reader, original.data(), static_cast<DWORD>(original.size()), &original_bytes, nullptr) &&
+          std::string_view(original.data(), original_bytes).find("\nmode=MEDIA_RO\n") != std::string_view::npos;
+      if (policy_reader != INVALID_HANDLE_VALUE) CloseHandle(policy_reader);
+      ok &= Check(retained, "in-flight policy reader retains its original snapshot across the atomic downgrade");
       const bool restore_ready = WaitFor([&] { return LogContains(log, "ready to restore image grant"); }, 30000);
       std::cout << "policy publication readiness phase=restore observed=" << restore_ready << std::endl;
       ok &= Check(restore_ready &&
