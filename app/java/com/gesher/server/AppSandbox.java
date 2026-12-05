@@ -359,6 +359,7 @@ final class AppSandbox {
             grantRuntimePath(new File(runtime, name), false);
         }
         grantRuntimePath(new File(runtime, "framework"), true);
+        grantRuntimePath(new File(runtime, "webview-auth-extension"), true);
         for (String name : List.of("ANDROID_ROOT", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
                 "ANDROID_TZDATA_ROOT")) {
             String directory = System.getenv(name);
