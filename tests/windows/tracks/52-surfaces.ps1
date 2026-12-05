@@ -146,10 +146,16 @@ function SurfaceRun([string[]] $Arguments, [string] $Tag, [string[]] $AppLogs, [
       continue
     }
     if ($hwnd -eq [IntPtr]::Zero) {
-      $m = [regex]::Match($text, 'first frame drawn \((\d+) presented\), \w+, hwnd 0x([0-9a-f]+)')
-      if ($m.Success) {
-        $hwnd = [IntPtr][Convert]::ToInt64($m.Groups[2].Value, 16)
+      # A previous launch can append after the initial log offset was taken,
+      # before the service truncates the shared app log for this launch. Never
+      # lock onto its dead HWND; prefer the latest still-live reported window.
+      $markers = [regex]::Matches($text, 'first frame drawn \((\d+) presented\), \w+, hwnd 0x([0-9a-f]+)')
+      for ($index = $markers.Count - 1; $index -ge 0; $index--) {
+        $candidate = [IntPtr][Convert]::ToInt64($markers[$index].Groups[2].Value, 16)
+        if (-not [GesherWin32]::IsWindow($candidate)) { continue }
+        $hwnd = $candidate
         & $observe 'hwnd-marker' $phase $hwnd $text.Length
+        break
       }
     }
     if (-not $tracePhases.ContainsKey($phase) -and $text.Contains("${Prefix}: phase $phase ready")) {
