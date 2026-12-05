@@ -2,7 +2,18 @@
 // Isolated NTFS ACL controls for the real private-system-view verifier.
 // This does not qualify a complete installed runtime or private-account launch.
 #include "../../compat/usb_storage/private_system_view.cc"
+// Isolated wrapper truncation control; the NT fallback queries the real mapping.
+#include <psapi.h>
+static bool truncate_mapping_name = false;
+static DWORD WINAPI MappingNameBoundary(HANDLE process, LPVOID address, LPWSTR name, DWORD size) {
+  const auto length = ::GetMappedFileNameW(process, address, name, truncate_mapping_name ? 32 : size);
+  if (truncate_mapping_name && length) SetLastError(ERROR_MORE_DATA);
+  return length;
+}
+#undef GetMappedFileNameW
+#define GetMappedFileNameW MappingNameBoundary
 #include "../../compat/posix/src/mapped_file_name.h"
+#undef GetMappedFileNameW
 #include <cstdio>
 #include <stdexcept>
 
@@ -149,10 +160,19 @@ void GeneratedLinkerAsset() {
     RequireAcl(section.file!=nullptr,"create actual readonly system asset section");
     void* view=MapViewOfFile(section.file,FILE_MAP_READ,0,0,0);
     RequireAcl(view!=nullptr,"map actual system asset");
-    const auto name=gesher::MappedNtFileName(view);UnmapViewOfFile(view);
+    const auto name=gesher::MappedNtFileName(view);
+    truncate_mapping_name = true;
+    const auto truncated=gesher::MappedNtFileName(view);
+    truncate_mapping_name = false;
+    UnmapViewOfFile(view);
     wchar_t final[32768]{};
+    SetLastError(ERROR_SUCCESS);
     const auto length=GetFinalPathNameByHandleW(file,final,32768,FILE_NAME_NORMALIZED|VOLUME_NAME_NT);
+    const auto error=GetLastError();
+    if (!length || length>=32768 || name!=std::wstring(final,length))
+      std::fprintf(stderr,"mapping name mismatch: mapped=%zu handle=%lu handle-error=%lu\n",name.size(),length,error);
     RequireAcl(length&&length<32768&&name==std::wstring(final,length),"mapping must report its exact real NT file name, including long paths");
+    RequireAcl(truncated==name,"a nonzero truncated Win32 name must query the real kernel mapping");
     return name;
   };
   std::wstring canonical_name;

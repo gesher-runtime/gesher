@@ -9,9 +9,13 @@
 namespace gesher {
 inline std::wstring MappedNtFileName(void* address) {
   wchar_t path[MAX_PATH * 4];
+  // A nonzero prefix can still carry ERROR_MORE_DATA. Clear earlier errors
+  // so only this call can select the real kernel-name fallback.
+  SetLastError(ERROR_SUCCESS);
   const auto length=GetMappedFileNameW(GetCurrentProcess(),address,path,MAX_PATH * 4);
-  if(length&&length<MAX_PATH * 4)return std::wstring(path,length);
   const auto error=GetLastError();
+  if(length&&length<MAX_PATH * 4&&error!=ERROR_MORE_DATA&&error!=ERROR_INSUFFICIENT_BUFFER)
+    return std::wstring(path,length);
   if(!length&&error!=ERROR_MORE_DATA&&error!=ERROR_INSUFFICIENT_BUFFER)return {};
   // GetMappedFileNameW returned ERROR_MORE_DATA for an actual long NT path
   // despite a large caller buffer. Query that same real mapping directly;
