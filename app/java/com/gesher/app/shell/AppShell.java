@@ -280,9 +280,13 @@ public final class AppShell {
         writeLauncherRecord(pkg, launcher.equals("true"));
         Set<String> registered = new LinkedHashSet<>();
         for (String scheme : schemes) {
+            String command = "\"" + executable + "\" view " + pkg + " \"%1\"";
             int status = Shell.registerUrlProtocol(scheme, pkg, text("url_protocol", scheme, pkg),
-                    "\"" + executable + "\" view " + pkg + " \"%1\"", iconPath);
-            if (status == 0) registered.add(scheme);
+                    command, iconPath);
+            if (status == 0) {
+                registered.add(scheme);
+                log("URL protocol " + scheme + ": " + command);
+            }
             else if (status != Shell.ALREADY_EXISTS) throw new java.io.IOException("Cannot register protocol " + scheme + ": " + status);
         }
         if (oldProtocols != null) for (String scheme : oldProtocols.getProperty("schemes", "").split(","))

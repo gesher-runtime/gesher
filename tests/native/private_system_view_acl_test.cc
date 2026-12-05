@@ -169,10 +169,32 @@ void GeneratedLinkerAsset() {
     SetLastError(ERROR_SUCCESS);
     const auto length=GetFinalPathNameByHandleW(file,final,32768,FILE_NAME_NORMALIZED|VOLUME_NAME_NT);
     const auto error=GetLastError();
-    if (!length || length>=32768 || name!=std::wstring(final,length))
-      std::fprintf(stderr,"mapping name mismatch: mapped=%zu handle=%lu handle-error=%lu\n",name.size(),length,error);
-    RequireAcl(length&&length<32768&&name==std::wstring(final,length),"mapping must report its exact real NT file name, including long paths");
-    RequireAcl(truncated==name,"a nonzero truncated Win32 name must query the real kernel mapping");
+    RequireAcl(length&&length<32768,"query the mapped fixture's normalized NT name");
+    FILE_ID_INFO expected{};
+    RequireAcl(GetFileInformationByHandleEx(file,FileIdInfo,&expected,sizeof(expected)),"query mapped fixture file identity");
+    const auto exact_file=[&](const std::wstring& mapped){
+      // Windows may preserve a short ancestor in the section's name while
+      // normalizing it in GetFinalPathNameByHandle. Resolve the actual NT name;
+      // never accept a prefix, matching bytes, or merely another valid file.
+      RequireAcl(mapped.starts_with(L"\\Device\\"),"mapping must report an actual NT device name");
+      Owned named;named.file=CreateFileW((L"\\\\?\\GLOBALROOT"+mapped).c_str(),FILE_READ_ATTRIBUTES,
+          FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+      RequireAcl(named.file!=INVALID_HANDLE_VALUE,"open actual mapped NT name");
+      FILE_ID_INFO actual{};FILE_ATTRIBUTE_TAG_INFO attributes{};
+      RequireAcl(GetFileInformationByHandleEx(named.file,FileIdInfo,&actual,sizeof(actual))&&
+          GetFileInformationByHandleEx(named.file,FileAttributeTagInfo,&attributes,sizeof(attributes))&&
+          !(attributes.FileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))&&
+          actual.VolumeSerialNumber==expected.VolumeSerialNumber&&
+          !std::memcmp(actual.FileId.Identifier,expected.FileId.Identifier,16),
+          "mapping name must identify the exact original mapped file");
+      wchar_t normalized[32768]{};
+      const auto n=GetFinalPathNameByHandleW(named.file,normalized,32768,FILE_NAME_NORMALIZED|VOLUME_NAME_NT);
+      RequireAcl(n==length&&n<32768&&std::wstring(normalized,n)==std::wstring(final,length),
+          "mapped NT name and original handle must normalize to the same actual file");
+    };
+    if(name.size()!=length)std::fprintf(stderr,"mapping spelling lengths: mapped=%zu normalized=%lu handle-error=%lu\n",name.size(),length,error);
+    exact_file(name);
+    exact_file(truncated);
     return name;
   };
   std::wstring canonical_name;
