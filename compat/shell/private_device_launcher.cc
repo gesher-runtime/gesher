@@ -396,10 +396,10 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   const bool confirmed_install = std::find(request.arguments.begin(), request.arguments.end(), u"--confirmed")
       != request.arguments.end();
   if (status == ERROR_SUCCESS && request.operation == PrivateDeviceOperation::kInstall &&
-      !confirmed_install && reply.output.starts_with("installed\t")) {
-    // Ordinary CLI callers retain the readable confirmation. The confirmed
-    // GUI-install flow consumes the operator's bounded machine receipt; pass
-    // that actual result through unchanged, rather than discarding its fields.
+      reply.output.starts_with("installed\t")) {
+    // Preserve the readable CLI/portable confirmation. Confirmed GUI callers
+    // also receive the actual bounded receipt for machine integration.
+    if (confirmed_install) std::fwrite(reply.output.data(), 1, reply.output.size(), stdout);
     for (const auto& package : ReceiptPackages(reply.output))
       std::printf("installed %s\n", std::string(package.begin(), package.end()).c_str());
   } else if (!reply.output.empty()) std::fwrite(reply.output.data(), 1, reply.output.size(), stdout);
