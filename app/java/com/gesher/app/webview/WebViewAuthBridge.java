@@ -221,20 +221,28 @@ final class WebViewAuthBridge {
                 command(owner, "", "Target.attachToTarget", object("targetId", id, "flatten", true), attached -> {
                     session = attached.getString("sessionId");
                     owner.transport.session(session, workerTarget);
+                    enableWorker(attempt, true);
+                });
+            });
+        }
+        void enableWorker(long attempt, boolean recoverMissingContext) {
+            stage = "worker Runtime enable";
+            command(owner, session, "Runtime.enable", object(), enabled -> {
+                stage = "worker context";
+                if (context != 0 || !recoverMissingContext) { bind(attempt); return; }
+                // Fresh sessions receive their context from Runtime.enable.
+                // Runtime 131 can stall a disable issued before that first
+                // enable. Reset only when an enabled session did not repeat
+                // its context event, allowing the usual event delivery turn.
+                scheduler.later(() -> {
+                    if (attempt != round || !starting || owner == null || owner.closed.get()) return;
+                    if (context != 0) { bind(attempt); return; }
                     stage = "worker Runtime reset";
-                    // Runtime.enable is idempotent: an already enabled worker
-                    // does not repeat its executionContextCreated notifications.
-                    // Reset only this authenticated session before discovering
-                    // its context, while no bindings or requests belong to it.
                     command(owner, session, "Runtime.disable", object(), disabled -> {
                         context = 0;
-                        stage = "worker Runtime enable";
-                        command(owner, session, "Runtime.enable", object(), enabled -> {
-                            stage = "worker context";
-                            bind(attempt);
-                        });
+                        enableWorker(attempt, false);
                     });
-                });
+                }, 100);
             });
         }
         void wake() {

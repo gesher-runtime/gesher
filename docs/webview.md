@@ -91,9 +91,12 @@ The worker acknowledges readiness only after all four network metadata listeners
 are installed. If its extension API bindings are not initialized yet, hello is
 retried within the existing handshake deadline; a partially initialized worker
 cannot release queued loads as though authentication were available.
-Each newly authenticated worker session resets its Runtime domain before enabling
-context notifications: an already enabled domain does not repeat its existing
-contexts. The reset is confined to that worker session; the packaged origin and
+Each newly authenticated worker session first enables Runtime context
+notifications. If the existing 100 ms discovery turn still observes no context,
+it resets that session's Runtime domain once: an already enabled domain does not
+repeat its existing contexts, while an unnecessary disable can stall a fresh
+Runtime 131 worker. Both steps share the original 10 s handshake deadline.
+The reset is confined to that worker session; the packaged origin and
 default-context checks still establish the binding, and page sessions retain
 their own console subscriptions.
 

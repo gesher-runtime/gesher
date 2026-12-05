@@ -47,7 +47,6 @@ public final class WebViewAuthBridgeTest {
    answer(take("Target.setDiscoverTargets"),object());
    answer(take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
    answer(take("Target.attachToTarget"),object("sessionId",session));
-   answer(take("Runtime.disable"),object());
    event(a,"Runtime.executionContextCreated",object("context",object("id",context,"origin","chrome-extension://"+WebViewAuthBridge.EXTENSION,"auxData",object("isDefault",true))),session);
    answer(take("Runtime.enable"),object());
    Call add=take("Runtime.addBinding");binding=add.params.getString("name");answer(add,object());
@@ -163,7 +162,6 @@ public final class WebViewAuthBridgeTest {
    f.queue.deadlines.remove(1).run();f.queue.pump();
    f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
    f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
-   f.answer(f.take("Runtime.disable"),object());
    f.event(f.a,"Runtime.executionContextCreated",object("context",object("id",f.context,"origin",WebViewAuthBridge.WORKER)),f.session);
    f.answer(f.take("Runtime.enable"),object());
    Call add=f.take("Runtime.addBinding");f.binding=add.params.getString("name");f.answer(add,object());
@@ -173,9 +171,36 @@ public final class WebViewAuthBridgeTest {
    check(f.a.ready.contains(true),"Woken worker with worker.js origin did not become ready");
   }
  }
+ static void freshWorkerContext()throws Exception {
+  try(Fixture f=new Fixture()){
+   f.start();
+   check(f.count("Runtime.disable")==0,"A fresh worker was disabled before its initial context discovery");
+  }
+  for(boolean closing:List.of(false,true))try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   f.answer(f.take("Target.setDiscoverTargets"),object());
+   f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
+   f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
+   check(f.count("Runtime.disable")==0,"A cold session started with an unnecessary Runtime reset");
+   f.answer(f.take("Runtime.enable"),object());
+   check(f.count("Runtime.disable")==0&&f.count("Runtime.addBinding")==0,
+       "The Runtime completion bypassed asynchronous context discovery");
+   Runnable discovery=f.queue.deadlines.remove(f.queue.deadlines.size()-1);
+   if(closing){f.a.endpoint.close();f.queue.pump();}
+   else f.event(f.a,"Runtime.executionContextCreated",object("context",object("id",f.context,"origin",WebViewAuthBridge.WORKER)),f.session);
+   discovery.run();f.queue.pump();
+   check(f.count("Runtime.disable")==0,"A delivered context or retired owner caused a stale Runtime reset");
+   if(closing)check(f.count("Runtime.addBinding")==0,"Context discovery revived a closed endpoint");
+   else check(f.take("Runtime.addBinding").params.getInt("executionContextId")==f.context,
+       "The delayed initial context was not used for the exact binding");
+   check(Collections.frequency(f.queue.delays,10000L)==1,"Initial discovery extended the handshake deadline");
+   check(f.a.replies.isEmpty(),"Context discovery supplied authentication consent");
+  }
+ }
  // A worker's Runtime may already be enabled before the native session owner
  // can receive its context event. Enabling it again cannot rediscover that
- // context; reset the exact session first and await a fresh authenticated event.
+ // context; reset the exact session after discovery and await a fresh event.
  static void enabledWorkerContext()throws Exception {
   try(Fixture f=new Fixture()){
    f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
@@ -183,10 +208,12 @@ public final class WebViewAuthBridgeTest {
    f.answer(f.take("Target.setDiscoverTargets"),object());
    f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
    f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
+   f.answer(f.take("Runtime.enable"),object());
+   f.queue.deadlines.remove(f.queue.deadlines.size()-1).run();f.queue.pump();
    Call reset=f.take("Runtime.disable");
    check(reset.session.equals(f.session)&&f.a.nativeSessions.get(f.session).equals("worker"),
        "Runtime reset was not confined to the authenticated worker session");
-   check(f.count("Runtime.enable")==0,"Runtime enable raced the reset completion");
+   check(f.count("Runtime.enable")==1,"A second Runtime enable raced the reset completion");
    f.event(f.a,"Runtime.executionContextCreated",object("context",object("id",12,"origin",WebViewAuthBridge.WORKER)),f.session);
    f.answer(reset,object());
    f.answer(f.take("Runtime.enable"),object());
@@ -199,6 +226,7 @@ public final class WebViewAuthBridgeTest {
    check(binding.session.equals(f.session)&&binding.params.getInt("executionContextId")==90,
        "Reset accepted a stale, page or foreign-session context");
    check(f.a.replies.isEmpty()&&f.b.replies.isEmpty(),"Runtime recovery supplied authentication consent");
+   check(Collections.frequency(f.queue.delays,10000L)==1,"Runtime recovery extended the handshake deadline");
   }
   try(Fixture f=new Fixture()){
    f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
@@ -206,9 +234,11 @@ public final class WebViewAuthBridgeTest {
    f.answer(f.take("Target.setDiscoverTargets"),object());
    f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
    f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
+   f.answer(f.take("Runtime.enable"),object());
+   f.queue.deadlines.remove(f.queue.deadlines.size()-1).run();f.queue.pump();
    Call reset=f.take("Runtime.disable");
    f.a.endpoint.event(reset.token,0x80004005,reset.method,"{}",reset.session);f.queue.pump();
-   check(f.count("Runtime.enable")==0&&f.a.reasons.size()==1&&f.a.reasons.get(0).startsWith("DevTools Runtime.disable failed"),
+   check(f.count("Runtime.enable")==1&&f.a.reasons.size()==1&&f.a.reasons.get(0).startsWith("DevTools Runtime.disable failed"),
        "Failed worker reset continued with an unauthenticated context");
   }
  }
@@ -225,7 +255,6 @@ public final class WebViewAuthBridgeTest {
    f.queue.deadlines.remove(1).run();f.queue.pump();
    f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
    f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
-   f.answer(f.take("Runtime.disable"),object());
    f.event(f.a,"Runtime.executionContextCreated",object("context",object("id",f.context,"origin",WebViewAuthBridge.WORKER)),f.session);
    f.answer(f.take("Runtime.enable"),object());
    Call add=f.take("Runtime.addBinding");f.binding=add.params.getString("name");f.answer(add,object());
@@ -363,6 +392,8 @@ public final class WebViewAuthBridgeTest {
    f.answer(f.take("Target.setDiscoverTargets"),object());
    f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
    f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
+   f.answer(f.take("Runtime.enable"),object());
+   f.queue.deadlines.remove(f.queue.deadlines.size()-1).run();f.queue.pump();
    f.answer(f.take("Runtime.disable"),object("error",object("code",-32001,"message","private protocol details")));
    f.answer(f.take("Runtime.enable"),object("error",object("code",-32000,"message","private protocol details")));
    check(f.count("Runtime.addBinding")==0&&f.a.replies.isEmpty(),"Protocol diagnostics changed authentication acceptance");
@@ -382,8 +413,7 @@ public final class WebViewAuthBridgeTest {
     f.answer(f.take("Target.setDiscoverTargets"),object());
     f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
     f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
-    f.answer(f.take("Runtime.disable"),object());
-    f.event(f.a,"Runtime.executionContextCreated",object("context",object("id",f.context,"origin",WebViewAuthBridge.WORKER)),f.session);
+     f.event(f.a,"Runtime.executionContextCreated",object("context",object("id",f.context,"origin",WebViewAuthBridge.WORKER)),f.session);
     f.answer(f.take("Runtime.enable"),object());
     f.answer(f.take("Runtime.addBinding"),object());
     f.answer(f.take("Runtime.evaluate"),object("result",object("type","object","value",object("ready",false,"reason",state))));
@@ -402,7 +432,7 @@ public final class WebViewAuthBridgeTest {
    f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
    f.handshake(true);
   }
-  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();protocolErrorDiagnostics();workerReadinessDiagnostics();
+  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();freshWorkerContext();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();protocolErrorDiagnostics();workerReadinessDiagnostics();
   // A last view's owner can be destroyed and recreated without leaking the singleton.
   for(int i=0;i<3;i++)try(Fixture f=new Fixture()){f.start();}
   System.out.println("WebViewAuthBridgeTest passed: "+checks+" checks");
