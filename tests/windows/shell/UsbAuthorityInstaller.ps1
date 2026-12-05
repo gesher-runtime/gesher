@@ -826,35 +826,54 @@ try {
     }
     if ($journalSnapshot) {
         Test-RetainedStateReinstall $journalSnapshot
-        # The ordinary installed launcher uses a persistent private realm, a
-        # different production path from the original one-APK USB session.
-        $installed = & $nativeClient install $apk 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) { throw "Actual persistent private installation failed: $installed" }
-        $privateStatus = & $nativeClient status 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0 -or $privateStatus.Trim() -cne 'ready') {
-            throw "Persistent private installation did not retain a ready realm: $privateStatus"
-        }
-        Assert-ActualJournals $journalSnapshot
-        Write-Output 'PASS: real desktop native launcher installed the original APK through the persistent private realm after reinstall'
-        $liveGuestIds = @(Get-CimInstance Win32_Process | Where-Object {
-            $_.ExecutablePath -ieq (Join-Path $folder 'runtime\dalvikvm.exe')
-        } | ForEach-Object { [uint32]$_.ProcessId })
-        $currentHolder = Get-CimInstance Win32_Service -Filter "Name='$runtimeService'"
-        $privateTokenAccess = Invoke-SystemIdentityProbe 'QueryPrivateTokenAccess' ([uint32]$currentHolder.ProcessId) '' $liveGuestIds
-        Write-Output ('Actual private-account guest token query: ' + ($privateTokenAccess.Guests | ConvertTo-Json -Compress))
-        $launched = & $nativeClient launch com.cardwake.otgroot --window --detach 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0 -or $launched -notmatch 'launched\s+com\.cardwake\.otgroot\s+\d+') {
-            throw "Actual persistent private activity launch failed: $launched"
-        }
-        Write-Output 'PASS: native desktop operator launched the original installed APK through the persistent private realm'
-        $longName = Join-Path ([IO.Path]::GetTempPath()) ('gesher-selected-' + [guid]::NewGuid().ToString('N') + '-' + ('x' * 100) + '.apk')
+        # Exercise the ordinary persistent route in an owned profile. Cleanup
+        # removes this fixture's fresh private data, while installation journals
+        # deliberately survive uninstall: using the default profile would leave
+        # a committed journal pointing at deleted data for the next installer.
+        $desktopProfile = Join-Path $fixtureRoot 'desktop-client-profile'
+        if (Test-Path -LiteralPath $desktopProfile) { throw 'Persistent client fixture requires a fresh owned profile.' }
+        $defaultRealmName = 'desktop-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+        $defaultRealm = Join-Path $privateRoot ($identity.User.Value + '\' + $defaultRealmName)
+        $defaultState = Join-Path $folder ('installation-state\' + $identity.User.Value + '\' + $defaultRealmName)
+        $defaultRealmExisted = Test-Path -LiteralPath $defaultRealm
+        $defaultStateExisted = Test-Path -LiteralPath $defaultState
+        $previousDesktopProfile = $env:GESHER_PROFILE
         try {
-            [IO.File]::Copy($apk, $longName, $false)
-            $installedLong = & $nativeClient install $longName 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) { throw "Actual long-name private installation failed: $installedLong" }
-            Write-Output 'PASS: persistent installer retained the original APK bytes with a staging filename beyond MAX_PATH'
+            $env:GESHER_PROFILE = $desktopProfile
+            $installed = & $nativeClient install $apk 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "Actual persistent private installation failed: $installed" }
+            $privateStatus = & $nativeClient status 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $privateStatus.Trim() -cne 'ready') {
+                throw "Persistent private installation did not retain a ready realm: $privateStatus"
+            }
+            Assert-ActualJournals $journalSnapshot
+            Write-Output 'PASS: real desktop native launcher installed the original APK through the persistent private realm after reinstall'
+            $liveGuestIds = @(Get-CimInstance Win32_Process | Where-Object {
+                $_.ExecutablePath -ieq (Join-Path $folder 'runtime\dalvikvm.exe')
+            } | ForEach-Object { [uint32]$_.ProcessId })
+            $currentHolder = Get-CimInstance Win32_Service -Filter "Name='$runtimeService'"
+            $privateTokenAccess = Invoke-SystemIdentityProbe 'QueryPrivateTokenAccess' ([uint32]$currentHolder.ProcessId) '' $liveGuestIds
+            Write-Output ('Actual private-account guest token query: ' + ($privateTokenAccess.Guests | ConvertTo-Json -Compress))
+            $launched = & $nativeClient launch com.cardwake.otgroot --window --detach 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $launched -notmatch 'launched\s+com\.cardwake\.otgroot\s+\d+') {
+                throw "Actual persistent private activity launch failed: $launched"
+            }
+            Write-Output 'PASS: native desktop operator launched the original installed APK through the persistent private realm'
+            $longName = Join-Path ([IO.Path]::GetTempPath()) ('gesher-selected-' + [guid]::NewGuid().ToString('N') + '-' + ('x' * 100) + '.apk')
+            try {
+                [IO.File]::Copy($apk, $longName, $false)
+                $installedLong = & $nativeClient install $longName 2>&1 | Out-String
+                if ($LASTEXITCODE -ne 0) { throw "Actual long-name private installation failed: $installedLong" }
+                Write-Output 'PASS: persistent installer retained the original APK bytes with a staging filename beyond MAX_PATH'
+            } finally {
+                if (Test-Path -LiteralPath $longName) { Remove-Item -LiteralPath $longName -Force }
+            }
         } finally {
-            if (Test-Path -LiteralPath $longName) { Remove-Item -LiteralPath $longName -Force }
+            $env:GESHER_PROFILE = $previousDesktopProfile
+            if ((Test-Path -LiteralPath $defaultRealm) -ne $defaultRealmExisted -or
+                (Test-Path -LiteralPath $defaultState) -ne $defaultStateExisted) {
+                throw 'Persistent client fixture changed the ordinary default profile.'
+            }
         }
         # A new private device with no legacy source must retain that decision
         # when desktop-only metadata appears later. Exercise the installed
