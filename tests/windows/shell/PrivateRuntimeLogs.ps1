@@ -45,5 +45,16 @@ function Write-GesherPrivateOperatorFailureForTest([string]$Profile = $env:GESHE
                 Write-Host "--- privileged fixture operator evidence: $($_.Name)"
                 Get-Content -LiteralPath $_.FullName -Tail 40 -ErrorAction SilentlyContinue | Write-Host
             }
+        # A failed start need not publish a launch receipt, so the ordinary
+        # receipt-based test reader cannot include the actual application's
+        # failure. Inspect bounded service/application evidence here, only on
+        # this elevated, isolated test host.
+        Get-ChildItem -LiteralPath $logs -File |
+            Where-Object { $_.Name -match '^(system_server|binderd|servicemanager)(\.[0-9]+)?\.log(cat)?$' -or
+                $_.Name -match '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.log(cat)?$' } |
+            Sort-Object LastWriteTimeUtc | Select-Object -Last 8 | ForEach-Object {
+                Write-Host "--- privileged fixture process evidence: $($_.Name)"
+                Get-Content -LiteralPath $_.FullName -Tail 80 -ErrorAction SilentlyContinue | Write-Host
+            }
     }
 }
