@@ -274,6 +274,7 @@ std::mutex g_bootstrap_lock;  // one publisher for the private control stream
 StandardHandles g_scoped_relays;
 std::map<int, HANDLE> g_children;  // processes this one started, for their exit codes
 std::map<int, uint64_t> g_protected_children;  // authority-owned exact creation identities
+std::map<int, uint64_t> g_private_compilers;  // compiler pins retire before output publication
 std::map<int, HANDLE> g_compiler_jobs;  // lifetime-bound compiler resource budgets
 HANDLE g_job = nullptr;
 
@@ -420,6 +421,8 @@ int SpawnPrivateCompiler(const usb_storage::ProtectedCompilerSpec& spec) {
     if (!g_children.emplace(static_cast<int>(child.pid), wait).second) {
       reject(); return -ERROR_ALREADY_EXISTS;
     }
+    try { g_private_compilers.emplace(static_cast<int>(child.pid), child.start_time); }
+    catch (...) { g_children.erase(static_cast<int>(child.pid)); throw; }
   } catch (const std::bad_alloc&) { reject(); return -ERROR_NOT_ENOUGH_MEMORY; }
   return static_cast<int>(child.pid);
 }
@@ -707,6 +710,7 @@ int SpawnImpl(const std::u16string& command_line, std::vector<std::u16string> se
             CloseHandle(previous->second);
             g_children.erase(previous);
           }
+          g_private_compilers.erase(result);
           g_children.emplace(result, pi.hProcess);
           if (compiler) {
             g_compiler_jobs[result] = compiler_job.value;
@@ -1688,6 +1692,7 @@ int ExitCode(int pid) {
   if (WaitForSingleObject(it->second, 0) == WAIT_OBJECT_0) {
     CloseHandle(it->second);
     g_children.erase(it);
+    g_private_compilers.erase(pid);
     auto job = g_compiler_jobs.find(pid);
     if (job != g_compiler_jobs.end()) {
       CloseHandle(job->second);
@@ -1795,6 +1800,7 @@ int WaitChild(int pid, int64_t start_time, int timeout_ms, intptr_t cancel_event
               bool stop_on_low_memory) {
   if (pid <= 0 || start_time <= 0 || timeout_ms < 0) return -1;
   OwnedHandle process, memory;
+  bool private_compiler = false;
   {
     std::lock_guard<std::mutex> guard(g_lock);
     auto it = g_children.find(pid);
@@ -1804,6 +1810,8 @@ int WaitChild(int pid, int64_t start_time, int timeout_ms, intptr_t cancel_event
         ((static_cast<int64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime) != start_time ||
         !DuplicateHandle(GetCurrentProcess(), it->second, GetCurrentProcess(), &process.value,
                           0, FALSE, DUPLICATE_SAME_ACCESS)) return -1;
+    const auto compiler = g_private_compilers.find(pid);
+    private_compiler = compiler != g_private_compilers.end() && compiler->second == static_cast<uint64_t>(start_time);
   }
   HANDLE handles[3] = {process.value};
   DWORD count = 1;
@@ -1826,6 +1834,14 @@ int WaitChild(int pid, int64_t start_time, int timeout_ms, intptr_t cancel_event
     DWORD code = 0;
     result = GetExitCodeProcess(process.value, &code) ? static_cast<int>(code) : -1;
   }
+  if (private_compiler) {
+    // Exit of the exact process does not release the authority's no-delete
+    // output pins. Drain its job and synchronously retire those resources
+    // before Dexopt can rename oat.new. NOT_FOUND means the reaper won this
+    // race; the retained process handle above already proved actual exit.
+    const DWORD retired = usb_storage::ProtectedKill(pid, static_cast<uint64_t>(start_time));
+    if (retired != ERROR_SUCCESS && retired != ERROR_NOT_FOUND) result = -1;
+  }
   {
     std::lock_guard<std::mutex> guard(g_lock);
     auto it = g_children.find(pid);
@@ -1834,6 +1850,7 @@ int WaitChild(int pid, int64_t start_time, int timeout_ms, intptr_t cancel_event
         ((static_cast<int64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime) == start_time) {
       CloseHandle(it->second);
       g_children.erase(it);
+      g_private_compilers.erase(pid);
       auto job = g_compiler_jobs.find(pid);
       if (job != g_compiler_jobs.end()) {
         CloseHandle(job->second);

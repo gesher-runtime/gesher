@@ -2364,8 +2364,15 @@ DWORD Session::Dispatch(Entry& entry, const wire::Request& request,
   reply->pid = request.pid; reply->start_time = request.start_time;
   if (!child && entry.system_server && request.operation == wire::Operation::kKill &&
       payload.empty() && !request.flags && !request.lifetime_milliseconds) {
-    for (auto& [id, compiler] : compilers_) if (compiler.worker->pid() == request.pid &&
-        compiler.worker->start_time() == request.start_time) return compiler.worker->Stop();
+    for (auto found = compilers_.begin(); found != compilers_.end(); ++found) {
+      auto& worker = found->second.worker;
+      if (worker->pid() != request.pid || worker->start_time() != request.start_time) continue;
+      const DWORD stopped = worker->Stop();
+      // Stop drains the entire job. A successful reply must also release its
+      // output pins and profile grants, rather than defer them to Reap().
+      if (stopped == ERROR_SUCCESS) compilers_.erase(found);
+      return stopped;
+    }
   }
   if (!child) {
     for (auto found = exits_.begin(); found != exits_.end(); ++found) {
