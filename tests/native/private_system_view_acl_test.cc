@@ -114,7 +114,16 @@ void GeneratedLinkerAsset() {
   RequireAcl(GetTempPathW(MAX_PATH,temporary),"locate owned linker fixture parent");
   const auto root=std::wstring(temporary)+L"gesher-linker-asset-"+
       std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+std::wstring(180,L'x');
-  RequireAcl(CreateDirectoryW((L"\\\\?\\"+root).c_str(),nullptr),"create exclusive linker fixture");
+  Owned token;RequireAcl(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.file),"query owned fixture identity");
+  DWORD needed=0;GetTokenInformation(token.file,TokenUser,nullptr,0,&needed);
+  std::vector<BYTE> user(needed);
+  RequireAcl(needed&&GetTokenInformation(token.file,TokenUser,user.data(),needed,&needed),"read owned fixture identity");
+  const auto me=Sid(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid);
+  const auto policy=L"O:"+me+L"D:P(A;OICI;FA;;;"+me+L")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FR;;;WD)";
+  Local root_policy;RequireAcl(ConvertStringSecurityDescriptorToSecurityDescriptorW(policy.c_str(),SDDL_REVISION_1,
+      reinterpret_cast<PSECURITY_DESCRIPTOR*>(&root_policy.data),nullptr),"create owned non-inheritable metadata control");
+  SECURITY_ATTRIBUTES root_security{sizeof(root_security),root_policy.data,FALSE};
+  RequireAcl(CreateDirectoryW((L"\\\\?\\"+root).c_str(),&root_security),"create exclusive linker fixture");
   const auto base=root+L"\\payload",linker=root+L"\\"+std::wstring(linker_leaf),extra=root+L"\\unexpected";
   struct Cleanup {
     std::wstring root,base,linker,extra;
@@ -148,6 +157,22 @@ void GeneratedLinkerAsset() {
   };
   std::wstring canonical_name;
   WriteLinker(root,image);
+  {
+    auto parent=OpenAcl(L"\\\\?\\"+root),asset=OpenAcl(L"\\\\?\\"+linker);
+    Local parent_policy,asset_policy;PSID parent_owner=nullptr,asset_owner=nullptr;PACL acl=nullptr;
+    RequireAcl(GetSecurityInfo(parent->file,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,&parent_owner,nullptr,nullptr,
+        nullptr,reinterpret_cast<PSECURITY_DESCRIPTOR*>(&parent_policy.data))==ERROR_SUCCESS&&
+        GetSecurityInfo(asset->file,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,&asset_owner,nullptr,&acl,
+        nullptr,reinterpret_cast<PSECURITY_DESCRIPTOR*>(&asset_policy.data))==ERROR_SUCCESS&&
+        parent_owner&&asset_owner&&EqualSid(parent_owner,asset_owner),"generated asset must retain the verified staging owner's identity");
+    bool marker=false;
+    for(DWORD i=0;acl&&i<acl->AceCount;++i){void* raw=nullptr;RequireAcl(GetAce(acl,i,&raw),"inspect generated asset ACL");
+      const auto* ace=static_cast<ACCESS_ALLOWED_ACE*>(raw);
+      if(ace->Header.AceType==ACCESS_ALLOWED_ACE_TYPE&&!(ace->Header.AceFlags&INHERIT_ONLY_ACE)&&
+          IsWellKnownSid(const_cast<DWORD*>(&ace->SidStart),WinWorldSid)&&(ace->Mask&FILE_GENERIC_READ)==FILE_GENERIC_READ)marker=true;
+    }
+    RequireAcl(marker,"generated asset must copy the staging DACL instead of the service token's default DACL");
+  }
   DWORD duplicate=0;try{WriteLinker(root,image);}catch(const Failure& failure){duplicate=failure.code;}
   RequireAcl(duplicate==ERROR_FILE_EXISTS,"publication must not overwrite an existing system image");
   {

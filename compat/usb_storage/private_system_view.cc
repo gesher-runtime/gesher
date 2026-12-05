@@ -94,7 +94,12 @@ struct Pins {
 };
 constexpr std::wstring_view linker_leaf = system_linker::image::kRuntimeLeaf;
 std::array<BYTE,32> LinkerIdentity(const std::array<BYTE,32>& source, const std::string& image) {
-  std::string material(reinterpret_cast<const char*>(source.data()),source.size());
+  // Do not adopt a cache generation created with service-default metadata.
+  // Its immutable files remain untouched; this publication format gets a new
+  // generation even when the packaged system assets and ELF bytes are equal.
+  constexpr char format[]="Gesher private system view/linker security v2";
+  std::string material(format,sizeof(format));
+  material.append(reinterpret_cast<const char*>(source.data()),source.size());
   material+=image;
   BCRYPT_ALG_HANDLE algorithm=nullptr;
   Need(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0,ERROR_GEN_FAILURE);
@@ -128,9 +133,25 @@ void WriteLinker(const std::wstring& stage,const std::string& image) {
     Need(path.size()>3&&path[1]==L':'&&path[2]==L'\\',ERROR_INVALID_NAME);
     path=L"\\\\?\\"+path;
   }
+  const auto parent=path.substr(0,path.find_last_of(L'\\'));
+  Owned directory;directory.file=CreateFileW(parent.c_str(),FILE_READ_ATTRIBUTES|READ_CONTROL,
+      FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+  Need(directory.file!=INVALID_HANDLE_VALUE,GetLastError());BY_HANDLE_FILE_INFORMATION info{};
+  Win(GetFileInformationByHandle(directory.file,&info));
+  Need((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&!(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT),ERROR_CANT_ACCESS_FILE);
+  PSID owner=nullptr;PACL acl=nullptr;Local policy;
+  Check(GetSecurityInfo(directory.file,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION,
+      &owner,nullptr,&acl,nullptr,reinterpret_cast<PSECURITY_DESCRIPTOR*>(&policy.data)));
+  Need(owner&&IsValidSid(owner)&&acl&&IsValidAcl(acl),ERROR_ACCESS_DENIED);
+  SECURITY_DESCRIPTOR descriptor{};
+  Win(InitializeSecurityDescriptor(&descriptor,SECURITY_DESCRIPTOR_REVISION));
+  Win(SetSecurityDescriptorOwner(&descriptor,owner,FALSE));
+  Win(SetSecurityDescriptorDacl(&descriptor,TRUE,acl,FALSE));
+  Win(SetSecurityDescriptorControl(&descriptor,SE_DACL_PROTECTED,SE_DACL_PROTECTED));
+  SECURITY_ATTRIBUTES security{sizeof(security),&descriptor,FALSE};
   Owned file;
   file.file=CreateFileW(path.c_str(),GENERIC_WRITE,0,
-      nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+      &security,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
   Need(file.file!=INVALID_HANDLE_VALUE,GetLastError());DWORD written=0;
   Win(WriteFile(file.file,image.data(),static_cast<DWORD>(image.size()),&written,nullptr));
   Need(written==image.size(),ERROR_WRITE_FAULT);Win(FlushFileBuffers(file.file));
@@ -219,7 +240,7 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   // Final name is published before exposing any read capability. A crash can
   // finish these idempotent ACL grants without rewriting published asset data.
   for(const auto& entry:pins->assets.entries) {
-    step("data.private-system-view.target-security");
+    step(entry.relative==linker_leaf?"data.private-system-view.linker-security":"data.private-system-view.target-security");
     Verify(entry.file,private_sid,server_sid,false);
     // Pin walks the tree relative to held directories and therefore accepts
     // assets beyond MAX_PATH. Grant reopens each exact object through Win32;

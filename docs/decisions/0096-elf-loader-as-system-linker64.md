@@ -176,7 +176,7 @@ examples. It is generic: every process, no package or packer is singled out.
 - The protected service publishes the identical canonical image as
   `$ANDROID_ROOT/.gesher-linker64` in its immutable system view before starting
   SystemServer or an application. The generation binds the complete source
-  identity and these exact bytes; cached images reject changed bytes or extra
+  identity, publication-security format and these exact bytes; cached images reject changed bytes or extra
   streams. Guests only verify and retain a read-only pin. Both SystemServer
   and applications are AppContainers, so neither can publish system files.
   Long mapping names use the actual kernel mapping query when the Win32 name
