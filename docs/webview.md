@@ -148,11 +148,11 @@ this result does not establish arbitrary accessibility or screen-reader UX.
 
 ```
  app's View tree (hwui draws it into the app's Win32 window, gesher::Window)
-   └─ android.webkit.WebView ── mProvider ──► GesherWebViewProvider (gesher-app.jar)
-                                                │  WebView2Host (JNI, posts to ...)
-                                                ▼
+   ג””ג”€ android.webkit.WebView ג”€ג”€ mProvider ג”€ג”€ג–÷ GesherWebViewProvider (gesher-app.jar)
+                                                ג”‚  WebView2Host (JNI, posts to ...)
+                                                ג–¼
  the WebView thread (one per process, an STA with a message loop)
-   Host (compat/webview/webview_host.cc) ── ICoreWebView2Controller
+   Host (compat/webview/webview_host.cc) ג”€ג”€ ICoreWebView2Controller
      container window "GesherWebView" = WS_CHILD of the app's Win32 window,
      at the view's visible rectangle; WebView2 draws into it (DirectComposition)
 ```
@@ -969,3 +969,11 @@ authorized changed-source validation. A final source must include the latest
 verified integration.
 The separate Windows4/native evidence does not establish Web3 or release
 completion. No roadmap item or release gate is closed by this merge.
+
+Worker startup sends `Runtime.runIfWaitingForDebugger` on the exact registered
+extension-worker session before `Runtime.enable`, without waiting for enable's
+reply. A newly discovered worker may still be waiting for debugger startup;
+resuming it does not establish the authenticated binding or answer an app's
+credential prompt. The same context-origin, session, binding, epoch and consent
+checks and the original ten-second handshake deadline still apply.
+Protocol contract: https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runIfWaitingForDebugger.

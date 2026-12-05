@@ -221,6 +221,12 @@ final class WebViewAuthBridge {
                 command(owner, "", "Target.attachToTarget", object("targetId", id, "flatten", true), attached -> {
                     session = attached.getString("sessionId");
                     owner.transport.session(session, workerTarget);
+                    // A discovered service-worker target can still be waiting for
+                    // its debugger before its Runtime agent processes enable.
+                    // Resume the exact admitted worker without waiting for enable
+                    // (which would deadlock that startup). This grants no auth
+                    // consent: context, binding and worker hello remain required.
+                    command(owner, session, "Runtime.runIfWaitingForDebugger", object(), resumed -> {});
                     enableWorker(attempt, true);
                 });
             });

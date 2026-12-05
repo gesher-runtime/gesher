@@ -36,7 +36,7 @@ struct Probe final : Listener {
   Host* host = nullptr;
   std::atomic<bool> installed{false}, attached{false}, finished{false}, destroyed{false};
   unsigned contexts = 0;
-  bool enable_completed = false;
+  bool enable_completed = false, resumed = false;
   std::wstring worker, session;
 
   bool UsesAuthBroker() const override { return true; }
@@ -89,10 +89,15 @@ struct Probe final : Listener {
               [this](HRESULT hr, LPCWSTR) -> HRESULT {
                 Check(SUCCEEDED(hr) && !contexts, "initial context stays outside an unregistered auth session");
                 host->AuthSession(session, worker);
+                host->AuthCommand(session, L"Runtime.runIfWaitingForDebugger", L"{}", 7);
                 host->AuthCommand(session, L"Runtime.enable", L"{}", 3);
                 return S_OK;
               }).get());
       Check(SUCCEEDED(result), "seed actual enabled Runtime state");
+    } else if (token == 7) {
+      Check(actual_session == session, "resume completes on the admitted worker session");
+      resumed = true;
+      if (enable_completed && contexts) finished = true;
     } else if (token == 3) {
       Check(!contexts, "idempotent enable does not replay a lost context");
       host->AuthCommand(session, L"Runtime.disable", L"{}", 4);
@@ -101,13 +106,13 @@ struct Probe final : Listener {
     } else if (token == 5) {
       // CDP's context event may be delivered on either side of completion.
       enable_completed = true;
-      if (contexts) finished = true;
+      if (contexts && resumed) finished = true;
     } else if (method == L"Runtime.executionContextCreated") {
       Check(actual_session == session, "context belongs to the exact authenticated worker session");
       Check(json.find(L"chrome-extension://njmgmkjdhpmipobhjndpkbpegchdmpge") != std::wstring::npos,
           "real worker context retains the packaged extension origin");
       ++contexts;
-      if (enable_completed) finished = true;
+      if (enable_completed && resumed) finished = true;
     }
   }
 };

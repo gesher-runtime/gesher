@@ -171,6 +171,26 @@ public final class WebViewAuthBridgeTest {
    check(f.a.ready.contains(true),"Woken worker with worker.js origin did not become ready");
   }
  }
+ static void waitingWorker()throws Exception {
+  for(boolean closing:List.of(false,true))try(Fixture f=new Fixture()){
+   f.a.endpoint.installed(0,WebViewAuthBridge.EXTENSION);f.queue.pump();
+   f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
+   f.answer(f.take("Target.setDiscoverTargets"),object());
+   f.answer(f.take("Target.getTargets"),object("targetInfos",new JSONArray().put(object("targetId","worker","type","service_worker","url",WebViewAuthBridge.WORKER))));
+   f.answer(f.take("Target.attachToTarget"),object("sessionId",f.session));
+   Call resume=f.take("Runtime.runIfWaitingForDebugger"), enable=f.take("Runtime.enable");
+   check(resume.session.equals(f.session)&&resume.port.nativeSessions.get(f.session).equals("worker"),
+       "Resume was not confined to the admitted worker session");
+   check(resume.token<enable.token,"Resume waited for the possibly blocked Runtime enable");
+   check(f.a.ready.isEmpty()&&f.a.replies.isEmpty(),"Resuming worker supplied readiness or consent");
+   if(closing){f.a.endpoint.close();f.queue.pump();}
+   f.answer(resume,object());
+   check(f.count("Runtime.addBinding")==0,"Resume bypassed worker context validation");
+   f.answer(enable,object());
+   check(f.count("Runtime.addBinding")==0,"Enable without a context supplied a binding");
+   check(Collections.frequency(f.queue.delays,10000L)==1,"Resume extended the handshake deadline");
+  }
+ }
  static void freshWorkerContext()throws Exception {
   try(Fixture f=new Fixture()){
    f.start();
@@ -432,7 +452,7 @@ public final class WebViewAuthBridgeTest {
    f.answer(f.take("Target.getTargetInfo"),object("targetInfo",object("targetId","target-A")));
    f.handshake(true);
   }
-  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();freshWorkerContext();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();protocolErrorDiagnostics();workerReadinessDiagnostics();
+  unavailableReasons();identity();retirement();restart();delayedStopEvent();repeatedWorkerRestart();addingViewDuringRestart();wakeAndWorkerOrigin();waitingWorker();freshWorkerContext();enabledWorkerContext();unansweredWake();timeoutRetry();backoffDelays();retriesStopWithLastView();lateAttachDetached();protocolErrorDiagnostics();workerReadinessDiagnostics();
   // A last view's owner can be destroyed and recreated without leaking the singleton.
   for(int i=0;i<3;i++)try(Fixture f=new Fixture()){f.start();}
   System.out.println("WebViewAuthBridgeTest passed: "+checks+" checks");

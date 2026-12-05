@@ -2336,6 +2336,14 @@ void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
     return;
   }
   if (FAILED(hr) || controller == nullptr) {
+    if (NavigationTracing()) {
+      DWORD window_process = 0;
+      const DWORD window_thread = GetWindowThreadProcessId(impl->container, &window_process);
+      TraceNavigation(impl->trace_id,
+          "event=controller-failure container-valid=%d window-thread=%lu window-own-process=%d auth-install=%d",
+          IsWindow(impl->container), static_cast<unsigned long>(window_thread),
+          window_process == GetCurrentProcessId(), static_cast<int>(g_auth_install));
+    }
     Fail(impl.get(), FAILED(hr) ? hr : E_FAIL, L"CreateCoreWebView2Controller");
     return;
   }
@@ -3141,7 +3149,8 @@ void Host::AuthCommand(const std::wstring& session, const std::wstring& method,
         || method == L"Target.detachFromTarget" || method == L"Target.setDiscoverTargets"
         || method == L"ServiceWorker.enable" || method == L"ServiceWorker.startWorker");
     bool worker = !session.empty() && shared->auth_sessions.count(session) != 0
-        && (method == L"Runtime.disable" || method == L"Runtime.enable" || method == L"Runtime.addBinding"
+        && (method == L"Runtime.runIfWaitingForDebugger" || method == L"Runtime.disable"
+            || method == L"Runtime.enable" || method == L"Runtime.addBinding"
             || method == L"Runtime.removeBinding" || method == L"Runtime.evaluate");
     if (!root && !worker) {
       shared->Report(kAuthBridge, token, E_ACCESSDENIED, method, L"", session);
