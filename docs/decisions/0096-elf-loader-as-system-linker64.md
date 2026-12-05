@@ -61,7 +61,8 @@ examples. It is generic: every process, no package or packer is singled out.
   Gesher's: an `NT` note with owner `Gesher` ("Gesher ELF loader: the dynamic
   linker of this process, part of Gesher's runtime...") and a `.comment`
   "Gesher ELF loader". It has one read-only `PT_LOAD`, no code and no entry
-  point. `MapPath` sends the name to
+  point. For developer profiles without the authority-owned system asset,
+  `MapPath` sends the name to
   `$ANDROID_DATA/system/gesher-linker/<hash of the bytes>/linker64` (else
   `%LOCALAPPDATA%\Gesher\data`), written on first use, as the stand-in
   `libart.so` is (0086): a process that has one mapped keeps it, and a file
@@ -172,12 +173,20 @@ examples. It is generic: every process, no package or packer is singled out.
   process runs and nothing has it mapped would truncate it before the
   identity check. The next process that uses the name writes it again, and
   maps only bytes equal to the image.
+- The protected service publishes the identical canonical image as
+  `$ANDROID_ROOT/.gesher-linker64` in its immutable system view before starting
+  SystemServer or an application. The generation binds the complete source
+  identity and these exact bytes; cached images reject changed bytes or extra
+  streams. Guests only verify and retain a read-only pin. Both SystemServer
+  and applications are AppContainers, so neither can publish system files.
+  Long mapping names use the actual kernel mapping query when the Win32 name
+  query returns `ERROR_MORE_DATA`; a pathname is never inferred from ELF bytes.
 - The trusted desktop AppContainer route prepares the linker image before it
   launches the app and grants read access to that file alone. The guest
   validates the image and maps it read-only. The kernel NT mapping name and
   file identity allow procfs to name it even when the guest cannot query its
-  DOS path. The M1 fixture and the separate optional USB runtime do not use
-  this publication step.
+  DOS path. Protected sessions use the service-published system asset above
+  rather than this desktop publication step.
 - **Tests:** `tests/native/system_linker_test.cc` (tracks/21-posix.ps1) reads
   the header through `open`, checks `stat`, `access`, the missing
   `/system/bin/linker`, other spellings of the name, `EROFS` from each

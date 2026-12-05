@@ -59,6 +59,7 @@
 #include "revocable_internal.h"
 #include "record_lock_descriptors.h"
 #include "system_linker.h"
+#include "mapped_file_name.h"
 
 #include <gesher/process_name.h>
 #include <gesher/ptrace_state.h>
@@ -601,10 +602,8 @@ std::string Statm() {
 
 // The path of the file mapped at `address`, as a Linux path; empty if none.
 std::string MappedFile(void* address) {
-  wchar_t device_path[MAX_PATH * 4];
-  DWORD n = GetMappedFileNameW(GetCurrentProcess(), address, device_path, MAX_PATH * 4);
-  if (n == 0) return "";
-  std::wstring path(device_path, n);
+  std::wstring path = MappedNtFileName(address);
+  if (path.empty()) return "";
   if (system_linker::IsMappedNtName(path)) return system_linker::kPath;
   // \Device\HarddiskVolumeN\... to a drive letter.
   struct DriveMapping {

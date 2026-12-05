@@ -20,7 +20,8 @@ inline constexpr char kPath[] = "/system/bin/linker64";
 std::string Image();
 
 // The Windows path of the file on disk holding Image(), under
-// $ANDROID_DATA/system/gesher-linker/<hash of the bytes>/linker64, written
+// the authority-published $ANDROID_ROOT/.gesher-linker64 immutable system
+// asset, or $ANDROID_DATA/system/gesher-linker/<hash of the bytes>/linker64, written
 // once (image directories unused for a week and dead processes' temporary
 // files are pruned by the host). Contained processes only read and verify the
 // image the desktop supervisor published. Empty when the image is unavailable.

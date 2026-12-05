@@ -2,6 +2,7 @@
 // Isolated NTFS ACL controls for the real private-system-view verifier.
 // This does not qualify a complete installed runtime or private-account launch.
 #include "../../compat/usb_storage/private_system_view.cc"
+#include "../../compat/posix/src/mapped_file_name.h"
 #include <cstdio>
 #include <stdexcept>
 
@@ -108,10 +109,104 @@ void VerifyCase(const char* name, HANDLE file, PSID private_sid, PSID server_sid
   RequireAcl(allowed ? status == ERROR_SUCCESS : status == ERROR_ACCESS_DENIED,
       "production verifier disagrees with the actual ACL contract");
 }
+void GeneratedLinkerAsset() {
+  wchar_t temporary[MAX_PATH]{};
+  RequireAcl(GetTempPathW(MAX_PATH,temporary),"locate owned linker fixture parent");
+  const auto root=std::wstring(temporary)+L"gesher-linker-asset-"+
+      std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+std::wstring(180,L'x');
+  RequireAcl(CreateDirectoryW((L"\\\\?\\"+root).c_str(),nullptr),"create exclusive linker fixture");
+  const auto base=root+L"\\payload",linker=root+L"\\"+std::wstring(linker_leaf),extra=root+L"\\unexpected";
+  struct Cleanup {
+    std::wstring root,base,linker,extra;
+    ~Cleanup(){DeleteFileW((L"\\\\?\\"+linker+L":unexpected").c_str());DeleteFileW((L"\\\\?\\"+extra).c_str());
+      DeleteFileW((L"\\\\?\\"+linker).c_str());DeleteFileW((L"\\\\?\\"+base).c_str());RemoveDirectoryW((L"\\\\?\\"+root).c_str());}
+  } cleanup{root,base,linker,extra};
+  const auto write=[](const std::wstring& path,const std::string& bytes){
+    Owned file;file.file=CreateFileW((L"\\\\?\\"+path).c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    RequireAcl(file.file!=INVALID_HANDLE_VALUE,"write owned linker fixture file");DWORD count=0;
+    RequireAcl(WriteFile(file.file,bytes.data(),static_cast<DWORD>(bytes.size()),&count,nullptr)&&count==bytes.size(),
+        "write exact linker fixture bytes");
+  };
+  write(base,"original system asset");
+  std::array<BYTE,32> original{},actual{};
+  {
+    private_assets::Snapshot source;
+    RequireAcl(private_assets::Pin(root,Omit,&source)==ERROR_SUCCESS&&
+        private_assets::Hash(source,false,&original)==ERROR_SUCCESS,"hash original system inventory");
+  }
+  const auto image=gesher::system_linker::image::BuildImage();
+  const auto mapping_name=[](HANDLE file){
+    Owned section;section.file=CreateFileMappingW(file,nullptr,PAGE_READONLY,0,0,nullptr);
+    RequireAcl(section.file!=nullptr,"create actual readonly system asset section");
+    void* view=MapViewOfFile(section.file,FILE_MAP_READ,0,0,0);
+    RequireAcl(view!=nullptr,"map actual system asset");
+    const auto name=gesher::MappedNtFileName(view);UnmapViewOfFile(view);
+    wchar_t final[32768]{};
+    const auto length=GetFinalPathNameByHandleW(file,final,32768,FILE_NAME_NORMALIZED|VOLUME_NAME_NT);
+    RequireAcl(length&&length<32768&&name==std::wstring(final,length),"mapping must report its exact real NT file name, including long paths");
+    return name;
+  };
+  std::wstring canonical_name;
+  WriteLinker(root,image);
+  DWORD duplicate=0;try{WriteLinker(root,image);}catch(const Failure& failure){duplicate=failure.code;}
+  RequireAcl(duplicate==ERROR_FILE_EXISTS,"publication must not overwrite an existing system image");
+  {
+    private_assets::Snapshot assets;
+    RequireAcl(private_assets::Pin(root,Omit,&assets)==ERROR_SUCCESS,"pin actual generated system asset");
+    CheckLinker(assets,image);
+    const auto entry=std::find_if(assets.entries.begin(),assets.entries.end(),
+        [](const auto& item){return item.relative==linker_leaf;});
+    canonical_name=mapping_name(entry->file);
+    RequireAcl(SourceContent(assets,&actual)==ERROR_SUCCESS&&actual==original,
+        "generated asset must preserve comparison of every original source asset");
+    for(DWORD access:{GENERIC_WRITE,DELETE}){
+      Owned denied;denied.file=CreateFileW((L"\\\\?\\"+linker).c_str(),access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+          nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+      const auto error=GetLastError();
+      RequireAcl(denied.file==INVALID_HANDLE_VALUE&&error==ERROR_SHARING_VIOLATION,
+          "retained system inventory must deny writers and deletion");
+    }
+  }
+  auto corrupt=image;corrupt[0]^=1;write(linker,corrupt);
+  {
+    private_assets::Snapshot assets;
+    RequireAcl(private_assets::Pin(root,Omit,&assets)==ERROR_SUCCESS,"pin corrupt image control");
+    DWORD rejected=0;try{CheckLinker(assets,image);}catch(const Failure& failure){rejected=failure.code;}
+    RequireAcl(rejected==ERROR_CRC,"a cached generation must reject changed linker bytes");
+  }
+  write(linker,image);write(linker+L":unexpected","hidden alternate stream");
+  {
+    private_assets::Snapshot assets;
+    RequireAcl(private_assets::Pin(root,Omit,&assets)==ERROR_SUCCESS,"pin alternate-stream image control");
+    DWORD rejected=0;try{CheckLinker(assets,image);}catch(const Failure& failure){rejected=failure.code;}
+    RequireAcl(rejected==ERROR_INVALID_DATA,"canonical linker must reject extra streams");
+  }
+  RequireAcl(DeleteFileW((L"\\\\?\\"+linker+L":unexpected").c_str()),"remove owned alternate-stream control");
+  write(extra,"unexpected system asset");
+  {
+    private_assets::Snapshot assets;
+    RequireAcl(private_assets::Pin(root,Omit,&assets)==ERROR_SUCCESS&&SourceContent(assets,&actual)==ERROR_SUCCESS&&
+        actual!=original,"source inventory must still detect additional unexpected files");
+  }
+  auto changed=original;changed[0]^=1;
+  RequireAcl(LinkerIdentity(original,image)!=LinkerIdentity(original,corrupt)&&
+      LinkerIdentity(original,image)!=LinkerIdentity(changed,image),"generation must bind source identity and linker image");
+  write(extra,image);
+  {
+    Owned clone;clone.file=CreateFileW((L"\\\\?\\"+extra).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    RequireAcl(clone.file!=INVALID_HANDLE_VALUE&&mapping_name(clone.file)!=canonical_name,
+        "identical bytes in another real mapping must not impersonate the linker file");
+    int ordinary=0;
+    RequireAcl(gesher::MappedNtFileName(&ordinary).empty(),"private stack memory must not acquire a file name");
+  }
+  std::puts("System-view linker: real NTFS publication, complete source hash, immutable pins, byte/stream/extra-file rejection passed");
+}
 }
 
 int wmain(int argc, wchar_t** argv) try {
   const std::wstring_view mode = argc == 2 ? argv[1] : L"--all";
+  if(mode==L"--all"||mode==L"--linker-image")GeneratedLinkerAsset();
+  if(mode==L"--linker-image"&&argc==2)return 0;
   RequireAcl(argc <= 2 && (mode == L"--all" || mode == L"--trusted-installer" || mode == L"--inherit-only" ||
       mode == L"--negative-controls"), "choose a fixed ACL contract group");
   // No token privileges are enabled or altered. The elevated Windows runner

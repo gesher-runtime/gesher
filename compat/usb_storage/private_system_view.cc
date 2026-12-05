@@ -2,7 +2,9 @@
 #include "private_system_view.h"
 #include "private_assets_internal.h"
 #include "../framework/app_container.h"
+#include "../elf/system_linker_image.h"
 #include <aclapi.h>
+#include <bcrypt.h>
 #include <sddl.h>
 #include <algorithm>
 #include <array>
@@ -90,6 +92,59 @@ struct Pins {
   std::shared_ptr<void> parent;
   std::shared_ptr<Owned> ca, trust_state;
 };
+constexpr std::wstring_view linker_leaf = system_linker::image::kRuntimeLeaf;
+std::array<BYTE,32> LinkerIdentity(const std::array<BYTE,32>& source, const std::string& image) {
+  std::string material(reinterpret_cast<const char*>(source.data()),source.size());
+  material+=image;
+  BCRYPT_ALG_HANDLE algorithm=nullptr;
+  Need(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0,ERROR_GEN_FAILURE);
+  std::array<BYTE,32> result{};
+  const auto status=BCryptHash(algorithm,nullptr,0,reinterpret_cast<PUCHAR>(material.data()),
+      static_cast<ULONG>(material.size()),result.data(),static_cast<ULONG>(result.size()));
+  BCryptCloseAlgorithmProvider(algorithm,0);
+  Need(status>=0,ERROR_GEN_FAILURE);
+  return result;
+}
+void CheckLinker(const private_assets::Snapshot& assets,const std::string& image) {
+  const auto entry=std::find_if(assets.entries.begin(),assets.entries.end(),
+      [](const auto& item){return item.relative==linker_leaf;});
+  Need(entry!=assets.entries.end()&&!entry->directory,ERROR_FILE_NOT_FOUND);
+  LARGE_INTEGER length{},start{};
+  Win(GetFileSizeEx(entry->file,&length));Need(length.QuadPart==static_cast<LONGLONG>(image.size()),ERROR_CRC);
+  alignas(FILE_STREAM_INFO) std::array<BYTE,256> streams{};
+  Win(GetFileInformationByHandleEx(entry->file,FileStreamInfo,streams.data(),static_cast<DWORD>(streams.size())));
+  const auto* stream=reinterpret_cast<const FILE_STREAM_INFO*>(streams.data());
+  constexpr std::wstring_view primary=L"::$DATA";
+  Need(!stream->NextEntryOffset&&stream->StreamNameLength==primary.size()*sizeof(wchar_t)&&
+      std::memcmp(stream->StreamName,primary.data(),stream->StreamNameLength)==0,ERROR_INVALID_DATA);
+  Win(SetFilePointerEx(entry->file,start,nullptr,FILE_BEGIN));
+  std::string actual(image.size(),'\0');DWORD read=0;
+  Win(ReadFile(entry->file,actual.data(),static_cast<DWORD>(actual.size()),&read,nullptr));
+  Need(read==actual.size()&&actual==image,ERROR_CRC);
+}
+void WriteLinker(const std::wstring& stage,const std::string& image) {
+  auto path=stage+L"\\"+std::wstring(linker_leaf);
+  if(!path.starts_with(L"\\\\?\\")) {
+    Need(path.size()>3&&path[1]==L':'&&path[2]==L'\\',ERROR_INVALID_NAME);
+    path=L"\\\\?\\"+path;
+  }
+  Owned file;
+  file.file=CreateFileW(path.c_str(),GENERIC_WRITE,0,
+      nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+  Need(file.file!=INVALID_HANDLE_VALUE,GetLastError());DWORD written=0;
+  Win(WriteFile(file.file,image.data(),static_cast<DWORD>(image.size()),&written,nullptr));
+  Need(written==image.size(),ERROR_WRITE_FAULT);Win(FlushFileBuffers(file.file));
+}
+DWORD SourceContent(const private_assets::Snapshot& assets,std::array<BYTE,32>* result) {
+  // Hash uses the pinned inventory's internal tree, not its public entry view.
+  // Retain the complete asset pins while independently pinning the source-only
+  // inventory; the canonical generated file is verified separately above.
+  private_assets::Snapshot source;
+  const auto status=private_assets::Pin(assets.path,[](std::wstring_view relative){
+      return relative==linker_leaf||Omit(relative);},&source);
+  if(status!=ERROR_SUCCESS)return status;
+  return private_assets::Hash(source,false,result);
+}
 void CaDirectory(const std::wstring& path, PSID private_sid, PSID server_sid, PSID runtime_capability, std::shared_ptr<Owned>* result) {
   const auto sddl = L"O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+Sid(private_sid)+L")(A;OICI;FA;;;"+Sid(server_sid)+L")(A;OICI;RC;;;OW)S:(ML;OICI;NW;;;LW)";
   Local descriptor; Win(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.data), nullptr));
@@ -130,6 +185,8 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   auto pins=std::make_shared<Pins>();
   step("data.private-system-view.source-pin");
   Check(private_assets::Pin(runtime+L"\\system",Omit,&pins->source));
+  Need(std::none_of(pins->source.entries.begin(),pins->source.entries.end(),
+      [](const auto& entry){return entry.relative==linker_leaf;}),ERROR_INVALID_DATA);
   step("data.private-system-view.source-security");
   for(const auto& entry:pins->source.entries) Verify(entry.file,private_sid,server_sid,true,false,startup_stage);
   step("data.private-system-view.source-security-namespace");
@@ -139,22 +196,26 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   step("data.private-system-view.source-content-hash");Check(private_assets::Hash(pins->source,false,&content));
   const auto parent=realm+L"\\system-views";
   step("data.private-system-view.parent-directory");Check(private_assets::Directory(parent,private_sid,server_sid,&pins->parent,startup_stage));
-  const auto name=Hex(identity),target=parent+L"\\system-"+name,stage=parent+L"\\building-"+name;
+  // The trusted native authority publishes the canonical linker identity.
+  // SystemServer and apps are contained and cannot create system files.
+  const auto linker=system_linker::image::BuildImage();
+  const auto name=Hex(LinkerIdentity(identity,linker)),target=parent+L"\\system-"+name,stage=parent+L"\\building-"+name;
   step("data.private-system-view.target-existence");const DWORD existing=GetFileAttributesW(target.c_str());
   if(existing==INVALID_FILE_ATTRIBUTES) {
     Need(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND,GetLastError());
     step("data.private-system-view.generation-limit");BoundGenerations(parent);
     step("data.private-system-view.copy");
     Check(private_assets::Copy(pins->source,stage,private_sid,Omit));
+    step("data.private-system-view.linker-write");WriteLinker(stage,linker);
     private_assets::Snapshot copied;
     step("data.private-system-view.copy-pin");Check(private_assets::Pin(stage,Omit,&copied));std::array<BYTE,32> actual{},after{};
-    step("data.private-system-view.copy-hash");Check(private_assets::Hash(copied,false,&actual));
+    step("data.private-system-view.copy-hash");Check(SourceContent(copied,&actual));CheckLinker(copied,linker);
     step("data.private-system-view.source-recheck");Check(private_assets::Hash(pins->source,true,&after));Need(actual==content&&after==identity,ERROR_CRC);
     copied={};
     step("data.private-system-view.publish");Win(MoveFileExW(stage.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH));
   }
   step("data.private-system-view.target-pin");Check(private_assets::Pin(target,Omit,&pins->assets));std::array<BYTE,32> actual{};
-  step("data.private-system-view.target-hash");Check(private_assets::Hash(pins->assets,false,&actual));Need(actual==content,ERROR_CRC);
+  step("data.private-system-view.target-hash");Check(SourceContent(pins->assets,&actual));Need(actual==content,ERROR_CRC);CheckLinker(pins->assets,linker);
   // Final name is published before exposing any read capability. A crash can
   // finish these idempotent ACL grants without rewriting published asset data.
   for(const auto& entry:pins->assets.entries) {
