@@ -231,6 +231,11 @@ this result does not establish arbitrary accessibility or screen-reader UX.
 Controllers are created one at a time: a second
 `CreateCoreWebView2Controller` while one is pending fails with
 `ERROR_INVALID_STATE` (0x8007139f), so creations queue on the WebView thread.
+The queue also waits for the current host's authentication worker and network
+observer setup to finish, or for its startup to fail or be cancelled. Extension
+registration alone does not release this startup barrier. Existing setup
+deadlines remain unchanged. Continuations leave the SDK callback and do not
+advance from an STA message pumped inside a nested COM call.
 
 ## Threads
 

@@ -680,6 +680,7 @@ bool FinishDestroy(const std::shared_ptr<Impl>& impl);
 void ReadyController(const std::shared_ptr<Impl>& impl);
 void StartNetworkObserver(const std::shared_ptr<Impl>& impl);
 void StartAuthBroker(const std::shared_ptr<Impl>& impl);
+void ControllerSetupFinished(Impl* impl);
 std::shared_ptr<Impl> g_service;  // a hidden host for cookies and data, when no WebView exists
 
 // This path is reserved on every origin, including absent/stale capabilities.
@@ -1008,6 +1009,7 @@ void Fail(Impl* impl, HRESULT hr, const std::wstring& what) {
   auto waiting = std::move(impl->service_waiting);
   impl->service_waiting.clear();
   for (auto& w : waiting) w(nullptr);
+  ControllerSetupFinished(impl);
 }
 
 // Runs fn on the WebView thread once the host is ready (dropped if it fails
@@ -2130,6 +2132,7 @@ void ReadyController(const std::shared_ptr<Impl>& impl) {
   auto waiting = std::move(impl->service_waiting);
   impl->service_waiting.clear();
   for (auto& w : waiting) w(impl->webview.get());
+  ControllerSetupFinished(impl.get());
 }
 
 void StartNetworkObserver(const std::shared_ptr<Impl>& impl) {
@@ -2345,6 +2348,14 @@ void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
 // Controller creations waiting for the one in progress (the WebView thread).
 std::deque<std::shared_ptr<Impl>> g_controller_queue;
 bool g_controller_busy = false;
+std::weak_ptr<Impl> g_controller_initializing;
+void ControllerSetupFinished(Impl* impl) {
+  auto active = g_controller_initializing.lock();
+  if (active && active.get() == impl) {
+    g_controller_initializing.reset();
+    ScheduleControllerAdvance(false);
+  }
+}
 void ControllerDone();
 
 void NextController() {
@@ -2352,10 +2363,16 @@ void NextController() {
   // the first controller's asynchronous extension install mutated this profile.
   // This is the existing setup deadline, with no controller retry or fallback.
   if (g_controller_callback_depth || g_controller_busy || g_auth_install == AuthInstall::kPending || g_controller_queue.empty()) return;
+  // Extension registration can finish before its worker and DevTools setup.
+  // Serialize the complete admitted startup, through Ready/failure/cancel,
+  // rather than opening another controller during profile initialization.
+  if (!g_controller_initializing.expired()) return;
   auto impl = std::move(g_controller_queue.front());
   g_controller_queue.pop_front();
+  g_controller_initializing = impl;
   g_controller_busy = true;
   if (impl->destroyed || !impl->env) {
+    ControllerSetupFinished(impl.get());
     ControllerDone();
     return;
   }
@@ -2725,6 +2742,7 @@ void Host::Destroy() {
     impl->document_script_waiters.clear();
     impl->document_script_in_flight = false;
     if (impl->bridge_acknowledgments.empty()) FinishDestroy(impl);
+    ControllerSetupFinished(impl.get());
     // No timer forces a controller closed with outstanding acknowledgments.
     // A vanished renderer may retain this inert controller until process exit;
     // even abrupt failure can expose only an opaque ticket, never call arguments.

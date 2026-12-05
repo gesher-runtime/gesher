@@ -577,6 +577,40 @@ void ControllerCompletionLeavesCallback() {
   }
 }
 
+void ControllerWaitsForCompleteSetup() {
+  for (bool failure : {false, true}) {
+    auto first = std::make_shared<Host::Impl>();
+    first->listener = &g_null_listener;
+    auto second = std::make_shared<Host::Impl>();
+    auto* probe = new CreationProbe();
+    ErrorListener listener;
+    second->env = Com<ICoreWebView2Environment>(probe, false);
+    second->listener = &listener;
+    OnSta([&] {
+      assert(!g_controller_busy && g_controller_queue.empty());
+      g_auth_install = AuthInstall::kReady;
+      g_controller_initializing = first;
+      g_controller_busy = true;
+      g_controller_queue.push_back(second);
+      ControllerDone();
+    });
+    OnSta([&] {
+      assert(!g_controller_busy && !probe->creations && g_controller_queue.size() == 1);
+      // Auth extension registration alone is not readiness. Exercise the
+      // production terminal paths once its asynchronous setup actually ends.
+      if (failure) Fail(first.get(), E_FAIL, L"setup failed");
+      else ReadyController(first);
+    });
+    OnSta([] {});
+    OnSta([] {});
+    OnSta([&] {
+      assert(probe->creations == 1 && listener.failures == 1);
+      assert(!g_controller_busy && g_controller_queue.empty() && g_controller_initializing.expired());
+      g_auth_install = AuthInstall::kNone;
+    });
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -586,6 +620,7 @@ int main() {
   StopCancelsQueuedLoadsAndPreservesSettings();
   ClosingOrFailedDropsWaiters();
   ControllerCompletionLeavesCallback();
+  ControllerWaitsForCompleteSetup();
   assert(Host::ShutdownIdle(10000) == 1);
   puts("webview_document_script_test: actual startup, script, cancellation, failure, and lifecycle queues passed");
 }
