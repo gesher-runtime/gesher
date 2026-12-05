@@ -727,8 +727,11 @@ void CancelBridgeRequests(Impl* impl) {
   }
 }
 
+void ExpireAuthInstall(ULONGLONG now);
+
 void CALLBACK BridgeTimeouts(HWND, UINT, UINT_PTR, DWORD) {
   ULONGLONG now = GetTickCount64();
+  ExpireAuthInstall(now);
   for (Impl* impl : g_live) {
     if (impl->auth_setup_pending && now >= impl->auth_setup_deadline) {
       impl->auth_setup_pending = false;
@@ -2183,7 +2186,9 @@ constexpr wchar_t kAuthExtensionId[] = L"njmgmkjdhpmipobhjndpkbpegchdmpge";
 enum class AuthInstall { kNone, kPending, kReady, kFailed };
 AuthInstall g_auth_install = AuthInstall::kNone;
 HRESULT g_auth_install_error = S_OK;
+ULONGLONG g_auth_install_deadline = 0;
 std::vector<std::weak_ptr<Impl>> g_auth_install_waiters;
+void NextController();
 
 std::wstring AuthExtensionDirectory() {
   std::wstring executable(32768, L'\0');
@@ -2196,6 +2201,7 @@ std::wstring AuthExtensionDirectory() {
 }
 
 void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
+  if (g_auth_install != AuthInstall::kPending) return;
   BOOL enabled = FALSE;
   CoString id;
   if (SUCCEEDED(hr) && (!extension || FAILED(extension->get_Id(id.Put()))
@@ -2211,6 +2217,7 @@ void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
   }
   g_auth_install = SUCCEEDED(hr) ? AuthInstall::kReady : AuthInstall::kFailed;
   g_auth_install_error = hr;
+  g_auth_install_deadline = 0;
   auto waiting = std::move(g_auth_install_waiters);
   g_auth_install_waiters.clear();
   for (auto& weak : waiting) {
@@ -2219,6 +2226,14 @@ void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
       impl->Report(kAuthExtension, 0, hr, SUCCEEDED(hr) ? kAuthExtensionId : L"");
     }
   }
+  // Leave the profile mutation's completion callback before starting another
+  // controller. Closing admission still drains the already accepted queue.
+  if (!TryPost([] { NextController(); })) NextController();
+}
+
+void ExpireAuthInstall(ULONGLONG now) {
+  if (g_auth_install == AuthInstall::kPending && now >= g_auth_install_deadline)
+    AuthInstalled(HRESULT_FROM_WIN32(ERROR_TIMEOUT), nullptr);
 }
 
 void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
@@ -2245,6 +2260,7 @@ void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
   g_auth_install_waiters.emplace_back(impl);
   if (g_auth_install == AuthInstall::kPending) return;
   g_auth_install = AuthInstall::kPending;
+  g_auth_install_deadline = impl->auth_setup_deadline;
   Com<ICoreWebView2_13> modern;
   Com<ICoreWebView2Profile> profile;
   Com<ICoreWebView2Profile7> extensions;
@@ -2314,7 +2330,10 @@ std::deque<std::function<void()>> g_controller_queue;
 bool g_controller_busy = false;
 
 void NextController() {
-  if (g_controller_busy || g_controller_queue.empty()) return;
+  // Runtime 131 returned ERROR_INVALID_STATE for a second controller while
+  // the first controller's asynchronous extension install mutated this profile.
+  // This is the existing setup deadline, with no controller retry or fallback.
+  if (g_controller_busy || g_auth_install == AuthInstall::kPending || g_controller_queue.empty()) return;
   std::function<void()> next = std::move(g_controller_queue.front());
   g_controller_queue.pop_front();
   g_controller_busy = true;
