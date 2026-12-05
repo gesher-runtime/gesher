@@ -2343,6 +2343,28 @@ void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
           "event=controller-failure container-valid=%d window-thread=%lu window-own-process=%d auth-install=%d",
           IsWindow(impl->container), static_cast<unsigned long>(window_thread),
           window_process == GetCurrentProcessId(), static_cast<int>(g_auth_install));
+      // The same factory environment is already logged at creation. Observe
+      // the real existing browser, rather than infer a profile-option mismatch
+      // or browser death from ERROR_INVALID_STATE alone. No paths or URLs.
+      unsigned observed = 0;
+      for (auto* live : g_live) {
+        if (!live->webview) continue;
+        if (observed++ == 8) break;
+        UINT32 browser = 0;
+        const HRESULT queried = live->webview->get_BrowserProcessId(&browser);
+        DWORD exit = 0, status = ERROR_SUCCESS;
+        HANDLE process = browser ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, browser) : nullptr;
+        if (!process) status = browser ? GetLastError() : ERROR_NOT_FOUND;
+        else {
+          if (!GetExitCodeProcess(process, &exit)) status = GetLastError();
+          CloseHandle(process);
+        }
+        TraceNavigation(impl->trace_id,
+            "event=controller-browser-state existing-host=%llu browser-pid=%lu query-hr=%ld process-status=%lu exit=%lu ready=%d",
+            static_cast<unsigned long long>(live->trace_id), static_cast<unsigned long>(browser),
+            static_cast<long>(queried), static_cast<unsigned long>(status),
+            static_cast<unsigned long>(exit), live->ready);
+      }
     }
     Fail(impl.get(), FAILED(hr) ? hr : E_FAIL, L"CreateCoreWebView2Controller");
     return;
