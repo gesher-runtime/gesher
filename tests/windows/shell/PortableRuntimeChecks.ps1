@@ -121,6 +121,7 @@ function Host-State {
         UninstallerHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'unins000.exe')
         UninstallerDataHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'unins000.dat')
         InstalledVersionHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'gesher-version.ini')
+        InstalledLifecycleHash = File-Hash (Join-Path $InstalledRuntimeDirectory 'lifecycle.apk')
         NormalPackagesHash = File-Hash (Join-Path $env:LOCALAPPDATA 'Gesher\data\system\packages.list')
         NormalPrivatePackagesHash = File-Hash (Join-Path (Get-GesherPrivateRealmForTest '') 'data\system\packages.list')
         NormalPublicLifecycleHash = File-Hash (Join-Path $env:LOCALAPPDATA 'Gesher\public-shell\com.gesher.lifecycle\shortcut.properties')
@@ -324,6 +325,7 @@ function Assert-PackageProfile([string] $Listing, [string] $Root, [string] $Runt
 
 try {
     Assert-PortableRuntime (Test-Path -LiteralPath (Join-Path $InstalledRuntimeDirectory 'unins000.exe') -PathType Leaf) 'The existing standard installation is required for preservation checks'
+    Assert-PortableRuntime (Test-Path -LiteralPath (Join-Path $InstalledRuntimeDirectory 'lifecycle.apk') -PathType Leaf) 'The standard installation did not publish its bundled lifecycle APK'
     $registration = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($uninstallKey, $false)
     Assert-PortableRuntime ($null -ne $registration) 'Standard uninstall registration is missing before the portable check'
     $registration.Dispose()

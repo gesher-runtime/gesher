@@ -34,6 +34,7 @@ function Write-GesherPrivateOperatorFailureForTest([string]$Profile = $env:GESHE
     $native = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Gesher Raw USB Broker\protected-startup.log'
     if (Test-Path -LiteralPath $native -PathType Leaf) {
         Write-Host '--- privileged fixture native lifecycle evidence'
+        Write-Host ("Native evidence last-write UTC: " + (Get-Item -LiteralPath $native).LastWriteTimeUtc.ToString('o') + "; observed UTC: " + [DateTime]::UtcNow.ToString('o'))
         Get-Content -LiteralPath $native -Tail 5 -ErrorAction SilentlyContinue | Write-Host
     }
     $logs = Join-Path (Get-GesherPrivateRealmForTest $Profile) 'logs'

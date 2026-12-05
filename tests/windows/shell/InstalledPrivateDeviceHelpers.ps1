@@ -1,6 +1,7 @@
 # Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 # CI runs elevated: inspect the actual protected realm without publishing its
 # private logs or paths through an ordinary desktop command.
+. (Join-Path $PSScriptRoot 'PrivateRuntimeLogs.ps1')
 $privateSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $emptyProfileHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]@())).ToLowerInvariant()
 $script:PrivateRealm = Join-Path $env:ProgramData "Gesher Protected Android/$privateSid/desktop-$emptyProfileHash"
@@ -25,7 +26,10 @@ function Invoke-InstalledGesher {
     $output = & "$app/gesher-app.cmd" @args 2>&1 | Out-String
     $code = $LASTEXITCODE
     Add-PrivateLaunchEvidence $output
-    if ($code -ne 0) { Get-PrivateOperatorLog }
+    if ($code -ne 0) {
+        Write-GesherPrivateOperatorFailureForTest ''
+        Get-PrivateOperatorLog
+    }
     $global:LASTEXITCODE = $code
 }
 function Get-InstalledUiLog {
