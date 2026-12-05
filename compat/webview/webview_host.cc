@@ -2189,6 +2189,7 @@ HRESULT g_auth_install_error = S_OK;
 ULONGLONG g_auth_install_deadline = 0;
 std::vector<std::weak_ptr<Impl>> g_auth_install_waiters;
 void NextController();
+void ScheduleControllerAdvance(bool completed);
 
 std::wstring AuthExtensionDirectory() {
   std::wstring executable(32768, L'\0');
@@ -2228,7 +2229,7 @@ void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
   }
   // Leave the profile mutation's completion callback before starting another
   // controller. Closing admission still drains the already accepted queue.
-  if (!TryPost([] { NextController(); })) NextController();
+  ScheduleControllerAdvance(false);
 }
 
 void ExpireAuthInstall(ULONGLONG now) {
@@ -2326,23 +2327,77 @@ void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
 }
 
 // Controller creations waiting for the one in progress (the WebView thread).
-std::deque<std::function<void()>> g_controller_queue;
+std::deque<std::shared_ptr<Impl>> g_controller_queue;
 bool g_controller_busy = false;
+void ControllerDone();
 
 void NextController() {
   // Runtime 131 returned ERROR_INVALID_STATE for a second controller while
   // the first controller's asynchronous extension install mutated this profile.
   // This is the existing setup deadline, with no controller retry or fallback.
   if (g_controller_busy || g_auth_install == AuthInstall::kPending || g_controller_queue.empty()) return;
-  std::function<void()> next = std::move(g_controller_queue.front());
+  auto impl = std::move(g_controller_queue.front());
   g_controller_queue.pop_front();
   g_controller_busy = true;
-  next();
+  if (impl->destroyed || !impl->env) {
+    ControllerDone();
+    return;
+  }
+  TraceNavigation(impl->trace_id, "event=controller-create queued=%llu thread=%lu",
+                  static_cast<unsigned long long>(g_controller_queue.size()),
+                  static_cast<unsigned long>(GetCurrentThreadId()));
+  HRESULT created = impl->env->CreateCoreWebView2Controller(
+      impl->container,
+      GESHER_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+                      [impl](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                        OnController(impl, result, controller);
+                        ControllerDone();
+                        return S_OK;
+                      })
+          .get());
+  TraceNavigation(impl->trace_id, "event=controller-return hr=%ld", static_cast<long>(created));
+  if (FAILED(created)) {
+    Fail(impl.get(), created, L"CreateCoreWebView2Controller");
+    ControllerDone();
+  }
+}
+
+void ScheduleControllerAdvance(bool completed) {
+  // A synchronous COM call during setup can deliver the extension completion
+  // before the controller completion has returned. Keep its busy lease until
+  // this continuation runs, rather than creating another controller in that
+  // callback. Do not recursively enter the next creation from the completing
+  // call: CI observed ERROR_INVALID_STATE in that second creation.
+  auto task = std::make_unique<std::function<void()>>([completed] {
+    if (completed) g_controller_busy = false;
+    NextController();
+    WakeShutdown();
+  });
+  DWORD error = ERROR_NOT_READY;
+  {
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    // This is completion of admitted work on the owner STA, not new public
+    // admission. Closing must still drain its accepted controller requests.
+    if (g_thread_ready && !g_cleanup_started) {
+      if (QueueTaskLocked(task.get())) {
+        task.release();
+        return;
+      }
+      error = GetLastError();
+    }
+  }
+  // Never fall back to creation inside the SDK callback if dispatch fails.
+  if (completed) g_controller_busy = false;
+  auto waiting = std::move(g_controller_queue);
+  g_controller_queue.clear();
+  for (auto& impl : waiting)
+    Fail(impl.get(), HRESULT_FROM_WIN32(error ? error : ERROR_NOT_READY),
+         L"Queue WebView controller continuation");
+  WakeShutdown();
 }
 
 void ControllerDone() {
-  g_controller_busy = false;
-  NextController();
+  ScheduleControllerAdvance(true);
 }
 
 // The WebView thread.
@@ -2369,29 +2424,7 @@ void Start(const std::shared_ptr<Impl>& impl) {
     // One controller at a time: a second CreateCoreWebView2Controller while
     // one is pending fails with ERROR_INVALID_STATE (0x8007139f; ci run
     // 40129082164, an Activity with two WebViews).
-    g_controller_queue.push_back([impl] {
-      if (impl->destroyed || !impl->env) {
-        ControllerDone();
-        return;
-      }
-      TraceNavigation(impl->trace_id, "event=controller-create queued=%llu thread=%lu",
-                      static_cast<unsigned long long>(g_controller_queue.size()),
-                      static_cast<unsigned long>(GetCurrentThreadId()));
-      HRESULT created = impl->env->CreateCoreWebView2Controller(
-          impl->container,
-          GESHER_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
-                          [impl](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
-                            OnController(impl, result, controller);
-                            ControllerDone();
-                            return S_OK;
-                          })
-              .get());
-      TraceNavigation(impl->trace_id, "event=controller-return hr=%ld", static_cast<long>(created));
-      if (FAILED(created)) {
-        Fail(impl.get(), created, L"CreateCoreWebView2Controller");
-        ControllerDone();
-      }
-    });
+    g_controller_queue.push_back(impl);
     NextController();
   });
 }

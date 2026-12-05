@@ -281,6 +281,37 @@ class FakeWebView2 final : public ICoreWebView2 {
   std::vector<NavigationRecord> navigations;
 };
 
+// No browser is created: observe when production dispatch attempts creation.
+class CreationProbe final : public ICoreWebView2Environment {
+ public:
+  bool callback_active = false;
+  unsigned creations = 0;
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override {
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG remaining = --refs_;
+    if (!remaining) delete this;
+    return remaining;
+  }
+  HRESULT STDMETHODCALLTYPE CreateCoreWebView2Controller(
+      HWND, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*) override {
+    assert(!callback_active && "creation must leave the SDK completion frame");
+    ++creations;
+    return E_FAIL;
+  }
+  HRESULT STDMETHODCALLTYPE CreateWebResourceResponse(
+      IStream*, int, LPCWSTR, LPCWSTR, ICoreWebView2WebResourceResponse**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE get_BrowserVersionString(LPWSTR*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE add_NewBrowserVersionAvailable(
+      ICoreWebView2NewBrowserVersionAvailableEventHandler*, EventRegistrationToken*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE remove_NewBrowserVersionAvailable(EventRegistrationToken) override { return E_NOTIMPL; }
+ private:
+  ULONG refs_ = 1;
+};
+
 void OnSta(std::function<void()> fn) {
   auto completion = std::make_shared<std::promise<void>>();
   auto done = completion->get_future();
@@ -483,6 +514,60 @@ void ClosingOrFailedDropsWaiters() {
   assert(impl->document_script_id.empty());
 }
 
+void ControllerCompletionLeavesCallback() {
+  for (int mode = 0; mode < 4; ++mode) {
+    auto impl = std::make_shared<Host::Impl>();
+    auto* probe = new CreationProbe();
+    ErrorListener listener;
+    impl->env = Com<ICoreWebView2Environment>(probe, false);
+    impl->listener = &listener;
+    OnSta([&] {
+      assert(!g_controller_busy && g_controller_queue.empty());
+      // Extension completion may arrive during the first controller's setup,
+      // or later. Neither order may start another creation in its SDK frame.
+      g_auth_install = mode == 1 ? AuthInstall::kPending : AuthInstall::kReady;
+      g_auth_install_deadline = GetTickCount64() + 15000;
+      g_controller_busy = true;
+      g_controller_queue.push_back(impl);
+      probe->callback_active = true;
+      HWND tasks = nullptr;
+      if (mode >= 2) {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        if (mode == 2) g_thread_phase = ThreadPhase::kClosing;
+        else { tasks = g_task_window; g_task_window = nullptr; }
+      }
+      ControllerDone();
+      assert(!probe->creations);
+      assert(g_controller_busy == (mode != 3));
+      if (mode >= 2) {
+        std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+        if (mode == 2) g_thread_phase = ThreadPhase::kRunning;
+        else g_task_window = tasks;
+      }
+      probe->callback_active = false;
+    });
+    OnSta([&] {
+      if (mode == 1) {
+        assert(!probe->creations && !g_controller_busy && g_controller_queue.size() == 1);
+        probe->callback_active = true;
+        AuthInstalled(E_FAIL, nullptr);
+        assert(!probe->creations);
+        probe->callback_active = false;
+      }
+    });
+    // A failed creation itself posts a completion. Drain both continuations.
+    OnSta([] {});
+    OnSta([&] {
+      assert(probe->creations == (mode == 3 ? 0u : 1u));
+      assert(listener.failures == 1 && impl->failed);
+      assert(!g_controller_busy && g_controller_queue.empty());
+      g_auth_install = AuthInstall::kNone;
+      g_auth_install_error = S_OK;
+      g_auth_install_deadline = 0;
+    });
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -491,6 +576,7 @@ int main() {
   ScriptFailuresBlockDependentNavigation();
   StopCancelsQueuedLoadsAndPreservesSettings();
   ClosingOrFailedDropsWaiters();
+  ControllerCompletionLeavesCallback();
   assert(Host::ShutdownIdle(10000) == 1);
   puts("webview_document_script_test: actual startup, script, cancellation, failure, and lifecycle queues passed");
 }
