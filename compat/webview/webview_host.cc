@@ -25,6 +25,9 @@ namespace gesher::webview {
 namespace {
 
 void ScheduleControllerAdvance(bool completed);
+void DrainControllerAdvance();
+bool g_controller_advance_pending = false;
+bool g_controller_completed_pending = false;
 unsigned g_controller_callback_depth = 0;
 bool g_controller_advance_deferred = false;
 bool g_controller_completion_deferred = false;
@@ -254,6 +257,9 @@ DWORD WINAPI ThreadMain(void* ready) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
+      // COM can pump posted tasks after our callback returns but before the
+      // SDK's dispatch frame unwinds. Only this outer loop starts controllers.
+      DrainControllerAdvance();
     }
   }
   bool ok = DestroyThreadWindows() && g_owner_cleanup_ok;
@@ -2374,7 +2380,7 @@ void ControllerSetupFinished(Impl* impl) {
 }
 void ControllerDone();
 
-void NextController() {
+void AdvanceController() {
   // Runtime 131 returned ERROR_INVALID_STATE for a second controller while
   // the first controller's asynchronous extension install mutated this profile.
   // This is the existing setup deadline, with no controller retry or fallback.
@@ -2439,10 +2445,10 @@ void ScheduleControllerAdvance(bool completed) {
   // callback. Do not recursively enter the next creation from the completing
   // call: CI observed ERROR_INVALID_STATE in that second creation.
   auto task = std::make_unique<std::function<void()>>([completed] {
-    if (g_controller_callback_depth) { ScheduleControllerAdvance(completed); return; }
-    if (completed) g_controller_busy = false;
-    NextController();
-    WakeShutdown();
+    // A nested COM pump may dispatch this message even after callback depth
+    // returned to zero. Mark work only; ThreadMain drains after outer dispatch.
+    g_controller_advance_pending = true;
+    g_controller_completed_pending |= completed;
   });
   DWORD error = ERROR_NOT_READY;
   {
@@ -2469,6 +2475,17 @@ void ScheduleControllerAdvance(bool completed) {
 
 void ControllerDone() {
   ScheduleControllerAdvance(true);
+}
+
+void NextController() { ScheduleControllerAdvance(false); }
+
+void DrainControllerAdvance() {
+  if (!g_controller_advance_pending) return;
+  const bool completed = g_controller_completed_pending;
+  g_controller_advance_pending = g_controller_completed_pending = false;
+  if (completed) g_controller_busy = false;
+  AdvanceController();
+  WakeShutdown();
 }
 
 // The WebView thread.

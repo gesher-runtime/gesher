@@ -238,6 +238,10 @@ deadlines remain unchanged. Continuations leave the SDK callback and do not
 advance from an STA message pumped inside a nested COM call. This applies to
 all SDK event/completion handlers and the synchronous host-object bridge,
 including CDP readiness callbacks.
+The posted continuation only marks pending work. The outer owner message loop
+starts the next controller after `DispatchMessage` returns, so a pump in the
+SDK's own tail after `Invoke` returns cannot start it either. No delay or
+controller retry substitutes for this dispatch boundary.
 
 ## Threads
 

@@ -548,6 +548,11 @@ void ControllerCompletionLeavesCallback() {
             return S_OK;
           });
       completed->Invoke(S_OK, nullptr);
+      // Model the SDK's tail after Invoke returned: depth is zero, but its
+      // outer dispatch frame is still active and can pump posted messages.
+      MSG tail{};
+      while (PeekMessageW(&tail, nullptr, kRunTask, kRunTask, PM_REMOVE))
+        DispatchMessageW(&tail);
       assert(!probe->creations);
       assert(g_controller_busy == (mode != 3));
       if (mode >= 2) {
