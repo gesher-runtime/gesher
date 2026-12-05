@@ -24,6 +24,33 @@ namespace gesher::webview {
 
 namespace {
 
+void ScheduleControllerAdvance(bool completed);
+unsigned g_controller_callback_depth = 0;
+bool g_controller_advance_deferred = false;
+bool g_controller_completion_deferred = false;
+struct ControllerCallbackScope {
+  ControllerCallbackScope() { ++g_controller_callback_depth; }
+  ~ControllerCallbackScope() {
+    if (--g_controller_callback_depth == 0 && g_controller_advance_deferred) {
+      const bool completed = g_controller_completion_deferred;
+      g_controller_advance_deferred = g_controller_completion_deferred = false;
+      ScheduleControllerAdvance(completed);
+    }
+  }
+};
+
+// A CDP/script/resource completion can pump STA messages just like a
+// controller callback. Apply the lease to every SDK handler in this host.
+template <typename I, typename F>
+Com<I> HostCallback(REFIID iid, F&& fn) {
+  return Callback<I>(iid, [fn = std::forward<F>(fn)](auto... args) mutable -> HRESULT {
+    ControllerCallbackScope callback;
+    return fn(args...);
+  });
+}
+#undef GESHER_CALLBACK
+#define GESHER_CALLBACK(I, ...) ::gesher::webview::HostCallback<I>(IID_##I, __VA_ARGS__)
+
 constexpr UINT kRunTask = WM_APP + 1;
 constexpr UINT kShutdownTask = WM_APP + 2;
 constexpr wchar_t kTaskClass[] = L"GesherWebViewTasks";
@@ -1219,6 +1246,7 @@ class Bridge final : public IDispatch {
   }
   HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* params,
                                    VARIANT* result, EXCEPINFO*, UINT*) override {
+    ControllerCallbackScope callback;
     UINT argc = params != nullptr ? params->cArgs : 0;
     if (getenv("GESHER_WEBVIEW_DEBUG") != nullptr) {
       fprintf(stderr, "gesher-webview: bridge Invoke(dispid %ld, flags %u, %u args)%s\n",
@@ -2193,19 +2221,7 @@ ULONGLONG g_auth_install_deadline = 0;
 std::vector<std::weak_ptr<Impl>> g_auth_install_waiters;
 void NextController();
 void ScheduleControllerAdvance(bool completed);
-unsigned g_controller_callback_depth = 0;
-bool g_controller_advance_deferred = false;
-bool g_controller_completion_deferred = false;
-struct ControllerCallbackScope {
-  ControllerCallbackScope() { ++g_controller_callback_depth; }
-  ~ControllerCallbackScope() {
-    if (--g_controller_callback_depth == 0 && g_controller_advance_deferred) {
-      const bool completed = g_controller_completion_deferred;
-      g_controller_advance_deferred = g_controller_completion_deferred = false;
-      ScheduleControllerAdvance(completed);
-    }
-  }
-};
+
 
 std::wstring AuthExtensionDirectory() {
   std::wstring executable(32768, L'\0');
@@ -2362,7 +2378,9 @@ void NextController() {
   // Runtime 131 returned ERROR_INVALID_STATE for a second controller while
   // the first controller's asynchronous extension install mutated this profile.
   // This is the existing setup deadline, with no controller retry or fallback.
-  if (g_controller_callback_depth || g_controller_busy || g_auth_install == AuthInstall::kPending || g_controller_queue.empty()) return;
+  if (g_controller_queue.empty()) return;
+  if (g_controller_callback_depth) { ScheduleControllerAdvance(false); return; }
+  if (g_controller_busy || g_auth_install == AuthInstall::kPending) return;
   // Extension registration can finish before its worker and DevTools setup.
   // Serialize the complete admitted startup, through Ready/failure/cancel,
   // rather than opening another controller during profile initialization.
@@ -2376,9 +2394,19 @@ void NextController() {
     ControllerDone();
     return;
   }
-  TraceNavigation(impl->trace_id, "event=controller-create queued=%llu thread=%lu",
-                  static_cast<unsigned long long>(g_controller_queue.size()),
-                  static_cast<unsigned long>(GetCurrentThreadId()));
+  if (NavigationTracing()) {
+    const DWORD saved_error = GetLastError();
+    HANDLE thread_token = nullptr;
+    const DWORD token_status = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token)
+        ? ERROR_SUCCESS : GetLastError();
+    if (thread_token) CloseHandle(thread_token);
+    TraceNavigation(impl->trace_id,
+        "event=controller-create queued=%llu thread=%lu callback-depth=%u same-environment=%d thread-token-status=%lu",
+        static_cast<unsigned long long>(g_controller_queue.size()),
+        static_cast<unsigned long>(GetCurrentThreadId()), g_controller_callback_depth,
+        impl->env.get() == g_env.get(), static_cast<unsigned long>(token_status));
+    SetLastError(saved_error);
+  }
   ControllerCallbackScope creation;
   HRESULT created = impl->env->CreateCoreWebView2Controller(
       impl->container,

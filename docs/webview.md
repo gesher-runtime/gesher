@@ -235,7 +235,9 @@ The queue also waits for the current host's authentication worker and network
 observer setup to finish, or for its startup to fail or be cancelled. Extension
 registration alone does not release this startup barrier. Existing setup
 deadlines remain unchanged. Continuations leave the SDK callback and do not
-advance from an STA message pumped inside a nested COM call.
+advance from an STA message pumped inside a nested COM call. This applies to
+all SDK event/completion handlers and the synchronous host-object bridge,
+including CDP readiness callbacks.
 
 ## Threads
 
