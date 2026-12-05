@@ -148,11 +148,11 @@ this result does not establish arbitrary accessibility or screen-reader UX.
 
 ```
  app's View tree (hwui draws it into the app's Win32 window, gesher::Window)
-   ג””ג”€ android.webkit.WebView ג”€ג”€ mProvider ג”€ג”€ג–÷ GesherWebViewProvider (gesher-app.jar)
-                                                ג”‚  WebView2Host (JNI, posts to ...)
-                                                ג–¼
+   └─ android.webkit.WebView ── mProvider ──► GesherWebViewProvider (gesher-app.jar)
+                                                │  WebView2Host (JNI, posts to ...)
+                                                ▼
  the WebView thread (one per process, an STA with a message loop)
-   Host (compat/webview/webview_host.cc) ג”€ג”€ ICoreWebView2Controller
+   Host (compat/webview/webview_host.cc) ── ICoreWebView2Controller
      container window "GesherWebView" = WS_CHILD of the app's Win32 window,
      at the view's visible rectangle; WebView2 draws into it (DirectComposition)
 ```
