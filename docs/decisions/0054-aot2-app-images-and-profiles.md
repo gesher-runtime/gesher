@@ -27,6 +27,14 @@ and compiles `speed-profile` with an app image. The boot image is compiled
 frameworks/base/boot.
 
 ## Decision
+
+Protected compiler admission pins physical boot-image inputs. ART's logical
+`framework/boot.art` location resolves to `framework/x86_64/boot.art`, as
+[`GetSystemImageFilename`](https://android.googlesource.com/platform/art/+/refs/tags/android-16.0.0_r4/libartbase/base/file_utils.cc)
+specifies and the boot-image supplier installs. The command line retains the
+logical location; the authority opens and pins the physical file without
+creating aliases or relaxing its input identity checks.
+
 - **The same model on the Gesher device**, in `com.gesher.server.Dexopt`:
   - At install (`Installer.install`) the system server runs dex2oat.exe
     (next to dalvikvm.exe, a process of its own) on `base.apk` into

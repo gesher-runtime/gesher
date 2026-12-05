@@ -98,7 +98,11 @@ DWORD AdmitCompiler(const std::wstring& runtime, const std::wstring& data, const
     const auto output = p.Path(take(L"--oat-file")); Require(output == p.code + L"\\oat.new\\x86_64\\base.odex"); p.Write(Parent(output));
     Require(take(L"--instruction-set") == L"x86_64" && Word(take(L"--compiler-filter")) && Word(take(L"--compilation-reason")));
     const auto context = take(L"--class-loader-context"); size_t cursor = 0; p.Context(context, &cursor, 0); Require(cursor == context.size());
-    const auto image = take(L"--boot-image"); const auto colon = image.find(L':'); auto primary = p.Path(image.substr(0, colon)); Require(Beneath(primary, p.runtime) && primary.ends_with(L".art")); p.Read(primary);
+    const auto image = take(L"--boot-image"); const auto colon = image.find(L':'); auto primary = p.Path(image.substr(0, colon)); Require(Beneath(primary, p.runtime) && primary.ends_with(L".art"));
+    // --boot-image is an ART location, not a Windows file name. ART's
+    // GetSystemImageFilename inserts the ISA directory before opening it;
+    // the installed boot-image supplier has the same physical layout.
+    p.Read(Parent(primary) + L"\\x86_64\\" + Leaf(primary));
     if (colon != image.npos) Require(image.substr(colon + 1) == image.substr(0, image.rfind(L'/', colon) + 1) + L"*");
     Require(runtime_args == 4);
     const auto profile = take(L"--profile-file", false); if (!profile.empty()) { auto path = p.Path(profile); Require(p.Profile(path)); p.Read(path); }

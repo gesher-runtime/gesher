@@ -2,6 +2,8 @@
 #include "../../compat/usb_storage/compiler_admission.h"
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
+#include <filesystem>
 using namespace gesher::usb_storage;
 int main() {
   const std::wstring runtime=L"C:\\Gesher\\runtime", data=L"C:\\Private\\data", base=L"C:\\Private\\data\\app\\fixture.app-1\\base.apk";
@@ -10,6 +12,53 @@ int main() {
   unsigned count=0;
   auto check=[&](const std::wstring& tool,const std::vector<std::wstring>& args,bool allow) { CompilerAdmission plan; const auto status=AdmitCompiler(runtime,data,L"fixture.app",base,tool,args,&plan); if ((status==0)!=allow) { std::fprintf(stderr,"compiler admission case %u status %lu\n",count,status);std::exit(1); } if (allow && (plan.writable_directories.size()!=1 || plan.read_only_files.empty())) std::exit(2); ++count; };
   check(L"dex2oat",dex,true);
+  // Materialize the actual supplier layout, not paths copied from the plan.
+  // A logical framework/boot.art does not exist in the installed package.
+  wchar_t temporary[MAX_PATH]{};
+  if (!GetTempPathW(MAX_PATH, temporary)) std::exit(3);
+  const auto fixture = std::filesystem::path(temporary) /
+      (L"gesher-compiler-layout-" + std::to_wstring(GetCurrentProcessId()));
+  if (!std::filesystem::create_directory(fixture)) std::exit(3);
+  const auto materialize = [&](const wchar_t* name) {
+    auto file = fixture / name;
+    std::filesystem::create_directories(file.parent_path());
+    HANDLE handle = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) std::exit(3);
+    CloseHandle(handle);
+  };
+  for (const auto* file : {L"runtime/core-oj.jar", L"runtime/framework.jar", L"runtime/shared.jar",
+                           L"runtime/framework/x86_64/boot.art", L"data/app/fixture.app-1/base.apk"})
+    materialize(file);
+  auto actual = dex;
+  auto guest_root = fixture.generic_wstring();
+  // Unix same-drive spelling, as emitted by the real compiler caller.
+  guest_root.erase(0, 2);
+  for (auto& arg : actual) {
+    for (const auto& pair : {std::pair{std::wstring(L"/mnt/c/Gesher/runtime"), guest_root + L"/runtime"},
+                             std::pair{std::wstring(L"/mnt/c/Private/data"), guest_root + L"/data"}}) {
+      size_t at = 0;
+      while ((at = arg.find(pair.first, at)) != arg.npos) {
+        arg.replace(at, pair.first.size(), pair.second); at += pair.second.size();
+      }
+    }
+  }
+  CompilerAdmission physical;
+  if (AdmitCompiler((fixture / L"runtime").wstring(), (fixture / L"data").wstring(),
+      L"fixture.app", (fixture / L"data/app/fixture.app-1/base.apk").wstring(),
+      L"dex2oat", actual, &physical) != ERROR_SUCCESS) std::exit(4);
+  for (const auto& file : physical.read_only_files) {
+    HANDLE handle = CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      std::fprintf(stderr, "compiler plan names a missing supplier file: %lu\n", GetLastError());
+      std::exit(5);
+    }
+    CloseHandle(handle);
+  }
+  // Remove only this freshly created, uniquely owned fixture.
+  std::filesystem::remove_all(fixture);
+  ++count;
+
   auto native_drive = dex;
   for (auto& arg : native_drive) { size_t at = 0; while ((at = arg.find(L"/mnt/c/", at)) != arg.npos) arg.replace(at, 7, L"/"); }
   check(L"dex2oat",native_drive,true);
