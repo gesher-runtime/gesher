@@ -3,6 +3,7 @@
 #include "../../compat/shell/private_device_launcher.h"
 #include "../../compat/usb_storage/private_device_control.h"
 #include "../../compat/usb_storage/protected_process_environment.h"
+#include "../../compat/usb_storage/published_device_file.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -24,6 +25,36 @@ std::optional<int> Route(std::initializer_list<const wchar_t*> arguments) {
   for (auto& argument : owned) argv.push_back(argument.data());
   return gesher::shell::RoutePrivateDevice(static_cast<int>(argv.size()), argv.data());
 }
+void PublishedFiles() {
+  wchar_t temp[32768]{};
+  Check(GetTempPathW(static_cast<DWORD>(std::size(temp)), temp) != 0, "owned fixture temporary root");
+  const auto root = std::wstring(temp) + L"gesher-device-receipt-" + std::to_wstring(GetCurrentProcessId());
+  Check(CreateDirectoryW(root.c_str(), nullptr), "fresh owned receipt directory");
+  const auto state = root + L"\\state", old = root + L"\\old";
+  const auto create = [&] {
+    HANDLE file = CreateFileW(state.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "create actual disposable state object");
+    CloseHandle(file);
+  };
+  for (int mode = 0; mode < 3; ++mode) {
+    create();
+    PublishedDeviceFile receipt;
+    Check(receipt.Remember(state) == ERROR_SUCCESS, "retain actual published FileID");
+    if (mode == 1) Check(DeleteFileW(state.c_str()), "guest performs orderly exact-object deletion");
+    if (mode == 2) {
+      Check(MoveFileW(state.c_str(), old.c_str()), "retain displaced original at owned name");
+      create();
+    }
+    Check(receipt.Retire() == (mode == 2 ? ERROR_FILE_INVALID : ERROR_SUCCESS),
+        "retire own publication but reject a different FileID at its name");
+    if (mode == 2) {
+      Check(GetFileAttributesW(state.c_str()) != INVALID_FILE_ATTRIBUTES, "replacement was not deleted");
+      Check(DeleteFileW(state.c_str()) && DeleteFileW(old.c_str()), "clean only the owned replacement fixtures");
+    } else Check(GetFileAttributesW(state.c_str()) == INVALID_FILE_ATTRIBUTES, "own stopped-device receipt is gone");
+  }
+  Check(RemoveDirectoryW(root.c_str()), "remove empty owned receipt directory");
+  std::puts("PASS actual NTFS device receipts: exact identity, guest deletion and replacement refusal");
+}
 }
 namespace gesher::usb_storage {
 DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply* reply) {
@@ -31,6 +62,7 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
 }
 }
 int wmain() {
+  PublishedFiles();
   const auto block = [](std::initializer_list<const wchar_t*> entries) {
     std::wstring value;
     for (const auto* entry : entries) { value += entry; value.push_back(L'\0'); }

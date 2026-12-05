@@ -14,6 +14,7 @@
 #include "protected_process_environment.h"
 #include "compiler_worker.h"
 #include "compiler_admission.h"
+#include "published_device_file.h"
 #include "desktop_resources.h"
 #include "desktop_proxy.h"
 #include "legacy_documents_drive.h"
@@ -550,6 +551,15 @@ class Session {
     control_panels_.clear();
     desktop_resources_.reset();
     system_view_pins_.reset();
+    if (users_stopped == ERROR_SUCCESS) {
+      for (auto* file : {&desktop_ready_file_, &desktop_state_file_}) {
+        const DWORD retired = file->Retire();
+        if (retired != ERROR_SUCCESS) {
+          cleanup_.profile_error.store(retired);
+          RecordStartup(directory_, "runtime.retire-device-state", retired, cleanup_);
+        }
+      }
+    }
     if (portable_) {
       const DWORD committed = users_stopped == ERROR_SUCCESS ? portable_->Commit() : users_stopped;
       cleanup_.portable_commit_error.store(committed);
@@ -643,6 +653,7 @@ class Session {
   ProtectedIdentityCleanup& cleanup_;
   Handle ready_;
   Handle desktop_ready_;
+  PublishedDeviceFile desktop_state_file_, desktop_ready_file_;
   std::atomic<bool> desktop_booted_{false};
   Handle staged_apk_;
   Handle media_root_pin_;
@@ -2903,6 +2914,8 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
       if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_CANCELLED;
       return ERROR_TIMEOUT;
     }
+    status = desktop_ready_file_.Remember(ready_path);
+    if (status != ERROR_SUCCESS) return status;
     desktop_booted_.store(true);
     SetEvent(desktop_ready_.get());
   }
@@ -2951,8 +2964,9 @@ DWORD Session::PublishDesktopState(const Entry& server) {
     if (written != text.size()) return ERROR_WRITE_FAULT;
     if (!FlushFileBuffers(file.get())) return GetLastError();
   }
-  return MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-      ? ERROR_SUCCESS : GetLastError();
+  if (!MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    return GetLastError();
+  return desktop_state_file_.Remember(target);
 }
 
 // Fixed desktop operation: no caller-selected command, path or inherited private
