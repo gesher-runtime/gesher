@@ -3115,6 +3115,29 @@ jobs:
           'PASS  installer: uninstall removes the Gesher Apps Start menu folder with the apps'' shortcuts, and nothing else of the Start menu' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           'PASS  installer: installs, runs Hello and gesher-app, uninstalls' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
 
+      - name: Collect standard installed private device evidence
+        if: always()
+        shell: pwsh
+        run: |
+          . tests/windows/shell/PrivateRuntimeLogs.ps1
+          $realm = Get-GesherPrivateRealmForTest ''
+          $evidence = 'out/installed-private-device'
+          New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+          $logs = Join-Path $realm logs
+          if (Test-Path -LiteralPath $logs) {
+            Copy-Item -LiteralPath $logs -Destination $evidence -Recurse -Force
+          }
+          $native = Join-Path $env:ProgramFiles 'Gesher Raw USB Broker/protected-startup.log'
+          if (Test-Path -LiteralPath $native) { Copy-Item -LiteralPath $native -Destination $evidence }
+          $code = Join-Path $realm 'data/app'
+          if (Test-Path -LiteralPath $code) {
+            # Disposable fixture only: inventory compiler outputs, no app data.
+            Get-ChildItem -LiteralPath $code -Directory -Filter 'com.gesher.lifecycle-*' |
+              ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File } |
+              Select-Object Name, Length, FullName | ConvertTo-Json -Depth 3 |
+              Set-Content (Join-Path $evidence 'lifecycle-compiler-files.json')
+          }
+
       - name: Preserve portable runtime and installer isolation evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -3125,6 +3148,7 @@ jobs:
             ${{ runner.temp }}/gesher-standard-install.log
             ${{ runner.temp }}/gesher-authority-setup-*.log
             out/installed-isolation/**
+            out/installed-private-device/**
           if-no-files-found: warn
 
   # End-to-end with real apps (docs/e2e.md): the installer from the package job on a

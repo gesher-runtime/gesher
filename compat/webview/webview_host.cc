@@ -2190,6 +2190,19 @@ ULONGLONG g_auth_install_deadline = 0;
 std::vector<std::weak_ptr<Impl>> g_auth_install_waiters;
 void NextController();
 void ScheduleControllerAdvance(bool completed);
+unsigned g_controller_callback_depth = 0;
+bool g_controller_advance_deferred = false;
+bool g_controller_completion_deferred = false;
+struct ControllerCallbackScope {
+  ControllerCallbackScope() { ++g_controller_callback_depth; }
+  ~ControllerCallbackScope() {
+    if (--g_controller_callback_depth == 0 && g_controller_advance_deferred) {
+      const bool completed = g_controller_completion_deferred;
+      g_controller_advance_deferred = g_controller_completion_deferred = false;
+      ScheduleControllerAdvance(completed);
+    }
+  }
+};
 
 std::wstring AuthExtensionDirectory() {
   std::wstring executable(32768, L'\0');
@@ -2202,6 +2215,9 @@ std::wstring AuthExtensionDirectory() {
 }
 
 void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
+  ControllerCallbackScope callback;
+  TraceNavigation(0, "event=auth-installed hr=%ld state=%d callback-depth=%u",
+                  static_cast<long>(hr), static_cast<int>(g_auth_install), g_controller_callback_depth);
   if (g_auth_install != AuthInstall::kPending) return;
   BOOL enabled = FALSE;
   CoString id;
@@ -2335,7 +2351,7 @@ void NextController() {
   // Runtime 131 returned ERROR_INVALID_STATE for a second controller while
   // the first controller's asynchronous extension install mutated this profile.
   // This is the existing setup deadline, with no controller retry or fallback.
-  if (g_controller_busy || g_auth_install == AuthInstall::kPending || g_controller_queue.empty()) return;
+  if (g_controller_callback_depth || g_controller_busy || g_auth_install == AuthInstall::kPending || g_controller_queue.empty()) return;
   auto impl = std::move(g_controller_queue.front());
   g_controller_queue.pop_front();
   g_controller_busy = true;
@@ -2346,10 +2362,12 @@ void NextController() {
   TraceNavigation(impl->trace_id, "event=controller-create queued=%llu thread=%lu",
                   static_cast<unsigned long long>(g_controller_queue.size()),
                   static_cast<unsigned long>(GetCurrentThreadId()));
+  ControllerCallbackScope creation;
   HRESULT created = impl->env->CreateCoreWebView2Controller(
       impl->container,
       GESHER_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
                       [impl](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                        ControllerCallbackScope callback;
                         OnController(impl, result, controller);
                         ControllerDone();
                         return S_OK;
@@ -2363,12 +2381,20 @@ void NextController() {
 }
 
 void ScheduleControllerAdvance(bool completed) {
+  // Posting alone is insufficient: an outgoing COM call in OnController can
+  // pump the STA and dispatch that message before the SDK callback unwinds.
+  if (g_controller_callback_depth) {
+    g_controller_advance_deferred = true;
+    g_controller_completion_deferred |= completed;
+    return;
+  }
   // A synchronous COM call during setup can deliver the extension completion
   // before the controller completion has returned. Keep its busy lease until
   // this continuation runs, rather than creating another controller in that
   // callback. Do not recursively enter the next creation from the completing
   // call: CI observed ERROR_INVALID_STATE in that second creation.
   auto task = std::make_unique<std::function<void()>>([completed] {
+    if (g_controller_callback_depth) { ScheduleControllerAdvance(completed); return; }
     if (completed) g_controller_busy = false;
     NextController();
     WakeShutdown();

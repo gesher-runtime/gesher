@@ -1990,6 +1990,8 @@ DWORD Session::EnrollFork(Entry& parent, const wire::Request& request,
 
 DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
     const std::vector<std::byte>& payload, wire::Reply* reply) {
+  const char* phase = "compiler.request";
+  const DWORD result = [&]() -> DWORD {
   if (!requester.system_server || !requester.initialized || request.uid || request.target_sdk ||
       request.start_sequence || request.pid || request.start_time || request.flags ||
       request.lifetime_milliseconds || compilers_.size() >= 16) return ERROR_ACCESS_DENIED;
@@ -2023,16 +2025,20 @@ DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
   if (generation.size() <= prefix.size() || !Same(std::wstring_view(generation).substr(0, prefix.size()), prefix) ||
       generation.find(L'\\', prefix.size()) != std::wstring::npos) return ERROR_ACCESS_DENIED;
   std::vector<Handle> pins;
+  phase = "compiler.archives";
   DWORD status = PinArchives(identity, &pins);
   if (status != ERROR_SUCCESS) return status;
   CompilerAdmission admission;
+  phase = "compiler.admission";
   status = AdmitCompiler(runtime_, data_, package, base, tool, arguments, &admission, system_view_);
   if (status != ERROR_SUCCESS) return status;
   std::wstring profile_name = L"Gesher.Compile." + scope;
   profile_name += L"." + std::to_wstring(next_id_++);
+  phase = "compiler.profile-name";
   status = ScopeProfile(&profile_name);
   if (status != ERROR_SUCCESS) return status;
   std::shared_ptr<Profile> profile;
+  phase = "compiler.profile";
   status = CreateProfile(profile_name, &profile);
   if (status != ERROR_SUCCESS) return status;
   auto resources = std::make_shared<CompilerResources>();
@@ -2055,19 +2061,23 @@ DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
     resources->grants.emplace_back(path, directory);
     pins.push_back(std::move(pin)); return ERROR_SUCCESS;
   };
+  phase = "compiler.read-inputs";
   for (const auto& file : admission.read_only_files) {
     status = admit(file, false, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
     if (status != ERROR_SUCCESS) return status;
   }
+  phase = "compiler.apk-grants";
   for (const auto& archive : identity.archives) {
     status = admit(generation + L"\\" + Wide(archive.file), false, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
     if (status != ERROR_SUCCESS) return status;
   }
+  phase = "compiler.output-grants";
   for (const auto& directory : admission.writable_directories) {
     status = admit(directory, true, FILE_ALL_ACCESS);
     if (status != ERROR_SUCCESS) return status;
   }
   const auto temporary = root_ + L"\\tmp\\compiler-" + scope;
+  phase = "compiler.temporary";
   status = PrivateDirectory(temporary, identity_->sid());
   if (status == ERROR_SUCCESS) status = container::Grant(temporary, identity_->sid(), FILE_ALL_ACCESS, true);
   if (status == ERROR_SUCCESS) status = container::Grant(temporary, profile->sid.value, FILE_ALL_ACCESS, true);
@@ -2078,6 +2088,7 @@ DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
   std::wstring command;
   for (const auto& argument : arguments) { if (!command.empty()) command += L" "; command += Quote(argument); }
   if (command.size() >= 30000) return ERROR_BUFFER_OVERFLOW;
+  phase = "compiler.standard-handles";
   Handle input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
   Handle log(CreateFileW((root_ + L"\\logs\\dexopt.log").c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -2090,14 +2101,18 @@ DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
   spec.standard_handles = {input.get(), log.get(), log.get()};
   std::vector<HANDLE> raw_pins; for (const auto& pin : pins) raw_pins.push_back(pin.get());
   std::unique_ptr<CompilerWorker> worker;
+  phase = "compiler.create";
   status = CompilerWorker::Create(identity_->token(), spec, memory_mib, cpu_rate, raw_pins, resources, &worker);
+  phase = "compiler.package-objects";
   if (status == ERROR_SUCCESS) status = profile->PinPackageObjects(worker->launch());
   HANDLE wait = nullptr;
+  phase = "compiler.wait-handle";
   if (status == ERROR_SUCCESS) status = worker->DuplicateWaitHandle(requester.launch->process(), &wait);
   if (status != ERROR_SUCCESS) return status;
   const uint64_t id = next_id_++;
   reply->pid = worker->pid(); reply->start_time = worker->start_time();
   auto inserted = compilers_.emplace(id, Compile{package, std::move(worker)}).first;
+  phase = "compiler.start";
   status = inserted->second.worker->Start();
   if (status != ERROR_SUCCESS) {
     HANDLE local = nullptr;
@@ -2108,6 +2123,12 @@ DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
   }
   reply->wait_handle = reinterpret_cast<uintptr_t>(wait);
   return ERROR_SUCCESS;
+  }();
+  if (result != ERROR_SUCCESS) {
+    try { RecordStartup(root_ + L"\\logs", phase, result); }
+    catch (...) {}  // Diagnostics cannot alter admission or cleanup.
+  }
+  return result;
 }
 
 DWORD Session::Spawn(Entry& requester, const wire::Request& request,

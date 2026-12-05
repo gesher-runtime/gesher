@@ -536,7 +536,16 @@ void ControllerCompletionLeavesCallback() {
         if (mode == 2) g_thread_phase = ThreadPhase::kClosing;
         else { tasks = g_task_window; g_task_window = nullptr; }
       }
-      ControllerDone();
+      {
+        ControllerCallbackScope callback;
+        ControllerDone();
+        // Model the real STA pumping messages during an outgoing setup COM
+        // call. A posted task must not release the callback's busy lease.
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, kRunTask, kRunTask, PM_REMOVE))
+          DispatchMessageW(&message);
+        assert(!probe->creations && g_controller_busy);
+      }
       assert(!probe->creations);
       assert(g_controller_busy == (mode != 3));
       if (mode >= 2) {
