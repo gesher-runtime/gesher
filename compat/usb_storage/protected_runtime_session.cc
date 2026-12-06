@@ -15,6 +15,7 @@
 #include "compiler_worker.h"
 #include "compiler_admission.h"
 #include "published_device_file.h"
+#include "confirmed_install_inputs.h"
 #include "desktop_resources.h"
 #include "desktop_proxy.h"
 #include "legacy_documents_drive.h"
@@ -3209,7 +3210,7 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       !arguments.empty() && LocalPath(arguments.front());
   if (request.operation == PrivateDeviceOperation::kInstall || launch_archive) {
     bool confirmed = false, shortcut = false;
-    size_t files = 0;
+    size_t files = 0, staged_files = 0;
     for (size_t i = 0; i < (launch_archive ? size_t{1} : arguments.size()); ++i) {
       if (arguments[i] == L"--confirmed") {
         if (confirmed || i + 3 >= arguments.size() || !PackageName(arguments[i + 1]) ||
@@ -3223,23 +3224,17 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       }
       if (++files > 128) return ERROR_INVALID_PARAMETER;
       if (!LocalPath(arguments[i])) return ERROR_INVALID_NAME;
-      // The caller's token opens the chosen input. No service privilege is used
-      // to read an arbitrary path, and the retained source excludes changes.
-      phase("operator.input-impersonation");
-      if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
-      phase("operator.open-input");
-      const auto source_name = L"\\\\?\\" + arguments[i];
-      HANDLE source = CreateFileW(source_name.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-          OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-      DWORD error = source == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-      if (!RevertToSelf()) std::abort();
-      Handle input(source);
-      if (error != ERROR_SUCCESS) return error;
-      BY_HANDLE_FILE_INFORMATION info{};
-      if (!GetFileInformationByHandle(source, &info) || (info.dwFileAttributes &
-          (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || info.nFileSizeHigh != 0)
-        return ERROR_ACCESS_DENIED;
-      const auto leaf = arguments[i].substr(arguments[i].find_last_of(L'\\') + 1);
+      std::vector<std::wstring> sources{arguments[i]};
+      const bool confirmed_inputs = std::find(arguments.begin(), arguments.end(), L"--confirmed") != arguments.end();
+      if (confirmed_inputs) {
+        phase("operator.enumerate-confirmed-inputs");
+        if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
+        std::vector<std::wstring> companions;
+        const DWORD listed = ConfirmedInstallCompanions(arguments[i], &companions);
+        if (!RevertToSelf()) std::abort();
+        if (listed != ERROR_SUCCESS) return listed;
+        sources.insert(sources.end(), companions.begin(), companions.end());
+      }
       const std::wstring slot = work + L"\\" + std::to_wstring(i);
       phase("operator.input-slot");
       status = PrivateDirectory(slot, identity_->sid());
@@ -3247,28 +3242,54 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       if (status == ERROR_SUCCESS) status = container::Grant(slot, identity_->sid(), FILE_ALL_ACCESS, true);
       if (status == ERROR_SUCCESS) status = container::Grant(slot, service_profile_->sid.value, FILE_ALL_ACCESS, true);
       if (status != ERROR_SUCCESS) return status;
-      const std::wstring staged = slot + L"\\" + leaf;
-      const std::wstring staged_native = L"\\\\?\\" + staged;
-      stage_cleanup.files.push_back(staged);
-      phase("operator.stage-input");
-      Handle output(CreateFileW(staged_native.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-          FILE_ATTRIBUTE_NORMAL, nullptr));
-      if (output.get() == INVALID_HANDLE_VALUE) return GetLastError();
-      std::array<BYTE, 65536> bytes{};
-      for (;;) {
-        DWORD count = 0, written = 0;
-        if (!ReadFile(source, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr)) return GetLastError();
-        if (!count) break;
-        if (!WriteFile(output.get(), bytes.data(), count, &written, nullptr)) return GetLastError();
-        if (written != count) return ERROR_WRITE_FAULT;
+      const auto stage_input = [&](const std::wstring& source_path) -> DWORD {
+        // The caller's token opens the chosen input. No service privilege is used
+        // to read an arbitrary path, and the retained source excludes changes.
+        phase("operator.input-impersonation");
+        if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
+        phase("operator.open-input");
+        const auto source_name = L"\\\\?\\" + source_path;
+        HANDLE source = CreateFileW(source_name.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        DWORD error = source == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (!RevertToSelf()) std::abort();
+        Handle input(source);
+        if (error != ERROR_SUCCESS) return error;
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(source, &info) || (info.dwFileAttributes &
+            (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || info.nFileSizeHigh != 0)
+          return ERROR_ACCESS_DENIED;
+        const auto leaf = source_path.substr(source_path.find_last_of(L'\\') + 1);
+        const std::wstring staged = slot + L"\\" + leaf;
+        const std::wstring staged_native = L"\\\\?\\" + staged;
+        stage_cleanup.files.push_back(staged);
+        phase("operator.stage-input");
+        Handle output(CreateFileW(staged_native.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (output.get() == INVALID_HANDLE_VALUE) return GetLastError();
+        std::array<BYTE, 65536> bytes{};
+        for (;;) {
+          DWORD count = 0, written = 0;
+          if (!ReadFile(source, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr)) return GetLastError();
+          if (!count) break;
+          if (!WriteFile(output.get(), bytes.data(), count, &written, nullptr)) return GetLastError();
+          if (written != count) return ERROR_WRITE_FAULT;
+        }
+        if (!FlushFileBuffers(output.get())) return GetLastError();
+        output.reset();
+        Handle pin(CreateFileW(staged_native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
+        inputs.push_back(std::move(pin));
+        return ERROR_SUCCESS;
+      };
+      for (const auto& source_path : sources) {
+        if (++staged_files > 256) return ERROR_TOO_MANY_NAMES;
+        status = stage_input(source_path);
+        if (status != ERROR_SUCCESS) return status;
       }
-      if (!FlushFileBuffers(output.get())) return GetLastError();
-      output.reset();
-      Handle pin(CreateFileW(staged_native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-          FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-      if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
-      inputs.push_back(std::move(pin));
-      arguments[i] = GuestPath(staged);
+      const auto leaf = arguments[i].substr(arguments[i].find_last_of(L'\\') + 1);
+      arguments[i] = GuestPath(slot + L"\\" + leaf);
     }
     if (!files) return ERROR_INVALID_PARAMETER;
   }

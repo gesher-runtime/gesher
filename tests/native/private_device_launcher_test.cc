@@ -4,6 +4,8 @@
 #include "../../compat/usb_storage/private_device_control.h"
 #include "../../compat/usb_storage/protected_process_environment.h"
 #include "../../compat/usb_storage/published_device_file.h"
+#include "../../compat/usb_storage/confirmed_install_inputs.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -24,6 +26,38 @@ std::optional<int> Route(std::initializer_list<const wchar_t*> arguments) {
   std::vector<wchar_t*> argv;
   for (auto& argument : owned) argv.push_back(argument.data());
   return gesher::shell::RoutePrivateDevice(static_cast<int>(argv.size()), argv.data());
+}
+void ConfirmedInputs() {
+  wchar_t temp[32768]{};
+  Check(GetTempPathW(static_cast<DWORD>(std::size(temp)), temp) != 0, "snapshot fixture root");
+  const auto root = std::wstring(temp) + L"gesher-confirmed-inputs-" + std::to_wstring(GetCurrentProcessId());
+  Check(CreateDirectoryW(root.c_str(), nullptr), "fresh owned input directory");
+  const std::vector<std::wstring> names{L"base.apk", L"base.dm", L"split_feature.core.apk",
+      L"split_feature.core.dm", L"config.en.apk", L"unrelated.apk", L"unrelated.dm", L"split_foreign.apk"};
+  for (const auto& name : names) {
+    HANDLE file = CreateFileW((root + L"\\" + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "create actual disposable input");
+    CloseHandle(file);
+  }
+  Check(CreateDirectoryW((root + L"\\split_foreign.dm").c_str(), nullptr), "foreign invalid metadata");
+  std::vector<std::wstring> paths;
+  Check(ConfirmedInstallCompanions(root + L"\\base.apk", &paths) == ERROR_SUCCESS, "enumerate full selected snapshot");
+  std::sort(paths.begin(), paths.end());
+  std::vector<std::wstring> expected;
+  for (const auto* name : {L"base.dm", L"split_feature.core.apk", L"split_feature.core.dm", L"config.en.apk", L"split_foreign.apk"})
+    expected.push_back(root + L"\\" + name);
+  std::sort(expected.begin(), expected.end());
+  Check(paths == expected, "preserve split APKs and matching dex metadata without unrelated inputs");
+  Check(ConfirmedInstallCompanions(root + L"\\bundle.apks", &paths) == ERROR_SUCCESS && paths.empty(),
+      "an archive keeps its own input set");
+  Check(CreateDirectoryW((root + L"\\split_invalid.apk").c_str(), nullptr), "invalid APK directory");
+  Check(ConfirmedInstallCompanions(root + L"\\base.apk", &paths) == ERROR_ACCESS_DENIED,
+      "a directory cannot become an APK companion");
+  Check(RemoveDirectoryW((root + L"\\split_invalid.apk").c_str()), "remove owned invalid APK");
+  Check(RemoveDirectoryW((root + L"\\split_foreign.dm").c_str()), "remove owned metadata directory");
+  for (const auto& name : names) Check(DeleteFileW((root + L"\\" + name).c_str()), "remove owned input");
+  Check(RemoveDirectoryW(root.c_str()), "remove empty owned input root");
+  std::puts("PASS actual NTFS confirmed input set: split APKs, dex metadata and bounded selection");
 }
 void PublishedFiles() {
   wchar_t temp[32768]{};
@@ -63,6 +97,7 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
 }
 int wmain() {
   PublishedFiles();
+  ConfirmedInputs();
   const auto block = [](std::initializer_list<const wchar_t*> entries) {
     std::wstring value;
     for (const auto* entry : entries) { value += entry; value.push_back(L'\0'); }
