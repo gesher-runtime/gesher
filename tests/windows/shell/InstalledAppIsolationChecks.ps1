@@ -76,18 +76,30 @@ function Wait-Command($Run, [string] $Mode) {
     }
 }
 
+function Get-CurrentIsolationFrame([string] $Text, [string] $PreviousSequence) {
+    $started = [regex]::Matches($Text, "app process for $($packagePattern): pid (\d+), start seq (\d+)") | Select-Object -Last 1
+    if ($null -eq $started -or -not $started.Success -or $started.Groups[2].Value -eq $PreviousSequence) { return $null }
+    # A previous process's frame stays in this installation's append-only log.
+    # Only frames after this process's own startup marker belong to this launch.
+    $frame = [regex]::Matches($Text.Substring($started.Index), 'first frame drawn \(\d+ presented\), \w+, hwnd 0x([0-9a-f]+)') | Select-Object -Last 1
+    if ($null -eq $frame -or -not $frame.Success) { return $null }
+    @{ ProcessId = [int]$started.Groups[1].Value; Window = [IntPtr][Convert]::ToInt64($frame.Groups[1].Value, 16) }
+}
+
 function Start-AppAndCheckToken([string] $Label, [bool] $Contained) {
+    $appLog = Get-GesherPrivateAppLogForTest $package $ProfileDirectory
+    $before = [regex]::Matches("$(Get-Content -Raw -LiteralPath $appLog -ErrorAction SilentlyContinue)",
+        "app process for $($packagePattern): pid (\d+), start seq (\d+)") | Select-Object -Last 1
+    $previousSequence = if ($null -ne $before -and $before.Success) { $before.Groups[2].Value } else { '' }
     $run = Start-InstalledCommand $Label "launch $package --hidden-window"
     $until = [DateTime]::UtcNow.AddSeconds(60)
     while ([DateTime]::UtcNow -lt $until -and -not $run.Process.HasExited) {
-        $text = "$(Get-Content -Raw $run.Log -ErrorAction SilentlyContinue)" + (Get-PrivateAppLog $package) + (Get-Content -Raw (Join-Path $script:PrivateRealm 'logs/system_server.log*') -ErrorAction SilentlyContinue | Out-String)
-        $frame = [regex]::Matches($text, 'first frame drawn \(\d+ presented\), \w+, hwnd 0x([0-9a-f]+)') | Select-Object -Last 1
-        $appProcess = [regex]::Matches($text, "app process for $($packagePattern): pid (\d+)") | Select-Object -Last 1
-        if ($frame.Success -and $appProcess.Success) {
-            $run.Window = [IntPtr][Convert]::ToInt64($frame.Groups[1].Value, 16)
+        $current = Get-CurrentIsolationFrame "$(Get-Content -Raw -LiteralPath $appLog -ErrorAction SilentlyContinue)" $previousSequence
+        if ($null -ne $current) {
+            $run.Window = $current.Window
             $owner = 0
             $null = [GesherInstalledIsolation]::GetWindowThreadProcessId($run.Window, [ref]$owner)
-            if ($owner -ne [int]$appProcess.Groups[1].Value) { throw "Unexpected window owner. See $($run.Log)" }
+            if ($owner -ne $current.ProcessId) { throw "Unexpected window owner. See $($run.Log)" }
             $run.App = [GesherInstalledIsolation]::Retain($owner)
             try {
                 if ([GesherInstalledIsolation]::IsAppContainer($run.App) -ne $Contained) {
