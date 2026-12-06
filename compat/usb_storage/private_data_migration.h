@@ -58,6 +58,8 @@ struct PrivatePackageTransition {
   bool to_desktop = false;
   // Caller retains its native installation/launch/network retirement fence.
   std::function<DWORD()> stop_installation;
+  // Optional authority-only literal failure phase; no paths or caller data.
+  const char** diagnostic_stage = nullptr;
 };
 DWORD QueryPrivatePackageTransition(const PrivatePackageTransition&, PrivatePackageMode*);
 DWORD PreparePrivatePackageTransition(const PrivatePackageTransition&);

@@ -3129,6 +3129,28 @@ jobs:
           }
           $native = Join-Path $env:ProgramFiles 'Gesher Raw USB Broker/protected-startup.log'
           if (Test-Path -LiteralPath $native) { Copy-Item -LiteralPath $native -Destination $evidence }
+          # Read only the three fixed private parents on this disposable elevated
+          # CI host. No app contents or recursive ACL changes are involved.
+          $parents = foreach ($relative in 'data', 'data/data', 'data/user_de/0') {
+            $path = Join-Path $realm $relative
+            if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+              [ordered]@{ Parent=$relative; Exists=$false }
+              continue
+            }
+            $item = Get-Item -LiteralPath $path -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+              [ordered]@{ Parent=$relative; ReparsePoint=$true }
+              continue
+            }
+            $acl = Get-Acl -LiteralPath $path
+            [ordered]@{ Parent=$relative; Exists=$true; Owner=$acl.Owner
+              ProtectedDacl=$acl.AreAccessRulesProtected; AceCount=@($acl.Access).Count
+              Access=@($acl.Access | Select-Object -First 64 | ForEach-Object {
+                [ordered]@{ Trustee=$_.IdentityReference.Value; Rights=[int]$_.FileSystemRights
+                  Type=[string]$_.AccessControlType; Inherited=$_.IsInherited }
+              }) }
+          }
+          $parents | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $evidence 'private-parent-acls.json') -Encoding utf8NoBOM
           $code = Join-Path $realm 'data/app'
           if (Test-Path -LiteralPath $code) {
             # Disposable fixture only: inventory compiler outputs, no app data.

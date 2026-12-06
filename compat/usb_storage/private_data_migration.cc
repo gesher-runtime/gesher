@@ -823,17 +823,24 @@ DWORD QueryPrivatePackageTransition(const PrivatePackageTransition& spec, Privat
 } catch (const Failure& failure) { return failure.code; } catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
 
 DWORD PreparePrivatePackageTransition(const PrivatePackageTransition& spec) try {
+  const auto mark = [&spec](const char* phase) { if (spec.diagnostic_stage) *spec.diagnostic_stage = phase; };
+  mark("isolation.transaction-open");
   PackageTransaction transaction(spec, true); auto& state = transaction.state;
   Need(bool(spec.stop_installation), ERROR_INVALID_PARAMETER);
+  mark("isolation.stop-installation");
   const DWORD stopped = spec.stop_installation(); Need(stopped == ERROR_SUCCESS, stopped);
+  mark("isolation.prepare-state");
   if (!state.pending && state.desktop == uint32_t(spec.to_desktop)) { if (state.generation) transaction.VerifyPublished(); return ERROR_SUCCESS; }
   if (state.pending) Need(state.target_desktop == uint32_t(spec.to_desktop), ERROR_BUSY);
   else {
     Need(state.generation < 1000000, ERROR_NOT_ENOUGH_QUOTA);
     ++state.generation; state.pending = 1; state.target_desktop = spec.to_desktop; state.empty = 0;
     for (size_t i = 0; i < 2; ++i) {
+      mark(i ? "isolation.de-parent-open" : "isolation.ce-parent-open");
       Chain parent(transaction.ParentPath(i), FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES);
+      mark(i ? "isolation.de-parent-security" : "isolation.ce-parent-security");
       transaction.security.Verify(parent.get()); Handle source;
+      mark(i ? "isolation.de-source-open" : "isolation.ce-source-open");
       try { source = transaction.Directory(parent.get(), spec.package); }
       catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; state.empty |= 1u << i; }
       state.original[i] = source.value == INVALID_HANDLE_VALUE ? FILE_ID_INFO{} : Id(source.value); state.published[i] = {}; state.step[i] = 0;
@@ -842,6 +849,7 @@ DWORD PreparePrivatePackageTransition(const PrivatePackageTransition& spec) try 
   }
   for (size_t i = 0; i < 2; ++i) {
     const auto parent_path = transaction.ParentPath(i);
+    mark(i ? "isolation.de-parent-reopen" : "isolation.ce-parent-reopen");
     Chain parent(parent_path, FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES); transaction.security.Verify(parent.get());
     if (state.step[i] == 0) {
       if ((state.empty & (1u << i)) && Same(state.original[i], FILE_ID_INFO{})) {
@@ -857,11 +865,14 @@ DWORD PreparePrivatePackageTransition(const PrivatePackageTransition& spec) try 
       migration.crypto_target_token = spec.to_desktop ? spec.desktop_token : spec.private_token;
       migration.source_authorization_token = state.desktop && !(state.empty & (1u << i)) ? spec.desktop_token : spec.private_token;
       migration.system_server_sid = spec.system_server_sid; migration.elevated_consent = true; migration.stop_legacy = spec.stop_installation;
+      migration.diagnostic_stage = spec.diagnostic_stage;
       const DWORD status = MigratePrivateData(migration); Need(status == ERROR_SUCCESS, status);
+      mark(i ? "isolation.de-target-identity" : "isolation.ce-target-identity");
       auto target = transaction.Directory(parent.get(), transaction.NewLeaf()); transaction.security.Verify(target.value);
       state.published[i] = Id(target.value); state.step[i] = 1; PackageSave(transaction.journal.value, state);
     }
     if (state.step[i] == 1) {
+      mark(i ? "isolation.de-retire-name" : "isolation.ce-retire-name");
       Handle old;
       try { old = transaction.Directory(parent.get(), spec.package); }
       catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; }
@@ -870,6 +881,7 @@ DWORD PreparePrivatePackageTransition(const PrivatePackageTransition& spec) try 
       state.step[i] = 2; PackageSave(transaction.journal.value, state);
     }
     if (state.step[i] == 2) {
+      mark(i ? "isolation.de-publish-name" : "isolation.ce-publish-name");
       Handle current;
       try { current = transaction.Directory(parent.get(), spec.package); }
       catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; }
@@ -878,6 +890,7 @@ DWORD PreparePrivatePackageTransition(const PrivatePackageTransition& spec) try 
       state.step[i] = 3; PackageSave(transaction.journal.value, state);
     }
   }
+  mark("isolation.verify-published");
   transaction.VerifyPublished(); return ERROR_SUCCESS;
 } catch (const Failure& failure) { return failure.code; } catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
 

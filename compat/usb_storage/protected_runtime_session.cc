@@ -1575,18 +1575,28 @@ DWORD Session::DesktopGrants(const std::wstring& package, bool enabled) {
 }
 
 DWORD Session::Isolation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload) {
+  const auto failure = [this](DWORD status, const char* phase) {
+    RecordStartup(root_ + L"\\logs", phase, status);
+    return status;
+  };
   if (!options_.persistent_device || !entry.system_server || !entry.initialized || request.flags > 1 ||
       request.pid || request.start_time || request.uid || request.target_sdk || request.start_sequence || request.lifetime_milliseconds)
-    return ERROR_ACCESS_DENIED;
+    return failure(ERROR_ACCESS_DENIED, "isolation.request-role");
   wire::Reader reader(payload); std::u16string raw_package, raw_owner;
-  if (!reader.Read(&raw_package) || !reader.Read(&raw_owner) || !reader.empty()) return ERROR_INVALID_DATA;
+  if (!reader.Read(&raw_package) || !reader.Read(&raw_owner) || !reader.empty()) return failure(ERROR_INVALID_DATA, "isolation.request-payload");
   const auto package = Wide(raw_package), owner = Wide(raw_owner);
-  if (!PackageName(package) || !ValidInstallationOwner(owner)) return ERROR_INVALID_PARAMETER;
+  if (!PackageName(package) || !ValidInstallationOwner(owner)) return failure(ERROR_INVALID_PARAMETER, "isolation.request-identity");
   Entry marker; marker.package = package; marker.installation = owner;
   Handle pin; DWORD status = PinOwner(marker, &pin);
-  if (status != ERROR_SUCCESS) return status;
+  if (status != ERROR_SUCCESS) return failure(status, "isolation.pin-owner");
   auto transition = Transition(package, owner, request.flags != 0);
-  if (request.operation == wire::Operation::kPrepareIsolation) return PreparePrivatePackageTransition(transition);
+  if (request.operation == wire::Operation::kPrepareIsolation) {
+    const char* phase = "isolation.prepare";
+    transition.diagnostic_stage = &phase;
+    status = PreparePrivatePackageTransition(transition);
+    if (status != ERROR_SUCCESS) RecordStartup(root_ + L"\\logs", phase, status);
+    return status;
+  }
   PrivatePackageMode mode{};
   status = QueryPrivatePackageTransition(transition, &mode);
   if (status != ERROR_SUCCESS) return status;
