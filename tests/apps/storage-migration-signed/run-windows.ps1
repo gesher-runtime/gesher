@@ -63,7 +63,7 @@ function Invoke-Launcher([string] $Command, [string] $Label, [int] $Seconds = 90
 
 function Wait-Migration([string] $Step) {
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
-    $pattern = "StorageMigration: PASS step=$Step pid=(\d+) fixture-id=([a-f0-9-]+)"
+    $pattern = "StorageMigration: PASS step=$Step pid=(\d+) fixture-id=([a-f0-9-]+) process-start=([1-9][0-9]*)"
     do {
         if (Test-Path -LiteralPath $log) {
             $events = @(Get-Content -LiteralPath $log)
@@ -75,7 +75,7 @@ function Wait-Migration([string] $Step) {
             if ($matching.Count -gt 1) { throw "Duplicate migration result for $Step" }
             if ($matching.Count -eq 1 -and $matching[0] -match $pattern) {
                 Write-Host $matching[0]
-                return @{ ProcessId = $Matches[1]; Token = $Matches[2] }
+                return @{ ProcessId = $Matches[1]; Token = $Matches[2]; ProcessKey = "$($Matches[1]):$($Matches[3])" }
             }
         }
         Start-Sleep -Milliseconds 200
@@ -92,10 +92,10 @@ try {
     foreach ($step in 'ce-to-de','de-to-ce','verified') {
         Invoke-Launcher "launch $package --headless --keep-task --detach" $step
         $result = Wait-Migration $step
-        if ($seen -contains $result.ProcessId -or ($token -and $token -ne $result.Token)) {
-            throw "A process was reused or storage changed before $step"
+        if ($seen -contains $result.ProcessKey -or ($token -and $token -ne $result.Token)) {
+            throw "A PID/start-time identity was reused or storage changed before $step"
         }
-        $seen += $result.ProcessId
+        $seen += $result.ProcessKey
         $token = $result.Token
         Invoke-Launcher 'shutdown' "$step-shutdown" 45
     }
