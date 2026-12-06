@@ -158,5 +158,6 @@ int main() {
   deadline = GetTickCount64() + 10000;
   while (!probe.destroyed && GetTickCount64() < deadline) Sleep(10);
   Check(probe.destroyed && Host::ShutdownIdle(10000) == 1, "retire real WebView and native owner thread");
-  std::puts("PASS WebView auth context: real worker reset and two controllers across late Window DPI initialization");
+  std::puts("PASS WebView auth context: real enabled-worker fault, idempotent negative control and scoped Runtime reset");
+  std::puts("PASS WebView DPI: two real controllers across late Window DPI initialization");
 }
