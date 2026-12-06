@@ -977,3 +977,13 @@ resuming it does not establish the authenticated binding or answer an app's
 credential prompt. The same context-origin, session, binding, epoch and consent
 checks and the original ten-second handshake deadline still apply.
 Protocol contract: https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runIfWaitingForDebugger.
+
+The native WebView thread establishes Gesher's existing per-monitor-v2 process
+DPI policy before creating its parking window or the first controller. Android
+may create its first Win32 Activity window later; that class initialization
+must not change the process DPI default underneath live WebView2 windows.
+A manifest or earlier caller's established DPI policy remains authoritative.
+Windows rejects incompatible in-process window parenting with
+[`ERROR_INVALID_STATE`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent).
+The real Windows two-controller context fixture covers the late initialization
+order; installed Windowing still requires the complete Java handshake and UI.

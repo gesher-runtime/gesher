@@ -218,6 +218,12 @@ bool DestroyThreadWindows() {
 }
 
 DWORD WINAPI ThreadMain(void* ready) {
+  // Window's class initialization establishes this same process DPI policy.
+  // A WebView can precede the Activity's first window: establish it before
+  // our parking window and WebView2 snapshot the old default. Changing the
+  // process default afterwards makes the next controller fail INVALID_STATE.
+  // If a manifest/earlier caller already set it, Windows keeps that policy.
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   HWND tasks = nullptr;
   if (SUCCEEDED(apartment)) {

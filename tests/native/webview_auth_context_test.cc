@@ -124,21 +124,39 @@ int main() {
   Check(size && size < 32768, "locate isolated test profile root");
   Host::Configure(std::wstring(temporary) + L"gesher-auth-context-" +
       std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()), L"");
-  Probe probe;
+  Probe probe, second;
   probe.host = Host::Create(&probe, {});
+  second.host = Host::Create(&second, {});
+  Check(second.host != nullptr, "queue second actual controller during first startup");
   Check(probe.host != nullptr, "admit isolated native host");
   auto deadline = GetTickCount64() + 20000;
   while (!probe.installed && GetTickCount64() < deadline) Sleep(10);
   Check(probe.installed, "install packaged extension within fixture deadline");
+  // Android can initialize its Win32 Window class after WebView startup.
+  // That production initialization calls this exact API. With an unaware
+  // parking window already alive, a late DPI change used to make the second
+  // real controller fail ERROR_INVALID_STATE; a mock COM callback cannot
+  // reproduce Windows' DPI rules. No process-wide test override is inherited.
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   while (!probe.attached && GetTickCount64() < deadline) {
     probe.host->AuthCommand(L"", L"Target.getTargets", L"{}", 1);
     Sleep(100);
   }
   while (!probe.finished && GetTickCount64() < deadline) Sleep(10);
   Check(probe.finished, "worker-scoped reset rediscovers the real context");
+  // Coordinator boundary for this isolated native fixture only. Installed
+  // Windowing separately requires the actual Java worker/consent handshake.
+  probe.host->AuthReady(true);
+  deadline = GetTickCount64() + 20000;
+  while (!second.installed && GetTickCount64() < deadline) Sleep(10);
+  Check(second.installed, "second real controller survives late Window DPI initialization");
+  second.host->Destroy();
+  deadline = GetTickCount64() + 10000;
+  while (!second.destroyed && GetTickCount64() < deadline) Sleep(10);
+  Check(second.destroyed, "retire second actual controller");
   probe.host->Destroy();
   deadline = GetTickCount64() + 10000;
   while (!probe.destroyed && GetTickCount64() < deadline) Sleep(10);
   Check(probe.destroyed && Host::ShutdownIdle(10000) == 1, "retire real WebView and native owner thread");
-  std::puts("PASS WebView auth context: real enabled-worker fault, idempotent negative control and scoped Runtime reset");
+  std::puts("PASS WebView auth context: real worker reset and two controllers across late Window DPI initialization");
 }
