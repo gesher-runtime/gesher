@@ -763,8 +763,8 @@ public final class WindowSession extends IWindowSession.Stub {
         syncSurfaceInsets(w);
         Looper looper = Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper();
         w.handler = new Handler(looper);
-        String icon = appIcon(w.attrs.packageName);
-        boolean iconSet = icon != null && nw.setIcon(icon);
+        String icon = applyAppIcon(nw, w.attrs.packageName);
+        boolean iconSet = icon != null;
         attachInput(w);
         String id = nw.getAppUserModelId();
         log("window \"" + w.title() + "\": Win32 window 0x" + Long.toHexString(nw.getHwnd())
@@ -787,6 +787,38 @@ public final class WindowSession extends IWindowSession.Stub {
         Rect in = w.attrs.surfaceInsets;
         w.nativeWindow.setSurfaceInsets(w.popup ? 0 : in.left, w.popup ? 0 : in.top,
                 w.popup ? 0 : in.right, w.popup ? 0 : in.bottom);
+    }
+
+    /** An app window keeps its real icon even when host shortcut integration is disabled. */
+    private static String applyAppIcon(NativeWindow window, String packageName) {
+        String recorded = appIcon(packageName);
+        if (recorded != null && window.setIcon(recorded)) return recorded;
+        android.app.Application app = ActivityThread.currentApplication();
+        if (app == null) return null;
+        if (packageName == null) packageName = app.getPackageName();
+        // Only this application's own resources and cache are used. The private
+        // runtime does not read the desktop account's public-shell cache.
+        if (!packageName.equals(app.getPackageName())) return null;
+        java.io.File temporary = null;
+        try {
+            android.content.pm.PackageManager pm = app.getPackageManager();
+            android.content.Intent launch = pm.getLaunchIntentForPackage(packageName);
+            android.content.pm.ActivityInfo launcher = launch == null ? null : launch.resolveActivityInfo(pm, 0);
+            android.content.pm.ApplicationInfo info = app.getApplicationInfo();
+            com.gesher.app.shell.AppIcon icon = com.gesher.app.shell.AppIcon.load(info.sourceDir, info, launcher);
+            if (!icon.hasImages()) return null;
+            temporary = java.io.File.createTempFile("gesher-window-", ".ico", app.getCacheDir());
+            icon.writeIco(temporary);
+            // LoadImage copies both HICONs synchronously; no disk cache is needed
+            // once NativeWindow owns those handles for the window's lifetime.
+            return window.setIcon(com.gesher.server.Zygote.windowsPath(temporary.getPath()))
+                    ? "application resources" : null;
+        } catch (Exception | LinkageError failure) {
+            log("window icon from application resources failed: " + failure);
+            return null;
+        } finally {
+            if (temporary != null && !temporary.delete()) log("window icon temporary cleanup failed");
+        }
     }
 
     /**
