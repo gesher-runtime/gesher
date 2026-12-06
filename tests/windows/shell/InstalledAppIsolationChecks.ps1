@@ -18,6 +18,40 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class GesherInstalledIsolation {
+    [StructLayout(LayoutKind.Sequential)] struct Luid { public uint low; public int high; }
+    [StructLayout(LayoutKind.Sequential)] struct Privileges { public uint count; public Luid luid; public uint attributes; }
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValue(string system, string name, out Luid luid);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool disable, ref Privileges state, uint size, out Privileges previous, out uint returned);
+    // This elevated test host is the observer, not an ordinary desktop client.
+    // Preserve and restore its exact previous privilege state around each query.
+    sealed class DebugObservation : IDisposable {
+        IntPtr token;
+        Privileges previous;
+        public DebugObservation() {
+            if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) throw new Win32Exception();
+            try {
+                Luid luid;
+                if (!LookupPrivilegeValue(null, "SeDebugPrivilege", out luid)) throw new Win32Exception();
+                var enabled = new Privileges { count = 1, luid = luid, attributes = 2 };
+                uint returned;
+                if (!AdjustTokenPrivileges(token, false, ref enabled, (uint)Marshal.SizeOf(typeof(Privileges)), out previous, out returned)) throw new Win32Exception();
+                int error = Marshal.GetLastWin32Error();
+                if (error != 0) throw new Win32Exception(error, "Enable debug privilege for elevated test observation");
+            } catch { CloseHandle(token); token = IntPtr.Zero; throw; }
+        }
+        public void Dispose() {
+            if (token == IntPtr.Zero) return;
+            try {
+                Privileges ignored; uint returned;
+                if (previous.count != 0) {
+                    if (!AdjustTokenPrivileges(token, false, ref previous, (uint)Marshal.SizeOf(typeof(Privileges)), out ignored, out returned)) throw new Win32Exception();
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != 0) throw new Win32Exception(error, "Restore elevated test observer privilege");
+                }
+            } finally { CloseHandle(token); token = IntPtr.Zero; }
+        }
+    }
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, int timeout);
@@ -36,9 +70,14 @@ public static class GesherInstalledIsolation {
         return text.ToString();
     }
     public static IntPtr Retain(int pid) {
-        IntPtr process = OpenProcess(0x101000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
-        if (process == IntPtr.Zero) throw new Win32Exception();
-        return process;
+        IntPtr process = IntPtr.Zero;
+        try {
+            using (var observation = new DebugObservation()) {
+                process = OpenProcess(0x101000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+                if (process == IntPtr.Zero) throw new Win32Exception();
+            }
+            return process;
+        } catch { if (process != IntPtr.Zero) CloseHandle(process); throw; }
     }
     public static bool Exited(IntPtr process, int timeout) {
         uint state = WaitForSingleObject(process, timeout);
@@ -46,14 +85,16 @@ public static class GesherInstalledIsolation {
         return state == 0;
     }
     public static bool IsAppContainer(IntPtr process) {
-        IntPtr token;
-        if (!OpenProcessToken(process, 8, out token)) throw new Win32Exception();
-        try {
-            int value, written;
-            if (!GetTokenInformation(token, 29, out value, 4, out written)) throw new Win32Exception();
-            if (written != 4) throw new InvalidOperationException("Invalid AppContainer token information.");
-            return value != 0;
-        } finally { CloseHandle(token); }
+        using (var observation = new DebugObservation()) {
+            IntPtr token;
+            if (!OpenProcessToken(process, 8, out token)) throw new Win32Exception();
+            try {
+                int value, written;
+                if (!GetTokenInformation(token, 29, out value, 4, out written)) throw new Win32Exception();
+                if (written != 4) throw new InvalidOperationException("Invalid AppContainer token information.");
+                return value != 0;
+            } finally { CloseHandle(token); }
+        }
     }
 }
 '@
