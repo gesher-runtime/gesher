@@ -351,6 +351,23 @@ public final class WindowsHost {
 
     // --- toasts ---------------------------------------------------------------------------
 
+    /** Optional visual preference. The Windows notification center remains authoritative. */
+    public static boolean androidHeadsUpEnabled() {
+        return available() && nativeAndroidHeadsUpEnabled();
+    }
+
+    public static int showAndroidHeadsUp(String appId, String tag, String group,
+            String appLabel, String title, String text, String iconPath,
+            String launchArguments, String[] labels, String[] arguments, boolean high) {
+        return available() ? nativeShowAndroidHeadsUp(appId, tag, group,
+                appLabel, title, text, iconPath, launchArguments, labels, arguments, high)
+                : 0x80004001;
+    }
+
+    private static void dismissAndroidHeadsUp(String appId, String tag, String group) {
+        if (available()) nativeDismissAndroidHeadsUp(appId, tag, group);
+    }
+
     /** Shows a toast; returns its HRESULT (0: shown). */
     public static int showToast(String appId, String tag, String group, String xml,
             boolean suppressPopup, boolean high) {
@@ -359,7 +376,9 @@ public final class WindowsHost {
     }
 
     public static int removeToast(String appId, String tag, String group) {
-        return available() ? nativeRemoveToast(appId, tag, group) : 0x80004001;
+        if (!available()) return 0x80004001;
+        dismissAndroidHeadsUp(appId, tag, group);
+        return nativeRemoveToast(appId, tag, group);
     }
 
     public static int removeToastIfLaunch(String appId, String tag, String group, String launch) {
@@ -367,7 +386,9 @@ public final class WindowsHost {
     }
 
     public static int clearToasts(String appId) {
-        return available() ? nativeClearToasts(appId) : 0x80004001;
+        if (!available()) return 0x80004001;
+        nativeClearAndroidHeadsUps(appId);
+        return nativeClearToasts(appId);
     }
 
     /**
@@ -385,6 +406,7 @@ public final class WindowsHost {
     }
 
     public static int cancelNotificationBridge(String appId, String tag, String group, int id) {
+        dismissAndroidHeadsUp(appId, tag, group);
         if (!available()) return 0x80004001;
         try {
             return nativeCancelNotificationBridge(appId, tag, group, id);
@@ -600,6 +622,12 @@ public final class WindowsHost {
     private static native int nativeGlEsVersion();
     private static native String nativeTimeZoneKeyName();
     private static native String nativeComputerName();
+    private static native boolean nativeAndroidHeadsUpEnabled();
+    private static native int nativeShowAndroidHeadsUp(String appId, String tag,
+            String group, String appLabel, String title, String text, String iconPath,
+            String launchArguments, String[] labels, String[] arguments, boolean high);
+    private static native void nativeDismissAndroidHeadsUp(String appId, String tag, String group);
+    private static native void nativeClearAndroidHeadsUps(String appId);
     private static native int nativeShowToast(String appId, String tag, String group,
             String xml, boolean suppressPopup, boolean high);
     private static native int nativeRemoveToast(String appId, String tag, String group);

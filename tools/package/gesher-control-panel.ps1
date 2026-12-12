@@ -35,6 +35,7 @@ try {
 . (Join-Path $here 'gesher-ui.ps1')
 . (Join-Path $here 'gesher-update.ps1')
 . (Join-Path $here 'gesher-panel-view.ps1')
+. (Join-Path $here 'gesher-android-host.ps1')
 $script:UpdateDirectory = Join-Path $root 'updates'
 # Legacy single-file requests are imported for an older running server.
 $script:PanelRequestFile = Join-Path $root 'data/system/control-panel-request'
@@ -678,6 +679,10 @@ $window = New-PanelView 'dashboard' @{ PanelFlowDirection = [System.Windows.Flow
 $window.MaxHeight = [System.Windows.SystemParameters]::WorkArea.Height
 $window.MinHeight = [Math]::Min($window.MinHeight, $window.MaxHeight)
 $window.Height = [Math]::Min($window.Height, $window.MaxHeight)
+# Launch as a portrait-shaped Android phone. Do not scale a 920px dashboard.
+$window.Width = [Math]::Min($window.Width, [Math]::Min(412, [System.Windows.SystemParameters]::WorkArea.Width))
+$window.MinWidth = [Math]::Min($window.MinWidth, $window.Width)
+$window.MinHeight = [Math]::Min($window.MinHeight, $window.Height)
 
 function Get-PanelWindowIcon([string] $path) {
     $stream = [IO.File]::OpenRead($path)
@@ -747,6 +752,7 @@ $script:AppSearchView = @{
 }
 
 function Update-PanelWindowLayout {
+    if ($script:AndroidPage -and $script:AndroidPage -ne 'legacy') { return }
     # A short or scaled display can scroll the complete dashboard. Its app list
     # keeps a useful viewport rather than being squeezed behind the update and camera cards.
     $panelLayout.Height = [Math]::Max(740, $panelScroll.ActualHeight - 48)
@@ -790,11 +796,11 @@ function Update-DeviceView([bool] $deviceRunning) {
     if ($script:ViewState.Device -eq $deviceRunning) { return }
     $script:ViewState.Device = $deviceRunning
     if ($deviceRunning) {
-        $deviceIndicator.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#12B76A')
+        $deviceIndicator.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#146C2E')
         $deviceStatusText.Text = Get-GesherText 'cp_device_running'
         $btnToggleDevice.Content = Get-GesherText 'cp_btn_stop'
     } else {
-        $deviceIndicator.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#98A2B3')
+        $deviceIndicator.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#74777F')
         $deviceStatusText.Text = Get-GesherText 'cp_device_stopped'
         $btnToggleDevice.Content = Get-GesherText 'cp_btn_start'
     }
@@ -804,8 +810,8 @@ function Update-MicrogView([bool] $microgEnabled) {
     if ($script:ViewState.Microg -eq $microgEnabled) { return }
     $script:ViewState.Microg = $microgEnabled
     if ($microgEnabled) {
-        $microgBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#ECFDF3')
-        $microgBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#027A48')
+        $microgBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#E9F5E9')
+        $microgBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#146C2E')
         $microgBadgeText.Text = Get-GesherText 'cp_microg_enabled'
         $btnEnableMicrog.Visibility = [System.Windows.Visibility]::Collapsed
         $btnGoogleLogin.Visibility = [System.Windows.Visibility]::Visible
@@ -813,8 +819,8 @@ function Update-MicrogView([bool] $microgEnabled) {
         $btnManageAccounts.Visibility = [System.Windows.Visibility]::Visible
         $btnDisableMicrog.Visibility = [System.Windows.Visibility]::Visible
     } else {
-        $microgBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#F2F4F7')
-        $microgBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#475467')
+        $microgBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#EEF1F8')
+        $microgBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#44474E')
         $microgBadgeText.Text = Get-GesherText 'cp_microg_disabled'
         $btnEnableMicrog.Visibility = [System.Windows.Visibility]::Visible
         $btnGoogleLogin.Visibility = [System.Windows.Visibility]::Collapsed
@@ -829,14 +835,14 @@ function Update-StoreView($installed) {
     if ($script:ViewState.Store -eq $hasStore) { return }
     $script:ViewState.Store = $hasStore
     if ($hasStore) {
-        $storeBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#ECFDF3')
-        $storeBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#027A48')
+        $storeBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#E9F5E9')
+        $storeBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#146C2E')
         $storeBadgeText.Text = Get-GesherText 'cp_store_installed'
         $btnInstallStore.Visibility = [System.Windows.Visibility]::Collapsed
         $btnOpenStore.Visibility = [System.Windows.Visibility]::Visible
     } else {
-        $storeBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#F2F4F7')
-        $storeBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#475467')
+        $storeBadge.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#EEF1F8')
+        $storeBadgeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#44474E')
         $storeBadgeText.Text = Get-GesherText 'cp_store_not_installed'
         $btnInstallStore.Visibility = [System.Windows.Visibility]::Visible
         $btnOpenStore.Visibility = [System.Windows.Visibility]::Collapsed
@@ -942,6 +948,7 @@ function Update-AppsFilter {
         }
     }
     if (-not [Object]::ReferenceEquals($appsList.ItemsSource, $shown)) { $appsList.ItemsSource = $shown }
+    if (Get-Command Update-AndroidHomeApps -ErrorAction SilentlyContinue) { Update-AndroidHomeApps }
     if ($view -and $view.Box) {
         $hasText = [bool]$view.Box.Text
         $view.Placeholder.Visibility = if ($hasText) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
@@ -1390,7 +1397,7 @@ function Add-PanelShowingTokens([string[]] $tokens) {
 }
 
 # FromList: the user opened it from the app list, rather than an app from Settings' screens.
-function Show-AppInfoDialog([string] $pkg, [switch] $FromList) {
+function Show-AppInfoDialog([string] $pkg, [switch] $FromList, [System.Windows.Window] $OwnerWindow = $null) {
     # A request for an app the search hides shows the whole list again.
     $search = Get-Variable -Name AppSearchView -Scope Script -ValueOnly -ErrorAction Ignore
     if ($search -and $search.Box -and $search.Box.Text -and
@@ -1425,6 +1432,7 @@ function Show-AppInfoDialog([string] $pkg, [switch] $FromList) {
         -CancelText (Get-GesherText 'cp_app_info_close') `
         -IconImage $item.IconImage `
         -SpecialAccessPackage $pkg `
+        -OwnerWindow $OwnerWindow `
         -CloseOnly
 }
 
@@ -1845,11 +1853,12 @@ function Show-ModernConfirmDialog {
         # App info: the package whose special access switches load in the background.
         [string] $SpecialAccessPackage = $null,
         # App details can host settings controls without offering an approving action.
-        [switch] $CloseOnly
+        [switch] $CloseOnly,
+        [System.Windows.Window] $OwnerWindow = $null
     )
 
-    $badgeBg = if ($IsDanger) { '#FEE4E2' } elseif ($IsWarning) { '#FEF0C7' } else { '#F2F4F7' }
-    $badgeFg = if ($IsDanger) { '#D92D20' } elseif ($IsWarning) { '#DC6803' } else { '#344054' }
+    $badgeBg = if ($IsDanger) { '#FFDAD6' } elseif ($IsWarning) { '#FFF1D1' } else { '#EEF1F8' }
+    $badgeFg = if ($IsDanger) { '#BA1A1A' } elseif ($IsWarning) { '#8A4D00' } else { '#44474E' }
     $btnStyle = if ($IsDanger) { 'DangerActionButton' } else { 'PrimaryButton' }
 
     $dialog = New-PanelView 'confirm' @{ PanelFlowDirection = [System.Windows.FlowDirection]$flowDirection; PanelBadgeBackground = [System.Windows.Media.BrushConverter]::new().ConvertFromString($badgeBg) }
@@ -1869,7 +1878,7 @@ function Show-ModernConfirmDialog {
         $dialog.FindName('DialogDetail').Text = $Detail
         $dialog.FindName('DialogDetail').Visibility = 'Visible'
     }
-    $dialog.Owner = $window
+    $dialog.Owner = if ($OwnerWindow) { $OwnerWindow } else { $window }
     if ($window.Icon) { $dialog.Icon = $window.Icon }
 
     if ($SpecialAccessPackage) {
@@ -2000,7 +2009,7 @@ function Show-ModernConfirmDialog {
     if ($IconImage) {
         $appIconImage.Source = $IconImage
         $appIconImage.Visibility = [System.Windows.Visibility]::Visible
-        $iconContainer.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#F2F4F7')
+        $iconContainer.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#EEF1F8')
     } else {
         $iconText = [System.Windows.Controls.TextBlock]::new()
         $iconText.Text = if ($IsDanger) { [char]0x2716 } elseif ($IsWarning) { [char]0x26A0 } else { [char]0x2139 }
@@ -2052,8 +2061,8 @@ function Show-ModernMessageDialog {
         [bool] $IsError = $false
     )
 
-    $badgeBg = if ($IsError) { '#FEE4E2' } else { '#E0F2FE' }
-    $badgeFg = if ($IsError) { '#D92D20' } else { '#0284C7' }
+    $badgeBg = if ($IsError) { '#FFDAD6' } else { '#D8E9FF' }
+    $badgeFg = if ($IsError) { '#BA1A1A' } else { '#415F91' }
 
     $dialog = New-PanelView 'message' @{ PanelFlowDirection = [System.Windows.FlowDirection]$flowDirection; PanelBadgeBackground = [System.Windows.Media.BrushConverter]::new().ConvertFromString($badgeBg); PanelBadgeForeground = [System.Windows.Media.BrushConverter]::new().ConvertFromString($badgeFg); PanelMessageSymbol = $(if ($IsError) { '!' } else { 'i' }) }
     $dialog.Title = $Title
@@ -2428,47 +2437,55 @@ function Show-AccountsDialog {
     [xml]$dialogXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Width="480" SizeToContent="Height"
+        Width="500" SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
+        WindowStyle="None"
+        AllowsTransparency="True"
         FlowDirection="$flowDirection"
-        FontFamily="Segoe UI, Tahoma, Arial"
-        Background="#FFFFFF">
+        FontFamily="Segoe UI Variable, Segoe UI, Tahoma, Arial"
+        Background="Transparent">
     <Window.Resources>
         <Style TargetType="Button">
-            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="Padding" Value="18,10"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="MinHeight" Value="40"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="BorderBrush" Value="#D0D5DD"/>
-            <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="Foreground" Value="#344054"/>
+            <Setter Property="BorderBrush" Value="#C4C6D0"/>
+            <Setter Property="Background" Value="#EEF1F8"/>
+            <Setter Property="Foreground" Value="#415F91"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Border Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="6"
+                                CornerRadius="22"
                                 Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
                         </Border>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
     </Window.Resources>
-    <Border Padding="22">
+    <Border Padding="30" Background="#F7F8FF" CornerRadius="30" Margin="14"
+            BorderBrush="#E4E7F0" BorderThickness="1">
+        <Border.Effect>
+            <DropShadowEffect Color="#273246" BlurRadius="26" ShadowDepth="7" Opacity="0.24"/>
+        </Border.Effect>
         <StackPanel>
-            <TextBlock Name="DialogHeading" FontSize="16" FontWeight="Bold" Foreground="#101828"/>
-            <TextBlock Name="DialogDesc" FontSize="12" Foreground="#667085" TextWrapping="Wrap" Margin="0,4,0,14"/>
-            <TextBlock Name="AccountsStatus" FontSize="12" Foreground="#475467" TextWrapping="Wrap" Margin="0,0,0,8"/>
+            <TextBlock Name="DialogHeading" FontSize="22" FontWeight="SemiBold" Foreground="#191C20"/>
+            <TextBlock Name="DialogDesc" FontSize="12" Foreground="#74777F" TextWrapping="Wrap" Margin="0,4,0,14"/>
+            <TextBlock Name="AccountsStatus" FontSize="12" Foreground="#44474E" TextWrapping="Wrap" Margin="0,0,0,8"/>
             <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto">
                 <StackPanel Name="AccountsList"/>
             </ScrollViewer>
-            <TextBlock Name="AccountsError" FontSize="12" Foreground="#B42318" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+            <TextBlock Name="AccountsError" FontSize="12" Foreground="#BA1A1A" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
                 <Button Name="BtnClose" IsCancel="True" IsDefault="True" MinWidth="85"/>
             </StackPanel>
@@ -2524,9 +2541,10 @@ function Show-AccountsDialog {
                     } else {
                         foreach ($acct in $items) {
                             $border = [System.Windows.Controls.Border]::new()
-                            $border.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#E4E7EC')
+                            $border.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#E0E2EC')
                             $border.BorderThickness = [System.Windows.Thickness]::new(1)
-                            $border.CornerRadius = [System.Windows.CornerRadius]::new(8)
+                            $border.CornerRadius = [System.Windows.CornerRadius]::new(20)
+                            $border.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#EDF1FA')
                             $border.Padding = [System.Windows.Thickness]::new(12, 10, 12, 10)
                             $border.Margin = [System.Windows.Thickness]::new(0, 0, 0, 8)
                             $grid = [System.Windows.Controls.Grid]::new()
@@ -2542,11 +2560,11 @@ function Show-AccountsDialog {
                             $nameText.Text = $acct.Name
                             $nameText.FontSize = 13
                             $nameText.FontWeight = [System.Windows.FontWeights]::SemiBold
-                            $nameText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#101828')
+                            $nameText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#191C20')
                             $typeText = [System.Windows.Controls.TextBlock]::new()
                             $typeText.Text = $acct.Type
                             $typeText.FontSize = 11
-                            $typeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#667085')
+                            $typeText.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#74777F')
                             [void]$info.Children.Add($nameText)
                             [void]$info.Children.Add($typeText)
                             [System.Windows.Controls.Grid]::SetColumn($info, 0)
@@ -2555,8 +2573,8 @@ function Show-AccountsDialog {
                             $btnRemove = [System.Windows.Controls.Button]::new()
                             $btnRemove.Content = Get-GesherText 'cp_btn_remove_account'
                             $btnRemove.Tag = $acct
-                            $btnRemove.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#D92D20')
-                            $btnRemove.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FDA29B')
+                            $btnRemove.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#BA1A1A')
+                            $btnRemove.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#F1B8B6')
                             $btnRemove.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
                             $btnRemove.Add_Click({
                                 param($sender, $e)
@@ -2711,6 +2729,18 @@ $btnOpenStore.Add_Click({
     Start-Process -FilePath (Join-Path $here 'gesher-launch.exe') -ArgumentList 'launch', 'com.aurora.store' -WindowStyle Hidden
 })
 
+# Every install requested through the launcher, Apps page, or drag-and-drop
+# uses the same Android-style floating confirmation before touching app data.
+function Invoke-AndroidInstallConfirmation([string[]] $files) {
+    if ($script:IsBusy -or -not $files -or $files.Count -eq 0) { return }
+    $firstFile = [IO.Path]::GetFileName($files[0])
+    $caption = if ($files.Count -eq 1) { $firstFile } else { "$firstFile (+$($files.Count - 1))" }
+    $confirmed = Show-ModernConfirmDialog -Title (Get-GesherText 'android_install_title') -Message $caption -Detail (Get-GesherText 'android_install_desc') -ConfirmText (Get-GesherText 'android_install_action') -CancelText (Get-GesherText 'android_cancel')
+    if ($confirmed) {
+        [void](Start-PanelAction 'Install' @{ Files = @($files) } (Get-GesherText 'cp_installing' @($firstFile)))
+    }
+}
+
 # Install APK Button Handler
 $btnInstallApk.Add_Click({
     if ($script:IsBusy) { return }
@@ -2719,7 +2749,7 @@ $btnInstallApk.Add_Click({
     if ($ofd.ShowDialog() -eq $true) {
         $file = $ofd.FileName
         $fileName = [System.IO.Path]::GetFileName($file)
-        [void](Start-PanelAction 'Install' @{ Files = @($file) } (Get-GesherText 'cp_installing' @($fileName)))
+        Invoke-AndroidInstallConfirmation @($file)
     }
 })
 
@@ -2730,7 +2760,7 @@ function Invoke-PanelFileDrop($e) {
         $files = $e.Data.GetData([System.Windows.DataFormats]::FileDrop)
         $packages = @($files | Where-Object { [IO.Path]::GetExtension($_).ToLowerInvariant() -in '.apk', '.apks', '.xapk', '.apkm', '.apk+' })
         if ($packages.Count) {
-            [void](Start-PanelAction 'Install' @{ Files = $packages } (Get-GesherText 'cp_installing' @([IO.Path]::GetFileName($packages[0]))))
+            Invoke-AndroidInstallConfirmation @($packages)
         }
     }
 }
@@ -2761,12 +2791,33 @@ $script:OnAppLaunch = {
     Start-Process -FilePath (Join-Path $here 'gesher-launch.exe') -ArgumentList 'launch', $pkg -WindowStyle Hidden
 }
 
-# The app's details (uninstall, special access), as an app's Settings screen opens them.
-$script:OnAppDetails = {
-    param($pkg)
+# Standalone Android App Info UI; existing special access remains functional.
+. (Join-Path $here 'gesher-android-appinfo.ps1')
+# A WPF routed click must never let an App Info fault terminate the entire
+# Control Center. Record the detailed failure and show a non-fatal error popup.
+function Invoke-PanelAppInfoSafely([string]$pkg) {
     if ($script:IsBusy -or $script:ShowingAppInfo) { return }
     $script:ShowingAppInfo = $true
-    try { Show-AppInfoDialog $pkg -FromList } finally { $script:ShowingAppInfo = $false }
+    try {
+        Show-AndroidAppInfoWindow $pkg -Inline
+    } catch {
+        $failure = $_
+        Write-PanelLog "Android App Info failed for '$pkg': $($failure | Out-String)"
+        try {
+            Show-ModernMessageDialog -Title (Get-GesherText 'android_app_settings') -Message (
+                (Get-GesherText 'android_app_info_open_error') + [Environment]::NewLine +
+                [string]$failure.Exception.Message
+            ) -IsError $true
+        } catch {
+            Write-PanelLog "Android App Info error dialog also failed: $($_.Exception)"
+        }
+    } finally {
+        $script:ShowingAppInfo = $false
+    }
+}
+$script:OnAppDetails = {
+    param($pkg)
+    Invoke-PanelAppInfoSafely ([string]$pkg)
 }
 
 $script:OnAppUninstall = {
@@ -2789,51 +2840,59 @@ function Show-ProxyDialog([string] $pkg = '', [string] $label = $pkg) {
     [xml]$dialogXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Width="460" SizeToContent="Height"
+        Width="500" SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
+        WindowStyle="None"
+        AllowsTransparency="True"
         FlowDirection="$flowDirection"
-        FontFamily="Segoe UI, Tahoma, Arial"
-        Background="#FFFFFF">
+        FontFamily="Segoe UI Variable, Segoe UI, Tahoma, Arial"
+        Background="Transparent">
     <Window.Resources>
         <Style TargetType="Button">
-            <Setter Property="Padding" Value="16,8"/>
+            <Setter Property="Padding" Value="18,10"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="MinHeight" Value="40"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="BorderBrush" Value="#D0D5DD"/>
-            <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="Foreground" Value="#344054"/>
+            <Setter Property="BorderBrush" Value="#C4C6D0"/>
+            <Setter Property="Background" Value="#EEF1F8"/>
+            <Setter Property="Foreground" Value="#415F91"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Border Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="6"
+                                CornerRadius="22"
                                 Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
                         </Border>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
     </Window.Resources>
-    <Border Padding="22">
+    <Border Padding="30" Background="#F7F8FF" CornerRadius="30" Margin="14"
+            BorderBrush="#E4E7F0" BorderThickness="1">
+        <Border.Effect>
+            <DropShadowEffect Color="#273246" BlurRadius="26" ShadowDepth="7" Opacity="0.24"/>
+        </Border.Effect>
         <StackPanel>
-            <TextBlock Name="DialogHeading" FontSize="15" FontWeight="Bold" Foreground="#101828" TextWrapping="Wrap"/>
-            <TextBlock Name="DialogPackage" FontSize="12" Foreground="#667085" Margin="0,2,0,0"/>
-            <TextBlock Name="DialogDetail" FontSize="12" Foreground="#475467" TextWrapping="Wrap" Margin="0,10,0,14"/>
+            <TextBlock Name="DialogHeading" FontSize="22" FontWeight="SemiBold" Foreground="#191C20" TextWrapping="Wrap"/>
+            <TextBlock Name="DialogPackage" FontSize="12" Foreground="#74777F" Margin="0,2,0,0"/>
+            <TextBlock Name="DialogDetail" FontSize="12" Foreground="#44474E" TextWrapping="Wrap" Margin="0,10,0,14"/>
             <StackPanel Orientation="Horizontal">
-                <ComboBox Name="DialogProxyMode" Width="190" Padding="8,7" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
-                <TextBox Name="DialogProxyAddress" Width="170" Padding="6,7" VerticalContentAlignment="Center" FlowDirection="LeftToRight"/>
+                <ComboBox Name="DialogProxyMode" Width="200" Padding="10,9" Background="#EEF1F8" BorderBrush="#C4C6D0" VerticalContentAlignment="Center" Margin="0,0,8,0"/>
+                <TextBox Name="DialogProxyAddress" Width="185" Padding="10,9" Background="#EEF1F8" BorderBrush="#C4C6D0" VerticalContentAlignment="Center" FlowDirection="LeftToRight"/>
             </StackPanel>
-            <TextBlock Name="DialogError" FontSize="12" Foreground="#B42318" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+            <TextBlock Name="DialogError" FontSize="12" Foreground="#BA1A1A" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
                 <Button Name="BtnCancel" IsCancel="True" MinWidth="85" Margin="0,0,8,0"/>
-                <Button Name="BtnSave" IsDefault="True" MinWidth="85" Background="#1570EF" BorderBrush="#1570EF" Foreground="#FFFFFF"/>
+                <Button Name="BtnSave" IsDefault="True" MinWidth="85" Background="#415F91" BorderBrush="#415F91" Foreground="#FFFFFF"/>
             </StackPanel>
         </StackPanel>
     </Border>
@@ -2937,6 +2996,11 @@ $appsList.AddHandler([System.Windows.Controls.Button]::ClickEvent, [System.Windo
     $btn = $e.OriginalSource -as [System.Windows.Controls.Button]
     if ($btn -and $btn.Tag) {
         $pkg = [string]$btn.Tag
+        if ($btn.Name -eq 'AndroidAppInfoRow') {
+            & $script:OnAppDetails $pkg
+            $e.Handled = $true
+            return
+        }
         if ($btn.Content -eq (Get-GesherText 'cp_btn_launch')) {
             & $script:OnAppLaunch $pkg
         } elseif ($btn.Content -eq (Get-GesherText 'cp_btn_app_info')) {
@@ -2969,6 +3033,7 @@ $window.Add_Closing({
 })
 $window.Add_Closed({
     $script:ActionState.Closed = $true
+    if ($script:InlineAppInfoState) { $script:InlineAppInfoState.Frame.Continue = $false }
     Close-PanelUpdates
     $script:LiveTimer.Stop()
     # Free the single-panel name now, not after the update worker drains: a start right
@@ -2976,6 +3041,441 @@ $window.Add_Closed({
     try { $script:PanelShowEvent.Dispose() } catch { }
     try { $script:PanelInstance.Dispose() } catch { }
     $script:PanelShowEvent = $null
+})
+
+# Android launcher and Settings screens are initialized after all legacy events.
+$script:AndroidPage = 'home'
+$script:AndroidPageBeforeRecents = 'home'
+$script:InlineAppInfoState = $null
+$script:AndroidRecentRefreshAt = [DateTime]::MinValue
+$homePage = $window.FindName('AndroidHomePage')
+$settingsPage = $window.FindName('AndroidSettingsPage')
+$homeApps = $window.FindName('AndroidHomeApps')
+$homeEmpty = $window.FindName('AndroidNoApps')
+$categoryList = $window.FindName('AndroidSettingsCategories')
+$detailHost = $window.FindName('AndroidSettingsDetail')
+$pageTitle = $window.FindName('AndroidSettingsPageTitle')
+$settingsSearch = $window.FindName('AndroidSettingsSearch')
+$settingsSearchHint = $window.FindName('AndroidSettingsSearchPlaceholder')
+$settingsClearSearch = $window.FindName('AndroidSettingsClearSearch')
+$settingsNoMatches = $window.FindName('AndroidSettingsNoMatches')
+$settingsGeneralHeader = $window.FindName('AndroidSettingsGeneralHeader')
+$settingsGeneralGroup = $window.FindName('AndroidSettingsGeneralGroup')
+$settingsSystemHeader = $window.FindName('AndroidSettingsSystemHeader')
+$settingsSystemGroup = $window.FindName('AndroidSettingsSystemGroup')
+$appsOverview = $window.FindName('AndroidAppsOverview')
+$androidAppsCount = $window.FindName('AndroidAppsCount')
+$homeSearch = $window.FindName('AndroidHomeSearch')
+$homeSearchHint = $window.FindName('AndroidHomeSearchHint')
+$homeClearSearch = $window.FindName('AndroidHomeClearSearch')
+
+$script:AndroidRoutes = @(
+    @{ Key='device'; Id='Device'; Label='android_device'; Match='runtime device start stop מכשיר הפעלה' },
+    @{ Key='apps'; Id='Apps'; Label='android_all_apps'; Match='applications apps permissions אפליקציות הרשאות' },
+    @{ Key='battery'; Id='Battery'; Label='android_battery'; Match='battery power percent charging סוללה טעינה אחוזים' },
+    @{ Key='storage'; Id='Storage'; Label='cp_pc_storage_title'; Match='storage drives disks PC folders אחסון כוננים מחשב תיקיות' },
+    @{ Key='notifications'; Id='Notifications'; Label='android_notifications'; Match='notification popup alerts heads up התראות קופצות הודעות' },
+    @{ Key='bluetooth'; Id='Bluetooth'; Label='android_bluetooth'; Match='bluetooth paired wireless radio בלוטוס התקנים צימוד' },
+    @{ Key='google'; Id='Google'; Label='android_google'; Match='microg google accounts גוגל חשבונות' },
+    @{ Key='store'; Id='Store'; Label='android_store'; Match='aurora store חנות' },
+    @{ Key='camera'; Id='Camera'; Label='android_camera'; Match='camera images מצלמה תמונות' },
+    @{ Key='updates'; Id='Updates'; Label='android_updates'; Match='updates version עדכון גרסה' },
+    @{ Key='about'; Id='About'; Label='android_about'; Match='about logs מידע יומנים' }
+)
+
+# The launcher is not a shortcut bar. Settings is an app icon alongside
+# launchable Android packages. Unlaunchable packages stay in Settings > Apps.
+function Update-AndroidHomeApps {
+    if (-not $homeApps) { return }
+    $installed = @($script:ViewState.AppItems | Where-Object {
+        $_.LaunchVisibility -eq [System.Windows.Visibility]::Visible
+    })
+    $searchTerm = if ($homeSearch) { ([string]$homeSearch.Text).Trim() } else { '' }
+    $launcherItems = [Collections.Generic.List[object]]::new()
+    foreach ($app in $installed) {
+        if (-not $searchTerm -or
+            ([string]$app.Label).IndexOf($searchTerm,[StringComparison]::CurrentCultureIgnoreCase) -ge 0 -or
+            ([string]$app.Package).IndexOf($searchTerm,[StringComparison]::CurrentCultureIgnoreCase) -ge 0) {
+            $launcherItems.Add($app)
+        }
+    }
+    $settingsApp = [PSCustomObject]@{
+        Package = '__gesher_settings__'
+        Label = (Get-GesherText 'android_settings')
+        IconImage = $null
+    }
+    if (-not $searchTerm -or
+        ([string]$settingsApp.Label).IndexOf($searchTerm,[StringComparison]::CurrentCultureIgnoreCase) -ge 0 -or
+        'settings'.IndexOf($searchTerm,[StringComparison]::CurrentCultureIgnoreCase) -ge 0) {
+        # Settings is pinned as the first app so it remains visible even
+        # when many Android packages are installed.
+        $launcherItems.Insert(0, $settingsApp)
+    }
+    $homeApps.ItemsSource = $launcherItems
+    $homeEmpty.Visibility = if ($launcherItems.Count -eq 0) { 'Visible' } else { 'Collapsed' }
+    $androidAppsCount.Text = ('{0} {1}' -f @($script:ViewState.AppItems).Count,
+        (Get-GesherText 'android_apps_count_suffix'))
+    $homeSearchHint.Visibility = if ($searchTerm) { 'Collapsed' } else { 'Visible' }
+    if ($homeClearSearch) { $homeClearSearch.Visibility = if ($searchTerm) { 'Visible' } else { 'Collapsed' } }
+}
+
+$script:AndroidHostPrefs = Get-AndroidUiPreferences $root
+$script:AndroidHostSnapshot = $null
+$script:AndroidHostLastRead = [DateTime]::MinValue
+
+function Update-AndroidHostIndicators([switch]$Force) {
+    $now = [DateTime]::Now
+    if (-not $Force -and ($now - $script:AndroidHostLastRead).TotalSeconds -lt 12) { return }
+    $script:AndroidHostLastRead = $now
+    try { $snap = Get-AndroidHostSnapshot }
+    catch {
+        Write-PanelLog "android host status: $($_.Exception.Message)"
+        return
+    }
+    $script:AndroidHostSnapshot = $snap
+    $batteryRoot = $window.FindName('AndroidBatteryRoot')
+    $batteryDetail = $window.FindName('AndroidBatteryDetailPercent')
+    $batteryStatus = $window.FindName('AndroidBatteryDetailStatus')
+    if ($snap.BatteryAvailable) {
+        $batteryRoot.Visibility = 'Visible'
+        $window.FindName('AndroidBatteryFill').Width = 17.0 * ($snap.BatteryPercent / 100.0)
+        $window.FindName('AndroidBatteryPercent').Text = "$($snap.BatteryPercent)%"
+        $window.FindName('AndroidBatteryPercent').Visibility =
+            if ($script:AndroidHostPrefs.ShowBatteryPercent) { 'Visible' } else { 'Collapsed' }
+        $window.FindName('AndroidChargingGlyph').Visibility =
+            if ($snap.Charging) { 'Visible' } else { 'Collapsed' }
+        $batteryDetail.Text = "$($snap.BatteryPercent)%"
+        $batteryStatus.Text = Get-GesherText $(if ($snap.Charging) { 'android_battery_charging' } else { 'android_battery_discharging' })
+    } else {
+        $batteryRoot.Visibility = 'Collapsed'
+        $batteryDetail.Text = '—'
+        $batteryStatus.Text = Get-GesherText 'android_battery_no_battery'
+    }
+    $wifiIcon = $window.FindName('AndroidWiFiIcon')
+    $ethernetIcon = $window.FindName('AndroidEthernetIcon')
+    $offlineIcon = $window.FindName('AndroidOfflineIcon')
+    $wifiIcon.Visibility = if ($snap.Network -eq 'wifi') { 'Visible' } else { 'Collapsed' }
+    $ethernetIcon.Visibility = if ($snap.Network -eq 'ethernet') { 'Visible' } else { 'Collapsed' }
+    $offlineIcon.Visibility = if ($snap.Network -eq 'offline') { 'Visible' } else { 'Collapsed' }
+    if ($snap.Network -eq 'wifi') {
+        # The number of illuminated arcs follows the actual WLAN signal quality.
+        $window.FindName('AndroidWifiHigh').Opacity = if ($snap.WifiSignal -ge 67) { 1.0 } else { 0.2 }
+        $window.FindName('AndroidWifiMid').Opacity = if ($snap.WifiSignal -ge 34) { 1.0 } else { 0.2 }
+        $window.FindName('AndroidWifiLow').Opacity = 1.0
+        $wifiIcon.ToolTip = "Wi-Fi: $($snap.WifiSignal)%"
+    }
+    $bluetoothStatus = $window.FindName('AndroidBluetoothStatus')
+    $bluetoothStatus.Text = Get-GesherText $(if ($snap.BluetoothRadio) { 'android_bluetooth_available' } else { 'android_bluetooth_no_radio' })
+}
+
+
+# Recent apps are *real visible Gesher windows*, not a simulated task list.
+# Validate the installation-specific executable on every activate/close request.
+function Update-AndroidRecentApps {
+    try {
+        $expected = Join-Path $here 'dalvikvm.exe'
+        $items = @([Gesher.PanelAndroidTasks]::ListWindows($expected))
+        $window.FindName('AndroidRecentWindows').ItemsSource = $items
+        $window.FindName('AndroidRecentEmpty').Visibility =
+            if ($items.Count) { 'Collapsed' } else { 'Visible' }
+    } catch {
+        Write-PanelLog "Android recent windows: $($_.Exception.Message)"
+        $window.FindName('AndroidRecentWindows').ItemsSource = @()
+        $window.FindName('AndroidRecentEmpty').Visibility = 'Visible'
+    }
+    $script:AndroidRecentRefreshAt = [DateTime]::UtcNow.AddSeconds(3)
+}
+
+$window.FindName('AndroidRecentWindows').AddHandler(
+    [System.Windows.Controls.Button]::ClickEvent, [System.Windows.RoutedEventHandler]{
+        param($sender, $event)
+        $btn = $event.OriginalSource -as [System.Windows.Controls.Button]
+        if (-not $btn -or -not $btn.Tag) { return }
+        $expected = Join-Path $here 'dalvikvm.exe'
+        try {
+            if ($btn.Name -eq 'AndroidRecentClose') {
+                [void][Gesher.PanelAndroidTasks]::CloseWindow($btn.Tag,$expected)
+                Update-AndroidRecentApps
+                $event.Handled = $true
+            } elseif ($btn.Name -eq 'AndroidRecentActivate') {
+                [void][Gesher.PanelAndroidTasks]::ActivateWindow($btn.Tag,$expected)
+                $event.Handled = $true
+            }
+        } catch { Write-PanelLog "Android recent window action: $($_.Exception.Message)" }
+    })
+function Update-AndroidClock {
+    $now = [DateTime]::Now
+    ($window.FindName('AndroidHomeClock')).Text = $now.ToString('HH:mm')
+    ($window.FindName('AndroidSystemTime')).Text = $now.ToString('HH:mm')
+    $culture = if ($isHe) { [Globalization.CultureInfo]::GetCultureInfo('he-IL') } else {
+        [Globalization.CultureInfo]::GetCultureInfo('en-US')
+    }
+    ($window.FindName('AndroidHomeDate')).Text = $now.ToString('dddd, d MMMM', $culture)
+    Update-AndroidHostIndicators
+}
+
+function Set-AndroidCategory([string] $page) {
+    $rows = $panelLayout.RowDefinitions
+    $visibilityNames = @{
+        AndroidDeviceCard = ($page -eq 'device')
+        AndroidGoogleCard = ($page -eq 'google')
+        AndroidStoreCard = ($page -eq 'store')
+        AndroidCameraCard = ($page -eq 'camera')
+        AndroidUpdatesCard = ($page -eq 'updates')
+        AndroidFooterCard = ($page -eq 'about')
+        ApplicationsSection = ($page -eq 'apps')
+        ServicesCards = ($page -in @('google','store'))
+        UpperCardsScroll = ($page -in @('google','store','camera','updates'))
+    }
+    foreach ($key in $visibilityNames.Keys) {
+        $target = $window.FindName($key)
+        if ($target) { $target.Visibility = if ($visibilityNames[$key]) { 'Visible' } else { 'Collapsed' } }
+    }
+    $appsSplitter.Visibility = 'Collapsed'
+    $zero = [System.Windows.GridLength]::new(0)
+    $star = [System.Windows.GridLength]::new(1,[System.Windows.GridUnitType]::Star)
+    $rows[0].Height = if ($page -eq 'device') { [System.Windows.GridLength]::Auto } else { $zero }
+    $rows[1].Height = if ($page -in @('google','store','camera','updates')) { $star } else { $zero }
+    $rows[2].Height = $zero
+    $rows[3].MinHeight = if ($page -eq 'apps') { 230 } else { 0 }
+    $rows[3].Height = if ($page -eq 'apps') { $star } else { $zero }
+    $rows[4].Height = if ($page -eq 'about') { [System.Windows.GridLength]::Auto } else { $zero }
+    $upperCardsRow.MaxHeight = [double]::PositiveInfinity
+    $upperCardsScroll.MaxHeight = [double]::PositiveInfinity
+    $panelScroll.ScrollToTop()
+}
+
+function Show-AndroidScreen([string] $page) {
+    if ($page -notin @('home','settings','device','apps','allapps','battery','storage','notifications','bluetooth','google','store','camera','updates','about','recents')) {
+        throw "Invalid Android Settings destination: $page"
+    }
+    if ($script:InlineAppInfoState) {
+        $script:InlineAppInfoState.Destination = $page
+        $script:InlineAppInfoState.Frame.Continue = $false
+        return
+    }
+    if ($page -eq 'recents' -and $script:AndroidPage -ne 'recents') {
+        $script:AndroidPageBeforeRecents = $script:AndroidPage
+    }
+    $script:AndroidPage = $page
+    $window.FindName('AndroidRecentAppsPage').Visibility = if ($page -eq 'recents') { 'Visible' } else { 'Collapsed' }
+    $homePage.Visibility = if ($page -eq 'home') { 'Visible' } else { 'Collapsed' }
+    $settingsPage.Visibility = if ($page -in @('home','recents')) { 'Collapsed' } else { 'Visible' }
+    if ($page -eq 'recents') { Update-AndroidRecentApps; return }
+    $categoryList.Visibility = if ($page -eq 'settings') { 'Visible' } else { 'Collapsed' }
+    $detailHost.Visibility = if ($page -notin @('home','settings')) { 'Visible' } else { 'Collapsed' }
+    $appsOverview.Visibility = if ($page -eq 'apps') { 'Visible' } else { 'Collapsed' }
+    $window.FindName('AndroidBatteryPage').Visibility = if ($page -eq 'battery') { 'Visible' } else { 'Collapsed' }
+    $window.FindName('AndroidStoragePage').Visibility = if ($page -eq 'storage') { 'Visible' } else { 'Collapsed' }
+    $window.FindName('AndroidNotificationsPage').Visibility = if ($page -eq 'notifications') { 'Visible' } else { 'Collapsed' }
+    $window.FindName('AndroidBluetoothPage').Visibility = if ($page -eq 'bluetooth') { 'Visible' } else { 'Collapsed' }
+    $panelScroll.Visibility = if ($page -notin @('home','settings','apps','battery','storage','notifications','bluetooth')) { 'Visible' } else { 'Collapsed' }
+
+    if ($page -eq 'home') {
+        Update-AndroidHomeApps
+        Update-AndroidClock
+    } elseif ($page -eq 'settings') {
+        $pageTitle.Text = Get-GesherText 'android_settings'
+        $categoryList.ScrollToTop()
+    } elseif ($page -eq 'apps') {
+        $pageTitle.Text = Get-GesherText 'android_all_apps'
+        $appsOverview.ScrollToTop()
+        Update-AndroidHomeApps
+    } elseif ($page -eq 'allapps') {
+        $pageTitle.Text = Get-GesherText 'android_see_all_apps'
+        Set-AndroidCategory 'apps'
+    } elseif ($page -in @('battery','storage','notifications','bluetooth')) {
+        $key = switch ($page) {
+            'battery' { 'android_battery' }
+            'storage' { 'cp_pc_storage_title' }
+            'notifications' { 'android_notifications' }
+            'bluetooth' { 'android_bluetooth' }
+        }
+        $pageTitle.Text = Get-GesherText $key
+        if ($page -eq 'storage') { Update-PcStorageView }
+        else { Update-AndroidHostIndicators -Force }
+    } else {
+        $route = $script:AndroidRoutes | Where-Object { $_.Key -eq $page } | Select-Object -First 1
+        $pageTitle.Text = Get-GesherText $route.Label
+        Set-AndroidCategory $page
+    }
+}
+
+function Go-AndroidBack {
+    if ($script:InlineAppInfoState) {
+        $script:InlineAppInfoState.Destination = 'allapps'
+        $script:InlineAppInfoState.Frame.Continue = $false
+        return
+    }
+    if ($script:AndroidPage -eq 'recents') {
+        Show-AndroidScreen $script:AndroidPageBeforeRecents
+        return
+    }
+    if ($script:AndroidPage -eq 'home') { return }
+    if ($script:AndroidPage -eq 'settings') { Show-AndroidScreen 'home' }
+    elseif ($script:AndroidPage -eq 'allapps') { Show-AndroidScreen 'apps' }
+    else { Show-AndroidScreen 'settings' }
+}
+
+function Update-AndroidSettingsSearch {
+    $query = ([string]$settingsSearch.Text).Trim()
+    $settingsSearchHint.Visibility = if ($query) { 'Collapsed' } else { 'Visible' }
+    if ($settingsClearSearch) { $settingsClearSearch.Visibility = if ($query) { 'Visible' } else { 'Collapsed' } }
+    $found = 0
+    $general = 0
+    $system = 0
+    $summaries = @{
+        device='android_device_summary'; apps='android_apps_summary'
+        battery='android_battery_summary'; storage='android_storage_summary'
+        notifications='android_notifications_summary'; bluetooth='android_bluetooth_summary'
+        google='android_google_summary'; store='android_store_summary'
+        camera='android_camera_summary'; updates='android_updates_summary'
+        about='android_about_summary'
+    }
+    foreach ($route in $script:AndroidRoutes) {
+        $button = $window.FindName("SettingsNav$($route.Id)")
+        $description = Get-GesherText $summaries[$route.Key]
+        $searchable = (Get-GesherText $route.Label) + ' ' + $description + ' ' + $route.Match
+        $show = (-not $query -or $searchable.IndexOf($query,[StringComparison]::CurrentCultureIgnoreCase) -ge 0)
+        $button.Visibility = if ($show) { 'Visible' } else { 'Collapsed' }
+        if ($show) {
+            $found++
+            if ($route.Key -in @('camera','updates','about')) { $system++ }
+            else { $general++ }
+        }
+    }
+    $settingsGeneralHeader.Visibility = if ($general) { 'Visible' } else { 'Collapsed' }
+    $settingsGeneralGroup.Visibility = if ($general) { 'Visible' } else { 'Collapsed' }
+    $settingsSystemHeader.Visibility = if ($system) { 'Visible' } else { 'Collapsed' }
+    $settingsSystemGroup.Visibility = if ($system) { 'Visible' } else { 'Collapsed' }
+    $settingsNoMatches.Visibility = if ($found -eq 0) { 'Visible' } else { 'Collapsed' }
+}
+
+$homeApps.AddHandler([System.Windows.Controls.Button]::ClickEvent,
+    [System.Windows.RoutedEventHandler]{
+        param($sender,$e)
+        $button = $e.OriginalSource -as [System.Windows.Controls.Button]
+        if (-not $button -or -not $button.Tag) { return }
+        $pkg = [string]$button.Tag
+        if ($pkg -eq '__gesher_settings__') {
+            Show-AndroidScreen 'settings'
+            $e.Handled = $true
+        } elseif ($pkg -match '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$') {
+            & $script:OnAppLaunch $pkg
+            $e.Handled = $true
+        }
+    })
+($window.FindName('AndroidGestureHome')).Add_Click({ Show-AndroidScreen 'home' })
+($window.FindName('AndroidNavBack')).Add_Click({ Go-AndroidBack })
+# Android mirrors the back navigation glyph in right-to-left locales.
+if ($isHe) {
+    $backGlyph = $window.FindName('AndroidNavBackGlyph')
+    if ($backGlyph) { $backGlyph.RenderTransform = [System.Windows.Media.ScaleTransform]::new(-1, 1) }
+}
+($window.FindName('AndroidNavRecents')).Add_Click({
+    if ($script:AndroidPage -eq 'recents') {
+        Show-AndroidScreen $script:AndroidPageBeforeRecents
+    } else { Show-AndroidScreen 'recents' }
+})
+($window.FindName('AndroidSettingsBack')).Add_Click({ Go-AndroidBack })
+($window.FindName('AndroidAppsSeeAll')).Add_Click({ Show-AndroidScreen 'allapps' })
+($window.FindName('AndroidAppsInstall')).Add_Click({
+    if (-not $script:IsBusy) {
+        $btnInstallApk.RaiseEvent([System.Windows.RoutedEventArgs]::new(
+            [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+    }
+})
+($window.FindName('AndroidAppsNetwork')).Add_Click({
+    if (-not $script:IsBusy) {
+        $btnProxyAll.RaiseEvent([System.Windows.RoutedEventArgs]::new(
+            [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+    }
+})
+foreach ($route in $script:AndroidRoutes) {
+    ($window.FindName("SettingsNav$($route.Id)")).Add_Click({
+        param($sender,$e)
+        Show-AndroidScreen ([string]$sender.Tag)
+    })
+}
+$homeClearSearch.Add_Click({ $homeSearch.Clear(); [void]$homeSearch.Focus() })
+$settingsClearSearch.Add_Click({ $settingsSearch.Clear(); [void]$settingsSearch.Focus() })
+$homeSearch.Add_TextChanged({ Update-AndroidHomeApps })
+$settingsSearch.Add_TextChanged({ Update-AndroidSettingsSearch })
+# The native renderer and Settings both read HKCU (one desktop-user preference).
+# Do not rewrite Android's channel importance, posting permissions or histories.
+$notifyKey = 'Software\Gesher\Notifications'
+$notifyWindows = $window.FindName('AndroidNotifyWindows')
+$notifyAndroid = $window.FindName('AndroidNotifyAndroid')
+$script:LoadingNotifyChoice = $true
+try {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($notifyKey)
+    $mode = if ($key) { [int]$key.GetValue('PopupStyle', 0) } else { 0 }
+    if ($key) { $key.Dispose() }
+    $notifyAndroid.IsChecked = ($mode -eq 1)
+    $notifyWindows.IsChecked = ($mode -ne 1)
+} finally { $script:LoadingNotifyChoice = $false }
+$saveNotifyChoice = {
+    if ($script:LoadingNotifyChoice) { return }
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($notifyKey)
+        try { $key.SetValue('PopupStyle', [int]$(if ($notifyAndroid.IsChecked) { 1 } else { 0 }),
+                             [Microsoft.Win32.RegistryValueKind]::DWord) }
+        finally { $key.Dispose() }
+    } catch { Write-PanelLog "Android notification style: $($_.Exception.Message)" }
+}
+$notifyWindows.Add_Checked($saveNotifyChoice)
+$notifyAndroid.Add_Checked($saveNotifyChoice)
+
+$batteryPercentSwitch = $window.FindName('AndroidShowBatteryPercentage')
+$batteryPercentSwitch.IsChecked = [bool]$script:AndroidHostPrefs.ShowBatteryPercent
+$batteryPercentSwitch.Add_Checked({
+    $script:AndroidHostPrefs.ShowBatteryPercent = $true
+    Set-AndroidBatteryPreference $script:AndroidHostPrefs.File $true
+    Update-AndroidHostIndicators -Force
+})
+$batteryPercentSwitch.Add_Unchecked({
+    $script:AndroidHostPrefs.ShowBatteryPercent = $false
+    Set-AndroidBatteryPreference $script:AndroidHostPrefs.File $false
+    Update-AndroidHostIndicators -Force
+})
+($window.FindName('AndroidBluetoothOpenWindows')).Add_Click({
+    try { Start-Process -FilePath 'explorer.exe' -ArgumentList 'ms-settings:bluetooth' }
+    catch { Write-PanelLog "open Windows Bluetooth: $($_.Exception.Message)" }
+})
+($window.FindName('AndroidBluetoothRefresh')).Add_Click({ Update-AndroidHostIndicators -Force })
+
+$window.Add_PreviewKeyDown({
+    param($sender,$e)
+    if ($e.Key -ne [System.Windows.Input.Key]::Escape) { return }
+    $focused = [System.Windows.Input.Keyboard]::FocusedElement
+    if ($focused -is [System.Windows.Controls.TextBox]) {
+        # Android back from a search field clears the query first. Other text
+        # inputs retain their edits, preserving native WPF text editing.
+        if ($focused -eq $homeSearch -or $focused -eq $settingsSearch -or
+            $focused -eq $script:AppSearchView.Box) {
+            if ($focused.Text) {
+                $focused.Clear()
+                $e.Handled = $true
+                return
+            }
+            [void][System.Windows.Input.Keyboard]::ClearFocus()
+        } else {
+            return
+        }
+    }
+    if ($script:AndroidPage -eq 'home' -and -not $script:InlineAppInfoState) { return }
+    Go-AndroidBack
+    $e.Handled = $true
+})
+Update-AndroidHomeApps
+Update-AndroidClock
+Show-AndroidScreen 'home'
+$script:LiveTimer.Add_Tick({
+    if ($script:AndroidPage -eq 'home') { Update-AndroidClock }
+    elseif ($script:AndroidPage -in @('battery','bluetooth')) { Update-AndroidHostIndicators }
+    if ($script:AndroidPage -eq 'recents' -and [DateTime]::UtcNow -ge $script:AndroidRecentRefreshAt) {
+        Update-AndroidRecentApps
+    }
 })
 
 # Initial load
