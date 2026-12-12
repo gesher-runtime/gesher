@@ -66,7 +66,8 @@ import java.util.Map;
  * ({@link WindowsCamera.Device#autofocus}) the AF modes {@link CameraAutoFocus} runs; auto
  * exposure and white balance only, outputs YUV_420_888, JPEG and PRIVATE at the
  * device's sizes (frames are scaled for other sizes). Opening needs a current CAMERA grant
- * for the actual application UID. No torch, no reprocessing, no offline sessions, no extensions.
+ * for the actual application UID. The protected Windows broker also checks AppOps.
+ * No torch, no reprocessing, no offline sessions, no extensions.
  */
 public final class CameraService extends ICameraService.Default {
     static final String TAG = "camera";
@@ -586,7 +587,7 @@ public final class CameraService extends ICameraService.Default {
             synchronized (access) {
                 try {
                     access.watch();
-                    user = new CameraDeviceUser(this, cameraId, d, callbacks);
+                    user = new CameraDeviceUser(this, cameraId, d, callbacks, clientAttribution.attributionTag);
                     connection = StandIn.of(ICameraDeviceUser.class, user).asInterface();
                     access.onRevoked = user::disabled;
                     synchronized (mOpen) {

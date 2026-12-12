@@ -130,7 +130,7 @@ def _transient(stderr, http_status):
     # an error message. In particular, never turn a 401/403/404 into a retry.
     statuses = _HTTP_STATUS.findall(stderr) + _GH_HTTP_STATUS.findall(stderr)
     if statuses:
-        return all(status in ('502', '503', '504') for status in statuses)
+        return all(status in ('500', '502', '503', '504') for status in statuses)
     # gh can exit before passing on a job page when its own JSON decoder hits
     # the end of the response. Discard that output and repeat only the GET.
     if stderr.strip() == 'unexpected end of JSON input':
