@@ -37,7 +37,7 @@ struct WindowEvent {
     kMouseDown = 1,  // x, y, button
     kMouseUp = 2,    // x, y, button
     kMouseMove = 3,  // x, y, buttons held (button)
-    kWheel = 4,      // x, y, delta (in notches, + is away from the user)
+    kWheel = 4,      // x, y, delta (in notches, + is away from the user; a touchpad's are fractional)
     kKeyDown = 5,    // key (Windows virtual-key code), scan, repeat
     kKeyUp = 6,      // key, scan
     kChar = 7,       // ch (UTF-16 code unit)
@@ -270,7 +270,8 @@ class Window {
   // to the window (top-level windows), and stops it.
   void AdviseInputPane();
   void UnadviseInputPane();
-  // The window's thread: DirectManipulation touchpad pinch-to-zoom capture.
+  // The window's thread: DirectManipulation Precision Touchpad two-finger
+  // scroll (kWheel) and pinch-to-zoom capture.
   void AttachTouchpadPinch();
   void DetachTouchpadPinch();
   // The touch keyboard is at this screen rectangle (empty: hidden): queues a
