@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -249,7 +250,22 @@ void Window::AttachTouchpadPinch() {
         e.delta = scale_factor;
         e.modifiers = Modifiers();
         Queue(e);
-      });
+      },
+      // A two-finger pan is the wheel scroll Windows gives a window whose
+      // touchpad contacts DirectManipulation does not own (WM_MOUSEWHEEL /
+      // WM_MOUSEHWHEEL below), in fractional notches.
+      [this](float x, float y, float notches_x, float notches_y) {
+        WindowEvent e;
+        e.time_ms = GetMessageTime();
+        e.type = WindowEvent::kWheel;
+        e.x = x;
+        e.y = y;
+        e.delta = notches_y;
+        e.delta_x = notches_x;
+        e.modifiers = Modifiers();
+        Queue(e);
+      },
+      PixelsPerScrollNotch(DisplayDensityDpi(std::getenv("GESHER_DISPLAY"))));
 }
 
 void Window::DetachTouchpadPinch() {
@@ -1118,7 +1134,9 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       }
       return -1;
     // Touch and pen contacts (docs/input.md). The mouse and touchpads keep
-    // their mouse messages (EnableMouseInPointer is off). A pointer Windows
+    // their mouse messages (EnableMouseInPointer is off); a Precision
+    // Touchpad's two-finger scroll and pinch come from DirectManipulation
+    // (DM_POINTERHITTEST above). A pointer Windows
     // does not know, as in a posted message, is taken as a finger.
     case WM_POINTERDOWN:
     case WM_POINTERUPDATE:
