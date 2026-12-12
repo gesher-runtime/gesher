@@ -72,15 +72,21 @@ Source: "{#BuildDir}\libgesher_install_pipe.so"; DestDir: "{app}"; Flags: ignore
 Source: "{#BuildDir}\libgesher_webview_bridge.so"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\webview-auth-extension\manifest.json"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
 Source: "{#BuildDir}\webview-auth-extension\worker.js"; DestDir: "{app}\webview-auth-extension"; Flags: ignoreversion
-Source: "{#BuildDir}\core-oj.jar"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\core-libart.jar"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\core-icu4j.jar"; DestDir: "{app}"; Flags: ignoreversion
+; Boot-class-path jars are immutable runtime code on Android. Gesher's ART
+; enforces Android 14's read-only dynamic-code rule when applications create
+; PathClassLoaders, even when they include core-oj.jar in the path. The Windows
+; FILE_ATTRIBUTE_READONLY flag maps to a non-writable guest file (W_OK denied).
+; Keep the jars read-only *after* every install/upgrade; allow overwriting and
+; uninstalling existing read-only files so upgrades are unaffected.
+Source: "{#BuildDir}\core-oj.jar"; DestDir: "{app}"; Attribs: readonly; Flags: ignoreversion overwritereadonly uninsremovereadonly
+Source: "{#BuildDir}\core-libart.jar"; DestDir: "{app}"; Attribs: readonly; Flags: ignoreversion overwritereadonly uninsremovereadonly
+Source: "{#BuildDir}\core-icu4j.jar"; DestDir: "{app}"; Attribs: readonly; Flags: ignoreversion overwritereadonly uninsremovereadonly
 Source: "{#BuildDir}\icudt*l.dat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\hello.dex"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\framework.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\framework.jar"; DestDir: "{app}"; Attribs: readonly; Flags: ignoreversion overwritereadonly uninsremovereadonly
 Source: "{#BuildDir}\framework-res.apk"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\build.prop"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\gesher-app.jar"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\gesher-app.jar"; DestDir: "{app}"; Attribs: readonly; Flags: ignoreversion overwritereadonly uninsremovereadonly
 ; The org.apache.http.legacy shared library (not on the boot class path), and
 ; its declaration: gesher-app.ps1 installs both under $ANDROID_ROOT.
 Source: "{#BuildDir}\org.apache.http.legacy.jar"; DestDir: "{app}"; Flags: ignoreversion
