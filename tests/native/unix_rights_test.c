@@ -18,6 +18,7 @@
 #define _GNU_SOURCE 1
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -634,6 +635,252 @@ static void test_peek_rights(int type, const char* name) {
   close(sv[1]);
 }
 
+// Linux read shutdown prevents future peer writes but retains already queued
+// payload and SCM_RIGHTS. Windows SD_RECEIVE cannot discard those records.
+static void test_shutdown_retains_rights(int type, const char* name) {
+  int sv[2] = {-1, -1}, pipefd[2] = {-1, -1};
+  int received = -1;
+  const int made = stream_pair(type, sv) == 0 && pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0;
+  check(name, made);
+  if (!made) goto done;
+  const int sent = send_fds(sv[0], "q", 1, &pipefd[1], 1) == 1;
+  check("read shutdown: queues actual payload and a pipe writer", sent);
+  close(pipefd[1]);
+  pipefd[1] = -1;
+  if (!sent) goto done;
+  struct pollfd ready = {sv[1], POLLIN, 0};
+  check("read shutdown: the original message is readable", poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+  check("read shutdown: succeeds while a message is queued", shutdown(sv[1], SHUT_RD) == 0);
+  check("read shutdown: retains the queued descriptor", pipe_read_result(pipefd[0]) == -1);
+  errno = 0;
+  check("read shutdown: rejects future peer writes with EPIPE", send(sv[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+  char byte = 0;
+  int got[8];
+  size_t count = 0;
+  int flags = 0;
+  const int read_message = recv_fds_how(sv[1], &byte, 1, got, 1, &count, &flags, MSG_DONTWAIT) == 1 &&
+                           byte == 'q' && count == 1 && (flags & MSG_CTRUNC) == 0;
+  check("read shutdown: receives the original bytes and right", read_message);
+  if (!read_message) { close_all(got, count); goto done; }
+  received = got[0];
+  check("read shutdown: the retained descriptor still operates", write(received, "p", 1) == 1 &&
+        read(pipefd[0], &byte, 1) == 1 && byte == 'p');
+  close(received);
+  received = -1;
+  check("read shutdown: received close releases its final owner", read(pipefd[0], &byte, 1) == 0);
+  errno = 0;
+  const ssize_t empty = recv(sv[1], &byte, 1, MSG_DONTWAIT);
+  check("read shutdown: empty nonblocking result follows the socket type",
+        type == SOCK_DGRAM ? empty == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) : empty == 0);
+done:
+  if (received >= 0) close(received);
+  for (size_t i = 0; i < 2; ++i) {
+    if (sv[i] >= 0) close(sv[i]);
+    if (pipefd[i] >= 0) close(pipefd[i]);
+  }
+}
+
+static int linger_is(int fd, int on, int seconds) {
+  struct linger value = {0, 0};
+  socklen_t size = sizeof(value);
+  return getsockopt(fd, SOL_SOCKET, SO_LINGER, &value, &size) == 0 && size == sizeof(value) &&
+         value.l_onoff == on && value.l_linger == seconds;
+}
+
+// The socket itself travels, including through MSG_PEEK. A queued snapshot of
+// SO_LINGER is insufficient: every later setter belongs to that same socket.
+// Discarding the original message must not retire the endpoint while either
+// installed peek copy remains. The sole pipe writer witnesses actual release.
+static void test_linger_in_flight(int carrier_type, const char* name) {
+  int sv[2] = {-1, -1}, carrier[2] = {-1, -1}, pipefd[2] = {-1, -1};
+  int first = -1, second = -1;
+  const int made = stream_pair(SOCK_STREAM, sv) == 0 &&
+                   socketpair(AF_UNIX, carrier_type, 0, carrier) == 0 &&
+                   pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0;
+  check(name, made);
+  if (!made) goto done;
+  struct linger value = {1, 3};
+  const int queued = setsockopt(sv[1], SOL_SOCKET, SO_LINGER, &value, sizeof(value)) == 0 &&
+                     send_fds(sv[0], "w", 1, &pipefd[1], 1) == 1 &&
+                     send_fds(carrier[0], "s", 1, &sv[1], 1) == 1;
+  check("linger in flight: queues a writer and then its receiving socket", queued);
+  close(pipefd[1]);
+  pipefd[1] = -1;
+  if (!queued) goto done;
+  value.l_linger = 7;
+  check("linger in flight: a setter after send changes the same socket",
+        setsockopt(sv[1], SOL_SOCKET, SO_LINGER, &value, sizeof(value)) == 0);
+  char byte = 0;
+  int got[8];
+  size_t count = 0;
+  int flags = 0;
+  const int peeked_first = recv_fds_how(carrier[1], &byte, 1, got, 1, &count, &flags,
+                                       MSG_PEEK | MSG_DONTWAIT | MSG_CMSG_CLOEXEC) == 1 &&
+                            byte == 's' && count == 1 && (flags & MSG_CTRUNC) == 0;
+  check("linger in flight: first peek installs a real socket alias", peeked_first);
+  if (!peeked_first) { close_all(got, count); goto done; }
+  first = got[0];
+  check("linger in flight: first peek sees the later setter, not a send-time value",
+        linger_is(first, 1, 7) && fcntl(first, F_GETFD) == FD_CLOEXEC);
+  value.l_linger = 11;
+  check("linger in flight: a setter on the received alias reaches the original",
+        setsockopt(first, SOL_SOCKET, SO_LINGER, &value, sizeof(value)) == 0 && linger_is(sv[1], 1, 11));
+  const int peeked_second = recv_fds_how(carrier[1], &byte, 1, got, 1, &count, &flags,
+                                        MSG_PEEK | MSG_DONTWAIT) == 1 &&
+                             byte == 's' && count == 1 && (flags & MSG_CTRUNC) == 0;
+  check("linger in flight: second peek installs a separate socket alias", peeked_second);
+  if (!peeked_second) { close_all(got, count); goto done; }
+  second = got[0];
+  check("linger in flight: the second peek also sees the current option",
+        second != first && linger_is(second, 1, 11));
+  value.l_onoff = 0;
+  value.l_linger = 17;
+  check("linger in flight: disabling retains the prior duration for all aliases",
+        setsockopt(first, SOL_SOCKET, SO_LINGER, &value, sizeof(value)) == 0 &&
+            linger_is(second, 0, 11) && linger_is(sv[1], 0, 11));
+  value.l_onoff = 1;
+  value.l_linger = INT_MAX;
+  check("linger in flight: INT_MAX survives transfer and subsequent setters exactly",
+        setsockopt(second, SOL_SOCKET, SO_LINGER, &value, sizeof(value)) == 0 &&
+            linger_is(first, 1, INT_MAX) && linger_is(sv[1], 1, INT_MAX));
+  value.l_linger = 0;
+  check("linger in flight: later linger-zero changes are shared",
+        setsockopt(first, SOL_SOCKET, SO_LINGER, &value, sizeof(value)) == 0 && linger_is(second, 1, 0));
+  check("linger in flight: closes the original receiving descriptor", close(sv[1]) == 0);
+  sv[1] = -1;
+  check("linger in flight: the writer remains queued through aliases and transit",
+        pipe_read_result(pipefd[0]) == -1);
+  check("linger in flight: ordinary receive discards the queued socket reference",
+        recv(carrier[1], &byte, 1, MSG_DONTWAIT) == 1 && byte == 's');
+  check("linger in flight: discarding the message leaves both peek aliases live",
+        pipe_read_result(pipefd[0]) == -1 && linger_is(first, 1, 0) && linger_is(second, 1, 0));
+  check("linger in flight: closes the first peek alias", close(first) == 0);
+  first = -1;
+  check("linger in flight: the remaining peek alias still holds the queue",
+        pipe_read_result(pipefd[0]) == -1);
+  check("linger in flight: closes the last peek alias", close(second) == 0);
+  second = -1;
+  check("linger in flight: the completed last close releases the writer immediately",
+        pipe_read_result(pipefd[0]) == 0);
+  errno = 0;
+  check("linger in flight: later descriptors for the retired receiver fail with EPIPE",
+        sendmsg_nosignal_fd(sv[0], pipefd[0]) < 0 && errno == EPIPE);
+done:
+  if (first >= 0) close(first);
+  if (second >= 0) close(second);
+  for (size_t i = 0; i < 2; ++i) {
+    if (carrier[i] >= 0) close(carrier[i]);
+    if (sv[i] >= 0) close(sv[i]);
+    if (pipefd[i] >= 0) close(pipefd[i]);
+  }
+}
+
+// Gesher guarantees bounded resource retirement for unreachable cyclic
+// SCM_RIGHTS ownership. The five-second bound exercises its automatic
+// collector; it is not a Linux GC scheduling ABI. These observations touch
+// only the ordinary pipe: no socket operation, broker hello or quota request
+// can accidentally trigger cleanup. A failed observation is final.
+static int pipe_stays_held(int reader) {
+  const double deadline = now_seconds() + 1.5;
+  const struct timespec tick = {0, 20000000};
+  do {
+    if (pipe_read_result(reader) != -1) return 0;
+    nanosleep(&tick, NULL);
+  } while (now_seconds() < deadline);
+  return pipe_read_result(reader) == -1;
+}
+
+static int pipe_eventually_released(int reader) {
+  const double deadline = now_seconds() + 5.0;
+  const struct timespec tick = {0, 20000000};
+  do {
+    const int result = pipe_read_result(reader);
+    if (result == 0) return 1;
+    if (result != -1) return 0;
+    nanosleep(&tick, NULL);
+  } while (now_seconds() < deadline);
+  return pipe_read_result(reader) == 0;
+}
+
+// The receiving socket is queued in its own receive queue together with an
+// unrelated writer. A live alias is a root; the still-open sending peer is
+// not a way to read that queue and cannot keep this cycle alive by itself.
+static void test_self_cycle(void) {
+  int sv[2] = {-1, -1}, pipefd[2] = {-1, -1};
+  int alias = -1;
+  const int made = stream_pair(SOCK_STREAM, sv) == 0 && pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0;
+  check("self cycle: stream endpoints and ordinary nonblocking pipe", made);
+  if (!made) goto done;
+  alias = dup(sv[1]);
+  int payload[2] = {sv[1], pipefd[1]};
+  const int queued = alias >= 0 && send_fds(sv[0], "s", 1, payload, 2) == 1;
+  check("self cycle: receiver and sole writer wait in that receiver's queue", queued);
+  close(pipefd[1]);
+  pipefd[1] = -1;
+  if (!queued) goto done;
+  check("self cycle: closes the original receiver descriptor", close(sv[1]) == 0);
+  sv[1] = -1;
+  check("self cycle: an external alias preserves the queue through background collection",
+        pipe_stays_held(pipefd[0]));
+  check("self cycle: closes the last external receiver alias", close(alias) == 0);
+  alias = -1;
+  check("self cycle: unreachable queued ownership releases the writer automatically",
+        pipe_eventually_released(pipefd[0]));
+  errno = 0;
+  check("self cycle: the retained sending peer gets EPIPE for later descriptors",
+        sendmsg_nosignal_fd(sv[0], pipefd[0]) < 0 && errno == EPIPE);
+done:
+  if (alias >= 0) close(alias);
+  for (size_t i = 0; i < 2; ++i) {
+    if (sv[i] >= 0) close(sv[i]);
+    if (pipefd[i] >= 0) close(pipefd[i]);
+  }
+}
+
+// Each receiver waits in the other's queue. Reachability from an external
+// alias must traverse both queues; once it closes, neither sending peer is
+// a root for them and their ordinary pipe writer becomes unreachable too.
+static void test_two_node_cycle(void) {
+  int first[2] = {-1, -1}, second[2] = {-1, -1}, pipefd[2] = {-1, -1};
+  int alias = -1;
+  const int made = stream_pair(SOCK_STREAM, first) == 0 && stream_pair(SOCK_STREAM, second) == 0 &&
+                   pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) == 0;
+  check("two-node cycle: two stream connections and an ordinary pipe", made);
+  if (!made) goto done;
+  alias = dup(first[1]);
+  int payload[2] = {first[1], pipefd[1]};
+  const int queued = alias >= 0 && send_fds(first[0], "b", 1, &second[1], 1) == 1 &&
+                     send_fds(second[0], "a", 1, payload, 2) == 1;
+  check("two-node cycle: receivers own each other through queued SCM_RIGHTS", queued);
+  close(pipefd[1]);
+  pipefd[1] = -1;
+  if (!queued) goto done;
+  const int first_closed = close(first[1]) == 0;
+  first[1] = -1;
+  const int second_closed = close(second[1]) == 0;
+  second[1] = -1;
+  check("two-node cycle: closes both original receiving descriptors", first_closed && second_closed);
+  check("two-node cycle: one external alias keeps both queues and the writer reachable",
+        pipe_stays_held(pipefd[0]));
+  check("two-node cycle: closes the last external receiver alias", close(alias) == 0);
+  alias = -1;
+  check("two-node cycle: the now-unreachable graph releases the writer automatically",
+        pipe_eventually_released(pipefd[0]));
+  errno = 0;
+  check("two-node cycle: the first retained sending peer gets EPIPE",
+        sendmsg_nosignal_fd(first[0], pipefd[0]) < 0 && errno == EPIPE);
+  errno = 0;
+  check("two-node cycle: the second retained sending peer gets EPIPE",
+        sendmsg_nosignal_fd(second[0], pipefd[0]) < 0 && errno == EPIPE);
+done:
+  if (alias >= 0) close(alias);
+  for (size_t i = 0; i < 2; ++i) {
+    if (first[i] >= 0) close(first[i]);
+    if (second[i] >= 0) close(second[i]);
+    if (pipefd[i] >= 0) close(pipefd[i]);
+  }
+}
+
 // Named connections (N43): the client's hidden name is no name (getsockname of
 // the client, getpeername and accept's address of the accepted end report an
 // unnamed AF_UNIX address, as Linux does for a client that bound none);
@@ -776,6 +1023,10 @@ int gesher_selftest(void) {
   test_discard();
   test_peek_rights(SOCK_DGRAM, "peek: SOCK_DGRAM socketpair");
   test_peek_rights(SOCK_SEQPACKET, "peek: SOCK_SEQPACKET socketpair");
+  test_peek_rights(SOCK_STREAM, "peek: SOCK_STREAM socketpair");
+  test_shutdown_retains_rights(SOCK_STREAM, "read shutdown: stream pair");
+  test_shutdown_retains_rights(SOCK_DGRAM, "read shutdown: datagram pair");
+  test_shutdown_retains_rights(SOCK_SEQPACKET, "read shutdown: sequential-packet pair");
   test_stream_order();
   test_stream_boundaries();
   test_receiver_close(SOCK_STREAM, "SOCK_STREAM");
@@ -787,15 +1038,24 @@ int gesher_selftest(void) {
   test_quota();
   test_linger(0);
   test_linger(5);
+  test_linger_in_flight(SOCK_DGRAM, "linger in flight: datagram carrier");
+  test_linger_in_flight(SOCK_SEQPACKET, "linger in flight: sequenced carrier");
   test_release_chain();
+  test_self_cycle();
+  test_two_node_cycle();
   test_named_connection();
   named_streams = 1;
+  test_shutdown_retains_rights(SOCK_STREAM, "read shutdown: named stream");
   test_stream_order();
   test_stream_boundaries();
   test_receiver_close(SOCK_STREAM, "SOCK_STREAM");
   test_receiver_in_flight(SOCK_STREAM, "SOCK_STREAM");
   test_linger(0);
   test_linger(5);
+  test_linger_in_flight(SOCK_DGRAM, "linger in flight: datagram carrier");
+  test_linger_in_flight(SOCK_SEQPACKET, "linger in flight: sequenced carrier");
+  test_self_cycle();
+  test_two_node_cycle();
   named_streams = 0;
   if (failures == 0) printf("unix_rights: all passed\n");
   else printf("unix_rights: %d check(s) failed\n", failures);

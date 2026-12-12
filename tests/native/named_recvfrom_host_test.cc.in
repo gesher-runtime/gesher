@@ -9,6 +9,21 @@
 #include "socket_internal.h"
 #include "linux_socket.h"
 #include "netlink_internal.h"
+#include "socket_shared_wire.h"
+
+inline constexpr int ERROR_SUCCESS = 0;
+namespace gesher::socket_shared {
+class View {
+ public:
+  State state{};
+  State* Data() { return &state; }
+};
+class Gate {
+ public:
+  explicit Gate(const std::shared_ptr<View>&) {}
+  int Error() const { return ERROR_SUCCESS; }
+};
+}
 
 namespace ws = gesher::ws;
 using gesher::SocketFd;
@@ -82,6 +97,7 @@ bool Lookup(int, SocketFd* state) {
 bool WouldBlock(const SocketFd&, int, int) { return false; }
 int ToMsgFlags(int flags) { return flags; }
 
+@SHARED_UNIX_NAME@
 @RECV_BUFFERS@
 
 int main() {
@@ -110,6 +126,23 @@ int main() {
         size == sizeof(sa_family_t) + peer.data_len && name.sun_family == AF_UNIX &&
         std::strcmp(name.sun_path, "listener.sock") == 0);
   Check("bound source preserves receive errno", errno == E2BIG);
+
+  Reset(); InitName(); size = sizeof(name);
+  description->shared = std::make_shared<gesher::socket_shared::View>();
+  auto* canonical = description->shared->Data();
+  canonical->native_family = gesher::socket_shared::kNativeUnix;
+  const char original[] = "original-relative.sock";
+  std::memcpy(canonical->peer_name, original, sizeof(original));
+  canonical->peer_name_size = sizeof(original) + 1;
+  Check("canonical original peer name replaces the renamed native transport path",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == sizeof(sa_family_t) + sizeof(original) && std::strcmp(name.sun_path, original) == 0 &&
+        errno == E2BIG);
+  canonical->peer_name_size = 1;
+  InitName(); size = sizeof(name);
+  Check("canonical unnamed peer leaves the caller source buffer untouched",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 && size == 0 &&
+        std::memcmp(&name, &unchanged, sizeof(name)) == 0 && errno == E2BIG);
 
   Reset(); InitName(); size = sizeof(name); receive_result = 0;
   Check("EOF has no source and needs no peer query",
