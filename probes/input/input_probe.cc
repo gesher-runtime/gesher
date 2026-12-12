@@ -36,6 +36,8 @@ using namespace gesher::input;
 
 // touch_inject.cc (windows.h, apart from AOSP's headers).
 unsigned long ProbeInjectTouch(void* hwnd, int x, int y);
+// touchpad_probe.cc (windows.h too): the DirectManipulation touchpad viewport.
+void ProbeTouchpadDirectManipulation(void (*check)(bool, const char*));
 
 namespace {
 
@@ -661,6 +663,7 @@ int main() {
   TestKeyContracts();
   TestKeyMap();
   TestChannel();
+  ProbeTouchpadDirectManipulation(check);
   if (failures == 0) std::printf("all passed\n");
   return failures == 0 ? 0 : 1;
 }
