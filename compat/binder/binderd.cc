@@ -2036,45 +2036,6 @@ void RetireNamedEnd(uint32_t slot) {
   if (connection->retired[1 - side]) ForgetNamed(connection);
 }
 
-// A final close before an end acquired slots (a pending or failed connect,
-// or failed registration) leaves no connection for RetireNamedEnd to clean.
-// The caller must hold the socket bound to this hidden name. An accepted
-// end's peer name is not enough, and a connection already known to the
-// broker keeps its name until both ends retire normally.
-int32_t AbandonNamed(HANDLE client, uint64_t handle) {
-  const BrokerWinsock& api = Winsock();
-  if (api.sockname == nullptr || g_hidden_prefix.empty()) return -EOPNOTSUPP;
-  if (handle == 0 || handle > UINTPTR_MAX) return -EPERM;
-  HANDLE own = nullptr;
-  if (!DuplicateHandle(client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)),
-                       GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-    return -EPERM;
-  }
-  const uintptr_t s = reinterpret_cast<uintptr_t>(own);
-  BrokerUnixAddress self = {};
-  int length = sizeof(self);
-  const bool named = api.sockname(s, &self, &length) == 0 && self.family == 1;  // AF_UNIX
-  // Never let closing the broker's temporary copy linger or reset an end.
-  bool lingers = Lingers(s);
-  if (lingers) {
-    const BrokerLinger off = {0, 0};
-    lingers = api.setopt(s, kSolSocket, kSoLinger, reinterpret_cast<const char*>(&off), sizeof(off)) != 0;
-    if (!lingers) {
-      if (api.close(s) != 0) CloseHandle(own);
-      return -EPERM;
-    }
-  }
-  if (lingers || api.close(s) != 0) CloseHandle(own);
-  if (lingers || !named) return -EPERM;
-  self.path[sizeof(self.path) - 1] = '\0';
-  const std::string hidden(self.path);
-  if (!IsHiddenName(hidden)) return -EPERM;
-  std::lock_guard<std::mutex> lock(g_rights_lock);
-  if (g_named.count(hidden) != 0) return 0;
-  if (DeleteFileA(hidden.c_str())) return 0;
-  return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -EIO;
-}
-
 // kRightsNamed: the slots of the end the caller's `handle` is.
 int32_t NamedSlots(HANDLE client, uint64_t sender, uint64_t handle, uint32_t* local, uint32_t* peer) {
   int side;
@@ -2088,8 +2049,8 @@ int32_t NamedSlots(HANDLE client, uint64_t sender, uint64_t handle, uint32_t* lo
     if (connection->server != server) return -EPERM;
     if (connection->retired[side]) return -EPIPE;
   } else {
-    // Check under the same lock as AbandonNamed: registration must not
-    // race an unregistered end's cleanup and publish a removed name.
+    // The hidden file remains while its connection is known. Check under
+    // the same lock as retirement, which removes it with the connection.
     if (GetFileAttributesA(hidden.c_str()) == INVALID_FILE_ATTRIBUTES) return -EPIPE;
     // The next free pair of slots, round the range: a slot is reused as late
     // as possible.
@@ -2691,10 +2652,6 @@ void ServeRights(HANDLE pipe, In in) {
       reply.Put<int32_t>(status);
       reply.Put<uint32_t>(status == 0 ? local : 0);
       reply.Put<uint32_t>(status == 0 ? peer : 0);
-    } else if (op == wire::kRightsAbandonNamed) {
-      uint64_t socket;
-      if (!req.Get(&socket)) break;
-      reply.Put<int32_t>(AbandonNamed(client, socket));
     } else {
       break;
     }

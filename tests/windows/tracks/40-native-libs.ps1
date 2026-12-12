@@ -181,11 +181,15 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
     Start-Sleep -Milliseconds 500
     $env:GESHER_BINDER = $device
     & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_rights_test.so")
+    $withBrokerExit = $LASTEXITCODE
   } finally {
     Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
     Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
   }
   & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_rights_test.so")
+  $withoutBrokerExit = $LASTEXITCODE
+  # Both runs must pass; the second run must not hide a broker-backed failure.
+  $global:LASTEXITCODE = if ($withBrokerExit -ne 0) { $withBrokerExit } else { $withoutBrokerExit }
 } @('a read of the ten bytes gets no descriptor', 'the moved end reads the byte before it without a descriptor',
     'one read gets the first message and only its descriptor',
     'receiver close SOCK_STREAM: the last receiver close releases it (EOF)',

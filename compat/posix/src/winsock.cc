@@ -482,11 +482,6 @@ void UnixPairBeforeClose(Socket s, SocketDescription& description) {
     const int saved = errno;
     if (StreamSlots(s, description, &local, &peer)) {
       gesher::RetireStream(local, StreamQueue(local, peer), s);
-    } else if (named) {
-      // A pending or refused connect may never have acquired slots. Let the
-      // broker remove its bound hidden name only if no connection owns it;
-      // an accepted peer may already have registered the same connection.
-      gesher::AbandonNamedStream(s);
     }
     errno = saved;
   } else {

@@ -573,29 +573,6 @@ void NamedConnectFromChild() {
   unlink(path.c_str());
 }
 
-// The state after an asynchronous connect bound its hidden name but before
-// any connection was registered: the production final close asks the broker
-// to remove the unregistered name without needing a connected peer.
-void UnregisteredNamedClose() {
-  const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  gesher::SocketFd state;
-  gesher::ws::Address hidden;
-  const bool bound = fd >= 0 && gesher::LookupSocket(fd, &state) && gesher::NewHiddenName(&hidden) &&
-                     gesher::ws::Bind(state.socket, hidden) == 0;
-  Check("named abandon: a pending endpoint's hidden name is bound", bound);
-  if (!bound) {
-    if (fd >= 0) close(fd);
-    return;
-  }
-  const std::string name(reinterpret_cast<const char*>(hidden.data));
-  state.description->unix_named_stream.store(true);
-  Check("named abandon: the hidden file exists before close",
-        GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
-  close(fd);
-  Check("named abandon: final close removes the unregistered hidden file",
-        GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES);
-}
-
 // A second broker for an already-served device exits before cleaning hidden
 // names. The existing connection must keep its file and descriptor transport.
 void DuplicateBrokerKeepsNamedConnection() {
@@ -609,9 +586,6 @@ void DuplicateBrokerKeepsNamedConnection() {
                      gesher::ws::GetSockName(state.socket, &hidden) == 0 && gesher::IsHiddenUnixName(hidden);
   const std::string name = named ? reinterpret_cast<const char*>(hidden.data) : "";
   Check("duplicate broker: its hidden file exists",
-        named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
-  if (named) gesher::AbandonNamedStream(state.socket);
-  Check("named abandon: a registered connection retains its hidden file",
         named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
 
   wchar_t self[MAX_PATH];
@@ -685,7 +659,6 @@ int main(int argc, char** argv) {
   ReceiverClosedInChild(SOCK_STREAM, "named SOCK_STREAM", true);
   QueueAuthenticated(true);
   NamedConnectFromChild();
-  UnregisteredNamedClose();
   DuplicateBrokerKeepsNamedConnection();
   ReceiverKilled(true);
   std::printf("unix rights processes: %d checks, %d failures\n", checks, failures);

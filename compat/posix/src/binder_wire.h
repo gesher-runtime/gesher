@@ -147,12 +147,6 @@ enum Op : uint32_t {
   // was removed) or that end retired; -ENOBUFS when no slots are free.
   // -> {socket (u64)}; <- {status, local slot (u32), peer slot (u32)}
   kRightsNamed = 15,
-  // The last holder closes a named client end that could not register
-  // (for example, a nonblocking connect never completed). Authenticate its
-  // own native hidden name and remove its file only if no known connection
-  // owns it. A known connection keeps its name until normal retirement.
-  // -> {socket (u64)}; <- {status}
-  kRightsAbandonNamed = 16,
 };
 
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:

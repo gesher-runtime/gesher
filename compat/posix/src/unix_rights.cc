@@ -501,19 +501,6 @@ bool NamedStreamSlots(uintptr_t socket, uint32_t* local, uint32_t* peer) {
   return true;
 }
 
-void AbandonNamedStream(uintptr_t socket) {
-  const int saved = errno;
-  Request request;
-  request.Put<uint32_t>(wire::kRightsAbandonNamed);
-  request.Put<uint64_t>(socket);
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    Reply reply;
-    Call(request, &reply);
-  }
-  errno = saved;
-}
-
 bool IsHiddenUnixName(const ws::Address& address) {
   if (address.family != ws::Family::kUnix || address.data_len == 0) return false;
   const char* path = reinterpret_cast<const char*>(address.data);

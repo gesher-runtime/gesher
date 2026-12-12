@@ -401,6 +401,13 @@ Each phase is a PR with contract tests:
   - one broker round trip per `connect` and per `accept`, one more per close
     of the last handle of an end (`kRightsRetire`, as for pairs), and one per
     process an end moves to;
+  - a hidden-bound endpoint closed while its asynchronous connect is pending,
+    or before successful slot registration, can leave an unregistered hidden
+    file until broker restart. The broker cannot infer that no peer exists
+    merely because it has no record: a connection can already be waiting for
+    `accept`, or registration can have failed temporarily. Removing the file
+    then would prevent that legitimate peer from registering later. Immediate
+    hard `connect` failures still remove their hidden name;
   - the broker keeps a connection whose one end retired until the other does
     or is found gone; a remaining end whose holders are all killed later, and
     whose sending end is already closed, is not found (its queue and the
@@ -416,8 +423,8 @@ Each phase is a PR with contract tests:
     These cases retain the hidden file and both slots until broker restart,
     even when no `SCM_RIGHTS` was used. The named range holds 65,536
     connections; enough retained connections exhaust it and new named slot
-    registrations fail with `ENOBUFS`. Cleanup of unregistered names does not
-    repair these registered-connection lifetime gaps. This remains unresolved;
+    registrations fail with `ENOBUFS`. These registered-connection lifetime
+    gaps remain unresolved, separately from unregistered hidden-file cleanup;
     absence from the holder list is not proof of closure, because a live end
     can be in transit or not yet registered by its new process;
   - a process holding an end whose connection the broker forgot can still
