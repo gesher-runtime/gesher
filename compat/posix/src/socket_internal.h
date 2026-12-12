@@ -471,6 +471,10 @@ uint64_t AdvanceStream(uint32_t slot, bool sent, uint64_t bytes);
 // end of a connection whose client bound a hidden name).
 std::string HiddenNamePrefix();
 bool NamedStreamSlots(uintptr_t socket, uint32_t* local, uint32_t* peer);
+// Best-effort cleanup when the last handle of a named client closes without
+// registered slots. The broker authenticates its own hidden name and removes
+// it only if no known connection owns it (including one registered by a peer).
+void AbandonNamedStream(uintptr_t socket);
 // Does the AF_UNIX `address` name a hidden name (that prefix)? Gesher
 // reports such a name as an unnamed address, as Linux reports a client that
 // bound none.

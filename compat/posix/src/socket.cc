@@ -665,11 +665,12 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
     *pass_credentials = state.description->unix_datagram_pair.load() &&
                         state.description->pass_credentials.load();
   }
-  ws::Address from;
+  ws::Address from = {};
   // An AF_UNIX socketpair end (ADR 0088): its peer is unnamed.
   const bool unnamed_pair = state.description->unix_datagram_pair.load() ||
                             state.description->unix_stream_pair.load() ||
                             state.description->unix_seqpacket_pair.load();
+  const bool named_stream = state.description->unix_named_stream.load();
   ws::RightsToken token;
   // SCM_RIGHTS (ADR 0088): a stream pair's groups come with the read that
   // returns their first byte (RecvOwned), a datagram's with its token.
@@ -678,7 +679,7 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   if (packet_info != nullptr) *packet_info = {};
   if (want_packet_info) ws::SetReceivePacketInfo(packet_info);
   ssize_t n = ws::RecvOwned(state.socket, buffers, count, ToMsgFlags(flags),
-                       addr != nullptr && !unnamed_pair ? &from : nullptr, state.description,
+                       addr != nullptr && !unnamed_pair && !named_stream ? &from : nullptr, state.description,
                             (flags & MSG_DONTWAIT) != 0, result_flags, credentials,
                             rights != nullptr ? &token : nullptr, rights);
   if (want_packet_info) ws::SetReceivePacketInfo(nullptr);
@@ -694,7 +695,18 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
     // An AF_UNIX pair's unnamed peer contributes no source address (ADR 0088,
     // N44): a zero name length, the caller's bytes left untouched.
     // A client's hidden name (BindHiddenName) is no name either.
-    if (unnamed_pair || gesher::IsHiddenUnixName(from)) actual = 0;
+    bool unnamed_source = unnamed_pair;
+    if (named_stream) {
+      // WSARecvFrom ignores its address output on streams. Ask the connected
+      // endpoint instead; never interpret that untouched native buffer.
+      // EOF has no message and therefore no source address. Failure to query
+      // a peer after receiving must not replace the payload result or errno.
+      const int saved = errno;
+      unnamed_source = n == 0 || ws::GetPeerName(state.socket, &from) < 0 ||
+                       gesher::IsHiddenUnixName(from);
+      errno = saved;
+    }
+    if (unnamed_source || (!named_stream && gesher::IsHiddenUnixName(from))) actual = 0;
     else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
     if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
     size_t copied = capacity < actual ? capacity : actual;

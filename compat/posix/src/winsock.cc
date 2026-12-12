@@ -482,6 +482,11 @@ void UnixPairBeforeClose(Socket s, SocketDescription& description) {
     const int saved = errno;
     if (StreamSlots(s, description, &local, &peer)) {
       gesher::RetireStream(local, StreamQueue(local, peer), s);
+    } else if (named) {
+      // A pending or refused connect may never have acquired slots. Let the
+      // broker remove its bound hidden name only if no connection owns it;
+      // an accepted peer may already have registered the same connection.
+      gesher::AbandonNamedStream(s);
     }
     errno = saved;
   } else {
@@ -2137,7 +2142,16 @@ ptrdiff_t RecvUnixStream(Socket s, Buffer* buffers, size_t count, int flags, Add
   size_t total = 0;
   for (size_t i = 0; i < count; ++i) total += buffers[i].len;
   uint32_t local = 0, peer = 0;
-  if (total == 0 || !gesher::UnixRightsAvailable() || !StreamSlots(s, *description, &local, &peer)) {
+  const bool broker = total != 0 && gesher::UnixRightsAvailable();
+  const bool positioned = broker && StreamSlots(s, *description, &local, &peer);
+  if (total != 0 && description->unix_named_stream.load() && !positioned) {
+    // A later registration starts at position zero. Consuming bytes before
+    // it succeeds would attach subsequently queued descriptors to the wrong
+    // bytes, so a named end must retry without consuming any payload.
+    if (!broker) errno = EOPNOTSUPP;
+    return -1;
+  }
+  if (total == 0 || !positioned) {
     const ptrdiff_t n = RecvOwnedRaw(s, buffers, count, flags, from, description, dont_wait, result_flags);
     if (n > 0 && !peek) StreamReceived(s, *description, static_cast<size_t>(n), stream_rights, close_on_exec);
     return n;
@@ -2193,20 +2207,36 @@ ptrdiff_t RecvUnixStream(Socket s, Buffer* buffers, size_t count, int flags, Add
 bool StreamSlots(Socket s, SocketDescription& description, uint32_t* local, uint32_t* peer) {
   if (description.unix_named_stream.load()) {
     // The broker's slots for the connection's ends (kRightsNamed), asked
-    // once per description; a refusal is kept too (all ones), so that an end
-    // the broker does not know asks no more.
+    // once per description; a definitive refusal is kept too (all ones),
+    // while transport errors and temporary slot exhaustion remain retryable.
     uint64_t slots = description.named_slots.load();
     if (slots == 0) {
+      // A nonblocking named connect is marked before it finishes. A read or
+      // sendmsg while it is still pending must not turn the broker's
+      // temporary lack of a peer name into a permanent refusal.
+      Address connected_peer;
+      if (GetPeerName(s, &connected_peer) < 0) return false;
       uint32_t mine = 0, other = 0;
       if (gesher::NamedStreamSlots(s, &mine, &other)) {
         slots = static_cast<uint64_t>(mine) << 32 | other;
       } else {
         const int saved = errno;
-        if (saved != EIO) description.named_slots.store(UINT64_MAX);
+        if (saved != EIO && saved != ENOBUFS) {
+          uint64_t expected = 0;
+          description.named_slots.compare_exchange_strong(expected, UINT64_MAX);
+        }
         return errno = saved, false;
       }
       uint64_t expected = 0;
-      if (!description.named_slots.compare_exchange_strong(expected, slots)) slots = expected;
+      // A completed registration wins over a concurrent refusal. Preserve
+      // an already published valid pair, however: every holder of this
+      // description must continue counting bytes in the same slots.
+      while (!description.named_slots.compare_exchange_strong(expected, slots)) {
+        if (expected != 0 && expected != UINT64_MAX) {
+          slots = expected;
+          break;
+        }
+      }
     }
     if (slots == UINT64_MAX) return errno = EOPNOTSUPP, false;
     *local = static_cast<uint32_t>(slots >> 32);
@@ -2245,11 +2275,22 @@ static ptrdiff_t SendOwnedBody(Socket s, const Buffer* buffers, size_t count, in
   if (description->unix_datagram_pair.load()) {
     return SendUnixDatagram(s, buffers, count, flags, to, description, dont_wait, rights);
   }
+  const bool named = description->unix_named_stream.load();
+  uint32_t local = 0, peer = 0;
+  if (named) {
+    bool has_bytes = false;
+    for (size_t i = 0; i < count; ++i) has_bytes = has_bytes || buffers[i].len != 0;
+    if (has_bytes) {
+      // Register before writing: bytes accepted without a position cannot be
+      // reconciled with the peer's stream position on a later successful retry.
+      if (!gesher::UnixRightsAvailable()) return errno = EOPNOTSUPP, -1;
+      if (!StreamSlots(s, *description, &local, &peer)) return -1;
+    }
+  }
   const ptrdiff_t sent = SendOwnedRaw(s, buffers, count, flags, to, description, dont_wait);
-  if (sent > 0 && (description->unix_stream_pair.load() || description->unix_named_stream.load())) {
+  if (sent > 0 && (description->unix_stream_pair.load() || named)) {
     const int saved = errno;
-    uint32_t local, peer;
-    if (StreamSlots(s, *description, &local, &peer)) {
+    if (named || StreamSlots(s, *description, &local, &peer)) {
       gesher::AdvanceStream(local, true, static_cast<uint64_t>(sent));
     }
     errno = saved;

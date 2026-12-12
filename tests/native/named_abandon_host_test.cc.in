@@ -1,0 +1,121 @@
+// Test the actual cleanup decision; no real Windows handles or files are used.
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+
+using HANDLE = void*;
+using DWORD = unsigned long;
+constexpr bool FALSE = false;
+constexpr DWORD DUPLICATE_SAME_ACCESS = 2, ERROR_FILE_NOT_FOUND = 2;
+constexpr int kSolSocket = 0xffff, kSoLinger = 0x0080;
+struct BrokerLinger { uint16_t onoff, seconds; };
+struct BrokerUnixAddress { uint16_t family; char path[108]; };
+namespace wire { constexpr uint32_t kHiddenNameDigits = 24; }
+std::string g_hidden_prefix = "test-hidden-";
+std::mutex g_rights_lock;
+std::map<std::string, int> g_named;
+std::string socket_name;
+int file_present = 0, deletes = 0, copies = 0, closes = 0, failures = 0;
+int native_close_attempts = 0, raw_closes = 0;
+bool duplicate_ok = true, linger_on = false, setopt_ok = true, native_close_ok = true;
+uint16_t socket_family = 1;
+DWORD last_error = 0;
+int process_object = 0, socket_object = 0;
+HANDLE GetCurrentProcess() { return &process_object; }
+DWORD GetLastError() { return last_error; }
+bool DuplicateHandle(HANDLE, HANDLE, HANDLE, HANDLE* out, DWORD, bool, DWORD) {
+  if (!duplicate_ok) return false;
+  ++copies;
+  *out = &socket_object;
+  return true;
+}
+bool CloseHandle(HANDLE) { ++raw_closes; ++closes; return true; }
+bool DeleteFileA(const char* path) {
+  ++deletes;
+  if (socket_name != path) ++failures;
+  if (file_present) { file_present = 0; return true; }
+  last_error = ERROR_FILE_NOT_FOUND;
+  return false;
+}
+int SockName(uintptr_t, void* address, int* length) {
+  auto* result = static_cast<BrokerUnixAddress*>(address);
+  result->family = socket_family;
+  std::memcpy(result->path, socket_name.c_str(), socket_name.size() + 1);
+  *length = static_cast<int>(sizeof(*result));
+  return 0;
+}
+int SetOption(uintptr_t, int, int, const char*, int) { return setopt_ok ? 0 : -1; }
+int CloseSocket(uintptr_t) {
+  ++native_close_attempts;
+  if (!native_close_ok) return -1;
+  ++closes;
+  return 0;
+}
+struct BrokerWinsock {
+  int (*sockname)(uintptr_t, void*, int*) = SockName;
+  int (*setopt)(uintptr_t, int, int, const char*, int) = SetOption;
+  int (*close)(uintptr_t) = CloseSocket;
+};
+const BrokerWinsock& Winsock() { static const BrokerWinsock api; return api; }
+bool Lingers(uintptr_t) { return linger_on; }
+
+@PRODUCTION_CLEANUP@
+
+void Check(const char* name, bool ok) {
+  std::printf("  %s: %s\n", name, ok ? "ok" : "FAIL");
+  if (!ok) ++failures;
+}
+void Reset() {
+  socket_name = g_hidden_prefix + std::string(wire::kHiddenNameDigits, 'a');
+  file_present = 1;
+  deletes = copies = closes = 0;
+  native_close_attempts = raw_closes = 0;
+  duplicate_ok = true;
+  linger_on = false;
+  setopt_ok = native_close_ok = true;
+  socket_family = 1;
+  g_named.clear();
+}
+int Cleanup() { return AbandonNamed(GetCurrentProcess(), reinterpret_cast<uintptr_t>(&socket_object)); }
+int main() {
+  Reset();
+  Check("unregistered bound endpoint cleans without a peer", Cleanup() == 0 && !file_present && deletes == 1);
+  Check("cleanup closes its temporary native socket copy", copies == 1 && closes == 1);
+  Check("a name already removed is a successful no-op", Cleanup() == 0 && !file_present);
+
+  Reset();
+  g_named[socket_name] = 1;
+  Check("registered connection cleanup is a successful no-op", Cleanup() == 0);
+  Check("registered connection keeps its file", file_present && deletes == 0);
+  Check("registered connection still closes the temporary copy", copies == 1 && closes == 1);
+
+  Reset();
+  socket_name = "application-owned-name";
+  Check("application-owned names are preserved", Cleanup() == -EPERM && file_present && deletes == 0);
+  Reset();
+  socket_family = 2;
+  Check("a non-Unix endpoint is preserved", Cleanup() == -EPERM && file_present && deletes == 0);
+  Reset();
+  duplicate_ok = false;
+  Check("failed native lookup leaves the file untouched", Cleanup() == -EPERM && file_present && deletes == 0);
+  Reset();
+  linger_on = true;
+  Check("native linger is rejected without removing the file", Cleanup() == -EPERM && file_present && deletes == 0);
+  Check("a rejected linger socket closes its copy normally", copies == 1 && closes == 1 && raw_closes == 0);
+  Reset();
+  linger_on = true;
+  native_close_ok = false;
+  Check("failed native close still rejects without deleting", Cleanup() == -EPERM && file_present && deletes == 0);
+  Check("failed native close releases the plain handle", copies == 1 && closes == 1 && native_close_attempts == 1 && raw_closes == 1);
+  Reset();
+  linger_on = true;
+  setopt_ok = false;
+  Check("a failed linger reset still preserves the file", Cleanup() == -EPERM && file_present && deletes == 0);
+  Check("a copy with linger still on closes only as a plain handle", copies == 1 && closes == 1 && native_close_attempts == 0 && raw_closes == 1);
+  std::printf("named abandon: %d failures\n", failures);
+  return failures == 0 ? 0 : 1;
+}

@@ -41,7 +41,7 @@ namespace binder_wire {
 
 constexpr uint32_t kMagic = 0x47424452;  // "GBDR"
 // Both endpoints must change together; an old endpoint rejects the hello.
-constexpr uint32_t kVersion = 5;  // includes SOCK_SEQPACKET transfer metadata
+constexpr uint32_t kVersion = 6;  // named socket transfer bit; peer-pid metadata now starts at bit 8
 
 // One entry for every FD object, in object-offset order. The file HANDLE still
 // occupies pad_binder on the wire; this side table carries the exact shared
@@ -147,6 +147,12 @@ enum Op : uint32_t {
   // was removed) or that end retired; -ENOBUFS when no slots are free.
   // -> {socket (u64)}; <- {status, local slot (u32), peer slot (u32)}
   kRightsNamed = 15,
+  // The last holder closes a named client end that could not register
+  // (for example, a nonblocking connect never completed). Authenticate its
+  // own native hidden name and remove its file only if no known connection
+  // owns it. A known connection keeps its name until normal retirement.
+  // -> {socket (u64)}; <- {status}
+  kRightsAbandonNamed = 16,
 };
 
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:

@@ -573,6 +573,88 @@ void NamedConnectFromChild() {
   unlink(path.c_str());
 }
 
+// The state after an asynchronous connect bound its hidden name but before
+// any connection was registered: the production final close asks the broker
+// to remove the unregistered name without needing a connected peer.
+void UnregisteredNamedClose() {
+  const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  gesher::SocketFd state;
+  gesher::ws::Address hidden;
+  const bool bound = fd >= 0 && gesher::LookupSocket(fd, &state) && gesher::NewHiddenName(&hidden) &&
+                     gesher::ws::Bind(state.socket, hidden) == 0;
+  Check("named abandon: a pending endpoint's hidden name is bound", bound);
+  if (!bound) {
+    if (fd >= 0) close(fd);
+    return;
+  }
+  const std::string name(reinterpret_cast<const char*>(hidden.data));
+  state.description->unix_named_stream.store(true);
+  Check("named abandon: the hidden file exists before close",
+        GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
+  close(fd);
+  Check("named abandon: final close removes the unregistered hidden file",
+        GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES);
+}
+
+// A second broker for an already-served device exits before cleaning hidden
+// names. The existing connection must keep its file and descriptor transport.
+void DuplicateBrokerKeepsNamedConnection() {
+  int sv[2] = {-1, -1};
+  const bool connected = NamedPair(sv);
+  Check("duplicate broker: a named connection", connected);
+  if (!connected) return;
+  gesher::SocketFd state;
+  gesher::ws::Address hidden;
+  const bool named = gesher::LookupSocket(sv[0], &state) &&
+                     gesher::ws::GetSockName(state.socket, &hidden) == 0 && gesher::IsHiddenUnixName(hidden);
+  const std::string name = named ? reinterpret_cast<const char*>(hidden.data) : "";
+  Check("duplicate broker: its hidden file exists",
+        named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
+  if (named) gesher::AbandonNamedStream(state.socket);
+  Check("named abandon: a registered connection retains its hidden file",
+        named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+  wchar_t self[MAX_PATH];
+  const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
+  std::wstring broker = length > 0 && length < MAX_PATH ? std::wstring(self, length) : std::wstring();
+  const size_t slash = broker.find_last_of(L"\\/");
+  const bool located = slash != std::wstring::npos;
+  if (located) broker = broker.substr(0, slash + 1) + L"binderd.exe";
+  std::wstring command = L"\"" + broker + L"\"";
+  STARTUPINFOW startup = {};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION info = {};
+  const bool started = located && CreateProcessW(broker.c_str(), command.data(), nullptr, nullptr, FALSE,
+                                                0, nullptr, nullptr, &startup, &info);
+  Check("duplicate broker: another broker starts for the same device", started);
+  Child duplicate;
+  if (started) {
+    CloseHandle(info.hThread);
+    duplicate.process = info.hProcess;
+  }
+  Check("duplicate broker: the existing owner rejects it", started && WaitChild(&duplicate) == 2);
+  Check("duplicate broker: the live connection's file remains",
+        named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+  int pipefd[2] = {-1, -1};
+  const bool pipe_ready = pipe2(pipefd, O_NONBLOCK) == 0;
+  const bool sent = pipe_ready && SendFd(sv[0], 'd', pipefd[1]) == 1;
+  Check("duplicate broker: descriptor send still succeeds", sent);
+  char byte = 0;
+  int received = -1;
+  Check("duplicate broker: the receiver still gets the descriptor",
+        sent && ReceiveFd(sv[1], &byte, &received) == 1 && byte == 'd' && received >= 0);
+  Check("duplicate broker: the descriptor still reaches the same pipe",
+        received >= 0 && write(received, "d", 1) == 1 && ReadPipe(pipefd[0]) == 'd');
+  if (received >= 0) close(received);
+  if (pipefd[0] >= 0) close(pipefd[0]);
+  if (pipefd[1] >= 0) close(pipefd[1]);
+  close(sv[0]);
+  close(sv[1]);
+  Check("duplicate broker: normal close still removes the hidden file",
+        named && GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -603,6 +685,8 @@ int main(int argc, char** argv) {
   ReceiverClosedInChild(SOCK_STREAM, "named SOCK_STREAM", true);
   QueueAuthenticated(true);
   NamedConnectFromChild();
+  UnregisteredNamedClose();
+  DuplicateBrokerKeepsNamedConnection();
   ReceiverKilled(true);
   std::printf("unix rights processes: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

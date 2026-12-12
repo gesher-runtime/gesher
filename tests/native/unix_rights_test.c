@@ -668,6 +668,24 @@ static void test_named_connection(void) {
   check("named: the client's peer is the listener's path",
         getpeername(client, (struct sockaddr*)&name, &len) == 0 && len > sizeof(sa_family_t) &&
             strcmp(name.sun_path, address.sun_path) == 0);
+  // An unbound sender contributes no source address to a received message
+  // (Linux unix_copy_addr); its hidden Windows name must not become one.
+  struct sockaddr_un unchanged;
+  memset(&name, 0x55, sizeof(name));
+  memcpy(&unchanged, &name, sizeof(name));
+  len = sizeof(name);
+  char byte = 0;
+  check("named: recvfrom has no source address and leaves its buffer untouched",
+        send(client, "a", 1, 0) == 1 &&
+            recvfrom(server, &byte, 1, 0, (struct sockaddr*)&name, &len) == 1 && byte == 'a' && len == 0 &&
+            memcmp(&name, &unchanged, sizeof(name)) == 0);
+  memset(&name, 0, sizeof(name));
+  len = sizeof(name);
+  check("named: recvfrom at the client reports the listener's source path",
+        send(server, "b", 1, 0) == 1 &&
+            recvfrom(client, &byte, 1, 0, (struct sockaddr*)&name, &len) == 1 && byte == 'b' &&
+            len > sizeof(sa_family_t) && name.sun_family == AF_UNIX &&
+            strcmp(name.sun_path, address.sun_path) == 0);
   int pipefd[2];
   check("named: pipe", pipe(pipefd) == 0);
   char buf[8];
@@ -684,6 +702,13 @@ static void test_named_connection(void) {
   n = recv_fds(client, buf, sizeof(buf), got, 4, &count, &flags);
   check("named: the client gets the byte and the descriptor", n == 1 && buf[0] == 's' && count == 1);
   close_all(got, count);
+  memset(&name, 0x55, sizeof(name));
+  memcpy(&unchanged, &name, sizeof(name));
+  len = sizeof(name);
+  check("named: recvfrom at EOF has no source address and leaves its buffer untouched",
+        shutdown(server, SHUT_WR) == 0 &&
+            recvfrom(client, &byte, 1, 0, (struct sockaddr*)&name, &len) == 0 && len == 0 &&
+            memcmp(&name, &unchanged, sizeof(name)) == 0);
   close(server);
   close(client);
 

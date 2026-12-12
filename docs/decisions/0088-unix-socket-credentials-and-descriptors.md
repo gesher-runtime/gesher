@@ -168,6 +168,9 @@ Each phase is a PR with contract tests:
   message from an unnamed peer has no source address. This retains the same
   logical type and endpoint after duplication and transfer. Datagram
   backpressure and last-peer shutdown still follow the existing transport.
+  Named-stream identity adds a metadata flag and moves the peer-pid field
+  by one bit, requiring Binder wire version 6 as well as rights protocol 9.
+  Both handshakes reject old peers before interpreting their socket metadata.
 - **The broker (phase 2)** is a third kind of binderd connection
   (`binder_wire.h`, `kHelloRights`). binderd knows the caller by the pipe's
   client process id. Tokens are 128 bits from `BCryptGenRandom`. Datagram pairs
@@ -359,7 +362,12 @@ Each phase is a PR with contract tests:
   (`kRightsNamed`, from 65536 up; a socketpair end's slot stays its
   loopback port), allocated by the first end that asks (`connect` and
   `accept` ask at once; an end that moved to another process asks on its
-  first use) with their positions at 0. Stream queues, positions, the
+  first use) with their positions at 0. A tagged named end acquires its slots
+  before any nonempty send or receive; registration failure returns its error
+  without transferring bytes. A temporary broker error can then be retried
+  without losing the byte positions that associate descriptors with data.
+  Connections made without hidden-name support keep their ordinary byte-only
+  behavior. Stream queues, positions, the
   doorbell, boundaries, `MSG_CTRUNC`, receiver close and the per-sender
   quota then work as on a stream pair, by slot (a queue's key is the
   receiving slot << 32 | the sending slot). Every queue call names the
@@ -369,9 +377,11 @@ Each phase is a PR with contract tests:
   connection, so no other socket can bind the name and pass for one of its
   ends; the broker removes it once both ends retired (their last handles
   closed). Gesher reports a hidden name as an unnamed address, as Linux does
-  for a client that bound none: `getsockname` of the client, `getpeername`,
-  `accept`'s and `recvfrom`'s address at the accepted end have length
-  `sizeof(sa_family_t)`. A named stream end keeps `SO_LINGER` in its
+  for a client that bound none: `getsockname` of the client, `getpeername`
+  and `accept`'s address at the accepted end have length
+  `sizeof(sa_family_t)`. `recvfrom` at the accepted end reports no source
+  address (length zero) and leaves the caller's address buffer untouched.
+  A named stream end keeps `SO_LINGER` in its
   description as a pair end does (one set natively before `connect` or on
   the listener moves there). A receiving end whose last holder was killed is
   found by its sending end: Windows reports the reset of a connection closed
@@ -396,6 +406,20 @@ Each phase is a PR with contract tests:
     whose sending end is already closed, is not found (its queue and the
     connection's slots stay until the broker restarts, which removes the
     hidden names it left);
+  - registered connections can also remain after ordinary closes without an
+    accepted server endpoint: `connect` allocates both slots; if the client
+    closes before `accept`, and the listener then closes with that connection
+    still pending, no accepted description exists to retire the server slot.
+    Holder exit without `close` on a byte-only connection can leave the same
+    state: the sweep visits outstanding descriptor queues and requires an
+    observable peer reset, not just an absence from its recent-holder list.
+    These cases retain the hidden file and both slots until broker restart,
+    even when no `SCM_RIGHTS` was used. The named range holds 65,536
+    connections; enough retained connections exhaust it and new named slot
+    registrations fail with `ENOBUFS`. Cleanup of unregistered names does not
+    repair these registered-connection lifetime gaps. This remains unresolved;
+    absence from the holder list is not proof of closure, because a live end
+    can be in transit or not yet registered by its new process;
   - a process holding an end whose connection the broker forgot can still
     write its positions slot (as section 5 records for positions in
     general); the broker reuses named slots round the range, last.

@@ -1931,7 +1931,7 @@ int32_t ReadNamedEnd(HANDLE process, uint64_t handle, int* side, std::string* hi
     const BrokerLinger off = {0, 0};
     lingers = api.setopt(s, kSolSocket, kSoLinger, reinterpret_cast<const char*>(&off), sizeof(off)) != 0;
     if (!lingers) {
-      api.close(s);
+      if (api.close(s) != 0) CloseHandle(own);
       return -EPERM;
     }
   }
@@ -2036,14 +2036,50 @@ void RetireNamedEnd(uint32_t slot) {
   if (connection->retired[1 - side]) ForgetNamed(connection);
 }
 
+// A final close before an end acquired slots (a pending or failed connect,
+// or failed registration) leaves no connection for RetireNamedEnd to clean.
+// The caller must hold the socket bound to this hidden name. An accepted
+// end's peer name is not enough, and a connection already known to the
+// broker keeps its name until both ends retire normally.
+int32_t AbandonNamed(HANDLE client, uint64_t handle) {
+  const BrokerWinsock& api = Winsock();
+  if (api.sockname == nullptr || g_hidden_prefix.empty()) return -EOPNOTSUPP;
+  if (handle == 0 || handle > UINTPTR_MAX) return -EPERM;
+  HANDLE own = nullptr;
+  if (!DuplicateHandle(client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)),
+                       GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    return -EPERM;
+  }
+  const uintptr_t s = reinterpret_cast<uintptr_t>(own);
+  BrokerUnixAddress self = {};
+  int length = sizeof(self);
+  const bool named = api.sockname(s, &self, &length) == 0 && self.family == 1;  // AF_UNIX
+  // Never let closing the broker's temporary copy linger or reset an end.
+  bool lingers = Lingers(s);
+  if (lingers) {
+    const BrokerLinger off = {0, 0};
+    lingers = api.setopt(s, kSolSocket, kSoLinger, reinterpret_cast<const char*>(&off), sizeof(off)) != 0;
+    if (!lingers) {
+      if (api.close(s) != 0) CloseHandle(own);
+      return -EPERM;
+    }
+  }
+  if (lingers || api.close(s) != 0) CloseHandle(own);
+  if (lingers || !named) return -EPERM;
+  self.path[sizeof(self.path) - 1] = '\0';
+  const std::string hidden(self.path);
+  if (!IsHiddenName(hidden)) return -EPERM;
+  std::lock_guard<std::mutex> lock(g_rights_lock);
+  if (g_named.count(hidden) != 0) return 0;
+  if (DeleteFileA(hidden.c_str())) return 0;
+  return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -EIO;
+}
+
 // kRightsNamed: the slots of the end the caller's `handle` is.
 int32_t NamedSlots(HANDLE client, uint64_t sender, uint64_t handle, uint32_t* local, uint32_t* peer) {
   int side;
   std::string hidden, server;
   if (const int32_t status = ReadNamedEnd(client, handle, &side, &hidden, &server); status != 0) return status;
-  // The hidden name's file exists while its connection is known (it goes
-  // with it): a name without one belongs to a connection already forgotten.
-  const bool exists = GetFileAttributesA(hidden.c_str()) != INVALID_FILE_ATTRIBUTES;
   std::lock_guard<std::mutex> lock(g_rights_lock);
   std::shared_ptr<NamedConnection> connection;
   auto known = g_named.find(hidden);
@@ -2052,7 +2088,9 @@ int32_t NamedSlots(HANDLE client, uint64_t sender, uint64_t handle, uint32_t* lo
     if (connection->server != server) return -EPERM;
     if (connection->retired[side]) return -EPIPE;
   } else {
-    if (!exists) return -EPIPE;
+    // Check under the same lock as AbandonNamed: registration must not
+    // race an unregistered end's cleanup and publish a removed name.
+    if (GetFileAttributesA(hidden.c_str()) == INVALID_FILE_ATTRIBUTES) return -EPIPE;
     // The next free pair of slots, round the range: a slot is reused as late
     // as possible.
     constexpr uint32_t kPairs = wire::kNamedSlots / 2;
@@ -2196,6 +2234,7 @@ void ScheduleSweep() {
 struct NamedProbe {
   uint64_t queue;
   int side;  // the sending end's
+  std::shared_ptr<NamedConnection> connection;  // keeps the snapshot's identity across slot reuse
   std::string hidden, server;
   std::vector<std::pair<HANDLE, uint64_t>> holders;  // process (the sweep's copy), handle
   bool dead = false;  // the receiving end closed with bytes unread
@@ -2241,6 +2280,7 @@ void SweepDeadQueues(SweepCause cause) {
       NamedProbe probe;
       probe.queue = queue;
       probe.side = it->second->slot[0] == sender ? 0 : 1;
+      probe.connection = it->second;
       probe.hidden = it->second->hidden;
       probe.server = it->second->server;
       for (const auto& [id, handle] : it->second->holders[probe.side]) {
@@ -2295,17 +2335,20 @@ void SweepDeadQueues(SweepCause cause) {
       }
     }
   }
-  std::set<uint64_t> dead_named;
-  for (const NamedProbe& probe : probes) {
-    if (probe.dead) dead_named.insert(probe.queue);
-  }
   std::lock_guard<std::mutex> lock(g_rights_lock);
+  std::set<uint64_t> dead_named;
   // A sending end whose holders closed it while the sweep held a copy (each
   // saw that copy and left the retire to another): it retires here, as its
   // last holder's close would have (kRightsRetire).
   for (const NamedProbe& probe : probes) {
-    if (!probe.orphaned) continue;
     const uint32_t sender = static_cast<uint32_t>(probe.queue), receiver = static_cast<uint32_t>(probe.queue >> 32);
+    // The snapshot was read outside the lock. Its connection may have
+    // retired and its slots been reused meanwhile; an old observation
+    // never retires or releases a newer connection at the same slots.
+    auto current = g_named_slots.find(sender);
+    if (current == g_named_slots.end() || current->second != probe.connection) continue;
+    if (probe.dead) dead_named.insert(probe.queue);
+    if (!probe.orphaned) continue;
     TRACE("rights: named end at slot %u closed during a sweep; retired", sender);
     ReleaseQueue(QueueOf(sender, receiver));
     RetireNamedEnd(sender);
@@ -2648,6 +2691,10 @@ void ServeRights(HANDLE pipe, In in) {
       reply.Put<int32_t>(status);
       reply.Put<uint32_t>(status == 0 ? local : 0);
       reply.Put<uint32_t>(status == 0 ? peer : 0);
+    } else if (op == wire::kRightsAbandonNamed) {
+      uint64_t socket;
+      if (!req.Get(&socket)) break;
+      reply.Put<int32_t>(AbandonNamed(client, socket));
     } else {
       break;
     }
@@ -2867,11 +2914,8 @@ int main(int argc, char** argv) {
         wire::kRightsSlots * sizeof(wire::StreamPositions)));
   }
   // Winsock, to check that a stream queue's caller holds an end of its
-  // connection (CheckStreamEnd); the directory of hidden names for named
-  // AF_UNIX connections (kRightsNamed).
+  // connection (CheckStreamEnd).
   Winsock();
-  g_hidden_prefix = HiddenPrefix(device);
-  if (g_hidden_prefix.empty()) Log("rights: no place for hidden names; named connections carry no descriptors");
   if (g_rights_doorbell == nullptr || g_stream_positions == nullptr) {
     Log("descriptor broker doorbell or stream positions unavailable: %lu", GetLastError());
   }
@@ -2906,6 +2950,11 @@ int main(int argc, char** argv) {
       return 1;
     }
     if (first) {
+      // HiddenPrefix removes this device's old names. Only the broker that
+      // owns the first pipe may do that: a duplicate invocation must leave
+      // the running broker's live connection names intact.
+      g_hidden_prefix = HiddenPrefix(device);
+      if (g_hidden_prefix.empty()) Log("rights: no place for hidden names; named connections carry no descriptors");
       // Logged once the pipe exists: a first write to stderr can be slow, and
       // clients wait for the pipe, not for the log.
       if (g_sandbox) Log("GESHER_SANDBOX=appcontainer: app processes run in AppContainers (experimental)");
