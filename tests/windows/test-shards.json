@@ -40,6 +40,7 @@
     "tracks": [
       "30-graphics.ps1",
       "32-fonts.ps1",
+      "33-input.ps1",
       "52-surfaces.ps1",
       "80-surface-invalidation.ps1",
       "84-ci-processes.ps1"
@@ -71,7 +72,6 @@
   "windowing": {
     "tracks": [
       "31-angle.ps1",
-      "33-input.ps1",
       "34-windows.ps1",
       "35-ime.ps1",
       "36-popups.ps1",

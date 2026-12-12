@@ -6,8 +6,8 @@ without touching each other's lines.
 CI runs seven isolated shards on each of Windows 2022 and Windows 2025:
 
 - `native`: core libraries, POSIX, native libraries, processes, ARM64 and native networking.
-- `desktop`: graphics, fonts, surfaces and process-helper controls.
-- `windowing`: ANGLE, input, windows, popups, WebView, RTL, locale, lifecycle, the windows3 and windows4 tracks, and IME.
+- `desktop`: graphics, fonts, input, surfaces and process-helper controls.
+- `windowing`: ANGLE, windows, popups, WebView, RTL, locale, lifecycle, the windows3 and windows4 tracks, and IME.
 - `services`: system services, shell, networking, device services, devices, Bluetooth, libcore I/O and the geocoder.
 - `contracts`: microG, web3, end-to-end, exec4, ptrace, browser, compatibility and system contract checks.
 - `media`: media, recording, native media formats, OpenSL, the muxer and NDK extractor and codec checks.
@@ -15,8 +15,13 @@ CI runs seven isolated shards on each of Windows 2022 and Windows 2025:
 
 `../test-shards.json` assigns every `.ps1` file in this directory to one owner.
 A new, missing or multiply assigned track fails preflight rather than silently
-losing coverage. Each shard runs the common VM/framework smoke checks and
-preserves name order except that `windowing` runs `35-ime.ps1` last. The IME
+losing coverage. Each shard runs the common VM/framework smoke checks.
+Keep `33-input.ps1` in `desktop`, on a separate worker from `37-webview.ps1`.
+On Windows Server 2022, placing the input track before WebView reproduces an
+authenticated large-POST timeout with the same runtime and APK; the same
+WebView prefix passes without the input track. The isolation preserves both
+tracks and the complete WebView request, authentication and timeout checks.
+Each shard preserves name order except that `windowing` runs `35-ime.ps1` last. The IME
 track enables and activates a user-session input profile without restoring it
 and documents a possible ImeBroker stall on Windows Server 2022. Running
 it last isolates that input state from WebView and the other UI tracks while
