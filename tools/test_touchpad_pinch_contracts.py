@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run production touchpad pinch translation and popup routing on host seams."""
+"""Run production touchpad scroll/pinch gesture logic, pinch translation and
+popup routing on host seams."""
 import argparse
 import hashlib
 import os
@@ -36,8 +37,12 @@ def main():
     translate = (ROOT / 'compat/input/translate.cc').read_text()
     header = (ROOT / 'compat/hwui/window/gesher_window.h').read_text()
     popup = (ROOT / 'compat/hwui/window/gesher_popup.cc').read_text()
+    gesture = (ROOT / 'compat/hwui/window/touchpad_gesture.h').read_text()
+    if gesture.count('#pragma once') != 1:
+        raise ValueError('touchpad_gesture.h #pragma once')
 
     values = {
+        '@GESTURE@': gesture.replace('#pragma once', ''),
         '@EVENT@': block(header, 'struct WindowEvent') + ';',
         '@CONSTANTS@': pinch_constants(translate),
         '@IS_COALESCIBLE@': block(translate, 'bool AndroidEvent::IsCoalescibleMove('),
@@ -58,7 +63,7 @@ def main():
             raise ValueError(key)
         template = template.replace(key, value)
     print('touchpad pinch sources SHA256', hashlib.sha256(
-        (translate + header + popup).encode()).hexdigest(), flush=True)
+        (translate + header + popup + gesture).encode()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory(prefix='gesher-touchpad-pinch-') as temp:
         source, executable = Path(temp) / 'probe.cc', Path(temp) / 'probe'
         source.write_text(template)

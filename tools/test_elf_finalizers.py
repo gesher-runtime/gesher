@@ -34,6 +34,9 @@ def main():
          "void ForgetReservedMappings("),
         ("@LOOKUP_GLOBAL_LOCKED_IMPLEMENTATION@", "void* LookupGlobalLocked(const char* name,",
          "struct ResolvedSymbol {"),
+        # The wait of an open for another thread's collection.
+        ("@WAIT_FOR_COLLECTION_IMPLEMENTATION@", "void WaitForCollectionLocked() {",
+         "bool IsPending(const std::string& name,"),
         ("@LOOKUP_GLOBAL_IMPLEMENTATION@", "void* LookupGlobal(const char* name) {",
          "bool IsAarch64(Library* library)"),
     ]:
