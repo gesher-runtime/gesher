@@ -6,7 +6,8 @@ Unknown source changes require every preflight domain through the job planner.
 from collections import Counter
 
 GROUPS = ("metadata", "native", "media", "java", "platform")
-SETUP_STEPS = {"Install media contract encoder and decoder tools"}
+# Setup steps with a run command; action steps (uses) are setup by definition.
+SETUP_STEPS = set()
 
 STEP_GROUPS = {
     'Windows test shard coverage, dependencies and failure controls': 'metadata',
