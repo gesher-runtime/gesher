@@ -224,6 +224,135 @@ bool BrokerProviderContext() {
   std::printf("native_broker_context_characterization_complete=1 original_and_alias_bytes=%d\n", int(all_bytes));
   return true;
 }
+SOCKET ProviderDuplicate(SOCKET source, int* error) {
+  WSAPROTOCOL_INFOA info{};
+  if (WSADuplicateSocketA(source, GetCurrentProcessId(), &info) != 0) {
+    *error = WSAGetLastError();
+    return INVALID_SOCKET;
+  }
+  const SOCKET result = WSASocketA(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+                                  &info, 0, WSA_FLAG_OVERLAPPED);
+  *error = result == INVALID_SOCKET ? WSAGetLastError() : 0;
+  return result;
+}
+int PeekVector(SOCKET value, bool from, char* byte, DWORD* received, int* error) {
+  const ULONGLONG end = GetTickCount64() + 1000;
+  int result;
+  do {
+    WSABUF buffer{1, byte};
+    DWORD flags = MSG_PEEK;
+    *received = 0;
+    result = from ? WSARecvFrom(value, &buffer, 1, received, &flags, nullptr, nullptr, nullptr, nullptr)
+                  : WSARecv(value, &buffer, 1, received, &flags, nullptr, nullptr);
+    *error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
+    if (*error != WSAEWOULDBLOCK) return result;
+    Sleep(1);
+  } while (GetTickCount64() < end);
+  return result;
+}
+bool NativeControlContext(unsigned kind) {
+  Pair pair;
+  if (!Open(&pair, 110 + kind, true) || Accept(&pair) != 0) {
+    std::printf("native_control_context_case=%u setup=failed error=%d\n", kind, WSAGetLastError());
+    return false;
+  }
+  // The real bind/connect owner exchanges a private byte before release,
+  // matching completion of the broker association before caller I/O.
+  char proof = 0;
+  int proof_error = 0;
+  if (send(pair.duplicate, "N", 1, 0) != 1 || ReadByte(pair.accepted, &proof, &proof_error) != 1 || proof != 'N')
+    return false;
+  int duplicate_error = 0;
+  SOCKET control = kind == 3 ? ProviderDuplicate(pair.duplicate, &duplicate_error) : pair.source;
+  const int owner_closed = closesocket(pair.duplicate);
+  const int owner_close_error = owner_closed == 0 ? 0 : WSAGetLastError();
+  if (owner_closed == 0) pair.duplicate = INVALID_SOCKET;
+  else {
+    if (kind == 3 && control != INVALID_SOCKET) closesocket(control);
+    std::printf("native_control_context_case=%u owner_closed=0 owner_close_error=%d\n", kind, owner_close_error);
+    return false;
+  }
+  if (kind == 1) {
+    control = Duplicate(pair.source);
+    duplicate_error = control == INVALID_SOCKET ? static_cast<int>(GetLastError()) : 0;
+  } else if (kind == 2) control = ProviderDuplicate(pair.source, &duplicate_error);
+  const char* method = kind == 0 ? "original" : kind == 1 ? "fresh_DuplicateHandle" :
+                       kind == 2 ? "WSADuplicate_from_survivor" : "WSADuplicate_from_owner";
+  if (control == INVALID_SOCKET) {
+    std::printf("native_control_context_case=%u method=%s owner_closed=1 owner_close_error=0 "
+                "duplicate_error=%d control_available=0 characterization_complete=1\n", kind, method, duplicate_error);
+    return true;
+  }
+  const bool separate = control != pair.source;
+  char from_byte = 0, recv_byte = 0, drained = 0, reverse_byte = 0, eof_byte = 0;
+  DWORD from_count = 0, recv_count = 0;
+  int from_error = 0, recv_error = 0, drain_error = 0, eof_error = 0, reverse_error = 0;
+  const int queued = send(pair.accepted, "Q", 1, 0);
+  const int from_result = queued == 1 ? PeekVector(control, true, &from_byte, &from_count, &from_error) : -2;
+  const int recv_result = queued == 1 ? PeekVector(control, false, &recv_byte, &recv_count, &recv_error) : -2;
+  const int drain_result = queued == 1 ? ReadByte(control, &drained, &drain_error) : -2;
+  const int shut = shutdown(control, SD_SEND);
+  const int shutdown_error = shut == 0 ? 0 : WSAGetLastError();
+  const int peer_eof = shut == 0 ? ReadByte(pair.accepted, &eof_byte, &eof_error) : -2;
+  const int reverse_sent = send(pair.accepted, "R", 1, 0);
+  const int reverse_received = reverse_sent == 1 ? ReadByte(control, &reverse_byte, &reverse_error) : -2;
+  const bool controls = shut == 0 && peer_eof == 0 && reverse_received == 1 && reverse_byte == 'R';
+  std::printf("native_control_context_case=%u method=%s owner_closed=1 owner_close_error=0 duplicate_error=%d "
+              "control_available=1 queued=%d wsarecvfrom_result=%d wsarecvfrom_error=%d wsarecvfrom_count=%lu "
+              "wsarecvfrom_byte=%d wsarecv_result=%d wsarecv_error=%d wsarecv_count=%lu wsarecv_byte=%d "
+              "raw_recv=%d raw_recv_error=%d raw_recv_byte=%d shutdown_result=%d shutdown_error=%d "
+              "peer_eof=%d peer_eof_error=%d reverse_received=%d reverse_error=%d reverse_byte=%d "
+              "real_half_close=%d characterization_complete=1\n", kind, method, duplicate_error,
+              queued, from_result, from_error, from_count, int(from_byte), recv_result, recv_error, recv_count,
+              int(recv_byte), drain_result, drain_error, int(drained), shut, shutdown_error, peer_eof, eof_error,
+              reverse_received, reverse_error, int(reverse_byte), int(controls));
+  if (separate && closesocket(control) != 0) return false;
+  return queued == 1 && drain_result == 1 && drained == 'Q';
+}
+bool NativeReceiveContext(bool survivor) {
+  Pair pair;
+  if (!Open(&pair, 120 + unsigned(survivor), true) || Accept(&pair) != 0) return false;
+  char proof = 0;
+  int proof_error = 0;
+  if (send(pair.duplicate, "N", 1, 0) != 1 || ReadByte(pair.accepted, &proof, &proof_error) != 1 || proof != 'N')
+    return false;
+  if (closesocket(pair.duplicate) != 0) return false;
+  pair.duplicate = INVALID_SOCKET;
+  const SOCKET caller = survivor ? pair.survivor : pair.source;
+  u_long blocking = 0;
+  DWORD timeout = 100;
+  if (ioctlsocket(caller, FIONBIO, &blocking) != 0 ||
+      setsockopt(caller, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0)
+    return false;
+  char absent = 0;
+  WSABUF empty_buffer{1, &absent};
+  DWORD count = 0, flags = 0;
+  const ULONGLONG start = GetTickCount64();
+  const int empty_result = WSARecv(caller, &empty_buffer, 1, &count, &flags, nullptr, nullptr);
+  const int empty_error = empty_result == SOCKET_ERROR ? WSAGetLastError() : 0;
+  const ULONGLONG waited = GetTickCount64() - start;
+  const DWORD empty_count = count;
+  timeout = 1000;
+  if (setsockopt(caller, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0)
+    return false;
+  char first[2]{}, second[2]{};
+  WSABUF buffers[2]{{2, first}, {2, second}};
+  const int queued = send(pair.accepted, "ABCD", 4, 0);
+  count = 0; flags = 0;
+  const int scatter_result = queued == 4 ? WSARecv(caller, buffers, 2, &count, &flags, nullptr, nullptr) : -2;
+  const int scatter_error = scatter_result == SOCKET_ERROR ? WSAGetLastError() : 0;
+  const bool scatter = scatter_result == 0 && count == 4 && std::memcmp(first, "AB", 2) == 0 &&
+                       std::memcmp(second, "CD", 2) == 0;
+  const bool waited_for_timeout = empty_result == SOCKET_ERROR &&
+      (empty_error == WSAETIMEDOUT || empty_error == WSAEWOULDBLOCK) && waited >= 50;
+  std::printf("native_wsarecv_owner_closed=1 alias=%s empty_result=%d empty_error=%d empty_count=%lu "
+              "empty_wait_ms=%llu actual_timeout=%d scatter_queued=%d scatter_result=%d scatter_error=%d "
+              "scatter_count=%lu scatter_first=%d,%d scatter_second=%d,%d actual_scatter=%d characterization_complete=1\n",
+              survivor ? "survivor" : "original", empty_result, empty_error, empty_count,
+              static_cast<unsigned long long>(waited), int(waited_for_timeout), queued, scatter_result,
+              scatter_error, count, int(first[0]), int(first[1]), int(second[0]), int(second[1]), int(scatter));
+  return queued == 4;
+}
 bool Probe(unsigned index, bool before_accept, int payload, bool with_shutdown, bool* immediate) {
   Pair pair;
   if (!Open(&pair, index)) {
@@ -304,6 +433,12 @@ int main() {
   if (!names_complete) std::printf("native_names_characterization=failed\n");
   const bool contexts_complete = BrokerProviderContext();
   if (!contexts_complete) std::printf("native_broker_context_characterization=failed\n");
+  unsigned control_cases = 0;
+  for (unsigned kind = 0; kind < 4; ++kind) if (NativeControlContext(kind)) ++control_cases;
+  std::printf("native_control_context_characterization_complete=%d cases_completed=%u\n",
+              int(control_cases == 4), control_cases);
+  const bool original_receive = NativeReceiveContext(false);
+  const bool survivor_receive = NativeReceiveContext(true);
   bool all_immediate = true;
   unsigned index = 0, completed = 0;
   for (bool before_accept : {false, true}) for (int payload : {1, 32}) for (bool with_shutdown : {false, true}) {
@@ -316,5 +451,6 @@ int main() {
               "all_one_alias_abort_cases_reset_peer=%d\n", int(completed == 8), completed,
               int(completed == 8 && all_immediate));
   WSACleanup();
-  return completed == 8 && names_complete && contexts_complete ? 0 : 2;
+  return completed == 8 && names_complete && contexts_complete && control_cases == 4 &&
+         original_receive && survivor_receive ? 0 : 2;
 }

@@ -1456,9 +1456,15 @@ ptrdiff_t Recv(Socket s, Buffer* buffers, size_t count, int flags, Address* from
   int len = sizeof(ss);
   DWORD received = 0;
   DWORD win_flags = ToWinMsgFlags(flags);
-  if (WSARecvFrom(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags,
-                  from != nullptr ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
-                  from != nullptr ? &len : nullptr, nullptr, nullptr) != 0) {
+  // Streams without a requested native address use the connected receive
+  // entry. Public Unix source names are supplied from their canonical state.
+  // Choose before receiving; an error must never replay a consuming call.
+  const int result = type == SOCK_STREAM && from == nullptr
+      ? WSARecv(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags, nullptr, nullptr)
+      : WSARecvFrom(static_cast<SOCKET>(s), bufs, static_cast<DWORD>(count), &received, &win_flags,
+                     from != nullptr ? reinterpret_cast<sockaddr*>(&ss) : nullptr,
+                     from != nullptr ? &len : nullptr, nullptr, nullptr);
+  if (result != 0) {
     if (WSAGetLastError() != WSAEMSGSIZE) return FailIo();
     // A datagram larger than the buffers: Linux returns the part that fit.
     received = 0;

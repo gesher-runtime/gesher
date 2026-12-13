@@ -425,6 +425,14 @@ int main(void) {
   close_owned(&client);
   prove_bound_generations(replacement);
 #ifdef _WIN32
+  // Keep native interoperability independent of an earlier failed accept:
+  // a pending connection from that case must not become this case's peer.
+  close_owned(&replacement);
+  if (!check(chdir("../a") == 0 && unlink("old") == 0,
+             "retire the bound-generation listener before native interoperability")) goto done;
+  replacement = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (!check(replacement >= 0 && address_call(replacement, "old", 1) == 0 && listen(replacement, 2) == 0 &&
+             chdir("../b") == 0, "create an independent native-interoperability listener")) goto done;
   prove_native_clients(replacement);
 #endif
   close_owned(&transferred);
