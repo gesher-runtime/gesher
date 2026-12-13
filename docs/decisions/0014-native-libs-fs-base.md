@@ -119,14 +119,22 @@ informational CI line.
   its final read-execute protection afterwards as before.
 - **Finding the instructions.** A small x86-64 length decoder
   (`compat/elf/x86_decode.cc`: legacy prefixes, REX, the one-byte/0F/0F38/0F3A
-  maps, VEX, EVEX, XOP, 3DNow!) walks allocated executable sections clipped
-  to file-backed executable segments. FDE starts and ends from `.eh_frame_hdr`
-  partition the scan at additional known instruction boundaries. Unwind
-  coverage can be partial and does not establish that other code is absent.
-  Without section metadata, FDE ranges supply coverage; executable segments
-  are the last fallback when neither kind of metadata is present. Decoding
-  avoids treating a `0x64` byte inside another decoded instruction as a
-  prefix; inline data in executable sections remains a decoder limitation.
+  maps, VEX, EVEX, XOP, 3DNow!) follows control flow within allocated
+  executable sections clipped to file-backed executable segments: from FDE
+  starts (`.eh_frame_hdr`), the landing pads of the FDEs' LSDAs, `e_entry`
+  and function symbols, along direct branches and calls, and through PIC
+  switch jump tables (`lea`/`movslq`/`add`/`jmp *`) whose bounds check
+  (`cmp $N` with `ja`/`jae`/`jbe`/`jb`) gives their exact size and whose
+  entries all land in the jump's function. It does not decode past a
+  return, an unconditional or indirect jump, or a trap, so inline data
+  there (jump tables, constants, encrypted blocks, #510) is not rewritten.
+  Unwind coverage can be partial and does not establish that other code is
+  absent. Code reached only through other indirect transfers (function
+  pointers, tables without a bounds check) is not rewritten at load; its
+  `%fs:0`/`%fs:0x28` `mov` loads are recovered when they fault, other forms
+  fault. Executable sections (else segments) are swept linearly only when
+  there is no code metadata at all. Decoding avoids treating a `0x64` byte
+  inside another decoded instruction as a prefix.
   The decoder agreed with `objdump` on every one of 7.2 M instructions of a
   GCC-built binary, and on an AVX-512 OpenBLAS (only `fwait`-merged x87
   mnemonics and data in `.text` differed).
@@ -180,6 +188,13 @@ informational CI line.
   are freed at thread exit (an FLS callback). `__tls_get_addr` caches each
   module's base per thread, so the general-dynamic path takes no lock after
   the first call.
+- **Unload.** When a library's last `dlclose` unloads it, its module is
+  retired before the image is unmapped: its static range is cleared in every
+  block and can be given to a later module, dynamic copies are freed, and a
+  retirement counter makes each thread drop cached bases of retired modules
+  on its next `__tls_get_addr` (one atomic load on the cached path). Module
+  ids are never reused, so a stale id cannot name a newer module; using one
+  ends the process with a message.
 
 ### Consequences of the revision
 - No dependence on an undocumented kernel behaviour; everything used (`%gs`

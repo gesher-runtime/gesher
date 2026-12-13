@@ -6,6 +6,7 @@ add_library(gesher_posix STATIC
   ${CMAKE_CURRENT_LIST_DIR}/src/dirent.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/dlfcn.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/epoll.cc
+  ${CMAKE_CURRENT_LIST_DIR}/src/epoll_progress.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/environment.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/errno.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/fault_signals.cc
@@ -50,10 +51,14 @@ add_library(gesher_posix STATIC
   ${CMAKE_CURRENT_LIST_DIR}/src/signal.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/sleep.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/socket.cc
+  ${CMAKE_CURRENT_LIST_DIR}/src/socket_shared.cc
+  ${CMAKE_CURRENT_LIST_DIR}/src/socket_state.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/unix_rights.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/stat.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/stdio_output.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/storage_policy.cc
+  ${CMAKE_CURRENT_LIST_DIR}/src/robust_list.cc
+  ${CMAKE_CURRENT_LIST_DIR}/src/shared_futex.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/syscall.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/sysv_shims.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/system.cc
@@ -139,6 +144,8 @@ set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/src/environment.cc PROPERT
   COMPILE_OPTIONS "-fexceptions")
 # OFD/control-block allocations also report ENOMEM at their owner boundary.
 set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/src/ofd.cc PROPERTIES
+  COMPILE_OPTIONS "-fexceptions")
+set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/src/socket_shared.cc PROPERTIES
   COMPILE_OPTIONS "-fexceptions")
 set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/src/revocable_file.cc PROPERTIES
   COMPILE_OPTIONS "-fexceptions")

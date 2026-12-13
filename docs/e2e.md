@@ -111,7 +111,12 @@ Identity fields distinguish measured bytes from declared or unknown values:
   available. Neither metadata source is inferred from an app's display name.
 - The checkout SHA identifies the test code. The verified CI installer chain
   below separately identifies the runtime source. AOSP tag, app ABI selection,
-  modules, providers, hardware profile and Android reference remain unmeasured.
+  modules, providers and Android reference remain unmeasured.
+- The hardware profile records the system manufacturer/model, processor names,
+  and display adapter names/driver versions reported by Windows CIM. On a VM
+  these describe the Windows guest's view. The profile stays null when the
+  query is unavailable. It does not establish which adapter or provider an
+  individual app used.
 
 ### CI installer and runtime provenance
 
@@ -204,8 +209,8 @@ collector against valid bytes, mismatched manifest identity and modifications
 after signing, a four-ABI `multiArch` APK, source stamps with a distinct key,
 omitted version/SDK attributes, and real v3.1 key rotation. These tests establish
 metadata handling, not app compatibility.
-Signer rotation history, split-APK sets and measured runtime/provider/hardware
-selection remain follow-up work in issue #56 A01/T01/T13/T14.
+Signer rotation history, split-APK sets and per-app runtime/provider selection
+remain follow-up work in issue #56 A01/T01/T13/T14.
 
 To regenerate a report locally after a Windows run:
 
@@ -283,7 +288,7 @@ In the order the apps hit them; each with the run that showed it fixed.
 | `ConnectivityManager` absent (a mainline module) | Currency | placeholders with the module's public API: no active network, no networks, callbacks never called; registered by `ConnectivityFrameworkInitializer` (Currency shows "No connection", ci run 40066631812) | `app/java/android/net/*` |
 | No shared storage volume: `Environment.getExternalStorageDirectory()` and `isExternalStorageManager()` index an empty list | Editor | the `mount` stand-in has the primary emulated volume, `$ANDROID_DATA/media/<user>` | `Services.StorageService` |
 | Every app-compat change enabled for every app (empty `disabledCompatChanges`): apps targeting 35 lost `windowOptOutEdgeToEdgeEnforcement` and drew their content under the action bar | Currency, Editor | `app/gen/CompatChangesGen.java` reads the framework's `@ChangeId` fields (181, from the sources: the annotations have SOURCE retention) at build time; `CompatChanges.disabledFor(targetSdk)` as PlatformCompat (ci run 40069998825) | `app/gen/`, `CompatChanges.java`, `ActivityManagerService.bindApplication` |
-| No system features (`hasSystemFeature` always false): AppWidgetManager is null without `app_widgets` | Currency | the device declared `app_widgets`, `faketouch`, both screen orientations, in the package manager and in the shared memory's `SystemFeaturesCache`; later the hardware and runtime features Windows backs (docs/system-features.md lists every SDK feature). `app_widgets` is no longer declared, because Gesher cannot discover widget providers or bind widgets; Currency's e2e outcome without it has not been verified since that change | `PackageManagerService.FEATURES` |
+| No system features (`hasSystemFeature` always false): AppWidgetManager is null without `app_widgets` | Currency | the device declared `app_widgets`, `faketouch`, both screen orientations, in the package manager and in the shared memory's `SystemFeaturesCache`; later the hardware and runtime features Windows backs (docs/system-features.md lists every SDK feature). `app_widgets` was withdrawn while nothing could host a widget and is declared again with AppWidgetService and Gesher Widgets (docs/app-widgets.md) | `PackageManagerService.FEATURES` |
 | `startActivities` (TaskStackBuilder) unanswered | Puzzles' launcher activity | ordered task history is retained; only visible activities are created, and Back creates an uninstantiated parent when needed (docs/lifecycle.md) | `ActivityTaskManagerService` |
 | No PendingIntents (`getIntentSenderWithFeature` answered null) | NoNonsense's sync scheduler | PendingIntents, lite: one IIntentSender per key, the usual flags, `send` starts the activity, broadcast or service | `PendingIntents.java`, `ActivityManagerService` |
 | `android.os.ext.SdkExtensions` missing (AndroidX BuildCompat) | NoNonsense | placeholder: every extension at 0 | `app/java/android/os/ext/SdkExtensions.java` |

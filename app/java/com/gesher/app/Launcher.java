@@ -13,9 +13,11 @@ import android.app.IActivityTaskManager;
 import android.app.WaitResult;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.IPackageManager;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.ServiceManager;
 import android.os.SystemClock;
@@ -67,6 +69,11 @@ import java.util.Properties;
  *     windows PACKAGE separate|shared
  *                       Whether the app's tasks are windows of their own, or share one
  *                       window (the default; ADR 0088), from the app's next start.
+ *     keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS] | keys PACKAGE keys
+ *                       The app's arrow keys as a touch joystick (percent of the window:
+ *                       the anchor, default 20 75, and the radius of its shorter side,
+ *                       default 12), or as DPAD keys (the default), from the app's next
+ *                       start (docs/input.md).
  *     special-access PACKAGE [OP allow|deny]
  *                       (run by the Control Center) the installed app's special access
  *                       switches (All files access, Display over other apps...: the app-ops
@@ -133,6 +140,42 @@ public final class Launcher {
     static final String ERROR_FILE_ENV = "GESHER_LAUNCH_ERROR_FILE";
     /** The caller-owned file receives the failure reason as UTF-8. */
     private static String sErrorFile;
+
+    /**
+     * The launch intent, as a launcher makes it: MAIN/LAUNCHER for {@code requested}, or,
+     * without one, for the activity {@link #launchComponent} chooses (Google's MAIN/INFO
+     * "Google" entry, not its earlier "Voice Search" alias). With nothing to choose, the
+     * package alone, so the system server reports that nothing resolves.
+     */
+    public static Intent launchIntent(IPackageManager pm, String pkg, String requested)
+            throws android.os.RemoteException {
+        Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (requested != null) {
+            String cls = requested.startsWith(".") ? pkg + requested
+                    : requested.indexOf('.') < 0 ? pkg + "." + requested : requested;
+            return intent.setComponent(new ComponentName(pkg, cls));
+        }
+        ComponentName launch = launchComponent(pm, pkg);
+        return launch != null ? intent.setComponent(launch) : intent.setPackage(pkg);
+    }
+
+    /**
+     * The activity PackageManager.getLaunchIntentForPackage starts: the first MAIN/INFO
+     * match, else the first MAIN/LAUNCHER one; null when neither resolves.
+     */
+    public static ComponentName launchComponent(IPackageManager pm, String pkg)
+            throws android.os.RemoteException {
+        for (String category : new String[] {Intent.CATEGORY_INFO, Intent.CATEGORY_LAUNCHER}) {
+            Intent query = new Intent(Intent.ACTION_MAIN).addCategory(category).setPackage(pkg);
+            List<ResolveInfo> found = pm.queryIntentActivities(query, null, 0L, 0).getList();
+            if (found != null && !found.isEmpty() && found.get(0).activityInfo != null) {
+                ActivityInfo a = found.get(0).activityInfo;
+                return new ComponentName(a.packageName, a.name);
+            }
+        }
+        return null;
+    }
 
     private Launcher() {
     }
@@ -298,6 +341,7 @@ public final class Launcher {
                 ensureDevice(true);
                 return MobileDataCommands.run(rest);
             case "windows": return windows(rest);
+            case "keys": return keys(rest);
             case "special-access": return specialAccess(rest);
             case "device-admin": return deviceAdmin(rest);
             case "accounts": return accounts(rest);
@@ -410,6 +454,40 @@ public final class Launcher {
         }
         com.gesher.app.window.AppWindows.save(pkg, separate);
         log(text(separate ? "windows_separate_saved" : "windows_shared_saved", pkg));
+        return 0;
+    }
+
+    /**
+     * {@code keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]|keys}: the app's arrow keys as a
+     * touch joystick, or as DPAD keys (the default), saved for the app's next start.
+     */
+    private static int keys(List<String> args) throws Exception {
+        if (args.size() < 2) return usage();
+        String pkg = args.get(0);
+        com.gesher.app.input.ArrowTouchSetting.Value value;
+        if ("keys".equals(args.get(1)) && args.size() == 2) {
+            value = new com.gesher.app.input.ArrowTouchSetting.Value(false, 0, 0, 0);
+        } else if ("touch".equals(args.get(1)) && (args.size() == 2 || args.size() == 5)) {
+            int x = com.gesher.app.input.ArrowTouchSetting.DEFAULT_ANCHOR_X;
+            int y = com.gesher.app.input.ArrowTouchSetting.DEFAULT_ANCHOR_Y;
+            int r = com.gesher.app.input.ArrowTouchSetting.DEFAULT_RADIUS;
+            if (args.size() == 5) {
+                try {
+                    x = Integer.parseInt(args.get(2));
+                    y = Integer.parseInt(args.get(3));
+                    r = Integer.parseInt(args.get(4));
+                } catch (NumberFormatException e) {
+                    return usage();
+                }
+                if (!com.gesher.app.input.ArrowTouchSetting.Value.valid(x, y, r)) return usage();
+            }
+            value = new com.gesher.app.input.ArrowTouchSetting.Value(true, x, y, r);
+        } else {
+            return usage();
+        }
+        com.gesher.app.input.ArrowTouchSetting.save(pkg, value);
+        log(value.enabled ? text("keys_touch_saved", pkg, value.anchorX, value.anchorY, value.radius)
+                : text("keys_dpad_saved", pkg));
         return 0;
     }
 
@@ -578,6 +656,7 @@ public final class Launcher {
                 + " true|false]... [--proxy host:port|socks5://host:port|direct|windows]"
                 + " [--window | --hidden-window | --headless [--keep-task]] [--detach | --wait]"
                 + " | proxy [[PACKAGE] host:port|socks5://host:port|direct|windows] | windows PACKAGE separate|shared"
+                + " | keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]|keys"
                 + " | special-access PACKAGE [OP allow|deny] | accounts [list | remove TYPE NAME] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | list | status | start"
                 + " | shutdown | apk-icon APK | apk-info APK OUT [SNAPSHOT_DIR] | spell-checker list|use COMPONENT|automatic|enable|disable|language ID"
                 + " | " + MobileDataCommands.USAGE);
@@ -622,6 +701,7 @@ public final class Launcher {
     private static boolean waitReady(Properties state) throws IOException {
         String pid = String.valueOf(Device.pid(state, Device.SYSTEM_SERVER));
         long deadline = SystemClock.uptimeMillis() + READY_TIMEOUT_MS;
+        long sleepMs = 25;
         while (SystemClock.uptimeMillis() < deadline) {
             File ready = Device.readyFile();
             if (ready.isFile() && pid.equals(new String(Files.readAllBytes(ready.toPath()),
@@ -629,7 +709,8 @@ public final class Launcher {
                 return true;
             }
             if (!Device.alive(state, Device.SYSTEM_SERVER)) return false;
-            SystemClock.sleep(200);
+            SystemClock.sleep(sleepMs);
+            sleepMs = Math.min(200, sleepMs * 2);
         }
         return false;
     }
@@ -703,10 +784,13 @@ public final class Launcher {
 
     /** The device's gesher service, waited for (it is registered with the others). */
     private static GesherService.Client gesher() {
-        for (int i = 0; i < 300; i++) {
+        long sleepMs = 20;
+        long deadline = SystemClock.uptimeMillis() + 30_000;
+        while (SystemClock.uptimeMillis() < deadline) {
             GesherService.Client c = GesherService.Client.find();
             if (c != null) return c;
-            SystemClock.sleep(100);
+            SystemClock.sleep(sleepMs);
+            sleepMs = Math.min(100, sleepMs * 2);
         }
         throw new IllegalStateException(text("no_service"));
     }
@@ -944,14 +1028,12 @@ public final class Launcher {
             intent = AppShell.dynamicShortcutIntent(pkg, shortcutId, identity);
         }
         if (intent == null) {
-            intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            if (activity == null) {
-                intent.setPackage(pkg);
-            } else {
-                String cls = activity.startsWith(".") ? pkg + activity
-                        : activity.indexOf('.') < 0 ? pkg + "." + activity : activity;
-                intent.setComponent(new ComponentName(pkg, cls));
+            intent = launchIntent(IPackageManager.Stub.asInterface(
+                    ServiceManager.getService("package")), pkg, activity);
+            if (activity == null && shortcutId == null) {
+                // LauncherApps uses task reset for the app icon, honoring the root's
+                // and its activities' manifest policy when a matching task is reopened.
+                intent.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             }
         } else {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

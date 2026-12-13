@@ -14,6 +14,7 @@ import android.hardware.camera2.ICameraDeviceUser;
 import android.hardware.camera2.impl.CameraMetadataNative;
 import android.hardware.camera2.impl.CaptureResultExtras;
 import android.hardware.camera2.impl.PhysicalCaptureResultInfo;
+import android.hardware.camera2.params.DynamicRangeProfiles;
 import android.hardware.camera2.params.OutputConfiguration;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.utils.SubmitInfo;
@@ -21,11 +22,13 @@ import android.hardware.camera2.utils.SurfaceUtils;
 import android.hardware.common.fmq.MQDescriptor;
 import android.os.ServiceSpecificException;
 import android.os.SystemClock;
+import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,9 +46,15 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
 
     /** One configured output. */
     private static final class Stream {
-        final List<Surface> surfaces = new ArrayList<>();
-        int format;  // the HAL format of its first surface
-        Size size;
+        final List<Surface> surfaces;
+        final int format;
+        final Size size;
+
+        Stream(List<Surface> surfaces, int format, Size size) {
+            this.surfaces = surfaces;
+            this.format = format;
+            this.size = size;
+        }
     }
 
     /** One frame to make: a request's copy, its id and its frame number. */
@@ -116,16 +125,18 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         }
     }
 
+    /** The producer selected for an admitted request, independent of later list indices. */
+    private record Target(int streamId, Surface surface, int format, Size size) {}
+
     /** A submitted request, copied (the app may reuse its own). */
     private static final class Request {
         final int requestId;
         final CameraMetadataNative settings;
-        final int[] streamIds;
-        final int[] surfaceIds;
+        final Target[] targets;
         final long retainedBytes;
         final long frameBytes;
 
-        Request(int requestId, CaptureRequest request) {
+        Request(int requestId, CaptureRequest request, Map<Integer, Stream> configuredStreams) {
             this.requestId = requestId;
             int[] streams = request.getStreamIds();
             int[] surfaces = request.getSurfaceIds();
@@ -133,15 +144,44 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                     || (surfaces != null && surfaces.length > CameraCallbacks.MAX_TARGETS)) {
                 throw CameraCallbacks.full();
             }
+            int count = streams != null ? streams.length : 0;
+            if (count != (surfaces != null ? surfaces.length : 0)) {
+                throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                        "each request target requires a stream and surface index");
+            }
+            targets = new Target[count];
+            for (int i = 0; i < count; i++) {
+                int streamId = streams[i];
+                int surfaceId = surfaces[i];
+                Stream stream = configuredStreams.get(streamId);
+                if (stream == null) {
+                    throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                            "request targets stream " + streamId + ", not configured");
+                }
+                if (surfaceId < 0 || surfaceId >= stream.surfaces.size()) {
+                    throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                            "request targets invalid surface index " + surfaceId
+                                    + " for stream " + streamId);
+                }
+                targets[i] = new Target(streamId, stream.surfaces.get(surfaceId),
+                        stream.format, stream.size);
+            }
             this.settings = request.getNativeCopy();
             long metadata = CameraCallbacks.metadataBytes(settings);
-            this.streamIds = streams != null ? streams.clone() : new int[0];
-            this.surfaceIds = surfaces != null ? surfaces.clone() : new int[0];
-            retainedBytes = metadata + 4L * (streamIds.length + surfaceIds.length) + 256;
+            retainedBytes = metadata + 48L * targets.length + 256;
             // Result metadata clones the request and adds a fixed set of tags.
             // The native buffer grows geometrically; reserve its doubled capacity,
             // new tags, callback nodes and the retained source before capture starts.
-            frameBytes = retainedBytes + 2 * metadata + 4096 + 256L * streamIds.length;
+            frameBytes = retainedBytes + 2 * metadata + 4096 + 256L * targets.length;
+        }
+
+        boolean usesSurface(int streamId, Surface surface) {
+            for (Target target : targets) {
+                if (target.streamId == streamId && (surface == null || target.surface == surface)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -165,6 +205,8 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     private boolean mBusy;
     private boolean mIdleReported = true;
     private boolean mDisconnected;
+    /** A device open is in flight (guarded by mLock); a disconnect waits for it to settle. */
+    private boolean mOpening;
     /** endConfigure asks the capture thread to open the device at the session's size. */
     private boolean mOpenWanted;
     private Thread mThread;
@@ -174,6 +216,15 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     private final CameraImageSource.Choice mSourceChoice = new CameraImageSource.Choice();
     /** The size {@link #mCapture} was opened for (the largest stream's then). */
     private Size mCaptureFor;
+    /**
+     * The AE target FPS range maximum {@link #mCapture}'s rate was last chosen for (0: none
+     * yet, the open size's fastest rate); the capture thread's.
+     */
+    private int mRateRequested;
+    /** The maximum whose switch last failed (logged once), 0 none; the capture thread's. */
+    private int mRateFailed;
+    /** E_NOTIMPL: a capture with no rates to choose from. */
+    private static final int E_NOTIMPL = 0x80004001;
     /**
      * The AF state machine over {@link #mCapture}'s focus control, for a camera with real
      * autofocus (null for a fixed-focus one); the capture thread's alone.
@@ -201,9 +252,14 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     public int[] endConfigure(int operatingMode, CameraMetadataNative sessionParams,
             long startTimeMs) {
         checkConnected();
-        if (operatingMode != NORMAL_MODE) {
-            throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
-                    "operating mode " + operatingMode + " is not supported");
+        checkSessionMode(operatingMode);
+        synchronized (mLock) {
+            if (!withinStreamLimits(mStreams.values())) {
+                // As a camera HAL refuses a configuration beyond its advertised
+                // REQUEST_MAX_NUM_OUTPUT_STREAMS: the session's onConfigureFailed.
+                throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                        "the session's outputs exceed REQUEST_MAX_NUM_OUTPUT_STREAMS");
+            }
         }
         // cameraserver configures the device's streams here, before the session reports
         // onConfigured; requests then start at the stream rate. Open the Windows device at
@@ -230,31 +286,119 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                 }
             }
         }
+        checkConnected();
         return new int[0];
     }
 
     @Override
     public boolean isSessionConfigurationSupported(SessionConfiguration sessionConfiguration) {
-        return true;
+        checkConnected();
+        if (sessionConfiguration == null) {
+            throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                    "session configuration is required");
+        }
+        checkSessionMode(sessionConfiguration.getSessionType());
+        List<OutputConfiguration> outputs = sessionConfiguration.getOutputConfigurations();
+        if (sessionConfiguration.getInputConfiguration() != null || outputs.isEmpty()) return false;
+        List<Stream> streams = new ArrayList<>();
+        for (OutputConfiguration output : outputs) {
+            Stream stream = configuredStream(output, mDevice);
+            if (stream == null) return false;
+            streams.add(stream);
+        }
+        return withinStreamLimits(streams);
+    }
+
+    /**
+     * Whether the outputs fit REQUEST_MAX_NUM_OUTPUT_STREAMS: at most
+     * {@link CameraService#MAX_PROCESSED_STREAMS} processed outputs and
+     * {@link CameraService#MAX_STALLING_STREAMS} JPEG output (a shared output is one).
+     */
+    private static boolean withinStreamLimits(Collection<Stream> streams) {
+        int processed = 0, stalling = 0;
+        for (Stream s : streams) {
+            if (s.format == CameraService.HAL_BLOB) ++stalling;
+            else ++processed;
+        }
+        return processed <= CameraService.MAX_PROCESSED_STREAMS
+                && stalling <= CameraService.MAX_STALLING_STREAMS;
+    }
+
+    private static void checkSessionMode(int operatingMode) {
+        if (operatingMode != NORMAL_MODE) {
+            throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                    "operating mode " + operatingMode + " is not supported");
+        }
+    }
+
+    /**
+     * Resolve only outputs the capture loop can deliver, without opening the source. An
+     * output whose consumer is not flexible (SurfaceUtils' isFlexibleConsumer: no CPU-read,
+     * GPU-sampled or composer use, or a video encoder's), in any format, must have one of
+     * {@code device}'s sizes: cameraserver rounds only a flexible consumer's size, and an
+     * EXTERNAL camera refuses any other. A flexible consumer of another size gets the
+     * device's frames scaled to its own size (cameraserver would round it to the nearest
+     * offered size). Gesher's window and codec input surfaces report a preview usage
+     * (GPU-sampled and CPU-read: compat/devices/camera_frames.cc), so they are flexible.
+     */
+    private static Stream configuredStream(OutputConfiguration config,
+            WindowsCamera.Device device) {
+        if (config == null || config.isForPhysicalCamera()
+                || config.getDynamicRangeProfile() != DynamicRangeProfiles.STANDARD
+                || config.getRotation() != OutputConfiguration.ROTATION_0) return null;
+        List<Surface> surfaces = List.copyOf(config.getSurfaces());
+        if (surfaces.isEmpty()) return null;
+        try {
+            Surface first = surfaces.get(0);
+            int format = SurfaceUtils.getSurfaceFormat(first);
+            Size size = SurfaceUtils.getSurfaceSize(first);
+            if (size.getWidth() <= 0 || size.getHeight() <= 0
+                    || !CameraService.supportsOutputFormat(format)) return null;
+            if (format == CameraService.HAL_BLOB
+                    && ((size.getWidth() & 1) != 0 || (size.getHeight() & 1) != 0)) return null;
+            if (!admitsSize(first, format, size, device)) return null;
+            for (int i = 1; i < surfaces.size(); ++i) {
+                Surface surface = surfaces.get(i);
+                Size target = SurfaceUtils.getSurfaceSize(surface);
+                if (target.getWidth() <= 0 || target.getHeight() <= 0
+                        || SurfaceUtils.getSurfaceFormat(surface) != format
+                        || !admitsSize(surface, format, target, device)) return null;
+                // The capture loop encodes the JPEG once per stream at its configured size.
+                if (format == CameraService.HAL_BLOB && !target.equals(size)) return null;
+            }
+            return new Stream(surfaces, format, size);
+        } catch (IllegalArgumentException e) {
+            // SurfaceUtils reports an abandoned consumer this way.
+            return null;
+        }
+    }
+
+    /** {@link #configuredStream}'s size rule for one surface. */
+    private static boolean admitsSize(Surface surface, int format, Size size,
+            WindowsCamera.Device device) {
+        if (SurfaceUtils.isFlexibleConsumer(surface)) return true;
+        return device != null && device.offers(size);
+    }
+
+    private Stream requireStream(OutputConfiguration config) {
+        Stream stream = configuredStream(config, mDevice);
+        if (stream == null) {
+            throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                    "unsupported camera output configuration");
+        }
+        return stream;
     }
 
     @Override
     public int createStream(OutputConfiguration config) {
         checkConnected();
-        List<Surface> surfaces = config.getSurfaces();
-        if (surfaces.isEmpty()) {
-            throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
-                    "an output with no surface (deferred surfaces are not supported)");
-        }
-        Stream s = new Stream();
-        s.surfaces.addAll(surfaces);
-        s.format = SurfaceUtils.getSurfaceFormat(surfaces.get(0));
-        s.size = SurfaceUtils.getSurfaceSize(surfaces.get(0));
+        Stream s = requireStream(config);
         synchronized (mLock) {
+            checkConnected();
             int id = mNextStreamId++;
             mStreams.put(id, s);
             CameraService.log("createStream " + id + ": format 0x" + Integer.toHexString(s.format)
-                    + ", " + s.size + (CameraFrames.isReader(surfaces.get(0)) ? ", an ImageReader"
+                    + ", " + s.size + (CameraFrames.isReader(s.surfaces.get(0)) ? ", an ImageReader"
                     : ", a window surface"));
             return id;
         }
@@ -263,18 +407,62 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     @Override
     public void deleteStream(int streamId) {
         synchronized (mLock) {
+            checkConnected();
+            if (!mStreams.containsKey(streamId)) {
+                throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                        "unknown camera stream " + streamId);
+            }
+            if (hasPendingTarget(streamId, null)) {
+                throw new ServiceSpecificException(ICameraService.ERROR_INVALID_OPERATION,
+                        "stream " + streamId + " has pending requests");
+            }
             mStreams.remove(streamId);
         }
     }
 
     @Override
     public void updateOutputConfiguration(int streamId, OutputConfiguration config) {
+        checkConnected();
+        Stream updated = requireStream(config);
         synchronized (mLock) {
-            Stream s = mStreams.get(streamId);
-            if (s == null) return;
-            s.surfaces.clear();
-            s.surfaces.addAll(config.getSurfaces());
+            checkConnected();
+            Stream stream = mStreams.get(streamId);
+            if (stream == null) {
+                throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                        "unknown camera stream " + streamId);
+            }
+            // The stream keeps the format and size it was configured with. A shared
+            // non-BLOB output's surfaces may differ in size, so the new first surface
+            // is not compared with the old one; BLOB surfaces all match the stream's
+            // configured size, as its JPEG is encoded once at that size.
+            if (updated.format != stream.format
+                    || (stream.format == CameraService.HAL_BLOB && !updated.size.equals(stream.size))) {
+                throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                        "cannot change the format or size of a configured camera output");
+            }
+            updated = new Stream(updated.surfaces, stream.format, stream.size);
+            for (Surface surface : stream.surfaces) {
+                if (!updated.surfaces.contains(surface) && hasPendingTarget(streamId, surface)) {
+                    throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
+                            "cannot remove a surface with pending requests");
+                }
+            }
+            mStreams.put(streamId, updated);
         }
+    }
+
+    /** Called under mLock, which also serializes admission, frame selection and completion. */
+    private boolean hasPendingTarget(int streamId, Surface surface) {
+        if (mActive != null && mActive.request.usesSurface(streamId, surface)) return true;
+        for (Frame frame : mQueue) {
+            if (frame.request.usesSurface(streamId, surface)) return true;
+        }
+        if (mRepeating != null) {
+            for (Request request : mRepeating) {
+                if (request.usesSurface(streamId, surface)) return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -366,13 +554,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                     throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
                             "null capture request");
                 }
-                copies[i] = new Request(requestId, requests[i]);
-                for (int streamId : copies[i].streamIds) {
-                    if (!mStreams.containsKey(streamId)) {
-                        throw new ServiceSpecificException(ICameraService.ERROR_ILLEGAL_ARGUMENT,
-                                "request targets stream " + streamId + ", not configured");
-                    }
-                }
+                copies[i] = new Request(requestId, requests[i], mStreams);
                 frameBytes[i] = copies[i].frameBytes;
                 largestFrame = Math.max(largestFrame, frameBytes[i]);
                 retainedBytes += copies[i].retainedBytes;
@@ -487,16 +669,55 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
 
     @Override
     public void disconnect() {
+        disconnect(ICameraDeviceCallbacks.ERROR_CAMERA_INVALID_ERROR, true);
+    }
+
+    /** The bound on a disconnect's wait for a device open under way, as LegacyCamera's. */
+    private static final long DISCONNECT_OPEN_WAIT_MS = 5_000;
+
+    /**
+     * Called by a disconnect with mLock held. An open already under way cannot be cancelled
+     * inside Media Foundation: wait for it, at most {@code waitMs}, so the device it opens is
+     * closed before camera access is finished. Past the bound the disconnect proceeds (a hung
+     * driver must not hold the app's close); the open still sees mDisconnected and closes its
+     * device when it returns, but after camera access was finished. That case is logged and
+     * returns false.
+     */
+    private boolean awaitOpenLocked(Thread capture, long waitMs) {
+        long deadline = SystemClock.uptimeMillis() + waitMs;
+        while (mOpening && capture != Thread.currentThread()) {
+            long left = deadline - SystemClock.uptimeMillis();
+            if (left <= 0) {
+                CameraService.log("disconnect " + mCameraId + ": a device open did not finish in "
+                        + waitMs + " ms; it closes the device when it returns");
+                return false;
+            }
+            try {
+                mLock.wait(left);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void disconnect(int error, boolean waitForCapture) {
         Thread thread;
         synchronized (mLock) {
             if (mDisconnected) return;
             mDisconnected = true;
+            if (error != ICameraDeviceCallbacks.ERROR_CAMERA_INVALID_ERROR) {
+                mCallbackQueue.deviceError(error, extras(-1, 0, -1));
+            }
             flush();
             thread = mThread;
             mLock.notifyAll();
+            awaitOpenLocked(thread, DISCONNECT_OPEN_WAIT_MS);
         }
         mCallbackQueue.close();
-        if (thread != null && thread != Thread.currentThread()) {
+        if (waitForCapture && thread != null && thread != Thread.currentThread()) {
+            // Finish OP_CAMERA only after the capture thread has stopped using the camera.
             try {
                 thread.join(5000);
             } catch (InterruptedException e) {
@@ -509,8 +730,12 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
 
     /** Another client opened this camera. */
     void evicted() {
-        mCallbackQueue.disconnected(extras(-1, 0, -1));
-        disconnect();
+        disconnect(ICameraDeviceCallbacks.ERROR_CAMERA_DISCONNECTED, true);
+    }
+
+    /** Policy changes retire the client without waiting on an in-flight native read. */
+    void disabled() {
+        disconnect(ICameraDeviceCallbacks.ERROR_CAMERA_DISABLED, false);
     }
 
     private void checkConnected() {
@@ -623,6 +848,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                         continue;
                     }
                 }
+                applyRequestedRate(f);
                 if (nv12 == null || nv12.length < mCapture.width * mCapture.height * 3 / 2) {
                     nv12 = new byte[mCapture.width * mCapture.height * 3 / 2];
                 }
@@ -646,43 +872,37 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
                 try {
                     f.callbacks.onCaptureStarted(extras, timestamp);
                     if (timing != null) timing.advance(CaptureTiming.DELIVERY);
-                    for (int i = 0; i < f.request.streamIds.length; i++) {
+                    for (Target target : f.request.targets) {
                         if (f.callbacks.terminal()) break;
-                        Stream s;
-                        synchronized (mLock) {
-                            s = mStreams.get(f.request.streamIds[i]);
-                        }
-                        if (s == null) continue;
-                        int surfaceId = i < f.request.surfaceIds.length ? f.request.surfaceIds[i] : 0;
-                        Surface surface = surfaceId < s.surfaces.size() ? s.surfaces.get(surfaceId)
-                                : s.surfaces.get(0);
                         byte[] jpeg = null;
-                        if (s.format == CameraService.HAL_BLOB) {
+                        if (target.format == CameraService.HAL_BLOB) {
                             Byte quality = f.request.settings.get(CaptureRequest.JPEG_QUALITY);
                             jpeg = CameraFrames.jpeg(nv12, mCapture.width, mCapture.height,
-                                    s.size.getWidth(), s.size.getHeight(),
+                                    target.size.getWidth(), target.size.getHeight(),
                                     quality != null ? quality & 0xff : 95);
                         }
+                        if (f.callbacks.terminal()) break;
                         if (timing != null) ++timing.deliveries;
-                        int delivered = CameraFrames.deliver(surface, nv12, mCapture.width,
+                        int delivered = CameraFrames.deliver(target.surface, nv12, mCapture.width,
                                 mCapture.height, timestamp, jpeg);
                         if (delivered != CameraFrames.OK) {
                             if (timing != null) ++timing.deliveryErrors;
                             CameraService.log("frame " + f.frameNumber + ": stream "
-                                    + f.request.streamIds[i] + " (format 0x"
-                                    + Integer.toHexString(s.format) + ") took no frame"
-                                    + (s.format == CameraService.HAL_BLOB ? ", JPEG "
+                                    + target.streamId + " (format 0x"
+                                    + Integer.toHexString(target.format) + ") took no frame"
+                                    + (target.format == CameraService.HAL_BLOB ? ", JPEG "
                                     + (jpeg == null ? "none" : jpeg.length + " bytes") : ""));
                             f.callbacks.onDeviceError(ICameraDeviceCallbacks.ERROR_CAMERA_BUFFER,
                                     extras(f.request.requestId, f.subsequenceId, f.frameNumber,
-                                            f.request.streamIds[i]));
+                                            target.streamId));
                         }
                     }
                     if (f.callbacks.terminal()) continue;
                     if (timing != null) timing.advance(CaptureTiming.METADATA);
                     int af = autoFocusFrame(f.request.settings, nv12);
                     CameraMetadataNative result = result(f.request.settings, timestamp,
-                            af & AF_STATE_MASK, (af & AF_LENS_MOVING) != 0);
+                            af & AF_STATE_MASK, (af & AF_LENS_MOVING) != 0,
+                            mCapture.frameDurationNs);
                     if (timing != null) timing.advance(CaptureTiming.RESULT);
                     f.callbacks.onResultReceived(CameraMetadataInfo.metadata(result), extras,
                             new PhysicalCaptureResultInfo[0]);
@@ -717,7 +937,13 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         return frame;
     }
 
-    /** The largest configured stream size (640x480 with none). */
+    /**
+     * The largest configured stream size (640x480 with none), JPEG included: the session's
+     * mode. As AOSP's external camera HAL configures its device once per session at the
+     * mode covering the largest configured stream, every request of the session runs at
+     * that mode's rate; other streams get its frames scaled. Switching modes per request
+     * would reopen the device (seconds on a webcam, with exposure and focus starting over).
+     */
     private Size configuredSize() {
         int w = 640, h = 480;
         long area = 0;
@@ -751,7 +977,7 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
         }
         try {
             open(size);
-        } catch (WindowsCamera.OpenException e) {
+        } catch (WindowsCamera.OpenException | ServiceSpecificException e) {
             CameraService.log(e.getMessage());
         }
     }
@@ -759,14 +985,90 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     /** Opens the device at its offered size nearest to {@code size}, as mCapture. */
     private void open(Size size) throws WindowsCamera.OpenException {
         long start = SystemClock.elapsedRealtime();
-        WindowsCamera.Capture capture = CameraImageSource.open(mDevice.id, size.getWidth(),
-                size.getHeight(), mSourceChoice);
+        if (!mService.startCapture(mCameraId, this)) {
+            disabled();
+            throw new ServiceSpecificException(ICameraService.ERROR_DISABLED,
+                    "camera access no longer allowed");
+        }
+        synchronized (mLock) {
+            if (mDisconnected) {
+                mService.captureFailedToOpen(mCameraId, this);
+                throw new ServiceSpecificException(ICameraService.ERROR_DISABLED, "camera disconnected");
+            }
+            mOpening = true;
+        }
+        WindowsCamera.Capture capture = null;
+        boolean disconnected;
+        try {
+            capture = CameraImageSource.open(mDevice.id, size.getWidth(), size.getHeight(), mSourceChoice);
+        } catch (WindowsCamera.OpenException | RuntimeException | Error e) {
+            mService.captureFailedToOpen(mCameraId, this);
+            throw e;
+        } finally {
+            synchronized (mLock) {
+                disconnected = mDisconnected;
+            }
+            // A disconnect during the open: close the device before the disconnect proceeds.
+            // The open ends whether or not the close succeeds, so a disconnect never waits
+            // for an open that is over.
+            try {
+                if (disconnected && capture != null) capture.close();
+            } finally {
+                synchronized (mLock) {
+                    mOpening = false;
+                    mLock.notifyAll();
+                }
+            }
+        }
+        if (disconnected) {
+            mService.captureFailedToOpen(mCameraId, this);
+            throw new ServiceSpecificException(ICameraService.ERROR_DISABLED, "camera disconnected");
+        }
         mCapture = capture;
         mCaptureFor = size;
+        mRateRequested = 0;
+        mRateFailed = 0;
         startAutoFocus(capture);
         CameraService.log("camera " + mCameraId + " (" + mDevice.name + ") capturing at "
-                + capture.width + "x" + capture.height + " (opened in "
-                + (SystemClock.elapsedRealtime() - start) + " ms)");
+                + capture.width + "x" + capture.height + ", frame duration "
+                + (capture.frameDurationNs > 0 ? capture.frameDurationNs + " ns" : "unknown")
+                + " (opened in " + (SystemClock.elapsedRealtime() - start) + " ms)");
+    }
+
+    /**
+     * Follows the request's CONTROL_AE_TARGET_FPS_RANGE as AOSP's external camera HAL does:
+     * when its maximum changes, the device switches, at the session's size, to the native
+     * type whose rate is the fastest not above it (frames in flight were already delivered:
+     * this runs between reads on the capture thread). Only a change of the range switches;
+     * a rate the size cannot reach is logged and the slowest one is used.
+     */
+    private void applyRequestedRate(Frame f) {
+        Range<Integer> range = f.request.settings.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
+        if (range == null || range.getUpper() == null) return;
+        int max = range.getUpper();
+        if (max <= 0 || max == mRateRequested) return;
+        int hr = mCapture.setFrameRate(max);
+        if (hr == E_NOTIMPL) {
+            // Nothing to choose (the test capture without Media Foundation).
+            mRateRequested = max;
+            return;
+        }
+        if (hr < 0) {
+            // The device kept (or went back to) its previous rate; the next frame retries.
+            if (mRateFailed != max) {
+                mRateFailed = max;
+                CameraService.log(String.format("camera %s: selecting %d fps: HRESULT 0x%08X",
+                        mCameraId, max, hr));
+            }
+            return;
+        }
+        mRateRequested = max;
+        mRateFailed = 0;
+        if (hr == 1) {
+            CameraService.log("camera " + mCameraId + ": no rate at or below " + max
+                    + " fps at " + mCapture.width + "x" + mCapture.height + "; frame duration "
+                    + mCapture.frameDurationNs + " ns");
+        }
     }
 
     private static int captureFailure(Frame frame) {
@@ -842,10 +1144,21 @@ public final class CameraDeviceUser extends ICameraDeviceUser.Default {
     /** The result of a frame: the request's settings and what the camera did. */
     static CameraMetadataNative result(CameraMetadataNative settings, long timestamp,
             int afState, boolean lensMoving) {
+        return result(settings, timestamp, afState, lensMoving, 0);
+    }
+
+    /**
+     * The result of a frame captured at {@code frameDurationNs} (the rate the device was
+     * configured at; 0 when Windows states none: the nominal 30 a second). No exposure
+     * time is reported: Windows does not report a webcam's (nor does AOSP's external
+     * camera HAL).
+     */
+    static CameraMetadataNative result(CameraMetadataNative settings, long timestamp,
+            int afState, boolean lensMoving, long frameDurationNs) {
+        long frame = frameDurationNs > 0 ? frameDurationNs : CameraService.FRAME_DURATION_NS;
         CameraMetadataNative m = new CameraMetadataNative(settings);
         m.set(CaptureResult.SENSOR_TIMESTAMP, timestamp);
-        m.set(CaptureResult.SENSOR_EXPOSURE_TIME, CameraService.FRAME_DURATION_NS);
-        m.set(CaptureResult.SENSOR_FRAME_DURATION, CameraService.FRAME_DURATION_NS);
+        m.set(CaptureResult.SENSOR_FRAME_DURATION, frame);
         m.set(CaptureResult.REQUEST_PIPELINE_DEPTH, (byte) 1);
         m.set(CaptureResult.CONTROL_AE_STATE, CameraMetadata.CONTROL_AE_STATE_CONVERGED);
         m.set(CaptureResult.CONTROL_AF_STATE, afState);

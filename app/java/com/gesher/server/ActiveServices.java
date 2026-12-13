@@ -59,6 +59,8 @@ import java.util.function.Predicate;
  * <li>{@code unbindService}: once a binding has no connection left,
  *     {@code scheduleUnbindService} → onUnbind; then the service is destroyed if nothing
  *     else keeps it.
+ * <li>A removed task (the window's X, {@code finishAndRemoveTask}):
+ *     {@link #cleanUpServicesForRemovedTask}, as ActiveServices.cleanUpServices.
  * <li>{@code startForeground}: {@code setServiceForeground} posts the notification to the
  *     notification manager ({@link NotificationManagerService}) after checking the declared
  *     types and foreground-service manifest permissions. A foreground start also has
@@ -460,6 +462,48 @@ final class ActiveServices {
         return true;
     }
 
+    /**
+     * ActiveServices.cleanUpServices: a task whose base component belongs to this
+     * package was removed (the window's X, {@code finishAndRemoveTask}). A started
+     * service that declares {@code android:stopWithTask} is stopped as by
+     * {@code stopService}; any other started service gets
+     * {@code Service.onTaskRemoved(baseIntent)}, a task-removed start for its last start
+     * id, now if its process runs, else when it next comes up. Services that are only
+     * bound are not told, as on Android. Called off the task monitors.
+     */
+    void cleanUpServicesForRemovedTask(Intent baseIntent) {
+        ComponentName component = baseIntent == null ? null : baseIntent.getComponent();
+        if (component == null) return;
+        String packageName = component.getPackageName();
+        List<ServiceRecord> stopped = new ArrayList<>();
+        List<ServiceRecord> notified = new ArrayList<>();
+        synchronized (this) {
+            for (ServiceRecord r : mServices.values()) {
+                if (!packageName.equals(r.info.packageName)) continue;
+                pruneRetired(r);
+                if (!r.startRequested || !serviceCurrent(r)) continue;
+                if ((r.info.flags & ServiceInfo.FLAG_STOP_WITH_TASK) != 0) {
+                    r.startRequested = false;
+                    r.pendingStarts.clear();
+                    stopped.add(r);
+                } else {
+                    r.pendingStarts.add(new PendingStart(new ServiceStartArgs(true /* taskRemoved */,
+                            r.lastStartId, 0 /* flags */, new Intent(baseIntent)), r.startLifetime));
+                    if (r.app != null) notified.add(r);
+                }
+            }
+        }
+        for (ServiceRecord r : stopped) {
+            SystemServer.log("stopping service " + r + ": remove task");
+            maybeBringDown(r);
+        }
+        for (ServiceRecord r : notified) {
+            SystemServer.log("onTaskRemoved " + r);
+            long identity = Binder.clearCallingIdentity();
+            try { bringUp(r); } finally { Binder.restoreCallingIdentity(identity); }
+        }
+    }
+
     int bindService(IApplicationThread caller, Intent service, String resolvedType,
             IServiceConnection connection, long flags, String callingPackage) {
         return bindService(caller, service, resolvedType, connection, flags, callingPackage, () -> true);
@@ -485,6 +529,7 @@ final class ActiveServices {
         IntentBindRecord b;
         IBinder published = null;
         boolean received;
+        long generation;
         ConnectionRecord connectionRecord;
         synchronized (this) {
             if (!sender.acceptance.getAsBoolean() || target == null
@@ -501,6 +546,7 @@ final class ActiveServices {
             b.connections.add(c);
             mConnections.computeIfAbsent(connection.asBinder(), k -> new ArrayList<>()).add(c);
             received = b.received;
+            generation = r.bindingGeneration;
             if (received) published = b.binder;
             // A new client: the idle reaper must not take this as an unused process.
             if (r.app != null) r.app.markActive(SystemClock.uptimeMillis());
@@ -514,7 +560,7 @@ final class ActiveServices {
             // onBind may have completed with null. That is a published null binding,
             // not a pending bind: every later client must receive onNullBinding too.
             if (received) {
-                connected(connectionRecord, published);
+                deliverPublishedBinding(connectionRecord, published, generation);
                 // The Binder (including a published null) survives ordinary unbinding.
                 // A callback may have unbound again before this point.
                 synchronized (this) { requestBindingLocked(r, b, true); }
@@ -528,21 +574,38 @@ final class ActiveServices {
 
     void publishService(IBinder token, IBinder bindToken, IBinder service) {
         ServiceRecord r;
+        long generation;
         List<ConnectionRecord> clients = new ArrayList<>();
         synchronized (this) {
             r = byToken(token);
             if (r == null || !(bindToken instanceof IntentBindRecord)) return;
             requireServiceOwner(r);
             IntentBindRecord b = (IntentBindRecord) bindToken;
-            if (b.service != r) return;
+            // An onBind result, including null, belongs to this process and
+            // Intent binding until its cache is reset. onRebind has no result.
+            if (b.service != r || b.received) return;
             b.binder = service;
             b.received = true;
-            for (ConnectionRecord c : b.connections) clients.add(c);
+            generation = r.bindingGeneration;
+            clients.addAll(b.connections);
         }
         SystemServer.log("publishService " + r + ": "
                 + (service != null ? service.getClass().getSimpleName() : "null") + " to "
                 + clients.size() + " connection(s)");
-        for (ConnectionRecord client : clients) connected(client, service);
+        for (ConnectionRecord client : clients) deliverPublishedBinding(client, service, generation);
+    }
+
+    private void deliverPublishedBinding(ConnectionRecord connection, IBinder binder, long generation) {
+        IntentBindRecord binding = connection.binding;
+        ServiceRecord service = binding.service;
+        synchronized (this) {
+            // A prior callback can unbind another client or replace the service process.
+            // Revalidate each ordinary publication, including a published null.
+            List<ConnectionRecord> registered = mConnections.get(connection.conn.asBinder());
+            if (service.bindingGeneration != generation || mServices.get(service.name) != service
+                    || registered == null || !registered.contains(connection) || !serviceCurrent(service)) return;
+        }
+        connected(connection, binder);
     }
 
     private void connected(ConnectionRecord connection, IBinder service) {
@@ -614,12 +677,16 @@ final class ActiveServices {
         synchronized (this) {
             r = token instanceof ServiceRecord ? (ServiceRecord) token : null;
             if (r != null) requireServiceOwner(r);
-            if (r != null && type == 1 && res != Service.START_REDELIVER_INTENT) {
+            // onTaskRemoved reuses the last start id but is not that start's result:
+            // it neither ends the start's redelivery nor replaces its stickiness.
+            boolean taskRemoved = type == 1 && res == Service.START_TASK_REMOVED_COMPLETE;
+            if (r != null && type == 1 && !taskRemoved && res != Service.START_REDELIVER_INTENT) {
+                // Returning from onStartCommand ends redelivery bookkeeping, but
+                // the service may still be using the start's URIs asynchronously.
+                // The start ID or the service lifetime retires the grant owner.
                 r.deliveredStarts.remove(startId);
-                IBinder owner = r.startGrantOwners.remove(startId);
-                if (owner != null && mAtm.uriGrants() != null) mAtm.uriGrants().revokeByOwner(owner);
             }
-            if (r != null && type == 1 && startId == r.lastStartId) {
+            if (r != null && type == 1 && !taskRemoved && startId == r.lastStartId) {
                 r.startResult = res;
             }
             if (r != null && type == 4) {
@@ -633,7 +700,9 @@ final class ActiveServices {
         String what;
         switch (type) {
             case 0: what = "created"; break;          // SERVICE_DONE_EXECUTING_ANON
-            case 1: what = "started (start id " + startId + ", result " + res + ")"; break;
+            case 1: what = res == Service.START_TASK_REMOVED_COMPLETE
+                    ? "task removed (start id " + startId + ")"
+                    : "started (start id " + startId + ", result " + res + ")"; break;
             case 2: what = "destroyed"; break;        // SERVICE_DONE_EXECUTING_STOP
             case 3: what = "rebound"; break;
             case 4: what = "unbound"; break;
@@ -1060,6 +1129,11 @@ final class ActiveServices {
                     for (PendingStart start : starts) {
                         synchronized (this) {
                             if (!start.lifetime.getAsBoolean() || !serviceCurrent(r) || !r.startRequested) continue;
+                            if (start.args.taskRemoved) {
+                                // onTaskRemoved: no grants, no redelivery after a crash.
+                                currentStarts.add(start.args);
+                                continue;
+                            }
                             if (!start.grants.isEmpty()) {
                                 IBinder owner = new Binder();
                                 mAtm.uriGrants().publish(owner, start.grants);

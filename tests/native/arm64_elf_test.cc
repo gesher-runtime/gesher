@@ -54,6 +54,10 @@ HOST_SYSV static uint64_t HostNine() { return 9; }
 // Host functions whose trampolines the guest hooks in place.
 HOST_SYSV static uint64_t HostOne() { return 1; }
 HOST_SYSV static uint64_t HostTwo() { return 2; }
+// A host function outside the shim's core table (registered after it, as
+// the GL and NDK libraries are), which arm64 dlsym gives as the host pointer
+// itself: the selftest's test_host_pointer calls it directly.
+HOST_SYSV static size_t HostStrlen(const char* s) { return std::strlen(s); }
 
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -63,7 +67,24 @@ int main(int argc, char** argv) {
   }
 
   gesher::bionic::InstallBionicShim();
+  gesher::bionic::AddBionicSymbol("gesher_test_host_strlen", reinterpret_cast<void*>(&HostStrlen));
   Check("arm64 translator available", arm64::EnsureLoaded());
+#if defined(__x86_64__)
+  // Host (x86_64) code in the same process keeps the host CPU in getauxval
+  // once the translator runs: only arm64 code's getauxval and /proc/self/auxv
+  // describe the translated CPU (compat/posix/src/procfs.cc).
+  using HostGetauxvalFn = uint64_t(__attribute__((sysv_abi))*)(uint64_t);
+  auto host_getauxval =
+      reinterpret_cast<HostGetauxvalFn>(gesher::bionic::LookupBionicSymbol("getauxval"));
+  const char* host_platform =
+      host_getauxval != nullptr ? reinterpret_cast<const char*>(host_getauxval(15)) : nullptr;
+  Check("x86_64 getauxval(AT_PLATFORM) stays x86_64",
+        host_platform != nullptr && std::strcmp(host_platform, "x86_64") == 0);
+  Check("x86_64 getauxval(AT_HWCAP) is not the arm64 one",
+        host_getauxval != nullptr && host_getauxval(16) != arm64::kGuestHwcap);
+  Check("x86_64 getauxval(AT_SYSINFO_EHDR) is not the arm64 vDSO",
+        host_getauxval != nullptr && host_getauxval(33) == 0);
+#endif
 
   elf::LoadOptions options;
   for (int i = 2; i < argc; ++i) options.search_paths.emplace_back(argv[i]);

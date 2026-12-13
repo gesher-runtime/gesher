@@ -50,6 +50,8 @@ $script:AppWindowsFile = Join-Path $root 'data/system/app-windows.properties'
 $script:ProxyFile = Join-Path $root 'data/system/proxy.properties'
 # Gesher's camera settings: image_picker_fallback=true.
 $script:CameraFile = Join-Path $root 'data/system/camera.properties'
+# Gesher's PC non-system storage settings: pc_storage_enabled=true|false, pc_drives=D,E,...
+$script:PcStorageFile = Join-Path $root 'data/system/pc-storage.properties'
 
 $isHe = ($script:GesherUiLanguage -eq 'he')
 $flowDirection = if ($isHe) { 'RightToLeft' } else { 'LeftToRight' }
@@ -62,6 +64,7 @@ $script:ViewState = @{ Device = $null; Microg = $null; Store = $null; AppsSignat
 $script:LiveState = @{ Stamp = $null; AppsStamp = $null; PendingSince = $null; PendingFirst = $null; Tick = 0; WasVisible = $false; RecoveryAt = $null }
 $script:MetadataMonitor = $null
 $script:UpdatingCameraView = $false
+$script:UpdatingPcStorageView = $false
 
 # Camera image-picker fallback setting (data/system/camera.properties).
 function Get-CameraImagePickerEnabled {
@@ -94,6 +97,61 @@ function Set-CameraImagePickerEnabled([bool] $enabled) {
     $temporary = $script:CameraFile + '.tmp'
     [IO.File]::WriteAllLines($temporary, $lines, [Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $temporary -Destination $script:CameraFile -Force
+}
+
+# PC non-system storage settings (data/system/pc-storage.properties).
+function Get-PcStorageSettings {
+    $result = @{ Enabled = $false; Drives = [string[]]@() }
+    if ([string]::IsNullOrEmpty($script:PcStorageFile) -or -not (Test-Path -LiteralPath $script:PcStorageFile)) { return $result }
+    try {
+        foreach ($line in Get-Content -LiteralPath $script:PcStorageFile) {
+            if ($line -match '^\s*pc_storage_enabled\s*[=:]\s*(.+?)\s*$') {
+                $result.Enabled = ($Matches[1].Trim().ToLowerInvariant() -eq 'true')
+            } elseif ($line -match '^\s*pc_drives\s*[=:]\s*(.*?)\s*$') {
+                $drivesList = [System.Collections.Generic.List[string]]::new()
+                $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($part in ($Matches[1] -split ',')) {
+                    $letter = $part.Trim().TrimEnd('\', ':').ToUpperInvariant()
+                    if ($letter -match '\A[A-Z]\z' -and $seen.Add($letter)) {
+                        $drivesList.Add($letter)
+                    }
+                }
+                $result.Drives = $drivesList.ToArray()
+            }
+        }
+    } catch { return @{ Enabled = $false; Drives = [string[]]@() } }
+    return $result
+}
+
+function Set-PcStorageSettings([bool] $enabled, [string[]] $drives) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $script:PcStorageFile) {
+        foreach ($line in Get-Content -LiteralPath $script:PcStorageFile) {
+            if ($line -match '^\s*(pc_storage_enabled|pc_drives)\s*[=:]') { continue }
+            $lines.Add($line)
+        }
+    } else {
+        $lines.Add('#Gesher PC non-system storage settings')
+    }
+    $lines.Add('pc_storage_enabled=' + $(if ($enabled) { 'true' } else { 'false' }))
+    $cleanDrives = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ($null -ne $drives) {
+        foreach ($drive in $drives) {
+            if ([string]::IsNullOrWhiteSpace($drive)) { continue }
+            $letter = $drive.Trim().TrimEnd('\', ':').ToUpperInvariant()
+            if ($letter -match '\A[A-Z]\z' -and $seen.Add($letter)) {
+                $cleanDrives.Add($letter)
+            }
+        }
+    }
+    $lines.Add('pc_drives=' + ($cleanDrives -join ','))
+    $directory = Split-Path -Parent $script:PcStorageFile
+    if (-not (Test-Path -LiteralPath $directory)) { [void](New-Item -ItemType Directory -Path $directory) }
+    # The system server reads the file at any time: write a sibling, then move it into place.
+    $temporary = $script:PcStorageFile + '.tmp'
+    [IO.File]::WriteAllLines($temporary, $lines, [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $temporary -Destination $script:PcStorageFile -Force
 }
 
 # Packages whose tasks are windows of their own (AppWindows.java's file).
@@ -446,6 +504,7 @@ function Get-StateStamp {
         Get-FileStamp $script:AppWindowsFile
         Get-FileStamp $script:ProxyFile
         Get-FileStamp $script:CameraFile
+        Get-FileStamp $script:PcStorageFile
     ) -join '|')
 }
 
@@ -481,6 +540,7 @@ function Update-PanelMetadataWatch {
         $script:AppWindowsFile
         $script:ProxyFile
         $(if (-not [string]::IsNullOrEmpty($script:CameraFile)) { $script:CameraFile })
+        $(if (-not [string]::IsNullOrEmpty($script:PcStorageFile)) { $script:PcStorageFile })
     ) + @($script:ViewState.AppFiles)
     $script:MetadataMonitor.SetFiles($root, [string[]]$paths)
 }
@@ -665,6 +725,8 @@ $updateVersionText = $window.FindName('UpdateVersionText')
 $updateStatusText = $window.FindName('UpdateStatusText')
 $automaticUpdateChecks = $window.FindName('AutomaticUpdateChecks')
 $cameraImagePickerFallback = $window.FindName('CameraImagePickerFallback')
+$pcStorageEnabled = $window.FindName('PcStorageEnabled')
+$pcStorageDrivesPanel = $window.FindName('PcStorageDrivesPanel')
 $btnCheckUpdate = $window.FindName('BtnCheckUpdate')
 $btnInstallUpdate = $window.FindName('BtnInstallUpdate')
 $btnCancelUpdate = $window.FindName('BtnCancelUpdate')
@@ -913,6 +975,7 @@ function Refresh-Dashboard {
     Update-DeviceView (Get-DeviceStatus)
     Update-MicrogView (Get-MicrogStatus)
     if (Get-Command Update-CameraView -ErrorAction SilentlyContinue) { Update-CameraView }
+    if (Get-Command Update-PcStorageView -ErrorAction SilentlyContinue) { Update-PcStorageView }
     $installed = Get-InstalledApps $appReadStamps
     Update-StoreView $installed
     Update-AppsView $installed $appReadStamps
@@ -1070,13 +1133,15 @@ function Get-AppInstallTimes([string] $pkg) {
 }
 
 # Android Settings' special app access switches the App info shows (SpecialAccess.java):
-# the app-op's public name and its label. The device lists only those the app requests.
+# the app-op's public name, or a settings: choice that is not an app-op (battery
+# optimization), and its label. The device lists only those the app requests.
 $script:SpecialAccessLabels = [ordered]@{
     'android:system_alert_window' = 'cp_access_overlay'
     'android:request_install_packages' = 'cp_access_install'
     'android:write_settings' = 'cp_access_write_settings'
     'android:get_usage_stats' = 'cp_access_usage'
     'android:manage_external_storage' = 'cp_access_all_files'
+    'settings:ignore_battery_optimizations' = 'cp_access_battery'
 }
 $script:SpecialAccessTimeoutMs = 120000
 # Background queries whose dialog closed before they answered; the live timer disposes them.
@@ -1088,7 +1153,7 @@ $script:OrphanSpecialAccessWorkers = [Collections.Generic.List[object]]::new()
 function ConvertFrom-SpecialAccessOutput([string[]] $lines) {
     $switches = [Collections.Generic.List[object]]::new()
     foreach ($line in $lines) {
-        if ($line -cmatch '^special-access\t(android:[a-z_]+)\t(allowed|denied)(\tfixed)?\s*$' -and
+        if ($line -cmatch '^special-access\t((?:android|settings):[a-z_]+)\t(allowed|denied)(\tfixed)?\s*$' -and
                 @($script:SpecialAccessLabels.Keys) -ccontains $Matches[1]) {
             $switches.Add([PSCustomObject]@{ Op = $Matches[1]; Allowed = ($Matches[2] -eq 'allowed'); Fixed = [bool]$Matches[3] })
         }
@@ -1575,20 +1640,40 @@ function Request-PanelUpdateCancellation {
     Update-PanelUpdateView
 }
 
+# A provenance rejection (gesher-update.ps1) names why the update was refused;
+# the installed version is untouched in every case.
+function Get-PanelUpdateRejectionKey([string] $reason) {
+    switch ($reason) {
+        'Digest' { 'cp_update_rejected_digest' }
+        'Signature' { 'cp_update_rejected_signature' }
+        'Revocation' { 'cp_update_rejected_revocation' }
+        'Publisher' { 'cp_update_rejected_publisher' }
+        'Unsigned' { 'cp_update_rejected_unsigned' }
+        default { 'cp_update_download_failed' }
+    }
+}
+
 function Complete-PanelUpdateWorker([switch] $Wait) {
     $state = $script:UpdateState
     $worker = $state.Worker
     if (-not $worker -or (-not $Wait -and -not $worker.Handle.IsCompleted)) { return }
-    $result = @(); $failure = $null
+    $result = @(); $failure = $null; $failureRecord = $null
     try {
         $result = @($worker.PowerShell.EndInvoke($worker.Handle))
-        if ($worker.PowerShell.HadErrors) { $failure = [string]$worker.PowerShell.Streams.Error[0] }
-    } catch { $failure = $_.Exception.Message }
+        if ($worker.PowerShell.HadErrors) {
+            $failureRecord = $worker.PowerShell.Streams.Error[0]
+            $failure = [string]$failureRecord
+        }
+    } catch { $failureRecord = $_; $failure = $_.Exception.Message }
     finally {
         $cancelled = $worker.CancelRequested -or $worker.Cancellation.IsCancellationRequested
         Dispose-PanelUpdateWorker $worker
         $state.Worker = $null
     }
+    # The rejection reason is the exception's structured data, never message text,
+    # which can contain server-supplied strings such as a certificate subject.
+    $rejection = if ($null -eq $failureRecord) { $null } else { Get-GesherUpdateProvenanceException $failureRecord }
+    $rejected = if ($rejection) { [string]$rejection.Data['GesherUpdateProvenance'] } else { $null }
     if ($worker.Operation -eq 'Install') {
         if (-not $failure -and $result.Count -eq 1 -and $result[0] -is [Diagnostics.Process]) {
             # A process returned after cancellation has already been explicitly
@@ -1597,26 +1682,46 @@ function Complete-PanelUpdateWorker([switch] $Wait) {
             $state.Phase = 'Installing'
             Set-PanelUpdateStatus 'cp_update_installing'
         } else {
-            if ($state.Closed -or $cancelled) {
+            if ($cancelled) { $rejected = $null }
+            # An unknown revocation status keeps the digest-verified download, so
+            # that a retry re-verifies it (including revocation) without downloading
+            # again. Every other provenance rejection discards it.
+            $discard = $rejected -and $rejected -cne 'Revocation'
+            if ($state.Closed -or $cancelled -or $discard) {
                 Remove-PanelUpdateDownload $state.Download
                 $state.Download = $null
                 $state.Phase = 'Available'
             } else { $state.Phase = 'Ready' }
             Set-PanelInstallationBusy $false
             if ($cancelled) { Set-PanelUpdateStatus 'cp_update_cancelled' }
+            elseif ($rejected) { Set-PanelUpdateStatus (Get-PanelUpdateRejectionKey $rejected) @() ([string]$failure) }
             else { Set-PanelUpdateStatus 'cp_update_install_failed' @() ([string]$failure) }
         }
         Update-PanelUpdateView
         return
     }
     if ($state.Closed -or $cancelled -or $failure -or $result.Count -ne 1) {
+        $staged = if ($rejection -and $worker.Operation -eq 'Download') { $rejection.Data['GesherUpdateDownload'] } else { $null }
+        if ($staged -and $rejected -ceq 'Revocation' -and -not $state.Closed -and -not $cancelled -and $result.Count -eq 0) {
+            # Digest, checksum list and version were verified; only the revocation
+            # status was unavailable. Keep the staged file for a retry; installing
+            # it re-runs every check, revocation included. No prompt is raised.
+            $state.Download = $staged
+            $state.Phase = 'Ready'
+            Set-PanelUpdateStatus 'cp_update_rejected_revocation' @() ([string]$failure)
+            Update-PanelUpdateView
+            return
+        }
         if ($worker.Operation -eq 'Download') {
             foreach ($download in $result) { Remove-PanelUpdateDownload $download }
+            if ($staged) { Remove-PanelUpdateDownload $staged }
         }
         $state.Phase = if ($state.Release) { 'Available' } else { 'Idle' }
         if ($cancelled -or $state.Closed) { Set-PanelUpdateStatus 'cp_update_cancelled' }
         else {
             $key = if ($worker.Operation -eq 'Check') { 'cp_update_check_failed' } else { 'cp_update_download_failed' }
+            if ($worker.Operation -ne 'Download') { $rejected = $null }
+            if ($rejected) { $key = Get-PanelUpdateRejectionKey $rejected }
             Set-PanelUpdateStatus $key @() ([string]$failure)
         }
         Update-PanelUpdateView
@@ -2103,6 +2208,98 @@ function Set-PanelCameraImagePickerFallback([bool] $enabled) {
 
 $cameraImagePickerFallback.Add_Checked({ Set-PanelCameraImagePickerFallback $true })
 $cameraImagePickerFallback.Add_Unchecked({ Set-PanelCameraImagePickerFallback $false })
+
+function Get-AvailablePcDrives {
+    try {
+        return @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -in 'Fixed', 'Removable' } | Sort-Object Name)
+    } catch {
+        return @()
+    }
+}
+
+function Save-PanelPcStorageSettings {
+    if ($script:UpdatingPcStorageView) { return }
+    try {
+        $enabled = ($null -ne $pcStorageEnabled -and [bool]$pcStorageEnabled.IsChecked)
+        $selectedDrives = @()
+        $panelLetters = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        if ($null -ne $pcStorageDrivesPanel) {
+            foreach ($child in $pcStorageDrivesPanel.Children) {
+                if ($child -is [System.Windows.Controls.CheckBox]) {
+                    $letter = [string]$child.Tag
+                    [void]$panelLetters.Add($letter)
+                    if ([bool]$child.IsChecked) {
+                        $selectedDrives += $letter
+                    }
+                }
+            }
+        }
+        foreach ($drive in @((Get-PcStorageSettings).Drives)) {
+            $letter = [string]$drive
+            if (-not [string]::IsNullOrWhiteSpace($letter) -and -not $panelLetters.Contains($letter)) {
+                $selectedDrives += $letter
+            }
+        }
+        Set-PcStorageSettings $enabled $selectedDrives
+        $statusMessage.Text = Get-GesherText 'cp_pc_storage_saved'
+    } catch {
+        Show-ModernMessageDialog -Title (Get-GesherText 'cp_title') -Message (Get-GesherText 'cp_pc_storage_failed' @($_.Exception.Message)) -IsError $true
+        Update-PcStorageView
+    }
+}
+
+function Update-PcStorageView {
+    if ($null -eq $pcStorageEnabled -or $null -eq $pcStorageDrivesPanel) { return }
+    $script:UpdatingPcStorageView = $true
+    try {
+        $settings = Get-PcStorageSettings
+        $pcStorageEnabled.IsChecked = [bool]$settings.Enabled
+        $selectedSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($d in @($settings.Drives)) { [void]$selectedSet.Add([string]$d) }
+
+        $drives = @(Get-AvailablePcDrives)
+        $desiredLetters = @($drives | ForEach-Object { $_.Name.TrimEnd('\', ':').ToUpperInvariant() })
+        $currentLetters = @(
+            $pcStorageDrivesPanel.Children |
+                Where-Object { $_ -is [System.Windows.Controls.CheckBox] } |
+                ForEach-Object { [string]$_.Tag }
+        )
+
+        if (($desiredLetters -join ',') -ne ($currentLetters -join ',')) {
+            $pcStorageDrivesPanel.Children.Clear()
+            foreach ($drive in $drives) {
+                $letter = $drive.Name.TrimEnd('\', ':').ToUpperInvariant()
+                if ($letter -notmatch '\A[A-Z]\z') { continue }
+                $label = if ($drive.IsReady -and -not [string]::IsNullOrWhiteSpace($drive.VolumeLabel)) {
+                    "${letter}: ($($drive.VolumeLabel))"
+                } else {
+                    "${letter}:"
+                }
+                $box = [System.Windows.Controls.CheckBox]::new()
+                $box.Content = $label
+                $box.Tag = $letter
+                $box.FontSize = 12
+                $box.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#475467')
+                $box.Margin = [System.Windows.Thickness]::new(0, 2, 14, 2)
+                $box.IsChecked = $selectedSet.Contains($letter)
+                $box.Add_Checked({ Save-PanelPcStorageSettings })
+                $box.Add_Unchecked({ Save-PanelPcStorageSettings })
+                [void]$pcStorageDrivesPanel.Children.Add($box)
+            }
+        } else {
+            foreach ($child in $pcStorageDrivesPanel.Children) {
+                if ($child -is [System.Windows.Controls.CheckBox]) {
+                    $child.IsChecked = $selectedSet.Contains([string]$child.Tag)
+                }
+            }
+        }
+    } finally {
+        $script:UpdatingPcStorageView = $false
+    }
+}
+
+$pcStorageEnabled.Add_Checked({ Save-PanelPcStorageSettings })
+$pcStorageEnabled.Add_Unchecked({ Save-PanelPcStorageSettings })
 $btnUpdateNotes.Add_Click({
     try {
         if ($script:UpdateState.Release) { Start-Process -FilePath $script:UpdateState.Release.Url }
@@ -2705,14 +2902,20 @@ function Open-PanelLogsFolder([string] $logs) {
     Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $logs + '"')
 }
 
-$btnSponsor = $window.FindName('BtnSponsor')
-$btnSponsor.ToolTip = 'https://github.com/sponsors/palmoni5'
-$btnSponsor.Add_Click({
-    try { Start-Process -FilePath 'https://github.com/sponsors/palmoni5' }
+$sponsorUrl = 'https://github.com/sponsors/palmoni5'
+$openSponsorPage = {
+    try { Start-Process -FilePath $sponsorUrl }
     catch {
         Show-ModernMessageDialog -Title (Get-GesherText 'cp_title') -Message (Get-GesherText 'cp_sponsor_open_failed' @($_.Exception.Message)) -IsError $true
     }
-})
+}
+$btnSponsor = $window.FindName('BtnSponsor')
+$btnSponsor.ToolTip = $sponsorUrl
+$btnSponsor.Add_Click($openSponsorPage)
+# The header button puts support next to the main controls at the top of the panel.
+$btnSponsorHeader = $window.FindName('BtnSponsorHeader')
+$btnSponsorHeader.ToolTip = $sponsorUrl
+$btnSponsorHeader.Add_Click($openSponsorPage)
 
 $btnOpenLogs = $window.FindName('BtnOpenLogs')
 $btnOpenLogs.ToolTip = Join-Path $root 'logs'

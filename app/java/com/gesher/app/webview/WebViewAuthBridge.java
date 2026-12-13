@@ -21,6 +21,10 @@ final class WebViewAuthBridge {
         void command(String session, String method, String parameters, long token);
         void session(String session, String target);
         void ready(boolean available);
+        /** The bridge is unavailable; reason names the failed stage, never protocol or auth data. */
+        default void unavailable(String reason) { ready(false); }
+        /** Worker handshake progress: stage names and counts only, never protocol or auth data. */
+        default void diagnostic(String message) {}
     }
     interface Scheduler {
         void post(Runnable work);
@@ -51,7 +55,13 @@ final class WebViewAuthBridge {
         }
         void installed(int status, String extensionId) {
             if (closed.get()) return;
-            if (status < 0 || !EXTENSION.equals(extensionId)) { transport.ready(false); return; }
+            if (status < 0 || !EXTENSION.equals(extensionId)) {
+                // HRESULT_FROM_WIN32(ERROR_TIMEOUT): the native setup deadline, not an install failure.
+                transport.unavailable(status == 0x800705B4 ? "extension setup not finished within 15 s"
+                        : status < 0 ? "extension install failed (0x" + Integer.toHexString(status) + ")"
+                        : "installed extension has another identity");
+                return;
+            }
             Broker current;
             synchronized (WebViewAuthBridge.class) {
                 if (broker == null) broker = new Broker(coordinator);
@@ -76,10 +86,10 @@ final class WebViewAuthBridge {
             Broker current = assigned;
             if (current != null) current.scheduler.post(() -> current.remove(this));
         }
-        void unavailable() {
+        void unavailable(String reason) {
             generation.incrementAndGet(); replies.clear(); offered.clear();
             Broker current = assigned;
-            if (current != null) current.scheduler.post(current::unavailable);
+            if (current != null) current.scheduler.post(() -> current.unavailable(reason));
         }
         void offer(JSONObject message) throws JSONException {
             String ticket = message.getString("ticket");
@@ -132,12 +142,17 @@ final class WebViewAuthBridge {
         final String binding = "gesherAuth_" + channel.replace("-", "");
         String epoch = "", session = "", workerTarget = "";
         long token, round;
-        int context, wakeAttempts;
-        boolean ready, starting;
+        int context, wakeAttempts, retries;
+        boolean ready, starting, serviceWorkerEnabled;
+        // Handshake diagnostics: stage names and counts, never protocol or auth data.
+        String stage = "";
+        long startedAt;
+        int polls, wakes, wakeAnswers, wakeStatus, lastTargets, lastWorkers, lastOwnTargets, workerContexts, otherContexts, workerEvents;
+        boolean workerSeen;
         Broker(Scheduler scheduler) { this.scheduler = scheduler; }
         void add(Endpoint endpoint) {
             if (endpoint.closed.get() || endpoints.contains(endpoint)) return;
-            endpoints.add(endpoint);
+            endpoints.add(endpoint); retries = 0;
             command(endpoint, "", "Target.getTargetInfo", object(), result -> {
                 String id = result.getJSONObject("targetInfo").getString("targetId");
                 if (id.isEmpty() || targets.containsKey(id)) throw new JSONException("Invalid target identity");
@@ -148,7 +163,7 @@ final class WebViewAuthBridge {
         }
         void command(Endpoint endpoint, String sessionId, String method, JSONObject params, Completion callback) {
             if (endpoint == null || endpoint.closed.get()) return;
-            if (commands.size() >= 256) { unavailable(); return; }
+            if (commands.size() >= 256) { unavailable("too many DevTools commands in flight"); return; }
             long id = ++token;
             commands.put(id, new Command(endpoint, callback, round, !method.equals("Target.getTargetInfo")));
             endpoint.transport.command(sessionId, method, params.toString(), id);
@@ -158,10 +173,15 @@ final class WebViewAuthBridge {
                     .findFirst().orElse(null);
             if (owner == null) return;
             starting = true; ready = false;
-            wakeAttempts = 0;
+            wakeAttempts = 0; serviceWorkerEnabled = false;
             epoch = UUID.randomUUID().toString(); session = ""; workerTarget = ""; context = 0;
+            stage = "discovery"; startedAt = System.nanoTime();
+            polls = wakes = wakeAnswers = wakeStatus = lastTargets = lastWorkers = lastOwnTargets = workerContexts = otherContexts = workerEvents = 0;
+            workerSeen = false;
             long attempt = ++round;
-            scheduler.later(() -> { if (attempt == round && !ready) unavailable(); }, 10000);
+            scheduler.later(() -> {
+                if (attempt == round && !ready) unavailable("extension worker not ready within 10 s (" + progress() + ")", true);
+            }, 10000);
             command(owner, "", "Target.setDiscoverTargets", object("discover", true), result -> discover(attempt));
         }
         void discover(long attempt) {
@@ -169,44 +189,50 @@ final class WebViewAuthBridge {
             command(owner, "", "Target.getTargets", object(), result -> {
                 JSONArray list = result.getJSONArray("targetInfos");
                 String id = "";
+                polls++; lastTargets = list.length(); lastWorkers = 0; lastOwnTargets = 0;
                 for (int i = 0; i < list.length(); i++) {
                     JSONObject info = list.getJSONObject(i);
-                    if (WORKER.equals(info.optString("url")) && "service_worker".equals(info.optString("type"))) {
-                        id = info.getString("targetId"); break;
+                    if ("service_worker".equals(info.optString("type"))) lastWorkers++;
+                    if (info.optString("url").startsWith("chrome-extension://" + EXTENSION + "/")) lastOwnTargets++;
+                    if (id.isEmpty() && WORKER.equals(info.optString("url")) && "service_worker".equals(info.optString("type"))) {
+                        id = info.getString("targetId");
                     }
                 }
                 if (id.isEmpty()) {
-                    if (wakeAttempts == 0) {
-                        wakeAttempts = 1;
-                        command(owner, "", "ServiceWorker.enable", object(), enabled ->
-                                command(owner, "", "ServiceWorker.startWorker",
-                                        object("scopeURL", "chrome-extension://" + EXTENSION + "/"), woke ->
-                                            scheduler.later(() -> discover(attempt), 100)));
-                        return;
-                    }
-                    if (++wakeAttempts % 5 == 0) {
-                        command(owner, "", "ServiceWorker.startWorker",
-                                object("scopeURL", "chrome-extension://" + EXTENSION + "/"), woke -> {});
-                    }
+                    // Wake requests are best effort and never gate discovery: a startWorker
+                    // answer can be withheld while the worker is still installing, and the
+                    // target listing is the readiness signal.
+                    if (wakeAttempts++ % 5 == 0) wake();
                     scheduler.later(() -> discover(attempt), 100);
                     return;
                 }
-                workerTarget = id;
+                workerTarget = id; workerSeen = true; stage = "attach";
                 command(owner, "", "Target.attachToTarget", object("targetId", id, "flatten", true), attached -> {
                     session = attached.getString("sessionId");
                     owner.transport.session(session, workerTarget);
-                    command(owner, session, "Runtime.enable", object(), enabled -> bind());
+                    stage = "worker context";
+                    command(owner, session, "Runtime.enable", object(), enabled -> bind(attempt));
                 });
             });
+        }
+        void wake() {
+            wakes++;
+            if (!serviceWorkerEnabled) {
+                serviceWorkerEnabled = true;
+                command(owner, "", "ServiceWorker.enable", object(), enabled -> {});
+            }
+            command(owner, "", "ServiceWorker.startWorker",
+                    object("scopeURL", "chrome-extension://" + EXTENSION + "/"), woke -> wakeAnswers++);
         }
         void hello() {
             if (starting) dispatch(object("op", "hello", "binding", binding, "bootTarget", owner.target));
         }
-        void bind() {
-            if (!starting || owner == null) return;
-            if (context == 0) { scheduler.later(this::bind, 100); return; }
+        void bind(long attempt) {
+            if (attempt != round || !starting || owner == null) return;
+            if (context == 0) { scheduler.later(() -> bind(attempt), 100); return; }
+            stage = "binding";
             command(owner, session, "Runtime.addBinding", object("name", binding,
-                    "executionContextId", context), bound -> hello());
+                    "executionContextId", context), bound -> { stage = "worker hello"; hello(); });
         }
         void dispatch(JSONObject message) {
             if ((!starting && !ready) || owner == null || owner.closed.get() || session.isEmpty()) return;
@@ -215,7 +241,7 @@ final class WebViewAuthBridge {
                     "globalThis.gesherAuthDispatch(" + message + ")", "returnByValue", true,
                     "contextId", context), result -> {
                 if (result.has("exceptionDetails")) {
-                    if (starting) scheduler.later(this::hello, 100); else unavailable();
+                    if (starting) scheduler.later(this::hello, 100); else unavailable("worker dispatch raised an exception");
                 }
             });
         }
@@ -229,8 +255,13 @@ final class WebViewAuthBridge {
                 if (id != 0) {
                     Command pending = commands.remove(id);
                     if (pending == null || pending.endpoint != endpoint || endpoint.closed.get()
-                            || pending.fenced && pending.round != round) return;
-                    if (status < 0 && !method.equals("ServiceWorker.startWorker")) { unavailable(); return; }
+                            || pending.fenced && pending.round != round) {
+                        if (status >= 0 && method.equals("Target.attachToTarget")) detachLate(endpoint, json);
+                        return;
+                    }
+                    boolean wakeCommand = method.equals("ServiceWorker.enable") || method.equals("ServiceWorker.startWorker");
+                    if (status < 0 && !wakeCommand) { unavailable("DevTools " + method + " failed (" + status + ")", true); return; }
+                    if (status < 0) wakeStatus = status;
                     pending.completion.done(status < 0 ? object() : new JSONObject(json));
                     return;
                 }
@@ -243,8 +274,8 @@ final class WebViewAuthBridge {
                     if ((origin.equals(WORKER) || origin.equals("chrome-extension://" + EXTENSION)
                             || origin.equals("chrome-extension://" + EXTENSION + "/"))
                             && (auxiliary == null || auxiliary.optBoolean("isDefault", false))) {
-                        context = info.getInt("id");
-                    }
+                        context = info.getInt("id"); workerContexts++;
+                    } else otherContexts++;
                     return;
                 }
                 if ((method.equals("Runtime.executionContextsCleared")
@@ -252,8 +283,21 @@ final class WebViewAuthBridge {
                         && event.optInt("executionContextId") == context) && session.equals(eventSession)) {
                     restart(); return;
                 }
-                if (method.equals("Target.targetDestroyed") || method.equals("Target.detachedFromTarget")) {
-                    if (workerTarget.equals(event.optString("targetId")) || session.equals(event.optString("sessionId"))) restart();
+                if (method.equals("Target.targetCreated") || method.equals("Target.targetInfoChanged")) {
+                    JSONObject info = event.optJSONObject("targetInfo");
+                    if (info != null && WORKER.equals(info.optString("url"))) workerEvents++;
+                    return;
+                }
+                if (method.equals("Target.targetDestroyed")) {
+                    if (workerTarget.equals(event.optString("targetId"))) restart();
+                    return;
+                }
+                if (method.equals("Target.detachedFromTarget")) {
+                    // Chromium still names the target here; another session of the same worker
+                    // (one detachLate just closed) detaching does not end the current session.
+                    String detached = event.optString("sessionId");
+                    if (detached.isEmpty() ? workerTarget.equals(event.optString("targetId"))
+                            : detached.equals(session)) restart();
                     return;
                 }
                 if (!method.equals("Runtime.bindingCalled") || !session.equals(eventSession)
@@ -264,24 +308,47 @@ final class WebViewAuthBridge {
                         || !channel.equals(message.optString("channel"))) return;
                 String kind = message.getString("event");
                 if (kind.equals("ready")) {
-                    ready = true; starting = false;
+                    owner.transport.diagnostic("HTTP authentication bridge ready (" + progress() + ")");
+                    ready = true; starting = false; retries = 0;
                     for (Endpoint view : endpoints) register(view);
                     return;
                 }
-                if (kind.equals("unavailable")) { unavailable(); return; }
+                if (kind.equals("unavailable")) { unavailable("worker could not list DevTools targets"); return; }
                 Endpoint view = targets.get(message.optString("targetId"));
                 if (view == null || view.closed.get()) return;
                 if (kind.equals("registered")) {
                     view.registered = true; view.transport.ready(true);
                 } else if (kind.equals("registrationFailed")) {
-                    view.transport.ready(false);
+                    view.transport.unavailable("worker refused the view registration");
                 } else if (kind.equals("auth") && view.registered) {
                     view.offer(message);
                 } else if (kind.equals("ended")) view.replies.remove(message.optString("ticket"));
             } catch (JSONException | RuntimeException failure) {
                 // Never log raw protocol/authentication data or parse exception text.
-                unavailable();
+                unavailable("a bridge message could not be handled");
             }
+        }
+        /**
+         * A worker attach answered after its handshake round was abandoned (the bridge became
+         * unavailable, restarted or lost its views meanwhile): the DevTools session it opened
+         * belongs to no round, so it is detached instead of staying attached to the worker for
+         * the view's lifetime. Every tokened command on a view's transport is the bridge's, so
+         * the session is too. A malformed late answer must not fail the current round.
+         */
+        void detachLate(Endpoint endpoint, String json) {
+            if (endpoint.closed.get()) return;
+            String late;
+            try { late = new JSONObject(json).optString("sessionId"); } catch (JSONException malformed) { return; }
+            if (late.isEmpty() || late.equals(session)) return;
+            endpoint.transport.command("", "Target.detachFromTarget", object("sessionId", late).toString(), 0);
+        }
+        String progress() {
+            return "stage " + stage + ", " + (System.nanoTime() - startedAt) / 1000000 + " ms, "
+                    + polls + " target polls (last: " + lastTargets + " targets, " + lastWorkers
+                    + " service workers, " + lastOwnTargets + " of the extension), " + wakes + " wake requests, " + wakeAnswers + " answered"
+                    + (wakeStatus < 0 ? " (last failed 0x" + Integer.toHexString(wakeStatus) + ")" : "")
+                    + ", worker target " + (workerSeen ? "seen" : "not seen") + ", " + workerContexts
+                    + " worker contexts, " + otherContexts + " other contexts, " + workerEvents + " worker target events";
         }
         void cancel(Endpoint endpoint, boolean remove) {
             if (!endpoint.target.isEmpty()) dispatch(object("op", remove ? "unregister" : "cancelTarget",
@@ -307,14 +374,26 @@ final class WebViewAuthBridge {
             }
             start();
         }
-        void unavailable() {
+        void unavailable(String reason) { unavailable(reason, false); }
+        /**
+         * Reports the bridge unavailable to every view. A handshake that only timed out or lost
+         * a DevTools command is tried again with backoff while views remain, so a slow worker
+         * start does not leave the views without authentication for their lifetime. Until a
+         * retry succeeds, challenges are cancelled as before; nothing is answered on the
+         * application's behalf.
+         */
+        void unavailable(String reason, boolean retry) {
             if (!starting && !ready) return;
             retire();
-            ++round; starting = false; ready = false; commands.clear();
+            long failed = ++round; starting = false; ready = false; commands.clear();
+            boolean again = retry && retries < 5 && !endpoints.isEmpty();
             for (Endpoint endpoint : endpoints) {
                 endpoint.generation.incrementAndGet(); endpoint.replies.clear(); endpoint.registered = false;
-                endpoint.transport.ready(false);
+                endpoint.transport.unavailable(again ? reason + "; retrying" : reason);
             }
+            if (!again) return;
+            long delay = 1000L << retries++;
+            scheduler.later(() -> { if (round == failed && !starting && !ready) start(); }, delay);
         }
         void retire() {
             if (owner != null && !owner.closed.get() && !session.isEmpty()) {

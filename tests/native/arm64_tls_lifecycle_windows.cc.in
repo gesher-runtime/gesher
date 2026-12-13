@@ -92,6 +92,10 @@ const gesher_arm64_host* g_host = &host;
 #undef VirtualFree
 class Env;
 thread_local Env* t_env_raw = nullptr;
+// The profiler's per-thread counters: the lifecycle publishes and clears them
+// with t_env_raw; their contents are not part of this fixture.
+struct ThreadCounters {};
+thread_local ThreadCounters* t_counters = nullptr;
 std::mutex g_envs_mutex;
 std::vector<Env*> g_envs;
 // The translator's scope that keeps the caller's floating-point environment.
@@ -114,6 +118,13 @@ struct JitBoundary { void ClearExclusiveState() { ++cleared; } };
 class Env {
  public:
   static constexpr size_t kStackSize = 8 << 20, kGuardSize = 0x10000;
+  static constexpr size_t kInitialStackCommit = 0x20000;
+  std::atomic<uintptr_t> stack_committed_low_{0};
+  unsigned nested_jit_drops_ = 0;
+  void DropNestedJits() { ++nested_jit_drops_; }
+  uint64_t primary_code_words_ = 0;
+  unsigned primary_jit_drops_ = 0;
+  void DropPrimaryJit() { ++primary_jit_drops_; }
   uint8_t* tls_block_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kTlsBlockSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
   uint8_t* stack_base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kStackSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
   uint64_t tls_pointer_ = 0, stack_cur_ = 0, stack_top_ = reinterpret_cast<uintptr_t>(stack_base_) + kStackSize;
@@ -126,6 +137,7 @@ class Env {
   std::atomic<bool> signal_interrupt_{false};
   std::vector<std::unique_ptr<JitBoundary>> jits_;
   std::vector<size_t> ids_;
+  ThreadCounters counters_;
   Env* retired_next_ = nullptr;
   Env() {
     ++constructed;
@@ -219,6 +231,11 @@ void TestMethods() {
   Check(Committed(old->stack_base_, Env::kGuardSize) == Env::kGuardSize, "guard remains committed");
   Check(Committed(old->stack_base_ + Env::kGuardSize, Env::kStackSize - Env::kGuardSize) == 0,
         "park decommits dead stack");
+  Check(old->nested_jit_drops_ == 1, "park drops nested Jits");
+  Check(old->primary_jit_drops_ == 0, "park keeps a primary Jit that translated little");
+  Check(old->stack_committed_low_.load() ==
+            reinterpret_cast<uintptr_t>(old->stack_base_) + Env::kStackSize,
+        "park leaves no committed stack recorded");
   const size_t parked = Committed(address, kTlsBlockSize);
   std::printf("Parked TLS committed bytes=%zu, source TLS bytes=%zu\n", parked, kTlsBlockSize);
   if (enforce) Check(parked == 0, "park decommits dead TLS");
@@ -232,6 +249,13 @@ void TestMethods() {
   Check(resumed == old && resumed->tls_block_ == address, "reuse reservation and guest address");
   Check(resumed->jits_[0].get() == jit, "retain translated code/Jit object");
   CheckCommit(address, kTlsBlockSize, g_tls_offset, "recommit before attachment, then trim unused tail");
+  Check(Committed(resumed->stack_base_ + Env::kGuardSize, Env::kStackSize - Env::kGuardSize) ==
+            Env::kInitialStackCommit,
+        "unpark recommits only the initial stack; the rest grows as it is touched");
+  Check(resumed->stack_committed_low_.load() ==
+            reinterpret_cast<uintptr_t>(resumed->stack_base_) + Env::kStackSize -
+                Env::kInitialStackCommit,
+        "unpark records the initial committed stack");
   for (size_t i = 0; i < kTcbSize; ++i) Check(address[i] == 0, "fresh TCB including opaque errno/destructor slots");
   for (size_t i = 0; i < 8192; ++i)
     Check(address[first + i] == (i < sizeof(image1) ? image1[i] : 0), "restore initial TLS image and zero BSS");
@@ -333,7 +357,9 @@ void TestActiveCommit() {
   rendezvous.arrive_and_wait();
   parked.Attach();
   parked.Detach();
+  parked.primary_code_words_ = 640 * 1024 + 1;
   parked.Park();
+  Check(parked.primary_jit_drops_ == 1, "park drops a primary Jit that translated much");
   Check(Committed(parked.tls_block_, kTlsBlockSize) == 0 && g_tls_blocks.size() == 3,
         "parked reservation is absent from the live growth registry");
   const unsigned char stable_image[] = {0x41, 0x52};
@@ -438,6 +464,115 @@ void TestActiveCommit() {
   parked.Detach();
   Check(g_tls_blocks.empty(), "all live growth records retire before reservations are released");
   std::printf("Active TLS growth/failure VM calls: commits=%u, decommits=%u\n", commit_calls, decommit_calls);
+}
+
+// The unload of a library with TLS (tls_retire, API version 5): its range is
+// cleared in every live block (also a thread alive across the unload), new
+// attachments no longer read its image, and a reload given the same range is
+// initialized from the new image in every thread. Many cycles keep the
+// registry, extent and commitment flat.
+void TestRetire() {
+  static const int kWritten = 42;  // a thread-local written before the unload
+  ResetRegistry();
+  Env first, second;
+  first.Attach();
+  second.Attach();
+  std::barrier rendezvous(2);
+  Env* alive = nullptr;
+  int64_t library = -1;
+  std::thread worker([&] {
+    Env env;
+    env.Attach();
+    alive = &env;
+    rendezvous.arrive_and_wait();  // 1: attached
+    rendezvous.arrive_and_wait();  // 2: the library is loaded; write its thread-local
+    std::memcpy(env.tls_block_ + library, &kWritten, sizeof(kWritten));
+    rendezvous.arrive_and_wait();  // 3: written
+    rendezvous.arrive_and_wait();  // 4: unloaded and loaded again by the main thread
+    int value = 0;
+    std::memcpy(&value, env.tls_block_ + library, sizeof(value));
+    Check(value == 7, "a thread alive across the unload reads the reloaded library's initial value");
+    rendezvous.arrive_and_wait();  // 5: done
+    env.Detach();
+  });
+  rendezvous.arrive_and_wait();
+  const int initial = 7;
+  auto image = std::make_unique<int[]>(1);
+  image[0] = initial;
+  const size_t size = 4096 + 16;
+  library = ApiTlsRegister(size, 16);
+  Check(library == static_cast<int64_t>(kTcbSize), "register the library's TLS");
+  Check(ApiTlsRetire(library, size) == 0, "an unpublished module is not retired (rollback is for that)");
+  ApiTlsPublish(library, image.get(), sizeof(int), size);
+  const unsigned char kept_image[] = {0x5c};
+  const int64_t kept = ApiTlsRegister(64, 1);
+  ApiTlsPublish(kept, kept_image, sizeof(kept_image), 64);
+  const size_t live_extent = g_tls_offset;
+  rendezvous.arrive_and_wait();  // 2
+  for (Env* env : {&first, &second}) std::memcpy(env->tls_block_ + library, &kWritten, sizeof(kWritten));
+  rendezvous.arrive_and_wait();  // 3
+  Check(ApiTlsRetire(library, size - 1) == 0, "a retirement must name the module's size");
+  Check(ApiTlsRetire(library + 8, size) == 0, "and its offset");
+  std::thread other_thread([&] {
+    Check(ApiTlsRetire(library, size) == 1, "any thread retires a published module");
+  });
+  other_thread.join();
+  Check(ApiTlsRetire(library, size) == 0, "a module is retired once");
+  for (const auto& block : g_tls_blocks) {
+    for (size_t i = 0; i < size; ++i) Check(block.base[library + i] == 0, "retirement clears the module in every live block");
+    Check(block.base[kept] == 0x5c, "and keeps a module above it");
+  }
+  Check(g_tls_offset == live_extent && g_tls_images.size() == 1, "the surviving module keeps the extent");
+  CheckLiveCommit(live_extent);
+  image[0] = 0x5eed;  // the unmapped image: nothing may copy it now
+  {
+    Env late;
+    late.Attach();
+    int value = -1;
+    std::memcpy(&value, late.tls_block_ + library, sizeof(value));
+    Check(value == 0, "a thread attached after the unload does not read the retired image");
+    late.Detach();
+  }
+  // The reload: a new module given the freed range, from a new image.
+  auto reloaded = std::make_unique<int[]>(1);
+  reloaded[0] = initial;
+  const unsigned commits = commit_calls;
+  const int64_t again = ApiTlsRegister(size, 16);
+  Check(again == library && commit_calls == commits, "the reload reuses the freed range without new commitment");
+  ApiTlsPublish(again, reloaded.get(), sizeof(int), size);
+  for (Env* env : {&first, &second}) {
+    int value = 0;
+    std::memcpy(&value, env->tls_block_ + again, sizeof(value));
+    Check(value == initial, "a live thread reads the reloaded library's initial value");
+  }
+  rendezvous.arrive_and_wait();  // 4
+  rendezvous.arrive_and_wait();  // 5
+  worker.join();
+  // Many unload/reload cycles: nothing grows.
+  const size_t images = g_tls_images.size(), extent = g_tls_offset;
+  const size_t committed = Committed(first.tls_block_, kTlsBlockSize);
+  for (int cycle = 0; cycle < 200; ++cycle) {
+    Check(ApiTlsRetire(again, size) == 1, "each unload retires the module");
+    Check(ApiTlsRegister(size, 16) == again, "each reload gets the same range");
+    std::memcpy(first.tls_block_ + again, &kWritten, sizeof(kWritten));
+    ApiTlsPublish(again, reloaded.get(), sizeof(int), size);
+    int value = 0;
+    std::memcpy(&value, first.tls_block_ + again, sizeof(value));
+    Check(value == initial, "each reload starts from the initial value");
+  }
+  Check(g_tls_images.size() == images && g_tls_offset == extent &&
+            Committed(first.tls_block_, kTlsBlockSize) == committed,
+        "200 unload/reload cycles keep the registry, extent and commitment flat");
+  // Retiring the highest module gives its pages back.
+  Check(ApiTlsRetire(kept, 64) == 1 && g_tls_offset == static_cast<size_t>(again) + size,
+        "retiring the top module lowers the extent");
+  CheckLiveCommit(g_tls_offset);
+  Check(ApiTlsRetire(again, size) == 1 && g_tls_offset == kTcbSize && g_tls_images.empty(),
+        "retiring every module empties the registry");
+  CheckLiveCommit(kTcbSize);
+  first.Detach();
+  second.Detach();
+  Check(g_tls_blocks.empty(), "retirement leaves no live block behind");
 }
 
 void MeasureActiveCommit() {
@@ -678,6 +813,7 @@ int main(int argc, char** argv) {
   enforce = argc < 2 || std::strcmp(argv[1], "measure") != 0;
   fixture::TestMethods();
   if (enforce) fixture::TestActiveCommit();
+  if (enforce) fixture::TestRetire();
   fixture::MeasureActiveCommit();
 #ifndef GESHER_TLS_HOST_BOUNDARY
   if (argc > 2) actual::TestDll(argv[2]);

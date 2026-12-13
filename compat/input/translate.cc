@@ -7,6 +7,7 @@
 #include <android/keycodes.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace gesher {
 namespace input {
@@ -39,6 +40,18 @@ enum : int32_t {
 };
 
 constexpr int32_t kExtended = 0x100;  // the scan code's E0 prefix
+
+// Touchpad pinch-to-zoom geometry (Android pixels). Starting at 250px half-span
+// (500px total span) stays above ScaleGestureDetector's minSpan (27 mm, about
+// 290px at 272 dpi, 430px at 400 dpi) at desktop densities while leaving room
+// to pinch in or out. ACTION_DOWN places pointer 0 at the exact cursor
+// point so ViewGroup hit-testing targets the view under the cursor.
+constexpr float kInitialPinchHalfSpan = 250.0f;
+constexpr float kMinPinchHalfSpan = 10.0f;
+constexpr float kMaxPinchHalfSpan = 10000.0f;
+constexpr float kMinPinchStepFactor = 0.1f;
+constexpr float kMaxPinchStepFactor = 10.0f;
+constexpr float kPinchFactorEpsilon = 1e-4f;
 
 // WindowEvent buttons (1 left, 2 right, 4 middle) are Android's
 // AMOTION_EVENT_BUTTON_PRIMARY, _SECONDARY and _TERTIARY already.
@@ -180,6 +193,7 @@ int32_t MetaState(int32_t modifiers) {
 
 bool AndroidEvent::IsCoalescibleMove() const {
   return kind == kMotion &&
+         classification != android::MotionClassification::PINCH &&
          (action == AMOTION_EVENT_ACTION_MOVE || action == AMOTION_EVENT_ACTION_HOVER_MOVE);
 }
 
@@ -198,6 +212,9 @@ bool Translator::IsInput(const WindowEvent& event) {
     case WindowEvent::kTouchMove:
     case WindowEvent::kTouchUp:
     case WindowEvent::kTouchCancel:
+    case WindowEvent::kPinchBegin:
+    case WindowEvent::kPinchUpdate:
+    case WindowEvent::kPinchEnd:
     case WindowEvent::kOutside:
       return true;
     default:
@@ -214,17 +231,24 @@ void Translator::Translate(const WindowEvent& event, int64_t now_ns,
     case WindowEvent::kMouseMove:
     case WindowEvent::kWheel:
     case WindowEvent::kMouseLeave:
+      if (ArrowMouse(event, now_ns, out)) break;
       Mouse(event, now_ns, out);
       break;
     case WindowEvent::kKeyDown:
     case WindowEvent::kKeyUp:
+      if (ArrowKey(event, now_ns, out)) break;
       Key(event, now_ns, out);
       break;
     case WindowEvent::kTouchDown:
     case WindowEvent::kTouchMove:
     case WindowEvent::kTouchUp:
     case WindowEvent::kTouchCancel:
-      TouchEvent(event, now_ns, out);
+      WindowTouch(event, now_ns, out);
+      break;
+    case WindowEvent::kPinchBegin:
+    case WindowEvent::kPinchUpdate:
+    case WindowEvent::kPinchEnd:
+      PinchEvent(event, now_ns, out);
       break;
     case WindowEvent::kOutside:
       Outside(event, now_ns, out);
@@ -233,7 +257,11 @@ void Translator::Translate(const WindowEvent& event, int64_t now_ns,
       AndroidEvent e;
       e.kind = AndroidEvent::kFocus;
       e.has_focus = event.button != 0;
-      if (!e.has_focus) key_history_.Reset();
+      if (!e.has_focus) {
+        key_history_.Reset();
+        if (pinching_) CancelPinch(now_ns, 0, out);
+        LiftArrows(now_ns, out);
+      }
       e.event_time = now_ns;
       out->push_back(e);
       break;
@@ -278,6 +306,7 @@ void Translator::Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidE
       has_last_ = true;
       last_x_ = x;
       last_y_ = y;
+      if (pinching_) return;
       if (buttons_ != 0) {
         out->push_back(MouseMotion(AMOTION_EVENT_ACTION_MOVE, x, y, t, meta));
       } else if (!hovering_) {
@@ -291,6 +320,7 @@ void Translator::Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidE
     case WindowEvent::kMouseDown: {
       const int32_t button = event.button & 7;
       if (button == 0 || (buttons_ & button) != 0) return;
+      if (pinching_) CancelPinch(t, meta, out);
       has_last_ = true;
       last_x_ = x;
       last_y_ = y;
@@ -326,6 +356,7 @@ void Translator::Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidE
       return;
     }
     case WindowEvent::kMouseCancel: {
+      if (pinching_) CancelPinch(t, meta, out);
       if (buttons_ == 0) return;
       AndroidEvent cancel = MouseMotion(AMOTION_EVENT_ACTION_CANCEL, last_x_, last_y_, t, meta);
       cancel.flags |= AMOTION_EVENT_FLAG_CANCELED;
@@ -337,6 +368,10 @@ void Translator::Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidE
       return;
     }
     case WindowEvent::kWheel: {
+      // A wheel is the application's scroll (Ctrl+wheel with META_CTRL_ON, as
+      // Android delivers it); inside a touchpad pinch it is not mixed into the
+      // gesture's stream.
+      if (pinching_) return;
       AndroidEvent e = MouseMotion(AMOTION_EVENT_ACTION_SCROLL, x, y, t, meta);
       e.coords[0].setAxisValue(AMOTION_EVENT_AXIS_VSCROLL, event.delta);
       e.coords[0].setAxisValue(AMOTION_EVENT_AXIS_HSCROLL, event.delta_x);
@@ -344,6 +379,10 @@ void Translator::Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidE
       return;
     }
     case WindowEvent::kMouseLeave:
+      if (pinching_) {
+        has_last_ = false;
+        return;
+      }
       if (hovering_) {
         hovering_ = false;
         out->push_back(MouseMotion(AMOTION_EVENT_ACTION_HOVER_EXIT, last_x_, last_y_, t, meta));
@@ -402,6 +441,66 @@ void Translator::Key(const WindowEvent& event, int64_t t, std::vector<AndroidEve
   e.down_time = press.down_time;
   e.repeat_count = press.repeat_count;
   out->push_back(e);
+}
+
+void Translator::SetArrowTouch(const ArrowTouchConfig& config, int64_t now_ns,
+                               std::vector<AndroidEvent>* out) {
+  std::vector<WindowEvent> contacts;
+  arrows_.Configure(config, &contacts);
+  Contacts(true, &contacts, now_ns, out);
+}
+
+bool Translator::Contacts(bool taken, std::vector<WindowEvent>* contacts, int64_t t,
+                          std::vector<AndroidEvent>* out) {
+  for (const WindowEvent& contact : *contacts) {
+    if (contact.type == WindowEvent::kTouchDown && hovering_) {
+      // The mouse's hover ends where a finger comes down.
+      hovering_ = false;
+      out->push_back(MouseMotion(AMOTION_EVENT_ACTION_HOVER_EXIT, last_x_, last_y_, t,
+                                 MetaState(contact.modifiers)));
+    }
+    TouchEvent(contact, t, out);
+    if (contact.type == WindowEvent::kTouchDown
+        && std::none_of(touches_.begin(), touches_.end(), [&](const Touch& touch) {
+             return touch.windows_id == contact.pointer;
+           })) {
+      arrows_.Rejected(contact.pointer);  // every pointer in use
+    }
+  }
+  contacts->clear();
+  return taken;
+}
+
+bool Translator::ArrowKey(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out) {
+  std::vector<WindowEvent> contacts;
+  // A finger goes down only between other gestures: not while a mouse button,
+  // a pen or a pinch holds the input.
+  const bool can_start = buttons_ == 0 && !pinching_ && (touches_.empty() || touch_tool_ != 2);
+  return Contacts(arrows_.Key(event, can_start, &contacts), &contacts, t, out);
+}
+
+bool Translator::ArrowMouse(const WindowEvent& event, int64_t t,
+                            std::vector<AndroidEvent>* out) {
+  std::vector<WindowEvent> contacts;
+  // A left button already down is the mouse's gesture, not a second finger.
+  if (buttons_ != 0 && !arrows_.mouse_down()) return false;
+  return Contacts(arrows_.Mouse(event, &contacts), &contacts, t, out);
+}
+
+void Translator::LiftArrows(int64_t t, std::vector<AndroidEvent>* out) {
+  std::vector<WindowEvent> contacts;
+  arrows_.Lift(&contacts);
+  Contacts(true, &contacts, t, out);
+}
+
+void Translator::WindowTouch(const WindowEvent& event, int64_t t,
+                             std::vector<AndroidEvent>* out) {
+  // The window's own contacts never use the joystick's pointer ids.
+  if (event.pointer == ArrowJoystick::kArrowPointer
+      || event.pointer == ArrowJoystick::kMousePointer) return;
+  TouchEvent(event, t, out);
+  // A canceled gesture (every contact) took the joystick's fingers with it.
+  if (event.type == WindowEvent::kTouchCancel) arrows_.Forget();
 }
 
 AndroidEvent Translator::TouchMotion(int32_t action, int64_t t, int32_t meta) const {
@@ -489,6 +588,121 @@ void Translator::TouchEvent(const WindowEvent& event, int64_t t, std::vector<And
     default:
       return;
   }
+}
+
+AndroidEvent Translator::PinchMotion(int32_t action, uint32_t pointer_count, float half_span,
+                                     float scale_factor, int64_t t, int32_t meta) const {
+  AndroidEvent e;
+  e.kind = AndroidEvent::kMotion;
+  e.device_id = kMouseDeviceId;
+  e.source = AINPUT_SOURCE_MOUSE;
+  e.classification = android::MotionClassification::PINCH;
+  e.action = action;
+  e.meta_state = meta;
+  e.button_state = 0;
+  e.down_time = pinch_down_time_;
+  e.event_time = t;
+  const float cx = X(pinch_anchor_x_);
+  const float cy = Y(pinch_anchor_y_);
+  e.cursor_x = cx;
+  e.cursor_y = cy;
+  e.pointer_count = pointer_count;
+  e.properties[0].clear();
+  e.properties[0].id = 0;
+  e.properties[0].toolType = ToolType::FINGER;
+  e.coords[0].clear();
+  // Place ACTION_DOWN at the exact cursor position so Android ViewGroup
+  // hit-testing selects the view under the cursor (even near the left edge).
+  const float p0_x =
+      (pointer_count == 1 && action == AMOTION_EVENT_ACTION_DOWN) ? cx : cx - half_span;
+  e.coords[0].setAxisValue(AMOTION_EVENT_AXIS_X, p0_x);
+  e.coords[0].setAxisValue(AMOTION_EVENT_AXIS_Y, cy);
+  e.coords[0].setAxisValue(AMOTION_EVENT_AXIS_PRESSURE, 1.0f);
+  if (scale_factor > 0.0f) {
+    e.coords[0].setAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR, scale_factor);
+  }
+  if (pointer_count >= 2) {
+    e.properties[1].clear();
+    e.properties[1].id = 1;
+    e.properties[1].toolType = ToolType::FINGER;
+    e.coords[1].clear();
+    e.coords[1].setAxisValue(AMOTION_EVENT_AXIS_X, cx + half_span);
+    e.coords[1].setAxisValue(AMOTION_EVENT_AXIS_Y, cy);
+    e.coords[1].setAxisValue(AMOTION_EVENT_AXIS_PRESSURE, 1.0f);
+  }
+  return e;
+}
+
+void Translator::PinchEvent(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out) {
+  const int32_t meta = MetaState(event.modifiers);
+  switch (event.type) {
+    case WindowEvent::kPinchBegin: {
+      if (pinching_ || buttons_ != 0) return;
+      if (hovering_) {
+        hovering_ = false;
+        out->push_back(MouseMotion(AMOTION_EVENT_ACTION_HOVER_EXIT, event.x, event.y, t, meta));
+      }
+      pinching_ = true;
+      pinch_anchor_x_ = event.x;
+      pinch_anchor_y_ = event.y;
+      pinch_half_span_ = kInitialPinchHalfSpan;
+      pinch_down_time_ = t;
+      has_last_ = true;
+      last_x_ = event.x;
+      last_y_ = event.y;
+      out->push_back(PinchMotion(AMOTION_EVENT_ACTION_DOWN, 1, pinch_half_span_, 0.0f, t, meta));
+      out->push_back(PinchMotion(
+          AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT), 2,
+          pinch_half_span_, 0.0f, t, meta));
+      return;
+    }
+    case WindowEvent::kPinchUpdate: {
+      if (!std::isfinite(event.delta) || event.delta <= 0.0f) return;
+      const float factor = std::clamp(event.delta, kMinPinchStepFactor, kMaxPinchStepFactor);
+      if (std::fabs(factor - 1.0f) < kPinchFactorEpsilon) return;
+      if (!pinching_) {
+        if (buttons_ != 0) return;
+        WindowEvent begin = event;
+        begin.type = WindowEvent::kPinchBegin;
+        PinchEvent(begin, t, out);
+        if (!pinching_) return;
+      }
+      pinch_half_span_ =
+          std::clamp(pinch_half_span_ * factor, kMinPinchHalfSpan, kMaxPinchHalfSpan);
+      out->push_back(
+          PinchMotion(AMOTION_EVENT_ACTION_MOVE, 2, pinch_half_span_, factor, t, meta));
+      return;
+    }
+    case WindowEvent::kPinchEnd: {
+      if (!pinching_) return;
+      out->push_back(PinchMotion(
+          AMOTION_EVENT_ACTION_POINTER_UP | (1 << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT), 2,
+          pinch_half_span_, 0.0f, t, meta));
+      out->push_back(PinchMotion(AMOTION_EVENT_ACTION_UP, 1, pinch_half_span_, 0.0f, t, meta));
+      pinching_ = false;
+      pinch_down_time_ = 0;
+      pinch_half_span_ = kInitialPinchHalfSpan;
+      hovering_ = false;
+      has_last_ = true;
+      last_x_ = pinch_anchor_x_;
+      last_y_ = pinch_anchor_y_;
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+void Translator::CancelPinch(int64_t t, int32_t meta, std::vector<AndroidEvent>* out) {
+  if (!pinching_) return;
+  AndroidEvent cancel =
+      PinchMotion(AMOTION_EVENT_ACTION_CANCEL, 2, pinch_half_span_, 0.0f, t, meta);
+  cancel.flags |= AMOTION_EVENT_FLAG_CANCELED;
+  out->push_back(cancel);
+  pinching_ = false;
+  pinch_down_time_ = 0;
+  pinch_half_span_ = kInitialPinchHalfSpan;
+  hovering_ = false;
 }
 
 }  // namespace input
