@@ -9,55 +9,6 @@
         Background="#F5F6F8"
         AllowDrop="True">
     <Window.Resources>
-        <!-- Shared Android-style app action menu for launcher tiles and app rows. -->
-        <Style x:Key="GesherAppContextMenu" TargetType="{x:Type ContextMenu}">
-            <Setter Property="MinWidth" Value="206"/>
-            <Setter Property="Background" Value="#F7F8FF"/>
-            <Setter Property="BorderBrush" Value="#DDE2EE"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Padding" Value="7"/>
-            <Setter Property="HasDropShadow" Value="True"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="{x:Type ContextMenu}">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="17" Padding="{TemplateBinding Padding}">
-                            <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
-                        </Border>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <Style x:Key="GesherAppContextMenuItem" TargetType="{x:Type MenuItem}">
-            <Setter Property="MinHeight" Value="45"/>
-            <Setter Property="FontSize" Value="14"/>
-            <Setter Property="Padding" Value="14,10"/>
-            <Setter Property="Foreground" Value="#252B36"/>
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="{x:Type MenuItem}">
-                        <Border x:Name="ActionSurface" CornerRadius="11"
-                                Background="{TemplateBinding Background}"
-                                Padding="{TemplateBinding Padding}">
-                            <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"
-                                              VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsHighlighted" Value="True">
-                                <Setter TargetName="ActionSurface" Property="Background" Value="#E3EAF7"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Opacity" Value="0.38"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
         <Style TargetType="Button">
             <Setter Property="Padding" Value="14,8"/>
             <Setter Property="FontSize" Value="13"/>
@@ -93,6 +44,19 @@
             <Style.Triggers>
                 <Trigger Property="IsMouseOver" Value="True">
                     <Setter Property="Background" Value="#175CD3"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Geometry x:Key="HeartGeometry">M 7,12 C 7,12 0,7.5 0,3.6 C 0,1.6 1.6,0 3.6,0 C 5.1,0 6.4,0.9 7,2.2 C 7.6,0.9 8.9,0 10.4,0 C 12.4,0 14,1.6 14,3.6 C 14,7.5 7,12 7,12 Z</Geometry>
+        <Style x:Key="SponsorButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <!-- White text keeps WCAG AA contrast (5.8:1 resting, 7.7:1 hover). -->
+            <Setter Property="Background" Value="#C11574"/>
+            <Setter Property="BorderBrush" Value="#C11574"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#9E165F"/>
+                    <Setter Property="BorderBrush" Value="#9E165F"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
@@ -172,12 +136,20 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                    <TextBlock Text="{DynamicResource Text_cp_title}" FontSize="20" FontWeight="Bold" Foreground="#101828"/>
-                    <TextBlock Text="{DynamicResource Text_cp_subtitle}" FontSize="13" Foreground="#667085" Margin="0,4,0,0"/>
+                    <TextBlock Text="{DynamicResource Text_cp_title}" FontSize="20" FontWeight="Bold" Foreground="#101828" TextWrapping="Wrap"/>
+                    <TextBlock Text="{DynamicResource Text_cp_subtitle}" FontSize="13" Foreground="#667085" Margin="0,4,0,0" TextWrapping="Wrap"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <Border Name="DeviceIndicator" Width="12" Height="12" CornerRadius="6" Background="#98A2B3" Margin="0,0,8,0" VerticalAlignment="Center"/>
                     <TextBlock Name="DeviceStatusText" Text="{DynamicResource Text_cp_device_stopped}" FontSize="13" FontWeight="SemiBold" Foreground="#344054" VerticalAlignment="Center" Margin="0,0,16,0"/>
+                    <Button Name="BtnSponsorHeader" Style="{StaticResource SponsorButton}" Margin="0,0,8,0"
+                            AutomationProperties.Name="{DynamicResource Text_cp_btn_sponsor_header}">
+                        <StackPanel Orientation="Horizontal">
+                            <!-- Decorative heart: a shape, so screen readers read only the label. -->
+                            <Path Data="{StaticResource HeartGeometry}" Fill="#FFFFFF" Width="12" Height="11" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource Text_cp_btn_sponsor_header}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
                     <Button Name="BtnToggleDevice" Content="{DynamicResource Text_cp_btn_start}"/>
                 </StackPanel>
             </Grid>
@@ -266,10 +238,22 @@
         </Border>
 
         <!-- Camera -->
-        <Border Background="#FFFFFF" BorderBrush="#E4E7EC" BorderThickness="1" CornerRadius="10" Padding="18,14">
+        <Border Background="#FFFFFF" BorderBrush="#E4E7EC" BorderThickness="1" CornerRadius="10" Padding="18,14" Margin="0,0,0,16">
             <StackPanel>
                 <TextBlock Text="{DynamicResource Text_cp_camera_title}" FontSize="15" FontWeight="Bold" Foreground="#101828"/>
                 <CheckBox Name="CameraImagePickerFallback" Content="{DynamicResource Text_cp_camera_image_picker}" ToolTip="{DynamicResource Text_cp_camera_image_picker_hint}" FontSize="12" Foreground="#475467" Margin="0,9,0,0"/>
+            </StackPanel>
+        </Border>
+
+        <!-- PC Storage -->
+        <Border Background="#FFFFFF" BorderBrush="#E4E7EC" BorderThickness="1" CornerRadius="10" Padding="18,14">
+            <StackPanel>
+                <TextBlock Text="{DynamicResource Text_cp_pc_storage_title}" FontSize="15" FontWeight="Bold" Foreground="#101828"/>
+                <TextBlock Text="{DynamicResource Text_cp_pc_storage_desc}" TextWrapping="Wrap" FontSize="12" Foreground="#667085" Margin="0,4,0,0"/>
+                <CheckBox Name="PcStorageEnabled" Content="{DynamicResource Text_cp_pc_storage_enable}" ToolTip="{DynamicResource Text_cp_pc_storage_enable_hint}" FontSize="12" Foreground="#475467" Margin="0,9,0,0"/>
+                <TextBlock Text="{DynamicResource Text_cp_pc_storage_drives}" FontSize="12" FontWeight="SemiBold" Foreground="#344054" Margin="0,10,0,4"/>
+                <WrapPanel Name="PcStorageDrivesPanel" Orientation="Horizontal"/>
+                <TextBlock Text="{DynamicResource Text_cp_pc_storage_blocked_note}" TextWrapping="Wrap" FontSize="11" Foreground="#667085" Margin="0,8,0,0"/>
             </StackPanel>
         </Border>
         </StackPanel>
@@ -370,10 +354,10 @@
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
                                         <Image Grid.Column="0" Source="{Binding IconImage}" Width="36" Height="36" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,12,0" MinWidth="0">
-                                            <TextBlock Text="{Binding Label}" FontSize="14" FontWeight="SemiBold" Foreground="#101828" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="40" ToolTip="{Binding Label}"/>
-                                            <TextBlock Text="{Binding Package}" FontSize="12" Foreground="#667085" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Package}"/>
-                                            <TextBlock Text="{Binding ProxyText}" Visibility="{Binding ProxyVisibility}" FontSize="12" Foreground="#175CD3" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding ProxyText}"/>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0,12,0">
+                                            <TextBlock Text="{Binding Label}" FontSize="14" FontWeight="SemiBold" Foreground="#101828"/>
+                                            <TextBlock Text="{Binding Package}" FontSize="12" Foreground="#667085" Margin="0,2,0,0"/>
+                                            <TextBlock Text="{Binding ProxyText}" Visibility="{Binding ProxyVisibility}" FontSize="12" Foreground="#175CD3" Margin="0,2,0,0"/>
                                         </StackPanel>
                                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                             <CheckBox Content="{DynamicResource Text_cp_separate_windows}" ToolTip="{DynamicResource Text_cp_separate_windows_tip}" IsChecked="{Binding SeparateWindows, Mode=OneWay}" Tag="{Binding Package}" VerticalAlignment="Center" Margin="0,0,12,0"/>
@@ -393,17 +377,21 @@
         <!-- Status & Progress Footer -->
         <Border Grid.Row="4" Margin="0,12,0,0">
             <StackPanel>
-            <Border Background="#FFF6FA" BorderBrush="#FCE7F0" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,0,0,12">
+            <Border Background="#FDF2FA" BorderBrush="#F9A8D4" BorderThickness="1" CornerRadius="10" Padding="16,12" Margin="0,0,0,12">
                 <Grid>
                     <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                        <TextBlock Text="{DynamicResource Text_cp_sponsor_title}" FontSize="13" FontWeight="SemiBold" Foreground="#101828" TextWrapping="Wrap"/>
-                        <TextBlock Text="{DynamicResource Text_cp_sponsor_description}" FontSize="12" Foreground="#475467" Margin="0,3,0,0" TextWrapping="Wrap"/>
+                    <Border Width="36" Height="36" CornerRadius="18" Background="#FCE7F6" VerticalAlignment="Center" Margin="0,0,12,0">
+                        <Path Data="{StaticResource HeartGeometry}" Fill="#DD2590" Width="18" Height="16" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel Grid.Column="1" Margin="0,0,16,0" VerticalAlignment="Center">
+                        <TextBlock Text="{DynamicResource Text_cp_sponsor_title}" FontSize="15" FontWeight="Bold" Foreground="#851651" TextWrapping="Wrap"/>
+                        <TextBlock Text="{DynamicResource Text_cp_sponsor_description}" FontSize="12" Foreground="#9E165F" Margin="0,3,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
-                    <Button Name="BtnSponsor" Grid.Column="1" Content="{DynamicResource Text_cp_btn_sponsor}" FontSize="12" Foreground="#C11574" BorderBrush="#FCCEEE" VerticalAlignment="Center"/>
+                    <Button Name="BtnSponsor" Grid.Column="2" Style="{StaticResource SponsorButton}" Content="{DynamicResource Text_cp_btn_sponsor}" VerticalAlignment="Center"/>
                 </Grid>
             </Border>
             <Grid>

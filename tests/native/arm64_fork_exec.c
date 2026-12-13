@@ -659,6 +659,18 @@ static void test_wait_interrupted(void) {
 // `self` is this program's path: it is run again in a small mode (see main).
 static const char* g_self;
 
+// execve through `svc #0` itself (x8 = __NR_execve), not bionic's syscall():
+// the guest's syscall() import is the translator's override, a different path
+// from the SVC instruction packers' loaders execute.
+static long svc_execve(const char* path, char* const* argv, char* const* envp) {
+  register long x8 __asm__("x8") = __NR_execve;
+  register long x0 __asm__("x0") = (long)path;
+  register long x1 __asm__("x1") = (long)argv;
+  register long x2 __asm__("x2") = (long)envp;
+  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+  return x0;
+}
+
 static void test_exec_from_child(void) {
   if (g_self == NULL) {
     check(1, "exec checks need the program's path (not given here)");
@@ -683,6 +695,40 @@ static void test_exec_from_child(void) {
   status = reap(pid, 0);
   checkf(status != -1 && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM,
          "fork + execve: the program's death by SIGTERM is the child's", "status=0x%lx %ld", status, 0);
+
+  // The raw system call (SVC #0, x8 = 221), as packers' loaders make it: the
+  // child's output goes to the parent through a pipe.
+  int raw[2];
+  if (pipe(raw) != 0) { check(0, "pipe"); return; }
+  fflush(stdout);
+  pid = fork();
+  if (pid == 0) {
+    close(raw[0]);
+    if (dup3(raw[1], 1, 0) != 1) _exit(95);
+    close(raw[1]);
+    char* av[] = {(char*)"arm64-fork-exec", (char*)"echo", NULL};
+    svc_execve(g_self, av, environ);
+    _exit(94);
+  }
+  close(raw[1]);
+  char out[64] = {0};
+  ssize_t got = 0, part;
+  while ((part = read(raw[0], out + got, sizeof out - 1 - got)) > 0) got += part;
+  close(raw[0]);
+  status = reap(pid, 0);
+  checkf(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 7 && strstr(out, "spawned-ok") != NULL,
+         "fork + raw execve system call: the program runs with the pipe as its output",
+         "status=0x%lx %ld", status, (long)got);
+
+  // A failed raw execve returns the negative error number, not -1 and errno.
+  pid = fork();
+  if (pid == 0) {
+    char* av[] = {(char*)"x", NULL};
+    _exit(svc_execve("/no/such/program", av, environ) == -ENOENT ? 0 : 1);
+  }
+  status = reap(pid, 0);
+  checkf(status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+         "fork + raw execve of a missing program: -ENOENT", "status=0x%lx %ld", status, 0L);
 
   pid = fork();
   if (pid == 0) {
@@ -1131,9 +1177,11 @@ static void test_condvar_waiters_at_fork(void) {
          "woke=%ld lost=%ld", woke, lost);
 }
 
-// Threads of the parent allocate and free all the time while it forks (ntdll
-// locks every heap for the clone, so they are waiting for the heap then); the
-// child allocates on several threads of its own. No child may hang.
+// Threads of the parent allocate and free all the time while it forks (the
+// fork closes the guest heap gate, so they wait outside the heap for the
+// clone: ntdll's heap lock alone does not stop the low-fragmentation front
+// end); the child allocates on several threads of its own, from the same
+// buckets. No child may hang, crash or fail an allocation.
 static atomic_int g_heap_stop;
 
 static void* heap_churn(void* arg) {
@@ -1168,7 +1216,13 @@ static void test_heap_under_fork(void) {
   for (int i = 0; i < kChurners; ++i) {
     pthread_create(&churners[i], NULL, heap_churn, (void*)(uintptr_t)(i + 1));
   }
-  long ok = 0, hung = 0;
+  // Every child that is not ok says how: fork failed (its errno), the child
+  // exited with another status (11: pthread_create, 12: pthread_join or a
+  // thread's malloc, 13: malloc; a Windows failure code reaches wait as its
+  // low byte, e.g. 116 for STATUS_HEAP_CORRUPTION 0xC0000374), it was killed
+  // by a signal (a crash), or it hung.
+  long ok = 0, hung = 0, fork_failed = 0, exited = 0, signaled = 0, unreaped = 0;
+  int fork_errno = 0, exit_code = 0, signal_number = 0;
   for (int i = 0; i < kRounds; ++i) {
     fflush(stdout);
     pid_t pid = fork();
@@ -1184,14 +1238,38 @@ static void test_heap_under_fork(void) {
       }
       _exit(r == NULL ? 0 : 13);
     }
-    const int status = pid > 0 ? reap_within(pid, 15000) : -1;
-    if (status == 0) ++ok;
-    else if (status == -2) ++hung;
+    if (pid < 0) {
+      ++fork_failed;
+      fork_errno = errno;
+      continue;
+    }
+    const int status = reap_within(pid, 15000);
+    if (status == 0) {
+      ++ok;
+    } else if (status == -2) {
+      ++hung;
+    } else if (status == -1) {
+      ++unreaped;
+    } else if (WIFSIGNALED(status)) {
+      ++signaled;
+      signal_number = WTERMSIG(status);
+    } else {
+      ++exited;
+      exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : status;
+    }
   }
   atomic_store(&g_heap_stop, 1);
   for (int i = 0; i < kChurners; ++i) pthread_join(churners[i], NULL);
-  checkf(ok == kRounds, "children allocate on several threads while the parent's threads churned the heap at the fork",
-         "ok=%ld hung=%ld", ok, hung);
+  const char* what = "children allocate on several threads while the parent's threads churned the heap at the fork";
+  if (ok == kRounds) {
+    check(1, what);
+    return;
+  }
+  printf("FAIL %s: ok=%ld hung=%ld fork_failed=%ld (last errno %d) exited=%ld (last exit status %d) "
+         "signaled=%ld (last signal %d) unreaped=%ld\n",
+         what, ok, hung, fork_failed, fork_errno, exited, exit_code, signaled, signal_number, unreaped);
+  fflush(stdout);
+  ++failures;
 }
 
 // --- ptrace across fork (ADR 0092, 0093) --------------------------------------

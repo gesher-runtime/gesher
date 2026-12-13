@@ -10,6 +10,7 @@
 
 #include <input/Input.h>
 
+#include "arrow_joystick.h"
 #include "gesher_window.h"
 #include "key_history.h"
 
@@ -43,6 +44,7 @@ struct AndroidEvent {
   // Motions.
   int32_t action_button = 0;
   int32_t button_state = 0;
+  android::MotionClassification classification = android::MotionClassification::NONE;
   float cursor_x = 0, cursor_y = 0;  // AMOTION_EVENT_INVALID_CURSOR_POSITION for touch
   uint32_t pointer_count = 0;
   android::PointerProperties properties[MAX_POINTERS];
@@ -86,6 +88,13 @@ class Translator {
   // kClose and kChar).
   static bool IsInput(const WindowEvent& event);
 
+  // The arrow keys as a touch joystick (arrow_joystick.h). A change lifts a
+  // finger the joystick holds; its UP is appended to `out`.
+  void SetArrowTouch(const ArrowTouchConfig& config, int64_t now_ns,
+                     std::vector<AndroidEvent>* out);
+  // The client area's size in pixels (kResize), where the joystick's anchor is.
+  void SetClientSize(int32_t width, int32_t height) { arrows_.SetClientSize(width, height); }
+
  private:
   struct Touch {
     int32_t windows_id;
@@ -96,9 +105,22 @@ class Translator {
   void Mouse(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   void Key(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   void TouchEvent(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
+  // Sends the joystick's contacts through TouchEvent; returns `taken`.
+  bool Contacts(bool taken, std::vector<WindowEvent>* contacts, int64_t t,
+                std::vector<AndroidEvent>* out);
+  // The joystick's share of Translate: true when it took the key or mouse event.
+  bool ArrowKey(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
+  bool ArrowMouse(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
+  void LiftArrows(int64_t t, std::vector<AndroidEvent>* out);
+  // The window's own touch contacts.
+  void WindowTouch(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
+  void PinchEvent(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
+  void CancelPinch(int64_t t, int32_t meta, std::vector<AndroidEvent>* out);
   void Outside(const WindowEvent& event, int64_t t, std::vector<AndroidEvent>* out);
   AndroidEvent MouseMotion(int32_t action, float x, float y, int64_t t, int32_t meta) const;
   AndroidEvent TouchMotion(int32_t action, int64_t t, int32_t meta) const;
+  AndroidEvent PinchMotion(int32_t action, uint32_t pointer_count, float half_span,
+                           float scale_factor, int64_t t, int32_t meta) const;
   float X(float x) const { return x * options_.scale + options_.offset_x; }
   float Y(float y) const { return y * options_.scale + options_.offset_y; }
 
@@ -109,12 +131,19 @@ class Translator {
   bool has_last_ = false;
   float last_x_ = 0, last_y_ = 0;  // window pixels
   int64_t mouse_down_time_ = 0;
+  // Touchpad pinch.
+  bool pinching_ = false;
+  float pinch_anchor_x_ = 0, pinch_anchor_y_ = 0;  // window pixels
+  float pinch_half_span_ = 250.0f;                 // Android pixels
+  int64_t pinch_down_time_ = 0;
   // Keys.
   KeyHistory key_history_;
   // Touch.
   std::vector<Touch> touches_;  // by Android id
   int32_t touch_tool_ = 1;      // the gesture's first contact: 1 finger, 2 pen
   int64_t touch_down_time_ = 0;
+  // The arrow keys' (and while they hold it, the left button's) fingers.
+  ArrowJoystick arrows_;
 };
 
 }  // namespace input

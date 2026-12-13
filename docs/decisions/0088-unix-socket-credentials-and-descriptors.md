@@ -1,13 +1,17 @@
 # 0088: AF_UNIX credentials and descriptor passing
 
 Status: accepted, 2026-11-20 (the maintainer accepted the credentials' trust
-boundary in section 2). Phases 1, 2 and 3 are implemented for socketpairs;
-section 5 records where the implementation differs from sections 1 and 3.
+boundary in section 2). Phases 1, 2 and 3 are implemented for socketpairs,
+and `SCM_RIGHTS` also for named (filesystem) stream connections (the
+maintainer approved hidden per-connection names and broker slots for them,
+2026-11-30); section 5 records where the implementation differs from
+sections 1 and 3.
 
 ## Context
 
 Gesher's `AF_UNIX` sockets are loopback TCP (stream) and connected UDP
-(`SOCK_SEQPACKET`, `SOCK_DGRAM`) pairs ([0009](0009-socket-fds.md),
+(`SOCK_SEQPACKET`, `SOCK_DGRAM`) pairs (`SOCK_SEQPACKET` is TCP since N44,
+section 5) ([0009](0009-socket-fds.md),
 [0027](0027-input-channel-and-win32-translation.md)). They carry bytes only:
 `sendmsg` with control data fails with `EOPNOTSUPP`, `recvmsg` returns no
 control data, and `SO_PASSCRED` and `SO_PEERCRED` fail with `ENOPROTOOPT`
@@ -145,72 +149,274 @@ Each phase is a PR with contract tests:
 
 ### 5. As implemented
 
-- **Binder (phase 3)** does not use broker tokens. binderd already duplicates
-  each `BINDER_TYPE_FD` handle into the receiver; a socket's fd sends its
-  `SOCKET` handle, and its description's state (datagram or stream pair,
-  `SO_PASSCRED`, `O_NONBLOCK`, `SO_PEERCRED`'s pid) travels in the fd object's
-  `pad_flags`, which the kernel ABI leaves unused, and `SO_PEERCRED`'s uid in
-  the high 32 bits of its `cookie`, whose low bits keep libbinder's value
-  (`TransferSocket`, `AdoptSocket` in `socket.cc`). Through the broker the
-  same 64-bit metadata travels with each handle. The received end reports the
-  pair's creator, not the receiver, which may run as another uid. The receiver registers the duplicated handle as
-  a socket. Sockets are duplicated with `DuplicateHandle`, as inherited
-  sockets are, not `WSADuplicateSocketW`: the broker does not know the
-  receiver when the descriptor is deposited.
-- **The broker (phase 2)** is a third kind of binderd connection
-  (`binder_wire.h`, `kHelloRights`). binderd knows the caller by the pipe's
-  client process id. Tokens are 128 bits from `BCryptGenRandom`. Datagram pairs
-  carry the token after the header (`descriptors` is the count, `size` 40).
-- **Open file descriptions** travel with ordinary files and pipes through both
-  Binder and `SCM_RIGHTS`. The sender pins the file and its shared description
-  until the broker duplicates both; the receiver adopts that pair atomically.
-  Shared status and revocation therefore survive forwarding a BlobStore
-  descriptor from Binder through an AF_UNIX socket. Socket records use their
-  distinct socket metadata and never acquire a file-description section.
-  Binder protocol 4 and rights protocol 5 reject older peers that cannot carry
-  these ownership records. Ordinary Binder files retain all cookie bits.
-  Memfd I/O checks seals on the pinned native file, including stream writes
-  and append's actual EOF, so descriptor-number reuse cannot redirect policy
-  checks to a different file.
-- **Stream pairs are not framed.** A record header cannot keep a nonblocking
-  stream `send`'s partial-write result without buffering bytes Gesher would
-  then have to flush by itself. Instead, a stream pair's descriptors wait in
-  a queue at the broker, keyed by the connection's two loopback ports, and are
-  queued before the bytes sent with them are written, at the position of
-  their first byte in the stream. Each end's positions (bytes sent from it and
-  read at it) are kept in a section the broker owns, by the end's loopback
-  port, by every process that holds the end, so they follow it through
-  Binder, `SCM_RIGHTS` and `exec`. A read takes the groups whose first byte it
-  returned, when the broker's doorbell (the lowest waiting position per
-  receiving port) says one is due: into the control buffer, as many as fit,
-  with `MSG_CTRUNC` for the rest; a read without control data (`read`,
-  `recv`, `recvmsg` without room) discards them, as on Linux. Descriptors
-  therefore never arrive with bytes sent before them. That is a contract
-  Gecko's IPC checks: a channel that holds descriptors when its input ends at
-  a message boundary is closed as a rogue sender (`ipc_channel_posix.cc`).
-  When descriptors arrived early, Firefox's content-to-GPU channel was closed
-  that way under load, and the page stayed white. Differences from Linux:
-  - a read can return the descriptors of several messages; Linux ends a read
-    after the first chunk that carries descriptors;
-  - two threads or processes writing on one end at once can make a group's
-    position precede bytes written concurrently with it.
-- **Not done:** descriptors in flight are not released when the receiving end
-  closes (they stay in binderd). The in-flight limit (65536, `ETOOMANYREFS`)
-  is binderd's in total, not per sender as section 3 planned. A stream
-  connection's queue is known by its two loopback ports, and the broker does
-  not check that a process depositing or taking descriptors holds an end of
-  that connection. Gesher's processes run as one Windows user without an
-  AppContainer, so a process could reach the other's handles regardless;
-  binding queues to the connection's processes is left with the release of
-  in-flight descriptors. `SCM_RIGHTS` on
-  named `AF_UNIX` sockets and on `AF_INET` sockets still fails with
-  `EOPNOTSUPP`; so does `SCM_RIGHTS` without a broker (`$GESHER_BINDER`).
+The current implementation uses Binder wire version **7**, rights protocol
+**11**, and versioned broker sections. Both handshakes reject an older peer
+before interpreting socket ownership records. These paragraphs supersede the
+original transport proposal above; one installed Gesher supplies its broker
+and clients together.
+
+#### Shared socket descriptions and ownership
+
+Every Unix pair and every native Unix stream receives a canonical, anonymous
+Windows section when its open description is created. The fixed-width shared
+layout records its identity, lifecycle phase, logical options, connection
+slots, and I/O positions. An anonymous mutex belongs to that exact section.
+`dup`, Binder, and `SCM_RIGHTS` all retain the same description, including a
+socket transferred **before** `connect` or `listen`. `SO_LINGER` therefore
+keeps its full integer duration, including a disabled option's retained value,
+and a later change is visible through every alias. A newly accepted socket
+starts with the Unix default linger option; it does not inherit the listener's
+value. Unix linger never turns the native transport's close into an abortive
+TCP reset or a blocking linger.
+
+A live endpoint owner holds three related handles: section, mutex, and native
+socket. Acquisition duplicates the section first and the native socket last;
+release closes the native socket before dropping its section capability.
+Metadata views do not count as endpoint owners. If a native close fails, the
+paired capability remains quarantined and a retry worker releases it only
+after the native handle has really closed. This replaces checking a native
+socket's handle count immediately before closing it: two simultaneous closers
+can both observe the other handle, so that check cannot establish final
+ownership.
+
+For canonical socket records, Binder carries the mutex handle in its socket
+metadata and the section handle in the file-description field; ordinary file
+records and the application's low cookie bits retain their meaning. Legacy
+Internet socket metadata remains separate. The broker validates the actual
+section and mutex objects rather than trusting a caller's identity integer.
+Receiver deliveries use explicit staging: validate the complete reply,
+duplicate independent local owners, acknowledge the broker's staging, then
+publish descriptors. A lost reply or acknowledgment closes the session; it
+does not replay a mutating request or close a numeric handle that the receiver
+never owned.
+
+#### Native listeners and connection generations
+
+A managed bind runs in the broker and retains the actual bound filesystem
+identity from that operation, even before `listen`. The caller resolves the
+native path in its own working directory before the RPC; the broker does not
+interpret a caller-relative name in its own directory. The shared description
+separately preserves the original public bound name. Transferring a bound socket,
+changing cwd, renaming or unlinking its file before `listen` does not change
+that name or require reopening the original pathname. Accepted local names
+and a managed client's peer name come from the actual listener generation.
+
+Public name queries consult that canonical state before a native name query:
+a duplicated Winsock provider context can still report an endpoint as unbound
+or unconnected after the broker completed its actual bind or connect. A
+proposed peer name is unavailable until positive connection publication;
+preparing, failed and retired states do not become successful name queries.
+Polling still samples real native readiness after completion, without treating
+the alias's stale name context as evidence of a disconnected socket.
+
+Bind, listen and shutdown distinguish private endpoint-gate contention from a native
+operation's error. Only a private busy reply issued before native work permits
+retry of the same captured socket and serialized request. Native errors and
+malformed or lost replies never replay a potentially completed operation.
+Cancellation releases the captured capability and request outside the transport
+mutex.
+
+The native Windows AF_UNIX pathname must fit its 107-byte UTF-8 bound after
+resolution. An overlong native target fails explicitly with `ENAMETOOLONG`
+before binding or connecting. Brokerless paths retain their native behavior.
+
+A managed listener retains its actual native socket and bound filesystem
+identity. An unbound Gesher client connects through the broker under the
+caller's authenticated pipe impersonation. The broker binds a unique hidden
+client pathname and performs the real native connect. Registration owns that
+pathname from the pending phase onward; it does not depend on a later rights
+message or on the caller reaching `accept`.
+
+The listener's persistent identity handle permits rename and deletion. A
+separate, short admission pin protects the final pathname-identity check and
+one nonblocking native connect; it is released before draining the listener,
+waiting, or doing another RPC. Rename and unlink/rebind consequently select
+an actual listener generation. A successful native connection is published
+only after that generation accepted its matching hidden peer. The broker
+owns accepted endpoints in the bounded backlog until the application accepts
+them, so a client closing before `accept`, or the listener closing with a
+pending connection, has a defined owner and retirement path.
+
+Initial connections to an external listener, explicitly bound clients, and
+connections made without a broker retain their ordinary byte transport and
+explicitly reject unsupported ancillary passing. Once a client has entered a
+managed hidden-bound attempt it cannot fall back to an unrelated external
+listener. A failed generation can be retried against another managed listener;
+a terminal failure after hidden binding requires a fresh socket for an
+external connection. Hidden names remain unnamed in the public Unix address
+API. `recvfrom` on the accepting side leaves the source buffer untouched with
+length zero; EOF likewise has no source message.
+
+For an explicitly bound runtime client, the broker uses the actual bind
+owner's native provider context. When the peer is a managed listener, a fresh
+32-byte random preface identifies the actual accepted connection before either
+end exposes application I/O. Only full equality authorizes consuming that
+preface and publishing the original client and listener names. Pathname or
+process identity alone cannot identify a connection: renamed and replacement
+client bindings can retain the same native pathname. The connection remains
+byte-only and does not acquire descriptor-transfer support. After association,
+ordinary application bytes and native blocking-mode changes retain their normal
+behavior. Ordinary external clients keep their actual accepted native names
+and their bytes pass unchanged. While a bound association remains private,
+send and shutdown return `ENOTCONN`, and stream receive returns `EINVAL`;
+none enters the descriptor protocol or reads private bytes. A later call
+selects ordinary native I/O only after positive association publication.
+
+An original pre-bind Winsock alias can retain an unbound provider context
+after another alias connects. Byte receive therefore uses the connected
+`WSARecv` entry, with canonical source names supplied separately. The broker
+retains the actual bind/connect owner for established bound-client control.
+Only a positively published byte-only connection routes shutdown through the
+existing socket shutdown request. The broker authenticates the imported
+native object against that retained owner under the endpoint gate, performs
+the real native shutdown, and returns its actual result. Ordinary byte I/O
+continues through the caller's aliases.
+
+Completion releases the asynchronous operation's capability. The retained
+native control handle belongs to the existing bound-socket registration and
+adds no external lifetime root. The canonical collector retires it and its
+filesystem identity after the last application, operation or transfer owner
+disappears, including process death. Retirement acquires its cleanup
+capability before releasing the registration, closes the native handle first,
+and retains failed closes in the existing retry quarantine.
+
+The classification work is bounded and retains explicit owners while pending.
+A partial or failed private exchange is aborted through native zero-timeout
+linger on the actual authenticated bind/connect owner, without a preceding
+shutdown;
+shutdown would preserve queued prefix bytes on the tested Windows provider.
+No incomplete private exchange is exposed as external application data. The
+Windows component requires successful native abort verification on that
+actual owner after handle churn, while two surviving aliases remain live.
+Disabled linger is restored through a surviving alias before the first peer
+observation. It also exercises raw Winsock clients alongside runtime clients
+at replaced pathname generations.
+
+#### Broker-owned I/O and descriptor positions
+
+Managed descriptor streams are **unframed** native byte streams. Every send
+and receive on those streams, including calls without ancillary data, runs as
+one nonblocking attempt in the broker.
+The canonical endpoint mutex and registry lock cover that native attempt and
+its corresponding positions and rights commit. A client does not hold an
+endpoint mutex while waiting for an RPC or socket readiness. Blocking behavior,
+timeouts, cancellation, and `MSG_WAITALL` are implemented by the caller around
+these bounded attempts. A prepared send retains the exact outgoing descriptors
+and payload across `EAGAIN`; descriptor-number reuse cannot redirect a retry.
+A lost reply returns an error without replaying possibly committed I/O.
+The managed transport rejects `MSG_OOB` with `EOPNOTSUPP` before native I/O
+or rights publication: urgent bytes have a separate native position and are
+not represented by the ordinary byte/descriptor stream contract.
+
+For a rights-bearing stream send the broker publishes the group immediately
+before the native write under the same lock. Failure or a zero-byte write
+releases it; a partial write fixes the group's boundary to the bytes actually
+accepted. The reader uses those positions to stop at the ancillary boundary,
+including `MSG_WAITALL` and reads without a control buffer. `MSG_PEEK` obtains
+fresh descriptors and leaves the original group queued. The operation and
+accounting share one owner, so a sender or reader exiting between a native
+call and a client-side counter update cannot desynchronize the stream.
+
+A single stream attempt transfers at most 4 MiB and may report a normal partial
+write. This is a transport bound, not a record boundary exposed to the caller.
+Linux may split a large rights-bearing write into smaller kernel buffers based
+on `SO_SNDBUF`; Gesher uses the actual native attempt's accepted extent.
+`SCM_MAX_FD` remains 253. In-flight limits remain per sending process rather
+than per Linux user, with a broker-wide limit of 65,536 descriptors. The
+authenticated pid and native process creation time identify one process
+incarnation. Concurrent broker sessions and reconnects share its quota;
+disconnect does not erase successful queued sends. The identity is released
+only when both its last session and its last in-flight descriptor are gone.
+
+#### Datagram and sequential-packet records
+
+`SOCK_DGRAM` pairs retain their connected UDP transport. `SOCK_SEQPACKET`
+pairs use real loopback TCP with complete data records, including credentials,
+payload length and optional rights token. The broker owns framing and parsing,
+so different processes holding the same end cannot interleave a record. A
+partially accepted sequential-packet record keeps its remaining native bytes
+in the broker, which pumps that tail before accepting the next record. The
+record, its rights and its tail remain one owned operation if the sending
+process exits. Public receive results strip framing and preserve `MSG_TRUNC`,
+`MSG_CTRUNC`, zero-length records, and peek semantics.
+
+Sequential-packet write shutdown is a durable broker operation. Without a
+tail it performs the native shutdown immediately; with an already committed
+tail it prevents further writes and queues the native shutdown after those
+bytes. The caller need not wait for its peer to start reading. The peer does
+not become readable for EOF until the queued bytes and actual
+native write shutdown have completed, including repeated shutdown calls.
+Read shutdown prevents future peer writes while preserving already accepted payload
+and rights; the native receive shutdown follows their consumption. Message
+counts distinguish a zero-length record from an empty queue. A sequential-packet
+endpoint also has an internal protocol owner:
+a retained native handle used to drain unread input before final native close.
+It is excluded from external lifetime roots. Retirement discards unread rights,
+records the peer's pending reset, and closes the native handle in order, while
+preserving already queued records for the surviving peer. Managed stream and
+datagram descriptor transports need no such draining sentinel. The retained
+bound-stream control owner described above follows its binding's canonical
+reachability and supplies the real provider context for control operations.
+
+The stream and sequential-packet implementation preserves native byte flow and
+backpressure. It does not claim Linux's exact buffer accounting: Windows'
+transport buffers and the sequential-packet framing overhead determine
+capacity. Existing signal behavior also remains: socket failures report
+`EPIPE`; Gesher does not generate `SIGPIPE` for these sockets.
+
+#### Retirement, process exit, and cycles
+
+The broker keeps one section observer per canonical endpoint and counts its
+own internal capabilities separately from real external owners. External
+capabilities include application descriptors, live caller operation pins, and
+staged receiver deliveries. A persistent asynchronous connect held by the
+broker is an internal capability; it is released when the caller's last
+external owner disappears. In-flight socket descriptors are graph edges from the
+receiving endpoint to the transferred endpoint; pending accepts are edges
+from the listener. A connection's peer is not itself an ownership edge.
+Sequential-packet protocol and tail owners are internal references and do not
+keep an otherwise unreachable cycle alive.
+
+Collection traces from external roots and retires unreachable endpoints,
+including self-cycles and multi-socket cycles. An unavailable kernel ownership
+query is treated conservatively, never as proof of death. Retirement releases
+queued rights, pending accepts, hidden names and connection slots, even for
+byte-only connections and for holders killed without running close. A
+synchronous refresh follows an explicit release; a periodic broker worker also
+collects process-death cases without waiting for another rights message or
+quota failure. The existing legacy sweep still guards each snapshot with the
+exact connection identity, so a stale observation cannot retire a reused slot.
+
+The canonical graph therefore covers concurrent final close, a transferred
+pre-connect socket, late accept, listener destruction, byte-only process exit,
+and rights cycles. It does not rely on absence from a recent-holder list or
+on the continued presence of queued descriptors to discover a live endpoint.
+
+#### Validation and remaining API scope
+
+`tools/unix-rights-retirement` builds production `binderd` and the production
+POSIX layer, portable Linux oracles, native multiprocess fixtures, and a real
+Binder socket-transfer probe. Its CI runs Windows Server 2022 and 2025 without
+fixture retries, validates the exact source/binary receipt, and owns and reaps
+every fixture's process tree. The main CI also runs the guest C contracts
+through the bionic/ELF path. Host native-boundary tests separately exercise
+partial handle acquisition, malformed replies, lost acknowledgments, native
+I/O failure and ownership ordering under AddressSanitizer/UndefinedBehaviorSanitizer.
+These layers provide different evidence; an extracted host test is not a
+Windows runtime result.
+
+`SCM_RIGHTS` on Internet carriers, unsupported external named connections,
+and operation without a broker still fails explicitly with `EOPNOTSUPP`.
+The earlier credential trust decision in section 2 remains: broker-authenticated
+process identity does not turn a claimed Android uid/gid into a Windows kernel
+credential. Descriptor kinds without a supported transfer representation
+continue to fail explicitly.
 
 ## Consequences
 
-- Every `AF_UNIX` message pays a small header and, for descriptors, broker
-  round trips. Throughput is measured against the input channel's needs
-  (0027) before phase 1 is merged.
+- Each managed native I/O attempt pays a broker round trip. Datagram and
+  sequential-packet records also carry a small header; streams remain
+  unframed. The component exercises actual payloads, buffering and deadlines.
 - Apps that check `SO_PEERCRED`/`SCM_CREDENTIALS` get the real pid, uid and
   gid of a Gesher sender. The trust boundary in section 2 is documented, and
   not silently equated with the kernel's.

@@ -36,6 +36,8 @@ using namespace gesher::input;
 
 // touch_inject.cc (windows.h, apart from AOSP's headers).
 unsigned long ProbeInjectTouch(void* hwnd, int x, int y);
+// touchpad_probe.cc (windows.h too): the DirectManipulation touchpad viewport.
+void ProbeTouchpadDirectManipulation(void (*check)(bool, const char*));
 
 namespace {
 
@@ -221,6 +223,109 @@ void TestKeyContracts() {
   auto fresh = key('A', 30, true, true, 1000);
   check(fresh.down_time == 1000 && fresh.repeat_count == 0,
         "translate: focus loss clears key history");
+}
+
+// The arrow keys as a touch joystick (arrow_joystick.h) through the translator:
+// off they are DPAD keys; on, a finger on SOURCE_TOUCHSCREEN that the left
+// button joins as a second finger, lifted when the window loses focus.
+void TestArrowJoystick() {
+  Translator t(TranslateOptions{});
+  std::vector<AndroidEvent> out;
+  WindowEvent right = Event(WindowEvent::kKeyDown);
+  right.key = 0x27;
+  right.scan = 0x14D;
+  t.Translate(right, 1, &out);
+  check(out.size() == 1 && out[0].kind == AndroidEvent::kKey &&
+            out[0].key_code == AKEYCODE_DPAD_RIGHT,
+        "arrow joystick: off by default (Right is DPAD_RIGHT)");
+  right.type = WindowEvent::kKeyUp;
+  t.Translate(right, 2, &out);
+  out.clear();
+
+  t.SetClientSize(1000, 500);
+  ArrowTouchConfig on;
+  on.enabled = true;
+  t.SetArrowTouch(on, 3, &out);
+  check(out.empty(), "arrow joystick: turning it on sends nothing");
+  right.type = WindowEvent::kKeyDown;
+  t.Translate(right, 4, &out);
+  check(out.size() == 2 && out[0].kind == AndroidEvent::kMotion &&
+            out[0].source == AINPUT_SOURCE_TOUCHSCREEN &&
+            out[0].action == AMOTION_EVENT_ACTION_DOWN && Near(out[0].coords[0].getX(), 200) &&
+            Near(out[0].coords[0].getY(), 375) && out[1].action == AMOTION_EVENT_ACTION_MOVE &&
+            Near(out[1].coords[0].getX(), 260) && Near(out[1].coords[0].getY(), 375),
+        "arrow joystick: Right puts a finger down at the anchor and drags it right");
+  out.clear();
+  WindowEvent ctrlUp = Event(WindowEvent::kKeyDown);
+  ctrlUp.key = 0x26;
+  ctrlUp.scan = 0x148;
+  ctrlUp.modifiers = gesher::kModifierCtrlLeft;
+  t.Translate(ctrlUp, 5, &out);
+  check(out.size() == 1 && out[0].kind == AndroidEvent::kKey &&
+            out[0].key_code == AKEYCODE_DPAD_UP,
+        "arrow joystick: Ctrl+Up stays a DPAD key");
+  out.clear();
+  ctrlUp.modifiers = 0;
+  ctrlUp.repeat = 1;
+  t.Translate(ctrlUp, 5, &out);
+  ctrlUp.type = WindowEvent::kKeyUp;
+  ctrlUp.repeat = 0;
+  t.Translate(ctrlUp, 5, &out);
+  check(out.size() == 2 && out[0].kind == AndroidEvent::kKey && out[1].kind == AndroidEvent::kKey &&
+            out[1].action == AKEY_EVENT_ACTION_UP && out[1].key_code == AKEYCODE_DPAD_UP,
+        "arrow joystick: Up stays a DPAD key to its release after Ctrl is let go");
+  out.clear();
+  WindowEvent click = Event(WindowEvent::kMouseDown, 700, 100);
+  click.button = 1;
+  t.Translate(click, 6, &out);
+  check(out.size() == 1 && out[0].source == AINPUT_SOURCE_TOUCHSCREEN &&
+            out[0].action == (AMOTION_EVENT_ACTION_POINTER_DOWN |
+                              (1 << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)) &&
+            out[0].pointer_count == 2 && Near(out[0].coords[1].getX(), 700),
+        "arrow joystick: the left button is a second finger while the arrow one is down");
+  out.clear();
+  WindowEvent blur = Event(WindowEvent::kFocus);
+  blur.button = 0;
+  t.Translate(blur, 7, &out);
+  check(out.size() == 3 && out[0].action == (AMOTION_EVENT_ACTION_POINTER_UP |
+                                             (1 << AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)) &&
+            out[1].action == AMOTION_EVENT_ACTION_UP && out[2].kind == AndroidEvent::kFocus,
+        "arrow joystick: losing focus lifts both fingers before the focus change");
+  out.clear();
+  right.type = WindowEvent::kKeyUp;
+  t.Translate(right, 8, &out);
+  check(out.empty(), "arrow joystick: a lifted arrow's release sends nothing");
+
+  // A hovering mouse leaves before the finger comes down; a mouse button
+  // already down keeps the arrows DPAD keys.
+  Translator h(TranslateOptions{});
+  h.SetClientSize(1000, 500);
+  h.SetArrowTouch(on, 10, &out);
+  WindowEvent hover = Event(WindowEvent::kMouseMove, 30, 40);
+  h.Translate(hover, 11, &out);
+  out.clear();
+  WindowEvent left = Event(WindowEvent::kKeyDown);
+  left.key = 0x25;
+  left.scan = 0x14B;
+  h.Translate(left, 12, &out);
+  check(out.size() == 3 && out[0].action == AMOTION_EVENT_ACTION_HOVER_EXIT &&
+            out[0].source == AINPUT_SOURCE_MOUSE && out[1].action == AMOTION_EVENT_ACTION_DOWN &&
+            out[1].source == AINPUT_SOURCE_TOUCHSCREEN,
+        "arrow joystick: HOVER_EXIT before the finger comes down");
+  left.type = WindowEvent::kKeyUp;
+  h.Translate(left, 13, &out);
+  out.clear();
+  WindowEvent press = Event(WindowEvent::kMouseDown, 30, 40);
+  press.button = 1;
+  h.Translate(press, 14, &out);
+  out.clear();
+  left.type = WindowEvent::kKeyDown;
+  h.Translate(left, 15, &out);
+  left.type = WindowEvent::kKeyUp;
+  h.Translate(left, 16, &out);
+  check(out.size() == 2 && out[0].kind == AndroidEvent::kKey &&
+            out[0].key_code == AKEYCODE_DPAD_LEFT && out[1].kind == AndroidEvent::kKey,
+        "arrow joystick: with a mouse button down the arrows stay DPAD keys");
 }
 
 void TestMouseCancellation() {
@@ -533,6 +638,87 @@ void TestChannel() {
   }
   check(injected, "gesher_input_inject: shift+A arrives with META_SHIFT_ON|META_SHIFT_LEFT_ON");
 
+  // Touchpad pinch (DirectManipulation WindowEvents -> MotionClassification::PINCH).
+  WindowEvent pinch_begin = Event(WindowEvent::kPinchBegin);
+  pinch_begin.x = 100;
+  pinch_begin.y = 80;
+  WindowEvent pinch_update = Event(WindowEvent::kPinchUpdate);
+  pinch_update.x = 100;
+  pinch_update.y = 80;
+  pinch_update.delta = 1.5f;
+  WindowEvent pinch_end = Event(WindowEvent::kPinchEnd);
+  pinch_end.x = 100;
+  pinch_end.y = 80;
+  gesher_input_inject(connection, &pinch_begin);
+  gesher_input_inject(connection, &pinch_update);
+  gesher_input_inject(connection, &pinch_end);
+  struct PinchRec {
+    int action = 0;
+    size_t pointers = 0;
+    android::MotionClassification cls = android::MotionClassification::NONE;
+    float scale = 0.0f;
+  };
+  std::vector<PinchRec> pinch_got;
+  for (int i = 0; i < 100 && pinch_got.size() < 5; i++) {
+    clientChannel->waitForMessage(std::chrono::milliseconds(50));
+    uint32_t seq_no = 0;
+    android::InputEvent* event = nullptr;
+    while (consumer.consume(&factory, true, -1, &seq_no, &event) == android::OK &&
+           event != nullptr) {
+      if (event->getType() == android::InputEventType::MOTION) {
+        auto* m = static_cast<android::MotionEvent*>(event);
+        if (m->getClassification() == android::MotionClassification::PINCH) {
+          pinch_got.push_back(
+              {m->getAction(), m->getPointerCount(), m->getClassification(),
+               m->getAxisValue(AMOTION_EVENT_AXIS_GESTURE_PINCH_SCALE_FACTOR, 0)});
+        }
+      }
+      consumer.sendFinishedSignal(seq_no, true);
+      event = nullptr;
+    }
+  }
+  bool dm_pinch_ok =
+      pinch_got.size() == 5 && pinch_got[0].action == AMOTION_EVENT_ACTION_DOWN &&
+      pinch_got[1].action == (AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8)) &&
+      pinch_got[2].action == AMOTION_EVENT_ACTION_MOVE && pinch_got[2].pointers == 2 &&
+      Near(pinch_got[2].scale, 1.5f) &&
+      pinch_got[3].action == (AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8)) &&
+      pinch_got[4].action == AMOTION_EVENT_ACTION_UP;
+  check(dm_pinch_ok, "touchpad pinch (DirectManipulation events): DOWN, POINTER_DOWN, MOVE "
+                     "(PINCH_SCALE_FACTOR 1.5), POINTER_UP, UP over InputChannel");
+
+  // Ctrl+WM_MOUSEWHEEL posted to the Win32 window stays the application's
+  // scroll (ACTION_SCROLL, META_CTRL_ON), not a synthetic pinch.
+  POINT ctrl_wheel_pt = {60, 70};
+  HWND win_hwnd = static_cast<HWND>(hwnd);
+  ClientToScreen(win_hwnd, &ctrl_wheel_pt);
+  PostMessageW(win_hwnd, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA),
+               MAKELPARAM(ctrl_wheel_pt.x, ctrl_wheel_pt.y));
+  bool ctrl_wheel_scroll = false, ctrl_wheel_pinch = false;
+  for (int i = 0; i < 100 && !ctrl_wheel_scroll; i++) {
+    clientChannel->waitForMessage(std::chrono::milliseconds(50));
+    uint32_t seq_no = 0;
+    android::InputEvent* event = nullptr;
+    while (consumer.consume(&factory, true, -1, &seq_no, &event) == android::OK &&
+           event != nullptr) {
+      if (event->getType() == android::InputEventType::MOTION) {
+        auto* m = static_cast<android::MotionEvent*>(event);
+        if (m->getClassification() == android::MotionClassification::PINCH) {
+          ctrl_wheel_pinch = true;
+        } else if (m->getAction() == AMOTION_EVENT_ACTION_SCROLL &&
+                   (m->getMetaState() & AMETA_CTRL_ON) != 0 &&
+                   Near(m->getAxisValue(AMOTION_EVENT_AXIS_VSCROLL, 0), 1.0f)) {
+          ctrl_wheel_scroll = true;
+        }
+      }
+      consumer.sendFinishedSignal(seq_no, true);
+      event = nullptr;
+    }
+  }
+  check(ctrl_wheel_scroll && !ctrl_wheel_pinch,
+        "Ctrl+WM_MOUSEWHEEL through real HWND and InputChannel: ACTION_SCROLL with "
+        "META_CTRL_ON (the application's Ctrl+scroll), no synthetic pinch");
+
   // The window's own WM_POINTER handling, with a synthetic touch device:
   // informational, as it needs an interactive desktop (touch_inject.cc).
   unsigned long inject_error = ProbeInjectTouch(hwnd, 50, 60);
@@ -578,8 +764,10 @@ int main() {
   TestMouseCancellation();
   TestCaptureWindowRouting();
   TestKeyContracts();
+  TestArrowJoystick();
   TestKeyMap();
   TestChannel();
+  ProbeTouchpadDirectManipulation(check);
   if (failures == 0) std::printf("all passed\n");
   return failures == 0 ? 0 : 1;
 }

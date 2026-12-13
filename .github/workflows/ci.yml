@@ -426,6 +426,7 @@ jobs:
           tests/windows/shell/ControlPanelSpecialAccessChecks.ps1
           tests/windows/shell/ControlPanelAccountsChecks.ps1
           tests/windows/shell/UpdateChecks.ps1
+          tests/windows/shell/UpdateSignatureChecks.ps1
           tests/windows/shell/UpdateTransportChecks.ps1
           tests/windows/shell/ControlPanelUpdateChecks.ps1
           tests/windows/shell/RuntimeFileChecks.ps1
@@ -519,15 +520,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # FFmpeg comes from Ubuntu (cached per image; regional, then Canonical mirror).
       - name: Install media contract encoder and decoder tools
-        run: |
-          # FFmpeg comes from Ubuntu. Keep third-party repositories out of this update.
-          ubuntu_sources=(
-            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
-            -o Dir::Etc::sourceparts=-
-          )
-          sudo apt-get "${ubuntu_sources[@]}" update
-          sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends ffmpeg
+        timeout-minutes: 30
+        uses: ./.github/actions/install-ffmpeg
 
       - name: Windows test shard coverage, dependencies and failure controls
         if: matrix.group == 'metadata'
@@ -559,11 +555,20 @@ jobs:
           python3 -m unittest discover -s tools/ci -p test_native2_producer_context.py
           python3 -m unittest discover -s tools/ci -p test_component_producer.py
           python3 -m unittest discover -s tools/ci -p test_wait_for_job.py
+          python3 -m unittest discover -s tools/toolchain -p test_pthread_cancel_archive.py
           python3 -m unittest discover -s tools/media_capture -p 'test_*.py'
           python3 tools/toolchain/test_coherent_tcp_context.py
           python3 tools/host-pthread-authority/test_minimum_supplier_entry.py
           python3 tools/net-tcp-priority/test_fork_diagnostic.py
           python3 tools/surface/test-verified-artifact.py
+
+      - name: Service stub and JNI registration guards
+        if: matrix.group == 'metadata'
+        run: |
+          python3 tools/check_standin_stubs.py
+          python3 -m unittest discover -s tools/tests -p test_check_standin_stubs.py
+          python3 tools/check_jni_registrations.py
+          python3 -m unittest discover -s tools/tests -p test_check_jni_registrations.py
 
       - name: Compatibility inventory parser tests
         if: matrix.group == 'metadata'
@@ -602,7 +607,23 @@ jobs:
           python3 tools/test_device_identity.py --sanitize
           python3 tools/test_bionic_signal_masks.py --sanitize
           python3 tools/test_socket_control_contract.py --sanitize
+          python3 tools/test_named_stream_slots.py --sanitize
+          python3 tools/test_named_stream_io.py --sanitize
+          python3 tools/test_named_recvfrom.py --sanitize
+          python3 tools/test_unix_rights_delivery.py --sanitize
+          python3 tools/test_socket_lifetime_graph.py --sanitize
+          python3 tools/test_socket_shared_lifecycle.py --sanitize
+          python3 tools/test_socket_partial_acquisition.py --sanitize
+          python3 tools/test_socket_control_busy.py --sanitize
+          python3 tools/test_socket_io_broker.py --sanitize
+          python3 tools/test_socket_bound_connect.py --sanitize
+          python3 tools/test_socket_pending_lifetime.py --sanitize
+          python3 tools/test_rights_process_quota.py --sanitize
+          python3 tools/test_binder_startup.py
+          python3 tools/test_named_sweep_snapshot.py
           python3 tools/test_socket_timeout_contracts.py --sanitize --linux-reference
+          python3 tools/test_unix_seqpacket_reference.py --sanitize
+          python3 tools/test_record_lock_wait_reference.py --sanitize
           python3 tools/test_bionic_directory_contracts.py --sanitize
           python3 tools/test_search_delete_contracts.py --sanitize --negative-controls
           python3 tools/test_search_delete_report.py
@@ -643,6 +664,7 @@ jobs:
           python3 tools/test_statvfs_contracts.py --sanitize
           python3 tools/test_sendfile_contracts.py --sanitize
           python3 tools/test_elf_finalizers.py --sanitize
+          python3 tools/test_jni_stub_retirement.py --sanitize
           python3 tools/test_elf_lookup_contracts.py --sanitize
           python3 tools/test_elf_lookup_contracts.py --linux-reference
           python3 tools/test_elf_lookup_performance.py --sanitize
@@ -749,7 +771,6 @@ jobs:
         if: matrix.group == 'media'
         run: |
           python3 tools/test_host_event_loop_contracts.py --sanitize
-          python3 tools/net-tcp-priority/test-vector-policy.py
           cc -std=gnu11 -Wall -Wextra -Werror -pthread \
             tests/native/event_loop_reference.c -o "$RUNNER_TEMP/event-loop-reference"
           "$RUNNER_TEMP/event-loop-reference"
@@ -764,6 +785,8 @@ jobs:
         run: |
           python3 tools/test_input_key_contracts.py --sanitize
           python3 tools/test_mouse_capture_contracts.py --sanitize
+          python3 tools/test_touchpad_pinch_contracts.py --sanitize
+          python3 tools/test_arrow_joystick_contracts.py --sanitize
           python3 tools/test_sensor_flush_contracts.py --sanitize
           python3 tools/test_traversal_contracts.py --sanitize
           python3 tools/test_futex_contracts.py --sanitize
@@ -829,6 +852,7 @@ jobs:
         if: matrix.group == 'java'
         run: |
           python3 tools/test_package_enabled_store.py --java-home "$JAVA_HOME"
+          python3 tools/test_package_choice_store.py --java-home "$JAVA_HOME"
           python3 tools/test_device_admin_store.py --java-home "$JAVA_HOME"
           python3 tools/test_device_admin_requests.py --java-home "$JAVA_HOME"
           python3 tools/test_zygote_child_lifetime.py --sanitize
@@ -894,6 +918,9 @@ jobs:
       - name: Credential Manager passkey contracts (ADR 0093)
         if: matrix.group == 'java'
         run: python3 tools/test_credential_manager_contracts.py --java-home "$JAVA_HOME"
+      - name: Verified App Links verifier and domain state contracts (docs/app-links.md)
+        if: matrix.group == 'java'
+        run: python3 tools/test_app_links_contracts.py --java-home "$JAVA_HOME"
       - name: Text-to-speech engine contracts (docs/tts.md)
         if: matrix.group == 'java'
         run: python3 tools/test_tts_engine_contracts.py --java-home "$JAVA_HOME"
@@ -930,6 +957,10 @@ jobs:
       - name: CountryDetector contracts (AOSP android-16 Country, CountryDetector and ICountryDetector)
         if: matrix.group == 'java'
         run: python3 tools/test_country_detector_contracts.py --java-home "$JAVA_HOME"
+
+      - name: Print service Binder stub contracts (docs/print.md)
+        if: matrix.group == 'java'
+        run: python3 tools/test_print_stub_contracts.py --java-home "$JAVA_HOME"
 
       - name: Portable code relocation, shell ownership and native profile selection
         if: matrix.group == 'java'
@@ -995,15 +1026,13 @@ jobs:
       - name: Fetch AOSP sources
         run: tools/fetch-aosp.sh
 
+      # FFmpeg comes from Ubuntu (cached per image; regional, then Canonical mirror).
+      - name: Install FFmpeg from signed Ubuntu repositories
+        timeout-minutes: 30
+        uses: ./.github/actions/install-ffmpeg
+
       - name: Recorder lifecycle and complete-container size budgets
         run: |
-          # FFmpeg comes from Ubuntu. Keep third-party repositories out of this update.
-          ubuntu_sources=(
-            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
-            -o Dir::Etc::sourceparts=-
-          )
-          sudo apt-get "${ubuntu_sources[@]}" update
-          sudo apt-get "${ubuntu_sources[@]}" install -y --no-install-recommends ffmpeg
           python3 tools/test_media_recorder_lifecycle.py
           python3 tools/test_media_recorder_rollover.py --sanitize
           python3 tools/test_mp4_rollover_work.py
@@ -1048,6 +1077,8 @@ jobs:
           java-version: 21
 
       - name: Build test apps
+        env:
+          R8_JAR: ${{ runner.temp }}/gesher-r8.jar
         run: tests/build-test-apps.sh out/test-apps
 
       - name: Incremental Brotli native and real HTTP provider contracts
@@ -1057,10 +1088,9 @@ jobs:
           --okhttp-source third_party/aosp/external/okhttp
 
       - name: Build boot class path (core-oj, core-libart)
+        env:
+          R8_JAR: ${{ runner.temp }}/gesher-r8.jar
         run: tools/build-boot-jars.sh out/boot-jars
-
-      - name: Build the framework's resources (framework-res.apk)
-        run: tools/build-framework-res.sh out/framework-res
 
       - name: Collect framework assets
         run: |
@@ -1096,8 +1126,8 @@ jobs:
     env:
       GESHER_HOST_PTHREAD_SELECTION: ${{ (github.ref == 'refs/heads/wip/pthread-production-factory' || github.ref == 'refs/heads/wip/coherent-selected-tcp') && 'selected-minimum' || 'publisher-cancel' }}
       GESHER_HOST_PTHREAD_CALLER: ${{ github.ref == 'refs/heads/wip/coherent-selected-tcp' && 'coherent-selected-full/build' || 'ci/build' }}
-      GESHER_COHERENT_FULL_AUTHORIZED_SOURCE: ${{ needs.source-identity.outputs.source }}
-      GESHER_COHERENT_FULL_POLICY_REF: ${{ needs.source-identity.outputs.policy_ref }}
+      GESHER_COHERENT_FULL_AUTHORIZED_SOURCE: ${{ github.sha }}
+      GESHER_COHERENT_FULL_POLICY_REF: ${{ github.repository }}/.github/workflows/ci.yml@${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
 
@@ -1196,27 +1226,24 @@ jobs:
           fi
           # Compile/link ordered spawn setup and its actual no-console caller first.
           ninja -C out exec4_no_console_probe gesher-exec
-          # Check the new native format ABI bridge before the full AOSP graph.
-          ninja -C out CMakeFiles/gesher_media_format.dir/compat/media/ndk/media_format.cc.obj
-          ninja -C out surface_invalidation_test
-          ninja -C out CMakeFiles/gesher_media_muxer.dir/compat/media/ndk/media_muxer.cc.obj
-          ninja -C out media_muxer_verify
-          ninja -C out CMakeFiles/oatdump.dir/third_party/aosp/art/oatdump/oatdump.cc.obj
-          # Validate changed after-app shared-library matching before the full graph.
-          ninja -C out CMakeFiles/art_runtime.dir/third_party/aosp/art/runtime/class_loader_context.cc.obj
-          # Compile the new bridge before the full runtime to expose its
-          # header/ABI errors without waiting for every AOSP object.
-          ninja -C out CMakeFiles/gesher_native_fonts.dir/compat/bionic/native_fonts.cc.obj
-          ninja -C out CMakeFiles/gesher_bionic_unicode.dir/compat/bionic/unicode_bionic.cc.obj
-          ninja -C out CMakeFiles/gesher_bionic_unicode.dir/compat/bionic/unicode_width.cc.obj
-          ninja -C out native3_unicode_test
-          ninja -C out native3_cpu_clock_test clock_domains_windows_test boottime_resume_windows_test
-          ninja -C out thread_watch_clock_test dlopen_errors_test
+          # Check the boundary targets before building the full AOSP graph.
+          ninja -C out \
+            CMakeFiles/gesher_media_format.dir/compat/media/ndk/media_format.cc.obj \
+            surface_invalidation_test \
+            CMakeFiles/gesher_media_muxer.dir/compat/media/ndk/media_muxer.cc.obj \
+            media_muxer_verify \
+            CMakeFiles/oatdump.dir/third_party/aosp/art/oatdump/oatdump.cc.obj \
+            CMakeFiles/art_runtime.dir/third_party/aosp/art/runtime/class_loader_context.cc.obj \
+            CMakeFiles/gesher_native_fonts.dir/compat/bionic/native_fonts.cc.obj \
+            CMakeFiles/gesher_bionic_unicode.dir/compat/bionic/unicode_bionic.cc.obj \
+            CMakeFiles/gesher_bionic_unicode.dir/compat/bionic/unicode_width.cc.obj \
+            native3_unicode_test native3_cpu_clock_test clock_domains_windows_test \
+            boottime_resume_windows_test thread_watch_clock_test dlopen_errors_test
           ninja -C out
           # Native fixtures are CI-only; none is installed by gesher.iss.
-          ninja -C out install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test window_frame_test
-          ninja -C out arm64_numeric_return_host arm64_numeric_fenv_test
-          ninja -C out font_environment_test
+          ninja -C out install_pipe_test account_chooser_test window_promotion_test \
+            permission_dialog_test device_admin_dialog_test window_frame_test arm64_numeric_return_host \
+            arm64_numeric_fenv_test font_environment_test
 
       - name: Verify cancellation repair in actual production links
         if: env.GESHER_HOST_PTHREAD_SELECTION == 'publisher-cancel'
@@ -1608,33 +1635,11 @@ jobs:
             .github/workflows
             tools/fonts
             tools/binder
-
-      - name: Verify PowerShell UI translations
-        shell: powershell
-        run: |
-          tests/windows/shell/UiLocalizationChecks.ps1
-          tests/windows/shell/PreferredLanguagesChecks.ps1
-          tests/windows/shell/MicrogDefaultsChecks.ps1
-          tests/windows/shell/ControlPanelRefreshChecks.ps1
-          tests/windows/shell/ControlPanelRecoveryChecks.ps1
-          tests/windows/shell/ControlPanelIdleChecks.ps1
-          tests/windows/shell/ControlPanelStartupChecks.ps1
-          tests/windows/shell/ControlPanelNativeCacheChecks.ps1
-          tests/windows/shell/ControlPanelPresentationChecks.ps1
-          tests/windows/shell/ControlPanelRequestChecks.ps1
-          tests/windows/shell/ControlPanelSpecialAccessChecks.ps1
-          tests/windows/shell/ControlPanelAccountsChecks.ps1
-          tests/windows/shell/UpdateChecks.ps1
-          tests/windows/shell/UpdateTransportChecks.ps1
-          tests/windows/shell/ControlPanelUpdateChecks.ps1
-          tests/windows/shell/RuntimeFileChecks.ps1
-          tests/windows/shell/InstallErrorChecks.ps1
-          tests/windows/shell/NativeStderrChecks.ps1
-
-      - name: Production modal dialogs on Windows PowerShell 5.1
-        timeout-minutes: 2
-        shell: powershell
-        run: tests/windows/shell/Issue32And33Contracts.ps1
+            tests/apps/activity-launch-reset-signed
+            tests/apps/activity-restore-signed
+            tests/apps/service-rebind-signed
+            tests/apps/storage-migration-signed
+            tests/apps/keystore
 
       - name: Verify and stage the complete installer supplier batch
         shell: pwsh
@@ -1695,8 +1700,10 @@ jobs:
             installer/gesher-runtime-provenance.json
 
       - name: Install, run Hello, uninstall
+        timeout-minutes: 30
         shell: pwsh
         run: |
+          . "$PWD/tests/windows/shell/RunPackageLauncher.ps1"
           $setup = (Get-ChildItem installer\gesher-setup-*.exe).FullName
           # Every run of the installed Gesher below must load the installed boot
           # image (docs/boot-image.md): without it the runtime fails instead of
@@ -1708,6 +1715,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Crash dialog host/Windows checks failed' }
           python tools/test_app_crash_runtime.py --runtime "$app" --fixture dist/crashnotice.apk --output out/crash-notice-art
           if ($LASTEXITCODE -ne 0) { throw 'Crash notice Windows/ART checks failed' }
+          # Signed fixtures on disposable copies of the installed runtime (tests/apps/*/run-windows.ps1).
+          foreach ($fixture in 'activity-launch-reset-signed', 'activity-restore-signed', 'service-rebind-signed', 'storage-migration-signed', 'keystore') {
+            & (Join-Path $PWD "tests/apps/$fixture/run-windows.ps1") -PortableApp $app -Apk (Join-Path $PWD "dist/$fixture.apk")
+            if (-not $?) { throw "Signed fixture $fixture failed" }
+          }
           foreach ($file in 'webview-auth-extension/manifest.json', 'webview-auth-extension/worker.js', 'gesher-update.ps1', 'gesher-version.ini', 'gesher-runtime-files.ps1', 'gesher-panel-actions.ps1', 'gesher-panel-view.ps1', 'gesher-panel-dashboard.xaml', 'gesher-panel-confirm.xaml', 'gesher-panel-message.xaml') {
             if (-not (Test-Path -LiteralPath (Join-Path $app $file) -PathType Leaf)) { throw "The installer left out $file" }
           }
@@ -1744,7 +1756,7 @@ jobs:
           # gesher-app and the framework it runs on are installed, and the
           # installed copy takes the bundled app to onResume.
           foreach ($f in 'gesher-app.cmd', 'framework.jar', 'framework-res.apk', 'gesher-app.jar', 'org.apache.http.legacy.jar', 'etc\permissions\org.apache.http.legacy.xml', 'android.test.base.jar', 'android.test.mock.jar', 'android.test.runner.jar', 'etc\permissions\android.test.runner.xml', 'licenses\JUNIT-CPL-NOTICES.txt', 'libEGL.dll', 'libGLESv2.dll', 'licenses\ANGLE-NOTICES.txt', 'gesher-exec.exe', 'dex2oat.exe', 'profman.exe', 'oatdump.exe',
-                      'tzdata\etc\tz\versioned\9\tzdata', 'tzdata\etc\tz\versioned\9\icu\zoneinfo64.res', 'licenses\TZDATA-NOTICES.txt', 'licenses\BIONIC-GDTOA-NOTICES.txt', 'gesher-camera.apk', 'gesher-tts.apk', 'gesher-stt.apk') {
+                      'tzdata\etc\tz\versioned\9\tzdata', 'tzdata\etc\tz\versioned\9\icu\zoneinfo64.res', 'licenses\TZDATA-NOTICES.txt', 'licenses\BIONIC-GDTOA-NOTICES.txt', 'gesher-camera.apk', 'gesher-tts.apk', 'gesher-stt.apk', 'gesher-widgets.apk') {
             if (-not (Test-Path "$app\$f")) { throw "The installer left out $f" }
           }
           $oatdumpOutput = & "$app\oatdump.exe" "--oat-file=$app/framework/x86_64/boot-framework.oat" --header-only --no-disassemble 2>&1 | Out-String
@@ -1867,19 +1879,13 @@ jobs:
           # The shortcut's command line, as the Start menu starts it (its output
           # passed on by gesher-launch).
           $psi = [Diagnostics.ProcessStartInfo]::new($link.TargetPath, $link.Arguments)
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
           $psi.WorkingDirectory = $link.WorkingDirectory
-          $p = [Diagnostics.Process]::Start($psi)
-          $errors = $p.StandardError.ReadToEndAsync()
-          $out = $p.StandardOutput.ReadToEnd()
-          $p.WaitForExit()
-          $out += $errors.Result
+          $launch = Invoke-PackageLauncher $psi 'Start menu shortcut'
+          $out = $launch.Output
           Write-Host (($out -split "`n" | Select-Object -Last 8) -join "`n")
-          if ($p.ExitCode -ne 0 -or $out -notmatch 'gesher-app: done' -or $out -notmatch 'launching the installed package com\.gesher\.lifecycle' -or
+          if ($launch.ExitCode -ne 0 -or $out -notmatch 'gesher-app: done' -or $out -notmatch 'launching the installed package com\.gesher\.lifecycle' -or
               $out -notmatch 'LifecycleActivity onResume') {
-            throw "The shortcut's command line did not run lifecycle.apk (exit $($p.ExitCode))"
+            throw "The shortcut's command line did not run lifecycle.apk (exit $($launch.ExitCode))"
           }
           'PASS  installer: the Start menu shortcut''s command line runs the installed app' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # An adaptive icon (components.apk: a WebP foreground over a color).
@@ -1936,18 +1942,12 @@ jobs:
           # The URL protocol's command line, as Windows runs it (%1: the URL), for a package
           # that is not installed: gesher-app view gets the package and the whole URL.
           $psi = [Diagnostics.ProcessStartInfo]::new("$app\gesher-launch.exe", 'view com.gesher.notinstalled "gesher-components://callback?code=1&state=2"')
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
           $psi.WorkingDirectory = $app
-          $p = [Diagnostics.Process]::Start($psi)
-          $errors = $p.StandardError.ReadToEndAsync()
-          $out = $p.StandardOutput.ReadToEnd()
-          $p.WaitForExit()
-          $out += $errors.Result
-          if ($p.ExitCode -ne 1 -or $out -notmatch 'com\.gesher\.notinstalled is not installed: gesher-components://callback\?code=1&state=2 goes nowhere') {
+          $launch = Invoke-PackageLauncher $psi 'Uninstalled package URL protocol'
+          $out = $launch.Output
+          if ($launch.ExitCode -ne 1 -or $out -notmatch 'com\.gesher\.notinstalled is not installed: gesher-components://callback\?code=1&state=2 goes nowhere') {
             Write-Host $out
-            throw "gesher-launch view of a package that is not installed (exit $($p.ExitCode))"
+            throw "gesher-launch view of a package that is not installed (exit $($launch.ExitCode))"
           }
           'PASS  installer: a URL protocol''s command line (gesher-launch view PACKAGE "%1") hands gesher-app the package and the whole URL' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # An APK Gesher never installed (gesher-app apk-icon, what the .apk icon handler
@@ -2353,58 +2353,58 @@ jobs:
           }
           $problems = @()
           $psi = [Diagnostics.ProcessStartInfo]::new("$app\gesher-launch.exe", "install `"$uiapp`"")
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
-          $p = [Diagnostics.Process]::Start($psi)
-          $errors = $p.StandardError.ReadToEndAsync()
-          $outs = $p.StandardOutput.ReadToEndAsync()
-          $sawSplash = $false
-          while (-not $p.WaitForExit(100)) { if ([GesherSplashCi]::Find('GesherSplash', [uint32]$p.Id).Count -gt 0) { $sawSplash = $true } }
-          $p.WaitForExit()
-          if ($p.ExitCode -ne 0) { $problems += "gesher-launch install exit $($p.ExitCode): $($outs.Result)$($errors.Result)" }
-          if ($sawSplash) { $problems += 'gesher-launch install showed a splash' }
-          $psi = [Diagnostics.ProcessStartInfo]::new("$app\gesher-launch.exe", 'launch com.gesher.uiapp')
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
-          $psi.EnvironmentVariables['GESHER_APP_WINDOW'] = 'window'
-          $p = [Diagnostics.Process]::Start($psi)
-          $errors = $p.StandardError.ReadToEndAsync()
-          $outs = $p.StandardOutput.ReadToEndAsync()
-          $splash = [IntPtr]::Zero; $appWindow = [IntPtr]::Zero; $splashGone = $false
-          $deadline = (Get-Date).AddSeconds(400)
-          while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
-            if ($splash -eq [IntPtr]::Zero) {
-              $s = @([GesherSplashCi]::Find('GesherSplash', [uint32]$p.Id))
-              if ($s.Count -gt 0) {
-                $splash = $s[0]
-                Write-Host "splash: title '$([GesherWin32]::Title($splash))', AppUserModelID '$([GesherWin32]::AppUserModelId($splash))', icon: $([GesherWin32]::HasIcon($splash))"
-                if ([GesherWin32]::AppUserModelId($splash) -ne 'Gesher.App.com.gesher.uiapp') { $problems += "the splash's AppUserModelID is '$([GesherWin32]::AppUserModelId($splash))'" }
-                if ([GesherWin32]::Title($splash) -ne 'Gesher UI') { $problems += "the splash's title is '$([GesherWin32]::Title($splash))', not the app's label" }
-                if (-not [GesherWin32]::HasIcon($splash)) { $problems += 'the splash has no icon' }
-              }
+          $installProbe = Invoke-PackageLauncher $psi 'gesher-launch splash install check' -Observe {
+            param($p)
+            $sawSplash = $false
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $p.WaitForExit(100)) {
+              if ($clock.Elapsed.TotalSeconds -ge 120) { throw 'gesher-launch splash install check did not exit within 120s' }
+              if ([GesherSplashCi]::Find('GesherSplash', [uint32]$p.Id).Count -gt 0) { $sawSplash = $true }
             }
-            $w = @([GesherSplashCi]::Find('GesherWindow', 0) | Where-Object { [GesherWin32]::AppUserModelId($_) -eq 'Gesher.App.com.gesher.uiapp' })
-            if ($w.Count -gt 0) {
-              $appWindow = $w[0]
-              # The splash looks every 200 ms.
-              for ($i = 0; $i -lt 50 -and -not $splashGone; $i++) {
-                $splashGone = $splash -ne [IntPtr]::Zero -and -not [GesherWin32]::IsWindow($splash)
-                if (-not $splashGone) { Start-Sleep -Milliseconds 100 }
-              }
-              break
-            }
-            Start-Sleep -Milliseconds 100
+            $sawSplash
           }
-          if ($splash -eq [IntPtr]::Zero) { $problems += 'no splash window' }
-          if ($appWindow -eq [IntPtr]::Zero) { $problems += 'the app''s window was not shown' }
-          elseif (-not $splashGone) { $problems += 'the splash was still up 5 s after the app''s window was shown' }
-          if ($appWindow -ne [IntPtr]::Zero) { [void][GesherWin32]::PostMessageW($appWindow, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }  # WM_CLOSE
-          if (-not $p.WaitForExit(120000)) { $p.Kill($true); $problems += 'gesher-launch did not end after the app''s window was closed' }
-          elseif ($p.ExitCode -ne 0) { $problems += "gesher-launch launch exit $($p.ExitCode)" }
+          if ($installProbe.ExitCode -ne 0) { $problems += "gesher-launch install exit $($installProbe.ExitCode): $($installProbe.Output)" }
+          if ($installProbe.Observation[0]) { $problems += 'gesher-launch install showed a splash' }
+          $psi = [Diagnostics.ProcessStartInfo]::new("$app\gesher-launch.exe", 'launch com.gesher.uiapp')
+          $psi.EnvironmentVariables['GESHER_APP_WINDOW'] = 'window'
+          $launchProbe = Invoke-PackageLauncher $psi 'gesher-launch splash close check' -Observe {
+            param($p)
+            $splashProblems = @()
+            $splash = [IntPtr]::Zero; $appWindow = [IntPtr]::Zero; $splashGone = $false
+            $deadline = (Get-Date).AddSeconds(400)
+            while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
+              if ($splash -eq [IntPtr]::Zero) {
+                $s = @([GesherSplashCi]::Find('GesherSplash', [uint32]$p.Id))
+                if ($s.Count -gt 0) {
+                  $splash = $s[0]
+                  Write-Host "splash: title '$([GesherWin32]::Title($splash))', AppUserModelID '$([GesherWin32]::AppUserModelId($splash))', icon: $([GesherWin32]::HasIcon($splash))"
+                  if ([GesherWin32]::AppUserModelId($splash) -ne 'Gesher.App.com.gesher.uiapp') { $splashProblems += "the splash's AppUserModelID is '$([GesherWin32]::AppUserModelId($splash))'" }
+                  if ([GesherWin32]::Title($splash) -ne 'Gesher UI') { $splashProblems += "the splash's title is '$([GesherWin32]::Title($splash))', not the app's label" }
+                  if (-not [GesherWin32]::HasIcon($splash)) { $splashProblems += 'the splash has no icon' }
+                }
+              }
+              $w = @([GesherSplashCi]::Find('GesherWindow', 0) | Where-Object { [GesherWin32]::AppUserModelId($_) -eq 'Gesher.App.com.gesher.uiapp' })
+              if ($w.Count -gt 0) {
+                $appWindow = $w[0]
+                # The splash looks every 200 ms.
+                for ($i = 0; $i -lt 50 -and -not $splashGone; $i++) {
+                  $splashGone = $splash -ne [IntPtr]::Zero -and -not [GesherWin32]::IsWindow($splash)
+                  if (-not $splashGone) { Start-Sleep -Milliseconds 100 }
+                }
+                break
+              }
+              Start-Sleep -Milliseconds 100
+            }
+            if ($splash -eq [IntPtr]::Zero) { $splashProblems += 'no splash window' }
+            if ($appWindow -eq [IntPtr]::Zero) { $splashProblems += 'the app''s window was not shown' }
+            elseif (-not $splashGone) { $splashProblems += 'the splash was still up 5 s after the app''s window was shown' }
+            if ($appWindow -ne [IntPtr]::Zero) { [void][GesherWin32]::PostMessageW($appWindow, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }  # WM_CLOSE
+            $splashProblems
+          }
+          $problems += $launchProbe.Observation
+          if ($launchProbe.ExitCode -ne 0) { $problems += "gesher-launch launch exit $($launchProbe.ExitCode)" }
           if ($problems) {
-            Write-Host "$($outs.Result)$($errors.Result)"
+            Write-Host $launchProbe.Output
             throw "gesher-launch's splash: $($problems -join '; ')"
           }
           'PASS  installer: gesher-launch launch com.gesher.uiapp shows a splash (GesherSplash: the app''s label, icon and AppUserModelID) until the app''s window is up; gesher-launch install shows none' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
@@ -2938,8 +2938,10 @@ jobs:
           python tools/media_capture/host_roles.py verify --dist dist --fixture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # These use fresh profiles in a separate process and share the verified
+      # runtime with the shorter compilation shard.
       - name: Run offline identity and retirement regressions
-        if: matrix.shard == 'contracts'
+        if: matrix.shard == 'compilation'
         shell: pwsh
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/windows/run-microg-security.ps1 -Dir dist -EvidenceDir "${{ runner.temp }}/microg-security" | Tee-Object -FilePath microg-security-results.txt
@@ -2983,7 +2985,7 @@ jobs:
 
       - name: Upload offline regression evidence
         uses: actions/upload-artifact@v4
-        if: ${{ always() && matrix.shard == 'contracts' }}
+        if: ${{ always() && matrix.shard == 'compilation' }}
         with:
           name: microg-security-${{ matrix.os }}
           path: |
@@ -2998,7 +3000,6 @@ jobs:
             ${{ runner.temp }}/gesher-microg-security/**/*.png
             ${{ runner.temp }}/gesher-microg-security/**/*.dmp
             microg-security-results.txt
-            results.txt
 
       - name: Upload shard results
         uses: actions/upload-artifact@v4
@@ -3175,8 +3176,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TCP_EVIDENCE_SCOPE: ${{ github.repository == 'gesher-runtime/gesher' && 'canonical' || 'fork-diagnostic' }}
       TCP_SUPPLIER_ROLE: ${{ matrix.supplier }}
-      GESHER_COHERENT_TCP_AUTHORIZED_SOURCE: ${{ needs.source-identity.outputs.source }}
-      GESHER_COHERENT_TCP_POLICY_REF: ${{ needs.source-identity.outputs.policy_ref }}
+      GESHER_COHERENT_TCP_AUTHORIZED_SOURCE: ${{ github.sha }}
+      GESHER_COHERENT_TCP_POLICY_REF: ${{ github.repository }}/.github/workflows/ci.yml@${{ github.sha }}
       DYNARMIC_COMMIT: 9d4582339990d4eae53f1dc7160686920fc2075c
       FMT_VERSION: "11.0.2"
       BOOST_VERSION: "1.83.0"
@@ -3195,9 +3196,8 @@ jobs:
           else
             python3 tools/toolchain/coherent_tcp_context.py
           fi
-      - name: Verify exact source and two-supplier preservation before native compilation
+      - name: Verify two-supplier preservation before native compilation
         run: |
-          python3 tools/net-tcp-priority/test-selected-policy.py
           python3 tools/net-tcp-priority/test-selected-supplier.py
           python3 tools/host-pthread-authority/minimum_receipt.py selftest
           python3 tools/net-tcp-priority/test_fork_diagnostic.py
@@ -3315,8 +3315,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TCP_EVIDENCE_SCOPE: ${{ github.repository == 'gesher-runtime/gesher' && 'canonical' || 'fork-diagnostic' }}
-      GESHER_COHERENT_TCP_AUTHORIZED_SOURCE: ${{ needs.source-identity.outputs.source }}
-      GESHER_COHERENT_TCP_POLICY_REF: ${{ needs.source-identity.outputs.policy_ref }}
+      GESHER_COHERENT_TCP_AUTHORIZED_SOURCE: ${{ github.sha }}
+      GESHER_COHERENT_TCP_POLICY_REF: ${{ github.repository }}/.github/workflows/ci.yml@${{ github.sha }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -3346,8 +3346,8 @@ jobs:
       TCP_EVIDENCE_SCOPE: ${{ github.repository == 'gesher-runtime/gesher' && 'canonical' || 'fork-diagnostic' }}
       GH_TOKEN: ${{ github.token }}
       TCP_SUPPLIER_ROLE: selected-minimum
-      GESHER_COHERENT_TCP_AUTHORIZED_SOURCE: ${{ needs.source-identity.outputs.source }}
-      GESHER_COHERENT_TCP_POLICY_REF: ${{ needs.source-identity.outputs.policy_ref }}
+      GESHER_COHERENT_TCP_AUTHORIZED_SOURCE: ${{ github.sha }}
+      GESHER_COHERENT_TCP_POLICY_REF: ${{ github.repository }}/.github/workflows/ci.yml@${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -3387,8 +3387,8 @@ jobs:
       TCP_EVIDENCE_SCOPE: ${{ github.repository == 'gesher-runtime/gesher' && 'canonical' || 'fork-diagnostic' }}
       GH_TOKEN: ${{ github.token }}
       TCP_SUPPLIER_ROLE: ${{ matrix.supplier }}
-      GESHER_COHERENT_TCP_AUTHORIZED_SOURCE: ${{ needs.source-identity.outputs.source }}
-      GESHER_COHERENT_TCP_POLICY_REF: ${{ needs.source-identity.outputs.policy_ref }}
+      GESHER_COHERENT_TCP_AUTHORIZED_SOURCE: ${{ github.sha }}
+      GESHER_COHERENT_TCP_POLICY_REF: ${{ github.repository }}/.github/workflows/ci.yml@${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:

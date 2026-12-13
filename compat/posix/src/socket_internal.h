@@ -17,10 +17,16 @@
 
 #include <string>
 #include <vector>
+#include "socket_shared_atomic.h"
 
 namespace gesher {
 struct NetlinkState;
+struct SocketTransferPin;
 }  // namespace gesher
+
+namespace gesher::socket_shared {
+class View;
+}  // namespace gesher::socket_shared
 
 namespace gesher::ws {
 
@@ -46,6 +52,7 @@ inline constexpr int kMsgDontRoute = 4;
 inline constexpr int kMsgWaitAll = 8;
 inline constexpr int kMsgTrunc = 16;
 inline constexpr int kMsgCmsgCloexec = 32;
+inline constexpr int kMsgControlTrunc = 64;
 
 // Options with an int value. Timeouts are in milliseconds.
 enum class Option {
@@ -69,11 +76,66 @@ inline constexpr int kPollOut = 4;
 inline constexpr int kPollErr = 8;
 inline constexpr int kPollHup = 16;
 inline constexpr int kPollNval = 32;
+inline constexpr int kPollRdHup = 64;  // POLLRDHUP (reported for AF_UNIX SOCK_SEQPACKET ends)
 
 enum class ConnectState { kInitial, kConnecting, kConnected, kFailed };
 enum class Provider { kOther, kNativeIpv4Tcp, kNativeIpv4Udp };
 struct ConnectOperation;
+
+// Before publication these use local storage. A canonical socket binds them
+// once to its section; every imported description then reads the same words.
+class SharedSocketFlag {
+ public:
+  explicit SharedSocketFlag(bool value = false) : local_(value) {}
+  operator bool() const { return load(); }
+  bool operator=(bool value) { store(value); return value; }
+  bool load(std::memory_order order = std::memory_order_seq_cst) const {
+    if (auto* word = word_.load(std::memory_order_acquire)) return (socket_shared::Read(word) & bit_) != 0;
+    return local_.load(order);
+  }
+  void store(bool value, std::memory_order order = std::memory_order_seq_cst) {
+    if (auto* word = word_.load(std::memory_order_acquire)) {
+      socket_shared::ChangeBits(word, bit_, value ? bit_ : 0);
+    } else local_.store(value, order);
+  }
+  void Bind(volatile uint64_t* word, uint64_t bit) {
+    bit_ = bit;
+    word_.store(word, std::memory_order_release);
+  }
+ private:
+  std::atomic<bool> local_;
+  std::atomic<volatile uint64_t*> word_{nullptr};
+  uint64_t bit_ = 0;
+};
+
+class SharedSocketWord {
+ public:
+  explicit SharedSocketWord(uint64_t value = 0) : local_(value) {}
+  uint64_t load(std::memory_order order = std::memory_order_seq_cst) const {
+    if (auto* word = word_.load(std::memory_order_acquire)) return socket_shared::Read(word);
+    return local_.load(order);
+  }
+  void store(uint64_t value, std::memory_order order = std::memory_order_seq_cst) {
+    if (auto* word = word_.load(std::memory_order_acquire)) socket_shared::Write(word, value);
+    else local_.store(value, order);
+  }
+  bool compare_exchange_strong(uint64_t& expected, uint64_t desired) {
+    if (auto* word = word_.load(std::memory_order_acquire)) return socket_shared::CompareExchange(word, &expected, desired);
+    return local_.compare_exchange_strong(expected, desired);
+  }
+  void Bind(volatile uint64_t* word) { word_.store(word, std::memory_order_release); }
+ private:
+  std::atomic<uint64_t> local_;
+  std::atomic<volatile uint64_t*> word_{nullptr};
+};
+
 struct SocketDescription {
+  std::shared_ptr<socket_shared::View> shared;
+  // This explicit section handle belongs to the native SOCKET ownership.
+  // Physical close commits its release even while inspection snapshots retain
+  // the description/view. A failed close keeps it in the native quarantine.
+  uintptr_t shared_capability = 0;
+  uintptr_t shared_gate_owner = 0;  // incoming gate until its validated view owns a duplicate
   std::shared_ptr<gesher::NetlinkState> netlink;
   int (*netlink_poll)(gesher::NetlinkState&, int) = nullptr;  // non-null only for AF_NETLINK descriptors
   std::atomic<ConnectState> state{ConnectState::kInitial};
@@ -85,28 +147,72 @@ struct SocketDescription {
   bool native_closed = false, native_closing = false;  // short native lifetime transaction
   bool legacy_connect_active = false;  // non-owned connect/disconnect serialization
   std::shared_ptr<ConnectOperation> connect_operation;  // cleared after drain
-  std::atomic<bool> nonblocking{false}, reuse_addr{false};
+  SharedSocketFlag nonblocking{false};
+  std::atomic<bool> reuse_addr{false};
+  // Edge-triggered and exclusive epoll registrations (epoll_progress.cc):
+  // bytes received (connections accepted on a listener) through this
+  // description, and sends that came up short (EAGAIN or partial).
+  std::atomic<uint64_t> edge_consumed{0}, edge_short_writes{0};
   std::mutex error_mutex;
   std::mutex status_mutex;
   std::mutex native_call_mutex;  // legacy control call vs physical close, never poll
   Socket quarantined_socket = kInvalidSocket;
   std::shared_ptr<SocketDescription> failed_close_owner;  // explicit failure quarantine
+  std::shared_ptr<SocketDescription> failed_close_next;  // retry queue; no allocation on close failure
+  bool failed_close_queued = false;  // quarantine queue mutex
   size_t descriptor_refs = 0;  // fd.cc's table mutex; snapshots are not fd refs
   // AF_UNIX socketpair (ADR 0088). Set by socketpair before it returns the fds.
   // A datagram pair (SOCK_SEQPACKET, SOCK_DGRAM) frames each datagram with the
   // sender's credentials (winsock.cc's UnixDatagramHeader); SO_PASSCRED delivers them.
   std::atomic<bool> unix_datagram_pair{false};
-  std::atomic<bool> pass_credentials{false};  // SO_PASSCRED
-  std::atomic<bool> recv_pktinfo{false};  // IP_PKTINFO: recvmsg delivers in_pktinfo
+  SharedSocketFlag pass_credentials{false};  // SO_PASSCRED
+  SharedSocketFlag recv_pktinfo{false};  // IP_PKTINFO: recvmsg delivers in_pktinfo
   // A stream pair (SOCK_STREAM): SCM_RIGHTS goes through the broker's queue for
   // the connection, keyed by both loopback ports (stream_ports: local << 16 |
   // peer, 0 until first needed), at stream positions that SendOwned and
   // RecvOwned keep (binder_wire.h's kStreamPositionsPrefix).
   std::atomic<bool> unix_stream_pair{false};
   std::atomic<uint32_t> stream_ports{0};
+  // An end of a named (filesystem) AF_UNIX stream connection whose client
+  // bound a hidden name (ADR 0088, N43): SCM_RIGHTS as on a stream pair, by
+  // the slots the broker allocated for its ends (named_slots: local << 32 |
+  // peer, 0 until first needed).
+  SharedSocketFlag unix_named_stream{false};
+  SharedSocketWord named_slots{0};
+  // SO_LINGER of an AF_UNIX pair end (any of the three): 0 off, else 1 +
+  // seconds. Recorded only, as Linux does; never set on the loopback socket.
+  std::atomic<int> unix_linger{0};
   bool has_peer_credentials = false;  // SO_PEERCRED: the pair's creator, as on Linux
   int32_t peer_pid = 0;
   uint32_t peer_uid = 0, peer_gid = 0;
+  // AF_UNIX SOCK_SEQPACKET socketpair (N44): a loopback TCP connection, kept
+  // natively nonblocking (native_nonblocking_datagram), that carries framed
+  // records (winsock.cc's UnixRecordHeader). unix_datagram_pair is also set:
+  // credentials and SCM_RIGHTS travel in each record's header as in a datagram.
+  std::atomic<bool> unix_seqpacket_pair{false};
+  // shutdown(SHUT_WR) sent the end-of-records marker; SHUT_RD stops reads.
+  std::atomic<bool> seqpacket_write_shutdown{false}, seqpacket_read_shutdown{false};
+  // The peer reset the connection (closed with records unread): 1 until a
+  // read reports ECONNRESET once, then 2 (reads return 0, writes EPIPE).
+  std::atomic<int> seqpacket_reset{0};
+  // The peer's reset marker is queued behind records: ECONNRESET was reported
+  // first (as Linux reports the pending error), the records are read next.
+  std::atomic<bool> seqpacket_reset_early{false};
+  // The peer's end arrived and the queue, walked once, held no reset marker:
+  // nothing arrives after that end, so the walk is not repeated.
+  std::atomic<bool> seqpacket_gone_scanned{false};
+  // A read took the peer's end marker (its SHUT_WR): reads return 0 from now on.
+  std::atomic<bool> seqpacket_peer_write_shutdown{false};
+  // What Windows did not take of the last record sent (send mutex): it goes
+  // out before anything else, and the end is not writable meanwhile.
+  std::vector<char> seqpacket_tail;
+  size_t seqpacket_tail_at = 0;
+  std::atomic<bool> seqpacket_tail_pending{false};
+  // SO_RCVBUF as the application set it; the native buffer stays large enough
+  // for a whole record (winsock.cc's kSeqpacketNativeReceive).
+  std::atomic<int> seqpacket_rcvbuf{212992};
+  // A record is read (peeked header, then whole) and written as one unit.
+  std::mutex seqpacket_send_mutex, seqpacket_recv_mutex;
 };
 
 // A group of descriptors deposited with binderd's broker (SCM_RIGHTS, ADR 0088
@@ -137,6 +243,31 @@ int ConfigureOwnedDatagram(Socket s);  // -1 failure, 0 other socket, 1 permanen
 
 Socket Open(Family family, Type type, int protocol, bool process_binding = true);
 int Close(Socket s, const std::shared_ptr<SocketDescription>& description = {}, bool retain_failure = false);
+bool NativeSocketKind(Socket s, uint32_t* family, uint32_t* type);
+bool InitializeSharedSocket(Socket s, SocketDescription& description, bool force = false);
+void BindSharedSocket(SocketDescription& description, uintptr_t capability,
+                      const std::shared_ptr<socket_shared::View>& view);
+bool NativeNonblocking(const SocketDescription& description);
+int SetLogicalNonblocking(Socket s, SocketDescription& description, bool on);
+int AwaitSharedConnect(Socket s, const std::shared_ptr<SocketDescription>& description, bool nonblocking,
+                        uint64_t deadline = 0);
+int ConnectShared(Socket s, const Address& address, std::shared_ptr<SocketDescription>& description,
+                   bool* managed);
+int SharedConnectError(SocketDescription& description, bool consume);
+class SocketOperationLease {
+ public:
+  explicit SocketOperationLease(const std::shared_ptr<SocketDescription>& description);
+  ~SocketOperationLease();
+  SocketOperationLease(const SocketOperationLease&) = delete;
+  SocketOperationLease& operator=(const SocketOperationLease&) = delete;
+  int Error() const { return error_; }
+  void Reset();
+ private:
+  std::shared_ptr<SocketDescription> description_;
+  std::shared_ptr<SocketDescription> capability_owner_;
+  uintptr_t capability_ = 0;
+  int error_ = 0;
+};
 Socket Duplicate(Socket s);  // a second socket for the same endpoint
 int SetNonBlocking(Socket s, bool on);
 int Bind(Socket s, const Address& address, const std::shared_ptr<SocketDescription>& description = {});
@@ -180,7 +311,8 @@ bool CopyToUser(void* destination, const void* source, size_t size);
 // data (a peek leaves them).
 ptrdiff_t SendOwned(Socket s, const Buffer* buffers, size_t count, int flags, const Address* to,
                     std::shared_ptr<SocketDescription>& description, bool dont_wait = false,
-                    const RightsToken* rights = nullptr);
+                    const RightsToken* rights = nullptr,
+                    const std::vector<int>* descriptors = nullptr, uint64_t limit = UINT64_MAX);
 // On an AF_UNIX datagram pair (SocketDescription::unix_datagram_pair) both add
 // and remove the framing header: callers see only the payload. RecvOwned
 // stores the sender's credentials in `credentials` when it is not null.
@@ -194,9 +326,35 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
                     RightsToken* rights = nullptr, std::vector<int>* stream_rights = nullptr);
 // Bytes of the next datagram's payload on an AF_UNIX datagram pair (FIONREAD).
 int UnixDatagramPayload(int available);
-// A stream pair end's loopback ports (SocketDescription::stream_ports, cached
-// there); false with errno if they cannot be known.
-bool StreamPorts(Socket s, SocketDescription& description, uint16_t* local, uint16_t* peer);
+// AF_UNIX SOCK_SEQPACKET pairs (N44, SocketDescription::unix_seqpacket_pair).
+// Configures a new loopback TCP socket of a pair before it connects: native
+// buffers that hold a whole record; nonblocking is set by the caller.
+int ConfigureUnixSeqpacket(Socket s);
+// FIONREAD: the payload bytes of every complete record queued, as Linux's
+// SIOCINQ counts a SOCK_SEQPACKET queue.
+int UnixSeqpacketAvailable(Socket s, SocketDescription& description, int* bytes);
+// shutdown(2): SHUT_WR queues an end-of-records marker after the records
+// already sent (the peer reads them, then 0, and may still write); SHUT_RDWR
+// also ends the connection's sending side, so the peer's writes fail (EPIPE).
+int UnixSeqpacketShutdown(Socket s, SocketDescription& description, bool read, bool write);
+// Poll's result for a seqpacket end (the description's error mutex held):
+// adjusts native revents `r` (whole records only, no writable while a tail
+// is pending, kSeqpacketPollRdHup for POLLRDHUP, POLLERR until a reset is read).
+inline constexpr short kSeqpacketPollRdHup = 0x4000;  // a bit no WSAPOLLFD event uses
+short SeqpacketPollAdjust(Socket s, SocketDescription& description, short r, int events, bool* suppressed);
+// Do `n` bytes queued at a seqpacket end hold the peer's reset marker? The
+// walk stops at a record not wholly inside them (tests: seqpacket_queue_host_test).
+bool SeqpacketQueueHoldsReset(const char* queued, size_t n);
+// The slots of a stream connection's ends (binder_wire.h): a stream pair
+// end's loopback ports (SocketDescription::stream_ports), a named stream end's
+// broker slots (named_slots), cached there; false with errno if they cannot
+// be known.
+bool StreamSlots(Socket s, SocketDescription& description, uint32_t* local, uint32_t* peer);
+bool SharedStreamSlots(Socket s, SocketDescription& description, uint32_t* local, uint32_t* peer);
+// The queue key of the direction from slot `sender` to slot `receiver`.
+inline uint64_t StreamQueue(uint32_t receiver, uint32_t sender) {
+  return static_cast<uint64_t>(receiver) << 32 | sender;
+}
 
 // IP_PKTINFO of an IPv4 datagram: the interface it arrived on, its
 // destination address and the local address it was received at (Linux's
@@ -358,31 +516,90 @@ int PollWithObserver(void* records, size_t count, int timeout_ms, PollObserver o
 // SCM_RIGHTS through binderd's descriptor broker (unix_rights.cc). Each
 // returns false with errno set; EOPNOTSUPP when there is no broker.
 bool UnixRightsAvailable();
-// Deposits fds' descriptors; `queue` is 0 for a datagram (the token travels in
-// it) or a stream connection's key (local port << 16 | peer port, the
-// receiver's), where they wait at `position`, the sender's StreamPosition
-// before the bytes sent with them.
+// Compatibility probe for the process regression fixture only. Rights v11
+// refuses this retired split deposit with EOPNOTSUPP and zero token words.
+// Production sendmsg uses PrepareSocketSend/SendPreparedSocket so descriptors
+// and native payload commit together, including when an RPC reply is lost.
 bool DepositRights(const std::vector<int>& fds, uint64_t queue, uint64_t position,
-                   ws::RightsToken* token);
+                   uint64_t length, uint64_t limit, uintptr_t socket, ws::RightsToken* token);
 // The deposited descriptors as new fds here (-1 for one that could not be
 // adopted). With `fds` null, the descriptors are discarded. close_on_exec
 // belongs to this receive, not to the sender's descriptor or the shared OFD.
 bool ClaimRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec = false);
-// The groups of a stream connection's queue whose position is below `limit`.
-bool TakeRights(uint64_t queue, uint64_t limit, std::vector<int>* fds, bool close_on_exec = false);
+// A datagram peek installs independent descriptors and leaves its group queued.
+bool PeekRights(const ws::RightsToken& token, std::vector<int>* fds, bool close_on_exec);
+// The groups of a stream connection's queue whose position is below `limit`;
+// `socket` is the caller's handle of the receiving end.
+bool TakeRights(uint64_t queue, uint64_t limit, uintptr_t socket, std::vector<int>* fds,
+                bool close_on_exec = false);
+// The first group waiting in a stream connection's queue: where its bytes
+// begin and where a read that takes it must end (the end of the bytes sent
+// with it, or the next group's first byte). False with ENOENT if none waits.
+bool BoundRights(uint64_t queue, uintptr_t socket, uint64_t* position, uint64_t* end);
+// The last handle of the stream connection end at `slot` closes: what waits
+// in its queue is released, and deposits for it fail with EPIPE.
+void RetireStream(uint32_t slot, uint64_t queue, uintptr_t socket);
 // A sender's deposit whose message was not sent: discarded, if still queued.
 void CancelRights(const ws::RightsToken& token);
 // Whether a group waits in the queue of a connection whose receiving end is
-// loopback `port` at a position below `end` (the broker's doorbell): a cheap
-// check before TakeRights.
-bool RightsDue(uint16_t port, uint64_t end);
-// Stream positions (binder_wire.h): the bytes the stream pair end at loopback
-// `port` has sent (`sent`) or received. StartStream sets both to 0 for a new
-// pair; AdvanceStream adds `bytes` and returns the new position. Without a
-// broker they are 0 and stay so.
+// at `slot` at a position below `end` (the broker's doorbell): a cheap check
+// before TakeRights.
+bool RightsDue(uint32_t slot, uint64_t end);
+// Stream positions (binder_wire.h): the bytes the stream connection end at
+// `slot` has sent (`sent`) or received. StartStream sets both to 0 for a new
+// pair (at its loopback port); AdvanceStream adds `bytes` and returns the new
+// position. Without a broker they are 0 and stay so.
 void StartStream(uint16_t port);
-uint64_t StreamPosition(uint16_t port, bool sent);
-uint64_t AdvanceStream(uint16_t port, bool sent, uint64_t bytes);
+uint64_t StreamPosition(uint32_t slot, bool sent);
+uint64_t AdvanceStream(uint32_t slot, bool sent, uint64_t bytes);
+// Named stream connections (binder_wire.h's kRightsNamed): the broker's
+// prefix of hidden names ("" without a broker, or one without it), and the
+// slots of the connection whose end `socket` is (EOPNOTSUPP if it is not an
+// end of a connection whose client bound a hidden name).
+std::string HiddenNamePrefix();
+bool NamedStreamSlots(uintptr_t socket, uint32_t* local, uint32_t* peer);
+bool NamedStreamSlots(uintptr_t socket, uintptr_t section, uint64_t gate,
+                      uint32_t* local, uint32_t* peer);
+// Does the AF_UNIX `address` name a hidden name (that prefix)? Gesher
+// reports such a name as an unnamed address, as Linux reports a client that
+// bound none.
+bool IsHiddenUnixName(const ws::Address& address);
+// A new random hidden name, for a client to bind; the
+// file of one whose connect was refused.
+bool NewHiddenName(ws::Address* address);
+void RemoveHiddenName(const ws::Address& address);
+
+// Managed native AF_UNIX operations. Wrappers pin the exact native/section/
+// gate triplet before RPC and release it after leaving the transport mutex.
+// Connect managed=false means the caller performs its ordinary native connect
+// without a hidden bind. Accept returns owned handles, after staging ACK.
+int ManagedSocketBind(const SocketFd& state, const ws::Address& actual, const ws::Address& public_name);
+int ManagedSocketListen(const SocketFd& state, int backlog);
+int ManagedSocketConnect(const SocketFd& state, const ws::Address& address, bool* managed);
+int ManagedSocketConnect(const std::shared_ptr<SocketTransferPin>& pin,
+                          const ws::Address& address, bool* managed);
+int ManagedSocketAccept(const SocketFd& state, uintptr_t* socket, uint64_t* gate,
+                        uintptr_t* section, ws::Address* peer);
+int RegisterSharedSocketPair(const SocketFd& first, const SocketFd& second);
+int ManagedSocketShutdown(const std::shared_ptr<SocketTransferPin>& pin, bool read, bool write);
+// Best-effort synchronous collection after releasing a capability. Preserves
+// errno and runs with neither endpoint gate nor transport mutex held.
+void RefreshSocketLifetimes();
+
+// Prepared managed I/O retains the exact endpoint and outgoing descriptors
+// through all readiness waits. One submission is one nonblocking broker-owned
+// native operation; a lost reply is never replayed. No caller gate is held.
+struct PreparedSocketSend;
+int PrepareSocketSend(const SocketFd& state, const ws::Buffer* buffers, size_t count,
+                       int flags, const std::vector<int>& rights, uint64_t limit,
+                       std::shared_ptr<PreparedSocketSend>* prepared);
+ptrdiff_t SendPreparedSocket(const std::shared_ptr<PreparedSocketSend>& prepared);
+struct PreparedSocketReceive;
+int PrepareSocketReceive(const SocketFd& state, std::shared_ptr<PreparedSocketReceive>* prepared);
+ptrdiff_t ReceivePreparedSocket(const std::shared_ptr<PreparedSocketReceive>& prepared,
+                                ws::Buffer* buffers, size_t count, int flags, int* result_flags,
+                                ws::UnixCredentials* credentials, std::vector<int>* rights,
+                                bool* boundary);
 
 // Takes ownership of `state.socket`: returns its new fd, or -1 with errno set
 // (the socket is then closed).
@@ -391,5 +608,11 @@ int RegisterSocket(const SocketFd& state);
 int RegisterNetlinkSocket(bool nonblocking, int sock_type);
 // False if fd is not a socket.
 bool LookupSocket(int fd, SocketFd* state);
+// Another fd than `except` on the same socket description, or -1: an epoll
+// registration outlives the closed number while the socket stays open.
+int FindSocketAlias(const void* description, int except);
+// A send that came up short may end an edge-triggered epoll registration's
+// reported writability: wakes waits once such a registration exists (epoll.cc).
+void WakeEdgeWaiters();
 
 }  // namespace gesher

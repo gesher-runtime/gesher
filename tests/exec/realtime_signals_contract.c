@@ -214,6 +214,24 @@ static void priority(void) {
   }
   check(ordered, "lowest RT signal number first and FIFO within each number");
   pthread_sigmask(SIG_SETMASK, &old, NULL);
+
+  sigset_t directed = one(SIGUSR1);
+  sigaddset(&directed, SIGSYS);
+  sigaddset(&directed, SIGRTMIN);
+  int masking = pthread_sigmask(SIG_BLOCK, &directed, &old);
+  check(masking == 0, "block signals for private and shared queue priority");
+  if (masking != 0) return;
+  check(kill(getpid(), SIGUSR1) == 0, "enqueue lower-numbered process signal");
+  check(pthread_kill(pthread_self(), SIGRTMIN) == 0, "enqueue higher-numbered thread signal");
+  check(pthread_kill(pthread_self(), SIGUSR1) == 0, "enqueue lower-numbered thread signal");
+  check(pthread_kill(pthread_self(), SIGSYS) == 0, "enqueue synchronous-priority thread signal");
+  const int expected[] = {SIGSYS, SIGUSR1, SIGRTMIN, SIGUSR1};
+  for (int i = 0; i < 4; ++i) {
+    check(sigtimedwait(&directed, NULL, &zero) == expected[i],
+          "thread-directed queue is drained before process queue with synchronous priority");
+  }
+  while (sigtimedwait(&directed, NULL, &zero) > 0) {}
+  pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
 static void timeout_errors(void) {
@@ -330,6 +348,14 @@ static void handler(void) {
 // Qualification for the currently supported Windows boundary. The full
 // Android/Linux contracts above remain separate reference observations.
 static volatile sig_atomic_t ordinary_calls, ordinary_mask;
+static volatile sig_atomic_t onstack_calls, onstack_on_alternate;
+static void onstack_handler(int sig) {
+  (void)sig;
+  unsigned char local;
+  uintptr_t at = (uintptr_t)&local;
+  onstack_on_alternate = at > (uintptr_t)alternate && at <= (uintptr_t)alternate + sizeof(alternate);
+  onstack_calls += 1;
+}
 static void ordinary_handler(int sig) {
   sigset_t active;
   pthread_sigmask(SIG_BLOCK, NULL, &active);
@@ -383,33 +409,23 @@ static void capabilities(void) {
   stack_t stack = {0}, oldstack;
   stack.ss_sp = alternate;
   stack.ss_size = sizeof(alternate);
-  check(sigaltstack(&stack, &oldstack) == 0, "record alternate stack without inventing a handler frame");
+  check(sigaltstack(&stack, &oldstack) == 0, "register alternate stack");
   sigset_t temporary;
   sigfillset(&temporary);
   sigdelset(&temporary, sig);
 #if defined(_WIN32)
-  // The host layer reports asynchronous SA_SIGINFO unsupported.
-  const int first_mode = 0;
-#else
-  // The guest shim delivers SA_SIGINFO (siginfo_delivery below), for an ARM64
-  // program run by the x86-64 translator too, with the guest's registers.
-  const int first_mode = 1;
-#endif
-  for (int mode = first_mode; mode < 2; ++mode) {
+  // The host layer reports asynchronous SA_SIGINFO unsupported. The guest
+  // shim delivers SA_SIGINFO (siginfo_delivery below), for an ARM64 program
+  // run by the x86-64 translator too, with the guest's registers.
+  for (int mode = 0; mode < 1; ++mode) {
     memset(&action, 0, sizeof(action));
-    if (mode == 0) action.sa_sigaction = inspect_handler;
-    else action.sa_handler = ordinary_handler;
-    action.sa_flags = (mode == 0 ? SA_SIGINFO : SA_ONSTACK) | SA_RESETHAND;
+    action.sa_sigaction = inspect_handler;
+    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
     sigemptyset(&action.sa_mask);
     check(sigaction(sig, &action, NULL) == 0, "install disposition for deferred capability test");
     union sigval value = {.sival_int = 640 + mode};
     check(sigqueue(getpid(), sig, value) == 0,
           "blocked enqueue remains valid despite unused asynchronous handler flags");
-#if !defined(_WIN32)
-    sigset_t requested = one(sig);
-    check(pthread_sigmask(SIG_UNBLOCK, &requested, NULL) == ENOSYS,
-          "guest mask change rejects unsupported pending delivery before changing the mask");
-#endif
     errno = 0;
     check(sigsuspend(&temporary) == -1 && errno == ENOSYS,
           "unsupported handler delivery reports ENOSYS before consuming the record");
@@ -427,24 +443,52 @@ static void capabilities(void) {
               info.si_code == SI_QUEUE && info.si_pid == getpid(),
           "synchronous wait retrieves the original unsupported-delivery record");
   }
+#endif
   check(ordinary_calls == 0 && handler_value == 0,
         "unsupported delivery never invokes a handler with an invented context or stack");
 #if !defined(_WIN32)
   siginfo_delivery(sig, &temporary);
-  sigaction(sig, &action, NULL);  // the unsupported SA_ONSTACK disposition again
+  // Local default-stop delivery stays unsupported (no job control): the
+  // guest's mask change and immediate send reject it before any change.
+  {
+    sigset_t stop_only = one(SIGTSTP);
+    pthread_sigmask(SIG_BLOCK, &stop_only, NULL);
+    struct sigaction stop_default = {0}, saved_stop;
+    stop_default.sa_handler = SIG_DFL;
+    sigaction(SIGTSTP, &stop_default, &saved_stop);
+    check(kill(getpid(), SIGTSTP) == 0, "blocked default-stop signal is queued");
+    check(pthread_sigmask(SIG_UNBLOCK, &stop_only, NULL) == ENOSYS,
+          "guest mask change rejects unsupported pending delivery before changing the mask");
+    sigset_t still;
+    pthread_sigmask(SIG_BLOCK, NULL, &still);
+    check(sigismember(&still, SIGTSTP) == 1, "the rejected mask change leaves the mask unchanged");
+    siginfo_t stop_info = {0};
+    check(take(SIGTSTP, &stop_info, 0) == SIGTSTP,
+          "synchronous wait retrieves the unsupported default-stop record");
+    check(pthread_sigmask(SIG_UNBLOCK, &stop_only, NULL) == 0,
+          "unused unsupported disposition does not prevent an empty mask change");
+    errno = 0;
+    check(kill(getpid(), SIGTSTP) == -1 && errno == ENOSYS,
+          "guest immediate unsupported request fails before admission");
+    siginfo_t absent;
+    pthread_sigmask(SIG_BLOCK, &stop_only, NULL);
+    check(take(SIGTSTP, &absent, 0) == -1 && errno == EAGAIN,
+          "failed immediate guest send creates no pending record");
+    sigaction(SIGTSTP, &saved_stop, NULL);
+  }
 #endif
-#if !defined(_WIN32)
-  sigset_t requested = one(sig);
-  check(pthread_sigmask(SIG_UNBLOCK, &requested, NULL) == 0,
-        "unused unsupported disposition does not prevent an empty mask change");
-  union sigval rejected = {.sival_int = 709};
-  check(sigqueue(getpid(), sig, rejected) == -1 && errno == ENOSYS,
-        "guest immediate unsupported handler request fails before admission");
-  siginfo_t absent;
-  check(take(sig, &absent, 0) == -1 && errno == EAGAIN,
-        "failed immediate guest send creates no pending record");
-  pthread_sigmask(SIG_BLOCK, &requested, NULL);
-#endif
+  // SA_ONSTACK runs on the registered alternate stack (the whole contract:
+  // tests/exec/altstack_contract.c).
+  memset(&action, 0, sizeof(action));
+  action.sa_handler = onstack_handler;
+  action.sa_flags = SA_ONSTACK | SA_RESETHAND;
+  sigemptyset(&action.sa_mask);
+  sigaction(sig, &action, NULL);
+  union sigval onstack_value = {.sival_int = 641};
+  check(sigqueue(getpid(), sig, onstack_value) == 0 && sigsuspend(&temporary) == -1 && errno == EINTR,
+        "SA_ONSTACK handler executes and sigsuspend returns EINTR");
+  check(onstack_calls == 1 && onstack_on_alternate,
+        "SA_ONSTACK handler runs on the registered alternate stack");
   memset(&action, 0, sizeof(action));
   action.sa_handler = ordinary_handler;
   action.sa_flags = SA_RESETHAND;
@@ -734,6 +778,14 @@ static void remote_capabilities(const char* path) {
 
 int main(int argc, char** argv) {
   if (argc < 2) return 2;
+  if (strcmp(argv[1], "self-kill") == 0) {
+    if (kill(getpid(), 0) != 0) return 3;
+    puts("realtime contract: self SIGKILL");
+    if (fflush(stdout) != 0) return 4;
+    kill(getpid(), SIGKILL);
+    puts("FAIL self SIGKILL returned");
+    return 1;
+  }
   if (strcmp(argv[1], "--child-remote-capability") == 0) {
 #if !defined(_WIN32)
     if (write(3, "R", 1) != 1) return 4;
