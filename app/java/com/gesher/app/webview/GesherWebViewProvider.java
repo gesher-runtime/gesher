@@ -607,13 +607,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         mBridgeDispatcher.close();
         removeListeners();
         mGeolocation.pageGone();
-        if (host != null && mFileOriginCors) {
-            // Before Destroy, in order: no request stays paused (the host also continues pauses
-            // that come while it closes).
-            mFileOriginCors = false;
-            host.callDevTools("Fetch.disable", "{}", 0);
-        }
-        mFetchFallbacks.clear();
+        stopFileOriginCors(host);
         if (host != null) host.destroy();
     }
 
@@ -833,6 +827,35 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         } else {
             devTools("Fetch.disable", "{}", null);
         }
+    }
+
+    /**
+     * onEvent's part of FileOriginCors, on the WebView thread (answered here, not through the UI
+     * thread, which may be busy or waiting): true when the event needs nothing more.
+     */
+    private boolean fileOriginEvent(int type, long id, int arg, String a, String b) {
+        if (type == WebView2Host.EVENT_SOURCE_CHANGED && a != null) {
+            // Before the new document's scripts run.
+            mFileDocument = a.startsWith(FileUrls.ORIGIN + "/");
+            return false;
+        }
+        if (type == WebView2Host.EVENT_DEVTOOLS_EVENT && "Fetch.requestPaused".equals(a)) {
+            fileOriginPaused(b);
+            return true;
+        }
+        return type == WebView2Host.EVENT_DEVTOOLS_RESULT && fetchAnswered(id, arg);
+    }
+
+    /**
+     * destroy's part of FileOriginCors, before Destroy and in order with it: no request stays
+     * paused (the host also continues pauses that come while it closes).
+     */
+    private void stopFileOriginCors(WebView2Host host) {
+        if (host != null && mFileOriginCors) {
+            mFileOriginCors = false;
+            host.callDevTools("Fetch.disable", "{}", 0);
+        }
+        mFetchFallbacks.clear();
     }
 
     private static final Pattern REQUEST_ID =
@@ -2256,16 +2279,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             traceNavigation("event=finished http=" + id + " status=" + arg
                     + " handed=" + number(b) + " retire-requested=" + (arg != 14));
         }
-        if (type == WebView2Host.EVENT_SOURCE_CHANGED && a != null) {
-            // Before the new document's scripts run (FileOriginCors).
-            mFileDocument = a.startsWith(FileUrls.ORIGIN + "/");
-        }
-        if (type == WebView2Host.EVENT_DEVTOOLS_EVENT && "Fetch.requestPaused".equals(a)) {
-            // Answered here, not through the UI thread, which may be busy or waiting.
-            fileOriginPaused(b);
-            return;
-        }
-        if (type == WebView2Host.EVENT_DEVTOOLS_RESULT && fetchAnswered(id, arg)) return;
+        if (fileOriginEvent(type, id, arg, a, b)) return;
         if (type == WebView2Host.EVENT_PARKED) {
             CountDownLatch parked = mParked;
             if (parked != null) parked.countDown();
