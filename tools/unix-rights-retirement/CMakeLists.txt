@@ -27,6 +27,11 @@ if(WIN32)
   add_executable(unix_rights_job_runner ../revocable-component/job_runner.cc)
   target_compile_options(unix_rights_job_runner PRIVATE -Wall -Wextra -Werror)
   target_link_options(unix_rights_job_runner PRIVATE -municode)
+  # Characterize the real AF_UNIX provider without the compatibility layer.
+  # This target must also precede the POSIX component's global link settings.
+  add_executable(native_unix_abort_probe native_unix_abort_probe.cc)
+  target_compile_options(native_unix_abort_probe PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(native_unix_abort_probe PRIVATE ws2_32)
 
   include("${GESHER_ROOT}/compat/posix/posix.cmake")
   add_executable(binderd "${GESHER_ROOT}/compat/binder/binderd.cc"

@@ -53,6 +53,13 @@ void Check(const char* what, bool ok) {
   if (!ok) ++failures;
 }
 
+void ClosePair(int fds[2]) {
+  for (size_t i = 0; i < 2; ++i) {
+    if (fds[i] >= 0) close(fds[i]);
+    fds[i] = -1;
+  }
+}
+
 ssize_t SendFd(int socket, char byte, int fd, int flags = 0) {
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
   iovec data = {&byte, 1};
@@ -208,8 +215,16 @@ bool AwaitPipeEOF(int reader) {
 }
 
 bool StartChild(const char* mode, int socket_fd, const std::string& args, Child* child) {
+  auto failed = [&](DWORD error) {
+    std::fprintf(stderr, "unix rights child start: mode=%.48s win32_error=%lu\n",
+                 mode, static_cast<unsigned long>(error));
+    SetLastError(error);
+    return false;
+  };
   wchar_t self[MAX_PATH];
-  if (GetModuleFileNameW(nullptr, self, MAX_PATH) == 0) return false;
+  const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
+  if (length == 0) return failed(GetLastError());
+  if (length >= MAX_PATH) return failed(ERROR_INSUFFICIENT_BUFFER);
   std::string extra = args;
   std::vector<HANDLE> inherited;
   auto release_inherited = [&] {
@@ -230,10 +245,15 @@ bool StartChild(const char* mode, int socket_fd, const std::string& args, Child*
     // in-flight socket reference, even before the child adopts it.
     if (shared != 0 && (!inherit(shared, &inherited_shared) ||
                        !inherit(static_cast<uintptr_t>(metadata), &inherited_gate))) {
+      const DWORD error = GetLastError();
       release_inherited();
-      return false;
+      return failed(error);
     }
-    if (!inherit(handle, &inherited_socket)) { release_inherited(); return false; }
+    if (!inherit(handle, &inherited_socket)) {
+      const DWORD error = GetLastError();
+      release_inherited();
+      return failed(error);
+    }
     if (shared != 0) metadata = reinterpret_cast<uintptr_t>(inherited_gate);
     char text[96];
     snprintf(text, sizeof(text), "%llu %llu %llu",
@@ -246,28 +266,34 @@ bool StartChild(const char* mode, int socket_fd, const std::string& args, Child*
   for (const char* c = mode; *c; ++c) command += static_cast<wchar_t>(*c);
   command += L' ';
   for (char c : extra) command += static_cast<wchar_t>(c);
-  SIZE_T size = 0;
-  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-  if (size == 0) { release_inherited(); return false; }
-  std::vector<char> storage(size);
-  auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+  std::vector<char> storage;
+  LPPROC_THREAD_ATTRIBUTE_LIST attributes = nullptr;
   STARTUPINFOEXW startup = {};
-  startup.StartupInfo.cb = sizeof(startup);
-  const bool initialized = InitializeProcThreadAttributeList(attributes, 1, 0, &size);
-  bool ok = initialized;
-  if (ok && !inherited.empty()) {
-    ok = UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
-                                   inherited.size() * sizeof(HANDLE), nullptr, nullptr);
-    startup.lpAttributeList = attributes;
-  }
+  startup.StartupInfo.cb = inherited.empty() ? sizeof(STARTUPINFOW) : sizeof(startup);
   PROCESS_INFORMATION info = {};
-  ok = ok && CreateProcessW(self, command.data(), nullptr, nullptr, !inherited.empty(),
-                            !inherited.empty() ? EXTENDED_STARTUPINFO_PRESENT : 0, nullptr, nullptr,
-                            &startup.StartupInfo, &info);
+  bool initialized = false;
+  const bool ok = [&] {
+    if (!inherited.empty()) {
+      SIZE_T size = 0;
+      InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+      if (size == 0) return false;
+      storage.resize(size);
+      attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+      initialized = InitializeProcThreadAttributeList(attributes, 1, 0, &size) != FALSE;
+      if (!initialized) return false;
+      if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
+                                     inherited.size() * sizeof(HANDLE), nullptr, nullptr)) return false;
+      startup.lpAttributeList = attributes;
+    }
+    return CreateProcessW(self, command.data(), nullptr, nullptr, !inherited.empty(),
+                           !inherited.empty() ? EXTENDED_STARTUPINFO_PRESENT : 0, nullptr, nullptr,
+                           &startup.StartupInfo, &info) != FALSE;
+  }();
+  const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
   if (initialized) DeleteProcThreadAttributeList(attributes);
   // Release the parent's temporary native duplicate before its capability.
   release_inherited();
-  if (!ok) return false;
+  if (!ok) return failed(error);
   CloseHandle(info.hThread);
   child->process = info.hProcess;
   return true;
@@ -336,7 +362,7 @@ bool NamedPair(int sv[2]) {
   sv[1] = sv[0] >= 0 ? accept(listener, nullptr, nullptr) : -1;
   if (listener >= 0) close(listener);
   unlink(path.c_str());
-  if (sv[1] < 0 && sv[0] >= 0) close(sv[0]);
+  if (sv[1] < 0) ClosePair(sv);
   return sv[1] >= 0;
 }
 
@@ -565,9 +591,10 @@ int ChildSteal(char** argv) {
 
 void ReceiverInChild(bool named) {
   const std::string tag = named ? "named child receiver: " : "child receiver: ";
-  int sv[2], pipefd[2];
-  Check((tag + "stream connection and nonblocking pipe").c_str(),
-        StreamConnection(named, SOCK_STREAM, sv) && pipe2(pipefd, O_NONBLOCK) == 0);
+  int sv[2] = {-1, -1}, pipefd[2] = {-1, -1};
+  const bool made = StreamConnection(named, SOCK_STREAM, sv) && pipe2(pipefd, O_NONBLOCK) == 0;
+  Check((tag + "stream connection and nonblocking pipe").c_str(), made);
+  if (!made) { ClosePair(sv); ClosePair(pipefd); return; }
   Check((tag + "the pipe's sole writer is queued").c_str(), SendFd(sv[0], 'w', pipefd[1]) == 1);
   close(pipefd[1]);
   Child child;
@@ -583,9 +610,11 @@ void ReceiverInChild(bool named) {
 
 void ReceiverClosedInChild(int type, const char* name, bool named = false) {
   char what[128];
-  int sv[2], pipefd[2];
+  int sv[2] = {-1, -1}, pipefd[2] = {-1, -1};
   snprintf(what, sizeof(what), "child close %s: pair and nonblocking pipe", name);
-  Check(what, StreamConnection(named, type, sv) && pipe2(pipefd, O_NONBLOCK) == 0);
+  const bool made = StreamConnection(named, type, sv) && pipe2(pipefd, O_NONBLOCK) == 0;
+  Check(what, made);
+  if (!made) { ClosePair(sv); ClosePair(pipefd); return; }
   snprintf(what, sizeof(what), "child close %s: the pipe's sole writer is queued", name);
   Check(what, SendFd(sv[0], 'w', pipefd[1]) == 1);
   close(pipefd[1]);
@@ -599,13 +628,12 @@ void ReceiverClosedInChild(int type, const char* name, bool named = false) {
   snprintf(what, sizeof(what), "child close %s: the writer was released (end of file)", name);
   Check(what, ReadPipe(pipefd[0]) == 0);
   if (type == SOCK_STREAM) {
-    int other[2];
+    int other[2] = {-1, -1};
     errno = 0;
     const bool refused = pipe(other) == 0 && SendFd(sv[0], 'x', other[1], MSG_NOSIGNAL) < 0 && errno == EPIPE;
     snprintf(what, sizeof(what), "child close %s: descriptors for the closed receiver are EPIPE", name);
     Check(what, refused);
-    close(other[0]);
-    close(other[1]);
+    ClosePair(other);
   }
   close(pipefd[0]);
   close(sv[0]);
@@ -708,10 +736,11 @@ void ReceiverKilled(bool named) {
 // still readable. A sweep for dead receivers (this sender over its quota)
 // must leave its queue alone.
 void ReceiverHalfClosed() {
-  int sv[2], pipefd[2], other[2], spare[2];
-  Check("half-closed receiver: stream pair, pipes and a datagram pair",
-        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK) == 0 &&
-            pipe(spare) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, other) == 0);
+  int sv[2] = {-1, -1}, pipefd[2] = {-1, -1}, other[2] = {-1, -1}, spare[2] = {-1, -1};
+  const bool made = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe2(pipefd, O_NONBLOCK) == 0 &&
+                    pipe(spare) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, other) == 0;
+  Check("half-closed receiver: stream pair, pipes and a datagram pair", made);
+  if (!made) { ClosePair(sv); ClosePair(pipefd); ClosePair(other); ClosePair(spare); return; }
   Check("half-closed receiver: a writer is queued", SendFd(sv[0], 'w', pipefd[1]) == 1);
   close(pipefd[1]);
   bool shut = shutdown(sv[1], SHUT_WR) == 0;
@@ -744,8 +773,10 @@ void ReceiverHalfClosed() {
 }
 
 void QuotaPerSender() {
-  int sv[2], pipefd[2];
-  Check("quota: datagram pair and pipe", socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0 && pipe(pipefd) == 0);
+  int sv[2] = {-1, -1}, pipefd[2] = {-1, -1};
+  const bool made = socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0 && pipe(pipefd) == 0;
+  Check("quota: datagram pair and pipe", made);
+  if (!made) { ClosePair(sv); ClosePair(pipefd); return; }
   rlimit saved = {};
   getrlimit(RLIMIT_NOFILE, &saved);
   const rlim_t limit = 16;
@@ -773,9 +804,10 @@ void QuotaPerSender() {
 
 void QueueAuthenticated(bool named) {
   const std::string tag = named ? "named queue: " : "queue: ";
-  int sv[2], pipefd[2];
-  Check((tag + "stream connection and nonblocking pipe").c_str(),
-        StreamConnection(named, SOCK_STREAM, sv) && pipe2(pipefd, O_NONBLOCK) == 0);
+  int sv[2] = {-1, -1}, pipefd[2] = {-1, -1};
+  const bool made = StreamConnection(named, SOCK_STREAM, sv) && pipe2(pipefd, O_NONBLOCK) == 0;
+  Check((tag + "stream connection and nonblocking pipe").c_str(), made);
+  if (!made) { ClosePair(sv); ClosePair(pipefd); return; }
   Check((tag + "a descriptor waits in the connection's queue").c_str(), SendFd(sv[0], 'a', pipefd[1]) == 1);
   gesher::SocketFd state;
   uint32_t local = 0, peer = 0;
@@ -804,10 +836,12 @@ void QueueAuthenticated(bool named) {
 // the second exit's sweep is due within that second, and the broker runs it
 // once it may (no sender goes over its quota here to trigger one).
 void ReceiversKilledTogether() {
-  int first[2], second[2], pipe_a[2], pipe_b[2];
-  Check("killed together: two stream pairs and two nonblocking pipes",
-        socketpair(AF_UNIX, SOCK_STREAM, 0, first) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, second) == 0 &&
-            pipe2(pipe_a, O_NONBLOCK) == 0 && pipe2(pipe_b, O_NONBLOCK) == 0);
+  int first[2] = {-1, -1}, second[2] = {-1, -1}, pipe_a[2] = {-1, -1}, pipe_b[2] = {-1, -1};
+  const bool made = socketpair(AF_UNIX, SOCK_STREAM, 0, first) == 0 &&
+                    socketpair(AF_UNIX, SOCK_STREAM, 0, second) == 0 &&
+                    pipe2(pipe_a, O_NONBLOCK) == 0 && pipe2(pipe_b, O_NONBLOCK) == 0;
+  Check("killed together: two stream pairs and two nonblocking pipes", made);
+  if (!made) { ClosePair(first); ClosePair(second); ClosePair(pipe_a); ClosePair(pipe_b); return; }
   Check("killed together: each pipe's sole writer is queued",
         SendFd(first[0], 'a', pipe_a[1]) == 1 && SendFd(second[0], 'b', pipe_b[1]) == 1);
   close(pipe_a[1]);
@@ -845,6 +879,7 @@ void NamedConnectFromChild() {
   std::string path;
   const int listener = NamedListener(&path);
   Check("named connect: a listener", listener >= 0);
+  if (listener < 0) { unlink(path.c_str()); return; }
   Child child;
   Check("named connect: a client process starts", StartChild("--connect", -1, path, &child));
   const int server = listener >= 0 ? accept(listener, nullptr, nullptr) : -1;
@@ -1571,18 +1606,25 @@ void DuplicateBrokerKeepsNamedConnection() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc >= 2 && strcmp(argv[1], "--receive") == 0 && argc >= kChildArgs) return ChildReceive(argv);
-  if (argc >= 2 && strcmp(argv[1], "--close") == 0 && argc >= kChildArgs) return ChildClose(argv);
-  if (argc >= 2 && strcmp(argv[1], "--quota") == 0) return ChildQuota();
-  if (argc >= 2 && strcmp(argv[1], "--hold") == 0 && argc >= kChildArgs) return ChildHold(argv);
-  if (argc >= 2 && strcmp(argv[1], "--steal") == 0 && argc >= 3) return ChildSteal(argv);
-  if (argc >= 2 && strcmp(argv[1], "--connect") == 0 && argc >= 3) return ChildConnect(argv);
-  if (argc >= 2 && strcmp(argv[1], "--hold-connected") == 0 && argc >= kChildArgs) return ChildHoldConnected(argv);
-  if (argc >= kChildArgs + 2 && strcmp(argv[1], "--close-together") == 0) return ChildCloseTogether(argv);
-  if (argc >= kChildArgs + 2 && strcmp(argv[1], "--hold-ready") == 0) return ChildHoldReady(argv);
-  if (argc >= kChildArgs + 3 && strcmp(argv[1], "--connect-shared") == 0) return ChildConnectShared(argv);
-  if (argc >= kChildArgs + 3 && strcmp(argv[1], "--connect-no-io") == 0) return ChildConnectWithoutIo(argv);
-  if (argc >= kChildArgs + 3 && strcmp(argv[1], "--listen-bound-relative") == 0) return ChildListenTransferredBind(argv);
+  if (argc == kChildArgs && strcmp(argv[1], "--receive") == 0) return ChildReceive(argv);
+  if (argc == kChildArgs && strcmp(argv[1], "--close") == 0) return ChildClose(argv);
+  if (argc == 2 && strcmp(argv[1], "--quota") == 0) return ChildQuota();
+  if (argc == kChildArgs && strcmp(argv[1], "--hold") == 0) return ChildHold(argv);
+  if (argc == 3 && strcmp(argv[1], "--steal") == 0) return ChildSteal(argv);
+  if (argc == 3 && strcmp(argv[1], "--connect") == 0) return ChildConnect(argv);
+  if (argc == kChildArgs && strcmp(argv[1], "--hold-connected") == 0) return ChildHoldConnected(argv);
+  if (argc == kChildArgs + 2 && strcmp(argv[1], "--close-together") == 0) return ChildCloseTogether(argv);
+  if (argc == kChildArgs + 2 && strcmp(argv[1], "--hold-ready") == 0) return ChildHoldReady(argv);
+  if (argc == kChildArgs + 3 && strcmp(argv[1], "--connect-shared") == 0) return ChildConnectShared(argv);
+  if (argc == kChildArgs + 3 && strcmp(argv[1], "--connect-no-io") == 0) return ChildConnectWithoutIo(argv);
+  if (argc == kChildArgs + 3 && strcmp(argv[1], "--listen-bound-relative") == 0) return ChildListenTransferredBind(argv);
+  // A failed setup must never turn an incomplete child invocation into a
+  // fresh parent suite. Report only the bounded mode and count, not handles.
+  if (argc != 1) {
+    std::fprintf(stderr, "unix rights processes: invalid child command mode=%.48s argc=%d\n",
+                 argc > 1 ? argv[1] : "", argc);
+    return 2;
+  }
   const char* device = getenv("GESHER_BINDER");
   if (device == nullptr || device[0] == '\0' || !gesher::UnixRightsAvailable()) {
     std::printf("unix rights processes: no descriptor broker ($GESHER_BINDER)\n");

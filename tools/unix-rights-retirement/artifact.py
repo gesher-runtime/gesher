@@ -29,7 +29,7 @@ def main() -> None:
         raise ValueError("Component producer must build its clean workflow commit")
     args.output.mkdir(parents=True, exist_ok=True)
     binaries = {}
-    for name in ("unix_rights_job_runner", "binderd", "binder_probe", "last_close",
+    for name in ("unix_rights_job_runner", "native_unix_abort_probe", "binderd", "binder_probe", "last_close",
                  "transferred_close", "socket_identity", "linger_contract", "path_contract",
                  "unix_rights_process_test", "unix_rights_guest_contract", "unix_seqpacket_guest_contract"):
         path = args.output / (name + ".exe")

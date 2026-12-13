@@ -77,6 +77,10 @@ function Run-Fixture([string]$Name, [int]$Timeout, [string]$Executable, [string[
     }
 }
 $invoke = (Resolve-Path -LiteralPath 'tools/unix-rights-retirement/invoke.ps1').Path
+# This is a native-provider characterization, not an assertion that one alias
+# can abort a shared connection. Setup/probe failure fails the run; either
+# observed capability result is retained verbatim for the protocol decision.
+Run-Fixture 'native-unix-abort-characterization' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'native_unix_abort_probe', '-WithoutBroker') 'native_duplicate_abort_characterization_complete=1'
 foreach ($name in @('last_close', 'transferred_close', 'socket_identity', 'linger_contract', 'path_contract')) {
     Run-Fixture $name 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', $name) ('UNIX_RIGHTS_FIXTURE_SUCCESS name=' + $name)
 }

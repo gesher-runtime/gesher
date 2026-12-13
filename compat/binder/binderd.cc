@@ -2558,12 +2558,21 @@ HANDLE OpenUnixIdentity(const std::string& path, bool admission = false) {
                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 }
 
-bool NativeUnixName(HANDLE native, std::string* name, bool peer = false) {
+bool NativeUnixName(HANDLE native, std::string* name, bool peer = false, bool allow_unbound = false) {
   BrokerUnixAddress address{};
   int length = sizeof(address);
   const auto& api = Winsock();
-  if ((peer ? api.peername : api.sockname)(reinterpret_cast<uintptr_t>(native), &address, &length) != 0 ||
-      address.family != 1) return false;
+  if ((peer ? api.peername : api.sockname)(reinterpret_cast<uintptr_t>(native), &address, &length) != 0) {
+    // Unlike Linux, Winsock returns WSAEINVAL for an unbound local endpoint.
+    // Only a caller that already authenticated AF_UNIX may request this case;
+    // peer queries and every other native error remain failures.
+    if (allow_unbound && !peer && api.error() == 10022 /* WSAEINVAL */) {
+      name->clear();
+      return true;
+    }
+    return false;
+  }
+  if (address.family != 1) return false;
   name->assign(address.path, strnlen(address.path, sizeof(address.path)));
   return true;
 }
@@ -2610,8 +2619,8 @@ int32_t ManagedBind(HANDLE pipe, HANDLE process, uint64_t native, uint64_t secti
   std::lock_guard<std::mutex> lock(g_rights_lock);
   if (g_socket_listeners.count(imported.view->Id()) || g_endpoint_connections.count(imported.view->Id()))
     return -EINVAL;
-  std::string existing;
-  if (!NativeUnixName(imported.handles.native, &existing) || !existing.empty()) return -EINVAL;
+  // The actual native bind checks whether this socket is already bound.
+  // Requiring getsockname here would reject every fresh Winsock endpoint.
   auto bound = std::make_shared<ManagedListener>();
   bound->observer = imported.observer;
   bound->name = actual;
@@ -2847,7 +2856,7 @@ int32_t ManagedConnectSocket(HANDLE pipe, HANDLE process, uint64_t native, uint6
   auto* state = operation->view->Data();
   if (g_socket_connects.count(state->endpoint)) { *managed = true; return -EALREADY; }
   std::string self;
-  if (!NativeUnixName(operation->handles.native, &self)) return -EINVAL;
+  if (!NativeUnixName(operation->handles.native, &self, false, true)) return -EINVAL;
   auto old = g_endpoint_connections.find(state->endpoint);
   // Application-bound clients and native external connections retain their
   // original address and connect in the caller, without hidden-name mutation.

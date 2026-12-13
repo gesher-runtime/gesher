@@ -150,7 +150,7 @@ Each phase is a PR with contract tests:
 ### 5. As implemented
 
 The current implementation uses Binder wire version **7**, rights protocol
-**10**, and versioned broker sections. Both handshakes reject an older peer
+**11**, and versioned broker sections. Both handshakes reject an older peer
 before interpreting socket ownership records. These paragraphs supersede the
 original transport proposal above; one installed Gesher supplies its broker
 and clients together.
@@ -200,6 +200,13 @@ separately preserves the original public bound name. Transferring a bound socket
 changing cwd, renaming or unlinking its file before `listen` does not change
 that name or require reopening the original pathname. Accepted local names
 and a managed client's peer name come from the actual listener generation.
+
+Bind and listen distinguish private endpoint-gate contention from a native
+operation's error. Only a private busy reply issued before native work permits
+retry of the same captured socket and serialized request. Native errors and
+malformed or lost replies never replay a potentially completed operation.
+Cancellation releases the captured capability and request outside the transport
+mutex.
 
 The native Windows AF_UNIX pathname must fit its 107-byte UTF-8 bound after
 resolution. An overlong native target fails explicitly with `ENAMETOOLONG`

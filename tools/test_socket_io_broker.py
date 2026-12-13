@@ -33,9 +33,15 @@ def main():
         raise ValueError("Ambiguous production pair-authentication boundary")
     pair_body = broker[broker.index(first):broker.index(after, broker.index(first))]
     print("Production pair authentication SHA256 " + hashlib.sha256(pair_body.encode()).hexdigest(), flush=True)
+    first, after = "bool NativeUnixName(", "\nbool AbsoluteUnixName("
+    if broker.count(first) != 1 or broker.count(after) != 1:
+        raise ValueError("Ambiguous production Unix name boundary")
+    name_body = broker[broker.index(first):broker.index(after, broker.index(first))]
+    print("Production Unix name SHA256 " + hashlib.sha256(name_body.encode()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory(prefix="gesher-broker-io-") as temporary:
         (Path(temporary) / "socket_handle_close_production.inc").write_text(close_body)
         (Path(temporary) / "socket_pair_authentication_production.inc").write_text(pair_body)
+        (Path(temporary) / "socket_unix_name_production.inc").write_text(name_body)
         executable = Path(temporary) / "socket-io-broker"
         sanitizers = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"] if options.sanitize else []
         subprocess.run(shlex.split(os.environ.get("CXX", "c++")) + [

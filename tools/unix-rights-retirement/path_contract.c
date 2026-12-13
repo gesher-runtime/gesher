@@ -108,6 +108,65 @@ done:
   close_owned(&accepted);
 }
 
+static void source_is(int fd, char expected_byte, const char* expected_name, const char* what) {
+  char byte = 0;
+  struct sockaddr_un source;
+  memset(&source, 0x5a, sizeof(source));
+  socklen_t size = sizeof(source);
+  const ssize_t received = recvfrom(fd, &byte, 1, 0, (struct sockaddr*)&source, &size);
+  const size_t length = strlen(expected_name) + 1;
+  check(received == 1 && byte == expected_byte && source.sun_family == AF_UNIX &&
+        size == offsetof(struct sockaddr_un, sun_path) + length &&
+        memcmp(source.sun_path, expected_name, length) == 0, what);
+}
+
+static void prove_bound_generations(int listener) {
+  int clients[2] = {-1, -1}, accepted[2] = {-1, -1};
+  const char* names[2] = {"./client", "client"};
+  clients[0] = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (!check(clients[0] >= 0 && address_call(clients[0], names[0], 1) == 0,
+             "bind first client using its explicit relative spelling") ||
+      !check(rename("client", "client-moved") == 0,
+             "move the first client file before connect")) goto done;
+  clients[1] = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (!check(clients[1] >= 0 && address_call(clients[1], names[1], 1) == 0,
+             "bind replacement client at the same original native pathname")) goto done;
+  // Both native client addresses identify the same absolute pathname, while
+  // their public spellings and filesystem generations differ. Accepting only
+  // after both connect prevents a later pathname lookup from identifying the
+  // older endpoint. Only the actual connected generation supplies its name.
+  for (int i = 0; i < 2; ++i) {
+    if (!check(address_call(clients[i], "../a/old", 0) == 0,
+               "connect an explicitly bound client to the real listener")) goto done;
+    name_is(clients[i], 0, names[i], "client local name retains its bind spelling");
+    name_is(clients[i], 1, "old", "bound client peer retains listener bind spelling");
+    const char request = (char)('A' + i);
+    if (!check(write(clients[i], &request, 1) == 1,
+               "bound client queues its first application byte before either accept")) goto done;
+  }
+  for (int i = 0; i < 2; ++i) {
+    struct sockaddr_un peer;
+    memset(&peer, 0x5a, sizeof(peer));
+    socklen_t size = sizeof(peer);
+    accepted[i] = accept(listener, (struct sockaddr*)&peer, &size);
+    if (!check(accepted[i] >= 0, "accept explicitly bound clients in connection order")) goto done;
+    const size_t length = strlen(names[i]) + 1;
+    check(peer.sun_family == AF_UNIX && size == offsetof(struct sockaddr_un, sun_path) + length &&
+          memcmp(peer.sun_path, names[i], length) == 0,
+          "accept reports the exact connected client generation's original name");
+    name_is(accepted[i], 0, "old", "accepted local address keeps listener public spelling");
+    name_is(accepted[i], 1, names[i], "accepted peer keeps the connected generation's spelling");
+    const char request = (char)('A' + i), reply = (char)('a' + i);
+    source_is(accepted[i], request, names[i], "accepted first byte and source belong to that client generation");
+    if (check(write(accepted[i], &reply, 1) == 1, "accepted endpoint writes its actual first application byte"))
+      source_is(clients[i], reply, "old", "bound client receives listener data and original public source");
+  }
+done:
+  for (int i = 0; i < 2; ++i) { close_owned(&accepted[i]); close_owned(&clients[i]); }
+  unlink("client");
+  unlink("client-moved");
+}
+
 int main(void) {
   char original[4096], directory[48];
   int bound = -1, transferred = -1, replacement = -1, client = -1;
@@ -145,6 +204,7 @@ int main(void) {
              "old pathname now selects its real replacement generation")) goto done;
   prove_connection(client, replacement, "old");
   close_owned(&client);
+  prove_bound_generations(replacement);
   close_owned(&transferred);
   close_owned(&replacement);
   if (!check(chdir("../a") == 0, "return to original caller directory")) goto done;

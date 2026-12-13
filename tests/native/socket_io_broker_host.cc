@@ -47,6 +47,8 @@ struct Native {
   bool linger_get_failure = false, linger_set_failure = false, loopback = true;
   uint16_t family = 2;
   int forced_type = 0;
+  int name_error = 0;
+  std::string unix_name;
   std::weak_ptr<Native> peer;
   std::vector<uint8_t> stream;
   std::deque<std::vector<uint8_t>> datagrams;
@@ -255,6 +257,7 @@ void DeliverRights(RightsDeliverySession* session, uint64_t delivery, RightsGrou
 }
 
 struct BrokerInetAddress { uint16_t family; uint8_t port[2], address[4], zero[8]; };
+struct BrokerUnixAddress { uint16_t family; char path[108]; };
 struct BrokerPollFd { uintptr_t fd; int16_t events, revents; };
 constexpr int16_t kPollErr = 1, kPollRdNorm = 0x100, kPollWrNorm = 0x10;
 struct SocketIoBuffer;
@@ -309,6 +312,16 @@ int NativeSetOption(uintptr_t socket, int, int option, const char* data, int len
 }
 int NativeName(const std::shared_ptr<fixture::Native>& native, void* data, int* length) {
   if (!native || *length < int(sizeof(BrokerInetAddress))) { fixture::native_error = 10057; return -1; }
+  if (native->name_error) { fixture::native_error = native->name_error; return -1; }
+  if (native->family == 1) {
+    BrokerUnixAddress name{};
+    name.family = 1;
+    assert(*length >= int(sizeof(name)) && native->unix_name.size() < sizeof(name.path));
+    std::memcpy(name.path, native->unix_name.c_str(), native->unix_name.size() + 1);
+    std::memcpy(data, &name, sizeof(name));
+    *length = static_cast<int>(2 + native->unix_name.size() + 1);
+    return 0;
+  }
   BrokerInetAddress name{};
   name.family = native->family;
   name.port[0] = native->id >> 8;
@@ -361,6 +374,7 @@ int32_t SocketError(int value) {
   switch (value) { case 10035: return -EAGAIN; case 10054: return -ECONNRESET; case 10058: return -EPIPE; case 10038: return -ENOTSOCK; default: return -EIO; }
 }
 #include "socket_pair_authentication_production.inc"
+#include "socket_unix_name_production.inc"
 int32_t ReadNamedEnd(HANDLE, uint64_t native, int* side, std::string* hidden, std::string* server) {
   auto* handle = fixture::Get(reinterpret_cast<HANDLE>(native));
   if (!fixture::named || !handle) return -EOPNOTSUPP;
@@ -526,6 +540,33 @@ int32_t Shutdown(SocketHandles socket, int how, RightsDeliverySession& session) 
 uint64_t Sent(const Pair& pair, int side = 0) { return pair.connection->endpoint[side]->view->state.sent; }
 uint64_t Got(const Pair& pair, int side = 1) { return pair.connection->endpoint[side]->view->state.received; }
 uint64_t Flags(const Pair& pair, int side) { return pair.connection->endpoint[side]->view->state.io_flags; }
+
+void NativeUnixNames() {
+  Reset(); auto pair = MakePair(1);
+  pair.native[0]->family = pair.native[1]->family = 1;
+  pair.native[0]->name_error = 10022;
+  pair.native[1]->name_error = 10022;
+  std::string name = "unchanged";
+  Check(!NativeUnixName(pair.handles[0].native, &name) && name == "unchanged",
+        "ordinary local name queries retain Winsock's unbound failure");
+  Check(NativeUnixName(pair.handles[0].native, &name, false, true) && name.empty(),
+        "authenticated connect preparation accepts native WSAEINVAL as an unbound local endpoint");
+  Check(!NativeUnixName(pair.handles[0].native, &name, true, true),
+        "unbound permission never fabricates a connected peer");
+  for (int error : {10038, 10050, 10057}) {
+    pair.native[0]->name_error = error;
+    Check(!NativeUnixName(pair.handles[0].native, &name, false, true),
+          "non-socket, network and connection failures are not unbound success");
+  }
+  pair.native[0]->name_error = 0;
+  pair.native[0]->unix_name = "actual-bound-name";
+  Check(NativeUnixName(pair.handles[0].native, &name, false, true) && name == "actual-bound-name",
+        "an existing native bind retains its exact pathname");
+  pair.native[0]->family = 2;
+  native_error = 10022;
+  Check(!NativeUnixName(pair.handles[0].native, &name, false, true),
+        "a successful wrong-family query cannot borrow a stale unbound error");
+}
 
 void NativePairAuthentication() {
   for (int kind : {1, 2, 5}) {
@@ -887,6 +928,7 @@ void RetiredCapabilityCloseRetry() {
 }
 
 int main() {
+  fixture::NativeUnixNames();
   fixture::NativePairAuthentication();
   fixture::SendFailureAndPartial();
   fixture::LostRepliesAndPeek();

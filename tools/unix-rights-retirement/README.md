@@ -9,6 +9,7 @@ Linux oracles, real Windows multiprocess fixtures, and actual Binder transfers.
 
 | Fixture | Contract |
 | --- | --- |
+| `native_unix_abort_probe` | Raw Winsock characterization of abortive close on one duplicated AF_UNIX handle while two aliases remain live, with one-byte and full nonce input before/after native accept; original relative spellings across renamed/replaced client files. It records actual reset/data/name results; completion does not assert that a capability is supported. |
 | `last_close` | A duplicated receiver keeps unread rights alive; final close releases them for stream, datagram and sequential-packet pairs. |
 | `transferred_close` | A receiver transferred through `SCM_RIGHTS` retains its own queued rights both in transit and after adoption. |
 | `socket_identity` | Unix domain/type/protocol and unnamed source addresses survive duplication and transfer; the transferred end carries actual payload. |
@@ -76,6 +77,17 @@ qualifies that runner with positive, nonzero, timeout, and surviving-descendant
 controls, and verifies that the entire owned process tree has ended. Both broker
 and no-broker fixtures must return their own expected result. Logs are retained
 on failure as well as success.
+
+The raw `native_unix_abort_probe` executable is linked before the POSIX shim
+and runs without a broker. Its bounded cases log whether closing one duplicate
+with zero-timeout native linger resets the accepted peer while other aliases
+remain alive. An additional `SD_BOTH` variant is reported separately. Setup or
+probe execution failure is a component failure; a fully observed unsupported
+capability is recorded as such and is not converted into a production claim.
+Separate native name observations bind `./client` and `client` in distinct
+file generations, then identify accepted connections through actual first
+payload bytes. They record all local/peer spellings after connecting through
+the listener's absolute path without relying on a pathname-only match.
 
 ## Native-boundary tests
 
