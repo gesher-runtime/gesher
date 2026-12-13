@@ -43,6 +43,8 @@ def main() -> int:
         "@CLOSE@": function(native, "int Close(Socket s,"),
         "@LEASE@": state[lease_start:lease_end],
         "@CONNECT_ERROR@": function(state, "int SharedConnectError("),
+        "@SHARED_CONNECTION@": function(native, "bool HasSharedConnection("),
+        "@IO_MODE@": function(native, "int SocketIoMode("),
         "@AWAIT_CONNECT@": function(native, "int AwaitSharedConnect("),
         "@CONNECT@": function(native, "int ConnectShared("),
         "@REGISTER_NEW@": function(socket, "int RegisterNew("),

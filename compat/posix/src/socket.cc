@@ -185,18 +185,32 @@ bool MapUnixPath(ws::Address* address, bool binding, bool absolute = false) {
   return true;
 }
 
-bool SharedUnixName(const std::shared_ptr<gesher::socket_shared::View>& view, bool peer,
-                     ws::Address* address) {
-  if (!view || view->Data()->native_family != gesher::socket_shared::kNativeUnix) return false;
+// 1 supplies a canonical name, 0 permits native fallback, -1 is a definitive
+// error. A broker operation can update the shared endpoint while a caller's
+// duplicated Winsock provider context still reports unbound/unconnected.
+int SharedUnixName(const std::shared_ptr<gesher::socket_shared::View>& view, bool peer,
+                    ws::Address* address) {
+  namespace shared = gesher::socket_shared;
+  if (!view || view->Data()->native_family != shared::kNativeUnix) return 0;
   gesher::socket_shared::Gate gate(view);
-  if (gate.Error() != ERROR_SUCCESS) return false;
+  if (gate.Error() != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(gate.Error()), -1;
   const auto* state = view->Data();
+  if (peer) {
+    const auto phase = static_cast<shared::Phase>(shared::Read(&state->phase));
+    const bool byte_only_connected = phase == shared::Phase::kUnmanaged &&
+        (shared::Read(&state->io_flags) & shared::kByteOnlyConnected) != 0;
+    // The listener's proposed name is recorded before native connect. It
+    // becomes a peer only after the actual connection has been established.
+    if (phase != shared::Phase::kConnected && !byte_only_connected)
+      return phase == shared::Phase::kUnmanaged ? 0 : (errno = ENOTCONN, -1);
+  }
   const uint64_t encoded = gesher::socket_shared::Read(peer ? &state->peer_name_size : &state->local_name_size);
-  if (!encoded || encoded > sizeof(state->local_name) + 1) return false;
+  if (!encoded) return 0;
+  if (encoded > sizeof(state->local_name) + 1) return errno = EIO, -1;
   *address = {ws::Family::kUnix};
   address->data_len = static_cast<size_t>(encoded - 1);
   if (address->data_len) memcpy(address->data, peer ? state->peer_name : state->local_name, address->data_len);
-  return true;
+  return 1;
 }
 
 // An end of an AF_UNIX socketpair (ADR 0088; a SOCK_SEQPACKET end, N44, is
@@ -623,30 +637,49 @@ static int NetlinkName(gesher::NetlinkState& state, sockaddr* addr, socklen_t* l
   return ws::CopyToUser(len, &out_len, sizeof(out_len)) ? 0 : (errno = EFAULT, -1);
 }
 
+static int WriteSocketName(const ws::Address& address, sockaddr* addr, socklen_t* len) {
+  socklen_t capacity = 0;
+  if (!ws::CopyFromUser(&capacity, len, sizeof(capacity))) return errno = EFAULT, -1;
+  if (static_cast<int32_t>(capacity) < 0) return errno = EINVAL, -1;
+  sockaddr_storage local{};
+  socklen_t actual = sizeof(local);
+  FromAddress(address, reinterpret_cast<sockaddr*>(&local), &actual);
+  const size_t copied = capacity < actual ? capacity : actual;
+  if (!ws::CopyToUser(addr, &local, copied) || !ws::CopyToUser(len, &actual, sizeof(actual)))
+    return errno = EFAULT, -1;
+  return 0;
+}
+
 int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
   SocketFd state;
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, false);
+  {
+    std::lock_guard<std::mutex> native(state.description->error_mutex);
+    if (state.description->native_closed || state.description->native_closing) return errno = EBADF, -1;
+  }
   ws::Address address;
-  if (ws::GetSockName(state.socket, &address) < 0) return -1;
-  SharedUnixName(state.description->shared, false, &address);
+  const int canonical = SharedUnixName(state.description->shared, false, &address);
+  if (canonical < 0 || (canonical == 0 && ws::GetSockName(state.socket, &address) < 0)) return -1;
   // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback
   // transport; a client's hidden name (BindHiddenName) is no name either.
   if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
-  FromAddress(address, addr, len);
-  return 0;
+  return WriteSocketName(address, addr, len);
 }
 
 int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
   SocketFd state;
   if (!Lookup(fd, &state)) return -1;
   if (state.description->netlink) return NetlinkName(*state.description->netlink, addr, len, true);
+  {
+    std::lock_guard<std::mutex> native(state.description->error_mutex);
+    if (state.description->native_closed || state.description->native_closing) return errno = EBADF, -1;
+  }
   ws::Address address;
-  if (ws::GetPeerName(state.socket, &address) < 0) return -1;
-  SharedUnixName(state.description->shared, true, &address);
+  const int canonical = SharedUnixName(state.description->shared, true, &address);
+  if (canonical < 0 || (canonical == 0 && ws::GetPeerName(state.socket, &address) < 0)) return -1;
   if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
-  FromAddress(address, addr, len);
-  return 0;
+  return WriteSocketName(address, addr, len);
 }
 
 int shutdown(int fd, int how) {
@@ -821,8 +854,9 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
       // EOF has no message and therefore no source address. Failure to query
       // a peer after receiving must not replace the payload result or errno.
       const int saved = errno;
-      const bool got_peer = n != 0 && ws::GetPeerName(state.socket, &from) == 0;
-      if (got_peer) SharedUnixName(state.description->shared, true, &from);
+      const int canonical = n != 0 ? SharedUnixName(state.description->shared, true, &from) : 0;
+      const bool got_peer = n != 0 && (canonical > 0 ||
+          (canonical == 0 && ws::GetPeerName(state.socket, &from) == 0));
       unnamed_source = n == 0 || !got_peer || from.data_len == 0 || gesher::IsHiddenUnixName(from);
       errno = saved;
     }

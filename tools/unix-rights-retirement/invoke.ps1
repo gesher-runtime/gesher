@@ -1,10 +1,14 @@
 param(
     [Parameter(Mandatory)][string]$Dir,
     [Parameter(Mandatory)][string]$Name,
-    [switch]$WithoutBroker
+    [switch]$WithoutBroker,
+    [switch]$NativePeerName
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if ($NativePeerName -and (!$WithoutBroker -or $Name -cne 'linger_contract')) {
+    throw 'The native peer-name oracle is only valid for the explicit brokerless linger fixture'
+}
 $Dir = (Resolve-Path -LiteralPath $Dir).Path
 $previousKey = $env:GESHER_BINDER
 $broker = $null
@@ -38,7 +42,9 @@ public static class UnixRightsPipe {
         }
         if (!$ready) { throw 'The isolated broker did not publish its named pipe' }
     }
-    & (Join-Path $Dir ($Name + '.exe'))
+    $fixtureArguments = @()
+    if ($NativePeerName) { $fixtureArguments += '--windows-native-peer-name' }
+    & (Join-Path $Dir ($Name + '.exe')) @fixtureArguments
     $code = $LASTEXITCODE
     if ($code -ne 0) { throw "Fixture $Name failed with exit $code" }
     if ($null -ne $broker -and $broker.HasExited) {

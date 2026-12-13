@@ -34,7 +34,7 @@ static DWORD (*worker)(void*) = nullptr;
 static uint64_t now = 0;
 static int timeout_ms = 0, prepares = 0, sends = 0, receives = 0, polls = 0, live_prepared = 0;
 static int pin_captures = 0, live_pins = 0, connects = 0;
-static int native_modes = 0;
+static int native_modes = 0, native_peer_calls = 0;
 struct ConnectStep { int error; bool managed = true; uint64_t phase = UINT64_MAX; };
 static std::deque<ConnectStep> connect_steps;
 static gesher::ws::SocketDescription* connect_target = nullptr;
@@ -160,6 +160,7 @@ ULONGLONG DeadlineAfter(int milliseconds) { return now + milliseconds; }
 int MillisUntil(ULONGLONG deadline) { return now >= deadline ? 0 : static_cast<int>(deadline - now); }
 int GetOption(Socket, Option, int* out) { *out = timeout_ms; return 0; }
 int SetNonBlocking(Socket, bool) { ++native_modes; return 0; }
+int GetPeerName(Socket, Address*) { ++native_peer_calls; return errno = ENOTCONN, -1; }
 int Poll(PollEntry*, size_t, int wait, NativePollObserver, void*, Socket, bool*) {
   ++polls; now += wait;
   if (hold_poll.load()) {
@@ -172,7 +173,9 @@ int Poll(PollEntry*, size_t, int wait, NativePollObserver, void*, Socket, bool*)
 @CLOSE@
 @LEASE@
 @CONNECT_ERROR@
+@SHARED_CONNECTION@
 @SHARED_POLL@
+@IO_MODE@
 // glibc's C cleanup macro exposes setjmp to GCC. Cancellation leaves these
 // functions through pthread's cleanup chain; no clobbered local is resumed.
 // Windows production uses winpthreads and is independently compiled by Clang.
@@ -287,7 +290,34 @@ int main() {
     Check("new native socket still normalizes its requested mode", RegisterNew(1, true) == 43 && native_modes == 1);
   }
   {
-    auto d = Description(); auto* state = d->shared->Data();
+    auto d = Description(true); auto* state = d->shared->Data();
+    state->native_family = shared::kNativeUnix;
+    state->native_type = shared::kNativeStream;
+    Check("completed shared endpoint overrides stale native peer inference", ws::HasSharedConnection(*d));
+    Check("managed completed endpoint selects broker I/O without native peer query",
+          ws::SocketIoMode(1, d) == 1 && native_peer_calls == 0);
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kUnmanaged));
+    Check("unmanaged endpoint without completion proof keeps native peer validation",
+          !ws::HasSharedConnection(*d) && ws::SocketIoMode(1, d) == -1 && errno == ENOTCONN && native_peer_calls == 1);
+    shared::Write(&state->io_flags, shared::kByteOnlyConnected);
+    Check("positively associated byte-only endpoint uses actual native I/O without stale name query",
+          ws::HasSharedConnection(*d) && ws::SocketIoMode(1, d) == 0 && native_peer_calls == 1);
+    Check("blocking connect observes positive byte-only completion",
+          ws::AwaitSharedConnect(1, d, false) == 0);
+    Check("nonblocking byte-only submission preserves EINPROGRESS",
+          ws::AwaitSharedConnect(1, d, true) == -1 && errno == EINPROGRESS);
+    for (auto phase : {shared::Phase::kPreparing, shared::Phase::kConnecting,
+                       shared::Phase::kFailed, shared::Phase::kRetired}) {
+      shared::Write(&state->phase, static_cast<uint64_t>(phase));
+      Check("non-connected phase cannot inherit a stale byte-only completion flag", !ws::HasSharedConnection(*d));
+    }
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kConnected));
+    d->native_closed = true;
+    Check("closed original handle does not become successful from retained shared completion",
+          ws::AwaitSharedConnect(1, d, false) == -1 && errno == EBADF &&
+          ws::SocketIoMode(1, d) == -1 && errno == EBADF);
+    d->native_closed = false;
+    shared::Write(&state->io_flags, 0);
     shared::Write(&state->role, static_cast<uint64_t>(shared::Role::kListener));
     bool ready = false;
     Check("managed listener uses shared empty backlog", ws::SharedPollSource(*d, ws::kPollIn, &ready) && !ready);
@@ -333,6 +363,7 @@ int main() {
     ws::SharedPollSource(*d, ws::kPollIn, &ready);
     Check("read shutdown wakes queued-data or EOF read", ready);
     ws::peek_head = ws::RecordHead::kRecord;
+    Check("shared-name completion checks release their real capability", ws::Close(1, d) == 0);
   }
   char payload[] = "abcd"; ws::Buffer buffer{payload, 4};
   {

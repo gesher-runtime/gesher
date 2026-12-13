@@ -999,6 +999,17 @@ int AwaitConnect(const std::shared_ptr<ConnectOperation>& operation, bool nonblo
   }
 }
 
+namespace {
+bool HasSharedConnection(const SocketDescription& description) {
+  if (!description.shared) return false;
+  namespace shared = gesher::socket_shared;
+  const auto* data = description.shared->Data();
+  const auto phase = static_cast<shared::Phase>(shared::Read(&data->phase));
+  return phase == shared::Phase::kConnected ||
+      (phase == shared::Phase::kUnmanaged && (shared::Read(&data->io_flags) & shared::kByteOnlyConnected) != 0);
+}
+}  // namespace
+
 int AwaitSharedConnect(Socket s, const std::shared_ptr<SocketDescription>& description, bool nonblocking,
                         uint64_t original_deadline) {
   namespace shared = gesher::socket_shared;
@@ -1018,16 +1029,16 @@ int AwaitSharedConnect(Socket s, const std::shared_ptr<SocketDescription>& descr
   pthread_cleanup_push(cleanup, &lease);
   for (;;) {
     pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> native(description->error_mutex);
+      if (description->native_closed || description->native_closing) { error = EBADF; break; }
+    }
     const auto phase = static_cast<shared::Phase>(shared::Read(&description->shared->Data()->phase));
-    if (phase == shared::Phase::kConnected) { result = 0; break; }
+    if (HasSharedConnection(*description)) { result = 0; break; }
     if (phase == shared::Phase::kFailed || phase == shared::Phase::kRetired) {
       error = SharedConnectError(*description, true);
       if (error == 0) error = phase == shared::Phase::kRetired ? EPIPE : EIO;
       break;
-    }
-    {
-      std::lock_guard<std::mutex> native(description->error_mutex);
-      if (description->native_closed || description->native_closing) { error = EBADF; break; }
     }
     if (nonblocking || (deadline != ~ULONGLONG{0} && MillisUntil(deadline) == 0)) break;
     PollEntry entry{s, kPollOut, 0, description};
@@ -2555,7 +2566,7 @@ int SocketIoMode(Socket s, const std::shared_ptr<SocketDescription>& description
   if (gesher::socket_shared::Read(&data->phase) !=
       static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged)) return 1;
   if (data->native_family == gesher::socket_shared::kNativeUnix &&
-      data->native_type == gesher::socket_shared::kNativeStream) {
+      data->native_type == gesher::socket_shared::kNativeStream && !HasSharedConnection(*description)) {
     Address peer;
     if (GetPeerName(s, &peer) < 0) return -1;
   }
@@ -3217,7 +3228,11 @@ int Poll(PollEntry* entries, size_t count, int timeout_ms, NativePollObserver ob
     // those errors are unconditional in Linux poll. Arm write interest only
     // for connecting, non-listening streams. Connected writable sockets and
     // unconnected datagrams must not cause an unrequested-write busy loop.
-    if ((fds[i].events & POLLWRNORM) == 0 || entries[i].description) {
+    // Broker-owned connect can leave this alias's provider name context
+    // stale. Its authoritative completion still uses native WSAPoll for
+    // actual data readiness; a stale name query must not synthesize HUP.
+    const bool shared_connected = entries[i].description && HasSharedConnection(*entries[i].description);
+    if (!shared_connected && ((fds[i].events & POLLWRNORM) == 0 || entries[i].description)) {
       int type = 0, accepting = 0, length = sizeof(type);
       if (Api().getsockopt(fds[i].fd, SOL_SOCKET, SO_TYPE,
                            reinterpret_cast<char*>(&type), &length) == 0 && type == SOCK_STREAM) {

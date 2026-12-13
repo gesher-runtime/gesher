@@ -89,7 +89,10 @@ Run-Fixture 'rights-public-native' 90000 $pwsh @('-NoProfile', '-File', $invoke,
 Run-Fixture 'seqpacket-public-native' 90000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_seqpacket_guest_contract') 'unix_seqpacket: all passed \(with a broker\)'
 Run-Fixture 'seqpacket-without-broker' 90000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_seqpacket_guest_contract', '-WithoutBroker') 'unix_seqpacket: all passed \(without a broker\)'
 Run-Fixture 'rights-without-broker' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_rights_guest_contract', '-WithoutBroker') 'unix_rights: all passed \(without a broker\)'
-Run-Fixture 'linger-without-broker' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'linger_contract', '-WithoutBroker') 'linger contracts: [1-9][0-9]* checks, 0 failures'
+# This explicit native-fallback invocation retains every linger, alias and
+# byte assertion; native Winsock names its peer by the renamed connect target.
+# Managed invocations and the Linux oracle still require the original bind name.
+Run-Fixture 'linger-without-broker' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'linger_contract', '-WithoutBroker', '-NativePeerName') 'linger contracts: [1-9][0-9]* checks, 0 failures'
 Run-Fixture 'binder-sockets' 120000 (Join-Path $Dir 'binder_probe.exe') @() 'binder probe: all passed'
 if ($fixtureFailures.Count) {
     throw ("Unix socket component failed in $($fixtureFailures.Count) fixture(s):`n" + ($fixtureFailures -join "`n"))

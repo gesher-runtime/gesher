@@ -48,6 +48,9 @@ inline constexpr uint64_t kResetEarly = 1ull << 6;
 inline constexpr uint64_t kPeerGoneScanned = 1ull << 7;
 inline constexpr uint64_t kNativeReadShutdown = 1ull << 8;
 inline constexpr uint64_t kPeerReadShutdown = 1ull << 9;
+// A real native stream whose canonical peer was positively associated by
+// the broker, but which does not participate in the descriptor protocol.
+inline constexpr uint64_t kByteOnlyConnected = 1ull << 10;
 
 enum class Role : uint64_t { kUnassigned, kListener, kClient, kAccepted, kBound };
 enum class Phase : uint64_t {

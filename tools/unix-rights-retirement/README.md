@@ -78,6 +78,15 @@ controls, and verifies that the entire owned process tree has ended. Both broker
 and no-broker fixtures must return their own expected result. Logs are retained
 on failure as well as success.
 
+The brokerless linger invocation explicitly selects
+`--windows-native-peer-name`: its client peer name is the renamed pathname
+passed to native Winsock connect. The native probe records that provider
+behavior separately. All 70 linger checks still run, including actual bytes,
+alias lifetime, and the listener/accepted end's original binding. The ordinary
+managed invocation and Linux oracle require the original public bind spelling
+for the client peer too. The runner cannot select this test mode for a managed
+invocation, and a missing broker never automatically relaxes an expectation.
+
 The raw `native_unix_abort_probe` executable is linked before the POSIX shim
 and runs without a broker. Its bounded cases log whether closing one duplicate
 with zero-timeout native linger resets the accepted peer while other aliases

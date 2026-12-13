@@ -31,9 +31,13 @@
 #include <unistd.h>
 
 #include <string>
+#include <map>
+#include <set>
 #include <vector>
 
+#include "../../compat/posix/src/binder_wire.h"
 #include "../../compat/posix/src/socket_internal.h"
+#include "../../compat/posix/src/socket_shared.h"
 
 namespace gesher {
 bool TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata, uintptr_t* shared);
@@ -170,14 +174,87 @@ bool SetLinger(int fd, int on, int seconds) {
   return setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof(value)) == 0;
 }
 
-// The temporary lookup ends here, before any endpoint close. Keeping a
-// SocketFd in the caller would itself retain implementation lifetime state.
-std::string HiddenPath(int fd) {
+// The broker performs native bind/connect using its own Winsock context.
+// The caller's older context need not report its native hidden pathname.
+// Observe the actual filesystem change around each isolated connection,
+// while its real holders are still alive. No discovery RPC runs after close
+// or process death, and observations retain no socket/capability handles.
+std::string hidden_prefix;
+bool hidden_prefix_read = false;
+std::map<gesher::socket_shared::Identity, std::string> observed_hidden;
+
+bool InitializeHiddenWitness() {
+  if (!hidden_prefix_read) {
+    hidden_prefix_read = true;
+    hidden_prefix = gesher::HiddenNamePrefix();
+  }
+  return !hidden_prefix.empty();
+}
+
+bool HiddenFiles(std::set<std::string>* paths) {
+  paths->clear();
+  const size_t slash = hidden_prefix.find_last_of("\\/");
+  if (hidden_prefix.empty() || slash == std::string::npos) return false;
+  const std::string directory = hidden_prefix.substr(0, slash + 1);
+  WIN32_FIND_DATAA found = {};
+  HANDLE search = FindFirstFileA((hidden_prefix + "*").c_str(), &found);
+  if (search == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+  do {
+    const std::string path = directory + found.cFileName;
+    if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        path.size() != hidden_prefix.size() + gesher::binder_wire::kHiddenNameDigits ||
+        path.compare(0, hidden_prefix.size(), hidden_prefix) != 0) continue;
+    bool hexadecimal = true;
+    for (size_t i = hidden_prefix.size(); i < path.size(); ++i)
+      hexadecimal &= (path[i] >= '0' && path[i] <= '9') || (path[i] >= 'a' && path[i] <= 'f');
+    if (hexadecimal) paths->insert(path);
+  } while (FindNextFileA(search, &found));
+  const DWORD error = GetLastError();
+  const bool closed = FindClose(search) != FALSE;
+  return error == ERROR_NO_MORE_FILES && closed;
+}
+
+struct HiddenSnapshot {
+  std::set<std::string> paths;
+  bool valid = false;
+  bool Capture() {
+    valid = InitializeHiddenWitness() && HiddenFiles(&paths);
+    Check("hidden witness: snapshots this broker's real files before connect", valid);
+    return valid;
+  }
+};
+
+bool EndpointIdentity(int fd, gesher::socket_shared::Identity* identity) {
   gesher::SocketFd state;
-  gesher::ws::Address address;
-  if (!gesher::LookupSocket(fd, &state) || gesher::ws::GetSockName(state.socket, &address) != 0 ||
-      !gesher::IsHiddenUnixName(address)) return {};
-  return reinterpret_cast<const char*>(address.data);
+  if (!gesher::LookupSocket(fd, &state) || !state.description->shared) return false;
+  *identity = state.description->shared->Id();
+  return !identity->Empty();
+}
+
+bool ObserveHiddenFile(int fd, const HiddenSnapshot& before) {
+  std::set<std::string> after;
+  gesher::socket_shared::Identity identity{};
+  std::string added;
+  size_t additions = 0;
+  bool ok = before.valid && HiddenFiles(&after) && EndpointIdentity(fd, &identity);
+  if (ok) for (const std::string& path : after) {
+    if (!before.paths.count(path)) { ++additions; added = path; }
+  }
+  ok = ok && additions == 1;
+  if (ok) {
+    const auto existing = observed_hidden.find(identity);
+    ok = existing == observed_hidden.end() || existing->second == added;
+    if (ok) observed_hidden[identity] = added;
+  }
+  Check("hidden witness: exactly one new actual file identifies this endpoint", ok);
+  return ok;
+}
+
+std::string HiddenPath(int fd) {
+  gesher::socket_shared::Identity identity{};
+  if (!EndpointIdentity(fd, &identity)) return {};
+  const auto known = observed_hidden.find(identity);
+  return known == observed_hidden.end() ? std::string() : known->second;
 }
 
 bool HiddenExists(const std::string& path) {
@@ -347,10 +424,14 @@ int NamedConnect(const std::string& path) {
   strcpy(address.sun_path, path.c_str());
   const int client = socket(AF_UNIX, SOCK_STREAM, 0);
   if (client < 0) return -1;
+  HiddenSnapshot before;
+  if (!before.Capture()) { close(client); return errno = EIO, -1; }
   if (connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    const int error = errno;
     close(client);
-    return -1;
+    return errno = error, -1;
   }
+  if (!ObserveHiddenFile(client, before)) { close(client); return errno = EIO, -1; }
   return client;
 }
 
@@ -880,10 +961,16 @@ void NamedConnectFromChild() {
   const int listener = NamedListener(&path);
   Check("named connect: a listener", listener >= 0);
   if (listener < 0) { unlink(path.c_str()); return; }
+  HiddenSnapshot before;
+  if (!before.Capture()) { close(listener); unlink(path.c_str()); return; }
   Child child;
-  Check("named connect: a client process starts", StartChild("--connect", -1, path, &child));
-  const int server = listener >= 0 ? accept(listener, nullptr, nullptr) : -1;
+  const bool started = StartChild("--connect", -1, path, &child);
+  Check("named connect: a client process starts", started);
+  if (!started) { close(listener); unlink(path.c_str()); return; }
+  const int server = accept(listener, nullptr, nullptr);
   Check("named connect: the connection is accepted", server >= 0);
+  const bool named = server >= 0 && ObserveHiddenFile(server, before);
+  const std::string name = named ? HiddenPath(server) : std::string();
   char byte = 0;
   int fd = -1;
   Check("named connect: the client's byte and descriptor arrive",
@@ -892,13 +979,7 @@ void NamedConnectFromChild() {
         fd >= 0 && write(fd, "p", 1) == 1 && send(server, "k", 1, 0) == 1);
   if (fd >= 0) close(fd);
   Check("named connect: the client saw it", WaitChild(&child) == 0);
-  // The accepted end's peer is the client's hidden name (natively).
-  gesher::SocketFd state;
-  gesher::ws::Address hidden;
-  const bool named = server >= 0 && gesher::LookupSocket(server, &state) &&
-                     gesher::ws::GetPeerName(state.socket, &hidden) == 0 && gesher::IsHiddenUnixName(hidden);
   Check("named connect: the client end bound a hidden name", named);
-  const std::string name = named ? reinterpret_cast<const char*>(hidden.data) : "";
   Check("named connect: its file exists while the connection is known",
         named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
   if (server >= 0) close(server);
@@ -911,6 +992,7 @@ void NamedConnectFromChild() {
 
 void NamedConnectThroughTransferredAlias() {
   std::string path;
+  std::string hidden;
   int listener = NamedListener(&path);
   int client = socket(AF_UNIX, SOCK_STREAM, 0);
   int server = -1;
@@ -921,12 +1003,16 @@ void NamedConnectThroughTransferredAlias() {
     const bool made = listener >= 0 && client >= 0 && pipe2(pipefd, O_NONBLOCK) == 0 && events.Create();
     Check("pre-connect transfer: listener, unconnected socket, pipe and rendezvous", made);
     if (!made) return;
+    HiddenSnapshot before;
+    if (!before.Capture()) return;
     const bool started = SetLinger(client, 1, 7) &&
                          StartChild("--connect-shared", client, events.Arguments() + " " + path, &child);
     Check("pre-connect transfer: the unconnected socket goes to a real child", started);
     const bool connected = started && events.WaitReady(child);
     Check("pre-connect transfer: the child connected and changed SO_LINGER", connected);
     if (!connected) return;
+    if (!ObserveHiddenFile(client, before)) return;
+    hidden = HiddenPath(client);
     server = accept(listener, nullptr, nullptr);
     Check("pre-connect transfer: the connection is accepted", server >= 0);
     if (server < 0) return;
@@ -969,6 +1055,7 @@ void NamedConnectThroughTransferredAlias() {
     Check("pre-connect transfer: closes the original parent alias", close(client) == 0);
     client = -1;
     Check("pre-connect transfer: the child keeps the queued writer alive", ReadPipe(pipefd[0]) == -1);
+    Check("pre-connect transfer: the transferred holder keeps its real hidden file alive", HiddenExists(hidden));
     const bool released = events.Go();
     const int code = WaitChild(&child);
     Check("pre-connect transfer: the child received and used that writer", released && code == 0);
@@ -979,6 +1066,7 @@ void NamedConnectThroughTransferredAlias() {
   if (server >= 0) close(server);
   if (client >= 0) close(client);
   if (listener >= 0) close(listener);
+  if (!hidden.empty()) Check("pre-connect transfer: final closes reclaim the observed hidden file", HiddenGone(hidden));
   for (int fd : pipefd) if (fd >= 0) close(fd);
   unlink(path.c_str());
 }
@@ -1165,6 +1253,8 @@ void NamedCloseWithoutIo(bool nonblocking) {
     sockaddr_un address = {};
     address.sun_family = AF_UNIX;
     strcpy(address.sun_path, path.c_str());
+    HiddenSnapshot before;
+    if (!before.Capture()) return;
     errno = 0;
     const int result = connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address));
     const int error = errno;
@@ -1173,6 +1263,7 @@ void NamedCloseWithoutIo(bool nonblocking) {
     std::printf("NAMED_CONNECT_NO_IO nonblocking=%d result=%d errno=%d\n", nonblocking ? 1 : 0, result, error);
     Check((tag + "connect started or completed").c_str(), connected);
     if (!connected) return;
+    if (!ObserveHiddenFile(client, before)) return;
     const std::string hidden = HiddenPath(client);
     Check((tag + "observes the native hidden name").c_str(), HiddenExists(hidden));
     Check((tag + "closes the client immediately").c_str(), close(client) == 0);
@@ -1236,12 +1327,15 @@ void NamedUnacceptedHoldersKilled() {
     const bool made = listener >= 0 && client >= 0 && listen_events.Create() && connect_events.Create();
     Check("named unaccepted death: listener, client and rendezvous", made);
     if (!made) return;
+    HiddenSnapshot before;
+    if (!before.Capture()) return;
     const bool ready = StartChild("--hold-ready", listener, listen_events.Arguments(), &listening) &&
         listen_events.WaitReady(listening) &&
         StartChild("--connect-no-io", client, connect_events.Arguments() + " " + path, &connecting) &&
         connect_events.WaitReady(connecting);
     Check("named unaccepted death: separate children own listener and initiated client", ready);
     if (!ready) return;
+    if (!ObserveHiddenFile(client, before)) return;
     const std::string hidden = HiddenPath(client);
     Check("named unaccepted death: observes the native hidden client name", HiddenExists(hidden));
     const bool client_closed = close(client) == 0;
@@ -1392,6 +1486,7 @@ void NamedNonblockingBacklog() {
   int refused = -1, accepted = -1;
   int pipefd[2] = {-1, -1};
   std::string retried_hidden;
+  HiddenSnapshot refused_before;
   [&] {
     const bool ready = listener >= 0 && listen(listener, 1) == 0;
     Check("named backlog: a listener with a small backlog", ready);
@@ -1405,16 +1500,22 @@ void NamedNonblockingBacklog() {
       const int client = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
       Check("named backlog: creates a nonblocking client", client >= 0);
       if (client < 0) return;
+      HiddenSnapshot before;
+      if (!before.Capture()) { close(client); return; }
       const int result = connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address));
       const int error = errno;
       if (result < 0 && (error == EAGAIN || error == EWOULDBLOCK)) {
         refused = client;
+        // A refused attempt may already own its hidden bind. Retain the
+        // original baseline across retry; do not require a second new file.
+        refused_before = std::move(before);
         break;
       }
       clients.push_back(client);
       const bool connected = FinishNonblockingConnect(client, result, error);
       Check("named backlog: an admitted client really connects", connected);
       if (!connected) return;
+      if (!ObserveHiddenFile(client, before)) return;
     }
     std::printf("NAMED_BACKLOG admitted=%zu refused=%d\n", clients.size(), refused >= 0);
     Check("named backlog: a full backlog returns EAGAIN within eight ordinary clients",
@@ -1434,6 +1535,7 @@ void NamedNonblockingBacklog() {
     const bool connected = FinishNonblockingConnect(refused, result, error);
     Check("named backlog: the same refused client can retry at the renamed path", connected);
     if (!connected) return;
+    if (!ObserveHiddenFile(refused, refused_before)) return;
     Check("named backlog: the retried client reports the original bound peer name", UnixPathIs(refused, true, path));
     retried_hidden = HiddenPath(refused);
     const bool queued = pipe2(pipefd, O_NONBLOCK) == 0 && SendFd(refused, 'b', pipefd[1]) == 1;
@@ -1554,11 +1656,8 @@ void DuplicateBrokerKeepsNamedConnection() {
   const bool connected = NamedPair(sv);
   Check("duplicate broker: a named connection", connected);
   if (!connected) return;
-  gesher::SocketFd state;
-  gesher::ws::Address hidden;
-  const bool named = gesher::LookupSocket(sv[0], &state) &&
-                     gesher::ws::GetSockName(state.socket, &hidden) == 0 && gesher::IsHiddenUnixName(hidden);
-  const std::string name = named ? reinterpret_cast<const char*>(hidden.data) : "";
+  const std::string name = HiddenPath(sv[0]);
+  const bool named = !name.empty();
   Check("duplicate broker: its hidden file exists",
         named && GetFileAttributesA(name.c_str()) != INVALID_FILE_ATTRIBUTES);
 
@@ -1631,6 +1730,8 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::printf("unix rights processes: SCM_RIGHTS between separate processes\n");
+  Check("hidden witness: captures this broker's prefix before lifecycle cases", InitializeHiddenWitness());
+  if (hidden_prefix.empty()) return 1;
   ReceiverInChild(false);
   ReceiverClosedInChild(SOCK_STREAM, "SOCK_STREAM");
   ReceiverClosedInChild(SOCK_DGRAM, "SOCK_DGRAM");

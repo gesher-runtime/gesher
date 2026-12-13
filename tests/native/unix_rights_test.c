@@ -888,21 +888,27 @@ done:
 // it, and its connection still refuses SCM_RIGHTS (EOPNOTSUPP).
 static void test_named_connection(void) {
   struct sockaddr_un address, name;
+  int server = -1, self = -1, accepted = -1, pipefd[2] = {-1, -1};
+  char own[64] = {0};
   memset(&address, 0, sizeof(address));
   address.sun_family = AF_UNIX;
   snprintf(address.sun_path, sizeof(address.sun_path), "gesher-named-%d.sock", (int)getpid());
   unlink(address.sun_path);
-  const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-  const int client = socket(AF_UNIX, SOCK_STREAM, 0);
-  check("named: listener and client",
-        listener >= 0 && client >= 0 && bind(listener, (struct sockaddr*)&address, sizeof(address)) == 0 &&
-            listen(listener, 4) == 0);
-  check("named: connect", connect(client, (struct sockaddr*)&address, sizeof(address)) == 0);
+  int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  int client = socket(AF_UNIX, SOCK_STREAM, 0);
+  const int listening = listener >= 0 && client >= 0 &&
+      bind(listener, (struct sockaddr*)&address, sizeof(address)) == 0 && listen(listener, 4) == 0;
+  check("named: listener and client", listening);
+  if (!listening) goto done;
+  const int connected = connect(client, (struct sockaddr*)&address, sizeof(address)) == 0;
+  check("named: connect", connected);
+  if (!connected) goto done;
   memset(&name, 0x55, sizeof(name));
   socklen_t len = sizeof(name);
-  const int server = accept(listener, (struct sockaddr*)&name, &len);
+  server = accept(listener, (struct sockaddr*)&name, &len);
   check("named: accept reports an unnamed peer",
         server >= 0 && len == sizeof(sa_family_t) && name.sun_family == AF_UNIX);
+  if (server < 0) goto done;
   len = sizeof(name);
   check("named: the client is unnamed (getsockname)",
         getsockname(client, (struct sockaddr*)&name, &len) == 0 && len == sizeof(sa_family_t) &&
@@ -933,19 +939,24 @@ static void test_named_connection(void) {
             recvfrom(client, &byte, 1, 0, (struct sockaddr*)&name, &len) == 1 && byte == 'b' &&
             len > sizeof(sa_family_t) && name.sun_family == AF_UNIX &&
             strcmp(name.sun_path, address.sun_path) == 0);
-  int pipefd[2];
-  check("named: pipe", pipe(pipefd) == 0);
+  const int piped = pipe(pipefd) == 0;
+  check("named: pipe", piped);
+  if (!piped) goto done;
   char buf[8];
   int got[4];
   size_t count = 0;
   int flags = 0;
-  check("named: client to server, a byte with a descriptor", send_fds(client, "c", 1, &pipefd[1], 1) == 1);
+  const int sent_client = send_fds(client, "c", 1, &pipefd[1], 1) == 1;
+  check("named: client to server, a byte with a descriptor", sent_client);
+  if (!sent_client) goto done;
   ssize_t n = recv_fds(server, buf, sizeof(buf), got, 4, &count, &flags);
   check("named: the server gets the byte and the descriptor", n == 1 && buf[0] == 'c' && count == 1);
   check("named: the received writer writes to the same pipe",
         count == 1 && write(got[0], "1", 1) == 1 && read(pipefd[0], buf, 1) == 1 && buf[0] == '1');
   close_all(got, count);
-  check("named: server to client, a byte with a descriptor", send_fds(server, "s", 1, &pipefd[1], 1) == 1);
+  const int sent_server = send_fds(server, "s", 1, &pipefd[1], 1) == 1;
+  check("named: server to client, a byte with a descriptor", sent_server);
+  if (!sent_server) goto done;
   n = recv_fds(client, buf, sizeof(buf), got, 4, &count, &flags);
   check("named: the client gets the byte and the descriptor", n == 1 && buf[0] == 's' && count == 1);
   close_all(got, count);
@@ -958,35 +969,40 @@ static void test_named_connection(void) {
             memcmp(&name, &unchanged, sizeof(name)) == 0);
   close(server);
   close(client);
+  server = client = -1;
 
   // A client bound to a name of its own: that name is its, and the
   // connection carries no descriptors.
-  char own[64];
   snprintf(own, sizeof(own), "gesher-named-own-%d.sock", (int)getpid());
   struct sockaddr_un bound;
   memset(&bound, 0, sizeof(bound));
   bound.sun_family = AF_UNIX;
   strcpy(bound.sun_path, own);
   unlink(own);
-  const int self = socket(AF_UNIX, SOCK_STREAM, 0);
-  check("named: a client bound to its own name connects",
-        self >= 0 && bind(self, (struct sockaddr*)&bound, sizeof(bound)) == 0 &&
-            connect(self, (struct sockaddr*)&address, sizeof(address)) == 0);
-  const int accepted = accept(listener, NULL, NULL);
+  self = socket(AF_UNIX, SOCK_STREAM, 0);
+  const int bound_connected = self >= 0 && bind(self, (struct sockaddr*)&bound, sizeof(bound)) == 0 &&
+      connect(self, (struct sockaddr*)&address, sizeof(address)) == 0;
+  check("named: a client bound to its own name connects", bound_connected);
+  if (!bound_connected) goto done;
+  accepted = accept(listener, NULL, NULL);
   len = sizeof(name);
   memset(&name, 0, sizeof(name));
   check("named: its accepted end's peer is that name",
         accepted >= 0 && getpeername(accepted, (struct sockaddr*)&name, &len) == 0 &&
             strcmp(name.sun_path, own) == 0);
+  if (accepted < 0) goto done;
   errno = 0;
   check("named: SCM_RIGHTS on its connection is EOPNOTSUPP",
         send_fds(self, "o", 1, &pipefd[1], 1) < 0 && errno == EOPNOTSUPP);
+done:
   if (accepted >= 0) close(accepted);
   if (self >= 0) close(self);
-  unlink(own);
-  close(pipefd[0]);
-  close(pipefd[1]);
-  close(listener);
+  if (own[0]) unlink(own);
+  if (pipefd[0] >= 0) close(pipefd[0]);
+  if (pipefd[1] >= 0) close(pipefd[1]);
+  if (server >= 0) close(server);
+  if (client >= 0) close(client);
+  if (listener >= 0) close(listener);
   unlink(address.sun_path);
 }
 

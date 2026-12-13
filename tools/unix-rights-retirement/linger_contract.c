@@ -104,7 +104,7 @@ static void pair_contracts(int type, const char* name) {
   close(sv[1]);
 }
 
-static void listener_contracts(void) {
+static void listener_contracts(int native_peer_name) {
   struct sockaddr_un address;
   memset(&address, 0, sizeof(address));
   address.sun_family = AF_UNIX;
@@ -143,8 +143,9 @@ static void listener_contracts(void) {
         has_address(listener, 0, bound));
   check("linger listener: accepted address retains the original bound name",
         has_address(accepted, 0, bound));
-  check("linger listener: client peer retains the original bound name",
-        has_address(client, 1, bound));
+  check(native_peer_name ? "linger listener: native peer retains the renamed connect target"
+                         : "linger listener: client peer retains the original bound name",
+        has_address(client, 1, native_peer_name ? renamed : bound));
   check("linger listener: accepted Unix socket has fresh default linger",
         has_linger(accepted, 0, 0));
   check("linger listener: client retains its own pre-connect duration",
@@ -174,11 +175,18 @@ done:
 
 int main(int argc, char** argv) {
   const int pairs_only = argc == 2 && strcmp(argv[1], "--pairs-only") == 0;
-  if (argc > 1 && !pairs_only) return 2;
+  const int native_peer_name = argc == 2 && strcmp(argv[1], "--windows-native-peer-name") == 0;
+#ifndef _WIN32
+  if (native_peer_name) return 2;
+#endif
+  const char* broker = getenv("GESHER_BINDER");
+  if (native_peer_name && broker != NULL && broker[0] != '\0') return 2;
+  if (argc > 1 && !pairs_only && !native_peer_name) return 2;
+  if (native_peer_name) puts("linger oracle: explicitly selected brokerless Windows native peer name");
   pair_contracts(SOCK_STREAM, "linger pair: creates a real AF_UNIX stream pair");
   pair_contracts(SOCK_DGRAM, "linger pair: creates a real AF_UNIX datagram pair");
   pair_contracts(SOCK_SEQPACKET, "linger pair: creates a real AF_UNIX sequenced pair");
-  if (!pairs_only) listener_contracts();
+  if (!pairs_only) listener_contracts(native_peer_name);
   printf("linger contracts%s: %d checks, %d failures\n", pairs_only ? " (socketpair only)" : "", checks, failures);
   return failures == 0 ? 0 : 1;
 }
