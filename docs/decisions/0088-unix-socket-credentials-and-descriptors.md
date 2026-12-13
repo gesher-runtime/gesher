@@ -201,6 +201,14 @@ changing cwd, renaming or unlinking its file before `listen` does not change
 that name or require reopening the original pathname. Accepted local names
 and a managed client's peer name come from the actual listener generation.
 
+Public name queries consult that canonical state before a native name query:
+a duplicated Winsock provider context can still report an endpoint as unbound
+or unconnected after the broker completed its actual bind or connect. A
+proposed peer name is unavailable until positive connection publication;
+preparing, failed and retired states do not become successful name queries.
+Polling still samples real native readiness after completion, without treating
+the alias's stale name context as evidence of a disconnected socket.
+
 Bind and listen distinguish private endpoint-gate contention from a native
 operation's error. Only a private busy reply issued before native work permits
 retry of the same captured socket and serialized request. Native errors and
@@ -239,10 +247,35 @@ external connection. Hidden names remain unnamed in the public Unix address
 API. `recvfrom` on the accepting side leaves the source buffer untouched with
 length zero; EOF likewise has no source message.
 
+For an explicitly bound runtime client, the broker uses the actual bind
+owner's native provider context. When the peer is a managed listener, a fresh
+32-byte random preface identifies the actual accepted connection before either
+end exposes application I/O. Only full equality authorizes consuming that
+preface and publishing the original client and listener names. Pathname or
+process identity alone cannot identify a connection: renamed and replacement
+client bindings can retain the same native pathname. The connection remains
+byte-only and does not acquire descriptor-transfer support. After association,
+ordinary application bytes and native blocking-mode changes retain their normal
+behavior. Ordinary external clients keep their actual accepted native names
+and their bytes pass unchanged. While a bound association remains private,
+send and shutdown return `ENOTCONN`, and stream receive returns `EINVAL`;
+none enters the descriptor protocol or reads private bytes. A later call
+selects ordinary native I/O only after positive association publication.
+
+The classification work is bounded and retains explicit owners while pending.
+A partial or failed private exchange is aborted through native zero-timeout
+linger on the authenticated source handle, without a preceding shutdown;
+shutdown would preserve queued prefix bytes on the tested Windows provider.
+No incomplete private exchange is exposed as external application data. The
+Windows component requires successful native abort verification while
+surviving aliases remain live, and exercises raw Winsock clients alongside
+runtime clients at replaced pathname generations.
+
 #### Broker-owned I/O and descriptor positions
 
-Managed streams are **unframed** native byte streams. Every send and receive,
-including plain byte-only I/O, runs as one nonblocking attempt in the broker.
+Managed descriptor streams are **unframed** native byte streams. Every send
+and receive on those streams, including calls without ancillary data, runs as
+one nonblocking attempt in the broker.
 The canonical endpoint mutex and registry lock cover that native attempt and
 its corresponding positions and rights commit. A client does not hold an
 endpoint mutex while waiting for an RPC or socket readiness. Blocking behavior,

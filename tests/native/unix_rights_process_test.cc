@@ -985,7 +985,7 @@ void NamedConnectFromChild() {
   if (server >= 0) close(server);
   Sleep(100);
   Check("named connect: and goes once both ends closed",
-        named && GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES);
+        named && HiddenGone(name));
   if (listener >= 0) close(listener);
   unlink(path.c_str());
 }
@@ -1699,7 +1699,7 @@ void DuplicateBrokerKeepsNamedConnection() {
   close(sv[0]);
   close(sv[1]);
   Check("duplicate broker: normal close still removes the hidden file",
-        named && GetFileAttributesA(name.c_str()) == INVALID_FILE_ATTRIBUTES);
+        named && HiddenGone(name));
 }
 
 }  // namespace

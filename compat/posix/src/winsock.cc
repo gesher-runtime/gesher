@@ -2556,7 +2556,7 @@ namespace {
 // A newly created native AF_UNIX endpoint can be connected by an imported
 // alias. Select the transport under its gate so a pre-connect snapshot cannot
 // send uncounted bytes just as another process publishes managed state.
-int SocketIoMode(Socket s, const std::shared_ptr<SocketDescription>& description) {
+int SocketIoMode(Socket s, const std::shared_ptr<SocketDescription>& description, bool receive = false) {
   if (!description || !description->shared) return 0;
   gesher::socket_shared::Gate gate(description->shared);
   if (gate.Error() != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(gate.Error()), -1;
@@ -2564,7 +2564,18 @@ int SocketIoMode(Socket s, const std::shared_ptr<SocketDescription>& description
   if (description->native_closed || description->native_closing) return errno = EBADF, -1;
   const auto* data = description->shared->Data();
   if (gesher::socket_shared::Read(&data->phase) !=
-      static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged)) return 1;
+      static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged)) {
+    // A bound byte-only connection is private until its association finishes.
+    // It has no descriptor transport to dispatch to, even if a broker sweep
+    // completes the connection before a wrongly selected I/O RPC arrives.
+    // Report the current unconnected state; every later call selects again
+    // under this same endpoint gate and uses native I/O after publication.
+    if (gesher::socket_shared::Read(&data->role) ==
+          static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
+        (description->shared->Flags() & gesher::socket_shared::kNamedStream) == 0)
+      return errno = receive ? EINVAL : ENOTCONN, -1;
+    return 1;
+  }
   if (data->native_family == gesher::socket_shared::kNativeUnix &&
       data->native_type == gesher::socket_shared::kNativeStream && !HasSharedConnection(*description)) {
     Address peer;
@@ -2742,7 +2753,7 @@ ptrdiff_t RecvOwned(Socket s, Buffer* buffers, size_t count, int flags, Address*
                     std::shared_ptr<SocketDescription>& description, bool dont_wait,
                     int* result_flags, UnixCredentials* credentials, RightsToken* rights,
                     std::vector<int>* stream_rights) {
-  const int mode = SocketIoMode(s, description);
+  const int mode = SocketIoMode(s, description, true);
   if (mode < 0) return -1;
   if (mode != 0 && rights != nullptr) *rights = {};
   const ptrdiff_t n = mode != 0

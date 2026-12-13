@@ -615,6 +615,7 @@ jobs:
           python3 tools/test_socket_partial_acquisition.py --sanitize
           python3 tools/test_socket_control_busy.py --sanitize
           python3 tools/test_socket_io_broker.py --sanitize
+          python3 tools/test_socket_bound_connect.py --sanitize
           python3 tools/test_socket_pending_lifetime.py --sanitize
           python3 tools/test_rights_process_quota.py --sanitize
           python3 tools/test_binder_startup.py

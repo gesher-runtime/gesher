@@ -2502,8 +2502,17 @@ struct PendingAccepted {
   std::shared_ptr<socket_shared::View> view;
   std::shared_ptr<SocketObserver> observer;
   std::string peer;
+  bool byte_pending = false;
+  int32_t byte_error = 0;
+  socket_shared::Identity byte_client{};
   ~PendingAccepted() { CloseSocketHandles(handles); }
 };
+
+// Identity pins are real file handles. Transfer failed closes to the same
+// retry owner used for partial socket imports, including short deny-delete pins.
+void CloseUnixIdentity(HANDLE file) {
+  if (file && file != INVALID_HANDLE_VALUE) CloseSocketHandles({nullptr, file});
+}
 
 struct ManagedListener {
   std::shared_ptr<SocketObserver> observer;
@@ -2514,7 +2523,7 @@ struct ManagedListener {
   std::deque<std::shared_ptr<PendingAccepted>> pending;
   ~ManagedListener() {
     if (native) CloseSocketHandles({native});
-    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    CloseUnixIdentity(file);
   }
 };
 
@@ -2649,7 +2658,15 @@ int32_t ManagedBind(HANDLE pipe, HANDLE process, uint64_t native, uint64_t secti
 }
 
 void PublishBacklog(const std::shared_ptr<ManagedListener>& listener) {
-  socket_shared::Write(&listener->observer->view->Data()->pending_accepts, listener->pending.size());
+  size_t ready = 0;
+  for (const auto& accepted : listener->pending) {
+    if (accepted->byte_pending) {
+      if (accepted->byte_error) ++ready;
+      break;
+    }
+    ++ready;
+  }
+  socket_shared::Write(&listener->observer->view->Data()->pending_accepts, ready);
 }
 
 int32_t ManagedListen(HANDLE pipe, HANDLE process, uint64_t native, uint64_t section, uint64_t gate,
@@ -2666,6 +2683,10 @@ int32_t ManagedListen(HANDLE pipe, HANDLE process, uint64_t native, uint64_t sec
     return endpoint_gate.Error() == ERROR_TIMEOUT ? wire::kSocketControlBusy : -EIO;
   auto known = g_socket_listeners.find(imported.view->Id());
   if (g_endpoint_connections.count(imported.view->Id())) return -EINVAL;
+  if ((socket_shared::Read(&imported.view->Data()->io_flags) & socket_shared::kByteOnlyConnected) != 0 ||
+      (socket_shared::Read(&imported.view->Data()->role) == static_cast<uint64_t>(socket_shared::Role::kBound) &&
+       socket_shared::Read(&imported.view->Data()->phase) != static_cast<uint64_t>(socket_shared::Phase::kUnmanaged)))
+    return -EINVAL;
   // A pathname cannot reconstruct a bind generation: it may have moved or
   // been replaced since bind. Only the identity captured by kSocketBind may
   // register a managed listener.
@@ -2708,6 +2729,9 @@ int32_t ManagedListen(HANDLE pipe, HANDLE process, uint64_t native, uint64_t sec
   return 0;
 }
 
+int32_t DrainListener(const std::shared_ptr<ManagedListener>& listener, size_t limit);
+#include "socket_bound_connect_broker.inc"
+
 std::shared_ptr<PendingAccepted> NewAccepted(HANDLE native, const std::string& peer,
                                             const std::shared_ptr<ManagedListener>& listener) {
   auto accepted = std::make_shared<PendingAccepted>();
@@ -2744,21 +2768,21 @@ std::shared_ptr<PendingAccepted> NewAccepted(HANDLE native, const std::string& p
       socket_shared::Write(&client->phase, static_cast<uint64_t>(socket_shared::Phase::kConnected));
     }
   } else {
-    // A native external client has no broker descriptor protocol. Linux's
-    // accepted end starts blocking, independently of the listener's mode.
-    unsigned long blocking = 0;
-    if (Winsock().ioctl(reinterpret_cast<uintptr_t>(native), static_cast<long>(0x8004667e), &blocking) != 0)
-      return nullptr;
-    accepted->view->ChangeFlags(socket_shared::kNativeNonblocking, 0);
-    socket_shared::Write(&state->phase, static_cast<uint64_t>(socket_shared::Phase::kUnmanaged));
+    // A possible bound-client handshake stays private and nonblocking until
+    // a full nonce proves its generation. Other native clients remain byte-only.
+    if (BoundCandidate(listener, peer)) {
+      accepted->byte_pending = true;
+      socket_shared::Write(&state->phase, static_cast<uint64_t>(socket_shared::Phase::kPreparing));
+    } else NativeAcceptedReady(accepted);
   }
   return accepted;
 }
 
 int32_t DrainListener(const std::shared_ptr<ManagedListener>& listener, size_t limit = 64) {
   if (!listener->native || !listener->listening) return -ECONNREFUSED;
-  if (listener->pending.size() >= listener->backlog) return -EAGAIN;
-  limit = std::min(limit, listener->backlog - listener->pending.size());
+  const size_t capacity = BoundProbeCapacity(listener);
+  if (listener->pending.size() >= capacity) return -EAGAIN;
+  limit = std::min(limit, capacity - listener->pending.size());
   for (size_t i = 0; i < limit; ++i) {
     BrokerUnixAddress address{};
     int length = sizeof(address);
@@ -2815,32 +2839,31 @@ int32_t ManagedConnectSocket(HANDLE pipe, HANDLE process, uint64_t native, uint6
   }
   CallerImpersonation caller(pipe);
   if (!caller.Active()) return -EACCES;
-  // Application-bound native clients keep their ordinary connect path. A
-  // bind-only broker owner must be released before that path can connect:
-  // retaining it afterwards would delay the endpoint's actual final EOF.
+  // The bound owner's native provider context is authoritative. Caller-side
+  // aliases can still cache an unbound Winsock context after broker bind.
   {
     socket_shared::Gate endpoint_gate(operation->view, 0);
-    if (endpoint_gate.Error() != ERROR_SUCCESS) { *managed = true; return -EAGAIN; }
+    if (endpoint_gate.Error() != ERROR_SUCCESS) {
+      *managed = true;
+      return endpoint_gate.Error() == ERROR_TIMEOUT ? -EAGAIN : -EIO;
+    }
     std::lock_guard<std::mutex> lock(g_rights_lock);
     auto bound = g_socket_listeners.find(operation->view->Id());
     if (bound != g_socket_listeners.end() && !bound->second->listening) {
-      if (bound->second->native) {
-        bool same = false;
-        if (socket_shared::SameObject(operation->handles.native, bound->second->native, &same) != ERROR_SUCCESS ||
-            !same) return -EPERM;
-        if (!CloseNativeSocket(bound->second->native)) return -EIO;
-        bound->second->native = nullptr;
-      }
-      return 0;
+      *managed = true;
+      return BeginBoundConnect(operation, bound->second, target);
     }
   }
   HANDLE identity_file = OpenUnixIdentity(target);
   if (identity_file == INVALID_HANDLE_VALUE) return prepared ? -ECONNABORTED : 0;
   const std::string key = FileIdentity(identity_file);
-  CloseHandle(identity_file);
+  CloseUnixIdentity(identity_file);
   std::lock_guard<std::mutex> lock(g_rights_lock);
   socket_shared::Gate client_gate(operation->view, 0);
-  if (client_gate.Error() != ERROR_SUCCESS) { *managed = true; return -EAGAIN; }
+  if (client_gate.Error() != ERROR_SUCCESS) {
+    *managed = true;
+    return client_gate.Error() == ERROR_TIMEOUT ? -EAGAIN : -EIO;
+  }
   std::string already_connected;
   if (NativeUnixName(operation->handles.native, &already_connected, true)) {
     *managed = true;
@@ -2866,7 +2889,8 @@ int32_t ManagedConnectSocket(HANDLE pipe, HANDLE process, uint64_t native, uint6
     return -EISCONN;
   socket_shared::Gate listener_gate(listener->observer->view, 0);
   uint32_t owners = 0;
-  if (listener_gate.Error() != ERROR_SUCCESS) return -EAGAIN;
+  if (listener_gate.Error() != ERROR_SUCCESS)
+    return listener_gate.Error() == ERROR_TIMEOUT ? -EAGAIN : -EIO;
   if (!listener->native || socket_shared::CapabilityHandleCount(listener->observer->section, &owners) !=
       ERROR_SUCCESS) return -EIO;
   if (owners == 1) return -ECONNREFUSED;
@@ -2914,14 +2938,14 @@ int32_t ManagedConnectSocket(HANDLE pipe, HANDLE process, uint64_t native, uint6
   HANDLE admission = OpenUnixIdentity(target, true);
   if (admission == INVALID_HANDLE_VALUE) { FailedManagedConnect(connection, -EAGAIN); return -EAGAIN; }
   if (FileIdentity(admission) != listener->file_key) {
-    CloseHandle(admission);
+    CloseUnixIdentity(admission);
     FailedManagedConnect(connection, -EAGAIN);
     return -EAGAIN;
   }
   const int result = Winsock().connect(reinterpret_cast<uintptr_t>(operation->handles.native), &address,
                                       static_cast<int>(2 + target.size() + 1));
   const int native_error = result == 0 ? 0 : Winsock().error();
-  CloseHandle(admission);
+  CloseUnixIdentity(admission);
   if (result != 0 && native_error != 10035 && native_error != 10036 && native_error != 10037) {
     const int32_t error = SocketError(native_error);
     FailedManagedConnect(connection, error);
@@ -3010,11 +3034,16 @@ int32_t ManagedAccept(HANDLE process, uint64_t native, uint64_t section, uint64_
   if (!listener->native || socket_shared::SameObject(imported.handles.native, listener->native, &same) !=
       ERROR_SUCCESS || !same) return -EPERM;
   socket_shared::Gate listener_gate(imported.view, 0);
-  if (listener_gate.Error() != ERROR_SUCCESS) return -EAGAIN;
-  if (listener->pending.empty()) {
-    const int32_t drained = DrainListener(listener, 1);
+  if (listener_gate.Error() != ERROR_SUCCESS)
+    return listener_gate.Error() == ERROR_TIMEOUT ? -EAGAIN : -EIO;
+  ClassifyBoundListener(listener);
+  if (listener->pending.empty() || listener->pending.front()->byte_pending) {
+    const int32_t drained = DrainListener(listener, kBoundConnectProbeAllowance);
+    ClassifyBoundListener(listener);
     if (listener->pending.empty()) return drained != 0 ? drained : -EAGAIN;
   }
+  if (listener->pending.front()->byte_pending)
+    return listener->pending.front()->byte_error ? listener->pending.front()->byte_error : -EAGAIN;
   const auto accepted = listener->pending.front();
   if (!ExportSocket(process, accepted->handles, staging)) return -EMFILE;
   *delivery = deliveries->Begin();
@@ -3028,7 +3057,7 @@ int32_t ManagedAccept(HANDLE process, uint64_t native, uint64_t section, uint64_
 }
 
 bool ProgressManagedConnects(std::vector<std::shared_ptr<ImportedSocket>>* release) {
-  bool changed = false;
+  bool changed = ProgressBoundConnects(release);
   std::set<socket_shared::Identity> drained;
   for (auto it = g_socket_connects.begin(); it != g_socket_connects.end();) {
     auto& attempt = it->second;
@@ -3149,6 +3178,10 @@ void ReapSocketLifetimes() {
         auto found = nodes.find(id);
         if (found != nodes.end() && attempt.operation->handles.section) ++found->second.internal;
       }
+      for (const auto& [id, attempt] : g_bound_connects) {
+        auto found = nodes.find(id);
+        if (found != nodes.end() && attempt->operation->handles.section) ++found->second.internal;
+      }
       for (const auto& [id, count] : g_socket_io_internal) {
         auto found = nodes.find(id);
         if (found != nodes.end()) found->second.internal += count;
@@ -3173,6 +3206,21 @@ void ReapSocketLifetimes() {
         if (g_socket_io_internal.count(id)) retire_io.push_back(id);
         socket_shared::Write(&node.observer->view->Data()->phase,
                              static_cast<uint64_t>(socket_shared::Phase::kRetired));
+        auto bound_connecting = g_bound_connects.find(id);
+        if (bound_connecting != g_bound_connects.end()) {
+          const auto attempt = bound_connecting->second;
+          socket_shared::Gate gate(attempt->operation->view, 0);
+          if (gate.Error() != ERROR_SUCCESS) continue;
+          if (attempt->complete) {
+            if (!CloseCompletedBound(attempt)) continue;
+          } else {
+            FailBoundConnect(attempt, -ECONNABORTED);
+            if (!AbortBoundConnect(attempt)) continue;
+          }
+          operations.push_back(std::move(attempt->operation));
+          g_bound_connects.erase(bound_connecting);
+          changed = true;
+        }
         auto connecting = g_socket_connects.find(id);
         if (connecting != g_socket_connects.end()) {
           const auto connection = connecting->second.connection;
@@ -3247,7 +3295,7 @@ void ReapSocketLifetimes() {
         std::lock_guard<std::mutex> observers(g_socket_observers_lock);
         for (const auto& [id, node] : nodes) {
           if (node.reachable || g_socket_listeners.count(id) || g_endpoint_connections.count(id) ||
-              g_socket_connects.count(id) || g_socket_io_internal.count(id)) continue;
+              g_socket_connects.count(id) || g_bound_connects.count(id) || g_socket_io_internal.count(id)) continue;
           auto current = g_socket_observers.find(id);
           if (current != g_socket_observers.end() && current->second == node.observer) {
             g_socket_observers.erase(current);

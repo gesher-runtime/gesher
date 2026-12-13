@@ -4,6 +4,7 @@
 // must observe actual external capability loss instead of relying on accept.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -127,6 +128,7 @@ struct SocketObserver {
 };
 struct ImportedSocket {
   SocketHandles handles;
+  std::shared_ptr<socket_shared::View> view;
   ~ImportedSocket() { CloseSocketHandles(handles); }
 };
 struct NamedConnection {
@@ -150,6 +152,17 @@ struct ManagedConnect {
   std::shared_ptr<ImportedSocket> operation;
   std::shared_ptr<NamedConnection> connection;
 };
+// These older hidden-connect cases deliberately have no byte-only bound
+// attempts. Their production collector branches are exercised separately by
+// socket_bound_connect_host; entering one here is a fixture setup error.
+struct BoundConnect {
+  std::shared_ptr<ImportedSocket> operation;
+  bool complete = false;
+};
+std::map<socket_shared::Identity, std::shared_ptr<BoundConnect>> g_bound_connects;
+bool CloseCompletedBound(const std::shared_ptr<BoundConnect>&) { std::abort(); }
+void FailBoundConnect(const std::shared_ptr<BoundConnect>&, int32_t) { std::abort(); }
+bool AbortBoundConnect(const std::shared_ptr<BoundConnect>&) { std::abort(); }
 struct RightsEntry { socket_shared::Identity endpoint{}; };
 struct RightsGroup { std::vector<RightsEntry> entries; };
 std::map<socket_shared::Identity, std::shared_ptr<SocketObserver>> g_socket_observers;

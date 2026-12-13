@@ -9,12 +9,12 @@ Linux oracles, real Windows multiprocess fixtures, and actual Binder transfers.
 
 | Fixture | Contract |
 | --- | --- |
-| `native_unix_abort_probe` | Raw Winsock characterization of abortive close on one duplicated AF_UNIX handle while two aliases remain live, with one-byte and full nonce input before/after native accept; original relative spellings across renamed/replaced client files. It records actual reset/data/name results; completion does not assert that a capability is supported. |
+| `native_unix_abort_probe` | Raw Winsock verification of abortive close on one duplicated AF_UNIX handle while two aliases remain live, with one-byte and full nonce input before/after native accept; original relative spellings across renamed/replaced client files. The runner requires the actual abort capability in every no-shutdown case. |
 | `last_close` | A duplicated receiver keeps unread rights alive; final close releases them for stream, datagram and sequential-packet pairs. |
 | `transferred_close` | A receiver transferred through `SCM_RIGHTS` retains its own queued rights both in transit and after adoption. |
 | `socket_identity` | Unix domain/type/protocol and unnamed source addresses survive duplication and transfer; the transferred end carries actual payload. |
 | `linger_contract` | Full linger duration and disabled values remain shared, with fresh accepted defaults and named-listener rename behavior. |
-| `path_contract` | Actual relative bindings, caller/broker cwd separation, transfer before listen, rename/unlink before listen, replacement generations, original public names and functional descriptor delivery. |
+| `path_contract` | Actual relative bindings, caller/broker cwd separation, transfer before listen, rename/unlink before listen, replacement generations, original public names, nonblocking-to-blocking changes through an alias, and functional descriptor delivery. On Windows, direct Winsock clients additionally verify native interoperability and connection ordering against a runtime client bound at a replaced native pathname. |
 | `unix_rights_process_test` | Concurrent final closes, pre-connect transfer, pending/late accepts, listener destruction, rename/rebind generations, killed holders, byte-only cleanup, bounded backlog, descriptor discard and cycles. |
 | `unix_rights_guest_contract` | The public C contracts linked to the production POSIX library, including ordinary I/O, ancillary boundaries, peek, truncation and no-broker failure behavior. Main CI additionally runs the same source through bionic/ELF. |
 | `unix_seqpacket_guest_contract` | Existing sequential-packet data, buffer, shutdown, reset and readiness contracts, with and without a broker. Main CI also runs the same source through bionic/ELF. |
@@ -90,9 +90,12 @@ invocation, and a missing broker never automatically relaxes an expectation.
 The raw `native_unix_abort_probe` executable is linked before the POSIX shim
 and runs without a broker. Its bounded cases log whether closing one duplicate
 with zero-timeout native linger resets the accepted peer while other aliases
-remain alive. An additional `SD_BOTH` variant is reported separately. Setup or
-probe execution failure is a component failure; a fully observed unsupported
-capability is recorded as such and is not converted into a production claim.
+remain alive. Both surviving aliases must still report their real socket type,
+and restoring disabled linger must succeed before the first peer observation.
+The runner requires `all_one_alias_abort_cases_reset_peer=1`; unsupported
+behavior fails the component because private bound-connect cancellation uses
+this capability. An additional `SD_BOTH` variant is reported separately and is
+not accepted as evidence for the no-shutdown production path.
 Separate native name observations bind `./client` and `client` in distinct
 file generations, then identify accepted connections through actual first
 payload bytes. They record all local/peer spellings after connecting through
@@ -111,6 +114,7 @@ python3 tools/test_socket_shared_lifecycle.py --sanitize
 python3 tools/test_socket_partial_acquisition.py --sanitize
 python3 tools/test_socket_control_busy.py --sanitize
 python3 tools/test_socket_io_broker.py --sanitize
+python3 tools/test_socket_bound_connect.py --sanitize
 python3 tools/test_socket_pending_lifetime.py --sanitize
 python3 tools/test_rights_process_quota.py --sanitize
 python3 tools/test_named_stream_slots.py --sanitize

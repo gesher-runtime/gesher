@@ -50,6 +50,8 @@ def main() -> int:
         "@REGISTER_NEW@": function(socket, "int RegisterNew("),
         "@SHARED_POLL@": function(native, "bool SharedPollSource(") + function(native, "SHORT SharedPollEvents("),
         "@MANAGED_IO@": native[io_start:io_end],
+        "@IO_ENTRY@": function(native, "ptrdiff_t SendOwned(") + function(native, "ptrdiff_t RecvOwned("),
+        "@SHUTDOWN@": function(socket, "int shutdown("),
         "@LINGER@": function(shared, "Linger View::GetLinger()") + function(shared, "void View::SetLinger("),
     }
     template = (ROOT / "tests/native/socket_shared_lifecycle_host.cc.in").read_text()

@@ -34,7 +34,8 @@ static DWORD (*worker)(void*) = nullptr;
 static uint64_t now = 0;
 static int timeout_ms = 0, prepares = 0, sends = 0, receives = 0, polls = 0, live_prepared = 0;
 static int pin_captures = 0, live_pins = 0, connects = 0;
-static int native_modes = 0, native_peer_calls = 0;
+static int native_modes = 0, native_peer_calls = 0, raw_sends = 0, raw_receives = 0;
+static int raw_shutdowns = 0, managed_shutdowns = 0, seqpacket_shutdowns = 0;
 struct ConnectStep { int error; bool managed = true; uint64_t phase = UINT64_MAX; };
 static std::deque<ConnectStep> connect_steps;
 static gesher::ws::SocketDescription* connect_target = nullptr;
@@ -69,6 +70,7 @@ namespace gesher {
 int ErrnoFromWin32(DWORD) { return EIO; }
 void NetlinkClose(NetlinkState&) {}
 int RegisterSocket(const SocketFd&) { return 43; }
+void WakeEdgeWaiters() {}
 void RefreshSocketLifetimes() {
   if (gates != 0) std::abort();
   ++refreshes;
@@ -80,6 +82,7 @@ class View {
  public:
   State data{};
   State* Data() const { return const_cast<State*>(&data); }
+  uint64_t Flags() const { return Read(&data.flags); }
   Linger GetLinger() const;
   void SetLinger(bool enabled, int32_t seconds);
  private:
@@ -106,6 +109,9 @@ struct PreparedSocketReceive { PreparedSocketReceive() { ++live_prepared; } ~Pre
 struct SocketTransferPin { SocketTransferPin() { ++live_pins; } ~SocketTransferPin() { --live_pins; } };
 int PinSocketTransfer(const SocketFd&, std::shared_ptr<SocketTransferPin>* out) {
   ++pin_captures; *out = std::make_shared<SocketTransferPin>(); return 0;
+}
+int ManagedSocketShutdown(const std::shared_ptr<SocketTransferPin>&, bool, bool) {
+  ++managed_shutdowns; return 0;
 }
 int ManagedSocketConnect(const std::shared_ptr<SocketTransferPin>&, const ws::Address&, bool* managed) {
   ++connects;
@@ -161,6 +167,8 @@ int MillisUntil(ULONGLONG deadline) { return now >= deadline ? 0 : static_cast<i
 int GetOption(Socket, Option, int* out) { *out = timeout_ms; return 0; }
 int SetNonBlocking(Socket, bool) { ++native_modes; return 0; }
 int GetPeerName(Socket, Address*) { ++native_peer_calls; return errno = ENOTCONN, -1; }
+int Shutdown(Socket, bool, bool) { ++raw_shutdowns; return 0; }
+int UnixSeqpacketShutdown(Socket, SocketDescription&, bool, bool) { ++seqpacket_shutdowns; return 0; }
 int Poll(PollEntry*, size_t, int wait, NativePollObserver, void*, Socket, bool*) {
   ++polls; now += wait;
   if (hold_poll.load()) {
@@ -186,6 +194,16 @@ int Poll(PollEntry*, size_t, int wait, NativePollObserver, void*, Socket, bool*)
 @MANAGED_IO@
 @AWAIT_CONNECT@
 @CONNECT@
+static ptrdiff_t SendOwnedBody(Socket, const Buffer*, size_t, int, const Address*,
+                               std::shared_ptr<SocketDescription>&, bool, const RightsToken*) {
+  ++raw_sends; return 1;
+}
+static ptrdiff_t RecvOwnedBody(Socket, Buffer*, size_t, int, Address*,
+                               std::shared_ptr<SocketDescription>&, bool, int*, UnixCredentials*,
+                               RightsToken*, std::vector<int>*) {
+  ++raw_receives; return 1;
+}
+@IO_ENTRY@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -194,6 +212,23 @@ int Poll(PollEntry*, size_t, int wait, NativePollObserver, void*, Socket, bool*)
 namespace ws = gesher::ws;
 namespace shared = gesher::socket_shared;
 using gesher::SocketFd;
+namespace public_socket {
+constexpr int SHUT_RD = 0, SHUT_WR = 1, SHUT_RDWR = 2;
+SocketFd active;
+bool Lookup(int fd, SocketFd* out) {
+  if (fd != 1 || !active.description) { errno = EBADF; return false; }
+  *out = active;
+  return true;
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wclobbered"
+#endif
+@SHUTDOWN@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+}  // namespace public_socket
 @REGISTER_NEW@
 static int checks = 0, failures = 0;
 static void Check(const char* text, bool passed) {
@@ -364,6 +399,44 @@ int main() {
     Check("read shutdown wakes queued-data or EOF read", ready);
     ws::peek_head = ws::RecordHead::kRecord;
     Check("shared-name completion checks release their real capability", ws::Close(1, d) == 0);
+  }
+  {
+    ResetIo(); auto d = Description(true); auto* state = d->shared->Data();
+    state->native_family = shared::kNativeUnix;
+    state->native_type = shared::kNativeStream;
+    shared::Write(&state->role, static_cast<uint64_t>(shared::Role::kBound));
+    public_socket::active = SocketFd{1, false, d};
+    char one = 'x'; ws::Buffer only{&one, 1};
+    for (auto phase : {shared::Phase::kPreparing, shared::Phase::kConnecting,
+                       shared::Phase::kFailed, shared::Phase::kRetired}) {
+      shared::Write(&state->phase, static_cast<uint64_t>(phase));
+      Check("pending or failed byte-only send never enters an unsupported descriptor transport",
+            ws::SendOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, 0) == -1 &&
+            errno == ENOTCONN && prepares == 0 && sends == 0 && raw_sends == 0);
+      Check("pending or failed byte-only receive cannot expose private association bytes",
+            ws::RecvOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, nullptr, nullptr) == -1 &&
+            errno == EINVAL && prepares == 0 && receives == 0 && raw_receives == 0);
+      Check("pending or failed byte-only shutdown cannot enter either transport before association",
+            public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == ENOTCONN &&
+            raw_shutdowns == 0 && managed_shutdowns == 0 && seqpacket_shutdowns == 0 && pin_captures == 0);
+    }
+    shared::Write(&state->io_flags, shared::kByteOnlyConnected);
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kUnmanaged));
+    Check("a subsequent send reselects real native byte I/O after completed association",
+          ws::SendOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, 0) == 1 && raw_sends == 1 && prepares == 0);
+    Check("a subsequent receive reselects native transport without retrying a rights RPC",
+          ws::RecvOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, nullptr, nullptr) == 1 &&
+          raw_receives == 1 && prepares == 0);
+    Check("completed byte-only shutdown selects the actual native boundary",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && raw_shutdowns == 1 &&
+          managed_shutdowns == 0 && seqpacket_shutdowns == 0 && pin_captures == 0);
+    shared::Write(&state->flags, shared::kNamedStream);
+    shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kConnected));
+    Check("named descriptor shutdown retains its broker protocol and releases the call pin",
+          public_socket::shutdown(1, public_socket::SHUT_RDWR) == 0 && raw_shutdowns == 1 &&
+          managed_shutdowns == 1 && pin_captures == 1 && live_pins == 0);
+    public_socket::active = {};
+    Check("transport selection releases its original capability", ws::Close(1, d) == 0);
   }
   char payload[] = "abcd"; ws::Buffer buffer{payload, 4};
   {

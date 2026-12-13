@@ -1,12 +1,22 @@
 // Public filesystem Unix socket names, caller cwd and transferred bind state.
-// Runs unchanged on Linux and the production Windows POSIX component.
+// Shared cases run on Linux and the production Windows POSIX component.
+// Windows additionally proves interoperability with direct Winsock clients.
+#define _POSIX_C_SOURCE 200809L
+#ifdef _WIN32
+#include <windows.h>
+#include <stdint.h>
+#endif
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static unsigned checks, failures;
@@ -121,10 +131,12 @@ static void source_is(int fd, char expected_byte, const char* expected_name, con
 }
 
 static void prove_bound_generations(int listener) {
-  int clients[2] = {-1, -1}, accepted[2] = {-1, -1};
+  int clients[2] = {-1, -1}, accepted[2] = {-1, -1}, alias = -1;
   const char* names[2] = {"./client", "client"};
   clients[0] = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (!check(clients[0] >= 0 && address_call(clients[0], names[0], 1) == 0,
+  if (!check(clients[0] >= 0 && fcntl(clients[0], F_SETFL, O_NONBLOCK) == 0,
+             "first explicit client starts logically and natively nonblocking") ||
+      !check(address_call(clients[0], names[0], 1) == 0,
              "bind first client using its explicit relative spelling") ||
       !check(rename("client", "client-moved") == 0,
              "move the first client file before connect")) goto done;
@@ -136,8 +148,39 @@ static void prove_bound_generations(int listener) {
   // after both connect prevents a later pathname lookup from identifying the
   // older endpoint. Only the actual connected generation supplies its name.
   for (int i = 0; i < 2; ++i) {
-    if (!check(address_call(clients[i], "../a/old", 0) == 0,
+    const int connected = address_call(clients[i], "../a/old", 0);
+    if (!check(connected == 0 || (i == 0 && connected == -1 && errno == EINPROGRESS),
                "connect an explicitly bound client to the real listener")) goto done;
+    if (i == 0) {
+      struct pollfd ready = {clients[i], POLLOUT, 0};
+      int error = -1;
+      socklen_t error_size = sizeof(error);
+      if (!check(poll(&ready, 1, 5000) == 1 && (ready.revents & POLLOUT) != 0 &&
+                 (ready.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0 &&
+                 getsockopt(clients[i], SOL_SOCKET, SO_ERROR, &error, &error_size) == 0 && error == 0,
+                 "nonblocking bound client completes with actual writable readiness")) goto done;
+      alias = dup(clients[i]);
+      if (!check(alias >= 0 && (fcntl(alias, F_GETFL) & O_NONBLOCK) != 0 &&
+                 fcntl(alias, F_SETFL, 0) == 0 && (fcntl(clients[i], F_GETFL) & O_NONBLOCK) == 0,
+                 "a duplicated bound-client handle clears shared nonblocking mode")) goto done;
+      close_owned(&alias);
+      const struct timeval timeout = {0, 100000};
+      struct timespec before, after;
+      char absent;
+      if (!check(setsockopt(clients[i], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+                 clock_gettime(CLOCK_MONOTONIC, &before) == 0,
+                 "set a finite empty receive after returning the bound client to blocking mode")) goto done;
+      const ssize_t received = recv(clients[i], &absent, 1, 0);
+      const int received_error = errno;
+      const int sampled = clock_gettime(CLOCK_MONOTONIC, &after) == 0;
+      const double waited = sampled ? (double)(after.tv_sec - before.tv_sec) +
+          (double)(after.tv_nsec - before.tv_nsec) / 1000000000.0 : 0;
+      check(sampled && received == -1 && received_error == EAGAIN && waited >= 0.05,
+            "clearing nonblocking mode really waits for the receive timeout instead of immediate EAGAIN");
+      const struct timeval infinite = {0, 0};
+      if (!check(setsockopt(clients[i], SOL_SOCKET, SO_RCVTIMEO, &infinite, sizeof(infinite)) == 0,
+                 "restore the bound client's ordinary blocking receive")) goto done;
+    }
     name_is(clients[i], 0, names[i], "client local name retains its bind spelling");
     name_is(clients[i], 1, "old", "bound client peer retains listener bind spelling");
     const char request = (char)('A' + i);
@@ -160,12 +203,188 @@ static void prove_bound_generations(int listener) {
     source_is(accepted[i], request, names[i], "accepted first byte and source belong to that client generation");
     if (check(write(accepted[i], &reply, 1) == 1, "accepted endpoint writes its actual first application byte"))
       source_is(clients[i], reply, "old", "bound client receives listener data and original public source");
+    const struct timeval timeout = {2, 0};
+    if (!check(setsockopt(clients[i], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+               setsockopt(accepted[i], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
+               "bound-client half-close checks have finite receive deadlines")) goto done;
+    char eof;
+    if (!check(shutdown(clients[i], SHUT_WR) == 0 && recv(accepted[i], &eof, 1, 0) == 0,
+               "bound client's native write shutdown reaches the real accepted peer")) goto done;
+    if (check(write(accepted[i], "z", 1) == 1,
+              "bound-client write shutdown preserves reverse application data"))
+      source_is(clients[i], 'z', "old", "half-closed bound client receives its listener's actual byte");
+    check(shutdown(accepted[i], SHUT_WR) == 0 && recv(clients[i], &eof, 1, 0) == 0,
+          "accepted native write shutdown reaches the original bound-client handle");
   }
 done:
+  close_owned(&alias);
   for (int i = 0; i < 2; ++i) { close_owned(&accepted[i]); close_owned(&clients[i]); }
   unlink("client");
   unlink("client-moved");
 }
+
+#ifdef _WIN32
+// Resolve the native entry points directly: the client half must bypass the
+// linked POSIX library. The listener and accepted fds use production Gesher.
+struct native_unix_api {
+  HMODULE module;
+  uintptr_t (WINAPI *make_socket)(int, int, int);
+  int (WINAPI *bind_socket)(uintptr_t, const void*, int);
+  int (WINAPI *connect_socket)(uintptr_t, const void*, int);
+  int (WINAPI *send_bytes)(uintptr_t, const char*, int, int);
+  int (WINAPI *receive_bytes)(uintptr_t, char*, int, int);
+  int (WINAPI *set_mode)(uintptr_t, long, unsigned long*);
+  int (WINAPI *close_socket)(uintptr_t);
+  int (WINAPI *error)(void);
+};
+
+static int native_api(struct native_unix_api* api) {
+  memset(api, 0, sizeof(*api));
+  api->module = LoadLibraryW(L"ws2_32.dll");
+  if (!api->module) return 0;
+#define NATIVE_ENTRY(member, name) do { \
+  FARPROC entry = GetProcAddress(api->module, name); \
+  _Static_assert(sizeof(api->member) == sizeof(entry), "native function pointer width"); \
+  if (!entry) return 0; \
+  memcpy(&api->member, &entry, sizeof(entry)); \
+} while (0)
+  NATIVE_ENTRY(make_socket, "socket");
+  NATIVE_ENTRY(bind_socket, "bind");
+  NATIVE_ENTRY(connect_socket, "connect");
+  NATIVE_ENTRY(send_bytes, "send");
+  NATIVE_ENTRY(receive_bytes, "recv");
+  NATIVE_ENTRY(set_mode, "ioctlsocket");
+  NATIVE_ENTRY(close_socket, "closesocket");
+  NATIVE_ENTRY(error, "WSAGetLastError");
+#undef NATIVE_ENTRY
+  return 1;
+}
+
+static int absolute_address(const char* path, struct sockaddr_un* address) {
+  memset(address, 0, sizeof(*address));
+  address->sun_family = AF_UNIX;
+  const DWORD length = GetFullPathNameA(path, sizeof(address->sun_path), address->sun_path, NULL);
+  return length != 0 && length < sizeof(address->sun_path);
+}
+
+static int native_reply(struct native_unix_api* api, uintptr_t socket, char expected) {
+  unsigned long nonblocking = 1;
+  if (api->set_mode(socket, (long)0x8004667e, &nonblocking) != 0) return 0;
+  const ULONGLONG deadline = GetTickCount64() + 2000;
+  do {
+    char byte = 0;
+    const int got = api->receive_bytes(socket, &byte, 1, 0);
+    if (got >= 0) return got == 1 && byte == expected;
+    if (api->error() != 10035) return 0;
+    Sleep(1);
+  } while (GetTickCount64() < deadline);
+  return 0;
+}
+
+static int prove_external_payload(int accepted, const char* expected_name,
+                                   const unsigned char* expected, size_t length) {
+  struct timeval timeout = {2, 0};
+  if (!check(setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
+             "bound the real external receive wait")) return 0;
+  name_is(accepted, 0, "old", "external accepted endpoint keeps original listener name");
+  name_is(accepted, 1, expected_name, "external accepted endpoint reports its actual peer name");
+  struct pollfd ready = {accepted, POLLIN, 0};
+  if (!check(poll(&ready, 1, 2000) == 1 && (ready.revents & POLLIN) != 0 &&
+             (ready.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0,
+             "real external payload is readable without a false provider-context HUP")) return 0;
+  unsigned char received[64];
+  if (length > sizeof(received)) return 0;
+  return check(recv(accepted, received, length, MSG_WAITALL) == (ssize_t)length &&
+               memcmp(received, expected, length) == 0,
+               "external application bytes survive classification without a private prefix");
+}
+
+static void prove_native_clients(int listener) {
+  struct native_unix_api api;
+  uintptr_t raw = UINTPTR_MAX;
+  int runtime = -1, accepted[2] = {-1, -1}, pipe_fds[2] = {-1, -1};
+  struct sockaddr_un target, native_name;
+  unsigned char payload[64];
+  for (size_t i = 0; i < sizeof(payload); ++i) payload[i] = (unsigned char)(i + 17);
+  if (!check(native_api(&api), "load direct Winsock client functions")) goto done;
+  if (!check(absolute_address("../a/old", &target) && absolute_address("native-client", &native_name),
+             "resolve actual native interoperability paths")) goto done;
+  raw = api.make_socket(1, 1, 0);
+  if (!check(raw != UINTPTR_MAX && api.connect_socket(raw, &target, sizeof(target)) == 0,
+             "an unnamed raw Winsock client connects to the managed listener") ||
+      !check(api.send_bytes(raw, (const char*)payload, sizeof(payload), 0) == sizeof(payload),
+             "raw client queues ordinary application bytes")) goto done;
+  accepted[0] = accept(listener, NULL, NULL);
+  if (!check(accepted[0] >= 0, "public accept admits the ordinary native client") ||
+      !prove_external_payload(accepted[0], NULL, payload, sizeof(payload))) goto done;
+  if (!check(write(accepted[0], "u", 1) == 1 && native_reply(&api, raw, 'u'),
+             "ordinary native client receives an actual reverse byte")) goto done;
+  if (!check(pipe(pipe_fds) == 0, "create a descriptor for explicit unsupported native ancillary I/O")) goto done;
+  union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int))]; } control;
+  memset(&control, 0, sizeof(control));
+  char byte = 'X';
+  struct iovec vector = {&byte, 1};
+  struct msghdr message = {0};
+  message.msg_iov = &vector; message.msg_iovlen = 1;
+  message.msg_control = control.bytes; message.msg_controllen = sizeof(control.bytes);
+  struct cmsghdr* header = CMSG_FIRSTHDR(&message);
+  header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS; header->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(header), &pipe_fds[1], sizeof(int));
+  errno = 0;
+  check(sendmsg(accepted[0], &message, 0) == -1 && errno == EOPNOTSUPP,
+        "ordinary native connection explicitly refuses descriptor passing");
+  check(api.receive_bytes(raw, &byte, 1, 2) == -1 && api.error() == 10035,
+        "rejected descriptor passing did not send an application byte");
+  check(write(accepted[0], "v", 1) == 1 && native_reply(&api, raw, 'v'),
+        "the next ordered byte is the ordinary sentinel, not rejected ancillary payload");
+  close_owned(&accepted[0]);
+  check(api.close_socket(raw) == 0, "close the ordinary native client"); raw = UINTPTR_MAX;
+
+  // The external bind and later runtime bind have the SAME native pathname.
+  // Distinct actual connections, not that path string, identify their peers.
+  raw = api.make_socket(1, 1, 0);
+  if (!check(raw != UINTPTR_MAX && api.bind_socket(raw, &native_name, sizeof(native_name)) == 0 &&
+             rename("native-client", "native-moved") == 0,
+             "bind and rename a real external client before replacing its path")) goto done;
+  runtime = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct timeval timeout = {5, 0};
+  if (!check(runtime >= 0 && address_call(runtime, "native-client", 1) == 0,
+             "runtime client binds the external client's previous native path") ||
+      !check(setsockopt(runtime, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
+             setsockopt(runtime, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
+             "bound the runtime replacement's real connection and receive waits") ||
+      !check(api.connect_socket(raw, &target, sizeof(target)) == 0,
+             "external generation connects first without sending any data") ||
+      !check(address_call(runtime, "../a/old", 0) == 0,
+             "runtime replacement connects while the earlier external client remains idle") ||
+      !check(api.send_bytes(raw, (const char*)payload, sizeof(payload), 0) == sizeof(payload) &&
+             write(runtime, "R", 1) == 1,
+             "external and runtime clients queue their first application bytes before accept")) goto done;
+  struct pollfd listening = {listener, POLLIN, 0};
+  if (!check(poll(&listening, 1, 2000) == 1 && (listening.revents & POLLIN) != 0 &&
+             (listening.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0,
+             "listener becomes readable after classifying an idle earlier external generation")) goto done;
+  accepted[0] = accept(listener, NULL, NULL);
+  if (!check(accepted[0] >= 0, "accept preserves native connection order before runtime replacement") ||
+      !prove_external_payload(accepted[0], native_name.sun_path, payload, sizeof(payload))) goto done;
+  if (!check(write(accepted[0], "e", 1) == 1 && native_reply(&api, raw, 'e'),
+             "external generation retains its own reverse data channel")) goto done;
+  accepted[1] = accept(listener, NULL, NULL);
+  if (!check(accepted[1] >= 0, "accept obtains the distinct runtime replacement")) goto done;
+  if (!check(setsockopt(accepted[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
+             "bound the runtime accepted endpoint's real receive wait")) goto done;
+  name_is(accepted[1], 1, "native-client", "runtime replacement keeps its original public peer spelling");
+  source_is(accepted[1], 'R', "native-client", "runtime first byte is not consumed by external classification");
+  if (check(write(accepted[1], "r", 1) == 1, "runtime accepted endpoint writes a reverse byte"))
+    source_is(runtime, 'r', "old", "runtime peer retains its real byte and public source after external accept");
+done:
+  close_owned(&accepted[0]); close_owned(&accepted[1]); close_owned(&runtime);
+  close_owned(&pipe_fds[0]); close_owned(&pipe_fds[1]);
+  if (raw != UINTPTR_MAX) check(api.close_socket(raw) == 0, "close the owned native client");
+  if (api.module) FreeLibrary(api.module);
+  unlink("native-client"); unlink("native-moved");
+}
+#endif
 
 int main(void) {
   char original[4096], directory[48];
@@ -205,6 +424,9 @@ int main(void) {
   prove_connection(client, replacement, "old");
   close_owned(&client);
   prove_bound_generations(replacement);
+#ifdef _WIN32
+  prove_native_clients(replacement);
+#endif
   close_owned(&transferred);
   close_owned(&replacement);
   if (!check(chdir("../a") == 0, "return to original caller directory")) goto done;

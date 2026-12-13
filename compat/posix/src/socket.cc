@@ -696,6 +696,10 @@ int shutdown(int fd, int how) {
       if (state.description->native_closed || state.description->native_closing) return errno = EBADF, -1;
       managed = gesher::socket_shared::Read(&state.description->shared->Data()->phase) !=
           static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged);
+      if (managed && gesher::socket_shared::Read(&state.description->shared->Data()->role) ==
+            static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
+          (state.description->shared->Flags() & gesher::socket_shared::kNamedStream) == 0)
+        return errno = ENOTCONN, -1;
       if (!managed && !state.description->unix_seqpacket_pair.load())
         return ws::Shutdown(state.socket, how != SHUT_WR, how != SHUT_RD);
     }
