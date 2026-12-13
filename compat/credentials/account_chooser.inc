@@ -154,27 +154,6 @@ static BOOL AccountChooserCreateControls(HWND dialog, AccountChooserState* state
   return TRUE;
 }
 
-/* The requesting app's top-level window, found as the file picker and the camera
- * image framing find theirs: the dialog is owned by it, so it opens over the app and
- * is modal to it. An app whose thread waits for the answer (the camera source
- * question) otherwise looks frozen while the question sits behind it. A tool or
- * non-activating window (a toast, an overlay) is not the window the user closes. */
-typedef struct { DWORD pid; HWND window; } ChoiceOwner;
-
-/* Windows invokes this procedure with its host CALLBACK ABI, not GESHER_NATIVE. */
-static BOOL CALLBACK FindChoiceOwner(HWND window, LPARAM parameter) {
-  ChoiceOwner* owner = (ChoiceOwner*)parameter;
-  DWORD pid = 0;
-  GetWindowThreadProcessId(window, &pid);
-  LONG_PTR extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
-  if (pid == owner->pid && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == NULL
-      && (extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) == 0) {
-    owner->window = window;
-    return FALSE;
-  }
-  return TRUE;
-}
-
 /* Windows invokes this procedure with its host CALLBACK ABI, not GESHER_NATIVE. */
 static INT_PTR CALLBACK AccountChooserDialog(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam) {
   AccountChooserState* state = (AccountChooserState*)GetWindowLongPtrW(dialog, DWLP_USER);
@@ -350,17 +329,13 @@ static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
   for (SIZE_T i = 0; i < title_chars; ++i) *at++ = title[i];
   *at++ = 9;
   for (SIZE_T i = 0; i < sizeof(font) / sizeof(font[0]); ++i) *at++ = font[i];
-  /* Never one of the system server's own windows: only another process's app. */
-  ChoiceOwner owner = {owner_pid, NULL};
-  if (owner_pid != 0 && owner_pid != GetCurrentProcessId()) {
-    EnumWindows(FindChoiceOwner, (LPARAM)&owner);
-  }
-  /* Disabling the owner sends to its thread: a hung window is not waited on, and
-   * the question opens unowned, as without an owner process. */
-  if (owner.window != NULL && IsHungAppWindow(owner.window)) owner.window = NULL;
+  /* Owned by the requesting app's window (compat/windows/dialog_owner.h): an app
+   * whose thread waits for the answer (the camera source question) otherwise
+   * looks frozen while the dialog sits behind it. */
+  HWND owner = GesherDialogOwner(owner_pid);
   /* A DialogBox failure can also return zero. Only an explicit dialog action
    * sets state.result, so a window-creation failure cannot select row zero. */
-  DialogBoxIndirectParamW(GetModuleHandleW(NULL), dialog, owner.window, AccountChooserDialog,
+  DialogBoxIndirectParamW(GetModuleHandleW(NULL), dialog, owner, AccountChooserDialog,
       (LPARAM)&state);
   /* A shown dialog that ended without the user's action (its owner window was
    * destroyed with it) is a cancel, not a missing dialog. */
