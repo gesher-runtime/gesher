@@ -45,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,10 +56,13 @@
 #include "../framework/app_container.h"
 #include "../posix/src/binder_file_descriptions.h"
 #include "../posix/src/binder_sg.h"
+#include "../posix/src/socket_shared.h"
+#include "socket_lifetime_graph.h"
 
 namespace {
 
 namespace wire = gesher::binder_wire;
+namespace socket_shared = gesher::socket_shared;
 
 bool g_trace = false;
 
@@ -500,6 +504,139 @@ void CloseRemoteHandle(int pid, uint64_t handle) {
   CloseHandle(p);
 }
 
+void CloseObservedSocketSection(HANDLE section);
+
+// A metadata view owns only an anonymous gate. Exactly one section handle
+// belongs to each observer, irrespective of metadata snapshot references.
+struct SocketObserver {
+  HANDLE section = nullptr;
+  std::shared_ptr<socket_shared::View> view;
+  ~SocketObserver() { if (section) CloseObservedSocketSection(section); }
+};
+std::mutex g_socket_observers_lock;
+std::map<socket_shared::Identity, std::shared_ptr<SocketObserver>> g_socket_observers;
+
+bool CloseNativeSocket(HANDLE native);
+
+struct SocketHandles { HANDLE native = nullptr, section = nullptr, gate = nullptr; };
+std::mutex g_socket_quarantine_lock;
+std::vector<SocketHandles> g_socket_quarantine;
+
+// Clear each value only after its own successful close. A failed section
+// close after native success leaves a section-only retry; the released
+// native value may already name an unrelated handle and must never be reused.
+// Keep the counted capability until its accompanying gate is released too.
+bool TryCloseSocketHandles(SocketHandles* handles) {
+  if (handles->native) {
+    if (!CloseNativeSocket(handles->native)) return false;
+    handles->native = nullptr;
+  }
+  if (handles->gate) {
+    if (!CloseHandle(handles->gate)) return false;
+    handles->gate = nullptr;
+  }
+  if (handles->section) {
+    if (!CloseHandle(handles->section)) return false;
+    handles->section = nullptr;
+  }
+  return true;
+}
+
+void CloseSocketHandles(SocketHandles handles) {
+  if (!TryCloseSocketHandles(&handles)) {
+    std::lock_guard<std::mutex> lock(g_socket_quarantine_lock);
+    g_socket_quarantine.push_back(handles);
+  }
+}
+
+void RetryQuarantinedSocketHandles() {
+  std::vector<SocketHandles> retry;
+  {
+    std::lock_guard<std::mutex> lock(g_socket_quarantine_lock);
+    retry.swap(g_socket_quarantine);
+  }
+  for (const auto& handles : retry) CloseSocketHandles(handles);
+}
+
+void CloseObservedSocketSection(HANDLE section) {
+  CloseSocketHandles({nullptr, section, nullptr});
+}
+
+struct ImportedSocket {
+  SocketHandles handles;
+  std::shared_ptr<socket_shared::View> view;
+  std::shared_ptr<SocketObserver> observer;
+  ~ImportedSocket() { CloseSocketHandles(handles); }
+  ImportedSocket() = default;
+  ImportedSocket(const ImportedSocket&) = delete;
+  ImportedSocket& operator=(const ImportedSocket&) = delete;
+};
+
+bool DuplicateFrom(HANDLE from, uint64_t value, HANDLE* result) {
+  *result = nullptr;
+  return value != 0 && value <= UINTPTR_MAX &&
+         DuplicateHandle(from, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value)),
+                         GetCurrentProcess(), result, 0, FALSE, DUPLICATE_SAME_ACCESS);
+}
+
+std::shared_ptr<SocketObserver> ObserveSocket(HANDLE section,
+                                             const std::shared_ptr<socket_shared::View>& view) {
+  std::lock_guard<std::mutex> lock(g_socket_observers_lock);
+  auto known = g_socket_observers.find(view->Id());
+  if (known != g_socket_observers.end()) {
+    bool same_section = false, same_gate = false;
+    if (socket_shared::SameObject(section, known->second->section, &same_section) != ERROR_SUCCESS ||
+        socket_shared::SameObject(view->GateHandle(), known->second->view->GateHandle(), &same_gate) !=
+            ERROR_SUCCESS || !same_section || !same_gate) return nullptr;
+    return known->second;
+  }
+  auto observer = std::make_shared<SocketObserver>();
+  if (!DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &observer->section,
+                       0, FALSE, DUPLICATE_SAME_ACCESS)) return nullptr;
+  observer->view = view;
+  g_socket_observers.emplace(view->Id(), observer);
+  return observer;
+}
+
+bool ImportSocket(HANDLE from, uint64_t native, uint64_t section, uint64_t gate,
+                  ImportedSocket* result) {
+  // Capability first: a native duplicate cannot exist without its witness.
+  if (!DuplicateFrom(from, section, &result->handles.section) ||
+      !DuplicateFrom(from, gate, &result->handles.gate) ||
+      socket_shared::View::Map(result->handles.section, result->handles.gate, &result->view) !=
+          ERROR_SUCCESS) return false;
+  result->observer = ObserveSocket(result->handles.section, result->view);
+  if (!result->observer) return false;
+  // The request's transport pin remains owned until the reply. Do not acquire
+  // its gate here: sendmsg may hold that same gate through Deposit/Take.
+  if (socket_shared::Read(&result->view->Data()->phase) ==
+          static_cast<uint64_t>(socket_shared::Phase::kRetired)) return false;
+  return DuplicateFrom(from, native, &result->handles.native);
+}
+
+bool ExportSocket(HANDLE to, const SocketHandles& source, SocketHandles* result) {
+  *result = {};
+  auto duplicate = [&](HANDLE handle, HANDLE* out) {
+    return DuplicateHandle(GetCurrentProcess(), handle, to, out, 0, FALSE, DUPLICATE_SAME_ACCESS);
+  };
+  if (duplicate(source.section, &result->section) && duplicate(source.gate, &result->gate) &&
+      duplicate(source.native, &result->native)) return true;
+  if (result->native) DuplicateHandle(to, result->native, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+  if (result->gate) DuplicateHandle(to, result->gate, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+  if (result->section) DuplicateHandle(to, result->section, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+  *result = {};
+  return false;
+}
+
+uint64_t SocketMetadata(const flat_binder_object& object) {
+  return static_cast<uint64_t>(object.flags) | (object.cookie & 0xffffffff00000000ull);
+}
+
+void SetSocketMetadata(flat_binder_object* object, uint64_t value) {
+  object->flags = static_cast<uint32_t>(value);
+  object->cookie = (object->cookie & 0xffffffffu) | (value & 0xffffffff00000000ull);
+}
+
 wire::FileDescription* DescriptionAt(Buffer* buffer, uint64_t offset) {
   // The manifest is ordered like the validated, strictly increasing offsets.
   auto found = std::lower_bound(buffer->descriptions.begin(), buffer->descriptions.end(), offset,
@@ -509,9 +646,35 @@ wire::FileDescription* DescriptionAt(Buffer* buffer, uint64_t offset) {
 
 void CloseStagingDescription(Buffer* buffer, uint64_t offset) {
   if (auto* description = DescriptionAt(buffer, offset)) {
+    const bool shared_socket = description->kind == wire::kSocketFileDescription &&
+                               description->shared_handle != 0;
+    if (shared_socket) {
+      flat_binder_object object;
+      memcpy(&object, buffer->data.data() + offset, sizeof(object));
+      CloseRemoteHandle(buffer->proc->pid, SocketMetadata(object));
+      SetSocketMetadata(&object, 0);
+      memcpy(buffer->data.data() + offset, &object, sizeof(object));
+    }
     CloseRemoteHandle(buffer->proc->pid, description->shared_handle);
     description->shared_handle = 0;
   }
+}
+
+void CloseStagingFd(Buffer* buffer, uint64_t offset, uint64_t native) {
+  ImportedSocket pin;
+  auto* description = DescriptionAt(buffer, offset);
+  if (native && description && description->kind == wire::kSocketFileDescription &&
+      description->shared_handle) {
+    flat_binder_object object;
+    memcpy(&object, buffer->data.data() + offset, sizeof(object));
+    HANDLE process = OpenProcess(PROCESS_DUP_HANDLE, FALSE, buffer->proc->pid);
+    if (process) {
+      ImportSocket(process, native, description->shared_handle, SocketMetadata(object), &pin);
+      CloseHandle(process);
+    }
+  }
+  CloseRemoteHandle(buffer->proc->pid, native);
+  CloseStagingDescription(buffer, offset);
 }
 
 // binder_transaction_buffer_release: drops the references a buffer's objects
@@ -538,8 +701,7 @@ void ReleaseBufferObjects(Buffer* buffer) {
       case BINDER_TYPE_FD:
         // Staging handles always belong to the broker. Successful delivery
         // already closes/zeros them; abort/release closes any still present.
-        CloseRemoteHandle(proc->pid, fp.binder);
-        CloseStagingDescription(buffer, off);
+        CloseStagingFd(buffer, off, fp.binder);
         break;
       default:
         break;
@@ -706,9 +868,28 @@ uint32_t TranslateObjectsAll(Proc* proc, Thread* thread, Proc* target_proc, Buff
         Log("proc %u: a file descriptor without a Windows handle cannot be sent", proc->id);
         return BR_FAILED_REPLY;
       }
+      auto* description = DescriptionAt(buffer, off);
+      if (description && description->kind == wire::kSocketFileDescription &&
+          description->shared_handle) {
+        ImportedSocket imported;
+        HANDLE from = OpenProcess(PROCESS_DUP_HANDLE, FALSE, proc->pid);
+        HANDLE to = OpenProcess(PROCESS_DUP_HANDLE, FALSE, target_proc->pid);
+        SocketHandles staging;
+        const bool ok = from && to && ImportSocket(from, fp.binder, description->shared_handle,
+                                                   SocketMetadata(fp), &imported) &&
+                        ExportSocket(to, imported.handles, &staging);
+        if (from) CloseHandle(from);
+        if (to) CloseHandle(to);
+        if (!ok) return BR_FAILED_REPLY;
+        fp.binder = reinterpret_cast<uintptr_t>(staging.native);
+        description->shared_handle = reinterpret_cast<uintptr_t>(staging.section);
+        SetSocketMetadata(&fp, reinterpret_cast<uintptr_t>(staging.gate));
+        memcpy(buffer->data.data() + off, &fp, sizeof(fp));
+        ++*translated;
+        continue;
+      }
       uint64_t dup = DuplicateRemoteHandle(proc->pid, target_proc->pid, fp.binder);
       if (dup == 0) return BR_FAILED_REPLY;
-      auto* description = DescriptionAt(buffer, off);
       uint64_t shared = description
           ? DuplicateRemoteHandle(proc->pid, target_proc->pid, description->shared_handle) : 0;
       // Sockets and completed native fences are typed handles without an OFD.
@@ -965,8 +1146,7 @@ void CloseStagingFds(Buffer* buffer) {
     const uint64_t staging = object.pad_binder;
     object.pad_binder = 0;
     memcpy(buffer->data.data() + offset, &object, sizeof(object));
-    CloseRemoteHandle(buffer->proc->pid, staging);
-    CloseStagingDescription(buffer, offset);
+    CloseStagingFd(buffer, offset, staging);
   }
 }
 
@@ -1656,9 +1836,10 @@ void ServeProc(HANDLE pipe, In in) {
 
 // --- the descriptor broker (ADR 0088 section 3) --------------------------------------
 //
-// SCM_RIGHTS on Gesher's AF_UNIX socketpairs. A deposited group of
-// descriptors is a set of handles this process owns (duplicated from the
-// sender), with each descriptor's metadata. It leaves when a receiver claims
+// SCM_RIGHTS on Gesher's AF_UNIX socketpairs and named stream connections.
+// A deposited group of descriptors is a set of handles this process owns
+// (duplicated from the sender), with each descriptor's metadata. It leaves
+// when a receiver claims
 // it (by token: datagram pairs carry the token in the message), takes it from
 // its stream connection's queue once it has read the bytes sent with it (the
 // group's position, binder_wire.h), or the sender cancels it. As on Linux,
@@ -1669,6 +1850,51 @@ struct RightsEntry {
   uint64_t metadata;
   HANDLE shared;
   uint32_t kind;
+  socket_shared::Identity endpoint{};  // exact observed canonical capability
+};
+
+void CloseRightsEntry(const RightsEntry& entry) {
+  if (entry.kind == wire::kSocketFileDescription && entry.shared) {
+    CloseSocketHandles({entry.handle, entry.shared,
+                        reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.metadata))});
+  } else {
+    if (entry.handle) CloseHandle(entry.handle);
+    if (entry.shared) CloseHandle(entry.shared);
+  }
+}
+
+struct RightsDeliverySession {
+  HANDLE process;
+  uint64_t next = 0;
+  std::map<uint64_t, std::vector<RightsEntry>> deliveries;
+  explicit RightsDeliverySession(HANDLE client) : process(client) {}
+  void Close(const RightsEntry& entry) {
+    ImportedSocket pin;
+    if (entry.kind == wire::kSocketFileDescription && entry.shared) {
+      ImportSocket(process, reinterpret_cast<uintptr_t>(entry.handle),
+                   reinterpret_cast<uintptr_t>(entry.shared), entry.metadata, &pin);
+    }
+    if (entry.handle) DuplicateHandle(process, entry.handle, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    if (entry.kind == wire::kSocketFileDescription && entry.shared && entry.metadata) {
+      DuplicateHandle(process, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(entry.metadata)),
+                      nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    }
+    // DUPLICATE_CLOSE_SOURCE closes the remote source even when its return
+    // status reports an error. Unlike local CloseHandle failures, these
+    // numeric staging values must never be enqueued for another close.
+    if (entry.shared) DuplicateHandle(process, entry.shared, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+  }
+  uint64_t Begin() { const uint64_t id = ++next; deliveries.emplace(id, std::vector<RightsEntry>{}); return id; }
+  bool Finish(uint64_t id) {
+    if (id == 0) return true;
+    auto found = deliveries.find(id);
+    if (found == deliveries.end()) return false;
+    for (const auto& entry : found->second) Close(entry);
+    deliveries.erase(found);
+    return true;
+  }
+  void Clear() { while (!deliveries.empty()) Finish(deliveries.begin()->first); }
+  ~RightsDeliverySession() { Clear(); }
 };
 
 struct RightsGroup {
@@ -1687,13 +1913,57 @@ std::map<uint64_t, std::deque<std::shared_ptr<RightsGroup>>> g_rights_queues;
 uint32_t g_rights_in_flight = 0;
 // Descriptors in flight by sending process (Linux counts them per user,
 // unix_inflight): a sender with more than its RLIMIT_NOFILE in flight gets
-// ETOOMANYREFS. A process has one rights connection, known by a number of
-// the broker's own (not its pid, which Windows reuses); the count ends with
-// that connection.
+// ETOOMANYREFS. A process incarnation retains its quota across simultaneous
+// sessions and reconnects; disconnect does not release successfully queued
+// descriptors. A reused Windows pid belongs to a different incarnation.
 std::map<uint64_t, uint64_t> g_rights_sender_in_flight;
 uint64_t g_rights_next_sender = 0;
-volatile LONG64* g_rights_doorbell = nullptr;  // wire::kRightsDoorbellSlots values
-// The stream positions section (binder_wire.h), read for `retired`.
+using RightsProcessKey = std::pair<uint32_t, uint64_t>;  // pid, native creation time
+struct RightsQuotaOwner { uint64_t id = 0, sessions = 0; };
+std::map<RightsProcessKey, RightsQuotaOwner> g_rights_quota_owners;
+std::map<uint64_t, RightsProcessKey> g_rights_quota_keys;
+
+// g_rights_lock held. The process key comes from its authenticated pipe and
+// the actual opened process object, never a field supplied by a request.
+uint64_t AttachRightsQuota(const RightsProcessKey& key) {
+  auto found = g_rights_quota_owners.find(key);
+  if (found != g_rights_quota_owners.end()) {
+    ++found->second.sessions;
+    return found->second.id;
+  }
+  if (g_rights_next_sender == UINT64_MAX) return 0;
+  const uint64_t id = ++g_rights_next_sender;
+  g_rights_quota_owners.emplace(key, RightsQuotaOwner{id, 1});
+  g_rights_quota_keys.emplace(id, key);
+  return id;
+}
+
+void ForgetUnusedRightsQuota(uint64_t id) {
+  const auto key = g_rights_quota_keys.find(id);
+  if (key == g_rights_quota_keys.end()) return;
+  const auto owner = g_rights_quota_owners.find(key->second);
+  if (owner == g_rights_quota_owners.end() || owner->second.sessions != 0) return;
+  const auto queued = g_rights_sender_in_flight.find(id);
+  if (queued != g_rights_sender_in_flight.end() && queued->second != 0) return;
+  if (queued != g_rights_sender_in_flight.end()) g_rights_sender_in_flight.erase(queued);
+  g_rights_quota_owners.erase(owner);
+  g_rights_quota_keys.erase(key);
+}
+
+void DetachRightsQuota(uint64_t id) {
+  const auto key = g_rights_quota_keys.find(id);
+  if (key == g_rights_quota_keys.end()) return;
+  auto owner = g_rights_quota_owners.find(key->second);
+  if (owner != g_rights_quota_owners.end() && owner->second.sessions) --owner->second.sessions;
+  ForgetUnusedRightsQuota(id);
+}
+
+// Each rights connection's process (PROCESS_DUP_HANDLE), by its number, while
+// the connection lasts: a sweep reaches the ends it saw there (NamedConnection).
+std::map<uint64_t, HANDLE> g_rights_processes;
+volatile LONG64* g_rights_doorbell = nullptr;  // wire::kRightsSlots values
+// The stream positions section (binder_wire.h): read for `retired`, and
+// written when a named connection's slots are allocated.
 volatile wire::StreamPositions* g_stream_positions = nullptr;
 
 // A group's descriptors leave the broker (delivered or closed); g_rights_lock held.
@@ -1705,6 +1975,7 @@ void ForgetInFlight(RightsGroup* group) {
     it->second = it->second > count ? it->second - count : 0;
     if (it->second == 0) g_rights_sender_in_flight.erase(it);
   }
+  ForgetUnusedRightsQuota(group->sender);
 }
 
 // Winsock's own calls, from ws2_32.dll: binderd links gesher-base, whose
@@ -1717,6 +1988,20 @@ struct BrokerInetAddress {
   uint8_t address[4];
   uint8_t zero[8];
 };
+// sockaddr_un: the family and a NUL-terminated path of up to 108 bytes.
+struct BrokerUnixAddress {
+  uint16_t family;
+  char path[108];
+};
+// WSAPOLLFD.
+struct BrokerPollFd {
+  uintptr_t fd;
+  int16_t events;
+  int16_t revents;
+};
+constexpr int16_t kPollErr = 0x0001;      // POLLERR
+constexpr int16_t kPollRdNorm = 0x0100;   // POLLRDNORM
+constexpr int16_t kPollWrNorm = 0x0010;   // POLLWRNORM
 struct BrokerWinsock {
   int (WINAPI* startup)(WORD, void*) = nullptr;
   int (WINAPI* sockname)(uintptr_t, void*, int*) = nullptr;
@@ -1724,6 +2009,13 @@ struct BrokerWinsock {
   int (WINAPI* getopt)(uintptr_t, int, int, char*, int*) = nullptr;
   int (WINAPI* setopt)(uintptr_t, int, int, const char*, int) = nullptr;
   int (WINAPI* close)(uintptr_t) = nullptr;
+  int (WINAPI* poll)(BrokerPollFd*, ULONG, int) = nullptr;
+  int (WINAPI* bind)(uintptr_t, const void*, int) = nullptr;
+  int (WINAPI* connect)(uintptr_t, const void*, int) = nullptr;
+  int (WINAPI* listen)(uintptr_t, int) = nullptr;
+  uintptr_t (WINAPI* accept)(uintptr_t, void*, int*) = nullptr;
+  int (WINAPI* ioctl)(uintptr_t, long, unsigned long*) = nullptr;
+  int (WINAPI* error)() = nullptr;
 };
 
 const BrokerWinsock& Winsock() {
@@ -1743,11 +2035,21 @@ const BrokerWinsock& Winsock() {
         reinterpret_cast<void*>(GetProcAddress(module, "setsockopt")));
     w.close = reinterpret_cast<decltype(w.close)>(
         reinterpret_cast<void*>(GetProcAddress(module, "closesocket")));
+    w.poll = reinterpret_cast<decltype(w.poll)>(
+        reinterpret_cast<void*>(GetProcAddress(module, "WSAPoll")));
+    w.bind = reinterpret_cast<decltype(w.bind)>(reinterpret_cast<void*>(GetProcAddress(module, "bind")));
+    w.connect = reinterpret_cast<decltype(w.connect)>(reinterpret_cast<void*>(GetProcAddress(module, "connect")));
+    w.listen = reinterpret_cast<decltype(w.listen)>(reinterpret_cast<void*>(GetProcAddress(module, "listen")));
+    w.accept = reinterpret_cast<decltype(w.accept)>(reinterpret_cast<void*>(GetProcAddress(module, "accept")));
+    w.ioctl = reinterpret_cast<decltype(w.ioctl)>(reinterpret_cast<void*>(GetProcAddress(module, "ioctlsocket")));
+    w.error = reinterpret_cast<decltype(w.error)>(reinterpret_cast<void*>(GetProcAddress(module, "WSAGetLastError")));
     alignas(8) uint8_t data[1024] = {};  // WSADATA is smaller
     if (w.startup == nullptr || w.sockname == nullptr || w.peername == nullptr ||
-        w.getopt == nullptr || w.setopt == nullptr || w.close == nullptr ||
+        w.getopt == nullptr || w.setopt == nullptr || w.close == nullptr || w.poll == nullptr ||
+        w.bind == nullptr || w.connect == nullptr || w.listen == nullptr || w.accept == nullptr ||
+        w.ioctl == nullptr || w.error == nullptr ||
         w.startup(MAKEWORD(2, 2), data) != 0) {
-      Log("rights: Winsock unavailable; stream pairs carry no descriptors");
+      Log("rights: Winsock unavailable; stream connections carry no descriptors");
       w.sockname = nullptr;
     }
     return w;
@@ -1755,13 +2057,65 @@ const BrokerWinsock& Winsock() {
   return api;
 }
 
-// Does the caller's `handle` name an end of the loopback TCP connection
+bool CloseNativeSocket(HANDLE native) {
+  const BrokerWinsock& api = Winsock();
+  return !native || (api.close && api.close(reinterpret_cast<uintptr_t>(native)) == 0);
+}
+
+int32_t SocketError(int error) {
+  switch (error) {
+    case 0: return 0;
+    case 10004: return -EINTR;
+    case 10009: return -EBADF;
+    case 10013: return -EACCES;
+    case 10014: return -EFAULT;
+    case 10022: return -EINVAL;
+    case 10024: return -EMFILE;
+    case 10035: return -EAGAIN;
+    case 10036: return -EINPROGRESS;
+    case 10037: return -EALREADY;
+    case 10038: return -ENOTSOCK;
+    case 10045: return -EOPNOTSUPP;
+    case 10048: return -EADDRINUSE;
+    case 10049: return -EADDRNOTAVAIL;
+    case 10053: return -ECONNABORTED;
+    case 10054: return -ECONNRESET;
+    case 10055: return -ENOBUFS;
+    case 10056: return -EISCONN;
+    case 10057: return -ENOTCONN;
+    case 10058: return -EPIPE;
+    case 10060: return -ETIMEDOUT;
+    case 10061: return -ECONNREFUSED;
+    default: return -EIO;
+  }
+}
+
+bool NativeNonblocking(HANDLE native) {
+  unsigned long one = 1;
+  return Winsock().ioctl(reinterpret_cast<uintptr_t>(native), static_cast<long>(0x8004667e), &one) == 0;
+}
+
+constexpr int kSolSocket = 0xffff, kSoLinger = 0x0080;
+struct BrokerLinger {
+  uint16_t onoff, seconds;
+};
+
+// Is SO_LINGER on for the broker's copy `s` of a socket?
+bool Lingers(uintptr_t s) {
+  BrokerLinger linger = {1, 0};
+  int linger_len = sizeof(linger);
+  return Winsock().getopt(s, kSolSocket, kSoLinger, reinterpret_cast<char*>(&linger), &linger_len) != 0 ||
+         linger.onoff != 0;
+}
+
+// Does the caller's `handle` name an end of the loopback TCP or UDP connection
 // between ports `local` (that end's) and `peer`? The broker duplicates it and
 // asks Winsock: a process that holds no end of a connection cannot deposit
 // into or take from its queue. 0 if it does, else the status to answer:
 // -EPERM, or -EOPNOTSUPP when the broker has no Winsock (it then queues no
 // stream descriptors at all, so none can wait for a check it cannot make).
-int32_t CheckStreamEnd(HANDLE client, uint64_t handle, uint16_t local, uint16_t peer) {
+int32_t CheckPairEnd(HANDLE client, uint64_t handle, uint16_t local, uint16_t peer,
+                     int expected_type = 0) {
   const BrokerWinsock& api = Winsock();
   if (api.sockname == nullptr) return -EOPNOTSUPP;
   if (handle == 0 || handle > UINTPTR_MAX) return -EPERM;
@@ -1773,22 +2127,23 @@ int32_t CheckStreamEnd(HANDLE client, uint64_t handle, uint16_t local, uint16_t 
   const uintptr_t s = reinterpret_cast<uintptr_t>(own);
   BrokerInetAddress self = {}, other = {};
   int self_len = sizeof(self), other_len = sizeof(other);
-  const bool named = api.sockname(s, &self, &self_len) == 0 && api.peername(s, &other, &other_len) == 0;
+  int type = 0, type_length = sizeof(type);
+  const bool typed = api.getopt(s, kSolSocket, 0x1008, reinterpret_cast<char*>(&type), &type_length) == 0 &&
+                     type_length == sizeof(type) && (type == 1 || type == 2);
+  const bool named = typed && (!expected_type || type == expected_type) &&
+                     api.sockname(s, &self, &self_len) == 0 && api.peername(s, &other, &other_len) == 0;
   // The copy goes with closesocket, so that Winsock forgets the handle it
   // just learned; only this handle closes. A socket with SO_LINGER on would
   // linger, or reset the connection (linger 0), in that closesocket even
   // with other handles open. Gesher keeps an AF_UNIX pair's SO_LINGER in its
-  // description, never on the native socket (socket.cc), so a pair end never
-  // has it: a socket that does is not the end it was presented as (refused
-  // below), and its linger is turned off before the copy closes. That
-  // changes only the presenting caller's own socket, never a pair's.
-  struct { uint16_t onoff, seconds; } linger = {1, 0};
-  int linger_len = sizeof(linger);
-  constexpr int kSolSocket = 0xffff, kSoLinger = 0x0080;
-  bool lingers = api.getopt(s, kSolSocket, kSoLinger, reinterpret_cast<char*>(&linger), &linger_len) != 0 ||
-                 linger.onoff != 0;
+  // description, never on the native socket (socket.cc), so normalize an
+  // unexpected native linger before closing the copy. SO_LINGER is only
+  // supported by reliable connection-oriented protocols; native UDP must
+  // not be rejected for refusing it. Only an independently verified native
+  // datagram bypasses this cleanup, never the caller's expected type.
+  bool lingers = (!typed || type != 2) && Lingers(s);
   if (lingers) {
-    const decltype(linger) off = {0, 0};
+    const BrokerLinger off = {0, 0};
     lingers = api.setopt(s, kSolSocket, kSoLinger, reinterpret_cast<const char*>(&off), sizeof(off)) != 0;
   }
   // Only if linger could not be turned off: the plain handle (Winsock keeps
@@ -1802,6 +2157,1168 @@ int32_t CheckStreamEnd(HANDLE client, uint64_t handle, uint16_t local, uint16_t 
                      other.family == kInet && port(self) == local && port(other) == peer &&
                      memcmp(self.address, loopback, 4) == 0 && memcmp(other.address, loopback, 4) == 0;
   return holds ? 0 : -EPERM;
+}
+
+// --- named connections (binder_wire.h's kRightsNamed) ----------------------------
+//
+// A Gesher client binds a hidden name (g_hidden_prefix and random digits)
+// before it connects to a pathname, so a named AF_UNIX stream connection has
+// a name at both ends: the client end's own (getsockname) and the server
+// end's peer (getpeername). The broker gives the connection's ends two slots
+// of its own (positions, doorbell, queue keys), keyed by that name, until
+// both ends retire. The hidden name's file stays while the connection is
+// known, so no other socket can bind the name and pass for one of its ends;
+// the broker removes it with the connection.
+
+// The prefix of hidden names (ASCII; empty: no named connections).
+std::string g_hidden_prefix;
+
+struct NamedConnection {
+  std::string hidden;  // the client end's hidden name
+  std::string server;  // the name the client connected to
+  std::string client_server;  // native peer name if the listener was renamed
+  uint32_t slot[2] = {};  // [0] the client end's, [1] the server end's
+  bool retired[2] = {};
+  uint64_t records_sent[2] = {}, records_received[2] = {};
+  std::shared_ptr<SocketObserver> endpoint[2];
+  socket_shared::Identity identity{}, listener{};
+  uint16_t ports[2] = {};
+  bool pair = false, datagram = false, seqpacket = false;
+  // Recent holders of each end the broker saw (rights connection, handle):
+  // how a sweep reaches an end to ask about its peer (SweepDeadQueues).
+  std::vector<std::pair<uint64_t, uint64_t>> holders[2];
+};
+std::map<std::string, std::shared_ptr<NamedConnection>> g_named;  // by hidden name
+std::map<uint32_t, std::shared_ptr<NamedConnection>> g_named_slots;  // by either slot
+std::map<socket_shared::Identity, std::shared_ptr<NamedConnection>> g_endpoint_connections;
+uint32_t g_named_cursor = 0;  // the next pair of slots to try
+socket_shared::Identity g_socket_broker{};
+
+bool NewIdentity(socket_shared::Identity* identity) {
+  return BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(identity),
+                                       sizeof(*identity), BCRYPT_USE_SYSTEM_PREFERRED_RNG)) &&
+         !identity->Empty();
+}
+
+std::shared_ptr<NamedConnection> AllocateConnection() {
+  if (!g_stream_positions) return nullptr;
+  constexpr uint32_t pairs = wire::kNamedSlots / 2;
+  for (uint32_t i = 0; i < pairs; ++i) {
+    const uint32_t candidate = (g_named_cursor + i) % pairs;
+    const uint32_t first = wire::kNamedSlotBase + 2 * candidate;
+    if (g_named_slots.count(first)) continue;
+    auto connection = std::make_shared<NamedConnection>();
+    if (!NewIdentity(&connection->identity)) return nullptr;
+    connection->slot[0] = first;
+    connection->slot[1] = first + 1;
+    for (uint32_t slot : connection->slot) {
+      auto& position = g_stream_positions[slot];
+      InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&position.sent), 0);
+      InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&position.received), 0);
+      InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&position.retired), 0);
+      g_named_slots.emplace(slot, connection);
+    }
+    g_named_cursor = (candidate + 1) % pairs;
+    return connection;
+  }
+  return nullptr;
+}
+
+void PublishEndpoint(const std::shared_ptr<NamedConnection>& connection, int side,
+                     const std::shared_ptr<SocketObserver>& observer, socket_shared::Role role,
+                     socket_shared::Phase phase = socket_shared::Phase::kConnected) {
+  connection->endpoint[side] = observer;
+  g_endpoint_connections[observer->view->Id()] = connection;
+  auto* state = observer->view->Data();
+  state->broker = g_socket_broker;
+  state->connection = connection->identity;
+  state->listener = connection->listener;
+  socket_shared::Write(&state->slots,
+                       static_cast<uint64_t>(connection->slot[side]) << 32 | connection->slot[1 - side]);
+  socket_shared::Write(&state->sent, 0);
+  socket_shared::Write(&state->received, 0);
+  socket_shared::Write(&state->doorbell, 0);
+  socket_shared::Write(&state->role, static_cast<uint64_t>(role));
+  socket_shared::Write(&state->phase, static_cast<uint64_t>(phase));
+  observer->view->ChangeFlags(0, socket_shared::kNativeNonblocking |
+                                 (connection->pair ? 0 : socket_shared::kNamedStream));
+}
+
+bool IsHiddenName(const std::string& name) {
+  const size_t prefix = g_hidden_prefix.size();
+  if (prefix == 0 || name.size() != prefix + wire::kHiddenNameDigits ||
+      name.compare(0, prefix, g_hidden_prefix) != 0) {
+    return false;
+  }
+  for (size_t i = prefix; i < name.size(); ++i) {
+    const char c = name[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
+}
+
+// Is the broker's `copy` the last handle of its object? Unknown is no.
+bool LastHandle(HANDLE copy) {
+  struct BasicInformation {
+    ULONG attributes;
+    ACCESS_MASK granted_access;
+    ULONG handle_count, pointer_count;
+    ULONG reserved[10];
+  } information{};
+  using Query = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+  static const auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject")));
+  ULONG length = 0;
+  return query != nullptr &&
+         query(copy, 0 /* ObjectBasicInformation */, &information, sizeof(information), &length) >= 0 &&
+         information.handle_count == 1;
+}
+
+// The caller's `handle` of an end of a named connection: which end (0 the
+// client's, 1 the server's), the connection's hidden name and the server's
+// name. With `revents`, also what WSAPoll reports for the end (POLLERR once
+// its peer closed with bytes unread, which Windows reports as a reset).
+// 0, or -EPERM (not a socket of the caller's), -EOPNOTSUPP (not an end of a
+// connection whose client bound a hidden name, or no Winsock). With
+// `orphaned`, also whether the broker's copy was the end's last handle: its
+// holders closed it while a sweep asked about it, and none retired it (each
+// saw the broker's copy open), so the sweep does.
+int32_t ReadNamedEnd(HANDLE process, uint64_t handle, int* side, std::string* hidden,
+                     std::string* server, int16_t* revents = nullptr, bool* orphaned = nullptr) {
+  const BrokerWinsock& api = Winsock();
+  if (api.sockname == nullptr || g_hidden_prefix.empty()) return -EOPNOTSUPP;
+  if (handle == 0 || handle > UINTPTR_MAX) return -EPERM;
+  HANDLE own = nullptr;
+  if (!DuplicateHandle(process, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)),
+                       GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    return -EPERM;
+  }
+  const uintptr_t s = reinterpret_cast<uintptr_t>(own);
+  BrokerUnixAddress self = {}, other = {};
+  int self_len = sizeof(self), other_len = sizeof(other);
+  constexpr uint16_t kUnix = 1;  // AF_UNIX
+  const bool named = api.sockname(s, &self, &self_len) == 0 && api.peername(s, &other, &other_len) == 0 &&
+                     self.family == kUnix && other.family == kUnix;
+  if (named && revents != nullptr) {
+    BrokerPollFd poll = {s, static_cast<int16_t>(kPollRdNorm | kPollWrNorm), 0};
+    *revents = api.poll(&poll, 1, 0) >= 0 ? poll.revents : 0;
+  }
+  if (orphaned != nullptr) *orphaned = named && LastHandle(own);
+  // As for a pair (CheckPairEnd): Gesher keeps a named stream end's SO_LINGER
+  // in its description, never on the native socket (socket.cc), so an end
+  // with linger on is not one; its linger is turned off before the copy
+  // closes, so that closesocket neither lingers nor resets the connection.
+  bool lingers = Lingers(s);
+  if (lingers) {
+    const BrokerLinger off = {0, 0};
+    lingers = api.setopt(s, kSolSocket, kSoLinger, reinterpret_cast<const char*>(&off), sizeof(off)) != 0;
+    if (!lingers) {
+      if (api.close(s) != 0) CloseHandle(own);
+      return -EPERM;
+    }
+  }
+  if (lingers || api.close(s) != 0) CloseHandle(own);
+  if (lingers) return -EPERM;
+  if (!named) return -EOPNOTSUPP;
+  self.path[sizeof(self.path) - 1] = other.path[sizeof(other.path) - 1] = '\0';
+  const std::string mine(self.path), theirs(other.path);
+  const bool client = IsHiddenName(mine), accepted = IsHiddenName(theirs);
+  if (client == accepted) return -EOPNOTSUPP;
+  *side = client ? 0 : 1;
+  *hidden = client ? mine : theirs;
+  *server = client ? theirs : mine;
+  return 0;
+}
+
+// Notes a holder of `connection`'s end `side`; g_rights_lock held.
+void NoteHolder(NamedConnection* connection, int side, uint64_t sender, uint64_t handle) {
+  auto& holders = connection->holders[side];
+  const std::pair<uint64_t, uint64_t> holder{sender, handle};
+  holders.erase(std::remove(holders.begin(), holders.end(), holder), holders.end());
+  holders.push_back(holder);
+  if (holders.size() > 4) holders.erase(holders.begin());
+}
+
+// Is the caller's `handle` the end at slot `local` of the named connection
+// whose other end is at `peer`? As CheckPairEnd, plus -EPIPE when no such
+// connection is known any more. With `revents`, WSAPoll's report for the end.
+int32_t CheckNamedEnd(HANDLE client, uint64_t sender, uint64_t handle, uint32_t local, uint32_t peer,
+                      int16_t* revents = nullptr) {
+  int side;
+  std::string hidden, server;
+  if (const int32_t status = ReadNamedEnd(client, handle, &side, &hidden, &server, revents); status != 0) {
+    return status == -EOPNOTSUPP ? -EPERM : status;
+  }
+  std::lock_guard<std::mutex> lock(g_rights_lock);
+  auto it = g_named_slots.find(local);
+  if (it == g_named_slots.end()) return -EPIPE;
+  NamedConnection* connection = it->second.get();
+  const std::string& server_name = side == 0 && !connection->client_server.empty()
+      ? connection->client_server : connection->server;
+  if (connection->hidden != hidden || server_name != server || connection->slot[side] != local ||
+      connection->slot[1 - side] != peer) {
+    return -EPERM;
+  }
+  NoteHolder(connection, side, sender, handle);
+  return 0;
+}
+
+// Does the caller's `handle` name the end at slot `local` of the stream
+// connection whose other end is at `peer` (a pair's loopback ports, or a
+// named connection's slots)? 0, or the status to answer.
+int32_t CheckStreamEnd(HANDLE client, uint64_t sender, uint64_t handle, uint32_t local, uint32_t peer,
+                       int16_t* revents = nullptr) {
+  {
+    std::shared_ptr<NamedConnection> connection;
+    {
+      std::lock_guard<std::mutex> lock(g_rights_lock);
+      auto known = g_named_slots.find(local);
+      if (known != g_named_slots.end() && known->second->pair) connection = known->second;
+    }
+    if (connection) {
+      const int side = connection->slot[0] == local ? 0 : 1;
+      if (connection->slot[1 - side] != peer) return -EPERM;
+      return CheckPairEnd(client, handle, connection->ports[side], connection->ports[1 - side],
+                          connection->datagram && !connection->seqpacket ? 2 : 1);
+    }
+  }
+  if (local < wire::kNamedSlotBase && peer < wire::kNamedSlotBase) {
+    return CheckPairEnd(client, handle, static_cast<uint16_t>(local), static_cast<uint16_t>(peer));
+  }
+  if (local < wire::kNamedSlotBase || peer < wire::kNamedSlotBase || local >= wire::kRightsSlots ||
+      peer >= wire::kRightsSlots) {
+    return -EPERM;
+  }
+  return CheckNamedEnd(client, sender, handle, local, peer, revents);
+}
+
+void CloseRightsGroup(RightsGroup* group);
+void RefreshDoorbell(uint64_t queue);
+
+// The groups waiting in `queue` are closed; g_rights_lock held.
+void ReleaseQueue(uint64_t queue) {
+  auto it = g_rights_queues.find(queue);
+  if (it == g_rights_queues.end()) return;
+  for (const auto& group : it->second) {
+    g_rights_groups.erase({group->token[0], group->token[1]});
+    CloseRightsGroup(group.get());
+  }
+  g_rights_queues.erase(it);
+  RefreshDoorbell(queue);
+}
+
+uint64_t QueueOf(uint32_t receiver, uint32_t sender) { return static_cast<uint64_t>(receiver) << 32 | sender; }
+
+// Both ends of a named connection are gone: its queues, slots and hidden
+// name go; g_rights_lock held.
+void ForgetNamed(const std::shared_ptr<NamedConnection>& connection) {
+  ReleaseQueue(QueueOf(connection->slot[0], connection->slot[1]));
+  ReleaseQueue(QueueOf(connection->slot[1], connection->slot[0]));
+  g_named_slots.erase(connection->slot[0]);
+  g_named_slots.erase(connection->slot[1]);
+  if (!connection->hidden.empty()) g_named.erase(connection->hidden);
+  for (const auto& endpoint : connection->endpoint) {
+    if (endpoint) g_endpoint_connections.erase(endpoint->view->Id());
+  }
+  if (IsHiddenName(connection->hidden)) DeleteFileA(connection->hidden.c_str());
+  TRACE("rights: named connection %s forgotten", connection->hidden.c_str());
+}
+
+// An end of a named connection retired (its last handle closed) or was found
+// gone; with both ends so, the connection goes. g_rights_lock held.
+void RetireNamedEnd(uint32_t slot) {
+  auto it = g_named_slots.find(slot);
+  if (it == g_named_slots.end()) return;
+  const std::shared_ptr<NamedConnection> connection = it->second;
+  const int side = connection->slot[0] == slot ? 0 : 1;
+  connection->retired[side] = true;
+  if (g_stream_positions != nullptr) InterlockedExchange64(
+      reinterpret_cast<volatile LONG64*>(&g_stream_positions[slot].retired), 1);
+  if (connection->retired[1 - side]) ForgetNamed(connection);
+}
+
+// kRightsNamed: the slots of the end the caller's `handle` is.
+int32_t NamedSlots(HANDLE client, uint64_t sender, uint64_t handle, uint64_t section,
+                   uint64_t gate, uint32_t* local, uint32_t* peer) {
+  ImportedSocket imported;
+  if (!ImportSocket(client, handle, section, gate, &imported)) return -EPERM;
+  {
+    std::lock_guard<std::mutex> lock(g_rights_lock);
+    auto found = g_endpoint_connections.find(imported.view->Id());
+    if (found == g_endpoint_connections.end()) return -EOPNOTSUPP;
+    const auto& connection = found->second;
+    const int side = connection->endpoint[0] == imported.observer ? 0 : 1;
+    if (connection->endpoint[side] != imported.observer) return -EPERM;
+    if (connection->retired[side]) return -EPIPE;
+    if (socket_shared::Read(&imported.view->Data()->phase) !=
+        static_cast<uint64_t>(socket_shared::Phase::kConnected)) return -EINPROGRESS;
+    *local = connection->slot[side];
+    *peer = connection->slot[1 - side];
+  }
+  return CheckStreamEnd(client, sender, handle, *local, *peer);
+}
+
+// The broker's prefix of hidden names: %LOCALAPPDATA%\Gesher\u\<the device
+// name's hash>-. The names a previous broker of the device left there are
+// removed (Gesher's processes and binderd restart together); other devices'
+// are not. Empty if the directory cannot be had or a hidden name would not
+// fit sun_path.
+std::string HiddenPrefix(const std::string& device) {
+  char base[MAX_PATH];
+  const DWORD length = GetEnvironmentVariableA("LOCALAPPDATA", base, sizeof(base));
+  if (length == 0 || length >= sizeof(base)) return {};
+  uint32_t hash = 2166136261u;  // FNV-1a
+  for (unsigned char c : device) hash = (hash ^ c) * 16777619u;
+  char leaf[16];
+  snprintf(leaf, sizeof(leaf), "%08x-", hash);
+  std::string directory = std::string(base, length) + "\\Gesher";
+  CreateDirectoryA(directory.c_str(), nullptr);
+  directory += "\\u";
+  CreateDirectoryA(directory.c_str(), nullptr);
+  const std::string prefix = directory + "\\" + leaf;
+  for (unsigned char c : prefix) {
+    if (c < 0x20 || c >= 0x7f) return {};
+  }
+  if (prefix.size() + wire::kHiddenNameDigits >= sizeof(BrokerUnixAddress::path)) return {};
+  const DWORD attributes = GetFileAttributesA(directory.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return {};
+  WIN32_FIND_DATAA found;
+  HANDLE search = FindFirstFileA((prefix + "*").c_str(), &found);
+  if (search != INVALID_HANDLE_VALUE) {
+    do {
+      const std::string name = directory + "\\" + found.cFileName;
+      if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+          name.size() == prefix.size() + wire::kHiddenNameDigits && name.compare(0, prefix.size(), prefix) == 0) {
+        DeleteFileA(name.c_str());
+      }
+    } while (FindNextFileA(search, &found));
+    FindClose(search);
+  }
+  return prefix;
+}
+
+struct PendingAccepted {
+  SocketHandles handles;
+  std::shared_ptr<socket_shared::View> view;
+  std::shared_ptr<SocketObserver> observer;
+  std::string peer;
+  bool byte_pending = false;
+  int32_t byte_error = 0;
+  socket_shared::Identity byte_client{};
+  ~PendingAccepted() { CloseSocketHandles(handles); }
+};
+
+// Identity pins are real file handles. Transfer failed closes to the same
+// retry owner used for partial socket imports, including short deny-delete pins.
+void CloseUnixIdentity(HANDLE file) {
+  if (file && file != INVALID_HANDLE_VALUE) CloseSocketHandles({nullptr, file});
+}
+
+struct ManagedListener {
+  std::shared_ptr<SocketObserver> observer;
+  HANDLE native = nullptr, file = INVALID_HANDLE_VALUE;
+  std::string file_key, name;
+  bool listening = false;
+  size_t backlog = 1;
+  std::deque<std::shared_ptr<PendingAccepted>> pending;
+  ~ManagedListener() {
+    if (native) CloseSocketHandles({native});
+    CloseUnixIdentity(file);
+  }
+};
+
+struct ManagedConnect {
+  std::shared_ptr<ImportedSocket> operation;
+  std::shared_ptr<NamedConnection> connection;
+  std::shared_ptr<ManagedListener> listener;
+};
+std::map<socket_shared::Identity, std::shared_ptr<ManagedListener>> g_socket_listeners;
+std::map<std::string, std::shared_ptr<ManagedListener>> g_listener_files;
+std::map<socket_shared::Identity, ManagedConnect> g_socket_connects;
+
+class CallerImpersonation {
+ public:
+  explicit CallerImpersonation(HANDLE pipe) : active_(ImpersonateNamedPipeClient(pipe) != FALSE) {}
+  ~CallerImpersonation() { if (active_) RevertToSelf(); }
+  bool Active() const { return active_; }
+ private:
+  bool active_;
+};
+
+std::string FileIdentity(HANDLE handle) {
+  FILE_ID_INFO identity{};
+  if (!GetFileInformationByHandleEx(handle, FileIdInfo, &identity, sizeof(identity))) return {};
+  std::string key(reinterpret_cast<const char*>(&identity.VolumeSerialNumber),
+                  sizeof(identity.VolumeSerialNumber));
+  key.append(reinterpret_cast<const char*>(identity.FileId.Identifier), sizeof(identity.FileId.Identifier));
+  return key;
+}
+
+HANDLE OpenUnixIdentity(const std::string& path, bool admission = false) {
+  if (path.empty() || path.find('\0') != std::string::npos) return INVALID_HANDLE_VALUE;
+  const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                       static_cast<int>(path.size()), nullptr, 0);
+  if (!length) return INVALID_HANDLE_VALUE;
+  std::wstring wide(length, L'\0');
+  if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                          static_cast<int>(path.size()), wide.data(), length)) return INVALID_HANDLE_VALUE;
+  return CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                     (admission ? 0 : FILE_SHARE_DELETE), nullptr, OPEN_EXISTING,
+                     FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+}
+
+bool NativeUnixName(HANDLE native, std::string* name, bool peer = false, bool allow_unbound = false) {
+  BrokerUnixAddress address{};
+  int length = sizeof(address);
+  const auto& api = Winsock();
+  if ((peer ? api.peername : api.sockname)(reinterpret_cast<uintptr_t>(native), &address, &length) != 0) {
+    // Unlike Linux, Winsock returns WSAEINVAL for an unbound local endpoint.
+    // Only a caller that already authenticated AF_UNIX may request this case;
+    // peer queries and every other native error remain failures.
+    if (allow_unbound && !peer && api.error() == 10022 /* WSAEINVAL */) {
+      name->clear();
+      return true;
+    }
+    return false;
+  }
+  if (address.family != 1) return false;
+  name->assign(address.path, strnlen(address.path, sizeof(address.path)));
+  return true;
+}
+
+bool AbsoluteUnixName(const std::string& name) {
+  return (name.size() >= 3 && ((name[0] >= 'A' && name[0] <= 'Z') ||
+                             (name[0] >= 'a' && name[0] <= 'z')) &&
+          name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
+         (name.size() >= 2 && name[0] == '\\' && name[1] == '\\');
+}
+
+// The endpoint gate protects both publication and public name readers.
+void PublishUnixName(const std::shared_ptr<socket_shared::View>& view, bool peer,
+                      const uint8_t* bytes, size_t length) {
+  auto* state = view->Data();
+  if (length) memcpy(peer ? state->peer_name : state->local_name, bytes, length);
+  socket_shared::Write(peer ? &state->peer_name_size : &state->local_name_size, length + 1);
+}
+
+void CopyUnixName(const std::shared_ptr<socket_shared::View>& source, bool source_peer,
+                  const std::shared_ptr<socket_shared::View>& target, bool target_peer) {
+  const auto* state = source->Data();
+  const uint64_t size = socket_shared::Read(source_peer ? &state->peer_name_size : &state->local_name_size);
+  if (!size || size > sizeof(state->local_name) + 1) return;
+  PublishUnixName(target, target_peer, source_peer ? state->peer_name : state->local_name,
+                  static_cast<size_t>(size - 1));
+}
+
+int32_t ManagedBind(HANDLE pipe, HANDLE process, uint64_t native, uint64_t section, uint64_t gate,
+                    const std::string& actual, const std::vector<uint8_t>& public_name) {
+  if (actual.empty() || actual.size() >= sizeof(BrokerUnixAddress::path) ||
+      actual.find('\0') != std::string::npos || !AbsoluteUnixName(actual) ||
+      public_name.size() < 2 || public_name.size() > sizeof(BrokerUnixAddress::path) ||
+      public_name.back() != 0 || memchr(public_name.data(), 0, public_name.size() - 1)) return -EINVAL;
+  ImportedSocket imported;
+  if (!ImportSocket(process, native, section, gate, &imported)) return -EPERM;
+  if (imported.view->Data()->native_family != 1 || imported.view->Data()->native_type != 1)
+    return -EOPNOTSUPP;
+  CallerImpersonation caller(pipe);
+  if (!caller.Active()) return -EACCES;
+  socket_shared::Gate endpoint_gate(imported.view, 0);
+  if (endpoint_gate.Error() != ERROR_SUCCESS)
+    return endpoint_gate.Error() == ERROR_TIMEOUT ? wire::kSocketControlBusy : -EIO;
+  std::lock_guard<std::mutex> lock(g_rights_lock);
+  if (g_socket_listeners.count(imported.view->Id()) || g_endpoint_connections.count(imported.view->Id()))
+    return -EINVAL;
+  // The actual native bind checks whether this socket is already bound.
+  // Requiring getsockname here would reject every fresh Winsock endpoint.
+  auto bound = std::make_shared<ManagedListener>();
+  bound->observer = imported.observer;
+  bound->name = actual;
+  BrokerUnixAddress address{};
+  address.family = 1;
+  memcpy(address.path, actual.c_str(), actual.size() + 1);
+  if (Winsock().bind(reinterpret_cast<uintptr_t>(imported.handles.native), &address,
+                     static_cast<int>(2 + actual.size() + 1)) != 0) return SocketError(Winsock().error());
+  // Bind, identity capture and canonical publication belong to one broker
+  // operation. The delete-sharing handle survives rename/unlink before any
+  // later holder calls listen, including a holder in another process/cwd.
+  bound->native = imported.handles.native;
+  imported.handles.native = nullptr;
+  bound->file = OpenUnixIdentity(actual);
+  if (bound->file != INVALID_HANDLE_VALUE) bound->file_key = FileIdentity(bound->file);
+  g_socket_listeners.emplace(imported.view->Id(), bound);
+  PublishUnixName(imported.view, false, public_name.data(), public_name.size());
+  auto* state = imported.view->Data();
+  state->broker = g_socket_broker;
+  socket_shared::Write(&state->role, static_cast<uint64_t>(socket_shared::Role::kBound));
+  // A bind-only socket is not a connected managed transport or a listener.
+  // Its native protocol owner is internal, just like a later listener owner;
+  // the ordinary capability collector releases it at the last external close.
+  socket_shared::Write(&state->phase, static_cast<uint64_t>(socket_shared::Phase::kUnmanaged));
+  return bound->file_key.empty() ? -EIO : 0;
+}
+
+void PublishBacklog(const std::shared_ptr<ManagedListener>& listener) {
+  size_t ready = 0;
+  for (const auto& accepted : listener->pending) {
+    if (accepted->byte_pending) {
+      if (accepted->byte_error) ++ready;
+      break;
+    }
+    ++ready;
+  }
+  socket_shared::Write(&listener->observer->view->Data()->pending_accepts, ready);
+}
+
+int32_t ManagedListen(HANDLE pipe, HANDLE process, uint64_t native, uint64_t section, uint64_t gate,
+                      int backlog) {
+  ImportedSocket imported;
+  if (!ImportSocket(process, native, section, gate, &imported)) return -EPERM;
+  if (imported.view->Data()->native_family != 1 || imported.view->Data()->native_type != 1)
+    return -EOPNOTSUPP;
+  CallerImpersonation caller(pipe);
+  if (!caller.Active()) return -EACCES;
+  std::lock_guard<std::mutex> lock(g_rights_lock);
+  socket_shared::Gate endpoint_gate(imported.view, 0);
+  if (endpoint_gate.Error() != ERROR_SUCCESS)
+    return endpoint_gate.Error() == ERROR_TIMEOUT ? wire::kSocketControlBusy : -EIO;
+  auto known = g_socket_listeners.find(imported.view->Id());
+  if (g_endpoint_connections.count(imported.view->Id())) return -EINVAL;
+  if ((socket_shared::Read(&imported.view->Data()->io_flags) & socket_shared::kByteOnlyConnected) != 0 ||
+      (socket_shared::Read(&imported.view->Data()->role) == static_cast<uint64_t>(socket_shared::Role::kBound) &&
+       socket_shared::Read(&imported.view->Data()->phase) != static_cast<uint64_t>(socket_shared::Phase::kUnmanaged)))
+    return -EINVAL;
+  // A pathname cannot reconstruct a bind generation: it may have moved or
+  // been replaced since bind. Only the identity captured by kSocketBind may
+  // register a managed listener.
+  if (known == g_socket_listeners.end()) {
+    BrokerUnixAddress address{};
+    int length = sizeof(address);
+    if (Winsock().sockname(reinterpret_cast<uintptr_t>(imported.handles.native), &address, &length) != 0)
+      return SocketError(Winsock().error());
+    return address.family == 1 && address.path[0] == 0 ? -EINVAL : -EOPNOTSUPP;
+  }
+  const auto listener = known->second;
+  if (listener->file_key.empty()) return -EIO;
+  if (!listener->native) {
+    // A native connect attempt released the bind-only protocol owner before
+    // falling back. If that attempt failed, the original bound endpoint can
+    // still become a listener without reopening its moved/unlinked pathname.
+    std::string native_name, peer;
+    if (NativeUnixName(imported.handles.native, &peer, true)) return -EINVAL;
+    if (!NativeUnixName(imported.handles.native, &native_name) || native_name != listener->name) return -EPERM;
+    listener->native = imported.handles.native;
+    imported.handles.native = nullptr;
+  }
+  bool same = false;
+  if (imported.handles.native &&
+      (socket_shared::SameObject(imported.handles.native, listener->native, &same) != ERROR_SUCCESS || !same))
+    return -EPERM;
+  if (!NativeNonblocking(listener->native) ||
+      Winsock().listen(reinterpret_cast<uintptr_t>(listener->native), backlog) != 0)
+    return SocketError(Winsock().error());
+  listener->backlog = backlog <= 0 ? 1 : static_cast<size_t>(backlog);
+  listener->listening = true;
+  g_listener_files.emplace(listener->file_key, listener);
+  auto* state = imported.view->Data();
+  state->broker = g_socket_broker;
+  state->listener = state->endpoint;
+  socket_shared::Write(&state->role, static_cast<uint64_t>(socket_shared::Role::kListener));
+  socket_shared::Write(&state->phase, static_cast<uint64_t>(socket_shared::Phase::kConnected));
+  imported.view->ChangeFlags(0, socket_shared::kNativeNonblocking);
+  PublishBacklog(listener);
+  return 0;
+}
+
+int32_t DrainListener(const std::shared_ptr<ManagedListener>& listener, size_t limit);
+#include "socket_bound_connect_broker.inc"
+
+std::shared_ptr<PendingAccepted> NewAccepted(HANDLE native, const std::string& peer,
+                                            const std::shared_ptr<ManagedListener>& listener) {
+  auto accepted = std::make_shared<PendingAccepted>();
+  accepted->handles.native = native;
+  if (!NativeNonblocking(native) ||
+      socket_shared::View::Create(1, 1, socket_shared::kVirtualLinger | socket_shared::kNativeNonblocking,
+                                 &accepted->handles.section, &accepted->view) != ERROR_SUCCESS ||
+      !DuplicateHandle(GetCurrentProcess(), accepted->view->GateHandle(), GetCurrentProcess(),
+                       &accepted->handles.gate, 0, FALSE, DUPLICATE_SAME_ACCESS)) return nullptr;
+  accepted->observer = ObserveSocket(accepted->handles.section, accepted->view);
+  if (!accepted->observer) return nullptr;
+  accepted->peer = peer;
+  auto* state = accepted->view->Data();
+  state->broker = g_socket_broker;
+  state->listener = listener->observer->view->Id();
+  CopyUnixName(listener->observer->view, false, accepted->view, false);
+  socket_shared::Write(&state->role, static_cast<uint64_t>(socket_shared::Role::kAccepted));
+  socket_shared::Write(&state->phase, static_cast<uint64_t>(socket_shared::Phase::kConnected));
+  const auto known = g_named.find(peer);
+  if (known != g_named.end()) {
+    const auto& connection = known->second;
+    if (connection->listener != state->listener || connection->endpoint[1]) return nullptr;
+    // Managed clients bind only an internal transport name. Their public
+    // sockaddr is unnamed, regardless of native hidden address bytes.
+    PublishUnixName(accepted->view, true, nullptr, 0);
+    accepted->peer.clear();
+    PublishEndpoint(connection, 1, accepted->observer, socket_shared::Role::kAccepted);
+    if (connection->endpoint[0]) {
+      auto* client = connection->endpoint[0]->view->Data();
+      auto attempt = g_socket_connects.find(client->endpoint);
+      if (attempt != g_socket_connects.end())
+        NativeUnixName(attempt->second.operation->handles.native, &connection->client_server, true);
+      socket_shared::Write(&client->connect_error, 0);
+      socket_shared::Write(&client->phase, static_cast<uint64_t>(socket_shared::Phase::kConnected));
+    }
+  } else {
+    // A possible bound-client handshake stays private and nonblocking until
+    // a full nonce proves its generation. Other native clients remain byte-only.
+    if (BoundCandidate(listener, peer)) {
+      accepted->byte_pending = true;
+      socket_shared::Write(&state->phase, static_cast<uint64_t>(socket_shared::Phase::kPreparing));
+    } else NativeAcceptedReady(accepted);
+  }
+  return accepted;
+}
+
+int32_t DrainListener(const std::shared_ptr<ManagedListener>& listener, size_t limit = 64) {
+  if (!listener->native || !listener->listening) return -ECONNREFUSED;
+  const size_t capacity = BoundProbeCapacity(listener);
+  if (listener->pending.size() >= capacity) return -EAGAIN;
+  limit = std::min(limit, capacity - listener->pending.size());
+  for (size_t i = 0; i < limit; ++i) {
+    BrokerUnixAddress address{};
+    int length = sizeof(address);
+    const uintptr_t native = Winsock().accept(reinterpret_cast<uintptr_t>(listener->native),
+                                             &address, &length);
+    if (native == UINTPTR_MAX) {
+      const int32_t error = SocketError(Winsock().error());
+      if (error == -ECONNRESET || error == -ECONNABORTED) continue;
+      return error;
+    }
+    const std::string peer(address.path, strnlen(address.path, sizeof(address.path)));
+    auto accepted = NewAccepted(reinterpret_cast<HANDLE>(native), peer, listener);
+    if (!accepted) return -ENOMEM;
+    listener->pending.push_back(std::move(accepted));
+    PublishBacklog(listener);
+  }
+  return 0;
+}
+
+std::string NewManagedName() {
+  if (g_hidden_prefix.empty()) return {};
+  unsigned char random[wire::kHiddenNameDigits / 2];
+  if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+    return {};
+  constexpr char digits[] = "0123456789abcdef";
+  std::string name = g_hidden_prefix;
+  for (unsigned char byte : random) { name += digits[byte >> 4]; name += digits[byte & 15]; }
+  return name;
+}
+
+void FailedManagedConnect(const std::shared_ptr<NamedConnection>& connection, int32_t status) {
+  if (connection->endpoint[0]) {
+    auto* state = connection->endpoint[0]->view->Data();
+    socket_shared::Write(&state->connect_error, static_cast<uint64_t>(-status));
+    socket_shared::Write(&state->phase, static_cast<uint64_t>(socket_shared::Phase::kFailed));
+  }
+  if (!connection->endpoint[1]) connection->retired[1] = true;
+}
+
+int32_t ManagedConnectSocket(HANDLE pipe, HANDLE process, uint64_t native, uint64_t section,
+                             uint64_t gate, const std::string& target, bool* managed) {
+  *managed = false;
+  auto operation = std::make_shared<ImportedSocket>();
+  if (!ImportSocket(process, native, section, gate, operation.get())) return -EPERM;
+  if (operation->view->Data()->native_family != 1 || operation->view->Data()->native_type != 1 ||
+      target.empty() || target.size() >= sizeof(BrokerUnixAddress::path)) return -EOPNOTSUPP;
+  if (!AbsoluteUnixName(target) || target.find('\0') != std::string::npos) return -EINVAL;
+  const bool prepared = (operation->view->Flags() & socket_shared::kNamedStream) != 0;
+  if (prepared) {
+    *managed = true;
+    const uint64_t phase = socket_shared::Read(&operation->view->Data()->phase);
+    if (phase == static_cast<uint64_t>(socket_shared::Phase::kConnected)) return -EISCONN;
+    if (phase == static_cast<uint64_t>(socket_shared::Phase::kConnecting)) return -EALREADY;
+  }
+  CallerImpersonation caller(pipe);
+  if (!caller.Active()) return -EACCES;
+  // The bound owner's native provider context is authoritative. Caller-side
+  // aliases can still cache an unbound Winsock context after broker bind.
+  {
+    socket_shared::Gate endpoint_gate(operation->view, 0);
+    if (endpoint_gate.Error() != ERROR_SUCCESS) {
+      *managed = true;
+      return endpoint_gate.Error() == ERROR_TIMEOUT ? -EAGAIN : -EIO;
+    }
+    std::lock_guard<std::mutex> lock(g_rights_lock);
+    auto bound = g_socket_listeners.find(operation->view->Id());
+    if (bound != g_socket_listeners.end() && !bound->second->listening) {
+      *managed = true;
+      return BeginBoundConnect(operation, bound->second, target);
+    }
+  }
+  HANDLE identity_file = OpenUnixIdentity(target);
+  if (identity_file == INVALID_HANDLE_VALUE) return prepared ? -ECONNABORTED : 0;
+  const std::string key = FileIdentity(identity_file);
+  CloseUnixIdentity(identity_file);
+  std::lock_guard<std::mutex> lock(g_rights_lock);
+  socket_shared::Gate client_gate(operation->view, 0);
+  if (client_gate.Error() != ERROR_SUCCESS) {
+    *managed = true;
+    return client_gate.Error() == ERROR_TIMEOUT ? -EAGAIN : -EIO;
+  }
+  std::string already_connected;
+  if (NativeUnixName(operation->handles.native, &already_connected, true)) {
+    *managed = true;
+    return -EISCONN;
+  }
+  auto known = g_listener_files.find(key);
+  // A failed managed attempt remains natively bound until this socket closes.
+  // Never silently expose that hidden address by falling back to an external
+  // listener on a later retry; a fresh socket retains ordinary native behavior.
+  if (known == g_listener_files.end()) return prepared ? -ECONNABORTED : 0;
+  if (g_hidden_prefix.empty() && !prepared) return 0;
+  const auto listener = known->second;
+  auto* state = operation->view->Data();
+  if (g_socket_connects.count(state->endpoint)) { *managed = true; return -EALREADY; }
+  std::string self;
+  if (!NativeUnixName(operation->handles.native, &self, false, true)) return -EINVAL;
+  auto old = g_endpoint_connections.find(state->endpoint);
+  // Application-bound clients and native external connections retain their
+  // original address and connect in the caller, without hidden-name mutation.
+  if (!self.empty() && (old == g_endpoint_connections.end() || old->second->hidden != self)) return 0;
+  *managed = true;
+  if (socket_shared::Read(&state->phase) == static_cast<uint64_t>(socket_shared::Phase::kConnected))
+    return -EISCONN;
+  socket_shared::Gate listener_gate(listener->observer->view, 0);
+  uint32_t owners = 0;
+  if (listener_gate.Error() != ERROR_SUCCESS)
+    return listener_gate.Error() == ERROR_TIMEOUT ? -EAGAIN : -EIO;
+  if (!listener->native || socket_shared::CapabilityHandleCount(listener->observer->section, &owners) !=
+      ERROR_SUCCESS) return -EIO;
+  if (owners == 1) return -ECONNREFUSED;
+  if (listener->pending.size() >= listener->backlog) return -EAGAIN;
+  const int32_t drained = DrainListener(listener);
+  if (drained != 0 && drained != -EAGAIN) return drained;
+  if (listener->pending.size() >= listener->backlog) return -EAGAIN;
+  if (!NativeNonblocking(operation->handles.native)) return SocketError(Winsock().error());
+  operation->view->ChangeFlags(0, socket_shared::kNativeNonblocking);
+  std::shared_ptr<NamedConnection> connection;
+  if (old != g_endpoint_connections.end()) {
+    connection = old->second;
+    if (connection->endpoint[1] || !connection->retired[1]) return -EALREADY;
+    connection->retired[1] = false;
+  } else {
+    connection = AllocateConnection();
+    if (!connection) return -ENOBUFS;
+    connection->hidden = NewManagedName();
+    if (connection->hidden.empty()) { ForgetNamed(connection); return -EIO; }
+    BrokerUnixAddress hidden{};
+    hidden.family = 1;
+    memcpy(hidden.path, connection->hidden.c_str(), connection->hidden.size() + 1);
+    if (Winsock().bind(reinterpret_cast<uintptr_t>(operation->handles.native), &hidden,
+                       static_cast<int>(2 + connection->hidden.size() + 1)) != 0) {
+      const int32_t error = SocketError(Winsock().error());
+      connection->hidden.clear();  // failed bind created no file owned by us
+      ForgetNamed(connection);
+      return error;
+    }
+    g_named[connection->hidden] = connection;
+  }
+  connection->server = listener->name;
+  connection->client_server.clear();
+  connection->listener = listener->observer->view->Id();
+  PublishUnixName(operation->view, false, nullptr, 0);
+  CopyUnixName(listener->observer->view, false, operation->view, true);
+  PublishEndpoint(connection, 0, operation->observer, socket_shared::Role::kClient,
+                   socket_shared::Phase::kPreparing);
+  BrokerUnixAddress address{};
+  address.family = 1;
+  memcpy(address.path, target.c_str(), target.size() + 1);
+  // All locks and socket preparation precede this separate short pin. It is
+  // released immediately after one nonblocking connect, before any wait or
+  // accept. Persistent identity handles always allow unlink/rename.
+  HANDLE admission = OpenUnixIdentity(target, true);
+  if (admission == INVALID_HANDLE_VALUE) { FailedManagedConnect(connection, -EAGAIN); return -EAGAIN; }
+  if (FileIdentity(admission) != listener->file_key) {
+    CloseUnixIdentity(admission);
+    FailedManagedConnect(connection, -EAGAIN);
+    return -EAGAIN;
+  }
+  const int result = Winsock().connect(reinterpret_cast<uintptr_t>(operation->handles.native), &address,
+                                      static_cast<int>(2 + target.size() + 1));
+  const int native_error = result == 0 ? 0 : Winsock().error();
+  CloseUnixIdentity(admission);
+  if (result != 0 && native_error != 10035 && native_error != 10036 && native_error != 10037) {
+    const int32_t error = SocketError(native_error);
+    FailedManagedConnect(connection, error);
+    return error;
+  }
+  socket_shared::Write(&state->connect_error, 0);
+  socket_shared::Write(&state->phase, static_cast<uint64_t>(socket_shared::Phase::kConnecting));
+  g_socket_connects.emplace(state->endpoint, ManagedConnect{operation, connection, listener});
+  DrainListener(listener);
+  if (connection->endpoint[1]) {
+    g_socket_connects.erase(state->endpoint);
+    return 0;
+  }
+  return -EINPROGRESS;
+}
+
+bool TrackSocketIo(ImportedSocket& socket, const std::shared_ptr<NamedConnection>& connection, int side);
+
+int32_t ManagedPair(HANDLE process, const uint64_t handles[6]) {
+  ImportedSocket ends[2];
+  for (int i = 0; i < 2; ++i) {
+    if (!ImportSocket(process, handles[3 * i], handles[3 * i + 1], handles[3 * i + 2], &ends[i]))
+      return -EPERM;
+  }
+  if (ends[0].view->Id() == ends[1].view->Id()) return -EINVAL;
+  const uint64_t pair_flags = socket_shared::kUnixDatagramPair | socket_shared::kUnixStreamPair |
+                              socket_shared::kUnixSeqpacketPair;
+  const uint64_t kind = ends[0].view->Flags() & pair_flags;
+  if (!kind || kind != (ends[1].view->Flags() & pair_flags)) return -EINVAL;
+  const bool seqpacket = (kind & socket_shared::kUnixSeqpacketPair) != 0;
+  const bool datagram = (kind & socket_shared::kUnixDatagramPair) != 0;
+  uint16_t ports[2];
+  for (int i = 0; i < 2; ++i) {
+    BrokerInetAddress self{};
+    int length = sizeof(self);
+    if (Winsock().sockname(reinterpret_cast<uintptr_t>(ends[i].handles.native), &self, &length) != 0 ||
+        self.family != 2 || self.address[0] != 127 || self.address[1] || self.address[2] ||
+        self.address[3] != 1) return -EPERM;
+    ports[i] = static_cast<uint16_t>(self.port[0] << 8 | self.port[1]);
+  }
+  for (int i = 0; i < 2; ++i) {
+    const int32_t checked = CheckPairEnd(GetCurrentProcess(),
+        reinterpret_cast<uintptr_t>(ends[i].handles.native), ports[i], ports[1 - i],
+        datagram && !seqpacket ? 2 : 1);
+    if (checked != 0) return checked;
+  }
+  std::shared_ptr<NamedConnection> connection;
+  {
+    std::lock_guard<std::mutex> lock(g_rights_lock);
+    socket_shared::Gate first(ends[0].view, 0), second(ends[1].view, 0);
+    if (first.Error() != ERROR_SUCCESS || second.Error() != ERROR_SUCCESS) return -EAGAIN;
+    auto existing = g_endpoint_connections.find(ends[0].view->Id());
+    if (existing != g_endpoint_connections.end()) {
+      return existing->second->endpoint[0] == ends[0].observer &&
+             existing->second->endpoint[1] == ends[1].observer ? 0 : -EINVAL;
+    }
+    if (g_endpoint_connections.count(ends[1].view->Id())) return -EINVAL;
+    if (!NativeNonblocking(ends[0].handles.native) || !NativeNonblocking(ends[1].handles.native))
+      return SocketError(Winsock().error());
+    connection = AllocateConnection();
+    if (!connection) return -ENOBUFS;
+    connection->pair = true;
+    connection->datagram = datagram;
+    connection->seqpacket = seqpacket;
+    for (int i = 0; i < 2; ++i) {
+      connection->ports[i] = ports[i];
+      PublishEndpoint(connection, i, ends[i].observer,
+                       i == 0 ? socket_shared::Role::kClient : socket_shared::Role::kAccepted);
+    }
+  }
+  if (seqpacket && (!TrackSocketIo(ends[0], connection, 0) || !TrackSocketIo(ends[1], connection, 1)))
+    return -ENOMEM;
+  return 0;
+}
+
+int32_t ManagedAccept(HANDLE process, uint64_t native, uint64_t section, uint64_t gate,
+                      RightsDeliverySession* deliveries, uint64_t* delivery,
+                      SocketHandles* staging, std::string* peer) {
+  ImportedSocket imported;
+  if (!ImportSocket(process, native, section, gate, &imported)) return -EPERM;
+  std::lock_guard<std::mutex> lock(g_rights_lock);
+  auto found = g_socket_listeners.find(imported.view->Id());
+  if (found == g_socket_listeners.end()) return -EINVAL;
+  const auto listener = found->second;
+  bool same = false;
+  if (!listener->native || socket_shared::SameObject(imported.handles.native, listener->native, &same) !=
+      ERROR_SUCCESS || !same) return -EPERM;
+  socket_shared::Gate listener_gate(imported.view, 0);
+  if (listener_gate.Error() != ERROR_SUCCESS)
+    return listener_gate.Error() == ERROR_TIMEOUT ? -EAGAIN : -EIO;
+  ClassifyBoundListener(listener);
+  if (listener->pending.empty() || listener->pending.front()->byte_pending) {
+    const int32_t drained = DrainListener(listener, kBoundConnectProbeAllowance);
+    ClassifyBoundListener(listener);
+    if (listener->pending.empty()) return drained != 0 ? drained : -EAGAIN;
+  }
+  if (listener->pending.front()->byte_pending)
+    return listener->pending.front()->byte_error ? listener->pending.front()->byte_error : -EAGAIN;
+  const auto accepted = listener->pending.front();
+  if (!ExportSocket(process, accepted->handles, staging)) return -EMFILE;
+  *delivery = deliveries->Begin();
+  deliveries->deliveries[*delivery].push_back({staging->native, reinterpret_cast<uintptr_t>(staging->gate),
+                                              staging->section, wire::kSocketFileDescription,
+                                              accepted->view->Id()});
+  *peer = accepted->peer;
+  listener->pending.pop_front();
+  PublishBacklog(listener);
+  return 0;
+}
+
+bool ProgressManagedConnects(std::vector<std::shared_ptr<ImportedSocket>>* release) {
+  bool changed = ProgressBoundConnects(release);
+  std::set<socket_shared::Identity> drained;
+  for (auto it = g_socket_connects.begin(); it != g_socket_connects.end();) {
+    auto& attempt = it->second;
+    if (!attempt.listener->native) {
+      FailedManagedConnect(attempt.connection, -ECONNREFUSED);
+      release->push_back(std::move(attempt.operation));
+      it = g_socket_connects.erase(it);
+      changed = true;
+      continue;
+    }
+    if (drained.insert(attempt.listener->observer->view->Id()).second) {
+      socket_shared::Gate gate(attempt.listener->observer->view, 0);
+      if (gate.Error() == ERROR_SUCCESS) DrainListener(attempt.listener);
+    }
+    if (attempt.connection->endpoint[1]) {
+      release->push_back(std::move(attempt.operation));
+      it = g_socket_connects.erase(it);
+      changed = true;
+      continue;
+    }
+    BrokerPollFd poll{reinterpret_cast<uintptr_t>(attempt.operation->handles.native),
+                      static_cast<int16_t>(kPollWrNorm | kPollRdNorm), 0};
+    if (Winsock().poll(&poll, 1, 0) > 0 && (poll.revents & (kPollErr | 2)) != 0) {
+      int error = 0, length = sizeof(error);
+      if (Winsock().getopt(poll.fd, kSolSocket, 0x1007 /* SO_ERROR */,
+                           reinterpret_cast<char*>(&error), &length) == 0 && error != 0) {
+        FailedManagedConnect(attempt.connection, SocketError(error));
+        release->push_back(std::move(attempt.operation));
+        it = g_socket_connects.erase(it);
+        changed = true;
+        continue;
+      }
+    }
+    ++it;
+  }
+  return changed;
+}
+
+void DetachQueue(uint64_t queue, std::vector<RightsEntry>* close) {
+  auto found = g_rights_queues.find(queue);
+  if (found == g_rights_queues.end()) return;
+  for (auto& group : found->second) {
+    g_rights_groups.erase({group->token[0], group->token[1]});
+    ForgetInFlight(group.get());
+    close->insert(close->end(), group->entries.begin(), group->entries.end());
+    group->entries.clear();
+  }
+  g_rights_queues.erase(found);
+  RefreshDoorbell(queue);
+}
+
+std::mutex g_socket_reaper_lock;
+void PumpSocketIo();
+void RetireSocketIo(const socket_shared::Identity& endpoint);
+// All changes to protocol-owned capabilities/edges use g_rights_lock.
+std::map<socket_shared::Identity, uint32_t> g_socket_io_internal;
+std::map<socket_shared::Identity, std::vector<socket_shared::Identity>> g_socket_io_edges;
+
+// Canonical ownership graph. Broker queue capabilities are edges, not roots:
+// an unread queue retaining its own receiver must not keep that endpoint alive.
+// A pending accepted endpoint is reachable only through its live listener.
+// Temporary operations and staged replies are explicit roots until completed.
+void ReapSocketLifetimes() {
+  std::lock_guard<std::mutex> serial(g_socket_reaper_lock);
+  for (;;) {
+    struct Node : gesher::socket_lifetime::Node {
+      std::shared_ptr<SocketObserver> observer;
+    };
+    std::map<socket_shared::Identity, Node> nodes;
+    std::vector<RightsEntry> closing;
+    std::vector<SocketHandles> sockets;
+    std::vector<std::shared_ptr<PendingAccepted>> pending;
+    std::vector<std::shared_ptr<ManagedListener>> listeners;
+    std::vector<std::shared_ptr<ImportedSocket>> operations;
+    std::vector<std::string> names;
+    std::vector<socket_shared::Identity> retire_io;
+    bool changed = false;
+    {
+      std::lock_guard<std::mutex> lock(g_rights_lock);
+      changed = ProgressManagedConnects(&operations);
+      {
+        std::lock_guard<std::mutex> observers(g_socket_observers_lock);
+        for (const auto& [id, observer] : g_socket_observers) {
+          Node node;
+          node.observer = observer;
+          nodes.emplace(id, std::move(node));
+        }
+      }
+      for (const auto& [queue, groups] : g_rights_queues) {
+        auto connection = g_named_slots.find(static_cast<uint32_t>(queue >> 32));
+        if (connection == g_named_slots.end()) continue;
+        const int side = connection->second->slot[0] == static_cast<uint32_t>(queue >> 32) ? 0 : 1;
+        const auto receiver = connection->second->endpoint[side];
+        if (!receiver) continue;
+        auto parent = nodes.find(receiver->view->Id());
+        if (parent == nodes.end()) continue;
+        for (const auto& group : groups) for (const auto& entry : group->entries) {
+          auto child = nodes.find(entry.endpoint);
+          if (child == nodes.end()) continue;
+          ++child->second.internal;
+          parent->second.edges.push_back(child->first);
+        }
+      }
+      for (const auto& [id, listener] : g_socket_listeners) {
+        auto parent = nodes.find(id);
+        if (parent == nodes.end()) continue;
+        for (const auto& accepted : listener->pending) {
+          auto child = nodes.find(accepted->view->Id());
+          if (child == nodes.end()) continue;
+          ++child->second.internal;
+          parent->second.edges.push_back(child->first);
+        }
+      }
+      // A broker-owned asynchronous connect is not a live application alias.
+      // The caller's transport pin is a separate capability until its RPC
+      // finishes; only a genuinely retained caller or transfer roots it.
+      for (const auto& [id, attempt] : g_socket_connects) {
+        auto found = nodes.find(id);
+        if (found != nodes.end() && attempt.operation->handles.section) ++found->second.internal;
+      }
+      for (const auto& [id, attempt] : g_bound_connects) {
+        auto found = nodes.find(id);
+        if (found != nodes.end() && attempt->operation->handles.section) ++found->second.internal;
+      }
+      for (const auto& [id, count] : g_socket_io_internal) {
+        auto found = nodes.find(id);
+        if (found != nodes.end()) found->second.internal += count;
+      }
+      for (const auto& [id, edges] : g_socket_io_edges) {
+        auto found = nodes.find(id);
+        if (found == nodes.end()) continue;
+        for (const auto& child : edges) if (nodes.count(child)) found->second.edges.push_back(child);
+      }
+      for (auto& [id, node] : nodes) {
+        socket_shared::Gate gate(node.observer->view, 0);
+        uint32_t handles = 0;
+        // Busy/unknown snapshots are roots. A skipped inspection must never
+        // turn an active operation or uncertain handle into last-close.
+        node.known = gate.Error() == ERROR_SUCCESS &&
+            socket_shared::CapabilityHandleCount(node.observer->section, &handles) == ERROR_SUCCESS;
+        node.handles = handles;
+      }
+      gesher::socket_lifetime::Trace(&nodes);
+      for (const auto& [id, node] : nodes) {
+        if (node.reachable) continue;
+        if (g_socket_io_internal.count(id)) retire_io.push_back(id);
+        socket_shared::Write(&node.observer->view->Data()->phase,
+                             static_cast<uint64_t>(socket_shared::Phase::kRetired));
+        auto bound_connecting = g_bound_connects.find(id);
+        if (bound_connecting != g_bound_connects.end()) {
+          const auto attempt = bound_connecting->second;
+          socket_shared::Gate gate(attempt->operation->view, 0);
+          if (gate.Error() != ERROR_SUCCESS) continue;
+          if (!attempt->complete) {
+            FailBoundConnect(attempt, -ECONNABORTED);
+            if (!AbortBoundConnect(attempt)) continue;
+          }
+          operations.push_back(std::move(attempt->operation));
+          g_bound_connects.erase(bound_connecting);
+          changed = true;
+        }
+        auto connecting = g_socket_connects.find(id);
+        if (connecting != g_socket_connects.end()) {
+          const auto connection = connecting->second.connection;
+          // Managed I/O cannot run before the actual accepted endpoint is
+          // published. No payload or descriptors can be stranded in this
+          // absent server reservation. A native EOF later accepted from the
+          // original listener is an ordinary unmanaged accepted endpoint.
+          if (!connection->endpoint[1]) {
+            connection->retired[1] = true;
+            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(
+                &g_stream_positions[connection->slot[1]].retired), 1);
+          }
+          operations.push_back(std::move(connecting->second.operation));
+          g_socket_connects.erase(connecting);
+          changed = true;
+        }
+        auto listener = g_socket_listeners.find(id);
+        if (listener != g_socket_listeners.end()) {
+          const auto value = listener->second;
+          if (value->native) {
+            HANDLE capability = nullptr, gate = nullptr;
+            if (!DuplicateHandle(GetCurrentProcess(), value->observer->section, GetCurrentProcess(),
+                                 &capability, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+                !DuplicateHandle(GetCurrentProcess(), value->observer->view->GateHandle(), GetCurrentProcess(),
+                                 &gate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+              CloseSocketHandles({nullptr, capability, gate});
+              continue;
+            }
+            sockets.push_back({value->native, capability, gate});
+            value->native = nullptr;
+          }
+          while (!value->pending.empty()) {
+            pending.push_back(std::move(value->pending.front()));
+            value->pending.pop_front();
+          }
+          PublishBacklog(value);
+          g_listener_files.erase(value->file_key);
+          listeners.push_back(value);
+          g_socket_listeners.erase(listener);
+          changed = true;
+        }
+        auto endpoint = g_endpoint_connections.find(id);
+        if (endpoint != g_endpoint_connections.end()) {
+          const auto connection = endpoint->second;
+          const int side = connection->endpoint[0] == node.observer ? 0 : 1;
+          if (connection->endpoint[side] == node.observer && !connection->retired[side]) {
+            connection->retired[side] = true;
+            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(
+                &g_stream_positions[connection->slot[side]].retired), 1);
+            DetachQueue(QueueOf(connection->slot[side], connection->slot[1 - side]), &closing);
+            changed = true;
+          }
+        }
+      }
+      std::set<std::shared_ptr<NamedConnection>> connections;
+      for (const auto& [slot, connection] : g_named_slots) connections.insert(connection);
+      for (const auto& connection : connections) {
+        if (!connection->retired[0] || !connection->retired[1]) continue;
+        bool protocol_owns = false;
+        for (const auto& endpoint : connection->endpoint)
+          protocol_owns = protocol_owns || (endpoint && g_socket_io_internal.count(endpoint->view->Id()));
+        if (protocol_owns) continue;
+        for (int side = 0; side < 2; ++side) {
+          DetachQueue(QueueOf(connection->slot[side], connection->slot[1 - side]), &closing);
+          g_named_slots.erase(connection->slot[side]);
+          if (connection->endpoint[side]) g_endpoint_connections.erase(connection->endpoint[side]->view->Id());
+        }
+        if (!connection->hidden.empty()) { g_named.erase(connection->hidden); names.push_back(connection->hidden); }
+        changed = true;
+      }
+      {
+        std::lock_guard<std::mutex> observers(g_socket_observers_lock);
+        for (const auto& [id, node] : nodes) {
+          if (node.reachable || g_socket_listeners.count(id) || g_endpoint_connections.count(id) ||
+              g_socket_connects.count(id) || g_bound_connects.count(id) || g_socket_io_internal.count(id)) continue;
+          auto current = g_socket_observers.find(id);
+          if (current != g_socket_observers.end() && current->second == node.observer) {
+            g_socket_observers.erase(current);
+            changed = true;
+          }
+        }
+      }
+    }
+    // Closing native handles can release other capabilities; do it outside
+    // registry locks, then take another identity-checked ownership snapshot.
+    for (const auto& id : retire_io) RetireSocketIo(id);
+    for (const auto& entry : closing) CloseRightsEntry(entry);
+    pending.clear();
+    operations.clear();
+    for (const auto& socket : sockets) CloseSocketHandles(socket);
+    listeners.clear();
+    for (const auto& name : names) if (IsHiddenName(name)) DeleteFileA(name.c_str());
+    nodes.clear();
+    if (!changed) break;
+  }
+  RetryQuarantinedSocketHandles();
+}
+
+void SocketLifetimeThread() {
+  for (;;) { Sleep(100); ReapSocketLifetimes(); PumpSocketIo(); ReapSocketLifetimes(); }
 }
 
 // The connections of the loopback TCP table (iphlpapi's GetTcpTable, resolved
@@ -1821,101 +3338,241 @@ GetTcpTableFn TcpTable() {
   return fn;
 }
 
-void CloseRightsGroup(RightsGroup* group);
-void RefreshDoorbell(uint64_t queue);
-
 // Every deposit is numbered; a sweep releases only groups numbered before
 // its table snapshot began (g_rights_lock held for both).
 uint64_t g_rights_deposits = 0;
-ULONGLONG g_rights_last_sweep = 0;  // GetTickCount64 of the last rate-limited sweep
+ULONGLONG g_rights_last_sweep = 0;  // GetTickCount64 when the last sweep began
+// A sweep that could not run or decide (SweepDeadQueues) is due again; the
+// retry thread runs it once a second until it completes (g_rights_lock).
+bool g_sweep_pending = false;
+bool g_sweep_thread = false;
+
+// Why a sweep runs: a rights connection ended (at most once a second), a
+// sender went over its quota (at most every 100 ms), or a retry.
+enum class SweepCause { kConnectionEnd, kQuota, kRetry };
+void SweepDeadQueues(SweepCause cause);
+
+// Runs a pending sweep once a second until one completes (at most 30 tries
+// per start; the next trigger starts it again).
+void SweepRetryThread() {
+  for (int attempt = 0; attempt < 30; ++attempt) {
+    ULONGLONG wait;
+    {
+      std::lock_guard<std::mutex> lock(g_rights_lock);
+      const ULONGLONG now = GetTickCount64();
+      wait = now - g_rights_last_sweep < 1000 ? 1000 - (now - g_rights_last_sweep) : 0;
+    }
+    Sleep(static_cast<DWORD>(wait) + 20);
+    {
+      std::lock_guard<std::mutex> lock(g_rights_lock);
+      if (!g_sweep_pending) {
+        g_sweep_thread = false;
+        return;
+      }
+      g_sweep_pending = false;
+    }
+    SweepDeadQueues(SweepCause::kRetry);
+  }
+  std::lock_guard<std::mutex> lock(g_rights_lock);
+  g_sweep_thread = false;
+  g_sweep_pending = false;
+}
+
+// A sweep is due again (g_rights_lock held).
+void ScheduleSweep() {
+  g_sweep_pending = true;
+  if (g_sweep_thread) return;
+  g_sweep_thread = true;
+  std::thread(SweepRetryThread).detach();
+}
+
+// A named queue's sending end, as a sweep asks about it outside the lock.
+struct NamedProbe {
+  uint64_t queue;
+  int side;  // the sending end's
+  std::shared_ptr<NamedConnection> connection;  // keeps the snapshot's identity across slot reuse
+  std::string hidden, server;
+  std::vector<std::pair<HANDLE, uint64_t>> holders;  // process (the sweep's copy), handle
+  bool dead = false;  // the receiving end closed with bytes unread
+  bool orphaned = false;  // the sweep's copy was the sending end's last handle
+};
 
 // Stream queues whose receiving end is gone without a close that retired
-// them (its last holder was killed): Windows' TCP table has no row at all
-// from its port to the sender's. A queue's groups wait behind unread bytes,
-// so a killed receiver's connection was reset and left the table. Any row
-// counts as alive, TIME_WAIT included: an end that is still open reaches it
-// after both sides' shutdown(SHUT_WR), its bytes and descriptors readable.
+// them (its last holder was killed). A queue's groups wait behind unread
+// bytes, so a killed receiver's connection was reset:
+// - for a socketpair, Windows' TCP table has no row at all from its port to
+//   the sender's. Any row counts as alive, TIME_WAIT included: an end that is
+//   still open reaches it after both sides' shutdown(SHUT_WR), its bytes and
+//   descriptors readable;
+// - for a named connection, the sending end reports the reset (POLLERR),
+//   asked through a holder of it the broker saw (NoteHolder); a peer that
+//   only shut down or closed after reading reports none.
 // Their groups can never be taken; they are closed here, so that they stop
 // counting against their senders. Called without g_rights_lock: the table
-// is read outside it, then applied under it to the groups deposited before
-// the read began (a connection is made before anything is deposited for it).
-void SweepDeadQueues(bool rate_limited) {
+// is read, and the sending ends asked, outside it, then applied under it to
+// the groups deposited before the read began (a connection is made before
+// anything is deposited for it). A sweep that is rate limited, cannot read
+// the table, or finds a gone receiver's queue with newer groups, is due
+// again (ScheduleSweep).
+void SweepDeadQueues(SweepCause cause) {
   uint64_t before;
+  std::vector<NamedProbe> probes;
   {
     std::lock_guard<std::mutex> lock(g_rights_lock);
     if (g_rights_queues.empty()) return;
     const ULONGLONG now = GetTickCount64();
-    if (rate_limited && now - g_rights_last_sweep < 1000) return;
-    if (rate_limited) g_rights_last_sweep = now;
+    const ULONGLONG window = cause == SweepCause::kConnectionEnd ? 1000 : cause == SweepCause::kQuota ? 100 : 0;
+    if (now - g_rights_last_sweep < window) {
+      ScheduleSweep();
+      return;
+    }
+    g_rights_last_sweep = now;
     before = g_rights_deposits;
+    for (const auto& [queue, groups] : g_rights_queues) {
+      const uint32_t receiver = static_cast<uint32_t>(queue >> 32), sender = static_cast<uint32_t>(queue);
+      if (receiver < wire::kNamedSlotBase) continue;
+      auto it = g_named_slots.find(sender);
+      if (it == g_named_slots.end()) continue;
+      // Canonical endpoints use exact capability reachability, including
+      // byte-only sockets and in-flight owners. Native holder sampling must
+      // never override that ownership proof.
+      if (it->second->endpoint[0] || it->second->endpoint[1]) continue;
+      NamedProbe probe;
+      probe.queue = queue;
+      probe.side = it->second->slot[0] == sender ? 0 : 1;
+      probe.connection = it->second;
+      probe.hidden = it->second->hidden;
+      probe.server = it->second->server;
+      for (const auto& [id, handle] : it->second->holders[probe.side]) {
+        auto process = g_rights_processes.find(id);
+        HANDLE copy = nullptr;
+        if (process != g_rights_processes.end() &&
+            DuplicateHandle(GetCurrentProcess(), process->second, GetCurrentProcess(), &copy, 0, FALSE,
+                            DUPLICATE_SAME_ACCESS)) {
+          probe.holders.emplace_back(copy, handle);
+        }
+      }
+      probes.push_back(std::move(probe));
+    }
   }
-  const GetTcpTableFn get = TcpTable();
-  if (get == nullptr) return;
-  std::vector<uint8_t> table(64 * 1024);
-  ULONG size = static_cast<ULONG>(table.size());
-  DWORD error = get(table.data(), &size, FALSE);
-  if (error == ERROR_INSUFFICIENT_BUFFER) {
-    table.resize(size);
-    error = get(table.data(), &size, FALSE);
+  for (NamedProbe& probe : probes) {
+    for (const auto& [process, handle] : probe.holders) {
+      int side;
+      std::string hidden, server;
+      int16_t revents = 0;
+      bool orphaned = false;
+      if (ReadNamedEnd(process, handle, &side, &hidden, &server, &revents, &orphaned) == 0 &&
+          side == probe.side && hidden == probe.hidden && server == probe.server) {
+        probe.dead = (revents & kPollErr) != 0;
+        probe.orphaned = orphaned;
+        break;  // the first holder that still has the end answers
+      }
+    }
+    for (const auto& holder : probe.holders) CloseHandle(holder.first);
   }
-  if (error != NO_ERROR || table.size() < sizeof(DWORD)) return;
-  DWORD rows;
-  memcpy(&rows, table.data(), sizeof(rows));
-  if (rows > (table.size() - sizeof(DWORD)) / sizeof(BrokerTcpRow)) return;
   std::set<uint32_t> alive;  // receiving port << 16 | peer port
-  for (DWORD i = 0; i < rows; ++i) {
-    BrokerTcpRow row;
-    const size_t offset = sizeof(DWORD) + static_cast<size_t>(i) * sizeof(BrokerTcpRow);
-    memcpy(&row, &table[offset], sizeof(row));
-    const uint16_t local = static_cast<uint16_t>((row.local_port & 0xff) << 8 | (row.local_port >> 8 & 0xff));
-    const uint16_t remote = static_cast<uint16_t>((row.remote_port & 0xff) << 8 | (row.remote_port >> 8 & 0xff));
-    alive.insert(static_cast<uint32_t>(local) << 16 | remote);
+  bool table = false;
+  const GetTcpTableFn get = TcpTable();
+  std::vector<uint8_t> rows_buffer(64 * 1024);
+  ULONG size = static_cast<ULONG>(rows_buffer.size());
+  DWORD error = get != nullptr ? get(rows_buffer.data(), &size, FALSE) : ERROR_NOT_SUPPORTED;
+  if (error == ERROR_INSUFFICIENT_BUFFER) {
+    rows_buffer.resize(size);
+    error = get(rows_buffer.data(), &size, FALSE);
+  }
+  if (error == NO_ERROR && rows_buffer.size() >= sizeof(DWORD)) {
+    DWORD rows;
+    memcpy(&rows, rows_buffer.data(), sizeof(rows));
+    if (rows <= (rows_buffer.size() - sizeof(DWORD)) / sizeof(BrokerTcpRow)) {
+      table = true;
+      for (DWORD i = 0; i < rows; ++i) {
+        BrokerTcpRow row;
+        const size_t offset = sizeof(DWORD) + static_cast<size_t>(i) * sizeof(BrokerTcpRow);
+        memcpy(&row, &rows_buffer[offset], sizeof(row));
+        const uint16_t local = static_cast<uint16_t>((row.local_port & 0xff) << 8 | (row.local_port >> 8 & 0xff));
+        const uint16_t remote = static_cast<uint16_t>((row.remote_port & 0xff) << 8 | (row.remote_port >> 8 & 0xff));
+        alive.insert(static_cast<uint32_t>(local) << 16 | remote);
+      }
+    }
   }
   std::lock_guard<std::mutex> lock(g_rights_lock);
-  for (auto it = g_rights_queues.begin(); it != g_rights_queues.end();) {
-    const uint64_t queue = it->first;
+  std::set<uint64_t> dead_named;
+  // A sending end whose holders closed it while the sweep held a copy (each
+  // saw that copy and left the retire to another): it retires here, as its
+  // last holder's close would have (kRightsRetire).
+  for (const NamedProbe& probe : probes) {
+    const uint32_t sender = static_cast<uint32_t>(probe.queue), receiver = static_cast<uint32_t>(probe.queue >> 32);
+    // The snapshot was read outside the lock. Its connection may have
+    // retired and its slots been reused meanwhile; an old observation
+    // never retires or releases a newer connection at the same slots.
+    auto current = g_named_slots.find(sender);
+    if (current == g_named_slots.end() || current->second != probe.connection) continue;
+    if (probe.dead) dead_named.insert(probe.queue);
+    if (!probe.orphaned) continue;
+    TRACE("rights: named end at slot %u closed during a sweep; retired", sender);
+    ReleaseQueue(QueueOf(sender, receiver));
+    RetireNamedEnd(sender);
+  }
+  bool again = !table;
+  std::vector<uint64_t> gone;
+  for (const auto& [queue, groups] : g_rights_queues) {
+    const uint32_t receiver = static_cast<uint32_t>(queue >> 32), sender = static_cast<uint32_t>(queue);
+    bool dead;
+    if (receiver < wire::kNamedSlotBase && sender < wire::kNamedSlotBase) {
+      dead = table && alive.count(receiver << 16 | sender) == 0;
+    } else {
+      dead = dead_named.count(queue) != 0;
+    }
+    if (!dead) continue;
     bool old = true;
-    for (const auto& group : it->second) old = old && group->deposit < before;
-    if (!old || alive.count(static_cast<uint32_t>(queue & 0xffffffffu)) != 0) {
-      ++it;
+    for (const auto& group : groups) old = old && group->deposit < before;
+    if (!old) {
+      again = true;  // decided on the next sweep
       continue;
     }
-    for (const auto& group : it->second) {
-      g_rights_groups.erase({group->token[0], group->token[1]});
-      CloseRightsGroup(group.get());
-    }
-    TRACE("rights: queue %llx has no receiver left; released", (unsigned long long)queue);
-    it = g_rights_queues.erase(it);
-    RefreshDoorbell(queue);
+    gone.push_back(queue);
   }
+  for (uint64_t queue : gone) {
+    TRACE("rights: queue %llx has no receiver left; released", (unsigned long long)queue);
+    ReleaseQueue(queue);
+    // A named connection's receiving end is gone with it.
+    if ((queue >> 32) >= wire::kNamedSlotBase) RetireNamedEnd(static_cast<uint32_t>(queue >> 32));
+  }
+  if (again) ScheduleSweep();
 }
 
-// Has the receiving end of `queue` (its port is the key's high half) retired?
+// Has the receiving end of `queue` (its slot is the key's high half) retired?
+// A named connection the broker no longer knows has.
 bool QueueRetired(uint64_t queue) {
   if (g_stream_positions == nullptr || queue == 0) return false;
-  return g_stream_positions[(queue >> 16) & 0xffff].retired != 0;
+  const uint32_t receiver = static_cast<uint32_t>(queue >> 32);
+  if (receiver >= wire::kRightsSlots) return true;
+  if (g_stream_positions[receiver].retired != 0) return true;
+  if (receiver < wire::kNamedSlotBase) return false;
+  auto it = g_named_slots.find(receiver);
+  return it == g_named_slots.end() || it->second->retired[it->second->slot[0] == receiver ? 0 : 1];
 }
 
-// Publishes the lowest position waiting for the receiving port of `queue`
-// (binder_wire.h's doorbell); g_rights_lock held. Every queue of that port
-// counts: the doorbell is per port.
+// Publishes the lowest position waiting for the receiving slot of `queue`
+// (binder_wire.h's doorbell); g_rights_lock held. Every queue of that slot
+// counts: the doorbell is per slot.
 void RefreshDoorbell(uint64_t queue) {
   if (g_rights_doorbell == nullptr || queue == 0) return;
-  const uint64_t port = (queue >> 16) & 0xffff;
+  const uint64_t slot = queue >> 32;
+  if (slot >= wire::kRightsSlots) return;
   uint64_t lowest = UINT64_MAX;
-  for (auto it = g_rights_queues.lower_bound(port << 16);
-       it != g_rights_queues.end() && (it->first >> 16) == port; ++it) {
+  for (auto it = g_rights_queues.lower_bound(slot << 32);
+       it != g_rights_queues.end() && (it->first >> 32) == slot; ++it) {
     for (const auto& group : it->second) lowest = std::min(lowest, group->position);
   }
-  InterlockedExchange64(&g_rights_doorbell[port],
+  InterlockedExchange64(&g_rights_doorbell[slot],
                         lowest == UINT64_MAX ? 0 : static_cast<LONG64>(lowest + 1));
 }
 
 // g_rights_lock held.
 void CloseRightsGroup(RightsGroup* group) {
   for (const RightsEntry& e : group->entries) {
-    CloseHandle(e.handle);
-    if (e.shared) CloseHandle(e.shared);
+    CloseRightsEntry(e);
   }
   ForgetInFlight(group);
   group->entries.clear();
@@ -1923,23 +3580,39 @@ void CloseRightsGroup(RightsGroup* group) {
 
 // Delivers new handles in the caller's process; g_rights_lock held. Normal
 // receives consume the group even if delivery fails. MSG_PEEK keeps it queued.
-void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply, bool consume = true) {
-  const DWORD options = DUPLICATE_SAME_ACCESS | (consume ? DUPLICATE_CLOSE_SOURCE : 0);
+void DeliverRights(RightsDeliverySession* session, uint64_t delivery, RightsGroup* group,
+                   WireReply* reply, bool consume = true) {
+  HANDLE to = session->process;
   for (const RightsEntry& e : group->entries) {
     HANDLE out = nullptr, shared = nullptr;
-    bool ok = DuplicateHandle(GetCurrentProcess(), e.handle, to, &out, 0, FALSE, options);
-    if (e.shared && !DuplicateHandle(GetCurrentProcess(), e.shared, to, &shared, 0, FALSE, options))
-      ok = false;
+    uint64_t metadata = e.metadata;
+    bool ok;
+    if (e.kind == wire::kSocketFileDescription && e.shared) {
+      SocketHandles staging;
+      ok = ExportSocket(to, {e.handle, e.shared,
+                             reinterpret_cast<HANDLE>(static_cast<uintptr_t>(e.metadata))}, &staging);
+      out = staging.native;
+      shared = staging.section;
+      metadata = reinterpret_cast<uintptr_t>(staging.gate);
+    } else {
+      ok = !e.shared || DuplicateHandle(GetCurrentProcess(), e.shared, to, &shared,
+                                        0, FALSE, DUPLICATE_SAME_ACCESS);
+      if (ok) ok = DuplicateHandle(GetCurrentProcess(), e.handle, to, &out,
+                                    0, FALSE, DUPLICATE_SAME_ACCESS);
+    }
     if (!ok) {
       Log("rights: DuplicateHandle into the receiver failed: %lu", GetLastError());
       if (out) DuplicateHandle(to, out, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
       if (shared) DuplicateHandle(to, shared, nullptr, nullptr, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
       out = shared = nullptr;
+      metadata = 0;
     }
+    if (ok) session->deliveries[delivery].push_back({out, metadata, shared, e.kind, e.endpoint});
     reply->Put<uint64_t>(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out)));
-    reply->Put<uint64_t>(e.metadata);
+    reply->Put<uint64_t>(metadata);
     reply->Put<uint64_t>(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(shared)));
     reply->Put<uint32_t>(e.kind);
+    if (consume) CloseRightsEntry(e);
   }
   if (consume) {
     ForgetInFlight(group);
@@ -1947,25 +3620,44 @@ void DeliverRights(HANDLE to, RightsGroup* group, WireReply* reply, bool consume
   }
 }
 
+#include "socket_io_broker.inc"
+
 void ServeRights(HANDLE pipe, In in) {
   uint32_t version;
   ULONG client_pid = 0;
   HANDLE client = nullptr;
   uint64_t sender_id;
+  uint64_t quota_id = 0;
+  FILETIME created{}, exited{}, kernel{}, user{};
   {
     std::lock_guard<std::mutex> lock(g_rights_lock);
+    if (g_rights_next_sender == UINT64_MAX) return;
     sender_id = ++g_rights_next_sender;
   }
   if (in.Get(&version) && version == wire::kRightsVersion &&
       GetNamedPipeClientProcessId(pipe, &client_pid)) {
-    client = OpenProcess(PROCESS_DUP_HANDLE, FALSE, client_pid);
+    client = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, client_pid);
+    if (client && !GetProcessTimes(client, &created, &exited, &kernel, &user)) {
+      CloseHandle(client);
+      client = nullptr;
+    }
   }
   WireReply hello;
   hello.Put<int32_t>(client != nullptr ? 0 : -ESRCH);
+  hello.Put<uint32_t>(client != nullptr ? static_cast<uint32_t>(g_hidden_prefix.size()) : 0);
+  if (client != nullptr) hello.Write(g_hidden_prefix.data(), g_hidden_prefix.size());
   if (!WriteMessage(pipe, hello) || client == nullptr) {
     if (client != nullptr) CloseHandle(client);
     return;
   }
+  {
+    std::lock_guard<std::mutex> lock(g_rights_lock);
+    const uint64_t creation = static_cast<uint64_t>(created.dwHighDateTime) << 32 | created.dwLowDateTime;
+    quota_id = AttachRightsQuota({static_cast<uint32_t>(client_pid), creation});
+    if (!quota_id) { CloseHandle(client); return; }
+    g_rights_processes[sender_id] = client;
+  }
+  RightsDeliverySession deliveries{client};
   std::vector<uint8_t> msg;
   while (ReadMessage(pipe, &msg)) {
     In req{msg.data(), msg.data() + msg.size()};
@@ -1973,96 +3665,12 @@ void ServeRights(HANDLE pipe, In in) {
     if (!req.Get(&op)) break;
     WireReply reply;
     if (op == wire::kRightsDeposit) {
-      uint64_t queue, position, length, limit, socket;
-      uint32_t count;
-      if (!req.Get(&queue) || !req.Get(&position) || !req.Get(&length) || !req.Get(&limit) ||
-          !req.Get(&socket) || !req.Get(&count) || count == 0 ||
-          count > wire::kRightsMaxPerMessage) {
-        break;
-      }
-      auto group = std::make_shared<RightsGroup>();
-      group->queue = queue;
-      group->position = position;
-      group->length = length;
-      group->sender = sender_id;
-      int32_t status = 0;
-      // A stream queue is its connection's: only a holder of the sending end
-      // (whose port is the key's low half) deposits into it.
-      if (queue != 0) {
-        status = CheckStreamEnd(client, socket, static_cast<uint16_t>(queue),
-                                static_cast<uint16_t>(queue >> 16));
-      }
-      for (uint32_t i = 0; i < count && status == 0; ++i) {
-        uint64_t handle, metadata, shared_handle;
-        uint32_t kind;
-        if (!req.Get(&handle) || !req.Get(&metadata) || !req.Get(&shared_handle) || !req.Get(&kind) ||
-            handle == 0 || handle > UINTPTR_MAX || shared_handle > UINTPTR_MAX ||
-            (kind == wire::kSocketFileDescription
-              ? shared_handle != 0 || (metadata & 1) == 0
-              : kind == wire::kNativeFenceFileDescription
-              ? shared_handle != 0 || metadata != wire::kCompletedNativeFenceMetadata
-              : kind > 2 || shared_handle == 0 || metadata != 0)) {
-          status = -EINVAL;
-          break;
-        }
-        HANDLE own = nullptr, shared = nullptr;
-        if (!DuplicateHandle(client, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)),
-                             GetCurrentProcess(), &own, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-          Log("rights: DuplicateHandle from pid %lu failed: %lu", client_pid, GetLastError());
-          status = -EBADF;
-          break;
-        }
-        if (shared_handle && !DuplicateHandle(client,
-              reinterpret_cast<HANDLE>(static_cast<uintptr_t>(shared_handle)), GetCurrentProcess(),
-              &shared, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-          CloseHandle(own);
-          status = -EBADF;
-          break;
-        }
-        group->entries.push_back({own, metadata, shared, kind});
-      }
-      if (status == 0 &&
-          !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(group->token),
-                                          sizeof(group->token),
-                                          BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
-        status = -EIO;
-      }
-      {
-        // Linux refuses a sender that already has more than its RLIMIT_NOFILE
-        // descriptors in flight (too_many_unix_fds), before adding these.
-        // Groups for receivers that died count no more (SweepDeadQueues).
-        auto over = [&] {
-          auto sender = g_rights_sender_in_flight.find(sender_id);
-          return sender != g_rights_sender_in_flight.end() && sender->second > limit;
-        };
-        bool sweep;
-        {
-          std::lock_guard<std::mutex> lock(g_rights_lock);
-          sweep = status == 0 && over();
-        }
-        if (sweep) SweepDeadQueues(false);
-        std::lock_guard<std::mutex> lock(g_rights_lock);
-        group->deposit = g_rights_deposits++;
-        if (status == 0 && over()) status = -ETOOMANYREFS;
-        if (status == 0 && QueueRetired(queue)) status = -EPIPE;
-        g_rights_in_flight += static_cast<uint32_t>(group->entries.size());
-        if (!group->entries.empty()) g_rights_sender_in_flight[sender_id] += group->entries.size();
-        if (status == 0 && g_rights_in_flight > wire::kRightsMaxInFlight) status = -ETOOMANYREFS;
-        if (status != 0) {
-          CloseRightsGroup(group.get());
-        } else {
-          g_rights_groups[{group->token[0], group->token[1]}] = group;
-          if (queue != 0) {
-            g_rights_queues[queue].push_back(group);
-            RefreshDoorbell(queue);
-          }
-        }
-      }
-      TRACE("rights: pid %lu deposited %u descriptor(s), queue %llx at %llu: %d", client_pid,
-            count, (unsigned long long)queue, (unsigned long long)position, status);
-      reply.Put<int32_t>(status);
-      reply.Put<uint64_t>(status == 0 ? group->token[0] : 0);
-      reply.Put<uint64_t>(status == 0 ? group->token[1] : 0);
+      // Version 10 commits descriptors together with native payload in
+      // kSocketSend. The old split deposit cannot report a lost reply safely;
+      // reject it without importing handles or publishing a queue entry.
+      reply.Put<int32_t>(-EOPNOTSUPP);
+      reply.Put<uint64_t>(0);
+      reply.Put<uint64_t>(0);
     } else if (op == wire::kRightsClaim || op == wire::kRightsCancel || op == wire::kRightsPeek) {
       const bool peek = op == wire::kRightsPeek;
       uint64_t token[2];
@@ -2091,20 +3699,22 @@ void ServeRights(HANDLE pipe, In in) {
       }
       if (group == nullptr) {
         reply.Put<int32_t>(-ENOENT);
-        if (op != wire::kRightsCancel) reply.Put<uint32_t>(0);
+        if (op != wire::kRightsCancel) { reply.Put<uint64_t>(0); reply.Put<uint32_t>(0); }
       } else if (op == wire::kRightsCancel) {
         CloseRightsGroup(group.get());
         reply.Put<int32_t>(0);
       } else {
+        const uint64_t delivery = deliveries.Begin();
         reply.Put<int32_t>(0);
+        reply.Put<uint64_t>(delivery);
         reply.Put<uint32_t>(static_cast<uint32_t>(group->entries.size()));
-        DeliverRights(client, group.get(), &reply, !peek);
+        DeliverRights(&deliveries, delivery, group.get(), &reply, !peek);
       }
     } else if (op == wire::kRightsBound) {
       uint64_t queue, socket;
       if (!req.Get(&queue) || queue == 0 || !req.Get(&socket)) break;
-      const int32_t checked = CheckStreamEnd(client, socket, static_cast<uint16_t>(queue >> 16),
-                                             static_cast<uint16_t>(queue));
+      const int32_t checked = CheckStreamEnd(client, sender_id, socket, static_cast<uint32_t>(queue >> 32),
+                                             static_cast<uint32_t>(queue));
       const bool holder = checked == 0;
       std::lock_guard<std::mutex> lock(g_rights_lock);
       auto it = g_rights_queues.find(queue);
@@ -2134,11 +3744,30 @@ void ServeRights(HANDLE pipe, In in) {
           !req.Get(&socket)) {
         break;
       }
-      // Only a holder of the receiving end (whose port is the key's high half) takes.
-      if (const int32_t checked = CheckStreamEnd(client, socket, static_cast<uint16_t>(queue >> 16),
-                                                 static_cast<uint16_t>(queue));
+      const uint32_t receiver = static_cast<uint32_t>(queue >> 32), sender = static_cast<uint32_t>(queue);
+      if (op == wire::kRightsRetire) {
+        bool canonical = false;
+        {
+          std::lock_guard<std::mutex> lock(g_rights_lock);
+          auto connection = g_named_slots.find(receiver);
+          canonical = connection != g_named_slots.end() &&
+                      (connection->second->endpoint[0] || connection->second->endpoint[1]);
+        }
+        if (canonical) {
+          reply.Put<int32_t>(-EOPNOTSUPP);
+          reply.Put<uint64_t>(0);
+          reply.Put<uint32_t>(0);
+          if (!WriteMessage(pipe, reply)) break;
+          continue;
+        }
+      }
+      // Only a holder of the receiving end (whose slot is the key's high half) takes.
+      int16_t revents = 0;
+      if (const int32_t checked = CheckStreamEnd(client, sender_id, socket, receiver, sender,
+                                                 op == wire::kRightsRetire ? &revents : nullptr);
           checked != 0) {
         reply.Put<int32_t>(checked);
+        reply.Put<uint64_t>(0);
         reply.Put<uint32_t>(0);
         if (!WriteMessage(pipe, reply)) break;
         continue;
@@ -2159,25 +3788,104 @@ void ServeRights(HANDLE pipe, In in) {
       }
       uint32_t count = 0;
       for (const auto& group : groups) count += static_cast<uint32_t>(group->entries.size());
+      const uint64_t delivery = count ? deliveries.Begin() : 0;
       reply.Put<int32_t>(0);
+      reply.Put<uint64_t>(delivery);
       reply.Put<uint32_t>(count);
       for (const auto& group : groups) {
         g_rights_groups.erase({group->token[0], group->token[1]});
-        DeliverRights(client, group.get(), &reply);
+        DeliverRights(&deliveries, delivery, group.get(), &reply);
       }
+      if (op == wire::kRightsRetire && receiver >= wire::kNamedSlotBase) {
+        // A named connection's end retires. Its peer, if it closed with bytes
+        // unread (this end reports the reset), is gone too: what waits for it
+        // is released. Once both ends are gone, the connection is.
+        if ((revents & kPollErr) != 0) {
+          ReleaseQueue(QueueOf(sender, receiver));
+          RetireNamedEnd(sender);
+        }
+        RetireNamedEnd(receiver);
+      }
+    } else if (op == wire::kRightsFinish || op == wire::kSocketAcceptFinish) {
+      uint64_t delivery;
+      if (!req.Get(&delivery)) break;
+      reply.Put<int32_t>(deliveries.Finish(delivery) ? 0 : -ENOENT);
+      ReapSocketLifetimes();
+    } else if (op == wire::kSocketBind) {
+      uint64_t socket, section, gate;
+      uint32_t actual_length, public_length;
+      if (!req.Get(&socket) || !req.Get(&section) || !req.Get(&gate) || !req.Get(&actual_length) ||
+          actual_length == 0 || actual_length >= sizeof(BrokerUnixAddress::path)) break;
+      std::string actual(actual_length, '\0');
+      if (!req.Read(actual.data(), actual.size()) || !req.Get(&public_length) ||
+          public_length < 2 || public_length > sizeof(BrokerUnixAddress::path)) break;
+      std::vector<uint8_t> public_name(public_length);
+      if (!req.Read(public_name.data(), public_name.size()) || req.p != req.end) break;
+      reply.Put<int32_t>(ManagedBind(pipe, client, socket, section, gate, actual, public_name));
+    } else if (op == wire::kSocketListen) {
+      uint64_t socket, section, gate;
+      int32_t backlog;
+      if (!req.Get(&socket) || !req.Get(&section) || !req.Get(&gate) || !req.Get(&backlog)) break;
+      reply.Put<int32_t>(ManagedListen(pipe, client, socket, section, gate, backlog));
+    } else if (op == wire::kSocketConnect) {
+      uint64_t socket, section, gate;
+      uint32_t length;
+      if (!req.Get(&socket) || !req.Get(&section) || !req.Get(&gate) || !req.Get(&length) ||
+          length == 0 || length >= sizeof(BrokerUnixAddress::path)) break;
+      std::string target(length, '\0');
+      if (!req.Read(target.data(), target.size())) break;
+      bool managed = false;
+      const int32_t status = ManagedConnectSocket(pipe, client, socket, section, gate, target, &managed);
+      reply.Put<int32_t>(status);
+      reply.Put<uint32_t>(managed ? 1 : 0);
+    } else if (op == wire::kSocketAccept) {
+      uint64_t socket, section, gate, delivery = 0;
+      if (!req.Get(&socket) || !req.Get(&section) || !req.Get(&gate)) break;
+      SocketHandles staging;
+      std::string peer;
+      const int32_t status = ManagedAccept(client, socket, section, gate, &deliveries,
+                                            &delivery, &staging, &peer);
+      reply.Put<int32_t>(status);
+      reply.Put<uint64_t>(status == 0 ? delivery : 0);
+      reply.Put<uint64_t>(status == 0 ? reinterpret_cast<uintptr_t>(staging.native) : 0);
+      reply.Put<uint64_t>(status == 0 ? reinterpret_cast<uintptr_t>(staging.section) : 0);
+      reply.Put<uint64_t>(status == 0 ? reinterpret_cast<uintptr_t>(staging.gate) : 0);
+      reply.Put<uint32_t>(status == 0 ? static_cast<uint32_t>(peer.size()) : 0);
+      if (status == 0) reply.Write(peer.data(), peer.size());
+    } else if (op == wire::kSocketPair) {
+      uint64_t handles[6];
+      if (!req.Read(handles, sizeof(handles))) break;
+      reply.Put<int32_t>(ManagedPair(client, handles));
+    } else if (op == wire::kSocketRefresh) {
+      PumpSocketIo();
+      ReapSocketLifetimes();
+      reply.Put<int32_t>(0);
+    } else if (op == wire::kSocketSend || op == wire::kSocketRecv || op == wire::kSocketShutdown) {
+      if (!ProcessSocketIo(op, req, &reply, client, client_pid, quota_id, &deliveries)) break;
+    } else if (op == wire::kRightsNamed) {
+      uint64_t socket, section, gate;
+      if (!req.Get(&socket) || !req.Get(&section) || !req.Get(&gate)) break;
+      uint32_t local = 0, peer = 0;
+      const int32_t status = NamedSlots(client, sender_id, socket, section, gate, &local, &peer);
+      reply.Put<int32_t>(status);
+      reply.Put<uint32_t>(status == 0 ? local : 0);
+      reply.Put<uint32_t>(status == 0 ? peer : 0);
     } else {
       break;
     }
     if (!WriteMessage(pipe, reply)) break;
   }
-  CloseHandle(client);
-  // The process is gone (or reconnects as a new sender): its count goes,
-  // and its exit may have left queues without a receiver.
+  deliveries.Clear();
+  // End this session, while retaining its process's quota for every group
+  // still queued. Another live session or reconnect shares that same quota.
   {
     std::lock_guard<std::mutex> lock(g_rights_lock);
-    g_rights_sender_in_flight.erase(sender_id);
+    DetachRightsQuota(quota_id);
+    g_rights_processes.erase(sender_id);
   }
-  SweepDeadQueues(true);
+  CloseHandle(client);
+  ReapSocketLifetimes();
+  SweepDeadQueues(SweepCause::kConnectionEnd);
 }
 
 int DoIoctl(Proc* proc, Thread* thread, uint32_t request, In in, Out* out) {
@@ -2359,14 +4067,14 @@ int main(int argc, char** argv) {
 
   // The descriptor broker's doorbell and the stream positions (binder_wire.h),
   // which live as long as the broker does. The positions are the processes'
-  // own; the broker only keeps the section.
+  // own; the broker keeps the section and starts a named connection's.
   std::wstring doorbell = wire::kRightsDoorbellPrefix;
   std::wstring positions = wire::kStreamPositionsPrefix;
   for (char c : device) {
     doorbell += static_cast<wchar_t>(static_cast<unsigned char>(c));
     positions += static_cast<wchar_t>(static_cast<unsigned char>(c));
   }
-  constexpr DWORD kDoorbellBytes = wire::kRightsDoorbellSlots * sizeof(LONG64);
+  constexpr DWORD kDoorbellBytes = wire::kRightsSlots * sizeof(LONG64);
   HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                       kDoorbellBytes, doorbell.c_str());
   if (section != nullptr) {
@@ -2375,11 +4083,12 @@ int main(int argc, char** argv) {
   }
   HANDLE positions_section = CreateFileMappingW(
       INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-      wire::kRightsDoorbellSlots * sizeof(wire::StreamPositions), positions.c_str());
+      wire::kRightsSlots * sizeof(wire::StreamPositions), positions.c_str());
   if (positions_section != nullptr) {
+    // Writable: the broker starts a named connection's slots (NamedSlots).
     g_stream_positions = static_cast<volatile wire::StreamPositions*>(MapViewOfFile(
-        positions_section, FILE_MAP_READ, 0, 0,
-        wire::kRightsDoorbellSlots * sizeof(wire::StreamPositions)));
+        positions_section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+        wire::kRightsSlots * sizeof(wire::StreamPositions)));
   }
   // Winsock, to check that a stream queue's caller holds an end of its
   // connection (CheckStreamEnd).
@@ -2418,6 +4127,17 @@ int main(int argc, char** argv) {
       return 1;
     }
     if (first) {
+      // HiddenPrefix removes this device's old names. Only the broker that
+      // owns the first pipe may do that: a duplicate invocation must leave
+      // the running broker's live connection names intact.
+      g_hidden_prefix = HiddenPrefix(device);
+      if (!NewIdentity(&g_socket_broker)) {
+        Log("rights: could not create broker incarnation");
+        CloseHandle(pipe);
+        return 1;
+      }
+      std::thread(SocketLifetimeThread).detach();
+      if (g_hidden_prefix.empty()) Log("rights: no place for hidden names; named connections carry no descriptors");
       // Logged once the pipe exists: a first write to stderr can be slow, and
       // clients wait for the pipe, not for the log.
       if (g_sandbox) Log("GESHER_SANDBOX=appcontainer: app processes run in AppContainers (experimental)");

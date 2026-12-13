@@ -30,7 +30,7 @@ UnixCredentials LocalCredentials() {
   self.gid = getgid();
   return self;
 }
-bool StreamPorts(Socket, SocketDescription&, uint16_t*, uint16_t*) { return errno = EOPNOTSUPP, false; }
+bool StreamSlots(Socket, SocketDescription&, uint32_t*, uint32_t*) { return errno = EOPNOTSUPP, false; }
 }
 
 // The host has no descriptor broker ($GESHER_BINDER): SCM_RIGHTS on a
@@ -42,7 +42,7 @@ bool DepositRights(const std::vector<int>&, uint64_t, uint64_t, uint64_t, uint64
   return errno = EOPNOTSUPP, false;
 }
 void CancelRights(const ws::RightsToken&) {}
-uint64_t StreamPosition(uint16_t, bool) { return 0; }
+uint64_t StreamPosition(uint32_t, bool) { return 0; }
 }
 
 namespace socket_contract {
@@ -62,8 +62,9 @@ bool Lookup(int fd, SocketFd* state) {
 }
 
 ssize_t SendBuffers(int fd, ws::Buffer* buffers, size_t count, int flags,
-                    const sockaddr* address, socklen_t length, const ws::RightsToken* rights) {
-  if (rights != nullptr) return errno = EOPNOTSUPP, -1;
+                    const sockaddr* address, socklen_t length, const ws::RightsToken* rights,
+                    const std::vector<int>* descriptors, uint64_t) {
+  if (rights != nullptr || (descriptors != nullptr && !descriptors->empty())) return errno = EOPNOTSUPP, -1;
   std::vector<iovec> payload;
   for (size_t i = 0; i < count; ++i) payload.push_back({buffers[i].data, buffers[i].len});
   msghdr message{};
