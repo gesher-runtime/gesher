@@ -47,7 +47,6 @@ def main() -> int:
         "@CAPABILITY_OWNER@": internal[capability_start:capability_end] + "\n" + state[owner_start:owner_end],
         "@QUARANTINE@": native[queue_start:queue_end],
         "@CLOSE@": function(native, "int Close(Socket s,"),
-        "@PROVIDER_SHUTDOWN@": function(native, "int ShutdownWithProviderContext("),
         "@LEASE@": state[lease_start:lease_end],
         "@CONNECT_ERROR@": function(state, "int SharedConnectError("),
         "@SHARED_CONNECTION@": function(native, "bool HasSharedConnection("),

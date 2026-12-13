@@ -197,6 +197,8 @@ enum Op : uint32_t {
   // readiness wait. SHUT_RD preserves previously queued data and descriptors.
   // -> {socket, section, gate (u64), how (s32: 0 read, 1 write, 2 both)};
   // <- {status (s32)}
+  // Authenticated bound byte-only endpoints use their retained bind/connect
+  // provider owner. kSocketControlBusy proves no native attempt started.
   kSocketShutdown = 25,
   // Bind under the caller's impersonation token, retaining the exact bound
   // file identity before returning. The native absolute path is resolved in
@@ -211,7 +213,7 @@ enum Op : uint32_t {
 // binderd and the processes that send or receive descriptors must agree on it;
 // other binder clients need not.
 constexpr uint32_t kRightsVersion = 11;  // bind/listen distinguish uncommitted gate contention
-// Only kSocketBind/kSocketListen may return this private positive status. It
+// Only kSocketBind/kSocketListen/kSocketShutdown return this positive status. It
 // proves no native operation started, so the caller can retry the exact pinned
 // request. Negative Linux errno, especially EAGAIN, never carries that proof.
 constexpr int32_t kSocketControlBusy = 1;

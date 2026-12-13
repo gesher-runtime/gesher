@@ -30,7 +30,8 @@ namespace wire = gesher::binder_wire;
 namespace socket_shared = gesher::socket_shared;
 
 namespace fixture {
-unsigned checks = 0, failures = 0, connects = 0, sends = 0, receives = 0, aborts = 0;
+unsigned checks = 0, failures = 0, connects = 0, sends = 0, receives = 0, aborts = 0, shutdowns = 0;
+uintptr_t last_shutdown = 0;
 uint64_t now = 100, next_id = 10;
 uintptr_t next_handle = 100;
 int error = 0, connect_error = 0;
@@ -51,7 +52,9 @@ struct Native {
   std::deque<uint8_t> bytes;
   std::deque<std::shared_ptr<Native>> accepts;
   bool listening = false, nonblocking = false, reset = false, eof = false, abortive = false;
-  int send_error = 0, receive_error = 0, close_error = 0, option_error = 0;
+  int send_error = 0, receive_error = 0, close_error = 0, option_error = 0, shutdown_error = 0;
+  uintptr_t provider_owner = 0;
+  bool write_shutdown = false, read_shutdown = false;
   std::deque<int> mode_results;
 };
 enum class Kind { kNative, kCapability, kGate, kFile };
@@ -228,6 +231,7 @@ int NativeConnect(uintptr_t value, const void* bytes, int) {
   accepted->mode_results = fixture::accepted_modes;
   accepted->local = listener->local; accepted->remote = socket->local; accepted->peer = socket;
   socket->remote = address->path; socket->peer = accepted;
+  socket->provider_owner = value;
   listener->accepts.push_back(accepted);
   return fixture::connect_error ? fixture::Fail(fixture::connect_error) : 0;
 }
@@ -243,6 +247,7 @@ int NativeSend(uintptr_t value, const char* bytes, int length, int) {
   ++fixture::sends;
   const auto socket = fixture::GetNative(value);
   if (!socket) return fixture::Fail(10038);
+  if (socket->write_shutdown) return fixture::Fail(10058);
   if (socket->send_error) return fixture::Fail(socket->send_error);
   const auto peer = socket->peer.lock();
   if (!peer || socket->reset) return fixture::Fail(10054);
@@ -262,6 +267,19 @@ int NativeReceive(uintptr_t value, char* bytes, int length, int flags) {
   for (size_t i = 0; i < size; ++i) bytes[i] = static_cast<char>(socket->bytes[i]);
   if (!(flags & 2)) socket->bytes.erase(socket->bytes.begin(), socket->bytes.begin() + size);
   return static_cast<int>(size);
+}
+int NativeShutdown(uintptr_t value, int how) {
+  ++fixture::shutdowns;
+  fixture::last_shutdown = value;
+  const auto socket = fixture::GetNative(value);
+  if (!socket) return fixture::Fail(10038);
+  if (socket->provider_owner != value) return fixture::Fail(10057);
+  if (socket->shutdown_error) return fixture::Fail(socket->shutdown_error);
+  const auto peer = socket->peer.lock();
+  if (!peer) return fixture::Fail(10057);
+  if (how != 1) socket->read_shutdown = true;
+  if (how != 0) { socket->write_shutdown = true; peer->eof = true; }
+  return 0;
 }
 int NativePoll(BrokerPollFd* poll, unsigned long, int) {
   poll->revents = fixture::hold_connect ? 0 : kPollWrNorm;
@@ -287,7 +305,8 @@ const BrokerWinsock& Winsock() { static BrokerWinsock value; return value; }
 HMODULE LoadLibraryW(const wchar_t*) { return reinterpret_cast<HMODULE>(1); }
 void* GetProcAddress(HMODULE, const char* name) {
   return !std::strcmp(name, "send") ? reinterpret_cast<void*>(&NativeSend) :
-         !std::strcmp(name, "recv") ? reinterpret_cast<void*>(&NativeReceive) : nullptr;
+         !std::strcmp(name, "recv") ? reinterpret_cast<void*>(&NativeReceive) :
+         !std::strcmp(name, "shutdown") ? reinterpret_cast<void*>(&NativeShutdown) : nullptr;
 }
 #include "bound_helpers_production.inc"
 struct SocketHandles { HANDLE native = nullptr, section = nullptr, gate = nullptr; };
@@ -425,6 +444,7 @@ std::shared_ptr<Endpoint> EndpointAt(const std::string& native_name, const std::
   auto owner = std::make_shared<ManagedListener>();
   owner->observer = observer; owner->name = native_name;
   owner->file_key = "generation-" + std::to_string(endpoint->view->Id().word[0]);
+  owner->file = Make({Kind::kFile, {}, {}, owner->file_key});
   owner->listening = listener; owner->backlog = backlog;
   DuplicateHandle(GetCurrentProcess(), endpoint->app.native, GetCurrentProcess(), &owner->native, 0, FALSE, 2);
   g_socket_listeners.emplace(endpoint->view->Id(), owner);
@@ -444,6 +464,15 @@ int32_t Begin(const std::shared_ptr<Endpoint>& source, const std::string& target
   socket_shared::Gate gate(source->view, 0);
   std::lock_guard<std::mutex> lock(g_rights_lock);
   return BeginBoundConnect(operation, source->owner, target);
+}
+int32_t Shutdown(const std::shared_ptr<Endpoint>& source, int how, HANDLE native = nullptr) {
+  ImportedSocket operation;
+  if (!ImportSocket(GetCurrentProcess(), reinterpret_cast<uintptr_t>(native ? native : source->app.native),
+                    reinterpret_cast<uintptr_t>(source->app.section), reinterpret_cast<uintptr_t>(source->app.gate),
+                    &operation)) return -EPERM;
+  socket_shared::Gate gate(source->view, 0);
+  if (gate.Error() != ERROR_SUCCESS) return -EIO;
+  return ShutdownBoundSocketIo(operation, how);
 }
 int32_t Accept(const std::shared_ptr<Endpoint>& listener, RightsDeliverySession* deliveries,
                 SocketHandles* staging, std::string* peer) {
@@ -803,6 +832,90 @@ int main() {
           "listener retirement reports a definitive failure to the live pending source");
     Check(!listener->owner->native && listener->owner->pending.empty() && !source->owner->native,
           "listener death leaves no native listener, private accepted socket or source protocol owner");
+  }
+  Reset();
+  for (bool nonblocking : {false, true}) {
+    auto listener = EndpointAt("C:\\listener", "listener", true);
+    auto source = EndpointAt("C:\\client", "client");
+    if (nonblocking) source->view->ChangeFlags(0, socket_shared::kNonblocking);
+    const unsigned calls = shutdowns;
+    Check(Shutdown(source, 1) == -ENOTCONN && shutdowns == calls,
+          "unconnected bound ownership cannot authorize a control operation");
+    Check(Begin(source, "C:\\listener") == 0 && g_bound_connects.empty(),
+          "completed association releases its asynchronous operation pin");
+    uint32_t capabilities = 0;
+    Check(socket_shared::CapabilityHandleCount(source->app.section, &capabilities) == ERROR_SUCCESS &&
+          capabilities == 2 && source->owner->native &&
+          reinterpret_cast<uintptr_t>(source->owner->native) == source->native->provider_owner,
+          "only the application and observer capabilities remain while actual native context is retained");
+    RightsDeliverySession deliveries;
+    SocketHandles accepted;
+    std::string peer;
+    Check(Accept(listener, &deliveries, &accepted, &peer) == 0, "control test accepts the proven native connection");
+    auto foreign = EndpointAt("C:\\foreign", "foreign");
+    Check(Shutdown(source, 1, foreign->app.native) == -EPERM && shutdowns == calls,
+          "a foreign native handle cannot borrow the bound source capability");
+    Check(Shutdown(source, -1) == -EINVAL && Shutdown(source, 3) == -EINVAL && shutdowns == calls,
+          "invalid shutdown modes fail before the native boundary");
+    for (int error : {10035, 10054, 10057}) {
+      source->native->shutdown_error = error;
+      const unsigned before = shutdowns;
+      Check(Shutdown(source, 1) == SocketError(error) && shutdowns == before + 1 &&
+            !GetNative(reinterpret_cast<uintptr_t>(accepted.native))->eof,
+            "the actual owner error propagates without successful half-close or internal retry");
+    }
+    source->native->shutdown_error = 0;
+    const auto native_mode_calls = std::count(events.begin(), events.end(), "mode");
+    Check(Shutdown(source, 1) == 0 && last_shutdown == reinterpret_cast<uintptr_t>(source->owner->native) &&
+          source->native->nonblocking == nonblocking &&
+          std::count(events.begin(), events.end(), "mode") == native_mode_calls,
+          "shutdown targets the original provider owner without changing logical or native mode");
+    char byte = 0;
+    Check(NativeReceive(reinterpret_cast<uintptr_t>(accepted.native), &byte, 1, 0) == 0 &&
+          NativeSend(reinterpret_cast<uintptr_t>(accepted.native), "R", 1, 0) == 1 &&
+          NativeReceive(reinterpret_cast<uintptr_t>(source->app.native), &byte, 1, 0) == 1 && byte == 'R',
+          "real modeled EOF reaches the peer while the original alias retains reverse byte I/O");
+    Check(source->view->Data()->phase == static_cast<uint64_t>(socket_shared::Phase::kUnmanaged) &&
+          (source->view->Data()->io_flags & socket_shared::kByteOnlyConnected) &&
+          !(source->view->Flags() & socket_shared::kNamedStream),
+          "control preserves the byte-only connected state without inventing descriptor framing");
+  }
+  Reset();
+  for (bool fail_close : {false, true}) {
+    auto listener = EndpointAt("C:\\listener", "listener", true);
+    auto source = EndpointAt("C:\\client", "client");
+    Check(Begin(source, "C:\\listener") == 0, "owner retirement starts after completed association");
+    RightsDeliverySession deliveries;
+    SocketHandles accepted, alias;
+    std::string peer;
+    Check(Accept(listener, &deliveries, &accepted, &peer) == 0 &&
+          ExportSocket(GetCurrentProcess(), source->app, &alias),
+          "retirement holds a second real native/capability/gate alias");
+    const auto endpoint = source->view->Id();
+    const HANDLE owner = source->owner->native, file = source->owner->file;
+    source->owner.reset();
+    source->CloseApp();
+    ReapSocketLifetimes();
+    const auto receiver = GetNative(reinterpret_cast<uintptr_t>(accepted.native));
+    Check(Get(owner) && Get(file) && g_socket_listeners.count(endpoint) && !receiver->eof,
+          "closing one application alias cannot retire the bound native owner or captured file identity");
+    CloseSocketHandles(alias); alias = {};
+    if (fail_close) source->native->close_error = 10035;
+    ReapSocketLifetimes();
+    Check(!g_socket_listeners.count(endpoint) && !g_socket_observers.count(endpoint) && !Get(file),
+          "final external capability loss removes the registered owner and captured file identity");
+    if (fail_close) {
+      const auto retained = std::find_if(g_socket_quarantine.begin(), g_socket_quarantine.end(),
+          [&](const SocketHandles& value) { return value.native == owner && value.section && value.gate; });
+      Check(retained != g_socket_quarantine.end() && Get(owner) && !receiver->eof &&
+            Get(retained->section) && Get(retained->gate),
+            "failed final owner close retains its exact native and auxiliary ownership tuple");
+      source->native->close_error = 0;
+      ReapSocketLifetimes();
+    }
+    Check(!Get(owner) && receiver->eof && g_socket_quarantine.empty() &&
+          source->view->Data()->phase == static_cast<uint64_t>(socket_shared::Phase::kRetired),
+          "automatic final retirement closes the real native owner and exposes peer EOF");
   }
   Reset();
   std::printf("bound-connect boundary: %u checks, %u failures\n", checks, failures);

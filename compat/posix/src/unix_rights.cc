@@ -607,7 +607,7 @@ int ReadStatus(Reply& reply) {
   return status == 0 ? 0 : (errno = -status, -1);
 }
 
-// Bind/listen serialize with the exact endpoint's other operations. Only the
+// Bind/listen/shutdown serialize with the exact endpoint's other operations. Only the
 // broker's private busy status proves no native attempt ran; ordinary errno or
 // an ambiguous reply must never replay a control operation.
 int CallSocketControl(Request& request, std::shared_ptr<SocketTransferPin>& pin) {
@@ -793,9 +793,8 @@ int ManagedSocketShutdown(const std::shared_ptr<SocketTransferPin>& pin, bool re
   request.Put<uint32_t>(wire::kSocketShutdown);
   if (!PutSocketPin(request, pin)) return -1;
   request.Put<int32_t>(read && write ? 2 : write ? 1 : 0);
-  std::lock_guard<std::mutex> lock(g_mutex);
-  Reply reply;
-  return Call(request, &reply) ? ReadStatus(reply) : -1;
+  auto captured = pin;
+  return CallSocketControl(request, captured);
 }
 
 void RefreshSocketLifetimes() {

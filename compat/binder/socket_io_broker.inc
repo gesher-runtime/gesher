@@ -811,14 +811,21 @@ bool ProcessSocketIo(uint32_t op, In& req, WireReply* reply, HANDLE client, ULON
                                       BCRYPT_USE_SYSTEM_PREFERRED_RNG))) result.status = -EIO;
   if (!result.status) {
     socket_shared::Gate gate(endpoint.socket->view, 0);
-    if (gate.Error() != ERROR_SUCCESS) result.status = -EAGAIN;
+    if (gate.Error() != ERROR_SUCCESS)
+      result.status = gate.Error() != ERROR_TIMEOUT ? -EIO :
+          op == wire::kSocketShutdown ? wire::kSocketControlBusy : -EAGAIN;
     if (!result.status && op != wire::kSocketShutdown &&
         socket_shared::Read(&endpoint.socket->view->Data()->role) ==
             static_cast<uint64_t>(socket_shared::Role::kListener))
       result.status = op == wire::kSocketRecv ? -EINVAL : -ENOTCONN;
-    if (!result.status) result.status = AuthenticateSocketIo(&endpoint);
-    if (!result.status && !NativeNonblocking(endpoint.socket->handles.native)) result.status = SocketIoError();
-    if (!result.status) {
+    const bool bound_control = !result.status && op == wire::kSocketShutdown && IsBoundSocketControl(*endpoint.socket);
+    if (bound_control) {
+      result.status = ShutdownBoundSocketIo(*endpoint.socket, request.how);
+      result.result = result.status ? -1 : 0;
+    }
+    if (!result.status && !bound_control) result.status = AuthenticateSocketIo(&endpoint);
+    if (!result.status && !bound_control && !NativeNonblocking(endpoint.socket->handles.native)) result.status = SocketIoError();
+    if (!result.status && !bound_control) {
       std::lock_guard<std::mutex> lock(g_rights_lock);
       group->queue = endpoint.SendingQueue();
       if (op == wire::kSocketShutdown) {

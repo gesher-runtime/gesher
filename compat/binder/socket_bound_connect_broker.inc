@@ -6,6 +6,7 @@ constexpr uint64_t kBoundConnectDeadline = 5000;
 struct BoundNativeIo {
   int (WINAPI* send)(uintptr_t, const char*, int, int) = nullptr;
   int (WINAPI* recv)(uintptr_t, char*, int, int) = nullptr;
+  int (WINAPI* shutdown)(uintptr_t, int) = nullptr;
 };
 const BoundNativeIo& BoundIo() {
   static const BoundNativeIo value = [] {
@@ -14,6 +15,7 @@ const BoundNativeIo& BoundIo() {
     if (module) {
       result.send = reinterpret_cast<decltype(result.send)>(reinterpret_cast<void*>(GetProcAddress(module, "send")));
       result.recv = reinterpret_cast<decltype(result.recv)>(reinterpret_cast<void*>(GetProcAddress(module, "recv")));
+      result.shutdown = reinterpret_cast<decltype(result.shutdown)>(reinterpret_cast<void*>(GetProcAddress(module, "shutdown")));
     }
     return result;
   }();
@@ -250,11 +252,33 @@ void ClassifyBoundListener(const std::shared_ptr<ManagedListener>& listener) {
   }
   PublishBacklog(listener);
 }
-bool CloseCompletedBound(const std::shared_ptr<BoundConnect>& attempt) {
-  if (!attempt->complete) return false;
-  if (attempt->bound->native && !CloseNativeSocket(attempt->bound->native)) return false;
-  attempt->bound->native = nullptr;
-  return true;
+bool IsBoundSocketControl(const ImportedSocket& socket) {
+  const auto* state = socket.view->Data();
+  return state->native_family == socket_shared::kNativeUnix &&
+      state->native_type == socket_shared::kNativeStream &&
+      socket_shared::Read(&state->role) == static_cast<uint64_t>(socket_shared::Role::kBound) &&
+      socket_shared::Read(&state->phase) == static_cast<uint64_t>(socket_shared::Phase::kUnmanaged) &&
+      (socket_shared::Read(&state->io_flags) & socket_shared::kByteOnlyConnected) != 0;
+}
+
+// The endpoint gate is held. Control uses the same native provider descriptor
+// that performed bind/connect; a fresh duplicate of a caller's pre-bind alias
+// does not reliably carry that context. The registry owner is retired by the
+// existing canonical capability graph, never treated as an application root.
+int32_t ShutdownBoundSocketIo(const ImportedSocket& socket, int how) {
+  if (how < 0 || how > 2) return -EINVAL;
+  if (!IsBoundSocketControl(socket)) return -ENOTCONN;
+  std::lock_guard<std::mutex> lock(g_rights_lock);
+  const auto found = g_socket_listeners.find(socket.view->Id());
+  if (found == g_socket_listeners.end() || !found->second->native) return -ENOTCONN;
+  const auto& owner = found->second;
+  bool same = false;
+  if (owner->observer != socket.observer || owner->listening ||
+      socket_shared::SameObject(socket.handles.native, owner->native, &same) != ERROR_SUCCESS || !same)
+    return -EPERM;
+  if (!BoundIo().shutdown) return -EOPNOTSUPP;
+  const int result = BoundIo().shutdown(reinterpret_cast<uintptr_t>(owner->native), how);
+  return result == 0 ? 0 : SocketError(Winsock().error());
 }
 
 size_t BoundProbeCapacity(const std::shared_ptr<ManagedListener>& listener) {
@@ -297,7 +321,9 @@ bool ProgressBoundConnects(std::vector<std::shared_ptr<ImportedSocket>>* release
     socket_shared::Gate gate(attempt->operation->view, 0);
     if (gate.Error() != ERROR_SUCCESS) { ++it; continue; }
     if (attempt->failure) AbortBoundConnect(attempt);
-    if ((attempt->complete && CloseCompletedBound(attempt)) || attempt->abort_complete) {
+    if (attempt->complete || attempt->abort_complete) {
+      // Completed byte-only connections keep their actual bind/connect native
+      // context in g_socket_listeners. Only the operation pin is released here.
       release->push_back(std::move(attempt->operation));
       it = g_bound_connects.erase(it);
       changed = true;
@@ -411,7 +437,7 @@ int32_t BeginBoundConnect(const std::shared_ptr<ImportedSocket>& operation,
   }
   if (attempt->failure) { AbortBoundConnect(attempt); return attempt->failure; }
   if (attempt->complete) {
-    if (CloseCompletedBound(attempt)) g_bound_connects.erase(operation->view->Id());
+    g_bound_connects.erase(operation->view->Id());
     return 0;
   }
   return -EINPROGRESS;

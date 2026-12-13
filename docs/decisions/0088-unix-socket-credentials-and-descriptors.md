@@ -209,7 +209,7 @@ preparing, failed and retired states do not become successful name queries.
 Polling still samples real native readiness after completion, without treating
 the alias's stale name context as evidence of a disconnected socket.
 
-Bind and listen distinguish private endpoint-gate contention from a native
+Bind, listen and shutdown distinguish private endpoint-gate contention from a native
 operation's error. Only a private busy reply issued before native work permits
 retry of the same captured socket and serialized request. Native errors and
 malformed or lost replies never replay a potentially completed operation.
@@ -264,22 +264,33 @@ selects ordinary native I/O only after positive association publication.
 
 An original pre-bind Winsock alias can retain an unbound provider context
 after another alias connects. Byte receive therefore uses the connected
-`WSARecv` entry, with canonical source names supplied separately. Established
-bound-client shutdown uses a temporary descriptor created through documented
-`WSADuplicateSocket`/`WSASocket`, selected before making one native shutdown
-call. Its canonical lifetime capability is acquired before the native
-descriptor; native close precedes capability release. Failed temporary closes
-retain their exact remaining ownership for retry. No permanent provider
-descriptor is added, and the caller's original alias remains unchanged.
+`WSARecv` entry, with canonical source names supplied separately. The broker
+retains the actual bind/connect owner for established bound-client control.
+Only a positively published byte-only connection routes shutdown through the
+existing socket shutdown request. The broker authenticates the imported
+native object against that retained owner under the endpoint gate, performs
+the real native shutdown, and returns its actual result. Ordinary byte I/O
+continues through the caller's aliases.
+
+Completion releases the asynchronous operation's capability. The retained
+native control handle belongs to the existing bound-socket registration and
+adds no external lifetime root. The canonical collector retires it and its
+filesystem identity after the last application, operation or transfer owner
+disappears, including process death. Retirement acquires its cleanup
+capability before releasing the registration, closes the native handle first,
+and retains failed closes in the existing retry quarantine.
 
 The classification work is bounded and retains explicit owners while pending.
 A partial or failed private exchange is aborted through native zero-timeout
-linger on the authenticated source handle, without a preceding shutdown;
+linger on the actual authenticated bind/connect owner, without a preceding
+shutdown;
 shutdown would preserve queued prefix bytes on the tested Windows provider.
 No incomplete private exchange is exposed as external application data. The
-Windows component requires successful native abort verification while
-surviving aliases remain live, and exercises raw Winsock clients alongside
-runtime clients at replaced pathname generations.
+Windows component requires successful native abort verification on that
+actual owner after handle churn, while two surviving aliases remain live.
+Disabled linger is restored through a surviving alias before the first peer
+observation. It also exercises raw Winsock clients alongside runtime clients
+at replaced pathname generations.
 
 #### Broker-owned I/O and descriptor positions
 
@@ -338,12 +349,14 @@ native write shutdown have completed, including repeated shutdown calls.
 Read shutdown prevents future peer writes while preserving already accepted payload
 and rights; the native receive shutdown follows their consumption. Message
 counts distinguish a zero-length record from an empty queue. A sequential-packet
-endpoint alone has an internal protocol owner:
+endpoint also has an internal protocol owner:
 a retained native handle used to drain unread input before final native close.
 It is excluded from external lifetime roots. Retirement discards unread rights,
 records the peer's pending reset, and closes the native handle in order, while
-preserving already queued records for the surviving peer. Stream and datagram
-endpoints have no permanent native lifetime sentinel.
+preserving already queued records for the surviving peer. Managed stream and
+datagram descriptor transports need no such draining sentinel. The retained
+bound-stream control owner described above follows its binding's canonical
+reachability and supplies the real provider context for control operations.
 
 The stream and sequential-packet implementation preserves native byte flow and
 backpressure. It does not claim Linux's exact buffer accounting: Windows'

@@ -44,12 +44,20 @@ using DWORD = uint32_t;
 using BOOL = int;
 using socklen_t = unsigned;
 struct sockaddr {};
+constexpr int SHUT_RD = 0, SHUT_WR = 1, SHUT_RDWR = 2;
+constexpr DWORD ERROR_SUCCESS = 0;
 const HANDLE INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(~uintptr_t{0});
 namespace gesher::socket_shared {
 class View {
  public:
   State data{};
   State* Data() { return &data; }
+  uint64_t Flags() const { return data.flags; }
+};
+class Gate {
+ public:
+  explicit Gate(const std::shared_ptr<View>&) {}
+  DWORD Error() const { return ERROR_SUCCESS; }
 };
 }
 namespace fixture {
@@ -140,6 +148,7 @@ void Sleep(DWORD delay) {
 }
 
 namespace gesher {
+int ErrnoFromWin32(DWORD) { return EIO; }
 namespace wire = binder_wire;
 std::mutex g_mutex;
 HANDLE g_pipe = reinterpret_cast<HANDLE>(fixture::kPipe);
@@ -178,6 +187,7 @@ int NetlinkBind(NetlinkState&, const void*, uint32_t) { return errno = EOPNOTSUP
 @CONTROL@
 @MANAGED_BIND@
 @MANAGED_LISTEN@
+@MANAGED_SHUTDOWN@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -193,10 +203,20 @@ int EndControl(const SocketFd&, int result) { return result; }
 namespace gesher::ws {
 int Bind(Socket, const Address&, const std::shared_ptr<SocketDescription>&) { std::abort(); }
 int Listen(Socket, int, const std::shared_ptr<SocketDescription>&) { std::abort(); }
+int Shutdown(Socket, bool, bool) { std::abort(); }
+int UnixSeqpacketShutdown(Socket, SocketDescription&, bool, bool) { std::abort(); }
 }
 @OUTER_CLEANUP@
 @BIND@
 @LISTEN@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wclobbered"
+#endif
+@SHUTDOWN@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace fixture {
 bool TransportUnlocked() {
@@ -215,6 +235,9 @@ void Reset() {
   table.description->shared = std::make_shared<gesher::socket_shared::View>();
   table.description->shared->Data()->native_family = gesher::socket_shared::kNativeUnix;
   table.description->shared->Data()->native_type = gesher::socket_shared::kNativeStream;
+  table.description->shared->Data()->role = static_cast<uint64_t>(gesher::socket_shared::Role::kBound);
+  table.description->shared->Data()->phase = static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged);
+  table.description->shared->Data()->io_flags = gesher::socket_shared::kByteOnlyConnected;
   original_description = table.description;
   address = {};
   address.family = ws::Family::kUnix;
@@ -227,13 +250,15 @@ void Reset() {
   gesher::g_pipe = reinterpret_cast<HANDLE>(kPipe);
   allocation::watched = nullptr; allocation::released = false;
 }
-int Invoke(bool binding) { return binding ? bind(55, nullptr, 0) : listen(55, 7); }
-void StableRetry(bool binding) {
+int Invoke(int operation) {
+  return operation == 2 ? shutdown(55, SHUT_WR) : operation == 1 ? bind(55, nullptr, 0) : listen(55, 7);
+}
+void StableRetry(int operation) {
   Reset();
   steps = {Status(gesher::wire::kSocketControlBusy), Status(gesher::wire::kSocketControlBusy), Status(0)};
   replace_on_wait = true;
   chunk = 3;
-  Check(Invoke(binding) == 0, "public bind/listen serialize past confirmed pre-operation gate contention");
+  Check(Invoke(operation) == 0, "public bind/listen/shutdown serialize past confirmed pre-operation gate contention");
   Check(requests.size() == 3 && waits == 2 && captures == 1 && live_pins == 0,
         "busy retry captures once and releases its pin after the one successful operation");
   Check(requests[0] == requests[1] && requests[1] == requests[2],
@@ -242,27 +267,27 @@ void StableRetry(bool binding) {
         "descriptor replacement cannot redirect the retried native endpoint");
   Check(original_description.expired(), "normal return releases the caller's original metadata snapshot");
 }
-void NoReplay(bool binding, Step response_step, int expected, bool busy_first) {
+void NoReplay(int operation, Step response_step, int expected, bool busy_first) {
   Reset();
   if (busy_first) steps.push_back(Status(gesher::wire::kSocketControlBusy));
   steps.push_back(std::move(response_step));
   steps.push_back(Status(0));
-  Check(Invoke(binding) == -1 && errno == expected,
+  Check(Invoke(operation) == -1 && errno == expected,
         "native, malformed and lost-reply errors preserve their result instead of replaying");
   Check(requests.size() == (busy_first ? 2u : 1u) && waits == (busy_first ? 1u : 0u) &&
         captures == 1 && live_pins == 0, "an error ends the pinned control attempt immediately");
   Check(TransportUnlocked(), "error return releases the transport mutex");
 }
-void Canceled(bool binding) {
+void Canceled(int operation) {
   Reset();
   replace_on_wait = cancel_case = true;
   holding_wait = true;
   pthread_t thread;
   auto run = [](void* raw) -> void* {
-    Invoke(*static_cast<bool*>(raw));
+    Invoke(*static_cast<int*>(raw));
     return nullptr;
   };
-  Check(pthread_create(&thread, nullptr, run, &binding) == 0, "cancellation fixture starts its waiting caller");
+  Check(pthread_create(&thread, nullptr, run, &operation) == 0, "cancellation fixture starts its waiting caller");
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (!entered_wait && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
   Check(entered_wait && live_pins == 1, "cancellation occurs while exactly one pinned busy operation waits");
@@ -280,27 +305,27 @@ void Canceled(bool binding) {
 }
 
 int main() {
-  for (bool binding : {false, true}) {
-    fixture::StableRetry(binding);
+  for (int operation : {0, 1, 2}) {
+    fixture::StableRetry(operation);
     for (bool busy_first : {false, true}) {
       for (int error : {EAGAIN, EBUSY, EIO, EINTR, EINVAL})
-        fixture::NoReplay(binding, fixture::Status(-error), error, busy_first);
+        fixture::NoReplay(operation, fixture::Status(-error), error, busy_first);
       for (int32_t status : {int32_t{2}, INT32_MIN})
-        fixture::NoReplay(binding, fixture::Status(status), EIO, busy_first);
+        fixture::NoReplay(operation, fixture::Status(status), EIO, busy_first);
       auto malformed = fixture::Status(gesher::wire::kSocketControlBusy);
       malformed.body.push_back(0);
-      fixture::NoReplay(binding, malformed, EIO, busy_first);
+      fixture::NoReplay(operation, malformed, EIO, busy_first);
       malformed.body.resize(2);
-      fixture::NoReplay(binding, malformed, EIO, busy_first);
+      fixture::NoReplay(operation, malformed, EIO, busy_first);
       auto lost = fixture::Status(0);
       lost.lost = true;
-      fixture::NoReplay(binding, lost, EIO, busy_first);
+      fixture::NoReplay(operation, lost, EIO, busy_first);
       lost.lost = false; lost.missing = 2;
-      fixture::NoReplay(binding, lost, EIO, busy_first);
+      fixture::NoReplay(operation, lost, EIO, busy_first);
     }
-    fixture::Canceled(binding);
+    fixture::Canceled(operation);
   }
-  std::printf("socket bind/listen admission: %u checks, %u failures\n",
+  std::printf("socket bind/listen/shutdown admission: %u checks, %u failures\n",
               fixture::checks.load(), fixture::failures.load());
   return fixture::failures ? 1 : 0;
 }

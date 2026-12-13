@@ -38,7 +38,12 @@ def main():
         raise ValueError("Ambiguous production Unix name boundary")
     name_body = broker[broker.index(first):broker.index(after, broker.index(first))]
     print("Production Unix name SHA256 " + hashlib.sha256(name_body.encode()).hexdigest(), flush=True)
+    bound = (ROOT / "compat/binder/socket_bound_connect_broker.inc").read_text()
+    bound_control = bound[bound.index("struct BoundNativeIo {"):bound.index("struct BoundConnect {")]
+    bound_control += bound[bound.index("bool IsBoundSocketControl("):bound.index("size_t BoundProbeCapacity(")]
+    print("Production bound owner control SHA256 " + hashlib.sha256(bound_control.encode()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory(prefix="gesher-broker-io-") as temporary:
+        (Path(temporary) / "socket_bound_control_production.inc").write_text(bound_control)
         (Path(temporary) / "socket_handle_close_production.inc").write_text(close_body)
         (Path(temporary) / "socket_pair_authentication_production.inc").write_text(pair_body)
         (Path(temporary) / "socket_unix_name_production.inc").write_text(name_body)

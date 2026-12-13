@@ -160,7 +160,6 @@ struct BoundConnect {
   bool complete = false;
 };
 std::map<socket_shared::Identity, std::shared_ptr<BoundConnect>> g_bound_connects;
-bool CloseCompletedBound(const std::shared_ptr<BoundConnect>&) { std::abort(); }
 void FailBoundConnect(const std::shared_ptr<BoundConnect>&, int32_t) { std::abort(); }
 bool AbortBoundConnect(const std::shared_ptr<BoundConnect>&) { std::abort(); }
 struct RightsEntry { socket_shared::Identity endpoint{}; };

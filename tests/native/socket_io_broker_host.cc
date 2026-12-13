@@ -26,7 +26,7 @@ using ULONG = uint32_t;
 using LONG64 = int64_t;
 using PUCHAR = unsigned char*;
 constexpr int FALSE = 0;
-constexpr DWORD ERROR_SUCCESS = 0, ERROR_BUSY = 170;
+constexpr DWORD ERROR_SUCCESS = 0, ERROR_TIMEOUT = 1460, ERROR_INVALID_HANDLE = 6;
 constexpr DWORD DUPLICATE_SAME_ACCESS = 2;
 constexpr ULONG BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2;
 #define BCRYPT_SUCCESS(value) ((value) >= 0)
@@ -36,6 +36,7 @@ namespace socket_shared = gesher::socket_shared;
 namespace fixture {
 unsigned checks = 0, failures = 0, gate_depth = 0;
 uint64_t busy_gate = 0;
+DWORD gate_failure = ERROR_TIMEOUT;
 void Check(bool value, const char* what) {
   ++checks;
   if (!value) { ++failures; std::fprintf(stderr, "FAIL broker I/O: %s\n", what); }
@@ -57,7 +58,9 @@ enum class Kind { kNative, kCapability, kGate, kFile };
 struct Handle { Kind kind; std::shared_ptr<Native> native; uint64_t endpoint = 0; };
 std::map<uintptr_t, Handle> handles;
 uintptr_t next_handle = 100;
-int native_error = 0, fail_send = 0, fail_recv = 0;
+int native_error = 0, fail_send = 0, fail_recv = 0, fail_shutdown = 0;
+unsigned native_modes = 0;
+uintptr_t last_shutdown = 0;
 size_t short_send = SIZE_MAX, short_recv = SIZE_MAX;
 unsigned sends = 0, receives = 0, shutdowns = 0, reaps = 0;
 unsigned type_queries = 0, linger_queries = 0, linger_sets = 0, pair_closes = 0;
@@ -83,13 +86,19 @@ class View {
   Identity Id() const { return state.endpoint; }
   uint64_t Flags() const { return state.flags; }
 };
+DWORD SameObject(HANDLE first, HANDLE second, bool* same) {
+  const auto* a = fixture::Get(first); const auto* b = fixture::Get(second);
+  if (!a || !b) return ERROR_INVALID_HANDLE;
+  *same = a->kind == fixture::Kind::kNative && b->kind == fixture::Kind::kNative && a->native == b->native;
+  return ERROR_SUCCESS;
+}
 class Gate {
  public:
   explicit Gate(const std::shared_ptr<View>& view, DWORD) : owned_(view->Id().word[0] != fixture::busy_gate) {
     if (owned_) ++fixture::gate_depth;
   }
   ~Gate() { if (owned_) --fixture::gate_depth; }
-  DWORD Error() const { return owned_ ? ERROR_SUCCESS : ERROR_BUSY; }
+  DWORD Error() const { return owned_ ? ERROR_SUCCESS : fixture::gate_failure; }
  private:
   bool owned_;
 };
@@ -265,6 +274,8 @@ int NativeSend(uintptr_t, SocketIoBuffer*, DWORD, DWORD*, DWORD, void*, void*);
 int NativeRecv(uintptr_t, SocketIoBuffer*, DWORD, DWORD*, DWORD*, void*, void*);
 int NativeShutdown(uintptr_t socket, int how) {
   ++fixture::shutdowns;
+  fixture::last_shutdown = socket;
+  if (fixture::fail_shutdown) { fixture::native_error = fixture::fail_shutdown; return -1; }
   auto* handle = fixture::Get(reinterpret_cast<HANDLE>(socket));
   if (!handle) { fixture::native_error = 10038; return -1; }
   if (how != 1) handle->native->read_shutdown = true;
@@ -369,7 +380,7 @@ struct BrokerWinsock {
   decltype(&NativeError) error = NativeError;
 };
 const BrokerWinsock& Winsock() { static BrokerWinsock value; return value; }
-bool NativeNonblocking(HANDLE) { return true; }
+bool NativeNonblocking(HANDLE) { ++fixture::native_modes; return true; }
 int32_t SocketError(int value) {
   switch (value) { case 10035: return -EAGAIN; case 10054: return -ECONNRESET; case 10058: return -EPIPE; case 10038: return -ENOTSOCK; default: return -EIO; }
 }
@@ -391,6 +402,13 @@ void* GetProcAddress(HMODULE, const char* name) {
   return nullptr;
 }
 
+struct ManagedListener {
+  std::shared_ptr<SocketObserver> observer;
+  HANDLE native = nullptr;
+  bool listening = false;
+};
+std::map<socket_shared::Identity, std::shared_ptr<ManagedListener>> g_socket_listeners;
+#include "socket_bound_control_production.inc"
 #include "socket_io_broker.inc"
 
 int NativeSend(uintptr_t socket, SocketIoBuffer* buffers, DWORD count, DWORD* written, DWORD, void*, void*) {
@@ -488,9 +506,10 @@ void Reset() {
   RetryQuarantinedSocketHandles();
   Check(g_socket_quarantine.empty(), "the fixture retains no uncompleted paired-close quarantine");
   g_rights_groups.clear(); g_rights_sender_in_flight.clear(); g_rights_in_flight = 0;
-  g_endpoint_connections.clear(); g_named_slots.clear(); fixture_observers.clear();
+  g_endpoint_connections.clear(); g_named_slots.clear(); fixture_observers.clear(); g_socket_listeners.clear();
   handles.clear(); fixture_positions.assign(wire::kRightsSlots, {}); g_stream_positions = fixture_positions.data();
-  busy_gate = 0; fail_send = fail_recv = 0; short_send = short_recv = SIZE_MAX;
+  busy_gate = 0; gate_failure = ERROR_TIMEOUT; fail_send = fail_recv = fail_shutdown = 0;
+  native_modes = 0; last_shutdown = 0; short_send = short_recv = SIZE_MAX;
   sends = receives = shutdowns = reaps = 0; expect_group_at_send = observed_group = false;
   type_queries = linger_queries = linger_sets = pair_closes = 0;
   named = false; fail_close_id = 0; fail_close_handle = nullptr;
@@ -540,6 +559,49 @@ int32_t Shutdown(SocketHandles socket, int how, RightsDeliverySession& session) 
 uint64_t Sent(const Pair& pair, int side = 0) { return pair.connection->endpoint[side]->view->state.sent; }
 uint64_t Got(const Pair& pair, int side = 1) { return pair.connection->endpoint[side]->view->state.received; }
 uint64_t Flags(const Pair& pair, int side) { return pair.connection->endpoint[side]->view->state.io_flags; }
+
+void BoundOwnerControl() {
+  Reset(); auto pair = MakePair(1);
+  g_named_slots.clear(); g_endpoint_connections.clear();
+  auto observer = pair.connection->endpoint[0];
+  auto* state = observer->view->Data();
+  state->native_family = socket_shared::kNativeUnix;
+  state->native_type = socket_shared::kNativeStream;
+  state->role = static_cast<uint64_t>(socket_shared::Role::kBound);
+  state->phase = static_cast<uint64_t>(socket_shared::Phase::kUnmanaged);
+  state->io_flags = socket_shared::kByteOnlyConnected;
+  auto owner = std::make_shared<ManagedListener>(); owner->observer = observer;
+  owner->native = Make({Kind::kNative, pair.native[0], 1});
+  g_socket_listeners.emplace(observer->view->Id(), owner);
+  RightsDeliverySession session(GetCurrentProcess());
+  busy_gate = 1;
+  Check(Shutdown(pair.handles[0], 1, session) == wire::kSocketControlBusy && shutdowns == 0,
+        "shutdown contention returns private pre-native busy proof");
+  gate_failure = ERROR_INVALID_HANDLE;
+  Check(Shutdown(pair.handles[0], 1, session) == -EIO && shutdowns == 0,
+        "a broken shutdown gate is a definitive error, never busy proof");
+  busy_gate = 0;
+  SocketHandles foreign = pair.handles[0]; foreign.native = pair.handles[1].native;
+  Check(Shutdown(foreign, 1, session) == -EPERM && shutdowns == 0 && native_modes == 0,
+        "op25 rejects mismatched native ownership before changing native mode or control state");
+  fail_shutdown = 10035;
+  Check(Shutdown(pair.handles[0], 1, session) == -EAGAIN && shutdowns == 1 && !pair.native[1]->fin,
+        "native shutdown EAGAIN remains distinct from pre-native gate contention");
+  fail_shutdown = 10054;
+  Check(Shutdown(pair.handles[0], 1, session) == -ECONNRESET && shutdowns == 2,
+        "op25 reports the one actual owner native failure");
+  fail_shutdown = 0;
+  Check(Shutdown(pair.handles[0], 1, session) == 0 && shutdowns == 3 &&
+        last_shutdown == reinterpret_cast<uintptr_t>(owner->native) && pair.native[1]->fin,
+        "op25 invokes actual shutdown on the authenticated retained provider owner");
+  Check(native_modes == 0 && g_rights_queues.empty() && !state->sent && !state->received &&
+        state->phase == static_cast<uint64_t>(socket_shared::Phase::kUnmanaged) &&
+        state->io_flags == socket_shared::kByteOnlyConnected,
+        "bound byte-only control bypasses framed I/O authentication, forced nonblocking and counters");
+  Check(Read<int32_t>(Send(pair.handles[0], "x", session).bytes, 4) == -EOPNOTSUPP,
+        "bound control authorization never enables descriptor byte transport");
+  CloseNativeSocket(owner->native); owner->native = nullptr;
+}
 
 void NativeUnixNames() {
   Reset(); auto pair = MakePair(1);
@@ -928,6 +990,7 @@ void RetiredCapabilityCloseRetry() {
 }
 
 int main() {
+  fixture::BoundOwnerControl();
   fixture::NativeUnixNames();
   fixture::NativePairAuthentication();
   fixture::SendFailureAndPartial();

@@ -1159,37 +1159,6 @@ int Shutdown(Socket s, bool read, bool write) {
   return Api().shutdown(static_cast<SOCKET>(s), how) == 0 ? 0 : Fail();
 }
 
-int ShutdownWithProviderContext(Socket s, const std::shared_ptr<SocketDescription>& description,
-                                 bool read, bool write) {
-  if (!description || !description->shared || !description->shared_capability ||
-      description->native_closed || description->native_closing) return errno = EBADF, -1;
-  // Reserve both cleanup owners before acquiring anything. The caller holds
-  // the endpoint gate and source ownership mutex, so the section and native
-  // descriptor belong to exactly the same live canonical endpoint.
-  auto retirement = std::make_shared<SocketDescription>();
-  gesher::SocketCapabilityOwner capability;
-  const DWORD error = gesher::socket_shared::DuplicateCapability(
-      reinterpret_cast<HANDLE>(description->shared_capability), GetCurrentProcess(), &capability.section);
-  if (error != ERROR_SUCCESS) return errno = gesher::ErrnoFromWin32(error), -1;
-  // DuplicateHandle aliases created before bind/connect can keep stale
-  // Winsock control state. The documented provider duplicate reconstructs
-  // that state without replacing the descriptor shared by POSIX dup aliases.
-  const Socket temporary = Duplicate(s);
-  if (temporary == kInvalidSocket) return -1;
-  retirement->shared_capability = reinterpret_cast<uintptr_t>(capability.section);
-  capability.Release();
-  const int result = Shutdown(temporary, read, write);
-  const int saved_errno = errno;
-  const int saved_native_error = WSAGetLastError();
-  // This private retirement owner has no mapped view or legacy pair flags.
-  // It closes the temporary native descriptor before its exact capability;
-  // any failure retains the remaining ownership in the normal retry queue.
-  Close(temporary, retirement, true);
-  errno = saved_errno;
-  WSASetLastError(saved_native_error);
-  return result;
-}
-
 int Available(Socket s, int* bytes) {
   u_long n = 0;
   if (ioctlsocket(static_cast<SOCKET>(s), FIONREAD, &n) != 0) return Fail();

@@ -37,12 +37,12 @@ static int timeout_ms = 0, prepares = 0, sends = 0, receives = 0, polls = 0, liv
 static int pin_captures = 0, live_pins = 0, connects = 0;
 static int native_modes = 0, native_peer_calls = 0, raw_sends = 0, raw_receives = 0;
 static int raw_shutdowns = 0, managed_shutdowns = 0, seqpacket_shutdowns = 0;
-static int provider_duplicates = 0, provider_duplicate_failures = 0, capability_duplicate_failures = 0;
+static int capability_duplicate_failures = 0, pin_error = 0;
 static int shutdown_error = 0;
 static DWORD& wsa_error = last_error;
-static uintptr_t next_temporary = 1000, last_temporary = 0, last_capability_source = 0, shutdown_socket = 0;
-static size_t capabilities_at_provider_duplicate = 0;
-static std::set<uintptr_t> temporary_sockets;
+static uintptr_t last_capability_source = 0, shutdown_socket = 0;
+static std::deque<int> shutdown_results;
+static bool shutdown_read = false, shutdown_write = false;
 struct ConnectStep { int error; bool managed = true; uint64_t phase = UINT64_MAX; };
 static std::deque<ConnectStep> connect_steps;
 static gesher::ws::SocketDescription* connect_target = nullptr;
@@ -53,8 +53,6 @@ static std::deque<ReceiveStep> receive_steps;
 
 static DWORD GetLastError() { return last_error; }
 static void SetLastError(DWORD error) { last_error = error; }
-static int WSAGetLastError() { return wsa_error; }
-static void WSASetLastError(int error) { wsa_error = error; }
 static HANDLE GetCurrentProcess() { return reinterpret_cast<HANDLE>(uintptr_t{1}); }
 static bool CloseHandle(HANDLE value) {
   const uintptr_t number = reinterpret_cast<uintptr_t>(value);
@@ -72,7 +70,7 @@ static void Sleep(DWORD milliseconds) { now += milliseconds; }
 static int closesocket(SOCKET socket) {
   ++native_closes;
   if (native_failures != 0) { --native_failures; events.push_back("native-fail"); wsa_error = 10035; return -1; }
-  if (socket >= 1000 && temporary_sockets.erase(socket) != 1) std::abort();
+  (void)socket;
   events.push_back("native-close");
   return 0;
 }
@@ -123,10 +121,16 @@ struct PreparedSocketSend { PreparedSocketSend() { ++live_prepared; } ~PreparedS
 struct PreparedSocketReceive { PreparedSocketReceive() { ++live_prepared; } ~PreparedSocketReceive() { --live_prepared; } };
 struct SocketTransferPin { SocketTransferPin() { ++live_pins; } ~SocketTransferPin() { --live_pins; } };
 int PinSocketTransfer(const SocketFd&, std::shared_ptr<SocketTransferPin>* out) {
-  ++pin_captures; *out = std::make_shared<SocketTransferPin>(); return 0;
+  ++pin_captures;
+  if (pin_error) return errno = pin_error, -1;
+  *out = std::make_shared<SocketTransferPin>(); return 0;
 }
-int ManagedSocketShutdown(const std::shared_ptr<SocketTransferPin>&, bool, bool) {
-  ++managed_shutdowns; return 0;
+int ManagedSocketShutdown(const std::shared_ptr<SocketTransferPin>&, bool read, bool write) {
+  if (gates != 0) std::abort();
+  ++managed_shutdowns; shutdown_read = read; shutdown_write = write;
+  const int error = shutdown_results.empty() ? 0 : shutdown_results.front();
+  if (!shutdown_results.empty()) shutdown_results.pop_front();
+  return error ? (errno = error, -1) : 0;
 }
 int ManagedSocketConnect(const std::shared_ptr<SocketTransferPin>&, const ws::Address&, bool* managed) {
   ++connects;
@@ -185,16 +189,6 @@ int MillisUntil(ULONGLONG deadline) { return now >= deadline ? 0 : static_cast<i
 int GetOption(Socket, Option, int* out) { *out = timeout_ms; return 0; }
 int SetNonBlocking(Socket, bool) { ++native_modes; return 0; }
 int GetPeerName(Socket, Address*) { ++native_peer_calls; return errno = ENOTCONN, -1; }
-Socket Duplicate(Socket) {
-  ++provider_duplicates; events.push_back("provider-duplicate");
-  capabilities_at_provider_duplicate = capabilities.size();
-  if (provider_duplicate_failures) {
-    --provider_duplicate_failures; wsa_error = 10055; errno = ENOBUFS; return kInvalidSocket;
-  }
-  last_temporary = ++next_temporary;
-  temporary_sockets.insert(last_temporary);
-  return last_temporary;
-}
 int Shutdown(Socket socket, bool, bool) {
   ++raw_shutdowns; shutdown_socket = socket; events.push_back("shutdown");
   if (shutdown_error) { wsa_error = 10054; errno = shutdown_error; return -1; }
@@ -211,7 +205,6 @@ int Poll(PollEntry*, size_t, int wait, NativePollObserver, void*, Socket, bool*)
 }
 @QUARANTINE@
 @CLOSE@
-@PROVIDER_SHUTDOWN@
 @LEASE@
 @CONNECT_ERROR@
 @SHARED_CONNECTION@
@@ -286,12 +279,11 @@ static void ResetIo() {
   if (live_prepared != 0) std::abort();
 }
 static void ResetControl() {
-  if (!temporary_sockets.empty() || worker) std::abort();
-  provider_duplicates = provider_duplicate_failures = capability_duplicate_failures = 0;
-  raw_shutdowns = shutdown_error = native_failures = cap_failures = 0;
-  last_temporary = last_capability_source = shutdown_socket = 0;
-  capabilities_at_provider_duplicate = 0;
-  events.clear();
+  if (worker || live_pins) std::abort();
+  capability_duplicate_failures = pin_error = 0;
+  raw_shutdowns = managed_shutdowns = shutdown_error = native_failures = cap_failures = 0;
+  pin_captures = 0; last_capability_source = shutdown_socket = 0;
+  shutdown_results.clear(); events.clear();
 }
 static std::shared_ptr<ws::SocketDescription> BoundControlSource() {
   auto d = Description(true);
@@ -479,90 +471,48 @@ int main() {
     Check("a subsequent receive reselects native transport without retrying a rights RPC",
           ws::RecvOwned(1, &only, 1, 0, nullptr, d, false, nullptr, nullptr, nullptr, nullptr) == 1 &&
           raw_receives == 1 && prepares == 0);
-    Check("completed byte-only shutdown selects the actual native boundary",
-          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && raw_shutdowns == 1 &&
-          managed_shutdowns == 0 && seqpacket_shutdowns == 0 && pin_captures == 0);
+    Check("completed byte-only shutdown selects the authenticated owner RPC",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && raw_shutdowns == 0 &&
+          managed_shutdowns == 1 && seqpacket_shutdowns == 0 && pin_captures == 1 && live_pins == 0);
     shared::Write(&state->flags, shared::kNamedStream);
     shared::Write(&state->phase, static_cast<uint64_t>(shared::Phase::kConnected));
     Check("named descriptor shutdown retains its broker protocol and releases the call pin",
-          public_socket::shutdown(1, public_socket::SHUT_RDWR) == 0 && raw_shutdowns == 1 &&
-          managed_shutdowns == 1 && pin_captures == 1 && live_pins == 0);
+          public_socket::shutdown(1, public_socket::SHUT_RDWR) == 0 && raw_shutdowns == 0 &&
+          managed_shutdowns == 2 && pin_captures == 2 && live_pins == 0);
     public_socket::active = {};
     Check("transport selection releases its original capability", ws::Close(1, d) == 0);
   }
-  {
+  for (const int how : {public_socket::SHUT_RD, public_socket::SHUT_WR, public_socket::SHUT_RDWR}) {
     ResetControl(); auto d = BoundControlSource(); const auto cap = d->shared_capability;
-    const int drains = old_drains;
-    Check("bound control uses a temporary provider descriptor after pinning its exact capability",
-          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && provider_duplicates == 1 &&
-          capabilities_at_provider_duplicate == 2 && last_capability_source == cap &&
-          shutdown_socket == last_temporary && shutdown_socket != 1);
-    Check("temporary control closes native before capability without replacing the POSIX owner",
-          events == std::vector<std::string>{"cap-duplicate", "provider-duplicate", "shutdown", "native-close", "cap-close"} &&
-          capabilities.size() == 1 && capabilities.count(cap) && !d->native_closed && !d->native_closing &&
-          temporary_sockets.empty() && old_drains == drains);
-    Check("temporary control does not create a permanent broker protocol owner",
-          d->shared_capability == cap && d->quarantined_socket == ws::kInvalidSocket && !d->failed_close_owner);
+    Check("bound control pins the exact endpoint once and leaves native provider mode untouched",
+          public_socket::shutdown(1, how) == 0 && managed_shutdowns == 1 && raw_shutdowns == 0 &&
+          pin_captures == 1 && live_pins == 0 && d->shared_capability == cap && !d->native_closed &&
+          shutdown_read == (how != public_socket::SHUT_WR) && shutdown_write == (how != public_socket::SHUT_RD));
     public_socket::active = {}; ws::Close(1, d);
   }
   {
-    ResetControl(); auto d = BoundControlSource(); capability_duplicate_failures = 1;
-    const int closed = native_closes;
-    Check("capability acquisition failure precedes any provider acquisition or shutdown",
-          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == EIO &&
-          provider_duplicates == 0 && raw_shutdowns == 0 && native_closes == closed && capabilities.size() == 1);
+    ResetControl(); auto d = BoundControlSource(); pin_error = EMFILE;
+    Check("control pin acquisition failure performs neither a native call nor an RPC",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == EMFILE &&
+          raw_shutdowns == 0 && managed_shutdowns == 0 && pin_captures == 1 && live_pins == 0);
     public_socket::active = {}; ws::Close(1, d);
   }
-  {
-    ResetControl(); auto d = BoundControlSource();
-    provider_duplicate_failures = 1; cap_failures = 1;
-    const int closed = native_closes;
-    Check("provider acquisition failure preserves its actual errno and WSA error across failed auxiliary cleanup",
-          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == ENOBUFS && WSAGetLastError() == 10055 &&
-          provider_duplicates == 1 && raw_shutdowns == 0 && native_closes == closed && capabilities.size() == 2 && worker);
-    worker(nullptr); worker = nullptr;
-    Check("failed partial control acquisition retries only its real capability owner",
-          capabilities.size() == 1 && native_closes == closed && temporary_sockets.empty() && !d->native_closed);
-    public_socket::active = {}; ws::Close(1, d);
-  }
-  for (bool shutdown_fails : {false, true}) {
-    ResetControl(); auto d = BoundControlSource(); const auto cap = d->shared_capability;
-    shutdown_error = shutdown_fails ? ECONNRESET : 0;
-    native_failures = 1; errno = EINTR; WSASetLastError(1234);
-    const int result = public_socket::shutdown(1, public_socket::SHUT_WR);
-    Check("temporary close failure preserves the one actual shutdown outcome and native error",
-          result == (shutdown_fails ? -1 : 0) && errno == (shutdown_fails ? ECONNRESET : EINTR) &&
-          WSAGetLastError() == (shutdown_fails ? 10054 : 1234) && raw_shutdowns == 1);
-    Check("failed temporary native close retains both native and canonical capability",
-          temporary_sockets.count(last_temporary) && capabilities.size() == 2 && worker &&
-          capabilities.count(cap) && !d->native_closed && !d->failed_close_owner);
-    worker(nullptr); worker = nullptr;
-    Check("automatic temporary retirement retries close without replaying shutdown or closing the original",
-          raw_shutdowns == 1 && temporary_sockets.empty() && capabilities.size() == 1 && capabilities.count(cap) &&
-          !d->native_closed && d->shared_capability == cap);
-    public_socket::active = {}; ws::Close(1, d);
-  }
-  {
-    ResetControl(); auto d = BoundControlSource(); cap_failures = 1;
-    Check("capability-close failure is quarantined after a successful temporary native close",
-          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && worker &&
-          temporary_sockets.empty() && capabilities.size() == 2);
-    const int closed = native_closes;
-    temporary_sockets.insert(last_temporary);  // the old numeric value now belongs to an unrelated socket
-    worker(nullptr); worker = nullptr;
-    Check("capability-only retry cannot close a reused temporary native value",
-          native_closes == closed && temporary_sockets.count(last_temporary) && capabilities.size() == 1 && raw_shutdowns == 1);
-    temporary_sockets.erase(last_temporary);
+  for (int error : {EIO, ECONNRESET, ENOTCONN, EAGAIN}) {
+    ResetControl(); auto d = BoundControlSource(); shutdown_results = {error, 0};
+    Check("definitive native failure or lost owner reply never replays shutdown",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == error &&
+          managed_shutdowns == 1 && raw_shutdowns == 0 && pin_captures == 1 && live_pins == 0 &&
+          shutdown_results.size() == 1);
     public_socket::active = {}; ws::Close(1, d);
   }
   {
     ResetControl(); auto d = BoundControlSource(); d->native_closed = true;
-    Check("a stale original description cannot acquire provider control ownership",
-          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == EBADF && provider_duplicates == 0);
+    Check("a stale original description cannot acquire broker control ownership",
+          public_socket::shutdown(1, public_socket::SHUT_WR) == -1 && errno == EBADF && pin_captures == 0);
     d->native_closed = false;
     shared::Write(&d->shared->Data()->role, static_cast<uint64_t>(shared::Role::kAccepted));
     Check("already valid accepted provider contexts keep their ordinary native control path",
-          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && provider_duplicates == 0 && shutdown_socket == 1);
+          public_socket::shutdown(1, public_socket::SHUT_WR) == 0 && managed_shutdowns == 0 && shutdown_socket == 1);
     public_socket::active = {}; ws::Close(1, d);
   }
   char payload[] = "abcd"; ws::Buffer buffer{payload, 4};

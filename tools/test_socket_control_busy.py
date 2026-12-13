@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise production bind/listen busy admission, pinning and cancellation.
+"""Exercise production bind/listen/shutdown busy admission, pinning and cancellation.
 
 The actual public entries, RPC wrappers, bounded retry loop and pipe framing
 execute against deterministic handle/pipe/scheduling boundaries. Native broker
@@ -45,9 +45,11 @@ def main() -> int:
         "@CONTROL@": function(source, "int CallSocketControl("),
         "@MANAGED_BIND@": function(source, "int ManagedSocketBind("),
         "@MANAGED_LISTEN@": function(source, "int ManagedSocketListen("),
+        "@MANAGED_SHUTDOWN@": function(source, "int ManagedSocketShutdown("),
         "@OUTER_CLEANUP@": function(socket, "void ReleaseSocketControlCaller("),
         "@BIND@": function(socket, "int bind("),
         "@LISTEN@": function(socket, "int listen("),
+        "@SHUTDOWN@": function(socket, "int shutdown("),
     }
     fixture = (ROOT / "tests/native/socket_control_busy_host.cc.in").read_text()
     for marker, code in parts.items():

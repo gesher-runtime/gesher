@@ -336,6 +336,67 @@ bool NativeImmediateControl(bool* supported) {
               raw_reverse, raw_reverse_error, int(*supported));
   return closed == 0;
 }
+bool NativeBoundOwnerControl(bool* supported) {
+  *supported = false;
+  Pair pair;
+  if (!Open(&pair, 140, true, true) || Accept(&pair) != 0) return false;
+  const SOCKET owner = pair.duplicate;
+  char byte = 0;
+  int error = 0;
+  if (send(owner, "N", 1, 0) != 1 || ReadByte(pair.accepted, &byte, &error) != 1 || byte != 'N') return false;
+  u_long blocking = 0;
+  if (ioctlsocket(owner, FIONBIO, &blocking) != 0 || ioctlsocket(pair.accepted, FIONBIO, &blocking) != 0)
+    return false;
+  const SOCKET exported = Duplicate(pair.accepted);
+  if (exported == INVALID_SOCKET) return false;
+  if (closesocket(pair.accepted) != 0) { closesocket(exported); return false; }
+  pair.accepted = exported;
+  DWORD timeout = 1000;
+  for (SOCKET value : {pair.source, pair.accepted}) {
+    if (ioctlsocket(value, FIONBIO, &blocking) != 0 ||
+        setsockopt(value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0)
+      return false;
+  }
+  DWORD count = 0;
+  if (send(pair.source, "A", 1, 0) != 1 || ReadVector(pair.accepted, &byte, &count, &error) != 0 ||
+      count != 1 || byte != 'A' || send(pair.accepted, "Q", 1, 0) != 1 ||
+      ReadVector(pair.source, &byte, &count, &error) != 0 || count != 1 || byte != 'Q') return false;
+  // The descriptor which performed the real bind/connect/nonce send stays
+  // owned by the canonical registry. Control never uses a reconstructed alias.
+  const int shut = shutdown(owner, SD_SEND);
+  const int shutdown_error = shut == 0 ? 0 : WSAGetLastError();
+  char eof_byte = 0, reverse_byte = 0;
+  DWORD eof_count = 0, reverse_count = 0, source_eof_count = 0;
+  int eof_error = 0, reverse_error = 0, source_eof_error = 0;
+  const int eof_result = shut == 0 ? ReadVector(pair.accepted, &eof_byte, &eof_count, &eof_error) : -2;
+  const int reverse_sent = send(pair.accepted, "R", 1, 0);
+  const int reverse_result = reverse_sent == 1
+      ? ReadVector(pair.source, &reverse_byte, &reverse_count, &reverse_error) : -2;
+  const int accepted_shutdown = shutdown(pair.accepted, SD_SEND);
+  const int accepted_shutdown_error = accepted_shutdown == 0 ? 0 : WSAGetLastError();
+  const int source_eof = accepted_shutdown == 0
+      ? ReadVector(pair.source, &eof_byte, &source_eof_count, &source_eof_error) : -2;
+  const auto live_stream = [](SOCKET value) {
+    int type = -1, length = sizeof(type);
+    return getsockopt(value, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &length) == 0 &&
+        length == sizeof(type) && type == SOCK_STREAM;
+  };
+  const bool original_live = live_stream(pair.source), survivor_live = live_stream(pair.survivor);
+  const bool owner_live = live_stream(owner);
+  *supported = shut == 0 && eof_result == 0 && eof_count == 0 && reverse_result == 0 &&
+      reverse_count == 1 && reverse_byte == 'R' && accepted_shutdown == 0 && source_eof == 0 &&
+      source_eof_count == 0 && original_live && survivor_live && owner_live;
+  std::printf("native_bound_owner_control complete=1 owner_retained=1 accepted_owner_closed=1 "
+              "shutdown_result=%d shutdown_error=%d accepted_wsarecv_result=%d accepted_wsarecv_count=%lu "
+              "accepted_wsarecv_error=%d reverse_result=%d reverse_count=%lu reverse_error=%d reverse_byte=%d "
+              "accepted_shutdown_result=%d accepted_shutdown_error=%d source_eof_result=%d source_eof_count=%lu "
+              "source_eof_error=%d original_handle_live=%d survivor_handle_live=%d owner_handle_live=%d supported=%d\n",
+              shut, shutdown_error, eof_result, eof_count, eof_error, reverse_result, reverse_count, reverse_error,
+              int(reverse_byte), accepted_shutdown, accepted_shutdown_error, source_eof, source_eof_count,
+              source_eof_error, int(original_live), int(survivor_live), int(owner_live), int(*supported));
+  return true;
+}
+
 bool NativeControlContext(unsigned kind, bool* supported) {
   *supported = false;
   Pair pair;
@@ -444,9 +505,10 @@ bool NativeReceiveContext(bool survivor, bool* supported) {
               scatter_error, count, int(first[0]), int(first[1]), int(second[0]), int(second[1]), int(scatter));
   return queued == 4;
 }
-bool Probe(unsigned index, bool before_accept, int payload, bool with_shutdown, bool* immediate) {
+bool Probe(unsigned index, bool before_accept, int payload, bool with_shutdown, bool* immediate,
+           bool actual_owner = false) {
   Pair pair;
-  if (!Open(&pair, index)) {
+  if (!Open(&pair, index, actual_owner, actual_owner)) {
     std::printf("probe_setup=failed case=%u native_error=%d\n", index, WSAGetLastError());
     return false;
   }
@@ -456,7 +518,7 @@ bool Probe(unsigned index, bool before_accept, int payload, bool with_shutdown, 
   }
   char nonce[32];
   std::memset(nonce, 0x6d, sizeof(nonce));
-  const int sent = send(pair.source, nonce, payload, 0);
+  const int sent = send(actual_owner ? pair.duplicate : pair.source, nonce, payload, 0);
   if (sent != payload) {
     std::printf("probe_send=failed case=%u sent=%d native_error=%d\n", index, sent, WSAGetLastError());
     return false;
@@ -501,11 +563,11 @@ bool Probe(unsigned index, bool before_accept, int payload, bool with_shutdown, 
   *immediate = option_error == 0 && restore_error == 0 && original_handle_live && survivor_handle_live &&
       (accepted_error == WSAECONNRESET || accepted_error == WSAECONNABORTED ||
       receive_error == WSAECONNRESET || receive_error == WSAECONNABORTED);
-  std::printf("case=%u abort_before_accept=%d queued_nonce_bytes=%d shutdown_both=%d "
+  std::printf("case=%u actual_bind_connect_owner=%d abort_before_accept=%d queued_nonce_bytes=%d shutdown_both=%d "
               "linger_option_error=%d shutdown_error=%d linger_restore_error=%d original_handle_live=%d "
               "survivor_handle_live=%d accept_error=%d first_peek_result=%d first_peek_error=%d "
               "peek_result=%d peek_error=%d immediate_peer_reset=%d\n",
-              index, int(before_accept), payload, int(with_shutdown), option_error, shutdown_error,
+              index, int(actual_owner), int(before_accept), payload, int(with_shutdown), option_error, shutdown_error,
               restore_error, int(original_handle_live), int(survivor_handle_live), accepted_error,
               first_received, first_error, received, receive_error, int(*immediate));
   const bool accept_observed = accepted_error == 0 || accepted_error == WSAECONNRESET ||
@@ -534,12 +596,11 @@ int main() {
   const bool survivor_receive = NativeReceiveContext(true, &survivor_stream_receive);
   bool immediate_supported = false;
   const bool immediate_control_complete = NativeImmediateControl(&immediate_supported);
-  const bool provider_supported = control_supported[2] && original_stream_receive && survivor_stream_receive &&
-                                  immediate_control_complete && immediate_supported;
-  std::printf("native_required_provider_capabilities=%d documented_shutdown=%d original_stream_receive=%d "
-              "survivor_stream_receive=%d immediate_control_complete=%d immediate_control_supported=%d\n",
-              int(provider_supported), int(control_supported[2]), int(original_stream_receive),
-              int(survivor_stream_receive), int(immediate_control_complete), int(immediate_supported));
+  std::printf("native_provider_control_diagnostics_complete=%d primed_documented_shutdown=%d "
+              "original_stream_receive=%d survivor_stream_receive=%d immediate_control_complete=%d "
+              "immediate_control_supported=%d\n", int(control_cases == 4 && immediate_control_complete),
+              int(control_supported[2]), int(original_stream_receive), int(survivor_stream_receive),
+              int(immediate_control_complete), int(immediate_supported));
   bool all_immediate = true;
   unsigned index = 0, completed = 0;
   for (bool before_accept : {false, true}) for (int payload : {1, 32}) for (bool with_shutdown : {false, true}) {
@@ -551,8 +612,27 @@ int main() {
   std::printf("native_duplicate_abort_characterization_complete=%d cases_completed=%u "
               "all_one_alias_abort_cases_reset_peer=%d\n", int(completed == 8), completed,
               int(completed == 8 && all_immediate));
+  // Exact production primitives run after the arbitrary-alias/temporary
+  // descriptor cases above, including their native handle and provider churn.
+  bool owner_control = false;
+  const bool owner_control_complete = NativeBoundOwnerControl(&owner_control);
+  bool owner_abort = true;
+  unsigned owner_abort_completed = 0, owner_case = 200;
+  for (bool before_accept : {false, true}) for (int payload : {1, 32}) {
+    bool immediate = false;
+    if (Probe(++owner_case, before_accept, payload, false, &immediate, true))
+      ++owner_abort_completed;
+    owner_abort &= immediate;
+  }
+  owner_abort &= owner_abort_completed == 4;
+  const bool required = owner_control_complete && owner_control && owner_abort &&
+                        original_stream_receive && survivor_stream_receive;
+  std::printf("native_bound_owner_abort_complete=%d cases_completed=%u all_owner_abort_cases_reset_peer=%d\n",
+              int(owner_abort_completed == 4), owner_abort_completed, int(owner_abort));
+  std::printf("native_required_bound_owner_capabilities=%d owner_control=%d owner_abort=%d "
+              "original_stream_receive=%d survivor_stream_receive=%d\n", int(required), int(owner_control),
+              int(owner_abort), int(original_stream_receive), int(survivor_stream_receive));
   WSACleanup();
-  return completed == 8 && all_immediate && names_complete && contexts_complete && control_cases == 4 &&
-         original_receive && survivor_receive && immediate_control_complete && immediate_supported &&
-         provider_supported ? 0 : 2;
+  return completed == 8 && names_complete && contexts_complete && control_cases == 4 &&
+         original_receive && survivor_receive && immediate_control_complete && required ? 0 : 2;
 }

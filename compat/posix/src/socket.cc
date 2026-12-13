@@ -700,14 +700,14 @@ int shutdown(int fd, int how) {
             static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
           (state.description->shared->Flags() & gesher::socket_shared::kNamedStream) == 0)
         return errno = ENOTCONN, -1;
+      const auto* shared = state.description->shared->Data();
+      if (!managed && shared->native_family == gesher::socket_shared::kNativeUnix &&
+          shared->native_type == gesher::socket_shared::kNativeStream &&
+          gesher::socket_shared::Read(&shared->role) ==
+              static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
+          (gesher::socket_shared::Read(&shared->io_flags) & gesher::socket_shared::kByteOnlyConnected) != 0)
+        managed = true;
       if (!managed && !state.description->unix_seqpacket_pair.load()) {
-        const auto* shared = state.description->shared->Data();
-        if (shared->native_family == gesher::socket_shared::kNativeUnix &&
-            shared->native_type == gesher::socket_shared::kNativeStream &&
-            gesher::socket_shared::Read(&shared->role) ==
-                static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
-            (gesher::socket_shared::Read(&shared->io_flags) & gesher::socket_shared::kByteOnlyConnected) != 0)
-          return ws::ShutdownWithProviderContext(state.socket, state.description, how != SHUT_WR, how != SHUT_RD);
         return ws::Shutdown(state.socket, how != SHUT_WR, how != SHUT_RD);
       }
     }
@@ -722,18 +722,16 @@ int shutdown(int fd, int how) {
       };
       int result = -1, error = 0;
       pthread_cleanup_push(cleanup, &caller);
-      for (;;) {
-        pthread_testcancel();
-        {
-          std::lock_guard<std::mutex> native(state.description->error_mutex);
-          if (state.description->native_closed || state.description->native_closing) { error = EBADF; break; }
-        }
+      pthread_testcancel();
+      {
+        std::lock_guard<std::mutex> native(state.description->error_mutex);
+        if (state.description->native_closed || state.description->native_closing) error = EBADF;
+      }
+      if (!error) {
+        // Only the private pre-native gate-busy status is retried inside the
+        // captured control request. A native EAGAIN or lost reply is final.
         result = gesher::ManagedSocketShutdown(pin, how != SHUT_WR, how != SHUT_RD);
         error = errno;
-        if (result == 0 || error != EAGAIN) break;
-        // EAGAIN here is the broker's short endpoint gate, not a request to
-        // discard queued bytes. The accepted shutdown is committed there.
-        Sleep(1);
       }
       pthread_cleanup_pop(0);
       errno = error;

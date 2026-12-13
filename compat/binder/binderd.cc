@@ -3211,9 +3211,7 @@ void ReapSocketLifetimes() {
           const auto attempt = bound_connecting->second;
           socket_shared::Gate gate(attempt->operation->view, 0);
           if (gate.Error() != ERROR_SUCCESS) continue;
-          if (attempt->complete) {
-            if (!CloseCompletedBound(attempt)) continue;
-          } else {
+          if (!attempt->complete) {
             FailBoundConnect(attempt, -ECONNABORTED);
             if (!AbortBoundConnect(attempt)) continue;
           }

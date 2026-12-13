@@ -528,6 +528,17 @@ int ChildHoldReady(char** argv) {
   return 0;
 }
 
+// Prove that the transferred bound client still sends real bytes after every
+// parent alias closes, then retain the only application owner for close/death.
+int ChildBoundOwner(char** argv) {
+  const int end = AdoptArgument(argv);
+  Rendezvous events;
+  if (end < 0 || !events.Open(argv + kChildArgs)) return 10;
+  if (!events.Ready() || !events.WaitGo()) return 11;
+  if (send(end, "L", 1, 0) != 1 || !events.Ready() || !events.WaitGo()) return 12;
+  return close(end) == 0 ? 0 : 13;
+}
+
 // Begin a nonblocking connection, then retain the only child capability
 // without any data or descriptor I/O. Record the real result: immediate
 // completion is not evidence that a pending native operation was observed.
@@ -1314,6 +1325,100 @@ void NamedByteOnlyHoldersKilled() {
   for (int fd : sv) if (fd >= 0) close(fd);
 }
 
+// An explicitly bound client's real provider owner remains in the broker for
+// control operations. It must follow canonical capability reachability: a
+// transferred holder keeps it live, and final close/death releases it. After
+// the last release, observe only native peer receive; no POSIX poll, socket
+// request or metadata discovery may trigger the broker's retirement sweep.
+void BoundOwnerRetirement(bool killed) {
+  const std::string tag = killed ? "bound control owner death: " : "bound control owner close: ";
+  std::string listener_path;
+  int listener = NamedListener(&listener_path);
+  const std::string client_path = listener_path + "-client";
+  int client = socket(AF_UNIX, SOCK_STREAM, 0), alias = -1, server = -1;
+  Child holder;
+  Rendezvous events;
+  [&] {
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    const bool made = listener >= 0 && client >= 0 && client_path.size() < sizeof(address.sun_path) &&
+                      events.Create();
+    Check((tag + "creates a fresh listener, explicit client and rendezvous").c_str(), made);
+    if (!made) return;
+    strcpy(address.sun_path, client_path.c_str());
+    const bool bound = bind(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+    Check((tag + "binds the client's own filesystem name").c_str(), bound);
+    if (!bound) return;
+    strcpy(address.sun_path, listener_path.c_str());
+    const bool connected = connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+    Check((tag + "completes the real bound-client connection").c_str(), connected);
+    if (!connected) return;
+    server = accept(listener, nullptr, nullptr);
+    const timeval timeout = {2, 0};
+    const bool accepted = server >= 0 &&
+        setsockopt(server, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0;
+    Check((tag + "accepts with finite data deadlines").c_str(), accepted);
+    if (!accepted) return;
+    char byte = 0;
+    const bool bytes = send(client, "C", 1, 0) == 1 && recv(server, &byte, 1, 0) == 1 && byte == 'C' &&
+        send(server, "S", 1, 0) == 1 && recv(client, &byte, 1, 0) == 1 && byte == 'S';
+    Check((tag + "exchanges actual application bytes in both directions").c_str(), bytes);
+    if (!bytes) return;
+    alias = dup(client);
+    const bool ready = alias >= 0 && StartChild("--bound-owner", client, events.Arguments(), &holder) &&
+                       events.WaitReady(holder);
+    Check((tag + "retains a duplicate and an adopted owner in a real child").c_str(), ready);
+    if (!ready) return;
+    gesher::SocketFd native_peer;
+    const bool observing = gesher::LookupSocket(server, &native_peer) &&
+                           gesher::ws::SetNonBlocking(native_peer.socket, true) == 0;
+    Check((tag + "prepares native peer observation without a broker request").c_str(), observing);
+    if (!observing) return;
+    auto native_receive = [&]() {
+      gesher::ws::Buffer buffer{&byte, 1};
+      errno = 0;
+      return gesher::ws::Recv(native_peer.socket, &buffer, 1, 0, nullptr);
+    };
+    auto await_native_receive = [&]() {
+      const ULONGLONG deadline = GetTickCount64() + 5000;
+      ptrdiff_t received;
+      do {
+        received = native_receive();
+        if (received != -1 || errno != EAGAIN) break;
+        Sleep(20);
+      } while (GetTickCount64() < deadline);
+      return received;
+    };
+    const bool first_closed = close(client) == 0;
+    client = -1;
+    Check((tag + "closing the original leaves its aliases connected").c_str(),
+          first_closed && native_receive() == -1 && errno == EAGAIN);
+    const bool alias_closed = close(alias) == 0;
+    alias = -1;
+    Check((tag + "closing the final parent alias leaves the child connected").c_str(),
+          alias_closed && native_receive() == -1 && errno == EAGAIN);
+    const bool child_sent = events.Go() && events.WaitReady(holder) && await_native_receive() == 1 && byte == 'L';
+    Check((tag + "the sole child owner sends a real byte after both parent closes").c_str(), child_sent);
+    if (!child_sent) return;
+    Check((tag + "the live child still prevents peer EOF").c_str(),
+          native_receive() == -1 && errno == EAGAIN);
+    const bool released = killed ? TerminateProcess(holder.process, 9) != FALSE : events.Go();
+    const int code = WaitChild(&holder);
+    Check((tag + (killed ? "the last holder dies without close" : "the last holder closes normally")).c_str(),
+          released && code == (killed ? 9 : 0));
+    const ptrdiff_t received = await_native_receive();
+    const int receive_error = errno;
+    std::printf("BOUND_OWNER_RETIREMENT killed=%d native_receive=%lld error=%d\n",
+                killed ? 1 : 0, static_cast<long long>(received), received < 0 ? receive_error : 0);
+    Check((tag + "native EOF proves retirement without a later socket request").c_str(), received == 0);
+  }();
+  if (holder.process != nullptr) { TerminateProcess(holder.process, 127); WaitChild(&holder); }
+  for (int fd : {alias, client, server, listener}) if (fd >= 0) close(fd);
+  unlink(client_path.c_str());
+  unlink(listener_path.c_str());
+}
+
 // Neither process runs a completed close for the client or listener. The
 // only observation after both deaths is the original hidden file; no accept,
 // payload, rights request, new socket, or quota retry can trigger retirement.
@@ -1714,6 +1819,7 @@ int main(int argc, char** argv) {
   if (argc == kChildArgs && strcmp(argv[1], "--hold-connected") == 0) return ChildHoldConnected(argv);
   if (argc == kChildArgs + 2 && strcmp(argv[1], "--close-together") == 0) return ChildCloseTogether(argv);
   if (argc == kChildArgs + 2 && strcmp(argv[1], "--hold-ready") == 0) return ChildHoldReady(argv);
+  if (argc == kChildArgs + 2 && strcmp(argv[1], "--bound-owner") == 0) return ChildBoundOwner(argv);
   if (argc == kChildArgs + 3 && strcmp(argv[1], "--connect-shared") == 0) return ChildConnectShared(argv);
   if (argc == kChildArgs + 3 && strcmp(argv[1], "--connect-no-io") == 0) return ChildConnectWithoutIo(argv);
   if (argc == kChildArgs + 3 && strcmp(argv[1], "--listen-bound-relative") == 0) return ChildListenTransferredBind(argv);
@@ -1757,6 +1863,8 @@ int main(int argc, char** argv) {
   NamedCloseWithoutIo(false);
   NamedCloseWithoutIo(true);
   NamedByteOnlyHoldersKilled();
+  BoundOwnerRetirement(false);
+  BoundOwnerRetirement(true);
   NamedUnacceptedHoldersKilled();
   NamedListenerAliases(true);
   NamedListenerAliases(false);

@@ -77,10 +77,10 @@ function Run-Fixture([string]$Name, [int]$Timeout, [string]$Executable, [string[
     }
 }
 $invoke = (Resolve-Path -LiteralPath 'tools/unix-rights-retirement/invoke.ps1').Path
-# Private bound-connect cancellation depends on immediate abort through one
-# duplicate while the application aliases remain live. Require the actual
-# capability result as well as successful setup and complete observation.
-Run-Fixture 'native-unix-abort-characterization' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'native_unix_abort_probe', '-WithoutBroker') 'native_duplicate_abort_characterization_complete=1[^\r\n]*all_one_alias_abort_cases_reset_peer=1'
+# Bound-client control and private-connect cancellation use the actual
+# bind/connect owner. Require its real shutdown/abort capabilities after
+# handle churn, with live application aliases and working native receive.
+Run-Fixture 'native-unix-abort-characterization' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'native_unix_abort_probe', '-WithoutBroker') 'native_required_bound_owner_capabilities=1\b[^\r\n]*owner_control=1\b[^\r\n]*owner_abort=1\b[^\r\n]*original_stream_receive=1\b[^\r\n]*survivor_stream_receive=1\b'
 foreach ($name in @('last_close', 'transferred_close', 'socket_identity', 'linger_contract', 'path_contract')) {
     Run-Fixture $name 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', $name) ('UNIX_RIGHTS_FIXTURE_SUCCESS name=' + $name)
 }
