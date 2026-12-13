@@ -93,7 +93,9 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # All independent fixtures keep their own strict deadlines and run once.
+    # Allow their bounded worst-case totals so one failure cannot hide others.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:

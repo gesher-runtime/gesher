@@ -143,6 +143,7 @@ enum Op : uint32_t {
   // listener as its accept dispatcher while application section capabilities
   // exist. Pending accepted endpoints are owned by that listener's backlog.
   // -> {socket, section, gate (u64), backlog (s32)}; <- {status}
+  // kSocketControlBusy means its gate was busy before any native attempt.
   kSocketListen = 16,
   // Connect to an exact registered listener, using the authenticated caller's
   // token for filesystem access. An external native listener is left to the
@@ -202,13 +203,18 @@ enum Op : uint32_t {
   // the caller's cwd; public sockaddr bytes remain canonical across aliases.
   // -> {socket, section, gate (u64), actual length (u32), UTF-8 actual bytes,
   //     public length (u32), public sockaddr payload}; <- {status (s32)}
+  // kSocketControlBusy means its gate was busy before any native attempt.
   kSocketBind = 26,
 };
 
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:
 // binderd and the processes that send or receive descriptors must agree on it;
 // other binder clients need not.
-constexpr uint32_t kRightsVersion = 10;  // shared ownership and staged descriptor delivery
+constexpr uint32_t kRightsVersion = 11;  // bind/listen distinguish uncommitted gate contention
+// Only kSocketBind/kSocketListen may return this private positive status. It
+// proves no native operation started, so the caller can retry the exact pinned
+// request. Negative Linux errno, especially EAGAIN, never carries that proof.
+constexpr int32_t kSocketControlBusy = 1;
 
 // Every canonical connection, named or socketpair, has two broker-allocated
 // slots scoped to its connection generation. The lower range is retained for
@@ -226,9 +232,9 @@ constexpr uint32_t kHiddenNameDigits = 24;
 // else 1 + the lowest position of the groups that wait. Only the broker
 // writes it; a read asks the broker only once it has read past such a
 // position.
-// Both sections are named for the rights version (v10), so that a process of
+// Both sections are named for the rights version (v11), so that a process of
 // another version never reads this broker's doorbell or positions as its own.
-constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v10-";
+constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v11-";
 // Stream positions: a shared section named kStreamPositionsPrefix + device, of
 // kRightsSlots StreamPositions, one per stream connection end, by its slot:
 // the bytes written into the connection from that end, and the bytes read
@@ -239,7 +245,7 @@ constexpr const wchar_t kRightsDoorbellPrefix[] = L"Local\\gesher-unix-rights-v1
 // The collector sets `retired` after positive capability reachability proof.
 // Positions reset only when the retired connection generation releases both
 // slots, including its protocol owners and in-flight operation capabilities.
-constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v10-";
+constexpr const wchar_t kStreamPositionsPrefix[] = L"Local\\gesher-unix-streams-v11-";
 struct StreamPositions {
   uint64_t sent;
   uint64_t received;

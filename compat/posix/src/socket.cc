@@ -140,6 +140,10 @@ void ReleaseSharedCaller(void* raw) {
   caller.state->description.reset();
 }
 
+void ReleaseSocketControlCaller(void* raw) {
+  static_cast<SocketFd*>(raw)->description.reset();
+}
+
 constexpr int kTypeFlags = SOCK_NONBLOCK | SOCK_CLOEXEC;
 
 // An AF_UNIX name is a path (path.cc): the names under /dev and /proc are
@@ -510,7 +514,13 @@ int bind(int fd, const struct sockaddr* addr, socklen_t len) {
       state.description->shared->Data()->native_type == gesher::socket_shared::kNativeStream &&
       address.data_len != 0 && address.data[0] != 0 && gesher::UnixRightsAvailable();
   if (!MapUnixPath(&address, true, managed_unix)) return -1;
-  if (managed_unix) return gesher::ManagedSocketBind(state, address, public_name);
+  if (managed_unix) {
+    int result;
+    pthread_cleanup_push(ReleaseSocketControlCaller, &state);
+    result = gesher::ManagedSocketBind(state, address, public_name);
+    pthread_cleanup_pop(0);
+    return result;
+  }
   if (state.description->provider == ws::Provider::kOther) return ws::Bind(state.socket, address);
   if (!BeginControl(fd, state)) return -1;
   return EndControl(state, ws::Bind(state.socket, address, state.description));
@@ -526,7 +536,13 @@ int listen(int fd, int backlog) {
   if (state.description->netlink) return errno = EOPNOTSUPP, -1;
   if (state.description->shared &&
       state.description->shared->Data()->native_family == gesher::socket_shared::kNativeUnix &&
-      gesher::UnixRightsAvailable()) return gesher::ManagedSocketListen(state, backlog);
+      gesher::UnixRightsAvailable()) {
+    int result;
+    pthread_cleanup_push(ReleaseSocketControlCaller, &state);
+    result = gesher::ManagedSocketListen(state, backlog);
+    pthread_cleanup_pop(0);
+    return result;
+  }
   if (state.description->provider == ws::Provider::kOther) return ws::Listen(state.socket, backlog);
   if (!BeginControl(fd, state)) return -1;
   return EndControl(state, ws::Listen(state.socket, backlog, state.description));
@@ -770,7 +786,10 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   const bool unnamed_pair = state.description->unix_datagram_pair.load() ||
                             state.description->unix_stream_pair.load() ||
                             state.description->unix_seqpacket_pair.load();
-  const bool named_stream = state.description->unix_named_stream.load();
+  const auto* shared = state.description->shared ? state.description->shared->Data() : nullptr;
+  const bool unix_stream = state.description->unix_named_stream.load() ||
+      (shared && shared->native_family == gesher::socket_shared::kNativeUnix &&
+       shared->native_type == gesher::socket_shared::kNativeStream);
   ws::RightsToken token;
   // SCM_RIGHTS (ADR 0088): a stream pair's groups come with the read that
   // returns their first byte (RecvOwned), a datagram's with its token.
@@ -779,7 +798,7 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
   if (packet_info != nullptr) *packet_info = {};
   if (want_packet_info) ws::SetReceivePacketInfo(packet_info);
   ssize_t n = ws::RecvOwned(state.socket, buffers, count, ToMsgFlags(flags),
-                       addr != nullptr && !unnamed_pair && !named_stream ? &from : nullptr, state.description,
+                       addr != nullptr && !unnamed_pair && !unix_stream ? &from : nullptr, state.description,
                             (flags & MSG_DONTWAIT) != 0, result_flags, credentials,
                             rights != nullptr ? &token : nullptr, rights);
   if (want_packet_info) ws::SetReceivePacketInfo(nullptr);
@@ -796,7 +815,7 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
     // N44): a zero name length, the caller's bytes left untouched.
     // A client's hidden name (BindHiddenName) is no name either.
     bool unnamed_source = unnamed_pair;
-    if (named_stream) {
+    if (unix_stream) {
       // WSARecvFrom ignores its address output on streams. Ask the connected
       // endpoint instead; never interpret that untouched native buffer.
       // EOF has no message and therefore no source address. Failure to query
@@ -807,7 +826,7 @@ ssize_t RecvBuffers(int fd, ws::Buffer* buffers, size_t count, int flags, sockad
       unnamed_source = n == 0 || !got_peer || from.data_len == 0 || gesher::IsHiddenUnixName(from);
       errno = saved;
     }
-    if (unnamed_source || (!named_stream && gesher::IsHiddenUnixName(from))) actual = 0;
+    if (unnamed_source || (!unix_stream && gesher::IsHiddenUnixName(from))) actual = 0;
     else FromAddress(from, reinterpret_cast<sockaddr*>(&local), &actual);
     if (!ws::CopyFromUser(&capacity, addrlen, sizeof(capacity))) return errno = EFAULT, -1;
     size_t copied = capacity < actual ? capacity : actual;

@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 #include "binder_wire.h"
@@ -42,6 +43,10 @@ void Check(bool value, const char* what) {
 struct Native {
   unsigned id;
   bool datagram = false, read_shutdown = false, write_shutdown = false, closed = false, fin = false;
+  bool type_failure = false, short_type = false, linger = false;
+  bool linger_get_failure = false, linger_set_failure = false, loopback = true;
+  uint16_t family = 2;
+  int forced_type = 0;
   std::weak_ptr<Native> peer;
   std::vector<uint8_t> stream;
   std::deque<std::vector<uint8_t>> datagrams;
@@ -53,6 +58,7 @@ uintptr_t next_handle = 100;
 int native_error = 0, fail_send = 0, fail_recv = 0;
 size_t short_send = SIZE_MAX, short_recv = SIZE_MAX;
 unsigned sends = 0, receives = 0, shutdowns = 0, reaps = 0;
+unsigned type_queries = 0, linger_queries = 0, linger_sets = 0, pair_closes = 0;
 bool expect_group_at_send = false, observed_group = false;
 bool named = false;
 unsigned fail_close_id = 0;
@@ -248,6 +254,7 @@ void DeliverRights(RightsDeliverySession* session, uint64_t delivery, RightsGrou
   if (consume) CloseRightsGroup(group);
 }
 
+struct BrokerInetAddress { uint16_t family; uint8_t port[2], address[4], zero[8]; };
 struct BrokerPollFd { uintptr_t fd; int16_t events, revents; };
 constexpr int16_t kPollErr = 1, kPollRdNorm = 0x100, kPollWrNorm = 0x10;
 struct SocketIoBuffer;
@@ -264,7 +271,66 @@ int NativeShutdown(uintptr_t socket, int how) {
   }
   return 0;
 }
-int NativeGetOption(uintptr_t, int, int option, char* data, int*) { int value = option == 0x1001 ? 212992 : 512 * 1024; std::memcpy(data, &value, sizeof(value)); return 0; }
+int NativeGetOption(uintptr_t socket, int, int option, char* data, int* length) {
+  auto* handle = fixture::Get(reinterpret_cast<HANDLE>(socket));
+  if (!handle || !handle->native) { fixture::native_error = 10038; return -1; }
+  auto& native = *handle->native;
+  if (option == 0x1008) {
+    ++fixture::type_queries;
+    if (native.type_failure) { fixture::native_error = 10038; return -1; }
+    const int type = native.forced_type ? native.forced_type : native.datagram ? 2 : 1;
+    std::memcpy(data, &type, sizeof(type));
+    *length = native.short_type ? 2 : sizeof(type);
+    return 0;
+  }
+  if (option == 0x0080) {
+    ++fixture::linger_queries;
+    // The actual Winsock UDP provider rejects the connection-oriented option.
+    if (native.datagram || native.linger_get_failure) { fixture::native_error = 10042; return -1; }
+    const uint16_t linger[2] = {uint16_t(native.linger), 0};
+    std::memcpy(data, linger, sizeof(linger));
+    *length = sizeof(linger);
+    return 0;
+  }
+  const int value = option == 0x1001 ? 212992 : 512 * 1024;
+  std::memcpy(data, &value, sizeof(value));
+  return 0;
+}
+int NativeSetOption(uintptr_t socket, int, int option, const char* data, int length) {
+  auto* handle = fixture::Get(reinterpret_cast<HANDLE>(socket));
+  if (!handle || !handle->native) { fixture::native_error = 10038; return -1; }
+  if (option != 0x0080 || length != 4) { fixture::native_error = 10022; return -1; }
+  ++fixture::linger_sets;
+  if (handle->native->datagram || handle->native->linger_set_failure) { fixture::native_error = 10042; return -1; }
+  uint16_t on;
+  std::memcpy(&on, data, sizeof(on));
+  handle->native->linger = on != 0;
+  return 0;
+}
+int NativeName(const std::shared_ptr<fixture::Native>& native, void* data, int* length) {
+  if (!native || *length < int(sizeof(BrokerInetAddress))) { fixture::native_error = 10057; return -1; }
+  BrokerInetAddress name{};
+  name.family = native->family;
+  name.port[0] = native->id >> 8;
+  name.port[1] = native->id;
+  name.address[0] = native->loopback ? 127 : 10;
+  name.address[3] = 1;
+  std::memcpy(data, &name, sizeof(name));
+  *length = sizeof(name);
+  return 0;
+}
+int NativeSockName(uintptr_t socket, void* data, int* length) {
+  auto* handle = fixture::Get(reinterpret_cast<HANDLE>(socket));
+  return NativeName(handle ? handle->native : nullptr, data, length);
+}
+int NativePeerName(uintptr_t socket, void* data, int* length) {
+  auto* handle = fixture::Get(reinterpret_cast<HANDLE>(socket));
+  return NativeName(handle && handle->native ? handle->native->peer.lock() : nullptr, data, length);
+}
+int NativeClose(uintptr_t socket) {
+  ++fixture::pair_closes;
+  return CloseNativeSocket(reinterpret_cast<HANDLE>(socket)) ? 0 : -1;
+}
 int NativeIoctl(uintptr_t socket, long option, unsigned long* value) {
   auto* handle = fixture::Get(reinterpret_cast<HANDLE>(socket));
   if (!handle) { fixture::native_error = 10038; return -1; }
@@ -280,7 +346,11 @@ int NativePoll(BrokerPollFd* poll, ULONG, int) {
 }
 int NativeError() { return fixture::native_error; }
 struct BrokerWinsock {
+  decltype(&NativeSockName) sockname = NativeSockName;
+  decltype(&NativePeerName) peername = NativePeerName;
   decltype(&NativeGetOption) getopt = NativeGetOption;
+  decltype(&NativeSetOption) setopt = NativeSetOption;
+  decltype(&NativeClose) close = NativeClose;
   decltype(&NativeIoctl) ioctl = NativeIoctl;
   decltype(&NativePoll) poll = NativePoll;
   decltype(&NativeError) error = NativeError;
@@ -290,13 +360,7 @@ bool NativeNonblocking(HANDLE) { return true; }
 int32_t SocketError(int value) {
   switch (value) { case 10035: return -EAGAIN; case 10054: return -ECONNRESET; case 10058: return -EPIPE; case 10038: return -ENOTSOCK; default: return -EIO; }
 }
-int32_t CheckPairEnd(HANDLE, uint64_t native, uint16_t local, uint16_t peer, int type) {
-  auto* handle = fixture::Get(reinterpret_cast<HANDLE>(native));
-  if (!handle || !handle->native) return -EPERM;
-  auto other = handle->native->peer.lock();
-  return handle->native->id == local && other && other->id == peer &&
-      (handle->native->datagram ? 2 : 1) == type ? 0 : -EPERM;
-}
+#include "socket_pair_authentication_production.inc"
 int32_t ReadNamedEnd(HANDLE, uint64_t native, int* side, std::string* hidden, std::string* server) {
   auto* handle = fixture::Get(reinterpret_cast<HANDLE>(native));
   if (!fixture::named || !handle) return -EOPNOTSUPP;
@@ -414,6 +478,7 @@ void Reset() {
   handles.clear(); fixture_positions.assign(wire::kRightsSlots, {}); g_stream_positions = fixture_positions.data();
   busy_gate = 0; fail_send = fail_recv = 0; short_send = short_recv = SIZE_MAX;
   sends = receives = shutdowns = reaps = 0; expect_group_at_send = observed_group = false;
+  type_queries = linger_queries = linger_sets = pair_closes = 0;
   named = false; fail_close_id = 0; fail_close_handle = nullptr;
   std::memset(kill_after_send, 0, sizeof(kill_after_send)); std::memset(kill_after_recv, 0, sizeof(kill_after_recv));
 }
@@ -461,6 +526,64 @@ int32_t Shutdown(SocketHandles socket, int how, RightsDeliverySession& session) 
 uint64_t Sent(const Pair& pair, int side = 0) { return pair.connection->endpoint[side]->view->state.sent; }
 uint64_t Got(const Pair& pair, int side = 1) { return pair.connection->endpoint[side]->view->state.received; }
 uint64_t Flags(const Pair& pair, int side) { return pair.connection->endpoint[side]->view->state.io_flags; }
+
+void NativePairAuthentication() {
+  for (int kind : {1, 2, 5}) {
+    Reset(); auto pair = MakePair(kind);
+    const size_t owners = handles.size();
+    const int type = kind == 2 ? 2 : 1;
+    for (int side = 0; side < 2; ++side) {
+      Check(CheckPairEnd(GetCurrentProcess(), uintptr_t(pair.handles[side].native),
+                         7000 + side, 7001 - side, type) == 0,
+            "production pair authentication accepts the exact native type and both reciprocal loopback ports");
+    }
+    Check(type_queries == 2 && pair_closes == 2 && handles.size() == owners &&
+          !pair.native[0]->closed && !pair.native[1]->closed,
+          "each pair check independently reads native type and closes only its temporary duplicate");
+    Check(kind == 2 ? linger_queries == 0 && linger_sets == 0 : linger_queries == 2,
+          "only verified native datagrams bypass unsupported SO_LINGER; TCP-backed types retain the safeguard");
+    Check(CheckPairEnd(GetCurrentProcess(), uintptr_t(pair.handles[0].native), 7000, 7001) == 0,
+          "unspecified expected type still authenticates the actual socket before choosing cleanup");
+    Check(CheckPairEnd(GetCurrentProcess(), uintptr_t(pair.handles[0].native), 7001, 7000, type) == -EPERM &&
+          CheckPairEnd(GetCurrentProcess(), uintptr_t(pair.handles[0].native), 7000, 7001, type == 2 ? 1 : 2) == -EPERM,
+          "wrong ports and expected socket type remain rejected");
+    pair.native[0]->loopback = false;
+    Check(CheckPairEnd(GetCurrentProcess(), uintptr_t(pair.handles[0].native), 7000, 7001, type) == -EPERM,
+          "datagram support never admits a non-loopback endpoint");
+    pair.native[0]->loopback = true;
+    pair.native[1]->family = 23;
+    Check(CheckPairEnd(GetCurrentProcess(), uintptr_t(pair.handles[0].native), 7000, 7001, type) == -EPERM &&
+          handles.size() == owners, "wrong native peer family is rejected without leaking the temporary duplicate");
+  }
+  Reset(); auto pair = MakePair(1);
+  const auto native = uintptr_t(pair.handles[0].native);
+  const size_t owners = handles.size();
+  pair.native[0]->linger = true;
+  Check(CheckPairEnd(GetCurrentProcess(), native, 7000, 7001, 2) == -EPERM &&
+        linger_queries == 1 && linger_sets == 1 && !pair.native[0]->linger,
+        "a caller cannot bypass stream linger cleanup by claiming its native TCP handle is a datagram");
+  pair.native[0]->linger = true;
+  pair.native[0]->linger_set_failure = true;
+  const unsigned closed_before = pair_closes;
+  Check(CheckPairEnd(GetCurrentProcess(), native, 7000, 7001, 1) == -EPERM &&
+        pair_closes == closed_before && handles.size() == owners && !pair.native[0]->closed,
+        "failed stream linger normalization rejects the handle without an abortive closesocket");
+  pair.native[0]->linger = false;
+  pair.native[0]->linger_set_failure = false;
+  pair.native[0]->type_failure = true;
+  Check(CheckPairEnd(GetCurrentProcess(), native, 7000, 7001, 2) == -EPERM,
+        "native type query failure cannot authorize datagram cleanup");
+  pair.native[0]->type_failure = false;
+  pair.native[0]->short_type = true;
+  Check(CheckPairEnd(GetCurrentProcess(), native, 7000, 7001, 1) == -EPERM,
+        "a truncated native type response cannot authenticate a pair");
+  pair.native[0]->short_type = false;
+  pair.native[0]->forced_type = 3;
+  Check(CheckPairEnd(GetCurrentProcess(), native, 7000, 7001) == -EPERM,
+        "unsupported native socket kinds remain rejected even without a caller type hint");
+  Check(handles.size() == owners && Get(pair.handles[0].native) && !pair.native[0]->closed,
+        "all rejected type cases preserve the caller's exact live socket");
+}
 
 void SendFailureAndPartial() {
   Reset(); auto pair = MakePair(1); RightsDeliverySession session{reinterpret_cast<HANDLE>(2)};
@@ -764,6 +887,7 @@ void RetiredCapabilityCloseRetry() {
 }
 
 int main() {
+  fixture::NativePairAuthentication();
   fixture::SendFailureAndPartial();
   fixture::LostRepliesAndPeek();
   fixture::DatagramRecords();

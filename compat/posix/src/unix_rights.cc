@@ -13,11 +13,12 @@
 // outside the transport mutex, since their cleanup can contact the broker.
 //
 // Legacy token/position helpers remain for the ordinary no-broker transport
-// and focused compatibility diagnostics. Rights v10 rejects standalone
+// and focused compatibility diagnostics. Rights v11 rejects standalone
 // deposit: supported public managed I/O uses the transactional operations.
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -605,6 +606,51 @@ int ReadStatus(Reply& reply) {
   }
   return status == 0 ? 0 : (errno = -status, -1);
 }
+
+// Bind/listen serialize with the exact endpoint's other operations. Only the
+// broker's private busy status proves no native attempt ran; ordinary errno or
+// an ambiguous reply must never replay a control operation.
+int CallSocketControl(Request& request, std::shared_ptr<SocketTransferPin>& pin) {
+  struct Caller {
+    Request* request;
+    std::shared_ptr<SocketTransferPin>* pin;
+  } caller{&request, &pin};
+  auto cleanup = [](void* raw) {
+    auto& owner = *static_cast<Caller*>(raw);
+    // Winpthreads cancellation need not unwind C++ locals under -fno-exceptions.
+    // The mutex and reply are already gone at every cancellation point.
+    std::vector<uint8_t>().swap(owner.request->bytes);
+    owner.pin->reset();
+  };
+  int result = -1, error = errno;
+  pthread_cleanup_push(cleanup, &caller);
+  for (;;) {
+    pthread_testcancel();
+    {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      Reply reply;
+      if (!Call(request, &reply)) { error = errno; break; }
+      int32_t status;
+      if (!reply.Get(&status) || reply.at != reply.bytes.size() ||
+          status < -4095 || status > wire::kSocketControlBusy) {
+        BadReply();
+        error = errno;
+        break;
+      }
+      if (status != wire::kSocketControlBusy) {
+        result = status == 0 ? 0 : -1;
+        error = status == 0 ? errno : -status;
+        break;
+      }
+    }
+    // The captured triplet and request stay unchanged even if the caller's fd
+    // is closed/reused while another holder owns the canonical endpoint gate.
+    Sleep(10);
+  }
+  pthread_cleanup_pop(0);
+  errno = error;
+  return result;
+}
 }  // namespace
 
 int ManagedSocketBind(const SocketFd& state, const ws::Address& actual, const ws::Address& public_name) {
@@ -625,9 +671,7 @@ int ManagedSocketBind(const SocketFd& state, const ws::Address& actual, const ws
   request.Put<uint32_t>(static_cast<uint32_t>(public_length + 1));
   request.bytes.insert(request.bytes.end(), public_name.data, public_name.data + public_length);
   request.Put<uint8_t>(0);
-  std::lock_guard<std::mutex> lock(g_mutex);
-  Reply reply;
-  return Call(request, &reply) ? ReadStatus(reply) : -1;
+  return CallSocketControl(request, pin);
 }
 
 int ManagedSocketListen(const SocketFd& state, int backlog) {
@@ -637,9 +681,7 @@ int ManagedSocketListen(const SocketFd& state, int backlog) {
   request.Put<uint32_t>(wire::kSocketListen);
   if (!PutSocketPin(request, pin)) return -1;
   request.Put<int32_t>(backlog);
-  std::lock_guard<std::mutex> lock(g_mutex);
-  Reply reply;
-  return Call(request, &reply) ? ReadStatus(reply) : -1;
+  return CallSocketControl(request, pin);
 }
 
 int ManagedSocketConnect(const SocketFd& state, const ws::Address& address, bool* managed) {

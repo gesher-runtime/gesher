@@ -516,7 +516,7 @@ int PollWithObserver(void* records, size_t count, int timeout_ms, PollObserver o
 // SCM_RIGHTS through binderd's descriptor broker (unix_rights.cc). Each
 // returns false with errno set; EOPNOTSUPP when there is no broker.
 bool UnixRightsAvailable();
-// Compatibility probe for the process regression fixture only. Rights v10
+// Compatibility probe for the process regression fixture only. Rights v11
 // refuses this retired split deposit with EOPNOTSUPP and zero token words.
 // Production sendmsg uses PrepareSocketSend/SendPreparedSocket so descriptors
 // and native payload commit together, including when an RPC reply is lost.

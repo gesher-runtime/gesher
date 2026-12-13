@@ -45,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2107,7 +2108,7 @@ bool Lingers(uintptr_t s) {
          linger.onoff != 0;
 }
 
-// Does the caller's `handle` name an end of the loopback TCP connection
+// Does the caller's `handle` name an end of the loopback TCP or UDP connection
 // between ports `local` (that end's) and `peer`? The broker duplicates it and
 // asks Winsock: a process that holds no end of a connection cannot deposit
 // into or take from its queue. 0 if it does, else the status to answer:
@@ -2127,18 +2128,20 @@ int32_t CheckPairEnd(HANDLE client, uint64_t handle, uint16_t local, uint16_t pe
   BrokerInetAddress self = {}, other = {};
   int self_len = sizeof(self), other_len = sizeof(other);
   int type = 0, type_length = sizeof(type);
-  const bool named = api.sockname(s, &self, &self_len) == 0 && api.peername(s, &other, &other_len) == 0 &&
-      (!expected_type || (api.getopt(s, 0xffff, 0x1008, reinterpret_cast<char*>(&type), &type_length) == 0 &&
-                          type == expected_type));
+  const bool typed = api.getopt(s, kSolSocket, 0x1008, reinterpret_cast<char*>(&type), &type_length) == 0 &&
+                     type_length == sizeof(type) && (type == 1 || type == 2);
+  const bool named = typed && (!expected_type || type == expected_type) &&
+                     api.sockname(s, &self, &self_len) == 0 && api.peername(s, &other, &other_len) == 0;
   // The copy goes with closesocket, so that Winsock forgets the handle it
   // just learned; only this handle closes. A socket with SO_LINGER on would
   // linger, or reset the connection (linger 0), in that closesocket even
   // with other handles open. Gesher keeps an AF_UNIX pair's SO_LINGER in its
-  // description, never on the native socket (socket.cc), so a pair end never
-  // has it: a socket that does is not the end it was presented as (refused
-  // below), and its linger is turned off before the copy closes. That
-  // changes only the presenting caller's own socket, never a pair's.
-  bool lingers = Lingers(s);
+  // description, never on the native socket (socket.cc), so normalize an
+  // unexpected native linger before closing the copy. SO_LINGER is only
+  // supported by reliable connection-oriented protocols; native UDP must
+  // not be rejected for refusing it. Only an independently verified native
+  // datagram bypasses this cleanup, never the caller's expected type.
+  bool lingers = (!typed || type != 2) && Lingers(s);
   if (lingers) {
     const BrokerLinger off = {0, 0};
     lingers = api.setopt(s, kSolSocket, kSoLinger, reinterpret_cast<const char*>(&off), sizeof(off)) != 0;
@@ -2602,7 +2605,8 @@ int32_t ManagedBind(HANDLE pipe, HANDLE process, uint64_t native, uint64_t secti
   CallerImpersonation caller(pipe);
   if (!caller.Active()) return -EACCES;
   socket_shared::Gate endpoint_gate(imported.view, 0);
-  if (endpoint_gate.Error() != ERROR_SUCCESS) return -EAGAIN;
+  if (endpoint_gate.Error() != ERROR_SUCCESS)
+    return endpoint_gate.Error() == ERROR_TIMEOUT ? wire::kSocketControlBusy : -EIO;
   std::lock_guard<std::mutex> lock(g_rights_lock);
   if (g_socket_listeners.count(imported.view->Id()) || g_endpoint_connections.count(imported.view->Id()))
     return -EINVAL;
@@ -2649,7 +2653,8 @@ int32_t ManagedListen(HANDLE pipe, HANDLE process, uint64_t native, uint64_t sec
   if (!caller.Active()) return -EACCES;
   std::lock_guard<std::mutex> lock(g_rights_lock);
   socket_shared::Gate endpoint_gate(imported.view, 0);
-  if (endpoint_gate.Error() != ERROR_SUCCESS) return -EAGAIN;
+  if (endpoint_gate.Error() != ERROR_SUCCESS)
+    return endpoint_gate.Error() == ERROR_TIMEOUT ? wire::kSocketControlBusy : -EIO;
   auto known = g_socket_listeners.find(imported.view->Id());
   if (g_endpoint_connections.count(imported.view->Id())) return -EINVAL;
   // A pathname cannot reconstruct a bind generation: it may have moved or
@@ -3184,7 +3189,7 @@ void ReapSocketLifetimes() {
                                  &capability, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
                 !DuplicateHandle(GetCurrentProcess(), value->observer->view->GateHandle(), GetCurrentProcess(),
                                  &gate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-              if (capability) CloseHandle(capability);
+              CloseSocketHandles({nullptr, capability, gate});
               continue;
             }
             sockets.push_back({value->native, capability, gate});

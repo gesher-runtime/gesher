@@ -31,7 +31,9 @@ function Run-Owned([string]$Name, [int]$Timeout, [string]$Executable, [string[]]
     $text = Get-Content -LiteralPath $log -Raw
     Write-Host $text
     if ($code -ne $Expected -or $controllerText -notmatch 'empty=1' -or $text -notmatch $Marker) {
-        throw "Owned fixture failed: $Name exit=$code expected=$Expected"
+        $failure = [InvalidOperationException]::new("Owned fixture failed: $Name exit=$code expected=$Expected")
+        $failure.Data['OwnedTreeEmpty'] = ($controllerText -match 'empty=1')
+        throw $failure
     }
     return $controllerText
 }
@@ -60,15 +62,32 @@ if ($orphanControl -notmatch 'root_exit=0 result=125 empty=1 terminated=1 active
 }
 # Each invocation owns a fresh broker, all fixture descendants, and a private
 # writable directory. One attempt only; a failure cannot be replaced by a retry.
+# A failed fixture with confirmed process-tree cleanup does not hide the other
+# independent contracts. Every failure is retained and fails the final result.
+$fixtureFailures = [Collections.Generic.List[string]]::new()
+function Run-Fixture([string]$Name, [int]$Timeout, [string]$Executable, [string[]]$Arguments, [string]$Marker) {
+    try {
+        [void](Run-Owned $Name $Timeout $Executable $Arguments 0 $Marker)
+    } catch {
+        # Continue only after the supervisor proved that the owned tree ended.
+        # A controller/logging failure cannot qualify the next fixture's run.
+        if ($_.Exception.Data['OwnedTreeEmpty'] -ne $true) { throw }
+        $fixtureFailures.Add("${Name}: $($_.Exception.Message)")
+        Write-Host "UNIX_RIGHTS_FIXTURE_FAILURE name=$Name error=$($_.Exception.Message)"
+    }
+}
 $invoke = (Resolve-Path -LiteralPath 'tools/unix-rights-retirement/invoke.ps1').Path
 foreach ($name in @('last_close', 'transferred_close', 'socket_identity', 'linger_contract', 'path_contract')) {
-    [void](Run-Owned $name 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', $name) 0 ('UNIX_RIGHTS_FIXTURE_SUCCESS name=' + $name))
+    Run-Fixture $name 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', $name) ('UNIX_RIGHTS_FIXTURE_SUCCESS name=' + $name)
 }
-[void](Run-Owned 'rights-processes' 240000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_rights_process_test') 0 'unix rights processes: [1-9][0-9]* checks, 0 failures')
-[void](Run-Owned 'rights-public-native' 90000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_rights_guest_contract') 0 'unix_rights: all passed')
-[void](Run-Owned 'seqpacket-public-native' 90000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_seqpacket_guest_contract') 0 'unix_seqpacket: all passed \(with a broker\)')
-[void](Run-Owned 'seqpacket-without-broker' 90000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_seqpacket_guest_contract', '-WithoutBroker') 0 'unix_seqpacket: all passed \(without a broker\)')
-[void](Run-Owned 'rights-without-broker' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_rights_guest_contract', '-WithoutBroker') 0 'unix_rights: all passed \(without a broker\)')
-[void](Run-Owned 'linger-without-broker' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'linger_contract', '-WithoutBroker') 0 'linger contracts: [1-9][0-9]* checks, 0 failures')
-[void](Run-Owned 'binder-sockets' 120000 (Join-Path $Dir 'binder_probe.exe') @() 0 'binder probe: all passed')
+Run-Fixture 'rights-processes' 240000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_rights_process_test') 'unix rights processes: [1-9][0-9]* checks, 0 failures'
+Run-Fixture 'rights-public-native' 90000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_rights_guest_contract') 'unix_rights: all passed'
+Run-Fixture 'seqpacket-public-native' 90000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_seqpacket_guest_contract') 'unix_seqpacket: all passed \(with a broker\)'
+Run-Fixture 'seqpacket-without-broker' 90000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_seqpacket_guest_contract', '-WithoutBroker') 'unix_seqpacket: all passed \(without a broker\)'
+Run-Fixture 'rights-without-broker' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'unix_rights_guest_contract', '-WithoutBroker') 'unix_rights: all passed \(without a broker\)'
+Run-Fixture 'linger-without-broker' 45000 $pwsh @('-NoProfile', '-File', $invoke, '-Dir', $Dir, '-Name', 'linger_contract', '-WithoutBroker') 'linger contracts: [1-9][0-9]* checks, 0 failures'
+Run-Fixture 'binder-sockets' 120000 (Join-Path $Dir 'binder_probe.exe') @() 'binder probe: all passed'
+if ($fixtureFailures.Count) {
+    throw ("Unix socket component failed in $($fixtureFailures.Count) fixture(s):`n" + ($fixtureFailures -join "`n"))
+}
 Write-Host "UNIX_RIGHTS_COMPONENT_SUCCESS source=$head windows=$([Environment]::OSVersion.VersionString)"

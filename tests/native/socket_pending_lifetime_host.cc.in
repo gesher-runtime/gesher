@@ -10,6 +10,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 #include "binder_wire.h"
 #include "socket_lifetime_graph.h"
@@ -35,6 +36,7 @@ std::map<HANDLE, Handle> handles;
 uintptr_t next_handle = 100;
 bool count_fails = false;
 HANDLE fail_close = nullptr;
+bool fail_gate_duplicate = false, fail_copied_section_close = false;
 std::set<std::string> files;
 std::vector<Kind> closes;
 HANDLE New(Kind kind, socket_shared::Identity id) {
@@ -56,7 +58,15 @@ HANDLE GetCurrentProcess() { return reinterpret_cast<HANDLE>(1); }
 bool DuplicateHandle(HANDLE, HANDLE source, HANDLE, HANDLE* out, unsigned, bool, unsigned) {
   auto found = fixture::handles.find(source);
   if (found == fixture::handles.end()) return false;
+  if (fixture::fail_gate_duplicate && found->second.kind == fixture::Kind::kGate) {
+    fixture::fail_gate_duplicate = false;
+    return false;
+  }
   *out = fixture::New(found->second.kind, found->second.id);
+  if (fixture::fail_copied_section_close && found->second.kind == fixture::Kind::kSection) {
+    fixture::fail_copied_section_close = false;
+    fixture::fail_close = *out;
+  }
   return true;
 }
 LONG64 InterlockedExchange64(volatile LONG64* value, LONG64 next) {
@@ -73,6 +83,7 @@ struct View {
   Identity Id() const { return state.endpoint; }
   State* Data() { return &state; }
   HANDLE GateHandle() const { return gate; }
+  ~View() { if (gate) CloseHandle(gate); }
 };
 struct Gate {
   Gate(const std::shared_ptr<View>&, unsigned) {}
@@ -91,9 +102,15 @@ unsigned CapabilityHandleCount(HANDLE section, uint32_t* count) {
 
 std::mutex g_rights_lock, g_socket_reaper_lock, g_socket_observers_lock, g_socket_quarantine_lock;
 bool RegistryUnlocked() {
-  if (!g_rights_lock.try_lock()) return false;
-  g_rights_lock.unlock();
-  return true;
+  bool unlocked = false;
+  std::thread observer([&] {
+    if (g_rights_lock.try_lock()) {
+      unlocked = true;
+      g_rights_lock.unlock();
+    }
+  });
+  observer.join();
+  return unlocked;
 }
 struct SocketHandles { HANDLE native = 0, section = 0, gate = 0; };
 std::vector<SocketHandles> g_socket_quarantine;
@@ -219,6 +236,40 @@ int main() {
     fixture::Check(fixture::handles.count(owned.native) == static_cast<size_t>(native_closed),
                    "capability-only retry never closes a reused native handle value");
     if (native_closed) CloseHandle(owned.native);
+  }
+  {
+    const socket_shared::Identity id{{93, 0}};
+    auto view = std::make_shared<socket_shared::View>();
+    view->state.endpoint = id;
+    view->state.role = static_cast<uint64_t>(socket_shared::Role::kListener);
+    view->state.phase = static_cast<uint64_t>(socket_shared::Phase::kConnected);
+    view->gate = fixture::New(fixture::Kind::kGate, id);
+    auto observer = std::make_shared<SocketObserver>();
+    observer->view = view;
+    observer->section = fixture::New(fixture::Kind::kSection, id);
+    auto listener = std::make_shared<ManagedListener>();
+    listener->observer = observer;
+    const HANDLE native = listener->native = fixture::New(fixture::Kind::kNative, id);
+    listener->file_key = "listener-file-generation";
+    g_socket_observers.emplace(id, observer);
+    g_socket_listeners.emplace(id, listener);
+    g_listener_files.emplace(listener->file_key, listener);
+    observer.reset();
+    listener.reset();
+    fixture::fail_gate_duplicate = true;
+    fixture::fail_copied_section_close = true;
+    ReapSocketLifetimes();
+    fixture::Check(g_socket_quarantine.empty() && fixture::handles.size() == 3 &&
+                       fixture::handles.count(native),
+                   "collector's automatic retry closes only the failed auxiliary owner, preserving the listener native");
+    fixture::Check(g_socket_listeners.count(id) && g_socket_observers.count(id),
+                   "failed auxiliary acquisition leaves the exact listener generation registered");
+    ReapSocketLifetimes();
+    fixture::Check(g_socket_quarantine.empty() && !g_socket_listeners.count(id) &&
+                       !g_socket_observers.count(id) && !fixture::handles.count(native),
+                   "automatic retry allows the original listener's final native retirement");
+    view.reset();
+    fixture::Check(fixture::handles.empty(), "listener acquisition rollback and retry leave no handle owner behind");
   }
   {
     Pending pending(true);

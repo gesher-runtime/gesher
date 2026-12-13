@@ -72,7 +72,11 @@ ptrdiff_t RecvOwned(Socket, Buffer* buffers, size_t count, int, Address* from,
                    int*, UnixCredentials*, RightsToken*, std::vector<int>*) {
   fixture::asked_receive_address = from != nullptr;
   // Winsock ignores source output on stream sockets; datagrams return it.
-  if (from && !description->unix_named_stream) *from = fixture::peer;
+  const auto* shared = description->shared ? description->shared->Data() : nullptr;
+  const bool unix_stream = description->unix_named_stream ||
+      (shared && shared->native_family == gesher::socket_shared::kNativeUnix &&
+       shared->native_type == gesher::socket_shared::kNativeStream);
+  if (from && !unix_stream) *from = fixture::peer;
   if (fixture::receive_result > 0 && count && buffers[0].len)
     static_cast<char*>(buffers[0].data)[0] = 'x';
   errno = fixture::receive_result < 0 ? EAGAIN : E2BIG;
@@ -143,6 +147,28 @@ int main() {
   Check("canonical unnamed peer leaves the caller source buffer untouched",
         RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 && size == 0 &&
         std::memcmp(&name, &unchanged, sizeof(name)) == 0 && errno == E2BIG);
+
+  Reset(false); InitName(); size = sizeof(name);
+  description->shared = std::make_shared<gesher::socket_shared::View>();
+  canonical = description->shared->Data();
+  canonical->native_family = gesher::socket_shared::kNativeUnix;
+  canonical->native_type = gesher::socket_shared::kNativeStream;
+  std::memcpy(canonical->peer_name, original, sizeof(original));
+  canonical->peer_name_size = sizeof(original) + 1;
+  Check("byte-only Unix stream uses canonical peer spelling without selecting the rights protocol",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == sizeof(sa_family_t) + sizeof(original) && std::strcmp(name.sun_path, original) == 0 &&
+        !description->unix_named_stream && !asked_receive_address && peer_calls == 1 && errno == E2BIG);
+  canonical->peer_name_size = 0;
+  InitName(); size = sizeof(name);
+  Check("unregistered native Unix stream queries its real peer after receiving bytes",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 1 &&
+        size == sizeof(sa_family_t) + peer.data_len && std::strcmp(name.sun_path, "listener.sock") == 0 &&
+        !asked_receive_address && peer_calls == 2 && errno == E2BIG);
+  receive_result = 0; InitName(); size = sizeof(name);
+  Check("byte-only Unix stream EOF leaves the source buffer untouched",
+        RecvBuffers(1, &buffer, 1, 0, reinterpret_cast<sockaddr*>(&name), &size) == 0 &&
+        size == 0 && peer_calls == 2 && std::memcmp(&name, &unchanged, sizeof(name)) == 0 && errno == E2BIG);
 
   Reset(); InitName(); size = sizeof(name); receive_result = 0;
   Check("EOF has no source and needs no peer query",

@@ -431,7 +431,9 @@ SocketIoResult ReceiveSocketIoDatagram(const SocketIoEndpoint& endpoint, const S
   result.gid = header.gid;
   if (header.descriptors) {
     uint64_t token[2];
-    memcpy(token, record.data() + sizeof(header), sizeof(token));
+    const auto token_bytes = std::span<const uint8_t>(record.data(), static_cast<size_t>(received))
+                                 .subspan(sizeof(header), sizeof(token));
+    memcpy(token, token_bytes.data(), token_bytes.size());
     CaptureSocketIoRights(endpoint, token, header.descriptors, &result);
   }
   if (!(request.flags & kIoMsgPeek)) {
@@ -664,7 +666,8 @@ SocketIoResult ReceiveSocketIoRecord(const SocketIoEndpoint& endpoint, const Soc
   result.gid = header.gid;
   if (header.descriptors) {
     uint64_t token[2];
-    memcpy(token, record.data() + sizeof(header), sizeof(token));
+    const auto token_bytes = std::span<const uint8_t>(record).subspan(sizeof(header), sizeof(token));
+    memcpy(token, token_bytes.data(), token_bytes.size());
     CaptureSocketIoRights(endpoint, token, header.descriptors, &result);
   }
   if (!peek) {

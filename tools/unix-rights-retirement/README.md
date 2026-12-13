@@ -88,6 +88,7 @@ python3 tools/test_unix_rights_delivery.py --sanitize
 python3 tools/test_socket_lifetime_graph.py --sanitize
 python3 tools/test_socket_shared_lifecycle.py --sanitize
 python3 tools/test_socket_partial_acquisition.py --sanitize
+python3 tools/test_socket_control_busy.py --sanitize
 python3 tools/test_socket_io_broker.py --sanitize
 python3 tools/test_socket_pending_lifetime.py --sanitize
 python3 tools/test_rights_process_quota.py --sanitize

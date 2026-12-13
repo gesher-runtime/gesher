@@ -29,6 +29,7 @@
 #include <unistd.h>
 #include <windows.h>
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -403,8 +404,10 @@ int Server() {
         EXPECT(object.cookie == (kFdCookie & 0xffffffffu));
         retained_socket = static_cast<int>(object.handle);
         EXPECT(HasLinger(retained_socket, 1, 7));
-        const char* path = reinterpret_cast<const char*>(tr.data.ptr.buffer) + sizeof(binder_fd_object);
-        const size_t available = tr.data_size - sizeof(binder_fd_object);
+        const auto path_bytes = std::span<const char>(reinterpret_cast<const char*>(tr.data.ptr.buffer),
+                                                      tr.data_size).subspan(sizeof(binder_fd_object));
+        const char* path = path_bytes.data();
+        const size_t available = path_bytes.size();
         const size_t length = strnlen(path, available);
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
