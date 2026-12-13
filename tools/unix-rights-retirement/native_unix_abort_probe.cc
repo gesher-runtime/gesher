@@ -250,7 +250,8 @@ int PeekVector(SOCKET value, bool from, char* byte, DWORD* received, int* error)
   } while (GetTickCount64() < end);
   return result;
 }
-bool NativeControlContext(unsigned kind) {
+bool NativeControlContext(unsigned kind, bool* supported) {
+  *supported = false;
   Pair pair;
   if (!Open(&pair, 110 + kind, true) || Accept(&pair) != 0) {
     std::printf("native_control_context_case=%u setup=failed error=%d\n", kind, WSAGetLastError());
@@ -297,6 +298,8 @@ bool NativeControlContext(unsigned kind) {
   const int reverse_sent = send(pair.accepted, "R", 1, 0);
   const int reverse_received = reverse_sent == 1 ? ReadByte(control, &reverse_byte, &reverse_error) : -2;
   const bool controls = shut == 0 && peer_eof == 0 && reverse_received == 1 && reverse_byte == 'R';
+  *supported = controls && from_result == 0 && from_count == 1 && from_byte == 'Q' &&
+               recv_result == 0 && recv_count == 1 && recv_byte == 'Q';
   std::printf("native_control_context_case=%u method=%s owner_closed=1 owner_close_error=0 duplicate_error=%d "
               "control_available=1 queued=%d wsarecvfrom_result=%d wsarecvfrom_error=%d wsarecvfrom_count=%lu "
               "wsarecvfrom_byte=%d wsarecv_result=%d wsarecv_error=%d wsarecv_count=%lu wsarecv_byte=%d "
@@ -309,7 +312,8 @@ bool NativeControlContext(unsigned kind) {
   if (separate && closesocket(control) != 0) return false;
   return queued == 1 && drain_result == 1 && drained == 'Q';
 }
-bool NativeReceiveContext(bool survivor) {
+bool NativeReceiveContext(bool survivor, bool* supported) {
+  *supported = false;
   Pair pair;
   if (!Open(&pair, 120 + unsigned(survivor), true) || Accept(&pair) != 0) return false;
   char proof = 0;
@@ -345,6 +349,7 @@ bool NativeReceiveContext(bool survivor) {
                        std::memcmp(second, "CD", 2) == 0;
   const bool waited_for_timeout = empty_result == SOCKET_ERROR &&
       (empty_error == WSAETIMEDOUT || empty_error == WSAEWOULDBLOCK) && waited >= 50;
+  *supported = waited_for_timeout && scatter;
   std::printf("native_wsarecv_owner_closed=1 alias=%s empty_result=%d empty_error=%d empty_count=%lu "
               "empty_wait_ms=%llu actual_timeout=%d scatter_queued=%d scatter_result=%d scatter_error=%d "
               "scatter_count=%lu scatter_first=%d,%d scatter_second=%d,%d actual_scatter=%d characterization_complete=1\n",
@@ -434,11 +439,17 @@ int main() {
   const bool contexts_complete = BrokerProviderContext();
   if (!contexts_complete) std::printf("native_broker_context_characterization=failed\n");
   unsigned control_cases = 0;
-  for (unsigned kind = 0; kind < 4; ++kind) if (NativeControlContext(kind)) ++control_cases;
+  bool control_supported[4]{};
+  for (unsigned kind = 0; kind < 4; ++kind) if (NativeControlContext(kind, &control_supported[kind])) ++control_cases;
   std::printf("native_control_context_characterization_complete=%d cases_completed=%u\n",
               int(control_cases == 4), control_cases);
-  const bool original_receive = NativeReceiveContext(false);
-  const bool survivor_receive = NativeReceiveContext(true);
+  bool original_stream_receive = false, survivor_stream_receive = false;
+  const bool original_receive = NativeReceiveContext(false, &original_stream_receive);
+  const bool survivor_receive = NativeReceiveContext(true, &survivor_stream_receive);
+  const bool provider_supported = control_supported[2] && original_stream_receive && survivor_stream_receive;
+  std::printf("native_required_provider_capabilities=%d documented_shutdown=%d original_stream_receive=%d "
+              "survivor_stream_receive=%d\n", int(provider_supported), int(control_supported[2]),
+              int(original_stream_receive), int(survivor_stream_receive));
   bool all_immediate = true;
   unsigned index = 0, completed = 0;
   for (bool before_accept : {false, true}) for (int payload : {1, 32}) for (bool with_shutdown : {false, true}) {
@@ -452,5 +463,5 @@ int main() {
               int(completed == 8 && all_immediate));
   WSACleanup();
   return completed == 8 && names_complete && contexts_complete && control_cases == 4 &&
-         original_receive && survivor_receive ? 0 : 2;
+         original_receive && survivor_receive && provider_supported ? 0 : 2;
 }

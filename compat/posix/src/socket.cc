@@ -700,8 +700,16 @@ int shutdown(int fd, int how) {
             static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
           (state.description->shared->Flags() & gesher::socket_shared::kNamedStream) == 0)
         return errno = ENOTCONN, -1;
-      if (!managed && !state.description->unix_seqpacket_pair.load())
+      if (!managed && !state.description->unix_seqpacket_pair.load()) {
+        const auto* shared = state.description->shared->Data();
+        if (shared->native_family == gesher::socket_shared::kNativeUnix &&
+            shared->native_type == gesher::socket_shared::kNativeStream &&
+            gesher::socket_shared::Read(&shared->role) ==
+                static_cast<uint64_t>(gesher::socket_shared::Role::kBound) &&
+            (gesher::socket_shared::Read(&shared->io_flags) & gesher::socket_shared::kByteOnlyConnected) != 0)
+          return ws::ShutdownWithProviderContext(state.socket, state.description, how != SHUT_WR, how != SHUT_RD);
         return ws::Shutdown(state.socket, how != SHUT_WR, how != SHUT_RD);
+      }
     }
     if (managed) {
       std::shared_ptr<gesher::SocketTransferPin> pin;

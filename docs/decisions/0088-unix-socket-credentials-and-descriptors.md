@@ -262,6 +262,16 @@ send and shutdown return `ENOTCONN`, and stream receive returns `EINVAL`;
 none enters the descriptor protocol or reads private bytes. A later call
 selects ordinary native I/O only after positive association publication.
 
+An original pre-bind Winsock alias can retain an unbound provider context
+after another alias connects. Byte receive therefore uses the connected
+`WSARecv` entry, with canonical source names supplied separately. Established
+bound-client shutdown uses a temporary descriptor created through documented
+`WSADuplicateSocket`/`WSASocket`, selected before making one native shutdown
+call. Its canonical lifetime capability is acquired before the native
+descriptor; native close precedes capability release. Failed temporary closes
+retain their exact remaining ownership for retry. No permanent provider
+descriptor is added, and the caller's original alias remains unchanged.
+
 The classification work is bounded and retains explicit owners while pending.
 A partial or failed private exchange is aborted through native zero-timeout
 linger on the authenticated source handle, without a preceding shutdown;

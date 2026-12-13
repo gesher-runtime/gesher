@@ -289,6 +289,10 @@ Socket Accept(Socket s, Address* peer);
 int GetSockName(Socket s, Address* address);
 int GetPeerName(Socket s, Address* address);
 int Shutdown(Socket s, bool read, bool write);
+// Caller holds the source's canonical gate and native ownership mutex.
+// A temporary provider descriptor supplies current connected control state.
+int ShutdownWithProviderContext(Socket s, const std::shared_ptr<SocketDescription>& description,
+                                 bool read, bool write);
 int Available(Socket s, int* bytes);  // FIONREAD
 int BindInterface(Socket s, uint32_t ifindex);
 int BoundInterface(Socket s, uint32_t* ifindex);

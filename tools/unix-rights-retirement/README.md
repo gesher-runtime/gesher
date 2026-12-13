@@ -96,6 +96,11 @@ The runner requires `all_one_alias_abort_cases_reset_peer=1`; unsupported
 behavior fails the component because private bound-connect cancellation uses
 this capability. An additional `SD_BOTH` variant is reported separately and is
 not accepted as evidence for the no-shutdown production path.
+The probe also requires the documented temporary Winsock duplicate to produce
+real half-close, peer EOF and reverse bytes after the bind/connect owner closes.
+Both pre-bind aliases must preserve the actual connected `WSARecv` timeout and
+two-buffer scatter data. Unsupported observations remain in the log and make
+the executable fail; characterization completion alone is insufficient.
 Separate native name observations bind `./client` and `client` in distinct
 file generations, then identify accepted connections through actual first
 payload bytes. They record all local/peer spellings after connecting through
