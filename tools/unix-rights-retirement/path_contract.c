@@ -208,13 +208,29 @@ static void prove_bound_generations(int listener) {
                setsockopt(accepted[i], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0,
                "bound-client half-close checks have finite receive deadlines")) goto done;
     char eof;
-    if (!check(shutdown(clients[i], SHUT_WR) == 0 && recv(accepted[i], &eof, 1, 0) == 0,
-               "bound client's native write shutdown reaches the real accepted peer")) goto done;
+    const int source_shutdown = shutdown(clients[i], SHUT_WR);
+    const int source_shutdown_error = source_shutdown < 0 ? errno : 0;
+    printf("path_half_close client=%d stage=source_shutdown result=%d error=%d\n",
+           i, source_shutdown, source_shutdown_error);
+    if (!check(source_shutdown == 0, "bound client's native write shutdown succeeds")) goto done;
+    const ssize_t accepted_eof = recv(accepted[i], &eof, 1, 0);
+    const int accepted_eof_error = accepted_eof < 0 ? errno : 0;
+    printf("path_half_close client=%d stage=accepted_eof result=%lld error=%d\n",
+           i, (long long)accepted_eof, accepted_eof_error);
+    if (!check(accepted_eof == 0, "bound client's native write shutdown reaches the real accepted peer")) goto done;
     if (check(write(accepted[i], "z", 1) == 1,
               "bound-client write shutdown preserves reverse application data"))
       source_is(clients[i], 'z', "old", "half-closed bound client receives its listener's actual byte");
-    check(shutdown(accepted[i], SHUT_WR) == 0 && recv(clients[i], &eof, 1, 0) == 0,
-          "accepted native write shutdown reaches the original bound-client handle");
+    const int accepted_shutdown = shutdown(accepted[i], SHUT_WR);
+    const int accepted_shutdown_error = accepted_shutdown < 0 ? errno : 0;
+    printf("path_half_close client=%d stage=accepted_shutdown result=%d error=%d\n",
+           i, accepted_shutdown, accepted_shutdown_error);
+    if (!check(accepted_shutdown == 0, "accepted native write shutdown succeeds")) goto done;
+    const ssize_t source_eof = recv(clients[i], &eof, 1, 0);
+    const int source_eof_error = source_eof < 0 ? errno : 0;
+    printf("path_half_close client=%d stage=source_eof result=%lld error=%d\n",
+           i, (long long)source_eof, source_eof_error);
+    check(source_eof == 0, "accepted native write shutdown reaches the original bound-client handle");
   }
 done:
   close_owned(&alias);

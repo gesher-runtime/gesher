@@ -1,6 +1,7 @@
 // Characterize raw Winsock; this probe does not link the POSIX shim.
-// A completed observation is success even if a duplicate does not abort its
-// peer. The output explicitly records capability support rather than assuming it.
+// Individual diagnostic cases can characterize unsupported behavior. The
+// executable still requires the actual abort and provider capabilities used
+// by production; observation alone never satisfies those required summaries.
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -47,11 +48,16 @@ bool WaitWritable(SOCKET value) {
   }
   return false;
 }
-bool Open(Pair* pair, unsigned index, bool broker_context = false) {
+bool Open(Pair* pair, unsigned index, bool broker_context = false, bool production_flags = false) {
   std::snprintf(pair->name, sizeof(pair->name), "a%lu-%u", GetCurrentProcessId(), index);
   std::snprintf(pair->client_name, sizeof(pair->client_name), "./c%lu-%u", GetCurrentProcessId(), index);
-  pair->listener = socket(AF_UNIX, SOCK_STREAM, 0);
-  pair->source = socket(AF_UNIX, SOCK_STREAM, 0);
+  const auto create = [production_flags] {
+    return production_flags ? WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0,
+                                         WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT)
+                            : socket(AF_UNIX, SOCK_STREAM, 0);
+  };
+  pair->listener = create();
+  pair->source = create();
   if (pair->listener == INVALID_SOCKET || pair->source == INVALID_SOCKET ||
       !Nonblocking(pair->listener) || !Nonblocking(pair->source)) return false;
   if (broker_context) {
@@ -250,6 +256,86 @@ int PeekVector(SOCKET value, bool from, char* byte, DWORD* received, int* error)
   } while (GetTickCount64() < end);
   return result;
 }
+int ReadVector(SOCKET value, char* byte, DWORD* received, int* error) {
+  const ULONGLONG end = GetTickCount64() + 1000;
+  int result;
+  do {
+    WSABUF buffer{1, byte};
+    DWORD flags = 0;
+    *received = 0;
+    result = WSARecv(value, &buffer, 1, received, &flags, nullptr, nullptr);
+    *error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
+    if (*error != WSAEWOULDBLOCK) return result;
+    Sleep(1);
+  } while (GetTickCount64() < end);
+  return result;
+}
+bool NativeImmediateControl(bool* supported) {
+  *supported = false;
+  Pair pair;
+  if (!Open(&pair, 130, true, true) || Accept(&pair) != 0) return false;
+  char byte = 0;
+  int error = 0;
+  if (send(pair.duplicate, "N", 1, 0) != 1 || ReadByte(pair.accepted, &byte, &error) != 1 || byte != 'N')
+    return false;
+  u_long blocking = 0;
+  if (ioctlsocket(pair.duplicate, FIONBIO, &blocking) != 0 ||
+      ioctlsocket(pair.accepted, FIONBIO, &blocking) != 0 || closesocket(pair.duplicate) != 0) return false;
+  pair.duplicate = INVALID_SOCKET;
+  const SOCKET exported = Duplicate(pair.accepted);
+  if (exported == INVALID_SOCKET) return false;
+  if (closesocket(pair.accepted) != 0) { closesocket(exported); return false; }
+  pair.accepted = exported;
+  DWORD timeout = 1000;
+  for (SOCKET value : {pair.source, pair.accepted}) {
+    if (ioctlsocket(value, FIONBIO, &blocking) != 0 ||
+        setsockopt(value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0)
+      return false;
+  }
+  DWORD count = 0;
+  if (send(pair.source, "A", 1, 0) != 1 || ReadVector(pair.accepted, &byte, &count, &error) != 0 ||
+      count != 1 || byte != 'A' || send(pair.accepted, "Q", 1, 0) != 1 ||
+      ReadVector(pair.source, &byte, &count, &error) != 0 || count != 1 || byte != 'Q') return false;
+  WSAPROTOCOL_INFOW info{};
+  const int duplicate_result = WSADuplicateSocketW(pair.source, GetCurrentProcessId(), &info);
+  const int duplicate_error = duplicate_result == 0 ? 0 : WSAGetLastError();
+  const SOCKET control = duplicate_result == 0
+      ? WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
+                   WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT) : INVALID_SOCKET;
+  const int create_error = control == INVALID_SOCKET ? WSAGetLastError() : 0;
+  if (control == INVALID_SOCKET) {
+    std::printf("native_immediate_control owner_closed=1 accepted_owner_closed=1 duplicate_error=%d create_error=%d supported=0\n",
+                duplicate_error, create_error);
+    return true;
+  }
+  // Exactly the production sequence: no query, receive, or mode update on
+  // the new provider descriptor before shutdown, and close before peer I/O.
+  const int shut = shutdown(control, SD_SEND);
+  const int shutdown_error = shut == 0 ? 0 : WSAGetLastError();
+  const int closed = closesocket(control);
+  const int close_error = closed == 0 ? 0 : WSAGetLastError();
+  if (closed != 0) pair.duplicate = control;
+  char eof_byte = 0, reverse_byte = 0, raw_byte = 0;
+  DWORD eof_count = 0, reverse_count = 0;
+  int eof_error = 0, raw_eof_error = 0, reverse_error = 0, raw_reverse_error = 0;
+  const int eof_result = shut == 0 ? ReadVector(pair.accepted, &eof_byte, &eof_count, &eof_error) : -2;
+  const int raw_eof = shut == 0 ? ReadByte(pair.accepted, &raw_byte, &raw_eof_error) : -2;
+  const int reverse_sent = send(pair.accepted, "R", 1, 0);
+  const int reverse_result = reverse_sent == 1 ? ReadVector(pair.source, &reverse_byte, &reverse_count, &reverse_error) : -2;
+  const int raw_reverse = reverse_result < 0 && reverse_sent == 1
+      ? ReadByte(pair.source, &raw_byte, &raw_reverse_error) : -2;
+  *supported = shut == 0 && closed == 0 && eof_result == 0 && eof_count == 0 && raw_eof == 0 &&
+               reverse_result == 0 && reverse_count == 1 && reverse_byte == 'R';
+  std::printf("native_immediate_control owner_closed=1 accepted_owner_closed=1 wide_api=1 flags=129 "
+              "temp_unprimed=1 shutdown_result=%d shutdown_error=%d temp_close_result=%d temp_close_error=%d "
+              "accepted_wsarecv_result=%d accepted_wsarecv_count=%lu accepted_wsarecv_error=%d "
+              "accepted_raw_eof=%d accepted_raw_error=%d original_wsarecv_result=%d original_wsarecv_count=%lu "
+              "original_wsarecv_error=%d original_byte=%d original_raw_reverse=%d original_raw_error=%d "
+              "supported=%d\n", shut, shutdown_error, closed, close_error, eof_result, eof_count, eof_error,
+              raw_eof, raw_eof_error, reverse_result, reverse_count, reverse_error, int(reverse_byte),
+              raw_reverse, raw_reverse_error, int(*supported));
+  return closed == 0;
+}
 bool NativeControlContext(unsigned kind, bool* supported) {
   *supported = false;
   Pair pair;
@@ -446,10 +532,14 @@ int main() {
   bool original_stream_receive = false, survivor_stream_receive = false;
   const bool original_receive = NativeReceiveContext(false, &original_stream_receive);
   const bool survivor_receive = NativeReceiveContext(true, &survivor_stream_receive);
-  const bool provider_supported = control_supported[2] && original_stream_receive && survivor_stream_receive;
+  bool immediate_supported = false;
+  const bool immediate_control_complete = NativeImmediateControl(&immediate_supported);
+  const bool provider_supported = control_supported[2] && original_stream_receive && survivor_stream_receive &&
+                                  immediate_control_complete && immediate_supported;
   std::printf("native_required_provider_capabilities=%d documented_shutdown=%d original_stream_receive=%d "
-              "survivor_stream_receive=%d\n", int(provider_supported), int(control_supported[2]),
-              int(original_stream_receive), int(survivor_stream_receive));
+              "survivor_stream_receive=%d immediate_control_complete=%d immediate_control_supported=%d\n",
+              int(provider_supported), int(control_supported[2]), int(original_stream_receive),
+              int(survivor_stream_receive), int(immediate_control_complete), int(immediate_supported));
   bool all_immediate = true;
   unsigned index = 0, completed = 0;
   for (bool before_accept : {false, true}) for (int payload : {1, 32}) for (bool with_shutdown : {false, true}) {
@@ -462,6 +552,7 @@ int main() {
               "all_one_alias_abort_cases_reset_peer=%d\n", int(completed == 8), completed,
               int(completed == 8 && all_immediate));
   WSACleanup();
-  return completed == 8 && names_complete && contexts_complete && control_cases == 4 &&
-         original_receive && survivor_receive && provider_supported ? 0 : 2;
+  return completed == 8 && all_immediate && names_complete && contexts_complete && control_cases == 4 &&
+         original_receive && survivor_receive && immediate_control_complete && immediate_supported &&
+         provider_supported ? 0 : 2;
 }
