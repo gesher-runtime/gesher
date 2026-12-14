@@ -400,7 +400,15 @@ int Access(const char* path, int mode, bool follow) {
                            FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT));
 
   }
-  if (h == INVALID_HANDLE_VALUE) return gesher::FailWithLastError();
+  if (h == INVALID_HANDLE_VALUE) {
+    const DWORD err = GetLastError();
+    if (!rooted && err == ERROR_ACCESS_DENIED &&
+        gesher::IsRuntimeTraverseAncestor(windows)) {
+      return (mode & (R_OK | W_OK)) != 0 ? (errno = EACCES, -1) : 0;
+    }
+    SetLastError(err);
+    return gesher::FailWithLastError();
+  }
   if (!rooted.IsBrokeredShared() && !gesher::CheckExternalStorageHandle(h, access_kind)) {
     CloseHandle(h);
     return errno = EACCES, -1;

@@ -169,6 +169,17 @@ int StatPath(const char* path, struct stat* buf, bool follow, int depth = 0) {
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT));
       if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (!inherited && err == ERROR_ACCESS_DENIED &&
+            gesher::IsRuntimeTraverseAncestor(windows)) {
+          Clear(buf);
+          buf->st_mode = S_IFDIR | 0711;
+          buf->st_nlink = 2;
+          buf->st_dev = kProcDevice;
+          buf->st_ino = gesher::procfs::Inode(gesher::LinuxPath(windows.c_str()));
+          return 0;
+        }
+        SetLastError(err);
         return inherited ? (errno = EACCES, -1) : gesher::FailWithLastError();
       }
       int result = gesher::CheckExternalStorageHandle(h, gesher::AccessKind::kStat)

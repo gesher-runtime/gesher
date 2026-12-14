@@ -3,6 +3,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace gesher {
 
@@ -41,5 +42,11 @@ void ForgetPcStorageMapping(const std::wstring& windows_path);
 bool IsBlockedPcSystemPath(const std::wstring& canon_path, const std::wstring& data_root);
 bool IsBlockedPcSystemPath(const std::wstring& canon_path, const std::wstring& data_root,
                            const std::wstring& user_profile);
+
+// Returns true if `windows_path` is a strict ancestor directory along the
+// path to the process's Android data or runtime roots (traverse-only for stat/access).
+bool IsRuntimeTraverseAncestor(const std::wstring& windows_path,
+                               const std::wstring& data_root,
+                               const std::vector<std::wstring>& runtime_roots);
 
 }  // namespace gesher
