@@ -170,7 +170,14 @@ final class Installer {
     }
 
     /** Build installed code paths in the same physical namespace the parser validates. */
-    static File codeRoot() throws IOException {
+    static java.nio.file.Path createAddonCode(String name) throws IOException {
+        if (!MicrogAddons.PACKAGES.contains(name)) throw new IllegalArgumentException("Invalid addon slot");
+        var root = codeRoot().toPath();
+        Files.createDirectories(root);
+        return Files.createTempDirectory(root, name + "-");
+    }
+
+    private static File codeRoot() throws IOException {
         // On Windows, /mnt/<current-drive>/x and /x name the same directory;
         // canonicalization also expands host short names and preserves disk casing.
         // Normalize the configured device root before adding installer-owned names,

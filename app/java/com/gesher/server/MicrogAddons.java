@@ -27,9 +27,7 @@ public final class MicrogAddons {
         if (!PACKAGES.contains(name)) throw new IllegalArgumentException("Invalid addon slot");
         Path source = input.resolve(name + ".apk");
         if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) return null;
-        Path root = Installer.codeRoot().toPath();
-        Files.createDirectories(root);
-        Path code = Files.createTempDirectory(root, name + "-");
+        Path code = Installer.createAddonCode(name);
         Path base = code.resolve("base.apk");
         try {
             Files.move(source, base);
