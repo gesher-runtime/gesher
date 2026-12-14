@@ -170,7 +170,7 @@ final class Installer {
     }
 
     /** Build installed code paths in the same physical namespace the parser validates. */
-    private static File codeRoot() throws IOException {
+    static File codeRoot() throws IOException {
         // On Windows, /mnt/<current-drive>/x and /x name the same directory;
         // canonicalization also expands host short names and preserves disk casing.
         // Normalize the configured device root before adding installer-owned names,
