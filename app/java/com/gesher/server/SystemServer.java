@@ -378,8 +378,20 @@ public final class SystemServer {
                 } else {
                     // Storage recovery filtered the core. Keep committed
                     // applications ordinary and drop staged companions.
+                    List<ApkPackage> fallback = new ArrayList<>();
+                    for (ApkPackage previous : committed) {
+                        if (!previous.isSystemAddon()) continue;
+                        previous.setSystemAddon(false);
+                        // Only restore an older committed version when its
+                        // replacement passed both recovery checks above.
+                        if (packages.removeIf(p -> p != previous && p.isSystemAddon()
+                                && p.packageName.equals(previous.packageName))) {
+                            fallback.add(previous);
+                        }
+                    }
                     packages.removeIf(p -> p.isSystemAddon() && !committed.contains(p));
-                    for (ApkPackage p : committed) p.setSystemAddon(false);
+                    archiveLegacyKeyStores(fallback);
+                    packages.addAll(fallback);
                 }
             }
             identity.accept();
