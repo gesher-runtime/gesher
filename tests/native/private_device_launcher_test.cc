@@ -149,6 +149,34 @@ int wmain() {
   Check(!Route({L"input.apk", L"--single-process"}) && calls == before, "explicit cohost mode stays separately supervised");
   Check(!Route({L"input.apk", L"--Single-Process"}) && calls == before, "existing case-insensitive cohost flag stays separately supervised");
   Check(!Route({L"input.apk", L"--system-server"}) && calls == before, "explicit scoped mode stays separately supervised");
+  {
+    wchar_t temp[32768]{};
+    Check(GetTempPathW(static_cast<DWORD>(std::size(temp)), temp) != 0, "start sync fixture temp root");
+    const std::wstring start_profile = std::wstring(temp) + L"gesher-start-sync-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring cache = start_profile + L"\\public-shell";
+    const std::wstring pkg_dir = cache + L"\\org.example.app";
+    const std::wstring metadata = pkg_dir + L"\\metadata.properties";
+    Check(CreateDirectoryW(start_profile.c_str(), nullptr), "create start sync fixture profile");
+    SetEnvironmentVariableW(L"GESHER_PROFILE", start_profile.c_str());
+    transport = ERROR_SUCCESS; response = ERROR_SUCCESS;
+    const int before_empty = calls;
+    Check(Route({L"start"}) == ERROR_SUCCESS, "start succeeds with empty public-shell");
+    Check(calls == before_empty + 2 && captured.operation == PrivateDeviceOperation::kList,
+        "start auto-queries installed packages when public-shell has no synced packages");
+    Check(CreateDirectoryW(cache.c_str(), nullptr) && CreateDirectoryW(pkg_dir.c_str(), nullptr),
+        "create synced public-shell package dir");
+    HANDLE meta = CreateFileW(metadata.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    Check(meta != INVALID_HANDLE_VALUE, "create synced package metadata.properties");
+    CloseHandle(meta);
+    const int before_populated = calls;
+    Check(Route({L"start"}) == ERROR_SUCCESS, "start succeeds when public-shell already has packages");
+    Check(calls == before_populated + 1 && captured.operation == PrivateDeviceOperation::kEnsureDevice,
+        "start skips redundant package sync when public-shell is already populated");
+    Check(DeleteFileW(metadata.c_str()) && RemoveDirectoryW(pkg_dir.c_str()) &&
+        RemoveDirectoryW(cache.c_str()) && RemoveDirectoryW(start_profile.c_str()),
+        "cleanup start sync fixture");
+    SetEnvironmentVariableW(L"GESHER_PROFILE", nullptr);
+  }
   std::printf("PASS: %d private desktop routing boundary checks (IPC stand-in only)\n", checks);
   return 0;
 }

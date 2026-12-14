@@ -82,18 +82,42 @@ bool ApkPath(const std::u16string& value) {
   const auto dot = path.find_last_of(L'.');
   return dot != std::wstring::npos && AnyOf(path.substr(dot), {L".apk", L".apks", L".apkm", L".xapk", L".apk+"});
 }
+std::wstring PublicShellCachePath(const std::wstring& selected_profile) {
+  if (!selected_profile.empty()) return selected_profile + L"\\public-shell";
+  PWSTR local = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &local)))
+    return {};
+  const std::wstring cache = std::wstring(local) + L"\\Gesher\\public-shell";
+  CoTaskMemFree(local);
+  return cache;
+}
+bool HasPublicShellPackages(const std::wstring& selected_profile) {
+  const std::wstring cache = PublicShellCachePath(selected_profile);
+  if (cache.empty()) return true;
+  WIN32_FIND_DATAW entry{};
+  HANDLE find = FindFirstFileW((cache + L"\\*").c_str(), &entry);
+  if (find == INVALID_HANDLE_VALUE) return false;
+  bool found = false;
+  do {
+    if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+    const std::wstring name(entry.cFileName);
+    if (name == L"." || name == L".." || name.find(L'.') == std::wstring::npos) continue;
+    const DWORD attrs = GetFileAttributesW((cache + L"\\" + name + L"\\metadata.properties").c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      found = true;
+      break;
+    }
+  } while (FindNextFileW(find, &entry));
+  FindClose(find);
+  return found;
+}
 DWORD DesktopShell(const std::wstring& operation, const std::wstring& value, bool desktop,
                    const std::wstring& receipt = {}) {
   std::vector<wchar_t> module(32768);
   const DWORD count = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
   if (!count || count >= module.size()) return ERROR_INVALID_NAME;
-  PWSTR local = nullptr;
-  if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &local)))
-    return ERROR_PATH_NOT_FOUND;
-  const auto selected_profile = Profile();
-  const std::wstring cache = selected_profile.empty() ? std::wstring(local) + L"\\Gesher\\public-shell"
-      : selected_profile + L"\\public-shell";
-  CoTaskMemFree(local);
+  const std::wstring cache = PublicShellCachePath(Profile());
+  if (cache.empty()) return ERROR_PATH_NOT_FOUND;
   const std::wstring executable(module.data(), count);
   std::wstring command = Quote(executable) + L" public-shell-helper " + operation + L" " +
       Quote(value) + L" " + Quote(cache) + (desktop ? L" --desktop-shortcut" : L"");
@@ -417,6 +441,17 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
       for (const auto& package : ReceiptPackages(reply.output)) {
         const DWORD result = SyncPublicPackage(request, package, desktop);
         if (result != ERROR_SUCCESS) integrated = result;
+      }
+    } else if (request.operation == PrivateDeviceOperation::kEnsureDevice && !HasPublicShellPackages(profile)) {
+      usb_storage::PrivateDeviceRequest list_request;
+      list_request.operation = PrivateDeviceOperation::kList;
+      list_request.profile = request.profile;
+      usb_storage::PrivateDeviceReply list_reply;
+      if (CallDesktop(list_request, &list_reply) == ERROR_SUCCESS && list_reply.status == ERROR_SUCCESS) {
+        for (const auto& package : ReceiptPackages(list_reply.output)) {
+          const DWORD result = SyncPublicPackage(request, package, false);
+          if (result != ERROR_SUCCESS) integrated = result;
+        }
       }
     }
     if (integrated != ERROR_SUCCESS) std::fprintf(stderr, "Gesher desktop integration failed (Windows error %lu).\n", static_cast<unsigned long>(integrated));
