@@ -470,22 +470,30 @@ try {
     $legacyData = Join-Path $helperWork 'data'
     $legacyMarker = Join-Path $legacyData 'legacy-marker.txt'
     $legacyAcl = $null
+    $legacyMarkerAcl = $null
     try {
         New-Item -ItemType Directory -Force $legacyData | Out-Null
         [IO.File]::WriteAllText($legacyMarker, 'sealed legacy data')
         $legacyAcl = Get-Acl -LiteralPath $legacyData
+        $legacyMarkerAcl = Get-Acl -LiteralPath $legacyMarker
         $deniedAcl = Get-Acl -LiteralPath $legacyData
+        $deniedMarkerAcl = Get-Acl -LiteralPath $legacyMarker
         # Deny data access for this exact identity, including an elevated test
         # runner, but retain ReadPermissions/ChangePermissions for restoration.
+        # Apply an explicit deny to each object: an existing file's explicit
+        # allows can take precedence over a deny inherited from its parent.
         $deny = [Security.AccessControl.FileSystemAccessRule]::new(
             [Security.Principal.WindowsIdentity]::GetCurrent().User,
             [Security.AccessControl.FileSystemRights]'ReadData, WriteData, AppendData, Delete',
-            [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+            [Security.AccessControl.InheritanceFlags]::None,
             [Security.AccessControl.PropagationFlags]::None,
             [Security.AccessControl.AccessControlType]::Deny)
         $deniedAcl.AddAccessRule($deny)
+        $deniedMarkerAcl.AddAccessRule($deny)
         Set-Acl -LiteralPath $legacyData -AclObject $deniedAcl
+        Set-Acl -LiteralPath $legacyMarker -AclObject $deniedMarkerAcl
         $sealedSddl = (Get-Acl -LiteralPath $legacyData).Sddl
+        $sealedMarkerSddl = (Get-Acl -LiteralPath $legacyMarker).Sddl
         $denied = $false
         try { $file = [IO.File]::OpenRead($legacyMarker); $file.Dispose() }
         catch [UnauthorizedAccessException] { $denied = $true }
@@ -515,7 +523,9 @@ try {
         Assert-NativeApp (@(Get-ChildItem -LiteralPath $propertyDirectory -Filter '*.area' -File).Count -gt 0) 'real property bootstrap publishes its area under helper-data'
         Assert-NativeApp ([IO.File]::ReadAllText($staleRoot) -ceq 'not a directory') 'the invalid inherited property root remains untouched'
         Assert-NativeApp ((Get-Acl -LiteralPath $legacyData).Sddl -ceq $sealedSddl) 'the helper preserves the denied legacy data ACL'
+        Assert-NativeApp ((Get-Acl -LiteralPath $legacyMarker).Sddl -ceq $sealedMarkerSddl) 'the helper preserves the denied legacy marker ACL'
         Set-Acl -LiteralPath $legacyData -AclObject $legacyAcl
+        Set-Acl -LiteralPath $legacyMarker -AclObject $legacyMarkerAcl
         Assert-NativeApp ([IO.File]::ReadAllText($legacyMarker) -ceq 'sealed legacy data' -and
             @(Get-ChildItem -LiteralPath $legacyData -Force).Count -eq 1) 'the helper leaves legacy data unchanged'
         Write-Host 'PASS  installed PublicAppShell: real ART bootstrap with denied legacy data and an invalid inherited property root'
@@ -523,7 +533,11 @@ try {
         try {
             if ($null -ne $legacyAcl) { Set-Acl -LiteralPath $legacyData -AclObject $legacyAcl }
         } finally {
-            Remove-Item -LiteralPath $helperWork -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                if ($null -ne $legacyMarkerAcl) { Set-Acl -LiteralPath $legacyMarker -AclObject $legacyMarkerAcl }
+            } finally {
+                Remove-Item -LiteralPath $helperWork -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 } finally {
