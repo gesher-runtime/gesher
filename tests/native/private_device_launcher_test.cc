@@ -3,6 +3,7 @@
 // files and child processes. Actual SCM authentication, Java shell integration,
 // private application execution and consent run in installed CI.
 #include "../../compat/shell/private_device_launcher.h"
+#include "../../compat/shell/account_reply.h"
 #include "../../compat/usb_storage/private_device_control.h"
 #include "../../compat/usb_storage/private_device_wire.h"
 #include "../../compat/usb_storage/protected_process_environment.h"
@@ -550,11 +551,68 @@ void HeldCodeCheck() {
     Check(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL) && DeleteFileW(file.c_str()), "release probe handles");
   Check(RemoveDirectoryW(code.c_str()) && RemoveDirectoryW(trash.c_str()), "remove code move fixture");
 }
+// Real Windows processes and launcher code, with the authority replaced by
+// CallPrivateDevice above. No UAC prompt or real user account is involved.
+void AccountResults() {
+  using namespace gesher::shell::account_reply;
+  wchar_t image[32768]{};
+  Check(GetModuleFileNameW(nullptr, image, std::size(image)) != 0, "resolve test image");
+  for (const auto* mode : {L"rows", L"empty", L"large", L"denied", L"missing", L"foreign", L"late-error"}) {
+    Receiver receiver;
+    Check(receiver.Create() == ERROR_SUCCESS, "create local account response channel");
+    const std::wstring_view test(mode);
+    if (test == L"foreign") Check(Send(receiver.key(), "foreign") == ERROR_SUCCESS, "another process writes");
+    std::wstring line = L"\"" + std::wstring(image) + L"\" account-test " + mode + L" " + receiver.key();
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    Check(CreateProcessW(image, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+        nullptr, nullptr, &startup, &process), "start account reply child");
+    CloseHandle(process.hThread);
+    std::string result = "old";
+    const DWORD rc = receiver.Receive(process.hProcess, &result);
+    CloseHandle(process.hProcess);
+    if (test == L"foreign") Check(rc == ERROR_ACCESS_DENIED && result.empty(), "reject wrong writer PID");
+    else if (test == L"late-error") Check(rc == ERROR_CANCELLED && result.empty(), "ignore data on failure");
+    else if (test == L"missing") Check(rc == ERROR_BROKEN_PIPE && result.empty(), "missing reply fails closed");
+    else if (test == L"denied") Check(rc == ERROR_ACCESS_DENIED && result.empty(), "account denial survives");
+    else if (test == L"empty") Check(rc == ERROR_SUCCESS && result.empty(), "zero-record reply");
+    else if (test == L"large") Check(rc == ERROR_SUCCESS && result == std::string(kLimit, 'x'), "bounded reply");
+    else Check(rc == ERROR_SUCCESS && result == "account64\tYQ==\tYg==\n", "preserve exact account output");
+  }
+  Check(Send(L"bad", "data") == ERROR_INVALID_PARAMETER, "reject arbitrary destinations");
+  Check(Send(L"bad", std::string(kLimit + 1, 'x')) == ERROR_BUFFER_OVERFLOW, "reject oversized account data");
+  const int before = calls;
+  Check(Route({L"--private-elevated", L"--account-reply", L"bad", L"accounts", L"remove", L"a", L"b"})
+      == ERROR_INVALID_PARAMETER && calls == before, "reply channel cannot request removal");
+  for (auto action : {L"list", L"list-encoded"}) {
+    Check(Route({L"accounts", action}) == ERROR_ACCESS_DENIED && IsList(captured) &&
+        private_device_wire::Sensitive(captured.operation), "account lists still require elevation");
+  }
+  Check(Route({L"accounts"}) == ERROR_ACCESS_DENIED && IsList(captured), "implicit account list");
+  Check(Route({L"accounts", L"remove-encoded", L"YQ==", L"Yg=="}) == ERROR_ACCESS_DENIED &&
+      !IsList(captured) && private_device_wire::Sensitive(captured.operation), "removal stays separate");
+}
+
 int wmain(int argc, wchar_t** argv) {
   if (argc > 1) {
+    if (argc == 4 && std::wstring_view(argv[1]) == L"account-test") {
+      const std::wstring_view mode(argv[2]);
+      if (mode == L"missing" || mode == L"foreign") return 0;
+      if (mode == L"late-error") {
+        const DWORD rc = gesher::shell::account_reply::Send(argv[3], "discard");
+        return rc == ERROR_SUCCESS ? ERROR_CANCELLED : rc;
+      }
+      response = mode == L"denied" ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+      if (mode == L"large") response_output.assign(kPrivateDeviceMaximumOutputBytes, 'x');
+      else if (mode != L"empty") response_output = "account64\tYQ==\tYg==\n";
+      return Route({L"--private-elevated", L"--private-profile", L"fixture", L"--account-reply",
+                    argv[3], L"accounts", L"list-encoded"}).value_or(ERROR_INVALID_FUNCTION);
+    }
     if (std::wstring(argv[1]) == L"public-shell-helper") return PublicShellHelper(argc, argv);
     return ERROR_INVALID_PARAMETER;
   }
+  AccountResults();
   HeldCodeCheck();
   PublishedFiles();
   ConfirmedInputs();

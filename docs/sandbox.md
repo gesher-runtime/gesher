@@ -55,6 +55,14 @@ private directories and refreshes native storage identities before relaunch;
 backup exports only the selected package to the explicitly selected destination.
 Interrupted maintenance is recovered before application admission.
 
+Listing accounts still requires Windows elevation. The elevated launcher sends
+only a successful account list back to the requesting launcher over a one-use
+local pipe. The reader checks the launched process ID and exit status. The
+writer checks the reader's process ID and session and forbids impersonation.
+Account removal does not use this channel. The Control Center's internal
+`accounts list-encoded` command emits `accounts-empty` for a confirmed empty
+list. Missing output is an error. Plain `accounts list` keeps its existing format.
+
 Installed APKs are public read-only code on Android, including resources opened
 through an `ApplicationInfo` supplied by another application. Gesher preserves
 that operation through file capabilities for authenticated current applications;

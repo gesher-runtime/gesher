@@ -1,5 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include "private_device_launcher.h"
+#include "account_reply.h"
 #include "portable_password_dialog.h"
 #include "../usb_storage/private_device_control.h"
 #include "../usb_storage/private_device_wire.h"
@@ -28,17 +29,20 @@ std::wstring Quote(const std::wstring& value) {
   }
   result.append(slashes * 2, L'\\'); return result + L'"';
 }
-DWORD ElevatedRun(const std::wstring& executable, const std::wstring& arguments) {
+DWORD ElevatedRun(const std::wstring& executable, const std::wstring& arguments,
+                  account_reply::Receiver* accounts = nullptr, std::string* output = nullptr) {
   SHELLEXECUTEINFOW run{}; run.cbSize = sizeof(run);
   run.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
   run.lpVerb = L"runas"; run.lpFile = executable.c_str();
   run.lpParameters = arguments.c_str(); run.nShow = SW_HIDE;
   if (!ShellExecuteExW(&run)) return GetLastError();
   if (!run.hProcess) return ERROR_INVALID_HANDLE;
+  account_reply::Handle child(run.hProcess);
+  if (accounts) return accounts->Receive(child.value, output);
   DWORD status = ERROR_PROCESS_ABORTED;
   if (WaitForSingleObject(run.hProcess, INFINITE) == WAIT_OBJECT_0)
     if (!GetExitCodeProcess(run.hProcess, &status)) status = GetLastError();
-  CloseHandle(run.hProcess); return status;
+  return status;
 }
 DWORD StartAuthority() {
   PWSTR directory = nullptr;
@@ -385,6 +389,13 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   if (start + 1 < argc && std::wstring(argv[start]) == L"--private-profile") {
     profile = argv[start + 1]; start += 2;
   } else profile = Profile();
+  std::wstring account_key;
+  if (elevated_retry && start < argc && std::wstring_view(argv[start]) == L"--account-reply") {
+    if (start + 2 >= argc || !argv[start + 1][0]) return ERROR_INVALID_PARAMETER;
+    account_key = argv[start + 1];
+    start += 2;
+    if (std::wstring_view(argv[start]) != L"accounts") return ERROR_INVALID_PARAMETER;
+  }
   if (start >= argc) return ERROR_INVALID_PARAMETER;
   const auto command = Lower(argv[start]);
   if ((elevated_retry || IsUserAnAdmin()) && command == L"app-isolation" && argc == start + 3 &&
@@ -500,6 +511,8 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
     request.arguments[1] = FullPath(request.arguments[1]);
     if (request.arguments[1].empty()) return ERROR_INVALID_NAME;
   }
+  const bool list_accounts = account_reply::IsList(request);
+  if (!account_key.empty() && !list_accounts) return ERROR_INVALID_PARAMETER;
   usb_storage::PrivateDeviceReply reply;
   DWORD status = CallDesktop(request, &reply);
   if (!elevated_retry && status == ERROR_SERVICE_NOT_ACTIVE) {
@@ -513,18 +526,31 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
     if (!length || length >= path.size()) status = ERROR_INVALID_NAME;
     else {
       std::wstring arguments = L"--private-elevated --private-profile " + Quote(profile);
+      account_reply::Receiver receiver;
+      if (list_accounts) {
+        status = receiver.Create();
+        if (status != ERROR_SUCCESS) return static_cast<int>(status);
+        arguments += L" --account-reply " + receiver.key();
+      }
       const bool prepare_only = !usb_storage::private_device_wire::Sensitive(request.operation);
       if (prepare_only) {
         arguments += L" start";
         if (request.legacy_documents_drive) arguments += L" --legacy-documents-drive " + std::wstring(1, request.legacy_documents_drive);
       }
       else for (int i = start; i < argc; ++i) arguments += L" " + Quote(argv[i]);
-      status = ElevatedRun(std::wstring(path.data(), length), arguments);
+      status = ElevatedRun(std::wstring(path.data(), length), arguments,
+                           list_accounts ? &receiver : nullptr, &reply.output);
       if (status == ERROR_SUCCESS && prepare_only) {
         status = CallDesktop(request, &reply);
         if (status == ERROR_SUCCESS) status = reply.status;
       }
     }
+  }
+  if (list_accounts) {
+    if (status != ERROR_SUCCESS) reply.output.clear();
+    else if (!account_key.empty()) return static_cast<int>(account_reply::Send(account_key, reply.output));
+    else if (request.arguments.back() == u"list-encoded" && reply.output.empty())
+      reply.output = "accounts-empty\n";
   }
   const bool confirmed_install = std::find(request.arguments.begin(), request.arguments.end(), u"--confirmed")
       != request.arguments.end();
