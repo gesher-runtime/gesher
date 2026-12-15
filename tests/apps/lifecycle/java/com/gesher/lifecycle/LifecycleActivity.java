@@ -115,7 +115,9 @@ public class LifecycleActivity extends Activity {
         try {
             String cache = new File(getCodeCacheDir(), "gesher-art").getCanonicalPath() + "/";
             int layers = 0;
-            for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of("/proc/self/maps"))) {
+            java.util.List<String> mappings = java.nio.file.Files.readAllLines(
+                    java.nio.file.Path.of("/proc/self/maps"));
+            for (String line : mappings) {
                 String[] fields = line.split("\\s+", 6);
                 if (fields.length != 6 || !fields[5].endsWith("/libart.so")) continue;
                 String path = new File(fields[5]).getCanonicalPath();
@@ -125,7 +127,22 @@ public class LifecycleActivity extends Activity {
                 if (!new File(path).isFile()) throw new AssertionError("ART layer has no backing file");
                 layers++;
             }
-            if (layers == 0) throw new AssertionError("Loading an ELF did not map the ART layer");
+            if (layers == 0) {
+                // Preserve the actual kernel-backed names on a failing installed run:
+                // the native load log alone does not establish visibility in maps.
+                int named = 0;
+                for (String line : mappings) {
+                    if (line.toLowerCase(java.util.Locale.ROOT).contains("libart")) {
+                        report("ART cache mapping diagnostic: " + line);
+                    }
+                    String[] fields = line.split("\\s+", 6);
+                    if (fields.length == 6 && named++ < 12) {
+                        report("ART cache named mapping sample: " + fields[5]);
+                    }
+                }
+                report("ART cache mapping counts: total=" + mappings.size() + " named=" + named);
+                throw new AssertionError("Loading an ELF did not map the ART layer");
+            }
             report("LifecycleActivity private ART cache mapped and verified");
         } catch (IOException failure) {
             throw new AssertionError("Private ART cache unavailable", failure);
