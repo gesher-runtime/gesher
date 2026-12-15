@@ -873,6 +873,12 @@ std::wstring ExternalStorageDataRoot() {
   return identity.package.empty() ? EnvDirToWindows(getenv("ANDROID_DATA")) : identity.data_root;
 }
 
+std::wstring ExternalStorageAppDataDirectory() {
+  const ProcessIdentity& identity = Identity();
+  if (identity.package.empty() || identity.data_root.empty()) return {};
+  return identity.data_root + L"\\data\\" + Widen(identity.package.c_str());
+}
+
 std::string ProtectedAppDataDirectory() {
   const ProcessIdentity& identity = Identity();
   // dalvikvm freezes the identity before configuring the protected runtime.

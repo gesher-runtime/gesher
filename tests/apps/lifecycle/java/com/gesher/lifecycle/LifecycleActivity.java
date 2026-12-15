@@ -120,13 +120,38 @@ public class LifecycleActivity extends Activity {
             for (String line : mappings) {
                 String[] fields = line.split("\\s+", 6);
                 if (fields.length != 6 || !fields[5].endsWith("/libart.so")) continue;
+                // ADR 0086's real hook resolver consumes the pathname with
+                // sscanf %s. The path must fit that token, not just Java's
+                // six-field split that preserves spaces in the tail.
+                String[] resolverFields = line.split("\\s+");
+                if (resolverFields.length != 6 || !resolverFields[5].endsWith("/libart.so")) {
+                    report("ART cache resolver mapping diagnostic: " + line);
+                    throw new AssertionError("ART layer pathname is not a single resolver token");
+                }
                 String path = new File(fields[5]).getCanonicalPath();
                 if (!path.startsWith(cache)) {
                     throw new AssertionError("ART layer is outside this app's private code cache");
                 }
                 if (!new File(path).isFile()) throw new AssertionError("ART layer has no backing file");
+                requireMappedInode(fields, path);
                 layers++;
             }
+            // The ELF loader may copy an app library into anonymous memory;
+            // its load is the trigger, not evidence of a named file mapping.
+            // The boot oat file is a real file mapping on the runtime volume.
+            int bootFiles = 0;
+            for (String line : mappings) {
+                String[] fields = line.split("\\s+", 6);
+                if (fields.length != 6 || !fields[5].endsWith("/boot-core-libart.oat")) continue;
+                if (!fields[5].startsWith("/") || fields[5].indexOf('\\') >= 0) {
+                    throw new AssertionError("Boot oat mapping is not named by a Linux path");
+                }
+                String path = new File(fields[5]).getCanonicalPath();
+                if (!new File(path).isFile()) throw new AssertionError("Boot oat mapping has no backing file");
+                requireMappedInode(fields, path);
+                bootFiles++;
+            }
+            if (bootFiles == 0) throw new AssertionError("The installed boot oat has no named mapping");
             if (layers == 0) {
                 // Preserve the actual kernel-backed names on a failing installed run:
                 // the native load log alone does not establish visibility in maps.
@@ -146,6 +171,19 @@ public class LifecycleActivity extends Activity {
             report("LifecycleActivity private ART cache mapped and verified");
         } catch (IOException failure) {
             throw new AssertionError("Private ART cache unavailable", failure);
+        }
+    }
+
+    // A maps line's inode is the file's, as stat reports it; it is 0 when the
+    // mapping was not named by a path the process can stat.
+    private void requireMappedInode(String[] fields, String path) {
+        try {
+            long inode = Long.parseUnsignedLong(fields[4]);
+            if (inode == 0 || inode != Os.stat(path).st_ino) {
+                throw new AssertionError("Mapping inode does not match its file: " + fields[4] + " " + path);
+            }
+        } catch (ErrnoException failure) {
+            throw new AssertionError("Mapped file cannot be stat'ed: " + path, failure);
         }
     }
 

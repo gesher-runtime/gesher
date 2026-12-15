@@ -12,6 +12,7 @@ namespace {
 bool deny_reopen = false;
 bool deny_identity = false;
 HANDLE substitute = INVALID_HANDLE_VALUE;
+int nt_name_fault = 0;
 HANDLE OpenCandidate(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
                      DWORD disposition, DWORD flags, HANDLE model) {
   if (deny_reopen) { SetLastError(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
@@ -27,11 +28,24 @@ BOOL QueryInformation(HANDLE file, FILE_INFO_BY_HANDLE_CLASS type, LPVOID result
   if (deny_identity && type == FileIdInfo) { SetLastError(ERROR_NOT_SUPPORTED); return FALSE; }
   return GetFileInformationByHandleEx(file, type, result, size);
 }
+DWORD QueryFinalName(HANDLE file, LPWSTR result, DWORD size, DWORD flags) {
+  const DWORD length = GetFinalPathNameByHandleW(file, result, size, flags);
+  if ((flags & 7) != VOLUME_NAME_NT || !nt_name_fault || !length || length >= size) return length;
+  if (nt_name_fault == 3) return size;
+  std::wstring altered(result, length);
+  if (nt_name_fault == 1) altered += L".different";
+  else altered.insert(8, L"nested\\");
+  if (altered.size() >= size) return static_cast<DWORD>(altered.size() + 1);
+  std::memcpy(result, altered.c_str(), (altered.size() + 1) * sizeof(wchar_t));
+  return static_cast<DWORD>(altered.size());
+}
 }  // namespace
 
+#define GetFinalPathNameByHandleW QueryFinalName
 #define CreateFileW OpenCandidate
 #define GetFileInformationByHandleEx QueryInformation
 #include <gesher/canonical_file_name.h>
+#undef GetFinalPathNameByHandleW
 #undef GetFileInformationByHandleEx
 #undef CreateFileW
 
@@ -120,13 +134,76 @@ int wmain(int argc, wchar_t** argv) {
     if (reparse != INVALID_HANDLE_VALUE) CloseHandle(reparse);
     check(DeleteFileW(link.c_str()) != FALSE, "owned symbolic link removed");
   } else std::puts("UNAVAILABLE unprivileged symbolic-link creation is not enabled");
+  // A volume device proven from a file this process holds under a DOS name
+  // (what the protected /proc/self/maps uses where QueryDosDeviceW fails).
+  // Outside a lowbox the real DOS-device table is the independent witness.
+  const auto same_device = [](const std::wstring& device, const std::wstring& drive) {
+    wchar_t target[MAX_PATH];
+    if (QueryDosDeviceW(drive.c_str(), target, MAX_PATH) == 0) return false;
+    return _wcsicmp(target, device.c_str()) == 0;
+  };
+  std::wstring device, drive;
+  check(gesher::canonical_file_name::ProvenVolumeDrive(first, leaf, &device, &drive) &&
+        drive == leaf.substr(0, 2) && device.starts_with(L"\\Device\\") &&
+        device.find(L'\\', 8) == std::wstring::npos && same_device(device, drive),
+        "held file proves the real volume device and its drive");
+  device.clear(); drive.clear();
+  check(gesher::canonical_file_name::ProvenVolumeDriveForPath(parent, &device, &drive) &&
+        drive == parent.substr(0, 2) && same_device(device, drive),
+        "an owned directory named by its DOS path proves the same pair");
+  wchar_t executable[32768];
+  const DWORD executable_length = GetModuleFileNameW(nullptr, executable, 32768);
+  device.clear(); drive.clear();
+  check(executable_length != 0 && executable_length < 32768 &&
+        gesher::canonical_file_name::ProvenVolumeDriveForPath(
+            std::wstring(executable, executable_length), &device, &drive) &&
+        same_device(device, drive), "the running executable proves its real volume device");
+  std::wstring unchanged_device = L"unchanged device", unchanged_drive = L"unchanged drive";
+  const auto unproven = [&](bool result) {
+    return !result && unchanged_device == L"unchanged device" &&
+           unchanged_drive == L"unchanged drive";
+  };
+  check(unproven(gesher::canonical_file_name::ProvenVolumeDriveForPath(
+            parent + L"\\DoesNotExist", &unchanged_device, &unchanged_drive)),
+        "a missing anchor proves no volume");
+  check(unproven(gesher::canonical_file_name::ProvenVolumeDrive(
+            first, L"relative", &unchanged_device, &unchanged_drive)),
+        "an unsupported anchor name proves no volume");
+  deny_reopen = true;
+  check(unproven(gesher::canonical_file_name::ProvenVolumeDrive(
+            first, leaf, &unchanged_device, &unchanged_drive)),
+        "a refused metadata reopen proves no volume");
+  check(unproven(gesher::canonical_file_name::ProvenVolumeDriveForPath(
+            leaf, &unchanged_device, &unchanged_drive)),
+        "a refused anchor open proves no volume");
+  deny_reopen = false;
+  deny_identity = true;
+  check(unproven(gesher::canonical_file_name::ProvenVolumeDrive(
+            first, leaf, &unchanged_device, &unchanged_drive)),
+        "an unsupported file identity proves no volume");
+  deny_identity = false;
+  substitute = second;
+  check(unproven(gesher::canonical_file_name::ProvenVolumeDrive(
+            first, leaf, &unchanged_device, &unchanged_drive)),
+        "a different real file at the drive name proves no volume");
+  substitute = INVALID_HANDLE_VALUE;
+  for (int fault : {1, 2, 3}) {
+    nt_name_fault = fault;
+    check(unproven(gesher::canonical_file_name::ProvenVolumeDrive(
+              first, leaf, &unchanged_device, &unchanged_drive)),
+          "mismatched suffix, nested device and oversized NT name publish no pair");
+  }
+  nt_name_fault = 0;
   DWORD before = 0, after = 0;
   const bool measured = GetProcessHandleCount(GetCurrentProcess(), &before) != FALSE;
   for (int index = 0; index != 256; ++index) {
     if (!gesher::canonical_file_name::RevalidatedDosName(first, leaf, &name)) ++failures;
   }
+  for (int index = 0; index != 64; ++index) {
+    if (!gesher::canonical_file_name::ProvenVolumeDriveForPath(parent, &device, &drive)) ++failures;
+  }
   check(measured && GetProcessHandleCount(GetCurrentProcess(), &after) && before == after,
-        "256 successful metadata reopen cycles leak no kernel handles");
+        "256 metadata reopen and 64 volume proofs leak no kernel handles");
   CloseHandle(first);
   CloseHandle(second);
   check(DeleteFileW(leaf.c_str()) && DeleteFileW(other.c_str()) && RemoveDirectoryW(parent.c_str()),
