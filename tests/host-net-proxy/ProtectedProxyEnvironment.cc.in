@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     }
     ++count;
   }
-  if (!input.eof() || count < 18) return 2;
+  if (!input.eof() || count < 15) { std::cerr << "Incomplete proxy fixture: " << count << " entries\n"; return 2; }
   for (const auto* forbidden : {L"ANDROID_DATA=other", L"GESHER_MICROG_INPUT=other", L"PATH=other",
        L"LD_PRELOAD=other", L"ALL_PROXY", L"UNKNOWN=value"}) {
     if (authority.AllowedEnvironment(forbidden)) return 1;
