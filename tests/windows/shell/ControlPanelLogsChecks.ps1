@@ -47,6 +47,7 @@ try {
     $native = Join-Path $runtime 'gesher-app.exe'
     [IO.File]::WriteAllBytes($native, [byte[]]@())
     function Invoke-FixtureLogsLocation {
+        if ($script:LookupNoStatus) { return $script:LookupPath }
         if ($script:LookupCode -eq 0) {
             $global:LASTEXITCODE = 0
             return $script:LookupPath
@@ -62,6 +63,24 @@ try {
     }
     Set-Alias -Name $native -Value Invoke-FixtureLogsLocation
     try {
+        # Positive control: this exact nested native boundary must expose the
+        # PowerShell 5.1 stderr/Stop trap that the production reader handles.
+        if ($env:OS -eq 'Windows_NT' -and $PSVersionTable.PSVersion.Major -eq 5) {
+            $script:LookupCode = 1223
+            $nativeStderrStopped = $false
+            try { & $native logs-location 2>$null | Out-Null } catch { $nativeStderrStopped = $true }
+            if (-not $nativeStderrStopped) { throw 'The Windows 5.1 native-stderr positive control did not exercise Stop' }
+        }
+        # A previous command's successful status cannot authenticate a path
+        # from a boundary that did not publish its own status.
+        $script:LookupPath = $logs
+        $script:LookupNoStatus = $true
+        $global:LASTEXITCODE = 0
+        $offer = Get-PanelLogsOpenMessage $runtime $profile
+        $script:LookupNoStatus = $false
+        if ($offer -cne 'cp_logs_unresolved_export_offer|' -or $script:Started.Count -ne 1) {
+            throw 'A stale successful exit status must not make an unconfirmed location valid'
+        }
         $script:LookupCode = 1060
         $offer = Get-PanelLogsOpenMessage $runtime $profile
         if ($offer -cne 'cp_logs_unresolved_export_offer|' -or $script:Started.Count -ne 1 -or $ErrorActionPreference -ne 'Stop') {
