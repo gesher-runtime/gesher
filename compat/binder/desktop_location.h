@@ -15,6 +15,7 @@
 #include <atomic>
 #include <charconv>
 #include <cmath>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -71,7 +72,7 @@ class Wake final : public ILocationEvents {
 
 inline std::wstring Decimal(double value) {
   char text[64];
-  const auto written = std::to_chars(text, text + sizeof(text), value);
+  const auto written = std::to_chars(std::begin(text), std::end(text), value);
   return {text, written.ptr};
 }
 
