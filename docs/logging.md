@@ -172,7 +172,7 @@ exception class names, standard leading timestamps and Windows error codes are
 preserved where they do not contain a matching personal detail.
 
 Text is processed as strict UTF-8 with bounded lines and regex timeouts. Invalid
-text, private-key blocks and ambiguous multiline credentials cause that file to
+text, private-key blocks and ambiguous escaped-quote or multiline credentials cause that file to
 be omitted, with a visibly partial result. A filter setup or archive-write failure
 never falls back to a full archive. Cancellation leaves an existing destination
 untouched. Neither mode uploads anything.

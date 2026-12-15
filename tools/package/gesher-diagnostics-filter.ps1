@@ -49,23 +49,31 @@ public static class GesherDiagnosticsFilter {
         bool sensitive;
         return RedactLine(line, IdentityRules(identities), out sensitive);
     }
-    static string Normalize(string line) {
+    static string Normalize(string line, out bool escapedQuotes) {
+        escapedQuotes = false;
         // Decode common log encodings before matching so encoded paths, JSON
         // fields and email addresses do not bypass the same rules.
         for (int i = 0; i < 2; ++i) {
             line = Uri.UnescapeDataString(line);
             line = UnicodeEscape.Replace(line, delegate(Match m) {
                 return ((char)Convert.ToInt32(m.Groups[1].Value, 16)).ToString();
-            }).Replace("\\\"", "\"").Replace("\\/", "/");
+            });
+            // Escaped quotes make a physical value boundary ambiguous, even
+            // when the apparent closing quote is at the end of this line.
+            escapedQuotes |= line.Contains("\\\"") || line.Contains("\\'");
+            line = line.Replace("\\\"", "\"").Replace("\\/", "/");
         }
         return line;
     }
     static string RedactLine(string line, Regex[] identities, out bool hasSensitiveField) {
-        line = Normalize(line);
+        bool escapedQuotes;
+        line = Normalize(line, out escapedQuotes);
         if (PrivateKey.IsMatch(line) || BareScheme.IsMatch(line))
             throw new InvalidDataException("Sensitive multiline content");
         Match firstField = Fields.Match(line);
         hasSensitiveField = firstField.Success;
+        if (hasSensitiveField && escapedQuotes)
+            throw new InvalidDataException("Ambiguous escaped credential field");
         for (Match sensitive = firstField; sensitive.Success; sensitive = sensitive.NextMatch()) {
             string value = line.Substring(sensitive.Index + sensitive.Length).Trim();
             // A physical continuation could otherwise be exported as a new,

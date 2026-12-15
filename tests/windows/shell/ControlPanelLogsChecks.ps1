@@ -132,6 +132,9 @@ O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
             "password:`nSAFE_MARKER",
             "account64`nSAFE_MARKER",
             ('{"password": "begin\"quote' + "`nSAFE_MARKER`"}"),
+            ('{"password": "begin\"' + "`nSAFE_MARKER`"}"),
+            ('{"password": "begin\", test' + "`nSAFE_MARKER`"}"),
+            ("password='foo\'" + "`nSAFE_MARKER'"),
             "-----BEGIN RSA PRIVATE KEY-----`nSAFE_MARKER"
         )
         $caseSource = Join-Path $scratch 'cases'
