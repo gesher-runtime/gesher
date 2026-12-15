@@ -173,7 +173,7 @@ if ((Get-AncestorMarkerCount $ancestorOutput) -le (Get-AncestorMarkerCount $ance
 if ($ancestorOutput -match 'Data ancestor metadata failed|Ancestor metadata exposed|Opened the CE data parent') {
     throw 'The installed app reported a data ancestor failure'
 }
-$reported = @{}
+$reported = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 foreach ($line in $ancestorOutput -split "`r?`n") {
     $row = [regex]::Match($line, 'LifecycleActivity ancestor path=(/.+?) dev=(\d+) ino=(\d+) nlink=\d+')
     if ($row.Success) { $reported[$row.Groups[1].Value] = "$($row.Groups[2].Value):$($row.Groups[3].Value)" }

@@ -123,6 +123,10 @@ void AcceptedSelectors(const fs::path& base) {
   MakeDirectories(root / L"user_de" / L"1");
   MakeDirectories(root / L"data2");
   MakeDirectories(root / L"datax");
+  // Existing partial-prefix directories must still be denied by selection,
+  // rather than merely failing later because they do not exist.
+  MakeDirectories(root / L"dat");
+  MakeDirectories(base / L"sel");
   Check(!IsReparsePoint(root) && !IsReparsePoint(root / L"data"), "control tree contains no reparse point");
 
   // Exact selectors: the broker's own location, its parents, the two fixed
@@ -155,7 +159,8 @@ void RefusedSelectors(const fs::path& base) {
   Check(Refuses(root, user + L"\\1"), "sibling of the device selector is refused");
   Check(Refuses(root, (root / L"data2").wstring()), "real sibling that shares the data prefix is refused");
   Check(Refuses(root, (root / L"datax").wstring()), "partial-component sibling is refused");
-  Check(Refuses(root, data.substr(0, data.size() - 1)), "partial final component is refused");
+  Check(Refuses(root, data.substr(0, data.size() - 1)), "existing partial final component is refused");
+  Check(Refuses(root, (base / L"sel").wstring()), "existing partial trusted-root component is refused");
   Check(Refuses(root, (root / L"Data").wstring()), "wrong-case component is refused");
   Check(Refuses(root, data + L"\\"), "trailing separator is refused");
   Check(Refuses(root, data + L"\\.."), "parent traversal is refused");

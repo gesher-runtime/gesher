@@ -187,9 +187,13 @@ bool CheckDataAncestors(const fs::path& dir) {
     const bool selector = ancestor != package && ancestor != databases;
     if (passed && selector) {
       passed = gesher::binder_endpoint::QueryDataAncestor(ancestor.native(), &info) == 0 &&
-          record.st_ino == info.inode && record.st_dev == info.volume && record.st_nlink == info.links &&
-          llabs(static_cast<long long>(record.st_mtim.tv_sec) -
-              (info.modified / 10000000 - 11644473600LL)) <= 2;
+          record.st_ino == info.inode && record.st_dev == info.volume && record.st_nlink == info.links;
+      // Shared runner parents may legitimately change between the two calls.
+      // Compare modification time only on directories this fixture controls.
+      if (passed && (ancestor == dir || ancestor == data)) {
+        passed = llabs(static_cast<long long>(record.st_mtim.tv_sec) -
+            (info.modified / 10000000 - 11644473600LL)) <= 2;
+      }
     } else if (passed) {
       // The package and databases directories are not selectors: the broker
       // must refuse them even though the app can see them itself.
