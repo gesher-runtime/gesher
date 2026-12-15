@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -14,7 +15,10 @@
 #include <type_traits>
 #include <vector>
 #include <elf.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using DWORD = unsigned long;
 constexpr int MEM_COMMIT = 1, MEM_RESERVE = 2, MEM_RELEASE = 4;
@@ -132,11 +136,73 @@ const ArtLayer* EnsureArtSymbolLayer(const std::string&, ArtLayerRealEnv real_en
 std::vector<std::string> g_arm64_requests;
 void LoadArtShimArm64For(const char* path, const std::string&) { g_arm64_requests.push_back(path); }
 
+// Frozen launch identity and the Windows-to-guest path boundary, supplied by
+// the fixture instead of the native service. Each case has a fresh cwd.
+namespace gesher {
+struct ProcessIdentity {
+  std::string package;
+  std::wstring data_root;
+};
+ProcessIdentity app;
+const ProcessIdentity& Identity() { return app; }
+namespace usb_storage {
+bool active = false;
+bool ProtectedRuntimeEnabled() { return active; }
+}
+std::string LinuxPath(const wchar_t* windows) {
+  const std::wstring path(windows);
+  return {path.begin(), path.end()};
+}
+@APP_DIRECTORY@
+}
+@IMAGE_FILES@
+
 @HOOK_DECLARATION@
 @HOOK_DEFINITION@
 @REAL_ENV@
 @GUEST_ENV@
 @INSTALLER@
+
+void CheckPrivateCache() {
+  namespace fs = std::filesystem;
+  const std::string root = "protected data";
+  const std::string shared = root + "/system/gesher-art";
+  Require(setenv("ANDROID_DATA", root.c_str(), 1) == 0, "fixture data root");
+  gesher::app = {"org.example.one", L"protected data"};
+  Require(ArtShimDirectory() == shared, "ordinary launch retains system cache");
+  gesher::usb_storage::active = true;
+  gesher::app.package.clear();
+  Require(ArtShimDirectory() == shared, "protected system process retains system cache");
+  // A file in place of system makes writes below it impossible, even as root.
+  // Unlike Windows ACLs this is a host obstruction, not an AppContainer test.
+  Require(fs::create_directory(root), "fresh data root");
+  std::string error, bytes;
+  Require(WriteOnce(root + "/system", "untouched", &error), "block system cache");
+  gesher::app.package = "org.example.one";
+  const std::string first = ArtShimDirectory();
+  Require(first == root + "/data/org.example.one/code_cache/gesher-art", "private cache");
+  Require(setenv("ANDROID_DATA", "elsewhere", 1) == 0 &&
+              setenv("GESHER_APP_PACKAGE", "org.example.other", 1) == 0 &&
+              ArtShimDirectory() == first, "launch identity is not read from mutable environ");
+  const std::string sub = first + "/x86_64-0123456789abcdef";
+  MakeDirectories(sub);
+  const std::string file = sub + "/libart.so";
+  Require(WriteOnce(file, "fixture", &error) && WriteOnce(file, "fixture", &error) &&
+              ReadFile(file, &bytes) && bytes == "fixture", "create and reuse private file");
+  gesher::app.package = "org.example.two";
+  const std::string second = ArtShimDirectory();
+  Require(second == root + "/data/org.example.two/code_cache/gesher-art" &&
+              !fs::exists(second), "no cross-package cache");
+  MakeDirectories(root + "/data/org.example.two");
+  Require(WriteOnce(root + "/data/org.example.two/code_cache", "blocked", &error),
+          "block private cache");
+  MakeDirectories(second);
+  Require(!WriteOnce(second + "/libart.so", "fixture", &error) &&
+              ArtShimDirectory() == second && !fs::exists("elsewhere") &&
+              ReadFile(root + "/system", &bytes) && bytes == "untouched",
+          "private write failure does not select a shared cache");
+  std::puts("PASS ART JNI private-cache: frozen identity, create, reuse, separation and failure");
+}
 
 void* ReadHook() {
   @HOOK_READ@
@@ -260,6 +326,10 @@ int main(int argc, char** argv) {
   if (argc != 2) return 2;
   const std::string scenario = argv[1];
   g_failure = scenario;
+  if (scenario == "private-cache") {
+    CheckPrivateCache();
+    return 0;
+  }
   auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_image);
   dos->e_lfanew = 64;
   reinterpret_cast<IMAGE_NT_HEADERS64*>(g_image + 64)->OptionalHeader.SizeOfImage = sizeof(g_image);

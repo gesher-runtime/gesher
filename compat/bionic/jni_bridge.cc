@@ -41,6 +41,7 @@
 #include <gesher/bionic_shim.h>
 #include <gesher/elf_dlopen.h>
 #include <gesher/elf_loader.h>
+#include <gesher/storage_policy.h>
 #include <dlfcn.h>
 #include <elf.h>
 
@@ -1074,6 +1075,11 @@ bool InstallCallerAbiJniTable() {
 
 // Where the stand-ins are written.
 std::string ArtShimDirectory() {
+  // GrantAppFiles gives a protected app its own data tree, not data/system.
+  // Keep generated images and pruning private to that app. A failed write
+  // must not cause a retry in the shared system directory.
+  const std::string app = gesher::ProtectedAppDataDirectory();
+  if (!app.empty()) return app + "/code_cache/gesher-art";
   const char* data = std::getenv("ANDROID_DATA");
   return std::string(data != nullptr && *data != 0 ? data : ".") + "/system/gesher-art";
 }

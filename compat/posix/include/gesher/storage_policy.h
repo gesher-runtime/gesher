@@ -14,6 +14,10 @@ void InitializeExternalStoragePolicy();
 // System tools without an app identity retain their ordinary environment.
 std::wstring ExternalStorageDataRoot();
 
+// Guest path of this protected app's private data directory, from its frozen
+// launch identity. Empty for system processes and non-protected launches.
+std::string ProtectedAppDataDirectory();
+
 // App aliases and policy checks use the same frozen launch user profile.
 // System tools without an app identity retain their ordinary environment.
 std::wstring ExternalStorageUserProfile();

@@ -37,6 +37,21 @@ def main():
         raise ValueError('ART JNI installer boundary changed')
     end = source.index('\nvoid* ElfOpen(', start.start())
     implementation = source[start.start():end]
+    # Exercise the actual directory selection and file publication. Simulate
+    # the Windows identity/path boundary, not the choice of cache or the I/O.
+    storage = read('compat/posix/src/storage_policy.cc')
+    files = read('compat/bionic/art_shim.cc')
+
+    def function(text, signature):
+        pos = text.index('\n' + signature) + 1
+        return text[pos:text.index('\n}', pos) + 2]
+
+    cache = {
+        '@APP_DIRECTORY@': (function(storage, 'std::string ProtectedAppDataDirectory()')
+                            if 'ProtectedAppDataDirectory()' in implementation else ''),
+        '@IMAGE_FILES@': '\n'.join(function(files, name) for name in
+                                  ('bool ReadFile(', 'void MakeDirectories(', 'bool WriteOnce(')),
+    }
     declaration = re.findall(r'^extern "C" .* gesher_art_load_class_hook;', source, re.M)
     patch = read('patches/art/0800-packer-load-class-hook.patch')
     definition = re.findall(r'^\+((?:std::atomic<void\*>|void\* volatile) '
@@ -56,7 +71,7 @@ def main():
     fixture = (ROOT / 'tests/native/art_jni_dispatch_host.cc.in').read_text(encoding='utf-8')
     for marker, value in [('@INSTALLER@', implementation), ('@HOOK_DECLARATION@', declaration[0]),
                           ('@HOOK_DEFINITION@', definition[0]), ('@HOOK_READ@', hook_read[0] + ';'),
-                          ('@REAL_ENV@', real), *identity.items()]:
+                          ('@REAL_ENV@', real), *identity.items(), *cache.items()]:
         if fixture.count(marker) != 1:
             raise ValueError('fixture marker changed: ' + marker)
         fixture = fixture.replace(marker, value)
@@ -77,7 +92,7 @@ def main():
         failed = False
         for scenario in ['null-table', 'first-allocation', 'second-allocation',
                          'code-protection', 'table-protection', 'cache-flush',
-                         'architecture', 'success', 'concurrent', 'proxy-identity']:
+                         'architecture', 'success', 'concurrent', 'proxy-identity', 'private-cache']:
             case_folder = folder / scenario
             case_folder.mkdir()
             result = subprocess.run([str(binary), scenario], cwd=case_folder,

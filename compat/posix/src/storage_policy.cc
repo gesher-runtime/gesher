@@ -873,6 +873,15 @@ std::wstring ExternalStorageDataRoot() {
   return identity.package.empty() ? EnvDirToWindows(getenv("ANDROID_DATA")) : identity.data_root;
 }
 
+std::string ProtectedAppDataDirectory() {
+  const ProcessIdentity& identity = Identity();
+  // dalvikvm freezes the identity before configuring the protected runtime.
+  // Check the route here, not at the time of that snapshot.
+  if (identity.package.empty() || identity.data_root.empty() ||
+      !usb_storage::ProtectedRuntimeEnabled()) return {};
+  return LinuxPath(identity.data_root.c_str()) + "/data/" + identity.package;
+}
+
 const std::wstring& ExternalStorageMediaNtRoot() { return Identity().media_nt_root; }
 std::wstring ExternalStorageUserProfile() {
   const ProcessIdentity& identity = Identity();
