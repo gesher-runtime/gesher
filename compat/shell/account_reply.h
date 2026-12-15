@@ -28,6 +28,30 @@ struct Handle {
 inline constexpr wchar_t kPrefix[] = LR"(\\.\pipe\Gesher.AccountReply.)";
 inline constexpr size_t kLimit = usb_storage::kPrivateDeviceMaximumOutputBytes;
 
+// A PID alone can be reused if the original launcher exits during consent.
+inline std::wstring ReaderId(HANDLE process) {
+  FILETIME birth{}, exit{}, kernel{}, user{};
+  const DWORD pid = GetProcessId(process);
+  if (!pid || !GetProcessTimes(process, &birth, &exit, &kernel, &user)) return {};
+  return std::to_wstring(pid) + L"." +
+      std::to_wstring((ULONGLONG{birth.dwHighDateTime} << 32) | birth.dwLowDateTime);
+}
+
+inline bool ValidKey(std::wstring_view key) {
+  for (size_t limit : {10u, 20u}) {
+    const auto dot = key.find_first_not_of(L"0123456789");
+    if (!dot || dot > limit || key.front() == L'0' || key[dot] != L'.') return false;
+    key.remove_prefix(dot + 1);
+  }
+  if (key.size() != 38 || key[0] != L'{' || key[37] != L'}') return false;
+  for (size_t i = 1; i < 37; ++i) {
+    const bool separator = i == 9 || i == 14 || i == 19 || i == 24;
+    if (separator ? key[i] != L'-' :
+        std::wstring_view(L"0123456789abcdefABCDEF").find(key[i]) == key.npos) return false;
+  }
+  return true;
+}
+
 // One local message. The first byte distinguishes a successful zero-record
 // response from a child that exited without ever connecting.
 class Receiver {
@@ -36,11 +60,28 @@ class Receiver {
     GUID id{};
     wchar_t guid[40]{};
     if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, guid, 40)) return ERROR_GEN_FAILURE;
-    key_ = std::to_wstring(GetCurrentProcessId()) + L"." + guid;
+    key_ = ReaderId(GetCurrentProcess());
+    if (key_.empty()) return ERROR_GEN_FAILURE;
+    key_ += L"." + std::wstring(guid);
+    // A split-token administrator retains the same user SID across UAC.
+    // Do not inherit the default pipe ACL or grant a different account access.
+    Handle token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) return GetLastError();
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    alignas(ACL) BYTE storage[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size = 0;
+    auto* acl = reinterpret_cast<ACL*>(storage);
+    SECURITY_DESCRIPTOR descriptor{};
+    if (!GetTokenInformation(token.value, TokenUser, user, sizeof(user), &size) ||
+        !InitializeAcl(acl, sizeof(storage), ACL_REVISION) ||
+        !AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, reinterpret_cast<TOKEN_USER*>(user)->User.Sid) ||
+        !InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE)) return GetLastError();
+    SECURITY_ATTRIBUTES security{sizeof(security), &descriptor, FALSE};
     pipe_.value = CreateNamedPipeW((kPrefix + key_).c_str(),
         PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, 0, 65536, 0, nullptr);
+        1, 0, 65536, 0, &security);
     return pipe_.value == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
   }
   const std::wstring& key() const { return key_; }
@@ -89,21 +130,20 @@ class Receiver {
 
 inline DWORD Send(const std::wstring& key, std::string_view output) {
   if (output.size() > kLimit) return ERROR_BUFFER_OVERFLOW;
-  const auto dot = key.find(L'.');
-  if (dot == 0 || dot > 10 || key.size() != dot + 39 ||
-      key.find_first_not_of(L"0123456789") != dot || key[dot + 1] != L'{' ||
-      key.back() != L'}' || key.find_first_not_of(L"0123456789abcdefABCDEF-", dot + 2) != key.size() - 1)
-    return ERROR_INVALID_PARAMETER;
+  if (!ValidKey(key)) return ERROR_INVALID_PARAMETER;
   // The desktop reader must never be able to impersonate the elevated writer.
   Handle pipe(CreateFileW((kPrefix + key).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
       FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr));
   if (pipe.value == INVALID_HANDLE_VALUE) return GetLastError();
   ULONG pid = 0, session = 0;
   DWORD own_session = 0;
-  if (!GetNamedPipeServerProcessId(pipe.value, &pid) || std::to_wstring(pid) != key.substr(0, dot) ||
+  if (!GetNamedPipeServerProcessId(pipe.value, &pid) ||
       !GetNamedPipeServerSessionId(pipe.value, &session) ||
       !ProcessIdToSessionId(GetCurrentProcessId(), &own_session) || session != own_session)
     return ERROR_ACCESS_DENIED;
+  Handle reader(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+  if (!reader.value || ReaderId(reader.value) != key.substr(0, key.rfind(L'.')) ||
+      WaitForSingleObject(reader.value, 0) != WAIT_TIMEOUT) return ERROR_ACCESS_DENIED;
   std::string frame(1, '\1');
   frame.append(output);
   OVERLAPPED pending{};

@@ -57,8 +57,10 @@ Interrupted maintenance is recovered before application admission.
 
 Listing accounts still requires Windows elevation. The elevated launcher sends
 only a successful account list back to the requesting launcher over a one-use
-local pipe. The reader checks the launched process ID and exit status. The
-writer checks the reader's process ID and session and forbids impersonation.
+local pipe restricted to the requesting Windows user. Elevating under a
+different account cannot deliver the rows. The reader checks the launched
+process ID and exit status. The writer checks the reader's process ID,
+creation time and session and forbids impersonation.
 Account removal does not use this channel. The Control Center's internal
 `accounts list-encoded` command emits `accounts-empty` for a confirmed empty
 list. Missing output is an error. Plain `accounts list` keeps its existing format.

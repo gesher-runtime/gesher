@@ -15,6 +15,9 @@
 #include <vector>
 
 namespace gesher::shell {
+#ifdef GESHER_TEST_PRIVATE_ELEVATION
+BOOL ExecuteElevationFixture(SHELLEXECUTEINFOW* run);
+#endif
 namespace {
 std::wstring Lower(std::wstring value) {
   for (auto& ch : value) ch = static_cast<wchar_t>(std::towlower(ch));
@@ -35,7 +38,11 @@ DWORD ElevatedRun(const std::wstring& executable, const std::wstring& arguments,
   run.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
   run.lpVerb = L"runas"; run.lpFile = executable.c_str();
   run.lpParameters = arguments.c_str(); run.nShow = SW_HIDE;
+#ifdef GESHER_TEST_PRIVATE_ELEVATION
+  if (!ExecuteElevationFixture(&run)) return GetLastError();
+#else
   if (!ShellExecuteExW(&run)) return GetLastError();
+#endif
   if (!run.hProcess) return ERROR_INVALID_HANDLE;
   account_reply::Handle child(run.hProcess);
   if (accounts) return accounts->Receive(child.value, output);
@@ -391,7 +398,7 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   } else profile = Profile();
   std::wstring account_key;
   if (elevated_retry && start < argc && std::wstring_view(argv[start]) == L"--account-reply") {
-    if (start + 2 >= argc || !argv[start + 1][0]) return ERROR_INVALID_PARAMETER;
+    if (start + 2 >= argc || !account_reply::ValidKey(argv[start + 1])) return ERROR_INVALID_PARAMETER;
     account_key = argv[start + 1];
     start += 2;
     if (std::wstring_view(argv[start]) != L"accounts") return ERROR_INVALID_PARAMETER;

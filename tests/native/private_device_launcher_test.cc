@@ -11,6 +11,9 @@
 #include "../../compat/usb_storage/confirmed_install_inputs.h"
 #include "../../compat/framework/held_installation_code.h"
 #include <aclapi.h>
+#include <shellapi.h>
+#include <fcntl.h>
+#include <io.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -551,6 +554,58 @@ void HeldCodeCheck() {
     Check(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL) && DeleteFileW(file.c_str()), "release probe handles");
   Check(RemoveDirectoryW(code.c_str()) && RemoveDirectoryW(trash.c_str()), "remove code move fixture");
 }
+#ifdef GESHER_TEST_PRIVATE_ELEVATION
+namespace gesher::shell {
+// Replace only the UAC boundary. Use the exact image and argument string
+// prepared by the production parent and return the child's real handle.
+BOOL ExecuteElevationFixture(SHELLEXECUTEINFOW* run) {
+  Check(std::wstring_view(run->lpVerb) == L"runas" && (run->fMask & SEE_MASK_NOCLOSEPROCESS) &&
+        run->nShow == SW_HIDE, "hidden runas requests a process handle");
+  std::wstring command = L"\"" + std::wstring(run->lpFile) + L"\" " + run->lpParameters;
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION child{};
+  if (!CreateProcessW(run->lpFile, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                      nullptr, nullptr, &startup, &child)) return FALSE;
+  CloseHandle(child.hThread);
+  run->hProcess = child.hProcess;
+  return TRUE;
+}
+}
+
+void AccountElevation() {
+  for (const auto* profile : {L"fixture rows", L"fixture empty", L"fixture missing", L"fixture denied"}) {
+    int ends[2]{};
+    std::fflush(stdout);
+    const int saved = _dup(_fileno(stdout));
+    Check(saved >= 0 && !_pipe(ends, 4096, _O_BINARY | _O_NOINHERIT) &&
+          !_dup2(ends[1], _fileno(stdout)), "capture account parent output");
+    _close(ends[1]);
+    response = ERROR_ELEVATION_REQUIRED;
+    response_output = "discard unelevated output";
+    const int before = calls;
+    const auto result = Route({L"--private-profile", profile, L"accounts", L"list-encoded"});
+    std::fflush(stdout);
+    Check(!_dup2(saved, _fileno(stdout)), "restore console output");
+    _close(saved);
+    char data[128]{};
+    const int count = _read(ends[0], data, sizeof(data));
+    _close(ends[0]);
+    Check(count >= 0 && calls == before + 1, "parent never repeats the sensitive service request");
+    const std::string_view text(data, count), rows("account64\tYQ==\tYg==\n");
+    const std::wstring_view mode(profile);
+    if (mode == L"fixture rows") Check(result == 0 && text == rows, "print only the elevated rows");
+    else if (mode == L"fixture empty")
+      Check(result == 0 && text == "accounts-empty\n", "confirmed empty list has an explicit marker");
+    else if (mode == L"fixture denied")
+      Check(result == ERROR_ACCESS_DENIED && text.empty(), "failed elevation cannot publish rows");
+    else Check(result == ERROR_BROKEN_PIPE && text.empty(), "no reply cannot become an empty list");
+  }
+  response = ERROR_ACCESS_DENIED;
+  response_output.clear();
+}
+#endif
+
 // Real Windows processes and launcher code, with the authority replaced by
 // CallPrivateDevice above. No UAC prompt or real user account is involved.
 void AccountResults() {
@@ -583,7 +638,21 @@ void AccountResults() {
   Check(Send(L"bad", "data") == ERROR_INVALID_PARAMETER, "reject arbitrary destinations");
   Check(Send(L"bad", std::string(kLimit + 1, 'x')) == ERROR_BUFFER_OVERFLOW, "reject oversized account data");
   const int before = calls;
-  Check(Route({L"--private-elevated", L"--account-reply", L"bad", L"accounts", L"remove", L"a", L"b"})
+  Receiver valid;
+  Check(!valid.Create() && ValidKey(valid.key()), "canonical account channel identity");
+  auto malformed = valid.key();
+  malformed[malformed.size() - 2] = L'-';
+  Check(Route({L"--private-elevated", L"--account-reply", malformed.c_str(), L"accounts", L"list-encoded"})
+      == ERROR_INVALID_PARAMETER && calls == before, "reject malformed GUID before service request");
+  auto stale = valid.key();
+  auto& digit = stale[stale.rfind(L'.') - 1];
+  digit = digit == L'9' ? L'8' : L'9';
+  Handle impostor(CreateNamedPipeW((kPrefix + stale).c_str(), PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+      1, 0, 4096, 0, nullptr));
+  Check(impostor.value != INVALID_HANDLE_VALUE && Send(stale, "discard") == ERROR_ACCESS_DENIED,
+        "same reader PID with wrong creation time cannot receive rows");
+  Check(Route({L"--private-elevated", L"--account-reply", valid.key().c_str(), L"accounts", L"remove", L"a", L"b"})
       == ERROR_INVALID_PARAMETER && calls == before, "reply channel cannot request removal");
   for (auto action : {L"list", L"list-encoded"}) {
     Check(Route({L"accounts", action}) == ERROR_ACCESS_DENIED && IsList(captured) &&
@@ -596,6 +665,18 @@ void AccountResults() {
 
 int wmain(int argc, wchar_t** argv) {
   if (argc > 1) {
+#ifdef GESHER_TEST_PRIVATE_ELEVATION
+    if (argc == 8 && std::wstring_view(argv[1]) == L"--private-elevated") {
+      if (std::wstring_view(argv[2]) != L"--private-profile" || std::wstring_view(argv[4]) != L"--account-reply" ||
+          std::wstring_view(argv[6]) != L"accounts" || std::wstring_view(argv[7]) != L"list-encoded")
+        return ERROR_INVALID_PARAMETER;
+      const std::wstring_view profile(argv[3]);
+      if (profile == L"fixture missing") return ERROR_SUCCESS;
+      response = profile == L"fixture denied" ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+      if (profile != L"fixture empty") response_output = "account64\tYQ==\tYg==\n";
+      return gesher::shell::RoutePrivateDevice(argc, argv).value_or(ERROR_INVALID_FUNCTION);
+    }
+#endif
     if (argc == 4 && std::wstring_view(argv[1]) == L"account-test") {
       const std::wstring_view mode(argv[2]);
       if (mode == L"missing" || mode == L"foreign") return 0;
@@ -613,6 +694,9 @@ int wmain(int argc, wchar_t** argv) {
     return ERROR_INVALID_PARAMETER;
   }
   AccountResults();
+#ifdef GESHER_TEST_PRIVATE_ELEVATION
+  AccountElevation();
+#endif
   HeldCodeCheck();
   PublishedFiles();
   ConfirmedInputs();
