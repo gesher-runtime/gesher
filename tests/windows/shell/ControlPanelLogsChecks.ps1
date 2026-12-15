@@ -38,6 +38,35 @@ try {
         $start.ArgumentList.Count -ne 1 -or $start.ArgumentList[0] -cne ('"' + $logs + '"')) {
         throw 'Explorer must receive the exact active folder as one quoted argument'
     }
+    # Run the production Open preflight with a failed authority lookup. No
+    # Explorer launch or collection is allowed before the user's export choice.
+    $locationFunction = ${function:Get-PanelLogsLocation}
+    function Get-GesherText([string] $Key, [object[]] $Arguments = @()) {
+        return $Key + '|' + ($Arguments -join '|')
+    }
+    try {
+        $script:LookupMode = 'failed'
+        function Get-PanelLogsLocation([string] $Runtime, [string] $ProfileRoot) {
+            if ($script:LookupMode -eq 'cancelled') { throw [OperationCanceledException]::new('cancelled') }
+            if ($script:LookupMode -eq 'known') { return Join-Path $ProfileRoot 'logs' }
+            throw 'The broker is unavailable; this text must not become a guessed path'
+        }
+        $offer = Get-PanelLogsOpenMessage $runtime $profile
+        if ($offer -cne 'cp_logs_unresolved_export_offer|' -or $script:Started.Count -ne 1) {
+            throw 'Failed location lookup must offer available diagnostics without opening or guessing a directory'
+        }
+        $script:LookupMode = 'cancelled'
+        $cancelled = $false
+        try { Get-PanelLogsOpenMessage $runtime $profile } catch [OperationCanceledException] { $cancelled = $true }
+        if (-not $cancelled -or $script:Started.Count -ne 1) { throw 'Cancelled location lookup must not offer a second consent request' }
+        $script:LookupMode = 'known'
+        if ($null -ne (Get-PanelLogsOpenMessage $runtime $profile) -or $script:Started.Count -ne 2) {
+            throw 'Readable legacy logs must still open directly without an export question'
+        }
+        # Do not let the additional real legacy-open observation change the
+        # existing export-only assertions below.
+        $script:Started.RemoveAt(1)
+    } finally { ${function:Get-PanelLogsLocation} = $locationFunction }
     # The protected directory is readable even without elevation in this fixture.
     # Native mode must still route to export, never Explorer's permission prompt.
     $protectedLogs = Join-Path $scratch 'protected logs'
