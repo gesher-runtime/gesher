@@ -101,7 +101,7 @@ O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
         [IO.File]::WriteAllBytes((Join-Path $logs 'SAFE_MARKER.logcat'), [Text.Encoding]::UTF8.GetBytes('GOLG SAFE_MARKER'))
         [IO.File]::WriteAllBytes((Join-Path $logs 'invalid.log'), [byte[]]@(255,254,0,65))
         [IO.File]::WriteAllText((Join-Path $logs 'oversized.log'), ('x' * 65537))
-        [IO.File]::WriteAllText((Join-Path $logs 'nul.log'), "before`0SAFE_MARKER")
+        [IO.File]::WriteAllText((Join-Path $logs 'embedded-nul.log'), "before`0SAFE_MARKER")
         $filteredZip = Join-Path $scratch 'filtered.zip'
         if (Export-PanelDiagnostics $runtime $profile $filteredZip) { throw 'Unsupported text must produce a partial result' }
         $archive = [IO.Compression.ZipFile]::OpenRead($filteredZip)
