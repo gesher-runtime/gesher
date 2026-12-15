@@ -217,8 +217,8 @@ void CodesAreFixedLiterals() {
   for (unsigned value = 0; value <= static_cast<unsigned>(kLastPrivateDirectoryReason); ++value) {
     const std::string_view code = PrivateDirectoryReasonCode(static_cast<Reason>(value));
     const bool shape = !code.empty() && code.size() <= 32 && code.front() != '-' && code.back() != '-' &&
-        code.find_first_not_of("abcdefghijklmnopqrstuvwxyz-") == std::string_view::npos;
-    Expect(shape, "reason-codes", "lowercase letters and hyphens only, at most 32 characters");
+        code.find_first_not_of("abcdefghijklmnopqrstuvwxyz_") == std::string_view::npos;
+    Expect(shape, "reason-codes", "lowercase letters and underscores only, at most 32 characters");
     Expect(seen.insert(code).second, "reason-codes", "unique code");
   }
   Expect(seen.size() == static_cast<size_t>(kLastPrivateDirectoryReason) + 1, "reason-codes", "closed set size");

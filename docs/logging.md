@@ -266,8 +266,8 @@ DACL is not part of this helper.
 
 A protected startup failure while checking a private directory now records
 `private_directory_reason=<code>` beside its fixed `stage` and Windows error.
-The code is a closed literal such as `open`, `owner-untrusted`,
-`ace-desktop-user`, `ace-capability` or `owner-normalize-set`; it contains no
+The code is a closed literal such as `open`, `owner_untrusted`,
+`ace_desktop_user`, `ace_capability` or `owner_normalize_set`; it contains no
 path, SID, account name or security descriptor. The desktop-owner and profile
 root stages distinguish validation from the later grant operation.
 

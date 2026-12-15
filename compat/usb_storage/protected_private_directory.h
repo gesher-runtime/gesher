@@ -52,29 +52,29 @@ inline constexpr PrivateDirectoryReason kLastPrivateDirectoryReason = PrivateDir
 inline const char* PrivateDirectoryReasonCode(PrivateDirectoryReason reason) noexcept {
   switch (reason) {
     case PrivateDirectoryReason::kNone: return "none";
-    case PrivateDirectoryReason::kPolicyDescriptor: return "policy-descriptor";
+    case PrivateDirectoryReason::kPolicyDescriptor: return "policy_descriptor";
     case PrivateDirectoryReason::kCreate: return "create";
     case PrivateDirectoryReason::kOpen: return "open";
-    case PrivateDirectoryReason::kQueryAttributes: return "query-attributes";
-    case PrivateDirectoryReason::kNotDirectory: return "not-directory";
-    case PrivateDirectoryReason::kReparsePoint: return "reparse-point";
-    case PrivateDirectoryReason::kQuerySecurity: return "query-security";
-    case PrivateDirectoryReason::kOwnerUntrusted: return "owner-untrusted";
-    case PrivateDirectoryReason::kDaclNull: return "dacl-null";
-    case PrivateDirectoryReason::kAceRead: return "ace-read";
-    case PrivateDirectoryReason::kAceDeny: return "ace-deny";
-    case PrivateDirectoryReason::kAceObject: return "ace-object";
-    case PrivateDirectoryReason::kAceOtherType: return "ace-other-type";
-    case PrivateDirectoryReason::kAceDesktopUser: return "ace-desktop-user";
-    case PrivateDirectoryReason::kAceOwnerRights: return "ace-owner-rights";
-    case PrivateDirectoryReason::kAcePackage: return "ace-package";
-    case PrivateDirectoryReason::kAceCapability: return "ace-capability";
-    case PrivateDirectoryReason::kAceOtherAccount: return "ace-other-account";
-    case PrivateDirectoryReason::kAceOtherTrustee: return "ace-other-trustee";
-    case PrivateDirectoryReason::kOwnerNormalizeDescriptor: return "owner-normalize-descriptor";
-    case PrivateDirectoryReason::kOwnerNormalizeSet: return "owner-normalize-set";
-    case PrivateDirectoryReason::kOwnerNormalizeQuery: return "owner-normalize-query";
-    case PrivateDirectoryReason::kOwnerNormalizeVerify: return "owner-normalize-verify";
+    case PrivateDirectoryReason::kQueryAttributes: return "query_attributes";
+    case PrivateDirectoryReason::kNotDirectory: return "not_directory";
+    case PrivateDirectoryReason::kReparsePoint: return "reparse_point";
+    case PrivateDirectoryReason::kQuerySecurity: return "query_security";
+    case PrivateDirectoryReason::kOwnerUntrusted: return "owner_untrusted";
+    case PrivateDirectoryReason::kDaclNull: return "dacl_null";
+    case PrivateDirectoryReason::kAceRead: return "ace_read";
+    case PrivateDirectoryReason::kAceDeny: return "ace_deny";
+    case PrivateDirectoryReason::kAceObject: return "ace_object";
+    case PrivateDirectoryReason::kAceOtherType: return "ace_other_type";
+    case PrivateDirectoryReason::kAceDesktopUser: return "ace_desktop_user";
+    case PrivateDirectoryReason::kAceOwnerRights: return "ace_owner_rights";
+    case PrivateDirectoryReason::kAcePackage: return "ace_package";
+    case PrivateDirectoryReason::kAceCapability: return "ace_capability";
+    case PrivateDirectoryReason::kAceOtherAccount: return "ace_other_account";
+    case PrivateDirectoryReason::kAceOtherTrustee: return "ace_other_trustee";
+    case PrivateDirectoryReason::kOwnerNormalizeDescriptor: return "owner_normalize_descriptor";
+    case PrivateDirectoryReason::kOwnerNormalizeSet: return "owner_normalize_set";
+    case PrivateDirectoryReason::kOwnerNormalizeQuery: return "owner_normalize_query";
+    case PrivateDirectoryReason::kOwnerNormalizeVerify: return "owner_normalize_verify";
   }
   return "none";
 }
