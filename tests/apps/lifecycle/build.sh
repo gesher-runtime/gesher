@@ -14,6 +14,7 @@
 # the dex is added to the APK and the APK is zip-aligned. SIGN_TEST_APK=1 also signs
 # the fixture with a disposable real certificate for verified-identity contracts.
 # Other callers retain the existing unsigned fixture output.
+# lifecycle itself also needs clang and ld.lld for its isolated ELF cache probe.
 #
 # aapt2 and zipalign come from Google's build-tools r36.1 (BUILD_TOOLS_DIR to use an
 # unpacked copy), d8 from Google's Maven repository (R8_JAR to use a local copy).
