@@ -245,8 +245,8 @@ int wmain(int argc, wchar_t** argv) {
   CodesAreFixedLiterals();
 
   // Synthetic trustees: never real accounts on the runner.
-  auto runtime = Sid(L"S-1-5-80-1111111111-2222222222-3333333333-4444444444-555555555");
-  auto package = Sid(L"S-1-15-2-1111111111-2222222222-3333333333-4444444444-555555555-666666666-777777777");
+  auto runtime = Sid(L"S-1-5-80-1111111111-2222222222-3333333333-444444444-555555555");
+  auto package = Sid(L"S-1-15-2-1111111111-2222222222-3333333333-444444444-555555555-666666666-777777777");
   const std::wstring runtime_text = Text(runtime.data()), package_text = Text(package.data());
   const std::wstring other_account = L"S-1-5-21-1111111111-2222222222-3333333333-1001";
   const std::wstring capability = L"S-1-15-3-1";  // internetClient
