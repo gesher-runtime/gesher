@@ -13,6 +13,8 @@ typedef struct {
 
 static BOOL ExactAlarmCreateControls(HWND dialog, ExactAlarmDialogState* state) {
   BOOL rtl = GesherUiRtl(state->language);
+  BOOL rtl_layout = rtl || GesherDesktopRtl();
+  if (rtl_layout) GesherSetNonclientRtl(dialog, TRUE);
   DWORD reading = rtl ? WS_EX_RTLREADING : 0;
   DWORD alignment = rtl ? SS_RIGHT : SS_LEFT;
   HWND heading = PermissionControl(dialog, reading, L"STATIC", GesherUiText(state->language, "exact_alarm_title"),
@@ -24,11 +26,11 @@ static BOOL ExactAlarmCreateControls(HWND dialog, ExactAlarmDialogState* state) 
   HWND allowed = PermissionControl(dialog, reading, L"BUTTON", GesherUiText(state->language, "exact_alarm_allow"),
       BS_AUTOCHECKBOX | WS_TABSTOP | (rtl ? BS_RIGHTBUTTON : 0), EXACT_ALARM_ALLOWED, 16, 113, 278, 32);
   HWND details = PermissionControl(dialog, reading, L"STATIC", GesherUiText(state->language,
-      state->count == 0 ? "exact_alarm_empty" : "exact_alarm_detail"), alignment | SS_NOPREFIX, -1, 16, 159, 278, 56);
+      state->count == 0 ? "exact_alarm_empty" : "exact_alarm_detail"), alignment | SS_NOPREFIX, -1, 16, 153, 278, 50);
   HWND close = PermissionControl(dialog, 0, L"BUTTON", GesherUiText(state->language, "exact_alarm_close"),
-      BS_DEFPUSHBUTTON | WS_TABSTOP, IDCANCEL, 96, 230, 94, 31);
+      BS_DEFPUSHBUTTON | WS_TABSTOP, IDCANCEL, rtl_layout ? 120 : 96, 211, 94, 29);
   HWND apply = PermissionControl(dialog, 0, L"BUTTON", GesherUiText(state->language, "exact_alarm_apply"),
-      BS_PUSHBUTTON | WS_TABSTOP, IDOK, 200, 230, 94, 31);
+      BS_PUSHBUTTON | WS_TABSTOP, IDOK, rtl_layout ? 16 : 200, 211, 94, 29);
   if (!heading || !label || !packages || !allowed || !details || !close || !apply) {
     return FALSE;
   }
@@ -103,7 +105,7 @@ static int ExactAlarmDialog(enum GesherUiLanguage language, const WCHAR* const* 
   DLGTEMPLATE* dialog = (DLGTEMPLATE*)buffer.words;
   dialog->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
   dialog->dwExtendedStyle = GesherUiRtl(language) ? WS_EX_RTLREADING : 0;
-  dialog->cx = 310; dialog->cy = 274;
+  dialog->cx = 310; dialog->cy = 252;
   WORD* at = (WORD*)(dialog + 1);
   *at++ = 0; *at++ = 0;
   const WCHAR* title = GesherUiText(language, "exact_alarm_title");

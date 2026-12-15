@@ -12,7 +12,9 @@
 #define GESHER_HOST_DIALOG_THEME_H
 
 #include <windows.h>
+#include <string.h>
 #include <wchar.h>
+#include "nonclient_rtl.h"
 
 /* The project defines NOGDI for AOSP code. Includers must undefine it before
  * <windows.h> (as gesher_launch.cc and the -UNOGDI credential targets do). */
@@ -55,7 +57,9 @@ static inline void GesherHostApplyCaption(HWND window) {
   HMODULE module = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (module == NULL) return;
   typedef HRESULT (WINAPI *SetAttribute)(HWND, DWORD, LPCVOID, DWORD);
-  SetAttribute set_attribute = (SetAttribute)GetProcAddress(module, "DwmSetWindowAttribute");
+  FARPROC address = GetProcAddress(module, "DwmSetWindowAttribute");
+  SetAttribute set_attribute = NULL;
+  memcpy(&set_attribute, &address, sizeof(set_attribute));
   if (set_attribute != NULL) {
     const DWORD corner = 2; /* DWMWCP_ROUND, Windows 11; ignored elsewhere. */
     const COLORREF caption = RGB(255, 255, 255);
@@ -379,6 +383,7 @@ static inline INT_PTR CALLBACK GesherHostPromptProc(HWND dialog, UINT message,
     state = (GesherHostPromptState*)lparam;
     SetWindowLongPtrW(dialog, DWLP_USER, (LONG_PTR)state);
     GesherHostThemeInit(&state->theme, dialog);
+    if (state->rtl) GesherSetNonclientRtl(dialog, TRUE);
     DWORD reading = state->rtl ? WS_EX_RTLREADING : 0;
     DWORD align = state->rtl ? SS_RIGHT : SS_LEFT;
     WCHAR* copy = GesherHostEditCopy(state->message);
@@ -395,8 +400,8 @@ static inline INT_PTR CALLBACK GesherHostPromptProc(HWND dialog, UINT message,
     int text_width = has_icon ? 300 : 332;
     HWND icon = has_icon
         ? GesherHostControl(dialog, 0, L"STATIC", L"", SS_ICON | SS_CENTERIMAGE,
-            GESHER_HOST_MESSAGE_ICON, state->rtl ? 320 : 16, 50, 20, 20) : NULL;
-    RECT area = {text_x, 50, text_x + text_width, 206};
+            GESHER_HOST_MESSAGE_ICON, state->rtl ? 328 : 16, 50, 20, 20) : NULL;
+    RECT area = {text_x, 50, text_x + text_width, 174};
     BOOL fits = FALSE;
     HDC dc = MapDialogRect(dialog, &area) ? GetDC(dialog) : NULL;
     if (dc != NULL) {
@@ -411,19 +416,20 @@ static inline INT_PTR CALLBACK GesherHostPromptProc(HWND dialog, UINT message,
     HWND details = fits
         ? GesherHostControl(dialog, reading, L"STATIC", copy,
             align | SS_NOPREFIX | SS_EDITCONTROL, GESHER_HOST_MESSAGE_TEXT,
-            text_x, 50, text_width, 156)
+            text_x, 50, text_width, 124)
         : GesherHostControl(dialog, reading, L"EDIT", copy,
             ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER
             | WS_TABSTOP | (state->rtl ? ES_RIGHT : ES_LEFT),
-            GESHER_HOST_MESSAGE_TEXT, text_x, 50, text_width, 156);
+            GESHER_HOST_MESSAGE_TEXT, text_x, 50, text_width, 124);
     SecureZeroMemory(copy, (wcslen(copy) + 1) * sizeof(WCHAR));
     HeapFree(GetProcessHeap(), 0, copy);
     /* Create Deny first so Tab order follows the on-screen order. */
     HWND deny = state->negative != NULL
         ? GesherHostControl(dialog, 0, L"BUTTON", state->negative,
-            WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 132, 220, 100, 30) : NULL;
+            WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 132, 188, 100, 30) : NULL;
     HWND accept = GesherHostControl(dialog, 0, L"BUTTON", state->positive,
-        WS_TABSTOP | BS_OWNERDRAW, state->negative ? IDYES : IDOK, 248, 220, 100, 30);
+        WS_TABSTOP | BS_OWNERDRAW, state->negative ? IDYES : IDOK,
+        state->rtl ? 16 : 248, 188, 100, 30);
     /* The icon is decorative: a notice is still shown if only it fails. */
     (void)icon;
     if (!heading || !details || !accept || (state->negative && !deny)) {
@@ -497,7 +503,7 @@ static inline BOOL GesherHostPrompt(const WCHAR* title, const WCHAR* message,
   layout->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
   layout->dwExtendedStyle = rtl ? WS_EX_RTLREADING : 0;
   layout->cx = 364;
-  layout->cy = 262;
+  layout->cy = 230;
   WORD* at = (WORD*)(layout + 1);
   *at++ = 0;
   *at++ = 0;

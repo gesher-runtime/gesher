@@ -10,9 +10,10 @@
 #include "../../compat/locale/ui_locale.h"
 #include "../../compat/credentials/permission_dialog.inc"
 #include "../../compat/credentials/background_permission_dialog.inc"
+#include "../../compat/credentials/review_permission_dialog.inc"
 #include "../../compat/credentials/exact_alarm_dialog.inc"
 
-enum { DENY, ALLOW, CLOSE, ENTER, ESCAPE, TAB_ALLOW };
+enum { DENY, ALLOW, CLOSE, ENTER, ESCAPE, TAB_ALLOW, CLOSE_BUTTON };
 static int action;
 static int checks;
 static int failures;
@@ -24,6 +25,14 @@ static int exact_action;
 // Background dialog actions: its three buttons, then Enter, Escape and close.
 enum { BG_ALWAYS, BG_FOREGROUND, BG_DENY, BG_ENTER, BG_ESCAPE, BG_CLOSE, BG_TAB_DENY };
 static int background_action;
+// Review dialog actions: confirm all, toggle one off then confirm, cancel, Enter, Escape, close.
+enum { RV_CONFIRM_ALL, RV_TOGGLE_ONE, RV_TAB_SPACE_CONFIRM, RV_CANCEL, RV_ENTER, RV_ESCAPE, RV_CLOSE,
+       RV_MANAGED_CONFIRM, RV_MANAGED_CANCEL };
+static int review_action;
+static int review_expected_count = 2;
+static int review_phase = 0;
+static unsigned char review_initial[REVIEW_MAX_GROUPS];
+static unsigned char review_changeable[REVIEW_MAX_GROUPS];
 static unsigned char exact_initial[] = {0, 1};
 static BOOL prompt_confirmation;
 static int prompt_action;
@@ -37,6 +46,21 @@ static WCHAR huge_message[40001];
 static void Check(BOOL condition, const char* message) {
   ++checks;
   if (!condition) { ++failures; fprintf(stderr, "FAIL: %s\n", message); }
+}
+
+static BOOL SeparatedInReadingOrder(HWND first, HWND second, BOOL rtl) {
+  RECT a, b;
+  if (!GetWindowRect(first, &a) || !GetWindowRect(second, &b)) return FALSE;
+  return rtl ? b.right <= a.left : a.right <= b.left;
+}
+
+static BOOL InsetAndSelectable(HWND dialog, HWND card, HWND edit) {
+  RECT outer, inner;
+  if (!GetWindowRect(card, &outer) || !GetWindowRect(edit, &inner)) return FALSE;
+  POINT center = {(inner.left + inner.right) / 2, (inner.top + inner.bottom) / 2};
+  return outer.left < inner.left && outer.top < inner.top &&
+      inner.right < outer.right && inner.bottom < outer.bottom &&
+      ScreenToClient(dialog, &center) && ChildWindowFromPoint(dialog, center) == edit;
 }
 
 static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD time) {
@@ -64,10 +88,12 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
   Check((GetWindowLongW(package_card, GWL_STYLE) & SS_TYPEMASK) == SS_OWNERDRAW
       && (GetWindowLongW(details_card, GWL_STYLE) & SS_TYPEMASK) == SS_OWNERDRAW,
       "permission surfaces are drawn by the shared host instead of legacy edit borders");
-  Check(GesherHostHighContrast()
-      || ((GetWindowLongW(dialog, GWL_STYLE) & WS_CAPTION) == 0
-          && (GetWindowLongW(dialog, GWL_STYLE) & WS_SYSMENU) == 0),
-      "modern non-high-contrast consent has no legacy Windows caption");
+  const BOOL rtl_layout = GesherUiRtl(language) || GesherDesktopRtl();
+  Check(SeparatedInReadingOrder(GetDlgItem(dialog, PERMISSION_BRAND), close_button, rtl_layout),
+      "brand and close action never overlap in either reading direction");
+  const DWORD frame = GetWindowLongW(dialog, GWL_STYLE) & (WS_CAPTION | WS_SYSMENU);
+  Check(frame == (GesherHostHighContrast() ? (WS_CAPTION | WS_SYSMENU) : 0),
+      "only high-contrast consent uses the Windows caption and system menu");
 
   Check(GetWindow(dialog, GW_OWNER) == NULL && (GetWindowLongW(dialog, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0,
       "unowned, non-tool window gets its own taskbar button");
@@ -79,12 +105,16 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
       "Deny button uses the shared modern host presentation");
   Check((GetWindowLongW(allow, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
       "Allow button uses the shared modern host presentation");
-  /* A single-line EDIT drops WS_BORDER from its style and draws the frame inside
-   * its client area; the frame shows up as an inset of the formatting rectangle. */
-  RECT package_text = {0};
-  SendMessageW(package, EM_GETRECT, 0, (LPARAM)&package_text);
-  Check(package_text.top >= GetSystemMetrics(SM_CYBORDER),
-      "package identifier has a bounded read-only surface");
+  Check(InsetAndSelectable(dialog, package_card, package),
+      "package edit is inset and receives clicks above its card");
+  Check(InsetAndSelectable(dialog, details_card, details),
+      "permission details are inset and receive clicks above their card");
+  if (GesherHostHighContrast()) {
+    /* The single-line EDIT draws its system border inside its client area. */
+    RECT package_text = {0};
+    SendMessageW(package, EM_GETRECT, 0, (LPARAM)&package_text);
+    Check(package_text.top >= GetSystemMetrics(SM_CYBORDER), "high-contrast package border");
+  }
   Check(GetFocus() == deny, "initial focus is Deny");
   Check(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDNO, "default action is Deny");
   Check((GetWindowLongW(package, GWL_EXSTYLE) & (WS_EX_RTLREADING | WS_EX_LAYOUTRTL)) == 0,
@@ -95,6 +125,8 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
   Check((GetWindowLongW(details, GWL_STYLE) & (ES_READONLY | ES_MULTILINE | WS_VSCROLL)) ==
       (ES_READONLY | ES_MULTILINE | WS_VSCROLL), "permissions are read-only multiline with scrollbar");
   WCHAR value[8193];
+  GetWindowTextW(close_button, value, 8193);
+  Check(wcscmp(value, GesherUiText(language, "android_app_close")) == 0, "localized Close label");
   GetWindowTextW(package, value, 8193);
   Check(wcscmp(value, L"com.ideomobile.mercantile") == 0, "exact package identifier, no bidi isolates");
   GetWindowTextW(details, value, 8193);
@@ -108,11 +140,17 @@ static void CALLBACK Inspect(HWND dialog, UINT message, UINT_PTR timer, DWORD ti
   RECT client, bounds;
   GetClientRect(dialog, &client);
   GetWindowRect(allow, &bounds);
+  Check(SeparatedInReadingOrder(deny, allow, rtl_layout),
+      "button positions follow the locale while Deny remains the default");
+  Check((GetWindowLongW(dialog, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) == 0,
+      "caption direction does not mirror the dialog's client coordinates");
   MapWindowPoints(NULL, dialog, (POINT*)&bounds, 2);
   Check(bounds.right <= client.right && bounds.bottom <= client.bottom, "Allow fits inside dialog");
   if (action == DENY || action == ALLOW) {
     SendMessageW(GetDlgItem(dialog, action == ALLOW ? IDYES : IDNO), BM_CLICK, 0, 0);
-  } else if (action == CLOSE) {
+  } else if (action == CLOSE_BUTTON && close_button) {
+    SendMessageW(close_button, BM_CLICK, 0, 0);
+  } else if (action == CLOSE || action == CLOSE_BUTTON) {
     PostMessageW(dialog, WM_CLOSE, 0, 0);
   } else if (action == TAB_ALLOW) {
     phase = 1;
@@ -131,6 +169,8 @@ static void CALLBACK InspectExactAlarm(HWND dialog, UINT message, UINT_PTR timer
   HWND apply = GetDlgItem(dialog, IDOK);
   HWND close = GetDlgItem(dialog, IDCANCEL);
   Check(packages && allowed && apply && close, "exact alarm Settings controls exist");
+  Check(SeparatedInReadingOrder(close, apply, GesherUiRtl(language) || GesherDesktopRtl()),
+      "exact alarm actions follow the desktop reading direction without overlap");
   Check(GetFocus() == close, "exact alarm Settings defaults to preserving current access");
   Check(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDCANCEL, "closing Settings is default");
   Check(SendMessageW(allowed, BM_GETCHECK, 0, 0) == BST_UNCHECKED, "checkbox shows actual initial denial");
@@ -229,6 +269,10 @@ static void CALLBACK InspectHostPrompt(HWND dialog, UINT message, UINT_PTR timer
   Check((SendMessageW(dialog, WM_GETICON, ICON_SMALL, 0) != 0) == expect_icon,
       expect_icon ? "gesher.ico is the host prompt's title-bar icon" : "no host prompt icon without gesher.ico (small)");
   Check((deny != NULL) == prompt_confirmation, "only confirmations provide a deny action");
+  if (prompt_confirmation) {
+    Check(SeparatedInReadingOrder(deny, accept, GesherUiRtl(language)),
+        "host prompt actions follow reading order without overlap");
+  }
   Check(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) ==
       (prompt_confirmation ? IDCANCEL : IDOK), "prompt default is safe");
   Check(GetFocus() == (prompt_confirmation ? deny : accept),
@@ -300,12 +344,136 @@ static void CALLBACK InspectHostPrompt(HWND dialog, UINT message, UINT_PTR timer
   }
 }
 
+static void CALLBACK InspectReview(HWND dialog, UINT message, UINT_PTR timer, DWORD time) {
+  (void)message; (void)time;
+  KillTimer(dialog, timer);
+  HWND package = GetDlgItem(dialog, REVIEW_PACKAGE);
+  HWND box0 = GetDlgItem(dialog, REVIEW_GROUP_BASE);
+  HWND box_last = GetDlgItem(dialog, REVIEW_GROUP_BASE + review_expected_count - 1);
+  HWND confirm = GetDlgItem(dialog, IDOK);
+  HWND cancel = GetDlgItem(dialog, IDCANCEL);
+  Check(package && box0 && box_last && confirm && cancel, "all review controls exist");
+  if (review_phase == 0) {
+    Check(GetFocus() == cancel, "review initial focus is Cancel");
+    Check(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDCANCEL, "review default action is Cancel");
+    Check((GetWindowLongW(package, GWL_EXSTYLE) & (WS_EX_RTLREADING | WS_EX_LAYOUTRTL)) == 0,
+        "review package identifier stays LTR in both locales");
+    Check((GetWindowLongW(package, GWL_STYLE) & ES_READONLY) != 0, "review package is read-only");
+    Check((GetWindowLongW(confirm, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+        "review Confirm button uses shared host presentation");
+    Check((GetWindowLongW(cancel, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+        "review Cancel button uses shared host presentation");
+    for (int i = 0; i < review_expected_count; ++i) {
+      HWND box = GetDlgItem(dialog, REVIEW_GROUP_BASE + i);
+      Check(SendMessageW(box, BM_GETCHECK, 0, 0) == (review_initial[i] ? BST_CHECKED : BST_UNCHECKED),
+          "review checkbox shows its actual admitted permission state");
+      Check(!!IsWindowEnabled(box) == !!review_changeable[i],
+          "only adjustable permissions offer an enabled checkbox");
+      Check(!!(GetWindowLongW(box, GWL_STYLE) & WS_TABSTOP) == !!review_changeable[i],
+          "only adjustable permission rows participate in keyboard navigation");
+      if (!review_changeable[i]) {
+        WCHAR value[256] = {0};
+        GetWindowTextW(box, value, 256);
+        const WCHAR* managed = GesherUiText(language, review_initial[i]
+            ? "review_permission_managed_allowed" : "review_permission_managed_denied");
+        Check(wcsncmp(value, managed, wcslen(managed)) == 0 && value[wcslen(managed)] == L'\n',
+            "managed row visibly explains its enforced state in the current locale");
+      }
+    }
+    const BOOL rtl = GesherUiRtl(language) || GesherDesktopRtl();
+    Check(((GetWindowLongW(box0, GWL_STYLE) & BS_RIGHTBUTTON) != 0) == rtl,
+        "review checkbox alignment follows locale direction");
+    WCHAR value[256] = {0};
+    GetWindowTextW(confirm, value, 256);
+    Check(wcscmp(value, GesherUiText(language, "review_permission_confirm")) == 0, "localized review Confirm");
+    GetWindowTextW(cancel, value, 256);
+    Check(wcscmp(value, GesherUiText(language, "review_permission_cancel")) == 0, "localized review Cancel");
+    RECT client, bounds, confirm_bounds, work_area, dlg_rect;
+    GetClientRect(dialog, &client);
+    GetWindowRect(confirm, &confirm_bounds);
+    bounds = confirm_bounds;
+    MapWindowPoints(NULL, dialog, (POINT*)&bounds, 2);
+    Check(bounds.right <= client.right && bounds.bottom <= client.bottom, "review Confirm fits inside dialog");
+    GetWindowRect(cancel, &bounds);
+    Check(rtl ? confirm_bounds.left < bounds.left : bounds.left < confirm_bounds.left,
+        "review actions follow the desktop direction");
+    MapWindowPoints(NULL, dialog, (POINT*)&bounds, 2);
+    Check(bounds.right <= client.right && bounds.bottom <= client.bottom, "review Cancel fits inside dialog");
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0)) {
+      GetWindowRect(dialog, &dlg_rect);
+      Check(dlg_rect.bottom - dlg_rect.top <= work_area.bottom - work_area.top,
+          "review dialog height fits inside work area");
+    }
+    if (review_action == RV_MANAGED_CONFIRM || review_action == RV_MANAGED_CANCEL) {
+      HWND scroll = GetDlgItem(dialog, REVIEW_SCROLL);
+      if (review_expected_count > REVIEW_VISIBLE_ROWS) {
+        Check(scroll != NULL, "overflowing review creates a scrollbar");
+      }
+      if (scroll) {
+        RECT scroll_bounds, row_bounds;
+        GetWindowRect(scroll, &scroll_bounds);
+        GetWindowRect(box0, &row_bounds);
+        Check(rtl ? scroll_bounds.right < row_bounds.left : row_bounds.right < scroll_bounds.left,
+            "review scrollbar leaves room at the appropriate edge");
+        for (int i = 0; i < review_expected_count; ++i)
+          SendMessageW(dialog, WM_VSCROLL, SB_PAGEDOWN, (LPARAM)scroll);
+        Check(IsWindowVisible(box_last), "scrolling exposes the final managed permission row");
+        Check(!IsWindowVisible(box0), "scrolled-off managed review rows do not overlap visible rows");
+        for (int i = 0; i < review_expected_count; ++i)
+          SendMessageW(dialog, WM_VSCROLL, SB_PAGEUP, (LPARAM)scroll);
+      } else {
+        Check(GetNextDlgTabItem(dialog, box0, FALSE) == cancel,
+            "keyboard navigation skips the immutable rows");
+      }
+      SendMessageW(box0, BM_CLICK, 0, 0);
+      // Programmatic changes can bypass a control's disabled visual state.
+      // The real dialog must still preserve every enforced policy decision.
+      for (int i = 0; i < review_expected_count; ++i) {
+        if (!review_changeable[i]) {
+          SendDlgItemMessageW(dialog, REVIEW_GROUP_BASE + i, BM_SETCHECK,
+              review_initial[i] ? BST_UNCHECKED : BST_CHECKED, 0);
+        }
+      }
+      SendMessageW(review_action == RV_MANAGED_CONFIRM ? confirm : cancel, BM_CLICK, 0, 0);
+    } else if (review_action == RV_CONFIRM_ALL) {
+      SendMessageW(confirm, BM_CLICK, 0, 0);
+    } else if (review_action == RV_TOGGLE_ONE) {
+      SendMessageW(box0, BM_CLICK, 0, 0);
+      SendMessageW(confirm, BM_CLICK, 0, 0);
+    } else if (review_action == RV_TAB_SPACE_CONFIRM) {
+      review_phase = 1;
+      SetFocus(box0);
+      PostMessageW(box0, WM_KEYDOWN, VK_SPACE, 0);
+      PostMessageW(box0, WM_KEYUP, VK_SPACE, 0);
+      SetTimer(dialog, 1, 20, InspectReview);
+    } else if (review_action == RV_CANCEL) {
+      SendMessageW(cancel, BM_CLICK, 0, 0);
+    } else if (review_action == RV_CLOSE) {
+      PostMessageW(dialog, WM_CLOSE, 0, 0);
+    } else {
+      PostMessageW(GetFocus(), WM_KEYDOWN, review_action == RV_ESCAPE ? VK_ESCAPE : VK_RETURN, 0);
+    }
+  } else {
+    SendMessageW(confirm, BM_CLICK, 0, 0);
+  }
+}
+
+static int ShowReview(const WCHAR* package_name, const WCHAR* const* groups,
+        unsigned char* enabled, const unsigned char* changeable, int count) {
+  review_expected_count = count;
+  review_phase = 0;
+  memcpy(review_initial, enabled, (size_t)count);
+  memcpy(review_changeable, changeable, (size_t)count);
+  return ReviewPermissionDialog(language, package_name, groups, enabled, changeable, count);
+}
+
 static LRESULT CALLBACK AfterInit(int code, WPARAM wparam, LPARAM lparam) {
   if (code >= 0) {
     CWPRETSTRUCT* call = (CWPRETSTRUCT*)lparam;
     if (call->message == WM_INITDIALOG) {
       if (GetDlgItem(call->hwnd, PERMISSION_DETAILS)) SetTimer(call->hwnd, 1, 20, Inspect);
       else if (GetDlgItem(call->hwnd, BACKGROUND_DETAILS)) SetTimer(call->hwnd, 1, 20, InspectBackground);
+      else if (GetDlgItem(call->hwnd, REVIEW_PACKAGE)) SetTimer(call->hwnd, 1, 20, InspectReview);
       else if (GetDlgItem(call->hwnd, GESHER_HOST_MESSAGE_TEXT))
         SetTimer(call->hwnd, 1, 20, InspectHostPrompt);
     }
@@ -381,6 +549,7 @@ static BOOL WriteFixtureIcon(const WCHAR* path) {
 }
 
 int main(void) {
+  setvbuf(stdout, NULL, _IONBF, 0);
   HANDLE completed = CreateEventW(NULL, TRUE, FALSE, NULL);
   if (!completed) return 2;
   HANDLE watchdog = CreateThread(NULL, 0, Watchdog, completed, 0, NULL);
@@ -399,6 +568,7 @@ int main(void) {
   BOOL fixture_icon = FALSE;
   for (int locale = 0; locale < 2; ++locale) {
     language = locale ? GESHER_UI_HE : GESHER_UI_EN;
+    SetEnvironmentVariableW(L"GESHER_LOCALES", locale ? L"he-IL" : L"en-US");
     // English runs without gesher.ico (the dialog still works), Hebrew with it.
     if (locale == 0) {
       expect_icon = have_path && GetFileAttributesW(icon_path) != INVALID_FILE_ATTRIBUTES;
@@ -413,7 +583,7 @@ int main(void) {
           ? L"\u05e6\u05d9\u05dc\u05d5\u05dd \u05ea\u05de\u05d5\u05e0\u05d5\u05ea \u202a(android.permission.CAMERA)\u202c\r\n"
           : L"Take photos \u202a(android.permission.CAMERA)\u202c\r\n");
     }
-    for (action = DENY; action <= TAB_ALLOW; ++action) {
+    for (action = DENY; action <= CLOSE_BUTTON; ++action) {
       phase = 0;
       int decision = PermissionDialog(language, L"com.ideomobile.mercantile", permissions);
       int expected = action == ALLOW || action == TAB_ALLOW ? PERMISSION_ALLOWED
@@ -432,6 +602,93 @@ int main(void) {
       Check(choice == expected, "only explicit background choices record a decision");
       printf("background scenario: locale=%s action=%d result=%d\n", locale ? "he" : "en", background_action, choice);
     }
+    const WCHAR* review_groups[] = {
+        L"Location \u202a(android.permission-group.LOCATION)\u202c",
+        L"Camera \u202a(android.permission-group.CAMERA)\u202c"
+    };
+    const unsigned char review_mutable[] = {1, 1};
+    for (review_action = RV_CONFIRM_ALL; review_action <= RV_CLOSE; ++review_action) {
+      unsigned char enabled[2] = {1, 1};
+      int decision = ShowReview(L"com.example.legacy", review_groups, enabled, review_mutable, 2);
+      int expected = (review_action == RV_CONFIRM_ALL || review_action == RV_TOGGLE_ONE
+          || review_action == RV_TAB_SPACE_CONFIRM)
+          ? REVIEW_ALLOWED : REVIEW_DISMISSED;
+      Check(decision == expected, "review dialog returns allowed only on explicit confirm");
+      if (review_action == RV_TOGGLE_ONE || review_action == RV_TAB_SPACE_CONFIRM) {
+        Check(enabled[0] == 0 && enabled[1] == 1, "toggled review group is recorded off");
+      } else {
+        Check(enabled[0] == 1 && enabled[1] == 1, "unconfirmed or untoggled review groups retain initial values");
+      }
+      printf("review scenario: locale=%s action=%d result=%d\n", locale ? "he" : "en", review_action, decision);
+    }
+    const WCHAR* managed_groups[] = {
+        L"Location (adjustable permissions)",
+        L"Camera \u202a(android.permission.CAMERA)\u202c",
+        L"Microphone \u202a(android.permission.RECORD_AUDIO)\u202c"
+    };
+    const unsigned char managed_changeable[] = {1, 0, 0};
+    for (review_action = RV_MANAGED_CONFIRM; review_action <= RV_MANAGED_CANCEL; ++review_action) {
+      unsigned char enabled[] = {1, 1, 0};
+      int decision = ShowReview(L"com.example.managed", managed_groups, enabled, managed_changeable, 3);
+      Check(decision == (review_action == RV_MANAGED_CONFIRM ? REVIEW_ALLOWED : REVIEW_DISMISSED),
+          "managed review still requires an explicit continue action");
+      Check(enabled[0] == (review_action == RV_MANAGED_CONFIRM ? 0 : 1),
+          "only confirmed adjustable choice is committed");
+      Check(enabled[1] == 1 && enabled[2] == 0,
+          "enforced grant and denial survive programmatic checkbox changes");
+    }
+    if (locale != 0) {
+      const WCHAR* groups[REVIEW_VISIBLE_ROWS + 1];
+      unsigned char enabled[REVIEW_VISIBLE_ROWS + 1];
+      unsigned char changeable[REVIEW_VISIBLE_ROWS + 1];
+      for (int i = 0; i <= REVIEW_VISIBLE_ROWS; ++i) {
+        groups[i] = L"Permission group label";
+        enabled[i] = 1;
+        changeable[i] = i == 0 ? 1 : 0;
+      }
+      review_action = RV_MANAGED_CANCEL;
+      Check(ShowReview(L"com.example.review.rtl", groups, enabled, changeable,
+          REVIEW_VISIBLE_ROWS + 1) == REVIEW_DISMISSED, "RTL managed review scrolls and cancels");
+    }
+    if (locale == 0) {
+      unsigned char single[1] = {1};
+      review_action = RV_CONFIRM_ALL;
+      Check(ShowReview(L"com.example.single", review_groups, single, review_mutable, 1) == REVIEW_ALLOWED
+          && single[0] == 1, "single-group review succeeds");
+      const WCHAR* many_groups[REVIEW_MAX_GROUPS];
+      unsigned char many_enabled[REVIEW_MAX_GROUPS];
+      unsigned char many_changeable[REVIEW_MAX_GROUPS];
+      for (int i = 0; i < REVIEW_MAX_GROUPS; ++i) {
+        many_groups[i] = L"Permission group label";
+        many_enabled[i] = 1;
+        many_changeable[i] = 1;
+      }
+      review_action = RV_CONFIRM_ALL;
+      Check(ShowReview(L"com.example.many", many_groups, many_enabled, many_changeable,
+          REVIEW_MAX_GROUPS) == REVIEW_ALLOWED, "max-groups scrollable review succeeds within work area");
+      for (int i = 0; i < REVIEW_MAX_GROUPS; ++i) {
+        many_enabled[i] = i == 0 || (i % 2) != 0;
+        many_changeable[i] = i == 0;
+      }
+      review_action = RV_MANAGED_CONFIRM;
+      Check(ShowReview(L"com.example.many.managed", many_groups, many_enabled, many_changeable,
+          REVIEW_MAX_GROUPS) == REVIEW_ALLOWED, "max managed rows scroll within the work area");
+      Check(many_enabled[0] == 0, "first adjustable row is still editable after scrolling");
+      for (int i = 1; i < REVIEW_MAX_GROUPS; ++i) {
+        Check(many_enabled[i] == (i % 2 != 0), "scrolling never makes a managed value adjustable");
+      }
+      Check(ReviewPermissionDialog(language, NULL, review_groups, single, review_mutable, 1) == REVIEW_UNAVAILABLE,
+          "null package returns unavailable");
+      Check(ReviewPermissionDialog(language, L"com.example.empty", review_groups, single, review_mutable, 0) == REVIEW_UNAVAILABLE,
+          "zero groups returns unavailable");
+      Check(ReviewPermissionDialog(language, L"com.example.overflow", many_groups, many_enabled, many_changeable,
+          REVIEW_MAX_GROUPS + 1) == REVIEW_UNAVAILABLE, "over-limit groups returns unavailable");
+      Check(ReviewPermissionDialog(language, L"com.example.no.policy", review_groups, single, NULL, 1)
+          == REVIEW_UNAVAILABLE, "missing changeability snapshot returns unavailable");
+      const WCHAR* missing_group[] = {NULL};
+      Check(ReviewPermissionDialog(language, L"com.example.no.label", missing_group, single, review_mutable, 1)
+          == REVIEW_UNAVAILABLE, "missing permission label returns unavailable");
+    }
     const WCHAR* packages[] = {L"com.gesher.test.clock", L"com.gesher.test.reminder"};
     for (exact_action = 0; exact_action < 3; ++exact_action) {
       int result = ExactAlarmDialog(language, packages, exact_initial, 2);
@@ -440,6 +697,15 @@ int main(void) {
       printf("exact alarm settings: locale=%s action=%d result=%d\n", locale ? "he" : "en", exact_action, result);
     }
   }
+  /* An untranslated RTL locale mirrors the host layout even with English text. */
+  SetEnvironmentVariableW(L"GESHER_LOCALES", L"ar-SA,en-US");
+  language = GESHER_UI_EN;
+  Check(GesherDesktopRtl(), "Arabic primary language requests RTL desktop chrome");
+  phase = 0;
+  action = ENTER;
+  Check(PermissionDialog(language, L"com.ideomobile.mercantile", permissions) == PERMISSION_DENIED,
+      "default remains Deny for Arabic desktop layout");
+  SetEnvironmentVariableW(L"GESHER_LOCALES", NULL);
   // The host prompts below share the icon helper; they run with gesher.ico.
   // Account token consent is always default-No; Enter, Escape and close deny.
   for (int locale = 0; locale < 2; ++locale) {

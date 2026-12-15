@@ -72,54 +72,65 @@ static void PermissionDrawCard(const DRAWITEMSTRUCT* item, const GesherHostTheme
   if (brush != NULL) DeleteObject(brush);
 }
 
+static void PermissionSetFonts(HWND dialog, PermissionDialogState* state) {
+  GesherHostSetFont(GetDlgItem(dialog, PERMISSION_HEADING), &state->heading_font, 160, FW_SEMIBOLD);
+  GesherHostSetFont(GetDlgItem(dialog, PERMISSION_BRAND), &state->brand_font, 115, FW_BOLD);
+}
+
 static BOOL PermissionCreateControls(HWND dialog, PermissionDialogState* state) {
   GesherHostThemeInit(&state->theme, dialog);
   BOOL rtl = GesherUiRtl(state->language);
+  BOOL rtl_layout = rtl || GesherDesktopRtl();
+  if (rtl_layout) GesherSetNonclientRtl(dialog, TRUE);
   DWORD reading = rtl ? WS_EX_RTLREADING : 0;
   DWORD alignment = (rtl ? SS_RIGHT : SS_LEFT) | SS_NOPREFIX;
 
   HWND brand = PermissionControl(dialog, reading, L"STATIC",
       GesherUiText(state->language, "brand"),
-      alignment, PERMISSION_BRAND, 20, 18, 258, 18);
+      alignment, PERMISSION_BRAND, rtl_layout ? 86 : 20, 15, 224, 18);
   HWND heading = PermissionControl(dialog, reading, L"STATIC",
       GesherUiText(state->language, "permission_heading"),
-      alignment, PERMISSION_HEADING, 20, 45, 290, 35);
+      alignment, PERMISSION_HEADING, 20, 39, 290, 26);
   HWND app = PermissionControl(dialog, reading, L"STATIC",
       GesherUiText(state->language, "permission_app"),
-      alignment, -1, 20, 91, 290, 17);
+      alignment, -1, 20, 70, 290, 14);
 
   /* Surface controls are decorative; package identity stays LTR, read-only,
    * selectable and exposed through the native accessibility tree. */
   HWND package_card = PermissionControl(dialog, 0, L"STATIC", L"",
-      SS_OWNERDRAW, PERMISSION_PACKAGE_CARD, 18, 112, 294, 36);
+      SS_OWNERDRAW | WS_CLIPSIBLINGS, PERMISSION_PACKAGE_CARD, 18, 86, 294, 31);
   HWND package = PermissionControl(dialog, WS_EX_LTRREADING, L"EDIT",
       state->package_name, ES_READONLY | ES_AUTOHSCROLL | ES_LEFT | WS_TABSTOP
-          | (GesherHostHighContrast() ? WS_BORDER : 0),
-      PERMISSION_PACKAGE, 25, 119, 280, 22);
+          | (state->theme.high_contrast ? WS_BORDER : 0),
+      PERMISSION_PACKAGE, 25, 91, 280, 21);
   HWND requested = PermissionControl(dialog, reading, L"STATIC",
       GesherUiText(state->language, "permission_requested"),
-      alignment, -1, 20, 163, 290, 20);
+      alignment, -1, 20, 124, 290, 17);
   HWND details_card = PermissionControl(dialog, 0, L"STATIC", L"",
-      SS_OWNERDRAW, PERMISSION_DETAILS_CARD, 18, 187, 294, 69);
+      SS_OWNERDRAW | WS_CLIPSIBLINGS, PERMISSION_DETAILS_CARD, 18, 143, 294, 56);
   HWND details = PermissionControl(dialog, reading, L"EDIT", state->permissions,
       ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP
-      | (GesherHostHighContrast() ? WS_BORDER : 0)
+      | (state->theme.high_contrast ? WS_BORDER : 0)
       | (rtl ? ES_RIGHT : ES_LEFT),
-      PERMISSION_DETAILS, 25, 194, 280, 55);
+      PERMISSION_DETAILS, 25, 148, 280, 46);
 
   /* Denial is never promoted to a grant by keyboard default or close. */
   HWND deny = PermissionControl(dialog, 0, L"BUTTON",
       GesherUiText(state->language, "permission_deny"),
-      BS_OWNERDRAW | WS_TABSTOP, IDNO, 110, 275, 96, 34);
+      BS_OWNERDRAW | WS_TABSTOP, IDNO, rtl_layout ? 124 : 110, 209, 96, 30);
   HWND allow = PermissionControl(dialog, 0, L"BUTTON",
       GesherUiText(state->language, "permission_allow"),
-      BS_OWNERDRAW | WS_TABSTOP, IDYES, 214, 275, 96, 34);
-  HWND close = PermissionControl(dialog, 0, L"BUTTON", L"\x00D7",
-      BS_OWNERDRAW | WS_TABSTOP, IDCANCEL, rtl ? 18 : 278, 16, 32, 30);
+      BS_OWNERDRAW | WS_TABSTOP, IDYES, rtl_layout ? 20 : 214, 209, 96, 30);
+  HWND close = PermissionControl(dialog, 0, L"BUTTON",
+      GesherUiText(state->language, "android_app_close"),
+      BS_OWNERDRAW | WS_TABSTOP, IDCANCEL, rtl_layout ? 20 : 256, 10, 54, 25);
   if (!brand || !heading || !app || !package_card || !package || !requested
       || !details_card || !details || !deny || !allow || !close) return FALSE;
-  GesherHostSetFont(heading, &state->heading_font, 160, FW_SEMIBOLD);
-  GesherHostSetFont(brand, &state->brand_font, 115, FW_BOLD);
+  /* Decorative cards must not cover the text or intercept mouse selection. */
+  const UINT place = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+  if (!SetWindowPos(package_card, HWND_BOTTOM, 0, 0, 0, 0, place)
+      || !SetWindowPos(details_card, HWND_BOTTOM, 0, 0, 0, 0, place)) return FALSE;
+  PermissionSetFonts(dialog, state);
   return TRUE;
 }
 
@@ -147,7 +158,6 @@ static INT_PTR CALLBACK PermissionDialogProc(HWND dialog, UINT message, WPARAM w
     return FALSE;
   }
   if (state == NULL) return FALSE;
-  if (message == WM_SIZE) { PermissionRoundWindow(dialog); return FALSE; }
   if (message == WM_DRAWITEM && lparam != 0) {
     const DRAWITEMSTRUCT* item = (const DRAWITEMSTRUCT*)lparam;
     if (item->CtlType == ODT_STATIC && (item->CtlID == PERMISSION_PACKAGE_CARD
@@ -157,8 +167,10 @@ static INT_PTR CALLBACK PermissionDialogProc(HWND dialog, UINT message, WPARAM w
     }
   }
   if (message == GESHER_HOST_REFONT) {
-    GesherHostSetFont(GetDlgItem(dialog, PERMISSION_HEADING), &state->heading_font, 145, FW_SEMIBOLD);
-    GesherHostSetFont(GetDlgItem(dialog, PERMISSION_BRAND), &state->brand_font, 110, FW_BOLD);
+    /* Rebuild the region after DPI scaling, not inside WM_SIZE: SetWindowRgn
+     * itself sends window-position notifications. */
+    PermissionRoundWindow(dialog);
+    PermissionSetFonts(dialog, state);
     return TRUE;
   }
   if (message == WM_CLOSE) { EndDialog(dialog, IDCANCEL); return TRUE; }
@@ -193,7 +205,7 @@ static int PermissionDialog(enum GesherUiLanguage language, const WCHAR* package
       (GesherHostHighContrast() ? (WS_CAPTION | WS_SYSMENU | DS_MODALFRAME) : 0);
   dialog->dwExtendedStyle = GesherUiRtl(language) ? WS_EX_RTLREADING : 0;
   dialog->cx = 330;
-  dialog->cy = 323;
+  dialog->cy = 250;
   WORD* at = (WORD*)(dialog + 1);
   *at++ = 0; // No menu.
   *at++ = 0; // Default dialog class.
