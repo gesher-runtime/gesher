@@ -38,35 +38,56 @@ try {
         $start.ArgumentList.Count -ne 1 -or $start.ArgumentList[0] -cne ('"' + $logs + '"')) {
         throw 'Explorer must receive the exact active folder as one quoted argument'
     }
-    # Run the production Open preflight with a failed authority lookup. No
-    # Explorer launch or collection is allowed before the user's export choice.
-    $locationFunction = ${function:Get-PanelLogsLocation}
+    # Exercise the real location reader and Open preflight. Only the native
+    # boundary is replaced; Windows runs actual cmd stderr/exit codes so the
+    # 5.1 Stop/ErrorRecord behavior is covered in its existing CI host.
     function Get-GesherText([string] $Key, [object[]] $Arguments = @()) {
         return $Key + '|' + ($Arguments -join '|')
     }
+    $native = Join-Path $runtime 'gesher-app.exe'
+    [IO.File]::WriteAllBytes($native, [byte[]]@())
+    function Invoke-FixtureLogsLocation {
+        if ($script:LookupCode -eq 0) {
+            $global:LASTEXITCODE = 0
+            return $script:LookupPath
+        }
+        if ($env:OS -eq 'Windows_NT') {
+            & (Join-Path $env:WINDIR 'System32/cmd.exe') /d /c ("echo fixture native stderr 1>&2 & exit /b " + $script:LookupCode)
+        } else {
+            # Linux truncates exit statuses to 8 bits. Model the 5.1 stderr
+            # ErrorRecord while retaining the Windows status for local checks.
+            Write-Error 'fixture native stderr'
+            $global:LASTEXITCODE = $script:LookupCode
+        }
+    }
+    Set-Alias -Name $native -Value Invoke-FixtureLogsLocation
     try {
-        $script:LookupMode = 'failed'
-        function Get-PanelLogsLocation([string] $Runtime, [string] $ProfileRoot) {
-            if ($script:LookupMode -eq 'cancelled') { throw [OperationCanceledException]::new('cancelled') }
-            if ($script:LookupMode -eq 'known') { return Join-Path $ProfileRoot 'logs' }
-            throw 'The broker is unavailable; this text must not become a guessed path'
-        }
+        $script:LookupCode = 1060
         $offer = Get-PanelLogsOpenMessage $runtime $profile
-        if ($offer -cne 'cp_logs_unresolved_export_offer|' -or $script:Started.Count -ne 1) {
-            throw 'Failed location lookup must offer available diagnostics without opening or guessing a directory'
+        if ($offer -cne 'cp_logs_unresolved_export_offer|' -or $script:Started.Count -ne 1 -or $ErrorActionPreference -ne 'Stop') {
+            throw 'Failed location lookup must offer available diagnostics without opening or guessing a directory, and restore Stop'
         }
-        $script:LookupMode = 'cancelled'
+        $script:LookupCode = 1223
         $cancelled = $false
         try { Get-PanelLogsOpenMessage $runtime $profile } catch [OperationCanceledException] { $cancelled = $true }
-        if (-not $cancelled -or $script:Started.Count -ne 1) { throw 'Cancelled location lookup must not offer a second consent request' }
-        $script:LookupMode = 'known'
-        if ($null -ne (Get-PanelLogsOpenMessage $runtime $profile) -or $script:Started.Count -ne 2) {
-            throw 'Readable legacy logs must still open directly without an export question'
+        if (-not $cancelled -or $script:Started.Count -ne 1 -or $ErrorActionPreference -ne 'Stop') {
+            throw 'Cancelled location lookup must not offer a second consent request, and must restore Stop'
         }
-        # Do not let the additional real legacy-open observation change the
-        # existing export-only assertions below.
-        $script:Started.RemoveAt(1)
-    } finally { ${function:Get-PanelLogsLocation} = $locationFunction }
+        $script:LookupCode = 0
+        $script:LookupPath = $logs
+        $offer = Get-PanelLogsOpenMessage $runtime $profile
+        if ($offer -cne ('cp_logs_export_offer|' + $logs) -or $script:Started.Count -ne 1) {
+            throw 'Known protected location must offer export with the actual location'
+        }
+    } finally {
+        Remove-Item -LiteralPath ('Microsoft.PowerShell.Core\Alias::' + $native)
+        Remove-Item -LiteralPath $native
+    }
+    if ($null -ne (Get-PanelLogsOpenMessage $runtime $profile) -or $script:Started.Count -ne 2) {
+        throw 'Readable legacy logs must still open directly without an export question'
+    }
+    # Keep the existing export-only assertions below independent of that open.
+    $script:Started.RemoveAt(1)
     # The protected directory is readable even without elevation in this fixture.
     # Native mode must still route to export, never Explorer's permission prompt.
     $protectedLogs = Join-Path $scratch 'protected logs'

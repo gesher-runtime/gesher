@@ -5,9 +5,18 @@ param([ValidateSet('Open','Export')][string] $Action, [string] $ProfileRoot)
 function Get-PanelLogsLocation([string] $Runtime, [string] $ProfileRoot) {
     $native = Join-Path $Runtime 'gesher-app.exe'
     if (-not [IO.File]::Exists($native)) { return Join-Path $ProfileRoot 'logs' }
-    $path = @(& $native logs-location 2>$null)
-    if ($LASTEXITCODE -eq 1223) { throw [OperationCanceledException]::new('UAC cancelled') }
-    if ($LASTEXITCODE -ne 0 -or $path.Count -ne 1 -or -not [IO.Path]::IsPathRooted([string]$path[0])) {
+    # Windows PowerShell 5.1 turns native stderr into ErrorRecords. Inspect
+    # the real exit status even when a failed/cancelled native call writes one.
+    $previousPreference = $ErrorActionPreference
+    $global:LASTEXITCODE = $null
+    $code = $null
+    try {
+        $ErrorActionPreference = 'Continue'
+        $path = @(& $native logs-location 2>$null)
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previousPreference }
+    if ($code -eq 1223) { throw [OperationCanceledException]::new('UAC cancelled') }
+    if ($null -eq $code -or $code -ne 0 -or $path.Count -ne 1 -or -not [IO.Path]::IsPathRooted([string]$path[0])) {
         throw 'Could not resolve the protected logs location. Check that the installed broker matches this runtime.'
     }
     return [string]$path[0]
