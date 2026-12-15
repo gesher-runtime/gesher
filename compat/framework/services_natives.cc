@@ -316,7 +316,7 @@ static jint DesktopFiles_refresh(JNIEnv*, jclass) {
 }
 
 static jobjectArray DesktopFiles_query(JNIEnv* env, jclass, jint op, jobjectArray args, jint flags) {
-    if (op < 1 || (op > 6 && op != 10 && op != 11)) { DesktopFileError(env, ERROR_INVALID_PARAMETER); return nullptr; }
+    if (op < 1 || (op > 6 && op != 10 && op != 11 && op != 13 && op != 14)) { DesktopFileError(env, ERROR_INVALID_PARAMETER); return nullptr; }
     auto arguments = DesktopFileArguments(env, args); if (env->ExceptionCheck()) return nullptr;
     HANDLE file = nullptr; std::vector<std::wstring> values;
     const DWORD status = gesher::binder_endpoint::DesktopFilesystem(op, arguments, flags, &file, &values);
