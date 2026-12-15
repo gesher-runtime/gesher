@@ -2297,7 +2297,7 @@ jobs:
           # The device's processes log how they execute (checked below, ADR 0081).
           $env:GESHER_LOG_EXECUTION = '1'
           # CardWake (#407) looks up UsbManager during Activity.onCreate.
-          $out = Invoke-InstalledGesher "$app\lifecycle.apk" --headless --ez com.gesher.lifecycle.CHECK_USB_SERVICE true --ez com.gesher.lifecycle.CHECK_ANDROID_DATA true --ez com.gesher.lifecycle.CHECK_SYSTEM_LINKER true 2>&1 | Out-String
+          $out = Invoke-InstalledGesher "$app\lifecycle.apk" --headless --ez com.gesher.lifecycle.CHECK_USB_SERVICE true --ez com.gesher.lifecycle.CHECK_ANDROID_DATA true --ez com.gesher.lifecycle.CHECK_SYSTEM_LINKER true --ez com.gesher.lifecycle.CHECK_ART_CACHE true 2>&1 | Out-String
           $code = $LASTEXITCODE
           Remove-Item Env:GESHER_LOG_EXECUTION
           Write-Host "gesher-app lifecycle.apk (exit $code):"
@@ -2306,10 +2306,28 @@ jobs:
               $out -notmatch '(?m)^installed\tcom\.gesher\.lifecycle\t' -or $out -notmatch 'LifecycleActivity onResume' -or
               $out -notmatch 'LifecycleActivity onCreate: USB service available' -or
               $out -notmatch 'LifecycleActivity Android data capacity and device-state isolation verified' -or
-              $out -notmatch 'LifecycleActivity verified the read-only x86-64 system linker file and mapping') {
+              $out -notmatch 'LifecycleActivity verified the read-only x86-64 system linker file and mapping' -or
+              $out -notmatch 'LifecycleActivity private ART cache mapped and verified') {
             Get-Content "$env:LOCALAPPDATA\Gesher\logs\*.log" -ErrorAction SilentlyContinue | Select-Object -Last 60 | Out-Host
             throw "The installed gesher-app did not run lifecycle.apk on the Gesher device (exit $code)"
           }
+          # A new app process after realm shutdown must reuse the same published
+          # private image, with actual AppContainer ACLs and path translation.
+          $artCache = Join-Path $privateData 'data/com.gesher.lifecycle/code_cache/gesher-art'
+          $layers = @(Get-ChildItem -LiteralPath $artCache -Filter libart.so -Recurse -File)
+          if ($layers.Count -ne 1) { throw 'Expected one published private ART layer' }
+          $layerPath = $layers[0].FullName
+          $layerHash = (Get-FileHash -LiteralPath $layerPath).Hash
+          $layerWrite = $layers[0].LastWriteTimeUtc.Ticks
+          $null = Invoke-InstalledGesher shutdown
+          if ($LASTEXITCODE -ne 0) { throw 'Private ART cache shutdown failed' }
+          $warm = Invoke-InstalledGesher launch com.gesher.lifecycle --headless --ez com.gesher.lifecycle.CHECK_ART_CACHE true 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $warm -notmatch 'LifecycleActivity private ART cache mapped and verified' -or
+              (Get-FileHash -LiteralPath $layerPath).Hash -cne $layerHash -or
+              (Get-Item -LiteralPath $layerPath).LastWriteTimeUtc.Ticks -ne $layerWrite) {
+            throw 'Private ART layer was not loaded and reused after realm restart'
+          }
+          'PASS  installer: protected APK creates, maps and reuses its private ART layer across restart' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           if ((DevicePids).Count -ne 3) { throw "The Gesher device is not running after the launch: $(DevicePids)" }
           $list = Invoke-InstalledGesher list 2>&1 | Out-String
           Write-Host $list

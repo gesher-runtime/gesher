@@ -99,8 +99,33 @@ public class LifecycleActivity extends Activity {
         if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_ANDROID_DATA", false)) {
             checkAndroidDataCapacity();
         }
+        if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_ART_CACHE", false)) {
+            checkArtCache();
+        }
         if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_SYSTEM_LINKER", false)) {
             checkSystemLinker();
+        }
+    }
+
+    private void checkArtCache() {
+        System.loadLibrary("art_cache_probe");
+        try {
+            String cache = new File(getCodeCacheDir(), "gesher-art").getCanonicalPath() + "/";
+            int layers = 0;
+            for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of("/proc/self/maps"))) {
+                String[] fields = line.split("\\s+", 6);
+                if (fields.length != 6 || !fields[5].endsWith("/libart.so")) continue;
+                String path = new File(fields[5]).getCanonicalPath();
+                if (!path.startsWith(cache)) {
+                    throw new AssertionError("ART layer is outside this app's private code cache");
+                }
+                if (!new File(path).isFile()) throw new AssertionError("ART layer has no backing file");
+                layers++;
+            }
+            if (layers == 0) throw new AssertionError("Loading an ELF did not map the ART layer");
+            report("LifecycleActivity private ART cache mapped and verified");
+        } catch (IOException failure) {
+            throw new AssertionError("Private ART cache unavailable", failure);
         }
     }
 
