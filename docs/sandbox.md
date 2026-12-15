@@ -57,13 +57,32 @@ Interrupted maintenance is recovered before application admission.
 
 Listing accounts still requires Windows elevation. The elevated launcher sends
 only a successful account list back to the requesting launcher over a one-use
-local pipe restricted to the requesting Windows user. Elevating under a
-different account cannot deliver the rows. The reader checks the launched
-process ID and exit status. The writer checks the reader's process ID,
-creation time and session and forbids impersonation.
+local pipe. Its DACL retains the requesting Windows user's access and permits
+an enabled Builtin Administrators SID only `FILE_WRITE_DATA | SYNCHRONIZE`, to
+permit the reply connection when UAC uses another administrator's account.
+This adds no access for unrelated ordinary users, AppContainer packages or
+capabilities. A filtered administrator's deny-only group cannot grant access.
+The administrator ACE grants neither reading nor creating another pipe instance:
+[`FILE_GENERIC_WRITE` would also grant `FILE_CREATE_PIPE_INSTANCE`](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights),
+so the writer requests only its specific write/wait rights. The reader still
+checks the exact launched process ID through its retained process handle and
+the exit status. The writer still checks the reader's process ID, creation time
+and session and forbids impersonation; remote clients remain rejected. This
+changes only the temporary return channel, not the authority's authorization.
 Account removal does not use this channel. The Control Center's internal
 `accounts list-encoded` command emits `accounts-empty` for a confirmed empty
 list. Missing output is an error. Plain `accounts list` keeps its existing format.
+
+The native routing fixture checks the production pipe's actual Windows DACL,
+`AccessCheck` and pipe opens with restricted token clones. Making the current
+user SID deny-only isolates the enabled administrator grant; disabling both
+SIDs models an unrelated ordinary user, and an additional package SID models
+the restricted-token access-check pass. These are models, not another logged-in
+account or a real AppContainer. The fixture's real child processes exercise the
+production reply protocol, including an administrator-only writer model, failures
+and output bounds. Neither fixture runs UAC or supplies another account's
+credentials; an installed Windows
+test with actual UAC consent remains necessary to qualify that complete flow.
 
 Installed APKs are public read-only code on Android, including resources opened
 through an `ApplicationInfo` supplied by another application. Gesher preserves

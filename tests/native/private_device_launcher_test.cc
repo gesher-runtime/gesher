@@ -661,6 +661,27 @@ int ElevatedChild(int argc, wchar_t** argv) {
   else if (kind == L"empty") response_output.clear();
   else if (kind == L"denied") response_output = "account64\tTEVBSw==\tTEVBSw==\n";  // never returned
   else response_output = "account64\tYQ==\tYg==\n";
+  if (kind == L"admin-model") {
+    // Isolate the newly allowed BA writer throughout the production Send,
+    // including its reader PID/session/creation-time check. This remains a
+    // clone of our token, not another account or actual UAC consent.
+    using gesher::shell::account_reply::Handle;
+    Handle source, restricted, client;
+    Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &source.value),
+          "query modeled administrator writer token");
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD bytes = 0;
+    Check(GetTokenInformation(source.value, TokenUser, user, sizeof(user), &bytes),
+          "query modeled administrator writer SID");
+    SID_AND_ATTRIBUTES disabled{reinterpret_cast<TOKEN_USER*>(user)->User.Sid, 0};
+    Check(CreateRestrictedToken(source.value, DISABLE_MAX_PRIVILEGE, 1, &disabled, 0, nullptr,
+        0, nullptr, &restricted.value) && DuplicateTokenEx(restricted.value, TOKEN_QUERY | TOKEN_IMPERSONATE,
+        nullptr, SecurityImpersonation, TokenImpersonation, &client.value), "isolate administrator reply writer");
+    Check(ImpersonateLoggedOnUser(client.value), "impersonate modeled administrator reply writer");
+    const int result = gesher::shell::RoutePrivateDevice(argc, argv).value_or(ERROR_INVALID_FUNCTION);
+    if (!RevertToSelf()) std::abort();
+    return result;
+  }
   return gesher::shell::RoutePrivateDevice(argc, argv).value_or(ERROR_INVALID_FUNCTION);
 }
 
@@ -788,6 +809,7 @@ void AccountElevation() {
   };
   const Case cases[] = {
       {"rows", L"rows", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
+      {"administrator-only writer", L"admin-model", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
       {"empty", L"empty", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
       {"large", L"large", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
       {"denied", L"denied", ERROR_SUCCESS, false, false, ERROR_ACCESS_DENIED},
@@ -833,7 +855,7 @@ void AccountElevation() {
     if (test.foreign && elevation.foreign_result != ERROR_SUCCESS) fail("foreign writer was not exercised");
     std::string want;
     if (test.rc == ERROR_SUCCESS) {
-      if (test.mode == std::wstring_view(L"rows")) want = rows;
+      if (test.mode == std::wstring_view(L"rows") || test.mode == std::wstring_view(L"admin-model")) want = rows;
       else if (test.mode == std::wstring_view(L"empty")) want = form.encoded ? "accounts-empty\n" : "";
       else want = std::string(kLimit, 'x');
       if (result.out != want) fail("stdout is exactly the elevated list, or the sentinel only for an empty list-encoded success");
@@ -909,6 +931,122 @@ void AccountElevation() {
   std::puts("PASS account elevation: launcher parent path, real child, reply channel, stdout, stderr and status");
 }
 #endif
+
+// Real Windows access checks and pipe opens against Receiver's production
+// descriptor. Denying the fixture user's SID isolates the Administrators ACE;
+// it models another administrator without creating an account or running UAC.
+// A restricting package SID models the second, restricted-token access check,
+// not a real AppContainer launch. The child/launcher fixtures below separately
+// exercise Send/Receive, including their process-identity and status checks.
+void AccountReplyAccess() {
+  using namespace gesher::shell::account_reply;
+  Handle source;
+  Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &source.value),
+        "query account reply access fixture token");
+  alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+  BYTE administrators[SECURITY_MAX_SID_SIZE]{};
+  DWORD bytes = 0, admin_bytes = sizeof(administrators);
+  Check(GetTokenInformation(source.value, TokenUser, user, sizeof(user), &bytes) &&
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators, &admin_bytes),
+        "account reply fixture user and Administrators SIDs");
+  const PSID user_sid = reinterpret_cast<TOKEN_USER*>(user)->User.Sid;
+  BOOL enabled = FALSE;
+  Check(CheckTokenMembership(nullptr, administrators, &enabled) && enabled,
+        "account reply security qualification requires an enabled Administrators token");
+
+  SID_AND_ATTRIBUTES disabled[] = {{user_sid, 0}, {administrators, 0}};
+  SID_IDENTIFIER_AUTHORITY authority = SECURITY_APP_PACKAGE_AUTHORITY;
+  BYTE package[SECURITY_MAX_SID_SIZE]{};
+  Check(InitializeSid(package, &authority, 8), "initialize synthetic package restriction SID");
+  *GetSidSubAuthority(package, 0) = SECURITY_APP_PACKAGE_BASE_RID;
+  for (DWORD i = 1; i < 8; ++i) *GetSidSubAuthority(package, i) = 111111111u + i;
+  SID_AND_ATTRIBUTES restriction{package, 0};
+  const auto model = [&](DWORD disable_count, SID_AND_ATTRIBUTES* restrict_sid, Handle* result) {
+    Handle restricted;
+    Check(CreateRestrictedToken(source.value, DISABLE_MAX_PRIVILEGE, disable_count, disabled,
+        0, nullptr, restrict_sid ? 1 : 0, restrict_sid, &restricted.value), "create account reply subject model");
+    Check(DuplicateTokenEx(restricted.value, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr,
+        SecurityImpersonation, TokenImpersonation, &result->value), "retain account reply subject model");
+  };
+  Handle admin, ordinary, restricted_package;
+  model(1, nullptr, &admin);       // Current user deny-only; enabled BA must supply all writer rights.
+  model(2, nullptr, &ordinary);    // Neither current user nor BA can supply rights.
+  model(0, &restriction, &restricted_package);
+  enabled = TRUE;
+  Check(CheckTokenMembership(admin.value, user_sid, &enabled) && !enabled &&
+        CheckTokenMembership(admin.value, administrators, &enabled) && enabled,
+        "administrator model cannot use the requesting user's ACE");
+  Check(CheckTokenMembership(ordinary.value, administrators, &enabled) && !enabled,
+        "ordinary-user model has no enabled Administrators SID");
+
+  Receiver receiver;
+  Check(receiver.Create() == ERROR_SUCCESS, "create actual account reply descriptor fixture");
+  Handle descriptor_reader(CreateFileW((kPrefix + receiver.key()).c_str(), READ_CONTROL, 0, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr));
+  Check(descriptor_reader.value != INVALID_HANDLE_VALUE, "open actual account pipe for its descriptor");
+  struct Descriptor {
+    PSECURITY_DESCRIPTOR value = nullptr;
+    ~Descriptor() { if (value) LocalFree(value); }
+  } descriptor;
+  PACL acl = nullptr;
+  Check(GetSecurityInfo(descriptor_reader.value, SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+      nullptr, nullptr, &acl, nullptr, &descriptor.value) == ERROR_SUCCESS && acl && IsValidAcl(acl),
+      "read actual production account pipe descriptor");
+  Check(acl->AceCount == 2, "account reply has exactly the user and administrator allow ACEs");
+  bool found_user = false, found_admin = false;
+  for (DWORD i = 0; i < acl->AceCount; ++i) {
+    void* raw = nullptr;
+    Check(GetAce(acl, i, &raw), "read account pipe ACE");
+    const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+    Check(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && !ace->Header.AceFlags,
+          "account reply grants only explicit non-inheriting allow ACEs");
+    PSID sid = const_cast<DWORD*>(&ace->SidStart);
+    if (EqualSid(sid, user_sid)) {
+      found_user = ace->Mask == FILE_ALL_ACCESS;
+    } else if (EqualSid(sid, administrators)) {
+      found_admin = ace->Mask == (FILE_WRITE_DATA | SYNCHRONIZE);
+    } else Check(false, "account reply must not grant other users or package/capability SIDs");
+  }
+  Check(found_user && found_admin, "production account pipe has the exact closed writer policy");
+  const auto access = [&](HANDLE token, DWORD mask) {
+    GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    MapGenericMask(&mask, &mapping);
+    alignas(PRIVILEGE_SET) BYTE privileges[1024]{};
+    DWORD privilege_bytes = sizeof(privileges), granted = 0;
+    BOOL allowed = FALSE;
+    Check(AccessCheck(descriptor.value, token, mask, &mapping,
+        reinterpret_cast<PRIVILEGE_SET*>(privileges), &privilege_bytes, &granted, &allowed),
+        "Windows account pipe access check");
+    return allowed && (granted & mask) == mask;
+  };
+  Check(access(admin.value, FILE_WRITE_DATA | SYNCHRONIZE), "enabled BA alone can write the account reply");
+  for (DWORD mask : {DWORD{FILE_READ_DATA}, DWORD{FILE_CREATE_PIPE_INSTANCE}, DWORD{WRITE_OWNER}, DWORD{GENERIC_WRITE}})
+    Check(!access(admin.value, mask), "BA writer cannot read, create another server instance or acquire broad rights");
+  Check(!access(ordinary.value, FILE_WRITE_DATA | SYNCHRONIZE), "an unrelated ordinary-user model cannot write");
+  Check(!access(restricted_package.value, FILE_WRITE_DATA | SYNCHRONIZE), "package restriction cannot use the new BA ACE");
+
+  const auto open = [&](HANDLE token, DWORD mask, bool allowed) {
+    // A fresh instance for each open: a failed/rejected connection must not
+    // consume another test's sole pipe instance.
+    Receiver actual;
+    Check(actual.Create() == ERROR_SUCCESS, "create actual account pipe access probe");
+    Check(ImpersonateLoggedOnUser(token), "impersonate account pipe subject model");
+    Handle writer(CreateFileW((kPrefix + actual.key()).c_str(), mask, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr));
+    const DWORD error = GetLastError();
+    if (!RevertToSelf()) std::abort();
+    Check(allowed ? writer.value != INVALID_HANDLE_VALUE
+                  : writer.value == INVALID_HANDLE_VALUE && error == ERROR_ACCESS_DENIED,
+          "actual Windows pipe open agrees with the account reply writer policy");
+  };
+  open(admin.value, FILE_WRITE_DATA | SYNCHRONIZE, true);
+  open(admin.value, GENERIC_WRITE, false);
+  open(admin.value, FILE_READ_DATA, false);
+  open(ordinary.value, FILE_WRITE_DATA | SYNCHRONIZE, false);
+  open(restricted_package.value, FILE_WRITE_DATA | SYNCHRONIZE, false);
+  std::puts("PASS account reply security: actual pipe DACL, Windows AccessCheck and opens with modeled tokens; no real UAC/account switch");
+}
 
 // Real Windows processes and launcher code, with the authority replaced by
 // CallPrivateDevice above. No UAC prompt or real user account is involved.
@@ -988,6 +1126,7 @@ int wmain(int argc, wchar_t** argv) {
     if (std::wstring(argv[1]) == L"public-shell-helper") return PublicShellHelper(argc, argv);
     return ERROR_INVALID_PARAMETER;
   }
+  AccountReplyAccess();
   AccountResults();
 #ifdef GESHER_TEST_PRIVATE_ELEVATION
   AccountElevation();

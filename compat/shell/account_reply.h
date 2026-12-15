@@ -27,6 +27,10 @@ struct Handle {
 
 inline constexpr wchar_t kPrefix[] = LR"(\\.\pipe\Gesher.AccountReply.)";
 inline constexpr size_t kLimit = usb_storage::kPrivateDeviceMaximumOutputBytes;
+// WriteFile plus the handle wait used by GetOverlappedResultEx. In particular,
+// do not use FILE_GENERIC_WRITE: FILE_APPEND_DATA is also the named-pipe
+// FILE_CREATE_PIPE_INSTANCE right, which a reply writer must never receive.
+inline constexpr DWORD kWriterAccess = FILE_WRITE_DATA | SYNCHRONIZE;
 
 // A PID alone can be reused if the original launcher exits during consent.
 inline std::wstring ReaderId(HANDLE process) {
@@ -63,18 +67,24 @@ class Receiver {
     key_ = ReaderId(GetCurrentProcess());
     if (key_.empty()) return ERROR_GEN_FAILURE;
     key_ += L"." + std::wstring(guid);
-    // A split-token administrator retains the same user SID across UAC.
-    // Do not inherit the default pipe ACL or grant a different account access.
+    // UAC may use another administrator's credentials. Give enabled
+    // Administrators only the rights Send needs; a filtered/deny-only admin
+    // group grants nothing. Receive still accepts only the held child's PID.
+    // Never inherit a default pipe ACL or grant ordinary users/package SIDs.
     Handle token;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value)) return GetLastError();
     alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
-    alignas(ACL) BYTE storage[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE]{};
+    BYTE administrators[SECURITY_MAX_SID_SIZE]{};
+    alignas(ACL) BYTE storage[sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)]{};
     DWORD size = 0;
+    DWORD admin_size = sizeof(administrators);
     auto* acl = reinterpret_cast<ACL*>(storage);
     SECURITY_DESCRIPTOR descriptor{};
     if (!GetTokenInformation(token.value, TokenUser, user, sizeof(user), &size) ||
+        !CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators, &admin_size) ||
         !InitializeAcl(acl, sizeof(storage), ACL_REVISION) ||
         !AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, reinterpret_cast<TOKEN_USER*>(user)->User.Sid) ||
+        !AddAccessAllowedAce(acl, ACL_REVISION, kWriterAccess, administrators) ||
         !InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
         !SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE)) return GetLastError();
     SECURITY_ATTRIBUTES security{sizeof(security), &descriptor, FALSE};
@@ -132,7 +142,7 @@ inline DWORD Send(const std::wstring& key, std::string_view output) {
   if (output.size() > kLimit) return ERROR_BUFFER_OVERFLOW;
   if (!ValidKey(key)) return ERROR_INVALID_PARAMETER;
   // The desktop reader must never be able to impersonate the elevated writer.
-  Handle pipe(CreateFileW((kPrefix + key).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+  Handle pipe(CreateFileW((kPrefix + key).c_str(), kWriterAccess, 0, nullptr, OPEN_EXISTING,
       FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr));
   if (pipe.value == INVALID_HANDLE_VALUE) return GetLastError();
   ULONG pid = 0, session = 0;
