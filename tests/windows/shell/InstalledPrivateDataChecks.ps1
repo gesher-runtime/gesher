@@ -160,7 +160,9 @@ function Get-AncestorMarkerCount([string] $Text) {
     [regex]::Matches($Text, 'LifecycleActivity data ancestors verified: \d+ directories, win32 sqlite smoke only').Count
 }
 $ancestorLogBefore = Get-PrivateAppLog $package
-$ancestorOutput = Invoke-InstalledGesher launch $package --headless --wait `
+# FINISH makes the fixture remove its own task. Keep the headless operator
+# from racing that removal; --wait must still observe the real process exit.
+$ancestorOutput = Invoke-InstalledGesher launch $package --headless --keep-task --wait `
     --ez com.gesher.lifecycle.CHECK_DATA_ANCESTORS true --ez com.gesher.lifecycle.FINISH true | Out-String
 $ancestorCode = $LASTEXITCODE
 $ancestorOutput | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'data-ancestors.txt')
