@@ -536,7 +536,11 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
       account_reply::Receiver receiver;
       if (list_accounts) {
         status = receiver.Create();
-        if (status != ERROR_SUCCESS) return static_cast<int>(status);
+        if (status != ERROR_SUCCESS) {
+          std::fprintf(stderr, "Gesher private device operation failed (status %lu).\n",
+                       static_cast<unsigned long>(status));
+          return static_cast<int>(status);
+        }
         arguments += L" --account-reply " + receiver.key();
       }
       const bool prepare_only = !usb_storage::private_device_wire::Sensitive(request.operation);
@@ -547,16 +551,20 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
       else for (int i = start; i < argc; ++i) arguments += L" " + Quote(argv[i]);
       status = ElevatedRun(std::wstring(path.data(), length), arguments,
                            list_accounts ? &receiver : nullptr, &reply.output);
+      // Only data that crossed the elevated return channel is a list. A failed
+      // launch leaves the first reply's output behind, which is not one.
+      if (list_accounts && status != ERROR_SUCCESS) reply.output.clear();
       if (status == ERROR_SUCCESS && prepare_only) {
         status = CallDesktop(request, &reply);
         if (status == ERROR_SUCCESS) status = reply.status;
       }
     }
   }
-  if (list_accounts) {
-    if (status != ERROR_SUCCESS) reply.output.clear();
-    else if (!account_key.empty()) return static_cast<int>(account_reply::Send(account_key, reply.output));
-    else if (request.arguments.back() == u"list-encoded" && reply.output.empty())
+  // A failed direct call keeps the output the authority returned with its
+  // status, as every other command does. The sentinel is only for success.
+  if (list_accounts && status == ERROR_SUCCESS) {
+    if (!account_key.empty()) return static_cast<int>(account_reply::Send(account_key, reply.output));
+    if (request.arguments.back() == u"list-encoded" && reply.output.empty())
       reply.output = "accounts-empty\n";
   }
   const bool confirmed_install = std::find(request.arguments.begin(), request.arguments.end(), u"--confirmed")

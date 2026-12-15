@@ -26,6 +26,7 @@ using namespace gesher::usb_storage;
 PrivateDeviceRequest captured;
 DWORD transport = ERROR_SUCCESS, response = ERROR_ACCESS_DENIED;
 std::string response_output;
+bool echo_request = false;  // elevated test child only: answer with the request it received
 int calls = 0, checks = 0;
 struct SyncReplies {
   bool enabled = false;
@@ -492,6 +493,20 @@ void LaunchFailureFile() {
 namespace gesher::usb_storage {
 DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply* reply) {
   ++calls; captured = request; reply->status = response; reply->output = response_output;
+  if (echo_request) {
+    const auto* wide = reinterpret_cast<const wchar_t*>(request.profile.data());
+    const int size = WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(request.profile.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    std::string profile(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(request.profile.size()), profile.data(), size,
+                        nullptr, nullptr);
+    reply->status = ERROR_SUCCESS;
+    reply->output = profile + "\n";
+    for (size_t i = 0; i < request.arguments.size(); ++i)
+      reply->output += (i ? "|" : "") + std::string(request.arguments[i].begin(), request.arguments[i].end());
+    reply->output += "\n";
+    return ERROR_SUCCESS;
+  }
   if (sync_replies.enabled) {
     sync_replies.requests.push_back(request);
     if (transport != ERROR_SUCCESS || response != ERROR_SUCCESS) return transport;
@@ -555,54 +570,343 @@ void HeldCodeCheck() {
   Check(RemoveDirectoryW(code.c_str()) && RemoveDirectoryW(trash.c_str()), "remove code move fixture");
 }
 #ifdef GESHER_TEST_PRIVATE_ELEVATION
+// ---- Account list elevation: the launcher's own elevated-retry path --------
+// Only the UAC boundary is replaced, through the launcher's compile-only
+// ExecuteElevationFixture hook. It receives the exact image and argument
+// string the production parent prepared and starts them as an ordinary child
+// of this test, returning that child's real process handle. Everything else
+// is production: the Receiver the launcher creates, argument assembly and
+// quoting, the child's parsing and authority call, Send, Receive, status
+// handling and the process's actual stdout and stderr. Windows elevation,
+// the real SCM authority and a different elevating account are not exercised.
+struct ElevationFixture {
+  int calls = 0;
+  DWORD mask = 0;
+  int show = -1;
+  std::wstring verb, file, parameters;
+  DWORD launch_failure = ERROR_SUCCESS;  // the user declined UAC or ShellExecute failed
+  bool withhold_process = false;         // success without a process handle
+  bool foreign_writer = false;           // the launching process writes first
+  DWORD foreign_result = ERROR_GEN_FAILURE;
+} elevation;
+
+std::vector<std::wstring> SplitCommandLine(const std::wstring& parameters) {
+  const std::wstring line = L"image " + parameters;
+  int count = 0;
+  wchar_t** split = CommandLineToArgvW(line.c_str(), &count);
+  std::vector<std::wstring> result;
+  for (int i = 0; split && i < count; ++i) result.emplace_back(split[i]);
+  if (split) LocalFree(split);
+  return result;
+}
+
 namespace gesher::shell {
-// Replace only the UAC boundary. Use the exact image and argument string
-// prepared by the production parent and return the child's real handle.
 BOOL ExecuteElevationFixture(SHELLEXECUTEINFOW* run) {
   Check(std::wstring_view(run->lpVerb) == L"runas" && (run->fMask & SEE_MASK_NOCLOSEPROCESS) &&
         run->nShow == SW_HIDE, "hidden runas requests a process handle");
+  ++elevation.calls;
+  elevation.mask = run->fMask;
+  elevation.show = run->nShow;
+  elevation.verb = run->lpVerb;
+  elevation.file = run->lpFile;
+  elevation.parameters = run->lpParameters;
+  if (elevation.launch_failure != ERROR_SUCCESS) { SetLastError(elevation.launch_failure); return FALSE; }
   std::wstring command = L"\"" + std::wstring(run->lpFile) + L"\" " + run->lpParameters;
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
   PROCESS_INFORMATION child{};
+  // Like ShellExecute, the child inherits no handle, including this stdout.
   if (!CreateProcessW(run->lpFile, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                       nullptr, nullptr, &startup, &child)) return FALSE;
   CloseHandle(child.hThread);
-  run->hProcess = child.hProcess;
+  if (elevation.foreign_writer) {
+    // Another process in the requesting user's session writes before the
+    // launched child: a correct reply from the wrong writer.
+    const auto argv = SplitCommandLine(elevation.parameters);
+    for (size_t i = 0; i + 1 < argv.size(); ++i)
+      if (argv[i] == L"--account-reply")
+        elevation.foreign_result = account_reply::Send(argv[i + 1], "foreign");
+  }
+  if (elevation.withhold_process) {
+    // The child stays unobserved by the launcher; wait so the test never leaks it.
+    WaitForSingleObject(child.hProcess, 30000);
+    CloseHandle(child.hProcess);
+    run->hProcess = nullptr;
+  } else run->hProcess = child.hProcess;
   return TRUE;
 }
 }
 
-void AccountElevation() {
-  for (const auto* profile : {L"fixture rows", L"fixture empty", L"fixture missing", L"fixture denied"}) {
-    int ends[2]{};
-    std::fflush(stdout);
-    const int saved = _dup(_fileno(stdout));
-    Check(saved >= 0 && !_pipe(ends, 4096, _O_BINARY | _O_NOINHERIT) &&
-          !_dup2(ends[1], _fileno(stdout)), "capture account parent output");
-    _close(ends[1]);
-    response = ERROR_ELEVATION_REQUIRED;
-    response_output = "discard unelevated output";
-    const int before = calls;
-    const auto result = Route({L"--private-profile", profile, L"accounts", L"list-encoded"});
-    std::fflush(stdout);
-    Check(!_dup2(saved, _fileno(stdout)), "restore console output");
-    _close(saved);
-    char data[128]{};
-    const int count = _read(ends[0], data, sizeof(data));
-    _close(ends[0]);
-    Check(count >= 0 && calls == before + 1, "parent never repeats the sensitive service request");
-    const std::string_view text(data, count), rows("account64\tYQ==\tYg==\n");
-    const std::wstring_view mode(profile);
-    if (mode == L"fixture rows") Check(result == 0 && text == rows, "print only the elevated rows");
-    else if (mode == L"fixture empty")
-      Check(result == 0 && text == "accounts-empty\n", "confirmed empty list has an explicit marker");
-    else if (mode == L"fixture denied")
-      Check(result == ERROR_ACCESS_DENIED && text.empty(), "failed elevation cannot publish rows");
-    else Check(result == ERROR_BROKEN_PIPE && text.empty(), "no reply cannot become an empty list");
+// The elevated image launched through the fixture. Its mode and the answer of
+// the authority travel in this test's own environment; production reads neither.
+int ElevatedChild(int argc, wchar_t** argv) {
+  wchar_t mode[32]{};
+  GetEnvironmentVariableW(L"GESHER_TEST_ELEVATED_MODE", mode, std::size(mode));
+  const std::wstring_view kind(mode);
+  if (kind == L"missing" || kind == L"foreign") return ERROR_SUCCESS;  // exits without a reply
+  if (kind == L"late-error" || kind == L"large-late-error") {
+    // Deliver a complete reply, then fail: the data must not survive the status.
+    for (int i = 0; i + 1 < argc; ++i)
+      if (std::wstring_view(argv[i]) == L"--account-reply") {
+        const DWORD rc = gesher::shell::account_reply::Send(argv[i + 1],
+            kind == L"late-error" ? std::string("discard")
+                                  : std::string(kPrivateDeviceMaximumOutputBytes, 'x'));
+        return rc == ERROR_SUCCESS ? ERROR_CANCELLED : rc;
+      }
+    return ERROR_INVALID_PARAMETER;
   }
-  response = ERROR_ACCESS_DENIED;
-  response_output.clear();
+  response = kind == L"denied" ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+  if (kind == L"echo") echo_request = true;
+  else if (kind == L"large") response_output.assign(kPrivateDeviceMaximumOutputBytes, 'x');
+  else if (kind == L"empty") response_output.clear();
+  else if (kind == L"denied") response_output = "account64\tTEVBSw==\tTEVBSw==\n";  // never returned
+  else response_output = "account64\tYQ==\tYg==\n";
+  return gesher::shell::RoutePrivateDevice(argc, argv).value_or(ERROR_INVALID_FUNCTION);
+}
+
+// Captures the process's real stdout or stderr (file descriptors 1 and 2).
+// The descriptor is explicitly binary so the CRT never turns the launcher's
+// LF into CRLF: the captured bytes are exactly the bytes the launcher wrote.
+class Redirect {
+ public:
+  explicit Redirect(FILE* stream) : stream_(stream), fd_(_fileno(stream)) {
+    wchar_t temp[MAX_PATH]{}, name[MAX_PATH]{};
+    Check(GetTempPathW(MAX_PATH, temp) != 0 && GetTempFileNameW(temp, L"gac", 0, name) != 0,
+          "capture file name");
+    path_ = name;
+    file_ = _wfopen(name, L"w+b");
+    Check(file_ != nullptr, "open capture file");
+    std::fflush(stream_);
+    saved_ = _dup(fd_);
+    Check(saved_ >= 0 && _dup2(_fileno(file_), fd_) == 0 && _setmode(fd_, _O_BINARY) != -1,
+          "redirect stream in binary mode");
+  }
+  std::string Finish() {
+    std::fflush(stream_);
+    Check(_dup2(saved_, fd_) == 0, "restore stream");
+    _close(saved_);
+    std::string text;
+    std::fseek(file_, 0, SEEK_END);
+    const long size = std::ftell(file_);
+    std::rewind(file_);
+    if (size > 0) {
+      text.resize(static_cast<size_t>(size));
+      text.resize(std::fread(text.data(), 1, text.size(), file_));
+    }
+    std::fclose(file_);
+    DeleteFileW(path_.c_str());
+    return text;
+  }
+ private:
+  FILE* stream_; int fd_, saved_ = -1; FILE* file_ = nullptr; std::wstring path_;
+};
+
+struct RouteResult { int rc; std::string out, err; };
+RouteResult CaptureRoute(const std::vector<const wchar_t*>& arguments) {
+  std::vector<std::wstring> owned{L"fixture.exe"};
+  for (const auto* argument : arguments) owned.emplace_back(argument);
+  std::vector<wchar_t*> argv;
+  for (auto& argument : owned) argv.push_back(argument.data());
+  Redirect out(stdout), err(stderr);
+  const auto rc = gesher::shell::RoutePrivateDevice(static_cast<int>(argv.size()), argv.data());
+  RouteResult result{rc.value_or(-1), {}, {}};
+  result.err = err.Finish();
+  result.out = out.Finish();
+  return result;
+}
+
+// The Control Center's reader of `accounts list-encoded`: a port of
+// ConvertFrom-AccountsOutput in tools/package/gesher-panel-accounts.ps1.
+// Lines split on CRLF or LF; an empty list needs the sentinel alone; an
+// account is account64 TAB type TAB name with non-empty Base64 fields; any
+// other text, or no record at all, is rejected.
+struct PanelResult { bool accepted = false; size_t accounts = 0; };
+PanelResult PanelParse(const std::string& text) {
+  bool empty = false;
+  size_t accounts = 0, start = 0;
+  while (start <= text.size()) {
+    size_t end = text.find('\n', start);
+    if (end == std::string::npos) end = text.size();
+    std::string line = text.substr(start, end - start);
+    start = end + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    if (line == "accounts-empty" && !empty && !accounts) empty = true;
+    else if (!empty && line.starts_with("account64\t")) {
+      const auto first = line.find('\t'), second = line.find('\t', first + 1);
+      if (second == std::string::npos || line.find('\t', second + 1) != std::string::npos ||
+          second == first + 1 || second + 1 == line.size() ||
+          line.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=",
+                                 first + 1) < second ||
+          line.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=",
+                                 second + 1) != std::string::npos) return {};
+      ++accounts;
+    } else return {};
+  }
+  if (!empty && !accounts) return {};
+  return {true, accounts};
+}
+
+std::string Utf8Narrow(const std::wstring& text) {
+  const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                       nullptr, 0, nullptr, nullptr);
+  std::string narrow(static_cast<size_t>(size), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), narrow.data(), size,
+                      nullptr, nullptr);
+  return narrow;
+}
+void SetMode(const wchar_t* mode) { SetEnvironmentVariableW(L"GESHER_TEST_ELEVATED_MODE", mode); }
+
+// The launcher parent for the three account list forms, after the authority
+// answers that elevation is required, and the direct (already authorised) path.
+void AccountElevation() {
+  using namespace gesher::shell::account_reply;
+  wchar_t image[32768]{};
+  Check(GetModuleFileNameW(nullptr, image, std::size(image)) != 0, "resolve test image");
+  const DWORD saved_response = response;
+  const std::string saved_output = response_output;
+  const std::wstring profile = LR"(C:\Gesher "Profile" with spaces\ending\)";
+  const std::wstring own_identity = gesher::shell::account_reply::ReaderId(GetCurrentProcess());
+  Check(!own_identity.empty(), "launcher process identity");
+  {
+    Redirect probe(stdout);
+    std::fputs("a\nb\n", stdout);
+    Check(probe.Finish() == "a\nb\n", "stdout capture is binary: the launcher's LF is not turned into CRLF");
+  }
+  const std::string rows = "account64\tYQ==\tYg==\n";
+  Check(PanelParse(rows).accepted && PanelParse(rows).accounts == 1 &&
+        PanelParse("account64\tYQ==\tYg==\r\n").accounts == 1 && PanelParse("accounts-empty\r\n").accepted &&
+        !PanelParse("").accepted && !PanelParse("authority says no\n").accepted &&
+        !PanelParse("accounts-empty\n" + rows).accepted && !PanelParse(rows + "accounts-empty\n").accepted,
+        "panel reader contract: rows, explicit empty, and nothing else");
+
+  struct Form { std::vector<const wchar_t*> arguments; const wchar_t* suffix; bool encoded; };
+  const Form forms[] = {{{L"accounts"}, nullptr, false}, {{L"accounts", L"list"}, L"list", false},
+                        {{L"accounts", L"list-encoded"}, L"list-encoded", true}};
+  struct Case {
+    const char* name; const wchar_t* mode; DWORD launch_failure; bool withhold, foreign; DWORD rc;
+  };
+  const Case cases[] = {
+      {"rows", L"rows", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
+      {"empty", L"empty", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
+      {"large", L"large", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
+      {"denied", L"denied", ERROR_SUCCESS, false, false, ERROR_ACCESS_DENIED},
+      {"missing reply", L"missing", ERROR_SUCCESS, false, false, ERROR_BROKEN_PIPE},
+      {"foreign writer", L"foreign", ERROR_SUCCESS, false, true, ERROR_ACCESS_DENIED},
+      {"late error", L"late-error", ERROR_SUCCESS, false, false, ERROR_CANCELLED},
+      {"large late error", L"large-late-error", ERROR_SUCCESS, false, false, ERROR_CANCELLED},
+      {"UAC cancelled", L"rows", ERROR_CANCELLED, false, false, ERROR_CANCELLED},
+      {"elevation launch failure", L"rows", ERROR_FILE_NOT_FOUND, false, false, ERROR_FILE_NOT_FOUND},
+      {"missing process handle", L"rows", ERROR_SUCCESS, true, false, ERROR_INVALID_HANDLE},
+  };
+  for (const auto& form : forms) for (const auto& test : cases) {
+    const std::string label = std::string(test.name) + (form.suffix ? " (list form " : " (implicit form ") +
+        (form.suffix ? Utf8Narrow(form.suffix) : std::string("accounts")) + ")";
+    const auto fail = [&](const char* what) {
+      std::fprintf(stderr, "FAIL private desktop route: account elevation %s: %s\n", label.c_str(), what);
+      std::exit(1);
+    };
+    std::vector<const wchar_t*> arguments{L"--private-profile", profile.c_str()};
+    arguments.insert(arguments.end(), form.arguments.begin(), form.arguments.end());
+    // The first reply carries data that must never become the list.
+    response = ERROR_ELEVATION_REQUIRED;
+    response_output = "FIRST-REPLY-MUST-NOT-LEAK\n";
+    elevation = {};
+    elevation.launch_failure = test.launch_failure;
+    elevation.withhold_process = test.withhold;
+    elevation.foreign_writer = test.foreign;
+    SetMode(test.mode);
+    const int before = calls;
+    const auto result = CaptureRoute(arguments);
+    ++checks;
+    if (static_cast<DWORD>(result.rc) != test.rc) fail("status");
+    if (calls != before + 1) fail("exactly one authority call from the launcher parent");
+    if (elevation.calls != 1 || elevation.verb != L"runas" || elevation.file != image ||
+        !(elevation.mask & SEE_MASK_NOCLOSEPROCESS) || elevation.show != SW_HIDE) fail("elevated launch request");
+    const auto split = SplitCommandLine(elevation.parameters);
+    const size_t expected = form.suffix ? 8 : 7;
+    if (split.size() != expected || split[1] != L"--private-elevated" || split[2] != L"--private-profile" ||
+        split[3] != profile || split[4] != L"--account-reply" || !ValidKey(split[5]) ||
+        split[5].rfind(own_identity + L".", 0) != 0 || split[6] != L"accounts" ||
+        (form.suffix && split[7] != form.suffix))
+      fail("profile, quoting and reply key bound to the launcher reach the elevated process");
+    if (test.foreign && elevation.foreign_result != ERROR_SUCCESS) fail("foreign writer was not exercised");
+    std::string want;
+    if (test.rc == ERROR_SUCCESS) {
+      if (test.mode == std::wstring_view(L"rows")) want = rows;
+      else if (test.mode == std::wstring_view(L"empty")) want = form.encoded ? "accounts-empty\n" : "";
+      else want = std::string(kLimit, 'x');
+      if (result.out != want) fail("stdout is exactly the elevated list, or the sentinel only for an empty list-encoded success");
+      if (!result.err.empty()) fail("success writes nothing to stderr");
+      if (form.encoded && test.mode != std::wstring_view(L"large")) {
+        const auto panel = PanelParse(result.out);
+        if (!panel.accepted || panel.accounts != (want == rows ? 1u : 0u)) fail("panel accepts the output");
+      }
+    } else {
+      // The first reply's text, rows and the empty sentinel are all absent.
+      if (!result.out.empty()) fail("a failed elevation prints no account data and no sentinel");
+      if (result.err != "Gesher private device operation failed (status " + std::to_string(test.rc) + ").\n")
+        fail("failure reports exactly the real status");
+      if (form.encoded && PanelParse(result.out).accepted) fail("panel must reject a failed elevation");
+    }
+  }
+
+  // The elevated process receives the same profile and command, byte for byte.
+  for (const std::wstring& value : {profile, std::wstring(L"C:\\Gesher\\\u05e4\u05e8\u05d5\u05e4\u05d9\u05dc")}) {
+    response = ERROR_ELEVATION_REQUIRED; response_output.clear();
+    elevation = {};
+    SetMode(L"echo");
+    const auto result = CaptureRoute({L"--private-profile", value.c_str(), L"accounts", L"list-encoded"});
+    Check(result.rc == 0 && result.err.empty() && result.out == Utf8Narrow(value) + "\naccounts|list-encoded\n",
+          "the elevated process receives the same profile and command");
+  }
+
+  // Direct path: the authority answers without needing elevation.
+  for (const auto& form : forms) {
+    std::vector<const wchar_t*> arguments{L"--private-profile", profile.c_str()};
+    arguments.insert(arguments.end(), form.arguments.begin(), form.arguments.end());
+    const auto direct = [&](DWORD status, const std::string& output) {
+      response = status; response_output = output; elevation = {};
+      const int before = calls;
+      auto result = CaptureRoute(arguments);
+      Check(calls == before + 1 && elevation.calls == 0, "direct list makes one authority call and never elevates");
+      return result;
+    };
+    auto result = direct(ERROR_SUCCESS, rows);
+    Check(result.rc == 0 && result.out == rows && result.err.empty(), "direct success prints exactly the rows");
+    result = direct(ERROR_SUCCESS, "");
+    Check(result.rc == 0 && result.err.empty() && result.out == (form.encoded ? "accounts-empty\n" : ""),
+          "only a successful empty list-encoded reply gets the sentinel");
+    // A failure keeps the authority's own text with its status, as every
+    // other command does, and is never turned into a list or an empty list.
+    result = direct(ERROR_ACCESS_DENIED, "authority says no\n");
+    Check(result.rc == ERROR_ACCESS_DENIED && result.out == "authority says no\n" &&
+          result.err == "Gesher private device operation failed (status 5).\n" &&
+          !PanelParse(result.out).accepted, "a direct failure keeps the authority's diagnostic and no sentinel");
+    result = direct(ERROR_ACCESS_DENIED, "");
+    Check(result.rc == ERROR_ACCESS_DENIED && result.out.empty() &&
+          result.err == "Gesher private device operation failed (status 5).\n",
+          "a direct failure without output prints no sentinel");
+  }
+
+  // Removal keeps its old route: no reply channel, the elevated child's status only.
+  for (const wchar_t* mode : {L"rows", L"denied"}) {
+    response = ERROR_ELEVATION_REQUIRED; response_output.clear();
+    elevation = {};
+    SetMode(mode);
+    const auto result = CaptureRoute({L"--private-profile", profile.c_str(), L"accounts", L"remove-encoded",
+                                      L"YQ==", L"Yg=="});
+    const auto split = SplitCommandLine(elevation.parameters);
+    const DWORD want = std::wstring_view(mode) == L"denied" ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+    Check(elevation.calls == 1 && split.size() == 8 && split[1] == L"--private-elevated" &&
+          split[3] == profile && split[4] == L"accounts" && split[5] == L"remove-encoded" &&
+          std::find(split.begin(), split.end(), L"--account-reply") == split.end() &&
+          static_cast<DWORD>(result.rc) == want && result.out.empty(),
+          "account removal keeps the unchanged elevated route");
+  }
+  SetMode(nullptr);
+  response = saved_response; response_output = saved_output; elevation = {};
+  std::puts("PASS account elevation: launcher parent path, real child, reply channel, stdout, stderr and status");
 }
 #endif
 
@@ -666,16 +970,7 @@ void AccountResults() {
 int wmain(int argc, wchar_t** argv) {
   if (argc > 1) {
 #ifdef GESHER_TEST_PRIVATE_ELEVATION
-    if (argc == 8 && std::wstring_view(argv[1]) == L"--private-elevated") {
-      if (std::wstring_view(argv[2]) != L"--private-profile" || std::wstring_view(argv[4]) != L"--account-reply" ||
-          std::wstring_view(argv[6]) != L"accounts" || std::wstring_view(argv[7]) != L"list-encoded")
-        return ERROR_INVALID_PARAMETER;
-      const std::wstring_view profile(argv[3]);
-      if (profile == L"fixture missing") return ERROR_SUCCESS;
-      response = profile == L"fixture denied" ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
-      if (profile != L"fixture empty") response_output = "account64\tYQ==\tYg==\n";
-      return gesher::shell::RoutePrivateDevice(argc, argv).value_or(ERROR_INVALID_FUNCTION);
-    }
+    if (std::wstring_view(argv[1]) == L"--private-elevated") return ElevatedChild(argc, argv);
 #endif
     if (argc == 4 && std::wstring_view(argv[1]) == L"account-test") {
       const std::wstring_view mode(argv[2]);
