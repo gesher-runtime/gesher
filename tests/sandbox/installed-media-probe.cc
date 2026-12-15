@@ -116,6 +116,41 @@ bool CheckLivePolicy(const std::string& photo) {
   return ok;
 }
 
+bool CheckDataAncestors(const fs::path& dir) {
+  // SQLCipher's Unix VFS walks parent components with lstat before opening
+  // the database. Only the test package's database directory is granted.
+  const fs::path parent = dir / L"data";
+  const fs::path databases = parent / kPackagePath / L"databases";
+  const auto sibling = parent / L"other.app";
+  wire::DataAncestor info{};
+  bool ok = true;
+  for (const auto& ancestor : {dir.parent_path(), dir, parent}) {
+    const std::string path = ancestor.generic_string();
+    struct stat record{};
+    ok &= Check(gesher::binder_endpoint::QueryDataAncestor(ancestor.native(), &info) == 0 &&
+        lstat(path.c_str(), &record) == 0 && S_ISDIR(record.st_mode) &&
+        record.st_ino == info.inode && record.st_dev == info.volume &&
+        stat(path.c_str(), &record) == 0 && access(path.c_str(), F_OK) == 0,
+        "lstat, stat and existence checks observe the same directory as the broker");
+  }
+  ok &= Check(ListingDenied(parent.generic_string()) &&
+      access(parent.generic_string().c_str(), R_OK) != 0 && access(parent.generic_string().c_str(), W_OK) != 0,
+      "ancestor metadata does not confer list, read or write access");
+  struct stat denied{};
+  ok &= Check(lstat(sibling.generic_string().c_str(), &denied) != 0 &&
+      gesher::binder_endpoint::QueryDataAncestor(sibling.native(), &info) != 0 &&
+      gesher::binder_endpoint::QueryDataAncestor((parent / L"..").native(), &info) != 0 &&
+      gesher::binder_endpoint::QueryDataAncestor((dir / L"dat").native(), &info) != 0,
+      "sibling, traversal and partial component are denied by the authority");
+  const std::string database = (databases / L"canonical.db").generic_string();
+  sqlite3* db = nullptr;
+  ok &= Check(sqlite3_open_v2(database.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK &&
+      sqlite3_exec(db, "CREATE TABLE sample(id INTEGER PRIMARY KEY)", nullptr, nullptr, nullptr) == SQLITE_OK,
+      "open and commit a private SQLite database after parent checks");
+  if (db) sqlite3_close(db);
+  return ok;
+}
+
 int Guest(const fs::path& dir, const std::wstring& mode) {
   gesher::InitializeExternalStoragePolicy();
   gesher::process_identity::Process process;
@@ -149,6 +184,7 @@ int Guest(const fs::path& dir, const std::wstring& mode) {
   ok &= Check(gesher::binder_endpoint::InstalledMedia(request, escaping, L"", &reply) != 0 &&
       reply.handle == 0, "wire relative traversal refused");
   if (mode == L"media") {
+    ok &= CheckDataAncestors(dir);
     ok &= Check(Read(photo, 'P') && Denied(movie), "exact installed grant allows images only");
     ok &= Check(List(root + "/DCIM", "photo.jpg") && !List(root + "/Android/data", "other.app"), "shared directory traversal only");
     struct stat info{};
@@ -252,6 +288,8 @@ int Server(const fs::path& dir) {
   const auto exe = fs::path(launch::ExePath());
   const std::u16string profile = U16(dir.filename().native());
   if (launch::EnsureAppContainer(profile, profile) ||
+      launch::GrantToAppContainer(U16((dir / L"data" / kPackagePath / L"databases").native()),
+          profile, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD, true) ||
       launch::GrantToAppContainer(U16(exe.native()), profile, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, false) ||
       launch::GrantToAppContainer(U16((dir / L"runtime-data").native()), profile, FILE_GENERIC_READ, false)) return 1;
   bool ok = true;
@@ -312,6 +350,8 @@ int wmain(int argc, wchar_t** argv) {
   const auto device = L"media-qa-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
   const fs::path dir = fs::absolute(argv[2]) / device;
   const auto private_dir = dir / L"media" / L"0" / L"Android" / L"data";
+  fs::create_directories(dir / L"data" / kPackagePath / L"databases");
+  fs::create_directories(dir / L"data" / L"other.app");
   fs::create_directories(private_dir / L"other.app");
   fs::create_directories(private_dir / kPackagePath);
   fs::create_directories(dir / L"media" / L"0" / L"DCIM");
