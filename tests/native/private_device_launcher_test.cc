@@ -4,6 +4,7 @@
 // private application execution and consent run in installed CI.
 #include "../../compat/shell/private_device_launcher.h"
 #include "../../compat/usb_storage/private_device_control.h"
+#include "../../compat/usb_storage/private_device_wire.h"
 #include "../../compat/usb_storage/protected_process_environment.h"
 #include "../../compat/usb_storage/published_device_file.h"
 #include "../../compat/usb_storage/confirmed_install_inputs.h"
@@ -550,6 +551,25 @@ int wmain(int argc, wchar_t** argv) {
   }
   Check(Route({L"app-isolation", L"org.example.app", L"isolated"}) == ERROR_SUCCESS &&
       captured.operation == PrivateDeviceOperation::kCommand, "changing isolation remains sensitive");
+  constexpr auto admin = PrivateDeviceOperation::kDeviceAdminStatus;
+  Check(static_cast<uint32_t>(admin) == 16 && private_device_wire::Valid(admin, 1) &&
+      !private_device_wire::Valid(admin, 0) && !private_device_wire::Valid(admin, 2) &&
+      !private_device_wire::Sensitive(admin), "the status wire accepts exactly one package for operator case 16");
+  Check(Route({L"device-admin", L"org.example.app"}) == ERROR_SUCCESS && captured.operation == admin &&
+      captured.arguments == std::vector<std::u16string>{u"org.example.app"},
+      "device admin status stays on the original authenticated connection");
+  response = ERROR_ACCESS_DENIED;
+  Check(Route({L"device-admin", L"org.example.app"}) == ERROR_ACCESS_DENIED && captured.operation == admin,
+      "a denied device admin query cannot become an inactive result");
+  for (const auto* action : {L"revoke", L"other"}) {
+    Check(Route({L"device-admin", L"org.example.app", action}) == ERROR_ACCESS_DENIED &&
+        captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
+        "device admin mutations and extra arguments still require elevation");
+  }
+  Check(Route({L"uninstall", L"org.example.app"}) == ERROR_ACCESS_DENIED &&
+      captured.operation == PrivateDeviceOperation::kUninstall && private_device_wire::Sensitive(captured.operation),
+      "uninstall still requires elevation");
+  response = ERROR_SUCCESS;
   SetEnvironmentVariableW(L"GESHER_DISPLAY", L"800x400@160");
   SetEnvironmentVariableW(L"GESHER_SURFACE_TRACE_INVALIDATION", L"1");
   SetEnvironmentVariableW(L"GESHER_APP_WINDOW", L"hidden");

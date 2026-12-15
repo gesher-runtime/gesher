@@ -7,6 +7,22 @@ $ErrorActionPreference = 'Stop'
 $app = $RuntimeDirectory
 $null = New-Item -ItemType Directory -Force $EvidenceDirectory
 $package = 'com.gesher.lifecycle'
+# Run the installed panel's query through the real private operator and Binder.
+# CI is elevated, so the native routing test separately checks the UAC boundary.
+& {
+    param($here, $pkg)
+    . (Join-Path $here 'gesher-panel-access.ps1')
+    $result = Invoke-PanelSpecialAccess @($pkg) 'device-admin'
+    $lines = @($result.Lines | Where-Object { $_ -ne '' })
+    if ($result.ExitCode -ne 0 -or $lines.Count -ne 1 -or $lines[0] -cne "device-admin`tinactive") {
+        throw "Expected one inactive device admin receipt for the installed lifecycle fixture ($($result.ExitCode))"
+    }
+    $missing = Invoke-PanelSpecialAccess @('com.gesher.absentadminfixture') 'device-admin'
+    if ($missing.ExitCode -eq 0 -or ($missing.Lines -cmatch '^device-admin\t')) {
+        throw 'Missing package returned a device admin state'
+    }
+    Write-Host 'PASS  installed panel reads device admin status and rejects an absent package'
+} $app $package
 # The clean installed profile has one active view. Check the real lowbox
 # writer's output, including files beyond MAX_PATH.
 $views = [IO.Directory]::GetDirectories((Join-Path $script:PrivateRealm 'system-views'), 'system-*')
