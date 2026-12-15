@@ -107,4 +107,126 @@ inline bool ProvenVolumeDriveForPath(const std::wstring& path, std::wstring* dev
   return proven;
 }
 
+// Whitespace that ends a sscanf("%s") token, as native ART symbol resolvers
+// read a /proc/self/maps pathname (ADR 0086).
+inline constexpr wchar_t kTokenWhitespace[] = L" \t\r\n\v\f";
+
+// The number of components of a drive-absolute DOS name ("X:\a\...\leaf")
+// whose every component is an ordinary Win32 file name, or 0 for anything
+// else: extended, UNC and device syntax, empty, "." and ".." components, a
+// trailing dot or space (Win32 would strip it and name another file),
+// wildcards (GetShortPathNameW looks names up by pattern), streams and
+// control characters.
+inline size_t DriveNameComponents(std::wstring_view name) {
+  if (name.size() < 4 || name.size() >= 32768 - 4) return 0;
+  const wchar_t drive = name[0];
+  if (!((drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z')) ||
+      name[1] != L':' || name[2] != L'\\') return 0;
+  size_t count = 0;
+  for (size_t start = 3;;) {
+    size_t end = name.find(L'\\', start);
+    if (end == std::wstring_view::npos) end = name.size();
+    const std::wstring_view part = name.substr(start, end - start);
+    if (part.empty() || part == L"." || part == L".." || part.back() == L'.' ||
+        part.back() == L' ') return 0;
+    for (const wchar_t ch : part) {
+      if (ch < 0x20 || std::wstring_view(L"/:*?\"<>|").find(ch) != std::wstring_view::npos) return 0;
+    }
+    ++count;
+    if (end == name.size()) return count;
+    start = end + 1;
+  }
+}
+
+// GetShortPathNameW of an existing name, in its two-call form. The process is
+// not long-path aware, so a name beyond MAX_PATH is queried in extended syntax
+// and the result is returned without it. The result is not validated here.
+inline bool QueryShortPathName(const std::wstring& name, std::wstring* result) {
+  const bool extended = name.size() >= MAX_PATH;
+  const std::wstring query = extended ? L"\\\\?\\" + name : name;
+  const DWORD size = GetShortPathNameW(query.c_str(), nullptr, 0);
+  if (size < 2 || size >= 32768) return false;
+  std::wstring buffer(size, L'\0');
+  const DWORD length = GetShortPathNameW(query.c_str(), buffer.data(), size);
+  if (length == 0 || length >= size) return false;
+  buffer.resize(length);
+  if (extended && buffer.starts_with(L"\\\\?\\")) buffer.erase(0, 4);
+  *result = std::move(buffer);
+  return true;
+}
+
+// Whether two validated drive-absolute names currently open the same file:
+// both are opened for metadata only, without following a final reparse point;
+// neither may be one, and the volume serial number and the complete 128-bit
+// file ID must match.
+inline bool SameFileByNames(const std::wstring& original, const std::wstring& candidate) {
+  const auto open = [](const std::wstring& name) {
+    const std::wstring open_name = L"\\\\?\\" + name;
+    return CreateFileW(open_name.c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  };
+  HANDLE first = open(original);
+  if (first == INVALID_HANDLE_VALUE) return false;
+  HANDLE second = open(candidate);
+  if (second == INVALID_HANDLE_VALUE) {
+    CloseHandle(first);
+    return false;
+  }
+  FILE_ATTRIBUTE_TAG_INFO first_tag{}, second_tag{};
+  FILE_ID_INFO first_id{}, second_id{};
+  const bool same =
+      GetFileInformationByHandleEx(first, FileAttributeTagInfo, &first_tag, sizeof(first_tag)) &&
+      GetFileInformationByHandleEx(second, FileAttributeTagInfo, &second_tag, sizeof(second_tag)) &&
+      (first_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+      (second_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+      GetFileInformationByHandleEx(first, FileIdInfo, &first_id, sizeof(first_id)) &&
+      GetFileInformationByHandleEx(second, FileIdInfo, &second_id, sizeof(second_id)) &&
+      first_id.VolumeSerialNumber == second_id.VolumeSerialNumber &&
+      std::memcmp(first_id.FileId.Identifier, second_id.FileId.Identifier,
+                  sizeof(first_id.FileId.Identifier)) == 0;
+  CloseHandle(second);
+  CloseHandle(first);
+  return same;
+}
+
+// The existing 8.3 spelling of a mapped file's name, when one exists without
+// whitespace, so that a maps pathname stays one sscanf("%s") token.
+//
+// Only the directories up to and including the last component that contains
+// whitespace are shortened, by one GetShortPathNameW query of that prefix; the
+// whitespace-free directories after it and the basename are appended
+// unchanged (libdexfile.so must not become LIBDEX~1.SO). GetShortPathNameW
+// looks a component up in its parent directory, so this query does not need
+// to list the directories after the prefix, which a protected app may
+// traverse but not list.
+//
+// The candidate is published only if it is a well-formed drive-absolute name
+// on the same drive with the same number of components, contains no
+// whitespace, and opens the same file as the original (SameFileByNames). A
+// whitespace basename, an unsupported or malformed name, a failed or
+// oversized query and a volume without 8.3 names keep the original: no alias
+// is ever constructed, and `result` is untouched on failure.
+inline bool WhitespaceFreeShortName(const std::wstring& name, std::wstring* result) {
+  const size_t components = DriveNameComponents(name);
+  if (components < 2) return false;
+  const size_t leaf = name.rfind(L'\\');
+  if (name.find_first_of(kTokenWhitespace, leaf) != std::wstring::npos) return false;
+  const size_t space = name.find_last_of(kTokenWhitespace, leaf);
+  if (space == std::wstring::npos) return false;
+  // The end of the last component containing whitespace; `leaf` bounds it.
+  const size_t end = name.find(L'\\', space);
+  std::wstring candidate;
+  if (!QueryShortPathName(name.substr(0, end), &candidate)) return false;
+  candidate.append(name, end, std::wstring::npos);
+  const auto upper = [](wchar_t ch) {
+    return ch >= L'a' && ch <= L'z' ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;
+  };
+  if (candidate == name || candidate.find_first_of(kTokenWhitespace) != std::wstring::npos ||
+      DriveNameComponents(candidate) != components || upper(candidate[0]) != upper(name[0]) ||
+      !SameFileByNames(name, candidate)) return false;
+  *result = std::move(candidate);
+  return true;
+}
+
 }  // namespace gesher::canonical_file_name
