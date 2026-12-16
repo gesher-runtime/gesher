@@ -203,6 +203,11 @@ class Builder:
                 dirs.update(self.path(i) for i in self.plan.aidl_includes.get(source, ()))
                 dirs.update(self.package_root(self.path(f))
                             for f in self.plan.tasks[source].args['files'])
+                # And against its types, preprocessed, as Soong compiles a
+                # module's AIDL against framework.aidl: aidl finds a type
+                # used without an import (ICloudMediaSurfaceController's
+                # Bundle) only by its simple name among preprocessed types.
+                cmd += ['-p', self.preprocessed(source)]
         cmd += [f'-I{d}' for d in sorted(d for d in dirs if d and os.path.isdir(d))]
         return cmd
 
@@ -237,8 +242,8 @@ class Builder:
         return flags
 
     def preprocessed(self, key):
-        """An interface version's types as one preprocessed .aidl file, the
-        form its importers read it in."""
+        """An interface version's (or an AIDL task's) types as one
+        preprocessed .aidl file, the form its importers read it in."""
         out = os.path.join(self.out, 'preprocessed', safe(key) + '.aidl')
         if key not in self.preprocessed_done:
             task = self.plan.tasks[key]
@@ -248,7 +253,11 @@ class Builder:
                 cmd.append('--structured')
             if task.args.get('stability'):
                 cmd.append(f'--stability={task.args["stability"]}')
-            cmd += [f'-I{self.path(i)}' for i in sorted(self.plan.aidl_includes.get(key, ()))]
+            if task.kind == 'aidl':  # the include directories its compile uses
+                cmd += [a for a in self.aidl_cmd(task, self.plan.aidl_includes.get(key, ()))
+                        if a.startswith('-I')]
+            else:
+                cmd += [f'-I{self.path(i)}' for i in sorted(self.plan.aidl_includes.get(key, ()))]
             cmd += self.interface_flags(task)
             run(cmd + [self.path(f) for f in task.args['files']])
             self.preprocessed_done.add(key)
