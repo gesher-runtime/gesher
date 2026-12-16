@@ -54,6 +54,23 @@ def safe(key):
     return re.sub(r'[^\w.@-]+', '_', key)
 
 
+UNQUOTED_HEADER = re.compile(r' (cpp_header|ndk_header|rust_type) ([^\s";]+)')
+
+
+def quote_unstructured_headers(text):
+    """aidl --preprocess writes an unstructured parcelable's cpp_header,
+    ndk_header and rust_type values without the quotes its own grammar
+    requires there (preprocess.cpp streams the parsed, unquoted value:
+    `parcelable android.os.PersistableBundle cpp_header binder/...h;`), so
+    reading the file back with -p fails: "unexpected identifier, expecting
+    string literal". Quote them again on those declaration lines; nothing
+    else in the file changes."""
+    return ''.join(
+        UNQUOTED_HEADER.sub(r' \1 "\2"', line)
+        if line.lstrip().startswith('parcelable ') and '{' not in line else line
+        for line in text.splitlines(keepends=True))
+
+
 def class_refs(data):
     """The classes a class file's constant pool names: its CONSTANT_Class
     entries (supertypes, instantiated, cast and called classes) and the
@@ -260,6 +277,12 @@ class Builder:
                 cmd += [f'-I{self.path(i)}' for i in sorted(self.plan.aidl_includes.get(key, ()))]
             cmd += self.interface_flags(task)
             run(cmd + [self.path(f) for f in task.args['files']])
+            with open(out, encoding='utf-8') as f:
+                text = f.read()
+            fixed = quote_unstructured_headers(text)
+            if fixed != text:
+                with open(out, 'w', encoding='utf-8') as f:
+                    f.write(fixed)
             self.preprocessed_done.add(key)
         return out
 
