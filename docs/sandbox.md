@@ -67,8 +67,18 @@ The administrator ACE grants neither reading nor creating another pipe instance:
 so the writer requests only its specific write/wait rights. The reader still
 checks the exact launched process ID through its retained process handle and
 the exit status. The writer still checks the reader's process ID, creation time
-and session and forbids impersonation; remote clients remain rejected. This
-changes only the temporary return channel, not the authority's authorization.
+and session and forbids pipe-server impersonation; remote clients remain rejected.
+When another administrator cannot open the reader process through its DACL, the
+writer temporarily enables its already-assigned `SeDebugPrivilege` on a disposable
+clone of its effective token, solely for a `PROCESS_QUERY_LIMITED_INFORMATION |
+SYNCHRONIZE` handle to that same-session pipe server (whose PID must match the key).
+It restores the exact original thread token, or absence of impersonation, before
+checking creation time/liveness or writing data. It never changes the primary
+process token or the reader's DACL, never substitutes an unrestricted primary
+token for a restricted thread token, and fails closed if the privilege is absent.
+A failure to restore the security context terminates the writer. This avoids
+adding temporary administrator grants to the reader process's DACL. It changes
+only the temporary return channel, not the authority's authorization.
 Account removal does not use this channel. The Control Center's internal
 `accounts list-encoded` command emits `accounts-empty` for a confirmed empty
 list. Missing output is an error. Plain `accounts list` keeps its existing format.
@@ -79,8 +89,10 @@ user SID deny-only isolates the enabled administrator grant; disabling both
 SIDs models an unrelated ordinary user, and an additional package SID models
 the restricted-token access-check pass. These are models, not another logged-in
 account or a real AppContainer. The fixture's real child processes exercise the
-production reply protocol, including an administrator-only writer model, failures
-and output bounds. Neither fixture runs UAC or supplies another account's
+production reply protocol against a reader process DACL that grants only its own
+user and SYSTEM, including an administrator-only writer model, missing privilege,
+failed privilege/impersonation operations, exact token restoration, failures and
+output bounds. Neither fixture runs UAC or supplies another account's
 credentials; an installed Windows
 test with actual UAC consent remains necessary to qualify that complete flow.
 

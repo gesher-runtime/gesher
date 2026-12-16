@@ -3,6 +3,7 @@
 
 #include "../usb_storage/private_device_control.h"
 #include <objbase.h>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 
@@ -138,6 +139,67 @@ class Receiver {
   std::wstring key_;
 };
 
+namespace internal {
+inline DWORD ReaderFailure() { const DWORD status = GetLastError(); return status ? status : ERROR_ACCESS_DENIED; }
+// Test instantiations replace only a failing Windows boundary. Ordinary Send
+// always uses these real APIs, without environment or caller-selected switches.
+struct ReaderAccess {
+  static HANDLE Open(DWORD pid) {
+    return OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+  }
+  static BOOL Enable(HANDLE token, TOKEN_PRIVILEGES* privilege) {
+    return AdjustTokenPrivileges(token, FALSE, privilege, 0, nullptr, nullptr);
+  }
+  static BOOL Install(HANDLE token) { return SetThreadToken(nullptr, token); }
+  static BOOL Restore(HANDLE token) { return SetThreadToken(nullptr, token); }
+};
+
+// Ordinary access first. An over-the-shoulder UAC account need not appear on
+// the reader's process DACL. Only then use its already-assigned SeDebugPrivilege
+// on a disposable clone of the EFFECTIVE token, around this one minimal open.
+// Never adjust the process token shared by other threads, drop a restriction,
+// or fall back from a restricted thread token to the primary token.
+template<class Access>
+inline DWORD RetainReader(DWORD pid, Handle* reader) {
+  reader->value = Access::Open(pid);
+  if (reader->value) return ERROR_SUCCESS;
+  DWORD status = GetLastError();
+  if (status != ERROR_ACCESS_DENIED) return status ? status : ERROR_ACCESS_DENIED;
+  Handle source, temporary;
+  bool was_impersonating = true;
+  if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE,
+                       TRUE, &source.value)) {
+    status = GetLastError();
+    if (status != ERROR_NO_TOKEN) return status ? status : ERROR_ACCESS_DENIED;
+    was_impersonating = false;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &source.value)) return ReaderFailure();
+  }
+  if (!DuplicateTokenEx(source.value, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE,
+      nullptr, SecurityImpersonation, TokenImpersonation, &temporary.value)) return ReaderFailure();
+  TOKEN_PRIVILEGES privilege{};
+  privilege.PrivilegeCount = 1;
+  privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  if (!LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &privilege.Privileges[0].Luid)) return ReaderFailure();
+  SetLastError(ERROR_SUCCESS);
+  const BOOL enabled = Access::Enable(temporary.value, &privilege);
+  status = GetLastError();
+  // TRUE with ERROR_NOT_ALL_ASSIGNED is not permission to proceed.
+  if (!enabled || status != ERROR_SUCCESS) return status ? status : ERROR_PRIVILEGE_NOT_HELD;
+  if (!Access::Install(temporary.value)) return ReaderFailure();
+  reader->value = Access::Open(pid);
+  status = reader->value ? ERROR_SUCCESS : GetLastError();
+  // Restore the exact previous token (or no impersonation), immediately after
+  // OpenProcess and before examining the reader or writing any account data.
+  // Continuing in an unexpected security context is not a recoverable error.
+  if (!Access::Restore(was_impersonating ? source.value : nullptr)) {
+    TerminateProcess(GetCurrentProcess(), ERROR_ACCESS_DENIED);
+    std::abort();
+  }
+  return status ? status : reader->value ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+}
+}  // namespace internal
+
+template<class ReaderAccess = internal::ReaderAccess>
 inline DWORD Send(const std::wstring& key, std::string_view output) {
   if (output.size() > kLimit) return ERROR_BUFFER_OVERFLOW;
   if (!ValidKey(key)) return ERROR_INVALID_PARAMETER;
@@ -151,8 +213,13 @@ inline DWORD Send(const std::wstring& key, std::string_view output) {
       !GetNamedPipeServerSessionId(pipe.value, &session) ||
       !ProcessIdToSessionId(GetCurrentProcessId(), &own_session) || session != own_session)
     return ERROR_ACCESS_DENIED;
-  Handle reader(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
-  if (!reader.value || ReaderId(reader.value) != key.substr(0, key.rfind(L'.')) ||
+  const std::wstring identity = key.substr(0, key.rfind(L'.'));
+  // Bind even the privileged open to the pipe's actual server and the key's PID.
+  if (identity.substr(0, identity.find(L'.')) != std::to_wstring(pid)) return ERROR_ACCESS_DENIED;
+  Handle reader;
+  const DWORD retained = internal::RetainReader<ReaderAccess>(pid, &reader);
+  if (retained != ERROR_SUCCESS) return retained;
+  if (!reader.value || ReaderId(reader.value) != identity ||
       WaitForSingleObject(reader.value, 0) != WAIT_TIMEOUT) return ERROR_ACCESS_DENIED;
   std::string frame(1, '\1');
   frame.append(output);

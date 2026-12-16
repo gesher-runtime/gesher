@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -639,6 +640,129 @@ BOOL ExecuteElevationFixture(SHELLEXECUTEINFOW* run) {
 
 // The elevated image launched through the fixture. Its mode and the answer of
 // the authority travel in this test's own environment; production reads neither.
+std::vector<BYTE> TokenPrivilegesOf(HANDLE token) {
+  DWORD bytes = 0;
+  GetTokenInformation(token, TokenPrivileges, nullptr, 0, &bytes);
+  Check(bytes >= sizeof(TOKEN_PRIVILEGES), "size exact fixture token privileges");
+  std::vector<BYTE> privileges(bytes);
+  Check(GetTokenInformation(token, TokenPrivileges, privileges.data(), bytes, &bytes), "read exact fixture token privileges");
+  privileges.resize(bytes);
+  return privileges;
+}
+std::optional<DWORD> DebugAttributes(HANDLE token, const LUID& debug) {
+  const auto data = TokenPrivilegesOf(token);
+  const auto* privileges = reinterpret_cast<const TOKEN_PRIVILEGES*>(data.data());
+  for (DWORD i = 0; i < privileges->PrivilegeCount; ++i) {
+    const auto& item = privileges->Privileges[i];
+    if (item.Luid.LowPart == debug.LowPart && item.Luid.HighPart == debug.HighPart) return item.Attributes;
+  }
+  return std::nullopt;
+}
+LUID TokenId(HANDLE token) {
+  TOKEN_STATISTICS statistics{};
+  DWORD bytes = 0;
+  Check(GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &bytes), "query exact fixture token ID");
+  return statistics.TokenId;
+}
+
+// Test-only Windows failures at the production Send's narrow API boundary.
+struct RetryReaderAccess : gesher::shell::account_reply::internal::ReaderAccess {
+  static inline unsigned opens = 0;
+  static HANDLE Open(DWORD pid) {
+    if (opens++ == 0) { SetLastError(ERROR_ACCESS_DENIED); return nullptr; }
+    return ReaderAccess::Open(pid);
+  }
+};
+struct EnableErrorAccess : gesher::shell::account_reply::internal::ReaderAccess {
+  static BOOL Enable(HANDLE, TOKEN_PRIVILEGES*) { SetLastError(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
+};
+struct InstallErrorAccess : gesher::shell::account_reply::internal::ReaderAccess {
+  static BOOL Install(HANDLE) { SetLastError(ERROR_ACCESS_DENIED); return FALSE; }
+};
+struct RestoreErrorAccess : gesher::shell::account_reply::internal::ReaderAccess {
+  static BOOL Restore(HANDLE) { SetLastError(ERROR_ACCESS_DENIED); return FALSE; }
+};
+struct OpenErrorAccess : gesher::shell::account_reply::internal::ReaderAccess {
+  static HANDLE Open(DWORD) { SetLastError(ERROR_INVALID_PARAMETER); return nullptr; }
+  static BOOL Enable(HANDLE, TOKEN_PRIVILEGES*) { Check(false, "non-access-denied open must not enable Debug"); return FALSE; }
+};
+
+void ReaderRetention() {
+  using namespace gesher::shell::account_reply;
+  Handle primary;
+  Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &primary.value), "query primary token before reader retention");
+  const auto privileges = TokenPrivilegesOf(primary.value);
+  Handle before;
+  Check(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &before.value) && GetLastError() == ERROR_NO_TOKEN,
+        "reader-retention fixture begins without impersonation");
+  RetryReaderAccess::opens = 0;
+  Handle reader;
+  Check(internal::RetainReader<RetryReaderAccess>(GetCurrentProcessId(), &reader) == ERROR_SUCCESS &&
+        reader.value && RetryReaderAccess::opens == 2, "retry one denied minimal reader open from primary token");
+  Handle after;
+  Check(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &after.value) && GetLastError() == ERROR_NO_TOKEN &&
+        TokenPrivilegesOf(primary.value) == privileges, "primary-token retry restores no impersonation and changes no privileges");
+}
+
+// A standard reader's security boundary: only SYSTEM and its own user, no BA or
+// logon SID grant. The modeled other administrator makes that user SID deny-only.
+// Change only this fixture's process, holding its original DACL for exact restore.
+class AccountReaderDacl {
+ public:
+  explicit AccountReaderDacl(bool enabled) {
+    if (!enabled) return;
+    using gesher::shell::account_reply::Handle;
+    Handle token;
+    Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value), "query account reader DACL fixture token");
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    BYTE system[SECURITY_MAX_SID_SIZE]{};
+    DWORD bytes = 0, system_bytes = sizeof(system);
+    Check(GetTokenInformation(token.value, TokenUser, user, sizeof(user), &bytes) &&
+          CreateWellKnownSid(WinLocalSystemSid, nullptr, system, &system_bytes), "account reader fixture trustees");
+    Check(GetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &original_, nullptr, &saved_) == ERROR_SUCCESS && original_, "retain original reader process DACL");
+    alignas(ACL) BYTE storage[sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)]{};
+    auto* acl = reinterpret_cast<ACL*>(storage);
+    Check(InitializeAcl(acl, sizeof(storage), ACL_REVISION) &&
+          AddAccessAllowedAce(acl, ACL_REVISION, PROCESS_ALL_ACCESS, system) &&
+          AddAccessAllowedAce(acl, ACL_REVISION, PROCESS_ALL_ACCESS, reinterpret_cast<TOKEN_USER*>(user)->User.Sid),
+          "build reader process DACL without BA or logon grants");
+    Check(SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS, "apply isolated account reader process DACL");
+    PACL actual = nullptr;
+    PSECURITY_DESCRIPTOR checked = nullptr;
+    Check(GetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &actual, nullptr, &checked) == ERROR_SUCCESS && actual && actual->AceCount == 2,
+        "read actual isolated reader process DACL");
+    for (DWORD i = 0; i < actual->AceCount; ++i) {
+      void* raw = nullptr;
+      Check(GetAce(actual, i, &raw), "read isolated reader process ACE");
+      const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+      PSID sid = const_cast<DWORD*>(&ace->SidStart);
+      Check(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+            (EqualSid(sid, system) || EqualSid(sid, reinterpret_cast<TOKEN_USER*>(user)->User.Sid)),
+            "reader process has no administrator/logon/other-account ACE");
+    }
+    LocalFree(checked);
+  }
+  ~AccountReaderDacl() {
+    if (!saved_) return;
+    Check(SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, original_, nullptr) == ERROR_SUCCESS, "restore original reader process DACL");
+    PACL actual = nullptr;
+    PSECURITY_DESCRIPTOR checked = nullptr;
+    Check(GetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &actual, nullptr, &checked) == ERROR_SUCCESS && actual &&
+        actual->AclSize == original_->AclSize && !std::memcmp(actual, original_, actual->AclSize),
+        "reader process DACL bytes restored exactly");
+    LocalFree(checked);
+    LocalFree(saved_);
+  }
+ private:
+  PACL original_ = nullptr;
+  PSECURITY_DESCRIPTOR saved_ = nullptr;
+};
+
 int ElevatedChild(int argc, wchar_t** argv) {
   wchar_t mode[32]{};
   GetEnvironmentVariableW(L"GESHER_TEST_ELEVATED_MODE", mode, std::size(mode));
@@ -661,7 +785,7 @@ int ElevatedChild(int argc, wchar_t** argv) {
   else if (kind == L"empty") response_output.clear();
   else if (kind == L"denied") response_output = "account64\tTEVBSw==\tTEVBSw==\n";  // never returned
   else response_output = "account64\tYQ==\tYg==\n";
-  if (kind == L"admin-model") {
+  if (kind.starts_with(L"admin-")) {
     // Isolate the newly allowed BA writer throughout the production Send,
     // including its reader PID/session/creation-time check. This remains a
     // clone of our token, not another account or actual UAC consent.
@@ -674,11 +798,48 @@ int ElevatedChild(int argc, wchar_t** argv) {
     Check(GetTokenInformation(source.value, TokenUser, user, sizeof(user), &bytes),
           "query modeled administrator writer SID");
     SID_AND_ATTRIBUTES disabled{reinterpret_cast<TOKEN_USER*>(user)->User.Sid, 0};
-    Check(CreateRestrictedToken(source.value, DISABLE_MAX_PRIVILEGE, 1, &disabled, 0, nullptr,
-        0, nullptr, &restricted.value) && DuplicateTokenEx(restricted.value, TOKEN_QUERY | TOKEN_IMPERSONATE,
+    Check(CreateRestrictedToken(source.value, 0, 1, &disabled, 0, nullptr,
+        0, nullptr, &restricted.value) && DuplicateTokenEx(restricted.value, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE | TOKEN_IMPERSONATE,
         nullptr, SecurityImpersonation, TokenImpersonation, &client.value), "isolate administrator reply writer");
+    LUID debug{};
+    Check(LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &debug), "lookup reader retention privilege");
+    Check(DebugAttributes(source.value, debug).has_value(), "CI administrator has assigned Debug privilege");
+    const auto primary_before = TokenPrivilegesOf(source.value);
+    TOKEN_PRIVILEGES disabled_debug{};
+    disabled_debug.PrivilegeCount = 1;
+    disabled_debug.Privileges[0] = {debug, kind == L"admin-no-debug" ? SE_PRIVILEGE_REMOVED : 0u};
+    SetLastError(ERROR_SUCCESS);
+    Check(AdjustTokenPrivileges(client.value, FALSE, &disabled_debug, 0, nullptr, nullptr) &&
+          GetLastError() == ERROR_SUCCESS, "disable or remove debug from modeled writer token");
+    const auto debug_before = DebugAttributes(client.value, debug);
+    Check(kind == L"admin-no-debug" ? !debug_before.has_value() :
+          (debug_before.has_value() && !(*debug_before & SE_PRIVILEGE_ENABLED)),
+          "modeled administrator starts without enabled debug privilege");
+    const auto privileges_before = TokenPrivilegesOf(client.value);
+    const LUID identity_before = TokenId(client.value);
     Check(ImpersonateLoggedOnUser(client.value), "impersonate modeled administrator reply writer");
-    const int result = gesher::shell::RoutePrivateDevice(argc, argv).value_or(ERROR_INVALID_FUNCTION);
+    int result = ERROR_INVALID_PARAMETER;
+    for (int i = 0; i + 1 < argc; ++i) if (std::wstring_view(argv[i]) == L"--account-reply") {
+      const std::wstring key = argv[i + 1];
+      using namespace gesher::shell::account_reply;
+      const DWORD reader_pid = static_cast<DWORD>(std::stoul(key.substr(0, key.find(L'.'))));
+      Handle denied(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, reader_pid));
+      Check(!denied.value && GetLastError() == ERROR_ACCESS_DENIED,
+            "other-account model cannot open hardened reader without enabling debug");
+      if (kind == L"admin-retry") result = Send<RetryReaderAccess>(key, response_output);
+      else if (kind == L"admin-enable-error") result = Send<EnableErrorAccess>(key, response_output);
+      else if (kind == L"admin-install-error") result = Send<InstallErrorAccess>(key, response_output);
+      else if (kind == L"admin-restore-error") result = Send<RestoreErrorAccess>(key, response_output);
+      else if (kind == L"admin-open-error") result = Send<OpenErrorAccess>(key, response_output);
+      else result = gesher::shell::RoutePrivateDevice(argc, argv).value_or(ERROR_INVALID_FUNCTION);
+      break;
+    }
+    Handle restored;
+    Check(OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &restored.value), "original impersonation restored");
+    const auto identity_after = TokenId(restored.value);
+    Check(identity_after.LowPart == identity_before.LowPart && identity_after.HighPart == identity_before.HighPart &&
+          TokenPrivilegesOf(restored.value) == privileges_before && TokenPrivilegesOf(source.value) == primary_before,
+          "reader retention restores exact effective token and leaves all privilege attributes unchanged");
     if (!RevertToSelf()) std::abort();
     return result;
   }
@@ -810,6 +971,12 @@ void AccountElevation() {
   const Case cases[] = {
       {"rows", L"rows", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
       {"administrator-only writer", L"admin-model", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
+      {"reader retry", L"admin-retry", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
+      {"debug unavailable", L"admin-no-debug", ERROR_SUCCESS, false, false, ERROR_NOT_ALL_ASSIGNED},
+      {"debug enable fails", L"admin-enable-error", ERROR_SUCCESS, false, false, ERROR_PRIVILEGE_NOT_HELD},
+      {"impersonation install fails", L"admin-install-error", ERROR_SUCCESS, false, false, ERROR_ACCESS_DENIED},
+      {"impersonation restore fails closed", L"admin-restore-error", ERROR_SUCCESS, false, false, ERROR_ACCESS_DENIED},
+      {"unrelated open failure", L"admin-open-error", ERROR_SUCCESS, false, false, ERROR_INVALID_PARAMETER},
       {"empty", L"empty", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
       {"large", L"large", ERROR_SUCCESS, false, false, ERROR_SUCCESS},
       {"denied", L"denied", ERROR_SUCCESS, false, false, ERROR_ACCESS_DENIED},
@@ -839,6 +1006,7 @@ void AccountElevation() {
     elevation.foreign_writer = test.foreign;
     SetMode(test.mode);
     const int before = calls;
+    AccountReaderDacl isolated_reader(std::wstring_view(test.mode).starts_with(L"admin-"));
     const auto result = CaptureRoute(arguments);
     ++checks;
     if (static_cast<DWORD>(result.rc) != test.rc) fail("status");
@@ -855,7 +1023,7 @@ void AccountElevation() {
     if (test.foreign && elevation.foreign_result != ERROR_SUCCESS) fail("foreign writer was not exercised");
     std::string want;
     if (test.rc == ERROR_SUCCESS) {
-      if (test.mode == std::wstring_view(L"rows") || test.mode == std::wstring_view(L"admin-model")) want = rows;
+      if (test.mode == std::wstring_view(L"rows") || std::wstring_view(test.mode).starts_with(L"admin-")) want = rows;
       else if (test.mode == std::wstring_view(L"empty")) want = form.encoded ? "accounts-empty\n" : "";
       else want = std::string(kLimit, 'x');
       if (result.out != want) fail("stdout is exactly the elevated list, or the sentinel only for an empty list-encoded success");
@@ -965,7 +1133,7 @@ void AccountReplyAccess() {
     Handle restricted;
     Check(CreateRestrictedToken(source.value, DISABLE_MAX_PRIVILEGE, disable_count, disabled,
         0, nullptr, restrict_sid ? 1 : 0, restrict_sid, &restricted.value), "create account reply subject model");
-    Check(DuplicateTokenEx(restricted.value, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr,
+    Check(DuplicateTokenEx(restricted.value, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, nullptr,
         SecurityImpersonation, TokenImpersonation, &result->value), "retain account reply subject model");
   };
   Handle admin, ordinary, restricted_package;
@@ -1129,6 +1297,7 @@ int wmain(int argc, wchar_t** argv) {
   AccountReplyAccess();
   AccountResults();
 #ifdef GESHER_TEST_PRIVATE_ELEVATION
+  ReaderRetention();
   AccountElevation();
 #endif
   HeldCodeCheck();
