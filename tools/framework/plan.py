@@ -52,6 +52,9 @@ class Plan:
         # where two define one class, the earlier wins, as on javac's class
         # path (a module's `defaults` libs first, then its own, in order).
         self.order = {}
+        # Planner.cloud_media_provider's classes ('pkg/Name') and packages
+        # ('pkg/'), which build.py checks in the runtime split.
+        self.cloud_media = []
 
     def add_java(self, path, bundle):
         self.needed.add(path)
@@ -90,6 +93,8 @@ API_FILES = ('current.txt', 'system-current.txt', 'module-lib-current.txt')
 # the framework jar, as it has no ext jar: libphonenumber, which the framework
 # calls (PhoneNumberUtils, Linkify) and loads its metadata from as resources.
 EXT_BUNDLED = ['libphonenumber-platform']
+# The MediaProvider module's aconfig package (CloudMediaProvider's flags).
+MEDIAPROVIDER_FLAGS = 'com.android.providers.media.flags'
 PROTO_RUNTIMES = {'lite': 'libprotobuf-java-lite', 'nano': 'libprotobuf-java-nano',
                   'micro': 'libprotobuf-java-micro'}
 
@@ -164,17 +169,44 @@ class Planner:
             path = f'{provider}/{name}'
             if self.tree.exists(path):
                 self.plan.add_java(path, True)
-        # The normal framework build supplies the platform types and the
-        # MediaProvider aconfig flags. Generate the real module's Binder
-        # interfaces with the existing AIDL compiler, not empty stand-ins.
+        # Generate the real module's Binder interfaces with the existing AIDL
+        # compiler, not empty stand-ins. Their imports (android.os.Bundle,
+        # android.view.Surface...) resolve as the framework's own AIDL does:
+        # build.py adds that task's include directories and source roots.
         aidl = [f'{provider}/{name}' for name in required[2:]]
         key = 'aidl:gesher-cloud-media-provider'
-        self.plan.task('aidl', key, True, files=aidl, flags=[])
-        includes = {java_root, 'frameworks/base/core/java',
-                    'frameworks/base/graphics/java'}
-        self.plan.aidl_includes[key].update(includes)
-        self.plan.include_dirs.update(includes)
+        self.plan.task('aidl', key, True, files=aidl, flags=[],
+                       includes_from=self.framework_aidl_task())
+        self.plan.aidl_includes[key].add(java_root)
+        self.plan.include_dirs.add(java_root)
         self.plan.needed.update(aidl)
+        # CloudMediaProvider and CloudMediaProviderContract use the module's
+        # aconfig flags (com.android.providers.media.flags.Flags), which the
+        # module links statically: bundle the same declarations' classes.
+        decls = sorted(m.name for m in self.modules.by_name.values()
+                       if m.type == 'aconfig_declarations'
+                       and (m.dir + '/').startswith('packages/providers/MediaProvider/')
+                       and self.modules.merged(m).get('package') == MEDIAPROVIDER_FLAGS)
+        if not decls:
+            raise RuntimeError(f'No aconfig_declarations for {MEDIAPROVIDER_FLAGS}')
+        for decl in decls:
+            self.aconfig(decl, True, 'cloud-media-provider')
+        # What tools/framework/build.py checks in the runtime split: these
+        # classes (with their nested ones), the flags package, and that
+        # everything they reference is on Gesher's boot class path.
+        self.plan.cloud_media = sorted(
+            f'android/provider/{name.rsplit(".", 1)[0]}'
+            for name in required + helpers if self.tree.exists(f'{provider}/{name}'))
+        self.plan.cloud_media.append(MEDIAPROVIDER_FLAGS.replace('.', '/') + '/')
+
+    def framework_aidl_task(self):
+        """The key of the framework library's own AIDL task: the root
+        library's, else the bundled one with the most sources."""
+        tasks = [t for t in self.plan.tasks.values() if t.kind == 'aidl' and t.bundle]
+        if not tasks:
+            raise RuntimeError('No framework AIDL task planned')
+        return max(tasks, key=lambda t: (t.key == f'aidl:{self.root}',
+                                         len(t.args['files']), t.key)).key
 
     def library(self, name, bundle=True, referrer=None):
         if self.root is None:
