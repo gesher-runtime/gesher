@@ -172,7 +172,9 @@ class Planner:
         # Generate the real module's Binder interfaces with the existing AIDL
         # compiler, not empty stand-ins. Their imports (android.os.Bundle,
         # android.view.Surface...) resolve as the framework's own AIDL does:
-        # build.py adds that task's include directories and source roots.
+        # build.py adds that task's include directories and source roots, and
+        # its types preprocessed (-p), as Soong's framework.aidl, for a type
+        # used without an import (ICloudMediaSurfaceController's Bundle).
         aidl = [f'{provider}/{name}' for name in required[2:]]
         key = 'aidl:gesher-cloud-media-provider'
         self.plan.task('aidl', key, True, files=aidl, flags=[],
