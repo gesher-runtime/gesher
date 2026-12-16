@@ -10,7 +10,7 @@ Bluetooth, also in compat/devices, has its own page: [bluetooth.md](bluetooth.md
 | Piece | Where |
 |---|---|
 | Location service (`location`) | `app/java/com/gesher/server/LocationManagerService.java` (registered in `Services.create`) |
-| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/devices/location_win.cc` (Windows.Devices.Geolocation.Geolocator through its ABI), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
+| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/binder/desktop_location.h` (protected desktop ILocation), `compat/devices/location_win.cc` (direct WinRT Geolocator), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
 | framework-location (`LocationManager`, `ILocationManager`...) | not in framework.jar (on a device it is its own boot jar): `app/build.sh` puts the classes the framework build compiled from `frameworks/base/location/java` into gesher-app.jar, replacing app/compat-java's placeholders |
 | Sensors | `compat/devices/sensors_jni.cc` (SystemSensorManager and BaseEventQueue natives, replacing device_standins.cc's), `compat/devices/sensors.cc` (Windows.Devices.Sensors; the stationary accelerometer; GESHER_SENSOR_TEST's sensors; one sampling thread) |
 | Cameras | `compat/devices/camera_mf.cc` (Media Foundation capture devices, NV12 through an IMFSourceReader; GESHER_CAMERA_TEST's camera), `camera_metadata_jni.cc` (CameraMetadataNative over system/media's libcamera_metadata), `camera_frames.cc` (ImageReader, SurfaceUtils, frames into surfaces) |
@@ -32,17 +32,30 @@ Windows without them (no location service, no Media Foundation) gets clean
   location service uses for high-accuracy fixes). Google Play filters apps that
   require `location.gps` on it. `isLocationEnabled()` is Windows' setting for desktop
   apps ("Let desktop apps access your location"), or a test provider being on.
-  (Unless microG's signature spoofing is on, the network provider's IP-address
-  fallback, a position from ip-api.com, also counts as location being on.) `Settings.Secure`
+  The protected runtime uses Windows alone for real positions. The older direct
+  runtime also counts the network provider's IP fallback unless microG suppresses it. `Settings.Secure`
   `location_mode` (`LOCATION_MODE_ON` / `LOCATION_MODE_OFF`) answers the same state,
   as Android's location service keeps it, since apps read it instead
   (react-native-wifi-reborn before a Wi-Fi scan). Writes to it are ignored, as
   `setLocationEnabledForUser` is: Windows' setting turns location on and off.
   (`location_providers_allowed` no longer exists from Android S on.)
-- Permissions: the app's manifest must ask for ACCESS_FINE_LOCATION or
-  ACCESS_COARSE_LOCATION (Gesher grants what an app requests; there is no
-  runtime prompt yet), else a SecurityException as on Android; coarse-only apps
-  get locations snapped to a 2 km grid, without altitude, speed or bearing.
+- In a protected runtime the private SystemServer asks the existing desktop
+  helper, launched as the authenticated Windows session user. Only that server
+  can use the two location operations. The helper uses
+  [ILocation status](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/ne-locationapi-location_report_status)
+  without reading coordinates or showing a permission prompt. The prompt on
+  denial offers the exact Windows location privacy page.
+- A fix requests the desired accuracy and waits for a bounded time for a
+  [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport).
+  Only a running provider with a current report can supply a fix. The helper
+  checks permission again before returning the result. It preserves the
+  report's UTC time and radius, and any supplied altitude, vertical accuracy,
+  true heading and speed. It makes no claim about the sensor source.
+  No coordinates are supplied on timeout, cancellation or denial. No separate
+  lookup of a default position or IP fallback runs in this mode.
+- Apps still need Android coarse or fine location permission and the relevant
+  app operation. Coarse-only apps get locations snapped to a 2 km grid,
+  without altitude, speed or bearing.
 - Requests: listeners and PendingIntents (`KEY_LOCATION_CHANGED`,
   `KEY_LOCATIONS`, `KEY_PROVIDER_ENABLED`, `KEY_FLUSH_COMPLETE`),
   `getCurrentLocation` (a last location under 30 s old, else the next one
@@ -58,7 +71,8 @@ Windows without them (no location service, no Media Foundation) gets clean
   (with `EXTRA_LOCATION_ENABLED`) when location as a whole turns on or off; observers of
   `location_mode` are notified too. Windows has no notification for its setting:
   a change is seen when a request polls Windows, a test provider changes, or
-  `location_mode` is read (Windows is asked again at most every 10 s).
+  `location_mode` is read (background refresh after 10 s). The protected
+  runtime also checks Windows before disclosing a cached real position.
 - Not there: a geocoder (`Geocoder.isPresent()` is false and its calls throw
   IOException; final: Windows.Services.Maps' MapLocationFinder answers
   InvalidCredentials without a Bing Maps key, checked on the runners by
@@ -168,6 +182,20 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
 
 ## Cameras
 
+For a manual check on a Windows PC with a real camera, build the optional
+`physical_camera_probe` target and run `physical_camera_probe.exe --check-live-camera`.
+It opens the first usable physical camera, requests five NV12 frames and exits
+without saving or displaying them. It rejects the test-camera setting. This
+exercises the broker's Media Foundation discovery and revocable capture code
+in the test process. An installed app still needs separate permission, broker
+and preview checks.
+
+During protected discovery a device missing from the usable list now has a
+diagnostic by index (missing identifier, reader error, first native type
+error or no supported sizes). When every probe failed transiently within
+1.5 seconds, the broker waits 150 ms and enumerates once more before the
+app caches its camera list. A permission denial rules out this retry.
+
 - NDK Camera2 (`compat/devices/camera_ndk.cc`) provides `ACameraManager_*`
   enumeration and `ACameraDevice` open/close over the same Camera2 service.
   Camera characteristics, capture requests and sessions are not implemented,
@@ -207,6 +235,18 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   device's sizes, LENS_FACING_FRONT unless configured as the rear camera
   (`GESHER_CAMERA_REAR_ID`; the test camera: BACK), one partial
   result, the available request/result/characteristics keys.
+- Explicit shared front/rear selection: `gesher-app cameras` lists the available
+  cameras; `gesher-app cameras both CAMERA_ID` lets the user choose one physical
+  Windows camera for apps requesting either facing. Gesher lists front and rear
+  aliases of that same capture source. This is an opt-in desktop adaptation,
+  not an additional physical camera: sizes, frame rates, autofocus, permissions
+  and camera privacy remain those of the real device. It does not promise
+  simultaneous capture through both aliases. `gesher-app cameras rear CAMERA_ID`
+  selects rear mounting only; `gesher-app cameras reset` clears the choice.
+  The selected Windows device's encoded identifier is stored with a `both:`
+  prefix in the existing `camera-rear` setting and passed through
+  `GESHER_CAMERA_REAR_ID`. Restart the running Gesher device after changing it.
+  A disconnected selection does not promote a different camera.
 - Rates and session capabilities (#56 C01): each size's minimum frame duration
   (and a JPEG's stall duration) is the fastest rate any of the device's native
   media types offers at that size (`MF_MT_FRAME_RATE` over YUY2, NV12, MJPG...;
@@ -403,10 +443,21 @@ photograph a document such as a cheque. The Control Center's Camera card has
   shows the file (its EXIF orientation applied), and has nothing to focus: an
   autofocus PC camera used for an image answers `autoFocus` at once and its
   Camera2 AF state stays INACTIVE, as a fixed-focus camera.
-- The question is asked once per client: from an app's open of the camera until
-  it closes it, a new size, a picture (`takePicture` reopens the device) or a
-  restarted preview keep the answer, and a cancelled question fails the client's
-  opens (`ERROR_CANCELLED`): Camera2's frames do not ask again, while a legacy
+- The PC-camera answer is kept from an app's open of the camera until it closes
+  it. For a selected image in the legacy Camera API, each explicit `startPreview`
+  selects a new image, even if the previous preview is still running: scanners
+  can start the second side of a cheque or retry without releasing the Camera.
+  The old preview stops before the picker opens, so its image is not scanned as
+  the next side while the user is choosing. Selected-image callbacks check the
+  preview and callback generations on Camera's event Looper before dispatch:
+  stale callbacks are discarded, and app-supplied buffers not yet delivered are
+  returned to the buffer pool. Buffers already owned by the app are not reclaimed.
+  Cancelling leaves the preview stopped
+  rather than replaying the old image. Individual preview frames and
+  `takePicture`'s internal picture-size reopen keep the current image and do not
+  ask again. Camera2 keeps the image until the client closes its camera.
+  A cancelled question fails the client's opens (`ERROR_CANCELLED`): Camera2's
+  frames do not ask again, while a legacy
   `startPreview` that failed after a cancel asks again when the app retries it.
   Legacy `Camera.open()` and
   `getParameters()` do not ask (apps probe a camera that way); `startPreview` asks,
@@ -437,6 +488,15 @@ photograph a document such as a cheque. The Control Center's Camera card has
   `tests/windows/shell/CameraImagePickerChecks.ps1` the Control Center's file
   handling. The Windows question and file picker and an app's live use of the
   frames are not exercised in CI.
+- `tools/test_legacy_camera_image_picker.py` runs the complete production legacy
+  camera session, preview threads and selected-image source with host adapters
+  for framework/graphics, permission checks, surface delivery and JPEG encoding.
+  It checks distinct images on consecutive explicit starts (with and without
+  `stopPreview`), stale callback rejection, manual-buffer ownership, still-capture
+  reuse, cancellation/retry, and stopping while the picker waits. On Windows,
+  also check a two-sided scan with both the dedicated image camera and an image
+  selected through a physical camera's source question;
+  confirm the second side and a retry each allow selecting a different file.
 
 ## Speech recognition
 

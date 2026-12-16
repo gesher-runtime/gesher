@@ -237,8 +237,12 @@ All desktop scripts remain in `tools/package` and are installed by `gesher.iss`.
 
 | File | Responsibility |
 | --- | --- |
-| `gesher-control-panel.ps1` | View coordination, refresh, action admission/completion, update confirmation and close policy. |
-| `gesher-panel-view.ps1`, `gesher-panel-{dashboard,confirm,message}.xaml` | Window construction, literal localized resources, layout, styles and templates; no operations or event ownership. |
+| `gesher-control-panel.ps1` | Composition: bootstrap, shared state, window creation, event wiring and close policy. It dot-sources the `gesher-panel-<module>.ps1` modules below where their code runs. |
+| `gesher-panel-<module>.ps1` | One Control Center responsibility each: `private-desktop`, `logs`, `preferences`, `proxy`, `runtime`, `metadata`, `apps`, `refresh`, `access`, `requests`, `dialogs`, `updates`, `camera`, `storage`, `accounts`, `background-actions`, `install`, `app-actions`, `support`, `navigation`, `status`, `recents`, `device-settings`. They share the panel's script scope. |
+| `gesher-panel-view.ps1`, `gesher-panel-{dashboard,appinfo,confirm,message}.xaml` | Window construction, literal localized resources and layout; no operations or event ownership. The loader merges `gesher-panel-theme.xaml` into every window and replaces each `<page:Include Page="name"/>` of a view with `gesher-panel-page-<name>.xaml` before parsing, so a window keeps one element tree and one name scope. |
+| `gesher-panel-theme.xaml` | The shared brushes (named by Material role), styles and control templates of every Control Center window. |
+| `gesher-panel-page-<name>.xaml` | One Control Center screen each (home, settings, device, apps, allapps, notifications, battery, storage, bluetooth, google, store, camera, updates, about, recents). |
+| `gesher-android-{host,appinfo,appdata}.ps1`, `gesher-app-context-menu.ps1` | The Android shell's host status readers, App Info page and its data, and the app context menu. |
 | `gesher-panel-actions.ps1` | APK error propagation and background execution, including ConsoleHost/native handle ownership. |
 | `gesher-panel-native.ps1` | Native desktop and metadata monitoring helpers. |
 | `gesher-app.ps1` | Application/device command entry point and runtime/profile orchestration. |
@@ -254,7 +258,33 @@ The panel dot-sources the action module at the former definition site, supplying
 `PowerShell`, `Handle`, `Disposed` record; its result contains `Errors`. The panel
 owns admission, polling, disposal and feedback. Workers receive data, never WPF
 controls, retaining helper ordering, exit codes and temporary-file cleanup.
-A committing install is not stopped on close.
+The worker also carries a `Cancel` event. The owner assigns each helper host to
+a job of its own before the host runs (it is created suspended until then), and
+setting `Cancel` ends every process in that job. The private device service
+watches its caller, so it ends the device start or operator it was running for
+that caller, as it does when the user closes `gesher-launch`'s progress window.
+If Windows refuses the job, the operation still runs and a stop ends only its
+host. Work the service, Android's system server or an elevated helper had
+already begun may still complete.
+
+After a stop the owner reconciles desktop entries, under a time limit, and only
+while `gesher-app status` reports a running device; it reads the state again
+before each `list` or `sync-shortcuts`, which would start a stopped device.
+After a stopped install it removes the public shell's sync receipt, so the next
+`gesher-app start` (the Control Center's Start) synchronizes every package; on a
+running device it also runs `sync-shortcuts` now and once more a few seconds
+later. After a stopped uninstall on a running device it reads the device's list
+for a few seconds and removes that package's desktop entry once the package is
+gone; the entry stays while the package is still listed. Errors in a stopped
+operation or its reconciliation are not shown: the refreshed dashboard shows
+the resulting state. A stopped microG change leaves the device stopped; its
+staged files replace the active ones only after every download and verification
+succeeded.
+
+Closing the window while an operation runs asks whether to stop it (Enter keeps
+waiting). If the user confirms, no new operation starts and the window closes
+once the worker and its reconciliation have finished, which can take up to
+about a minute. If not, the operation and the window both continue.
 
 Update orchestration stays with confirmation/rendering in the panel; transport
 and installer helpers already live in `gesher-update.ps1`. Further splitting

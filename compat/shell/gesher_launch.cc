@@ -75,10 +75,12 @@
 #include <propidl.h>
 #include <propsys.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <tlhelp32.h>
 #include "../locale/ui_locale.h"
 #include "../windows/host_dialog_theme.h"
 #include "apk_info_file.h"
+#include "desktop_shortcut_file.h"
 #include "launch_failure_text.h"
 #include "app_crash_text.h"
 
@@ -169,8 +171,8 @@ void EndHandover() {
 // one, so the arguments are not the bare-file form, and they show no app window
 // (except launch).
 const wchar_t* const kCommands[] = {
-    L"launch", L"install", L"uninstall", L"view", L"list", L"status", L"start", L"shutdown",
-    L"toast-activated", L"apk-icon", L"apk-info", L"proxy", L"windows", L"special-access",
+    L"launch", L"protected-launch", L"install", L"uninstall", L"view", L"list", L"status", L"start", L"shutdown",
+    L"toast-activated", L"apk-icon", L"apk-info", L"proxy", L"windows", L"app-isolation", L"special-access",
     L"settings-closed", L"settings-shown", L"sync-shortcuts", L"cameras", L"spell-checker",
     L"mobile-data", L"control-panel", L"settings", L"dashboard", L"gui", L"--app-crash"};
 
@@ -220,6 +222,17 @@ std::wstring GetDataDirectory(const std::wstring& here) {
     return parent + L"\\Data\\data";
   }
   return Env(L"LOCALAPPDATA") + L"\\Gesher\\data";
+}
+
+// Installed and portable devices publish presentation in the desktop profile.
+// Older standalone profiles keep their shortcut record beside the app's data.
+std::wstring PackageShellDirectory(const std::wstring& data, const std::wstring& package) {
+  if (data.empty() || package.empty()) return std::wstring();
+  const std::wstring published = Directory(data.c_str()) + L"\\public-shell\\" + package;
+  if (IsFile(published + L"\\metadata.properties") || IsFile(published + L"\\shortcut.properties")) {
+    return published;
+  }
+  return data + L"\\data\\" + package + L"\\gesher-shell";
 }
 
 // A new empty file in the user's temp directory for the launcher's failure
@@ -512,13 +525,17 @@ bool SplashFor(const std::wstring& here, const std::vector<std::wstring>& args, 
   }
   if (!package.empty()) {
     splash->app_id = AppUserModelId(package);
-    const std::wstring shell = data + L"\\data\\" + package + L"\\gesher-shell";
-    std::string record;
-    if (ReadBytes(shell + L"\\shortcut.properties", &record)) {
-      std::wstring label = PropertiesValue(record, L"label");
-      if (!label.empty()) splash->label = label;
+    const std::wstring shell = PackageShellDirectory(data, package);
+    if (!shell.empty()) {
+      std::string record;
+      // Presentation exists even when the user disabled host shortcuts.
+      if (ReadBytes(shell + L"\\metadata.properties", &record) ||
+          ReadBytes(shell + L"\\shortcut.properties", &record)) {
+        std::wstring label = PropertiesValue(record, L"label");
+        if (!label.empty()) splash->label = label;
+      }
+      if (IsFile(shell + L"\\icon.ico")) splash->icon = shell + L"\\icon.ico";
     }
-    if (IsFile(shell + L"\\icon.ico")) splash->icon = shell + L"\\icon.ico";
   }
   if (splash->icon.empty() && !apk_icon.empty() && IsFile(apk_icon)) splash->icon = apk_icon;
   if (splash->icon.empty()) splash->icon = GesherIcon(here);
@@ -993,6 +1010,11 @@ bool StartChild(const Runner& runner, const std::wstring& arguments, bool error_
     }
   }
   STARTUPINFOW si = runner.si;
+  // CREATE_NO_WINDOW already suppresses the native command's console. A
+  // startup SW_HIDE also hides its first GUI dialog, including the portable
+  // password/consent prompt, leaving the command waiting for an invisible UI.
+  // Keep the PowerShell fallback hidden, but let native dialogs show normally.
+  if (use_native) si.dwFlags &= ~STARTF_USESHOWWINDOW;
   if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr,
                       runner.inherit ? TRUE : FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
                       &child->pi)) {
@@ -1312,13 +1334,13 @@ struct InstallDialog {
   GesherHostIcons icons = {};
 };
 
-// The dialogs' layout, in dialog units: a 300-unit wide dialog, the icon in the
+// The dialogs' layout, in dialog units: a 330-unit wide dialog, the icon in the
 // reading direction's leading corner, the buttons as GesherHostPrompt places them.
-constexpr short kDialogWidth = 300;
+constexpr short kDialogWidth = 330;
 
 short InstallDialogHeight(const InstallDialog& state) {
-  if (!state.confirm) return 118;
-  return state.offer_shortcut ? 144 : 126;
+  if (!state.confirm) return 132;
+  return state.offer_shortcut ? 158 : 140;
 }
 
 void DrawAppIcon(const DRAWITEMSTRUCT* item, InstallDialog* state) {
@@ -1349,35 +1371,36 @@ bool CreateInstallControls(HWND dialog, InstallDialog* state) {
   // an ellipsis rather than being cut off.
   HWND heading = GesherHostControl(dialog, StartsRtl(state->label) ? WS_EX_RTLREADING : 0,
                                    L"STATIC", state->label.c_str(), align | SS_ENDELLIPSIS,
-                                   GESHER_HOST_MESSAGE_HEADING, text_x, 14, 220, 24);
+                                   GESHER_HOST_MESSAGE_HEADING, text_x, 14, 248, 28);
   HWND version = GesherHostControl(dialog, reading, L"STATIC", state->version.c_str(),
                                    align | (state->confirm ? SS_ENDELLIPSIS : 0), kVersionTextId,
-                                   text_x, 40, 220, state->confirm ? 12 : 34);
+                                   text_x, 44, 248, state->confirm ? 14 : 36);
   if (!icon || !heading || !version) return false;
-  int buttons_y = 80;
+  int buttons_y = 86;
   if (state->confirm) {
     if (!GesherHostControl(dialog, reading, L"STATIC", state->question.c_str(), align,
-                           kQuestionTextId, 16, 60, kDialogWidth - 32, 20)) {
+                           kQuestionTextId, 16, 64, kDialogWidth - 32, 24)) {
       return false;
     }
-    buttons_y = 88;
+    buttons_y = 98;
     if (state->offer_shortcut) {
       if (!GesherHostControl(dialog, reading, L"BUTTON",
                              GesherUiText(GesherUiCurrentLanguage(), "install_desktop_shortcut"),
                              WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE |
                                  (state->rtl ? BS_LEFTTEXT | BS_RIGHT : 0),
-                             kDesktopShortcutId, 16, 84, kDialogWidth - 32, 14)) {
+                             kDesktopShortcutId, 16, 90, kDialogWidth - 32, 22)) {
         return false;
       }
-      buttons_y = 106;
+      buttons_y = 116;
     }
   }
   // Cancel (Done) first: Tab order follows the on-screen order.
   HWND cancel = GesherHostControl(dialog, 0, L"BUTTON", state->cancel.c_str(),
-                                  WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 124, buttons_y, 76, 24);
+                                  WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, state->rtl ? 106 : 148,
+                                  buttons_y, 76, 30);
   HWND accept = GesherHostControl(dialog, 0, L"BUTTON", state->accept.c_str(),
-                                  WS_TABSTOP | BS_OWNERDRAW, state->confirm ? IDOK : kOpenId, 208,
-                                  buttons_y, 76, 24);
+                                  WS_TABSTOP | BS_OWNERDRAW, state->confirm ? IDOK : kOpenId,
+                                  state->rtl ? 16 : 232, buttons_y, 82, 30);
   if (!cancel || !accept) return false;
   GesherHostSetFont(heading, &state->heading_font, 145, FW_SEMIBOLD);
   return true;
@@ -1389,6 +1412,7 @@ INT_PTR CALLBACK InstallDialogProc(HWND dialog, UINT message, WPARAM wparam, LPA
     state = reinterpret_cast<InstallDialog*>(lparam);
     SetWindowLongPtrW(dialog, DWLP_USER, lparam);
     GesherHostThemeInit(&state->theme, dialog);
+    if (state->rtl) GesherSetNonclientRtl(dialog, TRUE);
     if (!CreateInstallControls(dialog, state)) {
       EndDialog(dialog, IDCANCEL);
       return FALSE;
@@ -1490,11 +1514,27 @@ INT_PTR RunInstallDialog(InstallDialog* state, const wchar_t* title) {
 bool DesktopLinkRecorded(const std::wstring& data, const std::wstring& package) {
   if (data.empty() || package.empty()) return false;
   std::string record;
-  if (!ReadBytes(data + L"\\data\\" + package + L"\\gesher-shell\\shortcut.properties", &record)) {
+  if (!ReadBytes(PackageShellDirectory(data, package) + L"\\shortcut.properties", &record)) {
     return false;
   }
   const std::wstring link = PropertiesValue(record, L"desktop_link");
-  return !link.empty() && IsFile(link);
+  const std::wstring receipt = PropertiesValue(record, L"desktop_link_receipt");
+  return !link.empty() && gesher::shell::CheckDesktopShortcut(link.c_str(), receipt, false);
+}
+
+bool RemoveRecordedDesktopShortcut(const wchar_t* path, const wchar_t* digest) {
+  wchar_t desktop[MAX_PATH];
+  if (FAILED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT,
+                              desktop))) return false;
+  const std::wstring file(path);
+  const size_t separator = file.find_last_of(L"\\/");
+  if (separator == std::wstring::npos || file.size() < separator + 6 ||
+      file.find(L':', separator) != std::wstring::npos ||
+      CompareStringOrdinal(file.substr(0, separator).c_str(), -1, desktop, -1, TRUE) != CSTR_EQUAL ||
+      CompareStringOrdinal(file.c_str() + file.size() - 4, -1, L".lnk", -1, TRUE) != CSTR_EQUAL) {
+    return false;
+  }
+  return gesher::shell::CheckDesktopShortcut(path, digest, true);
 }
 
 // `gesher-launch <file>`: reads the APK, asks before installing it, offers to open it.
@@ -1554,6 +1594,13 @@ int RunBareFile(const Runner& runner, const std::wstring& here, const std::wstri
   // 2. This version is installed: opening the file opens the app.
   const std::vector<std::wstring> launch = {L"launch", info.package};
   if (GesherApkInfoSameVersion(info)) {
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (output && output != INVALID_HANDLE_VALUE) {
+      const std::string message = "gesher-launch: launching the installed package " +
+          std::string(info.package.begin(), info.package.end()) + "\n";
+      DWORD written = 0;
+      WriteFile(output, message.data(), static_cast<DWORD>(message.size()), &written, nullptr);
+    }
     snapshot.Reset();
     g_handover = progress;
     result = RunLaunch(runner, L"launch " + info.package, launch, detached, true);
@@ -1648,6 +1695,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         int result = ShowAppCrash(argc, argv);
         LocalFree(argv);
         return result;
+      } else if (argc == 4 && wcscmp(argv[1], L"--remove-desktop-shortcut") == 0) {
+        const bool removed = RemoveRecordedDesktopShortcut(argv[2], argv[3]);
+        LocalFree(argv);
+        return removed ? 0 : 1;
       }
       LocalFree(argv);
     }

@@ -230,6 +230,12 @@ public final class AppDataStorageHostTest {
         storage.prepare(false, false);
         write(storage.credential.resolve("same"), "CE");
         write(storage.device.resolve("same"), "DE");
+        Path profile = data.resolve("misc/profiles/cur/0/" + PACKAGE + "/nested/owned");
+        Path log = root.resolve("logs/" + PACKAGE + ".log");
+        Path logcat = root.resolve("logs/" + PACKAGE + ".log.logcat");
+        write(profile, "profile");
+        write(log, "log");
+        write(logcat, "logcat");
         for (String kind : new String[] {"data", "obb", "media"}) {
             write(data.resolve("media/0/Android/" + kind + "/" + PACKAGE + "/same"), kind);
         }
@@ -237,14 +243,39 @@ public final class AppDataStorageHostTest {
         pending.stage();
         check(!Files.exists(storage.credential) && !Files.exists(storage.device)
                         && !Files.exists(storage.metadata), "uninstall retained an original private data area");
+        check(!Files.exists(profile) && !Files.exists(log) && !Files.exists(logcat),
+                "uninstall retained application-visible profile or logs");
+        try (var slots = Files.newDirectoryStream(log.getParent(), ".gesher-uninstall-*")) {
+            List<Path> quarantined = new ArrayList<>();
+            slots.forEach(quarantined::add);
+            check(quarantined.size() == 2, "log quarantine did not stay beside the original files");
+            check(quarantined.stream().anyMatch(slot -> slot.toString().endsWith("-package-log"))
+                    && quarantined.stream().anyMatch(slot -> slot.toString().endsWith("-package-logcat")),
+                    "log quarantine confused the two named slots");
+        }
         PackageRemovalStorage.recover(Map.of(PACKAGE, code.toString()));
         equal(storage.credential.resolve("same"), "CE", "uncommitted uninstall failed to restore CE");
         equal(storage.device.resolve("same"), "DE", "uncommitted uninstall failed to restore DE");
+        equal(profile, "profile", "rollback lost a nested profile file");
+        equal(log, "log", "rollback lost the package log");
+        equal(logcat, "logcat", "rollback lost the package logcat");
         check(Files.isRegularFile(storage.metadata.resolve("state.properties")), "rollback lost layout identity");
         for (String kind : new String[] {"data", "obb", "media"}) {
             equal(data.resolve("media/0/Android/" + kind + "/" + PACKAGE + "/same"), kind,
                     "named storage slots changed legacy external quarantine numbering");
         }
+
+        PackageRemovalStorage interrupted = new PackageRemovalStorage(PACKAGE, code.toString());
+        interrupted.stage();
+        write(logcat, "occupied logcat");
+        rejects(() -> PackageRemovalStorage.recover(Map.of(PACKAGE, code.toString())),
+                "rollback replaced an occupied logcat");
+        equal(logcat, "occupied logcat", "rollback overwrote an occupied logcat");
+        check(PackageRemovalStorage.reserves(code), "failed log rollback lost its journal");
+        Files.delete(logcat);
+        PackageRemovalStorage.recover(Map.of(PACKAGE, code.toString()));
+        equal(logcat, "logcat", "log rollback retry lost original bytes");
+        equal(log, "log", "log rollback retry lost the other original log");
 
         PackageRemovalStorage committed = new PackageRemovalStorage(PACKAGE, code.toString());
         committed.stage();
@@ -253,6 +284,11 @@ public final class AppDataStorageHostTest {
         check(!Files.exists(storage.credential.resolve("same"))
                         && !Files.exists(storage.device.resolve("same")),
                 "reinstall inherited removed CE or DE data");
+        check(!Files.exists(profile) && !Files.exists(log) && !Files.exists(logcat),
+                "reinstall inherited a removed profile or logs");
+        try (var slots = Files.newDirectoryStream(log.getParent(), ".gesher-uninstall-*")) {
+            check(!slots.iterator().hasNext(), "committed removal orphaned adjacent log slots");
+        }
 
         // A journal from before CE/DE support has only fixed item-0..4 entries.
         Path oldCode = data.resolve("app/" + PACKAGE + "-2");
@@ -275,6 +311,176 @@ public final class AppDataStorageHostTest {
             equal(data.resolve("media/0/Android/" + kind + "/" + PACKAGE + "/old"), kind,
                     "old journal restored external data into wrong slot");
         }
+
+        // Before adjacent-v1, the named log entries lived inside data trash.
+        oldCode = data.resolve("app/" + PACKAGE + "-3");
+        trash = data.resolve("system/uninstall-trash/uninstall-old-logs");
+        var props = new java.util.Properties();
+        props.setProperty("package", PACKAGE);
+        props.setProperty("code", "app/" + PACKAGE + "-3");
+        props.setProperty("logs", log.getParent().toFile().getCanonicalPath());
+        Files.createDirectories(trash);
+        try (var out = Files.newOutputStream(trash.resolve("journal"))) { props.store(out, null); }
+        write(trash.resolve("item-0/base.apk"), "legacy log-era code");
+        write(trash.resolve("package-log"), "legacy log");
+        write(trash.resolve("package-logcat"), "legacy logcat");
+        PackageRemovalStorage.recover(Map.of(PACKAGE, oldCode.toString()));
+        equal(log, "legacy log", "legacy named log was not restored");
+        equal(logcat, "legacy logcat", "legacy named logcat was not restored");
+    }
+
+    private static void nativeRemovalFence(Path root) throws Exception {
+        Path data = root.resolve("fenced-removal");
+        System.setProperty("gesher.test.data", data.toString());
+        Path code = data.resolve("app/" + PACKAGE + "-1");
+        Path marker = data.resolve("system/package-enabled-owners/" + PACKAGE);
+        Path ce = data.resolve("data/" + PACKAGE + "/original");
+        String owner = "b305677d-d9f6-4302-ae0a-9fe598fa50df";
+        String other = "0029806a-b75a-4dd3-90d4-029f0f5ad4d1";
+        write(code.resolve("base.apk"), "original code");
+        write(marker, owner);
+        write(ce, "original private data");
+        Map<String, String> installed = Map.of(PACKAGE, code.toString());
+        PackageRemovalStorage transaction = new PackageRemovalStorage(PACKAGE, code.toString());
+        transaction.beginNativeFence(owner);
+        for (boolean fresh : new boolean[] {false, true}) {
+            try {
+                PackageRemovalStorage.recover(installed, fresh);
+                throw new AssertionError("recovery reopened an ambiguously revoked installation");
+            } catch (IOException expected) { }
+            check(PackageRemovalStorage.reserves(code), "ambiguous native stop lost its journal");
+        }
+        transaction.acknowledgeNativeStop(owner);
+        transaction.stage();
+        transaction.rollback(); // Files returned; native re-admission still lacks an acknowledgment.
+        equal(ce, "original private data", "storage rollback lost original data");
+        try {
+            PackageRemovalStorage.recover(installed);
+            throw new AssertionError("same-server recovery reopened after a failed native restore");
+        } catch (IOException expected) { }
+        check(PackageRemovalStorage.reserves(code), "storage rollback discarded its native fence");
+
+        write(marker, other);
+        try {
+            PackageRemovalStorage.recover(installed, true);
+            throw new AssertionError("fresh authority accepted a different installation owner");
+        } catch (IOException expected) { }
+        equal(marker, other, "ambiguous recovery altered the replacement owner");
+        check(PackageRemovalStorage.reserves(code), "owner mismatch discarded the journal");
+        write(marker, owner);
+        PackageRemovalStorage.recover(installed, true);
+        equal(marker, owner, "fresh authority failed to restore the original exact owner");
+        check(!PackageRemovalStorage.reserves(code), "verified recovery retained the fence");
+
+        transaction = new PackageRemovalStorage(PACKAGE, code.toString());
+        transaction.beginNativeFence(owner);
+        transaction.acknowledgeNativeStop(owner);
+        transaction.stage();
+        PackageRemovalStorage.recover(Map.of());
+        check(!Files.exists(marker) && !Files.exists(ce) && !PackageRemovalStorage.reserves(code),
+                "committed uninstall restored its retired owner or private data");
+    }
+
+    // POSIX permissions force the same AccessDeniedException on a real move.
+    // Only the Windows sharing probe is substituted here.
+    private static void heldCodeRemoval(Path root) throws Exception {
+        Path data = root.resolve("held-code");
+        Path trash = data.resolve("system/uninstall-trash");
+        Path log = root.resolve("logs/" + PACKAGE + ".log");
+        System.setProperty("gesher.test.data", data.toString());
+        Path code = data.resolve("app/" + PACKAGE + "-1");
+        Path ce = data.resolve("data/" + PACKAGE + "/file");
+        Path de = data.resolve("user_de/0/" + PACKAGE + "/file");
+        Path marker = data.resolve("system/package-enabled-owners/" + PACKAGE);
+        String owner = "ed3298fa-70aa-4489-963a-26f80489f12c";
+        write(code.resolve("base.apk"), "base");
+        write(code.resolve("split_x.apk"), "split");
+        write(ce, "CE"); write(de, "DE"); write(marker, owner);
+        var old = Files.getPosixFilePermissions(code.getParent());
+        var blocked = java.nio.file.attribute.PosixFilePermissions.fromString("r-xr-xr-x");
+        Path deParent = de.getParent().getParent();
+        var original = Files.getPosixFilePermissions(deParent);
+        try {
+            Files.setPosixFilePermissions(code.getParent(), blocked);
+            PackageRemovalStorage pending = new PackageRemovalStorage(PACKAGE, code.toString());
+            pending.beginNativeFence(owner);
+            rejects(() -> pending.stage((source, dest) -> true), "missing stop acknowledgment accepted");
+            pending.acknowledgeNativeStop(owner);
+            rejects(() -> pending.stage((source, dest) -> false), "ACL failure treated as a held APK");
+            equal(ce, "CE", "denied move touched data");
+            Files.setPosixFilePermissions(deParent, blocked);
+            rejects(() -> pending.stage((source, dest) -> source.equals(code)), "DE failure ignored");
+            check(!Files.exists(ce), "rollback fixture failed to stage CE");
+            pending.rollback();
+            equal(ce, "CE", "failed DE move lost CE");
+            equal(de, "DE", "failed DE move changed DE");
+            Files.setPosixFilePermissions(deParent, original);
+            pending.stage((source, dest) -> source.equals(code));
+            try (var dirs = Files.list(trash)) {
+                Path slot = dirs.findFirst().orElseThrow().resolve("item-0");
+                write(slot.resolve("base.apk"), "unexpected");
+                rejects(() -> PackageRemovalStorage.recover(Map.of(PACKAGE, code.toString()), true),
+                        "ambiguous rollback accepted");
+                check(!Files.exists(ce), "ambiguous rollback restored mutable data");
+                Files.delete(slot.resolve("base.apk")); Files.delete(slot);
+            }
+            PackageRemovalStorage.recover(Map.of(PACKAGE, code.toString()), true);
+            equal(ce, "CE", "precommit recovery lost CE");
+            equal(marker, owner, "precommit recovery lost ownership");
+            equal(code.resolve("split_x.apk"), "split", "precommit recovery lost split");
+            PackageRemovalStorage committed = new PackageRemovalStorage(PACKAGE, code.toString());
+            write(log, "log");
+            committed.beginNativeFence(owner);
+            committed.acknowledgeNativeStop(owner);
+            committed.stage((source, dest) -> source.equals(code));
+            committed.discardCommitted();
+            check(!Files.exists(ce) && !Files.exists(de) && !Files.exists(marker), "live data survived commit");
+            check(PackageRemovalStorage.reserves(code), "failed reap did not reserve the generation");
+            try (var dirs = Files.list(trash); var slots = Files.newDirectoryStream(log.getParent(), ".gesher-uninstall-*")) {
+                Path entry = dirs.findFirst().orElseThrow();
+                check(!Files.exists(entry.resolve("item-1")) && !Files.exists(entry.resolve("device-protected-data"))
+                        && !slots.iterator().hasNext(), "held APK pinned retired data or logs");
+            }
+        } finally {
+            Files.setPosixFilePermissions(deParent, original);
+            Files.setPosixFilePermissions(code.getParent(), old);
+        }
+        Path entry;
+        try (var dirs = Files.list(trash)) { entry = dirs.findFirst().orElseThrow(); }
+        Path held = entry.resolve("held-code"), slot = entry.resolve("item-0");
+        String identity = Files.readString(held);
+        for (String invalid : new String[] { "other", identity + "x".repeat(513) }) {
+            Files.writeString(held, invalid);
+            PackageRemovalStorage.recover(Map.of());
+            check(Files.exists(code) && PackageRemovalStorage.reserves(code), "invalid marker authorized reap");
+        }
+        Files.writeString(held, identity);
+        write(slot.resolve("base.apk"), "unexpected");
+        PackageRemovalStorage.recover(Map.of());
+        check(Files.exists(code) && Files.exists(slot), "ambiguous generation reaped");
+        Path displaced = Files.move(code, data.resolve("app/displaced"));
+        PackageRemovalStorage.recover(Map.of());
+        equal(slot.resolve("base.apk"), "unexpected", "substituted quarantine slot was reaped");
+        Files.delete(slot.resolve("base.apk")); Files.delete(slot);
+        write(code.resolve("base.apk"), "replacement");
+        PackageRemovalStorage.recover(Map.of());
+        equal(code.resolve("base.apk"), "replacement", "reaper deleted replacement directory");
+        check(PackageRemovalStorage.reserves(code), "identity mismatch lost the reservation");
+        Files.delete(code.resolve("base.apk")); Files.delete(code);
+        Files.move(displaced, code);
+        write(code.resolve("lib/test.so"), "lib");
+        var oldCode = Files.getPosixFilePermissions(code.resolve("lib"));
+        Files.setPosixFilePermissions(code.resolve("lib"), blocked);
+        PackageRemovalStorage.recover(Map.of());
+        check(Files.exists(slot) && PackageRemovalStorage.reserves(code), "failed slot deletion lost journal");
+        Files.setPosixFilePermissions(slot.resolve("lib"), oldCode);
+        Path next = data.resolve("app/" + PACKAGE + "-2");
+        write(next.resolve("base.apk"), "new generation");
+        write(ce, "fresh CE");
+        PackageRemovalStorage.recover(Map.of(PACKAGE, next.toString()));
+        check(!Files.exists(code) && !PackageRemovalStorage.reserves(code), "unlocked retired code was not reaped");
+        equal(next.resolve("base.apk"), "new generation", "recovery deleted the next installation");
+        equal(ce, "fresh CE", "recovery changed the next installation's CE");
     }
 
     private static void removalAliases(Path root) throws Exception {
@@ -493,6 +699,8 @@ public final class AppDataStorageHostTest {
             interruptedMigration(root);
             concurrentPreparation(root);
             removalRecovery(root);
+            nativeRemovalFence(root);
+            heldCodeRemoval(root);
             removalAliases(root);
             removalDoesNotBlockOnStalledFinalizer(root);
             canceledContenderKeepsOwnerLock(root);

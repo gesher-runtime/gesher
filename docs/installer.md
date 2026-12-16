@@ -25,10 +25,25 @@ packages from the same verified runtime suppliers. The release publisher checks
 the exact versioned filenames and both checksums before uploading the assets.
 
 Extract the complete `GesherPortable` folder and open `Gesher.exe`. `App` contains
-the runtime, while `Data` contains the Android profile, installed apps, settings
-and logs. A `portable.marker` file declares the mode; an unrelated folder named
+the runtime, while `Data/portable-data.gsh` contains an authenticated encrypted
+snapshot of installed apps, their data, accounts and software keystore records.
+Public presentation metadata is kept separately in `Data/public-shell`.
+A `portable.marker` file declares the mode; an unrelated folder named
 `Data` does not. `GESHER_PROFILE` remains an explicit profile override. Stop the
-Gesher device and close its apps before copying the folder or removing a drive.
+Gesher device with `gesher-app shutdown` and wait for success before copying the
+folder or removing a drive. First password setup also requires Windows
+administrator consent, since it can encrypt/export an existing private profile.
+Opening a stopped profile or a copy asks for its password. Gesher cannot
+recover a forgotten password. A failed save keeps the prior snapshot and the
+latest private working data on this PC; reconnect/fix the drive and retry before
+moving the folder.
+
+Apps run through the installed protected Windows runtime, using a private local
+working profile and AppContainer isolation. The portable drive receives the
+encrypted snapshot. The protected runtime and all-users WebView2 are host
+prerequisites and require Windows administrator consent when installed. A copied
+profile preserves Android data and keys, but Windows document/drive selections
+and app-isolation exceptions require fresh consent on the destination PC.
 
 Setup also offers a portable mode (`/PORTABLE /DIR=<runtime-directory>`), with a
 flat runtime layout. Updating an extracted ZIP targets its existing `App`
@@ -48,8 +63,8 @@ dynamic-shortcut data and internal intents remain in the profile. External-brows
 sign-in callbacks that need a custom host URL protocol are not newly registered
 by portable mode. Notifications can still create per-user Windows AppUserModelID
 metadata; this mode does not promise that Windows or apps leave no host records.
-WebView2 and other host prerequisites must already be available. Android apps
-retain the Windows user's access, as described in the bundled security notice.
+Host prerequisites must be available. Apps are isolated by default; an explicit
+per-app isolation exception requires the existing elevated Windows confirmation.
 
 CI separately tests the actual packaged Windows/ART runtime: Hello, APK
 installation and launch, copying a populated profile while the original remains,
@@ -227,11 +242,14 @@ Nothing is installed without the user's consent (issue 519,
 
 1. A small progress window (the splash's painting: the file's name, "Reading…")
    while `gesher-app.ps1 apk-info "<file>" "<report>" "<snapshot directory>"`
-   copies the installation inputs to a private directory and reads the copy
-   without installing it or starting the device: its package, versionCode,
-   versionName, label and icon,
-   the installed versionCode and versionName when the package is installed, and
-   whether its recorded desktop shortcut is there. A file that cannot be read
+   copies the installation inputs to a private directory and reads the copy's
+   package, versionCode, versionName, label and icon without installing it.
+   This desktop process uses `public-shell/desktop/apk-info-data` under the
+   profile for ART and system properties, so the migrated device data can
+   stay sealed. The native launcher queries the private device for the installed
+   version before deciding whether to show the prompt. If the report identifies
+   an existing desktop shortcut, the prompt omits the option to create one.
+   A file that cannot be read
    (not an app, an encrypted `.apkm`) ends here with the error dialog.
 2. The same versionCode is installed: no dialog; gesher-launch runs
    `launch <package>`, as the app's Start menu shortcut does, with its splash.
@@ -319,10 +337,12 @@ menu shortcut, as a launcher lists it
   --desktop-shortcut`): the same link (target, arguments, icon, description,
   AppUserModelID) as `<Desktop>\<label>.lnk` (FOLDERID_Desktop; `<label>
   (<package>).lnk` when another file has that name), recorded as `desktop_link`
-  in `shortcut.properties`. Later launches, `sync-shortcuts` and updates keep the
+  with the identity and digest of the created shortcut in `shortcut.properties`.
+  Later launches, `sync-shortcuts` and updates keep the
   record but never make the link again: a desktop shortcut the user deleted stays
   deleted. Uninstalling the package (`gesher-app uninstall`, a `PackageInstaller`
-  removal, the Control Center) removes the recorded link, and only that path.
+  removal, the Control Center) removes the recorded link if its identity and
+  digest still match. A user replacement or edited shortcut stays in place.
   Never in portable Gesher or with `GESHER_SHORTCUTS=0` (the output says why); a
   failure to make it does not fail the install and is printed.
 - **Window icon without a shortcut**: the app's windows take the shortcut's

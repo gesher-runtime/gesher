@@ -10,7 +10,10 @@
 #include "internal.h"
 #include "ofd_internal.h"
 #include "revocable_internal.h"
+#include "usb_block_internal.h"
 #include "storage_policy.h"
+#include "rooted_storage_client.h"
+#include "standalone_input.h"
 
 extern "C" int gesher_is_socket(int fd);
 
@@ -74,6 +77,26 @@ bool ProcFile(HANDLE h, gesher::OpenFileDescription* description, struct stat* b
   return tagged;
 }
 
+// Keep the existing directory mode convention for both direct and
+// broker-observed directories. File identity and times come from the handle.
+constexpr auto kDirectoryMode = S_IFDIR | 0755;
+
+void DirectoryStat(const gesher::rooted_storage_wire::DataAncestor& info, struct stat* buf) {
+  Clear(buf);
+  buf->st_mode = kDirectoryMode;
+  buf->st_dev = info.volume;
+  buf->st_ino = info.inode;
+  buf->st_nlink = info.links;
+  buf->st_blocks = (info.allocation + 511) / 512;
+  LARGE_INTEGER time{};
+  time.QuadPart = info.accessed;
+  buf->st_atim = ToTimespec(time);
+  time.QuadPart = info.modified;
+  buf->st_mtim = ToTimespec(time);
+  time.QuadPart = info.changed;
+  buf->st_ctim = ToTimespec(time);
+}
+
 // A file or directory on disk.
 int FromHandle(HANDLE h, struct stat* buf, gesher::OpenFileDescription* description = nullptr) {
   BY_HANDLE_FILE_INFORMATION info;
@@ -109,7 +132,7 @@ int FromHandle(HANDLE h, struct stat* buf, gesher::OpenFileDescription* descript
     buf->st_mode = S_IFLNK | 0777;
     buf->st_size = gesher::ReadSymlinkHandle(h, &target) ? static_cast<long long>(target.size()) : 0;
   } else if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-    buf->st_mode = S_IFDIR | 0755;
+    buf->st_mode = kDirectoryMode;
   } else if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && gesher::IsFifoHandle(h)) {
     // A FIFO (fifo.cc): no data of its own, and nothing to execute.
     buf->st_mode = S_IFIFO | (read_only ? 0444 : 0666);
@@ -138,10 +161,43 @@ int StatPath(const char* path, struct stat* buf, bool follow, int depth = 0) {
       if (!gesher::CheckExternalStorageAccess(windows, gesher::AccessKind::kStat)) return -1;
       // Directories need backup semantics to be opened; no access right is
       // needed to read attributes.
-      HANDLE h = gesher::CreateFileFollowingFifo(windows.c_str(), FILE_READ_ATTRIBUTES,
+      auto& selected = gesher::standalone_input::Current();
+      const bool inherited = selected.Matches(windows);
+      if (!inherited) {
+        if (const auto bootstrap = gesher::storage_root::LookupBootstrap(windows)) {
+          HANDLE h;
+          const int error = gesher::storage_root::OpenBootstrap(*bootstrap, &h);
+          if (error != 0) return errno = error, -1;
+          const int result = gesher::CheckExternalStorageHandle(h, gesher::AccessKind::kStat)
+                       ? FromHandle(h, buf) : -1;
+          CloseHandle(h);
+          return result;
+        }
+        if (const auto rooted = gesher::storage_root::Lookup(windows)) {
+          HANDLE h;
+          const int error = gesher::storage_root::Open(rooted, gesher::rooted_storage_wire::kMetadata, &h);
+          if (error != 0) return errno = error, -1;
+          const int result = (rooted.IsBrokeredShared() ||
+              gesher::CheckExternalStorageHandle(h, gesher::AccessKind::kStat))
+                       ? FromHandle(h, buf) : -1;
+          if (result == 0 && rooted.drop_alias) buf->st_mode &= ~0222;
+          CloseHandle(h);
+          return result;
+        }
+      }
+      HANDLE h = inherited ? selected.Open(true) : gesher::CreateFileFollowingFifo(windows.c_str(), FILE_READ_ATTRIBUTES,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT));
-      if (h == INVALID_HANDLE_VALUE) return gesher::FailWithLastError();
+      if (h == INVALID_HANDLE_VALUE) {
+        if (inherited) return errno = EACCES, -1;
+        if (GetLastError() != ERROR_ACCESS_DENIED) return gesher::FailWithLastError();
+        gesher::rooted_storage_wire::DataAncestor info{};
+        if (!gesher::storage_root::StatDataAncestor(windows, &info)) return errno = EACCES, -1;
+        // The broker only returns actual directories. It never follows a
+        // reparse point for either stat or lstat and issues no list handle.
+        DirectoryStat(info, buf);
+        return 0;
+      }
       int result = gesher::CheckExternalStorageHandle(h, gesher::AccessKind::kStat)
                        ? FromHandle(h, buf) : -1;
       if (result == 0 && !follow && gesher::IsSymlinkHandle(h)) {
@@ -158,6 +214,8 @@ int StatPath(const char* path, struct stat* buf, bool follow, int depth = 0) {
       // One lookup for the name (a map_files entry's costs a VirtualQuery).
       const gesher::procfs::NameStatus name = gesher::procfs::Describe(windows);
       if (name.type == 0) break;
+      if (name.type == S_IFBLK) return gesher::usb_block::StatNode(
+          gesher::Narrow(windows.substr(windows.find_last_of(L'/') + 1).c_str()), buf);
       if (name.type == S_IFDIR && !follow && windows == L"proc/self") {
         // The link itself, as an fd opened on it O_PATH | O_NOFOLLOW is.
         ProcName("/proc/self", S_IFLNK, 0777, buf);
@@ -205,6 +263,13 @@ int fstat(int fd, struct stat* buf) {
   }
   auto snapshot = gesher::CaptureDescriptor(fd);
   if (!snapshot) return -1;
+  if (snapshot->description && !snapshot->description->virtual_directory.empty()) {
+    if (gesher::procfs::Type(snapshot->description->virtual_directory) != S_IFDIR) return errno = ENOENT, -1;
+    ProcName(gesher::procfs::LinuxName(snapshot->description->virtual_directory), S_IFDIR, 0555, buf);
+    return 0;
+  }
+  int block_result;
+  if (gesher::usb_block::StatFd(snapshot, buf, &block_result)) return block_result;
   gesher::FileOperationLease operation(snapshot);
   if (operation.Error()) return errno = operation.Error(), -1;
   const HANDLE h = snapshot->handle;
@@ -224,9 +289,12 @@ int fstat(int fd, struct stat* buf) {
     buf->st_ctim = ToTimespec(time);
     return 0;
   }
-  switch (GetFileType(h)) {
-    case FILE_TYPE_DISK:
-      return FromHandle(h, buf, snapshot->description.get());
+  switch (snapshot->kind == gesher::DescriptorKind::kUnshareable ? FILE_TYPE_CHAR : GetFileType(h)) {
+    case FILE_TYPE_DISK: {
+      const int result = FromHandle(h, buf, snapshot->description.get());
+      if (result == 0 && !gesher::DropDescriptorPath(snapshot).empty()) buf->st_mode &= ~0222;
+      return result;
+    }
     case FILE_TYPE_PIPE:
       Clear(buf);
       buf->st_mode = S_IFIFO | 0600;
