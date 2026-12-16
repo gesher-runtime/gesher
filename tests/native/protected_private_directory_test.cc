@@ -138,6 +138,24 @@ bool SameDacl(const Snapshot& left, const Snapshot& right) {
   return left.dacl_present == right.dacl_present && left.acl_revision == right.acl_revision &&
       left.dacl_control == right.dacl_control && left.aces == right.aces;
 }
+// Print structure and the first changed byte position, never trustee SID text.
+// A real Windows owner update may rebuild security data; preserve the strict
+// assertion below while making a failure actionable on the actual filesystem.
+void DiagnoseDacl(const char* name, const Snapshot& before, const Snapshot& after) {
+  std::printf("DACL difference %s: present=%d/%d revision=%u/%u control=0x%04x/0x%04x aces=%zu/%zu\n",
+      name, before.dacl_present ? 1 : 0, after.dacl_present ? 1 : 0,
+      static_cast<unsigned>(before.acl_revision), static_cast<unsigned>(after.acl_revision),
+      static_cast<unsigned>(before.dacl_control), static_cast<unsigned>(after.dacl_control),
+      before.aces.size(), after.aces.size());
+  for (size_t i = 0; i < before.aces.size() && i < after.aces.size(); ++i) {
+    if (before.aces[i] == after.aces[i]) continue;
+    size_t byte = 0;
+    while (byte < before.aces[i].size() && byte < after.aces[i].size() &&
+           before.aces[i][byte] == after.aces[i][byte]) ++byte;
+    std::printf("DACL difference %s: ace=%zu bytes=%zu/%zu first-changed-byte=%zu\n",
+        name, i, before.aces[i].size(), after.aces[i].size(), byte);
+  }
+}
 bool OwnerIs(const Snapshot& snapshot, WELL_KNOWN_SID_TYPE type) {
   return !snapshot.owner.empty() && IsWellKnownSid(const_cast<BYTE*>(snapshot.owner.data()), type);
 }
@@ -222,6 +240,7 @@ void Validate(const char* name, const std::wstring& path, PSID runtime, bool pac
   if (before.exists) {
     // No repair: the DACL is never replaced, and only an accepted
     // Administrators owner is normalized to SYSTEM.
+    if (!SameDacl(after, before)) DiagnoseDacl(name, before, after);
     Expect(after.exists && SameDacl(after, before), name,
            "DACL ACEs, order, revision and inheritance unchanged");
     if (owner_after == OwnerAfter::kSystem) {
