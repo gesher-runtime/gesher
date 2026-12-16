@@ -879,8 +879,11 @@ void PopProcessPending(int sig, BionicSiginfo* info) {
   Pop(S().process_pending, sig, info);
   if (info->code == kSiTimer) {
     PosixTimerDequeued(*info);
-  } else if (sig == kSigalrm) {
-    // ITIMER_REAL is independent of the POSIX timers using SIGALRM.
+  }
+  if (sig == kSigalrm) {
+    // ITIMER_REAL is independent of the POSIX timers using SIGALRM, but a
+    // standard signal has one pending record: its expiry may have merged into a
+    // timer record. Rearming is idempotent, so every SIGALRM dequeue forwards it.
     RearmRealTimerLocked();
   }
 }
@@ -1962,6 +1965,8 @@ int BIONIC_SYSV PosixTimerDelete(uintptr_t id) {
       S().process_pending.RemoveIf(timer->sig, [&](const BionicSiginfo& info) {
         return TimerRecord(info, timer->id);
       });
+      // A removed record may also have carried a merged ITIMER_REAL expiry.
+      if (timer->sig == kSigalrm) RearmRealTimerLocked();
       g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_release);
     }
     S().sent.notify_all();  // A SIGEV_THREAD callback may delete its own timer.
