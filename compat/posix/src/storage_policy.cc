@@ -866,6 +866,55 @@ bool IsBlockedPcSystemPath(const std::wstring& canon_path, const std::wstring& d
   return false;
 }
 
+bool IsRuntimeTraverseAncestor(const std::wstring& windows_path,
+                               const std::wstring& data_root,
+                               const std::vector<std::wstring>& runtime_roots) {
+  if (windows_path.empty()) return false;
+  const std::wstring norm = LexicalCanonicalize(windows_path);
+  if (norm.empty()) return false;
+
+  auto is_strict_ancestor = [](const std::wstring& candidate, const std::wstring& raw_root) {
+    if (raw_root.empty()) return false;
+    const std::wstring root = LexicalCanonicalize(raw_root);
+    if (root.empty() || candidate.size() >= root.size()) return false;
+    if (candidate.size() == 3 && candidate[1] == L':' && candidate[2] == L'\\') {
+      return towupper(candidate[0]) == towupper(root[0]) && root.size() > 3 &&
+             root[1] == L':' && root[2] == L'\\';
+    }
+    return _wcsnicmp(root.c_str(), candidate.c_str(), candidate.size()) == 0 &&
+           root[candidate.size()] == L'\\';
+  };
+
+  if (!data_root.empty()) {
+    const std::wstring norm_data = LexicalCanonicalize(data_root);
+    if (!norm_data.empty() &&
+        (is_strict_ancestor(norm, norm_data + L"\\data\\_") ||
+         is_strict_ancestor(norm, norm_data + L"\\user_de\\0\\_"))) {
+      return true;
+    }
+  }
+  for (const std::wstring& root : runtime_roots) {
+    if (is_strict_ancestor(norm, root)) return true;
+  }
+  return false;
+}
+
+bool IsRuntimeTraverseAncestor(const std::wstring& windows_path) {
+  const ProcessIdentity& identity = Identity();
+  std::wstring data_root = identity.data_root_canonical;
+  if (data_root.empty()) data_root = LexicalCanonicalize(EnvDirToWindows(getenv("ANDROID_DATA")));
+  if (!identity.runtime_roots.empty()) {
+    return IsRuntimeTraverseAncestor(windows_path, data_root, identity.runtime_roots);
+  }
+  std::vector<std::wstring> roots;
+  for (const char* name : {"ANDROID_ROOT", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+                           "ANDROID_TZDATA_ROOT"}) {
+    std::wstring val = EnvDirToWindows(getenv(name));
+    if (!val.empty()) roots.push_back(std::move(val));
+  }
+  return IsRuntimeTraverseAncestor(windows_path, data_root, roots);
+}
+
 void InitializeExternalStoragePolicy() { (void)Identity(); }
 
 std::wstring ExternalStorageDataRoot() {

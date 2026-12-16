@@ -14,6 +14,7 @@
 #include <winioctl.h>
 
 #include <string>
+#include <vector>
 #include <gesher/storage_policy.h>
 
 namespace {
@@ -326,9 +327,52 @@ void FifoPolicyLifecycle(const std::string& data) {
   Check(unlink(own) == 0, "FIFO: remove own application FIFO");
 }
 
+void RuntimeTraverseAncestorTests() {
+  const std::wstring base =
+      L"C:\\ProgramData\\Gesher Protected Android\\S-1-5-21-1\\desktop-abc";
+  const std::wstring data_root = base + L"\\data";
+  const std::vector<std::wstring> runtime_roots = {
+      base + L"\\system-views\\system-123",
+  };
+
+  Check(gesher::IsRuntimeTraverseAncestor(L"C:\\", data_root, runtime_roots),
+        "traverse ancestor allows drive root");
+  Check(gesher::IsRuntimeTraverseAncestor(L"C:\\ProgramData", data_root, runtime_roots),
+        "traverse ancestor allows C:\\ProgramData");
+  Check(gesher::IsRuntimeTraverseAncestor(
+            L"C:\\ProgramData\\Gesher Protected Android", data_root, runtime_roots),
+        "traverse ancestor allows protected root");
+  Check(gesher::IsRuntimeTraverseAncestor(base, data_root, runtime_roots),
+        "traverse ancestor allows desktop root");
+  Check(gesher::IsRuntimeTraverseAncestor(data_root, data_root, runtime_roots),
+        "traverse ancestor allows $ANDROID_DATA");
+  Check(gesher::IsRuntimeTraverseAncestor(data_root + L"\\data", data_root, runtime_roots),
+        "traverse ancestor allows $ANDROID_DATA/data");
+  Check(gesher::IsRuntimeTraverseAncestor(data_root + L"\\user_de", data_root, runtime_roots),
+        "traverse ancestor allows $ANDROID_DATA/user_de");
+  Check(gesher::IsRuntimeTraverseAncestor(data_root + L"\\user_de\\0", data_root, runtime_roots),
+        "traverse ancestor allows $ANDROID_DATA/user_de/0");
+  Check(gesher::IsRuntimeTraverseAncestor(base + L"\\system-views", data_root, runtime_roots),
+        "traverse ancestor allows system-views parent");
+
+  Check(!gesher::IsRuntimeTraverseAncestor(L"C:\\ProgramData\\OtherVendor", data_root, runtime_roots),
+        "traverse ancestor denies sibling under ProgramData");
+  Check(!gesher::IsRuntimeTraverseAncestor(L"C:\\Windows", data_root, runtime_roots),
+        "traverse ancestor denies C:\\Windows");
+  Check(!gesher::IsRuntimeTraverseAncestor(data_root + L"\\data\\com.other.app", data_root, runtime_roots),
+        "traverse ancestor denies other app data directory");
+  Check(!gesher::IsRuntimeTraverseAncestor(data_root + L"\\system", data_root, runtime_roots),
+        "traverse ancestor denies $ANDROID_DATA/system");
+  Check(!gesher::IsRuntimeTraverseAncestor(base + L"\\system-views\\system-123", data_root, runtime_roots),
+        "traverse ancestor denies exact runtime root");
+  Check(!gesher::IsRuntimeTraverseAncestor(L"D:\\ProgramData", data_root, runtime_roots),
+        "traverse ancestor denies different drive");
+}
+
 }  // namespace
 
 int main() {
+  RuntimeTraverseAncestorTests();
   std::string root = MakeTempDir();
   std::string data = root + "\\data";
   CreateDirectoryA(data.c_str(), nullptr);
