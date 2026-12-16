@@ -3,6 +3,9 @@
 #pragma once
 
 #include <windows.h>
+#include <winternl.h>
+
+#include <cstddef>
 
 #include <cstring>
 #include <string>
@@ -141,17 +144,79 @@ inline size_t DriveNameComponents(std::wstring_view name) {
 // GetShortPathNameW of an existing name, in its two-call form. The process is
 // not long-path aware, so a name beyond MAX_PATH is queried in extended syntax
 // and the result is returned without it. The result is not validated here.
-inline bool QueryShortPathName(const std::wstring& name, std::wstring* result) {
+inline bool QueryShortPathName(const std::wstring& name, std::wstring* result,
+                               DWORD* failure = nullptr) {
+  if (failure) *failure = ERROR_INVALID_DATA;
   const bool extended = name.size() >= MAX_PATH;
   const std::wstring query = extended ? L"\\\\?\\" + name : name;
   const DWORD size = GetShortPathNameW(query.c_str(), nullptr, 0);
+  if (size == 0) { if (failure) *failure = GetLastError(); return false; }
   if (size < 2 || size >= 32768) return false;
   std::wstring buffer(size, L'\0');
   const DWORD length = GetShortPathNameW(query.c_str(), buffer.data(), size);
-  if (length == 0 || length >= size) return false;
+  if (length == 0) { if (failure) *failure = GetLastError(); return false; }
+  if (length >= size) return false;
   buffer.resize(length);
   if (extended && buffer.starts_with(L"\\\\?\\")) buffer.erase(0, 4);
   *result = std::move(buffer);
+  return true;
+}
+
+// Query the existing 8.3 name of ONE held directory, without enumerating
+// its parent (which GetShortPathNameW does). MS-FSCC 2.4.5 specifies class 21
+// as FILE_NAME_INFORMATION, whose byte length excludes any NUL terminator.
+// A zero-access open still has to succeed under this token. Unsupported file
+// systems, missing aliases, metadata denial and reparses prove no alias.
+inline bool DirectoryShortComponent(const std::wstring& name, std::wstring* result) {
+  using Query = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, void*, ULONG, FILE_INFORMATION_CLASS);
+  const auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
+  if (!query) return false;
+  const std::wstring open_name = L"\\\\?\\" + name;
+  HANDLE directory = CreateFileW(open_name.c_str(), 0,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (directory == INVALID_HANDLE_VALUE) return false;
+  FILE_ATTRIBUTE_TAG_INFO tag{};
+  struct AlternateName { ULONG bytes; wchar_t name[12]; } alternate{};
+  IO_STATUS_BLOCK io{};
+  const bool ordinary_directory = GetFileInformationByHandleEx(directory, FileAttributeTagInfo,
+      &tag, sizeof(tag)) && (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+      (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+  const NTSTATUS status = ordinary_directory
+      ? query(directory, &io, &alternate, sizeof(alternate), FileAlternateNameInformation)
+      : static_cast<NTSTATUS>(0xC0000022L);
+  CloseHandle(directory);
+  constexpr size_t header = offsetof(AlternateName, name);
+  if (status != 0 || io.Status != 0 || alternate.bytes == 0 ||
+      alternate.bytes % sizeof(wchar_t) != 0 || alternate.bytes > sizeof(alternate.name) ||
+      io.Information < header + alternate.bytes || io.Information > sizeof(alternate)) return false;
+  std::wstring component(alternate.name, alternate.bytes / sizeof(wchar_t));
+  // Reuse the ordinary-component validation; in particular this refuses an
+  // absolute/relative path, stream, wildcard, NUL/control character or dot name.
+  if (component.find_first_of(kTokenWhitespace) != std::wstring::npos ||
+      DriveNameComponents(L"C:\\" + component) != 1) return false;
+  *result = std::move(component);
+  return true;
+}
+
+// Keep every whitespace-free component verbatim and query only the spaced
+// directories themselves. The caller must still prove the final file's full
+// identity before publishing this assembled path; an observed component alone
+// does not prove that the path still names the mapped file.
+inline bool ShortPrefixFromDirectoryHandles(const std::wstring& prefix, std::wstring* result) {
+  std::wstring candidate = prefix.substr(0, 2);
+  for (size_t start = 3; start < prefix.size();) {
+    size_t end = prefix.find(L'\\', start);
+    if (end == std::wstring::npos) end = prefix.size();
+    std::wstring component = prefix.substr(start, end - start);
+    if (component.find_first_of(kTokenWhitespace) != std::wstring::npos &&
+        !DirectoryShortComponent(prefix.substr(0, end), &component)) return false;
+    candidate += L'\\';
+    candidate += component;
+    start = end + 1;
+  }
+  *result = std::move(candidate);
   return true;
 }
 
@@ -199,7 +264,9 @@ inline bool SameFileByNames(const std::wstring& original, const std::wstring& ca
 // unchanged (libdexfile.so must not become LIBDEX~1.SO). GetShortPathNameW
 // looks a component up in its parent directory, so this query does not need
 // to list the directories after the prefix, which a protected app may
-// traverse but not list.
+// traverse but not list. If the prefix lookup itself is denied, querying the
+// existing alternate names of just its spaced directories avoids parent
+// enumeration too; no data or listing right is requested or granted.
 //
 // The candidate is published only if it is a well-formed drive-absolute name
 // on the same drive with the same number of components, contains no
@@ -217,7 +284,13 @@ inline bool WhitespaceFreeShortName(const std::wstring& name, std::wstring* resu
   // The end of the last component containing whitespace; `leaf` bounds it.
   const size_t end = name.find(L'\\', space);
   std::wstring candidate;
-  if (!QueryShortPathName(name.substr(0, end), &candidate)) return false;
+  DWORD failure = ERROR_SUCCESS;
+  if (!QueryShortPathName(name.substr(0, end), &candidate, &failure)) {
+    // Only an access-denied lookup can use the held-component fallback.
+    // Malformed/oversized answers are never rescued by a different path.
+    if (failure != ERROR_ACCESS_DENIED ||
+        !ShortPrefixFromDirectoryHandles(name.substr(0, end), &candidate)) return false;
+  }
   candidate.append(name, end, std::wstring::npos);
   const auto upper = [](wchar_t ch) {
     return ch >= L'a' && ch <= L'z' ? static_cast<wchar_t>(ch - L'a' + L'A') : ch;

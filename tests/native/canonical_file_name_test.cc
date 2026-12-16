@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
 #include <windows.h>
+#include <winternl.h>
 #include <sddl.h>
 
 #include <algorithm>
@@ -45,6 +46,39 @@ DWORD QueryFinalName(HANDLE file, LPWSTR result, DWORD size, DWORD flags) {
   std::memcpy(result, altered.c_str(), (altered.size() + 1) * sizeof(wchar_t));
   return static_cast<DWORD>(altered.size());
 }
+// Actual native alternate-name queries, with failure/malformed-answer controls
+// only. A successful alias always comes from the actual filesystem.
+int alternate_fault = 0;
+bool alternate_missing = false;
+unsigned alternate_queries = 0;
+NTSTATUS last_alternate_status = 0;
+NTSTATUS NTAPI QueryAlternate(HANDLE file, PIO_STATUS_BLOCK io, void* output, ULONG size,
+                              FILE_INFORMATION_CLASS type) {
+  ++alternate_queries;
+  if (alternate_fault == 1) return last_alternate_status = static_cast<NTSTATUS>(0xC0000022L);
+  using Query = NTSTATUS(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, void*, ULONG, FILE_INFORMATION_CLASS);
+  const auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile")));
+  if (!query) return last_alternate_status = static_cast<NTSTATUS>(0xC0000002L);
+  const NTSTATUS status = query(file, io, output, size, type);
+  last_alternate_status = status;
+  if (status == 0 && alternate_fault != 0) {
+    auto* length = static_cast<ULONG*>(output);
+    if (alternate_fault == 2) *length = 1; // not a whole WCHAR
+    if (alternate_fault == 3) *length = 100; // exceeds actual buffer
+    if (alternate_fault == 4) io->Information = sizeof(ULONG); // truncated bytes
+    if (alternate_fault == 5) io->Status = static_cast<NTSTATUS>(0xC0000022L);
+    if (alternate_fault == 6) { *length = sizeof(wchar_t); static_cast<wchar_t*>(output)[2] = L'\\'; }
+  }
+  return status;
+}
+FARPROC ResolveNative(HMODULE module, LPCSTR name) {
+  if (std::strcmp(name, "NtQueryInformationFile") == 0) {
+    return alternate_missing ? nullptr : reinterpret_cast<FARPROC>(reinterpret_cast<void*>(&QueryAlternate));
+  }
+  return GetProcAddress(module, name);
+}
+
 // GetShortPathNameW boundary. 0 is the real lookup; 1 refuses (as access
 // denied) a lookup of a name with more components than short_component_limit,
 // as a private parent that cannot be listed would; 2 answers short_replacement;
@@ -62,7 +96,7 @@ size_t Components(std::wstring_view name) {
 DWORD QueryShortPath(LPCWSTR name, LPWSTR result, DWORD size) {
   ++short_queries;
   last_short_query = name;
-  if (short_fault == 1 && Components(name) > short_component_limit) {
+  if (short_fault == 5 || (short_fault == 1 && Components(name) > short_component_limit)) {
     SetLastError(ERROR_ACCESS_DENIED);
     return 0;
   }
@@ -79,6 +113,7 @@ DWORD QueryShortPath(LPCWSTR name, LPWSTR result, DWORD size) {
 }
 }  // namespace
 
+#define GetProcAddress ResolveNative
 #define GetShortPathNameW QueryShortPath
 #define GetFinalPathNameByHandleW QueryFinalName
 #define CreateFileW OpenCandidate
@@ -88,6 +123,7 @@ DWORD QueryShortPath(LPCWSTR name, LPWSTR result, DWORD size) {
 #undef GetFileInformationByHandleEx
 #undef CreateFileW
 #undef GetShortPathNameW
+#undef GetProcAddress
 
 namespace {
 namespace cfn = gesher::canonical_file_name;
@@ -230,6 +266,43 @@ void ShortNameChecks(const std::wstring& parent, const Check& check) {
     std::puts("UNAVAILABLE 8.3 aliases are not enabled for the spaced short-name fixture");
   }
 
+  // Deny the complete prefix lookup too: only an actual held-directory
+  // alternate-name query can recover, and final file identity is still proven.
+  std::wstring component;
+  const bool held_alias = cfn::DirectoryShortComponent(spaced, &component);
+  short_fault = 5;
+  alternate_queries = 0;
+  run(file);
+  check(held_alias ? ok && SameFileOracle(out, file) && out.ends_with(tail) &&
+                    out.find_first_of(cfn::kTokenWhitespace) == std::wstring::npos && alternate_queries != 0
+                  : kept(),
+        "prefix access denied: only an existing held-directory alias can publish the same file");
+  DWORD retry_before = 0, retry_after = 0;
+  const bool retry_measured = GetProcessHandleCount(GetCurrentProcess(), &retry_before) != FALSE;
+  unsigned retry_mismatches = 0;
+  for (int i = 0; i != 64; ++i) {
+    run(file);
+    if (ok != held_alias) ++retry_mismatches;
+  }
+  check(retry_measured && GetProcessHandleCount(GetCurrentProcess(), &retry_after) &&
+        retry_before == retry_after && retry_mismatches == 0,
+        "64 real held-directory fallback attempts leak no handles");
+  for (int fault : {1, 2, 3, 4, 5, 6}) {
+    alternate_fault = fault;
+    run(file);
+    check(kept(), "refused or malformed native alternate-name information publishes nothing");
+  }
+  alternate_fault = 0;
+  alternate_missing = true;
+  run(file);
+  check(kept(), "an unavailable native alternate-name entry point publishes nothing");
+  alternate_missing = false;
+  deny_identity = true;
+  run(file);
+  check(kept(), "held-directory alias cannot bypass final full file identity proof");
+  deny_identity = false;
+  short_fault = 0;
+
   // A protected app cannot list the private directories below the spaced
   // root: refuse every lookup deeper than the spaced component.
   short_fault = 1;
@@ -349,7 +422,8 @@ void ShortNameChecks(const std::wstring& parent, const Check& check) {
 // traverse, below them a directory granted to the container. Prints what
 // GetShortPathNameW and the parent lookups return inside the container
 // (test-only diagnostics), proves the private listing denial, and requires
-// the production result whenever this volume gives the root an 8.3 alias.
+// the production result whenever this volume gives the root an 8.3 alias, even
+// when the root's parent cannot be enumerated.
 template <typename Check>
 void LowboxProgramDataChecks(const Check& check) {
   wchar_t program_data[MAX_PATH];
@@ -447,6 +521,13 @@ void LowboxProgramDataChecks(const Check& check) {
       if (own != INVALID_HANDLE_VALUE) CloseHandle(own);
       const DWORD whole_short = ShortStatus(cache);
       const DWORD prefix_short = ShortStatus(root);
+      alternate_queries = 0;
+      last_alternate_status = 0;
+      std::wstring held_component;
+      const bool held_alias = cfn::DirectoryShortComponent(root, &held_component);
+      const DWORD held_error = GetLastError();
+      const NTSTATUS held_status = last_alternate_status;
+      const unsigned held_queries = alternate_queries;
       std::wstring out = L"unchanged";
       const bool published = cfn::WhitespaceFreeShortName(library, &out);
       if (!RevertToSelf()) std::abort();
@@ -457,7 +538,11 @@ void LowboxProgramDataChecks(const Check& check) {
       std::printf("DIAGNOSTIC lowbox GetShortPathNameW (0 = whitespace-free result, 2 = result "
                   "kept whitespace): whole directory %lu; spaced prefix %lu; production %s\n",
                   whole_short, prefix_short, published ? "published" : "kept the long name");
+      std::printf("DIAGNOSTIC lowbox held-directory alias: found %d; native queries %u; "
+                  "native status 0x%08lx; last Win32 error %lu\n", held_alias ? 1 : 0,
+                  held_queries, static_cast<unsigned long>(held_status), held_error);
       check(is_container, "the probe thread runs with a real AppContainer token");
+      check(own_error == ERROR_SUCCESS, "the lowbox fixture must open its own file");
       check(hidden_listing == ERROR_ACCESS_DENIED && root_listing == ERROR_ACCESS_DENIED,
             "the container cannot list the spaced root or the private parent below it");
       if (own_error != ERROR_SUCCESS) {
@@ -468,9 +553,10 @@ void LowboxProgramDataChecks(const Check& check) {
               "inside the container without an 8.3 alias the long name is kept");
         std::puts("UNAVAILABLE 8.3 aliases are not enabled for a new ProgramData directory");
       } else {
-        check(published && out == desktop_alias + library.substr(root.size()) &&
+        check(published && out.ends_with(library.substr(root.size())) &&
+              out.find_first_of(cfn::kTokenWhitespace) == std::wstring::npos &&
               SameFileOracle(out, library),
-              "inside the container the spaced root's public parent lookup publishes the verified alias");
+              "inside the container an actual existing directory alias publishes the verified file");
       }
     }
     if (impersonation) CloseHandle(impersonation);
