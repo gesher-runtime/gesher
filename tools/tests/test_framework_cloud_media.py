@@ -71,6 +71,30 @@ aconfig_declarations {
 }
 
 
+# aidl --preprocess output in android-16.0.0_r4's form (preprocess.cpp): an
+# unstructured parcelable's header values are written without quotes.
+PREPROCESSED_AS_WRITTEN = (
+    'parcelable android.os.Bundle;\n'
+    '@JavaOnlyStableParcelable @NdkOnlyStableParcelable @RustOnlyStableParcelable\n'
+    'parcelable android.os.PersistableBundle cpp_header binder/PersistableBundle.h'
+    ' ndk_header android/persistable_bundle_aidl.h rust_type binder::PersistableBundle;\n'
+    'parcelable android.view.Surface cpp_header gui/view/Surface.h;\n'
+    'interface android.os.IThing {\n'
+    '  const String NAME = "cpp_header x";\n'
+    '  void f(in android.view.Surface s);\n'
+    '}\n'
+    'parcelable android.os.Structured {\n'
+    '  int rust_type_count;\n'
+    '}\n')
+# The same file as -p must read it: only the header values gain quotes.
+PREPROCESSED_AS_READ = PREPROCESSED_AS_WRITTEN.replace(
+    'cpp_header binder/PersistableBundle.h ndk_header android/persistable_bundle_aidl.h'
+    ' rust_type binder::PersistableBundle;',
+    'cpp_header "binder/PersistableBundle.h" ndk_header "android/persistable_bundle_aidl.h"'
+    ' rust_type "binder::PersistableBundle";').replace(
+    'cpp_header gui/view/Surface.h;', 'cpp_header "gui/view/Surface.h";')
+
+
 def git_projects(root, files):
     for path, text in files.items():
         full = root / path
@@ -112,7 +136,14 @@ class CloudMediaPlanTest(unittest.TestCase):
                                                 aidl='aidl', sdk='36'))
         builder.plan = plan
         ran = []
-        self.enterContext(unittest.mock.patch.object(BUILD, 'run', ran.append))
+
+        def fake_aidl(cmd):
+            ran.append(cmd)
+            # What the pinned aidl's --preprocess writes for an unstructured
+            # parcelable with headers (preprocess.cpp): the values unquoted.
+            Path(cmd[2]).write_text(PREPROCESSED_AS_WRITTEN)
+
+        self.enterContext(unittest.mock.patch.object(BUILD, 'run', fake_aidl))
         cmd = builder.aidl_cmd(cloud, plan.aidl_includes[cloud.key])
         dirs = {a[2:] for a in cmd if a.startswith('-I')}
         # The PR's fixed include list (core/java, graphics/java) misses Surface.
@@ -131,6 +162,15 @@ class CloudMediaPlanTest(unittest.TestCase):
         self.assertIn(f'-I{root}/frameworks/native/aidl/gui', pre)
         self.assertIn(os.path.join(bundle_root, 'android/os/Bundle.aidl'), pre)
         self.assertNotIn('-p', pre)
+        # The file -p reads holds the headers quoted, as aidl's grammar needs.
+        self.assertEqual(Path(preprocessed).read_text(), PREPROCESSED_AS_READ)
+
+    def test_preprocessed_headers_are_quoted_once(self):
+        self.assertEqual(BUILD.quote_unstructured_headers(PREPROCESSED_AS_WRITTEN),
+                         PREPROCESSED_AS_READ)
+        # Already quoted (or no headers at all): unchanged.
+        self.assertEqual(BUILD.quote_unstructured_headers(PREPROCESSED_AS_READ),
+                         PREPROCESSED_AS_READ)
 
     def test_missing_flag_declarations_fail_the_plan(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
