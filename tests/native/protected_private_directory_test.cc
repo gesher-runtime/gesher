@@ -191,8 +191,8 @@ class Fixtures {
     std::vector<BYTE> buffer(sizeof(header) + (native.size() + target.size() + 2) * sizeof(wchar_t));
     header.length = static_cast<WORD>(buffer.size() - 8);
     std::memcpy(buffer.data(), &header, sizeof(header));
-    std::memcpy(buffer.data() + sizeof(header), native.c_str(), header.substitute_length);
-    std::memcpy(buffer.data() + sizeof(header) + header.print_offset, target.c_str(), header.print_length);
+    std::memcpy(&buffer.at(sizeof(header)), native.c_str(), header.substitute_length);
+    std::memcpy(&buffer.at(sizeof(header) + header.print_offset), target.c_str(), header.print_length);
     DWORD returned = 0;
     Need(DeviceIoControl(file.value, FSCTL_SET_REPARSE_POINT, buffer.data(), static_cast<DWORD>(buffer.size()),
         nullptr, 0, &returned, nullptr) != FALSE, "set fixture junction");
