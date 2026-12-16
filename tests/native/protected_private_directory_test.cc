@@ -154,7 +154,32 @@ void DiagnoseDacl(const char* name, const Snapshot& before, const Snapshot& afte
            before.aces[i][byte] == after.aces[i][byte]) ++byte;
     std::printf("DACL difference %s: ace=%zu bytes=%zu/%zu first-changed-byte=%zu\n",
         name, i, before.aces[i].size(), after.aces[i].size(), byte);
+    // Header type/flags and access mask only; the trustee SID stays unprinted.
+    if (before.aces[i].size() >= 8 && after.aces[i].size() >= 8) {
+      DWORD before_mask = 0, after_mask = 0;
+      std::memcpy(&before_mask, &before.aces[i][4], sizeof(before_mask));
+      std::memcpy(&after_mask, &after.aces[i][4], sizeof(after_mask));
+      std::printf("DACL difference %s: ace=%zu type=0x%02x/0x%02x flags=0x%02x/0x%02x mask=0x%08lx/0x%08lx\n",
+          name, i, static_cast<unsigned>(before.aces[i][0]), static_cast<unsigned>(after.aces[i][0]),
+          static_cast<unsigned>(before.aces[i][1]), static_cast<unsigned>(after.aces[i][1]),
+          static_cast<unsigned long>(before_mask), static_cast<unsigned long>(after_mask));
+    }
   }
+}
+// Windows documents that an owner change converts each explicit (not
+// inherited) OWNER RIGHTS ACE into an inherit-only ACE, so it stops limiting
+// the new owner. The production validator never edits the DACL; it only sets
+// the owner. Expect exactly that system-made change and nothing else: same
+// ACE count, order, types, masks and trustees, with INHERIT_ONLY_ACE added
+// only to explicit OWNER RIGHTS ACEs.
+Snapshot AfterOwnerChange(Snapshot expected) {
+  for (auto& ace : expected.aces) {
+    if (ace.size() < 8 + sizeof(SID)) continue;
+    if (!IsValidSid(&ace[8]) || !IsWellKnownSid(&ace[8], WinCreatorOwnerRightsSid)) continue;
+    if (ace[1] & INHERITED_ACE) continue;
+    ace[1] = static_cast<BYTE>(ace[1] | INHERIT_ONLY_ACE);
+  }
+  return expected;
 }
 bool OwnerIs(const Snapshot& snapshot, WELL_KNOWN_SID_TYPE type) {
   return !snapshot.owner.empty() && IsWellKnownSid(const_cast<BYTE*>(snapshot.owner.data()), type);
@@ -240,9 +265,12 @@ void Validate(const char* name, const std::wstring& path, PSID runtime, bool pac
   if (before.exists) {
     // No repair: the DACL is never replaced, and only an accepted
     // Administrators owner is normalized to SYSTEM.
-    if (!SameDacl(after, before)) DiagnoseDacl(name, before, after);
-    Expect(after.exists && SameDacl(after, before), name,
-           "DACL ACEs, order, revision and inheritance unchanged");
+    const Snapshot expected = owner_after == OwnerAfter::kSystem ? AfterOwnerChange(before) : before;
+    if (!SameDacl(after, expected)) DiagnoseDacl(name, expected, after);
+    Expect(after.exists && SameDacl(after, expected), name,
+           owner_after == OwnerAfter::kSystem
+               ? "DACL unchanged except Windows' inherit-only marking of explicit OWNER RIGHTS ACEs"
+               : "DACL ACEs, order, revision and inheritance unchanged");
     if (owner_after == OwnerAfter::kSystem) {
       Expect(OwnerIs(before, WinBuiltinAdministratorsSid) && OwnerIs(after, WinLocalSystemSid), name,
              "Administrators owner normalized to SYSTEM");
