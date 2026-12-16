@@ -14,6 +14,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 
 FRAMEWORK = Path(__file__).resolve().parents[1] / 'framework'
 SPEC = importlib.util.spec_from_file_location('framework_cloud_media_build', FRAMEWORK / 'build.py')
@@ -59,8 +60,13 @@ aconfig_declarations {
     f'{PROVIDER}/CloudMediaProviderContract.java': 'package android.provider;\n',
     f'{PROVIDER}/CmpApiVerifier.java': 'package android.provider;\n',
     f'{PROVIDER}/IAsyncContentProvider.aidl': 'package android.provider;\n',
+    # As pinned: Bundle is used without an import (only Soong's -p
+    # framework.aidl resolves it, by its simple name).
     f'{PROVIDER}/ICloudMediaSurfaceController.aidl':
-        'package android.provider;\nimport android.os.Bundle;\nimport android.view.Surface;\n',
+        'package android.provider;\nimport android.view.Surface;\n'
+        'oneway interface ICloudMediaSurfaceController {\n'
+        '    void onSurfaceCreated(int id, in Surface s);\n'
+        '    void onConfigChange(in Bundle config);\n}\n',
     f'{PROVIDER}/ICloudMediaSurfaceStateChangedCallback.aidl': 'package android.provider;\n',
 }
 
@@ -105,12 +111,26 @@ class CloudMediaPlanTest(unittest.TestCase):
         builder = BUILD.Builder(SimpleNamespace(aosp=str(root), out=str(root / 'out'),
                                                 aidl='aidl', sdk='36'))
         builder.plan = plan
-        dirs = {a[2:] for a in builder.aidl_cmd(cloud, plan.aidl_includes[cloud.key])
-                if a.startswith('-I')}
+        ran = []
+        self.enterContext(unittest.mock.patch.object(BUILD, 'run', ran.append))
+        cmd = builder.aidl_cmd(cloud, plan.aidl_includes[cloud.key])
+        dirs = {a[2:] for a in cmd if a.startswith('-I')}
         # The PR's fixed include list (core/java, graphics/java) misses Surface.
         self.assertIn(str(root / 'frameworks/native/aidl/gui'), dirs)
-        self.assertIn(str(root / 'frameworks/base/core/java'), dirs)
         self.assertIn(str(root / 'packages/providers/MediaProvider/apex/framework/java'), dirs)
+        # The framework's import root that holds android/os/Bundle.aidl.
+        bundle_root = str(root / 'frameworks/base/core/java')
+        self.assertTrue(os.path.isfile(os.path.join(bundle_root, 'android/os/Bundle.aidl')))
+        self.assertIn(bundle_root, dirs)
+        # The framework's types, preprocessed with its own include directories
+        # and source roots, as -p: the controller's unimported Bundle resolves.
+        preprocessed = cmd[cmd.index('-p') + 1]
+        [pre] = ran
+        self.assertEqual(pre[:3], ['aidl', '--preprocess', preprocessed])
+        self.assertIn(f'-I{bundle_root}', pre)
+        self.assertIn(f'-I{root}/frameworks/native/aidl/gui', pre)
+        self.assertIn(os.path.join(bundle_root, 'android/os/Bundle.aidl'), pre)
+        self.assertNotIn('-p', pre)
 
     def test_missing_flag_declarations_fail_the_plan(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
