@@ -372,12 +372,12 @@ uses the configured read-only App client, with the Actions fallback, and
 paginates current combined-status contexts, avoiding full history scans without
 trusting a partial page.
 
-With native waiting confirmed off, pending and failure are published to both
+With native waiting confirmed off, pending statuses are published to both
 contexts, and both credentials are attempted even if one fails. If native
 cancellation is unconfirmed, the controller first verifies that the current
 rules require the App context from its exact integration. Only then can it write
 and authenticate a blocking App status. The legacy write is permitted only after
-that required failure/pending status has been read back. If the App is merely a
+that required pending status has been read back. If the App is merely a
 shadow, the rules are unreadable, or App revocation/readback fails, no unrelated
 status write is issued; the unresolved revocation is reported. An old armed
 request can still complete independently during lost permissions or delayed
