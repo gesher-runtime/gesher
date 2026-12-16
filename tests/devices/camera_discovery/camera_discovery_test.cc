@@ -3,6 +3,12 @@
 // boundary functions. No physical device is enumerated or opened.
 #define GESHER_CAMERA_BROKER_HOST 1
 #include "fakes.h"
+// MSVC's <rpcndr.h>, pulled in by the full Windows/Media Foundation headers
+// above, defines `small` as `char`; production camera_mf.cc names a local
+// `small`. Drop that SDK macro so the unchanged production file compiles here.
+#ifdef small
+#undef small
+#endif
 #include "../../../compat/devices/camera_mf.cc"
 #undef GetProcAddress
 #undef GetTickCount64
