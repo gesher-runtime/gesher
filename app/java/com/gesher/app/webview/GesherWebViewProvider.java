@@ -1598,8 +1598,21 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     /**
      * The views drawn over the WebView (a floating action button, a snackbar): the WebView2
      * window is a child window above the app's surface, so these places are cut out of it
-     * and the app's pixels show there. Siblings after the WebView's branch (or with a higher
-     * Z) in each ancestor, down to views with a background or without children.
+     * and the app's pixels show there, and the app's window gets the input there. Siblings
+     * after the WebView's branch (or with a higher Z) in each ancestor, down to views with a
+     * background or without children. A passive transparent view (isPassiveTransparentView:
+     * exactly a View, FrameLayout or Space that draws nothing and takes no input: no
+     * background or exactly a transparent ColorDrawable, no tint, foreground, listener,
+     * overlay, touch delegate, animation, scroll bars, Z, tooltip or pointer icon, not
+     * clickable, long-clickable, context-clickable, focusable or focused) is not cut out
+     * when every container between it and the WebView's ancestor is itself passive (none,
+     * for that ancestor's own children): the WebView keeps its pixels and its mouse, touch
+     * and pen input there, as Android passes such a view's touches on to the views below
+     * it. Inside any other container (a custom ViewGroup, a ConstraintLayout) a passive
+     * view is cut out, as that container can still take the touch or draw over the area.
+     * A passive FrameLayout is descended into; past the depth limit it is cut out whole.
+     * The first cut-out view that covers the WebView's whole visible rectangle is logged
+     * by class with its drawing and input state.
      */
     private void findHoles(BoundsScratch bounds) {
         // The WebView's own outline and its ancestors' when they clip to it (rounded
@@ -1619,7 +1632,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 View v = g.getChildAt(i);
                 if (v == child) continue;
                 float vz = v.getZ();
-                if (vz > z || (i > index && vz >= z)) addHoles(v, 0, bounds);
+                if (vz > z || (i > index && vz >= z)) addHoles(v, 0, true, bounds);
             }
             child = g;
             parent = g.getParent();
@@ -1645,14 +1658,21 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         Class<?> type = v.getClass();
         if (type != View.class && type != android.widget.FrameLayout.class
                 && type != android.widget.Space.class) return false;
+        // A tint (the view's backgroundTint or the drawable's own) can draw over a
+        // transparent color: ColorDrawable then reports itself as not transparent.
         Drawable background = v.getBackground();
+        if (v.getBackgroundTintList() != null) return false;
         if (background != null && (background.getClass() != android.graphics.drawable.ColorDrawable.class
-                || background.getAlpha() != 0 || background.getColorFilter() != null)) return false;
+                || background.getAlpha() != 0 || background.getColorFilter() != null
+                || background.getOpacity() != android.graphics.PixelFormat.TRANSPARENT)) return false;
         if (v.getForeground() != null || v.isClickable() || v.isLongClickable()
                 || v.isContextClickable() || v.isFocusable() || v.isFocused()
                 || v.getTouchDelegate() != null || v.getAnimation() != null
                 || v.getZ() != 0f || v.isHorizontalScrollBarEnabled()
                 || v.isVerticalScrollBarEnabled()) return false;
+        // A tooltip makes View.onTouchEvent consume the touch (and hover shows it);
+        // a pointer icon means the app expects the cursor over this view.
+        if (v.getTooltipText() != null || v.getPointerIcon() != null) return false;
         // Inspect without allocating listener or overlay state. Fail closed if
         // the framework fields are not available.
         if (VIEW_LISTENER_INFO == null || VIEW_OVERLAY == null) return false;
@@ -1677,15 +1697,22 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 + " children=" + (v instanceof ViewGroup ? ((ViewGroup) v).getChildCount() : 0);
     }
 
-    private void addHoles(View v, int depth, BoundsScratch bounds) {
+    // passThrough: every container between v and the WebView's ancestors is passive (true
+    // for the ancestors' own children, whose parent already lets the WebView's input
+    // through). Any other container can intercept the touch or draw over a passive child.
+    private void addHoles(View v, int depth, boolean passThrough, BoundsScratch bounds) {
         if (v.getVisibility() != View.VISIBLE || v.getAlpha() <= 0f || bounds.holeCount >= 32) return;
         if (!v.getGlobalVisibleRect(bounds.holeRect) || !Rect.intersects(bounds.holeRect, bounds.clip)) return;
-        boolean passive = isPassiveTransparentView(v);
+        // A view counts as passive only where its container lets input through; elsewhere a
+        // transparent-background FrameLayout is cut out whole, as a drawn background is.
+        boolean passive = passThrough && isPassiveTransparentView(v);
         if (v instanceof ViewGroup && (v.getBackground() == null || passive)
                 && ((ViewGroup) v).getChildCount() > 0) {
             if (depth < 16) {
                 ViewGroup g = (ViewGroup) v;
-                for (int i = 0; i < g.getChildCount(); i++) addHoles(g.getChildAt(i), depth + 1, bounds);
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    addHoles(g.getChildAt(i), depth + 1, passive, bounds);
+                }
                 return;
             }
             passive = false;
