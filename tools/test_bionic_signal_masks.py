@@ -64,8 +64,14 @@ def main() -> int:
         declarations.extend(re.findall(r"^constexpr int kSigalrm[^\n]+", source, re.M))
         timer_hook = [function(source, "void PopProcessPending(")]
         start = source.index("struct AlarmTimeval {")
-        end = source.index("// sys_siglist", start)
-        timer = ["#define GESHER_TEST_INTERVAL_TIMER 1", source[start:end]]
+        # POSIX per-process timers follow ITIMER_REAL; they are not under test here.
+        marker = ("// --- POSIX per-process timers"
+                  if "// --- POSIX per-process timers" in source else "// sys_siglist")
+        end = source.index(marker, start)
+        timer = ["#define GESHER_TEST_INTERVAL_TIMER 1", "bool DefaultIgnores(int sig);",
+                 source[start:end]]
+        if "void PosixTimerDequeued(" in source:
+            timer.append("void PosixTimerDequeued(const BionicSiginfo&) {}")
     # The shared reserved-signal filter; a historical --source-ref inlines it.
     filters = ([function(source, "uint64_t FilterReservedSignals(")]
                if "uint64_t FilterReservedSignals(" in source else [])
