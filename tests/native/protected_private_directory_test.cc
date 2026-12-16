@@ -91,27 +91,52 @@ class RestorePrivilege {
 struct Snapshot {
   bool exists = false;
   bool dacl_present = false;
-  std::vector<BYTE> owner, dacl;
+  std::vector<BYTE> owner;
+  BYTE acl_revision = 0;
+  SECURITY_DESCRIPTOR_CONTROL dacl_control = 0;
+  std::vector<std::vector<BYTE>> aces;
   bool operator==(const Snapshot&) const = default;
 };
-Snapshot Take(const std::wstring& path) {
+// Compare authorization data, not ACL allocation slack or reserved header
+// bytes, which Windows may rebuild when only the owner is normalized. Keep
+// every ACE byte in order, the ACL revision, and DACL inheritance controls.
+Snapshot Take(HANDLE object) {
   Snapshot result;
-  File object(CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-  if (object.value == INVALID_HANDLE_VALUE) {
-    Need(GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND, "open fixture for READ_CONTROL");
-    return result;
-  }
   result.exists = true;
   PSID owner = nullptr;
   PACL dacl = nullptr;
   Local descriptor;
-  Need(GetSecurityInfo(object.value, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+  Need(GetSecurityInfo(object, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
       &owner, nullptr, &dacl, nullptr, &descriptor.value) == ERROR_SUCCESS && owner, "read fixture owner and DACL");
   result.owner.assign(static_cast<BYTE*>(owner), static_cast<BYTE*>(owner) + GetLengthSid(owner));
   result.dacl_present = dacl != nullptr;
-  if (dacl) result.dacl.assign(reinterpret_cast<BYTE*>(dacl), reinterpret_cast<BYTE*>(dacl) + dacl->AclSize);
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  Need(GetSecurityDescriptorControl(descriptor.value, &control, &revision) != FALSE, "read fixture DACL controls");
+  result.dacl_control = control & (SE_DACL_PRESENT | SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ);
+  if (dacl) {
+    result.acl_revision = dacl->AclRevision;
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+      void* entry = nullptr;
+      Need(GetAce(dacl, i, &entry) != FALSE, "read fixture ACE");
+      const auto* header = static_cast<const ACE_HEADER*>(entry);
+      result.aces.emplace_back(static_cast<BYTE*>(entry), static_cast<BYTE*>(entry) + header->AceSize);
+    }
+  }
   return result;
+}
+Snapshot Take(const std::wstring& path) {
+  File object(CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (object.value == INVALID_HANDLE_VALUE) {
+    Need(GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND, "open fixture for READ_CONTROL");
+    return {};
+  }
+  return Take(object.value);
+}
+bool SameDacl(const Snapshot& left, const Snapshot& right) {
+  return left.dacl_present == right.dacl_present && left.acl_revision == right.acl_revision &&
+      left.dacl_control == right.dacl_control && left.aces == right.aces;
 }
 bool OwnerIs(const Snapshot& snapshot, WELL_KNOWN_SID_TYPE type) {
   return !snapshot.owner.empty() && IsWellKnownSid(const_cast<BYTE*>(snapshot.owner.data()), type);
@@ -197,8 +222,8 @@ void Validate(const char* name, const std::wstring& path, PSID runtime, bool pac
   if (before.exists) {
     // No repair: the DACL is never replaced, and only an accepted
     // Administrators owner is normalized to SYSTEM.
-    Expect(after.exists && after.dacl_present == before.dacl_present && after.dacl == before.dacl, name,
-           "DACL bytes unchanged");
+    Expect(after.exists && SameDacl(after, before), name,
+           "DACL ACEs, order, revision and inheritance unchanged");
     if (owner_after == OwnerAfter::kSystem) {
       Expect(OwnerIs(before, WinBuiltinAdministratorsSid) && OwnerIs(after, WinLocalSystemSid), name,
              "Administrators owner normalized to SYSTEM");
@@ -378,8 +403,44 @@ int wmain(int argc, wchar_t** argv) {
       Expect(Take(path) == before, "normalize-without-restore", "owner and DACL unchanged");
     }
     path = fixtures.Path(L"open-denied");
-    fixtures.Directory(path, L"O:BAG:SYD:P(A;;FA;;;SY)");
-    Validate("reject-open", path, runtime.data(), true, desktop, ERROR_ACCESS_DENIED, Reason::kOpen);
+    fixtures.Directory(path, L"O:BAG:SYD:P" + trusted);
+    {
+      // Hold an inspection handle before removing this process's access.
+      // Reopening for the before/after snapshot would itself be denied and
+      // would prevent the production open-denied case from running at all.
+      File held(CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      Need(held.value != INVALID_HANDLE_VALUE, "pin open-denied fixture");
+      Local denied_descriptor;
+      Need(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;SY)", SDDL_REVISION_1,
+          &denied_descriptor.value, nullptr) != FALSE, "parse open-denied DACL");
+      PACL denied_dacl = nullptr;
+      BOOL present = FALSE, defaulted = FALSE;
+      Need(GetSecurityDescriptorDacl(denied_descriptor.value, &present, &denied_dacl, &defaulted) != FALSE &&
+          present && denied_dacl, "read open-denied DACL");
+      Need(SetSecurityInfo(held.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+          nullptr, nullptr, denied_dacl, nullptr) == ERROR_SUCCESS, "restrict open-denied fixture");
+      const Snapshot before = Take(held.value);
+      PrivateDirectoryDiagnostic diagnostic;
+      const DWORD status = PrivateDirectory(path, runtime.data(), true, &diagnostic);
+      std::printf("private directory reject-open: win32=%lu reason=%s\n",
+          static_cast<unsigned long>(status), PrivateDirectoryReasonCode(diagnostic.reason));
+      Expect(status == ERROR_ACCESS_DENIED && diagnostic.reason == Reason::kOpen,
+          "reject-open", "production open refused with its own status and reason");
+      Expect(PrivateDirectory(path, runtime.data(), true) == status,
+          "reject-open", "status independent of diagnostics");
+      Expect(Take(held.value) == before, "reject-open", "held owner and DACL unchanged after both refusals");
+      // Restore fixture access solely for cleanup, after the assertions.
+      Local cleanup_descriptor;
+      Need(ConvertStringSecurityDescriptorToSecurityDescriptorW((L"D:P" + trusted).c_str(), SDDL_REVISION_1,
+          &cleanup_descriptor.value, nullptr) != FALSE, "parse cleanup DACL");
+      PACL cleanup_dacl = nullptr;
+      Need(GetSecurityDescriptorDacl(cleanup_descriptor.value, &present, &cleanup_dacl, &defaulted) != FALSE &&
+          present && cleanup_dacl, "read cleanup DACL");
+      Need(SetSecurityInfo(held.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+          nullptr, nullptr, cleanup_dacl, nullptr) == ERROR_SUCCESS, "restore fixture cleanup access");
+    }
     restore.Set(true);
   }
   RemoveDirectoryW(root.c_str());
