@@ -1103,8 +1103,10 @@ void AccountElevation() {
 // Real Windows access checks and pipe opens against Receiver's production
 // descriptor. Denying the fixture user's SID isolates the Administrators ACE;
 // it models another administrator without creating an account or running UAC.
-// A restricting package SID models the second, restricted-token access check,
-// not a real AppContainer launch. The child/launcher fixtures below separately
+// A standard restricting SID (RESTRICTED, S-1-5-12) exercises the second,
+// restricted-token access check; it is not an AppContainer (lowbox) check,
+// which the exact two-ACE DACL assertion covers structurally (no package or
+// capability ACE). The child/launcher fixtures below separately
 // exercise Send/Receive, including their process-identity and status checks.
 void AccountReplyAccess() {
   using namespace gesher::shell::account_reply;
@@ -1123,23 +1125,35 @@ void AccountReplyAccess() {
         "account reply security qualification requires an enabled Administrators token");
 
   SID_AND_ATTRIBUTES disabled[] = {{user_sid, 0}, {administrators, 0}};
-  SID_IDENTIFIER_AUTHORITY authority = SECURITY_APP_PACKAGE_AUTHORITY;
-  BYTE package[SECURITY_MAX_SID_SIZE]{};
-  Check(InitializeSid(package, &authority, 8), "initialize synthetic package restriction SID");
-  *GetSidSubAuthority(package, 0) = SECURITY_APP_PACKAGE_BASE_RID;
-  for (DWORD i = 1; i < 8; ++i) *GetSidSubAuthority(package, i) = 111111111u + i;
-  SID_AND_ATTRIBUTES restriction{package, 0};
-  const auto model = [&](DWORD disable_count, SID_AND_ATTRIBUTES* restrict_sid, Handle* result) {
+  BYTE restricted_code_sid[SECURITY_MAX_SID_SIZE]{};
+  DWORD restricted_code_bytes = sizeof(restricted_code_sid);
+  Check(CreateWellKnownSid(WinRestrictedCodeSid, nullptr, restricted_code_sid, &restricted_code_bytes),
+        "account reply fixture RESTRICTED SID");
+  SID_AND_ATTRIBUTES restriction{restricted_code_sid, 0};
+  // Each model reports its own name and Win32 error, so a CI failure shows
+  // which token form Windows refused and why.
+  const auto model = [&](const char* label, DWORD disable_count, SID_AND_ATTRIBUTES* restrict_sid, Handle* result) {
+    const auto require = [label](BOOL ok, const char* step) {
+      char message[192] = "";
+      if (!ok) {
+        const DWORD error = GetLastError();
+        std::snprintf(message, sizeof(message), "%s account reply %s subject model (Win32 error %lu)",
+                      step, label, static_cast<unsigned long>(error));
+      }
+      Check(ok != FALSE, message);
+    };
     Handle restricted;
-    Check(CreateRestrictedToken(source.value, DISABLE_MAX_PRIVILEGE, disable_count, disabled,
-        0, nullptr, restrict_sid ? 1 : 0, restrict_sid, &restricted.value), "create account reply subject model");
-    Check(DuplicateTokenEx(restricted.value, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, nullptr,
-        SecurityImpersonation, TokenImpersonation, &result->value), "retain account reply subject model");
+    require(CreateRestrictedToken(source.value, DISABLE_MAX_PRIVILEGE, disable_count, disabled,
+        0, nullptr, restrict_sid ? 1 : 0, restrict_sid, &restricted.value), "create");
+    require(DuplicateTokenEx(restricted.value, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, nullptr,
+        SecurityImpersonation, TokenImpersonation, &result->value), "retain");
   };
-  Handle admin, ordinary, restricted_package;
-  model(1, nullptr, &admin);       // Current user deny-only; enabled BA must supply all writer rights.
-  model(2, nullptr, &ordinary);    // Neither current user nor BA can supply rights.
-  model(0, &restriction, &restricted_package);
+  Handle admin, ordinary, restricted_code;
+  model("administrator", 1, nullptr, &admin);  // Current user deny-only; enabled BA must supply all writer rights.
+  model("ordinary-user", 2, nullptr, &ordinary);  // Neither current user nor BA can supply rights.
+  model("restricting-SID", 0, &restriction, &restricted_code);  // User and BA enabled; RESTRICTED has no ACE.
+  Check(IsTokenRestricted(restricted_code.value) && !IsTokenRestricted(admin.value) &&
+        !IsTokenRestricted(ordinary.value), "only the restricting-SID model carries restricting SIDs");
   enabled = TRUE;
   Check(CheckTokenMembership(admin.value, user_sid, &enabled) && !enabled &&
         CheckTokenMembership(admin.value, administrators, &enabled) && enabled,
@@ -1192,7 +1206,8 @@ void AccountReplyAccess() {
   for (DWORD mask : {DWORD{FILE_READ_DATA}, DWORD{FILE_CREATE_PIPE_INSTANCE}, DWORD{WRITE_OWNER}, DWORD{GENERIC_WRITE}})
     Check(!access(admin.value, mask), "BA writer cannot read, create another server instance or acquire broad rights");
   Check(!access(ordinary.value, FILE_WRITE_DATA | SYNCHRONIZE), "an unrelated ordinary-user model cannot write");
-  Check(!access(restricted_package.value, FILE_WRITE_DATA | SYNCHRONIZE), "package restriction cannot use the new BA ACE");
+  Check(!access(restricted_code.value, FILE_WRITE_DATA | SYNCHRONIZE),
+        "restricted-token access check cannot use the user or BA ACE");
 
   const auto open = [&](HANDLE token, DWORD mask, bool allowed) {
     // A fresh instance for each open: a failed/rejected connection must not
@@ -1212,7 +1227,7 @@ void AccountReplyAccess() {
   open(admin.value, GENERIC_WRITE, false);
   open(admin.value, FILE_READ_DATA, false);
   open(ordinary.value, FILE_WRITE_DATA | SYNCHRONIZE, false);
-  open(restricted_package.value, FILE_WRITE_DATA | SYNCHRONIZE, false);
+  open(restricted_code.value, FILE_WRITE_DATA | SYNCHRONIZE, false);
   std::puts("PASS account reply security: actual pipe DACL, Windows AccessCheck and opens with modeled tokens; no real UAC/account switch");
 }
 
