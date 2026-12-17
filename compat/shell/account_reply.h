@@ -32,6 +32,11 @@ inline constexpr size_t kLimit = usb_storage::kPrivateDeviceMaximumOutputBytes;
 // do not use FILE_GENERIC_WRITE: FILE_APPEND_DATA is also the named-pipe
 // FILE_CREATE_PIPE_INSTANCE right, which a reply writer must never receive.
 inline constexpr DWORD kWriterAccess = FILE_WRITE_DATA | SYNCHRONIZE;
+// What the Administrators ACE grants. CreateFileW always adds SYNCHRONIZE and
+// FILE_READ_ATTRIBUTES to the access it asks for, so a writer that only the
+// Administrators ACE admits (another administrator's UAC credentials) is
+// refused unless FILE_READ_ATTRIBUTES is granted too. It reads no pipe data.
+inline constexpr DWORD kWriterGrant = kWriterAccess | FILE_READ_ATTRIBUTES;
 
 // A PID alone can be reused if the original launcher exits during consent.
 inline std::wstring ReaderId(HANDLE process) {
@@ -85,7 +90,7 @@ class Receiver {
         !CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators, &admin_size) ||
         !InitializeAcl(acl, sizeof(storage), ACL_REVISION) ||
         !AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, reinterpret_cast<TOKEN_USER*>(user)->User.Sid) ||
-        !AddAccessAllowedAce(acl, ACL_REVISION, kWriterAccess, administrators) ||
+        !AddAccessAllowedAce(acl, ACL_REVISION, kWriterGrant, administrators) ||
         !InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
         !SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE)) return GetLastError();
     SECURITY_ATTRIBUTES security{sizeof(security), &descriptor, FALSE};
