@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "abstract_names.h"
 #include "binder_wire.h"
 #include "socket_lifetime_graph.h"
 
@@ -145,7 +146,7 @@ struct PendingAccepted {
 struct ManagedListener {
   std::shared_ptr<SocketObserver> observer;
   HANDLE native = 0;
-  std::string file_key;
+  std::string file_key, name;
   std::deque<std::shared_ptr<PendingAccepted>> pending;
 };
 struct ManagedConnect {
@@ -171,6 +172,7 @@ std::map<std::string, std::shared_ptr<NamedConnection>> g_named;
 std::map<socket_shared::Identity, std::shared_ptr<ManagedListener>> g_socket_listeners;
 std::map<std::string, std::shared_ptr<ManagedListener>> g_listener_files;
 std::map<socket_shared::Identity, ManagedConnect> g_socket_connects;
+gesher::abstract_names::Registry<socket_shared::Identity> g_abstract_names;
 std::map<uint64_t, std::vector<std::shared_ptr<RightsGroup>>> g_rights_queues;
 std::map<socket_shared::Identity, uint32_t> g_socket_io_internal;
 std::map<socket_shared::Identity, std::vector<socket_shared::Identity>> g_socket_io_edges;
@@ -263,6 +265,13 @@ int main() {
     listener->observer = observer;
     const HANDLE native = listener->native = fixture::New(fixture::Kind::kNative, id);
     listener->file_key = "listener-file-generation";
+    // The listener holds an abstract name (#733): the broker's private
+    // transport file, and the name in the environment's namespace.
+    listener->name = "abstract-listener-hidden";
+    fixture::files.insert(listener->name);
+    fixture::Check(g_abstract_names.Bind("abstract", id, gesher::android_connect::Unauthenticated()) == 0 &&
+                       g_abstract_names.Listen(id),
+                   "the listener binds and listens on an abstract name");
     g_socket_observers.emplace(id, observer);
     g_socket_listeners.emplace(id, listener);
     g_listener_files.emplace(listener->file_key, listener);
@@ -276,10 +285,17 @@ int main() {
                    "collector's automatic retry closes only the failed auxiliary owner, preserving the listener native");
     fixture::Check(g_socket_listeners.count(id) && g_socket_observers.count(id),
                    "failed auxiliary acquisition leaves the exact listener generation registered");
+    fixture::Check(g_abstract_names.Resolve("abstract").status == 0 &&
+                       fixture::files.count("abstract-listener-hidden"),
+                   "a listener the collector could not retire keeps its abstract name and transport file");
     ReapSocketLifetimes();
     fixture::Check(g_socket_quarantine.empty() && !g_socket_listeners.count(id) &&
                        !g_socket_observers.count(id) && !fixture::handles.count(native),
                    "automatic retry allows the original listener's final native retirement");
+    fixture::Check(g_abstract_names.Size() == 0 && g_abstract_names.Resolve("abstract").status == -ECONNREFUSED,
+                   "the listener's last reference frees its abstract name");
+    fixture::Check(!fixture::files.count("abstract-listener-hidden"),
+                   "the abstract name's private transport file is deleted outside the registry lock");
     view.reset();
     fixture::Check(fixture::handles.empty(), "listener acquisition rollback and retry leave no handle owner behind");
   }

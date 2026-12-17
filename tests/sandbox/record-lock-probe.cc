@@ -26,6 +26,7 @@
 #include <vector>
 #include "exec_spawn.h"
 #include "services_zygote.h"
+#include "../../compat/binder/android_connect_policy.h"
 #include "cohost_permission_server.h"
 #include "rooted_storage_server.h"
 #include "../../compat/bionic/abi_types.h"
@@ -34,6 +35,9 @@
 namespace {
 namespace launch = gesher::zygote;
 namespace fs = std::filesystem;
+// The package manager's launch policy for an ordinary app targeting SDK 36.
+constexpr uint32_t kFixturePolicy =
+    gesher::android_connect::LaunchPolicy{gesher::android_connect::AppClass::kOrdinary, 36}.Pack();
 constexpr DWORD kSharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 constexpr wchar_t kOwner[] = L"owner";
 constexpr wchar_t kObserver[] = L"observer";
@@ -233,7 +237,7 @@ int Server(const fs::path& dir) {
     const std::u16string package = uid == 11001 ? u"gesher.fixture.record.owner" : u"gesher.fixture.record.observer";
     return launch::SpawnProtectedApp(Quote(exe) + args + u" " + Quote(dir), {}, {},
                                     U16(log.native()), {profile, package, {u"gesherBinderClient"}},
-                                    uid, id, ++start_sequence, 0, false);
+                                    uid, id, ++start_sequence, 0, false, kFixturePolicy);
   };
   // This process is enrolled through the real SystemServer startup lane, not
   // through an application UID or an environment-selected role. Exercise the
@@ -590,7 +594,7 @@ int ScopedServer(const fs::path& dir) {
   installation[0] = 3;
   const int guest = launch::SpawnProtectedApp(Quote(exe) + u" --read-pinned-source " + Quote(dir), {}, {},
       U16((dir / L"scoped-guest.log").native()), {profile, u"gesher.fixture.record.pinned", {u"gesherBinderClient"}},
-      11004, installation, 1, pin, false);
+      11004, installation, 1, pin, false, kFixturePolicy);
   launch::ReleaseStandaloneInput(pin);
   if (!Check(guest > 0 && WaitExit(guest), "protected server executes the pinned source admission")) return 1;
   if (!CheckCohost(dir, exe)) return 1;

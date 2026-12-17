@@ -128,6 +128,20 @@ namespace public_names {
 static int NetlinkName(gesher::NetlinkState&, sockaddr*, socklen_t*, bool) { return errno = EOPNOTSUPP, -1; }
 @PUBLIC_NAMES@
 }
+// The production connect entry point, around a scripted native connect: what
+// the connect did decides the abstract peer name getpeername reports.
+namespace gesher {
+int NetlinkConnect(NetlinkState&, const void*, uint32_t) { std::abort(); }
+}
+namespace connect_names {
+using gesher::ConnectObserver;
+int scripted_result = 0, scripted_error = 0, native_connects = 0;
+static int ConnectToAddress(int, SocketFd&, ws::Address, ConnectObserver, void*) {
+  ++native_connects;
+  return errno = scripted_error, scripted_result;
+}
+@ABSTRACT_CONNECT@
+}
 
 int main() {
   using namespace fixture;
@@ -323,6 +337,137 @@ int main() {
           std::memcmp(reinterpret_cast<const char*>(&name) + 1,
                       reinterpret_cast<const char*>(&unchanged) + 1, sizeof(name) - 1) == 0);
   }
+  // Abstract names (#733): Winsock knows the hidden socket file that stands
+  // for the name; the application sees the abstract form it bound or
+  // connected to, embedded NULs and exact length included.
+  const char hidden[] = "C:\\Temp\\gu-0123456789abcdef";
+  const char abstract_bytes[] = {'\0', 'x', '\0', 'y'};
+  ws::Address abstract{ws::Family::kUnix};
+  std::memcpy(abstract.data, abstract_bytes, sizeof(abstract_bytes));
+  abstract.data_len = sizeof(abstract_bytes);
+  auto Hidden = [&] {
+    Reset(false);
+    std::memset(peer.data, 0, sizeof(peer.data));
+    std::memcpy(peer.data, hidden, sizeof(hidden));
+    peer.data_len = sizeof(hidden);
+    InitName(); size = sizeof(name);
+  };
+  Hidden();
+  description->abstract_local = abstract;
+  Check("getsockname reports the bound abstract name, not its hidden socket file",
+        Local() == 0 && local_calls == 1 && size == sizeof(sa_family_t) + sizeof(abstract_bytes) &&
+        name.sun_family == AF_UNIX && std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0);
+  Hidden();
+  description->abstract_peer = abstract;
+  Check("getpeername reports the abstract name connected to, not its hidden socket file",
+        Peer() == 0 && peer_calls == 1 && size == sizeof(sa_family_t) + sizeof(abstract_bytes) &&
+        std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0);
+  Hidden();
+  description->abstract_peer = abstract;
+  peer_error = ENOTCONN;
+  Check("an abstract target never makes an unconnected socket report a peer",
+        Peer() == -1 && errno == ENOTCONN && size == sizeof(name));
+  Hidden();
+  Check("a pathname socket keeps the name Winsock reports",
+        Local() == 0 && size == sizeof(sa_family_t) + sizeof(hidden) && std::strcmp(name.sun_path, hidden) == 0);
+  canonical = Canonical();
+  std::memcpy(canonical->local_name, abstract_bytes, sizeof(abstract_bytes));
+  canonical->local_name_size = sizeof(abstract_bytes) + 1;
+  std::memcpy(canonical->peer_name, abstract_bytes, sizeof(abstract_bytes));
+  canonical->peer_name_size = sizeof(abstract_bytes) + 1;
+  Check("the broker's published abstract local name keeps its length",
+        Local() == 0 && local_calls == 0 && size == sizeof(sa_family_t) + sizeof(abstract_bytes) &&
+        std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0);
+  InitName(); size = sizeof(name);
+  Check("the broker's published abstract peer name keeps its length",
+        Peer() == 0 && peer_calls == 0 && size == sizeof(sa_family_t) + sizeof(abstract_bytes) &&
+        std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0);
+
+  // The abstract peer name follows the peer the socket really has.
+  {
+    namespace cn = connect_names;
+    const char other_bytes[] = {'\0', 'z'};
+    auto Request = [](const char* bytes, size_t count) {
+      sockaddr_un request{};
+      request.sun_family = AF_UNIX;
+      std::memcpy(request.sun_path, bytes, count);
+      return request;
+    };
+    const sockaddr_un abstract_request = Request(abstract_bytes, sizeof(abstract_bytes));
+    const sockaddr_un other_request = Request(other_bytes, sizeof(other_bytes));
+    const sockaddr_un path_request = Request("listener.sock", sizeof("listener.sock"));
+    const sockaddr_un unspec_request{};
+    auto Connect = [&](const sockaddr_un& request, size_t count, int result, int error) {
+      cn::scripted_result = result;
+      cn::scripted_error = error;
+      const int actual = cn::ConnectWithObserver(1, &request, sizeof(sa_family_t) + count, nullptr, nullptr);
+      return actual == result && errno == error;
+    };
+    // Winsock's answer for the socket's real peer, whatever it is: a file.
+    auto WinsockPeer = [&] {
+      std::memset(peer.data, 0, sizeof(peer.data));
+      std::memcpy(peer.data, hidden, sizeof(hidden));
+      peer.data_len = sizeof(hidden);
+      InitName(); size = sizeof(name);
+    };
+    auto Reported = [&] {
+      WinsockPeer();
+      return Peer() == 0 && size == sizeof(sa_family_t) + sizeof(abstract_bytes) &&
+             std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0;
+    };
+    auto ReportsPath = [&] {
+      WinsockPeer();
+      return Peer() == 0 && std::strcmp(name.sun_path, hidden) == 0;
+    };
+    Reset(false);
+    Check("a refused abstract connect records no peer and returns the native answer unchanged",
+          Connect(abstract_request, sizeof(abstract_bytes), -1, ECONNREFUSED) &&
+          description->abstract_peer.family == ws::Family::kUnspec && cn::native_connects == 1);
+    Check("a pathname connect after a refused abstract connect reports the pathname peer",
+          Connect(path_request, sizeof("listener.sock"), 0, 0) &&
+          description->abstract_peer.family == ws::Family::kUnspec && ReportsPath());
+    Check("a successful abstract connect publishes the abstract name whole, embedded NUL included",
+          Connect(abstract_request, sizeof(abstract_bytes), 0, 0) &&
+          description->abstract_peer.data_len == sizeof(abstract_bytes) && Reported());
+    for (int error : {EISCONN, EALREADY, EBADF, EINVAL, ECONNREFUSED}) {
+      Check("a connect that did nothing leaves the connected peer's abstract name alone",
+            Connect(other_request, sizeof(other_bytes), -1, error) && Reported());
+    }
+    Check("a successful pathname connect replaces the abstract name with the pathname",
+          Connect(path_request, sizeof("listener.sock"), 0, 0) && ReportsPath());
+    Check("an abstract connect still in progress is the socket's peer",
+          Connect(abstract_request, sizeof(abstract_bytes), -1, EINPROGRESS) && Reported());
+    Check("an interrupted abstract connect that continues is the socket's peer",
+          Connect(other_request, sizeof(other_bytes), -1, EINTR) &&
+          description->abstract_peer.data_len == sizeof(other_bytes));
+    Check("a disconnect clears the abstract peer",
+          Connect(unspec_request, 0, 0, 0) && description->abstract_peer.family == ws::Family::kUnspec &&
+          ReportsPath());
+  }
+
+  // An accepted connection is named as its listener is (#733).
+  {
+    auto listener = std::make_shared<ws::SocketDescription>();
+    auto accepted = std::make_shared<ws::SocketDescription>();
+    public_names::InheritAbstractName(*listener, *accepted);
+    Check("a pathname listener gives its accepted socket no abstract name",
+          accepted->abstract_local.family == ws::Family::kUnspec);
+    listener->abstract_local = abstract;
+    listener->abstract_peer = abstract;
+    public_names::InheritAbstractName(*listener, *accepted);
+    Check("an abstract listener's name is its accepted socket's name, whole",
+          accepted->abstract_local.family == ws::Family::kUnix &&
+          accepted->abstract_local.data_len == sizeof(abstract_bytes) &&
+          std::memcmp(accepted->abstract_local.data, abstract_bytes, sizeof(abstract_bytes)) == 0);
+    Check("the accepted socket neither owns the name nor takes a peer from the listener",
+          !accepted->abstract_binding && accepted->abstract_peer.family == ws::Family::kUnspec);
+    Hidden();
+    description = accepted;
+    Check("getsockname on an accepted socket reports the listener's abstract name, not the hidden file",
+          Local() == 0 && size == sizeof(sa_family_t) + sizeof(abstract_bytes) &&
+          std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0);
+  }
+
   std::printf("RecvBuffers source contracts: %d checks, %d failures\n", checks, failures);
   return failures != 0;
 }

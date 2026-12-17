@@ -47,6 +47,7 @@ import java.util.function.Consumer;
  */
 public final class PackageManagerService extends IPackageManager.Default {
     private volatile Map<String, ApkPackage> mPackages = new LinkedHashMap<>();
+    private final AndroidLaunchPolicy.Session mLaunchPolicy;
     // Candidate metadata only. Enabled state, removal, query flags and fresh Android
     // result objects remain the responsibility of each resolution under this monitor.
     private ProviderAuthorityIndex mProviderAuthorityIndex;
@@ -289,6 +290,7 @@ public final class PackageManagerService extends IPackageManager.Default {
                 identity.accept();
             }
         }
+        mLaunchPolicy = new AndroidLaunchPolicy.Session(mPackages.values());
         mPermissions.initializePackages();
     }
 
@@ -346,6 +348,7 @@ public final class PackageManagerService extends IPackageManager.Default {
         Map<String, ApkPackage> map = new LinkedHashMap<>(mPackages);
         map.put(p.packageName, p);
         Runnable permissions = mPermissions.publishPackage(p, () -> {
+            mLaunchPolicy.admitted(p);
             publishPackages(map);
             PackageManager.invalidatePackageInfoCache();
         }, publicationLock);
@@ -375,6 +378,7 @@ public final class PackageManagerService extends IPackageManager.Default {
         map.remove(packageName);
         publishPackages(map);
         if (p != null) {
+            mLaunchPolicy.retired(map.values(), p);
             p.clearComponentStates();
             PackageManager.invalidatePackageInfoCache();
             ExternalStorageAccess.removePackage(this, packageName);
@@ -458,6 +462,10 @@ public final class PackageManagerService extends IPackageManager.Default {
     /** The packages, now. */
     Collection<ApkPackage> packages() {
         return mPackages.values();
+    }
+
+    synchronized int androidLaunchPolicy(ApkPackage pkg, String processName) {
+        return mLaunchPolicy.of(mPackages.values(), pkg, processName);
     }
 
     /** The map is replaced as a whole; package metadata is admitted before publication. */

@@ -166,6 +166,11 @@ public final class NotificationDelegationTest {
                 // Match the production observer collection; real clipboard scopes
                 // subscribe here and actual publication callbacks notify it.
                 set(pm, "mPackageChanges", new java.util.concurrent.CopyOnWriteArrayList<>());
+                // The constructor's launch-policy session, which add() and remove() update.
+                try {
+                    set(pm, "mLaunchPolicy", make(type("AndroidLaunchPolicy$Session"),
+                            new Class<?>[]{java.util.Collection.class}, packages.values()));
+                } catch (ClassNotFoundException | NoSuchFieldException beforeLaunchPolicy) { }
                 // Run the actual deferred callbacks on a serial worker, preserving
                 // their wait for add() to release the publication/package monitors.
                 // Retain each result so failures cannot disappear on a worker thread.

@@ -23,13 +23,16 @@ using binder_bootstrap::Startup;
 using binder_bootstrap::ReadStartup;
 using binder_bootstrap::Transfer;
 
+// Version 3 added Request::launch_policy.
+inline constexpr uint32_t kVersion = 3;
+
 enum class Action : uint32_t { kEnroll = 1, kHandoff, kRetire, kRevokeInstallation,
                               kRestoreInstallation, kAttachJob,
                               kAttachCaptureSessions = 9, kRetireNativeNetworkInstallation };
 
 struct Request {
   uint32_t magic = 0x474c4152;  // GLAR
-  uint32_t version = 2;
+  uint32_t version = kVersion;
   Action action{};
   binder_peer::Role role{};
   uint64_t process = 0;  // a handle duplicated into binderd
@@ -40,6 +43,9 @@ struct Request {
   std::array<uint8_t, 16> installation{};
   process_identity::Sid container;
   std::array<char, 256> package{};
+  // kEnroll of an application: android_connect::LaunchPolicy::Pack(), computed
+  // by the package manager from the installed package. Zero means none.
+  uint32_t launch_policy = 0;
 };
 
 inline bool PrivatePipe(binder_peer::OwnedHandle* server, binder_peer::OwnedHandle* writer,

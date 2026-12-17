@@ -10,6 +10,19 @@ namespace gesher {
 // The immutable identity is shared by all gesher_posix copies in the process.
 void InitializeExternalStoragePolicy();
 
+// What keys a process's abstract AF_UNIX namespace (compat/posix/src/
+// abstract_unix.h): the application, its data directory, and the TEMP directory
+// its names live in. All three are the frozen launch values, so a later change
+// of the process environment cannot move a process into another application's
+// namespace. No new authority: a process without an application identity has
+// an empty package, as before.
+struct AbstractNamespaceIdentity {
+  std::string package;
+  std::wstring data_root;
+  std::wstring temp_directory;
+};
+AbstractNamespaceIdentity ExternalStorageAbstractNamespaceIdentity();
+
 // App aliases and policy checks use the same frozen launch data directory.
 // System tools without an app identity retain their ordinary environment.
 std::wstring ExternalStorageDataRoot();

@@ -715,6 +715,14 @@ int CallSocketControl(Request& request, std::shared_ptr<SocketTransferPin>& pin)
   errno = error;
   return result;
 }
+
+// The client name the broker reports with an accepted connection: a
+// pathname without its NUL, or an abstract name (#733), whose leading NUL
+// says so and whose bytes may hold more NULs.
+bool AcceptedPeerName(const uint8_t* name, size_t length) {
+  if (name[0] == 0) return length <= 108;
+  return length < 108 && memchr(name, 0, length) == nullptr;
+}
 }  // namespace
 
 int ManagedSocketBind(const SocketFd& state, const ws::Address& actual, const ws::Address& public_name) {
@@ -722,8 +730,18 @@ int ManagedSocketBind(const SocketFd& state, const ws::Address& actual, const ws
       actual.data_len > sizeof(actual.data) || public_name.data_len > sizeof(public_name.data))
     return errno = EINVAL, -1;
   const size_t actual_length = strnlen(reinterpret_cast<const char*>(actual.data), actual.data_len);
-  const size_t public_length = strnlen(reinterpret_cast<const char*>(public_name.data), public_name.data_len);
-  if (!actual_length || actual_length >= 108 || !public_length || public_length >= 108)
+  // The broker publishes the name the application bound (binderd's
+  // ManagedBind): a pathname with its NUL, or an abstract name (#733) as
+  // given, a NUL then the name's bytes, which may hold more NULs.
+  const bool abstract = public_name.data_len != 0 && public_name.data[0] == 0;
+  const size_t public_length = abstract
+      ? public_name.data_len
+      : strnlen(reinterpret_cast<const char*>(public_name.data), public_name.data_len);
+  const size_t public_limit = abstract ? 108 : 107;
+  // An abstract name has no native path: the broker binds it in the
+  // environment's one namespace and chooses the transport itself.
+  const bool native_path = actual_length != 0 && actual_length < 108;
+  if ((!abstract && !native_path) || actual_length >= 108 || !public_length || public_length > public_limit)
     return errno = ENAMETOOLONG, -1;
   std::shared_ptr<SocketTransferPin> pin;
   if (PinSocketTransfer(state, &pin) < 0) return -1;
@@ -732,9 +750,9 @@ int ManagedSocketBind(const SocketFd& state, const ws::Address& actual, const ws
   if (!PutSocketPin(request, pin)) return -1;
   request.Put<uint32_t>(static_cast<uint32_t>(actual_length));
   request.bytes.insert(request.bytes.end(), actual.data, actual.data + actual_length);
-  request.Put<uint32_t>(static_cast<uint32_t>(public_length + 1));
+  request.Put<uint32_t>(static_cast<uint32_t>(abstract ? public_length : public_length + 1));
   request.bytes.insert(request.bytes.end(), public_name.data, public_name.data + public_length);
-  request.Put<uint8_t>(0);
+  if (!abstract) request.Put<uint8_t>(0);
   return CallSocketControl(request, pin);
 }
 
@@ -759,9 +777,12 @@ int ManagedSocketConnect(const std::shared_ptr<SocketTransferPin>& pin,
   *managed = false;
   if (address.family != ws::Family::kUnix || address.data_len > sizeof(address.data))
     return errno = EINVAL, -1;
+  // A pathname without its NUL, or an abstract name (#733) whole: its NUL,
+  // then bytes that may hold NULs. The broker resolves the abstract name.
   const char* path = reinterpret_cast<const char*>(address.data);
-  const size_t length = strnlen(path, address.data_len);
-  if (length == 0 || length >= 108) return errno = EINVAL, -1;
+  const bool abstract = address.data_len != 0 && address.data[0] == 0;
+  const size_t length = abstract ? address.data_len : strnlen(path, address.data_len);
+  if (length == 0 || length > (abstract ? 108u : 107u)) return errno = EINVAL, -1;
   Request request;
   request.Put<uint32_t>(wire::kSocketConnect);
   if (!PutSocketPin(request, pin)) return -1;
@@ -806,10 +827,10 @@ int ManagedSocketAccept(const SocketFd& state, uintptr_t* socket, uint64_t* gate
     staging.kind = wire::kSocketFileDescription;
     if (!reply.Get(&status) || !reply.Get(&delivery) || !reply.Get(&staging.native) ||
         !reply.Get(&staging.section) || !reply.Get(&staging.metadata) || !reply.Get(&length) ||
-        status > 0 || status < -4095 || length >= 108 || reply.bytes.size() - reply.at != length ||
+        status > 0 || status < -4095 || length > 108 || reply.bytes.size() - reply.at != length ||
         (status != 0 && (delivery || staging.native || staging.section || staging.metadata || length)) ||
         (status == 0 && (!delivery || !staging.native || !staging.section || !ValidDelivery(staging))) ||
-        (length && memchr(reply.bytes.data() + reply.at, 0, length))) {
+        (length && !AcceptedPeerName(reply.bytes.data() + reply.at, length))) {
       BadReply();
       return -1;
     }
@@ -825,7 +846,8 @@ int ManagedSocketAccept(const SocketFd& state, uintptr_t* socket, uint64_t* gate
       peer->family = ws::Family::kUnix;
       if (length) {
         memcpy(peer->data, reply.bytes.data() + reply.at, length);
-        peer->data_len = length + 1;
+        // A pathname gets back its NUL; an abstract name is whole already.
+        peer->data_len = peer->data[0] == 0 ? length : length + 1;
       }
     }
   }

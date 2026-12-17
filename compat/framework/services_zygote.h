@@ -67,10 +67,11 @@ uint32_t CaptureCohostStandardStreams(std::array<void*, 3>* handles);
 
 // The system server enrolls the exact child before it runs. Only an explicit
 // operator exception may launch it under the desktop user's full token.
+// launch_policy is the package manager's packed android_connect::LaunchPolicy.
 int SpawnProtectedApp(const std::u16string& command_line, const std::vector<std::u16string>& set,
     const std::vector<std::u16string>& unset, const std::u16string& log_path,
     const AppContainerSpec& sandbox, uint32_t uid, const std::array<uint8_t, 16>& installation,
-    uint64_t start_sequence, uint64_t code_pin, bool unisolated_approved);
+    uint64_t start_sequence, uint64_t code_pin, bool unisolated_approved, uint32_t launch_policy);
 bool ChangeProtectedInstallation(const std::array<uint8_t, 16>& installation, bool revoke);
 bool StopProtectedInstallation(const std::array<uint8_t, 16>& installation, uint64_t stop_through);
 uint32_t RunContainedStandalone(const std::u16string& command, const AppContainerSpec& spec,

@@ -1,5 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
+#include "../../compat/binder/android_connect_policy.h"
 #include "../../compat/binder/protected_bootstrap.h"
 #include "../../compat/binder/protected_bootstrap_wire.h"
 #include "../../compat/binder/protected_data_pipe.h"
@@ -131,12 +132,13 @@ void Transport(bool malformed) {
     // Use an actual transferred process handle. Its default ordinary ACL
     // means production registration must reject it, even inside the protocol
     // fixture; the heap-side handle must have been closed after the reply.
-    const auto reject_registration = [&](uint32_t uid, PeerRole role, DWORD expected) {
+    const auto reject_registration = [&](uint32_t uid, PeerRole role, DWORD expected,
+                                         uint32_t launch_policy = 0) {
       HANDLE transferred = nullptr;
       Check(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(),
           &transferred, 0, FALSE, DUPLICATE_SAME_ACCESS), "create transferred handle");
       wire::Request registration{wire::kMagic, wire::kVersion, wire::Operation::kRegister,
-          uid, 17, reinterpret_cast<uintptr_t>(transferred), role, 0};
+          uid, 17, reinterpret_cast<uintptr_t>(transferred), role, launch_policy};
       if (uid >= 10000) {
         registration.installation.back() = 1;
         constexpr std::string_view package = "com.gesher.bootstrapfixture";
@@ -147,6 +149,10 @@ void Transport(bool malformed) {
       Check(GetProcessId(transferred) == 0, "failed registration closes its transferred handle");
     };
     reject_registration(12345, PeerRole::kClient, ERROR_ACCESS_DENIED);
+    // A well-formed application launch policy (#733) passes the frame check and
+    // reaches the same process-owner check.
+    reject_registration(12345, PeerRole::kClient, ERROR_ACCESS_DENIED,
+        gesher::android_connect::LaunchPolicy{gesher::android_connect::AppClass::kOrdinary, 34}.Pack());
     reject_registration(1000, PeerRole::kContextManager, ERROR_ACCESS_DENIED);
     reject_registration(12345, PeerRole::kContextManager, ERROR_INVALID_PARAMETER);
     reject_registration(1000, PeerRole::kSystemServer, ERROR_ACCESS_DENIED);

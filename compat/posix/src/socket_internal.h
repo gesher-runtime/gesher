@@ -25,6 +25,7 @@ struct NetlinkState;
 struct SocketTransferPin;
 }  // namespace gesher
 namespace gesher::loopback_relay { class Client; class DatagramClient; }
+namespace gesher::abstract_unix { class Binding; }
 
 namespace gesher::socket_shared {
 class View;
@@ -191,6 +192,12 @@ struct SocketDescription {
   // peer, 0 until first needed).
   SharedSocketFlag unix_named_stream{false};
   SharedSocketWord named_slots{0};
+  // An abstract AF_UNIX name (abstract_unix.h, #733) this description bound,
+  // held until the description closes, and the abstract names it bound and
+  // connected to, which getsockname and getpeername report in place of the
+  // hidden socket file Winsock knows (family kUnspec: none). error_mutex.
+  std::shared_ptr<abstract_unix::Binding> abstract_binding;
+  Address abstract_local, abstract_peer;
   // SO_LINGER of an AF_UNIX pair end (any of the three): 0 off, else 1 +
   // seconds. Recorded only, as Linux does; never set on the loopback socket.
   std::atomic<int> unix_linger{0};

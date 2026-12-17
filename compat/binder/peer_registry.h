@@ -8,9 +8,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 
+#include "android_connect_policy.h"
 #include "../posix/include/gesher/windows_process_identity.h"
 
 namespace gesher::binder_peer {
@@ -31,6 +33,9 @@ struct Peer {
   const uint32_t uid;
   const std::array<uint8_t, 16> installation;
   const std::string package;
+  // An application's seapp_contexts inputs from Gesher's package manager, sent
+  // by the private launcher with the enrollment. System roles carry none.
+  const std::optional<android_connect::LaunchPolicy> launch_policy;
 };
 
 class Registry {
@@ -43,18 +48,20 @@ class Registry {
   // A public pipe connection cannot enroll or assign a role to a process.
   bool Enroll(OwnedHandle process, DWORD pid, uint64_t birth, Role role, uint32_t uid,
               const std::array<uint8_t, 16>& installation, PSID container,
-              std::string package = {}) {
+              std::string package = {},
+              std::optional<android_connect::LaunchPolicy> launch_policy = std::nullopt) {
     process_identity::Process generation;
     if (!process_identity::ReadLiveProcess(process.get(), &generation) ||
         generation.pid != pid || generation.birth != birth ||
-        !Validate(generation.principal, role, uid, installation, container)) {
+        !Validate(generation.principal, role, uid, installation, container) ||
+        (launch_policy && !IsApplication(role))) {
       return false;
     }
     // The explicit unisolated role is a private enrollment instruction only.
     // Once admitted, Android sees the exact same application role and UID.
     if (role == Role::kUnisolatedApplication) role = Role::kApplication;
     auto peer = std::shared_ptr<Peer>(new Peer{
-        std::move(process), generation, role, uid, installation, std::move(package)});
+        std::move(process), generation, role, uid, installation, std::move(package), launch_policy});
     std::lock_guard<std::mutex> lock(mutex_);
     if (!active_) return false;
     if (role == Role::kApplication && revoked_installations_.count(installation)) return false;
@@ -107,7 +114,7 @@ class Registry {
           peer->generation.birth == generation.birth ? peer : Lease{};
     }
     if (peers_.size() >= 4096) return {};
-    Lease admitted(new Peer{std::move(process), generation, Role::kOperator, 2000, {}, {}});
+    Lease admitted(new Peer{std::move(process), generation, Role::kOperator, 2000, {}, {}, std::nullopt});
     peers_.emplace(pid, admitted);
     return admitted;
   }
@@ -138,8 +145,9 @@ class Registry {
         revoked_installations_.count(parent->installation)) return false;
     PruneExitedLocked();
     if (peers_.size() >= 4096 || peers_.find(snapshot.pid) != peers_.end()) return false;
+    // A descendant runs the parent's code under its UID, so it keeps its launch policy.
     Lease admitted(new Peer{std::move(child), snapshot, Role::kApplication,
-                            parent->uid, parent->installation, parent->package});
+                            parent->uid, parent->installation, parent->package, parent->launch_policy});
     peers_.emplace(snapshot.pid, std::move(admitted));
     return true;
   }
@@ -223,6 +231,10 @@ class Registry {
   }
 
  private:
+  static bool IsApplication(Role role) {
+    return role == Role::kApplication || role == Role::kUnisolatedApplication;
+  }
+
   bool Validate(const process_identity::Principal& principal, Role role, uint32_t uid,
                 const std::array<uint8_t, 16>& installation, PSID container) const {
     if (!(principal.account == authority_.account) || principal.session != authority_.session ||

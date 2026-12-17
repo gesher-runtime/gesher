@@ -1,5 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
+#include "../../compat/binder/android_connect_policy.h"
 #include "../../compat/binder/protected_peers.h"
 
 #include <aclapi.h>
@@ -14,6 +15,7 @@ namespace {
 
 using gesher::binder::ProtectedPeers;
 using gesher::binder::PeerRole;
+namespace connect_policy = gesher::android_connect;
 constexpr DWORD kTimeout = 3000;
 
 void Require(bool condition, const char* operation, DWORD error = GetLastError()) {
@@ -158,9 +160,16 @@ void Run() {
           "production rejects test user as process owner");
   Require(peers.RegisterForFixture(wrong_acl.info.hProcess, 12345, PeerRole::kClient, owner, &result) ==
           ERROR_ACCESS_DENIED && !result, "reject nonexclusive process DACL");
+  // The authority registers an application with its package manager launch policy (#733).
+  const connect_policy::LaunchPolicy launch_policy{connect_policy::AppClass::kOrdinary, 27};
+  Require(peers.RegisterForFixture(unrelated.info.hProcess, 1000, PeerRole::kSystemServer, owner, &result,
+                                   launch_policy) == ERROR_INVALID_PARAMETER && !result,
+          "reject an application launch policy on a system role");
   const DWORD error = peers.RegisterForFixture(selected.info.hProcess, 12345, PeerRole::kClient,
-                                                owner, &registered);
+                                                owner, &registered, launch_policy);
   Require(error == ERROR_SUCCESS, "register actual suspended process", error);
+  Require(registered->launch_policy() && registered->launch_policy()->Pack() == launch_policy.Pack(),
+          "the registered peer keeps its launch policy");
   FILETIME created{}, exited{}, kernel{}, user_time{};
   Require(GetProcessTimes(selected.info.hProcess, &created, &exited, &kernel, &user_time) != FALSE,
           "read launch handle's actual epoch");

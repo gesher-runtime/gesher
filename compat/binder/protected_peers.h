@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "android_connect_policy.h"
 #include "protected_peer_role.h"
 #include "protected_bootstrap_wire.h"
 
@@ -12,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace gesher::binder {
@@ -43,6 +45,9 @@ class ProtectedPeer final {
   const bootstrap_wire::Installation& installation() const { return installation_; }
   const std::string& package() const { return package_; }
   const std::shared_ptr<const ProtectedInstallation>& installation_lease() const { return installation_lease_; }
+  // An application's seapp_contexts inputs from the package manager, registered
+  // by the authority. System roles carry none.
+  const std::optional<android_connect::LaunchPolicy>& launch_policy() const { return launch_policy_; }
   bool authorized() const { return !revoked_.load(std::memory_order_acquire); }
   bool live() const;
 
@@ -58,6 +63,7 @@ class ProtectedPeer final {
   PeerRole role_ = PeerRole::kClient;
   bootstrap_wire::Installation installation_{};
   std::string package_;
+  std::optional<android_connect::LaunchPolicy> launch_policy_;
   std::shared_ptr<const ProtectedInstallation> installation_lease_;
   std::atomic<bool> revoked_ = false;
 };
@@ -72,7 +78,8 @@ class ProtectedPeers final {
   using Peer = std::shared_ptr<const ProtectedPeer>;
 
   DWORD Register(HANDLE launched_process, uint32_t android_uid, PeerRole role, Peer* result,
-                 const bootstrap_wire::Installation& installation = {}, std::string package = {});
+                 const bootstrap_wire::Installation& installation = {}, std::string package = {},
+                 std::optional<android_connect::LaunchPolicy> launch_policy = std::nullopt);
 
   // Use only with an authority-protected duplex pipe server while the connection is
   // stable. The Windows kernel supplies PID and session. The retained process
@@ -93,13 +100,14 @@ class ProtectedPeers final {
   // This translation unit is built separately for an unprivileged native
   // fixture. The Windows process owner is the fixture's real Windows account.
   DWORD RegisterForFixture(HANDLE launched_process, uint32_t android_uid,
-                           PeerRole role, PSID fixture_owner, Peer* result);
+                           PeerRole role, PSID fixture_owner, Peer* result,
+                           std::optional<android_connect::LaunchPolicy> launch_policy = std::nullopt);
 #endif
 
  private:
   DWORD RegisterOwned(HANDLE launched_process, uint32_t android_uid, PeerRole role,
                       PSID owner, Peer* result, const bootstrap_wire::Installation& installation,
-                      std::string package = {});
+                      std::string package, std::optional<android_connect::LaunchPolicy> launch_policy);
 
   mutable std::mutex mutex_;
   std::map<DWORD, std::shared_ptr<ProtectedPeer>> peers_;
