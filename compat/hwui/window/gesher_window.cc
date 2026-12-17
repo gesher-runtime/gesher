@@ -124,11 +124,12 @@ void CompleteLanguageSwitch(HWND hwnd, uintptr_t initial) {
   for (int i = 0; i < count; ++i) identifiers[i] = reinterpret_cast<uintptr_t>(layouts[i]);
   const uintptr_t next = NextInputLanguage(identifiers, count, initial);
   if (!next) return;
-  // Windows may already have posted the native request behind this key-up.
-  // Do not consume it or switch twice. Recheck after PeekMessage, which can
-  // dispatch sent messages. Request the absolute HKL, not a second toggle.
+  // Windows may already have posted the native request behind this key-up,
+  // possibly to another of this thread's windows. Do not consume it or
+  // switch twice. Recheck after PeekMessage, which can dispatch sent
+  // messages. Request the absolute HKL, not a second toggle.
   MSG pending;
-  if (PeekMessageW(&pending, hwnd, WM_INPUTLANGCHANGEREQUEST, WM_INPUTLANGCHANGE, PM_NOREMOVE) ||
+  if (PeekMessageW(&pending, nullptr, WM_INPUTLANGCHANGEREQUEST, WM_INPUTLANGCHANGE, PM_NOREMOVE) ||
       GetFocus() != hwnd || GetForegroundWindow() != hwnd ||
       reinterpret_cast<uintptr_t>(GetKeyboardLayout(0)) != initial) return;
   SendMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, static_cast<LPARAM>(next));
