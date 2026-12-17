@@ -276,6 +276,31 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
   (ISC_SHOWUICOMPOSITIONWINDOW cleared, GCS_RESULTSTR/COMPSTR/CURSORPOS/
   COMPATTR), WM_IME_CHAR, WM_UNICHAR, IMR_QUERYCHARPOSITION. Without an
   editor (or in a password field) the window has no input context.
+- **Legacy input-language hotkey in installed protected apps**: the
+  private service-account profile need not have the desktop user's
+  Alt+Shift assignment. The desktop resources helper publishes only whether
+  that user has assigned Left Alt+Shift to switching input languages
+  (refreshed with the other desktop preferences, normally once a minute).
+  The focused Gesher HWND observes its own key messages before TSF filtering.
+  On a complete, otherwise unmodified shortcut, if Windows has neither
+  changed the thread layout nor queued its normal change request, it asks
+  Windows to select the next loaded input language via
+  WM_INPUTLANGCHANGEREQUEST. A missing preference, focus loss, other keys,
+  right Alt/AltGr, or an ambiguous list (more than one layout for a language)
+  prevents this fallback. Native language change messages and ordinary
+  Android input keep their existing path. No global hook, injected key,
+  registry write or change to isolation. Win+Space remains Windows' own
+  selector.
+  - Windows regression: with two distinct input languages (e.g. English
+    and Hebrew) and Left Alt+Shift assigned in the desktop settings, bring
+    an installed, isolated Android app to the foreground. Switch both
+    ways using Alt+Shift, first in a text editor and then outside one;
+    check the Windows language indicator and type in the editor after each
+    switch. Repeat with the reversed press/release order and with Win+Space.
+    Alt+Shift+Tab, AltGr and ordinary shortcuts must not cause extra
+    switches. With the legacy assignment disabled, Alt+Shift must not
+    switch languages. The host contract test covers the chord and loaded
+    layout selection, not Windows' input service or foreground behavior.
 - **The caret**: CursorAnchorInfo's insertion marker through its matrix,
   less the window's origin on the display, is the window's caret
   (`WindowInput.setCaret`): the system caret (CreateCaret, hidden),
