@@ -1202,7 +1202,7 @@ void AccountReplyAccess() {
     if (EqualSid(sid, user_sid)) {
       found_user = ace->Mask == FILE_ALL_ACCESS;
     } else if (EqualSid(sid, administrators)) {
-      found_admin = ace->Mask == (FILE_WRITE_DATA | SYNCHRONIZE);
+      found_admin = ace->Mask == kWriterGrant;
     } else Check(false, "account reply must not grant other users or package/capability SIDs");
   }
   Check(found_user && found_admin, "production account pipe has the exact closed writer policy");
@@ -1217,14 +1217,18 @@ void AccountReplyAccess() {
         "Windows account pipe access check");
     return allowed && (granted & mask) == mask;
   };
-  Check(access(admin.value, FILE_WRITE_DATA | SYNCHRONIZE), "enabled BA alone can write the account reply");
-  for (DWORD mask : {DWORD{FILE_READ_DATA}, DWORD{FILE_CREATE_PIPE_INSTANCE}, DWORD{WRITE_OWNER}, DWORD{GENERIC_WRITE}})
+  Check(access(admin.value, kWriterAccess), "enabled BA alone can write the account reply");
+  // CreateFileW asks for FILE_READ_ATTRIBUTES on every open; the writer must get it.
+  Check(access(admin.value, kWriterGrant),
+        "enabled BA alone can open the account reply as CreateFileW asks");
+  for (DWORD mask : {DWORD{FILE_READ_DATA}, DWORD{FILE_CREATE_PIPE_INSTANCE}, DWORD{WRITE_OWNER}, DWORD{GENERIC_WRITE},
+                     DWORD{FILE_WRITE_ATTRIBUTES}, DWORD{FILE_WRITE_EA}})
     Check(!access(admin.value, mask), "BA writer cannot read, create another server instance or acquire broad rights");
   Check(!access(ordinary.value, FILE_WRITE_DATA | SYNCHRONIZE), "an unrelated ordinary-user model cannot write");
   Check(!access(restricted_code.value, FILE_WRITE_DATA | SYNCHRONIZE),
         "restricted-token access check cannot use the user or BA ACE");
 
-  const auto open = [&](HANDLE token, DWORD mask, bool allowed) {
+  const auto open = [&](const char* label, HANDLE token, DWORD mask, bool allowed) {
     // A fresh instance for each open: a failed/rejected connection must not
     // consume another test's sole pipe instance.
     Receiver actual;
@@ -1234,15 +1238,19 @@ void AccountReplyAccess() {
         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr));
     const DWORD error = GetLastError();
     if (!RevertToSelf()) std::abort();
+    char message[192] = "";
+    std::snprintf(message, sizeof(message),
+        "actual Windows pipe open agrees with the account reply writer policy (%s, Win32 error %lu)",
+        label, writer.value == INVALID_HANDLE_VALUE ? static_cast<unsigned long>(error) : 0ul);
     Check(allowed ? writer.value != INVALID_HANDLE_VALUE
                   : writer.value == INVALID_HANDLE_VALUE && error == ERROR_ACCESS_DENIED,
-          "actual Windows pipe open agrees with the account reply writer policy");
+          message);
   };
-  open(admin.value, FILE_WRITE_DATA | SYNCHRONIZE, true);
-  open(admin.value, GENERIC_WRITE, false);
-  open(admin.value, FILE_READ_DATA, false);
-  open(ordinary.value, FILE_WRITE_DATA | SYNCHRONIZE, false);
-  open(restricted_code.value, FILE_WRITE_DATA | SYNCHRONIZE, false);
+  open("administrator writer", admin.value, kWriterAccess, true);
+  open("administrator GENERIC_WRITE", admin.value, GENERIC_WRITE, false);
+  open("administrator read", admin.value, FILE_READ_DATA, false);
+  open("ordinary-user writer", ordinary.value, kWriterAccess, false);
+  open("restricting-SID writer", restricted_code.value, kWriterAccess, false);
   std::puts("PASS account reply security: actual pipe DACL, Windows AccessCheck and opens with modeled tokens; no real UAC/account switch");
 }
 
