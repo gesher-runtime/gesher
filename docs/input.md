@@ -279,8 +279,9 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
 - **Legacy input-language hotkey in installed protected apps**: the
   private service-account profile need not have the desktop user's
   Alt+Shift assignment. The desktop resources helper publishes only whether
-  that user has assigned Left Alt+Shift to switching input languages
-  (refreshed with the other desktop preferences, normally once a minute).
+  that user has assigned Left Alt+Shift to switching input languages, or
+  left it at Windows' default, which is Left Alt+Shift (refreshed with
+  the other desktop preferences, normally once a minute).
   The focused Gesher HWND observes its own key messages before TSF filtering.
   On a complete, otherwise unmodified shortcut, if Windows has neither
   changed the thread layout nor queued its normal change request, it asks
