@@ -1166,15 +1166,30 @@ void AccountReplyAccess() {
   Handle descriptor_reader(CreateFileW((kPrefix + receiver.key()).c_str(), READ_CONTROL, 0, nullptr,
       OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr));
   Check(descriptor_reader.value != INVALID_HANDLE_VALUE, "open actual account pipe for its descriptor");
-  struct Descriptor {
-    PSECURITY_DESCRIPTOR value = nullptr;
-    ~Descriptor() { if (value) LocalFree(value); }
-  } descriptor;
+  // Read the self-relative descriptor straight from the pipe handle (only
+  // READ_CONTROL is needed) and report Windows' error if it refuses.
+  std::vector<BYTE> descriptor;
   PACL acl = nullptr;
-  Check(GetSecurityInfo(descriptor_reader.value, SE_FILE_OBJECT,
-      OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-      nullptr, nullptr, &acl, nullptr, &descriptor.value) == ERROR_SUCCESS && acl && IsValidAcl(acl),
-      "read actual production account pipe descriptor");
+  {
+    const SECURITY_INFORMATION wanted =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    DWORD needed = 0;
+    BOOL ok = GetKernelObjectSecurity(descriptor_reader.value, wanted, nullptr, 0, &needed);
+    DWORD error = ok ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+    if (error == ERROR_INSUFFICIENT_BUFFER && needed) {
+      descriptor.assign(needed, 0);
+      ok = GetKernelObjectSecurity(descriptor_reader.value, wanted, descriptor.data(), needed, &needed);
+      error = ok ? ERROR_SUCCESS : GetLastError();
+    }
+    BOOL present = FALSE, defaulted = FALSE;
+    if (error == ERROR_SUCCESS &&
+        !GetSecurityDescriptorDacl(descriptor.data(), &present, &acl, &defaulted)) error = GetLastError();
+    char message[160] = "";
+    std::snprintf(message, sizeof(message),
+        "read actual production account pipe descriptor (Win32 error %lu, DACL present %d)",
+        static_cast<unsigned long>(error), present ? 1 : 0);
+    Check(error == ERROR_SUCCESS && present && acl && IsValidAcl(acl), message);
+  }
   Check(acl->AceCount == 2, "account reply has exactly the user and administrator allow ACEs");
   bool found_user = false, found_admin = false;
   for (DWORD i = 0; i < acl->AceCount; ++i) {
@@ -1197,7 +1212,7 @@ void AccountReplyAccess() {
     alignas(PRIVILEGE_SET) BYTE privileges[1024]{};
     DWORD privilege_bytes = sizeof(privileges), granted = 0;
     BOOL allowed = FALSE;
-    Check(AccessCheck(descriptor.value, token, mask, &mapping,
+    Check(AccessCheck(descriptor.data(), token, mask, &mapping,
         reinterpret_cast<PRIVILEGE_SET*>(privileges), &privilege_bytes, &granted, &allowed),
         "Windows account pipe access check");
     return allowed && (granted & mask) == mask;
