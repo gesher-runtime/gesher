@@ -58,8 +58,9 @@ Interrupted maintenance is recovered before application admission.
 Listing accounts still requires Windows elevation. The elevated launcher sends
 only a successful account list back to the requesting launcher over a one-use
 local pipe. Its DACL retains the requesting Windows user's access and permits
-an enabled Builtin Administrators SID only `FILE_WRITE_DATA | SYNCHRONIZE`, to
-permit the reply connection when UAC uses another administrator's account.
+an enabled Builtin Administrators SID only `FILE_WRITE_DATA | SYNCHRONIZE` plus
+`FILE_READ_ATTRIBUTES`, which `CreateFileW` adds to every open, to permit the
+reply connection when UAC uses another administrator's account.
 This adds no access for unrelated ordinary users, AppContainer packages or
 capabilities. A filtered administrator's deny-only group cannot grant access.
 The administrator ACE grants neither reading nor creating another pipe instance:
