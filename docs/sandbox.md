@@ -86,9 +86,11 @@ list. Missing output is an error. Plain `accounts list` keeps its existing forma
 The native routing fixture checks the production pipe's actual Windows DACL,
 `AccessCheck` and pipe opens with restricted token clones. Making the current
 user SID deny-only isolates the enabled administrator grant; disabling both
-SIDs models an unrelated ordinary user, and an additional package SID models
-the restricted-token access-check pass. These are models, not another logged-in
-account or a real AppContainer. The fixture's real child processes exercise the
+SIDs models an unrelated ordinary user, and the standard `RESTRICTED` SID as a
+restricting SID exercises the restricted-token access-check pass. AppContainer
+denial follows from the DACL holding exactly those two ACEs, with no package or
+capability ACE. These are models, not another logged-in account or a real
+AppContainer. The fixture's real child processes exercise the
 production reply protocol against a reader process DACL that grants only its own
 user and SYSTEM, including an administrator-only writer model, missing privilege,
 failed privilege/impersonation operations, exact token restoration, failures and
