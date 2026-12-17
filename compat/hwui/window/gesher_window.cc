@@ -111,8 +111,9 @@ uintptr_t ObserveLanguageSwitch(LanguageSwitchChord& chord, HWND hwnd, const MSG
 void CompleteLanguageSwitch(HWND hwnd, uintptr_t initial) {
   if (!initial || GetFocus() != hwnd || GetForegroundWindow() != hwnd ||
       reinterpret_cast<uintptr_t>(GetKeyboardLayout(0)) != initial) return;
-  // Only the verified desktop user's explicit legacy shortcut assignment
-  // enables the fallback. An unavailable or older publication does not.
+  // Only the verified desktop user's Left Alt+Shift setting, explicit or
+  // Windows' unset default, enables the fallback. An unavailable or older
+  // publication does not.
   std::wstring enabled;
   if (locale::DesktopValue("altShiftInputLanguage", &enabled) !=
           net::desktop_resources::Result::kReady || enabled != L"true") return;
