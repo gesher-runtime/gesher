@@ -286,12 +286,12 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
   On a complete, otherwise unmodified shortcut, if Windows has neither
   changed the thread layout nor queued its normal change request, it asks
   Windows to select the next loaded input language via
-  WM_INPUTLANGCHANGEREQUEST. A missing preference, focus loss, other keys,
-  right Alt/AltGr, or an ambiguous list (more than one layout for a language)
-  prevents this fallback. Native language change messages and ordinary
-  Android input keep their existing path. No global hook, injected key,
-  registry write or change to isolation. Win+Space remains Windows' own
-  selector.
+  WM_INPUTLANGCHANGEREQUEST. An unavailable or older desktop publication,
+  focus loss, other keys, right Alt/AltGr, or an ambiguous list (more than
+  one layout for a language) prevents this fallback. Native language change
+  messages and ordinary Android input keep their existing path. No global
+  hook, injected key, registry write or change to isolation. Win+Space
+  remains Windows' own selector.
   - Windows regression: with two distinct input languages (e.g. English
     and Hebrew) and Left Alt+Shift assigned in the desktop settings, bring
     an installed, isolated Android app to the foreground. Switch both
