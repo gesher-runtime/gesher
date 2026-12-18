@@ -256,6 +256,15 @@ jobs:
           if errorlevel 1 exit /b 1
           out\user32-cfg-tool\Scripts\python.exe tools\ci\prepare_user32_cfg.py --output user32-cfg.bin --selftest
           if errorlevel 1 exit /b 1
+      - name: Private directory startup reasons preserve the actual Windows security policy
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNOMINMAX tests\native\protected_private_directory_test.cc /Fe:protected-private-directory-test.exe advapi32.lib
+          if errorlevel 1 exit /b 1
+          protected-private-directory-test.exe
+          if errorlevel 1 exit /b 1
       - name: Actual protected runtime identity, AppContainer launch and bounded cleanup
         id: protected_launch_observed
         if: ${{ !cancelled() }}
@@ -311,6 +320,15 @@ jobs:
         if: ${{ !cancelled() }}
         shell: cmd
         run: python tools/test_legacy_keystore_archive.py --cxx cl --system
+      - name: Camera discovery transient and permission-denial contracts
+        timeout-minutes: 2
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /D_WIN32_WINNT=0x0A00 tests/devices/camera_discovery/camera_discovery_test.cc /Fe:camera-discovery-test.exe ole32.lib mfuuid.lib uuid.lib
+          if ($LASTEXITCODE -ne 0) { throw 'Camera discovery fixture compilation failed' }
+          & .\camera-discovery-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Camera discovery production regression failed' }
       - name: Launch failure text with native Windows direction classification
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -319,6 +337,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Launch failure text test compilation failed' }
           & .\launch-failure-text-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Launch failure paragraph direction checks failed' }
+      - name: Protected startup record keeps the exit code of the process that ended it
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX tests/native/protected_startup_exits_test.cc /Fe:protected-startup-exits-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Protected startup exits test compilation failed' }
+          & .\protected-startup-exits-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Protected startup exit checks failed' }
       - name: APK information file parsing for the install confirmation
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -327,6 +353,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'APK information file test compilation failed' }
           & .\apk-info-file-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'APK information file parsing checks failed' }
+      - name: Camera frame rates through the protected camera broker (#785)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $test = 'tests\devices\camera_broker'
+          cl /nologo /std:c++17 /EHsc /W4 /WX /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /D_WIN32_WINNT=0x0A00 /I "$test\standins" "$test\camera_broker_rates_test.cc" "$test\guest_side.cc" "$test\host_side.cc" /Fe:camera-broker-rates-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Camera broker rates test compilation failed' }
+          & .\camera-broker-rates-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Camera broker rates checks failed' }
       - name: Shared media log byte snapshots on PowerShell 7
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -365,6 +400,24 @@ jobs:
         run: |
           python tools/test_dns_resolver_admission.py --java-home "$JAVA_HOME"
           python tools/test_dns_deadline_retirement_controls.py --java-home "$JAVA_HOME"
+      - name: Build actual Windows Share DataPackage natives without UI
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /Icompat\devices tests\share\share_windows_test.cc compat\devices\share_win.cc compat\devices\winrt.cc /Fe:share-windows-test.exe ole32.lib user32.lib uuid.lib
+      - name: Fill a real DataPackage through the DataRequested handler; release sessions and files
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          & .\share-windows-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Share DataPackage checks failed' }
+      - name: Build the manual Windows Share probe (tests/share/HUMAN_TEST.md)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /Icompat\devices tests\share\share_probe.cc compat\devices\share_win.cc compat\devices\winrt.cc /Fe:share-probe.exe ole32.lib user32.lib uuid.lib
+      - name: Windows Share copies, bounds, abandonment and removal on Windows files
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python tools/test_windows_share.py --java-home "$JAVA_HOME"
       - name: Durable settings journal, replacement and crash recovery contracts
         if: ${{ !cancelled() }}
         shell: bash
@@ -541,6 +594,10 @@ jobs:
           cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\protected_profile_name_test.cc /Fe:protected_profile_name_test.exe bcrypt.lib
           if errorlevel 1 exit /b 1
           protected_profile_name_test.exe
+      - name: Account chooser fixture compiles with MSVC (it runs in the microg-security track)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c11 /W4 /WX tests\native\account_chooser_test.c /Fe:account_chooser_test.exe user32.lib dwmapi.lib
       - name: Real Windows server identity rejects forged lowbox startup role
         if: ${{ !cancelled() }}
         shell: cmd
@@ -843,6 +900,7 @@ jobs:
           python3 -m unittest discover -s tools/ci -p test_native2_producer_context.py
           python3 -m unittest discover -s tools/ci -p test_component_producer.py
           python3 -m unittest discover -s tools/ci -p test_wait_for_job.py
+          python3 -m unittest discover -s tools/ci -p test_webview_warmup.py
           python3 -m unittest discover -s tools/toolchain -p test_pthread_cancel_archive.py
           python3 -m unittest discover -s tools/media_capture -p 'test_*.py'
           python3 tools/toolchain/test_coherent_tcp_context.py
@@ -1040,6 +1098,7 @@ jobs:
           python3 tools/test_binder_output_ownership.py --sanitize --negative-controls
           python3 tools/test_binder_receive_views.py --sanitize
           python3 tools/test_camera_capture_allocations.py --sanitize
+          python3 tools/test_camera_broker_rates.py --sanitize
           python3 tools/test_layered_bitmap_cache.py --sanitize
           python3 tools/test_bitmap_shared.py --sanitize
           python3 tools/test_camera_conversion_allocations.py --sanitize
@@ -1552,7 +1611,7 @@ jobs:
             boottime_resume_windows_test thread_watch_clock_test dlopen_errors_test
           ninja -C out
           # Native fixtures are CI-only; none is installed by gesher.iss.
-          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test private_device_diagnostics_test protected_owner_revocation_test portable_data_cipher_test portable_data_archive_test private_system_view_acl_test binder_protected_admission_test raw_dns_transport_test binder_legacy_name_resolution_test package_resources_broker_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test private_device_launcher_test
+          ninja -C out native_network_policy_test desktop_filesystem_host_test desktop_media_host_test capture_policy_channel_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test private_device_diagnostics_test protected_owner_revocation_test portable_data_cipher_test portable_data_archive_test private_system_view_acl_test binder_protected_admission_test raw_dns_transport_test binder_legacy_name_resolution_test package_resources_broker_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test private_device_launcher_test
           "$GESHER_BUILD_LLVM/bin/llvm-readobj" --coff-imports out/raw_dns_probe.exe > out/raw_dns_probe.imports.txt
           cat out/raw_dns_probe.imports.txt
           if grep -Ei 'Name: (USER32|SHELL32|WS2_32|FWPUCLNT)\.dll' out/raw_dns_probe.imports.txt; then
@@ -2128,6 +2187,8 @@ jobs:
           & .\dist\desktop_filesystem_host_test.exe "$PWD\dist\gesher-filesystem-host.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\dist\desktop_media_host_test.exe "$PWD\dist\gesher-media-host.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\dist\capture_policy_channel_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\dist\loopback_datagram_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -3495,6 +3556,16 @@ jobs:
           & ./dist/storage_policy_host_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: NFC reader mode over PC/SC host contracts
+        if: matrix.shard == 'native'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & ./dist/nfc_reader_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./dist/nfc_broker_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Verify and assemble framework artifact
         shell: pwsh
         run: |
@@ -3599,6 +3670,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/media_capture/host_roles.py verify --dist dist --fixture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Since the 2026-12-13 runner images the first WebView2 starts on a fresh
+      # runner can take over a minute (later starts take seconds; the runtime is
+      # unchanged). Start WebView2 here until it is warm, before the first step
+      # of these shards that starts it, to absorb what appears to be a
+      # per-runner first-start cost (a hypothesis; see the step summary).
+      # Machine-level caches stay warm, so the fixtures' 30 s cold-start
+      # allowances are no longer exercised cold in these shards. The warm-up
+      # checks nothing and changes no test; a failed warm-up is a warning, and
+      # a broken WebView2 still fails the tests that use it.
+      - name: Warm up WebView2 before the WebView tests
+        if: contains(fromJSON('["windowing","contracts","compilation"]'), matrix.shard)
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/ci/warm_webview2.ps1 -Dir dist -Label '${{ matrix.os }} / ${{ matrix.shard }}'
 
       # These use fresh profiles in a separate process and share the verified
       # runtime with the shorter compilation shard.

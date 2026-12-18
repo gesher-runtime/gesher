@@ -66,6 +66,7 @@
 #include "../posix/src/binder_sg.h"
 #include "launch_channel.h"
 #include "shared_storage_broker.h"
+#include "data_ancestor.h"
 #include "package_resources_broker.h"
 #include "pc_storage_broker.h"
 #include "brokered_network.h"
@@ -74,6 +75,7 @@
 #include "raw_dns.h"
 #include "loopback_relay.h"
 #include "../posix/include/gesher/capture_policy.h"
+#include "capture_policy_channel.h"
 #include <gesher/directory_reopen.h>
 #ifdef GESHER_AUDIO_RENDER_BROKER
 #include "brokered_audio.h"
@@ -81,6 +83,9 @@
 #endif
 #ifdef GESHER_CAMERA_BROKER_HOST
 #include "brokered_camera.h"
+#endif
+#ifdef GESHER_NFC_BROKER_HOST
+#include "nfc/nfc_refusal.h"  // header-only reason codes; no Smart Card code
 #endif
 #ifdef GESHER_RECORD_LOCK_BROKER
 #include "../posix/src/record_lock_descriptors.h"
@@ -2206,7 +2211,8 @@ peer::OwnedHandle g_capture_policy;
                                         gesher::capture_policy::Kind kind,
                                         uint64_t session = 0,
                                         gesher::capture_policy::Attribution attribution = {}) {
-  const bool finish = kind == gesher::capture_policy::Kind::kCameraFinish;
+  const bool finish = kind == gesher::capture_policy::Kind::kCameraFinish ||
+      kind == gesher::capture_policy::Kind::kNfcFinish;
   if (!process || process->role != peer::Role::kApplication ||
       (!finish && !LiveBroker(process))) return false;
   std::lock_guard<std::mutex> lock(g_capture_policy_lock);
@@ -2491,6 +2497,25 @@ void FinishRecordReply(HANDLE pipe, int error, const locks::LinuxFlock* result =
   if (ReplyRecordLock(pipe, error, result)) WaitRecordClient(pipe, false);
 }
 
+void ServeDataAncestor(HANDLE pipe, In in) {
+  uint32_t version = 0, units = 0;
+  if (!in.Get(&version) || version != wire::kVersion || !in.Get(&units) || units <= 3 || units > 4096)
+    return FinishRecordReply(pipe, EINVAL);
+  const auto guest = AuthenticateBroker(pipe);
+  if (!guest || guest->role != peer::Role::kApplication ||
+      guest->generation.principal.container.size == 0 || !LiveBroker(guest))
+    return FinishRecordReply(pipe, EACCES);
+  std::wstring path(units, L'\0');
+  if (!in.Read(path.data(), units * sizeof(wchar_t)) || in.p != in.end) return FinishRecordReply(pipe, EINVAL);
+  gesher::rooted_storage_wire::DataAncestor info{};
+  const int error = gesher::data_ancestor::Query(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"), path, &info);
+  if (!LiveBroker(guest)) return;
+  WireReply reply;
+  reply.Put<int32_t>(-error);
+  if (!error) reply.Put(info);
+  if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
+}
+
 void ServeAndroidDataCapacity(HANDLE pipe, In in) {
   uint32_t version = 0;
   if (!in.Get(&version) || version != wire::kVersion || in.p != in.end) return;
@@ -2631,7 +2656,8 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
 [[maybe_unused]] void ServeDesktopMedia(HANDLE pipe, gesher::binder::desktop_media_wire::Kind kind, bool info,
     const std::function<bool()>& live,
     const std::function<bool(gesher::binder::desktop_media_wire::Check, const gesher::capture_policy::Attribution&)>& allowed,
-    HANDLE controls = nullptr, uint32_t owner = 0, const std::u16string& label = {}) {
+    HANDLE controls = nullptr, uint32_t owner = 0, const std::u16string& label = {},
+    const std::function<uint32_t(gesher::binder::desktop_media_wire::Check)>& nfc_answer = {}) {
   namespace media = gesher::binder::desktop_media_wire;
   peer::OwnedHandle policy, writer;
   if (!live() || label.size() > 120 || !launch::PrivatePipe(&policy, &writer)) return;
@@ -2660,6 +2686,10 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
     if (query.check == media::Check::kLive) answer = live();
     else if (query.check >= media::Check::kMicrophone && query.check <= media::Check::kCameraFinish)
       answer = allowed(query.check, query.attribution);
+    else if (kind == media::Kind::kNfc && query.check >= media::Check::kNfcStart &&
+             query.check <= media::Check::kNfcFinish)
+      // 1 allowed; otherwise the refusal's reason code (nfc_refusal.h) for the host.
+      answer = nfc_answer ? nfc_answer(query.check) : static_cast<uint32_t>(allowed(query.check, query.attribution));
 #ifdef GESHER_AUDIO_RENDER_BROKER
     else if (query.check == media::Check::kSessionVolume && kind == media::Kind::kRender &&
         query.stream >= 0 && query.stream < gesher::audio_state::kStreamCount &&
@@ -2913,6 +2943,219 @@ void ServeCamera(HANDLE pipe, In in) {
       },
       [&] { return CaptureAuthorized(process, Kind::kCameraCheck, session); }, finish, session != 0);
   finish();
+}
+#endif
+
+#ifdef GESHER_NFC_BROKER_HOST
+std::mutex g_nfc_lock;
+std::set<std::pair<DWORD, uint64_t>> g_nfc_sessions;
+uint64_t g_nfc_next_session = 1;
+
+// Why binderd refused an NFC request: one line per reason and process, at most
+// once a minute, as reader mode asks again every second. Only the reason, the
+// process and its role: nothing about a card.
+void LogNfcRefusal(const char* reason, DWORD pid, uint32_t role) {
+  static std::mutex lock;
+  static std::map<std::pair<std::string, DWORD>, ULONGLONG> logged;
+  const ULONGLONG now = GetTickCount64();
+  {
+    std::lock_guard guard(lock);
+    if (logged.size() > 256) logged.clear();
+    ULONGLONG& last = logged[{reason, pid}];
+    if (last != 0 && now - last < 60000) return;
+    last = now;
+  }
+  Log("nfc: refused for pid %lu (role %u): %s", static_cast<unsigned long>(pid), role, reason);
+}
+
+// The protected binderd keeps no readable log, so the app's session opener,
+// which waits for one status after its hello (brokered_nfc.h), gets the
+// reason code (nfc_refusal.h) instead of a closed pipe.
+void RefuseNfcSession(HANDLE pipe, int32_t status) {
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) return;
+  uint32_t hello[3] = {};
+  uint8_t ack = 0;
+  const ULONGLONG deadline = GetTickCount64() + 2000;
+  if (launch::Transfer(pipe, hello, sizeof(hello), false, deadline) &&
+      launch::Transfer(pipe, &status, sizeof(status), true, deadline)) {
+    launch::Transfer(pipe, &ack, sizeof(ack), false, GetTickCount64() + 1500);
+  }
+}
+
+// NFC over the desktop user's PC/SC reader
+// (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). binderd carries no Smart
+// Card code: the closed desktop-user host does the PC/SC work.
+// - info 1, the private system server only: how many readers the user's
+//   markings count as NFC, for android.hardware.nfc (its own Windows identity
+//   may not use the Smart Card service). Only that count crosses.
+// - info 0, an application process's reader-mode session. The policy is asked
+//   for the authenticated uid and installation (android.permission.NFC, the top
+//   resumed activity) before the session starts and while it lasts.
+void ServeNfc(HANDLE pipe, In in) {
+  uint32_t version = 0, info = 0;
+  if (!in.Get(&version) || version != wire::kVersion ||
+      !in.Get(&info) || info > 1 || in.p != in.end) return;
+  const auto process = AuthenticateBroker(pipe);
+  namespace nfc = gesher::devices::nfc;
+  if (!process) {
+    LogNfcRefusal("the peer did not authenticate", 0, 0);
+    if (!info) RefuseNfcSession(pipe, nfc::kRefusedUnauthenticated);
+    return;
+  }
+  const DWORD pid = process->generation.pid;
+  const auto role = static_cast<uint32_t>(process->role);
+  if (info) {
+    if (process->role != peer::Role::kSystemServer) {
+      LogNfcRefusal("the reader count is for the system server only", pid, role);
+      return;
+    }
+#ifdef GESHER_PROTECTED_BINDER
+    if (g_desktop_media) {
+      namespace media = gesher::binder::desktop_media_wire;
+      // The count needs no permission check: the host asks only whether the
+      // system server is still live, and answers nothing else.
+      ServeDesktopMedia(pipe, media::Kind::kNfc, true, [&] { return LiveBroker(process); },
+          [](media::Check, const gesher::capture_policy::Attribution&) { return false; });
+      return;
+    }
+#endif
+    LogNfcRefusal("no desktop media host to count readers", pid, role);
+    return;
+  }
+  // As for the camera: CaptureAuthorized admits the isolated application role.
+  if (process->role != peer::Role::kApplication) {
+    LogNfcRefusal("not an isolated application", pid, role);
+    RefuseNfcSession(pipe, nfc::kRefusedNotIsolatedApp);
+    return;
+  }
+  const auto identity = std::pair{process->generation.pid, process->generation.birth};
+  uint64_t session = 0;
+  {
+    std::lock_guard lock(g_nfc_lock);
+    // NfcAdapter holds one session per process; keep the broker bounded even
+    // if a guest makes raw requests.
+    if (g_nfc_sessions.size() < 16 && g_nfc_next_session &&
+        g_nfc_sessions.insert(identity).second) session = g_nfc_next_session++;
+  }
+  if (!session) {
+    LogNfcRefusal("this process already has a session, or 16 are open", pid, role);
+    RefuseNfcSession(pipe, nfc::kRefusedSessionLimit);
+    return;
+  }
+  using Kind = gesher::capture_policy::Kind;
+  // The policy's answer for the host: 1, or why not. ProtectedNfcPolicy logs
+  // the condition that failed; a missing or dropped channel is told apart here.
+  const auto attached = [&] {
+    std::lock_guard lock(g_capture_policy_lock);
+    return static_cast<bool>(g_capture_policy);
+  };
+  [[maybe_unused]] const auto ask = [&](Kind kind, const char* refused) -> uint32_t {
+    const bool before = attached();
+    if (CaptureAuthorized(process, kind, session)) return 1;
+    const bool after = attached();
+    LogNfcRefusal(!before ? "no capture policy channel from the system server"
+                  : !after ? "the capture policy channel failed and was dropped" : refused, pid, role);
+    return static_cast<uint32_t>(!before ? nfc::kRefusedNoPolicyChannel
+                                 : !after ? nfc::kRefusedPolicyLost : nfc::kRefusedByPolicy);
+  };
+  auto finish = [&] {
+    if (!session) return false;
+    const bool stopped = CaptureAuthorized(process, Kind::kNfcFinish, session);
+    std::lock_guard lock(g_nfc_lock);
+    g_nfc_sessions.erase(identity);
+    session = 0;
+    return stopped;
+  };
+  [[maybe_unused]] const auto live = [&] { return LiveBroker(process); };
+#ifdef GESHER_PROTECTED_BINDER
+  if (g_desktop_media) {
+    namespace media = gesher::binder::desktop_media_wire;
+    ServeDesktopMedia(pipe, media::Kind::kNfc, false, live,
+        [](media::Check, const gesher::capture_policy::Attribution&) { return false; },
+        // owner: the authenticated process, whose window the host must find in
+        // the foreground; this lease holds its handle, so the id is not reused.
+        nullptr, static_cast<uint32_t>(pid), {}, [&](media::Check check) -> uint32_t {
+          if (check == media::Check::kNfcFinish) return finish() ? 1 : 0;
+          if (!session) return 0;
+          if (check == media::Check::kNfcStart) return ask(Kind::kNfcStart, "the policy refused the start");
+          return check == media::Check::kNfcCheck ? ask(Kind::kNfcCheck, "the policy ended the session") : 0;
+        });
+    finish();
+    return;
+  }
+#endif
+  // Without the protected desktop host there is nobody to serve PC/SC: binderd
+  // itself carries no Smart Card code (its imports are a fixed, reviewed set).
+  LogNfcRefusal("no desktop media host to serve the session", pid, role);
+  RefuseNfcSession(pipe, nfc::kRefusedNoHost);
+  finish();
+}
+#endif
+
+#if defined(GESHER_PROTECTED_BINDER) && defined(GESHER_RECORD_LOCK_BROKER)
+// The private system server's capture-policy channel (capture_policy_channel.h,
+// binder_wire.h's kOpenCapturePolicy): the broker creates the pipe the system
+// server's AppContainer may not, and hands only that process its end.
+void ServeOpenCapturePolicy(HANDLE pipe, In in) {
+  namespace channel = gesher::capture_policy_channel;
+  const auto refuse = [&](DWORD status) {
+    WireReply reply;
+    reply.Put<int32_t>(static_cast<int32_t>(status));
+    if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
+  };
+  uint32_t version = 0;
+  const auto caller = AuthenticateBroker(pipe);
+  if (!caller || caller->role != peer::Role::kSystemServer || !in.Get(&version) ||
+      version != wire::kVersion || in.p != in.end) {
+    refuse(ERROR_ACCESS_DENIED);
+    return;
+  }
+  {
+    std::lock_guard lock(g_capture_policy_lock);
+    // The end of a system server that is gone (a restart) no longer answers.
+    if (g_capture_policy && !PeekNamedPipe(g_capture_policy.get(), nullptr, 0, nullptr, nullptr, nullptr))
+      g_capture_policy.reset();
+    if (g_capture_policy) {
+      refuse(ERROR_ALREADY_EXISTS);
+      return;
+    }
+  }
+  peer::OwnedHandle server, kept;
+  launch::PrivatePipeFailure failure;
+  if (!launch::PrivatePipe(&server, &kept, true, &failure)) {
+    refuse(failure.error != ERROR_SUCCESS ? failure.error : ERROR_GEN_FAILURE);
+    return;
+  }
+  if (!LiveBroker(caller)) {
+    refuse(ERROR_ACCESS_DENIED);
+    return;
+  }
+  HANDLE offered = nullptr;
+  const DWORD status = channel::Offer(caller->process.get(), server.get(), &offered);
+  server.reset();  // the system server's copy is the only server end left
+  if (status != ERROR_SUCCESS) {
+    refuse(status);
+    return;
+  }
+  struct Pending {
+    HANDLE process, value;
+    ~Pending() { gesher::capture_policy_channel::Reclaim(process, value); }
+  } pending{caller->process.get(), offered};
+  WireReply offer;
+  offer.Put<int32_t>(0);
+  offer.Put<uint64_t>(launch::EncodeHandle(offered));
+  if (!WriteMessage(pipe, offer) || !WaitRecordClient(pipe, true) ||
+      AuthenticateBroker(pipe) != caller || !LiveBroker(caller)) return;
+  {
+    std::lock_guard lock(g_capture_policy_lock);
+    WireReply commit;
+    commit.Put<int32_t>(g_capture_policy ? ERROR_ALREADY_EXISTS : 0);
+    if (!WriteMessage(pipe, commit) || g_capture_policy) return;
+    g_capture_policy = std::move(kept);
+    pending.value = nullptr;
+  }
+  WaitRecordClient(pipe, false);
 }
 #endif
 
@@ -5792,6 +6035,8 @@ void Serve(HANDLE pipe) {
         ServeReopenDirectory(pipe, in);
       } else if (op == wire::kFileRecordLock || op == wire::kFileRecordClose) {
         ServeFileRecordLock(pipe, in, op == wire::kFileRecordClose);
+      } else if (!g_record_only && op == wire::kDataAncestor) {
+        ServeDataAncestor(pipe, in);
       } else if (!g_record_only && op == wire::kAndroidDataCapacity) {
         ServeAndroidDataCapacity(pipe, in);
       } else if (!g_record_only && op == wire::kInstalledMedia) {
@@ -5808,6 +6053,10 @@ void Serve(HANDLE pipe) {
 #ifdef GESHER_CAMERA_BROKER_HOST
       } else if (op == wire::kCamera) {
         ServeCamera(pipe, in);
+#endif
+#ifdef GESHER_NFC_BROKER_HOST
+      } else if (op == wire::kNfc) {
+        ServeNfc(pipe, in);
 #endif
 #endif
       } else if (!g_record_only) {
@@ -5859,6 +6108,8 @@ void Serve(HANDLE pipe) {
         ServeReopenDirectory(pipe, in);
       } else if (op == wire::kFileRecordLock || op == wire::kFileRecordClose) {
         ServeFileRecordLock(pipe, in, op == wire::kFileRecordClose);
+      } else if (op == wire::kDataAncestor) {
+        ServeDataAncestor(pipe, in);
       } else if (op == wire::kAndroidDataCapacity) {
         ServeAndroidDataCapacity(pipe, in);
       } else if (op == wire::kInstalledMedia) {
@@ -5876,6 +6127,15 @@ void Serve(HANDLE pipe) {
       } else if (op == wire::kCamera) {
         ServeCamera(pipe, in);
 #endif
+#ifdef GESHER_NFC_BROKER_HOST
+      } else if (op == wire::kNfc) {
+        ServeNfc(pipe, in);
+#endif
+#endif
+#if defined(GESHER_PROTECTED_BINDER) && defined(GESHER_RECORD_LOCK_BROKER)
+      } else if (op == wire::kOpenCapturePolicy && protected_peer &&
+                 protected_peer->role() == gesher::binder::PeerRole::kSystemServer) {
+        ServeOpenCapturePolicy(pipe, in);
 #endif
 #ifdef GESHER_PROTECTED_BINDER
       } else if (op == wire::kAttachCapturePolicy && protected_peer &&
