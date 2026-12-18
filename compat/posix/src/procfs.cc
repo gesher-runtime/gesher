@@ -686,21 +686,36 @@ std::string MappedFile(void* address) {
       std::wstring windows = dm.drive + path.substr(t);
       // Gesher's ELF loader, by its Android name (system_linker.h).
       if (system_linker::IsFile(windows)) return system_linker::kPath;
-      // GetMappedFileNameW returns the long name even if mmap opened an 8.3
-      // alias. Native ART symbol resolvers commonly scan maps with sscanf's
-      // %s (ADR 0086), so a space in a Windows directory (the profile, or
-      // the protected data root) hides libart.so from them. Prefer the file's
-      // real, whitespace-free 8.3 spelling when one exists and opens the same
-      // file: only the directories up to the last one containing whitespace
-      // are shortened, so the query need not list the private directories a
-      // protected app can only traverse; the rest and the basename stay as
-      // they are (canonical_file_name.h). Keep the long name otherwise: never
-      // invent a pathname that callers could not open. map_files uses this
-      // name too.
-      if (windows.find_first_of(canonical_file_name::kTokenWhitespace) != std::wstring::npos) {
-        std::wstring short_name;
-        if (canonical_file_name::WhitespaceFreeShortName(windows, &short_name)) {
-          windows = std::move(short_name);
+      // Native ART symbol resolvers commonly scan maps with sscanf's %s
+      // (ADR 0086), so a space in a Windows directory hides libart.so from
+      // them. map_files uses the name chosen here too.
+      if (windows.find_first_of(L" \t\r\n\v\f") != std::wstring::npos) {
+        // A protected app's data root ("Gesher Protected Android") always
+        // has a space, and its token can neither list nor open the folders
+        // above its own data. Its code cache, where the stand-in libart.so
+        // is (ADR 0098), has a whitespace-free name of its own that opens
+        // the same path (code_cache_alias.h).
+        std::string alias;
+        if (CodeCacheAliasName(LinuxPath(windows.c_str()), &alias)) return alias;
+        // Elsewhere (a Windows profile with a space): GetMappedFileNameW
+        // returns the long name even if mmap opened an 8.3 alias. Prefer the
+        // file's real, whitespace-free alias when one exists. Keep the long
+        // name if short names are unavailable: never invent a pathname that
+        // callers could not open.
+        // Keep the basename: resolvers also match names longer than 8.3,
+        // such as libdexfile.so, which must not become LIBDEX~1.SO.
+        const size_t slash = windows.find_last_of(L'\\');
+        const std::wstring directory = windows.substr(0, slash);
+        const DWORD size = GetShortPathNameW(directory.c_str(), nullptr, 0);
+        if (size != 0) {
+          std::wstring short_name(size, L'\0');
+          const DWORD length = GetShortPathNameW(directory.c_str(), short_name.data(), size);
+          if (length != 0 && length < size) {
+            short_name.resize(length);
+            if (short_name.find_first_of(L" \t\r\n\v\f") == std::wstring::npos) {
+              windows = short_name + windows.substr(slash);
+            }
+          }
         }
       }
       return LinuxPath(windows.c_str());
