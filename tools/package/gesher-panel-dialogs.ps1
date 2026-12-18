@@ -79,6 +79,8 @@ function Show-ModernConfirmDialog {
         [switch] $CancelIsDefault,
         # App info: the package whose special access switches load in the background.
         [string] $SpecialAccessPackage = $null,
+        # Runtime permissions requested by the app, queried and changed through GesherService.
+        [string] $RuntimePermissionPackage = $null,
         # App details can host settings controls without offering an approving action.
         [switch] $CloseOnly,
         # A second answer beside the confirmation (Settings > Device > NFC reader: "Not NFC").
@@ -234,6 +236,127 @@ function Show-ModernConfirmDialog {
             }
             $accessTimer.Start()
         })
+    }
+
+
+    if ($RuntimePermissionPackage) {
+        $runtimePackage = [string]$RuntimePermissionPackage
+        $runtimePanel = $dialog.FindName('RuntimePermissionPanel')
+        $runtimeStatus = $dialog.FindName('RuntimePermissionStatus')
+        $runtimeList = $dialog.FindName('RuntimePermissionList')
+        $runtimeError = $dialog.FindName('RuntimePermissionError')
+        $runtimePanel.Visibility = 'Visible'
+        $dialog.FindName('RuntimePermissionTitle').Text = if (($flowDirection.ToString() -eq 'RightToLeft')) { 'הרשאות יישום' } else { 'App permissions' }
+        $runtimeStatus.Text = Get-GesherText 'cp_access_loading'
+        $runtimeStatus.Visibility = 'Visible'
+        $runtimeState = @{ Query = $null; Pending = @{}; Closed = $false }
+        $runtimeTimer = [System.Windows.Threading.DispatcherTimer]::new()
+        $runtimeTimer.Interval = [TimeSpan]::FromMilliseconds(100)
+        $runtimeTimer.Add_Tick({
+            if ($runtimeState.Closed) { return }
+            try {
+                if ($runtimeState.Query -and (Test-PanelSpecialAccessDone $runtimeState.Query)) {
+                    $items = Read-AppRuntimePermissionsResult (Receive-PanelSpecialAccess $runtimeState.Query)
+                    $runtimeState.Query = $null
+                    $runtimeStatus.Visibility = 'Collapsed'
+                    if ($null -eq $items) {
+                        $runtimeError.Text = Get-GesherText 'cp_access_unavailable'
+                        $runtimeError.Visibility = 'Visible'
+                    } elseif (@($items).Count -eq 0) {
+                        $runtimeStatus.Text = if (($flowDirection.ToString() -eq 'RightToLeft')) { 'לא נמצאו הרשאות זמן-ריצה שהיישום מבקש.' } else { 'This app has no requested runtime permissions.' }
+                        $runtimeStatus.Visibility = 'Visible'
+                    } else {
+                        $runtimeList.Children.Clear()
+                        $lastGroup = ''
+                        foreach ($item in @($items | Sort-Object Group, Permission)) {
+                            if ($item.Group -and $item.Group -cne $lastGroup) {
+                                $lastGroup = [string]$item.Group
+                                $heading = [System.Windows.Controls.TextBlock]::new()
+                                $heading.Text = Get-PanelRuntimePermissionGroupLabel $lastGroup ($flowDirection.ToString() -eq 'RightToLeft')
+                                $heading.FontSize = 12
+                                $heading.FontWeight = [System.Windows.FontWeights]::SemiBold
+                                $heading.Foreground = [System.Windows.Media.Brushes]::SlateGray
+                                $heading.Margin = [System.Windows.Thickness]::new(0,9,0,2)
+                                $runtimeList.Children.Add($heading) | Out-Null
+                            }
+                            $label = Get-PanelRuntimePermissionLabel $item.Permission ($flowDirection.ToString() -eq 'RightToLeft')
+                            if ($item.Editable) {
+                                $box = [System.Windows.Controls.CheckBox]::new()
+                                $box.Content = $label
+                                $box.Tag = [string]$item.Permission
+                                $box.ToolTip = [string]$item.Permission
+                                $box.IsChecked = [bool]$item.Granted
+                                $box.Margin = [System.Windows.Thickness]::new(0,3,0,3)
+                                $box.MinHeight = 30
+                                $box.Add_Click({
+                                    param($sender, $eventArgs)
+                                    $permission = [string]$sender.Tag
+                                    $wanted = [bool]$sender.IsChecked
+                                    if ($runtimeState.Pending.ContainsKey($permission)) { $sender.IsChecked = -not $wanted; return }
+                                    $sender.IsEnabled = $false
+                                    try {
+                                        if ($permission -cnotmatch '\A[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+\z') {
+                                            throw 'Invalid runtime permission identifier'
+                                        }
+                                        $worker = Start-PanelSpecialAccess @($runtimePackage, $permission, $(if ($wanted) { 'allow' } else { 'deny' })) 'runtime-permissions'
+                                        $runtimeState.Pending[$permission] = @{ Worker = $worker; Box = $sender; Wanted = $wanted }
+                                    } catch {
+                                        $sender.IsEnabled = $true
+                                        $sender.IsChecked = -not $wanted
+                                        $runtimeError.Text = if (($flowDirection.ToString() -eq 'RightToLeft')) { 'שמירת ההרשאה נכשלה.' } else { 'Could not update this permission.' }
+                                        $runtimeError.Visibility = 'Visible'
+                                    }
+                                }.GetNewClosure())
+                                $runtimeList.Children.Add($box) | Out-Null
+                            } else {
+                                $row = [System.Windows.Controls.TextBlock]::new()
+                                $row.Text = "$label — " + $(if ($item.Granted) { if (($flowDirection.ToString() -eq 'RightToLeft')) { 'מופעלת' } else { 'Granted' } } else { if (($flowDirection.ToString() -eq 'RightToLeft')) { 'לא מופעלת' } else { 'Not granted' } })
+                                $row.ToolTip = [string]$item.Permission
+                                $row.Foreground = [System.Windows.Media.Brushes]::SlateGray
+                                $row.Margin = [System.Windows.Thickness]::new(0,3,0,3)
+                                $runtimeList.Children.Add($row) | Out-Null
+                            }
+                        }
+                    }
+                }
+                foreach ($permission in @($runtimeState.Pending.Keys)) {
+                    $change = $runtimeState.Pending[$permission]
+                    if (-not (Test-PanelSpecialAccessDone $change.Worker)) { continue }
+                    $runtimeState.Pending.Remove($permission)
+                    $granted = Read-SetRuntimePermissionResult (Receive-PanelSpecialAccess $change.Worker) $permission
+                    $change.Box.IsEnabled = $true
+                    if ($null -eq $granted) {
+                        $change.Box.IsChecked = -not $change.Wanted
+                        $runtimeError.Text = if (($flowDirection.ToString() -eq 'RightToLeft')) { 'לא ניתן לעדכן את ההרשאה.' } else { 'The permission could not be updated.' }
+                        $runtimeError.Visibility = 'Visible'
+                    } else {
+                        $change.Box.IsChecked = [bool]$granted
+                        $runtimeError.Visibility = 'Collapsed'
+                    }
+                }
+            } catch {
+                Write-PanelLog "runtime permission dialog: $($_.Exception.Message)"
+                $runtimeError.Text = Get-GesherText 'cp_access_unavailable'
+                $runtimeError.Visibility = 'Visible'
+            }
+        }.GetNewClosure())
+        $dialog.Add_Loaded({
+            try {
+                $runtimeState.Query = Start-PanelSpecialAccess @($runtimePackage) 'runtime-permissions'
+                $runtimeTimer.Start()
+            } catch {
+                $runtimeStatus.Visibility = 'Collapsed'
+                $runtimeError.Text = Get-GesherText 'cp_access_unavailable'
+                $runtimeError.Visibility = 'Visible'
+            }
+        }.GetNewClosure())
+        $dialog.Add_Closed({
+            $runtimeState.Closed = $true
+            $runtimeTimer.Stop()
+            if ($runtimeState.Query) { $script:OrphanSpecialAccessWorkers.Add($runtimeState.Query); $runtimeState.Query = $null }
+            foreach ($change in @($runtimeState.Pending.Values)) { $script:OrphanSpecialAccessWorkers.Add($change.Worker) }
+            $runtimeState.Pending.Clear()
+        }.GetNewClosure())
     }
 
     $btnConfirm = $dialog.FindName('BtnConfirm')

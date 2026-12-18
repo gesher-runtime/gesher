@@ -55,6 +55,10 @@ public final class GesherService extends Binder {
     static final int PRIVATE_DATA = IBinder.FIRST_CALL_TRANSACTION + 21;
     static final int NETWORK_ACCESS = IBinder.FIRST_CALL_TRANSACTION + 22;
     static final int PUBLIC_SHELL = IBinder.FIRST_CALL_TRANSACTION + 23;
+    /** Requested runtime permission rows for the Control Center's permission center. */
+    static final int RUNTIME_PERMISSIONS = IBinder.FIRST_CALL_TRANSACTION + 24;
+    /** Apply one explicit runtime permission decision from the host Control Center. */
+    static final int SET_RUNTIME_PERMISSION = IBinder.FIRST_CALL_TRANSACTION + 25;
 
     static final String EXIT_DESCRIPTOR = "com.gesher.ILaunchExit";
     static final int EXIT_STATUS = IBinder.FIRST_CALL_TRANSACTION;
@@ -137,6 +141,14 @@ public final class GesherService extends Binder {
         default String[] specialAccess(String packageName) {
             throw new UnsupportedOperationException("Special access unavailable");
         }
+        /** Runtime permissions requested by an installed app, as RuntimePermissionAccess rows. */
+        default String[] runtimePermissions(String packageName) {
+            throw new UnsupportedOperationException("Runtime permission management unavailable");
+        }
+        /** Apply an explicit runtime permission decision, then return the authoritative state. */
+        default String setRuntimePermission(String packageName, String permission, boolean allowed) {
+            throw new UnsupportedOperationException("Runtime permission management unavailable");
+        }
         /** Turns one switch on or off as the user chose; answers its row afterwards. */
         default String setSpecialAccess(String packageName, String opName, boolean allowed) {
             throw new UnsupportedOperationException("Special access unavailable");
@@ -184,7 +196,7 @@ public final class GesherService extends Binder {
     @Override
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
             throws RemoteException {
-        if (code < INSTALL || code > PUBLIC_SHELL) {
+        if (code < INSTALL || code > SET_RUNTIME_PERMISSION) {
             return super.onTransact(code, data, reply, flags);
         }
         data.enforceInterface(DESCRIPTOR);
@@ -321,6 +333,23 @@ public final class GesherService extends Binder {
                     boolean active = mDevice.deviceAdmin(pkg, revoke);
                     reply.writeNoException();
                     reply.writeBoolean(active);
+                    return true;
+                }
+                case RUNTIME_PERMISSIONS: {
+                    String pkg = data.readString();
+                    data.enforceNoDataAvail();
+                    String[] rows = mDevice.runtimePermissions(pkg);
+                    reply.writeNoException();
+                    reply.writeStringArray(rows);
+                    return true;
+                }
+                case SET_RUNTIME_PERMISSION: {
+                    String pkg = data.readString(), permission = data.readString();
+                    boolean allowed = data.readBoolean();
+                    data.enforceNoDataAvail();
+                    String row = mDevice.setRuntimePermission(pkg, permission, allowed);
+                    reply.writeNoException();
+                    reply.writeString(row);
                     return true;
                 }
                 case SPECIAL_ACCESS: {
@@ -629,6 +658,34 @@ public final class GesherService extends Binder {
                 if (!mBinder.transact(DEVICE_ADMIN, data, reply, 0)) throw olderDevice();
                 reply.readException();
                 return reply.readBoolean();
+            } finally { data.recycle(); reply.recycle(); }
+        }
+
+        /** The app's requested runtime permissions: rows from RuntimePermissionAccess. */
+        public String[] runtimePermissions(String packageName) throws RemoteException {
+            Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR); data.writeString(packageName);
+                if (!mBinder.transact(RUNTIME_PERMISSIONS, data, reply, 0)) throw olderDevice();
+                reply.readException();
+                String[] rows = reply.createStringArray();
+                if (rows == null) throw olderDevice();
+                return rows;
+            } finally { data.recycle(); reply.recycle(); }
+        }
+
+        /** Change one runtime permission and receive its resulting state. */
+        public String setRuntimePermission(String packageName, String permission, boolean allowed)
+                throws RemoteException {
+            Parcel data = Parcel.obtain(), reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR);
+                data.writeString(packageName); data.writeString(permission); data.writeBoolean(allowed);
+                if (!mBinder.transact(SET_RUNTIME_PERMISSION, data, reply, 0)) throw olderDevice();
+                reply.readException();
+                String row = reply.readString();
+                if (row == null) throw olderDevice();
+                return row;
             } finally { data.recycle(); reply.recycle(); }
         }
 

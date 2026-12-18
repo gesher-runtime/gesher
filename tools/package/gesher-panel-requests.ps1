@@ -234,6 +234,7 @@ function Show-AppInfoDialog([string] $pkg, [switch] $FromList, [System.Windows.W
         -CancelText (Get-GesherText 'cp_app_info_close') `
         -IconImage $item.IconImage `
         -SpecialAccessPackage $pkg `
+        -RuntimePermissionPackage $pkg `
         -OwnerWindow $OwnerWindow `
         -CloseOnly
 }

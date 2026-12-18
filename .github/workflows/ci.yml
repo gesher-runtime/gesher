@@ -761,6 +761,7 @@ jobs:
           tests/windows/shell/CameraImagePickerChecks.ps1
           tests/windows/shell/ControlPanelRequestChecks.ps1
           tests/windows/shell/ControlPanelSpecialAccessChecks.ps1
+          tests/windows/shell/ControlPanelRuntimePermissionChecks.ps1
           tests/windows/shell/ControlPanelAccountsChecks.ps1
           tests/windows/shell/UpdateChecks.ps1
           tests/windows/shell/UpdateSignatureChecks.ps1

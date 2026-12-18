@@ -861,6 +861,16 @@ public final class PermissionPolicy extends IPermissionManager.Default {
                 | PackageManager.FLAG_PERMISSION_SYSTEM_FIXED)) == 0;
     }
 
+    /** Host query for the exact package generation; mirrors the Settings editability rule. */
+    boolean canChangeInSettingsForHost(ApkPackage expected, String permission) {
+        if (mCohost) return false;
+        synchronized (mPm) { synchronized (this) {
+            return expected != null && mPm.get(expected.packageName) == expected
+                    && !mPm.isRemovalPending(expected.packageName)
+                    && changeableInSettings(expected.packageName, permission);
+        } }
+    }
+
     private boolean changeable(String pkg, String permission, boolean settings) {
         return settings ? changeableInSettings(pkg, permission) : canRequest(pkg, permission);
     }
@@ -1464,6 +1474,28 @@ public final class PermissionPolicy extends IPermissionManager.Default {
         mDecisions.setProperty(uidKey(installed.uid(), permission), decision);
         mDecisions.setProperty(flagsKey(installed.uid(), permission), Integer.toString(flags));
         for (ApkPackage member : members) mDecisions.remove(legacyKey(member, permission));
+    }
+
+    /**
+     * The Control Center's Settings-style decision, tied to the exact installed APK
+     * generation. Unlike a raw Binder grant, this preserves user-decision flags and
+     * refuses a package replacement between query and commit.
+     */
+    boolean setRuntimePermissionForHost(ApkPackage expected, String permission, boolean allowed) {
+        requireSystem();
+        List<String> revoked = new ArrayList<>();
+        boolean changed = commitUserDecision(expected, null, List.of(permission), allowed,
+                true, true, revoked);
+        if (!changed && (mPm.get(expected.packageName) != expected
+                || mPm.isRemovalPending(expected.packageName))) {
+            throw new SecurityException("Runtime permission owner changed or is retiring");
+        }
+        if (changed) {
+            permissionsChanged(expected,
+                    () -> revoked.stream().anyMatch(name -> !granted(name, expected.packageName)),
+                    revoked.stream().anyMatch(ExternalStorageAccess::isStoragePermission));
+        }
+        return changed;
     }
 
     private void runtimeDecision(String pkg, String permission, int userId, String decision) {

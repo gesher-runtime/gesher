@@ -882,6 +882,16 @@ public final class SystemServer {
         }
 
         @Override
+        public String[] runtimePermissions(String packageName) {
+            return RuntimePermissionAccess.query(mServices.pm, packageName);
+        }
+
+        @Override
+        public String setRuntimePermission(String packageName, String permission, boolean allowed) {
+            return RuntimePermissionAccess.set(mServices.pm, packageName, permission, allowed);
+        }
+
+        @Override
         public String setSpecialAccess(String packageName, String opName, boolean allowed) {
             return setSpecialAccess(packageName, opName, allowed, 0, 0, new String[0]);
         }

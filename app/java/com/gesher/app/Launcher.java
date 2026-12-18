@@ -140,7 +140,7 @@ public final class Launcher {
         if (!com.gesher.server.ProtectedRuntime.enabled()
                 || android.os.Process.myUid() != android.os.Process.SHELL_UID
                 || arguments.length == 0) throw new SecurityException("Private operator admission required");
-        if (!java.util.Set.of("proxy", "windows", "special-access", "device-admin", "accounts",
+        if (!java.util.Set.of("proxy", "windows", "special-access", "runtime-permissions", "device-admin", "accounts",
                 "settings-closed", "settings-shown", "spell-checker", "mobile-data", "app-isolation",
                 "view", "toast-activated", "network-access", "desktop-settings").contains(arguments[0])) {
             throw new IllegalArgumentException("Unsupported private device command");
@@ -401,6 +401,7 @@ public final class Launcher {
             }
             case "keys": return keys(rest);
             case "special-access": return specialAccess(rest);
+            case "runtime-permissions": return runtimePermissions(rest);
             case "device-admin": return deviceAdmin(rest);
             case "accounts": return accounts(rest);
             case "settings-closed": return settingsClosed(rest, false);
@@ -606,6 +607,28 @@ public final class Launcher {
         }
     }
 
+    private static int runtimePermissions(List<String> args) throws Exception {
+        if (args.size() != 1 && args.size() != 3) return usage();
+        if (args.size() == 3 && (!args.get(1).matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
+                || (!"allow".equals(args.get(2)) && !"deny".equals(args.get(2))))) return usage();
+        if (ensureDevice(false) == null) { log(text("no_device")); return 3; }
+        try {
+            if (args.size() == 1) {
+                for (String row : gesher().runtimePermissions(args.get(0))) {
+                    System.out.println(row);
+                }
+            } else {
+                System.out.println(gesher().setRuntimePermission(args.get(0), args.get(1),
+                        "allow".equals(args.get(2))));
+            }
+            return 0;
+        } catch (UnsupportedOperationException unavailable) {
+            log(unavailable.getMessage()); return 4;
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException failure) {
+            log(failure.getMessage()); return 1;
+        }
+    }
+
     private static int specialAccess(List<String> args) throws Exception {
         if (args.size() != 1 && args.size() != 3 && args.size() < 6) return usage();
         if (args.size() >= 3 && !"allow".equals(args.get(2)) && !"deny".equals(args.get(2))) {
@@ -752,7 +775,7 @@ public final class Launcher {
                 + " [--window | --hidden-window | --headless [--keep-task]] [--detach | --wait]"
                 + " | proxy [[PACKAGE] host:port|socks5://host:port|direct|windows] | windows PACKAGE separate|shared"
                 + " | keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]|keys"
-                + " | special-access PACKAGE [OP allow|deny] | accounts [list | remove TYPE NAME] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | list | status | start"
+                + " | special-access PACKAGE [OP allow|deny] | runtime-permissions PACKAGE [PERMISSION allow|deny] | accounts [list | remove TYPE NAME] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | list | status | start"
                 + " | protected-launch APK | shutdown | apk-icon APK | apk-info APK OUT [SNAPSHOT_DIR]"
                 + " | app-isolation PACKAGE [isolated|unisolated]"
                 + " | spell-checker list|use COMPONENT|automatic|enable|disable|language ID"
