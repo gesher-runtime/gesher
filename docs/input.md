@@ -302,6 +302,14 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
     switches. With the legacy assignment disabled, Alt+Shift must not
     switch languages. The host contract test covers the chord and loaded
     layout selection, not Windows' input service or foreground behavior.
+    `tests/windows/tracks/35-language-hotkey.ps1` (windowing shard) drives a
+    real Gesher window with SendInput: imeapp.apk in a single process with a
+    desktop publication written from the real `--desktop-locale` output,
+    en-US and he-IL loaded, and the Toggle setting assigned, unassigned, or
+    unassigned for Windows while the publication says assigned (the
+    fallback alone). It checks each switch, Alt+Shift+Tab, AltGr+Shift and
+    an unready publication, and only records Alt held with Shift tapped
+    twice. It is not the installed protected runtime's private account.
 - **The caret**: CursorAnchorInfo's insertion marker through its matrix,
   less the window's origin on the display, is the window's caret
   (`WindowInput.setCaret`): the system caret (CreateCaret, hidden),
