@@ -15,6 +15,7 @@
 #include <type_traits>
 #include <vector>
 #include <elf.h>
+#include "gesher/code_cache_alias.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -201,7 +202,25 @@ void CheckPrivateCache() {
               ArtShimDirectory() == second && !fs::exists("elsewhere") &&
               ReadFile(root + "/system", &bytes) && bytes == "untouched",
           "private write failure does not select a shared cache");
-  std::puts("PASS ART JNI private-cache: frozen identity, create, reuse, separation and failure");
+  // /proc/self/maps names the stand-in by the protected code cache's
+  // whitespace-free alias, which maps back to the file published here.
+  gesher::app = {"org.example.one", L"/ProgramData/Gesher Protected Android/S-1-5-21-1/desktop-0"};
+  const std::string spaced = ArtShimDirectory() + "/x86_64-0123456789abcdef/libart.so";
+  std::string named, mapped;
+  Require(spaced.find(' ') != std::string::npos && gesher::CodeCacheAliasName(spaced, &named) &&
+              named == "/mnt/gesher/code_cache/gesher-art/x86_64-0123456789abcdef/libart.so" &&
+              gesher::CodeCacheAliasTarget(named.c_str(), &mapped) && mapped == spaced,
+          "maps alias names and reopens the published stand-in");
+  gesher::app.package = "org.example.two";
+  mapped.clear();
+  Require(!gesher::CodeCacheAliasName(spaced, &mapped) && mapped.empty() &&
+              gesher::CodeCacheAliasTarget(named.c_str(), &mapped) && mapped != spaced,
+          "the alias names only this package's own code cache");
+  gesher::usb_storage::active = false;
+  mapped.clear();
+  Require(!gesher::CodeCacheAliasName(spaced, &mapped) && !gesher::CodeCacheAliasTarget(named.c_str(), &mapped) &&
+              mapped.empty(), "ordinary launches have no alias");
+  std::puts("PASS ART JNI private-cache: frozen identity, create, reuse, separation, maps alias and failure");
 }
 
 void* ReadHook() {
