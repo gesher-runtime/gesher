@@ -46,8 +46,12 @@ def main():
         pos = text.index('\n' + signature) + 1
         return text[pos:text.index('\n}', pos) + 2]
 
+    # The maps alias of that cache comes from the same identity
+    # (code_cache_alias.h); the fixture checks it names the published file.
     cache = {
-        '@APP_DIRECTORY@': (function(storage, 'std::string ProtectedAppDataDirectory()')
+        '@APP_DIRECTORY@': ('\n'.join(function(storage, name) for name in
+                                       ('std::string ProtectedAppDataDirectory()',
+                                        'bool CodeCacheAliasTarget(', 'bool CodeCacheAliasName('))
                             if 'ProtectedAppDataDirectory()' in implementation else ''),
         '@IMAGE_FILES@': '\n'.join(function(files, name) for name in
                                   ('bool ReadFile(', 'void MakeDirectories(', 'bool WriteOnce(')),
@@ -82,7 +86,7 @@ def main():
         cpp.write_text(fixture, encoding='utf-8')
         command = shlex.split(os.environ.get('CXX', 'c++')) + [
             '-std=c++20', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-pthread',
-            str(cpp), '-o', str(binary)]
+            '-iquote', str(ROOT / 'compat/posix/include'), str(cpp), '-o', str(binary)]
         if args.sanitize:
             command += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                         '-fno-omit-frame-pointer', '-fno-pie', '-no-pie']
