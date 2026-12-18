@@ -62,7 +62,9 @@ no symbol.
 
 - `compat/bionic/art_shim.cc` writes a small ELF64 x86-64 object to
   `<cache>/x86_64-<64-bit hash of its bytes>/libart.so`, where `<cache>` is
-  `$ANDROID_DATA/data/<package>/code_cache/gesher-art` for a protected app and
+  `$ANDROID_DATA/data/<package>/code_cache/gesher-art` for a protected app
+  (named `/mnt/gesher/code_cache/gesher-art/...` in its `/proc/self/maps`, a
+  whitespace-free name for the same file, ADR 0098) and
   `$ANDROID_DATA/system/gesher-art` for a system or non-protected process
   (once; a process that has an older one mapped keeps it) and loads it with
   the ELF loader. After loading, it removes the directories of other images
