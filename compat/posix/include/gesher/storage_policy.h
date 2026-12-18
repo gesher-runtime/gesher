@@ -24,6 +24,15 @@ std::wstring ExternalStorageAppDataDirectory();
 // launch identity. Empty for system processes and non-protected launches.
 std::string ProtectedAppDataDirectory();
 
+// This protected app's code cache under its whitespace-free name
+// (code_cache_alias.h). CodeCacheAliasTarget: for MapPath, `path` under
+// code_cache_alias::kPrefix as the same name under the code cache.
+// CodeCacheAliasName: for /proc/self/maps, a Linux path in the code cache as
+// named under kPrefix. Both are false in system processes, non-protected
+// launches, and for names they do not cover.
+bool CodeCacheAliasTarget(const char* path, std::string* target);
+bool CodeCacheAliasName(const std::string& guest, std::string* alias);
+
 // App aliases and policy checks use the same frozen launch user profile.
 // System tools without an app identity retain their ordinary environment.
 std::wstring ExternalStorageUserProfile();
