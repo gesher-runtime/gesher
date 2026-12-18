@@ -136,6 +136,23 @@ to the shared system directory. A failure in the private cache does not
 fall back to shared storage. System processes and non-protected launches
 keep `$ANDROID_DATA/system/gesher-art`.
 
+A protected app's data root (`%ProgramData%\Gesher Protected Android`) always
+contains a space, and resolvers read the maps pathname with `%s`. Short (8.3)
+names cannot be relied on to avoid it: a volume may have none, and the app's
+AppContainer token can neither list nor open the directories above its own
+data, so it cannot look one up. Inside a protected app's processes,
+`/mnt/gesher/code_cache` is therefore a second name for that app's own code
+cache (`getCodeCacheDir()`), resolved by gesher-base's path layer
+(`compat/posix/include/gesher/code_cache_alias.h`), and `/proc/self/maps`
+(and `map_files`) names files in the code cache through it when the long
+name has whitespace: the stand-in is
+`/mnt/gesher/code_cache/gesher-art/x86_64-<hash>/libart.so`. The alias opens
+the same path with the same token and checks; it is not a directory, link or
+grant on disk, nothing new is created, no ACL changes, and `realpath` (so
+`getCanonicalPath`) returns the long name in the code cache. Other processes
+and other names are unaffected; files elsewhere still get the 8.3 spelling
+when Windows provides one.
+
 After loading it, the layer compares the mapped
 read-execute segment with the image it built and the GOT with its targets, and
 fails for good if either differs (another process could replace the file
