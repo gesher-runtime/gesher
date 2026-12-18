@@ -3,6 +3,7 @@
 
 #include "storage_policy.h"
 #include <gesher/shared_storage_policy.h>
+#include <gesher/code_cache_alias.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -886,6 +887,18 @@ std::string ProtectedAppDataDirectory() {
   if (identity.package.empty() || identity.data_root.empty() ||
       !usb_storage::ProtectedRuntimeEnabled()) return {};
   return LinuxPath(identity.data_root.c_str()) + "/data/" + identity.package;
+}
+
+bool CodeCacheAliasTarget(const char* path, std::string* target) {
+  // Every MapPath comes here: decide on the name before the identity.
+  if (path == nullptr || !code_cache_alias::Named(path)) return false;
+  const std::string data = ProtectedAppDataDirectory();
+  return !data.empty() && code_cache_alias::Resolve(path, data + "/code_cache", target);
+}
+
+bool CodeCacheAliasName(const std::string& guest, std::string* alias) {
+  const std::string data = ProtectedAppDataDirectory();
+  return !data.empty() && code_cache_alias::Name(guest, data + "/code_cache", alias);
 }
 
 const std::wstring& ExternalStorageMediaNtRoot() { return Identity().media_nt_root; }
