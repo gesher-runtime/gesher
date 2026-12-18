@@ -143,6 +143,8 @@ std::string Narrow(const wchar_t* input) {
 std::wstring ExternalStorageDataRoot() { return {}; }
 bool CheckExternalStorageAccess(const std::wstring&, AccessKind) { return true; }
 bool CheckExternalStorageHandle(void*, AccessKind) { return true; }
+// A system process: no protected code cache alias (tests/paths/code_cache_alias_test.cc).
+static bool CodeCacheAliasTarget(const char*, std::string*) { return false; }
 static bool BinderDeviceExists() { return false; }
 static int SystemFontPath(const char*, std::wstring*) { return 0; }
 // The PC storage volumes are off in this fixture (tests/paths/pc_storage_policy_test.cc).
