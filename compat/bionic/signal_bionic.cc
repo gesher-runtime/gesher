@@ -23,7 +23,9 @@
 //    if the handlers have SA_RESTART, else, and always for a timed wait as
 //    the kernel's -ERESTART_RESTARTBLOCK, it fails with EINTR) and the shim's
 //    pthread waits (mutex, condition variable, join, once: a spurious wake
-//    after the handler). It cannot
+//    after the handler). A thread waiting in recv, recvfrom, recvmsg, accept,
+//    poll, select or epoll_wait takes it within a few milliseconds (the wait
+//    is a row of short waits, socket_bionic.cc). It cannot
 //    interrupt x86-64 code or other blocking calls, which take it at their
 //    next delivery point. A handler of translated code leaves the
 //    interrupted code's FPCR/FPSR as they were, as sigreturn does.
@@ -557,7 +559,10 @@ size_t MinSigstksz() {
 [[noreturn]] void Terminate(int sig) {
   std::fprintf(stderr, "gesher bionic: signal %d (SIG%s) with its default action: terminating\n",
                sig, sig < 32 && kNames[sig] ? kNames[sig] : "RT");
-  if (DefaultDumpsCore(sig)) PrintGuestState();
+  // Also for the signals that dump no core: a program that ends itself (its own
+  // kill(getpid(), SIGKILL), as anti-tamper code does) names the guest code
+  // that did it; nothing is printed on a thread with no guest code under way.
+  PrintGuestState();
   // A forked child ends as Linux ends a process a signal kills: no stdio
   // flush (its buffers are copies of the parent's), no exit work, and an exit
   // code its parent reads as that signal (ADR 0092). Elsewhere stdio is
