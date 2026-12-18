@@ -841,6 +841,9 @@ PathKind MapPath(const char* path, std::wstring* windows) {
     std::replace(windows->begin(), windows->end(), L'/', L'\\');
     return PathKind::kFile;
   }
+  // A protected app's code cache by its whitespace-free name, the one
+  // /proc/self/maps shows (gesher/code_cache_alias.h): the same path.
+  if (std::string target; CodeCacheAliasTarget(path, &target)) return MapPath(target.c_str(), windows);
   // "//name" is left to Windows as a UNC path; POSIX lets an implementation
   // give a leading "//" its own meaning. A name with a character Windows
   // reserves (':' and the like) is stored encoded (gesher/reserved_names.h).
