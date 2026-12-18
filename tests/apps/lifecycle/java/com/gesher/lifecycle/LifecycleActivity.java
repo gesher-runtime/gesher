@@ -262,6 +262,16 @@ public class LifecycleActivity extends Activity {
                 }
                 if (!new File(path).isFile()) throw new AssertionError("ART layer has no backing file");
                 requireMappedInode(fields, path);
+                // The resolver opens the token it read, not its canonical
+                // form: that name itself must reach the same ELF file.
+                requireMappedInode(fields, fields[5]);
+                byte[] magic = new byte[4];
+                try (java.io.FileInputStream input = new java.io.FileInputStream(fields[5])) {
+                    if (input.read(magic) != 4 || magic[0] != 0x7f || magic[1] != 'E'
+                            || magic[2] != 'L' || magic[3] != 'F') {
+                        throw new AssertionError("ART layer pathname does not open its ELF file");
+                    }
+                }
                 layers++;
             }
             // The ELF loader may copy an app library into anonymous memory;
