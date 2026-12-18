@@ -1158,6 +1158,8 @@ jobs:
           "$RUNNER_TEMP/gesher-unc-paths"
           c++ -std=c++17 -Wall -Wextra -Werror tests/paths/reserved_names_test.cc -o "$RUNNER_TEMP/gesher-reserved-names"
           "$RUNNER_TEMP/gesher-reserved-names"
+          c++ -std=c++20 -Wall -Wextra -Werror tests/paths/code_cache_alias_test.cc -o "$RUNNER_TEMP/gesher-code-cache-alias"
+          "$RUNNER_TEMP/gesher-code-cache-alias"
 
       - name: Anonymous mapping zeroing and protection contracts
         if: matrix.group == 'native'
