@@ -8,7 +8,10 @@ import java.util.function.BooleanSupplier;
 /** Real desktop filesystem operations through the closed WTS-user helper. */
 public final class DesktopFiles {
     private DesktopFiles() {}
+    // desktop_filesystem_wire.h Operation values, by the enum names (tools/test_desktop_operations.py).
     static final int STAT = 1, LIST = 2, CREATE = 3, MOVE = 4, DELETE = 5, SAME = 6;
+    static final int OPEN_URL = 10, URL_HANDLER = 11, LOCATION_STATUS = 13, LOCATION_FIX = 14,
+            FILE_TYPE_HANDLER = 15, OPEN_CALENDAR_EVENT = 16;
     static boolean enabled() {
         String value = System.getenv("GESHER_DESKTOP_RESOURCES");
         return value != null && !value.isEmpty();
@@ -85,10 +88,10 @@ public final class DesktopFiles {
     // desktop_filesystem_wire.h. Separate status and position channels:
     // asking whether location is enabled must never request coordinates.
     static String[] locationStatus() throws IOException {
-        return nativeQuery(13, new String[0], 0);
+        return nativeQuery(LOCATION_STATUS, new String[0], 0);
     }
     static String[] locationFix(boolean high, long maxAgeMs, long timeoutMs) throws IOException {
-        return nativeQuery(14, new String[]{Long.toString(Math.min(maxAgeMs, 86_400_000L)),
+        return nativeQuery(LOCATION_FIX, new String[]{Long.toString(Math.min(maxAgeMs, 86_400_000L)),
                 Long.toString(timeoutMs)}, high ? 1 : 0);
     }
     static boolean openUrl(String url) throws IOException {
@@ -99,11 +102,27 @@ public final class DesktopFiles {
         if (!"ms-settings:privacy-location".equals(url)
                 && !java.util.Set.of("http", "https", "mailto", "tel", "sms", "geo")
                         .contains(url.substring(0, colon).toLowerCase(java.util.Locale.ROOT))) return false;
-        return answer(nativeQuery(10, new String[]{url}, 0));
+        return answer(nativeQuery(OPEN_URL, new String[]{url}, 0));
     }
     static boolean hasUrlHandler(String scheme) throws IOException {
         if (scheme == null || !scheme.matches("[A-Za-z][A-Za-z0-9+.-]{0,63}")) return false;
-        return answer(nativeQuery(11, new String[]{scheme}, 0));
+        return answer(nativeQuery(URL_HANDLER, new String[]{scheme}, 0));
+    }
+    /** A default app for a file extension (".ics"); desktop_filesystem_wire.h kFileTypeHandler. */
+    static boolean hasFileTypeHandler(String extension) throws IOException {
+        if (extension == null || !extension.matches("\\.[A-Za-z0-9]{1,16}")) return false;
+        return answer(nativeQuery(FILE_TYPE_HANDLER, new String[]{extension}, 0));
+    }
+    /**
+     * One message of the desktop bridge carries at most 64 KiB of arguments
+     * (desktop_filesystem_host.inc): an event this long is not carried.
+     */
+    static final int MAX_CALENDAR_EVENT_CHARS = 32000;
+    /** The event opened by the user's .ics app (calendar_event_win.h); kOpenCalendarEvent. */
+    static boolean openCalendarEvent(String ics) throws IOException {
+        if (ics == null || ics.isEmpty() || ics.length() > MAX_CALENDAR_EVENT_CHARS || ics.indexOf('\0') >= 0)
+            return false;
+        return answer(nativeQuery(OPEN_CALENDAR_EVENT, new String[]{ics}, 0));
     }
     private static boolean answer(String[] values) throws IOException {
         if (values == null || values.length != 1 || !("0".equals(values[0]) || "1".equals(values[0])))

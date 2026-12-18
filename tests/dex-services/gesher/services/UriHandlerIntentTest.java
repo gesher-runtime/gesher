@@ -24,7 +24,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /**
- * Windows' mailto/tel/sms/geo handlers as Android activities
+ * Windows' mailto/tel/sms/geo handlers and calendar app as Android activities
  * (com.gesher.server.WindowsUriHandlers), through the production PackageManagerService
  * and ActivityTaskManagerService and the real Windows association of this machine
  * (WindowsHost.hasUrlHandler: AssocQueryStringW). For each scheme: resolveIntent finds the
@@ -33,6 +33,9 @@ import java.util.function.Predicate;
  * The external opener and DIAL confirmation/shell backend are isolated boundaries: nothing
  * opens. DIAL queues its work and opens only after the controlled confirmation accepts;
  * a second request declines confirmation. Real Windows dialog behavior is tested separately.
+ * "Add to calendar" (ACTION_INSERT of a new event, type-only and data-only) resolves exactly
+ * when Windows has a default app for .ics (WindowsHost.hasFileTypeHandler) and then hands the
+ * event's iCalendar text to the captured opener (ActivityTaskManagerService.sOpenCalendarEvent).
  * Prints "UriHandlerIntentTest all passed".
  */
 public final class UriHandlerIntentTest {
@@ -113,10 +116,18 @@ public final class UriHandlerIntentTest {
         opener.setAccessible(true);
         Object previousOpener = opener.get(null);
         opener.set(null, (Predicate<String>) url -> opened.add(url));
+        Method hasFileType = host.getMethod("hasFileTypeHandler", String.class);
+        List<String> calendarEvents = Collections.synchronizedList(new ArrayList<>());
+        Field calendarOpener = atmsClass.getDeclaredField("sOpenCalendarEvent");
+        calendarOpener.setAccessible(true);
+        Object previousCalendarOpener = calendarOpener.get(null);
+        calendarOpener.set(null, (Predicate<String>) calendarEvents::add);
         try (DialCapture dial = new DialCapture(atms, opened)) {
-            checkCases(hasHandler, pm, resolve, packageInfo, atmsClass, atms, opened, dial);
+            checkCases(hasHandler, pm, resolve, packageInfo, atmsClass, atms, opened, dial,
+                    hasFileType, calendarEvents);
         } finally {
             opener.set(null, previousOpener);
+            calendarOpener.set(null, previousCalendarOpener);
         }
         System.out.println("UriHandlerIntentTest all passed");
         System.out.flush();
@@ -124,7 +135,7 @@ public final class UriHandlerIntentTest {
 
     private static void checkCases(Method hasHandler, Object pm, Method resolve,
             Method packageInfo, Class<?> atmsClass, Object atms, List<String> opened,
-            DialCapture capturedDial) throws Exception {
+            DialCapture capturedDial, Method hasFileType, List<String> calendarEvents) throws Exception {
         Method start = null;
         for (Method m : atmsClass.getDeclaredMethods()) {
             if (m.getName().equals("start") && m.getParameterCount() == 8) start = m;
@@ -198,6 +209,7 @@ public final class UriHandlerIntentTest {
                     + (registered ? "registered: resolves and opens " + expected
                             : "not registered: no activity, START_INTENT_NOT_RESOLVED"));
         }
+        if (checkCalendar(hasFileType, pm, resolve, start, atms, calendarEvents)) registeredCount++;
         PackageInfo pi = (PackageInfo) packageInfo.invoke(pm, PACKAGE, (long) PackageManager.GET_ACTIVITIES, 0);
         require((registeredCount > 0) == (pi != null), "getPackageInfo(" + PACKAGE + ") " + pi
                 + " with " + registeredCount + " Windows handlers");
@@ -217,5 +229,43 @@ public final class UriHandlerIntentTest {
         }
         System.out.println("UriHandlerIntentTest: CALL, mms and SEND message/rfc822 have no Windows handler activity");
         require(capturedDial.pending.isEmpty(), "URI cases leave no queued DIAL work");
+    }
+
+    /** Both forms apps use for "Add to calendar"; returns whether Windows has a .ics app. */
+    private static boolean checkCalendar(Method hasFileType, Object pm, Method resolve, Method start,
+            Object atms, List<String> calendarEvents) throws Exception {
+        boolean registered = (Boolean) hasFileType.invoke(null, ".ics");
+        Intent typeOnly = new Intent(Intent.ACTION_INSERT).setType("vnd.android.cursor.item/event");
+        Intent dataOnly = new Intent(Intent.ACTION_INSERT, Uri.parse("content://com.android.calendar/events"));
+        for (Intent intent : new Intent[] { typeOnly, dataOnly }) {
+            intent.putExtra("beginTime", 1806561000000L)   // 2027-04-01T06:30:00Z
+                    .putExtra("endTime", 1806566400000L)   // 2027-04-01T08:00:00Z
+                    .putExtra("title", "Gesher test");
+            ResolveInfo ri = (ResolveInfo) resolve.invoke(pm, intent, null,
+                    (long) PackageManager.MATCH_DEFAULT_ONLY, 0);
+            require(registered == (ri != null && PACKAGE.equals(ri.activityInfo.packageName)),
+                    "calendar: Windows .ics app " + registered + " but resolveIntent " + ri + " for " + intent);
+            int before = calendarEvents.size();
+            Object result = start.invoke(atms, null, intent, null, "gesher.services", null, null, -1, null);
+            if (registered) {
+                require(Integer.valueOf(ActivityManager.START_SUCCESS).equals(result), "calendar: start returned " + result);
+                require(calendarEvents.size() == before + 1, "calendar: one event handed to Windows");
+                String ics = calendarEvents.get(before);
+                require(ics.startsWith("BEGIN:VCALENDAR\r\n") && ics.contains("\r\nSUMMARY:Gesher test\r\n")
+                        && ics.contains("\r\nDTSTART:20270401T063000Z\r\nDTEND:20270401T080000Z\r\n"),
+                        "calendar: the event's iCalendar text: " + ics);
+            } else {
+                require(Integer.valueOf(ActivityManager.START_INTENT_NOT_RESOLVED).equals(result),
+                        "calendar: start without a Windows .ics app returned " + result);
+                require(calendarEvents.size() == before, "calendar: opened without a Windows .ics app");
+            }
+        }
+        Intent existing = new Intent(Intent.ACTION_EDIT, Uri.parse("content://com.android.calendar/events/42"));
+        require(resolve.invoke(pm, existing, null, (long) PackageManager.MATCH_DEFAULT_ONLY, 0) == null,
+                "calendar: EDIT of an existing event resolves");
+        System.out.println("UriHandlerIntentTest: calendar Windows .ics app "
+                + (registered ? "registered: type-only and data-only INSERT resolve and open the event file text"
+                        : "not registered: no activity, START_INTENT_NOT_RESOLVED"));
+        return registered;
     }
 }

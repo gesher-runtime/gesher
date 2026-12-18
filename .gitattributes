@@ -1,1 +1,4 @@
 * text=auto eol=lf
+
+# RFC 5545 golden files: their CRLF line ends are the contract.
+tests/uri-handlers/calendar/*.ics -text

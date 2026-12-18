@@ -1,0 +1,369 @@
+/*
+ * Copyright (C) 2026 The Gesher Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.gesher.server;
+
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
+import android.provider.CalendarContract;
+import android.provider.CalendarContract.Events;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Predicate;
+
+/**
+ * Host contracts of "Add to calendar" (ACTION_INSERT/ACTION_EDIT of a new CalendarContract
+ * event) through the unchanged production WindowsUriHandlers, CalendarEventIcs and
+ * RecurrenceRuleSyntax, on AOSP's own Intent, IntentFilter and Uri (android-all 16).
+ * The only test double is Windows' answer for a file type, defined here.
+ *
+ * <p>Golden iCalendar files are in the directory given as the first argument.
+ */
+public final class CalendarInsertContracts {
+    private static int sChecks;
+    private static Path sGolden;
+
+    static final String CALENDAR = WindowsUriHandlers.PACKAGE + ".WindowsCalendarActivity";
+    static final String ITEM = "vnd.android.cursor.item/event";
+    static final String DIR = "vnd.android.cursor.dir/event";
+    static final Instant NOW = Instant.parse("2027-03-09T10:12:45.678Z");
+    static final ZoneId JERUSALEM = ZoneId.of("Asia/Jerusalem");
+    static final String UID = "3f8e2c1a-0b5d-4e6f-9a7b-1c2d3e4f5a6b";
+
+    private static void check(boolean condition, String what) {
+        if (!condition) throw new AssertionError(what);
+        sChecks++;
+    }
+
+    private static void equal(Object expected, Object actual, String what) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError(what + ": expected <" + expected + "> but was <" + actual + ">");
+        }
+        sChecks++;
+    }
+
+    /** Windows' answer for file types: these extensions have a default app; records questions. */
+    private static final class TestFileTypes implements Predicate<String> {
+        final List<String> registered = new ArrayList<>();
+        final List<String> asked = new ArrayList<>();
+        TestFileTypes(String... extensions) { registered.addAll(List.of(extensions)); }
+        @Override public boolean test(String extension) {
+            asked.add(extension);
+            return registered.contains(extension);
+        }
+    }
+
+    private static String resolved(WindowsUriHandlers handlers, Intent intent) {
+        List<ResolveInfo> all = handlers.queryIntentActivities(intent, null, PackageManager.MATCH_DEFAULT_ONLY);
+        check(all.size() <= 1, "at most one handler activity per request");
+        return all.isEmpty() ? null : all.get(0).activityInfo.name;
+    }
+
+    /** The two forms apps use: a type and no data, or Events.CONTENT_URI and no type. */
+    static Intent typeOnly(String action) {
+        return new Intent(action).setType(ITEM);
+    }
+
+    static Intent dataOnly(String action) {
+        return new Intent(action, Events.CONTENT_URI);
+    }
+
+    static void resolutionFollowsWindows() {
+        TestFileTypes ics = new TestFileTypes();
+        List<String> schemesAsked = new ArrayList<>();
+        WindowsUriHandlers handlers = new WindowsUriHandlers(scheme -> {
+            schemesAsked.add(scheme);
+            return false;
+        }, ics);
+
+        equal(null, resolved(handlers, typeOnly(Intent.ACTION_INSERT)), "type-only without a Windows .ics app");
+        equal(null, resolved(handlers, dataOnly(Intent.ACTION_INSERT)), "data-only without a Windows .ics app");
+        check(!handlers.exists(), "no handler: no package");
+        equal(null, handlers.activityInfo(CALENDAR, 0), "no handler: getActivityInfo");
+        check(ics.asked.contains(".ics"), "Windows is asked about the .ics file type");
+        check(!schemesAsked.contains("ics") && !schemesAsked.contains(".ics") && !schemesAsked.contains("content"),
+                "the calendar is never asked about as a URI scheme: " + schemesAsked);
+
+        ics.registered.add(".ics");
+        equal(CALENDAR, resolved(handlers, typeOnly(Intent.ACTION_INSERT)), "INSERT, type item/event, no data");
+        equal(CALENDAR, resolved(handlers, new Intent(Intent.ACTION_INSERT).setType(DIR)), "INSERT, type dir/event, no data");
+        equal(CALENDAR, resolved(handlers, dataOnly(Intent.ACTION_INSERT)), "INSERT of Events.CONTENT_URI, no type");
+        equal(CALENDAR, resolved(handlers, new Intent(Intent.ACTION_INSERT).setDataAndType(Events.CONTENT_URI, DIR)),
+                "INSERT of Events.CONTENT_URI with its type");
+        equal(CALENDAR, resolved(handlers, typeOnly(Intent.ACTION_EDIT)), "EDIT of a new event (no event id)");
+        equal(CALENDAR, resolved(handlers, dataOnly(Intent.ACTION_EDIT)), "EDIT of Events.CONTENT_URI");
+        equal(CALENDAR, resolved(handlers, new Intent(Intent.ACTION_INSERT, Uri.parse("content://com.android.calendar/events"))),
+                "Events.CONTENT_URI spelled by the app");
+        check(handlers.exists(), "a Windows .ics app: the package exists");
+
+        PackageInfo pi = handlers.packageInfo(PackageManager.GET_ACTIVITIES);
+        check(pi != null && pi.activities.length == 1 && CALENDAR.equals(pi.activities[0].name),
+                "getPackageInfo lists the calendar activity only");
+        ActivityInfo info = handlers.activityInfo(CALENDAR, 0);
+        check(info != null && info.exported && "Windows calendar app".equals(info.nonLocalizedLabel),
+                "the activity's label has the siblings' form");
+        List<ResolveInfo> listed = handlers.queryIntentActivities(typeOnly(Intent.ACTION_INSERT), null,
+                PackageManager.MATCH_DEFAULT_ONLY | PackageManager.GET_RESOLVED_FILTER);
+        equal("Windows calendar app", listed.get(0).nonLocalizedLabel, "the chooser label");
+        IntentFilter filter = listed.get(0).filter;
+        check(filter.hasAction(Intent.ACTION_INSERT) && filter.hasAction(Intent.ACTION_EDIT)
+                && filter.hasCategory(Intent.CATEGORY_DEFAULT) && !filter.hasCategory(Intent.CATEGORY_BROWSABLE)
+                && filter.hasDataType(ITEM) && filter.hasDataType(DIR) && filter.countDataSchemes() == 0,
+                "the filter of AOSP Calendar's EditEventActivity");
+        equal(1, handlers.filters().size(), "one filter for package visibility");
+
+        ics.registered.clear();
+        equal(null, resolved(handlers, typeOnly(Intent.ACTION_INSERT)), "after the .ics association is removed");
+    }
+
+    static void onlyNewEventRequests() {
+        WindowsUriHandlers handlers = new WindowsUriHandlers(scheme -> true, new TestFileTypes(".ics"));
+        // Calendar would edit event 42 of its provider; no PC app has that event.
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_EDIT, existingEvent(42))), "EDIT of an existing event");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, existingEvent(42))), "INSERT naming an existing event");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_EDIT).setDataAndType(existingEvent(42), ITEM)),
+                "EDIT of an existing event with its type");
+        // Unrelated content:// requests do not reach the calendar.
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_VIEW, Events.CONTENT_URI)), "VIEW of events");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_VIEW).setType(ITEM)), "VIEW of type item/event");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, CalendarContract.Calendars.CONTENT_URI)),
+                "INSERT of calendars");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, CalendarContract.Reminders.CONTENT_URI)),
+                "INSERT of reminders");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, Uri.parse("content://com.android.contacts/contacts"))),
+                "INSERT of contacts");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, Uri.parse("content://com.example.events/events"))),
+                "INSERT of another provider's events, no type");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT).setType("image/png")), "INSERT of an image type");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, Uri.parse("https://example.com/events"))),
+                "INSERT of an https URI");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT).setDataAndType(Uri.parse("https://example.com/e"), ITEM)),
+                "an event type over https (the filter has no scheme: content and file only)");
+        check(!WindowsUriHandlers.isCalendarRequest(new Intent(Intent.ACTION_VIEW, Events.CONTENT_URI)),
+                "VIEW is not a calendar request");
+        check(WindowsUriHandlers.isCalendarRequest(dataOnly(Intent.ACTION_INSERT)), "data-only INSERT is one");
+        equal(null, WindowsUriHandlers.windowsUri(dataOnly(Intent.ACTION_INSERT)), "no URI is handed to Windows");
+
+        // An explicit component is still matched against its filter.
+        Intent explicitMail = new Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:a@example.com"))
+                .setComponent(new ComponentName(WindowsUriHandlers.PACKAGE, CALENDAR));
+        equal(null, resolved(handlers, explicitMail), "the calendar component with a mailto request");
+        Intent explicitInsert = dataOnly(Intent.ACTION_INSERT)
+                .setComponent(new ComponentName(WindowsUriHandlers.PACKAGE, CALENDAR));
+        equal(CALENDAR, resolved(handlers, explicitInsert), "the calendar component with a data-only insert");
+        Intent namedPackage = typeOnly(Intent.ACTION_INSERT).setPackage("com.google.android.calendar");
+        equal(null, resolved(handlers, namedPackage), "a request for another calendar package");
+    }
+
+    static Uri existingEvent(long id) {
+        return android.content.ContentUris.withAppendedId(Events.CONTENT_URI, id);
+    }
+
+    // --- iCalendar --------------------------------------------------------------------------
+
+    private static String ics(Intent intent) {
+        return CalendarEventIcs.fromIntent(intent, NOW, JERUSALEM, UID);
+    }
+
+    private static void golden(String name, String actual) throws IOException {
+        String expected = Files.readString(sGolden.resolve(name), StandardCharsets.UTF_8);
+        equal(expected, actual, "golden " + name);
+        checkRfc5545Lines(name, actual);
+    }
+
+    /** Every line ends in CRLF, is at most 75 octets and is whole UTF-8. */
+    private static void checkRfc5545Lines(String name, String ics) {
+        check(ics.endsWith("\r\n"), name + ": ends with CRLF");
+        for (String line : ics.split("\r\n", -1)) {
+            check(line.indexOf('\n') < 0 && line.indexOf('\r') < 0, name + ": a bare line break");
+            byte[] octets = line.getBytes(StandardCharsets.UTF_8);
+            check(octets.length <= 75, name + ": " + octets.length + " octets: " + line);
+            check(new String(octets, StandardCharsets.UTF_8).equals(line), name + ": whole characters per line");
+        }
+    }
+
+    private static long millis(String instant) {
+        return Instant.parse(instant).toEpochMilli();
+    }
+
+    static void timedEvent() throws IOException {
+        Intent intent = dataOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-04-01T06:30:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-04-01T08:00:00Z"))
+                .putExtra(Events.TITLE, "Dentist; Dr. Levi, room 3")
+                .putExtra(Events.DESCRIPTION, "Bring: card\\ID\r\nand the form\nline three")
+                .putExtra(Events.EVENT_LOCATION, "Herzl St 1, Haifa")
+                .putExtra(Events.RRULE, "FREQ=WEEKLY;COUNT=4;BYDAY=TH")
+                .putExtra(Events.AVAILABILITY, Events.AVAILABILITY_FREE)
+                .putExtra(Events.ACCESS_LEVEL, Events.ACCESS_PRIVATE)
+                .putExtra(Intent.EXTRA_EMAIL, "dana@example.com, noa@example.org;not-an-address  dana@example.com");
+        golden("timed.ics", ics(intent));
+    }
+
+    static void hebrewFolding() throws IOException {
+        Intent intent = typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-09-12T15:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-09-12T16:30:00Z"))
+                .putExtra(Events.TITLE, "תור לקופת חולים: בדיקת דם, מרפאת הדר; להגיע בצום של 12 שעות")
+                .putExtra(Events.DESCRIPTION, "שלום! 📅 זוהי תזכורת לתור שלך. נא להביא תעודת זהות וטופס 17.\n"
+                        + "Hebrew and English mixed: ביטול עד 24 שעות לפני התור, אחרת יחויב דמי אי-הגעה.")
+                .putExtra(Events.EVENT_LOCATION, "רחוב הרצל 15, תל אביב-יפו")
+                .putExtra(Events.AVAILABILITY, Events.AVAILABILITY_TENTATIVE)
+                .putExtra(Events.ACCESS_LEVEL, Events.ACCESS_PUBLIC);
+        String actual = ics(intent);
+        golden("hebrew.ics", actual);
+        // Unfolding (RFC 5545 section 3.1) gives back the text the app sent.
+        String unfolded = actual.replace("\r\n ", "");
+        check(unfolded.contains("SUMMARY:תור לקופת חולים: בדיקת דם\\, מרפאת הדר\\; להגיע בצום של 12 שעות\r\n"),
+                "the Hebrew title survives folding");
+        check(unfolded.contains("📅"), "a character outside the BMP survives folding");
+    }
+
+    static void allDayEvents() throws IOException {
+        Intent oneDay = typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-03-11T00:00:00Z"))
+                .putExtra(Events.TITLE, "Yom Ha'atzmaut")
+                .putExtra(Events.RRULE, "FREQ=YEARLY;UNTIL=20300310");
+        golden("all-day.ics", ics(oneDay));
+
+        String threeDays = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-03-12T10:00:00Z")));
+        check(threeDays.contains("DTSTART;VALUE=DATE:20270310\r\nDTEND;VALUE=DATE:20270313\r\n"),
+                "an end within a day includes that day (exclusive next-day end)");
+        String noEnd = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z")));
+        check(noEnd.contains("DTSTART;VALUE=DATE:20270310\r\nDTEND;VALUE=DATE:20270311\r\n"),
+                "no end: one day");
+        String sameInstant = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-03-10T00:00:00Z")));
+        check(sameInstant.contains("DTEND;VALUE=DATE:20270311\r\n"), "an all-day event lasts at least one day");
+        String timedRule = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z"))
+                .putExtra(Events.RRULE, "FREQ=YEARLY;UNTIL=20300310T000000Z"));
+        check(!timedRule.contains("RRULE"), "an all-day event's UNTIL must be a DATE");
+    }
+
+    static void utcAndDefaults() throws IOException {
+        // No times: Calendar's default, the next half hour of the user's clock, for an hour.
+        golden("defaults.ics", ics(typeOnly(Intent.ACTION_INSERT)));
+        equal(millis("2027-03-09T10:30:00Z"), CalendarEventIcs.defaultBegin(NOW, ZoneId.of("UTC")),
+                "before hh:30: hh:30");
+        equal(millis("2027-03-09T11:00:00Z"), CalendarEventIcs.defaultBegin(Instant.parse("2027-03-09T10:30:00Z"),
+                ZoneId.of("UTC")), "at hh:30: the next hour");
+        // India is UTC+5:30: the user's half hour is a full UTC hour.
+        equal(millis("2027-03-09T10:30:00Z"), CalendarEventIcs.defaultBegin(NOW, ZoneId.of("Asia/Kolkata")),
+                "the default follows the user's clock");
+        // An end before the begin is Calendar's one-hour default.
+        String backwards = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-06-01T21:15:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-06-01T20:00:00Z")));
+        check(backwards.contains("DTSTART:20270601T211500Z\r\nDTEND:20270601T221500Z\r\n"), "end before begin");
+        // Times are written in UTC whatever the user's zone (Israel summer time is UTC+3).
+        String summer = CalendarEventIcs.fromIntent(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-07-01T05:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-07-01T06:00:00Z")),
+                NOW, JERUSALEM, UID);
+        check(summer.contains("DTSTART:20270701T050000Z\r\nDTEND:20270701T060000Z\r\n"), "UTC date-times");
+    }
+
+    static void wrongTypesAreIgnored() throws IOException {
+        // Calendar reads each extra with its typed getter: another type is no value.
+        Intent intent = typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, 1_800_000_000)      // an int, not a long
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, "true")                 // not a boolean
+                .putExtra(Events.TITLE, (CharSequence) new StringBuilder("not a String"))
+                .putExtra(Events.AVAILABILITY, (long) Events.AVAILABILITY_FREE)        // not an int
+                .putExtra(Events.ACCESS_LEVEL, Events.ACCESS_DEFAULT)
+                .putExtra(Intent.EXTRA_EMAIL, new String[] { "dana@example.com" });    // Calendar reads a String
+        golden("wrong-types.ics", ics(intent));
+        String unknownValues = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(Events.AVAILABILITY, 7).putExtra(Events.ACCESS_LEVEL, -1));
+        check(!unknownValues.contains("TRANSP") && !unknownValues.contains("CLASS"), "values CalendarContract does not define");
+    }
+
+    static void recurrenceRules() {
+        String[] valid = {
+            "FREQ=DAILY", "FREQ=WEEKLY;BYDAY=MO,WE,FR", "FREQ=MONTHLY;BYDAY=-1FR", "FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=10",
+            "FREQ=WEEKLY;UNTIL=20271231T220000Z", "freq=daily;count=5", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+            "FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO", "FREQ=HOURLY;INTERVAL=3;BYHOUR=9,12,15", "FREQ=WEEKLY;WKST=SU;BYDAY=SU",
+        };
+        for (String rule : valid) check(RecurrenceRuleSyntax.isValid(rule, false), "valid: " + rule);
+        String[] invalid = {
+            "", "FREQ=FORTNIGHTLY", "RRULE:FREQ=DAILY", "COUNT=3", "FREQ=DAILY;COUNT=3;UNTIL=20271231T000000Z",
+            "FREQ=DAILY;FREQ=WEEKLY", "FREQ=DAILY;", "FREQ=WEEKLY;BYDAY=1MO", "FREQ=WEEKLY;BYMONTHDAY=3",
+            "FREQ=MONTHLY;BYYEARDAY=100", "FREQ=MONTHLY;BYWEEKNO=2", "FREQ=DAILY;BYSETPOS=1", "FREQ=DAILY;COUNT=0",
+            "FREQ=DAILY;INTERVAL=-1", "FREQ=DAILY;BYHOUR=24", "FREQ=MONTHLY;BYMONTHDAY=32", "FREQ=YEARLY;BYMONTH=13",
+            "FREQ=DAILY;UNTIL=20271231", "FREQ=DAILY;UNTIL=20270230T000000Z", "FREQ=DAILY;UNTIL=20271231T250000Z",
+            "FREQ=DAILY;X-NAME=1", "FREQ=DAILY\r\nSUMMARY:injected", "FREQ=DAILY;BYDAY=MO,", "FREQ=MONTHLY;BYDAY=54MO",
+        };
+        for (String rule : invalid) check(!RecurrenceRuleSyntax.isValid(rule, false), "invalid: " + rule.replace("\r\n", "\\r\\n"));
+        check(RecurrenceRuleSyntax.isValid("FREQ=DAILY;UNTIL=20271231", true), "an all-day UNTIL is a DATE");
+        check(!RecurrenceRuleSyntax.isValid("FREQ=DAILY;UNTIL=20271231T000000Z", true), "not a date-time");
+    }
+
+    static void invalidRuleIsDropped() throws IOException {
+        Intent intent = typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-05-02T09:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-05-02T09:45:00Z"))
+                .putExtra(Events.TITLE, "Standup")
+                .putExtra(Events.RRULE, "FREQ=DAILY;COUNT=10;UNTIL=20270601T000000Z");
+        golden("invalid-rrule.ics", ics(intent));
+        String injected = ics(typeOnly(Intent.ACTION_INSERT).putExtra(Events.RRULE, "FREQ=DAILY\r\nSUMMARY:x"));
+        check(!injected.contains("RRULE") && !injected.contains("SUMMARY"), "a rule cannot add properties");
+    }
+
+    static void textAndFolding() {
+        equal("a\\\\b\\;c\\,d\\ne\\nf\\ng\tH", CalendarEventIcs.text("a\\b;c,d\ne\r\nf\rg\tH\u0007"), "TEXT escaping");
+        // An unpaired surrogate is not a character: UTF-8 cannot carry it, so it is left out
+        // (Windows' strict UTF-8 conversion would otherwise refuse the whole event).
+        equal("ab\uD83D\uDCC5c", CalendarEventIcs.text("a\uD800b\uD83D\uDCC5c\uDC00"), "unpaired surrogates");
+        String ascii = "DESCRIPTION:" + "x".repeat(200);
+        String folded = CalendarEventIcs.fold(ascii);
+        equal(ascii, folded.replace("\r\n ", ""), "folding is undone by unfolding");
+        check(folded.startsWith("DESCRIPTION:" + "x".repeat(63) + "\r\n " + "x".repeat(74) + "\r\n "),
+                "75 octets on the first line, then a space and 74");
+        // Hebrew letters are 2 octets: the one that would end at octet 77 moves to the next line whole.
+        String hebrew = "SUMMARY:" + "a".repeat(65) + "שלום";
+        String foldedHebrew = CalendarEventIcs.fold(hebrew);
+        equal("SUMMARY:" + "a".repeat(65) + "ש" + "\r\n " + "לום", foldedHebrew, "a UTF-8 sequence is not split");
+        String surrogate = "X:" + "a".repeat(71) + "📅";
+        equal("X:" + "a".repeat(71) + "\r\n 📅", CalendarEventIcs.fold(surrogate), "a surrogate pair stays together");
+    }
+
+    public static void main(String[] args) throws IOException {
+        sGolden = Path.of(args[0]);
+        resolutionFollowsWindows();
+        onlyNewEventRequests();
+        timedEvent();
+        hebrewFolding();
+        allDayEvents();
+        utcAndDefaults();
+        wrongTypesAreIgnored();
+        recurrenceRules();
+        invalidRuleIsDropped();
+        textAndFolding();
+        System.out.println("calendar insert contracts: " + sChecks + " checks passed");
+    }
+}

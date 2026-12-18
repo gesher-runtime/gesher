@@ -531,6 +531,42 @@ public final class WindowsHost {
         }
     }
 
+    /**
+     * Whether the current user has a default app for a file extension such as ".ics"
+     * (AssocQueryStringW on the extension, the "open" verb). False without the natives.
+     */
+    public static boolean hasFileTypeHandler(String extension) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.hasFileTypeHandler(extension); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return false; }
+        }
+        if (!available() || extension == null) return false;
+        try {
+            return nativeHasFileTypeHandler(extension);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
+    /**
+     * Opens an iCalendar object ({@link CalendarEventIcs}) with the user's default .ics app:
+     * saved under the desktop user's %LOCALAPPDATA%\Gesher\calendar-events and opened with
+     * ShellExecuteExW (compat/devsvc/calendar_event_win.h). True when Windows started an app
+     * with it; that is not a saved event, which the user decides in that app.
+     */
+    public static boolean openCalendarEvent(String ics) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.openCalendarEvent(ics); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return false; }
+        }
+        if (!available() || ics == null) return false;
+        try {
+            return nativeOpenCalendarEvent(ics);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
     /** Gesher's ACTION_DIAL review, with Cancel selected and a cancellable caller lifetime. */
     static boolean confirmDial(String packageName, String number, int ownerPid,
             java.util.function.BooleanSupplier active) {
@@ -680,6 +716,8 @@ public final class WindowsHost {
     private static native boolean nativeOpenUrl(String url);
     private static native String nativeHomeRegion();
     private static native boolean nativeHasUrlHandler(String scheme);
+    private static native boolean nativeHasFileTypeHandler(String extension);
+    private static native boolean nativeOpenCalendarEvent(String ics);
     private static native boolean nativeConfirmDial(String packageName, String number,
             int ownerPid, java.util.function.BooleanSupplier active);
     private static native String nativePickFolder(String title);

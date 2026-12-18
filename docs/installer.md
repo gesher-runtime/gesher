@@ -428,6 +428,22 @@ filter with BROWSABLE, e.g. `net.thunderbird.android:/oauth2redirect` or
   handler), `mms:`, and `ACTION_SEND` of `message/rfc822` (attachments). These
   schemes are among those Gesher never registers for an Android app (below), so
   the handler is never Gesher itself.
+- **Add to calendar**: `com.gesher.urihandlers` also has
+  `WindowsCalendarActivity` ("Windows calendar app"), with AOSP Calendar's
+  `EditEventActivity` filter: `ACTION_INSERT` and `ACTION_EDIT` of
+  `vnd.android.cursor.item/event` or `vnd.android.cursor.dir/event`. It exists only
+  while the current user has a default app for `.ics` files (`AssocQueryStringW` on
+  the extension). A data-only request for `content://com.android.calendar/events`
+  matches with the type CalendarContract defines for that URI, since there is no
+  calendar provider to answer `getType`; a request naming an existing event
+  (`.../events/<id>`) has no handler. Starting it writes the event
+  (`com.gesher.server.CalendarEventIcs`: title, description, location, begin/end in
+  UTC or all-day dates, a valid RFC 5545 `RRULE`, attendees, availability and access
+  level, read as AOSP Calendar reads them) to a new `.ics` file in the desktop user's
+  `%LOCALAPPDATA%\Gesher\calendar-events` and opens it with `ShellExecuteExW`; each
+  new event removes the event files there older than a day. The app gets no result
+  data, as from AOSP Calendar: the user saves or discards the event in the Windows
+  app.
 - **The way back**: `gesher-app install` (and launches that install or update)
   registers each custom scheme of the package's BROWSABLE VIEW filters as a URL
   protocol, per user:

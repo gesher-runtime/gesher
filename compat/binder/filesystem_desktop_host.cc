@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // Closed filesystem operations under the actual WTS user's restricted token.
 // No private runtime token or process-duplication authority enters this host.
+#include "../devsvc/calendar_event_win.h"
 #include "../devsvc/devsvc_win32.h"
 #include "../devsvc/url_handlers_win.h"
 #include "../locale/preferred_languages.h"
@@ -443,6 +444,20 @@ DWORD Query(uint32_t operation, const std::vector<std::wstring> &args,
     } else
       available = dev::QueryUrlHandler(args[0].c_str(), nullptr) ==
                   dev::UrlHandler::kRegistered;
+    out->push_back(available ? L"1" : L"0");
+    return ERROR_SUCCESS;
+  }
+  if (operation == fs::kFileTypeHandler || operation == fs::kOpenCalendarEvent) {
+    if (args.size() != 1 || flags)
+      return ERROR_INVALID_PARAMETER;
+    bool available = false;
+    if (operation == fs::kFileTypeHandler)
+      available = dev::QueryFileTypeHandler(args[0].c_str(), nullptr) ==
+                  dev::FileTypeHandler::kRegistered;
+    else if (dev::IsCalendarObject(args[0]))
+      available = dev::OpenCalendarEvent(args[0]) == dev::CalendarEventOpen::kOpened;
+    else
+      return ERROR_INVALID_PARAMETER;
     out->push_back(available ? L"1" : L"0");
     return ERROR_SUCCESS;
   }
