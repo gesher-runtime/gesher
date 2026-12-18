@@ -235,6 +235,29 @@ function LhSwitchBack([IntPtr] $Hwnd, [long] $Hkl) {
   return [ImeInput]::ThreadLayout($Hwnd) -eq $Hkl
 }
 
+# $Steps sent to $Hwnd starting from layout $Start: the window is put on
+# $Start, brought to the foreground, and the run counts only if it is still on
+# $Start when the keys go (up to three tries). @{ Trail; Problem }.
+function LhFrom([IntPtr] $Hwnd, [long] $Start, [string[]] $Steps) {
+  $problem = ''
+  for ($try = 1; $try -le 3; $try++) {
+    if ($problem) { LhInfo "try $($try - 1) not counted: $problem" }
+    if (-not (LhSwitchBack $Hwnd $Start)) {
+      $problem = "could not be put on $(LhHex $Start) (on $(LhHex ([ImeInput]::ThreadLayout($Hwnd))))"
+      continue
+    }
+    $problem = LhReady $Hwnd
+    if ($problem) { continue }
+    $trail = LhSend $Hwnd $Steps
+    if ($trail[0] -ne (LhHex $Start)) {
+      $problem = "started on $($trail[0]), not $(LhHex $Start), after activation"
+      continue
+    }
+    return @{ Trail = $trail; Problem = '' }
+  }
+  return @{ Trail = @(); Problem = "$problem (3 tries)" }
+}
+
 # The checks on the Gesher window $Hwnd ($Plain: a plain Win32 window, or 0;
 # Right Alt+Shift is compared with it from the same starting layout).
 function LhChecks([IntPtr] $Hwnd, [IntPtr] $Plain) {
@@ -244,28 +267,55 @@ function LhChecks([IntPtr] $Hwnd, [IntPtr] $Plain) {
   [void](LhCase "${scenario}: Alt+Shift again selects the next one (back, with two), exactly once" $Hwnd $lhChord 1)
   [void](LhCase "${scenario}: Alt+Shift+Tab (Tab while the chord is held) does not switch" $Hwnd $lhTabChord 0)
   # What Right Alt+Shift does depends on the layout (he-IL has AltGr, en-US
-  # does not), so the plain window is measured from the layout the Gesher
-  # window is on now.
-  $PlainAltGr = -1
+  # does not), so both windows are measured from one starting layout, and a
+  # run that did not start there (an activation can change the user's input
+  # language) is not counted.
   $start = [ImeInput]::ThreadLayout($Hwnd)
-  if ($Plain -ne [IntPtr]::Zero) {
-    if (LhSwitchBack $Plain $start) {
-      $PlainAltGr = LhRecord "plain Win32 window, $scenario, Right Alt+Shift from $(LhHex $start)" $Plain $lhAltGrChord
-      # Both windows back on the starting layout (the input language may be
-      # shared by the user's windows).
+  $name = "${scenario}: Right Alt (AltGr)+Shift switches as in a plain Win32 window"
+  if ($Plain -eq [IntPtr]::Zero) {
+    LhCheck $name $false 'no plain Win32 window to compare with'
+  } else {
+    $first = ''
+    while ($true) {
+      $problem = ''
+      $seen = "from $(LhHex $start); keys $($lhAltGrChord -join ' '); loaded $(LhLoaded)"
+      $plainRun = LhFrom $Plain $start $lhAltGrChord
+      # The plain window back on the starting layout while it is still in the
+      # foreground, so the shared input language is $start again.
       [void](LhSwitchBack $Plain $start)
+      if ($plainRun.Problem) {
+        $problem = "plain window: $($plainRun.Problem)"
+      } else {
+        $gesherRun = LhFrom $Hwnd $start $lhAltGrChord
+        $seen += "; plain window $($plainRun.Trail -join ' -> ')"
+        if ($gesherRun.Problem) {
+          $problem = "Gesher window: $($gesherRun.Problem)"
+        } else {
+          $seen += ", Gesher window $($gesherRun.Trail -join ' -> ')"
+          if (($gesherRun.Trail -join ' ') -cne ($plainRun.Trail -join ' ')) {
+            $problem = "the Gesher window switched $($gesherRun.Trail.Count - 1) time(s), the plain window $($plainRun.Trail.Count - 1)"
+          }
+        }
+      }
       if (-not (LhSwitchBack $Hwnd $start)) {
         LhInfo "Gesher window could not be put back on $(LhHex $start); seen $(LhHex ([ImeInput]::ThreadLayout($Hwnd)))"
-        $PlainAltGr = -1
       }
-    } else {
-      LhInfo "plain Win32 window could not be put on $(LhHex $start); seen $(LhHex ([ImeInput]::ThreadLayout($Plain)))"
+      if (-not $problem) {
+        if ($first) {
+          LhCheck $name $true "$seen; passed on retry, first attempt: $first"
+          Register-RetriedCheck "language hotkey: $name" $first
+        } else {
+          LhCheck $name $true $seen
+        }
+        break
+      }
+      if (-not $first -and (Use-CheckRetry "language hotkey: $name" "$problem; $seen" '')) {
+        $first = "$problem; $seen"
+        continue
+      }
+      LhCheck $name $false "$problem; $seen$(if ($first) { "; the retry failed too, first attempt: $first" })"
+      break
     }
-  }
-  if ($PlainAltGr -ge 0) {
-    [void](LhCase "${scenario}: Right Alt (AltGr)+Shift from $(LhHex $start) switches as in a plain Win32 window ($PlainAltGr)" $Hwnd $lhAltGrChord ([Math]::Min($PlainAltGr, 1)))
-  } else {
-    LhCheck "${scenario}: Right Alt (AltGr)+Shift switches as in a plain Win32 window" $false "the plain window could not be measured from $(LhHex $start)"
   }
   [void](LhRecord "Gesher window, $scenario, Alt held and Shift tapped twice" $Hwnd $lhShiftTwice)
 
