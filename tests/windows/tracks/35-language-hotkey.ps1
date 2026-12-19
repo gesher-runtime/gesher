@@ -20,17 +20,18 @@
 #      Language Hotkey 1): the helper publishes it; Alt+Shift selects the next
 #      loaded language exactly once (Windows and the fallback never both), and
 #      again (back, with two); Alt+Shift+Tab does not switch; Right Alt
-#      (AltGr)+Shift switches as in a plain Win32 window.
+#      (AltGr)+Shift switches as in a plain Win32 window; Alt held with Shift
+#      tapped twice switches twice, as Windows does.
 #   2. No language hotkey (Toggle 3): the helper publishes it; a plain window
 #      no longer switches (Windows read the setting again), nor the Gesher one.
 #   3. The fallback alone: Windows' hotkey still off, as for the protected
 #      account, but the publication says the desktop user assigned it:
-#      Alt+Shift switches there and back; Alt+Shift+Tab and Right Alt+Shift do
-#      not; an unready publication (ready=false) disables it.
-# Holding Alt and tapping Shift twice is only recorded (INFO and the step
-# summary), for a plain window and the Gesher window: that is undecided. The
-# Toggle values, the session's loaded layouts and the publication are
-# restored or removed afterwards.
+#      Alt+Shift switches there and back; Alt held with Shift tapped twice
+#      switches twice; Alt+Shift+Tab and Right Alt+Shift do not; an unready
+#      publication (ready=false) disables it.
+# The plain window's results are recorded (INFO and the step summary) as the
+# Windows reference. The Toggle values, the session's loaded layouts and the
+# publication are restored or removed afterwards.
 . "$PSScriptRoot/../graphics/WindowChecks.ps1"
 if (-not ('ImeInput' -as [type])) { Add-Type -Path "$PSScriptRoot/../ime/ImeInput.cs" }
 if (-not ('LanguageHotkey' -as [type])) { Add-Type -Path "$PSScriptRoot/../ime/LanguageHotkey.cs" }
@@ -123,8 +124,8 @@ function LhReady([IntPtr] $Hwnd) {
   return ''
 }
 
-# One checked case: $Steps sent to $Hwnd, $Switches (0 or 1) changes to the
-# next loaded language expected and no other. A failure runs once more (the
+# One checked case: $Steps sent to $Hwnd, $Switches (0, 1 or 2) changes, each
+# to the next loaded language, expected and no other. A failure runs once more (the
 # runner's retry budget, as Check), and a pass on the retry says so.
 function LhCase([string] $Name, [IntPtr] $Hwnd, [string[]] $Steps, [int] $Switches) {
   $first = ''
@@ -135,7 +136,10 @@ function LhCase([string] $Name, [IntPtr] $Hwnd, [string[]] $Steps, [int] $Switch
       $before = [ImeInput]::ThreadLayout($Hwnd)
       $want = LhHex (LhNext $before)
       $trail = LhSend $Hwnd $Steps
-      if ($Switches -eq 1 -and -not ($trail.Count -eq 2 -and $trail[1] -eq $want)) {
+      $want2 = LhHex (LhNext (LhNext $before))
+      if ($Switches -eq 2 -and -not ($trail.Count -eq 3 -and $trail[1] -eq $want -and $trail[2] -eq $want2)) {
+        $problem = "expected exactly two switches, $(LhHex $before) -> $want -> $want2"
+      } elseif ($Switches -eq 1 -and -not ($trail.Count -eq 2 -and $trail[1] -eq $want)) {
         $problem = "expected exactly one switch, $(LhHex $before) -> $want$(if ($trail.Count -eq 1) { ', saw none (or a switch and back between samples)' })"
       } elseif ($Switches -eq 0 -and $trail.Count -ne 1) {
         $problem = "expected no switch from $(LhHex $before)"
@@ -317,7 +321,7 @@ function LhChecks([IntPtr] $Hwnd, [IntPtr] $Plain) {
       break
     }
   }
-  [void](LhRecord "Gesher window, $scenario, Alt held and Shift tapped twice" $Hwnd $lhShiftTwice)
+  [void](LhCase "${scenario}: Alt held and Shift tapped twice switches twice, as in Windows" $Hwnd $lhShiftTwice 2)
 
   # 2. No language hotkey: Windows' and the published setting both off.
   $scenario = 'no language hotkey (Toggle 3)'
@@ -339,7 +343,7 @@ function LhChecks([IntPtr] $Hwnd, [IntPtr] $Plain) {
   [void](LhCase "${scenario}: Alt+Shift again selects the next one (back, with two), exactly once" $Hwnd $lhChord 1)
   [void](LhCase "${scenario}: Alt+Shift+Tab (Tab while the chord is held) does not switch" $Hwnd $lhTabChord 0)
   [void](LhCase "${scenario}: Right Alt (AltGr)+Shift does not switch" $Hwnd $lhAltGrChord 0)
-  [void](LhRecord "Gesher window, the fallback alone, Alt held and Shift tapped twice" $Hwnd $lhShiftTwice)
+  [void](LhCase "${scenario}: Alt held and Shift tapped twice switches twice, as in Windows" $Hwnd $lhShiftTwice 2)
   LhPublish $fallback $false
   [void](LhCase "${scenario}: an unready publication (ready=false) disables the fallback" $Hwnd $lhChord 0)
 }
@@ -395,6 +399,8 @@ try {
       [void](LhRecord 'plain Win32 window, Left Alt+Shift assigned, Alt+Shift' $lhPlain $lhChord)
       [void](LhRecord 'plain Win32 window, Left Alt+Shift assigned, Right Alt+Shift' $lhPlain $lhAltGrChord)
       [void](LhRecord 'plain Win32 window, Left Alt+Shift assigned, Alt held and Shift tapped twice' $lhPlain $lhShiftTwice)
+      [void](LhRecord 'plain Win32 window, Left Alt+Shift assigned, Alt released before Shift' $lhPlain @('LAlt+', 'LShift+', 'LAlt-', 'LShift-'))
+      [void](LhRecord 'plain Win32 window, Left Alt+Shift assigned, Shift held and Alt tapped twice' $lhPlain @('LShift+', 'LAlt+', 'LAlt-', 'LAlt+', 'LAlt-', 'LShift-'))
     }
 
     # imeapp.apk in a single process, its window reading the publication.
