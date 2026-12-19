@@ -13,18 +13,26 @@ class LanguageSwitchChord {
  public:
   void Reset() { held_ = 0; armed_ = false; initial_ = 0; }
 
+  // Windows (or our own request) changed the layout: whatever was armed is
+  // settled, but the keys still held stay tracked, so Alt held with another
+  // Shift tap is a new chord, as in Windows.
+  void LayoutChanged() { armed_ = false; initial_ = 0; }
+
   // The keyboard state is the state for this message (not asynchronous key
   // state). Only a fresh, otherwise unmodified Left Alt + Shift chord qualifies.
-  // Return the original layout once, when both keys have been released.
+  // Return the layout the chord started from once, at the first release of
+  // either key. With Alt still held, each further Shift tap is a chord of its
+  // own, so Alt held and Shift tapped twice switches twice, as Windows does.
   uintptr_t Key(int vk, int scan, bool down, bool repeat, int physical,
                 bool other_key_down, uintptr_t layout) {
     const int bit = ModifierForVirtualKey(vk, scan);
     constexpr int allowed = kModifierAltLeft | kModifierShiftLeft | kModifierShiftRight;
-    if (other_key_down || !(bit & allowed) || (physical & ~allowed) ||
-        (held_ && initial_ != layout)) {
+    if (other_key_down || !(bit & allowed) || (physical & ~allowed)) {
       Reset();
       return 0;
     }
+    // A layout change while armed (Windows' own shortcut) settles the chord.
+    if (armed_ && initial_ != layout) LayoutChanged();
     if (down) {
       if (repeat) {
         if (physical != held_ || !(held_ & bit)) Reset();
@@ -34,7 +42,6 @@ class LanguageSwitchChord {
         Reset();
         return 0;
       }
-      if (!held_) initial_ = layout;
       held_ |= bit;
       if ((held_ & (kModifierShiftLeft | kModifierShiftRight)) ==
           (kModifierShiftLeft | kModifierShiftRight)) {
@@ -43,6 +50,7 @@ class LanguageSwitchChord {
       }
       armed_ = held_ == (kModifierAltLeft | kModifierShiftLeft) ||
                held_ == (kModifierAltLeft | kModifierShiftRight);
+      if (armed_) initial_ = layout;
       return 0;
     }
     if (!(held_ & bit) || physical != (held_ & ~bit)) {
@@ -50,9 +58,8 @@ class LanguageSwitchChord {
       return 0;
     }
     held_ &= ~bit;
-    if (held_) return 0;
     const uintptr_t result = armed_ ? initial_ : 0;
-    Reset();
+    LayoutChanged();
     return result;
   }
 
