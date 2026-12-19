@@ -12,32 +12,25 @@ LRM = "\u200e"
 
 
 def anchor_closing_parentheses(value):
-    """In right-to-left text, keep a parenthetical that ends a line with its content.
+    """In right-to-left text, keep a left-to-right parenthetical that ends a line whole.
 
-    Under the Unicode bidi algorithm a closing parenthesis at the end of an RTL
-    paragraph takes the paragraph's direction, so "שירותי Google Play (microG)"
-    is displayed as "שירותי microG) (Google Play". An LRM after it makes the
-    parenthesis follow left-to-right content (a name, a path, a {0} argument);
-    after right-to-left content it still resolves right-to-left, so it is
-    harmless there, and a ")" the catalog already marks is left alone.
-
-    The opening parenthesis has the same problem when right-to-left text comes
-    before it and the parenthetical starts left-to-right: "חנות אפליקציות
-    (Aurora Store)" is displayed as "חנות אפליקציות ((Aurora Store". It gets
-    an LRM in front when the parenthetical starts with Latin text or with a
-    {n} argument (usually an application's name); an argument in Hebrew still
-    resolves right-to-left. A parenthetical that starts in Hebrew gets none:
-    after Latin text the LRM would move the space before it.
+    Without bracket pairing (WPF, for one, does not pair brackets), a closing
+    parenthesis at the end of an RTL paragraph takes the paragraph's direction,
+    and an opening one after RTL text does too, so "שירותי Google Play
+    (microG)" is displayed as "שירותי microG) (Google Play" and "חנות אפליקציות
+    (Aurora Store)" as "חנות אפליקציות ((Aurora Store". A final parenthetical
+    with no Hebrew or Arabic letters inside (a name, a path, a {0} argument)
+    therefore gets an LRM on both sides, so both parentheses resolve with its
+    left-to-right content. One that holds right-to-left letters is left alone:
+    a mark there would split the pair or move the space before it. A
+    parenthetical the catalog already marks is left alone too.
     """
     lines = []
     for line in value.split("\n"):
-        if line.endswith(")"):
-            line += LRM
-        last = re.search(f"\\(([^()]*)\\){LRM}?$", line)
-        if last and not line[:last.start()].endswith(LRM):
-            first = re.search(r"\{\d+\}|[A-Za-z\u0590-\u05FF\u0600-\u06FF]", last.group(1))
-            if first and not re.fullmatch(r"[\u0590-\u05FF\u0600-\u06FF]", first.group()):
-                line = line[:last.start()] + LRM + line[last.start():]
+        last = re.search(r"\(([^()]*)\)$", line)
+        if last and not re.search(r"[\u0590-\u05FF\u0600-\u06FF]", last.group(1)) \
+                and not line[:last.start()].endswith(LRM):
+            line = line[:last.start()] + LRM + line[last.start():] + LRM
         lines.append(line)
     return "\n".join(lines)
 
