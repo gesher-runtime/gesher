@@ -540,10 +540,26 @@ void Window::Run(std::wstring title, int width, int height) {
     // the timeout is a backstop: no input waits longer than it.
     const bool protected_desktop =
         GetEnvironmentVariableW(L"GESHER_DESKTOP_RESOURCES", nullptr, 0) != 0;
+    // Windows' own Left Alt+Shift (when this account has it) changes the
+    // layout a moment after the key-up, not always before this thread sees
+    // it. A completed chord therefore waits, up to this grace or the next
+    // key press, for that change; only without it does the fallback switch.
+    constexpr unsigned long long kLanguageSwitchGraceMs = 150;
+    auto settle_language = [&] {
+      const uintptr_t initial = language_pending_;
+      language_pending_ = 0;
+      CompleteLanguageSwitch(hwnd, initial);
+    };
     MSG msg;
     bool quit = false;
     while (!quit) {
-      MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+      DWORD wait = 50;
+      if (language_pending_) {
+        const unsigned long long now = GetTickCount64();
+        if (now >= language_deadline_) settle_language();
+        else if (language_deadline_ - now < wait) wait = static_cast<DWORD>(language_deadline_ - now);
+      }
+      MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) {
           quit = true;
@@ -557,6 +573,12 @@ void Window::Run(std::wstring title, int width, int height) {
         // The protected-only observer runs even if TSF consumes the key.
         // Other keys, focus loss and native layout changes cancel the chord.
         uintptr_t language = 0;
+        // The previous chord's switch is settled before the next key press,
+        // so a second Shift tap with Alt held (or a typed character) starts
+        // from the layout it selected. A key-up neither starts a chord nor
+        // types, so it leaves Windows its grace.
+        const bool key_down = key && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN);
+        if (key_down && language_pending_) settle_language();
         if (key && protected_desktop) language = ObserveLanguageSwitch(language_switch_, hwnd, msg);
         const bool eaten = key && GetPropW(hwnd, L"GesherImeWindow") != nullptr &&
             SendMessageW(hwnd, RegisterWindowMessageW(L"GesherImeFilterKey"), 0,
@@ -565,8 +587,12 @@ void Window::Run(std::wstring title, int width, int height) {
           TranslateMessage(&msg);
           DispatchMessageW(&msg);
         }
-        if (language) CompleteLanguageSwitch(hwnd, language);
+        if (language) {
+          language_pending_ = language;
+          language_deadline_ = GetTickCount64() + kLanguageSwitchGraceMs;
+        }
       }
+      if (language_pending_ && GetTickCount64() >= language_deadline_) settle_language();
     }
   }
   layered_bitmap_.reset();
@@ -1094,6 +1120,9 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
     case WM_INPUTLANGCHANGEREQUEST:
     case WM_INPUTLANGCHANGE:
       language_switch_.LayoutChanged();
+      // Only an actual change settles a pending chord; a request that changes
+      // nothing is caught by CompleteLanguageSwitch's layout check instead.
+      if (msg == WM_INPUTLANGCHANGE) language_pending_ = 0;
       return -1;  // Windows owns the language change, including child propagation.
     case WM_ACTIVATE:
       if (LOWORD(wparam) != WA_INACTIVE && HIWORD(wparam) == 0) {
@@ -1106,6 +1135,7 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       if (msg == WM_KILLFOCUS) {
         held_modifiers_ = 0;  // their key-up messages go elsewhere
         language_switch_.Reset();
+        language_pending_ = 0;
         // The focus loss below cancels the pinch (ACTION_CANCEL), not ends it.
         if (touchpad_pinch_ != nullptr) touchpad_pinch_->Cancel(/*emit_end=*/false);
       }
