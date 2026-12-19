@@ -35,8 +35,10 @@
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
+                <!-- Start-aligned so the clock sits at the status bar's start edge (right in RTL),
+                     not against the Wi-Fi/battery icons. -->
                 <TextBlock Name="AndroidSystemTime" Text="--:--" FlowDirection="LeftToRight" FontSize="13" FontWeight="SemiBold"
-                           Foreground="#20252E" VerticalAlignment="Center"/>
+                           Foreground="#20252E" VerticalAlignment="Center" HorizontalAlignment="Left"/>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"
                             FlowDirection="LeftToRight">
                     <Grid Name="AndroidWiFiIcon" Width="20" Height="18" Visibility="Collapsed"
