@@ -276,6 +276,43 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
   (ISC_SHOWUICOMPOSITIONWINDOW cleared, GCS_RESULTSTR/COMPSTR/CURSORPOS/
   COMPATTR), WM_IME_CHAR, WM_UNICHAR, IMR_QUERYCHARPOSITION. Without an
   editor (or in a password field) the window has no input context.
+- **Legacy input-language hotkey in installed protected apps**: the
+  private service-account profile need not have the desktop user's
+  Alt+Shift assignment. The desktop resources helper publishes only whether
+  that user has assigned Left Alt+Shift to switching input languages, or
+  left it at Windows' default, which is Left Alt+Shift (refreshed with
+  the other desktop preferences, normally once a minute).
+  The focused Gesher HWND observes its own key messages before TSF filtering.
+  On a complete, otherwise unmodified shortcut (at the first release of
+  either key; with Alt still held, each further Shift tap is a shortcut of its
+  own, so Alt held and Shift tapped twice switches twice, as in Windows), if
+  Windows has neither changed the thread layout nor queued its normal change
+  request, it asks
+  Windows to select the next loaded input language via
+  WM_INPUTLANGCHANGEREQUEST. An unavailable or older desktop publication,
+  focus loss, other keys, right Alt/AltGr, or an ambiguous list (more than
+  one layout for a language) prevents this fallback. Native language change
+  messages and ordinary Android input keep their existing path. No global
+  hook, injected key, registry write or change to isolation. Win+Space
+  remains Windows' own selector.
+  - Windows regression: with two distinct input languages (e.g. English
+    and Hebrew) and Left Alt+Shift assigned in the desktop settings, bring
+    an installed, isolated Android app to the foreground. Switch both
+    ways using Alt+Shift, first in a text editor and then outside one;
+    check the Windows language indicator and type in the editor after each
+    switch. Repeat with the reversed press/release order and with Win+Space.
+    Alt+Shift+Tab, AltGr and ordinary shortcuts must not cause extra
+    switches. With the legacy assignment disabled, Alt+Shift must not
+    switch languages. The host contract test covers the chord and loaded
+    layout selection, not Windows' input service or foreground behavior.
+    `tests/windows/tracks/35-language-hotkey.ps1` (windowing shard) drives a
+    real Gesher window with SendInput: imeapp.apk in a single process with a
+    desktop publication written from the real `--desktop-locale` output,
+    en-US and he-IL loaded, and the Toggle setting assigned, unassigned, or
+    unassigned for Windows while the publication says assigned (the
+    fallback alone). It checks each switch, Alt held with Shift tapped twice
+    (two switches, as in Windows), Alt+Shift+Tab, AltGr+Shift and an unready
+    publication. It is not the installed protected runtime's private account.
 - **The caret**: CursorAnchorInfo's insertion marker through its matrix,
   less the window's origin on the display, is the window's caret
   (`WindowInput.setCaret`): the system caret (CreateCaret, hidden),

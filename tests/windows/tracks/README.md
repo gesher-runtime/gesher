@@ -7,7 +7,7 @@ CI runs seven isolated shards on each of Windows 2022 and Windows 2025:
 
 - `native`: core libraries, POSIX, native libraries, processes, ARM64 and native networking.
 - `desktop`: graphics, fonts, input, surfaces and process-helper controls.
-- `windowing`: ANGLE, windows, popups, WebView, RTL, locale, lifecycle, the windows3 and windows4 tracks, and IME.
+- `windowing`: ANGLE, windows, the Alt+Shift input-language hotkey, popups, WebView, RTL, locale, lifecycle, the windows3 and windows4 tracks, and IME.
 - `services`: system services, shell, networking, device services, devices, Bluetooth, libcore I/O and the geocoder.
 - `contracts`: microG, web3, end-to-end, exec4, ptrace, browser, compatibility and system contract checks.
 - `media`: media, recording, native media formats, OpenSL, the muxer and NDK extractor and codec checks.

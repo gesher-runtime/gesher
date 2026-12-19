@@ -3,6 +3,9 @@
 #include <vector>
 #include "input_modifiers.h"
 #include "key_history.h"
+#ifdef GESHER_TEST_LANGUAGE_SWITCH
+#include "language_switch.h"
+#endif
 using namespace gesher;
 using namespace gesher::input;
 constexpr int AMETA_SHIFT_ON=1, AMETA_ALT_ON=2, AMETA_SHIFT_LEFT_ON=64,
@@ -68,7 +71,105 @@ class Translator {
 @TRANSLATE@
 int checks=0,failures=0;
 void check(bool ok,const char* name) { ++checks;if(!ok){++failures;std::printf("FAIL %s\n",name);} }
+#ifdef GESHER_TEST_LANGUAGE_SWITCH
+void LanguageSwitchChecks() {
+ const uintptr_t en=0x04090409, he=0x040d040d, fr=0x040c040c;
+ const int alt=kModifierAltLeft, sh=kModifierShiftLeft, rsh=kModifierShiftRight;
+ LanguageSwitchChord chord;
+ auto key=[&](int vk,int scan,bool down,int physical,uintptr_t layout=0,bool repeat=false,bool other=false) {
+   return chord.Key(vk,scan,down,repeat,physical,other,layout ? layout : en);
+ };
+ // Both press/release orders and both Shift keys, in both layout directions.
+ for (int first : {alt,sh,rsh}) {
+   const int shift=first==rsh ? rsh : sh;
+   const int second=first==alt ? shift : alt;
+   for (int release : {first,second}) {
+     for (uintptr_t layout : {en,he}) {
+       auto send=[&](int side,bool down,int state,bool repeat=false) {
+         return key(side==alt ? VK_MENU : VK_SHIFT,
+                    side==alt ? 0x38 : side==sh ? 0x2a : 0x36,down,state,layout,repeat);
+       };
+       const int last=release==first ? second : first;
+       check(!send(first,true,first),"language chord first press does not switch");
+       check(!send(second,true,alt|shift),"language chord overlap does not switch");
+       check(!send(second,true,alt|shift,true),"language chord repeat does not switch");
+       check(send(release,false,last)==layout,"language chord switches at its first release");
+       check(!send(last,false,0),"language chord completes exactly once");
+       check(!send(last,false,0),"stray release cannot switch again");
+     }
+   }
+ }
+ auto start=[&] {
+   key(VK_MENU,0x38,true,alt);
+   key(VK_SHIFT,0x2a,true,alt|sh);
+ };
+ auto end=[&] {
+   const auto a=key(VK_SHIFT,0x2a,false,alt);
+   return a ? a : key(VK_MENU,0x38,false,0);
+ };
+ // Alt held and Shift tapped twice switches twice, as Windows does: each tap
+ // is a chord of its own, starting from the layout the first one selected.
+ for (int shift : {sh,rsh}) {
+   const int scan=shift==sh ? 0x2a : 0x36;
+   key(VK_MENU,0x38,true,alt);
+   key(VK_SHIFT,scan,true,alt|shift);
+   check(key(VK_SHIFT,scan,false,alt)==en,"Alt held, first Shift tap switches");
+   chord.LayoutChanged();  // WM_INPUTLANGCHANGE for the switch
+   key(VK_SHIFT,scan,true,alt|shift,he);
+   check(key(VK_SHIFT,scan,false,alt,he)==he,"Alt held, second Shift tap switches again");
+   key(VK_SHIFT,scan,true,alt|shift,en);
+   check(key(VK_SHIFT,scan,false,alt,en)==en,"Alt held, third Shift tap switches again");
+   check(!key(VK_MENU,0x38,false,0,he),"releasing Alt after the taps does not switch");
+ }
+ // Without a WM_INPUTLANGCHANGE in between, the second tap still starts from
+ // the layout seen at its own press.
+ key(VK_MENU,0x38,true,alt); key(VK_SHIFT,0x2a,true,alt|sh);
+ check(key(VK_SHIFT,0x2a,false,alt)==en,"first tap without a change message");
+ key(VK_SHIFT,0x2a,true,alt|sh,he);
+ check(key(VK_SHIFT,0x2a,false,alt,he)==he,"second tap starts from the new layout");
+ check(!key(VK_MENU,0x38,false,0,he),"Alt release after two taps");
+ // Shift held and Alt tapped twice: each Alt tap is a chord too.
+ key(VK_SHIFT,0x2a,true,sh); key(VK_MENU,0x38,true,alt|sh);
+ check(key(VK_MENU,0x38,false,sh)==en,"Shift held, first Alt tap switches");
+ chord.LayoutChanged();
+ key(VK_MENU,0x38,true,alt|sh,he);
+ check(key(VK_MENU,0x38,false,sh,he)==he,"Shift held, second Alt tap switches");
+ check(!key(VK_SHIFT,0x2a,false,0,en),"Shift release after the taps");
+ // Windows' own shortcut changed the layout while armed: no second request.
+ key(VK_MENU,0x38,true,alt); key(VK_SHIFT,0x2a,true,alt|sh);
+ chord.LayoutChanged();
+ check(!key(VK_SHIFT,0x2a,false,alt,he),"native change message settles the chord");
+ key(VK_SHIFT,0x2a,true,alt|sh,he);
+ check(key(VK_SHIFT,0x2a,false,alt,he)==he,"next tap after a native change is a new chord");
+ check(!key(VK_MENU,0x38,false,0,en),"Alt release after a native change");
+ start(); key('A',0x1e,true,alt|sh); check(!end(),"Alt Shift letter is not language switch");
+ start(); key(0x09,0x0f,true,alt|sh); check(!end(),"Alt Shift Tab is not language switch");
+ start(); key(0x73,0x3e,true,alt|sh); check(!end(),"Alt Shift F4 is not language switch");
+ start(); key(VK_CONTROL,0x1d,true,alt|sh|kModifierCtrlLeft); check(!end(),"Ctrl Alt Shift excluded");
+ start(); key(VK_SHIFT,0x36,true,alt|sh|rsh); check(!end(),"third modifier cancels");
+ start(); chord.Reset(); check(!end(),"focus loss or native language request cancels");
+ start(); check(!key(VK_SHIFT,0x2a,false,alt,he),"native HKL change cancels");
+ check(!key(VK_MENU,0x38,false,0,he),"native HKL change: Alt release does not switch either");
+ key(VK_MENU,0x38,true,alt,0,false,true); key(VK_SHIFT,0x2a,true,alt|sh); check(!end(),"pre-held letter prevents language switch");
+ key(VK_SHIFT,0x2a,true,0); key(VK_MENU,0x38,true,0); check(!end(),"posted keys without physical state do not switch");
+ key(VK_MENU,0x138,true,kModifierAltRight); key(VK_SHIFT,0x2a,true,kModifierAltRight|sh);
+ key(VK_SHIFT,0x2a,false,kModifierAltRight); check(!key(VK_MENU,0x138,false,0),"right Alt and AltGr excluded");
+ key(VK_MENU,0x38,true,alt); check(!key(VK_MENU,0x38,false,0),"Alt alone");
+ key(VK_SHIFT,0x2a,true,sh); check(!key(VK_SHIFT,0x2a,false,0),"Shift alone");
+ key(VK_SHIFT,0x2a,true,alt|sh); check(!end(),"pre-held Alt from another window");
+ const uintptr_t two[]={en,he}, three[]={en,he,fr}, ambiguous[]={en,he,0xf0010409};
+ check(NextInputLanguage(two,2,en)==he && NextInputLanguage(two,2,he)==en,"two languages switch both directions");
+ check(NextInputLanguage(three,3,en)==he && NextInputLanguage(three,3,he)==fr &&
+       NextInputLanguage(three,3,fr)==en,"cycle loaded distinct languages");
+ check(!NextInputLanguage(two,1,en),"single layout no switch");
+ check(!NextInputLanguage(two,2,fr),"unknown current layout no switch");
+ check(!NextInputLanguage(ambiguous,3,en),"multiple layouts per language are ambiguous");
+}
+#endif
 int main() {
+#ifdef GESHER_TEST_LANGUAGE_SWITCH
+ LanguageSwitchChecks();
+#endif
  const int bits[][4]={{kModifierShift,kModifierShiftLeft,kModifierShiftRight,AMETA_SHIFT_ON},
  {kModifierCtrl,kModifierCtrlLeft,kModifierCtrlRight,AMETA_CTRL_ON},
  {kModifierAlt,kModifierAltLeft,kModifierAltRight,AMETA_ALT_ON},

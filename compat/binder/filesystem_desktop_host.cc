@@ -701,6 +701,24 @@ int wmain(int argc, wchar_t **argv) try {
     }
     HeapFree(GetProcessHeap(), 0, preferred);
     property("uiLanguages", languages.c_str());
+    // The legacy input-language shortcut is a per-user setting. Publish
+    // only whether the interactive desktop user assigned Left Alt+Shift;
+    // never copy registry keys into the protected runtime's service profile.
+    wchar_t hotkey[2]{};
+    DWORD bytes = sizeof(hotkey);
+    LSTATUS hotkey_status = RegGetValueW(HKEY_CURRENT_USER, L"Keyboard Layout\\Toggle",
+        L"Language Hotkey", RRF_RT_REG_SZ, nullptr, hotkey, &bytes);
+    if (hotkey_status == ERROR_FILE_NOT_FOUND) {
+      bytes = sizeof(hotkey);
+      hotkey_status = RegGetValueW(HKEY_CURRENT_USER, L"Keyboard Layout\\Toggle",
+          L"Hotkey", RRF_RT_REG_SZ, nullptr, hotkey, &bytes);
+    }
+    // With neither value (or no Toggle key), Windows uses its default
+    // language hotkey, Left Alt+Shift; only an explicit other value opts out.
+    property("altShiftInputLanguage",
+        hotkey_status == ERROR_FILE_NOT_FOUND ||
+        (hotkey_status == ERROR_SUCCESS && bytes == sizeof(hotkey) &&
+         hotkey[0] == L'1' && hotkey[1] == L'\0') ? L"true" : L"false");
     using Region = int(WINAPI *)(LPWSTR, int);
     const auto region = reinterpret_cast<Region>(GetProcAddress(
         GetModuleHandleW(L"kernel32.dll"), "GetUserDefaultGeoName"));
