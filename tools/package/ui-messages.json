@@ -134,7 +134,7 @@
     },
     "url_protocol": {
       "en": "URL:{0} ({1}, Gesher)",
-      "he": "URL:{0} ({1}, גשר)‎"
+      "he": "URL:{0} ‎({1}, גשר)‎"
     },
     "permission_title": {
       "en": "Gesher permission request",
@@ -494,7 +494,7 @@
     },
     "unchanged": {
       "en": "{0} is installed and unchanged ({1})",
-      "he": "היישום {0} כבר מותקן ללא שינויים ({1})‎"
+      "he": "היישום {0} כבר מותקן ללא שינויים ‎({1})‎"
     },
     "installed": {
       "en": "installed {0} (version {1}) in {2}",
@@ -642,7 +642,7 @@
     },
     "setup_microg": {
       "en": "Install Google Play services support (microG)",
-      "he": "התקנת תמיכה בשירותי Google Play (microG)‎"
+      "he": "התקנת תמיכה בשירותי Google Play ‎(microG)‎"
     },
     "setup_microg_update": {
       "en": "Update Google Play services support (microG) to version 0.3.17",
@@ -650,7 +650,7 @@
     },
     "setup_aurora": {
       "en": "Install App Store (Aurora Store)",
-      "he": "התקנת חנות אפליקציות (Aurora Store)‎"
+      "he": "התקנת חנות אפליקציות ‎(Aurora Store)‎"
     },
     "setup_control_panel": {
       "en": "Gesher Control Center",
@@ -734,7 +734,7 @@
     },
     "cp_microg_title": {
       "en": "Google Play Services (microG)",
-      "he": "שירותי Google Play (microG)‎"
+      "he": "שירותי Google Play ‎(microG)‎"
     },
     "cp_microg_desc": {
       "en": "Enables Google account login, Push notifications (FCM), and Maps/Location.",
@@ -770,7 +770,7 @@
     },
     "cp_store_title": {
       "en": "App Store (Aurora Store)",
-      "he": "חנות אפליקציות (Aurora Store)‎"
+      "he": "חנות אפליקציות ‎(Aurora Store)‎"
     },
     "cp_store_desc": {
       "en": "Download and install Android applications directly without downloading APK files.",
@@ -1198,7 +1198,7 @@
     },
     "remove_task": {
       "en": "removing task {0} ({1})",
-      "he": "מסיר את המשימה {0} ({1})‎"
+      "he": "מסיר את המשימה {0} ‎({1})‎"
     },
     "proxy_launch": {
       "en": "proxy of {0}: {1}{2}",
@@ -1222,7 +1222,7 @@
     },
     "toast_not_registered": {
       "en": "toast activator: not registered ({0})",
-      "he": "מפעיל ההתראות אינו רשום ({0})‎"
+      "he": "מפעיל ההתראות אינו רשום ‎({0})‎"
     },
     "toast_serving": {
       "en": "toast activator: serving {0} for one activation",
@@ -1554,7 +1554,7 @@
     },
     "cp_pc_storage_enable": {
       "en": "Allow Android apps to access PC non-system storage (/storage/PC-USER)",
-      "he": "אפשר ליישומי Android לגשת לאחסון שאינו מערכת במחשב (/storage/PC-USER)‎"
+      "he": "אפשר ליישומי Android לגשת לאחסון שאינו מערכת במחשב ‎(/storage/PC-USER)‎"
     },
     "cp_pc_storage_enable_hint": {
       "en": "Off by default. When on, Android apps with storage access can use your Windows user folder (such as Documents, Pictures, Music, and Downloads) and the drives selected below. Apps with access to all files can also change files there that Windows programs run or trust, such as scripts, shortcuts and downloaded programs. Turn this on only if you trust those apps with your Windows files.",
@@ -1562,7 +1562,7 @@
     },
     "cp_pc_storage_drives": {
       "en": "Pre-selected drives (/storage/PC-<DRIVE>)",
-      "he": "כוננים שנבחרו מראש (/storage/PC-<DRIVE>)‎"
+      "he": "כוננים שנבחרו מראש ‎(/storage/PC-<DRIVE>)‎"
     },
     "cp_pc_storage_blocked_note": {
       "en": "Note: Windows system and sensitive paths (Windows, Program Files, AppData, etc.) are always blocked.",
