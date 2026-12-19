@@ -22,6 +22,18 @@ parents above, starting from its own installed data location. It opens real
 directories without following reparse points. It returns no handle, listing
 or package metadata. Read, write and execute checks retain their usual rules.
 
+`StatFs("/data")` (SQLite's default page size, among others) reports the volume
+holding the profile's Android data directory. A protected app asks the device's
+broker, which queries the directory's own handle and then its path. When neither
+answers, the broker records both Win32 errors in
+`$ANDROID_DATA/system/native-resource-broker.log` (phases
+`android-data-capacity-handle` and `android-data-capacity-path`; a caller refused
+for its role or container is `android-data-capacity-peer`), each distinct error
+once per broker, and answers with an error. The app then writes the broker's
+errno once to its own log and queries its own CE directory, which it can open
+and which is on the same volume; `statvfs` fails, with the broker's error, only
+if that fails too (issue #844).
+
 `ApplicationInfo.credentialProtectedDataDir` and `deviceProtectedDataDir` identify
 different directories. `dataDir` selects CE normally. A verified system package
 can select DE by declaring `android:defaultToDeviceProtectedStorage="true"`.

@@ -27,9 +27,14 @@ bool CapacityBytes(LONGLONG units, uint64_t unit, uint64_t* result) {
 
 }  // namespace
 
-int QueryFilesystemCapacity(HANDLE file, rooted_storage_wire::Filesystem* capacity) {
-  if (capacity == nullptr) return EFAULT;
-  if (file == nullptr || file == INVALID_HANDLE_VALUE || GetFileType(file) != FILE_TYPE_DISK) return EBADF;
+int QueryFilesystemCapacity(HANDLE file, rooted_storage_wire::Filesystem* capacity, DWORD* system_error) {
+  const auto fail = [system_error](int error, DWORD win32) {
+    if (system_error != nullptr) *system_error = win32;
+    return error;
+  };
+  if (capacity == nullptr) return fail(EFAULT, ERROR_INVALID_PARAMETER);
+  if (file == nullptr || file == INVALID_HANDLE_VALUE || GetFileType(file) != FILE_TYPE_DISK)
+    return fail(EBADF, ERROR_INVALID_HANDLE);
   using Query = NTSTATUS(WINAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FS_INFORMATION_CLASS);
   using Translate = ULONG(WINAPI*)(NTSTATUS);
   static const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -37,7 +42,7 @@ int QueryFilesystemCapacity(HANDLE file, rooted_storage_wire::Filesystem* capaci
       reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryVolumeInformationFile")));
   static const auto translate = reinterpret_cast<Translate>(
       reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlNtStatusToDosError")));
-  if (query == nullptr || translate == nullptr) return EOPNOTSUPP;
+  if (query == nullptr || translate == nullptr) return fail(EOPNOTSUPP, ERROR_PROC_NOT_FOUND);
   constexpr NTSTATUS kPending = 0x00000103;
   VolumeCapacity info{};
   IO_STATUS_BLOCK io{};
@@ -52,13 +57,17 @@ int QueryFilesystemCapacity(HANDLE file, rooted_storage_wire::Filesystem* capaci
       status = InterlockedCompareExchange(completion, 0, 0);
     } while (status == kPending);
   }
-  if (status < 0) return ErrnoFromWin32(translate(status));
-  if (io.Information < sizeof(info)) return EIO;
+  if (status < 0) {
+    const DWORD error = translate(status);
+    return fail(ErrnoFromWin32(error), error);
+  }
+  if (io.Information < sizeof(info)) return fail(EIO, ERROR_INVALID_DATA);
   const uint64_t unit = static_cast<uint64_t>(info.sectors_per_unit) * info.bytes_per_sector;
   rooted_storage_wire::Filesystem result{};
   if (unit == 0 || !CapacityBytes(info.caller_free_units.QuadPart, unit, &result.available_bytes) ||
       !CapacityBytes(info.total_units.QuadPart, unit, &result.total_bytes) ||
-      !CapacityBytes(info.total_free_units.QuadPart, unit, &result.free_bytes)) return EOVERFLOW;
+      !CapacityBytes(info.total_free_units.QuadPart, unit, &result.free_bytes))
+    return fail(EOVERFLOW, ERROR_ARITHMETIC_OVERFLOW);
   *capacity = result;
   return 0;
 }

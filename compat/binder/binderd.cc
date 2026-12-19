@@ -61,6 +61,7 @@
 #include "../posix/src/binder_wire.h"
 #include "../posix/include/gesher/windows_process_identity.h"
 #include "../posix/include/gesher/audio_device_state.h"
+#include "../posix/include/gesher/filesystem_capacity.h"
 #include "../framework/app_container.h"
 #include "../posix/src/binder_file_descriptions.h"
 #include "../posix/src/binder_sg.h"
@@ -2526,30 +2527,76 @@ void ServeDataAncestor(HANDLE pipe, In in) {
   if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
 }
 
+// The volume capacity of the profile's Android data directory (#844). When it
+// cannot be read, the private diagnostic log says why. Each distinct (phase,
+// Win32 error) is recorded once per binderd: a capacity that never answers
+// would otherwise spend two of the log's 64 records on every app start and
+// starve unrelated diagnostics.
+std::mutex g_android_data_capacity_records_lock;
+std::set<std::pair<std::string_view, DWORD>> g_android_data_capacity_records;
+void RecordAndroidDataCapacityFailure(const char* phase, DWORD status) {
+  {
+    std::lock_guard lock(g_android_data_capacity_records_lock);
+    if (g_android_data_capacity_records.size() >= 16 ||
+        !g_android_data_capacity_records.emplace(std::string_view(phase), status).second) return;
+  }
+  RecordPrivateResourceFailure(phase, status);
+}
+
+// Query the data directory's own handle (#851), which needs neither its drive
+// root nor a DOS volume name, then by path as before. Only when neither answers
+// are both Win32 errors recorded. An unset directory is not recorded: the log
+// is kept under it. 0 or a positive errno.
+int AndroidDataCapacity(const wchar_t* path, gesher::rooted_storage_wire::Filesystem* capacity) {
+  if (path == nullptr || *path == L'\0') return ENOENT;
+  DWORD held_error = 0;
+  HANDLE directory = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (directory == INVALID_HANDLE_VALUE) {
+    held_error = GetLastError();
+  } else {
+    gesher::rooted_storage_wire::Filesystem held{};
+    const int error = gesher::QueryFilesystemCapacity(directory, &held, &held_error);
+    CloseHandle(directory);
+    if (error == 0) {
+      *capacity = held;
+      return 0;
+    }
+  }
+  ULARGE_INTEGER available{}, total{}, free{};
+  if (GetDiskFreeSpaceExW(path, &available, &total, &free)) {
+    *capacity = {available.QuadPart, total.QuadPart, free.QuadPart};
+    return 0;
+  }
+  const DWORD path_error = GetLastError();
+  RecordAndroidDataCapacityFailure("android-data-capacity-handle", held_error);
+  RecordAndroidDataCapacityFailure("android-data-capacity-path", path_error);
+  return EIO;
+}
+
 void ServeAndroidDataCapacity(HANDLE pipe, In in) {
   uint32_t version = 0;
-  if (!in.Get(&version) || version != wire::kVersion || in.p != in.end) return;
+  if (!in.Get(&version) || version != wire::kVersion || in.p != in.end) return FinishRecordReply(pipe, EINVAL);
+  // A refused peer gets an answer, as ServeDataAncestor's does, not a closed pipe.
   const auto guest = AuthenticateBroker(pipe);
-  if (!guest || (guest->role != peer::Role::kApplication && guest->role != peer::Role::kSystemServer) ||
-      guest->generation.principal.container.size == 0) return;
+  if (!guest) return FinishRecordReply(pipe, EACCES);
+  if ((guest->role != peer::Role::kApplication && guest->role != peer::Role::kSystemServer) ||
+      guest->generation.principal.container.size == 0) {
+    RecordAndroidDataCapacityFailure("android-data-capacity-peer", ERROR_ACCESS_DENIED);
+    return FinishRecordReply(pipe, EACCES);
+  }
 
   // The trusted launcher converts the active profile's Android data directory
   // before device startup. No guest input selects a directory or gets a handle.
-  const wchar_t* path = _wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH");
-  ULARGE_INTEGER available{}, total{}, free{};
-  int32_t status = 0;
-  if (path == nullptr || *path == L'\0') {
-    status = -ENOENT;
-  } else if (!GetDiskFreeSpaceExW(path, &available, &total, &free)) {
-    status = -EIO;
-  }
+  gesher::rooted_storage_wire::Filesystem capacity{};
+  const int error = AndroidDataCapacity(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"), &capacity);
   if (!LiveBroker(guest)) return;
   WireReply reply;
-  reply.Put<int32_t>(status);
-  if (status == 0) {
-    reply.Put<uint64_t>(available.QuadPart);
-    reply.Put<uint64_t>(total.QuadPart);
-    reply.Put<uint64_t>(free.QuadPart);
+  reply.Put<int32_t>(-error);
+  if (error == 0) {
+    reply.Put<uint64_t>(capacity.available_bytes);
+    reply.Put<uint64_t>(capacity.total_bytes);
+    reply.Put<uint64_t>(capacity.free_bytes);
   }
   if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
 }

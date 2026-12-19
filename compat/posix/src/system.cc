@@ -31,6 +31,7 @@
 #include <gesher/tid.h>
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <new>
 #include <string>
@@ -225,6 +226,41 @@ bool ParentFilesystemPath(std::wstring* path) {
   return true;
 }
 
+// The literal /data is the profile's Android data directory, which a contained
+// process cannot name; its broker answers for it. An app's own data directory
+// is inside it, on the same volume, and the app can open it: when the broker
+// cannot answer (#844: SQLiteGlobal's StatFs("/data") in Application.onCreate),
+// query that directory instead. The broker's error stands if it fails too.
+int StatvfsAndroidData(struct statvfs* buf) {
+  gesher::rooted_storage_wire::Filesystem capacity;
+  const int error = gesher::storage_root::StatAndroidData(&capacity);
+  if (error == 0) {
+    FillStatvfs(capacity.available_bytes, capacity.total_bytes, capacity.free_bytes, buf);
+    return 0;
+  }
+  // Once a process, in the app's own log: the device's diagnostic says why.
+  static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+  if (!reported.test_and_set())
+    fprintf(stderr, "gesher: statvfs(\"/data\"): broker errno %d; trying the app's data directory\n", error);
+  const std::wstring own = gesher::ExternalStorageAppDataDirectory();
+  if (own.empty()) return errno = error, -1;
+  HANDLE h = INVALID_HANDLE_VALUE;
+  if (const auto rooted = gesher::storage_root::Lookup(own)) {
+    if (gesher::storage_root::Open(rooted, gesher::rooted_storage_wire::kMetadata, &h) != 0)
+      h = INVALID_HANDLE_VALUE;
+  } else {
+    h = CreateFileW(own.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  }
+  if (h == INVALID_HANDLE_VALUE) return errno = error, -1;
+  struct statvfs result;
+  const bool answered = StatvfsHandle(h, &result) == 0;
+  CloseHandle(h);
+  if (!answered) return errno = error, -1;
+  *buf = result;
+  return 0;
+}
+
 }  // namespace
 
 // Android's own directories (`/data`: SQLiteGlobal's default page size is
@@ -234,13 +270,7 @@ bool ParentFilesystemPath(std::wstring* path) {
 int statvfs(const char* path, struct statvfs* buf) {
   if (path == nullptr || buf == nullptr) return errno = EFAULT, -1;
   if (*path == '\0') return errno = ENOENT, -1;
-  if (strcmp(path, "/data") == 0 && gesher::storage_root::HasBroker()) {
-    gesher::rooted_storage_wire::Filesystem capacity;
-    const int error = gesher::storage_root::StatAndroidData(&capacity);
-    if (error != 0) return errno = error, -1;
-    FillStatvfs(capacity.available_bytes, capacity.total_bytes, capacity.free_bytes, buf);
-    return 0;
-  }
+  if (strcmp(path, "/data") == 0 && gesher::storage_root::HasBroker()) return StatvfsAndroidData(buf);
   std::wstring mapped;
   gesher::PathKind kind = gesher::MapPath(path, &mapped);
   if (kind == gesher::PathKind::kMissing) return errno = ENOENT, -1;
