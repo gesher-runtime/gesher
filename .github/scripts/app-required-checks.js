@@ -91,6 +91,15 @@ module.exports = async ({github, context, core, appId, installationId, appSlug})
   const shows = (status, value) => status !== null && status.creator?.login === bot &&
     status.state === value.state && status.description === value.description &&
     (status.target_url ?? null) === (value.target_url ?? null);
+  // A skip needs a successful read. A status list that cannot be read counts as
+  // not showing the value, so the write still happens (fail closed).
+  const shown = async (pr, source, value) => {
+    try { return shows(await published(pr.head.sha, source), value); }
+    catch (error) {
+      core.warning('#' + pr.number + ' ' + source.context + ': status read failed: ' + error.message);
+      return false;
+    }
+  };
   const same = (a, b) => b.state === 'open' && b.base.ref === 'main' && !b.auto_merge &&
     a.head.sha === b.head.sha && a.head.repo.id === b.head.repo.id && a.head.ref === b.head.ref;
   const errors = [];
@@ -108,7 +117,7 @@ module.exports = async ({github, context, core, appId, installationId, appSlug})
     for (const source of SOURCES) {
       try {
         const value = await evidence(github, owner, repo, pr, source);
-        if (shows(await published(pr.head.sha, source), value)) continue;
+        if (await shown(pr, source, value)) continue;
         await write(pr.head.sha, source, pending('Verifying current CI evidence'));
         const {data: current} = await github.rest.pulls.get({owner, repo, pull_number: pr.number});
         if (!same(pr, current)) continue;
@@ -128,7 +137,7 @@ module.exports = async ({github, context, core, appId, installationId, appSlug})
         // outlives an error. Evidence is read before the first write, so this
         // pending is also what an unreadable result publishes.
         const revoke = pending('CI readback unavailable; awaiting reconciliation');
-        try { if (!shows(await published(pr.head.sha, source), revoke)) await write(pr.head.sha, source, revoke); }
+        try { if (!await shown(pr, source, revoke)) await write(pr.head.sha, source, revoke); }
         catch (revokeError) {
           core.warning('#' + pr.number + ' CI status revocation failed: ' + revokeError.message);
         }
