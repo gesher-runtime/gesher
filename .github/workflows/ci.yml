@@ -1027,6 +1027,7 @@ jobs:
           python3 tools/test_bionic_dns_contracts.py --sanitize
           python3 tools/test_ordinary_os_contracts.py --sanitize
           python3 tools/test_statvfs_contracts.py --sanitize
+          python3 tools/test_android_data_capacity.py --sanitize
           python3 tools/test_sendfile_contracts.py --sanitize
           python3 tools/test_elf_finalizers.py --sanitize
           python3 tools/test_jni_stub_retirement.py --sanitize
