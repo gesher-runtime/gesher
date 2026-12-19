@@ -285,9 +285,10 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
   The focused Gesher HWND observes its own key messages before TSF filtering.
   On a complete, otherwise unmodified shortcut (at the first release of
   either key; with Alt still held, each further Shift tap is a shortcut of its
-  own, so Alt held and Shift tapped twice switches twice, as in Windows), if
-  Windows has neither changed the thread layout nor queued its normal change
-  request, it asks
+  own, so Alt held and Shift tapped twice switches twice, as in Windows), it
+  first waits for Windows' own change, which can arrive just after the key-up
+  (until the next key press, or 150 ms). If Windows has neither changed the
+  thread layout nor queued its normal change request by then, it asks
   Windows to select the next loaded input language via
   WM_INPUTLANGCHANGEREQUEST. An unavailable or older desktop publication,
   focus loss, other keys, right Alt/AltGr, or an ambiguous list (more than
