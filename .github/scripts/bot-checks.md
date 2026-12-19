@@ -34,9 +34,13 @@ artifacts, logs and event-supplied conclusions are never executed or used as
 success evidence. Source workflow registration, run ID, attempt, repository,
 fork, branch, head, aggregate job and GitHub Actions check-suite identity are
 verified against live API data. Missing CI/approval is pending; unsuccessful
-workflows or aggregate jobs do not become green. Publication begins pending,
-rechecks evidence before writing, and revokes a success if a new attempt is
-observed immediately afterwards. API errors fail closed. A schedule and a
+workflows or aggregate jobs do not become green. A result that the bot's
+latest status for that head and context already shows is not written again:
+GitHub rejects every write beyond 1000 statuses per commit and context, which
+the schedule otherwise reaches on PRs left open for weeks. A changed result is
+published starting with pending, rechecks evidence before writing, and revokes
+a success if a new attempt is observed immediately afterwards. API errors fail
+closed: the context is left pending. A schedule and a
 reporting-only manual dispatch recover missed events without rerunning CI.
 
 Aggregate discovery uses the named latest check in the canonical workflow

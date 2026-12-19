@@ -79,6 +79,18 @@ module.exports = async ({github, context, core, appId, installationId, appSlug})
   const write = (sha, source, value) => github.rest.repos.createCommitStatus({owner, repo, sha,
     context: source.context, state: value.state, description: value.description,
     ...(value.target_url ? {target_url: value.target_url} : {})});
+  // GitHub keeps at most 1000 statuses per commit and context, then rejects
+  // every write with "Validation Failed". The schedule visits each open PR
+  // three times an hour, so an unchanged head must not be written again: the
+  // bot's latest status for the context already shows this exact result.
+  const bot = appSlug + '[bot]';
+  const published = async (sha, source) => {
+    const {data} = await github.rest.repos.listCommitStatusesForRef({owner, repo, ref: sha, per_page: 100});
+    return data.find(status => status.context === source.context) ?? null;
+  };
+  const shows = (status, value) => status !== null && status.creator?.login === bot &&
+    status.state === value.state && status.description === value.description &&
+    (status.target_url ?? null) === (value.target_url ?? null);
   const same = (a, b) => b.state === 'open' && b.base.ref === 'main' && !b.auto_merge &&
     a.head.sha === b.head.sha && a.head.repo.id === b.head.repo.id && a.head.ref === b.head.ref;
   const errors = [];
@@ -94,17 +106,16 @@ module.exports = async ({github, context, core, appId, installationId, appSlug})
       continue;
     }
     for (const source of SOURCES) {
-      let publishedSuccess = false;
       try {
-        await write(pr.head.sha, source, pending('Verifying current CI evidence'));
         const value = await evidence(github, owner, repo, pr, source);
+        if (shows(await published(pr.head.sha, source), value)) continue;
+        await write(pr.head.sha, source, pending('Verifying current CI evidence'));
         const {data: current} = await github.rest.pulls.get({owner, repo, pull_number: pr.number});
         if (!same(pr, current)) continue;
         // A delayed completion must not publish an old attempt's success.
         const fresh = await evidence(github, owner, repo, pr, source);
         if (value.fingerprint !== fresh.fingerprint) continue;
         await write(pr.head.sha, source, value);
-        publishedSuccess = value.state === 'success';
         if (value.state === 'success') {
           const after = await evidence(github, owner, repo, pr, source);
           if (value.fingerprint !== after.fingerprint)
@@ -113,11 +124,13 @@ module.exports = async ({github, context, core, appId, installationId, appSlug})
       } catch (error) {
         errors.push(error);
         core.warning('#' + pr.number + ' ' + source.context + ': ' + error.message);
-        if (publishedSuccess) {
-          try { await write(pr.head.sha, source, pending('CI readback unavailable; awaiting reconciliation')); }
-          catch (revokeError) {
-            core.warning('#' + pr.number + ' CI status revocation failed: ' + revokeError.message);
-          }
+        // Fail closed: an earlier green, or one this run just wrote, never
+        // outlives an error. Evidence is read before the first write, so this
+        // pending is also what an unreadable result publishes.
+        const revoke = pending('CI readback unavailable; awaiting reconciliation');
+        try { if (!shows(await published(pr.head.sha, source), revoke)) await write(pr.head.sha, source, revoke); }
+        catch (revokeError) {
+          core.warning('#' + pr.number + ' CI status revocation failed: ' + revokeError.message);
         }
       }
     }

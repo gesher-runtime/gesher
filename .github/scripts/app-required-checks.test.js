@@ -52,7 +52,16 @@ function fixture() {
       }),
       get: async () => ({data: clone(w.checkReadback || w.check)}),
     },
-    repos: {createCommitStatus: async args => {w.calls.push(clone(args)); return {data: args};}},
+    repos: {
+      createCommitStatus: async args => {
+        if (w.statusLimit !== undefined && w.calls.length >= w.statusLimit) throw new Error('Validation Failed');
+        w.calls.push(clone(args)); return {data: args};
+      },
+      // Like GitHub: newest first, with the publisher's identity.
+      listCommitStatusesForRef: async args => ({data: [...(w.foreign || []), ...w.calls]
+        .filter(status => status.sha === args.ref).reverse().slice(0, args.per_page)
+        .map(status => ({creator: {login: APP_SLUG + '[bot]'}, ...clone(status)}))}),
+    },
   }};
   w.github = github;
   w.context = {repo: {owner: 'o', repo: 'r'}, payload: {inputs: {pull_request_number: '7'}}};
@@ -148,7 +157,7 @@ test('a failed workflow cannot be hidden by a green aggregate', async () => {
   assert.equal((await w.evidence()).state, 'failure');
 });
 
-test('publishes pending before checking evidence; changed attempts never publish success', async () => {
+test('a changed attempt during verification never publishes success', async () => {
   const w = fixture();
   w.onRunRead = n => {if (n === 2) {w.run.run_attempt++; w.run.status = 'in_progress';}};
   await w.publish();
@@ -223,4 +232,51 @@ test('filtered check discovery paginates before selecting the aggregate', async 
   const w = fixture();
   w.checks = [...Array.from({length: 100}, (_, i) => ({id: i + 1000, name: 'other/' + i})), w.check];
   assert.equal((await w.evidence()).state, 'success');
+});
+
+test('an unchanged result is not written again on later runs', async () => {
+  const w = fixture();
+  await w.publish();
+  const first = w.calls.length;
+  assert.ok(first > 0);
+  await w.publish();
+  await w.publish();
+  assert.equal(w.calls.length, first, 'scheduled runs must not exhaust GitHub\'s per-context status limit');
+});
+
+test('a changed result is published again, starting with pending', async () => {
+  const w = fixture();
+  await w.publish();
+  const first = w.calls.length;
+  w.job.conclusion = 'failure';
+  await w.publish();
+  const ci = w.calls.slice(first).filter(c => c.context === 'ci/gesher-required');
+  assert.deepEqual(ci.map(c => c.state), ['pending', 'failure']);
+});
+
+test('only the bot\'s own latest status counts as already published', async () => {
+  const w = fixture();
+  const value = await w.evidence();
+  w.foreign = [{sha: HEAD, context: 'ci/gesher-required', state: value.state, description: value.description,
+    target_url: value.target_url, creator: {login: 'someone-else'}}];
+  await w.publish();
+  assert.deepEqual(w.calls.filter(c => c.context === 'ci/gesher-required').map(c => c.state),
+    ['pending', 'success']);
+});
+
+test('an older success is still revoked when the evidence becomes unreadable', async () => {
+  const w = fixture();
+  await w.publish();
+  const first = w.calls.length;
+  w.jobError = new Error('Job API unavailable');
+  await assert.rejects(w.publish());
+  const later = w.calls.slice(first);
+  assert.ok(later.length > 0 && later.every(c => c.state === 'pending'));
+  await assert.rejects(w.publish());
+  assert.equal(w.calls.length, first + later.length, 'a revocation already shown is not repeated');
+});
+
+test('a rejected status write still fails the publisher', async () => {
+  const w = fixture(); w.statusLimit = 0;
+  await assert.rejects(w.publish(), /could not be verified/);
 });
