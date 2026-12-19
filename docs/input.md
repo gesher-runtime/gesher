@@ -283,8 +283,11 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
   left it at Windows' default, which is Left Alt+Shift (refreshed with
   the other desktop preferences, normally once a minute).
   The focused Gesher HWND observes its own key messages before TSF filtering.
-  On a complete, otherwise unmodified shortcut, if Windows has neither
-  changed the thread layout nor queued its normal change request, it asks
+  On a complete, otherwise unmodified shortcut (at the first release of
+  either key; with Alt still held, each further Shift tap is a shortcut of its
+  own, so Alt held and Shift tapped twice switches twice, as in Windows), if
+  Windows has neither changed the thread layout nor queued its normal change
+  request, it asks
   Windows to select the next loaded input language via
   WM_INPUTLANGCHANGEREQUEST. An unavailable or older desktop publication,
   focus loss, other keys, right Alt/AltGr, or an ambiguous list (more than
@@ -307,9 +310,9 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
     desktop publication written from the real `--desktop-locale` output,
     en-US and he-IL loaded, and the Toggle setting assigned, unassigned, or
     unassigned for Windows while the publication says assigned (the
-    fallback alone). It checks each switch, Alt+Shift+Tab, AltGr+Shift and
-    an unready publication, and only records Alt held with Shift tapped
-    twice. It is not the installed protected runtime's private account.
+    fallback alone). It checks each switch, Alt held with Shift tapped twice
+    (two switches, as in Windows), Alt+Shift+Tab, AltGr+Shift and an unready
+    publication. It is not the installed protected runtime's private account.
 - **The caret**: CursorAnchorInfo's insertion marker through its matrix,
   less the window's origin on the display, is the window's caret
   (`WindowInput.setCaret`): the system caret (CreateCaret, hidden),
