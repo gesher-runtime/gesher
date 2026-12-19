@@ -86,7 +86,7 @@
     },
     "intent_chooser_windows_share": {
       "en": "Windows Share (Windows apps and devices)",
-      "he": "שיתוף ב־Windows (יישומים ומכשירים של Windows)‎"
+      "he": "שיתוף ב־Windows (יישומים ומכשירים של Windows)"
     },
     "chooser_title": {
       "en": "Gesher accounts",
@@ -130,11 +130,11 @@
     },
     "run_app": {
       "en": "{0} (Android app, Gesher)",
-      "he": "{0} (יישום Android, גשר)‎"
+      "he": "{0} (יישום Android, גשר)"
     },
     "url_protocol": {
       "en": "URL:{0} ({1}, Gesher)",
-      "he": "URL:{0} ‎({1}, גשר)‎"
+      "he": "URL:{0} ({1}, גשר)"
     },
     "permission_title": {
       "en": "Gesher permission request",
@@ -198,7 +198,7 @@
     },
     "review_permission_adjustable": {
       "en": "{0} (adjustable permissions)",
-      "he": "{0} (הרשאות הניתנות לשינוי)‎"
+      "he": "{0} (הרשאות הניתנות לשינוי)"
     },
     "review_permission_managed_allowed": {
       "en": "Allowed by system policy",
@@ -482,7 +482,7 @@
     },
     "not_installed_hint": {
       "en": "{0} is not installed (gesher-app install APK)",
-      "he": "היישום {0} אינו מותקן (להתקנה: gesher-app install APK)‎"
+      "he": "היישום {0} אינו מותקן (להתקנה: gesher-app install APK)"
     },
     "not_installed_url": {
       "en": "{0} is not installed: {1} goes nowhere",
@@ -526,7 +526,7 @@
     },
     "connected": {
       "en": "connected to the running Gesher device {0} (system server pid {1})",
-      "he": "התחבר לסביבת גשר הפעילה {0} (מזהה תהליך שרת המערכת: {1})‎"
+      "he": "התחבר לסביבת גשר הפעילה {0} (מזהה תהליך שרת המערכת: {1})"
     },
     "cleaning": {
       "en": "cleaning up the Gesher device {0}: its system server is gone or does not answer",
@@ -534,7 +534,7 @@
     },
     "device_starting": {
       "en": "starting the Gesher device {0} (logs in {1})",
-      "he": "מפעיל את סביבת גשר {0} (יומנים ב־{1})‎"
+      "he": "מפעיל את סביבת גשר {0} (יומנים ב־{1})"
     },
     "device_started": {
       "en": "started the Gesher device {0}: binderd pid {1}, servicemanager pid {2}, system server pid {3}",
@@ -542,7 +542,7 @@
     },
     "server_not_ready": {
       "en": "the system server of the Gesher device {0} did not get ready (its log: {1})",
-      "he": "שרת המערכת של סביבת גשר {0} לא הצליח להתחיל (יומן: {1})‎"
+      "he": "שרת המערכת של סביבת גשר {0} לא הצליח להתחיל (יומן: {1})"
     },
     "no_service": {
       "en": "no gesher service in the device's servicemanager",
@@ -562,7 +562,7 @@
     },
     "proxy_saved": {
       "en": "proxy of {0}: {1} (app processes started from now on)",
-      "he": "שרת מתווך עבור {0}: {1} (יחול על יישומים שיופעלו מעתה)‎"
+      "he": "שרת מתווך עבור {0}: {1} (יחול על יישומים שיופעלו מעתה)"
     },
     "microg_choose": {
       "en": "Choose -Disable or -Remove.",
@@ -622,7 +622,7 @@
     },
     "setup_webview": {
       "en": "Install the Microsoft Edge WebView2 Runtime (Android apps' web views need it)",
-      "he": "התקנת Microsoft Edge WebView2 (נדרש להצגת תוכן אינטרנט ביישומי Android)‎"
+      "he": "התקנת Microsoft Edge WebView2 (נדרש להצגת תוכן אינטרנט ביישומי Android)"
     },
     "setup_readme": {
       "en": "Gesher README",
@@ -630,11 +630,11 @@
     },
     "setup_apk": {
       "en": "Android app (Gesher)",
-      "he": "יישום Android (גשר)‎"
+      "he": "יישום Android (גשר)"
     },
     "setup_bundle": {
       "en": "Android app bundle (Gesher)",
-      "he": "חבילת יישום Android (גשר)‎"
+      "he": "חבילת יישום Android (גשר)"
     },
     "setup_run": {
       "en": "Run with Gesher",
@@ -678,7 +678,7 @@
     },
     "setup_install_standard": {
       "en": "Standard installation (recommended for this computer)",
-      "he": "התקנה רגילה (מומלץ למחשב זה)‎"
+      "he": "התקנה רגילה (מומלץ למחשב זה)"
     },
     "setup_install_standard_desc": {
       "en": "Installs into your user profile, registers .apk associations, and adds Start menu shortcuts.",
@@ -686,7 +686,7 @@
     },
     "setup_install_portable": {
       "en": "Portable installation (for USB flash drives or standalone folder)",
-      "he": "התקנה ניידת (לדיסק-און-קי או תיקייה עצמאית)‎"
+      "he": "התקנה ניידת (לדיסק-און-קי או תיקייה עצמאית)"
     },
     "setup_install_portable_desc": {
       "en": "Extracts Gesher as a self-contained portable application. Does not modify the Windows registry or Start menu.",
@@ -754,7 +754,7 @@
     },
     "cp_btn_enable_microg": {
       "en": "Enable Google Play (1-Click)",
-      "he": "הפעל שירותי Google (הגדרה אוטומטית)‎"
+      "he": "הפעל שירותי Google (הגדרה אוטומטית)"
     },
     "cp_btn_disable_microg": {
       "en": "Disable Google Play",
@@ -850,7 +850,7 @@
     },
     "cp_proxy_mode_direct": {
       "en": "No proxy (direct)",
-      "he": "ללא פרוקסי (ישיר)‎"
+      "he": "ללא פרוקסי (ישיר)"
     },
     "cp_proxy_mode_server": {
       "en": "Proxy server",
@@ -970,7 +970,7 @@
     },
     "cp_access_fixed": {
       "en": "{0} (always allowed: this app is itself an installer)",
-      "he": "{0} (תמיד מאושר: היישום הזה הוא בעצמו מתקין יישומים)‎"
+      "he": "{0} (תמיד מאושר: היישום הזה הוא בעצמו מתקין יישומים)"
     },
     "cp_access_all_files": {
       "en": "All files access",
@@ -994,7 +994,7 @@
     },
     "cp_access_battery": {
       "en": "Unrestricted background use (no battery optimization)",
-      "he": "פעולה ברקע ללא הגבלה (ללא אופטימיזציה של הסוללה)‎"
+      "he": "פעולה ברקע ללא הגבלה (ללא אופטימיזציה של הסוללה)"
     },
     "cp_access_media": {
       "en": "Media management",
@@ -1146,7 +1146,7 @@
     },
     "detached": {
       "en": "{0} is running; the launcher does not wait for it (its output: {1})",
-      "he": "היישום {0} פועל; המפעיל אינו ממתין לו (הפלט שלו: {1})‎"
+      "he": "היישום {0} פועל; המפעיל אינו ממתין לו (הפלט שלו: {1})"
     },
     "server_unexpected": {
       "en": "failed: the system server ended unexpectedly",
@@ -1158,7 +1158,7 @@
     },
     "process_ended": {
       "en": "the process of {0} ended (exit code {1})",
-      "he": "התהליך של {0} הסתיים (קוד יציאה {1})‎"
+      "he": "התהליך של {0} הסתיים (קוד יציאה {1})"
     },
     "process_failed": {
       "en": "failed: the app's process exited with code {0}",
@@ -1206,7 +1206,7 @@
     },
     "next_process": {
       "en": " (from its next process: it is running)",
-      "he": " (יחול מההפעלה הבאה: היישום כבר פועל)‎"
+      "he": " (יחול מההפעלה הבאה: היישום כבר פועל)"
     },
     "cannot_lock": {
       "en": "cannot take {0}",
@@ -1214,11 +1214,11 @@
     },
     "binder_handshake": {
       "en": "the binder endpoint of the Gesher device {0} did not complete its connection handshake (binderd exit {1})",
-      "he": "שירות התקשורת של סביבת גשר {0} לא השלים את יצירת החיבור (קוד יציאה {1})‎"
+      "he": "שירות התקשורת של סביבת גשר {0} לא השלים את יצירת החיבור (קוד יציאה {1})"
     },
     "binder_ready": {
       "en": "binder endpoint accepted a protocol connection: {0} (pid {1})",
-      "he": "שירות התקשורת קיבל חיבור: {0} (מזהה תהליך {1})‎"
+      "he": "שירות התקשורת קיבל חיבור: {0} (מזהה תהליך {1})"
     },
     "toast_not_registered": {
       "en": "toast activator: not registered ({0})",
@@ -1478,7 +1478,7 @@
     },
     "cp_nfc_state_looks_contactless": {
       "en": "{0} (looks contactless)",
-      "he": "{0} (נראה כקורא ללא מגע)‎"
+      "he": "{0} (נראה כקורא ללא מגע)"
     },
     "cp_nfc_btn_change": {
       "en": "Change",
@@ -1990,7 +1990,7 @@
     },
     "android_app_storage_partial": {
       "en": "Approximate size (scan limit reached)",
-      "he": "גודל משוער (מגבלת סריקה)‎"
+      "he": "גודל משוער (מגבלת סריקה)"
     },
     "android_app_close": {
       "en": "Close",
@@ -2046,7 +2046,7 @@
     },
     "android_notifications_windows": {
       "en": "Windows (default)",
-      "he": "Windows (ברירת מחדל)‎"
+      "he": "Windows (ברירת מחדל)"
     },
     "android_notifications_android": {
       "en": "Android-style heads-up cards",
