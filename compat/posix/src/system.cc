@@ -228,9 +228,9 @@ bool ParentFilesystemPath(std::wstring* path) {
 
 // The literal /data is the profile's Android data directory, which a contained
 // process cannot name; its broker answers for it. An app's own data directory
-// is inside it, on the same volume, and the app holds it: when the broker
+// is inside it, on the same volume, and the app can open it: when the broker
 // cannot answer (#844: SQLiteGlobal's StatFs("/data") in Application.onCreate),
-// query that held directory instead. The broker's error stands if it fails too.
+// query that directory instead. The broker's error stands if it fails too.
 int StatvfsAndroidData(struct statvfs* buf) {
   gesher::rooted_storage_wire::Filesystem capacity;
   const int error = gesher::storage_root::StatAndroidData(&capacity);
@@ -241,7 +241,7 @@ int StatvfsAndroidData(struct statvfs* buf) {
   // Once a process, in the app's own log: the device's diagnostic says why.
   static std::atomic_flag reported = ATOMIC_FLAG_INIT;
   if (!reported.test_and_set())
-    fprintf(stderr, "gesher: statvfs(\"/data\"): device broker errno %d; trying the app's data directory\n", error);
+    fprintf(stderr, "gesher: statvfs(\"/data\"): broker errno %d; trying the app's data directory\n", error);
   const std::wstring own = gesher::ExternalStorageAppDataDirectory();
   if (own.empty()) return errno = error, -1;
   HANDLE h = INVALID_HANDLE_VALUE;
