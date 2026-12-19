@@ -280,3 +280,44 @@ test('a rejected status write still fails the publisher', async () => {
   const w = fixture(); w.statusLimit = 0;
   await assert.rejects(w.publish(), /could not be verified/);
 });
+
+test('an older success is revoked even when the status list cannot be read', async () => {
+  const w = fixture();
+  await w.publish();
+  const first = w.calls.length;
+  w.github.rest.repos.listCommitStatusesForRef = async () => {throw new Error('Status list unavailable');};
+  w.jobError = new Error('Job API unavailable');
+  await assert.rejects(w.publish());
+  const ci = w.calls.slice(first).filter(c => c.context === 'ci/gesher-required');
+  assert.deepEqual(ci.map(c => [c.state, c.description]),
+    [['pending', 'CI readback unavailable; awaiting reconciliation']]);
+});
+
+test('a success just written is revoked even when the status list cannot be read', async () => {
+  const w = fixture();
+  w.github.rest.repos.listCommitStatusesForRef = async () => {throw new Error('Status list unavailable');};
+  w.onRunRead = n => {if (n === 3) throw new Error('readback unavailable');};
+  await assert.rejects(w.publish());
+  const ci = w.calls.filter(c => c.context === 'ci/gesher-required');
+  assert.deepEqual(ci.map(c => c.state), ['pending', 'success', 'pending']);
+});
+
+test('an unreadable status list never skips publishing a result', async () => {
+  const w = fixture();
+  w.github.rest.repos.listCommitStatusesForRef = async () => {throw new Error('Status list unavailable');};
+  await w.publish();
+  assert.deepEqual(w.calls.filter(c => c.context === 'ci/gesher-required').map(c => c.state),
+    ['pending', 'success']);
+});
+
+test('another account\'s status newer than the bot\'s matching green prevents the skip', async () => {
+  const w = fixture();
+  await w.publish();
+  const green = w.calls.findLast(c => c.context === 'ci/gesher-required');
+  assert.equal(green.state, 'success');
+  w.calls.push({...clone(green), state: 'failure', description: 'Overridden', creator: {login: 'someone-else'}});
+  const first = w.calls.length;
+  await w.publish();
+  assert.deepEqual(w.calls.slice(first).filter(c => c.context === 'ci/gesher-required').map(c => c.state),
+    ['pending', 'success']);
+});
