@@ -1093,7 +1093,7 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
     }
     case WM_INPUTLANGCHANGEREQUEST:
     case WM_INPUTLANGCHANGE:
-      language_switch_.Reset();
+      language_switch_.LayoutChanged();
       return -1;  // Windows owns the language change, including child propagation.
     case WM_ACTIVATE:
       if (LOWORD(wparam) != WA_INACTIVE && HIWORD(wparam) == 0) {
