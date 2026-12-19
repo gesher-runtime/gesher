@@ -323,6 +323,11 @@ class Window {
   // injected by other programs) do not change the thread's key state.
   int held_modifiers_ = 0;
   LanguageSwitchChord language_switch_;  // window thread, before the IME filter
+  // A completed chord's starting layout, switched from only if Windows has
+  // not switched by itself by language_deadline_ (GetTickCount64) or the next
+  // key press: Windows' own shortcut may change the layout just after the key-up.
+  uintptr_t language_pending_ = 0;
+  unsigned long long language_deadline_ = 0;
   std::atomic<int> min_client_width_{0}, min_client_height_{0};
   // The touch keyboard (AdviseInputPane, the window's thread): the
   // IFrameworkInputPane, its handler and cookie; where the keyboard is on the
