@@ -233,15 +233,22 @@ const DL = String.raw`(?:(?<![\w$.\/:-])(?:irm|iwr|curl|wget|invoke-restmethod|i
   String.raw`|\.(?:downloadstring|downloaddata|openread|getstringasync|getbytearrayasync)\s*\(` +
   String.raw`|\[(?:system\.)?net\.(?:http)?webrequest\]\s*::\s*create\s*\()`;
 // What may stand between `iex` and the download that is its argument:
-// brackets, `$(`, casts and static calls, `New-Object Net.WebClient` and a variable.
-const ARGUMENT_PREFIX = String.raw`(?:[\s($"@{&]|-command\b|\$[\w:]{1,40}|\[[\w.]{1,80}\](?:\s*::\s*[\w.]{1,40}\s*\()?|new-object\s+[\w.]{1,80}\s*\)?){0,16}`;
+// brackets, `$(`, casts and static calls (`[Net.WebClient]::new()`),
+// `New-Object Net.WebClient` and a variable.
+const ARGUMENT_PREFIX = String.raw`(?:[\s($"@{&]|-command\b|\$[\w:]{1,40}|\[[\w.]{1,80}\](?:\s*::\s*[\w.]{1,40}\s*\((?:\s*\)){0,2})?|new-object\s+[\w.]{1,80}\s*\)?){0,16}`;
 const OPENS_ARGUMENT = String.raw`(?:\s+-command)?\s*(?:[($"@{]|\$\w)`;
 // What may stand between a runner and its argument: up to four switches
-// (`-C`, `-Command:`, `-Verbose`, `-ErrorAction Stop`) and block comments
-// (`<# #>`). Each part starts with `-` or `<#`, so the parts never overlap.
-const RUNNER_SWITCHES = String.raw`(?:\s*(?:<#(?:[^#\n]|#(?!>)){0,100}#>|-[a-z]\w{0,30}(?::|\s+(?:[a-z]\w{0,20}|'\w{0,20}'|"\w{0,20}")(?![\w:]))?)){0,4}`;
-// What a download can be piped into to run it.
-const RUNNER = String.raw`(?:(?:%|foreach-object|foreach)\s*\{\s*)?(?:${EXE}|(?:powershell|pwsh|cmd)(?:\.exe)?(?![\w-])|(?:ba|z|da|k)?sh(?![\w-]))`;
+// (`-C`, `-Command:`, `-Verbose`, `-ErrorAction Stop`, `-ea 0`,
+// `-ErrorAction:Stop`, `-OutBuffer:1`) and block comments (`<# #>`). Each part
+// starts with `-` or `<#`, so the parts never overlap.
+const SWITCH_WORD = String.raw`(?:[a-z]\w{0,20}|\d{1,10}|'\w{0,20}'|"\w{0,20}")(?![\w:])`;
+const RUNNER_SWITCHES = String.raw`(?:\s*(?:<#(?:[^#\n]|#(?!>)){0,100}#>|-[a-z]\w{0,30}(?::(?:${SWITCH_WORD})?|\s+${SWITCH_WORD})?)){0,4}`;
+// A POSIX shell, by name or path (`/bin/bash`, `/usr/bin/sh`).
+const POSIX_SHELL = String.raw`(?:\/(?:usr\/(?:local\/)?)?bin\/)?(?:ba|z|da|k)?sh(?![\w-])`;
+// What a download can be piped into to run it, a POSIX shell also under
+// `sudo` (`| sudo -E bash -`, `| sudo -u root sh`).
+const RUNNER = String.raw`(?:(?:%|foreach-object|foreach)\s*\{\s*)?(?:${EXE}|(?:powershell|pwsh|cmd)(?:\.exe)?(?![\w-])|` +
+  String.raw`(?:sudo(?:\s+-[\w-]{1,20}(?:\s+\w{1,20})?){0,4}\s+)?${POSIX_SHELL})`;
 
 const FLOWS = [
   // irm host | iex, (New-Object Net.WebClient).DownloadString(u) | % { iex $_ }, curl u | sh
@@ -251,6 +258,8 @@ const FLOWS = [
   new RegExp(String.raw`${EXE}${RUNNER_SWITCHES}(?=${OPENS_ARGUMENT})${ARGUMENT_PREFIX}${DL}`, 'gi'),
   // powershell -c (irm u), started from PowerShell: the download becomes the command
   new RegExp(String.raw`(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])[^\n|;]{0,120}?\s[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?\s+"?\$?\([\s(]*${DL}`, 'gi'),
+  // bash -c "$(curl -fsSL u)", sh -c "$(wget -qO- u)", bash <(curl -fsSL u)
+  new RegExp(String.raw`(?<![\w-])(?:ba|z|da|k)?sh(?![\w-])(?:\s+-[a-z]{1,10}){0,4}\s+(?:['"]?\$\(|<\()\s*${DL}`, 'gi'),
 ];
 const DOWNLOAD = new RegExp(DL, 'gi');
 // $v = ... (or +=); a statement with a download in it that is assigned to a
@@ -402,9 +411,15 @@ function statementEnd(text, index, from) {
   return limit;
 }
 
+// A quoted string on one line, where a `;` does not end the statement.
+const QUOTED_RUN = /'[^'\n]*'|"[^"\n]*"/g;
+
 function addFlows(text, found) {
+  // A `;` inside a quoted argument (`-UserAgent "a;b"`) does not end a
+  // pipeline; the masked text has the same length, so its indexes hold.
+  const masked = text.replace(QUOTED_RUN, (quoted) => quoted.replace(/;/g, ' '));
   for (const pattern of FLOWS) {
-    for (const match of text.matchAll(pattern)) {
+    for (const match of masked.matchAll(pattern)) {
       if (!found.add('download-execute', matchSpan(text, match))) return;
     }
   }
@@ -550,22 +565,80 @@ const QUOTED_ARGUMENT = /\s*(?:'([^'\n]{0,1000})'|"([^"$\n]{0,1000})")\s*\)/y;
 // A download command's argument: a quoted string or a run of other characters.
 const ARGUMENT_TOKEN = /'[^']*'|"[^"]*"|[^\s'"]+/g;
 
-// True when an argument of a download names no address other than a
-// well-known installer's. A switch (`-Method`, `--tlsv1.2`) and a plain word
-// (`Get`, `=https`) name none, nor does a number below 2^24 (`--retry 3`),
-// which as an address is in 0.0.0.0/8 and reaches no host. Any other word with
-// a dot, slash, colon, backslash or digit in it, the value of `-Uri:value`
-// included, may be an address, so it must be one whose every host hostsIn
-// reads as a well-known installer: a bare IP address, `localhost:8080` or a
-// host given after a switch that takes a value (`-UserAgent get.scoop.sh
-// host/x`) is not trusted.
-function installerArgument(token) {
-  const value = /^-[\w-]*:(.+)$/.exec(token);
-  if (token.startsWith('-') && !value) return true;
-  const bare = (value ? value[1] : token).replace(/^['"]|['"]$/g, '');
-  if (!/\w/.test(bare) || !/[.\/:\\\d]/.test(bare) || /^\d{1,7}$/.test(bare)) return true;
-  const hosts = hostsIn(`'${bare}'`);
-  return hosts.length > 0 && hosts.every(isKnownInstaller);
+// A switch that carries no address of its own: a PowerShell parameter or a
+// cluster of short options (`-Method`, `-useb`, `-sSf`, `-qO-`), one whose
+// value is the next argument (`-Uri:`, `--output=`), a single digit (`-4`), a
+// long option (`--tlsv1.2`, `--retry`), `-` or `--`. Read as `-x` and its
+// value, a cluster of letters names at most a host without a dot.
+const PLAIN_SWITCH = /^-[a-z]+-?$|^-[a-z]+[:=]$|^--[a-z][\w-]*(?:\.\d+)*[:=]?$|^-\d$|^-+$/i;
+// The value of `-Uri:value` or `--opt=value`.
+const SWITCH_VALUE = /^-[\w-]*?[:=](.+)$/s;
+// The most letters of a short-option cluster read before an attached value.
+const MAX_CLUSTER = 30;
+// A local path names no host: a drive-letter path (`C:\Temp\a.ps1`), or an
+// absolute POSIX path (`/tmp/a.sh`) whose first part is a word without a dot,
+// since `/host/a` may be read as `http:///host/a`.
+const LOCAL_PATH = /^[a-z]:\\(?!\\)[^\\\/:*?"<>|@\n]*(?:\\[^\\\/:*?"<>|@\n]+)*\\?$|^\/[a-z_][\w-]{0,62}(?:\/[\w.-]*)*$/i;
+// One address: an optional http(s) scheme, a host, a port and a path, and
+// nothing else (no user, no second host, no space).
+const ADDRESS = /^(?:https?:\/\/)?([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,10})\.?(?::\d{1,5})?(?:[\/?#][^\s@\\]*)?$/i;
+// Switches whose value is a user agent, which names no host: curl's `-A`,
+// wget's `-U` (curl's proxy user), `--user-agent` for both (its value also
+// after `=`), and for PowerShell's own commands `-UserAgent` and its prefixes
+// from `-User` (its value also after `:`). Each is read case by case as the
+// command reads it: in curl `-a` takes no value and `-User` is `-U ser`.
+const NATIVE_AGENT = /^(?:-A|-U|--user-agent)$/;
+const NATIVE_AGENT_VALUE = /^--user-agent=/;
+const POWERSHELL_AGENT = /^-user(?:a(?:g(?:e(?:n(?:t)?)?)?)?)?$/i;
+const POWERSHELL_AGENT_VALUE = /^-user(?:a(?:g(?:e(?:n(?:t)?)?)?)?)?:./i;
+const POWERSHELL_DOWNLOAD = /^(?:irm|iwr|invoke-restmethod|invoke-webrequest)$/i;
+
+// True when a value names no address, or exactly one whose host is a
+// well-known installer's. A plain word (`Get`, `=https`) names none, nor does
+// a number below 2^24 (`--retry 3`), which as an address is in 0.0.0.0/8 and
+// reaches no host, nor a local path. Any other word with a dot, slash, colon,
+// backslash or digit in it may be an address.
+function installerValue(value) {
+  if (!/\w/.test(value) || !/[.\/:\\\d]/.test(value) || /^\d{1,7}$/.test(value) || LOCAL_PATH.test(value)) return true;
+  const url = ADDRESS.exec(value);
+  return !!url && isKnownInstaller(url[1].toLowerCase());
+}
+
+// True when an argument of a download (its quotes removed) names no address
+// other than a well-known installer's. A plain switch names none (see
+// PLAIN_SWITCH). The value of `-Uri:value` or `--opt=value` is read after the
+// first `:` or `=`. Any other switch is a cluster of short options with a
+// value attached (`-xhost:80`, `-t3`, `-ehttp_proxy=host`): that value may
+// start after any of its leading letters, so every such reading must name no
+// address or an installer's. A bare IP address, a number from 2^24 up,
+// `localhost:8080`, two addresses or an address with a user in it is not
+// trusted.
+function installerArgument(word) {
+  if (PLAIN_SWITCH.test(word)) return true;
+  if (!word.startsWith('-')) return installerValue(word);
+  const value = SWITCH_VALUE.exec(word);
+  if (value) return installerValue(value[1]);
+  const letters = /^-([a-z]*)/i.exec(word)[1].length;
+  if (letters === 0 || letters > MAX_CLUSTER) return false;
+  for (let at = 2; at <= letters + 1 && at < word.length; at++) {
+    if (!installerValue(word.slice(at))) return false;
+  }
+  return true;
+}
+
+// The words of a download command's arguments, as a shell joins them:
+// quoted strings and other characters with no space between them make one
+// word (`evil'scoop.sh'` is `evilscoop.sh`), with their quotes removed.
+function argumentWords(text) {
+  const words = [];
+  let end = -1;
+  for (const token of text.matchAll(ARGUMENT_TOKEN)) {
+    const part = /^['"]/.test(token[0]) ? token[0].slice(1, -1) : token[0];
+    if (token.index === end) words[words.length - 1] += part;
+    else words.push(part);
+    end = token.index + token[0].length;
+  }
+  return words;
 }
 
 // True when every download in a command is given a well-known installer's
@@ -584,7 +657,7 @@ function literalDownloads(span) {
     if (match[0].endsWith('(')) {
       QUOTED_ARGUMENT.lastIndex = at;
       const argument = QUOTED_ARGUMENT.exec(span);
-      if (!argument || !installerArgument(`'${argument[1] ?? argument[2]}'`)) return false;
+      if (!argument || !installerValue(argument[1] ?? argument[2])) return false;
       continue;
     }
     // Arguments already read for an earlier download end where these do.
@@ -602,8 +675,18 @@ function literalDownloads(span) {
         return false;
       }
     }
-    for (const token of span.slice(from, at).match(ARGUMENT_TOKEN) || []) {
-      if (!installerArgument(token)) return false;
+    // A user agent, the word after its switch or attached to it, names no
+    // host (see NATIVE_AGENT).
+    const powershell = POWERSHELL_DOWNLOAD.test(match[0]);
+    let agent = false;
+    for (const word of argumentWords(span.slice(from, at))) {
+      if (agent) {
+        agent = false;
+        continue;
+      }
+      agent = NATIVE_AGENT.test(word) || (powershell && POWERSHELL_AGENT.test(word));
+      const agentValue = NATIVE_AGENT_VALUE.test(word) || (powershell && POWERSHELL_AGENT_VALUE.test(word));
+      if (!agent && !agentValue && !installerArgument(word)) return false;
     }
     checked = at;
   }

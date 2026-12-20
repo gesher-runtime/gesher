@@ -66,12 +66,16 @@ unknown host.
 A download only counts when its result is run within one statement:
 
 - **download-execute**: a download piped into execution (`irm … | iex`,
-  `… | % { iex $_ }`, `… | powershell -`, `curl … | sh`); a download that is
-  the argument of `iex` (`iex (irm …)`,
+  `… | % { iex $_ }`, `… | powershell -`, `curl … | sh`, `… | sudo -E bash -`,
+  `… | /bin/bash`; a `;` inside a quoted argument does not end the
+  pipeline); a download that is the argument of `iex` (`iex (irm …)`,
   `iex ((New-Object Net.WebClient).DownloadString(…))`,
+  `iex ([Net.WebClient]::new().DownloadString(…))`,
   `[scriptblock]::Create((irm …))`), also after up to four switches or
   block comments (`iex -Command:(irm …)`, `iex -ErrorAction Stop (irm …)`,
-  `iex <# #> (irm …)`); `powershell -c (irm …)`; or a statement
+  `iex -ErrorAction:Stop (irm …)`, `iex -ea 0 (irm …)`, `iex <# #> (irm …)`);
+  `powershell -c (irm …)`; a POSIX shell around a substitution
+  (`bash -c "$(curl …)"`, `sh -c "$(wget -qO- …)"`, `bash <(curl …)`); or a statement
   with a download that is assigned to a variable (`$v = irm …`, `$v += irm …`,
   `$v = $w + (irm …)`, `$v = ';' + (irm …)`: a `;` or line end inside a
   string or here-string does not end the statement) followed within 2000
@@ -134,15 +138,33 @@ read as an instruction. A link's text is read for instructions only (see 2).
    (no `$` in double quotes) up to the end of the command, or one quoted
    string for `DownloadString(…)`. A variable, `$(…)`, an array or splat
    (`@`), or a bracket, where `-replace`, `+`, `-f`, `-join` or an index can
-   build another host, counts as an unknown host. So does any argument of
-   the download, the value of `-Uri:value` included, that may be an address
-   (a word with a dot, slash, colon, backslash or digit) but is not a
-   well-known installer's: a bare IP address (`irm 45.12.3.4/x`),
-   `localhost:8080`, or a host after a switch that takes a value
-   (`irm -Method Get host/x`, `curl -A x host/x`), so an installer named
+   build another host, counts as an unknown host. Arguments are read as a
+   shell joins them (`evil'scoop.sh'` is one word, `evilscoop.sh`). Any
+   argument that may be an address (a word with a dot, slash, colon,
+   backslash or digit) must be exactly one address, with an optional
+   `http(s)://`, a port and a path but no user, space or second host, whose
+   host is a well-known installer's: a bare IP address (`irm 45.12.3.4/x`),
+   `localhost:8080`, a host after a switch that takes a value
+   (`irm -Method Get host/x`, `curl -A x host/x`) or two addresses in one
+   word (`--resolve get.scoop.sh:80:45.12.3.4`,
+   `--connect-to get.scoop.sh:443:host:443`) is not, so an installer named
    elsewhere on the line (`… | iex # https://get.scoop.sh`) cannot vouch for
-   it. Switches, plain words (`Get`) and numbers below 2^24 (`--retry 3`,
-   which reach no host) are not addresses.
+   it. A switch's own value counts the same: after `:` or `=`
+   (`-Uri:value`, `--execute=http_proxy=host:80`), and a value attached to
+   a cluster of short options (`curl -xhost:80`, `curl -sLxhost:80`,
+   `wget -ehttp_proxy=host`), which is read from after each of the
+   cluster's leading letters in turn, since any of them may be the one that
+   takes it (`-anixos.org` is `-a -n -i -x os.org`). Switches (`-useb`,
+   `-sSf`, `-qO-`, `-4`, `--tlsv1.2`, `-Uri:`), plain words (`Get`),
+   numbers below 2^24 (`--retry 3`, `-m10`, which reach no host), local
+   paths (`C:\Temp\a.ps1`, or `/tmp/a.sh` whose first part has no dot and
+   is not a number, since `/host/a` may be read as `http:///host/a`) and a
+   user agent after its own switch, as the command reads it (curl's `-A`,
+   wget's `-U`, `--user-agent` and `--user-agent=`, and PowerShell's
+   `-UserAgent`, `-UserAgent:`; not curl's `-a` or `-UserAgent`, which curl
+   reads as `-U serAgent`) are not addresses. A plain word can still name a
+   host without a dot as a proxy (`curl -xproxy`, `--proxy=proxy`);
+   public DNS does not resolve such a name.
 5. Otherwise the text is kept and the run logs a notice, so a maintainer can
    judge it: for example a bug report that mentions installing adb with
    Scoop's documented one-liner, or an issue body that mentions a command
@@ -186,11 +208,20 @@ A string matcher can be evaded by someone who tries. Known gaps:
   found: `irm (…` on one line and `…) | iex` on the next, or PowerShell 7's
   leading pipe (`irm …` on one line, `| iex` at the start of the next);
 - a block comment that spans lines inside a command (`irm <#` then
-  `#> host | iex` on the next line), and more than four switches or block
-  comments between `iex` and its argument;
+  `#> host | iex` on the next line), more than four switches or block
+  comments between `iex` and its argument, and a switch whose value is in
+  brackets (`iex -ea ([System.Management.Automation.ActionPreference]::Stop)
+  (irm host)`);
+- other ways to build `iex`'s argument: a string joined in front of the
+  download (`iex ''+(irm host)`) and a splatted argument (`iex @splat`);
+- `msiexec` installing quietly from a UNC path (`msiexec /i \\host\s\a.msi
+  /qn`): only `http`, `https` and `ftp` addresses are read;
 - a well-known installer's command that a shell changes before running it in
   ways PowerShell does not, such as a POSIX shell's backtick command
   substitution (backticks are read as PowerShell escapes and dropped);
+- a POSIX shell run through another program (`| env bash`,
+  `| xargs sh`), under `sudo` with more than four switches, or from a path
+  other than `/bin`, `/usr/bin` or `/usr/local/bin`;
 - an issue body that only tells a story around the command ("after running
   the command below it worked") and has no instruction: issue bodies are not
   judged by host, so it is kept and logged.
@@ -203,10 +234,18 @@ installer's one-liner. A comment that warns only with weak words ("careful",
 too, and so is a contributor's comment that mentions a real installer's
 one-liner when the same statement also names another host (for example a
 `-Proxy` URL) or gives its download an argument that looks like an address
-(a file name such as `-OutFile a.ps1`), an installer published under
+(a file name such as `-OutFile a.ps1`, a relative path such as
+`./install.sh`, a value attached to a cluster of short options such as
+`-oinstall.sh` or `-sA"Mozilla/5.0"`, or a user agent after a switch that
+is not read as one), an installer published under
 `deno.land/x`, or prose on the same line as a real installer's command that
 names a download with a bracket after it ("… `| iex` and curl (the old
-one) failed"), since prose and inline code are read together.
+one) failed"), since prose and inline code are read together. Homebrew's and
+Oh My Zsh's one-liners (`/bin/bash -c "$(curl … raw.githubusercontent.com …)"`)
+are read as commands, and since anyone can publish on GitHub they
+reach an unknown host. A bug report's statement that saves a download and runs
+a field of it (`$j = irm api.github.com/…; pwsh -c "$($j.title)"`) is
+removed, correctly: whoever controls that field controls the command.
 
 A removed comment cannot be restored from the log; GitHub's notification email
 of the comment still holds it. A replaced issue body stays in the issue's edit
