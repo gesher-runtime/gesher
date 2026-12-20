@@ -163,7 +163,9 @@ int wmain(int argc, wchar_t **argv) {
   Need(CreateDirectoryW(root.c_str(), nullptr), "fixture-directory");
   std::vector<std::wstring> result;
   // The actual desktop account may allow, deny or lack location. This
-  // status operation must never request coordinates or prompt for access.
+  // status operation must never request coordinates. Gesher shows no prompt;
+  // only Windows' own one-time consent prompt can appear where the helper
+  // falls back to Geolocator.RequestAccessAsync (docs/devices.md).
   Need(query(fs::kLocationStatus, {}, 0, nullptr, &result) == 0 &&
            ((result.size() == 1 && _wtoi(result[0].c_str()) < 0) ||
             (result.size() == 2 && result[0] == L"0" && (result[1] == L"3" || result[1] == L"4"))),

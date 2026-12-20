@@ -2,8 +2,15 @@
 #pragma once
 
 // Called by the desktop helper on its COM STA. Only the authenticated private
-// SystemServer can ask the broker to perform these operations. No prompt or
-// coordinate read during the background check of Windows' location setting.
+// SystemServer can ask the broker to perform these operations. No coordinate
+// read, and no prompt of Gesher's own, during the background check of
+// Windows' location setting.
+//
+// ILocation (LocationApi) answers first. Where it has no latitude/longitude
+// report (REPORT_NOT_SUPPORTED, as on Windows 11 build 26300) or no class at
+// all, Windows.Devices.Geolocation answers instead: the API Microsoft
+// recommends in place of the Location API, which the direct runtime reads
+// through compat/devices/location_win.cc (docs/devices.md, issue #901).
 #include <windows.h>
 #include <locationapi.h>
 // Supply the two Win32 sensor property keys even when the SDK's
@@ -18,6 +25,9 @@
 #include <iterator>
 #include <string>
 #include <vector>
+
+#include "../devices/geolocation_abi.h"
+#include "../devices/winrt.h"
 
 namespace gesher::desktop_location {
 using Microsoft::WRL::ComPtr;
@@ -187,6 +197,233 @@ HRESULT Fix(ILocation* service, bool high, DWORD age, DWORD timeout, Live live, 
   return HRESULT_FROM_WIN32(ERROR_CANCELLED);
 }
 
+inline bool Unsupported(HRESULT hr) { return hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED); }
+
+// Windows.Devices.Geolocation, for a Windows whose ILocation cannot report a
+// position. Access is RequestAccessAsync's answer for this desktop user: on a
+// Windows that asks before a desktop app's first use of the location, the
+// prompt is Windows' own, shown once (docs/devices.md).
+namespace geo = gesher::devices::geolocation;
+struct Geolocation {
+  ComPtr<geo::IGeolocatorStatics> statics;
+  ComPtr<geo::IGeolocator> locator;
+};
+
+// RequestAccessAsync answers at once once the user decided; an unanswered
+// consent prompt must not hold the status channel past its deadline, nor
+// the second check hold a found position past the fix channel's.
+constexpr DWORD kAccessWait = 3000, kRecheckWait = 1500;
+
+inline HRESULT OpenGeolocation(Geolocation* geolocation) {
+  namespace winrt = gesher::devices::winrt;
+  HRESULT hr =
+      winrt::GetActivationFactory(geo::kGeolocator, geo::IID_IGeolocatorStatics,
+                                  reinterpret_cast<void**>(geolocation->statics.ReleaseAndGetAddressOf()));
+  if (FAILED(hr)) return hr;
+  if (!geolocation->statics) return E_POINTER;
+  ComPtr<winrt::IInspectable> instance;
+  hr = winrt::ActivateInstance(geo::kGeolocator, instance.GetAddressOf());
+  if (FAILED(hr)) return hr;
+  if (!instance) return E_POINTER;
+  hr = instance->QueryInterface(geo::IID_IGeolocator,
+                                reinterpret_cast<void**>(geolocation->locator.ReleaseAndGetAddressOf()));
+  if (SUCCEEDED(hr) && !geolocation->locator) hr = E_POINTER;
+  return hr;
+}
+
+// Windows completes the operation on its own threads. Wait on this STA
+// without blocking COM calls into it, checking the authenticated client's
+// lifetime as the ILocation wait does; a time-out or a gone client cancels it.
+template <class Live>
+HRESULT Await(IUnknown* operation, DWORD timeout, Live live) {
+  namespace winrt = gesher::devices::winrt;
+  ComPtr<winrt::IAsyncInfo> info;
+  HRESULT hr = operation->QueryInterface(winrt::IID_IAsyncInfo,
+                                         reinterpret_cast<void**>(info.GetAddressOf()));
+  if (FAILED(hr)) return hr;
+  if (!info) return E_POINTER;
+  HANDLE idle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!idle) return HRESULT_FROM_WIN32(GetLastError());
+  struct Close {
+    HANDLE handle;
+    ~Close() { CloseHandle(handle); }
+  } close{idle};
+  const auto deadline = GetTickCount64() + timeout;
+  auto checked = GetTickCount64();
+  for (;;) {
+    int status = geo::kStarted;
+    if (FAILED(hr = info->get_Status(&status))) return hr;
+    if (status == geo::kCompleted) return S_OK;
+    if (status == geo::kCanceled) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    if (status != geo::kStarted) {
+      HRESULT code = E_FAIL;
+      if (FAILED(info->get_ErrorCode(&code)) || SUCCEEDED(code)) code = E_FAIL;
+      return code;
+    }
+    const auto now = GetTickCount64();
+    if (now >= deadline) {
+      info->Cancel();
+      return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    if (now - checked >= 500) {
+      if (!live()) {
+        info->Cancel();
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+      }
+      checked = GetTickCount64();
+    }
+    DWORD index = 0;
+    hr = CoWaitForMultipleHandles(0, static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 20)), 1,
+                                  &idle, &index);
+    if (FAILED(hr) && hr != RPC_S_CALLPENDING) {
+      info->Cancel();
+      return hr;
+    }
+  }
+}
+
+// Windows' answer for this desktop user, as the ILocation statuses the
+// private server reads: E_ACCESSDENIED when Windows denies it (or turned the
+// location off), ERROR_NOT_SUPPORTED without a location service, otherwise
+// REPORT_INITIALIZING while Windows starts its sources and REPORT_RUNNING.
+template <class Live>
+HRESULT GeoStatus(const Geolocation& geolocation, DWORD wait, Live live, LOCATION_REPORT_STATUS* state) {
+  ComPtr<gesher::devices::winrt::IAsyncOperation<int>> request;
+  HRESULT hr = geolocation.statics->RequestAccessAsync(request.GetAddressOf());
+  if (FAILED(hr)) return hr;
+  if (!request) return E_POINTER;
+  if (FAILED(hr = Await(request.Get(), wait, live))) return hr;
+  int access = geo::kAccessUnspecified;
+  if (FAILED(hr = request->GetResults(&access))) return hr;
+  if (access == geo::kAccessDenied) return E_ACCESSDENIED;
+  if (access != geo::kAccessAllowed) return E_FAIL;  // Unspecified is no permission
+  int position = -1;
+  if (FAILED(hr = geolocation.locator->get_LocationStatus(&position))) return hr;
+  switch (position) {
+    case geo::kDisabled:
+      return E_ACCESSDENIED;
+    case geo::kNotAvailable:
+      return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    case geo::kInitializing:
+      *state = REPORT_INITIALIZING;
+      return S_OK;
+    case geo::kReady:
+    case geo::kNoData:
+    case geo::kNotInitialized:
+      *state = REPORT_RUNNING;
+      return S_OK;
+    default:
+      return E_UNEXPECTED;
+  }
+}
+
+// An optional value of a Geocoordinate: NaN unless finite and in range.
+inline std::wstring Optional(HRESULT got, gesher::devices::winrt::IReference<double>* reference,
+                             double low, double high) {
+  ComPtr<gesher::devices::winrt::IReference<double>> owned;
+  owned.Attach(reference);
+  double value = NAN;
+  if (FAILED(got) || !owned || FAILED(owned->get_Value(&value)) || !std::isfinite(value) || value < low ||
+      value > high)
+    return L"NaN";
+  return Decimal(value);
+}
+
+// One position within `timeout` (Windows' own GetGeopositionAsync with the
+// caller's maximum age), with the same checks and reply as an ILocation fix:
+// access before the request and again before the reply, no position older
+// than `age` or in the future, Windows' coordinates, radius and UTC time,
+// altitude, vertical accuracy, true heading and speed (m/s) when supplied.
+template <class Live>
+HRESULT GeoFix(const Geolocation& geolocation, bool high, DWORD age, DWORD timeout, Live live,
+               Values* values) {
+  const auto deadline = GetTickCount64() + timeout;
+  const auto left = [&]() -> DWORD {
+    const auto now = GetTickCount64();
+    return now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
+  };
+  LOCATION_REPORT_STATUS state{};
+  HRESULT hr = GeoStatus(geolocation, std::min(kAccessWait, timeout), live, &state);
+  if (FAILED(hr)) return hr;
+  if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+  const DWORD remaining = left();
+  if (!remaining) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+  if (FAILED(hr = geolocation.locator->put_DesiredAccuracy(high ? 1 : 0))) return hr;
+  ComPtr<gesher::devices::winrt::IAsyncOperation<geo::IGeoposition*>> request;
+  hr = geolocation.locator->GetGeopositionAsyncWithAgeAndTimeout(
+      geo::TimeSpan{static_cast<int64_t>(age) * 10000},
+      geo::TimeSpan{static_cast<int64_t>(remaining) * 10000}, request.GetAddressOf());
+  if (FAILED(hr)) return hr;
+  if (!request) return E_POINTER;
+  // A little past Windows' own time-out, so that its answer is the one seen.
+  if (FAILED(hr = Await(request.Get(), remaining + 250, live))) return hr;
+  ComPtr<geo::IGeoposition> position;
+  if (FAILED(hr = request->GetResults(position.GetAddressOf()))) return hr;
+  if (!position) return E_POINTER;
+  ComPtr<geo::IGeocoordinate> point;
+  if (FAILED(hr = position->get_Coordinate(point.GetAddressOf()))) return hr;
+  if (!point) return E_POINTER;
+  double lat = NAN, lon = NAN, radius = NAN;
+  geo::DateTime time{0};
+  if (FAILED(hr = point->get_Latitude(&lat)) || FAILED(hr = point->get_Longitude(&lon)) ||
+      FAILED(hr = point->get_Accuracy(&radius)) || FAILED(hr = point->get_Timestamp(&time)))
+    return hr;
+  if (!std::isfinite(lat) || std::abs(lat) > 90 || !std::isfinite(lon) || std::abs(lon) > 180 ||
+      !std::isfinite(radius) || radius < 0)
+    return E_INVALIDARG;
+  FILETIME now{};
+  GetSystemTimeAsFileTime(&now);
+  constexpr uint64_t epoch = 11644473600000ULL;
+  const uint64_t stamp = time.UniversalTime > 0 ? static_cast<uint64_t>(time.UniversalTime) / 10000 : 0;
+  const uint64_t current = ((static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime) / 10000;
+  if (stamp <= epoch || stamp > current || current - stamp > age) return HRESULT_FROM_WIN32(ERROR_NO_DATA);
+  gesher::devices::winrt::IReference<double>* reference = nullptr;
+  HRESULT got = point->get_Altitude(&reference);
+  const std::wstring altitude = Optional(got, reference, -HUGE_VAL, HUGE_VAL);
+  reference = nullptr;
+  got = point->get_AltitudeAccuracy(&reference);
+  std::wstring vertical = Optional(got, reference, 0, HUGE_VAL);
+  if (altitude == L"NaN") vertical = L"NaN";
+  reference = nullptr;
+  got = point->get_Heading(&reference);
+  const std::wstring heading = Optional(got, reference, 0, 360);
+  reference = nullptr;
+  got = point->get_Speed(&reference);
+  const std::wstring speed = Optional(got, reference, 0, HUGE_VAL);
+  Values result{L"0",     Decimal(lat), Decimal(lon), Decimal(radius),
+                altitude, vertical,     heading,      speed,
+                std::to_wstring(stamp - epoch)};
+  // Windows may have withdrawn the permission while the position was found.
+  if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+  if (FAILED(hr = GeoStatus(geolocation, kRecheckWait, live, &state))) return hr;
+  if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+  values->swap(result);
+  return S_OK;
+}
+
+// ILocation's answer, or Windows.Devices.Geolocation's where ILocation has
+// no position report or does not exist (`legacy` null, `created` its error).
+// A denial or any other ILocation answer stands. Without Geolocation the
+// ILocation reason is the one reported.
+template <class Open, class Live>
+HRESULT Answer(bool fix, bool high, DWORD age, DWORD timeout, ILocation* legacy, HRESULT created, Open open,
+               Live live, Values* values) {
+  LOCATION_REPORT_STATUS state{};
+  const HRESULT hr = legacy ? Status(legacy, &state) : created;
+  if (legacy && !Unsupported(hr)) {
+    if (FAILED(hr)) return hr;
+    if (fix) return Fix(legacy, high, age, timeout, live, values);
+    *values = {L"0", std::to_wstring(state)};
+    return S_OK;
+  }
+  Geolocation geolocation;
+  if (FAILED(open(&geolocation))) return hr;
+  if (fix) return GeoFix(geolocation, high, age, timeout, live, values);
+  const HRESULT answer = GeoStatus(geolocation, kAccessWait, live, &state);
+  if (SUCCEEDED(answer)) *values = {L"0", std::to_wstring(state)};
+  return answer;
+}
+
 template <class Live>
 DWORD Query(bool fix, const Values& args, DWORD flags, Live live, Values* values) {
   DWORD age = 0, timeout = 0;
@@ -195,17 +432,15 @@ DWORD Query(bool fix, const Values& args, DWORD flags, Live live, Values* values
           : (!args.empty() || flags))
     return ERROR_INVALID_PARAMETER;
   ComPtr<ILocation> service;
-  HRESULT hr = CoCreateInstance(__uuidof(Location), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&service));
-  if (SUCCEEDED(hr)) {
-    if (fix)
-      hr = Fix(service.Get(), flags != 0, age, timeout, live, values);
-    else {
-      LOCATION_REPORT_STATUS state{};
-      hr = Status(service.Get(), &state);
-      if (SUCCEEDED(hr)) *values = {L"0", std::to_wstring(state)};
-    }
-  }
-  if (FAILED(hr)) *values = {std::to_wstring(hr)};
+  const HRESULT created =
+      CoCreateInstance(__uuidof(Location), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&service));
+  Values result;
+  const HRESULT hr = Answer(fix, flags != 0, age, timeout, SUCCEEDED(created) ? service.Get() : nullptr,
+                            FAILED(created) ? created : E_POINTER, OpenGeolocation, live, &result);
+  if (FAILED(hr))
+    *values = {std::to_wstring(hr)};
+  else
+    values->swap(result);
   return ERROR_SUCCESS;
 }
 }  // namespace gesher::desktop_location

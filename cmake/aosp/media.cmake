@@ -103,7 +103,8 @@ target_compile_options(physical_camera_probe PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(physical_camera_probe PRIVATE mfuuid ole32 uuid)
 
 add_executable(desktop_filesystem_host_test EXCLUDE_FROM_ALL
-  ${CMAKE_SOURCE_DIR}/tests/native/desktop_filesystem_host_test.cc)
+  ${CMAKE_SOURCE_DIR}/tests/native/desktop_filesystem_host_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc)
 target_compile_options(desktop_filesystem_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_options(desktop_filesystem_host_test PRIVATE -municode)
 target_link_libraries(desktop_filesystem_host_test PRIVATE bcrypt advapi32 ole32)

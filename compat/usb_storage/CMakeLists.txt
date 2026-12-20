@@ -115,6 +115,7 @@ target_link_libraries(portable_data_archive_test PRIVATE advapi32 bcrypt crypt32
 # service redeems only disk handles; this helper has no private process access.
 add_executable(gesher-filesystem-host
   ../binder/filesystem_desktop_host.cc
+  ../devices/winrt.cc  # Windows.Devices.Geolocation (desktop_location.h)
   ../devsvc/document_picker.cc
   ../devsvc/url_handlers_win.cc
   ../devsvc/camera_image_framing_win.cc

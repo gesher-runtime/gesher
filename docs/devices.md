@@ -10,7 +10,7 @@ Bluetooth, also in compat/devices, has its own page: [bluetooth.md](bluetooth.md
 | Piece | Where |
 |---|---|
 | Location service (`location`) | `app/java/com/gesher/server/LocationManagerService.java` (registered in `Services.create`) |
-| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/binder/desktop_location.h` (protected desktop ILocation), `compat/devices/location_win.cc` (direct WinRT Geolocator), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
+| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/binder/desktop_location.h` (protected desktop helper: ILocation, else WinRT Geolocator), `compat/devices/location_win.cc` (direct WinRT Geolocator), `compat/devices/geolocation_abi.h` (the Geolocation interfaces both use), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
 | framework-location (`LocationManager`, `ILocationManager`...) | not in framework.jar (on a device it is its own boot jar): `app/build.sh` puts the classes the framework build compiled from `frameworks/base/location/java` into gesher-app.jar, replacing app/compat-java's placeholders |
 | Sensors | `compat/devices/sensors_jni.cc` (SystemSensorManager and BaseEventQueue natives, replacing device_standins.cc's), `compat/devices/sensors.cc` (Windows.Devices.Sensors; the stationary accelerometer; GESHER_SENSOR_TEST's sensors; one sampling thread) |
 | Cameras | `compat/devices/camera_mf.cc` (Media Foundation capture devices, NV12 through an IMFSourceReader; GESHER_CAMERA_TEST's camera), `camera_metadata_jni.cc` (CameraMetadataNative over system/media's libcamera_metadata), `camera_frames.cc` (ImageReader, SurfaceUtils, frames into surfaces) |
@@ -46,8 +46,25 @@ Windows without them (no location service, no Media Foundation) gets clean
   [ILocation status](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/ne-locationapi-location_report_status)
   without reading coordinates or showing a permission prompt. The prompt on
   denial offers the exact Windows location privacy page.
+- Where ILocation has no latitude/longitude report (`REPORT_NOT_SUPPORTED`, as
+  on Windows 11 build 26300, issue #901) or its class is missing, the helper
+  asks Windows.Devices.Geolocation instead, which Microsoft recommends in place of the
+  [Location API](https://learn.microsoft.com/en-us/windows/win32/locationapi/windows-location-api-portal)
+  ("might be altered or unavailable in later OS versions").
+  An ILocation denial or any other ILocation answer stands. Status is
+  `Geolocator.RequestAccessAsync` for the desktop user (Denied, or
+  `LocationStatus` Disabled: denied; Unspecified: no permission;
+  `LocationStatus` NotAvailable: no location service), reported as the same
+  `REPORT_RUNNING`/`REPORT_INITIALIZING` the SystemServer already reads. It
+  reads no coordinates. Where Windows asks before a desktop app first uses the
+  location, `RequestAccessAsync` shows
+  [Windows' own one-time prompt](https://learn.microsoft.com/en-us/windows/win32/nativewifi/wi-fi-access-location-changes);
+  the helper waits at most 3 s for it and reports no access until the user
+  answers. Without Geolocation either, ILocation's reason is reported.
 - A fix requests the desired accuracy and waits for a bounded time for a
-  [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport).
+  [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport)
+  (in the Geolocation fallback, `GetGeopositionAsync` with the caller's maximum
+  age and the time left, canceled at the deadline or when the caller is gone).
   Only a running provider with a current report can supply a fix. The helper
   checks permission again before returning the result. It preserves the
   report's UTC time and radius, and any supplied altitude, vertical accuracy,
@@ -767,6 +784,10 @@ workflow require separate qualification.
   checked.
 - Real sensors' value conversion (checked against the SDK's definitions only).
 - A real position from Windows in CI (by hand only).
+- The protected helper's Geolocation fallback on a real Windows whose
+  ILocation reports `REPORT_NOT_SUPPORTED` (build 26300, issue #901): checked
+  with controlled Geolocation objects (`tests/native/desktop_location_fixture.h`)
+  and on the runners only through the real helper's status reply.
 
 ### Next steps (beyond the brief)
 1. Preview into SurfaceView/TextureView once the graphics stack gives them a
