@@ -5,6 +5,9 @@ namespace gesher::binder::desktop_filesystem_wire {
 constexpr uint32_t kMagic = 0x31534647, kVersion = 1, kMaxArguments = 256,
                    kMaxUnits = 32768, kMaxStrings = 65536,
                    kMaxReplyUnits = 8 * 1024 * 1024;
+// How long the client waits for a location status or fix exchange, in ms
+// (desktop_location.h's kFixBudget fits a fix inside the second).
+constexpr uint32_t kLocationStatusWait = 5000, kLocationFixWait = 35000;
 enum Operation : uint32_t {
   kStat = 1,
   kList,

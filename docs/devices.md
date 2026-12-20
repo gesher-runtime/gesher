@@ -85,15 +85,18 @@ Windows without them (no location service, no Media Foundation) gets clean
   [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport)
   (in the Geolocation fallback, `GetGeopositionAsync` with the caller's maximum
   age and the time left, canceled at the deadline or when the caller is gone).
-  The time counts from when the helper starts on the request, and is at most
-  29 s, so that the reply reaches the SystemServer within its 35 s wait.
+  The caller's time counts from when the fix itself starts, once the helper
+  has set up the location API, and the whole request ends at most 29 s after
+  the helper starts on it, so that the reply reaches the SystemServer within
+  its 35 s wait.
   Only a running provider with a current report can supply a fix. The helper
   checks permission again before returning the result (in the Geolocation
   fallback, the prompt-free status check: a consent withdrawn meanwhile is a
   denial). In the Geolocation fallback the position and that check use
   Geolocators made after Windows' access answer, as Microsoft's sample does:
   one made before the desktop user allowed the location might still read
-  Disabled. It preserves the
+  Disabled. The check makes another one after the position, and Disabled on
+  it or on the one that found the position is a denial. It preserves the
   report's UTC time and radius, and any supplied altitude, vertical accuracy,
   true heading and speed. It makes no claim about the sensor source.
   No coordinates are supplied on timeout, cancellation or denial. No separate

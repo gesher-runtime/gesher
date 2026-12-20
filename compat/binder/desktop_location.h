@@ -34,6 +34,7 @@
 
 #include "../devices/geolocation_abi.h"
 #include "../devices/winrt.h"
+#include "desktop_filesystem_wire.h"
 
 namespace gesher::desktop_location {
 using Microsoft::WRL::ComPtr;
@@ -156,7 +157,7 @@ inline HRESULT Status(ILocation* service, LOCATION_REPORT_STATUS* state) {
   return S_OK;
 }
 
-// `deadline` is the GetTickCount64 time by which the fix ends (Query's).
+// `deadline` is the GetTickCount64 time by which the fix ends (Answer's).
 template <class Live>
 HRESULT Fix(ILocation* service, bool high, DWORD age, ULONGLONG deadline, Live live, Values* values) {
   LOCATION_REPORT_STATUS state{};
@@ -478,7 +479,7 @@ inline std::wstring Optional(HRESULT got, gesher::devices::winrt::IReference<dou
 // position comes from a Geolocator `open` makes after the answer, and the
 // re-check from another one made after the position, with AppCapability's
 // CheckAccess read again: only a refusal recorded then, or Disabled on that
-// new Geolocator, denies.
+// new Geolocator or on the one that found the position, denies.
 template <class Open, class Live>
 HRESULT GeoFix(const Geolocation& geolocation, Open open, AccessRequest& access, bool high, DWORD age,
                ULONGLONG deadline, Live live, Values* values) {
@@ -549,48 +550,55 @@ HRESULT GeoFix(const Geolocation& geolocation, Open open, AccessRequest& access,
   if (FAILED(hr = open(&fresh))) return hr;
   LOCATION_REPORT_STATUS state{};
   if (FAILED(hr = GeoStatus(fresh, &state))) return hr;
+  int found = -1;
+  if (SUCCEEDED(allowed.locator->get_LocationStatus(&found)) && found == geo::kDisabled)
+    return E_ACCESSDENIED;
   values->swap(result);
   return S_OK;
 }
+
+// The longest a fix may take, counted from Query's start. The client waits
+// desktop_filesystem_wire's kLocationFixWait (35 s) for a fix's whole
+// exchange, and this leaves room for what this budget does not bound: a new
+// helper's start, the host's live() before Query, the live() a fix makes
+// before its reply and a live() a wait is in when the deadline passes (1.5 s
+// each at most), the 250 ms a position wait runs past Windows' own time-out,
+// and opening the re-check's Geolocator.
+constexpr DWORD kFixBudget = 29000;
+static_assert(kFixBudget + 6000 <= gesher::binder::desktop_filesystem_wire::kLocationFixWait);
 
 // ILocation's answer, or Windows.Devices.Geolocation's where ILocation has
 // no position report or does not exist (`legacy` null, `created` its error).
 // A denial or any other ILocation answer stands. Without Geolocation the
 // ILocation reason is the one reported. `access` is the helper's shared
-// RequestAccessAsync, which only a fix uses; `deadline` (GetTickCount64) is
-// when a fix ends.
+// RequestAccessAsync, which only a fix uses. A fix ends `timeout` ms after it
+// starts (once ILocation's status is read or Geolocation is opened), and by
+// `budget` (GetTickCount64) at the latest.
 template <class Open, class Live>
-HRESULT Answer(bool fix, bool high, DWORD age, ULONGLONG deadline, ILocation* legacy, HRESULT created,
-               Open open, AccessRequest& access, Live live, Values* values) {
+HRESULT Answer(bool fix, bool high, DWORD age, ULONGLONG budget, DWORD timeout, ILocation* legacy,
+               HRESULT created, Open open, AccessRequest& access, Live live, Values* values) {
+  const auto deadline = [&] { return std::min(budget, GetTickCount64() + timeout); };
   LOCATION_REPORT_STATUS state{};
   const HRESULT hr = legacy ? Status(legacy, &state) : created;
   if (legacy && !Unsupported(hr)) {
     if (FAILED(hr)) return hr;
-    if (fix) return Fix(legacy, high, age, deadline, live, values);
+    if (fix) return Fix(legacy, high, age, deadline(), live, values);
     *values = {L"0", std::to_wstring(state)};
     return S_OK;
   }
   Geolocation geolocation;
   if (FAILED(open(&geolocation))) return hr;
-  if (fix) return GeoFix(geolocation, open, access, high, age, deadline, live, values);
+  if (fix) return GeoFix(geolocation, open, access, high, age, deadline(), live, values);
   const HRESULT answer = GeoStatus(geolocation, &state);
   if (SUCCEEDED(answer)) *values = {L"0", std::to_wstring(state)};
   return answer;
 }
 
-// The longest a fix may take, counted from Query's start. The client
-// (desktop_filesystem_client.h) waits 35 s for a fix's whole exchange, and
-// this leaves room for what this budget does not bound: a new helper's
-// start, the host's live() before Query and the one before the reply (1.5 s
-// each at most), a live() a wait is in when the deadline passes, the 250 ms
-// a position wait runs past Windows' own time-out, and opening the
-// re-check's Geolocator.
-constexpr DWORD kFixBudget = 29000;
-
 // The request's arguments checked, then Answer with ILocation from `create`
 // and Geolocation from `open`; a failure's HRESULT is the whole reply. A fix
-// ends `timeout` ms (at most kFixBudget) after Query starts, which counts
-// ILocation's creation and Geolocation's activation too.
+// has its `timeout` ms from when it starts, so that creating ILocation or
+// activating Geolocation does not shorten a short fix, and ends kFixBudget
+// after Query starts at the latest, which counts that setup too.
 template <class Create, class Open, class Live>
 DWORD Query(bool fix, const Values& args, DWORD flags, Create create, Open open, AccessRequest& access,
             Live live, Values* values) {
@@ -600,12 +608,13 @@ DWORD Query(bool fix, const Values& args, DWORD flags, Create create, Open open,
              !Milliseconds(args[1], 30000, &timeout) || !timeout)
           : (!args.empty() || flags))
     return ERROR_INVALID_PARAMETER;
-  const ULONGLONG deadline = started + std::min(timeout, kFixBudget);
+  const ULONGLONG budget = started + kFixBudget;
   ComPtr<ILocation> service;
   const HRESULT created = create(&service);
   Values result;
-  const HRESULT hr = Answer(fix, flags != 0, age, deadline, SUCCEEDED(created) ? service.Get() : nullptr,
-                            FAILED(created) ? created : E_POINTER, open, access, live, &result);
+  const HRESULT hr =
+      Answer(fix, flags != 0, age, budget, timeout, SUCCEEDED(created) ? service.Get() : nullptr,
+             FAILED(created) ? created : E_POINTER, open, access, live, &result);
   if (FAILED(hr))
     *values = {std::to_wstring(hr)};
   else

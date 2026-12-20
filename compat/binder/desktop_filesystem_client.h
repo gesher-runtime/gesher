@@ -123,7 +123,9 @@ inline DWORD DesktopFilesystem(ProtectedBootstrap &authority,
       worker.join();
     }
   } join{finished, callbacks};
-  const auto location_deadline = GetTickCount64() + (slot == 2 ? 35000 : 5000);
+  const auto location_deadline =
+      GetTickCount64() +
+      (slot == 2 ? fs::kLocationFixWait : fs::kLocationStatusWait);
   const auto transfer = [&](void *bytes, DWORD size, bool writing) {
     if (interactive && !writing) {
       auto *cursor = static_cast<BYTE *>(bytes);
