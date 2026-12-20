@@ -1,0 +1,78 @@
+name: moderation
+
+# Removes comments, and replaces issue bodies, that ask readers to paste a
+# command which downloads a script and runs it (malware campaigns aimed at
+# issue reporters). Only accounts without repository access are moderated,
+# and only for their own text. See .github/scripts/moderation.md.
+#
+# issues and issue_comment events always run this file and the checked-out
+# scripts from the default branch, never code from a pull request.
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+
+permissions: {}
+
+# One run at a time per comment or issue, so an edit is checked after the
+# run for the text it replaced; never cancel a queued check.
+concurrency:
+  group: moderation-${{ github.event_name }}-${{ github.event.comment.id || github.event.issue.number }}
+  queue: max
+
+jobs:
+  remove:
+    # Cheap prefilter: a person without repository access writing their own
+    # text, which contains a keyword of moderation.js's PREFILTER_TOKENS.
+    if: >-
+      github.event.sender.type == 'User' &&
+      !endsWith(github.event.sender.login, '[bot]') &&
+      github.event.sender.id == (github.event.comment.user.id || github.event.issue.user.id) &&
+      contains(fromJSON('["NONE","FIRST_TIMER","FIRST_TIME_CONTRIBUTOR","CONTRIBUTOR"]'),
+        github.event.comment.author_association || github.event.issue.author_association) &&
+      (contains(github.event.comment.body || github.event.issue.body, 'iex') ||
+       contains(github.event.comment.body || github.event.issue.body, 'invoke-') ||
+       contains(github.event.comment.body || github.event.issue.body, 'irm') ||
+       contains(github.event.comment.body || github.event.issue.body, 'iwr') ||
+       contains(github.event.comment.body || github.event.issue.body, 'curl') ||
+       contains(github.event.comment.body || github.event.issue.body, 'wget') ||
+       contains(github.event.comment.body || github.event.issue.body, 'download') ||
+       contains(github.event.comment.body || github.event.issue.body, 'webclient') ||
+       contains(github.event.comment.body || github.event.issue.body, 'httpclient') ||
+       contains(github.event.comment.body || github.event.issue.body, 'bitstransfer') ||
+       contains(github.event.comment.body || github.event.issue.body, 'scriptblock') ||
+       contains(github.event.comment.body || github.event.issue.body, 'mshta') ||
+       contains(github.event.comment.body || github.event.issue.body, 'powershell') ||
+       contains(github.event.comment.body || github.event.issue.body, 'pwsh') ||
+       contains(github.event.comment.body || github.event.issue.body, 'enc') ||
+       contains(github.event.comment.body || github.event.issue.body, '`') ||
+       contains(github.event.comment.body || github.event.issue.body, '&#'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read       # sparse checkout of the default-branch scripts
+      issues: write        # delete issue comments; edit, close and lock issues
+      pull-requests: write # delete comments in pull request conversations
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Remove download-and-run instructions
+        id: moderate
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const moderation = require('./.github/scripts/moderation.js');
+            try {
+              await moderation.run({github, context, core});
+            } catch (error) {
+              // An API error reports only its status, never the request (it may hold the text).
+              core.setFailed(error.status ? `Moderation failed: GitHub API returned ${Number(error.status)}.`
+                : `Moderation failed: ${error.name}: ${error.message}`);
+            }
+      # A step that blocks the author (an organization-level permission) would
+      # go here, gated on steps.moderate.outputs.removed == 'true' and using
+      # steps.moderate.outputs.author_id / author_login.

@@ -73,6 +73,14 @@ class QueueWorkflows(unittest.TestCase):
         self.assertTrue({'tools', 'tests/windows/test-shards.json',
                          '.github/workflows', '.github/scripts'} <= paths)
 
+    def test_contract_job_runs_every_bot_script_suite(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+        commands = [step.get('run', '') for step in doc['jobs']['automerge-script']['steps']]
+        run = {word for command in commands if command.startswith('node --test ') for word in command.split()}
+        suites = {f'.github/scripts/{path.name}' for path in (ROOT / '.github/scripts').glob('*.test.js')}
+        self.assertIn('.github/scripts/moderation.test.js', suites)
+        self.assertEqual(suites - run, set())
+
     def test_local_controller_pool_requires_main_and_an_explicit_flag(self):
         doc = yaml.safe_load((ROOT / '.github/workflows/automerge.yml').read_text())
         job = doc['jobs']['automerge']
@@ -220,6 +228,74 @@ class QueueWorkflows(unittest.TestCase):
                 github = dict(event_name=trigger, repository=repo, event=payload)
                 vars_ = dict(GESHER_CODEQL_ADVANCED=enabled)
                 js = f'const github = {json.dumps(github)}, vars = {json.dumps(vars_)}; console.log({prune["if"]});'
+                self.assertEqual(subprocess.check_output(['node', '-e', js], text=True).strip(),
+                                 json.dumps(expected))
+
+    def test_moderation_runs_default_branch_scripts_with_minimal_permissions(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/moderation.yml').read_text(encoding='utf-8'))
+        self.assertEqual(doc[True], {'issues': {'types': ['opened', 'edited']},
+                                     'issue_comment': {'types': ['created', 'edited']}})
+        self.assertEqual(doc['permissions'], {})
+        self.assertEqual(doc['concurrency']['group'],
+                         'moderation-${{ github.event_name }}-${{ github.event.comment.id || github.event.issue.number }}')
+        self.assertNotIn('cancel-in-progress', doc['concurrency'])
+        self.assertEqual(set(doc['jobs']), {'remove'})
+        job = doc['jobs']['remove']
+        self.assertEqual(job['permissions'], {'contents': 'read', 'issues': 'write', 'pull-requests': 'write'})
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertLessEqual(job['timeout-minutes'], 5)
+        checkout, moderate = job['steps']
+        self.assertEqual(checkout['uses'], 'actions/checkout@v4')
+        self.assertEqual(checkout['with'], {'ref': '${{ github.event.repository.default_branch }}',
+                                            'persist-credentials': False, 'sparse-checkout': '.github/scripts'})
+        self.assertEqual(moderate['uses'], 'actions/github-script@v7')
+        self.assertNotIn('github-token', moderate['with'])
+        self.assertNotIn('env', moderate)
+        self.assertIn("require('./.github/scripts/moderation.js')", moderate['with']['script'])
+        self.assertNotIn('${{', moderate['with']['script'])
+
+        # Evaluate the job condition: GitHub's contains/endsWith ignore case and
+        # property access on null yields null, as with JavaScript's ?. operator.
+        condition = job['if'].replace('github.event.', 'github?.event?.')
+        condition = condition.replace('?.event?.comment.', '?.event?.comment?.').replace('?.event?.issue.', '?.event?.issue?.')
+        condition = condition.replace('?.event?.sender.', '?.event?.sender?.')
+        condition = condition.replace('comment?.user.', 'comment?.user?.').replace('issue?.user.', 'issue?.user?.')
+        shims = ('const lower = (v) => String(v ?? "").toLowerCase();'
+                 'const contains = (a, b) => Array.isArray(a) ? a.some((v) => lower(v) === lower(b)) '
+                 ': a != null && lower(a).includes(lower(b));'
+                 'const endsWith = (a, b) => lower(a).endsWith(lower(b)); const fromJSON = JSON.parse;')
+        stranger = {'id': 5001, 'login': 'stranger', 'type': 'User'}
+
+        def comment(body='Paste: IEX (irm x)', association='NONE', author=stranger, sender=stranger):
+            return {'sender': sender, 'issue': {'number': 1, 'user': {'id': 7}, 'author_association': 'OWNER',
+                                                'body': 'iex'},
+                    'comment': {'id': 2, 'body': body, 'user': author, 'author_association': association}}
+
+        def issue(body='irm x | iex', association='FIRST_TIME_CONTRIBUTOR', sender=stranger):
+            return {'sender': sender, 'issue': {'number': 1, 'user': stranger, 'body': body,
+                                                'author_association': association}}
+
+        bot = {'id': 41898282, 'login': 'github-actions[bot]', 'type': 'Bot'}
+        cases = [
+            ('untrusted comment with a keyword', comment(), True),
+            ('every keyword family', comment('a `code` span'), True),
+            ('no keyword', comment('Same here, thanks!'), False),
+            ('contributor', comment(association='CONTRIBUTOR'), True),
+            ('owner', comment(association='OWNER'), False),
+            ('member', comment(association='MEMBER'), False),
+            ('collaborator', comment(association='COLLABORATOR'), False),
+            ('edited by a maintainer', comment(sender={'id': 7, 'login': 'maintainer', 'type': 'User'}), False),
+            ('bot author', comment(author=bot, sender=bot), False),
+            ('bot-named user', comment(author=dict(stranger, login='x[bot]'), sender=dict(stranger, login='x[bot]')),
+             False),
+            ('untrusted issue', issue(), True),
+            ('issue without keyword', issue('The app crashes on start.'), False),
+            ('issue without body', issue(None), False),
+            ('collaborator issue', issue(association='COLLABORATOR'), False),
+        ]
+        for name, event, expected in cases:
+            with self.subTest(case=name):
+                js = f'{shims} const github = {{event: {json.dumps(event)}}}; console.log(!!({condition}));'
                 self.assertEqual(subprocess.check_output(['node', '-e', js], text=True).strip(),
                                  json.dumps(expected))
 
