@@ -156,8 +156,9 @@ inline HRESULT Status(ILocation* service, LOCATION_REPORT_STATUS* state) {
   return S_OK;
 }
 
+// `deadline` is the GetTickCount64 time by which the fix ends (Query's).
 template <class Live>
-HRESULT Fix(ILocation* service, bool high, DWORD age, DWORD timeout, Live live, Values* values) {
+HRESULT Fix(ILocation* service, bool high, DWORD age, ULONGLONG deadline, Live live, Values* values) {
   LOCATION_REPORT_STATUS state{};
   HRESULT hr = Status(service, &state);
   if (FAILED(hr)) return hr;
@@ -177,7 +178,6 @@ HRESULT Fix(ILocation* service, bool high, DWORD age, DWORD timeout, Live live, 
   } stop{service};
   // Windows may report RUNNING before GetReport has any data. Wait for
   // updates, periodically checking the authenticated client's lifetime.
-  const auto deadline = GetTickCount64() + timeout;
   while (live()) {
     if (FAILED(hr = Status(service, &state))) return hr;
     if (state == REPORT_RUNNING) {
@@ -462,7 +462,7 @@ inline std::wstring Optional(HRESULT got, gesher::devices::winrt::IReference<dou
   return Decimal(value);
 }
 
-// One position within `timeout` (Windows' own GetGeopositionAsync with the
+// One position by `deadline` (Windows' own GetGeopositionAsync with the
 // caller's maximum age), with the same checks and reply as an ILocation fix:
 // Windows' access answer before the request, which may wait for Windows'
 // prompt within this fix's budget; the prompt-free status check before the
@@ -470,10 +470,18 @@ inline std::wstring Optional(HRESULT got, gesher::devices::winrt::IReference<dou
 // older than `age` or in the future; Windows' coordinates, radius and UTC
 // time, altitude, vertical accuracy, true heading and speed (m/s) when
 // supplied.
-template <class Live>
-HRESULT GeoFix(const Geolocation& geolocation, AccessRequest& access, bool high, DWORD age, DWORD timeout,
-               Live live, Values* values) {
-  const auto deadline = GetTickCount64() + timeout;
+//
+// `geolocation` was opened before Windows' answer. Whether Windows updates
+// a Geolocator made before the desktop user allowed the location is not
+// documented (Microsoft's own sample makes its Geolocator once access is
+// Allowed), and one that kept its earlier state would read Disabled. So the
+// position comes from a Geolocator `open` makes after the answer, and the
+// re-check from another one made after the position, with AppCapability's
+// CheckAccess read again: only a refusal recorded then, or Disabled on that
+// new Geolocator, denies.
+template <class Open, class Live>
+HRESULT GeoFix(const Geolocation& geolocation, Open open, AccessRequest& access, bool high, DWORD age,
+               ULONGLONG deadline, Live live, Values* values) {
   const auto left = [&]() -> DWORD {
     const auto now = GetTickCount64();
     return now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
@@ -486,11 +494,13 @@ HRESULT GeoFix(const Geolocation& geolocation, AccessRequest& access, bool high,
   HRESULT hr = GeoAccess(geolocation, access, left(), live);
   if (FAILED(hr)) return hr;
   if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+  Geolocation allowed;
+  if (FAILED(hr = open(&allowed))) return hr;
   const DWORD remaining = left();
   if (!remaining) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-  if (FAILED(hr = geolocation.locator->put_DesiredAccuracy(high ? 1 : 0))) return hr;
+  if (FAILED(hr = allowed.locator->put_DesiredAccuracy(high ? 1 : 0))) return hr;
   ComPtr<gesher::devices::winrt::IAsyncOperation<geo::IGeoposition*>> request;
-  hr = geolocation.locator->GetGeopositionAsyncWithAgeAndTimeout(
+  hr = allowed.locator->GetGeopositionAsyncWithAgeAndTimeout(
       geo::TimeSpan{static_cast<int64_t>(age) * 10000},
       geo::TimeSpan{static_cast<int64_t>(remaining) * 10000}, request.GetAddressOf());
   if (FAILED(hr)) return hr;
@@ -535,8 +545,10 @@ HRESULT GeoFix(const Geolocation& geolocation, AccessRequest& access, bool high,
                 std::to_wstring(stamp - epoch)};
   // Windows may have withdrawn the permission while the position was found.
   if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+  Geolocation fresh;
+  if (FAILED(hr = open(&fresh))) return hr;
   LOCATION_REPORT_STATUS state{};
-  if (FAILED(hr = GeoStatus(geolocation, &state))) return hr;
+  if (FAILED(hr = GeoStatus(fresh, &state))) return hr;
   values->swap(result);
   return S_OK;
 }
@@ -545,40 +557,54 @@ HRESULT GeoFix(const Geolocation& geolocation, AccessRequest& access, bool high,
 // no position report or does not exist (`legacy` null, `created` its error).
 // A denial or any other ILocation answer stands. Without Geolocation the
 // ILocation reason is the one reported. `access` is the helper's shared
-// RequestAccessAsync, which only a fix uses.
+// RequestAccessAsync, which only a fix uses; `deadline` (GetTickCount64) is
+// when a fix ends.
 template <class Open, class Live>
-HRESULT Answer(bool fix, bool high, DWORD age, DWORD timeout, ILocation* legacy, HRESULT created, Open open,
-               AccessRequest& access, Live live, Values* values) {
+HRESULT Answer(bool fix, bool high, DWORD age, ULONGLONG deadline, ILocation* legacy, HRESULT created,
+               Open open, AccessRequest& access, Live live, Values* values) {
   LOCATION_REPORT_STATUS state{};
   const HRESULT hr = legacy ? Status(legacy, &state) : created;
   if (legacy && !Unsupported(hr)) {
     if (FAILED(hr)) return hr;
-    if (fix) return Fix(legacy, high, age, timeout, live, values);
+    if (fix) return Fix(legacy, high, age, deadline, live, values);
     *values = {L"0", std::to_wstring(state)};
     return S_OK;
   }
   Geolocation geolocation;
   if (FAILED(open(&geolocation))) return hr;
-  if (fix) return GeoFix(geolocation, access, high, age, timeout, live, values);
+  if (fix) return GeoFix(geolocation, open, access, high, age, deadline, live, values);
   const HRESULT answer = GeoStatus(geolocation, &state);
   if (SUCCEEDED(answer)) *values = {L"0", std::to_wstring(state)};
   return answer;
 }
 
+// The longest a fix may take, counted from Query's start. The client
+// (desktop_filesystem_client.h) waits 35 s for a fix's whole exchange, and
+// this leaves room for what this budget does not bound: a new helper's
+// start, the host's live() before Query and the one before the reply (1.5 s
+// each at most), a live() a wait is in when the deadline passes, the 250 ms
+// a position wait runs past Windows' own time-out, and opening the
+// re-check's Geolocator.
+constexpr DWORD kFixBudget = 29000;
+
 // The request's arguments checked, then Answer with ILocation from `create`
-// and Geolocation from `open`; a failure's HRESULT is the whole reply.
+// and Geolocation from `open`; a failure's HRESULT is the whole reply. A fix
+// ends `timeout` ms (at most kFixBudget) after Query starts, which counts
+// ILocation's creation and Geolocation's activation too.
 template <class Create, class Open, class Live>
 DWORD Query(bool fix, const Values& args, DWORD flags, Create create, Open open, AccessRequest& access,
             Live live, Values* values) {
+  const auto started = GetTickCount64();
   DWORD age = 0, timeout = 0;
   if (fix ? (args.size() != 2 || flags > 1 || !Milliseconds(args[0], 86400000, &age) ||
              !Milliseconds(args[1], 30000, &timeout) || !timeout)
           : (!args.empty() || flags))
     return ERROR_INVALID_PARAMETER;
+  const ULONGLONG deadline = started + std::min(timeout, kFixBudget);
   ComPtr<ILocation> service;
   const HRESULT created = create(&service);
   Values result;
-  const HRESULT hr = Answer(fix, flags != 0, age, timeout, SUCCEEDED(created) ? service.Get() : nullptr,
+  const HRESULT hr = Answer(fix, flags != 0, age, deadline, SUCCEEDED(created) ? service.Get() : nullptr,
                             FAILED(created) ? created : E_POINTER, open, access, live, &result);
   if (FAILED(hr))
     *values = {std::to_wstring(hr)};

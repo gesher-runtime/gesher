@@ -75,15 +75,25 @@ Windows without them (no location service, no Media Foundation) gets clean
   again. Once Windows has answered, the next fix asks afresh, so a denial given
   meanwhile stands. Allowed lets the fix go on; Denied (or a refusal
   `CheckAccess` already records) is a denial; Unspecified, no decision from
-  Windows, is reported as `ERROR_NOT_READY`, not as a denial.
+  Windows, is reported as `ERROR_NOT_READY`, not as a denial. The request
+  lives only as long as the helper: if the helper exits while Windows' prompt
+  is unanswered (after 5 minutes without a request, or when the runtime retires
+  it after an interrupted exchange), the next fix's helper starts a new
+  request. What that does to a prompt Windows is still showing (a second
+  prompt, the same one, or none) is unverified.
 - A fix requests the desired accuracy and waits for a bounded time for a
   [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport)
   (in the Geolocation fallback, `GetGeopositionAsync` with the caller's maximum
   age and the time left, canceled at the deadline or when the caller is gone).
+  The time counts from when the helper starts on the request, and is at most
+  29 s, so that the reply reaches the SystemServer within its 35 s wait.
   Only a running provider with a current report can supply a fix. The helper
   checks permission again before returning the result (in the Geolocation
   fallback, the prompt-free status check: a consent withdrawn meanwhile is a
-  denial). It preserves the
+  denial). In the Geolocation fallback the position and that check use
+  Geolocators made after Windows' access answer, as Microsoft's sample does:
+  one made before the desktop user allowed the location might still read
+  Disabled. It preserves the
   report's UTC time and radius, and any supplied altitude, vertical accuracy,
   true heading and speed. It makes no claim about the sensor source.
   No coordinates are supplied on timeout, cancellation or denial. No separate

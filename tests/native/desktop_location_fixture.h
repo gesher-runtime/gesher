@@ -288,6 +288,42 @@ struct Windows final : Inspectable<geo::IGeolocatorStatics>,
   }
 };
 
+// One Geolocator instance as the helper activates it, reading Windows'
+// state (`target`) unless `frozen`: an instance Windows does not update once
+// the desktop user allows the location, which keeps reading the
+// LocationStatus it had and gives no position.
+struct Locator final : Inspectable<geo::IGeolocator> {
+  ULONG refs = 1;
+  geo::IGeolocator* target;
+  int frozen = -1;
+  explicit Locator(geo::IGeolocator* t) : target(t) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+  HRESULT STDMETHODCALLTYPE get_DesiredAccuracy(int* out) override {
+    return target->get_DesiredAccuracy(out);
+  }
+  HRESULT STDMETHODCALLTYPE put_DesiredAccuracy(int value) override {
+    return target->put_DesiredAccuracy(value);
+  }
+  HRESULT STDMETHODCALLTYPE get_MovementThreshold(double*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE put_MovementThreshold(double) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE get_ReportInterval(UINT32*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE put_ReportInterval(UINT32) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE get_LocationStatus(int* out) override {
+    if (frozen >= 0) return *out = frozen, S_OK;
+    return target->get_LocationStatus(out);
+  }
+  HRESULT STDMETHODCALLTYPE GetGeopositionAsync(winrt::IAsyncOperation<geo::IGeoposition*>**) override {
+    std::abort();
+  }
+  HRESULT STDMETHODCALLTYPE GetGeopositionAsyncWithAgeAndTimeout(
+      geo::TimeSpan age, geo::TimeSpan wait, winrt::IAsyncOperation<geo::IGeoposition*>** out) override {
+    if (frozen >= 0) return *out = nullptr, E_ACCESSDENIED;
+    return target->GetGeopositionAsyncWithAgeAndTimeout(age, wait, out);
+  }
+};
+
 // ILocation first; Windows.Devices.Geolocation only where ILocation cannot
 // report a position, under the same consent and freshness rules. The status
 // check never calls RequestAccessAsync (it would let Windows prompt) and never
@@ -298,13 +334,16 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   Windows windows;
   Capability capability;
   loc::AccessRequest access;
+  // The first Geolocator a call opens (a fix's, before Windows' answer) and
+  // every later one.
+  Locator first(&windows), later(&windows);
   bool missing = false, consent = true;
-  unsigned opened = 0;
+  unsigned opened = 0, instances = 0;
   const auto open = [&](loc::Geolocation* g) -> HRESULT {
     ++opened;
     if (missing) return REGDB_E_CLASSNOTREG;
     g->statics = static_cast<geo::IGeolocatorStatics*>(&windows);
-    g->locator = static_cast<geo::IGeolocator*>(&windows);
+    g->locator = instances++ ? &later : &first;
     if (consent) g->capability = &capability;
     return S_OK;
   };
@@ -312,14 +351,15 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   // Only the shared consent request, while Windows has not answered it, may
   // outlive a call.
   const auto clean = [&] {
-    need(windows.refs == 1 && capability.refs == 1 && objects == (access.pending() ? 1 : 0) &&
-             legacy.refs == 1 && !legacy.registered,
+    need(windows.refs == 1 && capability.refs == 1 && first.refs == 1 && later.refs == 1 &&
+             objects == (access.pending() ? 1 : 0) && legacy.refs == 1 && !legacy.registered,
          "geolocation-cleanup");
   };
   const auto status = [&](ILocation* source, HRESULT created) {
     reply.clear();
     const auto asked = windows.accessRequests;
     const auto started = GetTickCount64();
+    instances = 0;
     const auto hr =
         loc::Answer(false, false, 0, 0, source, created, open, access, [] { return true; }, &reply);
     // Never Windows' consent request, and no wait: the status deadline is 5 s.
@@ -332,7 +372,9 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   const auto fixWith = [&](DWORD timeout, auto live) {
     reply.clear();
     windows.canceled = false;
-    const auto hr = loc::Answer(true, true, 60000, timeout, &legacy, S_OK, open, access, live, &reply);
+    instances = 0;
+    const auto hr = loc::Answer(true, true, 60000, GetTickCount64() + timeout, &legacy, S_OK, open, access,
+                                live, &reply);
     clean();
     return hr;
   };
@@ -350,6 +392,7 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
     capability.consent = {geo::kCapabilityAllowed};
     capability.checks = 0;
     consent = true;
+    first.frozen = later.frozen = -1;
     access.Clear();
   };
   const auto stateOf = [&](HRESULT hr) { return hr == S_OK && reply.size() == 2 && reply[0] == L"0"; };
@@ -477,6 +520,57 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   windows.positionStatusAfterFix = geo::kDisabled;
   need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.positionRequests == 1,
        "location-off-before-return");
+  // A Geolocator made before the desktop user allowed the location may keep
+  // reading Disabled: the position and the re-check use Geolocators made
+  // after Windows' answer, so a stale Disabled denies nothing...
+  reset();
+  capability.consent = {geo::kCapabilityUserPromptRequired, geo::kCapabilityAllowed};
+  first.frozen = geo::kDisabled;
+  windows.positionStatus = geo::kReady;
+  need(fix(1000, 100) == S_OK && reply.size() == 9 && windows.accessRequests == 1 &&
+           windows.positionRequests == 1 && capability.checks == 2,
+       "pre-consent-geolocator-stale-after-allow");
+  reset();
+  consent = false;
+  first.frozen = geo::kDisabled;
+  windows.positionStatus = geo::kReady;
+  need(fix(1000, 100) == S_OK && reply.size() == 9 && windows.accessRequests == 1,
+       "pre-consent-geolocator-stale-without-capability");
+  // ... while a withdrawal the new ones see still does: Disabled on the
+  // re-check's Geolocator, or a refusal CheckAccess records.
+  reset();
+  capability.consent = {geo::kCapabilityUserPromptRequired, geo::kCapabilityAllowed};
+  first.frozen = geo::kDisabled;
+  windows.positionStatus = geo::kReady;
+  windows.positionStatusAfterFix = geo::kDisabled;
+  need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.positionRequests == 1,
+       "revoked-after-allow-fresh-disabled");
+  reset();
+  capability.consent = {geo::kCapabilityAllowed, geo::kCapabilityDeniedByUser};
+  first.frozen = geo::kDisabled;
+  windows.positionStatus = geo::kReady;
+  need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.positionRequests == 1,
+       "revoked-after-allow-consent-refused");
+  // The caller gone once Windows has answered: no position is requested.
+  reset();
+  need(fix(1000, 1) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && reply.empty() && windows.accessRequests == 1 &&
+           !windows.positionRequests,
+       "caller-gone-after-access-no-position");
+  // Windows answers once the fix's time is up: no position is requested.
+  reset();
+  windows.accessStatus = geo::kStarted;
+  calls = 0;
+  need(fixWith(600,
+               [&] {
+                 if (calls++ == 1) {
+                   windows.accessStatus = geo::kCompleted;
+                   Sleep(200);
+                 }
+                 return true;
+               }) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) &&
+           reply.empty() && calls == 3 && windows.accessRequests == 1 && !windows.positionRequests &&
+           !access.pending(),
+       "access-answered-at-deadline-no-position");
   reset();
   need(fix(1000, 0) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && !windows.accessRequests &&
            !windows.positionRequests,
@@ -587,12 +681,15 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   reset();
   legacy.state = REPORT_NOT_SUPPORTED;
   HRESULT created = S_OK;
+  DWORD slow = 0;  // ms ILocation's creation takes
   const auto create = [&](loc::ComPtr<ILocation>* service) {
+    if (slow) Sleep(slow);
     if (SUCCEEDED(created)) *service = &legacy;
     return created;
   };
   const auto query = [&](bool fixing, const loc::Values& args, DWORD flags) {
     reply.clear();
+    instances = 0;
     const DWORD result = loc::Query(fixing, args, flags, create, open, access, [] { return true; }, &reply);
     clean();
     return result;
@@ -618,6 +715,26 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   need(query(true, {L"60000", L"1000"}, 0) == ERROR_SUCCESS && reply.size() == 9 && reply[0] == L"0" &&
            windows.desired == 0 && windows.accessRequests == 2,
        "query-fix");
+  // The fix's time counts from Query's start (ILocation's creation
+  // included), and never exceeds kFixBudget, which leaves the client's 35 s
+  // room for the rest of the exchange.
+  reset();
+  windows.accessStatus = geo::kStarted;
+  slow = 400;
+  {
+    const auto started = GetTickCount64();
+    need(query(true, {L"60000", L"500"}, 0) == ERROR_SUCCESS &&
+             reply == loc::Values{std::to_wstring(HRESULT_FROM_WIN32(ERROR_TIMEOUT))} &&
+             GetTickCount64() - started >= 450 && GetTickCount64() - started < 750 && access.pending(),
+         "query-fix-deadline-from-start");
+  }
+  slow = 0;
+  reset();
+  need(loc::kFixBudget + 6000 <= 35000 &&
+           query(true, {L"60000", L"30000"}, 0) == ERROR_SUCCESS && reply.size() == 9 &&
+           windows.timeout <= static_cast<int64_t>(loc::kFixBudget) * 10000 &&
+           windows.timeout > static_cast<int64_t>(loc::kFixBudget - 1000) * 10000,
+       "query-fix-budget-capped");
   need(query(false, {L"x"}, 0) == ERROR_INVALID_PARAMETER && query(false, {}, 1) == ERROR_INVALID_PARAMETER &&
            query(true, {L"1", L"0"}, 0) == ERROR_INVALID_PARAMETER &&
            query(true, {L"1", L"30001"}, 0) == ERROR_INVALID_PARAMETER &&
@@ -648,7 +765,7 @@ inline void Check(void (*need)(bool, const char*)) {
   loc::Values reply;
   auto fix = [&](bool live) {
     reply.clear();
-    auto hr = loc::Fix(&source, true, 60000, 50, [live] { return live; }, &reply);
+    auto hr = loc::Fix(&source, true, 60000, GetTickCount64() + 50, [live] { return live; }, &reply);
     need(!source.registered && source.refs == 1, "location-cleanup");
     return hr;
   };
