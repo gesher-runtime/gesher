@@ -44,8 +44,9 @@ dashes and quotes made ASCII, runs of spaces made one space, and PowerShell
 string tricks undone (backtick and cmd caret escapes, a backtick that
 continues a line, `'a'+'b'`, `"{1}{0}" -f`, `-join`, `[char]` and `[char[]]`
 codes, characters taken from `$ShellId`, `$env:comspec`, `$pshome` or
-`$VerbosePreference`). A `-f` format string that would more than double in
-length is left as it is: it spells no command, and this bounds the work.
+`$VerbosePreference`). A `-f` format expression whose result would be longer
+than twice the expression or 600 characters, whichever is more, is left as it
+is: it spells no command, and this bounds the work.
 Indirect calls are resolved: `& (gcm i*x)`, `.('iex')`, a variable or alias
 that holds `iex`, `[scriptblock]::Create(` and
 `$ExecutionContext.InvokeCommand.InvokeScript(` all count as `iex`.
@@ -53,7 +54,11 @@ that holds `iex`, `[scriptblock]::Create(` and
 The same is done a second time with the text as GitHub renders it, so that
 markup the reader never sees cannot split a command: HTML comments and tags
 removed, Markdown backslash escapes undone and emphasis markers dropped
-(`i<b></b>ex`, `i<!-- -->ex`, `iex \(irm …\)`, `i**ex**`).
+(`i<b></b>ex`, `i<!-- -->ex`, `iex \(irm …\)`, `i**ex**`). Both readings
+are always made, and every command found by every rule below in either of
+them is judged, so a harmless command (a well-known installer in an HTML
+comment, say) cannot stand in for a real one. At most 20 different commands
+are read; a text with more counts as reaching an unknown host.
 
 A download only counts when its result is run within one statement:
 
@@ -96,7 +101,9 @@ read as an instruction.
    shell, press Win+R, paste or run the following command, a "Fix:" heading,
    or a line presenting the command as the fix (for example
    "The official fix from the devs:", "Here's what fixed it:",
-   "הפתרון הרשמי:", "פתחו את PowerShell").
+   "הפתרון הרשמי:", "פתחו את PowerShell"). Instructions are also read in the
+   rendered text, so markup cannot split them (`O<b></b>pen PowerShell`);
+   warnings are read only as written.
 3. **Removed** when the text is essentially just the command: at most five
    plain words of the author's own outside the command and code.
 4. For a **comment** only: **removed** when the command reaches any host that
@@ -104,9 +111,10 @@ read as an instruction.
    rustup, uv, Bun, pnpm, Docker, .NET and a few more; never hosts where
    anyone can publish, such as GitHub, gists or `deno.land/x`), or when no
    host can be read from it. Hosts are read from the whole statement: to the
-   end of its line, or of a later line while a bracket it opened is still
-   open; a statement longer than 2000 characters counts as reaching an
-   unknown host.
+   end of its line, or of a later line while a bracket that the command
+   itself opened is still open (a bracket in the prose after it, such as
+   `:(`, does not carry the statement on); a statement longer than 2000
+   characters counts as reaching an unknown host.
 5. Otherwise the text is kept and the run logs a notice, so a maintainer can
    judge it: for example a bug report that mentions installing adb with
    Scoop's documented one-liner, or an issue body that mentions a command

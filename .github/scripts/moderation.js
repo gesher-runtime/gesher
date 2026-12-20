@@ -267,31 +267,61 @@ const ENCODED = /(?<![\w-])[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc
 // Anything that reaches the network, for the decoded text of an encoded command.
 const NETWORK = new RegExp(String.raw`${DL}|start-bitstransfer|\.downloadfile\s*\(|\b(?:https?|ftp):\/\/|\\\\[\w.-]+[@\\]`, 'i');
 
+// The most commands read for their hosts; a text with more counts as reaching an unknown host.
 const MAX_SPANS = 20;
 // The longest command read for its hosts; a longer one counts as reaching an unknown host.
 const SPAN = 2000;
 
-// The command from `index` to the end of its statement: the end of its line,
-// or of a later line if a bracket it opened is still open there. `cut` is set
-// when the statement runs past SPAN characters.
-function spanAt(text, index) {
+// The command from `index` to the end of its statement: past `end` (the end
+// of the match that found it) to the end of that line, or of a later line
+// while a bracket opened inside the match is still open. A bracket opened in
+// the prose after the command (`... | iex :(`) does not carry the statement
+// onto later lines. `cut` is set when the statement runs past SPAN characters.
+function spanAt(text, index, end = index) {
   const limit = Math.min(text.length, index + SPAN);
   let depth = 0;
+  // The lowest depth since the match ended: above 0 while a bracket of the match is open.
+  let own = 0;
   for (let at = index; at < limit; at++) {
+    if (at === end) own = depth;
     const char = text[at];
     if (char === '(' || char === '{') depth++;
-    else if ((char === ')' || char === '}') && depth > 0) depth--;
-    else if (char === '\n' && depth === 0) return {text: text.slice(index, at), cut: false};
+    else if ((char === ')' || char === '}') && depth > 0) {
+      depth--;
+      if (at >= end) own = Math.min(own, depth);
+    } else if (char === '\n' && at >= end && own === 0) {
+      return {text: text.slice(index, at), cut: false};
+    }
   }
   return {text: text.slice(index, limit), cut: limit < text.length};
 }
 
-function flowSpans(text) {
-  const spans = [];
+// Collects the commands found, each text once and at most MAX_SPANS of them;
+// the rule of the first one names the result. `add` returns false, and sets
+// `cut`, once it is full.
+function collector() {
+  const found = {rule: null, spans: [], cut: false};
+  const seen = new Set();
+  found.add = (rule, span) => {
+    if (seen.has(span.text)) return true;
+    if (found.spans.length >= MAX_SPANS) {
+      found.cut = true;
+      return false;
+    }
+    found.rule = found.rule || rule;
+    seen.add(span.text);
+    found.spans.push(span);
+    return true;
+  };
+  return found;
+}
+
+const matchSpan = (text, match) => spanAt(text, match.index, match.index + match[0].length);
+
+function addFlows(text, found) {
   for (const pattern of FLOWS) {
     for (const match of text.matchAll(pattern)) {
-      spans.push(spanAt(text, match.index));
-      if (spans.length >= MAX_SPANS) return spans;
+      if (!found.add('download-execute', matchSpan(text, match))) return;
     }
   }
   // A download stored in a variable that a later statement runs.
@@ -303,7 +333,7 @@ function flowSpans(text) {
       runs.get(name).push(match.index);
     }
   }
-  if (!runs.size) return spans;
+  if (!runs.size) return;
   for (const list of runs.values()) list.sort((a, b) => a - b);
   for (const match of text.matchAll(ASSIGN_DOWNLOAD)) {
     const list = runs.get(match[1].toLowerCase());
@@ -318,11 +348,9 @@ function flowSpans(text) {
       else high = mid;
     }
     if (low < list.length && list[low] - after <= VARIABLE_REACH) {
-      spans.push(spanAt(text, match.index));
-      if (spans.length >= MAX_SPANS) return spans;
+      if (!found.add('download-execute', matchSpan(text, match))) return;
     }
   }
-  return spans;
 }
 
 // The decoded payload of an encoded command, if it is UTF-16LE text.
@@ -339,33 +367,39 @@ function decodeUtf16(base64) {
   return printable / units >= 0.9 ? bytes.subarray(0, units * 2).toString('utf16le') : null;
 }
 
-// Finds a command that downloads something and runs it. Returns {rule,
-// spans} (each command from where it starts to the end of its statement,
-// after deobfuscation, see spanAt) or null. `depth` bounds nested decoding.
-function detect(text, depth = 0) {
+// Finds every command that downloads something and runs it, by every rule, so
+// that a harmless command cannot stand in for a real one. Adds each (from
+// where it starts to the end of its statement, after deobfuscation, see
+// spanAt) to `found` (see collector). `depth` bounds nested decoding.
+function detect(text, found, depth = 0) {
   const plain = canonicalize(collapseSpaces(deobfuscate(collapseSpaces(normalize(text)))));
-  const flows = flowSpans(plain);
-  if (flows.length) return {rule: 'download-execute', spans: flows};
-  const hta = [...plain.matchAll(REMOTE_HTA)].slice(0, MAX_SPANS).map((match) => spanAt(plain, match.index));
-  if (hta.length) return {rule: 'remote-hta', spans: hta};
-  const msi = [...plain.matchAll(REMOTE_MSI)]
-    .filter((match) => MSI_QUIET.test(match[0]) && MSI_URL.test(match[0])).slice(0, MAX_SPANS)
-    .map((match) => spanAt(plain, match.index));
-  if (msi.length) return {rule: 'remote-msi', spans: msi};
-  if (depth > 1) return null;
+  addFlows(plain, found);
+  for (const match of plain.matchAll(REMOTE_HTA)) {
+    if (found.cut || !found.add('remote-hta', matchSpan(plain, match))) return found;
+  }
+  for (const match of plain.matchAll(REMOTE_MSI)) {
+    if (found.cut) return found;
+    if (MSI_QUIET.test(match[0]) && MSI_URL.test(match[0])) found.add('remote-msi', matchSpan(plain, match));
+  }
+  if (depth > 1) return found;
   for (const match of plain.matchAll(ENCODED)) {
+    if (found.cut) return found;
     const decoded = decodeUtf16(match[1]);
     if (decoded === null) continue;
     // Gesher's own diagnostics start PowerShell with an encoded local path, so
     // an encoded command counts only if it reaches the network.
-    const inner = detect(decoded, depth + 1);
-    if (inner) return {rule: 'encoded-command', spans: inner.spans};
+    const inner = detect(decoded, collector(), depth + 1);
+    if (inner.spans.length) {
+      for (const span of inner.spans) found.add('encoded-command', span);
+      if (inner.cut) found.cut = true;
+      continue;
+    }
     const plainInner = collapseSpaces(deobfuscate(normalize(decoded)));
     if (NETWORK.test(plainInner)) {
-      return {rule: 'encoded-command', spans: [{text: plainInner.slice(0, SPAN), cut: plainInner.length > SPAN}]};
+      found.add('encoded-command', {text: plainInner.slice(0, SPAN), cut: plainInner.length > SPAN});
     }
   }
-  return null;
+  return found;
 }
 
 // Block elements end a line when rendered; other tags vanish.
@@ -385,9 +419,15 @@ function rendered(text) {
     .replace(/(?<=\w)[*_]+|[*_]+(?=\w)/g, '');
 }
 
-// A command in the text as written or as rendered.
+// The commands in the text as written and as rendered, or null. Both views are
+// always read: a harmless command that only one of them shows (in an HTML
+// comment, say) must not stand in for a real one that only the other shows.
+// The rule is that of the first command found, written before rendered.
 function detectAny(text) {
-  return detect(text) || detect(rendered(text));
+  const found = collector();
+  detect(text, found);
+  detect(rendered(text), found);
+  return found.rule ? found : null;
 }
 
 // Returns the rule a text breaks, or null.
@@ -415,18 +455,19 @@ function hostsIn(span) {
 
 const isKnownInstaller = (host) => KNOWN_INSTALLER_HOSTS.some((known) => host === known || host.endsWith(`.${known}`));
 
-// True when every command found reaches only hosts of well-known installers.
-function knownInstallersOnly(spans) {
-  return spans.every((span) => {
+// True when every command found reaches only hosts of well-known installers
+// and no command was left unread.
+function knownInstallersOnly({spans, cut}) {
+  return !cut && spans.every((span) => {
     const hosts = hostsIn(span.text);
     return !span.cut && hosts.length > 0 && hosts.every(isKnownInstaller);
   });
 }
 
 // True when a command found reaches a host other than a well-known installer,
-// or is too long to read whole.
-function reachesUnknownHost(spans) {
-  return spans.some((span) => span.cut || hostsIn(span.text).some((host) => !isKnownInstaller(host)));
+// is too long to read whole, or there were too many commands to read them all.
+function reachesUnknownHost({spans, cut}) {
+  return cut || spans.some((span) => span.cut || hostsIn(span.text).some((host) => !isKnownInstaller(host)));
 }
 
 // ---------------------------------------------------------------------------
@@ -468,8 +509,10 @@ function stripBetween(text, open, close, cutUnclosed, gap = ' ') {
 // code and blockquotes (quoted from someone else), HTML comments, HTML tags
 // and their attributes, small print (<sub>, <sup>, <small>), links and images
 // (text and target), bare URLs, host names and @mentions. Inline code becomes CODE.
-// With `quotes`, blockquoted lines are kept too (without their markers).
-function authorProse(text, {quotes = false} = {}) {
+// With `quotes`, blockquoted lines are kept too (without their markers). With
+// `render`, markup splits no word, as in rendered(): comments and inline tags
+// vanish, block tags end a line, and backslash escapes and emphasis are undone.
+function authorProse(text, {quotes = false, render = false} = {}) {
   const kept = [];
   let fence = null;
   for (const line of normalize(text).split('\n')) {
@@ -490,10 +533,15 @@ function authorProse(text, {quotes = false} = {}) {
   }
   // Markup outside code: complete comments and HTML blockquotes, and a comment
   // block that starts a line and is never closed (GitHub hides the rest).
-  let prose = stripBetween(kept.join('\n'), '<!--', '-->', true);
+  let prose = stripBetween(kept.join('\n'), '<!--', '-->', true, render ? '' : ' ');
   if (!quotes) prose = stripBetween(prose, '<blockquote', '</blockquote>', false);
+  prose = prose.replace(/<(sub|sup|small)\b[^<>]{0,1000}>[^<]{0,1000}<\/\1\s*>/gi, ' ');
+  if (render) {
+    prose = prose.replace(BLOCK_TAG, '\n').replace(INLINE_TAG, '')
+      .replace(/\\([!-/:-@[-`{-~])/g, '$1')
+      .replace(/(?<=\w)[*_]+|[*_]+(?=\w)/g, '');
+  }
   return prose
-    .replace(/<(sub|sup|small)\b[^<>]{0,1000}>[^<]{0,1000}<\/\1\s*>/gi, ' ')
     .replace(/<\/?[a-z][^<>]{0,1000}>|<![^<>]{0,1000}>/gi, ' ')
     .replace(/!?\[[^\[\]\n]{0,500}\](?:\([^()\n]{0,1000}\)|\[[^\[\]\n]{0,200}\])/g, ' ')
     .replace(/^ {0,3}\[[^\[\]\n]{1,200}\]:[^\n]*/gm, ' ')
@@ -595,20 +643,23 @@ function classify(body, {kind = 'comment'} = {}) {
   if (!found) return {remove: false, reason: 'no-command'};
   const {rule} = found;
   const prose = authorProse(text);
-  const instructions = prose.map((line) => line.replace(/"[^"\n]{0,300}"/g, ' '));
-  const solicits = instructions.some((line) => SOLICIT.some((pattern) => pattern.test(line)));
+  // Instructions are also read as rendered, so markup cannot split their words
+  // ("O<b></b>pen PowerShell"); warnings only as written.
+  const instructs = (lines) => lines.some((line) =>
+    SOLICIT.some((pattern) => pattern.test(line.replace(/"[^"\n]{0,300}"/g, ' '))));
+  const solicits = instructs(prose) || instructs(authorProse(text, {render: true}));
   const warns = (lines, patterns) => lines.some((line) => patterns.some((pattern) => pattern.test(line.replace(DENIAL, ' '))));
   const alone = wordCount(prose) <= FEW_WORDS;
   // A strong warning also counts when the author quotes it (a reply to a
   // warning). Weak words, which lures use too, do not protect a command that
   // reaches an unknown host.
-  const weak = !alone && !reachesUnknownHost(found.spans) && warns(prose, WEAK_WARNING);
+  const weak = !alone && !reachesUnknownHost(found) && warns(prose, WEAK_WARNING);
   if (!solicits && (warns(authorProse(text, {quotes: true}), STRONG_WARNING) || weak)) {
     return {remove: false, rule, reason: 'warning'};
   }
   if (solicits) return {remove: true, rule, reason: 'instruction'};
   if (alone) return {remove: true, rule, reason: 'command'};
-  if (kind !== 'issue' && !knownInstallersOnly(found.spans)) return {remove: true, rule, reason: 'unknown-host'};
+  if (kind !== 'issue' && !knownInstallersOnly(found)) return {remove: true, rule, reason: 'unknown-host'};
   return {remove: false, rule, reason: 'mention'};
 }
 
