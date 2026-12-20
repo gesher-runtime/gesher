@@ -3,7 +3,8 @@ name: moderation
 # Removes comments, and replaces issue bodies, that ask readers to paste a
 # command which downloads a script and runs it (malware campaigns aimed at
 # issue reporters). Only accounts without repository access are moderated,
-# and only for their own text. See .github/scripts/moderation.md.
+# and only for their own text. Pull request descriptions, review comments and
+# Discussions are not covered. See .github/scripts/moderation.md.
 #
 # issues and issue_comment events always run this file and the checked-out
 # scripts from the default branch, never code from a pull request.
@@ -40,13 +41,15 @@ jobs:
        contains(github.event.comment.body || github.event.issue.body, 'download') ||
        contains(github.event.comment.body || github.event.issue.body, 'webclient') ||
        contains(github.event.comment.body || github.event.issue.body, 'httpclient') ||
-       contains(github.event.comment.body || github.event.issue.body, 'bitstransfer') ||
+       contains(github.event.comment.body || github.event.issue.body, 'webrequest') ||
        contains(github.event.comment.body || github.event.issue.body, 'scriptblock') ||
        contains(github.event.comment.body || github.event.issue.body, 'mshta') ||
        contains(github.event.comment.body || github.event.issue.body, 'powershell') ||
        contains(github.event.comment.body || github.event.issue.body, 'pwsh') ||
        contains(github.event.comment.body || github.event.issue.body, 'enc') ||
+       contains(github.event.comment.body || github.event.issue.body, '[char') ||
        contains(github.event.comment.body || github.event.issue.body, '`') ||
+       contains(github.event.comment.body || github.event.issue.body, '^') ||
        contains(github.event.comment.body || github.event.issue.body, '&#'))
     runs-on: ubuntu-24.04
     timeout-minutes: 3

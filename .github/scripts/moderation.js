@@ -13,17 +13,31 @@ const UNTRUSTED_ASSOCIATIONS = Object.freeze(['NONE', 'FIRST_TIMER', 'FIRST_TIME
 
 // The workflow's `if:` runs the job only when the text contains one of these
 // (case-insensitively), and classify() applies the same gate, so the tests
-// describe exactly what the workflow does. '`' and '&#' cover PowerShell
-// escapes and HTML entities; text with none of them is never detected.
+// describe exactly what the workflow does. '`', '^', '[char' and '&#' cover
+// PowerShell escapes, cmd escapes, character codes and HTML entities; text
+// with none of them is never detected.
 const PREFILTER_TOKENS = Object.freeze([
-  'iex', 'invoke-', 'irm', 'iwr', 'curl', 'wget', 'download', 'webclient', 'httpclient',
-  'bitstransfer', 'scriptblock', 'mshta', 'powershell', 'pwsh', 'enc', '`', '&#',
+  'iex', 'invoke-', 'irm', 'iwr', 'curl', 'wget', 'download', 'webclient', 'httpclient', 'webrequest',
+  'scriptblock', 'mshta', 'powershell', 'pwsh', 'enc', '[char', '`', '^', '&#',
 ]);
 
 // GitHub stores at most 65536 characters in a comment or issue body.
 const MAX_BODY = 65536;
-// A download and the execution it feeds must start this close to each other.
-const NEAR = 300;
+// A text whose own words, outside code, number at most this many is "just the command".
+const FEW_WORDS = 5;
+// How far after `$v = <download>` a later `iex $v` is looked for.
+const VARIABLE_REACH = 2000;
+
+// Hosts of widely used installers whose documented one-liner is
+// `irm <host> | iex` or `curl <host> | sh`. A contributor mentioning one in
+// their own prose is not removed (see classify). Subdomains match too. Hosts
+// where anyone can publish (github.com, raw.githubusercontent.com, gist...) are
+// deliberately absent.
+const KNOWN_INSTALLER_HOSTS = Object.freeze([
+  'scoop.sh', 'chocolatey.org', 'rustup.rs', 'astral.sh', 'bun.sh', 'deno.land', 'pnpm.io',
+  'get.docker.com', 'dot.net', 'dotnet.microsoft.com', 'aka.ms', 'ohmyposh.dev', 'starship.rs',
+  'python-poetry.org', 'sdkman.io', 'nixos.org', 'volta.sh', 'chezmoi.io',
+]);
 
 const REMOVED_ISSUE_TITLE = 'Removed content / תוכן שהוסר';
 const REMOVED_ISSUE_BODY = [
@@ -68,20 +82,50 @@ function normalize(text) {
     .replace(/\r\n?/g, '\n');
 }
 
+// A quoted literal without quotes or line breaks inside, and a list of them.
 const LITERAL = String.raw`(['"])([^'"\n]{0,300})\1`;
+const QUOTED = String.raw`(?:'[^'"\n]{0,100}'|"[^'"\n]{0,100}")`;
+const QUOTED_LIST = String.raw`${QUOTED}(?:\s*,\s*${QUOTED}){0,60}`;
+const CHAR_CODE = String.raw`(?:0x[0-9a-f]{1,4}|\d{1,5})`;
+
+const listItems = (list) => [...list.matchAll(/'([^'"\n]*)'|"([^'"\n]*)"/g)].map((item) => item[1] ?? item[2]);
+const quoteList = (chars) => `(${chars.map((char) => `'${char}'`).join(',')})`;
+const safeChar = (char) => !!char && !/['"\n]/.test(char);
+
+// Automatic variables whose characters are indexed to spell a command name,
+// as in `$ShellId[1]+$ShellId[13]+'x'` or `$env:comspec[4,15,25]-join''`.
+const AUTOMATIC_STRINGS = Object.freeze({
+  'shellid': 'Microsoft.PowerShell',
+  'env:comspec': 'C:\\Windows\\system32\\cmd.exe',
+  'pshome': 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+  'verbosepreference': 'SilentlyContinue',
+});
+const AUTOMATIC_INDEX = /\$\{?(shellid|env:comspec|pshome|verbosepreference)\}?(?:\s*\.\s*tostring\(\s*\))?\s*\[\s*(\d{1,3}(?:\s*,\s*\d{1,3}){0,15})\s*\]/gi;
 
 // Undoes the string tricks used to hide a command name or a host from a
-// keyword search: backtick escapes, [char] codes, 'a'+'b', "{0}{1}" -f and
-// -join. Only literal strings are combined; nothing is evaluated.
+// keyword search: backtick and caret escapes, [char] codes, indexed automatic
+// variables, 'a'+'b', "{0}{1}" -f and -join. Only literal strings are
+// combined; nothing is evaluated.
 function deobfuscate(text) {
-  let out = text.replace(/`/g, '');
+  let out = text.replace(/`/g, '').replace(/(?<=\w)\^+(?=\w)/g, '')
+    .replace(AUTOMATIC_INDEX, (whole, name, indexes) => {
+      const value = AUTOMATIC_STRINGS[name.toLowerCase()];
+      const chars = indexes.split(',').map((index) => value[Number(index)]);
+      if (!chars.every(safeChar)) return whole;
+      return chars.length === 1 ? `'${chars[0]}'` : quoteList(chars);
+    });
   // Each round at least halves a chain of joined literals; stop when nothing changes.
   for (let round = 0; round < 24; round++) {
     const before = out;
     out = out
-      .replace(/\[char\]\s*\(?\s*(0x[0-9a-f]{1,4}|\d{1,5})\s*\)?/gi, (whole, code) => {
+      .replace(new RegExp(String.raw`\[char\s*\[\s*\]\s*\]\s*@?\(\s*(${CHAR_CODE}(?:\s*,\s*${CHAR_CODE}){0,60})\s*\)`, 'gi'),
+        (whole, codes) => {
+          const chars = codes.split(',').map((code) => codePoint(Number(code.trim()), ''));
+          return chars.every(safeChar) ? quoteList(chars) : whole;
+        })
+      .replace(new RegExp(String.raw`\[char\]\s*\(?\s*(${CHAR_CODE})\s*\)?`, 'gi'), (whole, code) => {
         const char = codePoint(Number(code), '');
-        return char && !/['"\n]/.test(char) ? `'${char}'` : whole;
+        return safeChar(char) ? `'${char}'` : whole;
       })
       .replace(new RegExp(String.raw`${LITERAL}\s*\+\s*(['"])([^'"\n]{0,300})\3`, 'g'),
         (whole, q1, left, q2, right) => `'${left}${right}'`)
@@ -90,8 +134,17 @@ function deobfuscate(text) {
           const values = [...args.matchAll(/(['"])([^'"\n]*)\1/g)].map((arg) => arg[2]);
           return `'${template.replace(/\{(\d{1,2})\}/g, (slot, index) => values[index] ?? slot)}'`;
         })
-      .replace(/\(\s*((?:(['"])[^'"\n]{0,100}\2\s*,\s*){1,60}(['"])[^'"\n]{0,100}\3)\s*\)\s*-join\s*(['"])\4/gi,
-        (whole, list) => `'${[...list.matchAll(/(['"])([^'"\n]*)\1/g)].map((item) => item[2]).join('')}'`);
+      // ('i','e')+'x' -> ('i','e','x')
+      .replace(new RegExp(String.raw`\(\s*(${QUOTED}(?:\s*,\s*${QUOTED}){1,60})\s*\)\s*\+\s*(${QUOTED})`, 'g'),
+        (whole, list, last) => `(${list},${last})`)
+      // ('i','e','x') -join ''
+      .replace(new RegExp(String.raw`\(\s*(${QUOTED_LIST})\s*\)\s*-join\s*(?:''|"")`, 'gi'),
+        (whole, list) => `'${listItems(list).join('')}'`)
+      // -join ('i','e','x') and [string]::join('', ('i','e','x'))
+      .replace(new RegExp(String.raw`-join\s*\(\s*(${QUOTED_LIST})\s*\)`, 'gi'),
+        (whole, list) => `'${listItems(list).join('')}'`)
+      .replace(new RegExp(String.raw`\[string\]\s*::\s*join\s*\(\s*(?:''|"")\s*,\s*\(?\s*(${QUOTED_LIST})\s*\)?\s*\)`, 'gi'),
+        (whole, list) => `'${listItems(list).join('')}'`);
     if (out === before) break;
   }
   return out;
@@ -100,62 +153,152 @@ function deobfuscate(text) {
 // ---------------------------------------------------------------------------
 // Commands
 
-// Something that runs text as PowerShell code.
-const EXECUTE = new RegExp([
-  String.raw`(?<![\w$.\/:-])(?:iex|invoke-expression)(?![\w-]|\.[a-z])`,
-  String.raw`scriptblock\]\s*::\s*create`,
-  // & (gcm i*x), & ('iex'), . ($a+$b), & $command
-  String.raw`(?<![\w$.\/:-])(?:gcm|get-command)\s+['"]?[\w-]*[*?]`,
-  String.raw`(?:^|[\s;|({=])[&.]\s*\(\s*(?:gcm\b|get-command\b|['"$(])`,
-  String.raw`(?:^|[\s;|({])&\s*\$\w`,
-].join('|'), 'gim');
+// Command names that run text as code (iex) or download it (irm, iwr).
+const COMMAND_NAMES = Object.freeze([
+  ['iex', 'iex'], ['invoke-expression', 'iex'],
+  ['irm', 'irm'], ['invoke-restmethod', 'irm'],
+  ['iwr', 'iwr'], ['invoke-webrequest', 'iwr'], ['curl', 'iwr'], ['wget', 'iwr'],
+]);
 
-// Something that downloads from the network.
-const DOWNLOAD = new RegExp([
-  String.raw`(?<![\w$.\/:-])(?:irm|iwr|curl|wget|invoke-restmethod|invoke-webrequest|start-bitstransfer)(?:\.exe)?(?![\w-]|\.[a-z])`,
-  String.raw`\.download(?:string|data|file)(?:async|taskasync)?\s*\(`,
-  String.raw`\b(?:net\.)?webclient\b`,
-  String.raw`\bhttpclient\b`,
-  String.raw`\.getstringasync\s*\(`,
-  String.raw`(?<![\w-])bitsadmin(?:\.exe)?\s[^\n]{0,80}[/-]transfer`,
-  String.raw`(?<![\w-])certutil(?:\.exe)?\s[^\n]{0,80}-urlcache`,
-].join('|'), 'gim');
+// The command a name or a `gcm` wildcard such as `i*x` resolves to, or null.
+function resolveName(name) {
+  const lower = name.toLowerCase().replace(/\*+/g, '*');
+  const pattern = new RegExp(`^${lower.replace(/\*/g, '[\\w-]*').replace(/\?/g, '[\\w-]')}$`);
+  const found = COMMAND_NAMES.find(([command]) => pattern.test(command));
+  return found ? found[1] : null;
+}
+
+const LOOKUP = String.raw`(?:gcm|get-command|gal|get-alias)\s+(?:-name\s+)?['"]?([\w*?-]{1,40})['"]?`;
+const INVOKE_LOOKUP = new RegExp(String.raw`[&.]\s*\(?\s*${LOOKUP}\s*\)?`, 'gi');
+const INVOKE_LITERAL = /[&.]\s*\(?\s*['"]([\w-]{1,40})['"]\s*\)?/gi;
+const SCRIPT_RUNNER = new RegExp(String.raw`\[scriptblock\]\s*::\s*create\s*\(` +
+  String.raw`|\$executioncontext\s*\.\s*invokecommand\s*\.\s*(?:invokescript|newscriptblock)\s*\(`, 'gi');
+const NAME_VARIABLE = new RegExp(String.raw`\$(\w{1,40})\s*=\s*(?:\(?\s*${LOOKUP}|['"]([\w-]{1,40})['"])`, 'gi');
+const NAME_ALIAS = /(?:set-alias|new-alias|sal|nal)\s+(?:-name\s+)?['"]?(\w{1,40})['"]?\s+(?:-value\s+)?['"]?([\w-]{1,40})['"]?/gi;
+
+// Rewrites every indirect way of calling iex, irm or iwr as the plain name:
+// `& (gcm i*x)`, `.('iex')`, `& $v` after `$v = 'iex'`, an alias of iex, and
+// `[scriptblock]::Create(` or `$ExecutionContext.InvokeCommand.InvokeScript(`
+// (both become `iex (`).
+function canonicalize(text) {
+  const variables = new Map();
+  const aliases = new Map();
+  for (const match of text.matchAll(NAME_VARIABLE)) {
+    const command = resolveName(match[2] ?? match[3]);
+    if (command && variables.size < 20) variables.set(match[1].toLowerCase(), command);
+  }
+  for (const match of text.matchAll(NAME_ALIAS)) {
+    const command = resolveName(match[2]);
+    if (command && aliases.size < 20 && !resolveName(match[1])) aliases.set(match[1].toLowerCase(), command);
+  }
+  let out = text
+    .replace(INVOKE_LOOKUP, (whole, name) => { const command = resolveName(name); return command ? ` ${command} ` : whole; })
+    .replace(INVOKE_LITERAL, (whole, name) => { const command = resolveName(name); return command ? ` ${command} ` : whole; })
+    .replace(SCRIPT_RUNNER, ' iex (');
+  if (variables.size) {
+    out = out.replace(new RegExp(String.raw`[&.]\s*\$(${[...variables.keys()].join('|')})\b`, 'gi'),
+      (whole, name) => ` ${variables.get(name.toLowerCase())} `);
+  }
+  if (aliases.size) {
+    out = out.replace(new RegExp(String.raw`(?<![\w$.\/:'"-])(${[...aliases.keys()].join('|')})(?![\w'"-])`, 'gi'),
+      (whole, name) => ` ${aliases.get(name.toLowerCase())} `);
+  }
+  return out;
+}
+
+// Something that runs text as PowerShell code.
+const EXE = String.raw`(?<![\w$.\/:-])(?:iex|invoke-expression)(?![\w-]|\.[a-z])`;
+// Something that returns downloaded text.
+const DL = String.raw`(?:(?<![\w$.\/:-])(?:irm|iwr|curl|wget|invoke-restmethod|invoke-webrequest)(?:\.exe)?(?![\w-]|\.[a-z])` +
+  String.raw`|\.(?:downloadstring|downloaddata|openread|getstringasync|getbytearrayasync)\s*\(` +
+  String.raw`|\[(?:system\.)?net\.(?:http)?webrequest\]\s*::\s*create\s*\()`;
+// What may stand between `iex` and the download that is its argument:
+// brackets, `$(`, casts and static calls, `New-Object Net.WebClient` and a variable.
+const ARGUMENT_PREFIX = String.raw`(?:[\s($"@{&]|-command\b|\$[\w:]{1,40}|\[[\w.]{1,80}\](?:\s*::\s*[\w.]{1,40}\s*\()?|new-object\s+[\w.]{1,80}\s*\)?){0,16}`;
+const OPENS_ARGUMENT = String.raw`(?:\s+-command)?\s*(?:[($"@{]|\$\w)`;
+// What a download can be piped into to run it.
+const RUNNER = String.raw`(?:(?:%|foreach-object|foreach)\s*\{\s*)?(?:${EXE}|(?:powershell|pwsh|cmd)(?:\.exe)?(?![\w-])|(?:ba|z|da|k)?sh(?![\w-]))`;
+
+const FLOWS = [
+  // irm host | iex, (New-Object Net.WebClient).DownloadString(u) | % { iex $_ }, curl u | sh
+  new RegExp(String.raw`${DL}(?=[\s(]*[^\s|(])[^\n;]{0,400}?\|\s*${RUNNER}`, 'gi'),
+  // iex (irm host), iex ((New-Object Net.WebClient).DownloadString(u)), [scriptblock]::Create((irm u))
+  new RegExp(String.raw`${EXE}(?=${OPENS_ARGUMENT})${ARGUMENT_PREFIX}${DL}`, 'gi'),
+  // powershell -c (irm u), started from PowerShell: the download becomes the command
+  new RegExp(String.raw`(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])[^\n|;]{0,120}?\s[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?\s+"?\$?\([\s(]*${DL}`, 'gi'),
+];
+// $v = <download> ... iex $v
+const ASSIGN_DOWNLOAD = new RegExp(String.raw`\$(\w{1,40})\s*=\s*${ARGUMENT_PREFIX}${DL}`, 'gi');
+const VARIABLE_RUN = [
+  new RegExp(String.raw`${EXE}(?:\s+-command)?[\s($"@{]{0,10}\$(\w{1,40})`, 'gi'),
+  new RegExp(String.raw`\$(\w{1,40})(?:\s*\.\s*\w{1,40}){0,3}\s*\|\s*${RUNNER}`, 'gi'),
+];
 
 // mshta runs an HTML application straight from a URL.
-const REMOTE_HTA = /(?<![\w-])mshta(?:\.exe)?['"]?\s+['"]?(?:https?:|\\\\|vbscript:|javascript:)/i;
+const REMOTE_HTA = /(?<![\w-])mshta(?:\.exe)?['"]?\s+['"]?(?:https?:|\\\\|vbscript:|javascript:|[\w-]{1,63}(?:\.[\w-]{1,63}){1,10}\/)/gi;
+// msiexec installs, silently, a package straight from a URL.
+const REMOTE_MSI = /(?<![\w-])msiexec(?:\.exe)?(?![\w-])[^\n]{0,300}/gi;
+const MSI_QUIET = /(?:^|\s)[/-](?:q[nbrf]?\+?-?|quiet|passive)(?=\s|$)/i;
+const MSI_URL = /(?:^|\s)[/-](?:i|package|a|update|fa)\s+['"]?(?:https?|ftp):\/\//i;
 
 // powershell -EncodedCommand <base64>; PowerShell accepts any prefix of the
 // parameter name, '-' or '/', and requires UTF-16LE text.
-const ENCODED = /(?<![\w-])[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)['"]?\s+['"]?([A-Za-z0-9+/]{40,20000}={0,2})(?![A-Za-z0-9+/=])/gi;
+const ENCODED = /(?<![\w-])[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)['"]?\s+['"]?([A-Za-z0-9+/]{24,20000}={0,2})(?![A-Za-z0-9+/=])/gi;
+// Anything that reaches the network, for the decoded text of an encoded command.
+const NETWORK = new RegExp(String.raw`${DL}|start-bitstransfer|\.downloadfile\s*\(|\b(?:https?|ftp):\/\/|\\\\[\w.-]+[@\\]`, 'i');
 
-// Start offsets of every match, in order. The text is at most MAX_BODY long.
-function positions(pattern, text) {
-  pattern.lastIndex = 0;
-  const found = [];
-  for (let match; (match = pattern.exec(text));) {
-    found.push(match.index);
-    if (match[0].length === 0) pattern.lastIndex++;
-  }
-  return found;
+const MAX_SPANS = 20;
+const SPAN = 400;
+
+// The text from `index` to the end of its line (at most SPAN characters).
+function spanAt(text, index) {
+  const end = text.indexOf('\n', index);
+  return text.slice(index, Math.min(end === -1 ? text.length : end, index + SPAN));
 }
 
-function downloadExecute(text) {
-  const runs = positions(EXECUTE, text);
-  if (!runs.length) return false;
-  const downloads = positions(DOWNLOAD, text);
-  // Both lists are sorted: one linear pass finds the closest pair.
-  for (let i = 0, j = 0; i < runs.length && j < downloads.length;) {
-    if (Math.abs(runs[i] - downloads[j]) <= NEAR) return true;
-    if (runs[i] < downloads[j]) i++;
-    else j++;
+function flowSpans(text) {
+  const spans = [];
+  for (const pattern of FLOWS) {
+    for (const match of text.matchAll(pattern)) {
+      spans.push(spanAt(text, match.index));
+      if (spans.length >= MAX_SPANS) return spans;
+    }
   }
-  return false;
+  // A download stored in a variable that a later statement runs.
+  const runs = new Map();
+  for (const pattern of VARIABLE_RUN) {
+    for (const match of text.matchAll(pattern)) {
+      const name = match[1].toLowerCase();
+      if (!runs.has(name)) runs.set(name, []);
+      runs.get(name).push(match.index);
+    }
+  }
+  if (!runs.size) return spans;
+  for (const list of runs.values()) list.sort((a, b) => a - b);
+  for (const match of text.matchAll(ASSIGN_DOWNLOAD)) {
+    const list = runs.get(match[1].toLowerCase());
+    if (!list) continue;
+    const after = match.index + match[0].length;
+    // First run at or after the assignment's end (binary search).
+    let low = 0;
+    let high = list.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (list[mid] < after) low = mid + 1;
+      else high = mid;
+    }
+    if (low < list.length && list[low] - after <= VARIABLE_REACH) {
+      spans.push(spanAt(text, match.index));
+      if (spans.length >= MAX_SPANS) return spans;
+    }
+  }
+  return spans;
 }
 
 // The decoded payload of an encoded command, if it is UTF-16LE text.
 function decodeUtf16(base64) {
   const bytes = Buffer.from(base64, 'base64');
-  if (bytes.length < 20) return null;
+  if (bytes.length < 16) return null;
   const units = Math.floor(bytes.length / 2);
   let printable = 0;
   for (let i = 0; i < units; i++) {
@@ -166,32 +309,105 @@ function decodeUtf16(base64) {
   return printable / units >= 0.9 ? bytes.subarray(0, units * 2).toString('utf16le') : null;
 }
 
-// Returns the rule a text breaks, or null. `depth` bounds nested decoding.
-function findCommand(text, depth = 0) {
-  const plain = deobfuscate(normalize(text));
-  if (downloadExecute(plain)) return 'download-execute';
-  if (REMOTE_HTA.test(plain)) return 'remote-hta';
+// Finds a command that downloads something and runs it. Returns {rule,
+// spans} (the command from where it starts to the end of its line, after
+// deobfuscation) or null. `depth` bounds nested decoding.
+function detect(text, depth = 0) {
+  const plain = canonicalize(deobfuscate(normalize(text)));
+  const flows = flowSpans(plain);
+  if (flows.length) return {rule: 'download-execute', spans: flows};
+  const hta = [...plain.matchAll(REMOTE_HTA)].slice(0, MAX_SPANS).map((match) => spanAt(plain, match.index));
+  if (hta.length) return {rule: 'remote-hta', spans: hta};
+  const msi = [...plain.matchAll(REMOTE_MSI)].map((match) => match[0])
+    .filter((line) => MSI_QUIET.test(line) && MSI_URL.test(line)).slice(0, MAX_SPANS);
+  if (msi.length) return {rule: 'remote-msi', spans: msi};
   if (depth > 1) return null;
   for (const match of plain.matchAll(ENCODED)) {
     const decoded = decodeUtf16(match[1]);
     if (decoded === null) continue;
     // Gesher's own diagnostics start PowerShell with an encoded local path, so
     // an encoded command counts only if it reaches the network.
-    const inner = deobfuscate(normalize(decoded));
-    if (findCommand(decoded, depth + 1) || positions(DOWNLOAD, inner).length ||
-        /\b(?:https?|ftp):\/\/|\\\\[\w.-]+[@\\]/i.test(inner)) {
-      return 'encoded-command';
-    }
+    const inner = detect(decoded, depth + 1);
+    if (inner) return {rule: 'encoded-command', spans: inner.spans};
+    const plainInner = deobfuscate(normalize(decoded));
+    if (NETWORK.test(plainInner)) return {rule: 'encoded-command', spans: [plainInner.slice(0, 4 * SPAN)]};
   }
   return null;
+}
+
+// Returns the rule a text breaks, or null.
+function findCommand(text) {
+  const found = detect(String(text).slice(0, MAX_BODY));
+  return found ? found.rule : null;
+}
+
+// A host without a scheme, after a quote, a bracket or a download command and its switches.
+const BARE_HOST = new RegExp(String.raw`(?:['"(]|(?<![\w-])(?:irm|iwr|curl|wget|invoke-restmethod|invoke-webrequest|mshta)` +
+  String.raw`(?:\.exe)?\s+(?:-{1,2}[\w-]{1,30}\s+){0,6})` +
+  String.raw`((?:[a-z0-9][a-z0-9-]{0,62}\.){1,10}[a-z][a-z0-9-]{1,62})(?=[\/'":)\s|;,]|$)`, 'gi');
+
+// Hosts a command reaches: URL hosts, UNC hosts, and a bare host given to a
+// download command or written as a quoted string.
+function hostsIn(span) {
+  const hosts = new Set();
+  for (const match of span.matchAll(/\b[a-z][a-z0-9+.-]{0,9}:\/\/([^\s\/'"`)\]>?#\\|;]{1,300})/gi)) {
+    hosts.add(match[1].replace(/^.*@/, '').replace(/:\d*$/, ''));
+  }
+  for (const match of span.matchAll(/\\\\([\w.-]{1,253})[@\\]/g)) hosts.add(match[1]);
+  for (const match of span.matchAll(BARE_HOST)) hosts.add(match[1]);
+  return [...hosts].map((host) => host.toLowerCase().replace(/\.$/, ''));
+}
+
+const isKnownInstaller = (host) => KNOWN_INSTALLER_HOSTS.some((known) => host === known || host.endsWith(`.${known}`));
+
+// True when every command found reaches only hosts of well-known installers.
+function knownInstallersOnly(spans) {
+  return spans.every((span) => {
+    const hosts = hostsIn(span);
+    return hosts.length > 0 && hosts.every(isKnownInstaller);
+  });
 }
 
 // ---------------------------------------------------------------------------
 // The author's own words: report, warning or instruction?
 
-// Lines the author wrote, without fenced code and blockquotes (quoted from
-// someone else), and without HTML comments, which readers never see.
-function authorProse(text) {
+// Stands in for inline code in the author's words.
+const CODE = '\uE000';
+
+// Removes each `open ... close` (case-insensitively) in one pass. An opening
+// that is never closed is left, or with `cutUnclosed` removes the rest of the
+// text when it starts a line (as GitHub hides an unclosed comment block).
+function stripBetween(text, open, close, cutUnclosed) {
+  const lower = text.replace(/[A-Z]/g, (char) => char.toLowerCase());
+  let out = '';
+  let from = 0;
+  let closes = true;
+  for (let at = lower.indexOf(open); at !== -1; at = lower.indexOf(open, at + open.length)) {
+    if (at < from || (/\w$/.test(open) && /\w/.test(lower[at + open.length] || ''))) continue;
+    const end = closes ? lower.indexOf(close, at + open.length) : -1;
+    if (end !== -1) {
+      out += `${text.slice(from, at)} `;
+      from = end + close.length;
+      at = from - open.length;
+      continue;
+    }
+    closes = false;
+    if (cutUnclosed) {
+      // Only spaces (at most three) between the line start and the opening.
+      const tail = (out.slice(-4) + text.slice(Math.max(from, at - 4), at)).slice(-4);
+      const lineStart = out.length + at - from <= 3 ? /^ *$/.test(tail) : /\n {0,3}$/.test(tail);
+      if (lineStart) return `${out}${text.slice(from, at)}\n`;
+    }
+  }
+  return out + text.slice(from);
+}
+
+// Lines the author wrote, as a reader sees them, lowercased: without fenced
+// code and blockquotes (quoted from someone else), HTML comments, HTML tags
+// and their attributes, small print (<sub>, <sup>, <small>), links and images
+// (text and target), bare URLs, host names and @mentions. Inline code becomes CODE.
+// With `quotes`, blockquoted lines are kept too (without their markers).
+function authorProse(text, {quotes = false} = {}) {
   const kept = [];
   let fence = null;
   for (const line of normalize(text).split('\n')) {
@@ -205,50 +421,94 @@ function authorProse(text) {
       fence = marker[1];
       continue;
     }
-    if (/^ {0,3}>/.test(line)) continue;
+    const quoted = /^ {0,3}>/.test(line);
+    if (quoted && !quotes) continue;
     // Inline code is shown as a quotation of the command, not as the author's words.
-    kept.push(line.replace(/(`+)[^`\n]*?\1/g, ' '));
+    kept.push((quoted ? line.replace(/^(?: {0,3}>)+/, '') : line).replace(/(`+)[^`\n]*?\1/g, ` ${CODE} `));
   }
   // Markup outside code: complete comments and HTML blockquotes, and a comment
   // block that starts a line and is never closed (GitHub hides the rest).
-  return kept.join('\n')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/(?:^|\n) {0,3}<!--[\s\S]*$/, '\n')
-    .replace(/<blockquote\b[\s\S]*?<\/blockquote>/gi, ' ')
+  let prose = stripBetween(kept.join('\n'), '<!--', '-->', true);
+  if (!quotes) prose = stripBetween(prose, '<blockquote', '</blockquote>', false);
+  return prose
+    .replace(/<(sub|sup|small)\b[^<>]{0,1000}>[^<]{0,1000}<\/\1\s*>/gi, ' ')
+    .replace(/<\/?[a-z][^<>]{0,1000}>|<![^<>]{0,1000}>/gi, ' ')
+    .replace(/!?\[[^\[\]\n]{0,500}\](?:\([^()\n]{0,1000}\)|\[[^\[\]\n]{0,200}\])/g, ' ')
+    .replace(/^ {0,3}\[[^\[\]\n]{1,200}\]:[^\n]*/gm, ' ')
+    .replace(/\b[a-z][a-z0-9+.-]{0,9}:\/\/[^\s<>]*/gi, ' ')
+    .replace(/(?<![\w.-])(?:[\w-]{1,63}\.){1,10}[a-z]{2,24}(?![\w.-])(?:\/[^\s<>]*)?/gi, ' ')
+    .replace(/(?<![\w@])@[\w-]{1,39}(?:\/[\w.-]{1,100})?/g, ' ')
+    .replace(/\*\*|__/g, '')
     .toLowerCase()
     .split('\n');
 }
 
-const SENTENCE = String.raw`(?:^|[.!?:;)]\s+)\s*(?:(?:[-*+]|\d{1,2}[.)]|step\s*\d{1,2}\s*[:.)-]?)\s*)?`;
+// Command words that do not count as the author's own words.
+const COMMAND_WORDS = new Set(['iex', 'irm', 'iwr', 'curl', 'wget', 'powershell', 'pwsh', 'cmd', 'sh', 'bash',
+  'mshta', 'msiexec', 'invoke-expression', 'invoke-restmethod', 'invoke-webrequest', 'new-object', 'net', 'webclient']);
+
+// The number of plain words in the author's own lines.
+function wordCount(prose) {
+  let count = 0;
+  for (const token of prose.join(' ').split(/\s+/)) {
+    const word = token.replace(/^[\s"'()[\]{}<>*_~.,!?:;]+|[\s"'()[\]{}<>*_~.,!?:;]+$/g, '');
+    if (/^\p{L}[\p{L}\p{M}'-]{0,40}$/u.test(word) && !COMMAND_WORDS.has(word)) count++;
+  }
+  return count;
+}
+
+// A sentence starts at a line start, after punctuation or after inline code.
+const SENTENCE = String.raw`(?:^|[.!?:;)${CODE}]\s+)\s*(?:(?:[-*+]|\d{1,2}[.)]|step\s*\d{1,2}\s*[:.)-]?)\s*)?`;
 const EN_LEAD = String.raw`(?:(?:please|pls|just|simply|then|now|first|next|finally|kindly|also|and|so|ok(?:ay)?|to\s+(?:fix|solve|resolve|repair)\s+(?:this|it|that|the\s+\w+)|you\s+(?:can|need\s+to|must|should|have\s+to)|try\s+to|try\s+and)[,:]?\s+){0,3}`;
 const HE_LEAD = String.raw`(?:(?:אנא|נא|פשוט|ואז|עכשיו|קודם|בבקשה|כדי\s+ל(?:תקן|פתור)[^,.\n]{0,30},?)\s+){0,2}`;
+const EN_FILLER = String.raw`(?:\s+(?:from|by|for|is|that|which|i|we|you|the|devs?|developers?|team|maintainers?|microsoft|me|us|everyone|anyone|found|used|use|worked|works|here|this|issue|problem|error))`;
 
 // An instruction, at the start of a sentence, to open a shell or to run or
-// paste something. "Do not run it" and "it tells you to open PowerShell" are
-// not instructions; double-quoted text is someone else's words.
+// paste something, or a line that presents the command as the fix. "Do not
+// run it" and "it tells you to open PowerShell" are not instructions;
+// double-quoted text is someone else's words.
 const SOLICIT = [
   new RegExp(SENTENCE + EN_LEAD + String.raw`(?:open|launch|start|run)\s+(?:(?:an?|the|your|new|elevated|admin(?:istrator)?|windows)\s+){0,3}(?:powershell|pwsh|terminal|command\s+prompt|cmd|run\s+(?:dialog|box|window))\b`),
   new RegExp(SENTENCE + EN_LEAD + String.raw`(?:press|hit|use)\s+(?:the\s+)?(?:win(?:dows)?(?:\s+key)?\s*\+\s*[rx]\b|⊞)`),
-  new RegExp(SENTENCE + EN_LEAD + String.raw`(?:copy|paste|run|execute|type|enter|input|insert)(?:\s+(?:and|&)\s+(?:paste|run|execute))?\s+(?:[\w'-]+\s+){0,3}?(?:this|these|the\s+following|following|below|command|commands|script|code|line|snippet|powershell|pwsh|terminal|cmd)\b`),
-  /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:fix|solution|workaround|resolution|quick\s+fix)(?:\*\*|__)?\s*:/,
+  new RegExp(SENTENCE + EN_LEAD + String.raw`(?:copy|paste|run|execute|type|enter|input|insert)(?:\s+(?:and|&)\s+(?:paste|run|execute))?\s+(?:[\w'${CODE}-]+\s+){0,3}?(?:this|these|the\s+following|following|below|command|commands|script|code|line|snippet|powershell|pwsh|terminal|cmd)\b`),
+  /^\s*(?:#{1,6}\s*)?(?:fix|solution|workaround|resolution|quick\s+fix)\s*:/,
+  // "The official fix from the devs:", "Here's what fixed it:", "This worked for me:", "Try this:"
+  new RegExp(SENTENCE + String.raw`(?:(?:here'?s|here\s+is|this\s+is|that'?s)\s+)?(?:(?:the|my|an?|our)\s+)?(?:(?:official|real|actual|working|correct|proper|permanent|quick|easy|simple|only)\s+)?(?:fix|solution|workaround|resolution)${EN_FILLER}{0,5}\s*:`),
+  new RegExp(SENTENCE + String.raw`(?:here'?s|here\s+is)\s+(?:what|how)\s+(?:i\s+)?(?:fixed|solved|resolved|worked|fixes|solves)\b[^:.!?\n]{0,40}:`),
+  new RegExp(SENTENCE + String.raw`(?:this|that|it|which|the\s+following)\s+(?:fixed|solved|resolved|worked|fixes|solves|works)\b[^:.!?\n]{0,40}:`),
+  new RegExp(SENTENCE + String.raw`(?:try|use)\s+this\b[^:.!?\n]{0,40}:`),
   new RegExp(SENTENCE + HE_LEAD + String.raw`(?:תפתחו|פתחו|תפתח|פתח|תריצו|הריצו|תריץ|הרץ|תדביקו|הדביקו|תדביק|הדבק|תעתיקו|העתיקו|תעתיק|העתק|תקלידו|הקלידו|תקליד|הקלד|תלחצו|לחצו|תלחץ|לחץ)(?:\s+ו\S+)?\s+(?:\S+\s+){0,2}?(?:powershell|pwsh|פאוורשל|פאוור\s*של|ה?טרמינל|cmd|שורת\s+הפקודה|ה?פקוד|ה?סקריפט|ה?קוד(?![\u0590-\u05ff])|זה(?![\u0590-\u05ff])|win|חלונות)`),
-  /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:ה?פתרון|ה?תיקון|עקיפה)(?:\*\*|__)?\s*:/,
+  /^\s*(?:#{1,6}\s*)?(?:ה?פתרון|ה?תיקון|עקיפה)\s*:/,
+  // "הפתרון הרשמי:", "מה שעבד לי:", "זה תיקן לי:"
+  new RegExp(SENTENCE + String.raw`(?:ה?פתרון|ה?תיקון|עקיפה)(?:\s+(?:ה?רשמי|ה?אמיתי|ה?נכון|ה?עובד|ה?פשוט|ה?מהיר|ה?יחיד|מ?ה?מפתחים|של|הוא|שעבד|לי|לבעיה|ה?זה)){0,4}\s*:`),
+  new RegExp(SENTENCE + String.raw`(?:מה\s+ש|זה\s+)(?:עבד|תיקן|פתר)[^:.!?\n]{0,40}:`),
 ];
 
 // "Not malware", "no virus", "לא וירוס": a denial is not a warning.
 const DENIAL = new RegExp([
-  String.raw`\b(?:not|no|isn'?t|aren'?t|wasn'?t|nothing|false|without)\s+(?:\w+\s+){0,2}?(?:malicious|malware|phishing|scam|virus|trojan|stealer|backdoor|suspicious|dangerous|harmful|spam|fake)\b`,
-  String.raw`(?:לא|אין|אינו|אינה|איננו|ללא)\s+(?:\S+\s+)?(?:\S*(?:זדוני|נוזק|וירוס|הונאה|ספאם|חשוד|מסוכ[ןנ]))`,
+  String.raw`\b(?:not|no|isn'?t|aren'?t|wasn'?t|nothing|false|without)\s+(?:\w+\s+){0,2}?(?:malicious|malware|phishing|scam|virus|trojan|stealer|backdoor|suspicious|dangerous|harmful|spam|fake|risky|unsafe|insecure)\b`,
+  String.raw`(?:לא|אין|אינו|אינה|איננו|ללא)\s+(?:\S+\s+)?(?:\S*(?:זדוני|נוזק|וירוס|הונאה|ספאם|חשוד|מסוכ[ןנ]|מזויף))`,
 ].join('|'), 'g');
 
-// Words of someone reporting or warning about the command.
-const WARN = [
-  /\b(?:do\s+not|don'?t|dont|never|avoid)\s+(?:\w+\s+){0,2}?(?:run|paste|execute|copy|use|try|follow|open|click)\b/,
+// Words of someone reporting or warning about the command. A strong warning
+// keeps a text that does not also tell readers to run something.
+const STRONG_WARNING = [
+  /\b(?:do\s+not|don'?t|dont|never)\s+(?:\w+\s+){0,2}?(?:run|paste|execute|copy|use|try|follow|open|click)\b/,
   /\bnot\s+(?:a|the)\s+(?:real\s+|valid\s+|legit(?:imate)?\s+)?(?:fix|solution)\b/,
-  /\b(?:malicious|malware|phishing|scam|scammer|virus|trojan|(?:info)?stealer|backdoor|suspicious|dangerous|harmful|compromised|spam|spammer|fake|beware|infected)\b/,
+  /\b(?:malicious|malware|phishing|scam|scammer|virus|trojan|(?:info)?stealer|backdoor|ransomware|compromised|infected)\b/,
+  /\breported\s+(?:this|the|that|their|his|her|it|them)\b|\breported\s+(?:\w+\s+){0,2}?to\s+github\b/,
+  /\b(?:the|that|this)\s+(?:comment|post|reply|message)\s+above\b|\b(?:above|previous)\s+(?:comment|post|reply)\b/,
+  /\bplease\s+(?:delete|remove)(?:\s+(?:this|that|it)\b|\s*[.!]|\s*$)/,
+  /זדוני|נוזק|וירוס|הונאה|תרמית|פישינג|דיווחתי|אל\s+ת(?:ריצו|ריץ|דביקו|דביק|עתיקו|עתיק|פעילו|פעיל)|לא\s+להריץ|אין\s+להריץ|אין\s+להדביק|התגובה\s+(?:ש?למעלה|הקודמת)|נא\s+(?:למחוק|להסיר)/,
+];
+// Weaker words that also appear in lures ("beware of fakes", "Defender may
+// flag it as suspicious"). They keep a text only when it has more to say than
+// the command.
+const WEAK_WARNING = [
+  /\b(?:suspicious|dangerous|harmful|spam|spammer|fake|beware|risky|unsafe|insecure|careful|caution)\b/,
   /(?:^|\s)warning\s*[:!]|\u26a0/,
-  /\breported\s+(?:this|the|that|their)\s+(?:account|user|comment|post)\b|\breported\s+(?:it|them)\s+to\s+github\b/,
-  /אזהרה|זהירות|זדוני|נוזק|וירוס|הונאה|תרמית|ספאם|חשוד|מסוכ[ןנ]|פישינג|דיווחתי|אל\s+ת(?:ריצו|ריץ|דביקו|דביק|עתיקו|עתיק|פעילו|פעיל)|לא\s+להריץ|אין\s+להריץ|אין\s+להדביק/,
+  new RegExp(String.raw`\bavoid\s+(?:(?:\w+\s+){0,2}?(?:run|paste|execute|copy|use|try|follow|open|click)\b|(?:using\s+|running\s+|piping\s+)?${CODE})`),
+  /אזהרה|זהירות|ספאם|חשוד|מסוכ[ןנ]|מזויף|שימו\s+לב/,
 ];
 
 function passesPrefilter(text) {
@@ -256,22 +516,35 @@ function passesPrefilter(text) {
   return PREFILTER_TOKENS.some((token) => lower.includes(token));
 }
 
-// Decides whether a comment or issue body is removed. The result never
-// contains the text itself.
-function classify(body) {
+// Decides whether a comment (kind 'comment', the default) or an issue body
+// (kind 'issue') is removed. The result never contains the text itself.
+//
+// A text with a download that is run is kept when the author's own words warn
+// about it and do not tell readers to run anything. Otherwise it is removed when
+// it tells readers to run something, or consists of little more than the
+// command; a comment is also removed when the command reaches a host other than
+// a well-known installer. What remains (a contributor mentioning
+// `irm get.scoop.sh | iex` in a bug report) is only logged.
+function classify(body, {kind = 'comment'} = {}) {
   if (typeof body !== 'string' || body.length === 0) return {remove: false, reason: 'empty'};
   const text = body.slice(0, MAX_BODY);
   if (!passesPrefilter(text)) return {remove: false, reason: 'no-keyword'};
-  const rule = findCommand(text);
-  if (!rule) return {remove: false, reason: 'no-command'};
+  const found = detect(text);
+  if (!found) return {remove: false, reason: 'no-command'};
+  const {rule} = found;
   const prose = authorProse(text);
   const instructions = prose.map((line) => line.replace(/"[^"\n]{0,300}"/g, ' '));
   const solicits = instructions.some((line) => SOLICIT.some((pattern) => pattern.test(line)));
-  const warns = prose.map((line) => line.replace(DENIAL, ' '))
-    .some((line) => WARN.some((pattern) => pattern.test(line)));
-  // A warning that quotes the command stays, unless it also tells readers to run something.
-  if (warns && !solicits) return {remove: false, rule, reason: 'warning'};
-  return {remove: true, rule, reason: solicits ? 'instruction' : 'command'};
+  const warns = (lines, patterns) => lines.some((line) => patterns.some((pattern) => pattern.test(line.replace(DENIAL, ' '))));
+  const alone = wordCount(prose) <= FEW_WORDS;
+  // A strong warning also counts when the author quotes it (a reply to a warning).
+  if (!solicits && (warns(authorProse(text, {quotes: true}), STRONG_WARNING) || (!alone && warns(prose, WEAK_WARNING)))) {
+    return {remove: false, rule, reason: 'warning'};
+  }
+  if (solicits) return {remove: true, rule, reason: 'instruction'};
+  if (alone) return {remove: true, rule, reason: 'command'};
+  if (kind !== 'issue' && !knownInstallersOnly(found.spans)) return {remove: true, rule, reason: 'unknown-host'};
+  return {remove: false, rule, reason: 'mention'};
 }
 
 // ---------------------------------------------------------------------------
@@ -351,9 +624,15 @@ async function run({github, context, core}) {
     return {action: 'none', reason: target.skip};
   }
   const where = target.kind === 'comment' ? `comment ${target.id} on #${target.number}` : `issue #${target.number}`;
-  const verdict = classify(target.body);
+  const verdict = classify(target.body, {kind: target.kind});
   if (!verdict.remove) {
-    core.info(`Kept ${where}: ${verdict.reason}.`);
+    if (verdict.reason === 'mention') {
+      // Left for a maintainer to judge: a download that is run, mentioned in prose.
+      core.notice(`Kept ${where} by @${target.author.login}: it mentions a command that downloads and runs ` +
+        `a script (rule ${verdict.rule}), but does not ask readers to run it.`);
+    } else {
+      core.info(`Kept ${where}: ${verdict.reason}.`);
+    }
     return {action: 'none', reason: verdict.reason};
   }
 
@@ -363,7 +642,7 @@ async function run({github, context, core}) {
     core.notice(`Left ${where} alone because ${current.stale} since the event; a later event rechecks it.`);
     return {action: 'none', reason: 'changed'};
   }
-  const recheck = classify(current.data.body);
+  const recheck = classify(current.data.body, {kind: target.kind});
   if (!recheck.remove) {
     core.info(`Kept ${where} after rereading it: ${recheck.reason}.`);
     return {action: 'none', reason: recheck.reason};
@@ -400,6 +679,6 @@ async function run({github, context, core}) {
 }
 
 module.exports = {
-  UNTRUSTED_ASSOCIATIONS, PREFILTER_TOKENS, MAX_BODY, REMOVED_ISSUE_BODY, REMOVED_ISSUE_TITLE,
+  UNTRUSTED_ASSOCIATIONS, PREFILTER_TOKENS, MAX_BODY, KNOWN_INSTALLER_HOSTS, REMOVED_ISSUE_BODY, REMOVED_ISSUE_TITLE,
   classify, findCommand, passesPrefilter, eventTarget, run, sha256,
 };
