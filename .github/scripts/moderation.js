@@ -23,6 +23,18 @@ const PREFILTER_TOKENS = Object.freeze([
 
 // GitHub stores at most 65536 characters in a comment or issue body.
 const MAX_BODY = 65536;
+// The first MAX_BODY characters (code points, so astral characters such as
+// emoji count once) of a text.
+function clip(text) {
+  if (text.length <= MAX_BODY) return text;
+  let units = 0;
+  for (let points = 0; points < MAX_BODY && units < text.length; points++) {
+    const unit = text.charCodeAt(units);
+    const low = text.charCodeAt(units + 1);
+    units += unit >= 0xd800 && unit <= 0xdbff && low >= 0xdc00 && low <= 0xdfff ? 2 : 1;
+  }
+  return text.slice(0, units);
+}
 // A text whose own words, outside code, number at most this many is "just the command".
 const FEW_WORDS = 5;
 // How far after `$v = <download>` a later `iex $v` is looked for.
@@ -34,7 +46,7 @@ const VARIABLE_REACH = 2000;
 // where anyone can publish (github.com, raw.githubusercontent.com, gist...) are
 // deliberately absent.
 const KNOWN_INSTALLER_HOSTS = Object.freeze([
-  'scoop.sh', 'chocolatey.org', 'rustup.rs', 'astral.sh', 'bun.sh', 'deno.land', 'pnpm.io',
+  'scoop.sh', 'chocolatey.org', 'rustup.rs', 'astral.sh', 'bun.sh', 'pnpm.io',
   'get.docker.com', 'dot.net', 'dotnet.microsoft.com', 'aka.ms', 'ohmyposh.dev', 'starship.rs',
   'python-poetry.org', 'sdkman.io', 'nixos.org', 'volta.sh', 'chezmoi.io',
 ]);
@@ -82,6 +94,10 @@ function normalize(text) {
     .replace(/\r\n?/g, '\n');
 }
 
+// Runs of spaces and tabs as one space: PowerShell does not care, and no
+// pattern then has a long run to try splitting (see the regression tests).
+const collapseSpaces = (text) => text.replace(/[^\S\n]+/g, ' ');
+
 // A quoted literal without quotes or line breaks inside, and a list of them.
 const LITERAL = String.raw`(['"])([^'"\n]{0,300})\1`;
 const QUOTED = String.raw`(?:'[^'"\n]{0,100}'|"[^'"\n]{0,100}")`;
@@ -107,7 +123,8 @@ const AUTOMATIC_INDEX = /\$\{?(shellid|env:comspec|pshome|verbosepreference)\}?(
 // variables, 'a'+'b', "{0}{1}" -f and -join. Only literal strings are
 // combined; nothing is evaluated.
 function deobfuscate(text) {
-  let out = text.replace(/`/g, '').replace(/(?<=\w)\^+(?=\w)/g, '')
+  // A backtick at a line end continues the statement on the next line.
+  let out = text.replace(/(?<!`)`\n/g, ' ').replace(/`/g, '').replace(/(?<=\w)\^+(?=\w)/g, '')
     .replace(AUTOMATIC_INDEX, (whole, name, indexes) => {
       const value = AUTOMATIC_STRINGS[name.toLowerCase()];
       const chars = indexes.split(',').map((index) => value[Number(index)]);
@@ -123,7 +140,7 @@ function deobfuscate(text) {
           const chars = codes.split(',').map((code) => codePoint(Number(code.trim()), ''));
           return chars.every(safeChar) ? quoteList(chars) : whole;
         })
-      .replace(new RegExp(String.raw`\[char\]\s*\(?\s*(${CHAR_CODE})\s*\)?`, 'gi'), (whole, code) => {
+      .replace(new RegExp(String.raw`\[char\]\s*(?:\(\s*)?(${CHAR_CODE})\s*\)?`, 'gi'), (whole, code) => {
         const char = codePoint(Number(code), '');
         return safeChar(char) ? `'${char}'` : whole;
       })
@@ -132,7 +149,10 @@ function deobfuscate(text) {
       .replace(new RegExp(String.raw`${LITERAL}\s*-f\s*((?:(['"])[^'"\n]{0,200}\4\s*,\s*){0,15}(['"])[^'"\n]{0,200}\5)`, 'gi'),
         (whole, quote, template, args) => {
           const values = [...args.matchAll(/(['"])([^'"\n]*)\1/g)].map((arg) => arg[2]);
-          return `'${template.replace(/\{(\d{1,2})\}/g, (slot, index) => values[index] ?? slot)}'`;
+          const value = collapseSpaces(template.replace(/\{(\d{1,2})\}/g, (slot, index) => values[index] ?? slot));
+          // A format string that repeats its arguments into a long text spells
+          // no command; leaving it bounds the text at about twice its size.
+          return value.length > Math.max(2 * whole.length, 600) ? whole : `'${value}'`;
         })
       // ('i','e')+'x' -> ('i','e','x')
       .replace(new RegExp(String.raw`\(\s*(${QUOTED}(?:\s*,\s*${QUOTED}){1,60})\s*\)\s*\+\s*(${QUOTED})`, 'g'),
@@ -143,7 +163,7 @@ function deobfuscate(text) {
       // -join ('i','e','x') and [string]::join('', ('i','e','x'))
       .replace(new RegExp(String.raw`-join\s*\(\s*(${QUOTED_LIST})\s*\)`, 'gi'),
         (whole, list) => `'${listItems(list).join('')}'`)
-      .replace(new RegExp(String.raw`\[string\]\s*::\s*join\s*\(\s*(?:''|"")\s*,\s*\(?\s*(${QUOTED_LIST})\s*\)?\s*\)`, 'gi'),
+      .replace(new RegExp(String.raw`\[string\]\s*::\s*join\s*\(\s*(?:''|"")\s*,\s*(?:\(\s*)?(${QUOTED_LIST})\s*(?:\)\s*)?\)`, 'gi'),
         (whole, list) => `'${listItems(list).join('')}'`);
     if (out === before) break;
   }
@@ -169,11 +189,11 @@ function resolveName(name) {
 }
 
 const LOOKUP = String.raw`(?:gcm|get-command|gal|get-alias)\s+(?:-name\s+)?['"]?([\w*?-]{1,40})['"]?`;
-const INVOKE_LOOKUP = new RegExp(String.raw`[&.]\s*\(?\s*${LOOKUP}\s*\)?`, 'gi');
-const INVOKE_LITERAL = /[&.]\s*\(?\s*['"]([\w-]{1,40})['"]\s*\)?/gi;
+const INVOKE_LOOKUP = new RegExp(String.raw`[&.]\s*(?:\(\s*)?${LOOKUP}\s*\)?`, 'gi');
+const INVOKE_LITERAL = /[&.]\s*(?:\(\s*)?['"]([\w-]{1,40})['"]\s*\)?/gi;
 const SCRIPT_RUNNER = new RegExp(String.raw`\[scriptblock\]\s*::\s*create\s*\(` +
   String.raw`|\$executioncontext\s*\.\s*invokecommand\s*\.\s*(?:invokescript|newscriptblock)\s*\(`, 'gi');
-const NAME_VARIABLE = new RegExp(String.raw`\$(\w{1,40})\s*=\s*(?:\(?\s*${LOOKUP}|['"]([\w-]{1,40})['"])`, 'gi');
+const NAME_VARIABLE = new RegExp(String.raw`\$(\w{1,40})\s*=\s*(?:(?:\(\s*)?${LOOKUP}|['"]([\w-]{1,40})['"])`, 'gi');
 const NAME_ALIAS = /(?:set-alias|new-alias|sal|nal)\s+(?:-name\s+)?['"]?(\w{1,40})['"]?\s+(?:-value\s+)?['"]?([\w-]{1,40})['"]?/gi;
 
 // Rewrites every indirect way of calling iex, irm or iwr as the plain name:
@@ -248,12 +268,22 @@ const ENCODED = /(?<![\w-])[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc
 const NETWORK = new RegExp(String.raw`${DL}|start-bitstransfer|\.downloadfile\s*\(|\b(?:https?|ftp):\/\/|\\\\[\w.-]+[@\\]`, 'i');
 
 const MAX_SPANS = 20;
-const SPAN = 400;
+// The longest command read for its hosts; a longer one counts as reaching an unknown host.
+const SPAN = 2000;
 
-// The text from `index` to the end of its line (at most SPAN characters).
+// The command from `index` to the end of its statement: the end of its line,
+// or of a later line if a bracket it opened is still open there. `cut` is set
+// when the statement runs past SPAN characters.
 function spanAt(text, index) {
-  const end = text.indexOf('\n', index);
-  return text.slice(index, Math.min(end === -1 ? text.length : end, index + SPAN));
+  const limit = Math.min(text.length, index + SPAN);
+  let depth = 0;
+  for (let at = index; at < limit; at++) {
+    const char = text[at];
+    if (char === '(' || char === '{') depth++;
+    else if ((char === ')' || char === '}') && depth > 0) depth--;
+    else if (char === '\n' && depth === 0) return {text: text.slice(index, at), cut: false};
+  }
+  return {text: text.slice(index, limit), cut: limit < text.length};
 }
 
 function flowSpans(text) {
@@ -310,16 +340,17 @@ function decodeUtf16(base64) {
 }
 
 // Finds a command that downloads something and runs it. Returns {rule,
-// spans} (the command from where it starts to the end of its line, after
-// deobfuscation) or null. `depth` bounds nested decoding.
+// spans} (each command from where it starts to the end of its statement,
+// after deobfuscation, see spanAt) or null. `depth` bounds nested decoding.
 function detect(text, depth = 0) {
-  const plain = canonicalize(deobfuscate(normalize(text)));
+  const plain = canonicalize(collapseSpaces(deobfuscate(collapseSpaces(normalize(text)))));
   const flows = flowSpans(plain);
   if (flows.length) return {rule: 'download-execute', spans: flows};
   const hta = [...plain.matchAll(REMOTE_HTA)].slice(0, MAX_SPANS).map((match) => spanAt(plain, match.index));
   if (hta.length) return {rule: 'remote-hta', spans: hta};
-  const msi = [...plain.matchAll(REMOTE_MSI)].map((match) => match[0])
-    .filter((line) => MSI_QUIET.test(line) && MSI_URL.test(line)).slice(0, MAX_SPANS);
+  const msi = [...plain.matchAll(REMOTE_MSI)]
+    .filter((match) => MSI_QUIET.test(match[0]) && MSI_URL.test(match[0])).slice(0, MAX_SPANS)
+    .map((match) => spanAt(plain, match.index));
   if (msi.length) return {rule: 'remote-msi', spans: msi};
   if (depth > 1) return null;
   for (const match of plain.matchAll(ENCODED)) {
@@ -329,15 +360,39 @@ function detect(text, depth = 0) {
     // an encoded command counts only if it reaches the network.
     const inner = detect(decoded, depth + 1);
     if (inner) return {rule: 'encoded-command', spans: inner.spans};
-    const plainInner = deobfuscate(normalize(decoded));
-    if (NETWORK.test(plainInner)) return {rule: 'encoded-command', spans: [plainInner.slice(0, 4 * SPAN)]};
+    const plainInner = collapseSpaces(deobfuscate(normalize(decoded)));
+    if (NETWORK.test(plainInner)) {
+      return {rule: 'encoded-command', spans: [{text: plainInner.slice(0, SPAN), cut: plainInner.length > SPAN}]};
+    }
   }
   return null;
 }
 
+// Block elements end a line when rendered; other tags vanish.
+const BLOCK_TAG = /<\/?(?:address|article|aside|blockquote|br|dd|details|div|dl|dt|figcaption|figure|footer|h[1-6]|header|hr|li|ol|p|pre|section|summary|table|tbody|td|tfoot|th|thead|tr|ul)(?=[\s\/>])[^<>]{0,1000}>/gi;
+const INLINE_TAG = /<\/?[a-z][a-z0-9-]{0,30}(?=[\s\/>])[^<>]{0,1000}>/gi;
+
+// The text roughly as GitHub renders it, for a command split by markup that
+// the reader does not see: HTML comments and tags removed, Markdown backslash
+// escapes undone and emphasis markers (`i**ex**`) dropped. It is read in
+// addition to the source text, never instead of it.
+function rendered(text) {
+  return stripBetween(text, '<!--', '-->', true, '')
+    .replace(BLOCK_TAG, '\n')
+    .replace(INLINE_TAG, '')
+    .replace(/\\([!-/:-@[-`{-~])/g, '$1')
+    .replace(/\*\*|__/g, '')
+    .replace(/(?<=\w)[*_]+|[*_]+(?=\w)/g, '');
+}
+
+// A command in the text as written or as rendered.
+function detectAny(text) {
+  return detect(text) || detect(rendered(text));
+}
+
 // Returns the rule a text breaks, or null.
 function findCommand(text) {
-  const found = detect(String(text).slice(0, MAX_BODY));
+  const found = detectAny(clip(String(text)));
   return found ? found.rule : null;
 }
 
@@ -363,9 +418,15 @@ const isKnownInstaller = (host) => KNOWN_INSTALLER_HOSTS.some((known) => host ==
 // True when every command found reaches only hosts of well-known installers.
 function knownInstallersOnly(spans) {
   return spans.every((span) => {
-    const hosts = hostsIn(span);
-    return hosts.length > 0 && hosts.every(isKnownInstaller);
+    const hosts = hostsIn(span.text);
+    return !span.cut && hosts.length > 0 && hosts.every(isKnownInstaller);
   });
+}
+
+// True when a command found reaches a host other than a well-known installer,
+// or is too long to read whole.
+function reachesUnknownHost(spans) {
+  return spans.some((span) => span.cut || hostsIn(span.text).some((host) => !isKnownInstaller(host)));
 }
 
 // ---------------------------------------------------------------------------
@@ -374,10 +435,11 @@ function knownInstallersOnly(spans) {
 // Stands in for inline code in the author's words.
 const CODE = '\uE000';
 
-// Removes each `open ... close` (case-insensitively) in one pass. An opening
-// that is never closed is left, or with `cutUnclosed` removes the rest of the
-// text when it starts a line (as GitHub hides an unclosed comment block).
-function stripBetween(text, open, close, cutUnclosed) {
+// Replaces each `open ... close` (case-insensitively) with `gap` in one pass.
+// An opening that is never closed is left, or with `cutUnclosed` removes the
+// rest of the text when it starts a line (as GitHub hides an unclosed comment
+// block).
+function stripBetween(text, open, close, cutUnclosed, gap = ' ') {
   const lower = text.replace(/[A-Z]/g, (char) => char.toLowerCase());
   let out = '';
   let from = 0;
@@ -386,7 +448,7 @@ function stripBetween(text, open, close, cutUnclosed) {
     if (at < from || (/\w$/.test(open) && /\w/.test(lower[at + open.length] || ''))) continue;
     const end = closes ? lower.indexOf(close, at + open.length) : -1;
     if (end !== -1) {
-      out += `${text.slice(from, at)} `;
+      out += text.slice(from, at) + gap;
       from = end + close.length;
       at = from - open.length;
       continue;
@@ -458,7 +520,7 @@ function wordCount(prose) {
 }
 
 // A sentence starts at a line start, after punctuation or after inline code.
-const SENTENCE = String.raw`(?:^|[.!?:;)${CODE}]\s+)\s*(?:(?:[-*+]|\d{1,2}[.)]|step\s*\d{1,2}\s*[:.)-]?)\s*)?`;
+const SENTENCE = String.raw`(?:^\s*|[.!?:;)${CODE}]\s+)(?:(?:[-*+]|\d{1,2}[.)]|step\s*\d{1,2}(?:\s*[:.)-])?)\s*)?`;
 const EN_LEAD = String.raw`(?:(?:please|pls|just|simply|then|now|first|next|finally|kindly|also|and|so|ok(?:ay)?|to\s+(?:fix|solve|resolve|repair)\s+(?:this|it|that|the\s+\w+)|you\s+(?:can|need\s+to|must|should|have\s+to)|try\s+to|try\s+and)[,:]?\s+){0,3}`;
 const HE_LEAD = String.raw`(?:(?:אנא|נא|פשוט|ואז|עכשיו|קודם|בבקשה|כדי\s+ל(?:תקן|פתור)[^,.\n]{0,30},?)\s+){0,2}`;
 const EN_FILLER = String.raw`(?:\s+(?:from|by|for|is|that|which|i|we|you|the|devs?|developers?|team|maintainers?|microsoft|me|us|everyone|anyone|found|used|use|worked|works|here|this|issue|problem|error))`;
@@ -527,9 +589,9 @@ function passesPrefilter(text) {
 // `irm get.scoop.sh | iex` in a bug report) is only logged.
 function classify(body, {kind = 'comment'} = {}) {
   if (typeof body !== 'string' || body.length === 0) return {remove: false, reason: 'empty'};
-  const text = body.slice(0, MAX_BODY);
+  const text = clip(body);
   if (!passesPrefilter(text)) return {remove: false, reason: 'no-keyword'};
-  const found = detect(text);
+  const found = detectAny(text);
   if (!found) return {remove: false, reason: 'no-command'};
   const {rule} = found;
   const prose = authorProse(text);
@@ -537,8 +599,11 @@ function classify(body, {kind = 'comment'} = {}) {
   const solicits = instructions.some((line) => SOLICIT.some((pattern) => pattern.test(line)));
   const warns = (lines, patterns) => lines.some((line) => patterns.some((pattern) => pattern.test(line.replace(DENIAL, ' '))));
   const alone = wordCount(prose) <= FEW_WORDS;
-  // A strong warning also counts when the author quotes it (a reply to a warning).
-  if (!solicits && (warns(authorProse(text, {quotes: true}), STRONG_WARNING) || (!alone && warns(prose, WEAK_WARNING)))) {
+  // A strong warning also counts when the author quotes it (a reply to a
+  // warning). Weak words, which lures use too, do not protect a command that
+  // reaches an unknown host.
+  const weak = !alone && !reachesUnknownHost(found.spans) && warns(prose, WEAK_WARNING);
+  if (!solicits && (warns(authorProse(text, {quotes: true}), STRONG_WARNING) || weak)) {
     return {remove: false, rule, reason: 'warning'};
   }
   if (solicits) return {remove: true, rule, reason: 'instruction'};

@@ -40,12 +40,20 @@ its own `edited` event; runs for one item are serialized.
 
 First the text is read as a reader would copy it: compatibility characters
 folded, HTML entities decoded, invisible characters dropped, typographic
-dashes and quotes made ASCII, and PowerShell string tricks undone (backtick
-and cmd caret escapes, `'a'+'b'`, `"{1}{0}" -f`, `-join`, `[char]` and
-`[char[]]` codes, characters taken from `$ShellId`, `$env:comspec`, `$pshome`
-or `$VerbosePreference`). Indirect calls are resolved: `& (gcm i*x)`,
-`.('iex')`, a variable or alias that holds `iex`, `[scriptblock]::Create(` and
+dashes and quotes made ASCII, runs of spaces made one space, and PowerShell
+string tricks undone (backtick and cmd caret escapes, a backtick that
+continues a line, `'a'+'b'`, `"{1}{0}" -f`, `-join`, `[char]` and `[char[]]`
+codes, characters taken from `$ShellId`, `$env:comspec`, `$pshome` or
+`$VerbosePreference`). A `-f` format string that would more than double in
+length is left as it is: it spells no command, and this bounds the work.
+Indirect calls are resolved: `& (gcm i*x)`, `.('iex')`, a variable or alias
+that holds `iex`, `[scriptblock]::Create(` and
 `$ExecutionContext.InvokeCommand.InvokeScript(` all count as `iex`.
+
+The same is done a second time with the text as GitHub renders it, so that
+markup the reader never sees cannot split a command: HTML comments and tags
+removed, Markdown backslash escapes undone and emphasis markers dropped
+(`i<b></b>ex`, `i<!-- -->ex`, `iex \(irm …\)`, `i**ex**`).
 
 A download only counts when its result is run within one statement:
 
@@ -56,9 +64,9 @@ A download only counts when its result is run within one statement:
   `[scriptblock]::Create((irm …))`); `powershell -c (irm …)`; or `$v = irm …`
   followed within 2000 characters by `iex $v`. Downloads are `irm`, `iwr`,
   `curl`, `wget`, `Invoke-RestMethod`, `Invoke-WebRequest`,
-  `DownloadString`/`DownloadData`/`OpenRead`, `GetStringAsync` and
-  `[Net.WebRequest]::Create`. A web client, `iex`, `& $file` or a download
-  merely appearing in the same text is not enough.
+  `DownloadString`/`DownloadData`/`OpenRead`, `GetStringAsync`/
+  `GetByteArrayAsync` and `[Net.WebRequest]::Create`. A web client, `iex`,
+  `& $file` or a download merely appearing in the same text is not enough.
 - **remote-hta**: `mshta` with a URL or a host;
 - **remote-msi**: quiet `msiexec` (`/q`, `/quiet`, `/passive`) installing a
   package from a URL, on one line;
@@ -80,9 +88,10 @@ read as an instruction.
    above", "please delete", "זדוני", "אין להריץ", "התגובה שלמעלה", "נא למחוק".
    Weaker words that lures also use ("warning:", "beware", "fake",
    "suspicious", "risky", "avoid", "זהירות", "אזהרה") are enough only when the
-   text says more than the command. A strong warning also counts inside a
-   blockquote, so a reply quoting a warning stays. A denial ("not malware",
-   "לא וירוס") is not a warning.
+   text says more than the command and the command reaches no host other
+   than a well-known installer (as in "avoid `iwr … | iex`"). A strong
+   warning also counts inside a blockquote, so a reply quoting a warning
+   stays. A denial ("not malware", "לא וירוס") is not a warning.
 2. **Removed** when the author's words tell readers to run something: open a
    shell, press Win+R, paste or run the following command, a "Fix:" heading,
    or a line presenting the command as the fix (for example
@@ -92,8 +101,12 @@ read as an instruction.
    plain words of the author's own outside the command and code.
 4. For a **comment** only: **removed** when the command reaches any host that
    is not a well-known installer (`KNOWN_INSTALLER_HOSTS`: Scoop, Chocolatey,
-   rustup, uv, Bun, Deno, pnpm, Docker, .NET and a few more; never hosts where
-   anyone can publish, such as GitHub), or when no host can be read from it.
+   rustup, uv, Bun, pnpm, Docker, .NET and a few more; never hosts where
+   anyone can publish, such as GitHub, gists or `deno.land/x`), or when no
+   host can be read from it. Hosts are read from the whole statement: to the
+   end of its line, or of a later line while a bracket it opened is still
+   open; a statement longer than 2000 characters counts as reaching an
+   unknown host.
 5. Otherwise the text is kept and the run logs a notice, so a maintainer can
    judge it: for example a bug report that mentions installing adb with
    Scoop's documented one-liner, or an issue body that mentions a command
@@ -105,9 +118,12 @@ maintainer can repost it).
 
 The workflow runs the job only for text containing one of `PREFILTER_TOKENS`,
 and `classify()` applies the same check; a test keeps the two lists equal.
-Nothing from the text is executed or fetched, at most 65536 characters are
-read, and the log records the author, the item and the text's SHA-256, never
-the text.
+Nothing from the text is executed or fetched, at most 65536 characters (code
+points, as GitHub counts them, so emoji count once) are read, and the log
+records the author, the item and the text's SHA-256, never the text. The
+patterns are written so that no input makes them slow: tests hold hostile
+texts of the full length (long runs of spaces, format strings that expand)
+under one second.
 
 ## Known misses
 
@@ -120,18 +136,29 @@ A string matcher can be evaded by someone who tries. Known gaps:
   own words carry a warning word; a lure that writes its instruction in
   double quotes; and a lure that uses a strong warning phrase ("the comment
   above") without telling readers to run anything;
-- keywords disguised in raw text so that no `PREFILTER_TOKENS` entry appears
-  (for example full-width letters or a zero-width character inside every
-  keyword): the workflow then never starts, although the script itself would
-  detect them;
+- keywords split by markup in the source so that no `PREFILTER_TOKENS` entry
+  appears (`i<b></b>ex (i<b></b>rm host)` in a text that never writes
+  "PowerShell", a backtick or another keyword): the script would find the
+  command in the rendered text, but the workflow never starts. Full-width
+  letters or a zero-width character inside every keyword also skip the
+  workflow, and `classify()` returns `no-keyword` for them too; such text does
+  not run in PowerShell as written, so it is not a working lure;
 - a download whose host is spelled out elsewhere (`irm $u` with `$u` set on
   another line) counts as an unknown host, which removes a comment but not an
-  issue body.
+  issue body; but a well-known installer's host in the same statement
+  (`irm get.scoop.sh -Uri $u`) makes it look like that installer;
+- an issue body that only tells a story around the command ("after running
+  the command below it worked") and has no instruction: issue bodies are not
+  judged by host, so it is kept and logged.
 
 It can also remove too much: a genuine warning with a sentence that starts
 by telling readers to run something else ("Open PowerShell and run a full
 Defender scan") is removed, as is a contributor telling someone to run a real
-installer's one-liner.
+installer's one-liner. A comment that warns only with weak words ("careful",
+"beware", "fake") about a command that reaches an unknown host is removed
+too, and so is a contributor's comment that mentions a real installer's
+one-liner when the same statement also names another host (for example a
+`-Proxy` URL), or an installer published under `deno.land/x`.
 
 A removed comment cannot be restored from the log; GitHub's notification email
 of the comment still holds it. A replaced issue body stays in the issue's edit
@@ -141,6 +168,6 @@ revision.
 Validation:
 
 ```text
-node --test .github/scripts/moderation.test.js
+node --test .github/scripts/*.test.js
 python3 .github/scripts/test_automerge_workflows.py
 ```
