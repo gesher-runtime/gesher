@@ -113,7 +113,9 @@ struct Double final : Inspectable<winrt::IReference<double>> {
   }
 };
 
-// An IAsyncOperation<T> and its IAsyncInfo, in the state the test sets.
+// An IAsyncOperation<T> and its IAsyncInfo, in the state the test sets. With
+// `track`, its status is the test's variable at each look (a consent prompt
+// the user answers while the helper keeps the operation) until canceled.
 template <class T>
 struct Operation final : winrt::IAsyncOperation<T>, winrt::IAsyncInfo {
   ULONG refs = 1;
@@ -121,7 +123,10 @@ struct Operation final : winrt::IAsyncOperation<T>, winrt::IAsyncInfo {
   HRESULT error = S_OK;
   T result{};
   bool* canceled;
-  Operation(int s, HRESULT e, T r, bool* c) : status(s), error(e), result(r), canceled(c) {
+  const int* track;
+  bool stopped = false;
+  Operation(int s, HRESULT e, T r, bool* c, const int* t = nullptr)
+      : status(s), error(e), result(r), canceled(c), track(t) {
     if constexpr (std::is_pointer_v<T>)
       if (result) result->AddRef();
     ++objects;
@@ -131,6 +136,7 @@ struct Operation final : winrt::IAsyncOperation<T>, winrt::IAsyncInfo {
       if (result) result->Release();
     --objects;
   }
+  int Now() const { return stopped ? geo::kCanceled : track ? *track : status; }
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
     if (id == winrt::IID_IAsyncInfo)
       *out = static_cast<winrt::IAsyncInfo*>(this);
@@ -153,21 +159,41 @@ struct Operation final : winrt::IAsyncOperation<T>, winrt::IAsyncInfo {
   HRESULT STDMETHODCALLTYPE put_Completed(IUnknown*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE get_Completed(IUnknown**) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE GetResults(T* out) override {
-    if (status != geo::kCompleted) return E_UNEXPECTED;
+    if (Now() != geo::kCompleted) return E_UNEXPECTED;
     *out = result;
     if constexpr (std::is_pointer_v<T>)
       if (result) result->AddRef();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_Id(UINT32* id) override { return *id = 1, S_OK; }
-  HRESULT STDMETHODCALLTYPE get_Status(int* out) override { return *out = status, S_OK; }
+  HRESULT STDMETHODCALLTYPE get_Status(int* out) override { return *out = Now(), S_OK; }
   HRESULT STDMETHODCALLTYPE get_ErrorCode(HRESULT* out) override { return *out = error, S_OK; }
   HRESULT STDMETHODCALLTYPE Cancel() override {
-    if (status == geo::kStarted) status = geo::kCanceled;
+    if (Now() == geo::kStarted) stopped = true;
     *canceled = true;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Close() override { return S_OK; }
+};
+
+// AppCapability for "location": CheckAccess answers in turn (the last
+// repeats); -1 fails the call. Its own RequestAccessAsync is never used.
+struct Capability final : Inspectable<geo::IAppCapability> {
+  ULONG refs = 1;
+  std::vector<int> consent{geo::kCapabilityAllowed};
+  unsigned checks = 0;
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+  ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+  HRESULT STDMETHODCALLTYPE get_CapabilityName(winrt::HSTRING*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE get_User(winrt::IInspectable**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE RequestAccessAsync(winrt::IAsyncOperation<int>**) override { std::abort(); }
+  HRESULT STDMETHODCALLTYPE CheckAccess(int* out) override {
+    const int answer = consent[std::min<size_t>(checks, consent.size() - 1)];
+    ++checks;
+    if (answer < 0) return E_FAIL;
+    return *out = answer, S_OK;
+  }
 };
 
 // The Geolocator class (statics and instance) with one position.
@@ -176,14 +202,18 @@ struct Windows final : Inspectable<geo::IGeolocatorStatics>,
                        Inspectable<geo::IGeoposition>,
                        Inspectable<geo::IGeocoordinate> {
   ULONG refs = 1;
+  // RequestAccessAsync's answers in turn (the last repeats); every request's
+  // status is accessStatus at each look, as Windows' prompt would be.
   std::vector<int> access{geo::kAccessAllowed};
   int accessStatus = geo::kCompleted, positionStatus = geo::kNotInitialized;
+  // LocationStatus once a position was requested, where set.
+  int positionStatusAfterFix = -1;
   int fixStatus = geo::kCompleted;
   HRESULT fixError = S_OK;
   unsigned accessRequests = 0, positionRequests = 0;
   int desired = -1;
   int64_t maximumAge = -1, timeout = -1;
-  bool canceled = false, stale = false, future = false, altitude = true;
+  bool canceled = false, accessCanceled = false, stale = false, future = false, altitude = true;
   double latitude = 12.123456789, heading = 90, speed = 1.5;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
   ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
@@ -192,7 +222,7 @@ struct Windows final : Inspectable<geo::IGeolocatorStatics>,
   HRESULT STDMETHODCALLTYPE RequestAccessAsync(winrt::IAsyncOperation<int>** out) override {
     const int answer = access[std::min<size_t>(accessRequests, access.size() - 1)];
     ++accessRequests;
-    *out = new Operation<int>(accessStatus, S_OK, answer, &canceled);
+    *out = new Operation<int>(geo::kStarted, S_OK, answer, &accessCanceled, &accessStatus);
     return S_OK;
   }
   // IGeolocator
@@ -202,7 +232,10 @@ struct Windows final : Inspectable<geo::IGeolocatorStatics>,
   HRESULT STDMETHODCALLTYPE put_MovementThreshold(double) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE get_ReportInterval(UINT32*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE put_ReportInterval(UINT32) override { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE get_LocationStatus(int* out) override { return *out = positionStatus, S_OK; }
+  HRESULT STDMETHODCALLTYPE get_LocationStatus(int* out) override {
+    *out = positionRequests && positionStatusAfterFix >= 0 ? positionStatusAfterFix : positionStatus;
+    return S_OK;
+  }
   HRESULT STDMETHODCALLTYPE GetGeopositionAsync(winrt::IAsyncOperation<geo::IGeoposition*>**) override {
     std::abort();  // only the call with the caller's age and time-out
   }
@@ -256,93 +289,137 @@ struct Windows final : Inspectable<geo::IGeolocatorStatics>,
 };
 
 // ILocation first; Windows.Devices.Geolocation only where ILocation cannot
-// report a position, under the same consent and freshness rules.
+// report a position, under the same consent and freshness rules. The status
+// check never calls RequestAccessAsync (it would let Windows prompt) and never
+// waits; a fix shares one RequestAccessAsync until Windows answers it.
 inline void CheckGeolocation(void (*need)(bool, const char*)) {
   namespace loc = gesher::desktop_location;
   Sensor legacy;
   Windows windows;
-  bool missing = false;
+  Capability capability;
+  loc::AccessRequest access;
+  bool missing = false, consent = true;
   unsigned opened = 0;
   const auto open = [&](loc::Geolocation* g) -> HRESULT {
     ++opened;
     if (missing) return REGDB_E_CLASSNOTREG;
     g->statics = static_cast<geo::IGeolocatorStatics*>(&windows);
     g->locator = static_cast<geo::IGeolocator*>(&windows);
+    if (consent) g->capability = &capability;
     return S_OK;
   };
   loc::Values reply;
+  // Only the shared consent request, while Windows has not answered it, may
+  // outlive a call.
   const auto clean = [&] {
-    need(windows.refs == 1 && objects == 0 && legacy.refs == 1 && !legacy.registered,
+    need(windows.refs == 1 && capability.refs == 1 && objects == (access.pending() ? 1 : 0) &&
+             legacy.refs == 1 && !legacy.registered,
          "geolocation-cleanup");
   };
   const auto status = [&](ILocation* source, HRESULT created) {
     reply.clear();
-    const auto hr = loc::Answer(false, false, 0, 0, source, created, open, [] { return true; }, &reply);
+    const auto asked = windows.accessRequests;
+    const auto started = GetTickCount64();
+    const auto hr =
+        loc::Answer(false, false, 0, 0, source, created, open, access, [] { return true; }, &reply);
+    // Never Windows' consent request, and no wait: the status deadline is 5 s.
+    need(windows.accessRequests == asked && !windows.accessCanceled && GetTickCount64() - started < 1000,
+         "status-prompt-free");
     clean();
     return hr;
   };
   unsigned calls = 0;
-  const auto fix = [&](DWORD timeout, unsigned alive) {
+  const auto fixWith = [&](DWORD timeout, auto live) {
     reply.clear();
-    calls = 0;
     windows.canceled = false;
-    const auto hr = loc::Answer(true, true, 60000, timeout, &legacy, S_OK, open,
-                                [&] { return calls++ < alive; }, &reply);
+    const auto hr = loc::Answer(true, true, 60000, timeout, &legacy, S_OK, open, access, live, &reply);
     clean();
     return hr;
   };
+  const auto fix = [&](DWORD timeout, unsigned alive) {
+    calls = 0;
+    return fixWith(timeout, [&] { return calls++ < alive; });
+  };
   const auto reset = [&] {
     windows.access = {geo::kAccessAllowed};
+    windows.accessStatus = geo::kCompleted;
     windows.accessRequests = windows.positionRequests = 0;
     windows.positionStatus = geo::kNotInitialized;
+    windows.positionStatusAfterFix = -1;
+    windows.accessCanceled = false;
+    capability.consent = {geo::kCapabilityAllowed};
+    capability.checks = 0;
+    consent = true;
+    access.Clear();
   };
+  const auto stateOf = [&](HRESULT hr) { return hr == S_OK && reply.size() == 2 && reply[0] == L"0"; };
+  const auto running = [&](HRESULT hr) { return stateOf(hr) && reply[1] == L"4"; };
+  const auto initializing = [&](HRESULT hr) { return stateOf(hr) && reply[1] == L"3"; };
 
   legacy.state = REPORT_RUNNING;
-  need(status(&legacy, S_OK) == S_OK && reply == loc::Values{L"0", L"4"} && !opened, "ilocation-first");
+  need(running(status(&legacy, S_OK)) && !opened, "ilocation-first");
   legacy.state = REPORT_ACCESS_DENIED;
   need(status(&legacy, S_OK) == E_ACCESSDENIED && !opened, "ilocation-denial-stands");
 
+  // AppCapability's consent, then LocationStatus.
   legacy.state = REPORT_NOT_SUPPORTED;
-  need(status(&legacy, S_OK) == S_OK && reply == loc::Values{L"0", L"4"} && opened == 1 &&
-           windows.accessRequests == 1 && !windows.positionRequests,
-       "not-supported-asks-geolocator-without-position");
+  need(running(status(&legacy, S_OK)) && opened == 1 && capability.checks == 1 && !windows.positionRequests,
+       "not-supported-checks-consent-without-position");
   windows.positionStatus = geo::kInitializing;
-  need(status(&legacy, S_OK) == S_OK && reply == loc::Values{L"0", L"3"}, "geolocator-initializing");
+  need(initializing(status(&legacy, S_OK)), "allowed-initializing");
   windows.positionStatus = geo::kDisabled;
-  need(status(&legacy, S_OK) == E_ACCESSDENIED, "geolocator-location-off");
+  need(status(&legacy, S_OK) == E_ACCESSDENIED && reply.empty(), "allowed-location-off");
   windows.positionStatus = geo::kNotAvailable;
-  need(status(&legacy, S_OK) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), "geolocator-no-service");
+  need(status(&legacy, S_OK) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), "allowed-no-service");
+  for (const int refused : {geo::kCapabilityDeniedByUser, geo::kCapabilityDeniedBySystem}) {
+    reset();
+    capability.consent = {refused};
+    windows.positionStatus = geo::kReady;
+    need(status(&legacy, S_OK) == E_ACCESSDENIED && reply.empty(), "consent-refused");
+  }
   reset();
-  windows.access = {geo::kAccessDenied};
-  need(status(&legacy, S_OK) == E_ACCESSDENIED && reply.empty(), "geolocator-denied");
-  windows.access = {geo::kAccessUnspecified};
-  need(status(&legacy, S_OK) == E_FAIL && reply.empty(), "geolocator-unspecified-is-no-permission");
+  capability.consent = {geo::kCapabilityUserPromptRequired};
+  windows.positionStatus = geo::kDisabled;
+  need(running(status(&legacy, S_OK)), "prompt-required-runs-so-a-fix-can-ask");
+  windows.positionStatus = geo::kNotInitialized;
+  need(running(status(&legacy, S_OK)), "prompt-required-not-initialized");
+  windows.positionStatus = geo::kNotAvailable;
+  need(status(&legacy, S_OK) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), "prompt-required-no-service");
+  // NotDeclaredByApp, a value this build does not know, a failed CheckAccess
+  // and no AppCapability at all: LocationStatus alone.
+  for (const int other : {static_cast<int>(geo::kCapabilityNotDeclaredByApp), 9, -1, -2}) {
+    reset();
+    if (other == -2)
+      consent = false;
+    else
+      capability.consent = {other};
+    windows.positionStatus = geo::kNotInitialized;
+    need(running(status(&legacy, S_OK)), "location-status-alone-running");
+    windows.positionStatus = geo::kInitializing;
+    need(initializing(status(&legacy, S_OK)), "location-status-alone-initializing");
+    windows.positionStatus = geo::kDisabled;
+    need(status(&legacy, S_OK) == E_ACCESSDENIED, "location-status-alone-disabled");
+    windows.positionStatus = geo::kNotAvailable;
+    need(status(&legacy, S_OK) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED),
+         "location-status-alone-no-service");
+    windows.positionStatus = 42;
+    need(status(&legacy, S_OK) == E_UNEXPECTED, "location-status-alone-unknown");
+  }
   reset();
-  need(status(nullptr, REGDB_E_CLASSNOTREG) == S_OK && reply == loc::Values{L"0", L"4"},
-       "no-ilocation-class-asks-geolocator");
+  need(running(status(nullptr, REGDB_E_CLASSNOTREG)), "no-ilocation-class-checks-geolocation");
   missing = true;
   need(status(&legacy, S_OK) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) &&
            status(nullptr, REGDB_E_CLASSNOTREG) == REGDB_E_CLASSNOTREG,
        "no-geolocator-keeps-ilocation-reason");
   missing = false;
-  {
-    loc::Geolocation g;
-    open(&g);
-    LOCATION_REPORT_STATUS state{};
-    windows.accessStatus = geo::kStarted;
-    need(loc::GeoStatus(g, 50, [] { return true; }, &state) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) &&
-             windows.canceled,
-         "unanswered-consent-times-out");
-    windows.accessStatus = geo::kCompleted;
-  }
-  clean();
 
   reset();
   need(fix(1000, 100) == S_OK && reply.size() == 9 && reply[0] == L"0" && reply[1] == L"12.123456789" &&
            reply[2] == L"-45.6789" && reply[3] == L"35" && reply[4] == L"120.5" && reply[5] == L"3" &&
            reply[6] == L"90" && reply[7] == L"1.5" && windows.desired == 1 &&
            windows.maximumAge == 600000000 && windows.timeout > 0 && windows.timeout <= 10000000 &&
-           windows.accessRequests == 2 && windows.positionRequests == 1 && !legacy.reads,
+           windows.accessRequests == 1 && capability.checks == 2 && windows.positionRequests == 1 &&
+           !access.pending() && !legacy.reads,
        "geolocator-fix");
   {
     FILETIME now{};
@@ -352,6 +429,7 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
     const auto stamp = std::wcstoull(reply[8].c_str(), nullptr, 10);
     need(stamp <= current && current - stamp < 60000, "geolocator-fix-time");
   }
+  need(fix(1000, 100) == S_OK && windows.accessRequests == 2, "answered-consent-asked-afresh");
   windows.altitude = false;
   windows.heading = 400;
   windows.speed = -1;
@@ -362,24 +440,133 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   windows.heading = 90;
   windows.speed = 1.5;
   reset();
+  capability.consent = {geo::kCapabilityDeniedByUser};
+  need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && !windows.accessRequests &&
+           !windows.positionRequests,
+       "recorded-refusal-before-asking");
+  reset();
   windows.access = {geo::kAccessDenied};
   need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && !windows.positionRequests,
        "geolocator-denied-before-read");
   reset();
-  windows.access = {geo::kAccessAllowed, geo::kAccessDenied};
-  need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.positionRequests == 1,
-       "geolocator-revocation-before-return");
+  windows.access = {geo::kAccessUnspecified};
+  need(fix(1000, 100) == loc::kAccessUndecided && loc::kAccessUndecided != E_ACCESSDENIED && reply.empty() &&
+           !windows.positionRequests,
+       "unspecified-is-undecided-not-denied");
+  // Windows has not asked yet, and a Geolocator that has not asked reads
+  // Disabled: the fix still asks, and Windows' answer decides.
   reset();
-  need(fix(1000, 0) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && !windows.positionRequests,
+  capability.consent = {geo::kCapabilityUserPromptRequired, geo::kCapabilityAllowed};
+  windows.positionStatus = geo::kDisabled;
+  windows.positionStatusAfterFix = geo::kReady;
+  need(fix(1000, 100) == S_OK && reply.size() == 9 && windows.accessRequests == 1,
+       "prompt-required-fix-asks");
+  reset();
+  consent = false;
+  windows.positionStatus = geo::kDisabled;
+  windows.positionStatusAfterFix = geo::kReady;
+  need(fix(1000, 100) == S_OK && windows.accessRequests == 1, "no-capability-fix-asks");
+  // A permission withdrawn while the position was found: AppCapability's
+  // refusal, or (without AppCapability) LocationStatus Disabled.
+  reset();
+  capability.consent = {geo::kCapabilityAllowed, geo::kCapabilityDeniedByUser};
+  need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.positionRequests == 1,
+       "consent-revoked-before-return");
+  reset();
+  consent = false;
+  windows.positionStatusAfterFix = geo::kDisabled;
+  need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.positionRequests == 1,
+       "location-off-before-return");
+  reset();
+  need(fix(1000, 0) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && !windows.accessRequests &&
+           !windows.positionRequests,
        "geolocator-caller-gone");
+
+  // Windows' prompt unanswered: the fix gives up at its own deadline and
+  // leaves the one request running; the next fix waits on the same one.
+  reset();
+  windows.access = {geo::kAccessAllowed};
+  windows.accessStatus = geo::kStarted;
+  {
+    const auto started = GetTickCount64();
+    need(fix(300, 100) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && GetTickCount64() - started >= 250 &&
+             reply.empty() && windows.accessRequests == 1 && !windows.accessCanceled && access.pending() &&
+             !windows.positionRequests,
+         "unanswered-prompt-uses-fix-budget-uncanceled");
+  }
+  need(fix(100, 100) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && windows.accessRequests == 1 &&
+           !windows.accessCanceled && access.pending(),
+       "unanswered-prompt-shared-across-fixes");
+  need(fix(5000, 1) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && windows.accessRequests == 1 &&
+           !windows.accessCanceled && access.pending(),
+       "caller-gone-leaves-prompt");
+  // Status stays prompt-free and immediate meanwhile.
+  capability.consent = {geo::kCapabilityUserPromptRequired};
+  need(running(status(&legacy, S_OK)) && windows.accessRequests == 1, "status-while-prompt-pending");
+  capability.consent = {geo::kCapabilityAllowed};
+  // The user answers while a fix waits on the shared request.
+  calls = 0;
+  need(fixWith(5000,
+               [&] {
+                 if (calls++ == 1) windows.accessStatus = geo::kCompleted;
+                 return true;
+               }) == S_OK &&
+           reply.size() == 9 && windows.accessRequests == 1 && !windows.accessCanceled && !access.pending() &&
+           windows.positionRequests == 1,
+       "answer-while-waiting-reused");
+  // A denial given after the fix that started the request gave up: the
+  // request it shared answers no while a later fix waits.
+  reset();
+  windows.access = {geo::kAccessDenied};
+  windows.accessStatus = geo::kStarted;
+  need(fix(100, 100) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && access.pending(), "late-denial-pending");
+  calls = 0;
+  need(fixWith(5000,
+               [&] {
+                 if (calls++ == 1) windows.accessStatus = geo::kCompleted;
+                 return true;
+               }) == E_ACCESSDENIED &&
+           reply.empty() && windows.accessRequests == 1 && !windows.positionRequests && !access.pending(),
+       "late-denial-while-waiting-no-position");
+  // ... or answers no while no fix waits: the next fix asks afresh and
+  // Windows' answer (now no) stands.
+  reset();
+  windows.access = {geo::kAccessAllowed, geo::kAccessDenied};
+  windows.accessStatus = geo::kStarted;
+  need(fix(100, 100) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && access.pending(), "late-denial-pending-again");
+  windows.accessStatus = geo::kCompleted;
+  capability.consent = {geo::kCapabilityAllowed};
+  need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.accessRequests == 2 &&
+           !windows.positionRequests && !access.pending(),
+       "late-denial-between-fixes-no-position");
+  // ... and AppCapability's record of it ends the next fix before asking.
+  reset();
+  windows.accessStatus = geo::kStarted;
+  need(fix(100, 100) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && access.pending(), "late-refusal-pending");
+  capability.consent = {geo::kCapabilityDeniedByUser};
+  need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.accessRequests == 1 &&
+           !windows.positionRequests,
+       "late-refusal-recorded-no-position");
+  // A request Windows ended without an answer is not kept.
+  reset();
+  windows.accessStatus = geo::kStarted;
+  need(fix(100, 100) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && access.pending(), "ended-request-pending");
+  windows.accessStatus = geo::kCanceled;
+  need(fix(100, 100) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && windows.accessRequests == 2 &&
+           !access.pending(),
+       "ended-request-replaced");
+  reset();
+
   windows.fixStatus = geo::kError;
   windows.fixError = E_ACCESSDENIED;
   need(fix(1000, 100) == E_ACCESSDENIED && reply.empty(), "geolocator-error-reported");
   windows.fixStatus = geo::kStarted;
   windows.fixError = S_OK;
-  need(fix(100, 100) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && windows.canceled && reply.empty(),
-       "geolocator-timeout-cancels");
-  need(fix(5000, 1) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && windows.canceled && reply.empty(),
+  need(fix(100, 100) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && windows.canceled && reply.empty() &&
+           !windows.accessCanceled,
+       "geolocator-timeout-cancels-position-only");
+  need(fix(5000, 2) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && windows.canceled && reply.empty() &&
+           windows.positionRequests,
        "geolocator-caller-gone-while-waiting");
   windows.fixStatus = geo::kCompleted;
   windows.stale = true;
@@ -394,6 +581,65 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   reset();
   legacy.state = REPORT_RUNNING;
   need(fix(1000, 100) == S_OK && legacy.reads == 1 && !windows.positionRequests, "ilocation-fix-first");
+
+  // Query: the request's arguments, ILocation's creation and the reply's
+  // shape around Answer.
+  reset();
+  legacy.state = REPORT_NOT_SUPPORTED;
+  HRESULT created = S_OK;
+  const auto create = [&](loc::ComPtr<ILocation>* service) {
+    if (SUCCEEDED(created)) *service = &legacy;
+    return created;
+  };
+  const auto query = [&](bool fixing, const loc::Values& args, DWORD flags) {
+    reply.clear();
+    const DWORD result = loc::Query(fixing, args, flags, create, open, access, [] { return true; }, &reply);
+    clean();
+    return result;
+  };
+  need(query(false, {}, 0) == ERROR_SUCCESS && reply == loc::Values{L"0", L"4"} && !windows.accessRequests,
+       "query-status-geolocation");
+  created = REGDB_E_CLASSNOTREG;
+  capability.consent = {geo::kCapabilityDeniedByUser};
+  need(query(false, {}, 0) == ERROR_SUCCESS && reply == loc::Values{std::to_wstring(E_ACCESSDENIED)},
+       "query-status-hresult-reply");
+  missing = true;
+  need(query(false, {}, 0) == ERROR_SUCCESS && reply == loc::Values{std::to_wstring(REGDB_E_CLASSNOTREG)},
+       "query-no-location-at-all");
+  missing = false;
+  created = S_OK;
+  reset();
+  windows.accessStatus = geo::kStarted;
+  need(query(true, {L"60000", L"100"}, 1) == ERROR_SUCCESS &&
+           reply == loc::Values{std::to_wstring(HRESULT_FROM_WIN32(ERROR_TIMEOUT))} && access.pending() &&
+           windows.accessRequests == 1,
+       "query-fix-pending-prompt");
+  windows.accessStatus = geo::kCompleted;
+  need(query(true, {L"60000", L"1000"}, 0) == ERROR_SUCCESS && reply.size() == 9 && reply[0] == L"0" &&
+           windows.desired == 0 && windows.accessRequests == 2,
+       "query-fix");
+  need(query(false, {L"x"}, 0) == ERROR_INVALID_PARAMETER && query(false, {}, 1) == ERROR_INVALID_PARAMETER &&
+           query(true, {L"1", L"0"}, 0) == ERROR_INVALID_PARAMETER &&
+           query(true, {L"1", L"30001"}, 0) == ERROR_INVALID_PARAMETER &&
+           query(true, {L"86400001", L"1"}, 0) == ERROR_INVALID_PARAMETER &&
+           query(true, {L"1", L"1"}, 2) == ERROR_INVALID_PARAMETER && reply.empty(),
+       "query-arguments");
+  reset();
+  need(objects == 0, "geolocation-released");
+
+  // This Windows' own classes, as the helper opens them: the status check
+  // answers at once, in the reply's shape, whatever the account allows.
+  {
+    loc::Geolocation real;
+    if (SUCCEEDED(loc::OpenGeolocation(&real))) need(real.statics && real.locator, "real-geolocation");
+    loc::Values answer;
+    const auto started = GetTickCount64();
+    need(loc::Query(false, {}, 0, [] { return true; }, &answer) == ERROR_SUCCESS &&
+             ((answer.size() == 1 && _wtoi(answer[0].c_str()) < 0) ||
+              (answer.size() == 2 && answer[0] == L"0" && (answer[1] == L"3" || answer[1] == L"4"))) &&
+             GetTickCount64() - started < 2000 && !loc::HelperAccess().pending(),
+         "real-status");
+  }
 }
 
 inline void Check(void (*need)(bool, const char*)) {
