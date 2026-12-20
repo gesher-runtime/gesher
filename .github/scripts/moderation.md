@@ -69,10 +69,15 @@ A download only counts when its result is run within one statement:
   `… | % { iex $_ }`, `… | powershell -`, `curl … | sh`); a download that is
   the argument of `iex` (`iex (irm …)`,
   `iex ((New-Object Net.WebClient).DownloadString(…))`,
-  `[scriptblock]::Create((irm …))`); `powershell -c (irm …)`; or a statement
+  `[scriptblock]::Create((irm …))`), also after up to four switches or
+  block comments (`iex -Command:(irm …)`, `iex -ErrorAction Stop (irm …)`,
+  `iex <# #> (irm …)`); `powershell -c (irm …)`; or a statement
   with a download that is assigned to a variable (`$v = irm …`, `$v += irm …`,
-  `$v = $w + (irm …)`) followed within 2000 characters by a statement that
-  runs the variable (`iex $v`, `iex ($w + $v)`, `$v | iex`). Downloads are `irm`, `iwr`,
+  `$v = $w + (irm …)`, `$v = ';' + (irm …)`: a `;` or line end inside a
+  string or here-string does not end the statement) followed within 2000
+  characters by a statement that runs the variable (`iex $v`,
+  `iex ($w + $v)`, `$v | iex`, `powershell -c $v`, `powershell $v`).
+  Downloads are `irm`, `iwr`,
   `curl`, `wget`, `Invoke-RestMethod`, `Invoke-WebRequest`,
   `DownloadString`/`DownloadData`/`OpenRead`, `GetStringAsync`/
   `GetByteArrayAsync` and `[Net.WebRequest]::Create`. A web client, `iex`,
@@ -129,7 +134,15 @@ read as an instruction. A link's text is read for instructions only (see 2).
    (no `$` in double quotes) up to the end of the command, or one quoted
    string for `DownloadString(…)`. A variable, `$(…)`, an array or splat
    (`@`), or a bracket, where `-replace`, `+`, `-f`, `-join` or an index can
-   build another host, counts as an unknown host.
+   build another host, counts as an unknown host. So does any argument of
+   the download, the value of `-Uri:value` included, that may be an address
+   (a word with a dot, slash, colon, backslash or digit) but is not a
+   well-known installer's: a bare IP address (`irm 45.12.3.4/x`),
+   `localhost:8080`, or a host after a switch that takes a value
+   (`irm -Method Get host/x`, `curl -A x host/x`), so an installer named
+   elsewhere on the line (`… | iex # https://get.scoop.sh`) cannot vouch for
+   it. Switches, plain words (`Get`) and numbers below 2^24 (`--retry 3`,
+   which reach no host) are not addresses.
 5. Otherwise the text is kept and the run logs a notice, so a maintainer can
    judge it: for example a bug report that mentions installing adb with
    Scoop's documented one-liner, or an issue body that mentions a command
@@ -169,8 +182,12 @@ A string matcher can be evaded by someone who tries. Known gaps:
 - a download whose host is spelled out elsewhere (`irm $u` with `$u` set on
   another line) counts as an unknown host, which removes a comment but not an
   issue body;
-- a pipeline whose `| iex` is on a later line than its download
-  (`irm (…` on one line, `…) | iex` on the next) is not found;
+- a pipeline whose `| iex` is on a later line than its download is not
+  found: `irm (…` on one line and `…) | iex` on the next, or PowerShell 7's
+  leading pipe (`irm …` on one line, `| iex` at the start of the next);
+- a block comment that spans lines inside a command (`irm <#` then
+  `#> host | iex` on the next line), and more than four switches or block
+  comments between `iex` and its argument;
 - a well-known installer's command that a shell changes before running it in
   ways PowerShell does not, such as a POSIX shell's backtick command
   substitution (backticks are read as PowerShell escapes and dropped);
@@ -185,10 +202,11 @@ installer's one-liner. A comment that warns only with weak words ("careful",
 "beware", "fake") about a command that reaches an unknown host is removed
 too, and so is a contributor's comment that mentions a real installer's
 one-liner when the same statement also names another host (for example a
-`-Proxy` URL), an installer published under `deno.land/x`, or prose on
-the same line as a real installer's command that names a download with a
-bracket after it ("… `| iex` and curl (the old one) failed"), since prose and
-inline code are read together.
+`-Proxy` URL) or gives its download an argument that looks like an address
+(a file name such as `-OutFile a.ps1`), an installer published under
+`deno.land/x`, or prose on the same line as a real installer's command that
+names a download with a bracket after it ("… `| iex` and curl (the old
+one) failed"), since prose and inline code are read together.
 
 A removed comment cannot be restored from the log; GitHub's notification email
 of the comment still holds it. A replaced issue body stays in the issue's edit

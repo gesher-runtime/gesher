@@ -236,14 +236,19 @@ const DL = String.raw`(?:(?<![\w$.\/:-])(?:irm|iwr|curl|wget|invoke-restmethod|i
 // brackets, `$(`, casts and static calls, `New-Object Net.WebClient` and a variable.
 const ARGUMENT_PREFIX = String.raw`(?:[\s($"@{&]|-command\b|\$[\w:]{1,40}|\[[\w.]{1,80}\](?:\s*::\s*[\w.]{1,40}\s*\()?|new-object\s+[\w.]{1,80}\s*\)?){0,16}`;
 const OPENS_ARGUMENT = String.raw`(?:\s+-command)?\s*(?:[($"@{]|\$\w)`;
+// What may stand between a runner and its argument: up to four switches
+// (`-C`, `-Command:`, `-Verbose`, `-ErrorAction Stop`) and block comments
+// (`<# #>`). Each part starts with `-` or `<#`, so the parts never overlap.
+const RUNNER_SWITCHES = String.raw`(?:\s*(?:<#(?:[^#\n]|#(?!>)){0,100}#>|-[a-z]\w{0,30}(?::|\s+(?:[a-z]\w{0,20}|'\w{0,20}'|"\w{0,20}")(?![\w:]))?)){0,4}`;
 // What a download can be piped into to run it.
 const RUNNER = String.raw`(?:(?:%|foreach-object|foreach)\s*\{\s*)?(?:${EXE}|(?:powershell|pwsh|cmd)(?:\.exe)?(?![\w-])|(?:ba|z|da|k)?sh(?![\w-]))`;
 
 const FLOWS = [
   // irm host | iex, (New-Object Net.WebClient).DownloadString(u) | % { iex $_ }, curl u | sh
   new RegExp(String.raw`${DL}(?=[\s(]*[^\s|(])[^\n;]{0,400}?\|\s*${RUNNER}`, 'gi'),
-  // iex (irm host), iex ((New-Object Net.WebClient).DownloadString(u)), [scriptblock]::Create((irm u))
-  new RegExp(String.raw`${EXE}(?=${OPENS_ARGUMENT})${ARGUMENT_PREFIX}${DL}`, 'gi'),
+  // iex (irm host), iex ((New-Object Net.WebClient).DownloadString(u)), [scriptblock]::Create((irm u)),
+  // iex -Command:(irm host), iex -ErrorAction Stop <# #> (irm host)
+  new RegExp(String.raw`${EXE}${RUNNER_SWITCHES}(?=${OPENS_ARGUMENT})${ARGUMENT_PREFIX}${DL}`, 'gi'),
   // powershell -c (irm u), started from PowerShell: the download becomes the command
   new RegExp(String.raw`(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])[^\n|;]{0,120}?\s[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?\s+"?\$?\([\s(]*${DL}`, 'gi'),
 ];
@@ -255,6 +260,10 @@ const ASSIGNMENT = /\$(\w{1,40})\s*\+?=(?!=)\s*/g;
 // runner. Every variable in it counts as run (`iex ($a + $b)`, `"$a$b" | iex`).
 const RUN_ARGUMENT = new RegExp(String.raw`${EXE}([^\n;|]{0,300})`, 'gi');
 const PIPE_RUN = new RegExp(String.raw`\|\s*${RUNNER}`, 'gi');
+// PowerShell started with a variable as its command: `powershell -c $v`,
+// `pwsh -Command "$v"` or `powershell $v`.
+const SHELL_RUN = new RegExp(String.raw`(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])` +
+  String.raw`(?:[^\n|;]{0,120}?\s[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?:?)?\s*("?\$[^\n;|]{0,300})`, 'gi');
 const VARIABLE = /\$\{?(\w{1,40})/g;
 
 // mshta runs an HTML application straight from a URL.
@@ -355,14 +364,38 @@ function firstFrom(list, value) {
   return low;
 }
 
+// Where the string that opens at `at` closes, before `limit`, or -1: a
+// here-string (`@'` or `@"` at the end of a line) runs to `'@` or `"@` at the
+// start of a line, another string to its closing quote (backtick escapes are
+// already undone; a doubled quote reads as two strings, which ends the same).
+// A quote opens a string only at the start of a word, so an apostrophe in
+// prose ("don't") opens none. Once a kind of string is found unclosed (in
+// `unclosed`), no later one of that kind can close.
+function stringEnd(text, at, limit, unclosed) {
+  const here = text[at] === '@' && /^@(['"])[ \t]*\r?\n/.exec(text.slice(at, at + 40));
+  const kind = here ? `@${here[1]}` : text[at];
+  if (unclosed.has(kind) || (!here && (kind === '@' || /[\w$]/.test(text[at - 1] || '')))) return -1;
+  for (let close = at + (here ? here[0].length - 1 : 1); close < limit; close++) {
+    if (here ? text[close] === '\n' && text[close + 1] === here[1] && text[close + 2] === '@'
+      : text[close] === kind) return here ? close + 2 : close;
+  }
+  unclosed.add(kind);
+  return -1;
+}
+
 // Where the statement starting at `index` ends: the first `;` or line end at
-// or after `from` outside the brackets it opened, at most SPAN characters on.
+// or after `from` outside the brackets and strings it opened, at most SPAN
+// characters on.
 function statementEnd(text, index, from) {
   const limit = Math.min(text.length, index + SPAN);
+  const unclosed = new Set();
   let depth = 0;
   for (let at = index; at < limit; at++) {
     const char = text[at];
-    if (char === '(' || char === '{') depth++;
+    if (char === "'" || char === '"' || char === '@') {
+      const close = stringEnd(text, at, limit, unclosed);
+      if (close !== -1) at = close;
+    } else if (char === '(' || char === '{') depth++;
     else if ((char === ')' || char === '}') && depth > 0) depth--;
     else if ((char === ';' || char === '\n') && depth === 0 && at >= from) return at;
   }
@@ -385,6 +418,7 @@ function addFlows(text, found) {
     }
   };
   for (const match of text.matchAll(RUN_ARGUMENT)) ran(match[1], match.index);
+  for (const match of text.matchAll(SHELL_RUN)) ran(match[1], match.index);
   for (const match of text.matchAll(PIPE_RUN)) {
     // What is piped: back to the start of the statement, at most 300 characters.
     const before = text.slice(Math.max(0, match.index - 300), match.index);
@@ -512,27 +546,50 @@ function hostsIn(span) {
 const isKnownInstaller = (host) => KNOWN_INSTALLER_HOSTS.some((known) => host === known || host.endsWith(`.${known}`));
 
 // A method's argument written as one quoted string.
-const QUOTED_ARGUMENT = /\s*(?:'[^'\n]{0,1000}'|"[^"$\n]{0,1000}")\s*\)/y;
+const QUOTED_ARGUMENT = /\s*(?:'([^'\n]{0,1000})'|"([^"$\n]{0,1000})")\s*\)/y;
+// A download command's argument: a quoted string or a run of other characters.
+const ARGUMENT_TOKEN = /'[^']*'|"[^"]*"|[^\s'"]+/g;
 
-// True when every download in a command is given its address as written:
-// a method gets one quoted string, and a download command only switches,
-// plain words and quoted strings up to the end of its command (`|`, `;`, `)`,
-// `}` or the line end). A variable, a subexpression, an array or splat, or a
-// bracket (where `-replace`, `+`, `-f`, `-join` and indexing can build another
-// host) makes the address unreadable, so the host that appears in it is not
-// trusted. Arguments that several downloads share are read once.
+// True when an argument of a download names no address other than a
+// well-known installer's. A switch (`-Method`, `--tlsv1.2`) and a plain word
+// (`Get`, `=https`) name none, nor does a number below 2^24 (`--retry 3`),
+// which as an address is in 0.0.0.0/8 and reaches no host. Any other word with
+// a dot, slash, colon, backslash or digit in it, the value of `-Uri:value`
+// included, may be an address, so it must be one whose every host hostsIn
+// reads as a well-known installer: a bare IP address, `localhost:8080` or a
+// host given after a switch that takes a value (`-UserAgent get.scoop.sh
+// host/x`) is not trusted.
+function installerArgument(token) {
+  const value = /^-[\w-]*:(.+)$/.exec(token);
+  if (token.startsWith('-') && !value) return true;
+  const bare = (value ? value[1] : token).replace(/^['"]|['"]$/g, '');
+  if (!/\w/.test(bare) || !/[.\/:\\\d]/.test(bare) || /^\d{1,7}$/.test(bare)) return true;
+  const hosts = hostsIn(`'${bare}'`);
+  return hosts.length > 0 && hosts.every(isKnownInstaller);
+}
+
+// True when every download in a command is given a well-known installer's
+// address as written: a method gets one quoted string, and a download command
+// only switches, plain words and quoted strings up to the end of its command
+// (`|`, `;`, `)`, `}` or the line end), each of them an installer's address
+// or no address at all (see installerArgument). A variable, a subexpression,
+// an array or splat, or a bracket (where `-replace`, `+`, `-f`, `-join` and
+// indexing can build another host) makes the address unreadable, so the host
+// that appears in it is not trusted. Arguments that several downloads share
+// are read once.
 function literalDownloads(span) {
   let checked = 0;
   for (const match of span.matchAll(DOWNLOAD)) {
     let at = match.index + match[0].length;
     if (match[0].endsWith('(')) {
       QUOTED_ARGUMENT.lastIndex = at;
-      if (!QUOTED_ARGUMENT.test(span)) return false;
+      const argument = QUOTED_ARGUMENT.exec(span);
+      if (!argument || !installerArgument(`'${argument[1] ?? argument[2]}'`)) return false;
       continue;
     }
     // Arguments already read for an earlier download end where these do.
-    at = Math.max(at, checked);
-    for (; at < span.length; at++) {
+    const from = Math.max(at, checked);
+    for (at = from; at < span.length; at++) {
       const char = span[at];
       if ('\n|;)}'.includes(char)) break;
       if (char === "'" || char === '"') {
@@ -544,6 +601,9 @@ function literalDownloads(span) {
       } else if ('$@({[],+'.includes(char)) {
         return false;
       }
+    }
+    for (const token of span.slice(from, at).match(ARGUMENT_TOKEN) || []) {
+      if (!installerArgument(token)) return false;
     }
     checked = at;
   }
