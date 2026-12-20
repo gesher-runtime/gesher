@@ -409,7 +409,8 @@ DWORD Query(uint32_t operation, const std::vector<std::wstring> &args,
     media::Policy query;
     query.check = media::Check::kLive;
     uint32_t answer = 0;
-    const auto deadline = GetTickCount64() + 1500;
+    const auto deadline =
+        GetTickCount64() + gesher::desktop_location::kLiveWait;
     return gesher::binder_bootstrap::Transfer(policy, &query, sizeof(query),
                                               true, deadline) &&
            gesher::binder_bootstrap::Transfer(policy, &answer, sizeof(answer),

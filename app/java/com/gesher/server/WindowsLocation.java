@@ -217,8 +217,11 @@ public final class WindowsLocation {
     }
 
     /**
-     * One position from Windows (blocks up to {@code timeoutMs}), as a Location of
-     * {@code provider}. {@code high}: DesiredAccuracy High (satellites when there are any).
+     * One position from Windows, as a Location of {@code provider}. The fix waits up to
+     * {@code timeoutMs}. On the desktop (protected runtime) path the call can also take the
+     * location helper's setup and its round trips beyond {@code timeoutMs}: the fix's waits end
+     * within 28 s of the helper taking the request, and the exchange within the client's 35 s.
+     * {@code high}: DesiredAccuracy High (satellites when there are any).
      */
     public static Location fix(String provider, boolean high, long maxAgeMs, long timeoutMs)
             throws WindowsException {

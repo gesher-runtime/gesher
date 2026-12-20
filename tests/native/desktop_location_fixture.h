@@ -5,6 +5,7 @@
 #pragma once
 #include <cstdlib>
 #include <type_traits>
+#include <utility>
 #include "../../compat/binder/desktop_location.h"
 
 namespace location_fixture {
@@ -12,6 +13,8 @@ struct Sensor final : ILocation, ILatLongReport {
   ULONG refs = 1;
   bool registered = false, revoke = false, stale = false, high = false;
   unsigned reads = 0;
+  // ms the next GetReportStatus takes (a slow ILocation), once.
+  DWORD pause = 0;
   LOCATION_REPORT_STATUS state = REPORT_RUNNING;
   HRESULT next = S_OK;
   double latitude = 12.123456789;
@@ -41,6 +44,7 @@ struct Sensor final : ILocation, ILatLongReport {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetReportStatus(REFIID, LOCATION_REPORT_STATUS* out) override {
+    if (pause) Sleep(std::exchange(pause, 0));
     *out = state;
     return S_OK;
   }
@@ -356,8 +360,11 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   int pin[std::size(locators)] = {-1, -1, -1, -1}, drop[std::size(locators)] = {-1, -1, -1, -1};
   bool missing = false, consent = true, fixing = false;
   unsigned opened = 0, instances = 0, answersBefore = 0, positionsBefore = 0;
+  // ms the next activation takes (a slow Geolocation), once.
+  DWORD slowOpen = 0;
   const auto open = [&](loc::Geolocation* g) -> HRESULT {
     ++opened;
+    if (slowOpen) Sleep(std::exchange(slowOpen, 0));
     if (missing) return REGDB_E_CLASSNOTREG;
     if (instances >= std::size(locators)) std::abort();
     auto& locator = locators[instances];
@@ -582,6 +589,23 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   windows.positionStatus = geo::kReady;
   need(fix(1000, 100) == E_ACCESSDENIED && reply.empty() && windows.positionRequests == 1,
        "revoked-after-allow-consent-refused");
+  // Only Disabled denies: NoData or Initializing, on the Geolocator that
+  // found the position or on the re-check's, still gives the position.
+  const auto delivered = [&](HRESULT hr) {
+    return hr == S_OK && reply.size() == 9 && reply[0] == L"0" && reply[1] == L"12.123456789" &&
+           reply[2] == L"-45.6789" && reply[3] == L"35" && reply[4] == L"120.5" && reply[5] == L"3" &&
+           reply[6] == L"90" && reply[7] == L"1.5" && windows.positionRequests == 1 && instances == 3;
+  };
+  for (const int after : {geo::kNoData, geo::kInitializing}) {
+    reset();
+    windows.positionStatus = geo::kReady;
+    drop[1] = after;
+    need(delivered(fix(1000, 100)), "position-geolocator-not-disabled-delivers");
+    reset();
+    windows.positionStatus = geo::kReady;
+    windows.positionStatusAfterFix = after;
+    need(delivered(fix(1000, 100)), "recheck-geolocator-not-disabled-delivers");
+  }
   // The caller gone once Windows has answered: no position is requested.
   reset();
   need(fix(1000, 1) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && reply.empty() && windows.accessRequests == 1 &&
@@ -718,6 +742,41 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
          "ilocation-fix-budget-capped");
   }
   legacy.stale = false;
+  // A fix's time starts once its setup is done: a slow ILocation status or
+  // a slow Geolocation activation does not shorten it.
+  reset();
+  legacy.state = REPORT_RUNNING;
+  legacy.stale = true;
+  legacy.pause = 400;
+  {
+    const auto started = GetTickCount64();
+    need(fixIn(loc::kFixBudget, 900, [] { return true; }) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) &&
+             reply.empty() && legacy.reads && !instances && GetTickCount64() - started >= 1250 &&
+             GetTickCount64() - started < 1900,
+         "ilocation-fix-timeout-after-slow-status");
+  }
+  legacy.stale = false;
+  legacy.state = REPORT_NOT_SUPPORTED;
+  reset();
+  windows.accessStatus = geo::kStarted;
+  slowOpen = 400;
+  {
+    const auto started = GetTickCount64();
+    need(fixIn(loc::kFixBudget, 900, [] { return true; }) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) &&
+             reply.empty() && access.pending() && !windows.positionRequests &&
+             GetTickCount64() - started >= 1250 && GetTickCount64() - started < 1900,
+         "geolocation-fix-timeout-after-slow-open");
+  }
+  // The budget still counts that setup.
+  reset();
+  legacy.pause = 400;
+  windows.accessStatus = geo::kStarted;
+  {
+    const auto started = GetTickCount64();
+    need(fixIn(700, 30000, [] { return true; }) == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && reply.empty() &&
+             GetTickCount64() - started >= 650 && GetTickCount64() - started < 1300,
+         "fix-budget-counts-slow-setup");
+  }
 
   // Query: the request's arguments, ILocation's creation and the reply's
   // shape around Answer.
@@ -783,12 +842,15 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   }
   legacy.state = REPORT_NOT_SUPPORTED;
   legacy.stale = false;
-  // ... while the whole fix ends kFixBudget after Query's start (ILocation's
-  // creation included), which leaves the client's wait room for the rest of
-  // the exchange.
+  // ... while the fix's waits end kFixBudget (28 s) after Query's start
+  // (ILocation's creation included), which leaves the client's wait room for
+  // every margin the budget reserves.
   reset();
   slow = 1000;
-  need(loc::kFixBudget + 6000 <= gesher::binder::desktop_filesystem_wire::kLocationFixWait &&
+  need(loc::kFixBudget == 28000 &&
+           loc::kFixBudget + loc::kStartMargin + 3 * loc::kLiveWait + loc::kPositionGrace +
+                   loc::kOpenMargin <=
+               gesher::binder::desktop_filesystem_wire::kLocationFixWait &&
            query(true, {L"60000", L"30000"}, 0) == ERROR_SUCCESS && reply.size() == 9 &&
            windows.timeout <= static_cast<int64_t>(loc::kFixBudget - 900) * 10000 &&
            windows.timeout > static_cast<int64_t>(loc::kFixBudget - 2500) * 10000,

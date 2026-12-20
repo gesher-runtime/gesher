@@ -86,9 +86,10 @@ Windows without them (no location service, no Media Foundation) gets clean
   (in the Geolocation fallback, `GetGeopositionAsync` with the caller's maximum
   age and the time left, canceled at the deadline or when the caller is gone).
   The caller's time counts from when the fix itself starts, once the helper
-  has set up the location API, and the whole request ends at most 29 s after
-  the helper starts on it, so that the reply reaches the SystemServer within
-  its 35 s wait.
+  has set up the location API, and the fix's waits end within 28 s of the
+  helper starting on the request, which leaves room within the SystemServer's
+  35 s wait for the helper's start, its checks that the caller is still there
+  and the permission check before the reply.
   Only a running provider with a current report can supply a fix. The helper
   checks permission again before returning the result (in the Geolocation
   fallback, the prompt-free status check: a consent withdrawn meanwhile is a

@@ -233,6 +233,9 @@ inline const HRESULT kAccessUndecided = HRESULT_FROM_WIN32(ERROR_NOT_READY);
 
 // Await's polling interval while Windows completes an operation.
 constexpr DWORD kPoll = 50;
+// How far a position wait runs past Windows' own time-out, so that Windows'
+// answer is the one seen.
+constexpr DWORD kPositionGrace = 250;
 
 // The location capability's consent, where Windows has AppCapability. A
 // failure leaves `capability` null.
@@ -506,8 +509,7 @@ HRESULT GeoFix(const Geolocation& geolocation, Open open, AccessRequest& access,
       geo::TimeSpan{static_cast<int64_t>(remaining) * 10000}, request.GetAddressOf());
   if (FAILED(hr)) return hr;
   if (!request) return E_POINTER;
-  // A little past Windows' own time-out, so that its answer is the one seen.
-  if (FAILED(hr = Await(request.Get(), remaining + 250, live))) return hr;
+  if (FAILED(hr = Await(request.Get(), remaining + kPositionGrace, live))) return hr;
   ComPtr<geo::IGeoposition> position;
   if (FAILED(hr = request->GetResults(position.GetAddressOf()))) return hr;
   if (!position) return E_POINTER;
@@ -557,23 +559,34 @@ HRESULT GeoFix(const Geolocation& geolocation, Open open, AccessRequest& access,
   return S_OK;
 }
 
-// The longest a fix may take, counted from Query's start. The client waits
-// desktop_filesystem_wire's kLocationFixWait (35 s) for a fix's whole
-// exchange, and this leaves room for what this budget does not bound: a new
-// helper's start, the host's live() before Query, the live() a fix makes
-// before its reply and a live() a wait is in when the deadline passes (1.5 s
-// each at most), the 250 ms a position wait runs past Windows' own time-out,
-// and opening the re-check's Geolocator.
-constexpr DWORD kFixBudget = 29000;
-static_assert(kFixBudget + 6000 <= gesher::binder::desktop_filesystem_wire::kLocationFixWait);
+// The longest one live() takes: filesystem_desktop_host asks the client
+// whether its caller is still there and waits this long for the answer.
+constexpr DWORD kLiveWait = 1500;
+// A new helper's start before it reads the request.
+constexpr DWORD kStartMargin = 1500;
+// Once the deadline has passed: opening the re-check's Geolocator, reading
+// its status and a last poll.
+constexpr DWORD kOpenMargin = 500;
+
+// The client waits desktop_filesystem_wire's kLocationFixWait (35 s) for a
+// fix's whole exchange. kFixBudget bounds the fix's own waits, counted from
+// Query's start: they end within 28 s. The rest of the client's wait is kept
+// for what this budget does not bound: a new helper's start (kStartMargin);
+// the host's live() before Query, a live() a wait is in when the deadline
+// passes and the live() a fix makes before its reply (kLiveWait each); the
+// time a position wait runs past Windows' own time-out (kPositionGrace); and
+// opening the re-check's Geolocator (kOpenMargin).
+constexpr DWORD kFixBudget = 28000;
+static_assert(kFixBudget + kStartMargin + 3 * kLiveWait + kPositionGrace + kOpenMargin <=
+              gesher::binder::desktop_filesystem_wire::kLocationFixWait);
 
 // ILocation's answer, or Windows.Devices.Geolocation's where ILocation has
 // no position report or does not exist (`legacy` null, `created` its error).
 // A denial or any other ILocation answer stands. Without Geolocation the
 // ILocation reason is the one reported. `access` is the helper's shared
-// RequestAccessAsync, which only a fix uses. A fix ends `timeout` ms after it
-// starts (once ILocation's status is read or Geolocation is opened), and by
-// `budget` (GetTickCount64) at the latest.
+// RequestAccessAsync, which only a fix uses. A fix's waits end `timeout` ms
+// after it starts (once ILocation's status is read or Geolocation is
+// opened), and by `budget` (GetTickCount64) at the latest.
 template <class Open, class Live>
 HRESULT Answer(bool fix, bool high, DWORD age, ULONGLONG budget, DWORD timeout, ILocation* legacy,
                HRESULT created, Open open, AccessRequest& access, Live live, Values* values) {
@@ -597,8 +610,9 @@ HRESULT Answer(bool fix, bool high, DWORD age, ULONGLONG budget, DWORD timeout, 
 // The request's arguments checked, then Answer with ILocation from `create`
 // and Geolocation from `open`; a failure's HRESULT is the whole reply. A fix
 // has its `timeout` ms from when it starts, so that creating ILocation or
-// activating Geolocation does not shorten a short fix, and ends kFixBudget
-// after Query starts at the latest, which counts that setup too.
+// activating Geolocation does not shorten a short fix, and its waits end
+// kFixBudget (28 s) after Query starts at the latest, which counts that setup
+// too.
 template <class Create, class Open, class Live>
 DWORD Query(bool fix, const Values& args, DWORD flags, Create create, Open open, AccessRequest& access,
             Live live, Values* values) {
