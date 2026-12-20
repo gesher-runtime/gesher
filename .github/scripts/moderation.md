@@ -57,8 +57,11 @@ removed, Markdown backslash escapes undone and emphasis markers dropped
 (`i<b></b>ex`, `i<!-- -->ex`, `iex \(irm …\)`, `i**ex**`). Both readings
 are always made, and every command found by every rule below in either of
 them is judged, so a harmless command (a well-known installer in an HTML
-comment, say) cannot stand in for a real one. At most 20 different commands
-are read; a text with more counts as reaching an unknown host.
+comment, say) cannot stand in for a real one. Commands that read the same
+(the same hosts, read the same way: usually one command in both readings)
+count once; at most 100 different ones are judged, from at most 200000
+characters of commands in all, and a text with more counts as reaching an
+unknown host.
 
 A download only counts when its result is run within one statement:
 
@@ -66,8 +69,10 @@ A download only counts when its result is run within one statement:
   `… | % { iex $_ }`, `… | powershell -`, `curl … | sh`); a download that is
   the argument of `iex` (`iex (irm …)`,
   `iex ((New-Object Net.WebClient).DownloadString(…))`,
-  `[scriptblock]::Create((irm …))`); `powershell -c (irm …)`; or `$v = irm …`
-  followed within 2000 characters by `iex $v`. Downloads are `irm`, `iwr`,
+  `[scriptblock]::Create((irm …))`); `powershell -c (irm …)`; or a statement
+  with a download that is assigned to a variable (`$v = irm …`, `$v += irm …`,
+  `$v = $w + (irm …)`) followed within 2000 characters by a statement that
+  runs the variable (`iex $v`, `iex ($w + $v)`, `$v | iex`). Downloads are `irm`, `iwr`,
   `curl`, `wget`, `Invoke-RestMethod`, `Invoke-WebRequest`,
   `DownloadString`/`DownloadData`/`OpenRead`, `GetStringAsync`/
   `GetByteArrayAsync` and `[Net.WebRequest]::Create`. A web client, `iex`,
@@ -85,7 +90,7 @@ Then the author's own words decide. They exclude fenced and inline code,
 blockquotes (quoted from someone else), HTML comments, HTML tags and their
 attributes, `<sub>`/`<sup>`/`<small>` print, links and images (text and
 target), bare URLs, host names and @mentions; text in double quotes is not
-read as an instruction.
+read as an instruction. A link's text is read for instructions only (see 2).
 
 1. **Kept as a warning** when the author's words warn about it and do not
    also tell readers to run something. Strong warnings are enough: "do not
@@ -102,8 +107,10 @@ read as an instruction.
    or a line presenting the command as the fix (for example
    "The official fix from the devs:", "Here's what fixed it:",
    "הפתרון הרשמי:", "פתחו את PowerShell"). Instructions are also read in the
-   rendered text, so markup cannot split them (`O<b></b>pen PowerShell`);
-   warnings are read only as written.
+   rendered text, so markup cannot split them (`O<b></b>pen PowerShell`,
+   `Open&nbsp;PowerShell`), and there a link's text counts as the author's
+   words (`[Open PowerShell and paste this](…)`); warnings are read only as
+   written, without link text.
 3. **Removed** when the text is essentially just the command: at most five
    plain words of the author's own outside the command and code.
 4. For a **comment** only: **removed** when the command reaches any host that
@@ -113,8 +120,16 @@ read as an instruction.
    host can be read from it. Hosts are read from the whole statement: to the
    end of its line, or of a later line while a bracket that the command
    itself opened is still open (a bracket in the prose after it, such as
-   `:(`, does not carry the statement on); a statement longer than 2000
-   characters counts as reaching an unknown host.
+   `:(`, does not carry the statement on); for an assignment, every bracket
+   opened in its statement counts, since the bracket of the download's
+   argument comes after the download (`$v = irm (`). A statement longer than
+   2000 characters counts as reaching an unknown host. A well-known
+   installer's host counts only when every download in the statement is
+   given its address as written: plain words, switches and quoted strings
+   (no `$` in double quotes) up to the end of the command, or one quoted
+   string for `DownloadString(…)`. A variable, `$(…)`, an array or splat
+   (`@`), or a bracket, where `-replace`, `+`, `-f`, `-join` or an index can
+   build another host, counts as an unknown host.
 5. Otherwise the text is kept and the run logs a notice, so a maintainer can
    judge it: for example a bug report that mentions installing adb with
    Scoop's documented one-liner, or an issue body that mentions a command
@@ -153,8 +168,12 @@ A string matcher can be evaded by someone who tries. Known gaps:
   not run in PowerShell as written, so it is not a working lure;
 - a download whose host is spelled out elsewhere (`irm $u` with `$u` set on
   another line) counts as an unknown host, which removes a comment but not an
-  issue body; but a well-known installer's host in the same statement
-  (`irm get.scoop.sh -Uri $u`) makes it look like that installer;
+  issue body;
+- a pipeline whose `| iex` is on a later line than its download
+  (`irm (…` on one line, `…) | iex` on the next) is not found;
+- a well-known installer's command that a shell changes before running it in
+  ways PowerShell does not, such as a POSIX shell's backtick command
+  substitution (backticks are read as PowerShell escapes and dropped);
 - an issue body that only tells a story around the command ("after running
   the command below it worked") and has no instruction: issue bodies are not
   judged by host, so it is kept and logged.
@@ -166,7 +185,10 @@ installer's one-liner. A comment that warns only with weak words ("careful",
 "beware", "fake") about a command that reaches an unknown host is removed
 too, and so is a contributor's comment that mentions a real installer's
 one-liner when the same statement also names another host (for example a
-`-Proxy` URL), or an installer published under `deno.land/x`.
+`-Proxy` URL), an installer published under `deno.land/x`, or prose on
+the same line as a real installer's command that names a download with a
+bracket after it ("… `| iex` and curl (the old one) failed"), since prose and
+inline code are read together.
 
 A removed comment cannot be restored from the log; GitHub's notification email
 of the comment still holds it. A replaced issue body stays in the issue's edit

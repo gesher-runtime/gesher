@@ -73,8 +73,8 @@ function decodeEntities(text) {
   return text
     .replace(/&#(\d{1,7});?/g, (whole, code) => codePoint(Number(code), whole))
     .replace(/&#x([0-9a-f]{1,6});?/gi, (whole, code) => codePoint(parseInt(code, 16), whole))
-    .replace(/&(quot|apos|lt|gt|amp);/gi, (whole, name) =>
-      ({quot: '"', apos: "'", lt: '<', gt: '>', amp: '&'})[name.toLowerCase()]);
+    .replace(/&(quot|apos|lt|gt|amp|nbsp|ensp|emsp|thinsp);/gi, (whole, name) =>
+      ({quot: '"', apos: "'", lt: '<', gt: '>', amp: '&'})[name.toLowerCase()] ?? ' ');
 }
 
 function codePoint(value, fallback) {
@@ -247,12 +247,15 @@ const FLOWS = [
   // powershell -c (irm u), started from PowerShell: the download becomes the command
   new RegExp(String.raw`(?<![\w-])(?:powershell|pwsh)(?:\.exe)?(?![\w-])[^\n|;]{0,120}?\s[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?\s+"?\$?\([\s(]*${DL}`, 'gi'),
 ];
-// $v = <download> ... iex $v
-const ASSIGN_DOWNLOAD = new RegExp(String.raw`\$(\w{1,40})\s*=\s*${ARGUMENT_PREFIX}${DL}`, 'gi');
-const VARIABLE_RUN = [
-  new RegExp(String.raw`${EXE}(?:\s+-command)?[\s($"@{]{0,10}\$(\w{1,40})`, 'gi'),
-  new RegExp(String.raw`\$(\w{1,40})(?:\s*\.\s*\w{1,40}){0,3}\s*\|\s*${RUNNER}`, 'gi'),
-];
+const DOWNLOAD = new RegExp(DL, 'gi');
+// $v = ... (or +=); a statement with a download in it that is assigned to a
+// variable which a later statement runs (`$v = irm …` ... `iex $v`).
+const ASSIGNMENT = /\$(\w{1,40})\s*\+?=(?!=)\s*/g;
+// A statement that runs text: `iex` and its argument, or what is piped into a
+// runner. Every variable in it counts as run (`iex ($a + $b)`, `"$a$b" | iex`).
+const RUN_ARGUMENT = new RegExp(String.raw`${EXE}([^\n;|]{0,300})`, 'gi');
+const PIPE_RUN = new RegExp(String.raw`\|\s*${RUNNER}`, 'gi');
+const VARIABLE = /\$\{?(\w{1,40})/g;
 
 // mshta runs an HTML application straight from a URL.
 const REMOTE_HTA = /(?<![\w-])mshta(?:\.exe)?['"]?\s+['"]?(?:https?:|\\\\|vbscript:|javascript:|[\w-]{1,63}(?:\.[\w-]{1,63}){1,10}\/)/gi;
@@ -267,17 +270,22 @@ const ENCODED = /(?<![\w-])[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc
 // Anything that reaches the network, for the decoded text of an encoded command.
 const NETWORK = new RegExp(String.raw`${DL}|start-bitstransfer|\.downloadfile\s*\(|\b(?:https?|ftp):\/\/|\\\\[\w.-]+[@\\]`, 'i');
 
-// The most commands read for their hosts; a text with more counts as reaching an unknown host.
-const MAX_SPANS = 20;
+// The most commands judged: commands that read the same hosts the same way
+// count once. A text with more counts as reaching an unknown host.
+const MAX_SPANS = 100;
+// The most characters of commands read, repeats included: this bounds the
+// work. A text with more counts as reaching an unknown host.
+const MAX_READ = 200000;
 // The longest command read for its hosts; a longer one counts as reaching an unknown host.
 const SPAN = 2000;
 
-// The command from `index` to the end of its statement: past `end` (the end
-// of the match that found it) to the end of that line, or of a later line
-// while a bracket opened inside the match is still open. A bracket opened in
-// the prose after the command (`... | iex :(`) does not carry the statement
-// onto later lines. `cut` is set when the statement runs past SPAN characters.
-function spanAt(text, index, end = index) {
+// The command from `index` to the end of its statement: past `end` to the end
+// of that line, or of a later line while a bracket opened before `end` is
+// still open. Callers pass the end of what is the command's own: the match
+// that found it, or for an assignment its whole statement. A bracket opened in the
+// prose after that (`... | iex :(`) does not carry the statement onto later
+// lines. `cut` is set when the statement runs past SPAN characters.
+function spanAt(text, index, end) {
   const limit = Math.min(text.length, index + SPAN);
   let depth = 0;
   // The lowest depth since the match ended: above 0 while a bracket of the match is open.
@@ -296,27 +304,70 @@ function spanAt(text, index, end = index) {
   return {text: text.slice(index, limit), cut: limit < text.length};
 }
 
-// Collects the commands found, each text once and at most MAX_SPANS of them;
-// the rule of the first one names the result. `add` returns false, and sets
-// `cut`, once it is full.
+// Collects the commands found with what the decision reads of each: its
+// hosts, whether every download in it is given a plain address, and whether
+// it was cut. Commands that read the same (the written and the rendered view
+// of one command, or one installer's line repeated) are kept once, at most
+// MAX_SPANS of them from at most MAX_READ characters of commands; the rule of
+// the first one names the result. `add` returns false, and sets `cut`, once it
+// is full.
 function collector() {
   const found = {rule: null, spans: [], cut: false};
-  const seen = new Set();
+  const read = new Set();
+  const judged = new Set();
+  let chars = 0;
   found.add = (rule, span) => {
-    if (seen.has(span.text)) return true;
-    if (found.spans.length >= MAX_SPANS) {
+    chars += span.text.length;
+    if (found.cut || chars > MAX_READ) {
       found.cut = true;
       return false;
     }
+    if (read.has(span.text)) return true;
+    read.add(span.text);
+    const hosts = [...new Set(hostsIn(span.text))].sort();
+    const literal = literalDownloads(span.text);
+    const key = `${span.cut} ${literal} ${hosts.join(' ')}`;
+    if (!judged.has(key)) {
+      if (found.spans.length >= MAX_SPANS) {
+        found.cut = true;
+        return false;
+      }
+      judged.add(key);
+      found.spans.push({text: span.text, cut: span.cut, hosts, literal});
+    }
     found.rule = found.rule || rule;
-    seen.add(span.text);
-    found.spans.push(span);
     return true;
   };
   return found;
 }
 
 const matchSpan = (text, match) => spanAt(text, match.index, match.index + match[0].length);
+
+// The first index in the sorted `list` at or after `value`.
+function firstFrom(list, value) {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (list[mid] < value) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+// Where the statement starting at `index` ends: the first `;` or line end at
+// or after `from` outside the brackets it opened, at most SPAN characters on.
+function statementEnd(text, index, from) {
+  const limit = Math.min(text.length, index + SPAN);
+  let depth = 0;
+  for (let at = index; at < limit; at++) {
+    const char = text[at];
+    if (char === '(' || char === '{') depth++;
+    else if ((char === ')' || char === '}') && depth > 0) depth--;
+    else if ((char === ';' || char === '\n') && depth === 0 && at >= from) return at;
+  }
+  return limit;
+}
 
 function addFlows(text, found) {
   for (const pattern of FLOWS) {
@@ -326,30 +377,35 @@ function addFlows(text, found) {
   }
   // A download stored in a variable that a later statement runs.
   const runs = new Map();
-  for (const pattern of VARIABLE_RUN) {
-    for (const match of text.matchAll(pattern)) {
-      const name = match[1].toLowerCase();
+  const ran = (segment, index) => {
+    for (const variable of segment.matchAll(VARIABLE)) {
+      const name = variable[1].toLowerCase();
       if (!runs.has(name)) runs.set(name, []);
-      runs.get(name).push(match.index);
+      runs.get(name).push(index);
     }
+  };
+  for (const match of text.matchAll(RUN_ARGUMENT)) ran(match[1], match.index);
+  for (const match of text.matchAll(PIPE_RUN)) {
+    // What is piped: back to the start of the statement, at most 300 characters.
+    const before = text.slice(Math.max(0, match.index - 300), match.index);
+    ran(before.slice(Math.max(before.lastIndexOf('\n'), before.lastIndexOf(';'), before.lastIndexOf('|')) + 1), match.index);
   }
   if (!runs.size) return;
   for (const list of runs.values()) list.sort((a, b) => a - b);
-  for (const match of text.matchAll(ASSIGN_DOWNLOAD)) {
+  const downloads = [...text.matchAll(DOWNLOAD)].map((match) => match.index);
+  for (const match of text.matchAll(ASSIGNMENT)) {
     const list = runs.get(match[1].toLowerCase());
     if (!list) continue;
     const after = match.index + match[0].length;
-    // First run at or after the assignment's end (binary search).
-    let low = 0;
-    let high = list.length;
-    while (low < high) {
-      const mid = (low + high) >> 1;
-      if (list[mid] < after) low = mid + 1;
-      else high = mid;
-    }
-    if (low < list.length && list[low] - after <= VARIABLE_REACH) {
-      if (!found.add('download-execute', matchSpan(text, match))) return;
-    }
+    const run = list[firstFrom(list, after)];
+    if (run === undefined || run - after > VARIABLE_REACH) continue;
+    const download = downloads[firstFrom(downloads, after)];
+    if (download === undefined || download >= match.index + SPAN) continue;
+    const end = statementEnd(text, match.index, after);
+    if (download >= end) continue;
+    // The whole statement is the command's own, with the brackets opened for
+    // the download's argument after the download (`$v = irm (`).
+    if (!found.add('download-execute', spanAt(text, match.index, end))) return;
   }
 }
 
@@ -455,19 +511,57 @@ function hostsIn(span) {
 
 const isKnownInstaller = (host) => KNOWN_INSTALLER_HOSTS.some((known) => host === known || host.endsWith(`.${known}`));
 
-// True when every command found reaches only hosts of well-known installers
-// and no command was left unread.
+// A method's argument written as one quoted string.
+const QUOTED_ARGUMENT = /\s*(?:'[^'\n]{0,1000}'|"[^"$\n]{0,1000}")\s*\)/y;
+
+// True when every download in a command is given its address as written:
+// a method gets one quoted string, and a download command only switches,
+// plain words and quoted strings up to the end of its command (`|`, `;`, `)`,
+// `}` or the line end). A variable, a subexpression, an array or splat, or a
+// bracket (where `-replace`, `+`, `-f`, `-join` and indexing can build another
+// host) makes the address unreadable, so the host that appears in it is not
+// trusted. Arguments that several downloads share are read once.
+function literalDownloads(span) {
+  let checked = 0;
+  for (const match of span.matchAll(DOWNLOAD)) {
+    let at = match.index + match[0].length;
+    if (match[0].endsWith('(')) {
+      QUOTED_ARGUMENT.lastIndex = at;
+      if (!QUOTED_ARGUMENT.test(span)) return false;
+      continue;
+    }
+    // Arguments already read for an earlier download end where these do.
+    at = Math.max(at, checked);
+    for (; at < span.length; at++) {
+      const char = span[at];
+      if ('\n|;)}'.includes(char)) break;
+      if (char === "'" || char === '"') {
+        const close = span.indexOf(char, at + 1);
+        if (close === -1) return false;
+        const inner = span.slice(at + 1, close);
+        if (inner.includes('\n') || (char === '"' && inner.includes('$'))) return false;
+        at = close;
+      } else if ('$@({[],+'.includes(char)) {
+        return false;
+      }
+    }
+    checked = at;
+  }
+  return true;
+}
+
+// True when every command found reaches only hosts of well-known installers,
+// each given as a plain address, and no command was left unread.
 function knownInstallersOnly({spans, cut}) {
-  return !cut && spans.every((span) => {
-    const hosts = hostsIn(span.text);
-    return !span.cut && hosts.length > 0 && hosts.every(isKnownInstaller);
-  });
+  return !cut && spans.every((span) =>
+    !span.cut && span.literal && span.hosts.length > 0 && span.hosts.every(isKnownInstaller));
 }
 
 // True when a command found reaches a host other than a well-known installer,
-// is too long to read whole, or there were too many commands to read them all.
+// builds its address in a way not read here, is too long to read whole, or
+// there were too many commands to read them all.
 function reachesUnknownHost({spans, cut}) {
-  return cut || spans.some((span) => span.cut || hostsIn(span.text).some((host) => !isKnownInstaller(host)));
+  return cut || spans.some((span) => span.cut || !span.literal || span.hosts.some((host) => !isKnownInstaller(host)));
 }
 
 // ---------------------------------------------------------------------------
@@ -511,7 +605,9 @@ function stripBetween(text, open, close, cutUnclosed, gap = ' ') {
 // (text and target), bare URLs, host names and @mentions. Inline code becomes CODE.
 // With `quotes`, blockquoted lines are kept too (without their markers). With
 // `render`, markup splits no word, as in rendered(): comments and inline tags
-// vanish, block tags end a line, and backslash escapes and emphasis are undone.
+// vanish, block tags end a line, and backslash escapes and emphasis are undone;
+// and a link's text is read, as the reader sees it (it is read only for
+// instructions, so a warning cannot hide in a link).
 function authorProse(text, {quotes = false, render = false} = {}) {
   const kept = [];
   let fence = null;
@@ -543,7 +639,8 @@ function authorProse(text, {quotes = false, render = false} = {}) {
   }
   return prose
     .replace(/<\/?[a-z][^<>]{0,1000}>|<![^<>]{0,1000}>/gi, ' ')
-    .replace(/!?\[[^\[\]\n]{0,500}\](?:\([^()\n]{0,1000}\)|\[[^\[\]\n]{0,200}\])/g, ' ')
+    .replace(/(!?)\[([^\[\]\n]{0,500})\](?:\([^()\n]{0,1000}\)|\[[^\[\]\n]{0,200}\])/g,
+      (whole, image, label) => (render && !image ? ` ${label} ` : ' '))
     .replace(/^ {0,3}\[[^\[\]\n]{1,200}\]:[^\n]*/gm, ' ')
     .replace(/\b[a-z][a-z0-9+.-]{0,9}:\/\/[^\s<>]*/gi, ' ')
     .replace(/(?<![\w.-])(?:[\w-]{1,63}\.){1,10}[a-z]{2,24}(?![\w.-])(?:\/[^\s<>]*)?/gi, ' ')
