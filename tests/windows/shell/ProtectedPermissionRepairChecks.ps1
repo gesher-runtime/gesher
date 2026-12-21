@@ -236,16 +236,16 @@ try {
     Assert-Refused (New-RepairRoot 'broad-package' "O:SYG:SYD:P$basic$explorer(A;;FA;;;$package)")
     Assert-Refused (New-RepairRoot 'wrong-owner' "O:BAG:SYD:P$basic$explorer$runtimeAce")
     Assert-Refused (New-RepairRoot 'unprotected' "O:SYG:SYD:$basic$explorer$runtimeAce")
-    $target = New-RepairRoot 'junction-target' "O:SYG:SYD:P$basic$explorer$runtimeAce"
+    $junctionTarget = New-RepairRoot 'junction-target' "O:SYG:SYD:P$basic$explorer$runtimeAce"
     $linkedAnchor = Join-Path $fixture 'linked-anchor'
-    $null = New-Item -ItemType Junction -Path $linkedAnchor -Target $target
+    $null = New-Item -ItemType Junction -Path $linkedAnchor -Target $junctionTarget
     try {
         Assert-Refused $linkedAnchor
     } finally { (Get-Item -LiteralPath $linkedAnchor -Force).Delete() }
     $containerAnchor = Join-Path $fixture 'linked-container'
     [void][IO.Directory]::CreateDirectory($containerAnchor)
     $containerLink = Join-Path $containerAnchor 'Gesher Protected Android'
-    $null = New-Item -ItemType Junction -Path $containerLink -Target (Join-Path $target 'Gesher Protected Android')
+    $null = New-Item -ItemType Junction -Path $containerLink -Target (Join-Path $junctionTarget 'Gesher Protected Android')
     try {
         Assert-Refused $containerAnchor
     } finally { (Get-Item -LiteralPath $containerLink -Force).Delete() }
