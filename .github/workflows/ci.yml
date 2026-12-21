@@ -720,6 +720,17 @@ jobs:
         run: |
           & .\url-handlers-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'URI scheme handler lookup checks failed' }
+      - name: Build actual .ics default-app lookup and calendar event files (AssocQueryStringW, UTF-8 files)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 compat\devsvc\url_handlers_win.cc compat\devsvc\calendar_event_win.cc tests\uri-handlers\calendar_event_windows_test.cc /Fe:calendar-event-test.exe shlwapi.lib shell32.lib ole32.lib uuid.lib advapi32.lib user32.lib
+      - name: Real Windows file-type associations and calendar event files (nothing is launched)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          & .\calendar-event-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Calendar event checks failed' }
       - name: Build production network cost policy contracts
         if: ${{ !cancelled() }}
         shell: cmd
@@ -1358,6 +1369,9 @@ jobs:
       - name: Windows mailto/tel/sms/geo handler intent contracts (AOSP android-16 Intent and IntentFilter)
         if: matrix.group == 'java'
         run: python3 tools/test_uri_handler_contracts.py --java-home "$JAVA_HOME"
+      - name: DesktopFiles operation numbers match desktop_filesystem_wire.h
+        if: matrix.group == 'java'
+        run: python3 tools/test_desktop_operations.py
       - name: Caption style contracts (AOSP android-16 Settings.Secure and CaptionStyle)
         if: matrix.group == 'java'
         run: python3 tools/test_captioning_contracts.py --java-home "$JAVA_HOME"

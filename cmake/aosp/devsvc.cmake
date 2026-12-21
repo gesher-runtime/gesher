@@ -17,6 +17,7 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/usb_storage/protected_usb_observation.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/camera_image_framing_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/url_handlers_win.cc
+  ${CMAKE_SOURCE_DIR}/compat/devsvc/calendar_event_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/devsvc_hardware.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/home_region_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devsvc/clipboard_access.cc

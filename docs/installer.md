@@ -428,6 +428,39 @@ filter with BROWSABLE, e.g. `net.thunderbird.android:/oauth2redirect` or
   handler), `mms:`, and `ACTION_SEND` of `message/rfc822` (attachments). These
   schemes are among those Gesher never registers for an Android app (below), so
   the handler is never Gesher itself.
+- **Add to calendar**: `com.gesher.urihandlers` also has
+  `WindowsCalendarActivity` ("Windows calendar app"), with AOSP Calendar's
+  `EditEventActivity` filter: `ACTION_INSERT` and `ACTION_EDIT` of
+  `vnd.android.cursor.item/event` or `vnd.android.cursor.dir/event`. It exists only
+  while the current user has a default app for `.ics` files (`AssocQueryStringW` on
+  the extension). A data-only request for `content://com.android.calendar/events`
+  matches with the type CalendarContract defines for that URI, since there is no
+  calendar provider to answer `getType`; a request naming an existing event
+  (`.../events/<id>`) has no handler. Starting it writes the event
+  (`com.gesher.server.CalendarEventIcs`: title, description, location, begin/end in
+  UTC or all-day dates, a valid RFC 5545 `RRULE`, attendees, availability and access
+  level, read as AOSP Calendar reads them; a repeating timed event is written in the
+  user's time zone, `DTSTART;TZID=` with a `VTIMEZONE` from Java's zone rules, so
+  that its rule repeats on the user's days and hours as AOSP expands it; the
+  `VTIMEZONE` gives a yearly transition as an `RRULE` in the form Microsoft's
+  iCalendar profile allows, `BYDAY` with one ordinal (1-4 or -1, the last) or a
+  positive `BYMONTHDAY`, and otherwise
+  one transition at a time, as for Israel's spring change, through the event's
+  `UNTIL` or `COUNT` and at most 20 years ahead, 30 for the yearly changes written
+  one at a time once the zone's listed changes have ended; past that horizon, in
+  zones with such changes (Israel, Gaza and Hebron, Egypt, Chile and parts of
+  Greenland), a calendar app may show a repetition an hour off near a clock change)
+  to a new
+  `.ics` file in the `calendar-events` folder of the desktop user's Gesher profile
+  (`GESHER_PROFILE`, such as the portable package's `Data`, otherwise
+  `%LOCALAPPDATA%\Gesher`) and opens it with `ShellExecuteExW`. The calendar app
+  reads the file at a time Gesher cannot observe, so it is kept for a day: each new
+  event first removes the event files there written more than a day before, and a
+  file no app opened is removed at once. The files of the last events therefore stay
+  until the next "Add to calendar" a day or more later, or until the profile is
+  removed (uninstalling removes `%LOCALAPPDATA%\Gesher`). The app gets no result
+  data, as from AOSP Calendar: the user saves or discards the event in the Windows
+  app.
 - **The way back**: `gesher-app install` (and launches that install or update)
   registers each custom scheme of the package's BROWSABLE VIEW filters as a URL
   protocol, per user:

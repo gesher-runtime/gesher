@@ -23,6 +23,7 @@
 #include "gesher_jni.h"
 #include "devsvc_win32.h"
 #include "home_region_win.h"
+#include "calendar_event_win.h"
 #include "url_handlers_win.h"
 #include "../windows/clipboard_publication.h"
 #include <new>
@@ -427,6 +428,21 @@ jboolean WindowsHost_hasUrlHandler(JNIEnv* env, jclass, jstring scheme) {
   return handler == ::dev::UrlHandler::kRegistered ? JNI_TRUE : JNI_FALSE;
 }
 
+jboolean WindowsHost_hasFileTypeHandler(JNIEnv* env, jclass, jstring extension) {
+  std::u16string s = Str(env, extension);
+  if (env->ExceptionCheck() || s.empty()) return JNI_FALSE;
+  ::dev::FileTypeHandler handler =
+      ::dev::QueryFileTypeHandler(reinterpret_cast<const wchar_t*>(s.c_str()), nullptr);
+  return handler == ::dev::FileTypeHandler::kRegistered ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean WindowsHost_openCalendarEvent(JNIEnv* env, jclass, jstring ics) {
+  std::u16string s = Str(env, ics);
+  if (env->ExceptionCheck() || s.empty()) return JNI_FALSE;
+  std::wstring text(s.begin(), s.end());
+  return ::dev::OpenCalendarEvent(text) == ::dev::CalendarEventOpen::kOpened ? JNI_TRUE : JNI_FALSE;
+}
+
 jstring WindowsHost_pickFolder(JNIEnv* env, jclass, jstring title) {
   std::u16string t = title != nullptr ? Str(env, title) : std::u16string();
   std::u16string path = dev::PickFolder(t);
@@ -653,6 +669,8 @@ const JNINativeMethod gWindowsHostMethods[] = {
     {"nativeOpenUrl", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_openUrl)},
     {"nativeHomeRegion", "()" DEVSVC_STRING, GESHER_JNI(WindowsHost_homeRegion)},
     {"nativeHasUrlHandler", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_hasUrlHandler)},
+    {"nativeHasFileTypeHandler", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_hasFileTypeHandler)},
+    {"nativeOpenCalendarEvent", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_openCalendarEvent)},
     {"nativeConfirmDial", "(" DEVSVC_STRING DEVSVC_STRING
         "ILjava/util/function/BooleanSupplier;)Z", GESHER_JNI(WindowsHost_confirmDial)},
     {"nativePickFolder", "(" DEVSVC_STRING ")" DEVSVC_STRING, GESHER_JNI(WindowsHost_pickFolder)},

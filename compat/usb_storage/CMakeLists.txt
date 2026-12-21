@@ -118,6 +118,7 @@ add_executable(gesher-filesystem-host
   ../devices/winrt.cc  # Windows.Devices.Geolocation (desktop_location.h)
   ../devsvc/document_picker.cc
   ../devsvc/url_handlers_win.cc
+  ../devsvc/calendar_event_win.cc
   ../devsvc/camera_image_framing_win.cc
   ../posix/src/rooted_storage.cc
   ../posix/src/internal.cc)

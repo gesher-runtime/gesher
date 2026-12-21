@@ -25,13 +25,32 @@ bool ValidScheme(const wchar_t* scheme) {
   return n > 0;
 }
 
+// A file extension: "." and 1-16 letters or digits (".ics"). Nothing else is a file type
+// this query asks about: no path, no wildcard, no ProgID.
+bool ValidExtension(const wchar_t* extension) {
+  if (extension == nullptr || extension[0] != L'.') return false;
+  size_t n = 0;
+  for (const wchar_t* p = extension + 1; *p != L'\0'; ++p, ++n) {
+    wchar_t c = *p;
+    bool alnum = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9');
+    if (!alnum || n >= 16) return false;
+  }
+  return n > 0;
+}
+
 // S_FALSE with a non-empty size: the string exists (pszOut null asks for its size).
-bool HasString(ASSOCSTR what, const wchar_t* scheme, long* hr_out) {
+bool HasString(ASSOCF flags, ASSOCSTR what, const wchar_t* key, long* hr_out) {
   DWORD size = 0;
-  HRESULT hr = AssocQueryStringW(ASSOCF_IS_PROTOCOL | ASSOCF_INIT_IGNOREUNKNOWN, what, scheme,
-                                 L"open", nullptr, &size);
+  HRESULT hr = AssocQueryStringW(flags | ASSOCF_INIT_IGNOREUNKNOWN, what, key, L"open", nullptr, &size);
   if (hr_out != nullptr) *hr_out = hr;
   return (hr == S_OK || hr == S_FALSE) && size > 1;
+}
+
+// The "open" verb of the association resolves to a command line or, for packaged apps,
+// a DelegateExecute handler: what ShellExecuteExW would run.
+bool HasOpenVerb(ASSOCF flags, const wchar_t* key, long* hr_out) {
+  return HasString(flags, ASSOCSTR_COMMAND, key, hr_out) ||
+         HasString(flags, ASSOCSTR_DELEGATEEXECUTE, key, hr_out);
 }
 
 struct DialDialog {
@@ -66,9 +85,17 @@ UrlHandler QueryUrlHandler(const wchar_t* scheme, long* last_error) {
     if (last_error != nullptr) *last_error = E_INVALIDARG;
     return UrlHandler::kInvalidScheme;
   }
-  if (HasString(ASSOCSTR_COMMAND, scheme, last_error)) return UrlHandler::kRegistered;
-  if (HasString(ASSOCSTR_DELEGATEEXECUTE, scheme, last_error)) return UrlHandler::kRegistered;
-  return UrlHandler::kNotRegistered;
+  return HasOpenVerb(ASSOCF_IS_PROTOCOL, scheme, last_error) ? UrlHandler::kRegistered
+                                                             : UrlHandler::kNotRegistered;
+}
+
+FileTypeHandler QueryFileTypeHandler(const wchar_t* extension, long* last_error) {
+  if (!ValidExtension(extension)) {
+    if (last_error != nullptr) *last_error = E_INVALIDARG;
+    return FileTypeHandler::kInvalidExtension;
+  }
+  return HasOpenVerb(ASSOCF_NONE, extension, last_error) ? FileTypeHandler::kRegistered
+                                                         : FileTypeHandler::kNotRegistered;
 }
 
 bool ConfirmDial(const wchar_t* package_name, const wchar_t* number, unsigned long owner_pid,

@@ -57,8 +57,12 @@ public final class PackageManagerService extends IPackageManager.Default {
     private final boolean mTransientEnabled;
     private final boolean mCohost;
     private final PermissionPolicy mPermissions;
-    /** Windows' mailto/tel/sms/geo handlers (WindowsUriHandlers), present only when registered. */
-    private final WindowsUriHandlers mUriHandlers = new WindowsUriHandlers(WindowsHost::hasUrlHandler);
+    /**
+     * Windows' mailto/tel/sms/geo handlers and calendar app (WindowsUriHandlers), present only
+     * when registered.
+     */
+    private final WindowsUriHandlers mUriHandlers =
+            new WindowsUriHandlers(WindowsHost::hasUrlHandler, WindowsHost::hasFileTypeHandler);
     private final Executor mPackageEventExecutor = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "gesher-package-events");
         thread.setDaemon(true);
@@ -798,8 +802,8 @@ public final class PackageManagerService extends IPackageManager.Default {
             result.addAll(BrowserPackageSupport.queryIntentActivities(intent, resolvedType,
                     flags));
         }
-        // Windows' mailto/tel/sms/geo handlers (WindowsUriHandlers), likewise after the
-        // installed apps, and only while Windows has a handler registered for the scheme.
+        // Windows' mailto/tel/sms/geo handlers and calendar app (WindowsUriHandlers), likewise
+        // after the installed apps, and only while Windows has a handler registered for them.
         if (intent != null && userId == 0 && get(WindowsUriHandlers.PACKAGE) == null) {
             result.addAll(mUriHandlers.queryIntentActivities(intent, resolvedType, flags));
         }

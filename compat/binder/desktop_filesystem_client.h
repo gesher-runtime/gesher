@@ -18,7 +18,7 @@ inline DWORD DesktopFilesystem(ProtectedBootstrap &authority,
   namespace fs = desktop_filesystem_wire;
   namespace media = desktop_media_wire;
   if (!file || *file || !strings || args.size() > fs::kMaxArguments ||
-      operation < fs::kStat || operation > fs::kLocationFix)
+      operation < fs::kStat || operation > fs::kOpenCalendarEvent)
     return ERROR_INVALID_PARAMETER;
   size_t units = 0;
   for (const auto &arg : args) {

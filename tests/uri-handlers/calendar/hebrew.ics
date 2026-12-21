@@ -1,0 +1,19 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Gesher//Android calendar insert//EN
+BEGIN:VEVENT
+UID:3f8e2c1a-0b5d-4e6f-9a7b-1c2d3e4f5a6b
+DTSTAMP:20270309T101245Z
+DTSTART:20270912T150000Z
+DTEND:20270912T163000Z
+SUMMARY:תור לקופת חולים: בדיקת דם\, מרפאת הדר\;
+  להגיע בצום של 12 שעות
+LOCATION:רחוב הרצל 15\, תל אביב-יפו
+DESCRIPTION:שלום! 📅 זוהי תזכורת לתור שלך. נא לה
+ ביא תעודת זהות וטופס 17.\nHebrew and English mixed: בי
+ טול עד 24 שעות לפני התור\, אחרת יחויב דמי א
+ י-הגעה.
+TRANSP:OPAQUE
+CLASS:PUBLIC
+END:VEVENT
+END:VCALENDAR

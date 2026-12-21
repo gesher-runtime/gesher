@@ -573,6 +573,10 @@ jobs:
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/devsvc/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
+          # "Add to calendar" manual probe (tests/uri-handlers/HUMAN_TEST.md).
+          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/calendarinsert/build.sh out/app \
+            --framework-res out/framework-res/framework-res.apk \
+            --framework-classes out/framework/classes --core-classes out/coremod
           # The print track's app (docs/print.md): PrintManager from an app process.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/printapp/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \

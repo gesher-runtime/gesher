@@ -3399,7 +3399,14 @@ DWORD Session::LaunchDesktopMedia(const binder::desktop_media_wire::Request& req
   // process handles. Its only authority consists of these media channels.
   std::wstring environment = L"PATH=" + runtime_ + L";" + windows + L"\\System32";
   environment.push_back(L'\0'); environment += L"SystemRoot=" + std::wstring(windows);
-  environment.push_back(L'\0'); environment.push_back(L'\0');
+  environment.push_back(L'\0');
+  // The selected desktop profile (explicit or portable), as for the control panel: the
+  // filesystem helper keeps "Add to calendar" event files in it (calendar_event_win.h).
+  // The standard profile is the helper's own %LOCALAPPDATA%\Gesher.
+  if (request.kind == media::Kind::kFilesystem && !options_.desktop_profile.empty()) {
+    environment += L"GESHER_PROFILE=" + options_.desktop_profile; environment.push_back(L'\0');
+  }
+  environment.push_back(L'\0');
   const auto image = runtime_ + (request.kind == media::Kind::kFilesystem ? L"\\gesher-filesystem-host.exe" : L"\\gesher-media-host.exe");
   const auto arguments = request.kind == media::Kind::kFilesystem ? std::wstring() :
       std::to_wstring(static_cast<uint32_t>(request.kind)) + L" " +
