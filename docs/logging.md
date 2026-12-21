@@ -194,7 +194,7 @@ they belong to:
   `cookie` (`cookie a=1; b=2`). A line such as `cookie policy=strict` stays.
 - Credential fields in `name=value`, `name: value`, JSON and `--name value`
   form (and the JSON members `"pin"` and `"pass"`): tokens, secrets, passwords (`pwd`, `passphrase`), credentials, API,
-  access, account and private keys, access signatures (`access_signature`,
+  access, account and private keys (also plural: `keys`, `api_keys`), access signatures (`access_signature`,
   `SharedAccessSignature`), `auth` and `authorization` fields, `sessionid` and
   `session_id` fields, and session cookies (`SID`, `HSID`, `APISID`, `LSID`, `NID`,
   `SESSION`, `__Secure-*`, `__Host-*`, `PHPSESSID`, `JSESSIONID`,
@@ -209,13 +209,21 @@ they belong to:
 - Command-line credentials: PowerShell and other single-dash parameters
   (`-Password`, `-Token`, `-ApiKey`, `-Credential`, `-pass`), secure strings
   built with `ConvertTo-SecureString`, and `user:password` after curl's `-u`,
-  `-U`, `--user` or `--proxy-user`. `-u` counts only on curl command lines, so
-  `docker run -u 1000:1000` and `-update:check` stay.
+  `-U`, `--user` or `--proxy-user`. `-u` counts only on curl command lines,
+  including the lines a curl command continues on after a trailing `\`, `` ` ``
+  or `^`, so `docker run -u 1000:1000` and `-update:check` stay.
 - XML credential elements and entries with their text (`<Password>`, `<pass>`,
   `<entry key="password">`, Android preferences such as
   `<string name="auth_token">`, `<add key="ApiKey" value="...">`). A `<` right
   after a name is a generic type or a compiler-generated member and stays
-  (`Optional<AccessToken>`, `TokenService.<RefreshToken>d__5.MoveNext()`).
+  (`Optional<AccessToken>`, `TokenService.<RefreshToken>d__5.MoveNext()`,
+  `<GetToken>d__5.MoveNext()`). A placeholder ends its value (`--token
+  <token>`, `Authorization: Bearer <token>`, `unexpected element <Password>`).
+- Logcat headers stay: in threadtime (`1234  5678 E Auth    : `) and brief
+  (`W/Auth: `, `E/Auth( 1234): `) records the tag names the component that
+  logs, so tags such as `Auth` and `GmsAuth` are kept and only the message is
+  filtered. A tag named after another credential or personal detail
+  (`Token`, `Password`, `Account`) is removed with its message.
 - Credential query parameters and fragments (`access_token`, `id_token`, OAuth
   `code` unless it is a number, `sig`, `X-Amz-Signature`, `key` and the like),
   user names and passwords in URLs, and private key blocks up to their end
@@ -246,11 +254,19 @@ preserved where they do not contain a matching personal detail.
 Text is processed as strict UTF-8 with bounded lines and regex timeouts. Invalid
 text and ambiguous escaped-quote or multiline credentials cause that file to
 be omitted, with a visibly partial result. Multiline credentials include a
-value continued on an indented line or a `- ` list item, values listed under
-a bare plural (`secrets:`, `passwords =`), and a credential element or entry
-whose start tag or text does not close on its line (`<Password>` alone,
-`<setting name="Password">` before its `<value>`, a preference value that
-holds a newline). A filter setup or archive-write failure
+credential value continued on an indented line or a `- ` list item (a personal
+detail such as `package name:` only on an indented line), a value that ends
+with a line continuation (`\`, and on curl command lines also `` ` `` or `^`),
+values listed under a bare plural (`secrets:`, `api_keys:`, `passwords =`),
+a credential entry whose start tag or text does not close on its line
+(`<setting name="Password">` before its `<value>`, a preference value that
+holds a newline), a credential element whose start tag does not close on its
+line, and, in a line of XML tags, a credential element left open at the end
+of the line (`<Password>` alone, `<Token>first`, `<packageSourceCredentials>`)
+unless the next line starts with an end tag. In other text an element open at
+the end of a line is a placeholder or a message, as in usage text or an
+exception, and the file stays unless a later line ends such an element without
+starting it (`</Token>`). A filter setup or archive-write failure
 never falls back to a full archive. Cancellation leaves an existing destination
 untouched. Neither mode uploads anything.
 

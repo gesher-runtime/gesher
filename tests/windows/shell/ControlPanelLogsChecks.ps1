@@ -250,7 +250,16 @@ LSID=g.SAFE_MARKER
             "<setting name=`"Password`" serializeAs=`"String`">`n<value>SAFE_MARKER</value>",
             "<string name=`"auth_token`">first`nSAFE_MARKER</string>",
             "<add key=`"ApiKey`"`n     value=`"SAFE_MARKER`"/>",
-            "<Token>first`n  SAFE_MARKER</Token>"
+            "<Token>first`n  SAFE_MARKER</Token>",
+            "<Token>first`nSAFE_MARKER</Token>",
+            "<settings><Password>`n<Value>SAFE_MARKER</Value>",
+            "I Http: body <Token>first`n   SAFE_MARKER</Token>",
+            "api_keys:`n- SAFE_MARKER",
+            # A curl command continued on the next records, with a user:password
+            # value that may continue too.
+            ('curl https://example.test \' + "`n" + '  -u admin:SAFE_MARKER \' + "`n" + '  -X POST'),
+            ('curl.exe https://example.test `' + "`n" + '  -u admin:SAFE_MARKER `' + "`n" + '  -X POST'),
+            ('curl https://example.test ^' + "`n" + '-u admin:SAFE_MARKER ^' + "`n" + '-X POST')
         )
         $caseSource = Join-Path $scratch 'cases'
         [void][IO.Directory]::CreateDirectory($caseSource)
@@ -335,6 +344,8 @@ LSID=g.SAFE_MARKER
             'Cli: openssl enc -pass pass:SAFE_MARKER' = 'Cli: openssl enc <filtered>'
             'Cli: app --pass SAFE_MARKER' = 'Cli: app <filtered>'
             'Cli: app --key SAFE_MARKER' = 'Cli: app <filtered>'
+            'Web: values api_keys=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values ClientKeys: SAFE_MARKER' = 'Web: values <filtered>'
             # XML credential elements and entries.
             'Xml: <Password>SAFE_MARKER</Password>' = 'Xml: <filtered><<filtered>'
             'Xml: <entry key="password">SAFE_MARKER</entry>' = 'Xml: <filtered><<filtered>'
@@ -380,6 +391,8 @@ LSID=g.SAFE_MARKER
             'Cli: gesher.exe -update:check -verbose' = $null
             '   at Gesher.Auth.TokenService.<RefreshToken>d__5.MoveNext() in Service.cs:line 42' = $null
             '   at Gesher.Panel.<GetSession>b__12_0()' = $null
+            '   at <GetToken>d__5.MoveNext()' = $null
+            'I Input: keys: 3 api_keys=2 hotkeys: none' = $null
             'java.lang.ClassCastException: Optional<AccessToken> cannot be cast' = $null
             'D Http: Map<String, Token> entries=2 List<Cookie> size=3' = $null
             'D Ndk: std::cout << (failures == 0 ? "PASS" : "FAIL")' = $null
@@ -479,6 +492,52 @@ LSID=g.SAFE_MARKER
         [void][IO.Directory]::CreateDirectory($openSource)
         [IO.File]::WriteAllText((Join-Path $openSource 'open.log'), "<string name=`"auth_token`">`n    SAFE_MARKER`n</string>")
         if (Write-FilteredDiagnostics $openSource (Join-Path $scratch 'open-filtered') $true) { throw 'Open credential element accepted' }
+        # Continued curl commands, placeholders, personal fields before list
+        # items and logcat tags keep their file; only the values go.
+        $keptSource = Join-Path $scratch 'kept'
+        [void][IO.Directory]::CreateDirectory($keptSource)
+        $keptLog = @(
+            'curl https://example.test \',
+            '  -X POST \',
+            '  -u admin:SAFE_MARKER',
+            'curl.exe https://example.test `',
+            '  -u admin:SAFE_MARKER',
+            'curl https://example.test ^',
+            '-u admin:SAFE_MARKER',
+            'docker run -u 1000:1000 gesher/img',
+            'I Pkg: package name: com.example.app',
+            '- installed',
+            'usage: gesher-cli login --token <token>',
+            '  --token <token>',
+            '      Use the given token',
+            'D Net: example: Authorization: Bearer <token>',
+            'E Config: unexpected element <Password>',
+            '   at Gesher.Config.Load()',
+            'System.Xml.XmlException: Unexpected element <AccessToken> in response',
+            '   at System.Xml.XmlReader.Read()',
+            '<Password>',
+            '</Password>',
+            'keys: 5',
+            '- item',
+            '12-21 10:00:00.000  1234  5678 E Auth    : [GoogleAuthUtil] GetToken failed with status code: NeedPermission',
+            'W/Auth: [AccountManager] account not found',
+            'I/GmsAuth( 1234): getToken() ok',
+            'I/Foo: Auth: Bearer SAFE_MARKER',
+            'W/Auth: Bearer SAFE_MARKER',
+            '12-21 10:00:00.001  1234  5678 I Token   : SAFE_MARKER',
+            'I/Password( 12): SAFE_MARKER') -join "`n"
+        [IO.File]::WriteAllText((Join-Path $keptSource 'kept.log'), $keptLog)
+        $keptTarget = Join-Path $scratch 'kept-filtered'
+        if (-not (Write-FilteredDiagnostics $keptSource $keptTarget $true)) { throw 'Unambiguous records omitted the whole file' }
+        $keptFiltered = [IO.File]::ReadAllLines((Join-Path $keptTarget 'log-0001.txt')) -join '|'
+        $keptExpected = @('curl <filtered>', '  -X POST \', '  <filtered>', 'curl.exe <filtered>', '  <filtered>', 'curl <filtered>', '<filtered>',
+            'docker run -u 1000:1000 gesher/img', 'I Pkg: package <filtered>', '- installed', 'usage: gesher-cli login <filtered>', '  <filtered>',
+            '      Use the given token', 'D Net: example: <filtered>', 'E Config: unexpected element <filtered>', '   at Gesher.Config.Load()',
+            'System.Xml.XmlException: Unexpected element <filtered>', '   at System.Xml.XmlReader.Read()', '<filtered>', '<<filtered>', 'keys: 5', '- item',
+            '12-21 10:00:00.000  <filtered> E Auth    : [GoogleAuthUtil] GetToken failed with status code: NeedPermission',
+            'W/Auth: [AccountManager] account not found', 'I/GmsAuth( 1234): getToken() ok', 'I/Foo: <filtered>', 'W/Auth: <filtered>',
+            '12-21 10:00:00.001  <filtered> I <filtered>', 'I/<filtered>') -join '|'
+        if ($keptFiltered -cne $keptExpected) { throw "Unambiguous record filtering changed: $keptFiltered" }
         # Exercise the protected collector boundary too; the ZIP and filtering
         # are production code. Actual UAC/native authentication runs in Windows.
         [IO.File]::WriteAllBytes($native, [byte[]]@())
