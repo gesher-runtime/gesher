@@ -20,7 +20,6 @@ inline DWORD PinProtectedOwnerMarker(const std::wstring& data_root,
   const std::wstring native = ExtendedLengthPath(path);
   HANDLE file =
       CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-
                   OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (file == INVALID_HANDLE_VALUE) return GetLastError();
   const auto fail = [file](DWORD error) {

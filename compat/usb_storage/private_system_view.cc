@@ -261,7 +261,6 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
     step("data.private-system-view.source-recheck");Check(private_assets::Hash(pins->source,true,&after));Need(actual==content&&after==identity,ERROR_CRC);
     copied={};
     step("data.private-system-view.publish");Win(MoveFileExW(ExtendedLengthPath(stage).c_str(),target_native.c_str(),MOVEFILE_WRITE_THROUGH));
-
   }
   step("data.private-system-view.target-pin");Check(private_assets::Pin(target,Omit,&pins->assets));std::array<BYTE,32> actual{};
   step("data.private-system-view.target-hash");Check(SourceContent(pins->assets,&actual));Need(actual==content,ERROR_CRC);CheckLinker(pins->assets,linker);

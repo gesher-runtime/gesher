@@ -644,7 +644,6 @@ jobs:
           if errorlevel 1 exit /b 1
           extended_length_path_test.exe "%RUNNER_TEMP%"
       - name: Protected USB observation bounds, identity epochs and malformed metadata
-
         if: ${{ !cancelled() }}
         shell: cmd
         run: |

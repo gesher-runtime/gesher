@@ -159,7 +159,6 @@ inline DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = null
     return fail(Reason::kCreate, GetLastError());
   }
   const File directory(CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER,
-
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (directory.get() == INVALID_HANDLE_VALUE) return fail(Reason::kOpen, GetLastError());

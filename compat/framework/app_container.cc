@@ -131,7 +131,6 @@ DWORD OpenStorageObject(const std::wstring& path, StorageObject* object) {
   if (size == 0) return GetLastError();
   std::vector<wchar_t> expanded(size);
   length = GetLongPathNameW(native.c_str(), expanded.data(), size);
-
   if (length == 0) return GetLastError();
   if (length >= size) return ERROR_INSUFFICIENT_BUFFER;
   object->handle = CreateFileW(expanded.data(), READ_CONTROL | WRITE_DAC,

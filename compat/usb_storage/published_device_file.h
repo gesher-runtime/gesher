@@ -21,7 +21,6 @@ class PublishedDeviceFile {
     // Retire reopens this name: keep its extended-length spelling.
     path_ = ExtendedLengthPath(path);
     HANDLE file = CreateFileW(path_.c_str(), FILE_READ_ATTRIBUTES,
-
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return GetLastError();

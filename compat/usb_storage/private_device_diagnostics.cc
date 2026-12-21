@@ -193,7 +193,6 @@ DWORD PrivateDeviceDiagnostics(const PrivateDeviceRequest& request,
     WIN32_FIND_DATAW entry{};
     const std::wstring pattern = ExtendedLengthPath(source + L"\\*");
     const HANDLE search = FindFirstFileW(pattern.c_str(), &entry);
-
     if (search == INVALID_HANDLE_VALUE) { record(source, GetLastError()); continue; }
     do {
       const std::wstring leaf(entry.cFileName);

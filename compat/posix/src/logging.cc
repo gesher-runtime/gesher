@@ -189,7 +189,6 @@ std::shared_ptr<Destination> CurrentDestination(std::string* error) {
 // other processes are idle. No cache lock is held across a mutex wait.
 bool OpenFile(const Destination& destination, Handle* file, std::string* error) {
   file->value = CreateFileW(destination.native.c_str(), GENERIC_READ | GENERIC_WRITE,
-
                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file->value == INVALID_HANDLE_VALUE) {

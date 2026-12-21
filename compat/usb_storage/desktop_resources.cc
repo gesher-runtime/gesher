@@ -448,7 +448,6 @@ DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_prof
   stage("data.desktop-resources.directory-acl");
   std::wstring native_directory = ExtendedLengthPath(value->directory_);
   DWORD status = SetNamedSecurityInfoW(native_directory.data(), SE_FILE_OBJECT,
-
       OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
       owner, nullptr, acl, nullptr);
   if (status == ERROR_SUCCESS) status = value->RefreshNow(startup_stage);

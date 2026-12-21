@@ -166,11 +166,13 @@ void LongTree(const std::wstring& base) {
   Check(tree.Directory(app_temporary), "create the long temporary directory");
   const std::wstring pending = app_temporary + L"\\record.pending";
   const std::wstring record = app_temporary + L"\\record";
-  Check(tree.File(pending, "x"), "create a long pending record");
-  Check(MoveFileExW(gesher::ExtendedLengthPath(pending).c_str(), gesher::ExtendedLengthPath(record).c_str(),
-                    MOVEFILE_WRITE_THROUGH) != FALSE,
-        "rename a long pending record");
-  if (!tree.files.empty()) tree.files.back() = gesher::ExtendedLengthPath(record);
+  const bool created = tree.File(pending, "x");
+  Check(created, "create a long pending record");
+  const bool renamed = created && MoveFileExW(gesher::ExtendedLengthPath(pending).c_str(),
+                                              gesher::ExtendedLengthPath(record).c_str(), MOVEFILE_WRITE_THROUGH);
+  Check(renamed, "rename a long pending record");
+  // Clean up the record under its new name; only the pending entry is replaced.
+  if (renamed) tree.files.back() = gesher::ExtendedLengthPath(record);
 
   // Production helpers on a data root whose children exceed MAX_PATH.
   std::wstring deep = data;
@@ -200,7 +202,6 @@ void LongTree(const std::wstring& base) {
   Check(gesher::appcontainer::SetStorageAccess(storage_file, users, FILE_GENERIC_READ, false) == ERROR_SUCCESS,
         "set storage access on a long file");
   Check(gesher::appcontainer::Revoke(storage_file, users) == ERROR_SUCCESS, "revoke storage access on a long file");
-
 
   Check(tree.Directory(deep + L"\\system\\storage-policy"), "fixture storage policy");
   Check(tree.Directory(deep + L"\\system\\storage-policy\\" + package), "fixture package storage policy");

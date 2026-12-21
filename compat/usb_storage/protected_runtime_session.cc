@@ -1423,7 +1423,9 @@ DWORD Session::PinApk(const std::wstring& path, const std::wstring& digest, Hand
       !Same(std::wstring_view(path).substr(0, prefix.size()), prefix))) {
     return ERROR_ACCESS_DENIED;
   }
-  const std::wstring native = ExtendedLengthPath(path);
+  // LocalPath checked the canonical form; the final-name check below expects
+  // exactly this literal spelling.
+  const std::wstring native = L"\\\\?\\" + path;
   file->reset(CreateFileW(native.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr,
       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (file->get() == INVALID_HANDLE_VALUE) return GetLastError();
@@ -3451,8 +3453,10 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
   struct StageCleanup {
     std::vector<std::pair<std::wstring, Handle>> directories;
     std::vector<std::wstring> files;
+    // Every name here extends the LocalPath-validated stage root, so the
+    // literal \\?\ spelling names it exactly, without DOS device mapping.
     DWORD Pin(const std::wstring& path) {
-      const std::wstring native = ExtendedLengthPath(path);
+      const std::wstring native = L"\\\\?\\" + path;
       Handle pin(CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
       if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
@@ -3533,7 +3537,9 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       const auto stage_input = [&](const std::wstring& source_path) -> DWORD {
         // The caller's token opens the chosen input. No service privilege is used
         // to read an arbitrary path, and the retained source excludes changes.
-        const auto source_name = ExtendedLengthPath(source_path);
+        // LocalPath (or its companion listing) already fixed the canonical
+        // form: keep the literal name, so nul.apk is a file, not a device.
+        const auto source_name = L"\\\\?\\" + source_path;
         phase("operator.input-impersonation");
         if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
         phase("operator.open-input");
@@ -3549,7 +3555,7 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
           return ERROR_ACCESS_DENIED;
         const auto leaf = source_path.substr(source_path.find_last_of(L'\\') + 1);
         const std::wstring staged = slot + L"\\" + leaf;
-        const std::wstring staged_native = ExtendedLengthPath(staged);
+        const std::wstring staged_native = L"\\\\?\\" + staged;
         stage_cleanup.files.push_back(staged_native);
         phase("operator.stage-input");
         Handle output(CreateFileW(staged_native.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
@@ -4170,8 +4176,6 @@ DWORD LaunchProtectedApk(const std::wstring& executable, const wchar_t* apk_path
   stage("launch.open-apk");
   const std::wstring native_apk = ExtendedLengthPath(apk_path);
   const Handle source(CreateFileW(native_apk.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-
-
       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (source.get() == INVALID_HANDLE_VALUE) return GetLastError();
   std::wstring digest;
