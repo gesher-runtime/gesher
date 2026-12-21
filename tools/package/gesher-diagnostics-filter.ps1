@@ -39,7 +39,9 @@ public static class GesherDiagnosticsFilter {
     // A named field that holds no credential, read from the end of its name.
     // These checks run only for the few names that match KeyNames, in a
     // separate expression so that the scan for names stays simple.
-    const string Separator = @"(?:\(\))?[""']?\s*[:=]?\s*";
+    // One whitespace run before the separator and one after it, so that a
+    // long run of spaces is read once.
+    const string Separator = @"(?:\(\))?[""']?\s*(?:[:=]\s*)?";
     const string ValueEnd = @"(?:[\s,;&)}\]]|$)";
     static readonly Regex Unlabeled = Pattern(@"\G(?:" +
         // A value that only says a credential is absent or present.
@@ -54,15 +56,48 @@ public static class GesherDiagnosticsFilter {
         @"|(?<=" + UpperSessions + @")(?!(?:\(\))?[""']?\s*=)" +
         // A Windows SID value is left to the SID rule.
         @"|(?<=" + Sids + @")(?:\(\))?[""']?\s*[:=]\s*[""']?S-1-\d)");
+    // A bare plural ending its record introduces a list whose items may follow
+    // on indented records (YAML "secrets:", INI "passwords =").
+    static readonly Regex BarePlural = Pattern(@"(?<![\w.\-])(?:" + Plurals + @")(?:\(\))?[""']?\s*[:=]\s*$");
     const string Name = @"(?>[\w.\-]+)";
-    const string XmlNames = @"password|passwd|passphrase|token|tokens|secret|apikey|api_key|api-key|credential|credentials|cookie|cookies|sessionid|session_id|session";
-    static readonly Regex Fields = Pattern(@"(?<![\w.\-])(?:" + Name + @"(?=(?:\(\))?[""']?\s*[:=])" + KeyNames + @"(?<end>)(?:\(\))?[""']?\s*[:=]\s*" +
-                                           @"|--" + Name + @"(?=(?:\(\))?[""']?\s)" + KeyNames + @"(?<end>)(?:\(\))?[""']?\s+" +
-                                           // PowerShell and other single-dash credential parameters
-                                           // (-Password x, -Token x, -ApiKey x, openssl -passin x).
-                                           @"|-\w*(?:password|passwd|passphrase|token|secret|apikey|credential)\s+|-pass(?:in|out)?\s+" +
-                                           // user:password after curl -u/-U (--user and --proxy-user above).
-                                           @"|-u\s*(?=""[^""\r\n]*:[^""\r\n]|'[^'\r\n]*:[^'\r\n]|[^\s""':]+:\S))");
+    // XML element and entry names, read from the end of a whole name. A
+    // credential value may continue on the next records when its element
+    // stays open; cookie and session elements may only hold others.
+    const string XmlValueNames = @"password|passwd|passphrase|(?<![\w.\-])pass|token|tokens|secret|apikey|api_key|api-key|credential|credentials|sessionid|session_id";
+    const string XmlNames = XmlValueNames + @"|cookie|cookies|session";
+    // A '<' right after a name is a generic type or a compiler-generated
+    // member (Optional<AccessToken>, TokenService.<RefreshToken>d__5).
+    const string XmlStart = @"(?<![\w.$`])<";
+    // A credential element whose start tag does not close on its record or
+    // whose text starts on the next record, and a credential entry whose text
+    // does not close on its record (an Android preference holding a newline).
+    const string XmlElement = XmlStart + @"(?>[\w.\-:]+)(?<=" + XmlValueNames + @")(?>[^<>]*)";
+    static readonly Regex XmlOpen = Pattern(XmlElement + @"(?:$|(?<!/)>(?>\s*)$)" +
+        @"|<(?>[\w.\-:]+)(?>[^<>]*?\s(?:[\w.\-]+:)?(?:key|name)\s*=\s*[""'](?>[^""'<>]*)(?<=" + XmlValueNames + @")[""'])(?>[^<>]*)(?:$|(?<!/)>(?>[^<]*)$)");
+    // Element text that runs to the end of its record may continue on an
+    // indented record. Unindented text after it is kept, as after
+    // "--token <token>" in usage text.
+    static readonly Regex XmlOpenText = Pattern(XmlElement + @"(?<!/)>(?>[^<]*)$");
+    const string FieldNames = @"(?<![\w.\-])(?:" + Name + @"(?=(?:\(\))?[""']?\s*[:=])" + KeyNames + @"(?<end>)(?:\(\))?[""']?\s*[:=]\s*" +
+                              // Short names count only as JSON members ({"pin": x, "pass": x}).
+                              @"|(?<=(?:^|[{,])\s*"")(?:pass|pin)(?="")(?<end>)""\s*:\s*" +
+                              @"|--" + Name + @"(?=(?:\(\))?[""']?\s)" + KeyNames + @"(?<end>)(?:\(\))?[""']?\s+" +
+                              // PowerShell and other single-dash credential parameters
+                              // (-Password x, -Token x, -ApiKey x, openssl -passin x).
+                              @"|-\w*(?:password|passwd|passphrase|token|secret|apikey|credential)\s+|-pass(?:in|out)?\s+";
+    static readonly Regex Fields = Pattern(FieldNames + ")");
+    // user:password after curl -u/-U (--user and --proxy-user above), only on
+    // curl command lines: elsewhere -u is a user ID (docker run -u 1000:1000)
+    // or starts another option (-update:check).
+    static readonly Regex CurlCommand = Pattern(@"\bcurl\b");
+    static Regex curlFields;
+    static Regex CurlFields {
+        get {
+            if (curlFields == null)
+                curlFields = Pattern(FieldNames + @"|-u\s*(?=""[^""\r\n]*:[^""\r\n]|'[^'\r\n]*:[^'\r\n]|[^\s""':]+:\S))");
+            return curlFields;
+        }
+    }
     static Match NextField(Match field, string line) {
         while (field.Success && field.Groups["end"].Success && Unlabeled.IsMatch(line, field.Groups["end"].Index))
             field = field.NextMatch();
@@ -97,7 +132,7 @@ public static class GesherDiagnosticsFilter {
         // next tag: <Password>x</Password>, <entry key="password">x</entry>,
         // Android preferences <string name="auth_token">x</string> and
         // <add key="ApiKey" value="x"/>.
-        Pattern(@"<(?>[\w.\-:]+)(?<=" + XmlNames + @")(?>\s[^<>]*)?>[^<]*" +
+        Pattern(XmlStart + @"(?>[\w.\-:]+)(?<=" + XmlNames + @")(?>\s[^<>]*)?>[^<]*" +
                 @"|<(?>[\w.\-:]+)[^<>]*?\s(?:[\w.\-]+:)?(?:key|name)\s*=\s*[""'](?>[^""'<>]*)(?<=" + XmlNames + @")[""'](?>[^<>]*)>?[^<]*"),
         // Credentials in the user part of a scheme-less URL.
         Pattern(@"//[^\s/?#@:]+:[^\s/?#@]*@[^\s/?#]*"),
@@ -256,7 +291,11 @@ public static class GesherDiagnosticsFilter {
         if (continuation) line = EncodedTail.Replace(line, "<filtered>", 1);
         if (BareScheme.IsMatch(line))
             throw new InvalidDataException("Sensitive multiline content");
-        Match firstField = NextField(Fields.Match(line), line);
+        // The value of an open credential element or entry may continue on the
+        // next records, indented or not.
+        if (XmlOpen.IsMatch(line))
+            throw new InvalidDataException("Multiline sensitive element");
+        Match firstField = NextField((CurlCommand.IsMatch(line) ? CurlFields : Fields).Match(line), line);
         bool labeled = firstField.Success && !open.PrivateKey;
         if (labeled && escapedQuotes)
             throw new InvalidDataException("Ambiguous escaped credential field");
@@ -294,6 +333,10 @@ public static class GesherDiagnosticsFilter {
                 hasSensitiveField = true;
             }
         }
+        // A bare plural ending the record ("secrets:", "passwords =")
+        // introduces values that may follow on the next records, and so may
+        // credential element text that runs to the end of the record.
+        if (BarePlural.IsMatch(line) || XmlOpenText.IsMatch(line)) hasSensitiveField = true;
         if (firstField.Success) line = line.Substring(0, firstField.Index) + "<filtered>";
         // Before other rules split a run into fragments shorter than the limit.
         if (line.IndexOf("APA91b", StringComparison.Ordinal) >= 0) line = FcmToken.Replace(line, "<filtered>");
@@ -309,6 +352,12 @@ public static class GesherDiagnosticsFilter {
         Match stamp = Timestamp.Match(line);
         return stamp.Value + RedactLine(line.Substring(stamp.Length), identities, out sensitive, open);
     }
+    // An indented record, an empty one or a YAML sequence item ("- x") may
+    // continue the value of the record before it.
+    static bool Continues(string text) {
+        return text.Length == 0 || Char.IsWhiteSpace(text[0]) ||
+               (text[0] == '-' && (text.Length == 1 || Char.IsWhiteSpace(text[1])));
+    }
     public static void File(string source, string destination, string[] identities) {
         using (var input = new StreamReader(source, new UTF8Encoding(false, true), false))
         using (var output = new StreamWriter(destination, false, new UTF8Encoding(false))) {
@@ -320,7 +369,7 @@ public static class GesherDiagnosticsFilter {
             while ((c = input.Read()) != -1) {
                 if (c == '\n') {
                     string text = line.ToString();
-                    if (sensitivePreviousLine && (text.Length == 0 || Char.IsWhiteSpace(text[0])))
+                    if (sensitivePreviousLine && Continues(text))
                         throw new InvalidDataException("Folded sensitive field");
                     output.WriteLine(RedactRecord(text, identityRules, out sensitivePreviousLine, open));
                     line.Length = 0;
@@ -331,7 +380,7 @@ public static class GesherDiagnosticsFilter {
                 }
             }
             if (line.Length != 0) {
-                if (sensitivePreviousLine && Char.IsWhiteSpace(line[0]))
+                if (sensitivePreviousLine && Continues(line.ToString()))
                     throw new InvalidDataException("Folded sensitive field");
                 output.WriteLine(RedactRecord(line.ToString(), identityRules, out sensitivePreviousLine, open));
             }

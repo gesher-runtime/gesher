@@ -193,7 +193,7 @@ they belong to:
   `*-Secret` or `X-*-Key` header), and cookie lists right after the word
   `cookie` (`cookie a=1; b=2`). A line such as `cookie policy=strict` stays.
 - Credential fields in `name=value`, `name: value`, JSON and `--name value`
-  form: tokens, secrets, passwords (`pwd`, `passphrase`), credentials, API,
+  form (and the JSON members `"pin"` and `"pass"`): tokens, secrets, passwords (`pwd`, `passphrase`), credentials, API,
   access, account and private keys, access signatures (`access_signature`,
   `SharedAccessSignature`), `auth` and `authorization` fields, `sessionid` and
   `session_id` fields, and session cookies (`SID`, `HSID`, `APISID`, `LSID`, `NID`,
@@ -202,16 +202,20 @@ they belong to:
   `cf_clearance`, `__cf_bm` and the like). A field whose value only says
   whether a credential is set (`true`, `false`, `null`, `none`, an empty
   string) stays, as do counts after plural names (`tokens=5`,
-  `max_tokens=4096`, `cookies: 4`), a bare plural ending its line, names such
+  `max_tokens=4096`, `cookies: 4`), a bare plural ending its line (when the
+  next line is not indented and is not a `- ` list item), names such
   as `resId`, `SESSION_STATE` or `cache-key`, and a `SID` field whose value is
   a Windows SID. `signature=valid` and other plain `signature` fields stay.
 - Command-line credentials: PowerShell and other single-dash parameters
   (`-Password`, `-Token`, `-ApiKey`, `-Credential`, `-pass`), secure strings
   built with `ConvertTo-SecureString`, and `user:password` after curl's `-u`,
-  `-U`, `--user` or `--proxy-user`.
-- XML credential elements and entries with their text (`<Password>`,
+  `-U`, `--user` or `--proxy-user`. `-u` counts only on curl command lines, so
+  `docker run -u 1000:1000` and `-update:check` stay.
+- XML credential elements and entries with their text (`<Password>`, `<pass>`,
   `<entry key="password">`, Android preferences such as
-  `<string name="auth_token">`, `<add key="ApiKey" value="...">`).
+  `<string name="auth_token">`, `<add key="ApiKey" value="...">`). A `<` right
+  after a name is a generic type or a compiler-generated member and stays
+  (`Optional<AccessToken>`, `TokenService.<RefreshToken>d__5.MoveNext()`).
 - Credential query parameters and fragments (`access_token`, `id_token`, OAuth
   `code` unless it is a number, `sig`, `X-Amz-Signature`, `key` and the like),
   user names and passwords in URLs, and private key blocks up to their end
@@ -241,7 +245,12 @@ preserved where they do not contain a matching personal detail.
 
 Text is processed as strict UTF-8 with bounded lines and regex timeouts. Invalid
 text and ambiguous escaped-quote or multiline credentials cause that file to
-be omitted, with a visibly partial result. A filter setup or archive-write failure
+be omitted, with a visibly partial result. Multiline credentials include a
+value continued on an indented line or a `- ` list item, values listed under
+a bare plural (`secrets:`, `passwords =`), and a credential element or entry
+whose start tag or text does not close on its line (`<Password>` alone,
+`<setting name="Password">` before its `<value>`, a preference value that
+holds a newline). A filter setup or archive-write failure
 never falls back to a full archive. Cancellation leaves an existing destination
 untouched. Neither mode uploads anything.
 

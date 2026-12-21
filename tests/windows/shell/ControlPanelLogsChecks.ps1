@@ -240,7 +240,17 @@ LSID=g.SAFE_MARKER
             ('{"password": "begin\"quote' + "`nSAFE_MARKER`"}"),
             ('{"password": "begin\"' + "`nSAFE_MARKER`"}"),
             ('{"password": "begin\", test' + "`nSAFE_MARKER`"}"),
-            ("password='foo\'" + "`nSAFE_MARKER'")
+            ("password='foo\'" + "`nSAFE_MARKER'"),
+            # Values after a bare plural and open credential elements.
+            "secrets:`n  db: SAFE_MARKER",
+            "credentials:`n  github: SAFE_MARKER",
+            "passwords =`n    SAFE_MARKER",
+            "tokens:`n- SAFE_MARKER",
+            "<Password>`nSAFE_MARKER`n</Password>",
+            "<setting name=`"Password`" serializeAs=`"String`">`n<value>SAFE_MARKER</value>",
+            "<string name=`"auth_token`">first`nSAFE_MARKER</string>",
+            "<add key=`"ApiKey`"`n     value=`"SAFE_MARKER`"/>",
+            "<Token>first`n  SAFE_MARKER</Token>"
         )
         $caseSource = Join-Path $scratch 'cases'
         [void][IO.Directory]::CreateDirectory($caseSource)
@@ -320,6 +330,7 @@ LSID=g.SAFE_MARKER
             'Cli: curl -uadmin:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
             'Cli: curl -U proxy:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
             'Cli: curl -u "my user:SAFE MARKER" example.test' = 'Cli: curl <filtered>'
+            'Cli: curl.exe -s -ubob:SAFE_MARKER example.test' = 'Cli: curl.exe -s <filtered>'
             'Cli: curl --proxy-user proxy:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
             'Cli: openssl enc -pass pass:SAFE_MARKER' = 'Cli: openssl enc <filtered>'
             'Cli: app --pass SAFE_MARKER' = 'Cli: app <filtered>'
@@ -329,6 +340,8 @@ LSID=g.SAFE_MARKER
             'Xml: <entry key="password">SAFE_MARKER</entry>' = 'Xml: <filtered><<filtered>'
             'Xml: <string name="auth_token">SAFE_MARKER</string>' = 'Xml: <string <filtered>'
             'Xml: <add key="ApiKey" value="SAFE_MARKER" />' = 'Xml: <filtered>'
+            'Xml: <pass>SAFE_MARKER</pass>' = 'Xml: <filtered><<filtered>'
+            'Json: {"pin":"SAFE_MARKER","pass":"SAFE_MARKER"}' = 'Json: {"<filtered>'
             # Further headers and session cookies.
             'Net: Cookie2: SAFE_MARKER' = 'Net: <filtered>'
             'Net: Set-Cookie2: a=SAFE_MARKER' = 'Net: <filtered>'
@@ -363,6 +376,14 @@ LSID=g.SAFE_MARKER
             'Ps: Get-Process -Name gesher -Id 4' = $null
             'Cli: ps -u root' = $null
             'Cli: python -u script.py: error' = $null
+            'Cli: docker run -u 1000:1000 gesher/img' = $null
+            'Cli: gesher.exe -update:check -verbose' = $null
+            '   at Gesher.Auth.TokenService.<RefreshToken>d__5.MoveNext() in Service.cs:line 42' = $null
+            '   at Gesher.Panel.<GetSession>b__12_0()' = $null
+            'java.lang.ClassCastException: Optional<AccessToken> cannot be cast' = $null
+            'D Http: Map<String, Token> entries=2 List<Cookie> size=3' = $null
+            'D Ndk: std::cout << (failures == 0 ? "PASS" : "FAIL")' = $null
+            'D Cfg: <Pin>4 <bypass>1 <compass>2' = $null
             'I Llm: tokens=5 max_tokens=4096 prompt_tokens=100 completion_tokens=412' = $null
             'I AppContainer tokens: 3 capabilities: 12' = $null
             'I Flags: hasToken=FALSE password=null setCookie: true clientKey: (none) hasAccessKey=false' = $null
@@ -412,7 +433,8 @@ LSID=g.SAFE_MARKER
             '{"<filtered>', 'between blocks', '<filtered>', '<filtered>', '<filtered>') -join '|'
         if ($keyFiltered -cne $keyExpected) { throw "Private key block filtering changed: $keyFiltered" }
         # Android preferences, indented JSON and a bare plural that ends its
-        # line keep their file; only the credential values are removed.
+        # line before an unindented record keep their file; only the
+        # credential values are removed.
         $xmlSource = Join-Path $scratch 'xml'
         [void][IO.Directory]::CreateDirectory($xmlSource)
         $xmlLog = @(
@@ -426,14 +448,32 @@ LSID=g.SAFE_MARKER
             '  "count": 3',
             '}',
             'I Store: Loaded tokens:',
-            '    count=3') -join "`n"
+            'I Store: count=3') -join "`n"
         [IO.File]::WriteAllText((Join-Path $xmlSource 'prefs.log'), $xmlLog)
         $xmlTarget = Join-Path $scratch 'xml-filtered'
         if (-not (Write-FilteredDiagnostics $xmlSource $xmlTarget $true)) { throw 'Android preferences or indented JSON omitted the whole file' }
         $xmlFiltered = [IO.File]::ReadAllLines((Join-Path $xmlTarget 'log-0001.txt')) -join '|'
         $xmlExpected = @('<map>', '    <string <filtered>', '    <string <filtered>', '    <boolean <filtered>', '<<filtered>',
-            '{', '  "<filtered>', '  "count": 3', '}', 'I Store: Loaded tokens:', '    count=3') -join '|'
+            '{', '  "<filtered>', '  "count": 3', '}', 'I Store: Loaded tokens:', 'I Store: count=3') -join '|'
         if ($xmlFiltered -cne $xmlExpected) { throw "Preferences filtering changed: $xmlFiltered" }
+        # Long whitespace runs around a field separator are read once: the
+        # file is neither slowed down nor omitted after a timeout.
+        $spaces = ' ' * 60000
+        $linearCases = [ordered]@{
+            ('tokens' + $spaces + ':') = $null
+            ('tokens' + $spaces + '=' + $spaces + '5') = $null
+            ('I x: cookies' + $spaces + ': 4 password=' + $spaces + 'SAFE_MARKER') = ('I x: cookies' + $spaces + ': 4 <filtered>')
+        }
+        foreach ($case in $linearCases.GetEnumerator()) {
+            $expected = $(if ($null -eq $case.Value) { $case.Key } else { $case.Value })
+            if ([GesherDiagnosticsFilter]::Redact($case.Key, [string[]]@()) -cne $expected) { throw 'Long separator whitespace changed filtering' }
+        }
+        $linearSource = Join-Path $scratch 'linear'
+        [void][IO.Directory]::CreateDirectory($linearSource)
+        [IO.File]::WriteAllText((Join-Path $linearSource 'spaces.log'), ('tokens' + $spaces + ":`nnext"))
+        $linearTarget = Join-Path $scratch 'linear-filtered'
+        if (-not (Write-FilteredDiagnostics $linearSource $linearTarget $true)) { throw 'Long separator whitespace omitted the file' }
+        if (([IO.File]::ReadAllLines((Join-Path $linearTarget 'log-0001.txt')) -join '|') -cne ('tokens' + $spaces + ':|next')) { throw 'Long separator whitespace changed the file' }
         # A value that may continue on an indented record still omits the file.
         $openSource = Join-Path $scratch 'open-element'
         [void][IO.Directory]::CreateDirectory($openSource)
