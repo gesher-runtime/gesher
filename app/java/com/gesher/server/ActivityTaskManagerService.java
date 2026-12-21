@@ -414,6 +414,8 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         /** Same immutable app-task presentation as the package's other live processes. */
         boolean separateWindows;
         boolean ready;       // finishAttachApplication came
+        /** bindApplication was sent: Application.onCreate and its providers may run. Guarded by ATM. */
+        boolean bindingSent;
         /** Told to exit (or dying): no longer handed out. Read without the lock (providers). */
         volatile boolean exiting;
         /** Removed by physical-death cleanup; checked by provider admission after authentication. */
@@ -6173,6 +6175,24 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         for (PendingWork work : canceled) work.canceled.run();
     }
 
+    /**
+     * Whether the process runs its application: finishAttachApplication came, or
+     * bindApplication was sent and its binding is still current. Android serves the
+     * binder calls of Application.onCreate (and of the providers installed before it)
+     * like any later call of the process; ready alone only begins after them.
+     */
+    boolean applicationRunning(ProcessRecord app) {
+        boolean ready, binding;
+        synchronized (this) {
+            if (app == null || app.dead || app.exiting || app.pidSuperseded
+                    || processByPid(app.pid) != app) return false;
+            ready = app.ready;
+            binding = app.bindingSent;
+        }
+        // Package state is read outside this lock, as bindApplication reads it.
+        return ready || binding && processBindingCurrent(app);
+    }
+
     private boolean processBindingCurrent(ProcessRecord app) {
         return app.packageCode != null && app.packageCode == mPm.get(app.packageName)
                 && !mPm.isRemovalPending(app.packageName) && !mPm.permissions().isReviewRequired(app.packageCode)
@@ -6211,11 +6231,13 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         Configuration config = LocaleManagerService.configurationFor(app.packageName);
         synchronized (this) {
             app.config = config;
+            app.bindingSent = true;
         }
         try {
             mAm.bindApplication(app, ai, config);
             SystemServer.log("bindApplication: " + app);
         } catch (Throwable e) {
+            synchronized (this) { app.bindingSent = false; }
             // Reported to the caller (an exception crosses binder), not fatal to the server.
             SystemServer.log("bindApplication " + app + " failed: " + e);
             e.printStackTrace();
