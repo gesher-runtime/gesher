@@ -956,9 +956,9 @@ public final class AuthServiceContracts {
         host.granted.addAll(Set.of(Manifest.permission.USE_BIOMETRIC, test));
         Object sensors = binder(() -> auth.getSensorProperties("com.example.bank"));
         check(sensors instanceof List && ((List<?>) sensors).isEmpty(),
-                "getSensorProperties with TEST_BIOMETRIC: an empty list");
+                "getSensorProperties with TEST_BIOMETRIC: an empty list, the reader is not a HAL sensor");
         check(binder(() -> auth.createTestSession(0, new ITestSessionCallback() {}, "p")) == null,
-                "createTestSession with TEST_BIOMETRIC: null, no sensor has that id");
+                "createTestSession with TEST_BIOMETRIC: null, no HAL sensor has that id");
         check(binder(() -> auth.getUiPackage()) instanceof CharSequence
                 && binder(() -> auth.getUiPackage()).toString().equals("res:config_biometric_prompt_ui_package"),
                 "getUiPackage with TEST_BIOMETRIC: config_biometric_prompt_ui_package");
@@ -970,16 +970,16 @@ public final class AuthServiceContracts {
                 "registerEnabledOnKeyguardCallback with USE_BIOMETRIC_INTERNAL: accepted");
         check(binder(() -> { auth.registerAuthenticationStateListener(new AuthenticationStateListener()); return "ok"; }).equals("ok")
                 && binder(() -> { auth.unregisterAuthenticationStateListener(new AuthenticationStateListener()); return "ok"; }).equals("ok"),
-                "(un)registerAuthenticationStateListener with USE_BIOMETRIC_INTERNAL: accepted, no fingerprint or face service");
+                "(un)registerAuthenticationStateListener with USE_BIOMETRIC_INTERNAL: accepted, no HAL sensor reports state");
         check(binder(() -> { auth.registerIdentityCheckStateListener(new IIdentityCheckStateListener() {}); return "ok"; }).equals("ok")
                 && binder(() -> { auth.unregisterIdentityCheckStateListener(new IIdentityCheckStateListener() {}); return "ok"; }).equals("ok"),
                 "(un)registerIdentityCheckStateListener with USE_BIOMETRIC_INTERNAL: accepted");
         check(binder(() -> { auth.invalidateAuthenticatorIds(0, 1, invalidation); return "ok"; }).equals("ok")
                 && completed.equals(List.of(1)),
-                "invalidateAuthenticatorIds with USE_BIOMETRIC_INTERNAL: onCompleted at once, no sensor to invalidate");
+                "invalidateAuthenticatorIds with USE_BIOMETRIC_INTERNAL: onCompleted at once, no authenticator id to invalidate");
         check(binder(() -> { auth.resetLockoutTimeBound(new Token(), "p", 1, 0, new byte[0]); return "ok"; }).equals("ok")
                 && binder(() -> { auth.resetLockout(0, new byte[0]); return "ok"; }).equals("ok"),
-                "resetLockout(TimeBound) with USE_BIOMETRIC_INTERNAL: accepted, nothing locked out");
+                "resetLockout(TimeBound) with USE_BIOMETRIC_INTERNAL: accepted, no hardware auth token can reset the timed lockout");
 
         // Every IAuthService method is the service's own: none falls through to Default's answer.
         List<String> inherited = new ArrayList<>();
@@ -1443,6 +1443,55 @@ public final class AuthServiceContracts {
                 "the prompt's CANCELED result answers the client once");
     }
 
+    // --- FingerprintManager calls Windows Settings answers ---------------------------------
+
+    static void legacyUnsupported() throws Exception {
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        FingerprintService legacy = new FingerprintService(host, reader, service);
+        LegacyReceiver r = new LegacyReceiver();
+        check(throwsSecurity(() -> legacy.enroll(new Token(), new byte[0], 0, r, "p", 0,
+                        new FingerprintEnrollOptions()), "MANAGE_FINGERPRINT")
+                        && throwsSecurity(() -> legacy.remove(new Token(), 1, 0, r, "p"), "MANAGE_FINGERPRINT"),
+                "enroll and remove without MANAGE_FINGERPRINT: SecurityException, as AOSP");
+        host.granted.remove(AuthService.USE_BIOMETRIC_INTERNAL);
+        check(throwsSecurity(() -> legacy.removeAll(new Token(), 0, r, "p"), "USE_BIOMETRIC_INTERNAL"),
+                "removeAll without USE_BIOMETRIC_INTERNAL: SecurityException, as AOSP");
+        host.granted.add(AuthService.USE_BIOMETRIC_INTERNAL);
+        host.granted.add(FingerprintService.MANAGE_FINGERPRINT);
+        long id = legacy.enroll(new Token(), new byte[0], 0, r, "p", 0, new FingerprintEnrollOptions());
+        legacy.remove(new Token(), 1, 0, r, "p");
+        legacy.removeAll(new Token(), 0, r, "p");
+        check(id == -1 && r.calls.isEmpty(), "enroll and remove answer after returning");
+        host.drain();
+        check(r.calls.equals(List.of("error(1)", "error(1)", "error(1)")) && reader.requests.isEmpty(),
+                "enroll, remove and removeAll: ERROR_HW_UNAVAILABLE to the receiver, never a silent wait");
+        host.granted.remove(FingerprintService.MANAGE_FINGERPRINT);
+    }
+
+    // --- polled answers are logged when they change, without the caller ----------------
+
+    static void answerLogs() throws Exception {
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        FingerprintService legacy = new FingerprintService(host, reader, service);
+        long auth = SystemServer.count("canAuthenticate"), fp = SystemServer.count("reader's availability");
+        for (int i = 0; i < 3; i++) {
+            service.canAuthenticate("com.example.bank", 0, WEAK);
+            legacy.isHardwareDetectedDeprecated("com.example.bank", null);
+            legacy.hasEnrolledFingerprintsDeprecated(0, "com.example.bank", null);
+        }
+        check(SystemServer.count("canAuthenticate") == auth + 1 && SystemServer.count("reader's availability") == fp + 1,
+                "repeated polls with the same answer log once");
+        reader.availability = WindowsFingerprintBackend.NOT_ENROLLED;
+        service.canAuthenticate("com.example.bank", 0, WEAK);
+        legacy.hasEnrolledFingerprintsDeprecated(0, "com.example.bank", null);
+        check(SystemServer.count("canAuthenticate") == auth + 2 && SystemServer.count("reader's availability") == fp + 2,
+                "a changed answer is logged again");
+        check(SystemServer.count("canAuthenticate(authenticators=255) answers 11 (was 0)") == 1
+                        && SystemServer.lines.stream().noneMatch(line -> line.contains("canAuthenticate")
+                                && line.contains("com.example.bank")),
+                "the answer log names the mask and the answers, not the calling package");
+    }
+
     // --- the prompt shows a shared lockout it reaches itself ------------------------------
 
     static void attemptsLeft() throws Exception {
@@ -1724,6 +1773,8 @@ public final class AuthServiceContracts {
         readerPreemption();
         verifyOutsideLock();
         attemptsLeft();
+        legacyUnsupported();
+        answerLogs();
         nativeReleaseOwnership();
         nativeAvailabilityQueries();
         binderPermissions();
@@ -1925,7 +1976,14 @@ final class ProtectedRuntime {
 }
 
 final class SystemServer {
-    static void log(String message) { System.out.println("log: " + message); }
+    static final List<String> lines = new ArrayList<>();
+    static synchronized void log(String message) {
+        lines.add(message);
+        System.out.println("log: " + message);
+    }
+    static synchronized long count(String fragment) {
+        return lines.stream().filter(line -> line.contains(fragment)).count();
+    }
 }
 
 interface IBiometricServiceReceiver {
@@ -2036,6 +2094,7 @@ final class Fingerprint {
     Fingerprint(CharSequence name, int id, long deviceId) {}
 }
 final class FingerprintSensorPropertiesInternal {}
+final class FingerprintEnrollOptions {}
 final class FingerprintAuthenticateOptions {
     String getOpPackageName() { return "com.example.bank"; }
 }
@@ -2053,6 +2112,10 @@ interface IFingerprintService {
         public long authenticate(IBinder t, long operation, IFingerprintServiceReceiver r,
                 FingerprintAuthenticateOptions o) { return 0; }
         public void cancelAuthentication(IBinder t, String p, String a, long id) {}
+        public long enroll(IBinder t, byte[] h, int u, IFingerprintServiceReceiver r, String p,
+                int reason, FingerprintEnrollOptions o) { return 0; }
+        public void remove(IBinder t, int f, int u, IFingerprintServiceReceiver r, String p) {}
+        public void removeAll(IBinder t, int u, IFingerprintServiceReceiver r, String p) {}
     }
 }
 

@@ -29,7 +29,9 @@ import android.os.SystemClock;
 import android.os.UserHandle;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * {@code auth}: IAuthService, what BiometricManager and BiometricPrompt talk to (ADR 0091).
@@ -67,7 +69,9 @@ import java.util.List;
  *
  * <p>Every IAuthService method is overridden, so none falls through to StandIn's default
  * answer without AOSP's permission check: AuthService enforces it, then answers as
- * BiometricService does with no sensor registered.
+ * BiometricService does. The reader is not a HAL sensor: it has no sensor id, no
+ * properties, no authenticator id and no key, so the calls about those answer as for a
+ * device whose sensors bind none.
  */
 public final class AuthService extends IAuthService.Default {
     /** What the service asks of the rest of the system server. */
@@ -134,6 +138,8 @@ public final class AuthService extends IAuthService.Default {
     private int mReaderFailedAttempts;  // guarded by mLock: across requests and both APIs
     private final List<Runnable> mReaderLockoutListeners = new ArrayList<>();  // mLock
     private final List<Runnable> mReaderPromptListeners = new ArrayList<>();   // mLock
+    /** canAuthenticate's last answer for each mask, to log changes only; mLock. */
+    private final Map<Integer, Integer> mCanAuthenticateAnswers = new HashMap<>();
 
     AuthService(Host host, DeviceCredential credential) {
         this(host, credential, null);
@@ -181,7 +187,7 @@ public final class AuthService extends IAuthService.Default {
 
     // --- binder calls ---------------------------------------------------------------------
 
-    /** BiometricService.createTestSession: no sensor has {@code sensorId}, so null. */
+    /** BiometricService.createTestSession: no HAL sensor has {@code sensorId}, so null. */
     @Override
     public ITestSession createTestSession(int sensorId, ITestSessionCallback callback,
             String opPackageName) {
@@ -200,7 +206,10 @@ public final class AuthService extends IAuthService.Default {
         throw new UnsupportedOperationException("Identity Check is not supported");
     }
 
-    /** BiometricService.getSensorProperties with no sensor: an empty list. */
+    /**
+     * BiometricService.getSensorProperties lists HAL sensors; the reader is not one (it has
+     * no sensor id a test session could address), so the list is empty.
+     */
     @Override
     public List<SensorPropertiesInternal> getSensorProperties(String opPackageName) {
         enforce(TEST_BIOMETRIC);
@@ -271,10 +280,16 @@ public final class AuthService extends IAuthService.Default {
         checkUser(userId);
         validate(authenticators);
         int result = toBiometricManager(toBiometricConstant(status(authenticators, userId)[1]));
-        // Apps hide their fingerprint option when this answers an error; the question and
-        // the answer leave a trace of why (package names and masks are not secrets).
-        SystemServer.log("auth: canAuthenticate " + opPackageName + " authenticators="
-                + authenticators + " -> " + result);
+        // Apps hide their fingerprint option when this answers an error; a change of the
+        // answer for a mask leaves a trace of why, once, not one line per poll.
+        Integer previous;
+        synchronized (mLock) {
+            previous = mCanAuthenticateAnswers.put(authenticators, result);
+        }
+        if (previous == null || previous.intValue() != result) {
+            SystemServer.log("auth: canAuthenticate(authenticators=" + authenticators
+                    + ") answers " + result + (previous == null ? "" : " (was " + previous + ")"));
+        }
         return result;
     }
 
@@ -297,19 +312,23 @@ public final class AuthService extends IAuthService.Default {
             String opPackageName) {
         enforce(SET_BIOMETRIC_DIALOG_ADVANCED);
         if (userId != UserHandle.getCallingUserId()) enforce(USE_BIOMETRIC_INTERNAL);
-        return new ArrayList<>();  // no fingerprint or face service
+        return new ArrayList<>();  // no HAL sensor reports enrollment status here
     }
 
     /**
      * BiometricService keeps the callback and reports the biometric-on-keyguard setting of
-     * each user. Gesher has no such setting and no sensor, so there is nothing to report.
+     * each user. Gesher has no such setting (the reader is never a keyguard unlock), so
+     * there is nothing to report.
      */
     @Override
     public void registerEnabledOnKeyguardCallback(IBiometricEnabledOnKeyguardCallback callback) {
         enforce(USE_BIOMETRIC_INTERNAL);
     }
 
-    /** AOSP forwards these to the fingerprint and face services; there are none. */
+    /**
+     * AOSP forwards these to the fingerprint and face HAL services; the reader reports no
+     * authentication state to listeners.
+     */
     @Override
     public void registerAuthenticationStateListener(AuthenticationStateListener listener) {
         enforce(USE_BIOMETRIC_INTERNAL);
@@ -331,7 +350,7 @@ public final class AuthService extends IAuthService.Default {
         enforce(USE_BIOMETRIC_INTERNAL);
     }
 
-    /** InvalidationTracker with no sensor to invalidate: onCompleted at once. */
+    /** InvalidationTracker with no authenticator id to invalidate: onCompleted at once. */
     @Override
     public void invalidateAuthenticatorIds(int userId, int fromSensorId,
             IInvalidationCallback callback) {
@@ -362,7 +381,7 @@ public final class AuthService extends IAuthService.Default {
     public long[] getAuthenticatorIds(int userId) {
         // Unchecked for the caller's own user, as AOSP's (the in-app keystore calls it).
         if (userId != UserHandle.getCallingUserId()) enforce(USE_BIOMETRIC_INTERNAL);
-        return new long[0];  // no sensors
+        return new long[0];  // no sensor binds keys (ADR 0100)
     }
 
     @Override

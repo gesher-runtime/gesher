@@ -6,6 +6,7 @@ package com.gesher.server;
 
 import android.hardware.fingerprint.Fingerprint;
 import android.hardware.fingerprint.FingerprintAuthenticateOptions;
+import android.hardware.fingerprint.FingerprintEnrollOptions;
 import android.hardware.fingerprint.FingerprintSensorPropertiesInternal;
 import android.hardware.fingerprint.IFingerprintService;
 import android.hardware.fingerprint.IFingerprintServiceReceiver;
@@ -43,6 +44,8 @@ public final class FingerprintService extends IFingerprintService.Default {
 
     static final String USE_FINGERPRINT = "android.permission.USE_FINGERPRINT";
     static final String USE_BIOMETRIC = "android.permission.USE_BIOMETRIC";
+    static final String MANAGE_FINGERPRINT = "android.permission.MANAGE_FINGERPRINT";
+    static final String USE_BIOMETRIC_INTERNAL = "android.permission.USE_BIOMETRIC_INTERNAL";
 
     private final AuthService.Host mHost;
     private final WindowsFingerprintBackend mBackend;  // null: no WinBio natives
@@ -52,6 +55,7 @@ public final class FingerprintService extends IFingerprintService.Default {
     private Session mSession;         // guarded by mLock: the prompt being shown
     /** Requests waiting {@link #SETTLE_MS} for their prompt; guarded by mLock. */
     private final List<Session> mPending = new ArrayList<>();
+    private int mLoggedAvailability = Integer.MIN_VALUE;  // guarded by mLock
 
     /** How long a request waits for the app's own fingerprint dialog to come up. */
     private static final long SETTLE_MS = 400;
@@ -91,7 +95,16 @@ public final class FingerprintService extends IFingerprintService.Default {
     }
 
     private int availability() {
-        return mBackend == null ? WindowsFingerprintBackend.NO_HARDWARE : mBackend.availability();
+        int availability = mBackend == null ? WindowsFingerprintBackend.NO_HARDWARE
+                : mBackend.availability();
+        boolean changed;
+        synchronized (mLock) {
+            changed = availability != mLoggedAvailability;
+            mLoggedAvailability = availability;
+        }
+        // Apps poll isHardwareDetected and hasEnrolledFingerprints: a change, once.
+        if (changed) SystemServer.log("fingerprint: the reader's availability is " + availability);
+        return availability;
     }
 
     /** FingerprintService.canUseFingerprint: the caller may use the reader at all. */
@@ -116,8 +129,6 @@ public final class FingerprintService extends IFingerprintService.Default {
     public boolean isHardwareDetectedDeprecated(String opPackageName, String attributionTag) {
         if (!allowed(opPackageName)) return false;
         int availability = availability();
-        SystemServer.log("fingerprint: isHardwareDetected " + opPackageName
-                + " availability=" + availability);
         return availability == WindowsFingerprintBackend.AVAILABLE
                 || availability == WindowsFingerprintBackend.NOT_ENROLLED;
     }
@@ -126,10 +137,7 @@ public final class FingerprintService extends IFingerprintService.Default {
     public boolean hasEnrolledFingerprintsDeprecated(int userId, String opPackageName,
             String attributionTag) {
         if (!allowed(opPackageName)) return false;
-        int availability = availability();
-        SystemServer.log("fingerprint: hasEnrolledFingerprints " + opPackageName
-                + " availability=" + availability);
-        return availability == WindowsFingerprintBackend.AVAILABLE;
+        return availability() == WindowsFingerprintBackend.AVAILABLE;
     }
 
     @Override
@@ -140,6 +148,55 @@ public final class FingerprintService extends IFingerprintService.Default {
             fingerprints.add(anonymous());
         }
         return fingerprints;
+    }
+
+    /**
+     * Windows Settings enrolls fingers, not Gesher. AOSP's MANAGE_FINGERPRINT check, then
+     * ERROR_HW_UNAVAILABLE to the receiver, so a caller never waits for an enrollment that
+     * cannot happen (the inherited default answered nothing).
+     */
+    @Override
+    public long enroll(IBinder token, byte[] hardwareAuthToken, int userId,
+            IFingerprintServiceReceiver receiver, String opPackageName, int enrollReason,
+            FingerprintEnrollOptions options) {
+        enforce(MANAGE_FINGERPRINT);
+        unsupported(receiver, "enroll");
+        return -1;
+    }
+
+    /** Windows Settings removes fingers: as {@link #enroll}, ERROR_HW_UNAVAILABLE. */
+    @Override
+    public void remove(IBinder token, int fingerId, int userId,
+            IFingerprintServiceReceiver receiver, String opPackageName) {
+        enforce(MANAGE_FINGERPRINT);
+        unsupported(receiver, "remove");
+    }
+
+    /** As {@link #remove}, for every finger; AOSP's USE_BIOMETRIC_INTERNAL check. */
+    @Override
+    public void removeAll(IBinder token, int userId, IFingerprintServiceReceiver receiver,
+            String opPackageName) {
+        enforce(USE_BIOMETRIC_INTERNAL);
+        unsupported(receiver, "removeAll");
+    }
+
+    private void enforce(String permission) {
+        if (!mHost.hasPermission(permission, Binder.getCallingPid(), Binder.getCallingUid())) {
+            throw new SecurityException("Must have " + permission + " permission");
+        }
+    }
+
+    /** ERROR_HW_UNAVAILABLE to {@code receiver}, after the binder call returns. */
+    private void unsupported(IFingerprintServiceReceiver receiver, String call) {
+        SystemServer.log("fingerprint: " + call + " is Windows Settings' (ADR 0100)");
+        if (receiver == null) return;
+        mHost.post(() -> {
+            try {
+                receiver.onError(ERROR_HW_UNAVAILABLE, 0);
+            } catch (RemoteException e) {
+                SystemServer.log("fingerprint: client gone before its " + call + " error: " + e);
+            }
+        });
     }
 
     @Override

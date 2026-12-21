@@ -84,7 +84,12 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
 - **Never a key.** A request with an operation id (a `CryptoObject`) is refused before it
   replaces the current prompt or reaches either verifier; `getAuthenticatorIds` stays
   empty and `getLastAuthenticationTime` answers no authentication, so no auth-bound key
-  depends on it.
+  depends on it. That order differs from AOSP on purpose: there, an eligible key-bound
+  request replaces the current prompt first. Here it can never be confirmed, so refusing
+  it first keeps an ordinary prompt that is up from being canceled for nothing.
+- **No enrollment.** Windows Settings enrolls and removes fingers. FingerprintManager's
+  `enroll`, `remove` and `removeAll` check AOSP's permissions and answer
+  `ERROR_HW_UNAVAILABLE`, so a caller never waits for a callback that cannot come.
 - `android.hardware.fingerprint` is declared when the framework lists a reader, enrolled
   or not (docs/system-features.md).
 - `winbio.dll` is loaded at run time; without it, or without a reader, nothing changes.
@@ -120,12 +125,10 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   owner watcher's foreground rules, against hidden windows with the foreground, clock
   and last-input queries supplied.
 - `tools/i18n/generate.py` and `check.py --check` for the prompt's texts.
-- Native source and both native fixtures cross-compile with llvm-mingw. The focused
-  [Windows 2022/2025 run](https://github.com/gesher-runtime/gesher/actions/runs/49378949798)
-  compiled and ran the frozen native source `67af8954` under MSVC `/W4 /WX`:
-  58 lifecycle checks and 46 prompt/timer checks passed on each OS. This controlled
-  boundary validation is separate from merge CI and from an APK through
-  BiometricPrompt on Windows/ART with a real reader, which remains unverified.
+- Native source and both native fixtures cross-compile with llvm-mingw, and CI builds and
+  runs both fixtures under MSVC `/W4 /WX` on its Windows runners. This controlled boundary
+  validation is separate from an APK through BiometricPrompt on Windows/ART with a real
+  reader, which remains unverified.
 
 ## Question for the maintainer
 
