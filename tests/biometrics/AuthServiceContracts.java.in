@@ -86,7 +86,7 @@ public final class AuthServiceContracts {
         final AtomicInteger cancels = new AtomicInteger();
         Runnable duringVerify;  // runs inside verify, where the native start blocks
         boolean seen;
-        /** The process whose window owns the prompt in front (the native query), 0 for none. */
+        /** The process the prompt in front was shown for (the native query), 0 for none. */
         int front;
         /** Requests whose prompt has reported its result (no longer live). */
         final Set<Integer> done = new HashSet<>();
@@ -2113,7 +2113,7 @@ final class FingerprintNative {
         if (gate != null) await(gate);
         return startFails ? 0 : prepared.handle;
     }
-    /** The process whose window owns the prompt in front, as Windows would answer. */
+    /** The process the prompt in front was shown for, as the native query would answer. */
     static volatile int promptOwner;
     static int foregroundPromptOwner() { return promptOwner; }
     static int next(long handle) {

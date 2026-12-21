@@ -340,6 +340,7 @@ void PromptStandsForOwner() {
   HWND owner = AppWindow();
   Verification v;
   v.owner = owner;
+  v.requester = self;
   HWND dialog = CreatePrompt(&v, true, owner);
   // A window of this process that is owned by the app's window but is no prompt.
   HWND other = CreateWindowExW(0, L"STATIC", L"owned", WS_POPUP, 0, 0, 10, 10, owner, nullptr,
@@ -347,8 +348,10 @@ void PromptStandsForOwner() {
   if (owner == nullptr || dialog == nullptr || other == nullptr) {
     Check(false, "prompt owner fixture windows");
   } else {
-    Check(IsPromptWindow(dialog) && GetWindow(dialog, GW_OWNER) == owner,
-          "a prompt is known as this process's reader prompt while it exists");
+    DWORD requester = 0;
+    Check(FindPromptWindow(dialog, &requester) && requester == self &&
+              GetWindow(dialog, GW_OWNER) == owner,
+          "a prompt is known as this process's reader prompt, with its requester, while it exists");
     Check(AppWindowFor(dialog) == owner, "the prompt stands for the app window that owns it");
     Check(AppWindowFor(owner) == owner && AppWindowFor(other) == other,
           "the app's window, and an owned window that is no prompt, stand for themselves");
@@ -369,15 +372,45 @@ void PromptStandsForOwner() {
           "an owned window that is no prompt does not count as a prompt in front");
   }
   DisposePrompt(dialog);
-  Check(!IsPromptWindow(dialog), "a destroyed prompt is forgotten");
+  Check(!FindPromptWindow(dialog, nullptr), "a destroyed prompt is forgotten");
   timer_fixture::foreground = dialog;
   Check(ForegroundPromptOwner() == 0, "a destroyed prompt's handle stands for nothing");
   if (other != nullptr) DestroyWindow(other);
   if (owner != nullptr) DestroyWindow(owner);
 
+  // The prompt stands for the process it was shown for, not for whichever process
+  // owns the window it was shown over: an app's window can be owned by another
+  // process's window, whose root owner is then the prompt's owner.
+  Reset();
+  const DWORD asker = self + 4;  // the requesting app; the owner window is this process's
+  HWND shared = AppWindow();
+  Verification over;
+  over.owner = shared;
+  over.requester = asker;
+  HWND foreign = CreatePrompt(&over, true, shared);
+  if (shared == nullptr || foreign == nullptr) {
+    Check(false, "cross-process owner fixture windows");
+  } else {
+    timer_fixture::foreground = foreign;
+    Check(ForegroundPromptOwner() == asker,
+          "with the prompt in front, the prompt's owner is the process it was shown for");
+    Check(ForegroundWindowOf(asker) == shared,
+          "a new prompt for the requester starts over the window the prompt was shown over");
+    Check(ForegroundWindowOf(self) == nullptr,
+          "the owner window's own process does not stand in front through another's prompt");
+    timer_fixture::foreground = shared;
+    Check(ForegroundPromptOwner() == 0 && ForegroundWindowOf(self) == shared,
+          "with the owner window in front, it is its own process's again");
+  }
+  DisposePrompt(foreign);
+  timer_fixture::foreground = foreign;
+  Check(ForegroundPromptOwner() == 0, "a destroyed prompt stands for no requester");
+  if (shared != nullptr) DestroyWindow(shared);
+
   // A prompt without an owner window stands for nothing (its app is gone).
   Reset();
   Verification orphan;
+  orphan.requester = self;
   HWND alone = CreatePrompt(&orphan);
   timer_fixture::foreground = alone;
   Check(alone != nullptr && AppWindowFor(alone) == nullptr && ForegroundPromptOwner() == 0 &&

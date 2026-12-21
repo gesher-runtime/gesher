@@ -53,12 +53,13 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   While the prompt has the focus, Windows' foreground process is the system server, not
   the app. As SystemUI's BiometricPrompt over an app leaves that app on top, a live
   prompt in front (from its start until released, one that is closing included) stands
-  for the app window that owns it: the app's next request on either API is not from the
-  background, and a new prompt replacing one that is still in front starts over the same
-  window. That holds only for a request that goes to the reader: a BiometricPrompt
-  request that would go to Windows Hello (credential only, or a locked-out reader's
-  fallback) is from the background, fast-failing `CANCELED`, as Windows Hello's own
-  check would see the system server's prompt in front.
+  for the app it was shown for, over the window it was shown on (the process that asked,
+  even where another process's window owns the app's): the app's next request on either
+  API is not from the background, and a new prompt replacing one that is still in front
+  starts over the same window. That holds only for a request that goes to the reader: a
+  BiometricPrompt request that would go to Windows Hello (credential only, or a
+  locked-out reader's fallback) is from the background, fast-failing `CANCELED`, as
+  Windows Hello's own check would see the system server's prompt in front.
 - **One sensor, Class 2.** `AuthService` answers PreAuthInfo's statuses for it:
   `BIOMETRIC_WEAK` succeeds when a finger is enrolled; `BIOMETRIC_STRONG` finds it of
   insufficient strength (`NO_HARDWARE`, as AOSP); no finger is `NONE_ENROLLED`; the

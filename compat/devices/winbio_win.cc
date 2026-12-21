@@ -216,29 +216,39 @@ bool CurrentUser(WinbioIdentity* identity) {
   return true;
 }
 
-// The reader prompts this process shows, from WM_INITDIALOG to WM_DESTROY.
+// The reader prompts this process shows, from WM_INITDIALOG to WM_DESTROY,
+// each with the process that asked for it.
+struct PromptWindow {
+  HWND window;
+  DWORD requester;
+};
 std::mutex prompt_windows_lock;
-std::vector<HWND> prompt_windows;  // prompt_windows_lock
+std::vector<PromptWindow> prompt_windows;  // prompt_windows_lock
 
-void AddPromptWindow(HWND window) {
+void AddPromptWindow(HWND window, DWORD requester) {
   std::lock_guard<std::mutex> guard(prompt_windows_lock);
-  prompt_windows.push_back(window);
+  prompt_windows.push_back({window, requester});
 }
 
 void RemovePromptWindow(HWND window) {
   std::lock_guard<std::mutex> guard(prompt_windows_lock);
   for (auto it = prompt_windows.begin(); it != prompt_windows.end(); ++it) {
-    if (*it == window) {
+    if (it->window == window) {
       prompt_windows.erase(it);
       return;
     }
   }
 }
 
-bool IsPromptWindow(HWND window) {
+// Whether `window` is one of this process's reader prompts; `*requester` (if
+// not null) is then the process it was shown for.
+bool FindPromptWindow(HWND window, DWORD* requester) {
   std::lock_guard<std::mutex> guard(prompt_windows_lock);
-  for (HWND prompt : prompt_windows) {
-    if (prompt == window) return true;
+  for (const PromptWindow& prompt : prompt_windows) {
+    if (prompt.window == window) {
+      if (requester != nullptr) *requester = prompt.requester;
+      return true;
+    }
   }
   return false;
 }
@@ -249,26 +259,35 @@ bool IsPromptWindow(HWND window) {
 // top: the app's next request, or one that replaces a prompt still closing, is
 // not refused because the prompt has the focus. Any other window stands for
 // itself.
-HWND AppWindowFor(HWND window) {
+// `*requester` (if not null) is the process the prompt was shown for, or 0 for
+// a window that stands for itself.
+HWND AppWindowFor(HWND window, DWORD* requester = nullptr) {
+  if (requester != nullptr) *requester = 0;
   DWORD process = 0;
+  DWORD shown_for = 0;
   if (GetWindowThreadProcessId(window, &process) == 0 || process != GetCurrentProcessId() ||
-      !IsPromptWindow(window)) {
+      !FindPromptWindow(window, &shown_for)) {
     return window;
   }
+  if (requester != nullptr) *requester = shown_for;
   return GetWindow(window, GW_OWNER);
 }
 
 // The foreground top-level window of `pid`, checked as hello_win.cc's
 // ForegroundWindowOf (and clipboard_access.cc's ForegroundProcess) does, with
-// a reader prompt in front standing for its owner (AppWindowFor).
+// a reader prompt in front standing for its owner (AppWindowFor) when it was
+// shown for `pid`. That owner is the root owner of `pid`'s window, which
+// another process's window can own.
 HWND ForegroundWindowOf(DWORD pid) {
   HWND front = GetForegroundWindow();
   if (front == nullptr) return nullptr;
-  HWND window = AppWindowFor(front);
+  DWORD requester = 0;
+  HWND window = AppWindowFor(front, &requester);
   if (window == nullptr) return nullptr;
   DWORD owner = 0;
   DWORD thread = GetWindowThreadProcessId(window, &owner);
-  if (thread == 0 || owner != pid) return nullptr;
+  // A window in front for itself is `pid`'s by its process; a prompt, by whom it was shown for.
+  if (thread == 0 || (window == front ? owner : requester) != pid) return nullptr;
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner);
   if (process == nullptr) return nullptr;
   DWORD current_owner = 0;
@@ -319,6 +338,7 @@ struct Verification {
   bool credential_allowed = false;
   int max_failures = kMaxFailedAttempts;
   HWND owner = nullptr;
+  DWORD requester = 0;  // the process the prompt is shown for (Start's pid)
   const WinbioApi* api = nullptr;
   ULONG session = 0;
   WinbioIdentity identity{};
@@ -809,7 +829,7 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     v = reinterpret_cast<Verification*>(lparam);
     SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(v));
     v->dialog = dialog;
-    AddPromptWindow(dialog);  // until WM_DESTROY
+    AddPromptWindow(dialog, v->requester);  // until WM_DESTROY
     v->controls_ok = CreateControls(dialog, v);
     if (!v->controls_ok) return FALSE;  // the prompt's thread destroys it
     GesherHostSetIcons(dialog, &v->icons);
@@ -1146,10 +1166,10 @@ int Availability(HRESULT* hr) {
 DWORD ForegroundPromptOwner() {
   HWND front = GetForegroundWindow();
   if (front == nullptr) return 0;
-  HWND app = AppWindowFor(front);
-  DWORD pid = 0;
-  if (app == nullptr || app == front || GetWindowThreadProcessId(app, &pid) == 0) return 0;
-  return GetForegroundWindow() == front ? pid : 0;
+  DWORD requester = 0;
+  HWND app = AppWindowFor(front, &requester);
+  if (app == nullptr || app == front || !IsWindow(app)) return 0;
+  return GetForegroundWindow() == front ? requester : 0;
 }
 
 Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRESULT* hr) {
@@ -1180,6 +1200,7 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
   v->credential_allowed = prompt.credential_allowed;
   v->max_failures = FailureLimit(prompt.max_failed_attempts);
   v->owner = owner;
+  v->requester = pid;
   v->language = GesherUiCurrentLanguage();
   if (!CurrentUser(&v->identity)) {
     *failure = StartFailure::kWindows;

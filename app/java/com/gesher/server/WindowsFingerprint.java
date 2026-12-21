@@ -270,7 +270,7 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
             String description, String negativeText, boolean credentialAllowed,
             int attemptsLeft, int[] out);
 
-    /** The process whose window owns the reader prompt in front, or 0 for none. */
+    /** The process the reader prompt in front was shown for, or 0 for none. */
     private static native int nativeForegroundPromptOwner();
 
     /** Blocks for the next event: EVENT_FAILED_ATTEMPT, then exactly one result. */
