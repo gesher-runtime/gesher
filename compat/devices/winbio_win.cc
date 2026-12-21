@@ -18,6 +18,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "../locale/ui_locale.h"
 #include "../windows/host_dialog_theme.h"
@@ -202,6 +203,10 @@ constexpr int kFadeStep = 40;      // alpha per frame: ~100 ms in, ~100 ms out
 constexpr int kShakeFrames = 20;   // ~300 ms
 constexpr int kHoldVerifiedMs = 500;
 constexpr int kHoldLockoutMs = 1500;
+constexpr UINT kOwnerWatchMs = 500;
+// How long after the prompt starts it takes the foreground back from a window
+// the app shows right after it (its own FingerprintManager dialog).
+constexpr DWORD kOwnerSettleMs = 1500;
 
 enum class Look { kWaiting, kMismatch, kVerified, kLockout };
 
@@ -264,6 +269,14 @@ struct Verification {
   RECT icon_home{};
   bool animate = true;
   bool terminal_displayed = false;
+
+  // The owner watcher (prompt thread only): the app's process, its top-level
+  // windows when the prompt started, and whether the prompt may still take the
+  // foreground back from a new one.
+  DWORD owner_pid = 0;
+  std::vector<HWND> owner_windows;
+  DWORD started_tick = 0;
+  bool reclaim_foreground = false;
 };
 
 namespace {
@@ -563,6 +576,54 @@ void PlaceOverOwner(Verification* v) {
   SetWindowPos(v->dialog, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+BOOL CALLBACK CollectOwnerWindow(HWND window, LPARAM parameter) {
+  Verification* v = reinterpret_cast<Verification*>(parameter);
+  DWORD pid = 0;
+  if (GetWindowThreadProcessId(window, &pid) != 0 && pid == v->owner_pid) {
+    v->owner_windows.push_back(window);
+  }
+  return TRUE;
+}
+
+// Notes the app's top-level windows as the prompt starts. Without them (the
+// owner is gone, or enumeration failed) the prompt never takes the foreground
+// back from the app.
+void StartOwnerWatch(Verification* v) {
+  v->started_tick = GetTickCount();
+  v->owner_windows.clear();
+  v->owner_pid = 0;
+  v->reclaim_foreground =
+      v->owner != nullptr && GetWindowThreadProcessId(v->owner, &v->owner_pid) != 0 &&
+      EnumWindows(CollectOwnerWindow, reinterpret_cast<LPARAM>(v)) != FALSE;
+}
+
+// Whether the prompt takes the foreground back from the app. Only for a top-level
+// window of the app's process that did not exist when the prompt started (the
+// app's own fingerprint dialog, with FingerprintManager, coming up over the
+// prompt), only within kOwnerSettleMs of the start, and never after the user
+// has used the keyboard or mouse since: a user who goes to the app keeps it.
+bool ReclaimForeground(Verification* v, HWND dialog) {
+  if (!v->reclaim_foreground) return false;
+  LASTINPUTINFO input{};
+  input.cbSize = sizeof(input);
+  const bool user_input = GetLastInputInfo(&input) != FALSE &&
+                          static_cast<LONG>(input.dwTime - v->started_tick) > 0;
+  if (user_input || GetTickCount() - v->started_tick > kOwnerSettleMs) {
+    v->reclaim_foreground = false;  // for the rest of this prompt
+    return false;
+  }
+  HWND front = GetForegroundWindow();
+  DWORD front_pid = 0;
+  if (front == nullptr || front == dialog || GetWindowThreadProcessId(front, &front_pid) == 0 ||
+      front_pid != v->owner_pid) {
+    return false;
+  }
+  for (HWND existing : v->owner_windows) {
+    if (existing == front) return false;
+  }
+  return true;
+}
+
 bool CreateControls(HWND dialog, Verification* v) {
   GesherHostThemeInit(&v->theme, dialog);
   const bool rtl = GesherUiRtl(v->language) != 0;
@@ -652,7 +713,8 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     }
     // The owner watcher is required, unlike animation. PromptThread rejects an
     // incomplete initialization and destroys this dialog before starting the reader.
-    if (SetTimer(dialog, kTimerOwner, 500, nullptr) == 0) v->controls_ok = false;
+    StartOwnerWatch(v);
+    if (SetTimer(dialog, kTimerOwner, kOwnerWatchMs, nullptr) == 0) v->controls_ok = false;
     return FALSE;  // focus was set
   }
   if (v == nullptr) return FALSE;
@@ -724,19 +786,14 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
             RequestClose(v, kCanceled);
             return TRUE;
           }
-          // The app showed another window after the prompt (its own fingerprint
-          // dialog, with FingerprintManager): it came up over the prompt and took
-          // the foreground, and the reader gives samples to the focused process
-          // only. Put the prompt back over the app's windows.
-          if (v->requested.load() < 0) {
-            HWND front = GetForegroundWindow();
-            DWORD front_pid = 0, owner_pid = 0;
-            if (front != nullptr && front != dialog &&
-                GetWindowThreadProcessId(front, &front_pid) != 0 &&
-                GetWindowThreadProcessId(v->owner, &owner_pid) != 0 && front_pid == owner_pid) {
-              SetWindowPos(dialog, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-              SetForegroundWindow(dialog);
-            }
+          // The app showed another window right after the prompt (its own
+          // fingerprint dialog, with FingerprintManager): it came up over the
+          // prompt and took the foreground, and the reader gives samples to the
+          // focused process only. Put the prompt back, within ReclaimForeground's
+          // limits; a user who clicks into the app keeps it.
+          if (v->requested.load() < 0 && ReclaimForeground(v, dialog)) {
+            SetWindowPos(dialog, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetForegroundWindow(dialog);
           }
           return TRUE;
       }

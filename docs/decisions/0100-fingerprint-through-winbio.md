@@ -45,7 +45,11 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
 - **The system server shows the prompt**, as SystemUI does on a phone: a host dialog in
   the `host_dialog_theme.h` style, owned by the requesting app's foreground window
   (the same `ForegroundWindowOf` rule as ADR 0091), so this process has the framework's
-  focus. The app never reaches the reader and cannot report a match itself.
+  focus. The app never reaches the reader and cannot report a match itself. The prompt
+  ends when the app's window is gone. It takes the foreground back only from a top-level
+  window that the app's process shows after the prompt started (a FingerprintManager
+  app's own dialog coming up over it), only within 1.5 s of the start, and never once
+  the keyboard or mouse has been used since: a user who clicks into the app keeps it.
 - **One sensor, Class 2.** `AuthService` answers PreAuthInfo's statuses for it:
   `BIOMETRIC_WEAK` succeeds when a finger is enrolled; `BIOMETRIC_STRONG` finds it of
   insufficient strength (`NO_HARDWARE`, as AOSP); no finger is `NONE_ENROLLED`; the
@@ -109,7 +113,9 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
 - `winbio_lifecycle_windows_test.cc` includes the production native worker, callback
   ownership, cancellation, release and prompt loop. It uses Windows threads and hidden
   dialogs with a controlled WinBio boundary, and checks the async result layout against
-  the Windows SDK. `winbio_timer_windows_test.cc` covers prompt timer failures.
+  the Windows SDK. `winbio_timer_windows_test.cc` covers prompt timer failures and the
+  owner watcher's foreground rules, against hidden windows with the foreground, clock
+  and last-input queries supplied.
 - `tools/i18n/generate.py` and `check.py --check` for the prompt's texts.
 - Native source and both native fixtures cross-compile with llvm-mingw. The focused
   [Windows 2022/2025 run](https://github.com/gesher-runtime/gesher/actions/runs/49378949798)

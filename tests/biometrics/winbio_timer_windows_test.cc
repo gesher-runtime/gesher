@@ -3,7 +3,9 @@
 // Windows prompt contracts: production PromptProc, Close and control/resource
 // ownership, with SetTimer success/failure supplied at compile time. The fixture
 // creates hidden real dialogs and delivers WM_TIMER itself; it does not exercise
-// Windows timer scheduling, WinBio, verification threads, Next or Release.
+// Windows timer scheduling, WinBio, verification threads, Next or Release. The
+// owner watcher's foreground, clock and last-input queries are supplied too, so
+// its foreground rules run against real hidden windows of this process.
 
 #include <windows.h>
 #include <stdio.h>
@@ -44,13 +46,43 @@ BOOL WINAPI SystemParametersInfoW(UINT action, UINT parameter, PVOID value, UINT
   return ::SystemParametersInfoW(action, parameter, value, flags);
 }
 
+// The owner watcher's view of the desktop: which window is in front, the clock
+// and the last keyboard or mouse input, and the prompt's requests for the front.
+HWND foreground = nullptr;
+DWORD tick = 0;
+DWORD last_input = 0;
+int foreground_requests = 0;
+
+HWND WINAPI GetForegroundWindow() { return foreground; }
+
+BOOL WINAPI SetForegroundWindow(HWND window) {
+  ++foreground_requests;
+  foreground = window;
+  return TRUE;
+}
+
+DWORD WINAPI GetTickCount() { return tick; }
+
+BOOL WINAPI GetLastInputInfo(PLASTINPUTINFO info) {
+  info->dwTime = last_input;
+  return TRUE;
+}
+
 }  // namespace timer_fixture
 
 // No alternate prompt implementation: compile the production translation unit
 // with only these declared presentation boundaries replaced in this executable.
 #define SetTimer timer_fixture::SetTimer
 #define SystemParametersInfoW timer_fixture::SystemParametersInfoW
+#define GetForegroundWindow timer_fixture::GetForegroundWindow
+#define SetForegroundWindow timer_fixture::SetForegroundWindow
+#define GetTickCount timer_fixture::GetTickCount
+#define GetLastInputInfo timer_fixture::GetLastInputInfo
 #include "../../compat/devices/winbio_win.cc"
+#undef GetLastInputInfo
+#undef GetTickCount
+#undef SetForegroundWindow
+#undef GetForegroundWindow
 #undef SystemParametersInfoW
 #undef SetTimer
 
@@ -231,6 +263,73 @@ void WithoutAnimation() {
   DisposePrompt(dialog);
 }
 
+// A hidden top-level window of this process: the app's window in the owner cases.
+HWND AppWindow() {
+  return CreateWindowExW(0, L"STATIC", L"app window", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                         GetModuleHandleW(nullptr), nullptr);
+}
+
+enum class Front { kNewWindow, kStartWindow, kPrompt };
+
+// One owner watcher tick: whether the prompt took the foreground back.
+bool Reclaims(Front front, DWORD elapsed, bool input_after_start, bool finished = false,
+              DWORD second_tick = 0) {
+  Reset();
+  timer_fixture::tick = 10000;
+  timer_fixture::last_input = 9000;
+  timer_fixture::foreground_requests = 0;
+  HWND owner = AppWindow();
+  Verification v;
+  v.owner = owner;
+  HWND dialog = CreatePrompt(&v);
+  if (owner == nullptr || dialog == nullptr) {
+    Check(false, "owner watcher fixture windows");
+    if (owner != nullptr) DestroyWindow(owner);
+    DisposePrompt(dialog);
+    return false;
+  }
+  Check(v.reclaim_foreground && v.owner_pid == GetCurrentProcessId() && !v.owner_windows.empty(),
+        "the owner watcher notes the app's windows as the prompt starts");
+  HWND late = AppWindow();  // shown by the app after the prompt started
+  timer_fixture::foreground = front == Front::kNewWindow ? late
+                              : front == Front::kStartWindow ? owner
+                                                             : dialog;
+  if (input_after_start) timer_fixture::last_input = timer_fixture::tick + 1;
+  if (finished) v.requested.store(kCanceled);
+  timer_fixture::tick += elapsed;
+  SendMessageW(dialog, WM_TIMER, kTimerOwner, 0);
+  if (second_tick != 0) {
+    // A later tick, with the app's new window in front again and no new input.
+    timer_fixture::foreground = late;
+    timer_fixture::tick += second_tick;
+    SendMessageW(dialog, WM_TIMER, kTimerOwner, 0);
+  }
+  const bool reclaimed = timer_fixture::foreground_requests > 0;
+  DisposePrompt(dialog);
+  DestroyWindow(late);
+  DestroyWindow(owner);
+  timer_fixture::foreground = nullptr;
+  return reclaimed;
+}
+
+void OwnerForeground() {
+  Check(Reclaims(Front::kNewWindow, 500, false),
+        "a window the app shows right after the prompt: the prompt takes the foreground back");
+  Check(!Reclaims(Front::kStartWindow, 500, false),
+        "the app's own window, there before the prompt, keeps the foreground (the user went to it)");
+  Check(!Reclaims(Front::kNewWindow, 500, true),
+        "after keyboard or mouse input since the start, the prompt never takes the foreground");
+  Check(!Reclaims(Front::kNewWindow, 500, true, false, 500),
+        "once the user has acted, later ticks do not take the foreground either");
+  Check(!Reclaims(Front::kNewWindow, kOwnerSettleMs + 1, false),
+        "after the settle period, a new app window keeps the foreground");
+  Check(Reclaims(Front::kNewWindow, kOwnerSettleMs, false),
+        "the settle period includes its last millisecond");
+  Check(!Reclaims(Front::kNewWindow, 500, false, true),
+        "a prompt that is closing does not take the foreground");
+  Check(!Reclaims(Front::kPrompt, 500, false), "the prompt in front needs nothing");
+}
+
 }  // namespace
 
 int main() {
@@ -241,6 +340,7 @@ int main() {
   FailedFadeOut();
   SuccessfulTimers();
   WithoutAnimation();
+  OwnerForeground();
   printf("WinBio prompt timer contracts: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }
