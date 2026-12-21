@@ -84,7 +84,12 @@ public final class AuthServiceContracts {
         final List<Request> requests = new ArrayList<>();
         final List<Listener> listeners = new ArrayList<>();
         final AtomicInteger cancels = new AtomicInteger();
-        public int availability() { return availability; }
+        boolean seen;
+        public int availability() {
+            if (availability == AVAILABLE || availability == NOT_ENROLLED) seen = true;
+            return availability;
+        }
+        public boolean readerSeen() { return seen; }
         public Verification verify(Request request, Listener listener) {
             requests.add(request);
             listeners.add(listener);
@@ -1034,8 +1039,25 @@ public final class AuthServiceContracts {
 
         freshReader(false, WindowsFingerprintBackend.NO_HARDWARE);
         check(service.canAuthenticate("p", 0, WEAK) == 12, "no reader: NO_HARDWARE");
+        // A failing query (the biometric service disabled, a policy, an RPC error) on a PC
+        // where no reader was ever seen: the answers of a PC without a reader, as before.
         freshReader(false, WindowsFingerprintBackend.FAILED);
-        check(service.canAuthenticate("p", 0, WEAK) == 1, "reader failing: HW_UNAVAILABLE");
+        check(service.canAuthenticate("p", 0, WEAK) == 12,
+                "query failing, no reader seen: BIOMETRIC_WEAK is NO_HARDWARE (12), as without a reader");
+        check(service.canAuthenticate("p", 0, WEAK | CRED) == 11,
+                "query failing, no reader seen, unsecured: WEAK|CREDENTIAL is NONE_ENROLLED, as without a reader");
+        check(!service.hasEnrolledBiometrics(0, "p") && service.getButtonLabel(0, "p", WEAK) == null,
+                "query failing, no reader seen: nothing enrolled, no fingerprint label");
+        r = new Receiver("nr");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        check(r.calls.equals(List.of("error(0,12,0)")) && reader.requests.isEmpty(),
+                "query failing, no reader seen: a WEAK prompt fails as without a reader, no prompt");
+        // Once a reader was seen, a failing query is a reader that cannot be used.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        check(service.canAuthenticate("p", 0, WEAK) == 0, "the reader is seen");
+        reader.availability = WindowsFingerprintBackend.FAILED;
+        check(service.canAuthenticate("p", 0, WEAK) == 1, "reader seen, then failing: HW_UNAVAILABLE");
 
         // Success, after fingers that did not match.
         freshReader(false, WindowsFingerprintBackend.AVAILABLE);

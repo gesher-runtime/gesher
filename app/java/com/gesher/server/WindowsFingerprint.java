@@ -24,6 +24,7 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     private final Object mLock = new Object();
     private long mAvailabilityAt;
     private int mAvailability = FAILED;
+    private boolean mReaderSeen;  // mLock: availability answered AVAILABLE or NOT_ENROLLED
     private int mNextId;
 
     private static boolean sSystemDecided;
@@ -81,8 +82,16 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
         synchronized (mLock) {
             mAvailability = value;
             mAvailabilityAt = now == 0 ? 1 : now;
+            if (value == AVAILABLE || value == NOT_ENROLLED) mReaderSeen = true;
         }
         return value;
+    }
+
+    @Override
+    public boolean readerSeen() {
+        synchronized (mLock) {
+            return mReaderSeen;
+        }
     }
 
     @Override

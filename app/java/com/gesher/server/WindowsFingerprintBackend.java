@@ -50,6 +50,14 @@ public interface WindowsFingerprintBackend {
     int availability();
 
     /**
+     * Whether this process has seen a reader since it started: availability has answered
+     * AVAILABLE or NOT_ENROLLED at least once. A FAILED answer (the biometric service
+     * disabled or stopped, a policy, an RPC error) means a reader that cannot be used only
+     * when one was seen; without one it is a PC without a reader (ADR 0100).
+     */
+    boolean readerSeen();
+
+    /**
      * Shows the fingerprint prompt over the requesting app's window and verifies. The
      * listener hears each finger that did not match, then exactly one result, on any
      * thread. Must not call the listener before returning.

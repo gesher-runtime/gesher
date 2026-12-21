@@ -840,10 +840,20 @@ public final class AuthService extends IAuthService.Default {
      * there is one, then strength, then whether the reader works, then enrollment. Lockout
      * is not a pre-auth status: a locked-out reader still counts as available, as on
      * Android, and the prompt reports BIOMETRIC_ERROR_LOCKOUT.
+     *
+     * <p>A query that failed is a reader that cannot be used (HW_UNAVAILABLE) only once
+     * this process has seen a reader. Without one, a failure (the Windows Biometric
+     * Service disabled, a policy, an RPC error) is a PC without a reader, answered exactly
+     * as before ADR 0100: NO_HARDWARE.
      */
     private int fingerprintStatus(int authenticators) {
         int availability = fingerprintAvailability();
         if (availability == WindowsFingerprintBackend.NO_HARDWARE) return BIOMETRIC_NO_HARDWARE;
+        if (availability != WindowsFingerprintBackend.AVAILABLE
+                && availability != WindowsFingerprintBackend.NOT_ENROLLED
+                && !mFingerprint.readerSeen()) {
+            return BIOMETRIC_NO_HARDWARE;
+        }
         if ((FINGERPRINT_STRENGTH
                 & ~(authenticators & Authenticators.BIOMETRIC_MIN_STRENGTH)) != 0) {
             return BIOMETRIC_INSUFFICIENT_STRENGTH;

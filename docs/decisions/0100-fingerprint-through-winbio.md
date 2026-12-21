@@ -75,6 +75,10 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
 - `android.hardware.fingerprint` is declared when the framework lists a reader, enrolled
   or not (docs/system-features.md).
 - `winbio.dll` is loaded at run time; without it, or without a reader, nothing changes.
+  A query that fails (the Windows Biometric Service disabled or stopped, a policy, an RPC
+  error) counts as an unusable reader (`HW_UNAVAILABLE`) only once this process has seen
+  a reader; until then the PC is answered as a PC without one (`NO_HARDWARE`), exactly as
+  before this record.
 - **Reader lifetime.** Verification uses an asynchronous WinBio session. Submission and
   cancellation are ordered through the submission's return, and each accepted operation
   retains its callback context until completion. A canceled prompt can finish while
