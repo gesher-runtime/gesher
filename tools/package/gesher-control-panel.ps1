@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 # Startup timings for logs\control-panel.log (Write-PanelStartupTiming), in milliseconds
 # since this script began, so a slow start (such as the first after an update) can be
 # diagnosed: the native helper ready, the window shown and the first refresh done.
-$script:PanelStartup = @{ Clock = [Diagnostics.Stopwatch]::StartNew(); ProcessMs = $null; HelperMs = $null; Shown = $false }
+$script:PanelStartup = @{ Clock = [Diagnostics.Stopwatch]::StartNew(); ProcessMs = $null; HelperMs = $null; HelperError = $null; Shown = $false }
 try {
     $script:PanelStartup.ProcessMs = [long]([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds
 } catch { }
@@ -38,7 +38,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 try {
     . (Join-Path $here 'gesher-panel-native.ps1')
     [Gesher.Win32ShellGroup]::SetCurrentProcessExplicitAppUserModelID("Gesher.ControlPanel")
-} catch { }
+} catch { $script:PanelStartup.HelperError = $_.Exception.GetType().Name }
 $script:PanelStartup.HelperMs = $script:PanelStartup.Clock.ElapsedMilliseconds
 
 . (Join-Path $here 'gesher-ui.ps1')
@@ -81,8 +81,7 @@ $script:UpdatingPcStorageView = $false
 
 # Saved settings, runtime state and the installed apps.
 . (Join-Path $here 'gesher-panel-logs.ps1')
-Write-PanelStartupTiming 'helper ready' $script:PanelStartup.HelperMs $(
-    if ($null -ne $script:PanelStartup.ProcessMs) { "process started $($script:PanelStartup.ProcessMs) ms before the script" })
+Write-PanelHelperTiming
 . (Join-Path $here 'gesher-panel-preferences.ps1')
 . (Join-Path $here 'gesher-panel-proxy.ps1')
 . (Join-Path $here 'gesher-panel-runtime.ps1')
@@ -207,25 +206,31 @@ $script:AppSearchView.Clear.Add_Click({
     [void]$script:AppSearchView.Box.Focus()
 })
 $window.Add_ContentRendered({
-    Update-PanelWindowLayout
     if ($script:PanelStartup.Shown) {
+        Update-PanelWindowLayout
         Start-PanelUpdateCheck -Automatic
         try { Invoke-PanelRequest } catch { }
         return
     }
-    # First show: the window is on screen before its data is read. Bring it to the
-    # front once (a slow start can let Windows open it behind what the user clicked
-    # meanwhile), then load the dashboard after this render, and only then check for
-    # updates and take an App info request, in their order before the window showed first.
+    # First show: the window is on screen before its data is read. Queue the first load
+    # first, at Background priority so it runs after this render, then check for updates
+    # and take an App info request, in their order before the window showed first: a
+    # failure below must not leave the dashboard unloaded and the live refresh stopped.
     $script:PanelStartup.Shown = $true
-    Write-PanelStartupTiming 'window shown'
-    Show-PanelWindowInFront
     $null = $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{
         Invoke-PanelInitialLoad
         if ($script:ActionState.Closed) { return }
         Start-PanelUpdateCheck -Automatic
         try { Invoke-PanelRequest } catch { }
     })
+    Write-PanelStartupTiming 'window shown'
+    # Bring it to the front once (a slow start can let Windows open it behind what the
+    # user clicked meanwhile), even if the layout fails.
+    try { Update-PanelWindowLayout }
+    finally {
+        try { Show-PanelWindowInFront }
+        catch { Write-PanelStartupTiming 'window to the front failed' $null $_.Exception.GetType().Name }
+    }
 })
 
 # Toggle device handler

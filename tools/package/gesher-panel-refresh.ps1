@@ -142,10 +142,11 @@ function Refresh-Dashboard {
     } else { $script:LiveState.PendingSince = $null; $script:LiveState.PendingFirst = $null }
 }
 
-# The first show only: raise the window above the others and ask Windows to activate it.
-# The Topmost toggle puts it in front even when Windows' foreground lock refuses the
+# Raise the window above the others and ask Windows to activate it: on the first show,
+# and for a request (Invoke-PanelRequest, which restores a minimized window first). The
+# Topmost toggle puts it in front even when Windows' foreground lock refuses the
 # activation (the user clicked another window during a slow start). A minimized window
-# stays minimized, and later refreshes never take the focus.
+# stays minimized, and refreshes never take the focus.
 function Show-PanelWindowInFront {
     if ($window.WindowState -eq 'Minimized') { return }
     $window.Topmost = $true

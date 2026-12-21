@@ -25,6 +25,19 @@ function Write-PanelStartupTiming([string] $milestone, $milliseconds = $null, [s
     } catch { }
 }
 
+# The native helper's startup line: "helper ready", or "helper failed" with only the
+# exception's type name (its message may hold a path). Never fails the caller.
+function Write-PanelHelperTiming {
+    try {
+        if (-not $script:PanelStartup) { return }
+        $details = @()
+        if ($script:PanelStartup.HelperError) { $details += [string]$script:PanelStartup.HelperError }
+        if ($null -ne $script:PanelStartup.ProcessMs) { $details += "process started $($script:PanelStartup.ProcessMs) ms before the script" }
+        $milestone = if ($script:PanelStartup.HelperError) { 'helper failed' } else { 'helper ready' }
+        Write-PanelStartupTiming $milestone $script:PanelStartup.HelperMs ($details -join '; ')
+    } catch { }
+}
+
 # Run collection outside the dispatcher so UAC and large logs do not freeze
 # heartbeat/close processing in the Control Center.
 function Start-PanelDiagnostics([string] $Action) {
