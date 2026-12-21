@@ -76,9 +76,22 @@ public interface WindowsFingerprintBackend {
         public final String negativeText;
         /** Whether the prompt offers the device credential (the app allowed it). */
         public final boolean credentialAllowed;
+        /**
+         * Fingers that may still fail before the reader's shared timed lockout, 1 to 5, or 0
+         * for the prompt's own five. At that many the prompt shows the lockout and ends with
+         * LOCKOUT, rather than closing silently when the lockout is recorded (ADR 0100).
+         */
+        public final int attemptsLeft;
 
         public Request(int uid, int pid, String packageName, String title, String subtitle,
                 String description, String negativeText, boolean credentialAllowed) {
+            this(uid, pid, packageName, title, subtitle, description, negativeText,
+                    credentialAllowed, 0);
+        }
+
+        public Request(int uid, int pid, String packageName, String title, String subtitle,
+                String description, String negativeText, boolean credentialAllowed,
+                int attemptsLeft) {
             this.uid = uid;
             this.pid = pid;
             this.packageName = packageName;
@@ -87,6 +100,13 @@ public interface WindowsFingerprintBackend {
             this.description = description;
             this.negativeText = negativeText;
             this.credentialAllowed = credentialAllowed;
+            this.attemptsLeft = attemptsLeft;
+        }
+
+        /** This request, with {@code attemptsLeft} before the shared lockout. */
+        public Request withAttemptsLeft(int attemptsLeft) {
+            return new Request(uid, pid, packageName, title, subtitle, description, negativeText,
+                    credentialAllowed, attemptsLeft);
         }
     }
 

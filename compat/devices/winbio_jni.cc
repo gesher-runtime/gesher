@@ -59,7 +59,8 @@ jint WindowsFingerprint_availability(JNIEnv* env, jclass, jintArray hrOut) {
 
 jlong WindowsFingerprint_start(JNIEnv* env, jclass, jint pid, jstring title, jstring subtitle,
                                jstring description, jstring negative,
-                               jboolean credentialAllowed, jintArray out) {
+                               jboolean credentialAllowed, jint attemptsLeft,
+                               jintArray out) {
   bool has_title, has_subtitle, has_description, has_negative;
   std::wstring title_text = Text(env, title, &has_title);
   std::wstring subtitle_text = Text(env, subtitle, &has_subtitle);
@@ -71,6 +72,7 @@ jlong WindowsFingerprint_start(JNIEnv* env, jclass, jint pid, jstring title, jst
   prompt.description = has_description ? description_text.c_str() : nullptr;
   prompt.negative = has_negative ? negative_text.c_str() : nullptr;
   prompt.credential_allowed = credentialAllowed == JNI_TRUE;
+  prompt.max_failed_attempts = static_cast<int>(attemptsLeft);
   fingerprint::StartFailure failure = fingerprint::StartFailure::kNone;
   HRESULT hr = S_OK;
   fingerprint::Verification* v =
@@ -104,7 +106,7 @@ void WindowsFingerprint_release(JNIEnv*, jclass, jlong handle) {
 const JNINativeMethod gMethods[] = {
     {"nativeAvailability", "([I)I", GESHER_JNI(WindowsFingerprint_availability)},
     {"nativeStart",
-     "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z[I)J",
+     "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI[I)J",
      GESHER_JNI(WindowsFingerprint_start)},
     {"nativeNext", "(J)I", GESHER_JNI(WindowsFingerprint_next)},
     {"nativeCancel", "(J)V", GESHER_JNI(WindowsFingerprint_cancel)},

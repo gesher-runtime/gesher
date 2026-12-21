@@ -524,7 +524,7 @@ public final class AuthService extends IAuthService.Default {
         WindowsFingerprintBackend.Request q = session.fingerprintRequest;
         WindowsFingerprintBackend.Request request = new WindowsFingerprintBackend.Request(q.uid,
                 q.pid, q.packageName, q.title, q.subtitle, q.description, q.negativeText,
-                credentialEligible && q.credentialAllowed);
+                credentialEligible && q.credentialAllowed, readerAttemptsLeft());
         List<Runnable> preempted;
         synchronized (mLock) {
             mSession = session;
@@ -690,6 +690,16 @@ public final class AuthService extends IAuthService.Default {
     /** Whether the fingerprint reader is in timed lockout right now. */
     boolean readerLockedOut() {
         return lockedOut();
+    }
+
+    /**
+     * Failed matches left before the shared timed lockout, for the next prompt to show the
+     * lockout itself when it reaches it (at least 1: a locked-out reader shows no prompt).
+     */
+    int readerAttemptsLeft() {
+        synchronized (mLock) {
+            return Math.max(1, MAX_FAILED_ATTEMPTS - mReaderFailedAttempts);
+        }
     }
 
     /** Register at service construction; callbacks run on the shared Host.post thread. */

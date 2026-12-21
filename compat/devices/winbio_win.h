@@ -43,6 +43,10 @@ struct Prompt {
   const wchar_t* description;  // may be null
   const wchar_t* negative;     // the app's negative button text, or null
   bool credential_allowed;     // offer "Use PIN" (Windows Hello) instead
+  // Fingers that may fail before kLockout: the attempts left before the reader's
+  // shared timed lockout, 1..kMaxFailedAttempts; 0 (or out of range) for
+  // kMaxFailedAttempts. The prompt then shows the lockout before it closes.
+  int max_failed_attempts;
 };
 
 enum class StartFailure { kNone, kNotForeground, kWindows };

@@ -60,7 +60,10 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   ADR 0091's Windows Hello confirmation (`AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL`).
   Each finger that does not match is `onAuthenticationFailed()`; after five, the prompt
   ends with `BIOMETRIC_ERROR_LOCKOUT` and the reader stays locked for 30 s (AOSP's timed
-  lockout). A match is `AUTHENTICATION_RESULT_TYPE_BIOMETRIC`.
+  lockout). The five count across prompts and both APIs: each prompt is told how many
+  failed fingers are left, so one that reaches the shared lockout shows the lockout
+  message before it closes instead of disappearing. A match is
+  `AUTHENTICATION_RESULT_TYPE_BIOMETRIC`.
 - **FingerprintManager.** The legacy `fingerprint` service (`FingerprintService`) shows the
   same prompt over the app's window and reports through `IFingerprintServiceReceiver`; a
   match is one anonymous fingerprint, never `isStrongBiometric`. It is registered only with

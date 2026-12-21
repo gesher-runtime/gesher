@@ -367,6 +367,31 @@ void ImmediateCompletions() {
             v->events.size() == static_cast<size_t>(kMaxFailedAttempts),
         "the production retry limit emits every failed attempt and then lockout");
   Finish(v);
+
+  // The attempts left before the shared lockout: the prompt reaches LOCKOUT itself,
+  // and its result is fixed before the last failed attempt is published, so the
+  // caller's cancel on recording the lockout cannot replace the lockout message.
+  v = NewVerification();
+  v->max_failures = 2;
+  boundary.replies = {{kNoMatch, BOOLEAN{FALSE}}, {kNoMatch, BOOLEAN{FALSE}}};
+  StartWorker(v);
+  Check(Next(v) == kEventFailedAttempt, "the first failed attempt is published");
+  Check(Next(v) == kEventFailedAttempt, "the last allowed failed attempt is published");
+  bool finished = false;
+  {
+    std::lock_guard<std::mutex> submission(v->reader_submission);
+    finished = v->reader_finished;
+  }
+  Cancel(v);
+  Await(v->worker, "the attempts-left limit ends verification");
+  Check(finished && v->outcome == kLockout && boundary.verifies == 2 && boundary.cancels == 0,
+        "at the attempts left the result is LOCKOUT before the last attempt is seen; a cancel keeps it");
+  Finish(v);
+
+  Check(FailureLimit(3) == 3 && FailureLimit(1) == 1 &&
+            FailureLimit(0) == kMaxFailedAttempts && FailureLimit(-1) == kMaxFailedAttempts &&
+            FailureLimit(kMaxFailedAttempts + 1) == kMaxFailedAttempts,
+        "a prompt's attempts left are 1..5; anything else is the prompt's own five");
 }
 
 HWND HiddenPrompt(Verification* v) {

@@ -1443,6 +1443,43 @@ public final class AuthServiceContracts {
                 "the prompt's CANCELED result answers the client once");
     }
 
+    // --- the prompt shows a shared lockout it reaches itself ------------------------------
+
+    static void attemptsLeft() throws Exception {
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        FingerprintService legacy = new FingerprintService(host, reader, service);
+        Receiver r = new Receiver("first");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        check(reader.requests.get(0).attemptsLeft == AuthService.MAX_FAILED_ATTEMPTS,
+                "a first prompt may take five failed fingers before it shows the lockout");
+        reader.fail(0);
+        reader.fail(0);
+        host.drain();
+        LegacyReceiver old = new LegacyReceiver();
+        legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        check(reader.requests.size() == 2
+                        && reader.requests.get(1).attemptsLeft == AuthService.MAX_FAILED_ATTEMPTS - 2,
+                "the next prompt, on either API, shows the lockout after the attempts left (3)");
+        reader.fail(1);
+        reader.fail(1);
+        host.drain();
+        Receiver again = new Receiver("last");
+        start(again, new Token(), prompt(WEAK));
+        host.drain();
+        check(reader.requests.size() == 3 && reader.requests.get(2).attemptsLeft == 1,
+                "with one attempt left the prompt shows the lockout at the next failed finger");
+        // The prompt's own LOCKOUT arrives after the shared lockout ended the session.
+        reader.fail(2);
+        reader.complete(2, WindowsFingerprintBackend.LOCKOUT);
+        host.drain();
+        check(again.calls.equals(List.of("failed", "error(2,7,0)")) && service.readerLockedOut(),
+                "the last failed finger locks the reader out; the prompt's own LOCKOUT is not reported twice");
+        check(new WindowsFingerprintBackend.Request(1, 2, "p", "t", null, null, null, false).attemptsLeft == 0,
+                "a request without a count leaves the prompt its own five");
+    }
+
     // --- one reader prompt across BiometricPrompt and FingerprintManager ------------------
 
     static void readerPreemption() throws Exception {
@@ -1686,6 +1723,7 @@ public final class AuthServiceContracts {
         sharedReaderLockout();
         readerPreemption();
         verifyOutsideLock();
+        attemptsLeft();
         nativeReleaseOwnership();
         nativeAvailabilityQueries();
         binderPermissions();

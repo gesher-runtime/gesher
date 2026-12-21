@@ -216,6 +216,7 @@ struct Verification {
   // Fixed at Start.
   std::wstring title, subtitle, description, negative;
   bool credential_allowed = false;
+  int max_failures = kMaxFailedAttempts;
   HWND owner = nullptr;
   const WinbioApi* api = nullptr;
   ULONG session = 0;
@@ -360,10 +361,17 @@ void RequestClose(Verification* v, int reason) {
   v->reader_changed.notify_all();
 }
 
+// Prompt::max_failed_attempts as the worker's limit.
+int FailureLimit(int attempts_left) {
+  return attempts_left > 0 && attempts_left <= kMaxFailedAttempts ? attempts_left
+                                                                  : kMaxFailedAttempts;
+}
+
 DWORD WINAPI VerifyThread(void* parameter) {
   Verification* v = static_cast<Verification*>(parameter);
   int failures = 0;
   int result = kFailed;
+  bool limit_reached = false;
   for (;;) {
     HRESULT hr;
     {
@@ -400,11 +408,15 @@ DWORD WINAPI VerifyThread(void* parameter) {
       break;
     }
     if (hr == kNoMatch || (SUCCEEDED(hr) && !match)) {
-      Push(v, kEventFailedAttempt);
-      if (++failures >= kMaxFailedAttempts) {
+      if (++failures >= v->max_failures) {
+        // The last finger allowed: its failed attempt is published only once
+        // kLockout is the result. The caller then records the shared lockout and
+        // cancels, which can no longer replace the prompt's lockout message.
         result = kLockout;
+        limit_reached = true;
         break;
       }
+      Push(v, kEventFailedAttempt);
       PostMessageW(v->dialog_handle.load(), kMsgMismatch, 0, 0);
       continue;
     }
@@ -426,6 +438,7 @@ DWORD WINAPI VerifyThread(void* parameter) {
     if (v->requested.load() != -1) result = v->requested.load();
     v->outcome.store(result);
   }
+  if (limit_reached) Push(v, kEventFailedAttempt);
   return 0;
 }
 
@@ -1043,6 +1056,7 @@ Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRES
   v->description = prompt.description != nullptr ? prompt.description : L"";
   v->negative = prompt.negative != nullptr ? prompt.negative : L"";
   v->credential_allowed = prompt.credential_allowed;
+  v->max_failures = FailureLimit(prompt.max_failed_attempts);
   v->owner = owner;
   v->language = GesherUiCurrentLanguage();
   if (!CurrentUser(&v->identity)) {

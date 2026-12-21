@@ -172,7 +172,8 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
         long handle;
         try {
             handle = nativeStart(request.pid, request.title, request.subtitle,
-                    request.description, request.negativeText, request.credentialAllowed, out);
+                    request.description, request.negativeText, request.credentialAllowed,
+                    request.attemptsLeft, out);
         } catch (RuntimeException | Error e) {
             sessionEnded();
             throw e;
@@ -229,8 +230,10 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
 
     private static native int nativeAvailability(int[] hr);
 
+    /** {@code attemptsLeft}: fingers that may fail before LOCKOUT, 1..5, or 0 for five. */
     private static native long nativeStart(int pid, String title, String subtitle,
-            String description, String negativeText, boolean credentialAllowed, int[] out);
+            String description, String negativeText, boolean credentialAllowed,
+            int attemptsLeft, int[] out);
 
     /** Blocks for the next event: EVENT_FAILED_ATTEMPT, then exactly one result. */
     private static native int nativeNext(long handle);

@@ -277,7 +277,8 @@ public final class FingerprintService extends IFingerprintService.Default {
         // without the lock binder threads take; the session is installed afterwards.
         WindowsFingerprintBackend.Verification verification;
         try {
-            verification = mBackend.verify(session.request,
+            verification = mBackend.verify(
+                    session.request.withAttemptsLeft(mAuth.readerAttemptsLeft()),
                     new WindowsFingerprintBackend.Listener() {
                         @Override
                         public void onFailedAttempt() {

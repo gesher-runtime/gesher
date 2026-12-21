@@ -83,7 +83,8 @@ def main() -> None:
             declarations = {
                 "int nativeAvailability(int[] hr)": "return FingerprintNative.availability(hr);",
                 "long nativeStart(int pid, String title, String subtitle,\n"
-                "            String description, String negativeText, boolean credentialAllowed, int[] out)":
+                "            String description, String negativeText, boolean credentialAllowed,\n"
+                "            int attemptsLeft, int[] out)":
                     "return FingerprintNative.start();",
                 "int nativeNext(long handle)": "return FingerprintNative.next(handle);",
                 "void nativeCancel(long handle)": "FingerprintNative.cancel(handle);",
