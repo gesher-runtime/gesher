@@ -48,17 +48,39 @@ function Get-PanelPermissionRepairArguments([string] $Script, [string] $Sid) {
     return '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $Script + '" -DesktopSid ' + $Sid + ' -FromStartupRecord'
 }
 
-# Runs the helper elevated and waits for it: its exit code, or 1223 when the
-# administrator prompt was declined. ShellExecute reports that as a
-# Win32Exception, which Start-Process would replace with a generic error.
-function Invoke-PanelPermissionRepair([string] $Here, [string] $Sid) {
-    $script = Join-Path $Here 'gesher-repair-protected-permissions.ps1'
-    if (-not [IO.File]::Exists($script)) { return 2 }
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'))
-    $start.Arguments = Get-PanelPermissionRepairArguments $script $Sid
+# The Control Center window's handle, passed to the worker as a number: the
+# worker has no window, so without it the administrator prompt may only flash
+# in the taskbar. 0 when the window has none (yet); the prompt then still opens.
+function Get-PanelWindowHandle {
+    try {
+        if ($null -eq $window) { return [int64]0 }
+        return [int64][System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+    } catch { return [int64]0 }
+}
+
+# The elevated start of the helper. ShellExecuteEx receives the owner window
+# only when ErrorDialog is set (.NET passes ErrorDialogParentHandle as its hwnd
+# only then), and the administrator prompt then comes to the front over it.
+function New-PanelPermissionRepairStartInfo([string] $Script, [string] $Sid, [int64] $WindowHandle = 0) {
+    $start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine([Environment]::GetFolderPath('System'), 'WindowsPowerShell\v1.0\powershell.exe'))
+    $start.Arguments = Get-PanelPermissionRepairArguments $Script $Sid
     $start.UseShellExecute = $true
     $start.Verb = 'runas'
     $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    if ($WindowHandle -ne 0) {
+        $start.ErrorDialog = $true
+        $start.ErrorDialogParentHandle = [IntPtr]$WindowHandle
+    }
+    return $start
+}
+
+# Runs the helper elevated and waits for it: its exit code, or 1223 when the
+# administrator prompt was declined. ShellExecute reports that as a
+# Win32Exception, which Start-Process would replace with a generic error.
+function Invoke-PanelPermissionRepair([string] $Here, [string] $Sid, [int64] $WindowHandle = 0) {
+    $script = Join-Path $Here 'gesher-repair-protected-permissions.ps1'
+    if (-not [IO.File]::Exists($script)) { return 2 }
+    $start = New-PanelPermissionRepairStartInfo $script $Sid $WindowHandle
     try { $process = [Diagnostics.Process]::Start($start) }
     catch {
         $cause = $_.Exception
@@ -88,7 +110,7 @@ function Start-PanelPermissionRepair {
         -Message (Get-GesherText 'cp_permission_repair_confirm') -Detail (Get-GesherText 'cp_permission_repair_confirm_detail') `
         -ConfirmText (Get-GesherText 'cp_permission_repair_confirm_button') -CancelText (Get-GesherText 'cp_update_cancel') -IsWarning
     if (-not $confirmed) { return $false }
-    return (Start-PanelAction 'PermissionRepair' @{ DesktopSid = $sid } (Get-GesherText 'cp_permission_repair_running'))
+    return (Start-PanelAction 'PermissionRepair' @{ DesktopSid = $sid; WindowHandle = (Get-PanelWindowHandle) } (Get-GesherText 'cp_permission_repair_running'))
 }
 
 # After the elevated helper: its outcome, and after a repair the offer to start

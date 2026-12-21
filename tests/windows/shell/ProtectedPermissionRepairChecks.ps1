@@ -321,7 +321,7 @@ try {
         }
     }
     Assert-OwnerRefused $ownerAnchor # A second invocation must not reset a healthy directory.
-    Assert-OwnerRefused $ownerAnchor 'S-1-5-21-1-2-3-1001' 1 # Another user's directory does not exist: nothing is created.
+    Assert-OwnerRefused $ownerAnchor 'S-1-5-21-1-2-3-1001' 10 # Another user's directory does not exist: not applicable, nothing is created.
     Assert-Repair (-not (Test-Path -LiteralPath (Join-Path $ownerContainer 'S-1-5-21-1-2-3-1001'))) 'A refused desktop-owner repair created a directory'
     function New-OwnerRoot([string] $Name, [string] $Sddl) {
         $anchor = New-RepairRoot $Name "O:SYG:SYD:P$basic$runtimeAce"

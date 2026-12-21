@@ -28,6 +28,11 @@ public static class GesherPermissionRepair {
         public Refused(string message, bool location) : base(message) { Location = location; }
     }
     static Refused Refuse(string message) { return new Refused(message, false); }
+    // The directory to repair does not exist (any more): there is no grant to
+    // remove, and nothing was changed or created.
+    public sealed class Missing : InvalidOperationException {
+        public Missing(string message, Exception inner) : base(message, inner) { }
+    }
     const uint ReadAttributes = 0x80, ReadControl = 0x20000, MaximumAllowed = 0x02000000;
     const uint DirectoryFlags = 0x02000000 | 0x00200000, ShareReadWrite = 3;
     const uint OwnerInformation = 1, DaclInformation = 4;
@@ -80,6 +85,16 @@ public static class GesherPermissionRepair {
                 throw new Refused("Not a real directory: " + path, true);
             return handle;
         } catch { handle.Dispose(); throw; }
+    }
+    // ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND while pinning the directory
+    // to repair (or, for the desktop user's directory, the container above it).
+    static SafeFileHandle PinTarget(string path, bool writable) {
+        try { return Pin(path, writable); }
+        catch (Win32Exception e) {
+            if (e.NativeErrorCode == 2 || e.NativeErrorCode == 3)
+                throw new Missing("The directory to repair does not exist; no repair performed: " + path, e);
+            throw;
+        }
     }
     static RawSecurityDescriptor Read(SafeFileHandle handle) {
         IntPtr owner, group, dacl, sacl, descriptor;
@@ -247,15 +262,17 @@ public static class GesherPermissionRepair {
             foreach (string part in anchor.Substring(drive.Length).Split(new char[]{'\\'}, StringSplitOptions.RemoveEmptyEntries)) {
                 current = Path.Combine(current, part); pins.Add(Pin(current, false));
             }
-            if (ownerRoot) pins.Add(Pin(container, false));
-            var root = Pin(path, true); pins.Add(root);
+            if (ownerRoot) pins.Add(PinTarget(container, false));
+            var root = PinTarget(path, true); pins.Add(root);
             var original = Read(root); var repaired = ValidatedAcl(original, desktop, runtime);
             using (var heldBackup = Backup(root, path, desktop, original)) {
             string backup = heldBackup.Path;
             var before = Read(root);
             if (before.Owner.Value != original.Owner.Value || before.ControlFlags != original.ControlFlags ||
                 !Equal(Bytes(before.DiscretionaryAcl), Bytes(original.DiscretionaryAcl)))
-                throw Refuse("Root security changed during backup; no repair performed. Backup: " + backup);
+                // Not a refusal: a backup was already written, so this is an
+                // unfinished repair (exit code Failed), not "nothing changed".
+                throw new InvalidOperationException("Root security changed during backup; no repair performed. Backup: " + backup);
             byte[] bytes = Bytes(repaired);
             // SetSecurityInfo performs user-mode automatic inheritance over
             // existing descendants on supported Windows hosts, even though its
@@ -322,10 +339,12 @@ function Read-GesherProtectedStartupRecord {
     }
     return [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII)
 }
-# Classifies a repair failure for -FromStartupRecord: a refusal changed nothing.
+# Classifies a repair failure for -FromStartupRecord: a refusal changed nothing,
+# and a directory that no longer exists has no grant to remove.
 function Get-GesherRepairFailureExit([Exception] $Failure) {
     $cause = $Failure
     while ($cause -is [Management.Automation.MethodInvocationException] -and $null -ne $cause.InnerException) { $cause = $cause.InnerException }
+    if ($cause.GetType().FullName -eq 'GesherPermissionRepair+Missing') { return $script:GesherRepairExit.NotApplicable }
     if ($cause.GetType().FullName -eq 'GesherPermissionRepair+Refused') {
         if ($cause.Location) { return $script:GesherRepairExit.RefusedLocation }
         return $script:GesherRepairExit.RefusedPermissions

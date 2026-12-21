@@ -55,6 +55,16 @@ Assert-Repair ((Get-GesherRepairFailureExit ([GesherPermissionRepair+Refused]::n
 Assert-Repair ((Get-WrappedExit ([ComponentModel.Win32Exception]::new(5, 'Write root DACL'))) -eq 1) 'A failed write was reported as a refusal'
 Assert-Repair ((Get-WrappedExit ([InvalidOperationException]::new('Root ACL readback differs; export diagnostics.'))) -eq 1) 'An unverified write was reported as a refusal'
 Assert-Repair ([GesherPermissionRepair+Refused]::new('x', $false) -is [InvalidOperationException]) 'Existing callers no longer see refusals as InvalidOperationException'
+# The directory the record names no longer exists: nothing to repair, not a failure.
+$notFound = [GesherPermissionRepair+Missing]::new('missing', [ComponentModel.Win32Exception]::new(2))
+Assert-Repair ((Get-WrappedExit $notFound) -eq 10 -and (Get-GesherRepairFailureExit $notFound) -eq 10) 'A missing directory was not reported as not applicable'
+Assert-Repair ((Get-WrappedExit ([ComponentModel.Win32Exception]::new(3, 'Cannot pin C:\ProgramData'))) -eq 1) 'An unclassified missing path was reported as not applicable'
+$helperSource = [IO.File]::ReadAllText((Join-Path $package 'gesher-repair-protected-permissions.ps1'))
+Assert-Repair ($helperSource.Contains('if (ownerRoot) pins.Add(PinTarget(container, false));') -and $helperSource.Contains('var root = PinTarget(path, true); pins.Add(root);') -and
+    $helperSource.Contains('if (e.NativeErrorCode == 2 || e.NativeErrorCode == 3)')) 'Only the directory to repair reports a missing path as not applicable'
+# A backup already exists when the root changes during it: an unfinished repair, never "refused, nothing changed".
+Assert-Repair ($helperSource.Contains('throw new InvalidOperationException("Root security changed during backup;') -and
+    -not $helperSource.Contains('Refuse("Root security changed during backup')) 'A change during the backup is no longer reported as an unfinished repair'
 Assert-Repair ($script:GesherRepairExit.Repaired -eq 0 -and $script:GesherRepairExit.Failed -eq 1 -and $script:GesherRepairExit.NotApplicable -eq 10 -and
     $script:GesherRepairExit.RefusedPermissions -eq 11 -and $script:GesherRepairExit.RefusedLocation -eq 12 -and $script:GesherRepairExit.RecordUnavailable -eq 13) 'Helper exit codes changed without the Control Center texts'
 if ($onWindows) {
@@ -99,9 +109,26 @@ foreach ($case in @(
     try { [void](Get-PanelPermissionRepairArguments $case.Script $case.Sid) } catch { $refused = $true }
     Assert-Repair $refused "A command line was built for script '$($case.Script)' and SID '$($case.Sid)'"
 }
+# The administrator prompt is owned by the Control Center window when its handle
+# is known (ShellExecuteEx receives the hwnd only with ErrorDialog set), and
+# still opens, unowned, without one.
+$owned = New-PanelPermissionRepairStartInfo $helperPath $sid 4242
+Assert-Repair ($owned.ErrorDialog -and $owned.ErrorDialogParentHandle -eq [IntPtr]4242 -and $owned.UseShellExecute -and $owned.Verb -ceq 'runas' -and
+    $owned.Arguments -ceq $arguments) 'The administrator prompt is not owned by the Control Center window'
+$unowned = New-PanelPermissionRepairStartInfo $helperPath $sid 0
+Assert-Repair (-not $unowned.ErrorDialog -and $unowned.ErrorDialogParentHandle -eq [IntPtr]::Zero -and $unowned.UseShellExecute -and $unowned.Verb -ceq 'runas' -and
+    $unowned.Arguments -ceq $arguments) 'Without a window handle the elevated start changed'
+Assert-Repair (-not (New-PanelPermissionRepairStartInfo $helperPath $sid).ErrorDialog) 'A missing window handle was used'
+# No window (or no WPF): the handle is 0, never an error.
+Assert-Repair ((Get-PanelWindowHandle) -eq 0) 'A missing Control Center window produced a handle'
+# Invoke-PanelPermissionRepair starts exactly what the builder returns, with the handle it was given.
+$invokeSource = (Get-Command Invoke-PanelPermissionRepair).Definition
+Assert-Repair ($invokeSource.Contains('$start = New-PanelPermissionRepairStartInfo $script $Sid $WindowHandle') -and
+    $invokeSource.Contains('[Diagnostics.Process]::Start($start)')) 'The elevated start no longer uses the window handle it was given'
 # No helper installed: nothing is started and the result is an unfinished repair.
 $missing = Join-Path ([IO.Path]::GetTempPath()) ('gesher-no-repair-' + [guid]::NewGuid().ToString('N'))
 Assert-Repair ((Invoke-PanelPermissionRepair $missing $sid) -eq 2) 'A missing helper did not report an unfinished repair'
+Assert-Repair ((Invoke-PanelPermissionRepair $missing $sid 4242) -eq 2) 'A missing helper with a window handle did not report an unfinished repair'
 
 foreach ($language in 'en', 'he') {
     $script:GesherUiLanguage = $language
@@ -156,6 +183,8 @@ foreach ($case in @(@{ Code = 1223; Error = $false }, @{ Code = 10; Error = $tru
 # The confirmation precedes elevation; the SID is the panel user's, read unelevated.
 $script:FixtureSid = $sid
 function Get-PanelDesktopSid { return $script:FixtureSid }
+$script:FixtureHandle = [int64]0x1234567
+function Get-PanelWindowHandle { return $script:FixtureHandle }
 Reset-Dialogs $false
 Assert-Repair (-not (Start-PanelPermissionRepair)) 'A declined confirmation reported an action'
 Assert-Repair ($script:Actions.Count -eq 0 -and $script:Shown.Count -eq 1 -and $script:Shown[0].Message -ceq (Get-GesherText 'cp_permission_repair_confirm') -and
@@ -163,7 +192,14 @@ Assert-Repair ($script:Actions.Count -eq 0 -and $script:Shown.Count -eq 1 -and $
 Reset-Dialogs $true
 Assert-Repair (Start-PanelPermissionRepair) 'A confirmed repair did not start'
 Assert-Repair ($script:Actions.Count -eq 1 -and $script:Actions[0].Operation -ceq 'PermissionRepair' -and $script:Actions[0].Request.DesktopSid -ceq $sid -and
-    $script:Actions[0].Request.Count -eq 1 -and $script:Actions[0].Message -ceq (Get-GesherText 'cp_permission_repair_running')) 'The repair did not receive exactly the desktop SID'
+    $script:Actions[0].Request.WindowHandle -is [int64] -and $script:Actions[0].Request.WindowHandle -eq $script:FixtureHandle -and
+    $script:Actions[0].Request.Count -eq 2 -and $script:Actions[0].Message -ceq (Get-GesherText 'cp_permission_repair_running')) 'The repair did not receive exactly the desktop SID and the Control Center window handle'
+# The worker receives the request as JSON in another process: the handle survives as a number.
+$sent = ($script:Actions[0].Request | ConvertTo-Json | ConvertFrom-Json)
+Assert-Repair ([int64]$sent.WindowHandle -eq $script:FixtureHandle -and [int64]([PSCustomObject]@{ DesktopSid = $sid }).WindowHandle -eq 0) 'The window handle did not survive the worker request'
+$script:FixtureHandle = [int64]0
+Reset-Dialogs $true
+Assert-Repair ((Start-PanelPermissionRepair) -and $script:Actions[0].Request.WindowHandle -eq 0) 'A repair without a window handle did not start'
 function Get-PanelDesktopSid { throw 'not a desktop user' }
 Reset-Dialogs $true
 Assert-Repair (-not (Start-PanelPermissionRepair)) 'A repair started without a desktop user SID'
@@ -200,5 +236,5 @@ exit 11
 # The worker offers the repair only for a refused start, and runs the helper in its own operation.
 $actions = [IO.File]::ReadAllText((Join-Path $package 'gesher-panel-actions.ps1'))
 Assert-Repair ($actions.Contains('if ($LASTEXITCODE -eq 5 -and $arguments.Count -eq 1 -and $arguments[0] -eq ''start'') {')) 'The repair offer is no longer limited to a start refused access'
-Assert-Repair ($actions.Contains('$outcome.RepairResult = Invoke-PanelPermissionRepair $here ([string]$request.DesktopSid)')) 'The repair operation no longer runs the installed helper'
+Assert-Repair ($actions.Contains('$outcome.RepairResult = Invoke-PanelPermissionRepair $here ([string]$request.DesktopSid) ([int64]$request.WindowHandle)')) 'The repair operation no longer runs the installed helper with the Control Center window handle'
 Write-Output "Control Center permission repair: $($script:Checks) checks passed."

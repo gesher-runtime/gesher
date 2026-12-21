@@ -263,11 +263,11 @@ dialog offers the repair again.
 | Helper exit code (`-FromStartupRecord`) | Meaning |
 | --- | --- |
 | `0` | The one grant was removed and verified; a backup was written |
-| `10` | The last startup record does not show this grant; nothing changed |
+| `10` | The last startup record does not show this grant, or the directory it names no longer exists; nothing changed |
 | `11` | Different or unexpected permissions or ownership; refused, nothing changed |
 | `12` | A link or a location other than a fixed local drive; refused, nothing changed |
 | `13` | The startup record could not be read; nothing changed |
-| other | The repair did not complete; export diagnostics |
+| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it); export diagnostics |
 
 #### From an administrator PowerShell
 
@@ -304,14 +304,20 @@ this is an explicit repair, never an automatic bypass.
 The command prints the backup location and only reports that directory's repair.
 It does not certify the integrity of data previously exposed through altered
 permissions, repair other directories, or promise that Android will start. If
-another startup failure remains, export diagnostics again. Unknown trustees,
-different grants/ownership, or a DACL change observed before mutation, cause
-refusal rather than a reset. The before/after checks do not provide an atomic
+another startup failure remains, export diagnostics again. Unknown trustees or
+different grants/ownership cause refusal rather than a reset. A DACL change
+observed after the backup was written stops the helper before it changes the
+permissions; because the backup already exists, this is reported as an
+unfinished repair, not a refusal. The before/after checks do not provide an atomic
 compare-and-swap against another process already holding `WRITE_DAC`; stop other
 administrative permission changes while running this explicit repair.
 Do not apply a recursive ACL reset or delete application data to address this
 error. Keep the backup for administrator investigation; restoring an insecure
-DACL is not part of this helper.
+DACL is not part of this helper. Each repair, from the Control Center or from
+this command, writes a new `.gesher-root-dacl-<random>.txt` backup inside the
+repaired directory, so backups accumulate there. They are readable only by
+SYSTEM and Administrators, are not used by Gesher, and an administrator can
+delete them once they are no longer needed.
 
 ### Private-directory startup reason codes
 

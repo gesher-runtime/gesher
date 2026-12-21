@@ -187,7 +187,7 @@ function New-PanelActionWorker([string] $operation, $request) {
                     }
                     'PermissionRepair' {
                         . (Join-Path $here 'gesher-panel-repair.ps1')
-                        $outcome.RepairResult = Invoke-PanelPermissionRepair $here ([string]$request.DesktopSid)
+                        $outcome.RepairResult = Invoke-PanelPermissionRepair $here ([string]$request.DesktopSid) ([int64]$request.WindowHandle)
                     }
                     default { throw 'Unknown dashboard operation.' }
                 }
