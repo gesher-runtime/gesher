@@ -4,6 +4,8 @@
  */
 package com.gesher.server;
 
+import android.os.SystemClock;
+
 /**
  * {@link WindowsFingerprintBackend} over the Windows Biometric Framework (ADR 0100;
  * compat/devices/winbio_jni.cc and winbio_win.cc). The prompt is the system server's own
@@ -20,11 +22,20 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     private static final int REASON_NOT_FOREGROUND = 1;
     /** Availability answers are cached this long (enumeration talks to the biometric service). */
     private static final long AVAILABILITY_CACHE_MS = 5000;
+    /**
+     * How long the system server's start waits for the first availability query. The
+     * Windows Biometric Service starts on demand and can take a few seconds; a query that
+     * takes longer goes on in the background, and until it answers the reader is FAILED
+     * (no FEATURE_FINGERPRINT for this boot).
+     */
+    static final long BOOT_QUERY_MS = 5000;
 
     private final Object mLock = new Object();
-    private long mAvailabilityAt;
-    private int mAvailability = FAILED;
+    private long mAvailabilityAt;  // mLock: SystemClock.elapsedRealtime() of the answer, 0 = none
+    private int mAvailability = FAILED;  // mLock
     private boolean mReaderSeen;  // mLock: availability answered AVAILABLE or NOT_ENROLLED
+    private boolean mQuerying;    // mLock: a nativeAvailability is running
+    private int mActiveSessions;  // mLock: native prompts started and not yet released
     private int mNextId;
 
     private static boolean sSystemDecided;
@@ -57,31 +68,80 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
 
     /** The backend, or null when the natives are not in this runtime (host tests, old builds). */
     static WindowsFingerprint create() {
+        return create(BOOT_QUERY_MS);
+    }
+
+    /**
+     * The backend, its availability cache seeded by the first query, which also shows
+     * whether the natives are linked: boot asks WinBio once, not once to probe and again
+     * for FEATURE_FINGERPRINT. The caller waits at most {@code boundMs} for it.
+     */
+    static WindowsFingerprint create(long boundMs) {
+        WindowsFingerprint reader = new WindowsFingerprint();
+        synchronized (reader.mLock) {
+            reader.mQuerying = true;
+        }
+        UnsatisfiedLinkError[] unlinked = new UnsatisfiedLinkError[1];
+        Thread probe = new Thread(() -> {
+            int value = FAILED;
+            try {
+                value = nativeAvailability(new int[1]);
+            } catch (UnsatisfiedLinkError e) {
+                unlinked[0] = e;
+            } finally {
+                reader.store(value);
+            }
+        }, "fingerprint-availability");
+        probe.setDaemon(true);
+        probe.start();
         try {
-            nativeAvailability(new int[1]);
-            return new WindowsFingerprint();
-        } catch (UnsatisfiedLinkError unavailable) {
+            probe.join(boundMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (probe.isAlive()) {
+            // Linkage errors are immediate, so the natives are there; the service is slow.
+            SystemServer.log("fingerprint: the first availability query is still running after "
+                    + boundMs + " ms; the reader is unavailable until it answers");
+            return reader;
+        }
+        if (unlinked[0] != null) {
             // The next log check can tell whether the sensor exists at all: without this,
             // a missing reader and missing natives look identical (both answer NO_HARDWARE).
-            SystemServer.log("fingerprint unavailable: " + unavailable.getMessage());
+            SystemServer.log("fingerprint unavailable: " + unlinked[0].getMessage());
             return null;
         }
+        return reader;
     }
 
     @Override
     public int availability() {
-        long now = System.nanoTime() / 1_000_000;
+        long now = SystemClock.elapsedRealtime();
         synchronized (mLock) {
-            if (mAvailabilityAt != 0 && now - mAvailabilityAt < AVAILABILITY_CACHE_MS) {
-                return mAvailability;
-            }
+            boolean fresh = mAvailabilityAt != 0 && now - mAvailabilityAt < AVAILABILITY_CACHE_MS;
+            // A query already running, or a prompt using the reader (its asynchronous WinBio
+            // session open): the last answer stands. A binder thread or the service thread
+            // never opens a second, synchronous session behind a prompt and waits on it.
+            if (fresh || mQuerying || mActiveSessions > 0) return mAvailability;
+            mQuerying = true;
         }
-        int[] hr = new int[1];
-        int value = nativeAvailability(hr);
+        int value = FAILED;
+        try {
+            value = nativeAvailability(new int[1]);
+        } finally {
+            value = store(value);
+        }
+        return value;
+    }
+
+    /** Records an availability answer and ends the query that produced it. */
+    private int store(int value) {
         if (value < AVAILABLE || value > NOT_ENROLLED) value = FAILED;
+        long now = SystemClock.elapsedRealtime();
         synchronized (mLock) {
             mAvailability = value;
             mAvailabilityAt = now == 0 ? 1 : now;
+            mQuerying = false;
             if (value == AVAILABLE || value == NOT_ENROLLED) mReaderSeen = true;
         }
         return value;
@@ -94,16 +154,31 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
         }
     }
 
+    /** A native prompt was released, or never started. */
+    private void sessionEnded() {
+        synchronized (mLock) {
+            mActiveSessions--;
+        }
+    }
+
     @Override
     public Verification verify(Request request, Listener listener) {
         int id;
         synchronized (mLock) {
             id = ++mNextId;
+            mActiveSessions++;  // nativeStart opens the prompt's WinBio session
         }
         int[] out = new int[2];
-        long handle = nativeStart(request.pid, request.title, request.subtitle,
-                request.description, request.negativeText, request.credentialAllowed, out);
+        long handle;
+        try {
+            handle = nativeStart(request.pid, request.title, request.subtitle,
+                    request.description, request.negativeText, request.credentialAllowed, out);
+        } catch (RuntimeException | Error e) {
+            sessionEnded();
+            throw e;
+        }
         if (handle == 0) {
+            sessionEnded();
             // The interface forbids reporting before verify returns.
             int result = out[1] == REASON_NOT_FOREGROUND ? NOT_FOREGROUND : FAILED;
             Thread t = new Thread(() -> listener.onResult(result), "auth-fingerprint-" + id);
@@ -119,7 +194,7 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     }
 
     /** One native prompt: events read until its result, released once, cancel safe until then. */
-    private static final class Session implements Verification {
+    private final class Session implements Verification {
         private final long mHandle;
         private boolean mReleased;
 
@@ -140,6 +215,7 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
             // WinBioCloseSession may block. A late cancel must not hold up the service
             // thread waiting for a prompt that has already produced its terminal event.
             nativeRelease(mHandle);
+            sessionEnded();
             listener.onResult(event < VERIFIED || event > NOT_FOREGROUND ? FAILED : event);
         }
 

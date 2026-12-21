@@ -1430,6 +1430,68 @@ public final class AuthServiceContracts {
         }
     }
 
+    // --- WindowsFingerprint's availability queries (production cache; JNI doubled) -------
+
+    static void nativeAvailabilityQueries() throws Exception {
+        SystemClock.testNow = 100_000;
+        FingerprintNative.availabilityGate = null;
+        FingerprintNative.availabilityAnswer = WindowsFingerprintBackend.AVAILABLE;
+        FingerprintNative.availabilityQueries.set(0);
+        WindowsFingerprint wrapper = WindowsFingerprint.create();
+        check(wrapper != null && FingerprintNative.availabilityQueries.get() == 1 && wrapper.readerSeen(),
+                "boot: one availability query probes the natives and sees the reader");
+        if (wrapper == null) return;
+        check(wrapper.availability() == WindowsFingerprintBackend.AVAILABLE
+                        && FingerprintNative.availabilityQueries.get() == 1,
+                "boot: FEATURE_FINGERPRINT's question is answered from the probe, not a second query");
+        SystemClock.testNow += 5000;
+        check(wrapper.availability() == WindowsFingerprintBackend.AVAILABLE
+                        && FingerprintNative.availabilityQueries.get() == 2,
+                "an expired answer is queried again");
+
+        // A prompt's asynchronous WinBio session is open: no synchronous query meanwhile.
+        FingerprintNative.Call call = FingerprintNative.prepare();
+        CountDownLatch completed = new CountDownLatch(1);
+        wrapper.verify(new WindowsFingerprintBackend.Request(1000, 1234, "fixture", "", "", "", "", false),
+                new WindowsFingerprintBackend.Listener() {
+                    public void onFailedAttempt() {}
+                    public void onResult(int result) { completed.countDown(); }
+                });
+        SystemClock.testNow += 5000;
+        FingerprintNative.availabilityAnswer = WindowsFingerprintBackend.NOT_ENROLLED;
+        check(wrapper.availability() == WindowsFingerprintBackend.AVAILABLE
+                        && FingerprintNative.availabilityQueries.get() == 2,
+                "while a native prompt is live, availability answers the cached value without a query");
+        call.terminal.countDown();
+        call.allowRelease.countDown();
+        check(completed.await(2, TimeUnit.SECONDS), "the prompt ends and is released");
+        check(wrapper.availability() == WindowsFingerprintBackend.NOT_ENROLLED
+                        && FingerprintNative.availabilityQueries.get() == 3,
+                "after release, availability queries the reader again");
+
+        // A slow first query does not hold up the system server's start.
+        CountDownLatch slow = new CountDownLatch(1);
+        FingerprintNative.availabilityGate = slow;
+        FingerprintNative.availabilityAnswer = WindowsFingerprintBackend.AVAILABLE;
+        FingerprintNative.availabilityQueries.set(0);
+        long begun = System.nanoTime();
+        WindowsFingerprint late = WindowsFingerprint.create(100);
+        long waitedMs = (System.nanoTime() - begun) / 1_000_000;
+        check(late != null && waitedMs < 2000, "boot waits a bounded time for a slow first query");
+        if (late == null) return;
+        check(late.availability() == WindowsFingerprintBackend.FAILED && !late.readerSeen()
+                        && FingerprintNative.availabilityQueries.get() == 1,
+                "until the slow query answers: FAILED, no reader seen, no second query");
+        FingerprintNative.availabilityGate = null;
+        slow.countDown();
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (!late.readerSeen() && System.nanoTime() < deadline) Thread.sleep(5);
+        check(late.readerSeen() && late.availability() == WindowsFingerprintBackend.AVAILABLE
+                        && FingerprintNative.availabilityQueries.get() == 1,
+                "the slow query's answer, once it comes, seeds the cache");
+        SystemClock.testNow = -1;
+    }
+
     public static void main(String[] args) throws Exception {
         unavailable();
         available();
@@ -1444,6 +1506,7 @@ public final class AuthServiceContracts {
         legacyFingerprint();
         sharedReaderLockout();
         nativeReleaseOwnership();
+        nativeAvailabilityQueries();
         binderPermissions();
         System.out.println(checks + " checks, " + failures + " failures");
         if (failures != 0) System.exit(1);
@@ -1470,7 +1533,18 @@ final class FingerprintNative {
         prepared = call;
         return call;
     }
-    static int availability(int[] hr) { hr[0] = 0; return WindowsFingerprintBackend.AVAILABLE; }
+    // The availability query: counted, answered from availabilityAnswer, and held at
+    // availabilityGate while one is set (a slow Windows Biometric Service).
+    static final AtomicInteger availabilityQueries = new AtomicInteger();
+    static volatile int availabilityAnswer = WindowsFingerprintBackend.AVAILABLE;
+    static volatile CountDownLatch availabilityGate;
+    static int availability(int[] hr) {
+        availabilityQueries.incrementAndGet();
+        CountDownLatch gate = availabilityGate;
+        if (gate != null) await(gate);
+        hr[0] = 0;
+        return availabilityAnswer;
+    }
     static long start() { return prepared.handle; }
     static int next(long handle) {
         Call call = calls.get(handle);

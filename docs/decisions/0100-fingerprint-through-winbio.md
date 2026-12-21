@@ -79,6 +79,12 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   error) counts as an unusable reader (`HW_UNAVAILABLE`) only once this process has seen
   a reader; until then the PC is answered as a PC without one (`NO_HARDWARE`), exactly as
   before this record.
+- **Availability queries.** Each query opens a synchronous WinBio session, so answers are
+  cached for 5 s. Boot asks once: the query that shows the natives are linked seeds the
+  cache that `FEATURE_FINGERPRINT` reads, and the system server waits for it at most 5 s
+  (the biometric service starts on demand); a slower answer arrives in the background and
+  the reader is unavailable until then. While a prompt's asynchronous session is open, or a
+  query is already running, the cached answer stands and no second session is opened.
 - **Reader lifetime.** Verification uses an asynchronous WinBio session. Submission and
   cancellation are ordered through the submission's return, and each accepted operation
   retains its callback context until completion. A canceled prompt can finish while

@@ -15,7 +15,8 @@ death and callback ordering; the one availability decision (natives, Windows bui
 and the confirm-credential intent; that intent's results; when a prompt's
 owner counts as having left the foreground; the fingerprint reader as a Class 2
 sensor (ADR 0100) on BiometricPrompt and the legacy FingerprintManager, their shared
-lockout and the refusal of key-bound and Strong requests; and AOSP's permission on every
+lockout and the refusal of key-bound and Strong requests; WindowsFingerprint's availability
+cache (one bounded query at boot, none while a prompt is live); and AOSP's permission on every
 IAuthService method through the Binder-facing path. No Windows, WinBio or hardware-backed
 authentication is exercised.
 Use --source-ref to run the contracts against another revision of the sources.
