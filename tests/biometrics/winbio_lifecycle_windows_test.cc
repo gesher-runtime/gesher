@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #if __has_include(<winbio.h>)
 #include <winbio.h>
 #define HAVE_WINBIO_SDK 1
@@ -27,6 +28,12 @@ BOOL WINAPI PostMessageW(HWND, UINT, WPARAM, LPARAM) {
 #define PostMessageW lifecycle_fixture::PostMessageW
 #include "../../compat/devices/winbio_win.cc"
 #undef PostMessageW
+#if __has_include(<setupapi.h>) && __has_include(<devguid.h>)
+#include <setupapi.h>
+#include <initguid.h>
+#include <devguid.h>
+#define HAVE_SETUPAPI_SDK 1
+#endif
 
 namespace {
 using namespace gesher::devices::fingerprint;
@@ -82,6 +89,15 @@ static_assert(kUnknownId == WINBIO_E_UNKNOWN_ID);
 static_assert(kCanceledHr == WINBIO_E_CANCELED);
 static_assert(kNoMatch == WINBIO_E_NO_MATCH);
 static_assert(kBadCapture == WINBIO_E_BAD_CAPTURE);
+#endif
+
+#ifdef HAVE_SETUPAPI_SDK
+// The Plug and Play query that answers a PC without a biometric device.
+static_assert(sizeof(DevInfoData) == sizeof(SP_DEVINFO_DATA));
+static_assert(offsetof(DevInfoData, class_guid) == offsetof(SP_DEVINFO_DATA, ClassGuid));
+static_assert(offsetof(DevInfoData, dev_inst) == offsetof(SP_DEVINFO_DATA, DevInst));
+static_assert(offsetof(DevInfoData, reserved) == offsetof(SP_DEVINFO_DATA, Reserved));
+static_assert(kDigcfPresent == DIGCF_PRESENT);
 #endif
 
 std::atomic<int> checks{0}, failures{0};
@@ -184,6 +200,16 @@ HRESULT WINAPI ProbeFree(PVOID units) {
   ++probe_frees;
   delete static_cast<WinbioUnitSchema*>(units);
   return S_OK;
+}
+
+void DevicePresence() {
+#ifdef HAVE_SETUPAPI_SDK
+  Check(memcmp(&kBiometricClass, &GUID_DEVCLASS_BIOMETRIC, sizeof(GUID)) == 0,
+        "the device query asks for the Biometric setup class");
+#endif
+  const int present = BiometricDevicePresent();
+  Check(present >= -1 && present <= 1, "the device query answers present, absent or unknown");
+  Check(BiometricDevicePresent() == present, "the device query is repeatable");
 }
 
 void AvailabilityCloseFailure() {
@@ -485,6 +511,7 @@ void CompletionWithoutPostMessage() {
 }  // namespace
 
 int main() {
+  DevicePresence();
   AvailabilityCloseFailure();
   CancelBeforeSubmission();
   CancelDuringSubmission();

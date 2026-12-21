@@ -34,7 +34,8 @@ constexpr int kEventFailedAttempt = 100;
 // Fingers that may fail to match in one prompt before kLockout (AOSP's 5).
 constexpr int kMaxFailedAttempts = 5;
 
-// kAvailable, kNoHardware, kNotEnrolled, or -1 with *hr on failure.
+// kAvailable, kNoHardware, kNotEnrolled, or -1 with *hr on failure. A PC whose
+// device tree has no biometric device present is kNoHardware without a query.
 int Availability(HRESULT* hr);
 
 struct Prompt {

@@ -9,6 +9,7 @@
 #include <log/log.h>
 #include <nativehelper/JNIHelp.h>
 
+#include <atomic>
 #include <string>
 
 #include "core_jni_helpers.h"
@@ -40,11 +41,19 @@ bool Text(JNIEnv* env, jstring value, std::wstring* text, bool* present) {
   return !env->ExceptionCheck();
 }
 
+// The availability failure last logged (S_OK: none since the last answer). Apps
+// poll availability: a repeated failure is logged when its HRESULT changes.
+std::atomic<HRESULT> availability_failure{S_OK};
+
 jint WindowsFingerprint_availability(JNIEnv* env, jclass, jintArray hrOut) {
   HRESULT hr = S_OK;
   int availability = fingerprint::Availability(&hr);
   SetIntElement(env, hrOut, 0, static_cast<jint>(hr));
-  if (availability < 0) {
+  // A failure without an HRESULT is told apart from S_OK, which marks none.
+  const HRESULT failure = FAILED(hr) ? hr : E_UNEXPECTED;
+  if (availability >= 0) {
+    availability_failure.store(S_OK);
+  } else if (availability_failure.exchange(failure) != failure) {
     ALOGW("fingerprint: availability query failed: HRESULT 0x%08lX",
           static_cast<unsigned long>(hr));
   }

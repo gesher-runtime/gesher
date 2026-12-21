@@ -107,8 +107,11 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   cached for 5 s. Boot asks once: the query that shows the natives are linked seeds the
   cache that `FEATURE_FINGERPRINT` reads, and the system server waits for it at most 5 s
   (the biometric service starts on demand); a slower answer arrives in the background and
-  the reader is unavailable until then. While a prompt's asynchronous session is open, or a
+  the reader is unavailable until then. A PC whose Plug and Play device tree has no
+  biometric device present is answered `NO_HARDWARE` at once, without starting the
+  service, so it does not wait. While a prompt's asynchronous session is open, or a
   query is already running, the cached answer stands and no second session is opened.
+  A failing query is logged once, and again only when its HRESULT changes.
 - **Reader lifetime.** Verification uses an asynchronous WinBio session. Submission and
   cancellation are ordered through the submission's return, and each accepted operation
   retains its callback context until completion. A canceled prompt can finish while

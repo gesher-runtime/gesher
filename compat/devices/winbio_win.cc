@@ -139,6 +139,62 @@ void Log(const char* call, HRESULT hr) {
           static_cast<unsigned long>(hr));
 }
 
+// The availability query's last failure that was logged (S_OK: none since the
+// last answer). Apps poll the reader's availability, so a failure that repeats
+// is logged once, and again only when its HRESULT changes or after an answer.
+std::atomic<HRESULT> availability_logged{S_OK};
+
+void LogAvailability(const char* call, HRESULT hr) {
+  if (availability_logged.exchange(hr) != hr) Log(call, hr);
+}
+
+// GUID_DEVCLASS_BIOMETRIC (devguid.h): Windows Biometric Driver Interface
+// sensors install in this setup class.
+constexpr GUID kBiometricClass = {
+    0x53d29ef7, 0x377c, 0x4d14, {0x86, 0x4b, 0xeb, 0x3a, 0x85, 0x76, 0x93, 0x59}};
+constexpr DWORD kDigcfPresent = 0x00000002;  // DIGCF_PRESENT
+
+struct DevInfoData {  // SP_DEVINFO_DATA
+  DWORD size;
+  GUID class_guid;
+  DWORD dev_inst;
+  ULONG_PTR reserved;
+};
+
+struct SetupApi {
+  HANDLE(WINAPI* get_class_devs)(const GUID*, PCWSTR, HWND, DWORD);
+  BOOL(WINAPI* enum_device_info)(HANDLE, DWORD, DevInfoData*);
+  BOOL(WINAPI* destroy_list)(HANDLE);
+};
+
+// Whether Plug and Play has a biometric device present: 1 or 0, or -1 when it
+// cannot tell. It answers from the device tree, without the Windows Biometric
+// Service, which starts on demand and can take seconds to answer that a PC has
+// no reader. setupapi.dll is loaded at run time, as winbio.dll is.
+int BiometricDevicePresent() {
+  static SetupApi api;
+  static const bool loaded = [] {
+    HMODULE module = LoadLibraryExW(L"setupapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return module != nullptr &&
+           Resolve(module, "SetupDiGetClassDevsW", &api.get_class_devs) &&
+           Resolve(module, "SetupDiEnumDeviceInfo", &api.enum_device_info) &&
+           Resolve(module, "SetupDiDestroyDeviceInfoList", &api.destroy_list);
+  }();
+  if (!loaded) return -1;
+  HANDLE devices = api.get_class_devs(&kBiometricClass, nullptr, nullptr, kDigcfPresent);
+  if (devices == INVALID_HANDLE_VALUE) return -1;
+  DevInfoData device{};
+  device.size = sizeof(device);
+  int present = -1;
+  if (api.enum_device_info(devices, 0, &device)) {
+    present = 1;
+  } else if (GetLastError() == ERROR_NO_MORE_ITEMS) {
+    present = 0;
+  }
+  api.destroy_list(devices);
+  return present;
+}
+
 // The signed-in user (the system server's token) as a WinBio identity.
 bool CurrentUser(WinbioIdentity* identity) {
   ZeroMemory(identity, sizeof(*identity));
@@ -1023,12 +1079,13 @@ int ReaderAvailability(const WinbioApi* api, HRESULT* hr) {
   SIZE_T count = 0;
   HRESULT r = api->enum_units(kTypeFingerprint, &units, &count);
   if (FAILED(r)) {
-    Log("WinBioEnumBiometricUnits", r);
+    LogAvailability("WinBioEnumBiometricUnits", r);
     *hr = r;
     return -1;
   }
   if (count == 0) {
     if (units != nullptr) api->free(units);
+    availability_logged.store(S_OK);
     return kNoHardware;
   }
   WinbioIdentity identity;
@@ -1041,7 +1098,7 @@ int ReaderAvailability(const WinbioApi* api, HRESULT* hr) {
   r = api->open_session(kTypeFingerprint, kPoolSystem, kFlagDefault, nullptr, 0,
                         kDatabaseDefault, &session);
   if (FAILED(r)) {
-    Log("WinBioOpenSession", r);
+    LogAvailability("WinBioOpenSession", r);
     api->free(units);
     *hr = r;
     return -1;
@@ -1055,7 +1112,7 @@ int ReaderAvailability(const WinbioApi* api, HRESULT* hr) {
     if (SUCCEEDED(r) && enrolled > 0) {
       answer = kAvailable;
     } else if (FAILED(r) && r != kUnknownId) {
-      Log("WinBioEnumEnrollments", r);
+      LogAvailability("WinBioEnumEnrollments", r);
       *hr = r;
       answer = -1;
     }
@@ -1068,13 +1125,22 @@ int ReaderAvailability(const WinbioApi* api, HRESULT* hr) {
     *hr = r;
     return -1;
   }
+  if (answer >= 0) availability_logged.store(S_OK);
   return answer;
 }
 
 }  // namespace
 
 int Availability(HRESULT* hr) {
-  return ReaderAvailability(Api(), hr);
+  const WinbioApi* api = Api();
+  // No biometric device present: no reader, answered without starting the
+  // Windows Biometric Service, so a PC without one does not wait for it at boot.
+  if (api != nullptr && !reader_teardown_failed.load() && BiometricDevicePresent() == 0) {
+    *hr = S_OK;
+    availability_logged.store(S_OK);
+    return kNoHardware;
+  }
+  return ReaderAvailability(api, hr);
 }
 
 DWORD ForegroundPromptOwner() {
