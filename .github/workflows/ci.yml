@@ -636,7 +636,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+      - name: Extended-length paths beyond MAX_PATH under the protected root
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\extended_length_path_test.cc compat\framework\app_container.cc /Fe:extended_length_path_test.exe advapi32.lib bcrypt.lib ole32.lib userenv.lib shell32.lib
+          if errorlevel 1 exit /b 1
+          extended_length_path_test.exe "%RUNNER_TEMP%"
       - name: Protected USB observation bounds, identity epochs and malformed metadata
+
         if: ${{ !cancelled() }}
         shell: cmd
         run: |

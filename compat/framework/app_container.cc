@@ -5,6 +5,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "app_container.h"
+#include "extended_length_path.h"
 
 #include <aclapi.h>
 #include <objbase.h>
@@ -122,10 +123,15 @@ DWORD OpenStorageObject(const std::wstring& path, StorageObject* object) {
   DWORD length = GetFullPathNameW(path.c_str(), size, full.data(), nullptr);
   if (length == 0) return GetLastError();
   if (length >= size) return ERROR_INSUFFICIENT_BUFFER;
-  size = GetLongPathNameW(full.data(), nullptr, 0);
+  // Storage paths can exceed MAX_PATH (issue #906); without the prefix both
+  // GetLongPathNameW and CreateFileW fail there. The comparison below already
+  // ignores the prefix.
+  const std::wstring native = ExtendedLengthPath(std::wstring_view(full.data(), length));
+  size = GetLongPathNameW(native.c_str(), nullptr, 0);
   if (size == 0) return GetLastError();
   std::vector<wchar_t> expanded(size);
-  length = GetLongPathNameW(full.data(), expanded.data(), size);
+  length = GetLongPathNameW(native.c_str(), expanded.data(), size);
+
   if (length == 0) return GetLastError();
   if (length >= size) return ERROR_INSUFFICIENT_BUFFER;
   object->handle = CreateFileW(expanded.data(), READ_CONTROL | WRITE_DAC,

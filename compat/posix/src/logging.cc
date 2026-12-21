@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
 #include <gesher/logging.h>
+#include <gesher/pc_storage_paths.h>
 #include <gesher/system_properties.h>
 #include <unistd.h>
 #include <windows.h>
@@ -80,6 +81,9 @@ bool FullPath(const std::wstring& path, std::wstring* absolute) {
 struct Destination {
   Handle mutex;
   std::wstring path;
+  // The name OpenFile opens: |path| in \\?\ form from MAX_PATH on, as a
+  // protected app's log under the protected root can be (issue #906).
+  std::wstring native;
   bool Open(const std::wstring& absolute, std::string* error) {
     uint64_t hash = 14695981039346656037ULL;
     for (wchar_t c : absolute) {
@@ -116,6 +120,8 @@ struct Destination {
       return false;
     }
     path = absolute;
+    native = absolute;
+    LengthenWindowsPath(&native);
     return true;
   }
 };
@@ -182,7 +188,8 @@ std::shared_ptr<Destination> CurrentDestination(std::string* error) {
 // rotation/replacement can then proceed between operations, including when
 // other processes are idle. No cache lock is held across a mutex wait.
 bool OpenFile(const Destination& destination, Handle* file, std::string* error) {
-  file->value = CreateFileW(destination.path.c_str(), GENERIC_READ | GENERIC_WRITE,
+  file->value = CreateFileW(destination.native.c_str(), GENERIC_READ | GENERIC_WRITE,
+
                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file->value == INVALID_HANDLE_VALUE) {

@@ -2,6 +2,7 @@
 #include "desktop_resources.h"
 #include "authority_launch.h"
 #include "protected_owner_jobs.h"
+#include "../framework/extended_length_path.h"
 #include "../net/desktop_resources_snapshot.h"
 #include <aclapi.h>
 #include <sddl.h>
@@ -27,7 +28,7 @@ DWORD OpenFixed(const std::wstring& path, DWORD limit, Handle* source, DWORD* si
   struct Close { std::vector<HANDLE>& handles; ~Close() { for (HANDLE handle : handles) CloseHandle(handle); } } close{parents};
   for (size_t end = 3;;) {
     const bool file = end == path.size();
-    const auto current = path.substr(0, end);
+    const auto current = ExtendedLengthPath(path.substr(0, end));
     HANDLE pin = CreateFileW(current.c_str(), file ? GENERIC_READ : FILE_READ_ATTRIBUTES,
         file ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | (file ? 0 : FILE_FLAG_BACKUP_SEMANTICS), nullptr);
@@ -172,7 +173,7 @@ bool DesktopResources::StageMicrog(const std::wstring& stage) const {
   struct Input { Handle file{}; DWORD size = 0; };
   Input inputs[std::size(slots)];
   for (const auto* slot : slots) {
-    if (!DeleteFileW((stage + L"\\" + slot + L".apk").c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+    if (!DeleteFileW(ExtendedLengthPath(stage + L"\\" + slot + L".apk").c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
       return false;
   }
   {
@@ -192,7 +193,7 @@ bool DesktopResources::StageMicrog(const std::wstring& stage) const {
   std::array<char, 65536> buffer;
   for (size_t i = 0; i < std::size(slots); ++i) {
     if (!inputs[i].size) continue;
-    Handle out{CreateFileW((stage + L"\\" + slots[i] + L".apk").c_str(), GENERIC_WRITE, 0,
+    Handle out{CreateFileW(ExtendedLengthPath(stage + L"\\" + slots[i] + L".apk").c_str(), GENERIC_WRITE, 0,
         nullptr, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
     if (out.value == INVALID_HANDLE_VALUE) return false;
     while (inputs[i].size) {
@@ -214,7 +215,7 @@ DesktopResources::~DesktopResources() {
   for (HANDLE directory : directories_) CloseHandle(directory);
 }
 DWORD DesktopResources::Write(const std::wstring& name, const std::string& bytes) {
-  const auto path = directory_ + L"\\" + name, temporary = path + L".native.tmp";
+  const auto path = ExtendedLengthPath(directory_ + L"\\" + name), temporary = path + L".native.tmp";
   Handle file{CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
   if (file.value == INVALID_HANDLE_VALUE) return GetLastError();
@@ -413,10 +414,10 @@ DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_prof
   for (size_t end = 3; end <= value->directory_.size();) {
     if (end > 3) {
       stage("data.desktop-resources.create-directory");
-      const auto path = value->directory_.substr(0, end);
+      const auto path = ExtendedLengthPath(value->directory_.substr(0, end));
       if (!CreateDirectoryW(path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
     }
-    const auto path = value->directory_.substr(0, end);
+    const auto path = ExtendedLengthPath(value->directory_.substr(0, end));
     stage("data.desktop-resources.pin-directory");
     HANDLE pin = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
@@ -445,7 +446,9 @@ DWORD DesktopResources::Create(HANDLE desktop, const std::wstring& selected_prof
   Local release{descriptor}; PSID owner = nullptr; PACL acl = nullptr; BOOL defaulted = FALSE, present = FALSE;
   if (!GetSecurityDescriptorOwner(descriptor, &owner, &defaulted) || !GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted) || !present || !acl) return ERROR_INVALID_ACL;
   stage("data.desktop-resources.directory-acl");
-  DWORD status = SetNamedSecurityInfoW(value->directory_.data(), SE_FILE_OBJECT,
+  std::wstring native_directory = ExtendedLengthPath(value->directory_);
+  DWORD status = SetNamedSecurityInfoW(native_directory.data(), SE_FILE_OBJECT,
+
       OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
       owner, nullptr, acl, nullptr);
   if (status == ERROR_SUCCESS) status = value->RefreshNow(startup_stage);

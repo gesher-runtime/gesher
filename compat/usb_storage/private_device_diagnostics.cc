@@ -1,5 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #include "private_device_diagnostics.h"
+#include "../framework/extended_length_path.h"
 #include <aclapi.h>
 #include <bcrypt.h>
 #include <sddl.h>
@@ -47,7 +48,7 @@ DWORD PinDirectory(const std::wstring& path, std::vector<std::unique_ptr<Handle>
   if (path.size() < 3 || path[1] != L':' || path[2] != L'\\') return ERROR_INVALID_NAME;
   size_t end = 3;
   while (true) {
-    const auto part = path.substr(0, end);
+    const auto part = ExtendedLengthPath(path.substr(0, end));
     auto handle = std::make_unique<Handle>(CreateFileW(part.c_str(),
         end == path.size() ? final_access : FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
@@ -64,8 +65,9 @@ DWORD PinDirectory(const std::wstring& path, std::vector<std::unique_ptr<Handle>
   }
 }
 DWORD CreateOutput(HANDLE desktop, const std::wstring& path, HANDLE* output) {
+  const std::wstring native = ExtendedLengthPath(path);
   if (!ImpersonateLoggedOnUser(desktop)) return GetLastError();
-  *output = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+  *output = CreateFileW(native.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   const DWORD status = *output == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
   if (!RevertToSelf()) std::abort();
@@ -115,7 +117,9 @@ DWORD WriteRootSecuritySnapshot(const std::wstring& path, const std::wstring& ta
   return written == snapshot.size() ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
 }
 DWORD CopyLog(const std::wstring& source, const std::wstring& target, HANDLE desktop) {
-  Handle input(CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+  // An application's log name can take its path beyond MAX_PATH (issue #906).
+  const std::wstring native = ExtendedLengthPath(source);
+  Handle input(CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
       nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (input.value == INVALID_HANDLE_VALUE) return GetLastError();
   BY_HANDLE_FILE_INFORMATION info{};
@@ -163,8 +167,9 @@ DWORD PrivateDeviceDiagnostics(const PrivateDeviceRequest& request,
   if (destination.size() < 3 || destination[1] != L':' || destination[2] != L'\\') return ERROR_INVALID_NAME;
   // All destination creation happens with the original desktop token, even
   // when another administrator supplied the UAC credentials.
+  const std::wstring native_destination = ExtendedLengthPath(destination);
   if (!ImpersonateLoggedOnUser(desktop_token)) return GetLastError();
-  const bool created = CreateDirectoryW(destination.c_str(), nullptr) != FALSE;
+  const bool created = CreateDirectoryW(native_destination.c_str(), nullptr) != FALSE;
   status = created ? ERROR_SUCCESS : GetLastError();
   if (!RevertToSelf()) std::abort();
   if (status != ERROR_SUCCESS) return status;
@@ -186,7 +191,9 @@ DWORD PrivateDeviceDiagnostics(const PrivateDeviceRequest& request,
       continue;
     }
     WIN32_FIND_DATAW entry{};
-    const HANDLE search = FindFirstFileW((source + L"\\*").c_str(), &entry);
+    const std::wstring pattern = ExtendedLengthPath(source + L"\\*");
+    const HANDLE search = FindFirstFileW(pattern.c_str(), &entry);
+
     if (search == INVALID_HANDLE_VALUE) { record(source, GetLastError()); continue; }
     do {
       const std::wstring leaf(entry.cFileName);
