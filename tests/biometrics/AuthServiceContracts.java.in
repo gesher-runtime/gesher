@@ -1767,6 +1767,58 @@ public final class AuthServiceContracts {
         check(legacy.authenticate(new Token(), 0L, late, new FingerprintAuthenticateOptions()) == -1,
                 "a prompt that has ended does not stand for its app");
         host.foreground = true;
+
+        // Only for a request that goes to the reader. Windows Hello's own foreground check
+        // would see the system server's prompt and report a cancel the user never made, so
+        // a request for Windows Hello is from the background, as before the prompt credit.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        Receiver up = new Receiver("reader-up"), credentialOnly = new Receiver("credential-only");
+        start(up, new Token(), prompt(WEAK));
+        host.drain();
+        reader.inFront(host);
+        start(credentialOnly, new Token(), prompt(CRED));
+        host.drain();
+        check(credentialOnly.calls.equals(List.of("error(0,5,0)")) && backend.requests.isEmpty()
+                        && reader.cancels.get() == 0 && up.calls.isEmpty(),
+                "a credential-only request while its reader prompt is in front: fast CANCELED, the prompt stays");
+        Receiver both = new Receiver("weak-or-credential");
+        start(both, new Token(), prompt(WEAK | CRED));
+        host.drain();
+        check(both.calls.isEmpty() && reader.requests.size() == 2 && backend.requests.isEmpty(),
+                "WEAK|CREDENTIAL while its reader prompt is in front goes to the reader: accepted");
+        host.foreground = true;
+
+        // A locked-out reader falls back to Windows Hello: no credit from a prompt still closing.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        SystemClock.testNow = 1000;
+        Receiver lockedPrompt = new Receiver("locked-prompt"), fallback = new Receiver("fallback");
+        start(lockedPrompt, new Token(), prompt(WEAK));
+        host.drain();
+        reader.inFront(host);
+        host.post(service::recordReaderLockout);
+        host.drain();
+        start(fallback, new Token(), prompt(WEAK | CRED));
+        host.drain();
+        check(lockedPrompt.calls.equals(List.of("error(2,7,0)"))
+                        && fallback.calls.equals(List.of("error(0,5,0)")) && backend.requests.isEmpty(),
+                "a locked-out reader's credential fallback while the prompt closes in front: fast CANCELED");
+
+        // The lockout begins after the binder call admitted the request for the reader, before
+        // it starts: start answers it as the background caller it is.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        Receiver racing = new Receiver("racing-prompt"), admitted = new Receiver("admitted");
+        start(racing, new Token(), prompt(WEAK));
+        host.drain();
+        reader.inFront(host);
+        start(admitted, new Token(), prompt(WEAK | CRED));
+        service.recordReaderLockout();  // on the service thread, ahead of the queued start
+        host.drain();
+        check(racing.calls.equals(List.of("error(2,7,0)"))
+                        && admitted.calls.equals(List.of("error(0,5,0)"))
+                        && backend.requests.isEmpty() && reader.requests.size() == 1,
+                "a lockout between admission and start: fast CANCELED, Windows Hello never starts");
+        host.foreground = true;
+        SystemClock.testNow = -1;
     }
 
     static void legacyFingerprint() throws Exception {

@@ -63,7 +63,8 @@ public interface WindowsFingerprintBackend {
      * included). The prompt is the system server's window over the app's, so while it has
      * the focus Windows' foreground process is the system server; as SystemUI's
      * BiometricPrompt over an app leaves that app on top, the prompt then stands for its
-     * app's window: the app's next authenticate, on either API, is not from the background.
+     * app's window: the app's next authenticate that goes to the reader, on either API, is
+     * not from the background.
      */
     boolean promptInFrontOwnedBy(int uid, int pid);
 

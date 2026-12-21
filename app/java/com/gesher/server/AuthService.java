@@ -235,15 +235,6 @@ public final class AuthService extends IAuthService.Default {
         if (token == null || receiver == null || opPackageName == null || promptInfo == null) {
             return fastFail(receiver);
         }
-        if (!callerInForeground(uid, pid)) return fastFail(receiver);
-        if (promptInfo.requiresTestOrInternalPermission()
-                && !mHost.hasPermission(TEST_BIOMETRIC, pid, uid)) {
-            enforce(USE_BIOMETRIC_INTERNAL);
-        }
-        if (promptInfo.requiresInternalPermission()) enforce(USE_BIOMETRIC_INTERNAL);
-        if (promptInfo.requiresAdvancedPermission()) enforce(SET_BIOMETRIC_DIALOG_ADVANCED);
-        // BiometricService.authenticate.
-        validate(promptInfo.getAuthenticators());
         // Utils.combineAuthenticatorBundles, on a copy of the value: the PromptInfo is the
         // app's own object when the app runs in the system server's process.
         int authenticators = promptInfo.getAuthenticators();
@@ -252,6 +243,25 @@ public final class AuthService extends IAuthService.Default {
                     ? Authenticators.DEVICE_CREDENTIAL | Authenticators.BIOMETRIC_WEAK
                     : Authenticators.BIOMETRIC_WEAK;
         }
+        // The reader prompt in front stands for its app only for a request that goes to the
+        // reader: Windows Hello's own foreground check would see the system server's prompt
+        // and end a credential request as if the user had canceled it.
+        boolean byPrompt = false;
+        if (!mHost.isForeground(uid, pid)) {
+            if (!reachesReader(status(authenticators, userId), operationId)
+                    || !promptInFrontOwnedBy(uid, pid)) {
+                return fastFail(receiver);
+            }
+            byPrompt = true;
+        }
+        if (promptInfo.requiresTestOrInternalPermission()
+                && !mHost.hasPermission(TEST_BIOMETRIC, pid, uid)) {
+            enforce(USE_BIOMETRIC_INTERNAL);
+        }
+        if (promptInfo.requiresInternalPermission()) enforce(USE_BIOMETRIC_INTERNAL);
+        if (promptInfo.requiresAdvancedPermission()) enforce(SET_BIOMETRIC_DIALOG_ADVANCED);
+        // BiometricService.authenticate.
+        validate(promptInfo.getAuthenticators());
         final long requestId;
         synchronized (mLock) {
             requestId = mNextRequestId++;
@@ -264,6 +274,7 @@ public final class AuthService extends IAuthService.Default {
                         text(promptInfo.getDescription()),
                         text(promptInfo.getNegativeButtonText()),
                         (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0));
+        session.foregroundByPrompt = byPrompt;
         mHost.post(() -> start(session));
         return requestId;
     }
@@ -421,6 +432,11 @@ public final class AuthService extends IAuthService.Default {
         WindowsHelloBackend.Verification verification;  // guarded by mLock
         /** Whether the current verification is the fingerprint reader's. */
         boolean fingerprint;  // guarded by mLock
+        /**
+         * Admitted from the background only because its app's reader prompt was in front;
+         * it may then only go to the reader. Set before the session is posted.
+         */
+        boolean foregroundByPrompt;
         boolean linked;
 
         Session(long id, IBinder token, IBiometricServiceReceiver receiver,
@@ -460,6 +476,13 @@ public final class AuthService extends IAuthService.Default {
     /** BiometricService.handleAuthenticate. */
     private void start(Session session) {
         int[] status = status(session.authenticators, session.userId);
+        if (session.foregroundByPrompt && !reachesReader(status, session.operationId)) {
+            // The reader stopped being the route (a lockout began, the reader went away)
+            // after the binder call: answered as the background caller it is, as above.
+            SystemServer.log("auth: start refused: not in the foreground (no reader prompt)");
+            fastFail(session.receiver);
+            return;
+        }
         if (status[1] != AUTHENTICATOR_OK) {
             // getPreAuthenticateStatus: the current prompt, if any, keeps running.
             SystemServer.log("auth: start refused: pre-auth status " + status[1]
@@ -585,14 +608,29 @@ public final class AuthService extends IAuthService.Default {
     }
 
     /**
-     * BiometricService's isForeground ({@link Host#isForeground}) for a caller of either API,
-     * where the reader prompt in front stands for the app it is shown for
+     * FingerprintService's foreground check ({@link Host#isForeground}), where the reader
+     * prompt in front stands for the app it is shown for
      * ({@link WindowsFingerprintBackend#promptInFrontOwnedBy}): the app that re-authenticates
      * while its prompt shows, or replaces a prompt still closing, is in the foreground.
+     * FingerprintManager's requests always go to the reader; BiometricPrompt's take this
+     * credit only when they do ({@link #authenticate}).
      */
     boolean callerInForeground(int uid, int pid) {
-        if (mHost.isForeground(uid, pid)) return true;
+        return mHost.isForeground(uid, pid) || promptInFrontOwnedBy(uid, pid);
+    }
+
+    private boolean promptInFrontOwnedBy(int uid, int pid) {
         return mFingerprint != null && mFingerprint.promptInFrontOwnedBy(uid, pid);
+    }
+
+    /**
+     * Whether {@link #start} shows the reader prompt for a BiometricPrompt request with this
+     * pre-auth status: not a keystore operation, the reader eligible, and not locked out
+     * (a locked-out reader falls back to the device credential or reports LOCKOUT).
+     */
+    private boolean reachesReader(int[] status, long operationId) {
+        return status[1] == AUTHENTICATOR_OK && operationId == 0
+                && (status[0] & BiometricAuthenticator.TYPE_FINGERPRINT) != 0 && !lockedOut();
     }
 
     /**
