@@ -240,8 +240,7 @@ LSID=g.SAFE_MARKER
             ('{"password": "begin\"quote' + "`nSAFE_MARKER`"}"),
             ('{"password": "begin\"' + "`nSAFE_MARKER`"}"),
             ('{"password": "begin\", test' + "`nSAFE_MARKER`"}"),
-            ("password='foo\'" + "`nSAFE_MARKER'"),
-            "-----BEGIN RSA PRIVATE KEY-----`nSAFE_MARKER"
+            ("password='foo\'" + "`nSAFE_MARKER'")
         )
         $caseSource = Join-Path $scratch 'cases'
         [void][IO.Directory]::CreateDirectory($caseSource)
@@ -253,6 +252,109 @@ LSID=g.SAFE_MARKER
         $caseTarget = Join-Path $scratch 'case-filtered'
         if (Write-FilteredDiagnostics $caseSource $caseTarget $true) { throw 'Ambiguous physical continuations accepted' }
         if (@(Get-ChildItem -LiteralPath $caseTarget).Count -ne 1) { throw 'Ambiguous file contents leaked' }
+        # Cookies, tokens and credentials of any service, by field, header,
+        # query parameter or format. Each case pins what survives.
+        $encodedGitHub = [Convert]::ToBase64String($utf8.GetBytes('id ghp_SAFE_MARKER1'))
+        $encodedAws = [Convert]::ToBase64String($utf8.GetBytes('k=AKIASAFEMARKER0'))
+        if ($encodedGitHub.Length -ge 64 -or $encodedAws.Length -ge 64) { throw 'Short encoded credential fixture is too long' }
+        $credentialCases = [ordered]@{
+            ('Enc: blob ' + $encodedGitHub + ' done') = 'Enc: blob <filtered> done'
+            ('Enc: blob ' + $encodedAws + ' done') = 'Enc: blob <filtered> done'
+            'Net: headers {Cookie: SID=SAFE_MARKER; HSID=SAFE_MARKER}' = 'Net: headers {<filtered>'
+            'Net: Set-Cookie: __Secure-1PSID=SAFE_MARKER; Path=/; Secure' = 'Net: <filtered>'
+            'Net: Authorization: Digest response="SAFE_MARKER"' = 'Net: <filtered>'
+            'Net: Proxy-Authorization: Negotiate SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Goog-Spatula: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Goog-Iap-Jwt-Assertion: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Auth-Token: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Service-Key: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Custom-Secret: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: authTokens: [SAFE_MARKER]' = 'Net: <filtered>'
+            'Web: cookie a=SAFE_MARKER; b=SAFE_MARKER' = 'Web: <filtered>'
+            'Web: values HSID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values APISID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values SAPISID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values SIDCC=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values NID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values __Host-GAPS=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values SESSION=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values PHPSESSID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values ASP.NET_SessionId=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values connect.sid=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values sid=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values pwd=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values db_pwd=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values passphrase: SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values private_key=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values AccountKey=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values SharedAccessSignature=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values aws_access_key_id = SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: redirect callback?code=SAFE_MARKER&state=x' = 'Web: redirect callback?<filtered>'
+            'Web: redirect callback#id_token=SAFE_MARKER' = 'Web: redirect callback#<filtered>'
+            'Web: sas sv=2020&sig=SAFE_MARKER&se=1' = 'Web: sas sv=2020&<filtered>'
+            'Web: signed ?X-Amz-Signature=SAFE_MARKER' = 'Web: signed ?<filtered>'
+            'Web: maps ?key=SAFE_MARKER' = 'Web: maps ?<filtered>'
+            'Web: proxy //SAFE_MARKER:SAFE_MARKER@proxy.test:8080 ok' = 'Web: proxy <filtered> ok'
+            'Fmt: unsigned eyJhbGciOiJub25lIn0.eyJTQUZFX01BUktFUiI6MX0. done' = 'Fmt: unsigned <filtered> done'
+            'Fmt: google 4/0ASAFE_MARKER_0123456789abcdef done' = 'Fmt: google <filtered> done'
+            'Fmt: google AIzaSAFE_MARKER_0123456789abcdefghijklm done' = 'Fmt: google <filtered> done'
+            'Fmt: google GOCSPX-SAFE_MARKER done' = 'Fmt: google <filtered> done'
+            'Fmt: google oauth2rt_1/SAFE_MARKER done' = 'Fmt: google <filtered> done'
+            'Fmt: github ghp_SAFEMARKER0123456789abcdefghij done' = 'Fmt: github <filtered> done'
+            'Fmt: github github_pat_11SAFE_MARKER_0123456789 done' = 'Fmt: github <filtered> done'
+            'Fmt: gitlab glpat-SAFE_MARKER_0123456789 done' = 'Fmt: gitlab <filtered> done'
+            'Fmt: slack xoxb-0123456789-SAFE_MARKER done' = 'Fmt: slack <filtered> done'
+            'Fmt: aws AKIASAFEMARKER012345 done' = 'Fmt: aws <filtered> done'
+            'Fmt: stripe sk_live_SAFEMARKER0123 done' = 'Fmt: stripe <filtered> done'
+            'Fmt: openai sk-proj-SAFE_MARKER_0123456789 done' = 'Fmt: openai <filtered> done'
+            'Fmt: fcm id=fSAFE_MARKER:APA91bSAFE_MARKER done' = 'Fmt: fcm id=<filtered> done'
+            'Fmt: msa EwBwSAFEMARKER0123456789abcdefghijklmnopqrstuvwxyz done' = 'Fmt: msa <filtered> done'
+            'Fmt: msa M.R3_BAY.-SAFE_MARKER0123456789abc done' = 'Fmt: msa <filtered> done'
+            # Ordinary diagnostics that resemble those names stay intact.
+            'W Resources: Drawable not found resId=0x7f080123 theme=AppTheme' = $null
+            'SafetySource { mId=x, mTitleResId=12345, mSummaryResId=678 }' = $null
+            'I Theme: applying themeResId=0x7f1301a2 to activity MainActivity' = $null
+            'D BLE: ScanResult{device=x, advertisingSid=255, txPower=127}' = $null
+            'Desktop SID: S-1-5-18 access=granted' = $null
+            'I WinEvent: TargetUserSid: S-1-5-18 LogonType: 5' = $null
+            'E Installer: exit_code=3 errorCode=0x80070005 resultCode=-1' = $null
+            'D KeyEvent: keyCode=KEYCODE_A key=29 cacheKey=7 hotkey=none' = $null
+            'I Package: signature=valid state=installed' = $null
+            'D Settings: sync_adapter_registration_ids_count=3 next=4' = $null
+            'I Browser: Cookies are disabled for this profile' = $null
+            'D Http: cookie-less request completed in 23 ms' = $null
+            'I Locale: sk-SK selected, task-switcher-configuration-enabled-for-everything' = $null
+            'E Crash: java.lang.IllegalStateException: akiaSOMETHINGLOWERCASE1 Ewa not found' = $null
+            'I Model: m.sid.value m.resid=7 nid count 3' = $null
+            'Gesher protected startup: stage=data.desktop-owner-root.validate win32=5 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none broker_exit=0x00000001 system_server_exit=0xc0000005 runtime_acl_phase=apply runtime_acl_path=outside-runtime private_directory_reason=ace_desktop_user' = $null
+        }
+        foreach ($case in $credentialCases.GetEnumerator()) {
+            $expected = $(if ($null -eq $case.Value) { $case.Key } else { $case.Value })
+            $actual = [GesherDiagnosticsFilter]::Redact($case.Key, [string[]]@())
+            if ($actual -cne $expected) { throw "Credential filtering changed: '$($case.Key)' became '$actual', expected '$expected'" }
+        }
+        # A private key block is removed up to its end marker, across records
+        # and whatever their indentation; the file itself is kept.
+        $keySource = Join-Path $scratch 'private-key'
+        [void][IO.Directory]::CreateDirectory($keySource)
+        $keyLog = @(
+            'before the block',
+            'key: -----BEGIN OPENSSH PRIVATE KEY-----',
+            '  SAFE_MARKER indented',
+            'SAFE_MARKER plain',
+            '-----END OPENSSH PRIVATE KEY----- after the block',
+            '{"private_key": "-----BEGIN PRIVATE KEY-----\nSAFE_MARKER\n-----END PRIVATE KEY-----\n", "type": "service_account"}',
+            'between blocks',
+            '-----BEGIN EC PRIVATE KEY-----',
+            'SAFE_MARKER unterminated',
+            'also SAFE_MARKER') -join "`n"
+        [IO.File]::WriteAllText((Join-Path $keySource 'key.log'), $keyLog)
+        $keyTarget = Join-Path $scratch 'private-key-filtered'
+        if (-not (Write-FilteredDiagnostics $keySource $keyTarget $true)) { throw 'Private key block omitted the whole file' }
+        $keyFiltered = [IO.File]::ReadAllLines((Join-Path $keyTarget 'log-0001.txt')) -join '|'
+        $keyExpected = @('before the block', 'key: <filtered>', '<filtered>', '<filtered>', '<filtered> after the block',
+            '{"<filtered>', 'between blocks', '<filtered>', '<filtered>', '<filtered>') -join '|'
+        if ($keyFiltered -cne $keyExpected) { throw "Private key block filtering changed: $keyFiltered" }
         # Exercise the protected collector boundary too; the ZIP and filtering
         # are production code. Actual UAC/native authentication runs in Windows.
         [IO.File]::WriteAllBytes($native, [byte[]]@())

@@ -14,18 +14,49 @@ public static class GesherDiagnosticsFilter {
                          (compiled ? RegexOptions.Compiled : RegexOptions.None),
                          TimeSpan.FromSeconds(1));
     }
-    const string Keys = @"[\w.\-]*(?:token|secret|password|passwd|cookie|authorization|auth|credential|credentials|sessionid|session_id|apikey|api_key|api-key|email|phone|ssid|bssid|username|user_name|user|account|android[_ -]?id|reg[_ -]?ids?|registration[_ -]?ids?|sid|imei|imsi|serial|device[_ -]?id|computername|hostname|name|address|latitude|longitude)(?:\(\))?[""']?";
-    static readonly Regex Fields = Pattern(@"(?<![\w.\-])(?:" + Keys + @"\s*[:=]\s*|--" + Keys + @"\s+)");
-    static readonly Regex PrivateKey = Pattern(@"-----BEGIN [A-Z ]*PRIVATE KEY-----");
+    // Field and header names whose value is a credential or personal detail,
+    // matched backwards from the end of a whole name so that each name is
+    // read once. A name in the first group may carry any prefix
+    // (X-Goog-Api-Key, aws_secret_access_key, ASP.NET_SessionId); the
+    // others are whole names.
+    const string KeyNames = @"(?:(?<=tokens?|secrets?|passwords?|passwd|passphrase|passcode|[._\-]pwd|cookies?|authorization|auth|credentials?|sessionid|session_id|apikey|api_key|api-key|-key|(?:private|secret|access|account|signing|encryption|session|master|client|app|subscription|license)[_-]?key(?:[_-]?id)?|access[_-]?signature|jwt|email|phone|ssid|bssid|username|user_name|user|account|android[_ -]?id|reg[_ -]?ids?|registration[_ -]?ids?|imei|imsi|serial|device[_ -]?id|computername|hostname|name|address|latitude|longitude" +
+        @"|(?<![\w.\-])(?:pwd|x-goog-spatula|x-goog-iap-jwt-assertion|(?-i:NID|SESSION[A-Z0-9_]*)|__(?:secure|host)-[\w.\-]*)" +
+        // Credential query parameters (OAuth codes, signed-URL signatures,
+        // API keys) outside a URL whose scheme already drops the tail.
+        @"|[?&#](?:code|sig|signature|key|x-amz-signature|x-goog-signature))" +
+        // Session cookies (SID, HSID, APISID, LSID, SIDCC, PHPSESSID,
+        // connect.sid; __Secure-1PSID above). Case keeps resId/themeResId-
+        // style names out, and a Windows SID value is left to the SID rule.
+        @"|(?<=(?<![\w.\-])sid|[._\-]sid|(?<![\w.\-])(?-i:[A-Z0-9]*SID(?:CC|TS)?))(?!(?:\(\))?[""']?\s*[:=]\s*[""']?S-1-\d))";
+    const string Name = @"(?>[\w.\-]+)";
+    static readonly Regex Fields = Pattern(@"(?<![\w.\-])(?:" + Name + @"(?=(?:\(\))?[""']?\s*[:=])" + KeyNames + @"(?:\(\))?[""']?\s*[:=]\s*" +
+                                           @"|--" + Name + @"(?=(?:\(\))?[""']?\s)" + KeyNames + @"(?:\(\))?[""']?\s+)");
+    // A private key block may span records; every record up to its end
+    // marker is removed.
+    static readonly Regex PrivateKeyBegin = Pattern(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----");
+    static readonly Regex PrivateKeyEnd = Pattern(@"-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----");
     static readonly Regex BareScheme = Pattern(@"\b(?:Bearer|Basic|account64)\s*$");
     static readonly Regex[] Rules = new Regex[] {
-        Pattern(@"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
-        Pattern(@"\b(?:ya29\.|aas_et/|oauth2_4/|1//)[^\s<>""']+"),
+        // Well-known credential formats, whatever field or text carries them:
+        // JWT/JWS/JWE and other encoded JSON, Google OAuth access, refresh,
+        // master and authorization-code tokens, Google API keys and OAuth
+        // client secrets, GitHub, GitLab, Slack, Stripe, OpenAI/Anthropic,
+        // Hugging Face, npm and SendGrid tokens, AWS access key IDs and
+        // Microsoft account tokens.
+        Pattern(@"\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*|\b(?:ya29\.|aas_et/|oauth2_4/|oauth2rt_|1//)[^\s<>""']+|\b4/0[A-Za-z0-9_-]{20,}" +
+                @"|(?-i:\b(?:AIza[0-9A-Za-z_-]{35}|GOCSPX-[0-9A-Za-z_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}" +
+                @"|xox[abeoprs]-[A-Za-z0-9_-]{8,}|xapp-[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}" +
+                @"|hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b" +
+                @"|Ew[A-D][A-Za-z0-9+/_-]{40,}={0,2}|M\.[CR]\d+_[A-Z0-9]+\.[A-Za-z0-9!*$_.-]{20,}))"),
+        // Cookie lists without a field separator ("cookie a=1; b=2").
+        Pattern(@"\b(?:set-)?cookies?\b[^=]{0,64}=.*"),
+        // Credentials in the user part of a scheme-less URL.
+        Pattern(@"//[^\s/?#@:]+:[^\s/?#@]*@[^\s/?#]*"),
         Pattern(@"\b(?:Bearer|Basic)\s+.*|\baccount64\s+.*"),
         Pattern(@"\b(?:[A-Z][A-Z0-9+.-]*://|mailto:|tel:).*"),
         // A path may contain spaces and unquoted personal document names.
         // Keep the diagnostic before it; discard the entire path-bearing tail.
-        Pattern(@"(?:\b[A-Z]:[\\/]|\\\\|\\(?:Device\\|Users\\|\?\?\\)|(?<!\w)[\p{L}\p{N}_.-]+\\|(?<![\w/])/(?![/*])).*"),
+        Pattern(@"(?:\b[A-Z]:[\\/]|\\\\|\\(?:Device\\|Users\\|\?\?\\)|(?<![\p{L}\p{N}_.-])[\p{L}\p{N}_.-]+\\|(?<![\w/])/(?![/*])).*"),
         Pattern(@"(?<![\p{L}\p{N}._%+\-])[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}.\-]+"),
         Pattern(@"S-1-(?:5-21|12-1)(?:-\d+)+"),
         Pattern(@"(?<!\w)(?:\d{1,3}\.){3}\d{1,3}(?!\w)"),
@@ -36,6 +67,10 @@ public static class GesherDiagnosticsFilter {
         Pattern(@"\b[0-9a-f]{32,}\b"),
         Pattern(@"(?<![\p{L}\p{N}_])\+?\d(?:[ \t().+\-]*\d){6,}(?![\p{L}\p{N}_])")
     };
+    // An FCM registration token with the instance ID before it. Applied
+    // before the encoded-run rule, which would otherwise remove only the
+    // long token and keep the shorter instance ID.
+    static readonly Regex FcmToken = Pattern(@"(?-i:(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]+:)?APA91b[A-Za-z0-9_-]+)");
     static readonly Regex UnicodeEscape = Pattern(@"\\u([0-9a-f]{4})");
     // Base64/base64url text can carry credentials that the plain-text rules
     // cannot see (for example an OAuth token and a registration ID inside a
@@ -55,7 +90,10 @@ public static class GesherDiagnosticsFilter {
     static readonly Regex EncodedEnd = Pattern(@"(?<![A-Z0-9+/_-])[A-Z0-9+/_-]{64,76}\s*$");
     static readonly Regex EncodedTail = Pattern(@"(?<=^|[\s:=,(\[])(?:[A-Z0-9+/_-]+={0,2}|={1,2})\s*$");
     static readonly string[] EncodedSecrets = new string[] {
-        "ya29.", "1//", "eyJ", "aas_et/", "oauth2_4/", "APA91b", "Bearer ", "PRIVATE KEY"
+        "ya29.", "1//", "eyJ", "aas_et/", "oauth2_4/", "oauth2rt_", "APA91b", "Bearer ", "Basic ", "PRIVATE KEY",
+        "-----BEGIN", "AIza", "GOCSPX-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xox",
+        "AKIA", "ASIA", "sk_live_", "rk_live_", "sk_test_", "sk-", "SID=", "token", "Token", "secret", "Secret",
+        "password", "Password", "Cookie", "cookie", "Authorization"
     };
     static bool DecodesToSecret(string run) {
         // Decode both alphabets without exceptions or runtime differences in
@@ -109,9 +147,14 @@ public static class GesherDiagnosticsFilter {
         }
         return rules.ToArray();
     }
+    // What a record leaves open for the records after it.
+    sealed class Continuation {
+        public bool Encoded;
+        public bool PrivateKey;
+    }
     public static string Redact(string line, string[] identities) {
-        bool sensitive, wrapped = false;
-        return RedactLine(line, IdentityRules(identities), out sensitive, ref wrapped);
+        bool sensitive;
+        return RedactLine(line, IdentityRules(identities), out sensitive, new Continuation());
     }
     static string Normalize(string line, out bool escapedQuotes) {
         escapedQuotes = false;
@@ -129,22 +172,45 @@ public static class GesherDiagnosticsFilter {
         }
         return line;
     }
-    static string RedactLine(string line, Regex[] identities, out bool hasSensitiveField, ref bool encodedContinues) {
+    // Removes private key blocks: from a begin marker to its end marker,
+    // across records. The text after an end marker stays for the other rules.
+    static string RedactPrivateKeys(string line, Continuation open) {
+        var kept = new StringBuilder();
+        int start = 0;
+        while (true) {
+            if (open.PrivateKey) {
+                Match end = PrivateKeyEnd.Match(line, start);
+                if (!end.Success) return kept.Append("<filtered>").ToString();
+                kept.Append("<filtered>");
+                start = end.Index + end.Length;
+                open.PrivateKey = false;
+            }
+            Match begin = PrivateKeyBegin.Match(line, start);
+            if (!begin.Success) return kept.Append(line, start, line.Length - start).ToString();
+            kept.Append(line, start, begin.Index - start);
+            start = begin.Index;
+            open.PrivateKey = true;
+        }
+    }
+    static string RedactLine(string line, Regex[] identities, out bool hasSensitiveField, Continuation open) {
         bool escapedQuotes;
         line = Normalize(line, out escapedQuotes);
+        // When a key block stays open, the rest of this record and the next
+        // records, whatever their indentation, belong to it.
+        line = RedactPrivateKeys(line, open);
         // A wrapped encoded block continues on this record: its trailing run
         // is part of the same value, however short. Decide whether the block
         // continues on the next record before any rule changes this one.
-        bool continuation = encodedContinues;
-        encodedContinues = EndsWrappedEncoding(line);
+        bool continuation = open.Encoded;
+        open.Encoded = !open.PrivateKey && EndsWrappedEncoding(line);
         if (continuation) line = EncodedTail.Replace(line, "<filtered>", 1);
-        if (PrivateKey.IsMatch(line) || BareScheme.IsMatch(line))
+        if (BareScheme.IsMatch(line))
             throw new InvalidDataException("Sensitive multiline content");
         Match firstField = Fields.Match(line);
-        hasSensitiveField = firstField.Success;
+        hasSensitiveField = firstField.Success && !open.PrivateKey;
         if (hasSensitiveField && escapedQuotes)
             throw new InvalidDataException("Ambiguous escaped credential field");
-        for (Match sensitive = firstField; sensitive.Success; sensitive = sensitive.NextMatch()) {
+        for (Match sensitive = firstField; hasSensitiveField && sensitive.Success; sensitive = sensitive.NextMatch()) {
             string value = line.Substring(sensitive.Index + sensitive.Length).Trim();
             // A physical continuation could otherwise be exported as a new,
             // unlabeled line. Omit the file when the boundary is ambiguous.
@@ -160,8 +226,9 @@ public static class GesherDiagnosticsFilter {
                     throw new InvalidDataException("Ambiguous quoted field");
             }
         }
-        if (hasSensitiveField) line = line.Substring(0, firstField.Index) + "<filtered>";
+        if (firstField.Success) line = line.Substring(0, firstField.Index) + "<filtered>";
         // Before other rules split a run into fragments shorter than the limit.
+        if (line.IndexOf("APA91b", StringComparison.Ordinal) >= 0) line = FcmToken.Replace(line, "<filtered>");
         line = RedactEncoded(line);
         foreach (Regex rule in Rules) line = rule.Replace(line, "<filtered>");
         // Match structural keys/addresses first. A local username such as
@@ -170,23 +237,24 @@ public static class GesherDiagnosticsFilter {
         return line;
     }
     static readonly Regex Timestamp = new Regex(@"^(?:\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)");
-    static string RedactRecord(string line, Regex[] identities, out bool sensitive, ref bool encodedContinues) {
+    static string RedactRecord(string line, Regex[] identities, out bool sensitive, Continuation open) {
         Match stamp = Timestamp.Match(line);
-        return stamp.Value + RedactLine(line.Substring(stamp.Length), identities, out sensitive, ref encodedContinues);
+        return stamp.Value + RedactLine(line.Substring(stamp.Length), identities, out sensitive, open);
     }
     public static void File(string source, string destination, string[] identities) {
         using (var input = new StreamReader(source, new UTF8Encoding(false, true), false))
         using (var output = new StreamWriter(destination, false, new UTF8Encoding(false))) {
             var line = new StringBuilder();
             Regex[] identityRules = IdentityRules(identities);
-            bool sensitivePreviousLine = false, encodedContinues = false;
+            bool sensitivePreviousLine = false;
+            var open = new Continuation();
             int c;
             while ((c = input.Read()) != -1) {
                 if (c == '\n') {
                     string text = line.ToString();
                     if (sensitivePreviousLine && (text.Length == 0 || Char.IsWhiteSpace(text[0])))
                         throw new InvalidDataException("Folded sensitive field");
-                    output.WriteLine(RedactRecord(text, identityRules, out sensitivePreviousLine, ref encodedContinues));
+                    output.WriteLine(RedactRecord(text, identityRules, out sensitivePreviousLine, open));
                     line.Length = 0;
                 } else {
                     if ((c < 32 && c != '\r' && c != '\t') || c == 127 || line.Length >= 65536)
@@ -197,7 +265,7 @@ public static class GesherDiagnosticsFilter {
             if (line.Length != 0) {
                 if (sensitivePreviousLine && Char.IsWhiteSpace(line[0]))
                     throw new InvalidDataException("Folded sensitive field");
-                output.WriteLine(RedactRecord(line.ToString(), identityRules, out sensitivePreviousLine, ref encodedContinues));
+                output.WriteLine(RedactRecord(line.ToString(), identityRules, out sensitivePreviousLine, open));
             }
         }
     }
@@ -226,7 +294,7 @@ public static class GesherDiagnosticsFilter {
     }
     $summary = @(
         'Filtered diagnostics. Review before sharing: free-form application text may contain personal information.',
-        'Known credentials, long encoded data, local identities, paths, URLs, contacts and device/network identifiers are filtered.',
+        'Cookies, tokens, passwords and other credentials of any service, long encoded data, local identities, paths, URLs, contacts and device/network identifiers are filtered.',
         'Original filenames, raw logcat, unknown formats and original collection reports are omitted.',
         'Full diagnostics remain available separately for private troubleshooting.',
         "Collected UTC: $([DateTime]::UtcNow.ToString('o'))",

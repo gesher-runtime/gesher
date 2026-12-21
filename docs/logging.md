@@ -183,17 +183,42 @@ collection reports and `root-security.txt` are replaced by a fixed-label
 logcat and unknown formats are omitted; the process text logs carry the mirrored
 messages. Full export retains the originals when that extra evidence is needed.
 
-Known patterns cover credential fields and headers, Google tokens and JWTs,
-account protocol records, local Windows user/computer/domain names, absolute
-paths, common relative Windows paths, URLs, email addresses, phone/long decimal
-numbers, user SIDs and network/device identifiers. Common percent and Unicode
-escapes are decoded before matching. Path-bearing and sensitive-field tails may
+Cookies, tokens, passwords and other credentials are removed whatever service
+they belong to:
+
+- HTTP headers anywhere in a line (`Cookie`, `Set-Cookie`, `Authorization` and
+  `Proxy-Authorization` with any scheme, `X-Api-Key`, `X-Auth-Token`,
+  `X-Goog-*` credential headers and any `*-Token`, `*-Key` or `*-Secret`
+  header) and cookie lists after the word `cookie`.
+- Credential fields in `name=value`, `name: value`, JSON and `--name value`
+  form: tokens, secrets, passwords (`pwd`, `passphrase`), API, access, account
+  and private keys, signatures, auth and session fields, and session cookies
+  (`SID`, `HSID`, `APISID`, `LSID`, `NID`, `__Secure-*`, `__Host-*`,
+  `PHPSESSID`, `JSESSIONID`, `connect.sid` and the like). Names such as
+  `resId`, and a `SID` field whose value is a Windows SID, are kept.
+- Credential query parameters and fragments (`access_token`, `id_token`, OAuth
+  `code`, `sig`, `X-Amz-Signature`, `key` and the like), user names and
+  passwords in URLs, and private key blocks up to their end marker, across
+  lines.
+- Credential formats wherever they appear: JWTs, Google OAuth access, refresh,
+  master and authorization-code tokens, Google API keys and OAuth client
+  secrets, GitHub, GitLab, Slack, Stripe, OpenAI/Anthropic, Hugging Face, npm
+  and SendGrid tokens, AWS access key IDs, FCM registration tokens with their
+  instance ID, Microsoft account tokens and Android account-manager tokens.
+- Base64/base64url runs of 64 characters or more, and shorter runs whose
+  decoded text contains one of these credentials.
+
+Other known patterns cover account protocol records, local Windows
+user/computer/domain names, absolute paths, common relative Windows paths,
+URLs, email addresses, phone/long decimal numbers, user SIDs and
+network/device identifiers. Common percent and Unicode escapes are decoded
+before matching. Path-bearing and sensitive-field tails may
 be dropped to avoid guessing the end of an unquoted value. Stack frames,
 exception class names, standard leading timestamps and Windows error codes are
 preserved where they do not contain a matching personal detail.
 
 Text is processed as strict UTF-8 with bounded lines and regex timeouts. Invalid
-text, private-key blocks and ambiguous escaped-quote or multiline credentials cause that file to
+text and ambiguous escaped-quote or multiline credentials cause that file to
 be omitted, with a visibly partial result. A filter setup or archive-write failure
 never falls back to a full archive. Cancellation leaves an existing destination
 untouched. Neither mode uploads anything.
