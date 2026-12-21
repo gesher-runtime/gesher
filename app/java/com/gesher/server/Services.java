@@ -426,15 +426,27 @@ public final class Services {
                         (permission, pid, uid) -> am.checkPermission(permission, pid, uid)
                                 == android.content.pm.PackageManager.PERMISSION_GRANTED));
         services.put(Context.TRUST_SERVICE, trust.asBinder());
-        // auth: BiometricManager and BiometricPrompt. AOSP registers it on every device; no
-        // biometric sensor, the device credential as trust reports it, confirmed by
-        // Windows Hello. The activity manager answers ACTION_CONFIRM_DEVICE_CREDENTIAL
-        // with the same confirmation.
-        AuthService auth = new AuthService(
-                new AuthServiceHost(am, atm, pm, trust.asInterface()), credential);
+        // auth: BiometricManager and BiometricPrompt. AOSP registers it on every device. The
+        // one biometric sensor is the PC's fingerprint reader, Class 2, through the Windows
+        // Biometric Framework (WindowsFingerprint, ADR 0100; null without its natives or in
+        // the protected runtime); the device credential is as trust reports it, confirmed
+        // by Windows Hello. The activity manager answers ACTION_CONFIRM_DEVICE_CREDENTIAL
+        // with the same credential confirmation.
+        AuthServiceHost authHost = new AuthServiceHost(am, atm, pm, trust.asInterface());
+        WindowsFingerprint fingerprintReader = WindowsFingerprint.system();
+        AuthService auth = new AuthService(authHost, credential, fingerprintReader);
         services.put(Context.AUTH_SERVICE, StandIn.of(
                 android.hardware.biometrics.IAuthService.class, auth).asBinder());
         atm.setAuthService(auth);
+        // fingerprint: FingerprintManager, which androidx's FingerprintManagerCompat and
+        // older apps still call, over the same reader and the same system prompt as a
+        // BiometricPrompt's. As AOSP's SystemServer, only with FEATURE_FINGERPRINT.
+        if (PackageManagerService.FEATURES.containsKey(
+                android.content.pm.PackageManager.FEATURE_FINGERPRINT)) {
+            services.put(Context.FINGERPRINT_SERVICE, StandIn.of(
+                    android.hardware.fingerprint.IFingerprintService.class,
+                    new FingerprintService(authHost, fingerprintReader, auth)).asBinder());
+        }
         services.put(Context.SHORTCUT_SERVICE, StandIn.of(
                 android.content.pm.IShortcutService.class,
                 new DeviceServices.ShortcutService(pm, am.callers())).asBinder());
