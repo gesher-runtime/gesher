@@ -46,7 +46,7 @@ foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeo
 # app-ops, then the Settings choices that are not app-ops (settings:).
 $expected = 'android:system_alert_window', 'android:request_install_packages',
     'android:write_settings', 'android:get_usage_stats', 'android:manage_external_storage',
-    'settings:ignore_battery_optimizations'
+    'android:use_full_screen_intent', 'settings:ignore_battery_optimizations'
 Assert-Access ((@($script:SpecialAccessLabels.Keys) -join ',') -eq ($expected -join ',')) 'The panel knows exactly the device''s switches, in Settings'' order'
 $catalog = Get-Content -LiteralPath $UiMessagesPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $source = [IO.File]::ReadAllText([IO.Path]::GetFullPath(

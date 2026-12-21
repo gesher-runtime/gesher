@@ -11,6 +11,7 @@ $script:SpecialAccessLabels = [ordered]@{
     'android:write_settings' = 'cp_access_write_settings'
     'android:get_usage_stats' = 'cp_access_usage'
     'android:manage_external_storage' = 'cp_access_all_files'
+    'android:use_full_screen_intent' = 'cp_access_full_screen'
     'settings:ignore_battery_optimizations' = 'cp_access_battery'
 }
 $script:SpecialAccessTimeoutMs = 120000

@@ -25,6 +25,16 @@ import java.util.List;
  * {@link AppOpsService} like any other mode change: persisted with the package's signing
  * identity and reported to app-op watchers ({@code OnOpChangedListener}).
  *
+ * <p>Full-screen notifications (UseFullScreenIntent) is the app-op permission
+ * USE_FULL_SCREEN_INTENT, which NotificationManagerService checks for canUseFullScreenIntent
+ * and for each post with a full-screen intent. On is MODE_ALLOWED, off MODE_ERRORED, as
+ * Settings writes it. Settings writes it by UID (setUidMode). Gesher writes the
+ * package mode, which the app's check reads the same way, because legacy (unprotected)
+ * apps share UID 10000 and a UID mode would switch every one of them. The permission is
+ * normal|appop, granted at install: a requesting app starts allowed (MODE_DEFAULT), as on
+ * Android without a store revoking it. An app targeting below Android 10 is always allowed,
+ * so it has no switch.
+ *
  * <p>Battery optimization is a Settings choice that is not an app-op, named
  * {@code settings:ignore_battery_optimizations} ({@link PowerAllowlist}): on is Android's
  * "Unrestricted" battery use, which PowerManager.isIgnoringBatteryOptimizations reports;
@@ -35,17 +45,17 @@ import java.util.List;
  * user's earlier choice, so that it can be undone).
  * Install unknown apps is fixed on for an app holding INSTALL_PACKAGES: AOSP's
  * canRequestPackageInstalls allows such an installer whatever the mode, so the switch could
- * not turn it off (the row says {@code fixed}, and a change is refused). Nothing is granted unless the user turns a switch on; the permission itself
+ * not turn it off (the row says {@code fixed}, and a change is refused). Except for
+ * full-screen notifications (normal, above), nothing is granted unless the user turns a switch on; the permission itself
  * stays ungranted (these are appop permissions: the framework's checks read the mode, and
  * fall back to the permission only for MODE_DEFAULT).
  *
  * <p>Left out: Media management. Gesher has no MediaProvider enforcing media consent.
  * Writing its app-op would report a grant without changing the requested operation.
  * It is therefore absent from both the query and the writable allowlist.
- * Also left out: exact alarms (their own request dialog, ExactAlarmAccessRequests),
- * full-screen intents (NotificationManagerService does not implement
- * {@code canUseFullScreenIntent}), and the screens with no switch here (open by default,
- * locale, picture in picture, long-running jobs, app usage).
+ * Also left out: exact alarms (their own request dialog, ExactAlarmAccessRequests), and
+ * the screens with no switch here (open by default, locale, picture in picture,
+ * long-running jobs, app usage).
  *
  * <p>Only the host shell reaches this ({@link GesherService}, whose callers must be the
  * system or the shell, never an attached app), and the write checks its caller again:
@@ -86,6 +96,9 @@ final class SpecialAccess {
             new Kind(AppOpsManager.OPSTR_MANAGE_EXTERNAL_STORAGE,
                     AppOpsManager.OP_MANAGE_EXTERNAL_STORAGE,
                     Manifest.permission.MANAGE_EXTERNAL_STORAGE, AppOpsManager.MODE_ERRORED),
+            new Kind(AppOpsManager.OPSTR_USE_FULL_SCREEN_INTENT,
+                    AppOpsManager.OP_USE_FULL_SCREEN_INTENT,
+                    Manifest.permission.USE_FULL_SCREEN_INTENT, AppOpsManager.MODE_ERRORED),
             new Kind(IGNORE_BATTERY_OPTIMIZATIONS, -1,
                     Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, 0, Source.POWER_ALLOWLIST));
 
@@ -140,12 +153,18 @@ final class SpecialAccess {
                     || pm.packageInstallerService().hasSourceConfirmation(pkg)));
     }
 
-    /** Whether the app's manifest requests the permission for this switch. */
+    /**
+     * Whether the app's manifest requests the permission for this switch, for a target
+     * where the switch decides anything. Below Android 10 the full-screen intent check
+     * always allows (NotificationManagerService), so such an app has no switch.
+     */
     static boolean declares(ApkPackage pkg, Kind kind) {
         return kind.permission != null
                 && pkg.parsed.getRequestedPermissions().contains(kind.permission)
                 && (kind.op != AppOpsManager.OP_REQUEST_INSTALL_PACKAGES
-                    || pkg.parsed.getTargetSdkVersion() >= android.os.Build.VERSION_CODES.O);
+                    || pkg.parsed.getTargetSdkVersion() >= android.os.Build.VERSION_CODES.O)
+                && (kind.op != AppOpsManager.OP_USE_FULL_SCREEN_INTENT
+                    || pkg.parsed.getTargetSdkVersion() >= android.os.Build.VERSION_CODES.Q);
     }
 
     /** Whether the mode cannot change the app's answer (an INSTALL_PACKAGES installer). */
