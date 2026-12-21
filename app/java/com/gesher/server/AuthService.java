@@ -25,6 +25,7 @@ import android.hardware.biometrics.SensorPropertiesInternal;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.os.UserHandle;
 
 import java.util.ArrayList;
@@ -34,11 +35,14 @@ import java.util.List;
  * {@code auth}: IAuthService, what BiometricManager and BiometricPrompt talk to (ADR 0091).
  *
  * <p>AOSP's SystemServer starts AuthService and BiometricService on every device, sensors
- * or not, so this service is always registered. Gesher registers no biometric sensor:
- * Windows Hello's verifier does not say whether a biometric or the PIN was used and binds
- * no key, so neither BIOMETRIC_WEAK nor BIOMETRIC_STRONG can be claimed. The answers are
- * those of AOSP's PreAuthInfo for a device without sensors: biometrics are
- * {@code BIOMETRIC_ERROR_NO_HARDWARE}; the device credential is available exactly when
+ * or not, so this service is always registered. Windows Hello's verifier does not say
+ * whether a biometric or the PIN was used and binds no key, so it is never a biometric
+ * sensor. The one biometric sensor is the PC's fingerprint reader through the Windows
+ * Biometric Framework ({@link WindowsFingerprintBackend}, ADR 0100): a fingerprint match of
+ * the signed-in Windows user, offered only as BIOMETRIC_WEAK (Class 2), since it binds no
+ * key. The answers are those of AOSP's PreAuthInfo: with no reader, biometrics are
+ * {@code BIOMETRIC_ERROR_NO_HARDWARE}; a request that needs STRONG finds the WEAK sensor
+ * insufficient; the device credential is available exactly when
  * {@code trust} says the device is secure ({@link Host#isDeviceSecure}, as PreAuthInfo's
  * {@code credentialAvailable}), and is then confirmed through {@link WindowsHelloBackend}.
  * {@code trust} and this service read the same {@link DeviceCredential}. When it offers no
@@ -48,6 +52,11 @@ import java.util.List;
  * <p>{@link #confirmDeviceCredential} is the same confirmation for the system's
  * confirm-credential activity ({@code ACTION_CONFIRM_DEVICE_CREDENTIAL}), which in AOSP is
  * a BiometricPrompt client of this service too (Settings' ConfirmDeviceCredentialActivity).
+ *
+ * <p>Requests bound to a key operation ({@code operationId != 0}) are never confirmed:
+ * neither the reader nor Windows Hello binds a key. The reader's timed lockout (five
+ * failed matches, 30 s) is shared with the legacy FingerprintManager
+ * ({@link FingerprintService}), so a lockout on one API holds on the other.
  *
  * <p>Like BiometricService, one session at a time: a new prompt that can start cancels
  * the current one (BIOMETRIC_ERROR_CANCELED to its client), {@link #cancelAuthentication}
@@ -86,11 +95,21 @@ public final class AuthService extends IAuthService.Default {
     static final String SET_BIOMETRIC_DIALOG_ADVANCED =
             "android.permission.SET_BIOMETRIC_DIALOG_ADVANCED";
 
-    // PreAuthInfo's AuthenticatorStatus values that a device without sensors can produce.
+    // PreAuthInfo's AuthenticatorStatus values that Gesher's sensors can produce.
     private static final int AUTHENTICATOR_OK = 1;
     private static final int BIOMETRIC_NO_HARDWARE = 2;
+    private static final int BIOMETRIC_INSUFFICIENT_STRENGTH = 4;
+    private static final int BIOMETRIC_HARDWARE_NOT_DETECTED = 6;
+    private static final int BIOMETRIC_NOT_ENROLLED = 7;
     private static final int CREDENTIAL_NOT_ENROLLED = 9;
     private static final int MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR = 13;
+
+    /** The reader's strength: Class 2, as it binds no key (ADR 0100). */
+    static final int FINGERPRINT_STRENGTH = Authenticators.BIOMETRIC_WEAK;
+    /** AOSP's fingerprint timed lockout (LockoutFrameworkImpl): 30 s after it is hit. */
+    static final long LOCKOUT_MS = 30_000;
+    /** Failed matches that trigger the timed lockout (AOSP's fingerprint threshold). */
+    static final int MAX_FAILED_ATTEMPTS = 5;
 
     /** How a confirm-credential request ends: exactly one call, on the service's thread. */
     public interface ConfirmationResult {
@@ -106,22 +125,33 @@ public final class AuthService extends IAuthService.Default {
 
     private final Host mHost;
     private final DeviceCredential mCredential;
+    private final WindowsFingerprintBackend mFingerprint;  // null: no reader natives
     private final Object mLock = new Object();
     private long mNextRequestId = 1;  // guarded by mLock
     private Session mSession;         // guarded by mLock: the prompt being shown
+    private long mLockoutUntil;       // guarded by mLock: now(), 0 = none
+    private int mReaderFailedAttempts;  // guarded by mLock: across requests and both APIs
+    private final List<Runnable> mReaderLockoutListeners = new ArrayList<>();  // mLock
 
     AuthService(Host host, DeviceCredential credential) {
+        this(host, credential, null);
+    }
+
+    /** @param fingerprint the PC's fingerprint reader, or null without one */
+    AuthService(Host host, DeviceCredential credential, WindowsFingerprintBackend fingerprint) {
         mHost = java.util.Objects.requireNonNull(host);
         mCredential = java.util.Objects.requireNonNull(credential);
+        mFingerprint = fingerprint;
     }
 
     // --- the confirm-credential activity ----------------------------------------------------
 
     /**
      * Confirms the device credential for the system's confirm-credential activity, started by
-     * the process {@code pid} of {@code packageName}. As Settings' activity, it asks for
-     * {@code DEVICE_CREDENTIAL | BIOMETRIC_WEAK}; with no biometric sensor that is the
-     * credential, when the device is secure. It is a session like any prompt: it replaces
+     * the process {@code pid} of {@code packageName}. Settings' activity asks for
+     * {@code DEVICE_CREDENTIAL | BIOMETRIC_WEAK}; this one offers the credential only, when
+     * the device is secure (the fingerprint prompt is BiometricPrompt's and
+     * FingerprintManager's, ADR 0100). It is a session like any prompt: it replaces
      * the current one, and a later prompt replaces it. Windows' prompt is owned by the
      * foreground window of {@code pid}; a process that is not in the foreground gets
      * "not confirmed".
@@ -134,10 +164,9 @@ public final class AuthService extends IAuthService.Default {
             requestId = mNextRequestId++;
         }
         final Session session = new Session(requestId, null, null, result, 0 /* operationId */,
-                UserHandle.getCallingUserId(),
-                Authenticators.DEVICE_CREDENTIAL | Authenticators.BIOMETRIC_WEAK,
+                UserHandle.getCallingUserId(), Authenticators.DEVICE_CREDENTIAL,
                 new WindowsHelloBackend.Request(uid, pid, packageName,
-                        message == null ? "" : message));
+                        message == null ? "" : message), null /* no fingerprint */);
         mHost.post(() -> start(session));
         return () -> mHost.post(() -> {
             synchronized (mLock) {
@@ -218,7 +247,12 @@ public final class AuthService extends IAuthService.Default {
         }
         final Session session = new Session(requestId, token, receiver, null, operationId, userId,
                 authenticators, new WindowsHelloBackend.Request(uid, pid, opPackageName,
-                        message(promptInfo)));
+                        message(promptInfo)),
+                new WindowsFingerprintBackend.Request(uid, pid, opPackageName,
+                        text(promptInfo.getTitle()), text(promptInfo.getSubtitle()),
+                        text(promptInfo.getDescription()),
+                        text(promptInfo.getNegativeButtonText()),
+                        (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0));
         mHost.post(() -> start(session));
         return requestId;
     }
@@ -234,7 +268,12 @@ public final class AuthService extends IAuthService.Default {
     public int canAuthenticate(String opPackageName, int userId, int authenticators) {
         checkUser(userId);
         validate(authenticators);
-        return toBiometricManager(toBiometricConstant(status(authenticators, userId)[1]));
+        int result = toBiometricManager(toBiometricConstant(status(authenticators, userId)[1]));
+        // Apps hide their fingerprint option when this answers an error; the question and
+        // the answer leave a trace of why (package names and masks are not secrets).
+        SystemServer.log("auth: canAuthenticate " + opPackageName + " authenticators="
+                + authenticators + " -> " + result);
+        return result;
     }
 
     @Override
@@ -248,7 +287,7 @@ public final class AuthService extends IAuthService.Default {
     @Override
     public boolean hasEnrolledBiometrics(int userId, String opPackageName) {
         enforce(USE_BIOMETRIC_INTERNAL);
-        return false;
+        return fingerprintAvailability() == WindowsFingerprintBackend.AVAILABLE;
     }
 
     @Override
@@ -302,7 +341,10 @@ public final class AuthService extends IAuthService.Default {
         }
     }
 
-    /** No sensor is locked out, and none can request a reset. */
+    /**
+     * The reader's timed lockout ends by itself; Gesher issues no hardware auth token that
+     * could reset it early.
+     */
     @Override
     public void resetLockoutTimeBound(IBinder token, String opPackageName, int fromSensorId,
             int userId, byte[] hardwareAuthToken) {
@@ -323,17 +365,21 @@ public final class AuthService extends IAuthService.Default {
 
     @Override
     public CharSequence getButtonLabel(int userId, String opPackageName, int authenticators) {
-        return credentialString(userId, authenticators, "screen_lock_app_setting_name");
+        return strings(userId, authenticators, "fingerprint_app_setting_name",
+                "fingerprint_or_screen_lock_app_setting_name", "screen_lock_app_setting_name");
     }
 
     @Override
     public CharSequence getPromptMessage(int userId, String opPackageName, int authenticators) {
-        return credentialString(userId, authenticators, "screen_lock_dialog_default_subtitle");
+        return strings(userId, authenticators, "fingerprint_dialog_default_subtitle",
+                "fingerprint_or_screen_lock_dialog_default_subtitle",
+                "screen_lock_dialog_default_subtitle");
     }
 
     @Override
     public CharSequence getSettingName(int userId, String opPackageName, int authenticators) {
-        return credentialString(userId, authenticators, "screen_lock_app_setting_name");
+        return strings(userId, authenticators, "fingerprint_app_setting_name",
+                "fingerprint_or_screen_lock_app_setting_name", "screen_lock_app_setting_name");
     }
 
     // --- sessions, on the service's thread ------------------------------------------------
@@ -348,12 +394,18 @@ public final class AuthService extends IAuthService.Default {
         final int userId;
         final int authenticators;
         final WindowsHelloBackend.Request request;
+        /** The fingerprint prompt's text; null where no fingerprint is offered. */
+        final WindowsFingerprintBackend.Request fingerprintRequest;
+        /** The reader's or Windows Hello's verification; its cancel closes the prompt. */
         WindowsHelloBackend.Verification verification;  // guarded by mLock
+        /** Whether the current verification is the fingerprint reader's. */
+        boolean fingerprint;  // guarded by mLock
         boolean linked;
 
         Session(long id, IBinder token, IBiometricServiceReceiver receiver,
                 ConfirmationResult confirmation, long operationId, int userId, int authenticators,
-                WindowsHelloBackend.Request request) {
+                WindowsHelloBackend.Request request,
+                WindowsFingerprintBackend.Request fingerprintRequest) {
             this.id = id;
             this.token = token;
             this.receiver = receiver;
@@ -362,6 +414,14 @@ public final class AuthService extends IAuthService.Default {
             this.userId = userId;
             this.authenticators = authenticators;
             this.request = request;
+            this.fingerprintRequest = fingerprintRequest;
+        }
+
+        int modality() {
+            synchronized (mLock) {
+                return fingerprint ? BiometricAuthenticator.TYPE_FINGERPRINT
+                        : BiometricAuthenticator.TYPE_CREDENTIAL;
+            }
         }
 
         @Override
@@ -381,40 +441,273 @@ public final class AuthService extends IAuthService.Default {
         int[] status = status(session.authenticators, session.userId);
         if (status[1] != AUTHENTICATOR_OK) {
             // getPreAuthenticateStatus: the current prompt, if any, keeps running.
+            SystemServer.log("auth: start refused: pre-auth status " + status[1]
+                    + " (operationId=" + session.operationId + ")");
             error(session, status[0], toBiometricConstant(status[1]));
             return;
         }
-        // Only a device credential can be eligible here (there are no sensors).
+        // A request bound to a keystore operation (a CryptoObject) is never confirmed: neither
+        // the reader nor Windows Hello binds a key, and Gesher's keystore cannot receive the
+        // auth token AuthSession would add (ADR 0091, ADR 0100). It is refused before it
+        // replaces the current prompt or reaches either verifier.
+        if (session.operationId != 0) {
+            error(session, status[0], BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE);
+            return;
+        }
         Session previous;
         synchronized (mLock) {
             previous = mSession;
             mSession = null;
         }
         if (previous != null) end(previous, BiometricConstants.BIOMETRIC_ERROR_CANCELED);
+        boolean credential = (status[0] & BiometricAuthenticator.TYPE_CREDENTIAL) != 0;
+        if (session.fingerprintRequest != null
+                && (status[0] & BiometricAuthenticator.TYPE_FINGERPRINT) != 0) {
+            if (!lockedOut()) {
+                SystemServer.log("auth: start fingerprint prompt");
+                startFingerprint(session, credential);
+                return;
+            }
+            if (!credential) {
+                SystemServer.log("auth: start refused: fingerprint locked out");
+                error(session, BiometricAuthenticator.TYPE_FINGERPRINT,
+                        BiometricConstants.BIOMETRIC_ERROR_LOCKOUT);
+                return;
+            }
+            // BiometricService falls back to the credential when the sensor cannot be used.
+        }
         int unavailable = unavailable(session);
         if (unavailable != BiometricConstants.BIOMETRIC_SUCCESS) {
             error(session, BiometricAuthenticator.TYPE_CREDENTIAL, unavailable);
             return;
         }
-        if (session.receiver != null) {
-            try {
-                session.receiver.asBinder().linkToDeath(session, 0);
-                session.linked = true;
-            } catch (RemoteException dead) {
-                return;  // the client is gone: nobody to answer
-            }
-        }
-        WindowsHelloBackend backend = mCredential.backend();
+        if (!link(session)) return;
         synchronized (mLock) {
             mSession = session;
+            verifyCredential(session);
+        }
+    }
+
+    /** Watches the client's death; false when it is gone already (nobody to answer). */
+    private boolean link(Session session) {
+        if (session.receiver == null) return true;  // the confirm-credential activity
+        try {
+            session.receiver.asBinder().linkToDeath(session, 0);
+            session.linked = true;
+            return true;
+        } catch (RemoteException dead) {
+            return false;
+        }
+    }
+
+    /** Windows Hello's device-credential confirmation for the current session (mLock held). */
+    private void verifyCredential(Session session) {
+        session.fingerprint = false;
+        WindowsHelloBackend backend = mCredential.backend();
+        try {
+            session.verification = backend.verify(session.request,
+                    result -> mHost.post(() -> verified(session, result)));
+        } catch (RuntimeException e) {
+            SystemServer.log("auth: Windows Hello verification did not start: " + e);
+            mHost.post(() -> verified(session, WindowsHelloBackend.FAILED));
+        }
+    }
+
+    /**
+     * The fingerprint prompt (ADR 0100), offering the device credential when it is eligible.
+     * As on a phone, the prompt is the system's, not the app's.
+     */
+    private void startFingerprint(Session session, boolean credentialEligible) {
+        if (!link(session)) return;
+        WindowsFingerprintBackend.Request q = session.fingerprintRequest;
+        WindowsFingerprintBackend.Request request = new WindowsFingerprintBackend.Request(q.uid,
+                q.pid, q.packageName, q.title, q.subtitle, q.description, q.negativeText,
+                credentialEligible && q.credentialAllowed);
+        synchronized (mLock) {
+            mSession = session;
+            session.fingerprint = true;
             try {
-                session.verification = backend.verify(session.request,
-                        result -> mHost.post(() -> verified(session, result)));
+                WindowsFingerprintBackend.Verification verification = mFingerprint.verify(request,
+                        new WindowsFingerprintBackend.Listener() {
+                            @Override
+                            public void onFailedAttempt() {
+                                mHost.post(() -> failedAttempt(session));
+                            }
+
+                            @Override
+                            public void onResult(int result) {
+                                mHost.post(() -> fingerprintResult(session, result));
+                            }
+                        });
+                session.verification = verification::cancel;
             } catch (RuntimeException e) {
-                SystemServer.log("auth: Windows Hello verification did not start: " + e);
-                mHost.post(() -> verified(session, WindowsHelloBackend.FAILED));
+                SystemServer.log("auth: fingerprint verification did not start: " + e);
+                mHost.post(() -> fingerprintResult(session, WindowsFingerprintBackend.FAILED));
             }
         }
+    }
+
+    /** A finger that did not match: BiometricPrompt's onAuthenticationFailed, prompt stays. */
+    private void failedAttempt(Session session) {
+        synchronized (mLock) {
+            if (mSession != session || !session.fingerprint) return;
+        }
+        try {
+            session.receiver.onAuthenticationFailed();
+        } catch (RemoteException e) {
+            SystemServer.log("auth: client gone before a failed attempt: " + e);
+        }
+        recordReaderFailedAttempt();
+    }
+
+    private void fingerprintResult(Session session, int result) {
+        synchronized (mLock) {
+            if (mSession != session || !session.fingerprint) return;
+        }
+        if (result == WindowsFingerprintBackend.LOCKOUT || readerLockedOut()
+                || (result == WindowsFingerprintBackend.VERIFIED && !recordReaderVerified())) {
+            recordReaderLockout();
+            return;
+        }
+        boolean toCredential = result == WindowsFingerprintBackend.USE_CREDENTIAL
+                && session.fingerprintRequest.credentialAllowed;
+        synchronized (mLock) {
+            if (mSession != session || !session.fingerprint) return;  // ended or switched
+            if (toCredential) {
+                session.fingerprint = false;
+                session.verification = null;
+            } else {
+                mSession = null;
+            }
+        }
+        if (toCredential) {
+            // The prompt's "use PIN": the device credential, through Windows Hello.
+            int unavailable = unavailable(session);
+            if (unavailable == BiometricConstants.BIOMETRIC_SUCCESS) {
+                synchronized (mLock) {
+                    if (mSession == session) {
+                        verifyCredential(session);
+                        return;
+                    }
+                }
+                return;  // canceled or replaced meanwhile; that path answered the client
+            }
+            synchronized (mLock) {
+                if (mSession != session) return;
+                mSession = null;
+            }
+            session.unlink();
+            error(session, BiometricAuthenticator.TYPE_CREDENTIAL, unavailable);
+            return;
+        }
+        session.unlink();
+        try {
+            switch (result) {
+                case WindowsFingerprintBackend.VERIFIED:
+                    session.receiver.onAuthenticationSucceeded(
+                            BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC);
+                    return;
+                case WindowsFingerprintBackend.NEGATIVE:
+                    // BiometricService: the client's negative button listener runs.
+                    session.receiver.onDialogDismissed(BiometricPrompt.DISMISSED_REASON_NEGATIVE);
+                    return;
+                default:
+                    error(session, BiometricAuthenticator.TYPE_FINGERPRINT,
+                            toFingerprintError(result));
+            }
+        } catch (RemoteException e) {
+            SystemServer.log("auth: client gone before its fingerprint result: " + e);
+        }
+    }
+
+    // --- the shared reader lockout: the same timed lockout and attempt count across
+    // BiometricPrompt (this service) and the legacy FingerprintManager (FingerprintService),
+    // so a lockout on one API holds on the other and repeated single-attempt requests
+    // accumulate instead of resetting a per-prompt native counter (ADR 0100).
+
+    private boolean lockedOut() {
+        synchronized (mLock) {
+            return lockedOutLocked();
+        }
+    }
+
+    private boolean lockedOutLocked() {
+        return mLockoutUntil != 0 && now() - mLockoutUntil < 0;
+    }
+
+    private void lockOutLocked() {
+        long until = now() + LOCKOUT_MS;
+        mLockoutUntil = until == 0 ? 1 : until;
+        mReaderFailedAttempts = 0;
+    }
+
+    /** Whether the fingerprint reader is in timed lockout right now. */
+    boolean readerLockedOut() {
+        return lockedOut();
+    }
+
+    /** Register at service construction; callbacks run on the shared Host.post thread. */
+    void addReaderLockoutListener(Runnable listener) {
+        synchronized (mLock) {
+            mReaderLockoutListeners.add(java.util.Objects.requireNonNull(listener));
+        }
+    }
+
+    /**
+     * A match on either API: clears the failed-attempt count. Returns false for a result
+     * arriving during timed lockout (a request already running when lockout began cannot
+     * lift it). Nothing is recorded for getLastAuthenticationTime: a match binds no key.
+     */
+    boolean recordReaderVerified() {
+        synchronized (mLock) {
+            if (lockedOutLocked()) return false;
+            mLockoutUntil = 0;
+            mReaderFailedAttempts = 0;
+            return true;
+        }
+    }
+
+    /** A failed match on either API; locks the reader out once the threshold is reached. */
+    void recordReaderFailedAttempt() {
+        boolean lockout = false;
+        synchronized (mLock) {
+            if (lockedOutLocked()) return;
+            if (++mReaderFailedAttempts >= MAX_FAILED_ATTEMPTS) {
+                lockOutLocked();
+                lockout = true;
+            }
+        }
+        if (lockout) finishReaderLockout();
+    }
+
+    /** The reader reported a lockout within one prompt; start the shared timed lockout. */
+    void recordReaderLockout() {
+        synchronized (mLock) {
+            // A second result for the same lockout must not move its deadline.
+            if (!lockedOutLocked()) lockOutLocked();
+        }
+        finishReaderLockout();
+    }
+
+    /** Ends active reader requests on both APIs before another queued result is processed. */
+    private void finishReaderLockout() {
+        Session session = null;
+        List<Runnable> listeners;
+        synchronized (mLock) {
+            if (mSession != null && mSession.fingerprint) {
+                session = mSession;
+                mSession = null;
+            }
+            listeners = new ArrayList<>(mReaderLockoutListeners);
+        }
+        // Neither cancellation nor a call into the other service holds this service's lock.
+        if (session != null) end(session, BiometricConstants.BIOMETRIC_ERROR_LOCKOUT);
+        for (Runnable listener : listeners) listener.run();
+    }
+
+    /** The monotonic clock of the reader's timed lockout. */
+    private static long now() {
+        return SystemClock.elapsedRealtime();
     }
 
     /**
@@ -438,7 +731,8 @@ public final class AuthService extends IAuthService.Default {
 
     private void verified(Session session, int result) {
         synchronized (mLock) {
-            if (mSession != session) return;  // canceled, replaced or its client died
+            // Canceled, replaced, its client died, or the prompt is the fingerprint's.
+            if (mSession != session || session.fingerprint) return;
             mSession = null;
         }
         session.unlink();
@@ -488,7 +782,7 @@ public final class AuthService extends IAuthService.Default {
         }
         if (verification != null) verification.cancel();
         session.unlink();
-        error(session, BiometricAuthenticator.TYPE_CREDENTIAL, error);
+        error(session, session.modality(), error);
     }
 
     private static void error(Session session, int modality, int error) {
@@ -520,24 +814,72 @@ public final class AuthService extends IAuthService.Default {
         }
     }
 
+    /** Windows' fingerprint result → BiometricConstants (ADR 0100), apart from success/negative. */
+    static int toFingerprintError(int result) {
+        switch (result) {
+            case WindowsFingerprintBackend.USER_CANCELED:
+            case WindowsFingerprintBackend.NOT_FOREGROUND:  // SystemUI's owner-not-foreground
+            case WindowsFingerprintBackend.USE_CREDENTIAL:  // not offered: treated as a close
+                return BiometricConstants.BIOMETRIC_ERROR_USER_CANCELED;
+            case WindowsFingerprintBackend.LOCKOUT:
+                return BiometricConstants.BIOMETRIC_ERROR_LOCKOUT;
+            case WindowsFingerprintBackend.CANCELED:
+                return BiometricConstants.BIOMETRIC_ERROR_CANCELED;
+            default:  // FAILED
+                return BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE;
+        }
+    }
+
+    private int fingerprintAvailability() {
+        return mFingerprint == null ? WindowsFingerprintBackend.NO_HARDWARE
+                : mFingerprint.availability();
+    }
+
     /**
-     * PreAuthInfo.getInternalStatus with no biometric sensor: {modality, status}.
-     * PreAuthInfo asks ITrustManager.isDeviceSecure for credentialAvailable.
+     * PreAuthInfo.getStatusForBiometricAuthenticator for the fingerprint reader: whether
+     * there is one, then strength, then whether the reader works, then enrollment. Lockout
+     * is not a pre-auth status: a locked-out reader still counts as available, as on
+     * Android, and the prompt reports BIOMETRIC_ERROR_LOCKOUT.
+     */
+    private int fingerprintStatus(int authenticators) {
+        int availability = fingerprintAvailability();
+        if (availability == WindowsFingerprintBackend.NO_HARDWARE) return BIOMETRIC_NO_HARDWARE;
+        if ((FINGERPRINT_STRENGTH
+                & ~(authenticators & Authenticators.BIOMETRIC_MIN_STRENGTH)) != 0) {
+            return BIOMETRIC_INSUFFICIENT_STRENGTH;
+        }
+        if (availability == WindowsFingerprintBackend.NOT_ENROLLED) return BIOMETRIC_NOT_ENROLLED;
+        if (availability != WindowsFingerprintBackend.AVAILABLE) {
+            return BIOMETRIC_HARDWARE_NOT_DETECTED;
+        }
+        return AUTHENTICATOR_OK;
+    }
+
+    /**
+     * PreAuthInfo.getInternalStatus: {modality bits, status}. PreAuthInfo asks
+     * ITrustManager.isDeviceSecure for credentialAvailable; the only sensor is the
+     * fingerprint reader.
      */
     private int[] status(int authenticators, int userId) {
         boolean biometric = (authenticators & Authenticators.BIOMETRIC_WEAK) != 0;
         boolean credential = (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0;
+        int sensor = biometric ? fingerprintStatus(authenticators) : BIOMETRIC_NO_HARDWARE;
         if (credential) {
-            // With or without biometric bits: no sensor is eligible, the credential decides.
-            return new int[] {BiometricAuthenticator.TYPE_CREDENTIAL,
-                    mHost.isDeviceSecure(userId) ? AUTHENTICATOR_OK : CREDENTIAL_NOT_ENROLLED};
+            int modality = 0;
+            if (sensor == AUTHENTICATOR_OK) modality |= BiometricAuthenticator.TYPE_FINGERPRINT;
+            if (mHost.isDeviceSecure(userId)) modality |= BiometricAuthenticator.TYPE_CREDENTIAL;
+            return modality != 0 ? new int[] {modality, AUTHENTICATOR_OK}
+                    : new int[] {BiometricAuthenticator.TYPE_CREDENTIAL, CREDENTIAL_NOT_ENROLLED};
         }
         if (!biometric && authenticators == Authenticators.IDENTITY_CHECK) {
             // Identity Check is never active: Gesher has no setting or Strong biometric for it.
             return new int[] {BiometricAuthenticator.TYPE_NONE,
                     MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR};
         }
-        return new int[] {BiometricAuthenticator.TYPE_NONE, BIOMETRIC_NO_HARDWARE};
+        if (sensor == BIOMETRIC_NO_HARDWARE) {
+            return new int[] {BiometricAuthenticator.TYPE_NONE, BIOMETRIC_NO_HARDWARE};
+        }
+        return new int[] {BiometricAuthenticator.TYPE_FINGERPRINT, sensor};
     }
 
     /** Utils.authenticatorStatusToBiometricConstant. */
@@ -546,7 +888,10 @@ public final class AuthService extends IAuthService.Default {
             case AUTHENTICATOR_OK:
                 return BiometricConstants.BIOMETRIC_SUCCESS;
             case BIOMETRIC_NO_HARDWARE:
+            case BIOMETRIC_INSUFFICIENT_STRENGTH:
                 return BiometricConstants.BIOMETRIC_ERROR_HW_NOT_PRESENT;
+            case BIOMETRIC_NOT_ENROLLED:
+                return BiometricConstants.BIOMETRIC_ERROR_NO_BIOMETRICS;
             case CREDENTIAL_NOT_ENROLLED:
                 return BiometricConstants.BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL;
             case MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR:
@@ -562,6 +907,7 @@ public final class AuthService extends IAuthService.Default {
             case BiometricConstants.BIOMETRIC_SUCCESS:
                 return BiometricManager.BIOMETRIC_SUCCESS;
             case BiometricConstants.BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL:
+            case BiometricConstants.BIOMETRIC_ERROR_NO_BIOMETRICS:
                 return BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED;
             case BiometricConstants.BIOMETRIC_ERROR_HW_NOT_PRESENT:
                 return BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE;
@@ -598,11 +944,26 @@ public final class AuthService extends IAuthService.Default {
         if (!valid) throw new SecurityException("Invalid authenticator configuration");
     }
 
-    /** BiometricManager.Strings with no sensors: the credential's string, or null. */
-    private CharSequence credentialString(int userId, int authenticators, String name) {
+    /**
+     * BiometricManager.Strings: the fingerprint's string when the reader is strong enough
+     * for the request (enrolled or not, as AOSP's), else the credential's, or null.
+     */
+    private CharSequence strings(int userId, int authenticators, String fingerprint,
+            String fingerprintOrLock, String lock) {
         checkUser(userId);
         validate(authenticators);
-        return (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0 ? mHost.string(name) : null;
+        boolean credential = (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0;
+        if ((authenticators & Authenticators.BIOMETRIC_WEAK) != 0) {
+            int sensor = fingerprintStatus(authenticators);
+            if (sensor == AUTHENTICATOR_OK || sensor == BIOMETRIC_NOT_ENROLLED) {
+                return mHost.string(credential ? fingerprintOrLock : fingerprint);
+            }
+        }
+        return credential ? mHost.string(lock) : null;
+    }
+
+    private static String text(CharSequence value) {
+        return value == null ? null : value.toString();
     }
 
     /** What Windows' prompt says: the app's title, subtitle and description. */
