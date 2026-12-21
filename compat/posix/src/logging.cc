@@ -1,7 +1,6 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
 #include <gesher/logging.h>
-#include <gesher/pc_storage_paths.h>
 #include <gesher/system_properties.h>
 #include <unistd.h>
 #include <windows.h>
@@ -75,14 +74,28 @@ bool FullPath(const std::wstring& path, std::wstring* absolute) {
   absolute->assign(full, length);
   return true;
 }
+// |absolute| (a FullPath result) as CreateFileW must be given it: in \\?\ form
+// from MAX_PATH - 12 characters on, as a protected app's log under the
+// protected root can be (issue #906), and unchanged below that. GetFullPathNameW
+// has already normalized it, so only the prefix is added; device (\\.\) and
+// \\?\ paths stay as they are.
+std::wstring NativePath(const std::wstring& absolute) {
+  constexpr size_t kShortLimit = 260 - 12;  // MAX_PATH - 12, as pc_storage_paths.h lengthens.
+  if (absolute.size() < kShortLimit || absolute.starts_with(L"\\\\?\\") ||
+      absolute.starts_with(L"\\\\.\\")) {
+    return absolute;
+  }
+  if (absolute.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + absolute.substr(2);
+  if (absolute.size() >= 3 && absolute[1] == L':' && absolute[2] == L'\\') return L"\\\\?\\" + absolute;
+  return absolute;
+}
 // Only the named mutex is retained between operations. A cached data handle
 // would keep an ordinary DeleteFileW pending until every idle writer closed
 // its copy, preventing recreation of the configured path.
 struct Destination {
   Handle mutex;
   std::wstring path;
-  // The name OpenFile opens: |path| in \\?\ form from MAX_PATH on, as a
-  // protected app's log under the protected root can be (issue #906).
+  // The name OpenFile opens: NativePath(|path|).
   std::wstring native;
   bool Open(const std::wstring& absolute, std::string* error) {
     uint64_t hash = 14695981039346656037ULL;
@@ -120,8 +133,7 @@ struct Destination {
       return false;
     }
     path = absolute;
-    native = absolute;
-    LengthenWindowsPath(&native);
+    native = NativePath(absolute);
     return true;
   }
 };
