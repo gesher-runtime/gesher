@@ -45,7 +45,9 @@ Write-Host "INFO web3: distinct native fixture APK $web3Apk; evidence $web3Nativ
 if (-not ('GesherWeb3Win32' -as [type])) {
   Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 public static class GesherWeb3Win32 {
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
@@ -70,15 +72,18 @@ public static class GesherWeb3Win32 {
     for (uint i = 0; i < count; ++i) LocalFree(Marshal.ReadIntPtr(list, checked((int)i * IntPtr.Size)));
     LocalFree(list);
   }
-  public static void RequireNetworkCapabilities(IntPtr window, bool nativeExpected) {
-    uint pid; GetWindowThreadProcessId(window, out pid);
-    IntPtr process = OpenProcess(0x101000, false, pid), token = IntPtr.Zero, data = IntPtr.Zero;
+  delegate bool EnumWindowsProc(IntPtr window, IntPtr data);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr data);
+  // The window must belong to the live process pinned by `process` (a handle
+  // held since before the window existed, so `pid` cannot have been reused),
+  // and that process's token must be the actual AppContainer token with the
+  // explicit fixture grants. Both are checked again after the token is read.
+  static string InspectLiveWindow(IntPtr window, uint pid, IntPtr process, long birth, bool nativeExpected) {
+    IntPtr token = IntPtr.Zero, data = IntPtr.Zero;
     try {
-      if (process == IntPtr.Zero || WaitForSingleObject(process, 0) != 258 || !OpenProcessToken(process, 8, out token))
+      uint owner;
+      if (GetWindowThreadProcessId(window, out owner) == 0 || owner != pid || WaitForSingleObject(process, 0) != 258 || !OpenProcessToken(process, 8, out token))
         throw new InvalidOperationException("Cannot inspect the actual live Web3 process token");
-      long birth, exited, kernel, user;
-      if (!GetProcessTimes(process, out birth, out exited, out kernel, out user))
-        throw new InvalidOperationException("Cannot pin the actual Web3 process birth");
       int received; data = Marshal.AllocHGlobal(65536);
       if (!GetTokenInformation(token, 29, data, 65536, out received) || received != 4 || Marshal.ReadInt32(data) != 1)
         throw new InvalidOperationException("Web3 fixture process is not an actual AppContainer");
@@ -116,8 +121,83 @@ public static class GesherWeb3Win32 {
       uint current;
       if (GetWindowThreadProcessId(window, out current) == 0 || current != pid || WaitForSingleObject(process, 0) != 258)
         throw new InvalidOperationException("Web3 HWND/process generation retired during token inspection");
-      Console.WriteLine("ACTUAL_WEB3_NETWORK_TOKEN pid=" + pid + " birth=" + birth + " appcontainer=1 customInternet=1 customLAN=1 customHost=1 nativeInternet=" + (nativeExpected ? "1" : "0") + " nativeLAN=" + (nativeExpected ? "1" : "0"));
-    } finally { if (data != IntPtr.Zero) Marshal.FreeHGlobal(data); if (token != IntPtr.Zero) CloseHandle(token); if (process != IntPtr.Zero) CloseHandle(process); }
+      return "ACTUAL_WEB3_NETWORK_TOKEN pid=" + pid + " birth=" + birth + " appcontainer=1 customInternet=1 customLAN=1 customHost=1 nativeInternet=" + (nativeExpected ? "1" : "0") + " nativeLAN=" + (nativeExpected ? "1" : "0");
+    } finally { if (data != IntPtr.Zero) Marshal.FreeHGlobal(data); if (token != IntPtr.Zero) CloseHandle(token); }
+  }
+  public static uint WindowOwner(IntPtr window) { uint owner; return GetWindowThreadProcessId(window, out owner) == 0 ? 0 : owner; }
+  // Only an HWND's low 32 bits are significant; compare windows by them.
+  static IntPtr WindowKey(IntPtr window) { return new IntPtr(unchecked((long)(uint)window.ToInt64())); }
+  // A short-lived activity (NetActivity under PAC finishes ~0.3 s after its
+  // first frame) can draw, finish and exit between two polls of the log, so
+  // the token cannot be read once the HWND is seen there. Pin the app process
+  // as soon as its pid is known, and inspect each of its windows from a
+  // watcher thread while the process is still alive; the test then asks for
+  // the verdict of the HWND that the log names.
+  public static NetworkTokenWatch WatchNetworkToken(uint pid, bool nativeExpected, int seconds) {
+    return new NetworkTokenWatch(pid, nativeExpected, seconds);
+  }
+  public sealed class NetworkTokenWatch : IDisposable {
+    readonly uint pid; readonly bool nativeExpected; readonly DateTime deadline;
+    readonly object gate = new object();
+    readonly Dictionary<IntPtr, string> verified = new Dictionary<IntPtr, string>();
+    readonly Dictionary<IntPtr, string> rejected = new Dictionary<IntPtr, string>();
+    IntPtr target = IntPtr.Zero; string failure; bool finished, stopping;
+    internal NetworkTokenWatch(uint pid, bool nativeExpected, int seconds) {
+      this.pid = pid; this.nativeExpected = nativeExpected; deadline = DateTime.UtcNow.AddSeconds(seconds);
+      var worker = new Thread(Run); worker.IsBackground = true; worker.Name = "web3-live-token-watch"; worker.Start();
+    }
+    void Finish(string problem) { lock (gate) { failure = problem; finished = true; Monitor.PulseAll(gate); } }
+    void Run() {
+      IntPtr process = IntPtr.Zero;
+      try {
+        process = OpenProcess(0x101000, false, pid);
+        long birth, exited, kernel, user;
+        if (process == IntPtr.Zero || WaitForSingleObject(process, 0) != 258) { Finish("the app process " + pid + " was not live when pinned"); return; }
+        if (!GetProcessTimes(process, out birth, out exited, out kernel, out user)) { Finish("Cannot pin the actual Web3 process birth"); return; }
+        var seen = new HashSet<IntPtr>(); var candidates = new List<IntPtr>();
+        EnumWindowsProc collect = delegate (IntPtr window, IntPtr data) {
+          uint owner; if (GetWindowThreadProcessId(window, out owner) != 0 && owner == pid) candidates.Add(WindowKey(window)); return true;
+        };
+        while (DateTime.UtcNow < deadline && WaitForSingleObject(process, 0) == 258) {
+          IntPtr wanted;
+          lock (gate) { if (stopping) break; wanted = target; }
+          candidates.Clear(); EnumWindows(collect, IntPtr.Zero);
+          // The named HWND is inspected even if it is not a top-level window.
+          if (wanted != IntPtr.Zero && !candidates.Contains(wanted)) candidates.Add(wanted);
+          foreach (IntPtr window in candidates) {
+            if (!seen.Add(window)) continue;
+            string line = null, problem = null;
+            try { line = InspectLiveWindow(window, pid, process, birth, nativeExpected); } catch (Exception e) { problem = e.Message; }
+            lock (gate) { if (line != null) verified[window] = line; else rejected[window] = problem; Monitor.PulseAll(gate); }
+          }
+          Thread.Sleep(5);
+        }
+        Finish(null);
+      } catch (Exception e) { Finish(e.GetType().Name + ": " + e.Message); }
+      finally { if (process != IntPtr.Zero) CloseHandle(process); }
+    }
+    // The verdict for `window`: the ACTUAL_WEB3_NETWORK_TOKEN line if it was
+    // inspected while owned by the live pinned process, else an exception.
+    public string Require(IntPtr window, int milliseconds) {
+      DateTime until = DateTime.UtcNow.AddMilliseconds(milliseconds);
+      lock (gate) {
+        window = WindowKey(window);
+        if (target == IntPtr.Zero) target = window;
+        while (true) {
+          string verdict;
+          if (verified.TryGetValue(window, out verdict)) return verdict;
+          if (rejected.TryGetValue(window, out verdict)) throw new InvalidOperationException(verdict);
+          if (finished)
+            throw new InvalidOperationException("Cannot inspect the actual live Web3 process token: " + (failure ??
+              ("HWND 0x" + window.ToInt64().ToString("x") + " was never seen owned by the live app process " + pid)));
+          TimeSpan left = until - DateTime.UtcNow;
+          if (left <= TimeSpan.Zero)
+            throw new InvalidOperationException("Cannot inspect the actual live Web3 process token: no verdict for HWND 0x" + window.ToInt64().ToString("x") + " from app process " + pid + " in " + milliseconds + " ms");
+          Monitor.Wait(gate, left);
+        }
+      }
+    }
+    public void Dispose() { lock (gate) { stopping = true; Monitor.PulseAll(gate); } }
   }
 }
 '@
@@ -186,6 +266,56 @@ function Web3Run([string] $Name, [string[]] $Arguments, [string[]] $Expect, [str
   $consentStarted = 0L
   $networkCapsChecked = $false
   $nativeNetworkCapture = $null
+  $deviceRun = $Arguments -contains 'com.gesher.app.Launcher'
+  # Token watchers by app process pid, started as soon as the log names the pid.
+  $tokenWatches = [ordered]@{}
+  # Dot-sourced on each poll of $text, and once more after the loop.
+  $observeAppWindow = {
+    if ($deviceRun -and -not $networkCapsChecked) {
+      # The app process announces its pid well before its window exists; pin it
+      # then, so the token is read while the process is certainly alive.
+      foreach ($announced in [regex]::Matches($text, '(?m)^gesher-app: app process for com\.gesher\.web3app: pid (\d+)\b')) {
+        $appPid = [uint32]$announced.Groups[1].Value
+        if (-not $tokenWatches.Contains($appPid)) {
+          $tokenWatches[$appPid] = [GesherWeb3Win32]::WatchNetworkToken($appPid, $web3ExpectedNativeNetwork, $Seconds)
+        }
+      }
+    }
+    if ($hwnd -eq [IntPtr]::Zero) {
+      $m = [regex]::Match($text, 'first frame drawn \((\d+) presented\), \w+, hwnd 0x([0-9a-f]+)')
+      if ($m.Success) { $hwnd = [IntPtr][Convert]::ToInt64($m.Groups[2].Value, 16) }
+    }
+    if (-not $networkCapsChecked -and $hwnd -ne [IntPtr]::Zero -and $deviceRun) {
+      $networkCapsChecked = $true
+      $nativeNetworkCapture = Start-Web3NativeNetworkEvidence $hwnd
+      if ($tokenWatches.Count -eq 0) {
+        # No pid line: watch whatever process owns the HWND now, if any.
+        $hwndOwner = [GesherWeb3Win32]::WindowOwner($hwnd)
+        if ($hwndOwner -ne 0) {
+          $tokenWatches[$hwndOwner] = [GesherWeb3Win32]::WatchNetworkToken($hwndOwner, $web3ExpectedNativeNetwork, $Seconds)
+        }
+      }
+      $tokenErrors = @()
+      $tokenLine = $null
+      foreach ($watch in $tokenWatches.Values) {
+        try { $tokenLine = $watch.Require($hwnd, 10000); break }
+        catch {
+          $tokenError = $_.Exception
+          if ($tokenError.InnerException) { $tokenError = $tokenError.InnerException }
+          $tokenErrors += $tokenError.Message
+        }
+      }
+      foreach ($watch in $tokenWatches.Values) { $watch.Dispose() }
+      if ($tokenLine) {
+        Write-Host $tokenLine
+        Write-Host 'PASS  web3: actual AppContainer token has INTERNET and the explicit fixture LAN/PC localhost grants'
+      } elseif ($tokenErrors) {
+        $problems += "actual network token: $($tokenErrors -join '; ')"
+      } else {
+        $problems += 'actual network token: Cannot inspect the actual live Web3 process token (no live process owned the HWND)'
+      }
+    }
+  }
   while ((Get-Date) -lt $deadline -and -not $p.HasExited) {
     $text = & $read
     if ($LocationConsent -and -not $consentResponded -and $text.Contains('Web3 geo requesting location permissions')) {
@@ -205,25 +335,21 @@ function Web3Run([string] $Name, [string[]] $Arguments, [string[]] $Expect, [str
         Write-Host "INFO  web3: fixture location consent $LocationConsent, owner $consentOwner"
       }
     }
-    if ($hwnd -eq [IntPtr]::Zero) {
-      $m = [regex]::Match($text, 'first frame drawn \((\d+) presented\), \w+, hwnd 0x([0-9a-f]+)')
-      if ($m.Success) { $hwnd = [IntPtr][Convert]::ToInt64($m.Groups[2].Value, 16) }
-    }
-    if (-not $networkCapsChecked -and $hwnd -ne [IntPtr]::Zero -and $Arguments -contains 'com.gesher.app.Launcher') {
-      $networkCapsChecked = $true
-      $nativeNetworkCapture = Start-Web3NativeNetworkEvidence $hwnd
-      try {
-        [GesherWeb3Win32]::RequireNetworkCapabilities($hwnd, $web3ExpectedNativeNetwork)
-        Write-Host 'PASS  web3: actual AppContainer token has INTERNET and the explicit fixture LAN/PC localhost grants'
-      } catch { $problems += "actual network token: $_" }
-    }
+    . $observeAppWindow
     if ($During -and -not $ran -and $Ready -and $text.Contains($Ready) -and $hwnd -ne [IntPtr]::Zero) {
       $ran = $true
       $problems += & $During $hwnd $read
     }
     if ($text.Contains($Done)) { break }
-    Start-Sleep -Milliseconds 250
+    # Poll faster until the app process's pid is pinned.
+    Start-Sleep -Milliseconds $(if ($deviceRun -and -not $networkCapsChecked -and $tokenWatches.Count -eq 0) { 50 } else { 250 })
   }
+  if (-not $networkCapsChecked) {
+    # The launcher can exit between polls: still judge the HWND its log names.
+    $text = & $read
+    . $observeAppWindow
+  }
+  foreach ($watch in $tokenWatches.Values) { $watch.Dispose() }
   if ($During -and -not $ran) { $problems += "never ready ('$Ready')" }
   if ($DefaultNetworkOnly -and $Arguments -contains 'com.gesher.app.Launcher' -and -not $networkCapsChecked) {
     $problems += 'default network case never exposed an actual app HWND for native-capability absence proof'
