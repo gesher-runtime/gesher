@@ -134,6 +134,10 @@ $explorer = "(A;OICI;FA;;;$desktop)"
 $runtimeAce = "(A;;0x1000a0;;;$runtime)(A;;0x1000a0;;;$package)"
 $fixture = Join-Path $env:TEMP ('gesher-permission-repair-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($fixture)
+# The helper canonicalizes its anchor with Path.GetFullPath, which expands 8.3
+# short names (hosted runners set TEMP to C:\Users\RUNNER~1\...). Spell the
+# fixture the same way so the paths the helper returns compare exactly.
+$fixture = [IO.Path]::GetFullPath($fixture)
 function New-RepairRoot([string] $Name, [string] $Sddl) {
     $anchor = Join-Path $fixture $Name
     [void][IO.Directory]::CreateDirectory($anchor)
