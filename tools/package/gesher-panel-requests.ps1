@@ -271,9 +271,8 @@ function Invoke-PanelRequest {
     if ($window.WindowState -eq [System.Windows.WindowState]::Minimized) {
         $window.WindowState = [System.Windows.WindowState]::Normal
     }
-    $window.Topmost = $true
-    $window.Topmost = $false
-    $null = $window.Activate()
+    # Restored above, so never left minimized here.
+    Show-PanelWindowInFront
     if ($request -and $request.Package) {
         $script:ShowingAppInfo = $true
         $script:ShowingPackage = $request.Package

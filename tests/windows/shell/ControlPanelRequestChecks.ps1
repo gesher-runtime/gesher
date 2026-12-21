@@ -16,7 +16,8 @@ $ast = [System.Management.Automation.Language.Parser]::ParseInput(
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in 'Read-PanelRequest', 'Get-AppInstallTimes', 'Invoke-PanelRequest', 'ConvertFrom-PanelRequest',
         'Receive-PanelResultTokens', 'Set-PanelShowing', 'Add-PanelShowingTokens', 'Write-PanelLog',
-        'ConvertFrom-QueuedPanelRequest', 'Import-LegacyPanelRequest', 'Receive-PanelRequest') {
+        'ConvertFrom-QueuedPanelRequest', 'Import-LegacyPanelRequest', 'Receive-PanelRequest',
+        'Show-PanelWindowInFront') {
     $functions = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -126,7 +127,8 @@ try {
     $script:ShowingAppInfo = $false
     $script:PanelShowEvent = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::AutoReset)
     $script:Shown = [System.Collections.Generic.List[string]]::new()
-    $window = [PSCustomObject]@{ WindowState = [System.Windows.WindowState]::Minimized; Topmost = $false; Activations = 0 }
+    $window = [PSCustomObject]@{ WindowState = [System.Windows.WindowState]::Minimized; Activations = 0; TopmostSets = [System.Collections.Generic.List[bool]]::new() }
+    $window | Add-Member -MemberType ScriptProperty -Name Topmost -Value { $false } -SecondValue { param($value) $this.TopmostSets.Add([bool]$value) }
     $window | Add-Member -MemberType ScriptMethod -Name Activate -Value { $this.Activations++; $true }
     function Show-AppInfoDialog([string] $pkg) {
         $script:Shown.Add($pkg)
@@ -142,6 +144,7 @@ try {
     Invoke-PanelRequest
     Assert-Request ($script:Shown.Count -eq 1 -and $script:Shown[0] -eq 'com.example.app') 'The app details were not shown'
     Assert-Request ($window.WindowState -eq [System.Windows.WindowState]::Normal -and $window.Activations -eq 1) 'The panel was not brought to the front'
+    Assert-Request (($window.TopmostSets -join ',') -eq 'True,False') 'A request did not raise the restored panel above the others'
     Assert-Request (-not $script:ShowingAppInfo) 'The dialog guard was left set'
 
     foreach ($bad in '', '../../evil', 'com.example.app extra', 'single', '1com.example') {
@@ -160,6 +163,7 @@ try {
     $null = $script:PanelShowEvent.Set()
     Invoke-PanelRequest
     Assert-Request ($window.Activations -eq 7 -and $script:Shown.Count -eq 1) 'A second start did not raise a busy panel'
+    Assert-Request ($window.TopmostSets.Count -eq 14) 'A raise skipped the Topmost toggle'
     Remove-Item -LiteralPath $script:PanelRequestFile -ErrorAction SilentlyContinue
     $script:IsBusy = $false
 
