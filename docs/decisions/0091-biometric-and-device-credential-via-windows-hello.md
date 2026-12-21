@@ -215,7 +215,10 @@ authoring environment):
    reported as `BIOMETRIC_WEAK` or `BIOMETRIC_STRONG`, `AUTHENTICATION_RESULT_TYPE_BIOMETRIC`
    is never sent, and no `FEATURE_FINGERPRINT`/`FEATURE_FACE`/`fingerprint`/`face`
    service is added: UserConsentVerifier cannot tell a biometric from the PIN, and a
-   Strong claim needs key binding Gesher does not have.
+   Strong claim needs key binding Gesher does not have. (Amended by
+   [ADR 0100](0100-fingerprint-through-winbio.md): a fingerprint reader the Windows
+   Biometric Framework matches is a Class 2 sensor with its `fingerprint` service and
+   `FEATURE_FINGERPRINT`; Windows Hello's verifier stays a credential only.)
 3. **Windows Hello verification is a device-credential confirmation only** (route a).
    Windows Hello always includes a PIN, and a successful verification proves the
    signed-in user confirmed a credential of this account — the meaning of
