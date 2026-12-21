@@ -42,16 +42,17 @@ isolation boundary between processes of the same Windows user.
 User authentication (`setUserAuthenticationRequired`, `setUserAuthenticationParameters`)
 is refused as Android refuses it on a device without enrolled biometrics and without a
 secure lock screen, which is what Gesher reports (`KeyguardManager.isDeviceSecure()` is
-false and no Strong biometric exists: the fingerprint reader is Class 2, ADR 0091, ADR 0100): `KeyGenerator.init` and
-`KeyPairGenerator.initialize` throw an `InvalidAlgorithmParameterException`, and
-`KeyStore.setEntry` a `KeyStoreException`, caused by an `IllegalStateException` with
-Android's message ("At least one biometric must be enrolled ..." when a Strong biometric
-alone is allowed, "Secure lock screen must be enabled ..." when the device credential is).
-No key requiring authentication is created, so `UserNotAuthenticatedException` and
-invalidation by biometric enrollment do not arise; Windows Hello confirms the device
-credential for BiometricPrompt but cannot yet release a keystore key (ADR 0091, phase 3).
-`setInvalidatedByBiometricEnrollment` and `setUserAuthenticationValidWhileOnBody`
-without authentication change nothing, as on Android.
+false and no Strong biometric exists: the fingerprint reader is Class 2, ADR 0091,
+ADR 0100): `KeyGenerator.init` and `KeyPairGenerator.initialize` throw an
+`InvalidAlgorithmParameterException`, and `KeyStore.setEntry` a `KeyStoreException`,
+caused by an `IllegalStateException` with Android's message ("At least one biometric must
+be enrolled ..." when a Strong biometric alone is allowed, "Secure lock screen must be
+enabled ..." when the device credential is). No key requiring authentication is created,
+so `UserNotAuthenticatedException` and invalidation by biometric enrollment do not arise;
+Windows Hello confirms the device credential for BiometricPrompt but cannot yet release a
+keystore key (ADR 0091, phase 3). `setInvalidatedByBiometricEnrollment` and
+`setUserAuthenticationValidWhileOnBody` without authentication change nothing, as on
+Android.
 
 Refused at initialization (`InvalidAlgorithmParameterException`, `KeyStoreException` for
 imports), because Gesher cannot enforce them: user presence or confirmation, the

@@ -130,9 +130,10 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
 - `winbio_lifecycle_windows_test.cc` includes the production native worker, callback
   ownership, cancellation, release and prompt loop. It uses Windows threads and hidden
   dialogs with a controlled WinBio boundary, and checks the async result, unit schema and
-  identity layouts and the WinBio constants against the Windows SDK. `winbio_timer_windows_test.cc` covers prompt timer failures and the
-  owner watcher's foreground rules, against hidden windows with the foreground, clock
-  and last-input queries supplied.
+  identity layouts and the WinBio and device-query constants against the Windows SDK.
+  `winbio_timer_windows_test.cc` covers prompt timer failures, the owner watcher's
+  foreground rules and a prompt in front standing for its owner window, against hidden
+  windows with the foreground, clock and last-input queries supplied.
 - `tools/i18n/generate.py` and `check.py --check` for the prompt's texts.
 - Native source and both native fixtures cross-compile with llvm-mingw, and CI builds and
   runs both fixtures under MSVC `/W4 /WX` on its Windows runners. This controlled boundary
