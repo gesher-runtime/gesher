@@ -61,7 +61,13 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   same prompt over the app's window and reports through `IFingerprintServiceReceiver`; a
   match is one anonymous fingerprint, never `isStrongBiometric`. It is registered only with
   `FEATURE_FINGERPRINT`, as AOSP's SystemServer does. Both APIs share one failed-attempt
-  count and one timed lockout, so neither can be used to reset the other's.
+  count and one timed lockout, so neither can be used to reset the other's. The reader has
+  one prompt at a time: a prompt on either API ends the other API's reader prompt with
+  `CANCELED` (the newer client wins, as AOSP's sensor scheduler cancels the older one), and
+  a FingerprintManager request still waiting to show its prompt is canceled the same way.
+  As AOSP's `canUseFingerprint`, a FingerprintManager caller that is not in the foreground
+  gets `-1` and no callback. The native start, which blocks while it opens the reader and
+  shows the prompt, runs outside the services' locks.
 - **Confirm-credential stays the credential.** `ACTION_CONFIRM_DEVICE_CREDENTIAL`
   (ADR 0091 decision 9) keeps confirming through Windows Hello; the fingerprint prompt is
   offered to BiometricPrompt and FingerprintManager callers only.

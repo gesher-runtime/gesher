@@ -62,6 +62,7 @@ public final class FingerprintService extends IFingerprintService.Default {
         mBackend = backend;
         mAuth = auth;
         mAuth.addReaderLockoutListener(this::readerLockedOut);
+        mAuth.addReaderPromptListener(this::preempted);
     }
 
     /** One authenticate call: its client, and the prompt once it is shown. */
@@ -72,7 +73,7 @@ public final class FingerprintService extends IFingerprintService.Default {
         final int userId;
         final WindowsFingerprintBackend.Request request;
         WindowsFingerprintBackend.Verification verification;  // guarded by mLock
-        boolean canceled;  // guarded by mLock: canceled before its prompt was shown
+        boolean canceled;  // guarded by mLock: canceled before its prompt was up
 
         Session(long requestId, IBinder token, IFingerprintServiceReceiver receiver, int userId,
                 WindowsFingerprintBackend.Request request) {
@@ -158,6 +159,13 @@ public final class FingerprintService extends IFingerprintService.Default {
                 + " (operationId=" + operationId + ")");
         if (token == null || receiver == null) return -1;
         if (!allowed(opPackageName)) return -1;
+        // FingerprintService.canUseFingerprint (foregroundOnly): a caller in the background
+        // is rejected with -1 and no callback, as AOSP.
+        if (!mHost.isForeground(uid, pid)) {
+            SystemServer.log("fingerprint: authenticate rejected: " + opPackageName
+                    + " is not in the foreground");
+            return -1;
+        }
         final long requestId;
         synchronized (mLock) {
             requestId = mNextRequestId++;
@@ -208,6 +216,8 @@ public final class FingerprintService extends IFingerprintService.Default {
                 if (mSession != null && mSession.token == token
                         && (requestId <= 0 || mSession.requestId == requestId)) {
                     verification = mSession.verification;
+                    // Its prompt is still starting: canceled as soon as it is up.
+                    if (verification == null) mSession.canceled = true;
                 }
             }
             // The prompt's own result (CANCELED) ends the session and tells the client.
@@ -250,8 +260,11 @@ public final class FingerprintService extends IFingerprintService.Default {
         synchronized (mLock) {
             previous = mSession;
         }
-        // One prompt at a time: a new request replaces the one being shown.
+        // One prompt at a time: a new request replaces the one being shown, and a
+        // BiometricPrompt reader prompt (AuthService) ends too, as AOSP's sensor scheduler
+        // cancels the older client for the newer one.
         if (previous != null) end(previous, true, ERROR_CANCELED);
+        mAuth.preemptReaderPrompt();
         try {
             session.token.linkToDeath(session, 0);
         } catch (RemoteException e) {
@@ -259,24 +272,37 @@ public final class FingerprintService extends IFingerprintService.Default {
         }
         synchronized (mLock) {
             mSession = session;
-            try {
-                session.verification = mBackend.verify(session.request,
-                        new WindowsFingerprintBackend.Listener() {
-                            @Override
-                            public void onFailedAttempt() {
-                                mHost.post(() -> failedAttempt(session));
-                            }
-
-                            @Override
-                            public void onResult(int result) {
-                                mHost.post(() -> result(session, result));
-                            }
-                        });
-            } catch (RuntimeException e) {
-                SystemServer.log("fingerprint: verification did not start: " + e);
-                mHost.post(() -> result(session, WindowsFingerprintBackend.FAILED));
-            }
         }
+        // The native start blocks (it opens the reader and shows the prompt), so it runs
+        // without the lock binder threads take; the session is installed afterwards.
+        WindowsFingerprintBackend.Verification verification;
+        try {
+            verification = mBackend.verify(session.request,
+                    new WindowsFingerprintBackend.Listener() {
+                        @Override
+                        public void onFailedAttempt() {
+                            mHost.post(() -> failedAttempt(session));
+                        }
+
+                        @Override
+                        public void onResult(int result) {
+                            mHost.post(() -> result(session, result));
+                        }
+                    });
+        } catch (RuntimeException e) {
+            SystemServer.log("fingerprint: verification did not start: " + e);
+            mHost.post(() -> result(session, WindowsFingerprintBackend.FAILED));
+            return;
+        }
+        boolean cancel;
+        synchronized (mLock) {
+            boolean current = mSession == session;
+            if (current) session.verification = verification;
+            cancel = !current || session.canceled;
+        }
+        // Ended while its prompt was starting (whatever ended it answered the client), or
+        // canceled by the app meanwhile (the prompt's CANCELED result answers it).
+        if (cancel) verification.cancel();
     }
 
     /** A finger that did not match: onAuthenticationFailed, and the prompt stays. */
@@ -290,6 +316,20 @@ public final class FingerprintService extends IFingerprintService.Default {
             SystemServer.log("fingerprint: client gone before a failed attempt: " + e);
         }
         mAuth.recordReaderFailedAttempt();
+    }
+
+    /**
+     * A BiometricPrompt reader prompt is starting (AuthService): the prompt shown here ends
+     * with ERROR_CANCELED, and requests still waiting for theirs are canceled, so the newer
+     * client has the reader. On the shared Host.post thread.
+     */
+    private void preempted() {
+        Session session;
+        synchronized (mLock) {
+            session = mSession;
+            for (Session pending : mPending) pending.canceled = true;
+        }
+        if (session != null) end(session, true, ERROR_CANCELED);
     }
 
     /** AuthService and this service share the Host.post queue and the reader's lockout. */

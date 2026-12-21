@@ -56,7 +56,8 @@ import java.util.List;
  * <p>Requests bound to a key operation ({@code operationId != 0}) are never confirmed:
  * neither the reader nor Windows Hello binds a key. The reader's timed lockout (five
  * failed matches, 30 s) is shared with the legacy FingerprintManager
- * ({@link FingerprintService}), so a lockout on one API holds on the other.
+ * ({@link FingerprintService}), so a lockout on one API holds on the other, and so is the
+ * reader itself: a reader prompt on either API ends the other's with CANCELED.
  *
  * <p>Like BiometricService, one session at a time: a new prompt that can start cancels
  * the current one (BIOMETRIC_ERROR_CANCELED to its client), {@link #cancelAuthentication}
@@ -132,6 +133,7 @@ public final class AuthService extends IAuthService.Default {
     private long mLockoutUntil;       // guarded by mLock: now(), 0 = none
     private int mReaderFailedAttempts;  // guarded by mLock: across requests and both APIs
     private final List<Runnable> mReaderLockoutListeners = new ArrayList<>();  // mLock
+    private final List<Runnable> mReaderPromptListeners = new ArrayList<>();   // mLock
 
     AuthService(Host host, DeviceCredential credential) {
         this(host, credential, null);
@@ -523,27 +525,71 @@ public final class AuthService extends IAuthService.Default {
         WindowsFingerprintBackend.Request request = new WindowsFingerprintBackend.Request(q.uid,
                 q.pid, q.packageName, q.title, q.subtitle, q.description, q.negativeText,
                 credentialEligible && q.credentialAllowed);
+        List<Runnable> preempted;
         synchronized (mLock) {
             mSession = session;
             session.fingerprint = true;
-            try {
-                WindowsFingerprintBackend.Verification verification = mFingerprint.verify(request,
-                        new WindowsFingerprintBackend.Listener() {
-                            @Override
-                            public void onFailedAttempt() {
-                                mHost.post(() -> failedAttempt(session));
-                            }
+            preempted = new ArrayList<>(mReaderPromptListeners);
+        }
+        // One reader prompt at a time across both APIs: a FingerprintManager prompt that is
+        // up (or waiting to come up) ends with CANCELED, as AOSP's sensor scheduler cancels
+        // the older client for the newer one.
+        for (Runnable listener : preempted) listener.run();
+        // The native start blocks (it opens the reader and shows the prompt), so it runs
+        // without the lock binder threads take; the session is installed afterwards.
+        WindowsFingerprintBackend.Verification verification;
+        try {
+            verification = mFingerprint.verify(request, new WindowsFingerprintBackend.Listener() {
+                @Override
+                public void onFailedAttempt() {
+                    mHost.post(() -> failedAttempt(session));
+                }
 
-                            @Override
-                            public void onResult(int result) {
-                                mHost.post(() -> fingerprintResult(session, result));
-                            }
-                        });
-                session.verification = verification::cancel;
-            } catch (RuntimeException e) {
-                SystemServer.log("auth: fingerprint verification did not start: " + e);
-                mHost.post(() -> fingerprintResult(session, WindowsFingerprintBackend.FAILED));
+                @Override
+                public void onResult(int result) {
+                    mHost.post(() -> fingerprintResult(session, result));
+                }
+            });
+        } catch (RuntimeException e) {
+            SystemServer.log("auth: fingerprint verification did not start: " + e);
+            mHost.post(() -> fingerprintResult(session, WindowsFingerprintBackend.FAILED));
+            return;
+        }
+        boolean current;
+        synchronized (mLock) {
+            current = mSession == session && session.fingerprint;
+            if (current) session.verification = verification::cancel;
+        }
+        // Ended while its prompt was starting; whatever ended it answered the client. The
+        // prompt's own CANCELED result is then dropped.
+        if (!current) verification.cancel();
+    }
+
+    /**
+     * FingerprintManager ({@link FingerprintService}) is about to show a reader prompt: a
+     * BiometricPrompt reader prompt that is up ends with BIOMETRIC_ERROR_CANCELED, so the
+     * reader has one prompt at a time and the newer client wins (AOSP's sensor scheduler).
+     * A session that moved on to the device credential is not the reader's and stays. On
+     * the shared Host.post thread.
+     */
+    void preemptReaderPrompt() {
+        Session session = null;
+        synchronized (mLock) {
+            if (mSession != null && mSession.fingerprint) {
+                session = mSession;
+                mSession = null;
             }
+        }
+        if (session != null) end(session, BiometricConstants.BIOMETRIC_ERROR_CANCELED);
+    }
+
+    /**
+     * Register at service construction: runs on the shared Host.post thread when a
+     * BiometricPrompt reader prompt starts, so the other API ends its own (CANCELED).
+     */
+    void addReaderPromptListener(Runnable listener) {
+        synchronized (mLock) {
+            mReaderPromptListeners.add(java.util.Objects.requireNonNull(listener));
         }
     }
 

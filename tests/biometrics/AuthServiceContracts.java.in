@@ -84,6 +84,7 @@ public final class AuthServiceContracts {
         final List<Request> requests = new ArrayList<>();
         final List<Listener> listeners = new ArrayList<>();
         final AtomicInteger cancels = new AtomicInteger();
+        Runnable duringVerify;  // runs inside verify, where the native start blocks
         boolean seen;
         public int availability() {
             if (availability == AVAILABLE || availability == NOT_ENROLLED) seen = true;
@@ -93,6 +94,9 @@ public final class AuthServiceContracts {
         public Verification verify(Request request, Listener listener) {
             requests.add(request);
             listeners.add(listener);
+            Runnable during = duringVerify;
+            duringVerify = null;
+            if (during != null) during.run();
             return cancels::incrementAndGet;
         }
         void fail(int index) { listeners.get(index).onFailedAttempt(); }
@@ -1271,44 +1275,55 @@ public final class AuthServiceContracts {
     }
 
     static void sharedReaderLockout() throws Exception {
-        // Ordinary active requests, with only the reader event and clock boundaries doubled.
-        // Each API can report lockout; accumulated failed-match events use the same path.
+        // One failed-attempt count and one timed lockout across both APIs, with only the
+        // reader event and clock boundaries doubled. Either API can report lockout, and
+        // failed matches accumulate across the two APIs' prompts.
         for (int source = 0; source < 3; source++) {
             freshReader(true, WindowsFingerprintBackend.AVAILABLE);
             SystemClock.testNow = 1000;
             FingerprintService legacy = new FingerprintService(host, reader, service);
             Receiver modern = new Receiver("shared");
             LegacyReceiver old = new LegacyReceiver();
-            start(modern, new Token(), prompt(WEAK));
-            host.drain();
-            legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
-            drainLegacyStart();
-            check(reader.requests.size() == 2, "both ordinary APIs have an active reader request");
-            if (reader.requests.size() != 2) continue;
-
             List<String> expectedModern = new ArrayList<>();
             List<String> expectedLegacy = new ArrayList<>();
-            if (source < 2) {
-                reader.complete(source, WindowsFingerprintBackend.LOCKOUT);
+            if (source == 0) {
+                start(modern, new Token(), prompt(WEAK));
+                host.drain();
+                reader.complete(0, WindowsFingerprintBackend.LOCKOUT);
+                expectedModern.add("error(2,7,0)");
+            } else if (source == 1) {
+                legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+                drainLegacyStart();
+                reader.complete(0, WindowsFingerprintBackend.LOCKOUT);
+                expectedLegacy.add("error(7)");
             } else {
-                for (int i = 0; i < AuthService.MAX_FAILED_ATTEMPTS; i++) {
-                    reader.fail(i % 2);
-                    (i % 2 == 0 ? expectedModern : expectedLegacy).add("failed");
+                start(modern, new Token(), prompt(WEAK));
+                host.drain();
+                reader.fail(0);
+                reader.fail(0);
+                host.drain();
+                expectedModern.addAll(List.of("failed", "failed", "error(2,5,0)"));
+                legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+                drainLegacyStart();
+                for (int i = 2; i < AuthService.MAX_FAILED_ATTEMPTS; i++) {
+                    reader.fail(1);
+                    expectedLegacy.add("failed");
                 }
+                expectedLegacy.add("error(7)");
             }
-            expectedModern.add("error(2,7,0)");
-            expectedLegacy.add("error(7)");
             host.drain();
+            int prompts = reader.requests.size();
+            check(prompts == (source == 2 ? 2 : 1), "the reader prompts this case needs started, source=" + source);
             check(modern.calls.equals(expectedModern) && old.calls.equals(expectedLegacy),
-                    "shared lockout terminates both active requests exactly once, source=" + source);
-            check(reader.cancels.get() == 2 && modern.unlinks == 1,
-                    "shared lockout cancels each verifier and unlinks the modern receiver");
+                    "shared lockout terminates the active request exactly once, source=" + source);
+            check(reader.cancels.get() == prompts && modern.unlinks == (source == 1 ? 0 : 1),
+                    "every reader prompt is closed and the modern receiver unlinked, source=" + source);
             check(service.readerLockedOut(), "the reader is locked out");
 
-            reader.complete(0, WindowsFingerprintBackend.VERIFIED);
-            reader.complete(1, WindowsFingerprintBackend.VERIFIED);
-            reader.fail(0);
-            reader.fail(1);
+            for (int i = 0; i < prompts; i++) {
+                reader.complete(i, WindowsFingerprintBackend.VERIFIED);
+                reader.fail(i);
+            }
             host.drain();
             check(modern.calls.equals(expectedModern) && old.calls.equals(expectedLegacy)
                             && service.readerLockedOut(),
@@ -1317,7 +1332,7 @@ public final class AuthServiceContracts {
             LegacyReceiver pending = new LegacyReceiver();
             legacy.authenticate(new Token(), 0L, pending, new FingerprintAuthenticateOptions());
             drainLegacyStart();
-            check(pending.calls.equals(List.of("error(7)")) && reader.requests.size() == 2,
+            check(pending.calls.equals(List.of("error(7)")) && reader.requests.size() == prompts,
                     "a legacy request settling during lockout never starts the reader");
             Receiver credential = new Receiver("credential-during-lockout");
             start(credential, new Token(), prompt(WEAK | CRED));
@@ -1333,22 +1348,186 @@ public final class AuthServiceContracts {
             Receiver before = new Receiver("before-expiry");
             start(before, new Token(), prompt(WEAK));
             host.drain();
-            check(before.calls.equals(List.of("error(2,7,0)")) && reader.requests.size() == 2,
+            check(before.calls.equals(List.of("error(2,7,0)")) && reader.requests.size() == prompts,
                     "the reader is unavailable until the original lockout deadline");
             SystemClock.testNow++;
             Receiver after = new Receiver("after-expiry");
             start(after, new Token(), prompt(WEAK));
             host.drain();
-            check(reader.requests.size() == 3,
+            check(reader.requests.size() == prompts + 1,
                     "repeated lockout notification does not extend the deadline; a new request can start");
-            if (reader.requests.size() == 3) {
-                reader.complete(2, WindowsFingerprintBackend.VERIFIED);
+            if (reader.requests.size() == prompts + 1) {
+                reader.complete(prompts, WindowsFingerprintBackend.VERIFIED);
                 host.drain();
                 check(after.calls.equals(List.of("succeeded(2)")) && !service.readerLockedOut(),
                         "a new ordinary request after expiry can confirm");
             }
         }
         SystemClock.testNow = -1;
+    }
+
+    /** Whether {@code call} completes on another thread within a second (no lock is held). */
+    static boolean completesElsewhere(Runnable call) {
+        Thread other = new Thread(call);
+        other.setDaemon(true);
+        other.start();
+        try {
+            other.join(1000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return !other.isAlive();
+    }
+
+    // --- the native start runs outside the services' locks --------------------------------
+
+    static void verifyOutsideLock() throws Exception {
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        boolean[] free = new boolean[1];
+        reader.duringVerify = () -> free[0] = completesElsewhere(service::readerLockedOut);
+        Receiver r = new Receiver("blocking-start");
+        start(r, new Token(), prompt(WEAK));
+        host.drain();
+        check(free[0], "BiometricPrompt: binder calls are not held up while the reader's prompt starts");
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(r.calls.equals(List.of("succeeded(2)")), "the prompt started outside the lock is installed");
+
+        // Canceled while the native start was still running: the client hears CANCELED once,
+        // the prompt that came up is closed, and its own late result is dropped.
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        r = new Receiver("canceled-while-starting");
+        Token token = new Token();
+        long id = start(r, token, prompt(WEAK));
+        reader.duringVerify = () -> {
+            service.cancelAuthentication(token, "com.example.bank", id);
+            host.drain();
+        };
+        host.drain();
+        check(r.calls.equals(List.of("error(2,5,0)")) && reader.cancels.get() == 1,
+                "BiometricPrompt canceled during the native start: CANCELED once, the prompt closed");
+        reader.complete(0, WindowsFingerprintBackend.CANCELED);
+        host.drain();
+        check(r.calls.size() == 1, "the late result of a prompt canceled while starting is dropped");
+
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        FingerprintService legacy = new FingerprintService(host, reader, service);
+        reader.duringVerify = () -> free[0] = completesElsewhere(() -> legacy.authenticate(
+                new Token(), 5L, new LegacyReceiver(), new FingerprintAuthenticateOptions()));
+        free[0] = false;
+        LegacyReceiver old = new LegacyReceiver();
+        Token legacyToken = new Token();
+        long legacyId = legacy.authenticate(legacyToken, 0L, old, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        check(free[0] && reader.requests.size() == 1,
+                "FingerprintManager: binder calls are not held up while the reader's prompt starts");
+        reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+        host.drain();
+        check(old.calls.equals(List.of("succeeded(false)")), "the legacy prompt started outside the lock is installed");
+
+        freshReader(false, WindowsFingerprintBackend.AVAILABLE);
+        FingerprintService canceled = new FingerprintService(host, reader, service);
+        LegacyReceiver late = new LegacyReceiver();
+        Token lateToken = new Token();
+        long lateId = canceled.authenticate(lateToken, 0L, late, new FingerprintAuthenticateOptions());
+        reader.duringVerify = () -> {
+            canceled.cancelAuthentication(lateToken, "com.example.bank", null, lateId);
+            host.drain();
+        };
+        drainLegacyStart();
+        check(late.calls.isEmpty() && reader.cancels.get() == 1,
+                "FingerprintManager canceled during the native start: the prompt is closed once it is up");
+        reader.complete(0, WindowsFingerprintBackend.CANCELED);
+        host.drain();
+        check(late.calls.equals(List.of("error(5)")) && legacyId > 0,
+                "the prompt's CANCELED result answers the client once");
+    }
+
+    // --- one reader prompt across BiometricPrompt and FingerprintManager ------------------
+
+    static void readerPreemption() throws Exception {
+        // FingerprintManager after BiometricPrompt: the older BiometricPrompt ends, CANCELED.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        FingerprintService legacy = new FingerprintService(host, reader, service);
+        Receiver modern = new Receiver("older-modern");
+        LegacyReceiver old = new LegacyReceiver();
+        start(modern, new Token(), prompt(WEAK));
+        host.drain();
+        legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        check(reader.requests.size() == 2 && reader.cancels.get() == 1
+                        && modern.calls.equals(List.of("error(2,5,0)")) && modern.unlinks == 1
+                        && old.calls.isEmpty(),
+                "a FingerprintManager prompt ends the BiometricPrompt reader prompt with CANCELED");
+        if (reader.requests.size() == 2) {
+            reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+            reader.complete(1, WindowsFingerprintBackend.VERIFIED);
+            host.drain();
+            check(modern.calls.equals(List.of("error(2,5,0)")) && old.calls.equals(List.of("succeeded(false)")),
+                    "the preempted prompt's late match is dropped; the newer prompt confirms");
+        }
+
+        // BiometricPrompt after FingerprintManager: the older FingerprintManager ends, CANCELED.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        legacy = new FingerprintService(host, reader, service);
+        old = new LegacyReceiver();
+        modern = new Receiver("newer-modern");
+        legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        start(modern, new Token(), prompt(WEAK));
+        host.drain();
+        check(reader.requests.size() == 2 && reader.cancels.get() == 1
+                        && old.calls.equals(List.of("error(5)")) && modern.calls.isEmpty(),
+                "a BiometricPrompt reader prompt ends the FingerprintManager prompt with CANCELED");
+        if (reader.requests.size() == 2) {
+            reader.complete(0, WindowsFingerprintBackend.VERIFIED);
+            reader.complete(1, WindowsFingerprintBackend.VERIFIED);
+            host.drain();
+            check(old.calls.equals(List.of("error(5)")) && modern.calls.equals(List.of("succeeded(2)")),
+                    "the preempted legacy prompt's late match is dropped; BiometricPrompt confirms");
+        }
+
+        // A FingerprintManager request still settling when BiometricPrompt starts is the older
+        // client: it is canceled and never takes the reader from the newer prompt.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        legacy = new FingerprintService(host, reader, service);
+        old = new LegacyReceiver();
+        modern = new Receiver("newer-than-settling");
+        legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+        start(modern, new Token(), prompt(WEAK));
+        host.drain();  // the BiometricPrompt prompt starts while the legacy request settles
+        check(old.calls.isEmpty() && reader.requests.size() == 1, "the legacy request is still settling");
+        drainLegacyStart();
+        check(old.calls.equals(List.of("error(5)")) && reader.requests.size() == 1
+                        && reader.cancels.get() == 0 && modern.calls.isEmpty(),
+                "a settling FingerprintManager request is canceled; the BiometricPrompt prompt stays");
+
+        // A BiometricPrompt that moved to the device credential does not hold the reader.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        legacy = new FingerprintService(host, reader, service);
+        modern = new Receiver("on-credential");
+        old = new LegacyReceiver();
+        start(modern, new Token(), prompt(WEAK | CRED));
+        host.drain();
+        reader.complete(0, WindowsFingerprintBackend.USE_CREDENTIAL);
+        host.drain();
+        legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        check(backend.requests.size() == 1 && backend.cancels.get() == 0 && modern.calls.isEmpty()
+                        && reader.requests.size() == 2,
+                "a FingerprintManager prompt leaves a Windows Hello confirmation running");
+
+        // FingerprintManager from the background: rejected, no callback (canUseFingerprint).
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        legacy = new FingerprintService(host, reader, service);
+        old = new LegacyReceiver();
+        host.foreground = false;
+        long id = legacy.authenticate(new Token(), 0L, old, new FingerprintAuthenticateOptions());
+        Thread.sleep(600);  // past the request's settle delay, had it been accepted
+        host.drain();
+        check(id == -1 && old.calls.isEmpty() && reader.requests.isEmpty(),
+                "a background FingerprintManager caller gets -1 and no callback, no prompt");
+        host.foreground = true;
     }
 
     static void legacyFingerprint() throws Exception {
@@ -1505,6 +1684,8 @@ public final class AuthServiceContracts {
         keyBinding();
         legacyFingerprint();
         sharedReaderLockout();
+        readerPreemption();
+        verifyOutsideLock();
         nativeReleaseOwnership();
         nativeAvailabilityQueries();
         binderPermissions();
