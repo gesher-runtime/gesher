@@ -10,7 +10,7 @@ Bluetooth, also in compat/devices, has its own page: [bluetooth.md](bluetooth.md
 | Piece | Where |
 |---|---|
 | Location service (`location`) | `app/java/com/gesher/server/LocationManagerService.java` (registered in `Services.create`) |
-| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/binder/desktop_location.h` (protected desktop ILocation), `compat/devices/location_win.cc` (direct WinRT Geolocator), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
+| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/binder/desktop_location.h` (protected desktop helper: ILocation, else WinRT Geolocator), `compat/devices/location_win.cc` (direct WinRT Geolocator), `compat/devices/geolocation_abi.h` (the Geolocation interfaces both use, and the helper's AppCapability check), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
 | framework-location (`LocationManager`, `ILocationManager`...) | not in framework.jar (on a device it is its own boot jar): `app/build.sh` puts the classes the framework build compiled from `frameworks/base/location/java` into gesher-app.jar, replacing app/compat-java's placeholders |
 | Sensors | `compat/devices/sensors_jni.cc` (SystemSensorManager and BaseEventQueue natives, replacing device_standins.cc's), `compat/devices/sensors.cc` (Windows.Devices.Sensors; the stationary accelerometer; GESHER_SENSOR_TEST's sensors; one sampling thread) |
 | Cameras | `compat/devices/camera_mf.cc` (Media Foundation capture devices, NV12 through an IMFSourceReader; GESHER_CAMERA_TEST's camera), `camera_metadata_jni.cc` (CameraMetadataNative over system/media's libcamera_metadata), `camera_frames.cc` (ImageReader, SurfaceUtils, frames into surfaces) |
@@ -46,10 +46,58 @@ Windows without them (no location service, no Media Foundation) gets clean
   [ILocation status](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/ne-locationapi-location_report_status)
   without reading coordinates or showing a permission prompt. The prompt on
   denial offers the exact Windows location privacy page.
+- Where ILocation has no latitude/longitude report (`REPORT_NOT_SUPPORTED`, as
+  on Windows 11 build 26300, issue #901) or its class is missing, the helper
+  asks Windows.Devices.Geolocation instead, which Microsoft recommends in place of the
+  [Location API](https://learn.microsoft.com/en-us/windows/win32/locationapi/windows-location-api-portal)
+  ("might be altered or unavailable in later OS versions").
+  An ILocation denial or any other ILocation answer stands. The status check
+  never prompts, reads no coordinates and does not wait (the SystemServer runs
+  it at start, every 10 s and before reusing a cached position): the desktop
+  user's consent from
+  [`AppCapability.CheckAccess`](https://learn.microsoft.com/en-us/uwp/api/windows.security.authorization.appcapabilityaccess.appcapability.checkaccess)
+  for `location` (DeniedByUser or DeniedBySystem: denied; UserPromptRequired:
+  running, so that an app's request can reach the fix that lets Windows ask),
+  then a new Geolocator's `LocationStatus` (Disabled: denied; NotAvailable: no
+  location service; Initializing; otherwise running). With NotDeclaredByApp,
+  or where Windows has no `AppCapability` for the helper, `LocationStatus`
+  decides alone. It is reported as the same `REPORT_RUNNING`/
+  `REPORT_INITIALIZING` the SystemServer already reads. Without Geolocation
+  either, ILocation's reason is reported.
+- Only a fix in the Geolocation fallback, which an Android app's own location
+  request starts, calls `Geolocator.RequestAccessAsync`. Where Windows asks
+  before a desktop app first uses the location, that is when it shows
+  [its own one-time prompt](https://learn.microsoft.com/en-us/windows/win32/nativewifi/wi-fi-access-location-changes)
+  (Gesher shows none of its own). While the prompt is unanswered the fix waits
+  within its own time budget and then fails with a time-out, supplying no
+  coordinates; the helper does not cancel the request (the prompt stays up)
+  and keeps it as its one request, which later fixes wait on instead of asking
+  again. Once Windows has answered, the next fix asks afresh, so a denial given
+  meanwhile stands. Allowed lets the fix go on; Denied (or a refusal
+  `CheckAccess` already records) is a denial; Unspecified, no decision from
+  Windows, is reported as `ERROR_NOT_READY`, not as a denial. The request
+  lives only as long as the helper: if the helper exits while Windows' prompt
+  is unanswered (after 5 minutes without a request, or when the runtime retires
+  it after an interrupted exchange), the next fix's helper starts a new
+  request. What that does to a prompt Windows is still showing (a second
+  prompt, the same one, or none) is unverified.
 - A fix requests the desired accuracy and waits for a bounded time for a
-  [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport).
+  [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport)
+  (in the Geolocation fallback, `GetGeopositionAsync` with the caller's maximum
+  age and the time left, canceled at the deadline or when the caller is gone).
+  The caller's time counts from when the fix itself starts, once the helper
+  has set up the location API, and the fix's waits end within 28 s of the
+  helper starting on the request, which leaves room within the SystemServer's
+  35 s wait for the helper's start, its checks that the caller is still there
+  and the permission check before the reply.
   Only a running provider with a current report can supply a fix. The helper
-  checks permission again before returning the result. It preserves the
+  checks permission again before returning the result (in the Geolocation
+  fallback, the prompt-free status check: a consent withdrawn meanwhile is a
+  denial). In the Geolocation fallback the position and that check use
+  Geolocators made after Windows' access answer, as Microsoft's sample does:
+  one made before the desktop user allowed the location might still read
+  Disabled. The check makes another one after the position, and Disabled on
+  it or on the one that found the position is a denial. It preserves the
   report's UTC time and radius, and any supplied altitude, vertical accuracy,
   true heading and speed. It makes no claim about the sensor source.
   No coordinates are supplied on timeout, cancellation or denial. No separate
@@ -767,6 +815,13 @@ workflow require separate qualification.
   checked.
 - Real sensors' value conversion (checked against the SDK's definitions only).
 - A real position from Windows in CI (by hand only).
+- The protected helper's Geolocation fallback on a real Windows whose
+  ILocation reports `REPORT_NOT_SUPPORTED` (build 26300, issue #901): checked
+  with controlled Geolocation and AppCapability objects
+  (`tests/native/desktop_location_fixture.h`) and on the runners only through
+  the real helper's status reply. Which `AppCapability` answer and
+  `LocationStatus` an unpackaged desktop helper reads before the user has
+  answered Windows' prompt, and the prompt itself, by hand only.
 
 ### Next steps (beyond the brief)
 1. Preview into SurfaceView/TextureView once the graphics stack gives them a

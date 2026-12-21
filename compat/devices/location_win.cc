@@ -7,72 +7,27 @@
 #include <cmath>
 #include <vector>
 
+#include "geolocation_abi.h"
 #include "winrt.h"
 
 namespace gesher::devices::location {
 
+using geolocation::DateTime;
+using geolocation::IGeocoordinate;
+using geolocation::IGeocoordinateWithPositionData;
+using geolocation::IGeolocator;
+using geolocation::IGeolocatorStatics;
+using geolocation::IGeoposition;
+using geolocation::IID_IGeocoordinateWithPositionData;
+using geolocation::IID_IGeolocator;
+using geolocation::IID_IGeolocatorStatics;
+using geolocation::kGeolocator;
+using geolocation::TimeSpan;
 using winrt::IAsyncOperation;
 using winrt::IInspectable;
 using winrt::IReference;
 
 namespace {
-
-constexpr wchar_t kGeolocator[] = L"Windows.Devices.Geolocation.Geolocator";
-
-struct DateTime {
-  int64_t UniversalTime;
-};
-struct TimeSpan {
-  int64_t Duration;
-};
-
-struct IGeocoordinate : IInspectable {
-  virtual HRESULT STDMETHODCALLTYPE get_Latitude(double* value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_Longitude(double* value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_Altitude(IReference<double>** value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_Accuracy(double* value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_AltitudeAccuracy(IReference<double>** value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_Heading(IReference<double>** value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_Speed(IReference<double>** value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_Timestamp(DateTime* value) = 0;
-};
-
-struct IGeocoordinateWithPositionData : IInspectable {
-  virtual HRESULT STDMETHODCALLTYPE get_PositionSource(int* value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_SatelliteData(IInspectable** value) = 0;
-};
-
-struct IGeoposition : IInspectable {
-  virtual HRESULT STDMETHODCALLTYPE get_Coordinate(IGeocoordinate** value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_CivicAddress(IInspectable** value) = 0;
-};
-
-struct IGeolocator : IInspectable {
-  virtual HRESULT STDMETHODCALLTYPE get_DesiredAccuracy(int* value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE put_DesiredAccuracy(int value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_MovementThreshold(double* value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE put_MovementThreshold(double value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_ReportInterval(UINT32* value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE put_ReportInterval(UINT32 value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE get_LocationStatus(int* value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE GetGeopositionAsync(
-      IAsyncOperation<IGeoposition*>** value) = 0;
-  virtual HRESULT STDMETHODCALLTYPE GetGeopositionAsyncWithAgeAndTimeout(
-      TimeSpan maximumAge, TimeSpan timeout, IAsyncOperation<IGeoposition*>** value) = 0;
-  // add_/remove_PositionChanged and StatusChanged follow; not used.
-};
-
-struct IGeolocatorStatics : IInspectable {
-  virtual HRESULT STDMETHODCALLTYPE RequestAccessAsync(IAsyncOperation<int>** value) = 0;
-  // GetGeopositionHistoryAsync and its overload follow; not used.
-};
-
-const IID IID_IGeolocator = {0xA9C3BF62, 0x4524, 0x4989,
-                             {0x8A, 0xA9, 0xDE, 0x01, 0x9D, 0x2E, 0x55, 0x1F}};
-const IID IID_IGeolocatorStatics = {0x9A8E7571, 0x2DF5, 0x4591,
-                                    {0x9F, 0x87, 0xEB, 0x5F, 0xD8, 0x94, 0xE9, 0xB7}};
-const IID IID_IGeocoordinateWithPositionData = {
-    0x95E634BE, 0xDBD6, 0x40AC, {0xB8, 0xF2, 0xA6, 0x5C, 0x03, 0x40, 0xD9, 0xA6}};
 
 HRESULT NewGeolocator(IGeolocator** geolocator) {
   *geolocator = nullptr;

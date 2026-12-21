@@ -9,8 +9,9 @@ import android.os.SystemClock;
 import java.io.IOException;
 
 /**
- * Windows' location service (desktop ILocation in the protected runtime, direct
- * WinRT elsewhere) backs {@link LocationManagerService}'s gps,
+ * Windows' location service (in the protected runtime the desktop helper's ILocation,
+ * or Windows.Devices.Geolocation where ILocation has no position report; direct WinRT
+ * elsewhere) backs {@link LocationManagerService}'s gps,
  * network and fused providers (docs/devices.md). Windows decides whether this desktop
  * program may have the location (Settings, Privacy &amp; security, Location: "Let desktop
  * apps access your location"); without that, or without a location service at all, the
@@ -98,7 +99,8 @@ public final class WindowsLocation {
                 } else if (hr[0] < 0) {
                     access = UNAVAILABLE;
                 } else {
-                    // ILocation::GetReportStatus, REPORT_RUNNING or REPORT_INITIALIZING.
+                    // ILocation::GetReportStatus, REPORT_RUNNING or REPORT_INITIALIZING
+                    // (desktop_location.h reports Geolocator's answer as the same two).
                     if ("4".equals(answer[1])) status = 0;
                     else if ("3".equals(answer[1])) status = 1;
                     else throw new IOException("Invalid location status");
@@ -215,8 +217,11 @@ public final class WindowsLocation {
     }
 
     /**
-     * One position from Windows (blocks up to {@code timeoutMs}), as a Location of
-     * {@code provider}. {@code high}: DesiredAccuracy High (satellites when there are any).
+     * One position from Windows, as a Location of {@code provider}. The fix waits up to
+     * {@code timeoutMs}. On the desktop (protected runtime) path the call can also take the
+     * location helper's setup and its round trips beyond {@code timeoutMs}: the fix's waits end
+     * within 28 s of the helper taking the request, and the exchange within the client's 35 s.
+     * {@code high}: DesiredAccuracy High (satellites when there are any).
      */
     public static Location fix(String provider, boolean high, long maxAgeMs, long timeoutMs)
             throws WindowsException {

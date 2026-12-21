@@ -163,10 +163,14 @@ int wmain(int argc, wchar_t **argv) {
   Need(CreateDirectoryW(root.c_str(), nullptr), "fixture-directory");
   std::vector<std::wstring> result;
   // The actual desktop account may allow, deny or lack location. This
-  // status operation must never request coordinates or prompt for access.
+  // status operation must never request coordinates, prompt (Gesher's or
+  // Windows' own) or wait: it answers well within the client's 5 s deadline
+  // (docs/devices.md).
+  const auto asked = GetTickCount64();
   Need(query(fs::kLocationStatus, {}, 0, nullptr, &result) == 0 &&
            ((result.size() == 1 && _wtoi(result[0].c_str()) < 0) ||
-            (result.size() == 2 && result[0] == L"0" && (result[1] == L"3" || result[1] == L"4"))),
+            (result.size() == 2 && result[0] == L"0" && (result[1] == L"3" || result[1] == L"4"))) &&
+           GetTickCount64() - asked < 5000,
        "desktop-location-status");
   Need(query(fs::kLocationStatus, {L"extra"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
        query(fs::kLocationFix, {L"1", L"30001"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
