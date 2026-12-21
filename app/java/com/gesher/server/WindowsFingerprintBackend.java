@@ -58,6 +58,16 @@ public interface WindowsFingerprintBackend {
     boolean readerSeen();
 
     /**
+     * Whether the window in the foreground is a reader prompt this backend shows for the
+     * process {@code pid} of {@code uid}, started and not yet released (one that is closing
+     * included). The prompt is the system server's window over the app's, so while it has
+     * the focus Windows' foreground process is the system server; as SystemUI's
+     * BiometricPrompt over an app leaves that app on top, the prompt then stands for its
+     * app's window: the app's next authenticate, on either API, is not from the background.
+     */
+    boolean promptInFrontOwnedBy(int uid, int pid);
+
+    /**
      * Shows the fingerprint prompt over the requesting app's window and verifies. The
      * listener hears each finger that did not match, then exactly one result, on any
      * thread. Must not call the listener before returning.

@@ -53,9 +53,14 @@ enum class StartFailure { kNone, kNotForeground, kWindows };
 
 struct Verification;
 
+// The process whose window owns the reader prompt that has the foreground, or 0
+// when the foreground window is not one of this process's prompts.
+DWORD ForegroundPromptOwner();
+
 // Shows the prompt over `pid`'s foreground window and starts verifying. Null
 // with *failure set when `pid` does not own the foreground window or Windows
-// refused (*hr). The strings are copied.
+// refused (*hr). A reader prompt in front, one being replaced included, counts
+// as its owner's window. The strings are copied.
 Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRESULT* hr);
 
 // Blocks for the next event: kEventFailedAttempt for each finger that did not

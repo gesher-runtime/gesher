@@ -50,6 +50,12 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   window that the app's process shows after the prompt started (a FingerprintManager
   app's own dialog coming up over it), only within 1.5 s of the start, and never once
   the keyboard or mouse has been used since: a user who clicks into the app keeps it.
+  While the prompt has the focus, Windows' foreground process is the system server, not
+  the app. As SystemUI's BiometricPrompt over an app leaves that app on top, a live
+  prompt in front (started and not yet released, one that is closing included) stands
+  for the app window that owns it: the app's next request on either API is not from the
+  background, and a new prompt replacing one that is still in front starts over the same
+  window.
 - **One sensor, Class 2.** `AuthService` answers PreAuthInfo's statuses for it:
   `BIOMETRIC_WEAK` succeeds when a finger is enrolled; `BIOMETRIC_STRONG` finds it of
   insufficient strength (`NO_HARDWARE`, as AOSP); no finger is `NONE_ENROLLED`; the

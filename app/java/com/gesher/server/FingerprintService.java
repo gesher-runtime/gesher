@@ -217,8 +217,9 @@ public final class FingerprintService extends IFingerprintService.Default {
         if (token == null || receiver == null) return -1;
         if (!allowed(opPackageName)) return -1;
         // FingerprintService.canUseFingerprint (foregroundOnly): a caller in the background
-        // is rejected with -1 and no callback, as AOSP.
-        if (!mHost.isForeground(uid, pid)) {
+        // is rejected with -1 and no callback, as AOSP. The reader prompt in front, on
+        // either API, stands for the app it was shown for.
+        if (!mAuth.callerInForeground(uid, pid)) {
             SystemServer.log("fingerprint: authenticate rejected: " + opPackageName
                     + " is not in the foreground");
             return -1;

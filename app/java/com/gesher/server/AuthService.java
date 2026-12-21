@@ -235,7 +235,7 @@ public final class AuthService extends IAuthService.Default {
         if (token == null || receiver == null || opPackageName == null || promptInfo == null) {
             return fastFail(receiver);
         }
-        if (!mHost.isForeground(uid, pid)) return fastFail(receiver);
+        if (!callerInForeground(uid, pid)) return fastFail(receiver);
         if (promptInfo.requiresTestOrInternalPermission()
                 && !mHost.hasPermission(TEST_BIOMETRIC, pid, uid)) {
             enforce(USE_BIOMETRIC_INTERNAL);
@@ -582,6 +582,17 @@ public final class AuthService extends IAuthService.Default {
         // Ended while its prompt was starting; whatever ended it answered the client. The
         // prompt's own CANCELED result is then dropped.
         if (!current) verification.cancel();
+    }
+
+    /**
+     * BiometricService's isForeground ({@link Host#isForeground}) for a caller of either API,
+     * where the reader prompt in front stands for the app it is shown for
+     * ({@link WindowsFingerprintBackend#promptInFrontOwnedBy}): the app that re-authenticates
+     * while its prompt shows, or replaces a prompt still closing, is in the foreground.
+     */
+    boolean callerInForeground(int uid, int pid) {
+        if (mHost.isForeground(uid, pid)) return true;
+        return mFingerprint != null && mFingerprint.promptInFrontOwnedBy(uid, pid);
     }
 
     /**

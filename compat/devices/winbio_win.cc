@@ -160,10 +160,55 @@ bool CurrentUser(WinbioIdentity* identity) {
   return true;
 }
 
+// The reader prompts this process shows, from WM_INITDIALOG to WM_DESTROY.
+std::mutex prompt_windows_lock;
+std::vector<HWND> prompt_windows;  // prompt_windows_lock
+
+void AddPromptWindow(HWND window) {
+  std::lock_guard<std::mutex> guard(prompt_windows_lock);
+  prompt_windows.push_back(window);
+}
+
+void RemovePromptWindow(HWND window) {
+  std::lock_guard<std::mutex> guard(prompt_windows_lock);
+  for (auto it = prompt_windows.begin(); it != prompt_windows.end(); ++it) {
+    if (*it == window) {
+      prompt_windows.erase(it);
+      return;
+    }
+  }
+}
+
+bool IsPromptWindow(HWND window) {
+  std::lock_guard<std::mutex> guard(prompt_windows_lock);
+  for (HWND prompt : prompt_windows) {
+    if (prompt == window) return true;
+  }
+  return false;
+}
+
+// The window that `window` stands for as an app's foreground window. One of
+// this process's reader prompts stands for the app window that owns it (null
+// if it has none), as SystemUI's BiometricPrompt over an app leaves that app on
+// top: the app's next request, or one that replaces a prompt still closing, is
+// not refused because the prompt has the focus. Any other window stands for
+// itself.
+HWND AppWindowFor(HWND window) {
+  DWORD process = 0;
+  if (GetWindowThreadProcessId(window, &process) == 0 || process != GetCurrentProcessId() ||
+      !IsPromptWindow(window)) {
+    return window;
+  }
+  return GetWindow(window, GW_OWNER);
+}
+
 // The foreground top-level window of `pid`, checked as hello_win.cc's
-// ForegroundWindowOf (and clipboard_access.cc's ForegroundProcess) does.
+// ForegroundWindowOf (and clipboard_access.cc's ForegroundProcess) does, with
+// a reader prompt in front standing for its owner (AppWindowFor).
 HWND ForegroundWindowOf(DWORD pid) {
-  HWND window = GetForegroundWindow();
+  HWND front = GetForegroundWindow();
+  if (front == nullptr) return nullptr;
+  HWND window = AppWindowFor(front);
   if (window == nullptr) return nullptr;
   DWORD owner = 0;
   DWORD thread = GetWindowThreadProcessId(window, &owner);
@@ -173,7 +218,7 @@ HWND ForegroundWindowOf(DWORD pid) {
   DWORD current_owner = 0;
   bool valid = WaitForSingleObject(process, 0) == WAIT_TIMEOUT &&
                GetWindowThreadProcessId(window, &current_owner) == thread &&
-               current_owner == owner && GetForegroundWindow() == window;
+               current_owner == owner && GetForegroundWindow() == front;
   CloseHandle(process);
   if (!valid) return nullptr;
   HWND root = GetAncestor(window, GA_ROOTOWNER);
@@ -708,6 +753,7 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     v = reinterpret_cast<Verification*>(lparam);
     SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(v));
     v->dialog = dialog;
+    AddPromptWindow(dialog);  // until WM_DESTROY
     v->controls_ok = CreateControls(dialog, v);
     if (!v->controls_ok) return FALSE;  // the prompt's thread destroys it
     GesherHostSetIcons(dialog, &v->icons);
@@ -849,6 +895,7 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
       GesherHostSetFont(GetDlgItem(dialog, kIdTitle), &v->title_font, 125, FW_SEMIBOLD);
       return TRUE;
     case WM_DESTROY:
+      RemovePromptWindow(dialog);
       KillTimer(dialog, kTimerOwner);
       if (v->title_font != nullptr) DeleteObject(v->title_font);
       if (v->glyph_font != nullptr) DeleteObject(v->glyph_font);
@@ -1028,6 +1075,15 @@ int ReaderAvailability(const WinbioApi* api, HRESULT* hr) {
 
 int Availability(HRESULT* hr) {
   return ReaderAvailability(Api(), hr);
+}
+
+DWORD ForegroundPromptOwner() {
+  HWND front = GetForegroundWindow();
+  if (front == nullptr) return 0;
+  HWND app = AppWindowFor(front);
+  DWORD pid = 0;
+  if (app == nullptr || app == front || GetWindowThreadProcessId(app, &pid) == 0) return 0;
+  return GetForegroundWindow() == front ? pid : 0;
 }
 
 Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRESULT* hr) {

@@ -5,7 +5,8 @@
 // creates hidden real dialogs and delivers WM_TIMER itself; it does not exercise
 // Windows timer scheduling, WinBio, verification threads, Next or Release. The
 // owner watcher's foreground, clock and last-input queries are supplied too, so
-// its foreground rules run against real hidden windows of this process.
+// its foreground rules, and a prompt in front standing for its owner window, run
+// against real hidden windows of this process.
 
 #include <windows.h>
 #include <stdio.h>
@@ -112,7 +113,7 @@ bool RequestedTimer(UINT_PTR id, UINT delay) {
   return false;
 }
 
-HWND CreatePrompt(Verification* v, bool expected_ready = true) {
+HWND CreatePrompt(Verification* v, bool expected_ready = true, HWND owner = nullptr) {
   alignas(DWORD) WORD buffer[64] = {};
   auto* tmpl = reinterpret_cast<DLGTEMPLATE*>(buffer);
   tmpl->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT;
@@ -126,7 +127,7 @@ HWND CreatePrompt(Verification* v, bool expected_ready = true) {
   for (wchar_t ch : L"Segoe UI") *at++ = static_cast<WORD>(ch);
   v->title = L"Timer lifecycle fixture";
   v->credential_allowed = true;
-  HWND dialog = CreateDialogIndirectParamW(GetModuleHandleW(nullptr), tmpl, nullptr, PromptProc,
+  HWND dialog = CreateDialogIndirectParamW(GetModuleHandleW(nullptr), tmpl, owner, PromptProc,
                                           reinterpret_cast<LPARAM>(v));
   Check(dialog != nullptr, "production prompt creates its native dialog");
   if (dialog == nullptr) return nullptr;
@@ -330,6 +331,62 @@ void OwnerForeground() {
   Check(!Reclaims(Front::kPrompt, 500, false), "the prompt in front needs nothing");
 }
 
+// A reader prompt in front stands for the app window that owns it: the app's
+// next request, or one replacing a prompt still closing, finds its window in
+// front, and Java can tell whose prompt has the focus.
+void PromptStandsForOwner() {
+  Reset();
+  const DWORD self = GetCurrentProcessId();
+  HWND owner = AppWindow();
+  Verification v;
+  v.owner = owner;
+  HWND dialog = CreatePrompt(&v, true, owner);
+  // A window of this process that is owned by the app's window but is no prompt.
+  HWND other = CreateWindowExW(0, L"STATIC", L"owned", WS_POPUP, 0, 0, 10, 10, owner, nullptr,
+                               GetModuleHandleW(nullptr), nullptr);
+  if (owner == nullptr || dialog == nullptr || other == nullptr) {
+    Check(false, "prompt owner fixture windows");
+  } else {
+    Check(IsPromptWindow(dialog) && GetWindow(dialog, GW_OWNER) == owner,
+          "a prompt is known as this process's reader prompt while it exists");
+    Check(AppWindowFor(dialog) == owner, "the prompt stands for the app window that owns it");
+    Check(AppWindowFor(owner) == owner && AppWindowFor(other) == other,
+          "the app's window, and an owned window that is no prompt, stand for themselves");
+
+    timer_fixture::foreground = dialog;
+    Check(ForegroundPromptOwner() == self,
+          "with the prompt in front, its owner's process is the prompt's owner");
+    Check(ForegroundWindowOf(self) == owner,
+          "with the prompt in front, the owner's foreground window is the app's window");
+    Check(ForegroundWindowOf(self + 4) == nullptr,
+          "the prompt in front is no other process's foreground window");
+
+    timer_fixture::foreground = owner;
+    Check(ForegroundPromptOwner() == 0 && ForegroundWindowOf(self) == owner,
+          "with the app's window in front, no prompt is in front");
+    timer_fixture::foreground = other;
+    Check(ForegroundPromptOwner() == 0,
+          "an owned window that is no prompt does not count as a prompt in front");
+  }
+  DisposePrompt(dialog);
+  Check(!IsPromptWindow(dialog), "a destroyed prompt is forgotten");
+  timer_fixture::foreground = dialog;
+  Check(ForegroundPromptOwner() == 0, "a destroyed prompt's handle stands for nothing");
+  if (other != nullptr) DestroyWindow(other);
+  if (owner != nullptr) DestroyWindow(owner);
+
+  // A prompt without an owner window stands for nothing (its app is gone).
+  Reset();
+  Verification orphan;
+  HWND alone = CreatePrompt(&orphan);
+  timer_fixture::foreground = alone;
+  Check(alone != nullptr && AppWindowFor(alone) == nullptr && ForegroundPromptOwner() == 0 &&
+            ForegroundWindowOf(self) == nullptr,
+        "a prompt without an owner is nobody's foreground window");
+  DisposePrompt(alone);
+  timer_fixture::foreground = nullptr;
+}
+
 }  // namespace
 
 int main() {
@@ -341,6 +398,7 @@ int main() {
   SuccessfulTimers();
   WithoutAnimation();
   OwnerForeground();
+  PromptStandsForOwner();
   printf("WinBio prompt timer contracts: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

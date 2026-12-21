@@ -51,6 +51,10 @@ jint WindowsFingerprint_availability(JNIEnv* env, jclass, jintArray hrOut) {
   return availability;
 }
 
+jint WindowsFingerprint_foregroundPromptOwner(JNIEnv*, jclass) {
+  return static_cast<jint>(fingerprint::ForegroundPromptOwner());
+}
+
 jlong WindowsFingerprint_start(JNIEnv* env, jclass, jint pid, jstring title, jstring subtitle,
                                jstring description, jstring negative,
                                jboolean credentialAllowed, jint attemptsLeft,
@@ -105,6 +109,8 @@ const JNINativeMethod gMethods[] = {
     {"nativeStart",
      "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI[I)J",
      GESHER_JNI(WindowsFingerprint_start)},
+    {"nativeForegroundPromptOwner", "()I",
+     GESHER_JNI(WindowsFingerprint_foregroundPromptOwner)},
     {"nativeNext", "(J)I", GESHER_JNI(WindowsFingerprint_next)},
     {"nativeCancel", "(J)V", GESHER_JNI(WindowsFingerprint_cancel)},
     {"nativeRelease", "(J)V", GESHER_JNI(WindowsFingerprint_release)},

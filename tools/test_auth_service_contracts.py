@@ -86,6 +86,7 @@ def main() -> None:
                 "            String description, String negativeText, boolean credentialAllowed,\n"
                 "            int attemptsLeft, int[] out)":
                     "return FingerprintNative.start();",
+                "int nativeForegroundPromptOwner()": "return FingerprintNative.foregroundPromptOwner();",
                 "int nativeNext(long handle)": "return FingerprintNative.next(handle);",
                 "void nativeCancel(long handle)": "FingerprintNative.cancel(handle);",
                 "void nativeRelease(long handle)": "FingerprintNative.release(handle);",

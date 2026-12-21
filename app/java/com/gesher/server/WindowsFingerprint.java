@@ -6,6 +6,9 @@ package com.gesher.server;
 
 import android.os.SystemClock;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * {@link WindowsFingerprintBackend} over the Windows Biometric Framework (ADR 0100;
  * compat/devices/winbio_jni.cc and winbio_win.cc). The prompt is the system server's own
@@ -36,6 +39,8 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     private boolean mReaderSeen;  // mLock: availability answered AVAILABLE or NOT_ENROLLED
     private boolean mQuerying;    // mLock: a nativeAvailability is running
     private int mActiveSessions;  // mLock: native prompts started and not yet released
+    /** mLock: the requests of the native prompts shown and not yet released. */
+    private final List<Request> mLivePrompts = new ArrayList<>();
     private int mNextId;
 
     private static boolean sSystemDecided;
@@ -154,11 +159,29 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
         }
     }
 
-    /** A native prompt was released, or never started. */
-    private void sessionEnded() {
+    /** A native prompt was released ({@code shown}, its request), or never started (null). */
+    private void sessionEnded(Request shown) {
         synchronized (mLock) {
             mActiveSessions--;
+            if (shown != null) mLivePrompts.remove(shown);
         }
+    }
+
+    @Override
+    public boolean promptInFrontOwnedBy(int uid, int pid) {
+        if (pid <= 0) return false;
+        synchronized (mLock) {
+            boolean live = false;
+            for (Request request : mLivePrompts) {
+                if (request.uid == uid && request.pid == pid) {
+                    live = true;
+                    break;
+                }
+            }
+            if (!live) return false;
+        }
+        // Whose window owns the prompt with the focus: Windows' answer, now.
+        return nativeForegroundPromptOwner() == pid;
     }
 
     @Override
@@ -180,11 +203,11 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
             handle = 0;
             out[1] = 0;
         } catch (RuntimeException | Error e) {
-            sessionEnded();
+            sessionEnded(null);
             throw e;
         }
         if (handle == 0) {
-            sessionEnded();
+            sessionEnded(null);
             // The interface forbids reporting before verify returns.
             int result = out[1] == REASON_NOT_FOREGROUND ? NOT_FOREGROUND : FAILED;
             Thread t = new Thread(() -> listener.onResult(result), "auth-fingerprint-" + id);
@@ -192,7 +215,10 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
             t.start();
             return () -> { };
         }
-        Session session = new Session(handle);
+        synchronized (mLock) {
+            mLivePrompts.add(request);
+        }
+        Session session = new Session(handle, request);
         Thread t = new Thread(() -> session.run(listener), "auth-fingerprint-" + id);
         t.setDaemon(true);
         t.start();
@@ -202,10 +228,12 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     /** One native prompt: events read until its result, released once, cancel safe until then. */
     private final class Session implements Verification {
         private final long mHandle;
+        private final Request mRequest;
         private boolean mReleased;
 
-        Session(long handle) {
+        Session(long handle, Request request) {
             mHandle = handle;
+            mRequest = request;
         }
 
         void run(Listener listener) {
@@ -221,7 +249,7 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
             // WinBioCloseSession may block. A late cancel must not hold up the service
             // thread waiting for a prompt that has already produced its terminal event.
             nativeRelease(mHandle);
-            sessionEnded();
+            sessionEnded(mRequest);
             listener.onResult(event < VERIFIED || event > NOT_FOREGROUND ? FAILED : event);
         }
 
@@ -239,6 +267,9 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     private static native long nativeStart(int pid, String title, String subtitle,
             String description, String negativeText, boolean credentialAllowed,
             int attemptsLeft, int[] out);
+
+    /** The process whose window owns the reader prompt in front, or 0 for none. */
+    private static native int nativeForegroundPromptOwner();
 
     /** Blocks for the next event: EVENT_FAILED_ATTEMPT, then exactly one result. */
     private static native int nativeNext(long handle);

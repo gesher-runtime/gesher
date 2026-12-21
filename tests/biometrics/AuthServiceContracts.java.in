@@ -86,11 +86,23 @@ public final class AuthServiceContracts {
         final AtomicInteger cancels = new AtomicInteger();
         Runnable duringVerify;  // runs inside verify, where the native start blocks
         boolean seen;
+        /** The process whose window owns the prompt in front (the native query), 0 for none. */
+        int front;
+        /** Requests whose prompt has reported its result (no longer live). */
+        final Set<Integer> done = new HashSet<>();
         public int availability() {
             if (availability == AVAILABLE || availability == NOT_ENROLLED) seen = true;
             return availability;
         }
         public boolean readerSeen() { return seen; }
+        public boolean promptInFrontOwnedBy(int uid, int pid) {
+            if (pid <= 0 || front != pid) return false;
+            for (int i = 0; i < requests.size(); i++) {
+                Request request = requests.get(i);
+                if (!done.contains(i) && request.uid == uid && request.pid == pid) return true;
+            }
+            return false;
+        }
         public Verification verify(Request request, Listener listener) {
             requests.add(request);
             listeners.add(listener);
@@ -100,7 +112,15 @@ public final class AuthServiceContracts {
             return cancels::incrementAndGet;
         }
         void fail(int index) { listeners.get(index).onFailedAttempt(); }
-        void complete(int index, int result) { listeners.get(index).onResult(result); }
+        void complete(int index, int result) {
+            done.add(index);
+            listeners.get(index).onResult(result);
+        }
+        /** The newest prompt has the focus: Windows' foreground process is the system server. */
+        void inFront(TestHost host) {
+            host.foreground = false;
+            front = Binder.callingPid;
+        }
     }
 
     static final List<String> events = new ArrayList<>();
@@ -1616,6 +1636,139 @@ public final class AuthServiceContracts {
         host.foreground = true;
     }
 
+    static void promptInFront() throws Exception {
+        // While a reader prompt has the focus, Windows' foreground process is the system
+        // server's. The prompt stands for the app it was shown for, so that app's next
+        // request is not from the background, on either API; the newer prompt starts and
+        // the older ends with exactly one CANCELED.
+
+        // FingerprintManager replaces its own prompt (an app restarting its listening).
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        FingerprintService legacy = new FingerprintService(host, reader, service);
+        LegacyReceiver first = new LegacyReceiver(), second = new LegacyReceiver();
+        legacy.authenticate(new Token(), 0L, first, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        reader.inFront(host);
+        long id = legacy.authenticate(new Token(), 0L, second, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        check(id > 0 && reader.requests.size() == 2 && reader.cancels.get() == 1
+                        && first.calls.equals(List.of("error(5)")) && second.calls.isEmpty(),
+                "FingerprintManager while its own prompt is in front: accepted, the newer prompt starts");
+        if (reader.requests.size() == 2) {
+            reader.complete(0, WindowsFingerprintBackend.CANCELED);
+            reader.complete(1, WindowsFingerprintBackend.VERIFIED);
+            host.drain();
+            check(first.calls.equals(List.of("error(5)")) && second.calls.equals(List.of("succeeded(false)")),
+                    "the replaced FingerprintManager prompt is told CANCELED once; the newer confirms");
+        }
+
+        // BiometricPrompt replaces its own prompt.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        Receiver older = new Receiver("bp-older"), newer = new Receiver("bp-newer");
+        start(older, new Token(), prompt(WEAK));
+        host.drain();
+        reader.inFront(host);
+        start(newer, new Token(), prompt(WEAK));
+        host.drain();
+        check(reader.requests.size() == 2 && reader.cancels.get() == 1
+                        && older.calls.equals(List.of("error(2,5,0)")) && newer.calls.isEmpty(),
+                "BiometricPrompt while its own prompt is in front: accepted, the newer prompt starts");
+        if (reader.requests.size() == 2) {
+            reader.complete(0, WindowsFingerprintBackend.CANCELED);
+            reader.complete(1, WindowsFingerprintBackend.VERIFIED);
+            host.drain();
+            check(older.calls.equals(List.of("error(2,5,0)")) && newer.calls.equals(List.of("succeeded(2)")),
+                    "the replaced BiometricPrompt is told CANCELED once; the newer confirms");
+        }
+
+        // BiometricPrompt replaces a FingerprintManager prompt.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        legacy = new FingerprintService(host, reader, service);
+        LegacyReceiver legacyOlder = new LegacyReceiver();
+        Receiver modernNewer = new Receiver("bp-after-fm");
+        legacy.authenticate(new Token(), 0L, legacyOlder, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        reader.inFront(host);
+        start(modernNewer, new Token(), prompt(WEAK));
+        host.drain();
+        check(reader.requests.size() == 2 && reader.cancels.get() == 1
+                        && legacyOlder.calls.equals(List.of("error(5)")) && modernNewer.calls.isEmpty(),
+                "BiometricPrompt while a FingerprintManager prompt is in front: it replaces it");
+        if (reader.requests.size() == 2) {
+            reader.complete(0, WindowsFingerprintBackend.CANCELED);
+            reader.complete(1, WindowsFingerprintBackend.VERIFIED);
+            host.drain();
+            check(legacyOlder.calls.equals(List.of("error(5)"))
+                            && modernNewer.calls.equals(List.of("succeeded(2)")),
+                    "the FingerprintManager prompt is told CANCELED once; BiometricPrompt confirms");
+        }
+
+        // FingerprintManager replaces a BiometricPrompt prompt.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        legacy = new FingerprintService(host, reader, service);
+        Receiver modernOlder = new Receiver("bp-before-fm");
+        LegacyReceiver legacyNewer = new LegacyReceiver();
+        start(modernOlder, new Token(), prompt(WEAK));
+        host.drain();
+        reader.inFront(host);
+        id = legacy.authenticate(new Token(), 0L, legacyNewer, new FingerprintAuthenticateOptions());
+        drainLegacyStart();
+        check(id > 0 && reader.requests.size() == 2 && reader.cancels.get() == 1
+                        && modernOlder.calls.equals(List.of("error(2,5,0)")) && legacyNewer.calls.isEmpty(),
+                "FingerprintManager while a BiometricPrompt prompt is in front: it replaces it");
+        if (reader.requests.size() == 2) {
+            reader.complete(0, WindowsFingerprintBackend.CANCELED);
+            reader.complete(1, WindowsFingerprintBackend.VERIFIED);
+            host.drain();
+            check(modernOlder.calls.equals(List.of("error(2,5,0)"))
+                            && legacyNewer.calls.equals(List.of("succeeded(false)")),
+                    "the BiometricPrompt is told CANCELED once; FingerprintManager confirms");
+        }
+
+        // A prompt canceled by its app is still closing (in front, not yet released): the
+        // app's next request is accepted.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        Token token = new Token();
+        Receiver canceled = new Receiver("canceled"), again = new Receiver("again");
+        long first0 = start(canceled, token, prompt(WEAK));
+        host.drain();
+        reader.inFront(host);
+        service.cancelAuthentication(token, "com.example.bank", first0);
+        host.drain();
+        start(again, new Token(), prompt(WEAK));
+        host.drain();
+        check(canceled.calls.equals(List.of("error(2,5,0)")) && again.calls.isEmpty()
+                        && reader.requests.size() == 2,
+                "re-authenticating while the canceled prompt is still closing starts a new prompt");
+
+        // Only the app the prompt is shown for, and only while that prompt is live and in front.
+        freshReader(true, WindowsFingerprintBackend.AVAILABLE);
+        legacy = new FingerprintService(host, reader, service);
+        Receiver shown = new Receiver("shown");
+        start(shown, new Token(), prompt(WEAK));
+        host.drain();
+        reader.inFront(host);
+        int ownerUid = Binder.callingUid;
+        Binder.callingUid = ownerUid + 1;  // another app, same process id reused: refused
+        LegacyReceiver other = new LegacyReceiver();
+        check(legacy.authenticate(new Token(), 0L, other, new FingerprintAuthenticateOptions()) == -1,
+                "another uid is not in the foreground through someone else's prompt");
+        Binder.callingUid = ownerUid;
+        reader.front = 0;  // another app's window has the focus
+        Receiver away = new Receiver("away");
+        start(away, new Token(), prompt(WEAK));
+        host.drain();
+        check(away.calls.equals(List.of("error(0,5,0)")) && reader.requests.size() == 1,
+                "a prompt that lost the focus does not stand for its app: fast fail");
+        reader.front = Binder.callingPid;
+        reader.complete(0, WindowsFingerprintBackend.USER_CANCELED);
+        host.drain();
+        LegacyReceiver late = new LegacyReceiver();
+        check(legacy.authenticate(new Token(), 0L, late, new FingerprintAuthenticateOptions()) == -1,
+                "a prompt that has ended does not stand for its app");
+        host.foreground = true;
+    }
+
     static void legacyFingerprint() throws Exception {
         {
             freshReader(false, WindowsFingerprintBackend.AVAILABLE);
@@ -1695,6 +1848,41 @@ public final class AuthServiceContracts {
         }
     }
 
+    static void nativePromptInFront() throws Exception {
+        // The production wrapper: a prompt stands for its app while it is started and not
+        // yet released (closing included), and only while Windows says its prompt is in front.
+        FingerprintNative.Call call = FingerprintNative.prepare();
+        CountDownLatch completed = new CountDownLatch(1);
+        WindowsFingerprint wrapper = WindowsFingerprint.create();
+        FingerprintNative.promptOwner = 1234;
+        check(wrapper != null && !wrapper.promptInFrontOwnedBy(1000, 1234),
+                "no live prompt: nobody stands in front through one");
+        if (wrapper == null) return;
+        wrapper.verify(new WindowsFingerprintBackend.Request(1000, 1234, "fixture", "", "", "", "", false),
+                new WindowsFingerprintBackend.Listener() {
+                    public void onFailedAttempt() {}
+                    public void onResult(int result) { completed.countDown(); }
+                });
+        try {
+            check(wrapper.promptInFrontOwnedBy(1000, 1234), "the live prompt in front stands for its app");
+            check(!wrapper.promptInFrontOwnedBy(1001, 1234) && !wrapper.promptInFrontOwnedBy(1000, 99),
+                    "only for the uid and process it was shown for");
+            FingerprintNative.promptOwner = 0;
+            check(!wrapper.promptInFrontOwnedBy(1000, 1234), "not once another window has the focus");
+            FingerprintNative.promptOwner = 1234;
+            call.terminal.countDown();
+            check(call.releaseEntered.await(2, TimeUnit.SECONDS)
+                            && wrapper.promptInFrontOwnedBy(1000, 1234),
+                    "a prompt still being released stands for its app");
+        } finally {
+            call.terminal.countDown();
+            call.allowRelease.countDown();
+        }
+        check(completed.await(2, TimeUnit.SECONDS) && !wrapper.promptInFrontOwnedBy(1000, 1234),
+                "a released prompt no longer stands for its app");
+        FingerprintNative.promptOwner = 0;
+    }
+
     // --- WindowsFingerprint's availability queries (production cache; JNI doubled) -------
 
     static void nativeAvailabilityQueries() throws Exception {
@@ -1771,11 +1959,13 @@ public final class AuthServiceContracts {
         legacyFingerprint();
         sharedReaderLockout();
         readerPreemption();
+        promptInFront();
         verifyOutsideLock();
         attemptsLeft();
         legacyUnsupported();
         answerLogs();
         nativeReleaseOwnership();
+        nativePromptInFront();
         nativeAvailabilityQueries();
         binderPermissions();
         System.out.println(checks + " checks, " + failures + " failures");
@@ -1816,6 +2006,9 @@ final class FingerprintNative {
         return availabilityAnswer;
     }
     static long start() { return prepared.handle; }
+    /** The process whose window owns the prompt in front, as Windows would answer. */
+    static volatile int promptOwner;
+    static int foregroundPromptOwner() { return promptOwner; }
     static int next(long handle) {
         Call call = calls.get(handle);
         await(call.terminal);
