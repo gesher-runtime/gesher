@@ -308,7 +308,10 @@ function Show-ModernMessageDialog {
     param(
         [Parameter(Mandatory)] [string] $Title,
         [Parameter(Mandatory)] [string] $Message,
-        [bool] $IsError = $false
+        [bool] $IsError = $false,
+        # A start refused access: offer Repair permissions. The dialog then
+        # returns whether the user chose it (gesher-panel-repair.ps1 runs it).
+        [switch] $OfferPermissionRepair
     )
 
     $badgeBg = if ($IsError) { '#FFDAD6' } else { '#D8E9FF' }
@@ -327,9 +330,17 @@ function Show-ModernMessageDialog {
         $diagnostics.Content = Get-GesherText 'cp_btn_export_logs'
         $diagnostics.Add_Click({ Start-PanelDiagnostics 'Export' })
     }
+    $choice = @{ Repair = $false }
+    if ($OfferPermissionRepair) {
+        $repair = $dialog.FindName('BtnRepair')
+        $repair.Visibility = 'Visible'
+        $repair.Content = Get-GesherText 'cp_btn_repair_permissions'
+        $repair.Add_Click({ $choice.Repair = $true; $dialog.Close() })
+    }
     $dialog.Owner = $window
     if ($window.Icon) { $dialog.Icon = $window.Icon }
     $btnOk = $dialog.FindName('BtnOk')
     $btnOk.Add_Click({ $dialog.Close() })
     $dialog.ShowDialog() | Out-Null
+    if ($OfferPermissionRepair) { return [bool]$choice.Repair }
 }

@@ -186,6 +186,7 @@ Source: "gesher-panel-camera.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-storage.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-accounts.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-background-actions.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "gesher-panel-repair.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-app-actions.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-support.ps1"; DestDir: "{app}"; Flags: ignoreversion

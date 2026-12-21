@@ -28,11 +28,15 @@ function Complete-PanelAction {
     $state.Completing = $true
     $failures = [Collections.Generic.List[string]]::new()
     $cancelled = $false
+    # gesher-panel-repair.ps1: offered after a start refused access; shown after its run.
+    $repairOffered = $false; $repairResult = $null; $repairChosen = $false
     try {
         try {
             $results = @($worker.PowerShell.EndInvoke($worker.Handle))
             foreach ($result in $results) {
                 if ($result.Cancelled) { $cancelled = $true }
+                if ($result.PermissionRepair -eq $true) { $repairOffered = $true }
+                if ($null -ne $result.RepairResult) { $repairResult = [int]$result.RepairResult }
                 foreach ($failure in $result.Errors) {
                     if ($failure) { $failures.Add([string]$failure) }
                 }
@@ -49,7 +53,9 @@ function Complete-PanelAction {
                 $worker.Disposed = $true; $state.Worker = $null
             }
         }
-        if ($failures.Count) {
+        if ($failures.Count -and $repairOffered) {
+            $repairChosen = [bool](Show-ModernMessageDialog -Title (Get-GesherText 'cp_title') -Message ($failures -join "`n`n") -IsError $true -OfferPermissionRepair)
+        } elseif ($failures.Count) {
             Show-ModernMessageDialog -Title (Get-GesherText 'cp_title') -Message ($failures -join "`n`n") -IsError $true
         }
     } finally {
@@ -59,6 +65,9 @@ function Complete-PanelAction {
             if ($cancelled) { $statusMessage.Text = Get-GesherText 'cp_action_stopped' }
         }
     }
+    # A follow-up action can start only once this one has released the dashboard.
+    if ($repairChosen) { [void](Start-PanelPermissionRepair) }
+    elseif ($null -ne $repairResult -and -not $cancelled) { [void](Show-PanelPermissionRepairResult $repairResult) }
 }
 
 # Asks the running operation to stop: the worker ends its helper processes and
