@@ -42,6 +42,7 @@
 #include "protected_usb_observation.h"
 #include "windows_machine_environment.h"
 #include "../framework/app_container.h"
+#include "../framework/extended_length_path.h"
 #include "../framework/legacy_keystore_archive.h"
 
 #include <aclapi.h>
@@ -197,7 +198,8 @@ DWORD Hash(HANDLE file, std::wstring* digest) {
 // on the pinned directory; PrivateDirectory then validates the result as it
 // validates every other root. Any other owner is left for that validation.
 DWORD AdoptRuntimeDirectory(const std::wstring& path, PSID runtime_user) {
-  const Handle directory(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+  const std::wstring native = ExtendedLengthPath(path);
+  const Handle directory(CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (directory.get() == INVALID_HANDLE_VALUE) {
@@ -252,7 +254,8 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
         L"O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &raw, nullptr)) return;
     const LocalMemory security(raw);
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), raw, FALSE};
-    const auto path = directory + (log == LifecycleLog::kInstallation ? L"\\protected-installation.log" : L"\\protected-startup.log");
+    const auto path = ExtendedLengthPath(directory +
+        (log == LifecycleLog::kInstallation ? L"\\protected-installation.log" : L"\\protected-startup.log"));
     const Handle file(CreateFileW(path.c_str(),
         FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ,
         &attributes, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -923,7 +926,8 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     // moving the installed runtime later must never reinterpret saved URIs.
     startup_stage_ = "data.documents-drive.open";
     const auto path = owner_state_ + L"\\documents-drive";
-    Handle record(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    const auto native_path = ExtendedLengthPath(path);
+    Handle record(CreateFileW(native_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (record.get() == INVALID_HANDLE_VALUE) {
       const DWORD error = GetLastError();
@@ -953,7 +957,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
       startup_stage_ = "data.documents-drive.launcher-drive";
       if (source_drive < L'A' || source_drive > L'Z') return ERROR_INVALID_DRIVE;
       startup_stage_ = "data.documents-drive.write";
-      const auto pending = path + L"." + std::to_wstring(GetTickCount64()) + L".pending";
+      const auto pending = ExtendedLengthPath(path + L"." + std::to_wstring(GetTickCount64()) + L".pending");
       struct RemovePending { std::wstring path; ~RemovePending() { DeleteFileW(path.c_str()); } } remove_pending{pending};
       Handle created(CreateFileW(pending.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
           FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -963,7 +967,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
       if (!WriteFile(created.get(), value, sizeof(value), &written, nullptr) || written != sizeof(value) ||
           !FlushFileBuffers(created.get())) return ERROR_WRITE_FAULT;
       created.reset();
-      if (!MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return GetLastError();
+      if (!MoveFileExW(pending.c_str(), native_path.c_str(), MOVEFILE_WRITE_THROUGH)) return GetLastError();
       documents_drive_ = source_drive;
     } else {
       startup_stage_ = "data.documents-drive.read";
@@ -1039,7 +1043,8 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   // the post-open storage policy can distinguish that file from shared media.
   // Keep the root pinned, and never grant applications direct media access.
   startup_stage_ = "data.media-kernel-path";
-  media_root_pin_.reset(CreateFileW((data_ + L"\\media\\0").c_str(), FILE_READ_ATTRIBUTES,
+  const std::wstring media_root = ExtendedLengthPath(data_ + L"\\media\\0");
+  media_root_pin_.reset(CreateFileW(media_root.c_str(), FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (media_root_pin_.get() == INVALID_HANDLE_VALUE) return GetLastError();
@@ -1139,8 +1144,9 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   // Open the user-selected source under that user's real token. The authority
   // cannot be used to copy an APK from a file that desktop user cannot read.
   startup_stage_ = "data.apk-source-open-as-desktop";
+  const std::wstring source_apk = ExtendedLengthPath(options_.source_apk);
   if (!ImpersonateLoggedOnUser(desktop)) return GetLastError();
-  HANDLE source = CreateFileW(options_.source_apk.c_str(), GENERIC_READ, FILE_SHARE_READ,
+  HANDLE source = CreateFileW(source_apk.c_str(), GENERIC_READ, FILE_SHARE_READ,
       nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   const DWORD open_error = source == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
   if (!RevertToSelf()) std::abort();
@@ -1160,11 +1166,12 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (status == ERROR_SUCCESS) status = container::Grant(staged_directory, service_profile_->sid.value, FILE_ALL_ACCESS, true);
   if (status != ERROR_SUCCESS) return status;
   staged_path_ = staged_directory + L"\\base.apk";
+  const std::wstring staged_native = ExtendedLengthPath(staged_path_);
   startup_stage_ = "data.apk-staging-file";
-  HANDLE output = CreateFileW(staged_path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+  HANDLE output = CreateFileW(staged_native.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
       nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (output == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS) {
-    output = CreateFileW(staged_path_.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    output = CreateFileW(staged_native.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   } else if (output != INVALID_HANDLE_VALUE) {
     Handle writer(output);
@@ -1178,7 +1185,7 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     }
     if (!FlushFileBuffers(output)) return GetLastError();
     writer.reset();
-    output = CreateFileW(staged_path_.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    output = CreateFileW(staged_native.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   }
   staged_apk_.reset(output);
@@ -1222,7 +1229,8 @@ DWORD Session::MakeLogs(Entry& entry) {
   if (entry.standard[0].get() == INVALID_HANDLE_VALUE) return GetLastError();
   const std::wstring name = entry.system_server ? L"system_server" : entry.package + L"." + entry.installation;
   const std::wstring path = root_ + L"\\logs\\" + name + L".log";
-  entry.standard[1].reset(CreateFileW(path.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+  const std::wstring native_path = ExtendedLengthPath(path);
+  entry.standard[1].reset(CreateFileW(native_path.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (entry.standard[1].get() == INVALID_HANDLE_VALUE) return GetLastError();
   HANDLE duplicate = nullptr;
@@ -1230,7 +1238,8 @@ DWORD Session::MakeLogs(Entry& entry) {
       0, FALSE, DUPLICATE_SAME_ACCESS)) return GetLastError();
   entry.standard[2].reset(duplicate);
   const std::wstring logcat_path = path + L"cat";
-  const Handle logcat(CreateFileW(logcat_path.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+  const std::wstring native_logcat = ExtendedLengthPath(logcat_path);
+  const Handle logcat(CreateFileW(native_logcat.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (logcat.get() == INVALID_HANDLE_VALUE) return GetLastError();
   const DWORD granted = container::Grant(logcat_path, entry.profile->sid.value,
@@ -1251,7 +1260,8 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
       std::to_wstring(options_.desktop_session) + L" " + desktop_sid_ + L" --gesher-protected-runtime " + locator + L" " +
       std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(options_.desktop_session) + L" " + arguments;
   const std::wstring temporary = Temporary(*entry);
-  if (!CreateDirectoryW(temporary.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
+  const std::wstring native_temporary = ExtendedLengthPath(temporary);
+  if (!CreateDirectoryW(native_temporary.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
   status = container::Grant(temporary, entry->profile->sid.value, FILE_ALL_ACCESS, true);
   if (status != ERROR_SUCCESS) return status;
   if (entry->unisolated) {
@@ -1261,7 +1271,8 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
     status = container::Grant(temporary, user, FILE_ALL_ACCESS, true);
     if (status != ERROR_SUCCESS) return status;
     const auto path = root_ + L"\\logs\\" + entry->package + L"." + entry->installation + L".logcat";
-    Handle log(CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    const auto native_path = ExtendedLengthPath(path);
+    Handle log(CreateFileW(native_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
         OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (log.get() == INVALID_HANDLE_VALUE) return GetLastError();
     status = container::Grant(path, user, FILE_GENERIC_READ | FILE_GENERIC_WRITE, false);
@@ -1412,7 +1423,10 @@ DWORD Session::PinApk(const std::wstring& path, const std::wstring& digest, Hand
       !Same(std::wstring_view(path).substr(0, prefix.size()), prefix))) {
     return ERROR_ACCESS_DENIED;
   }
-  file->reset(CreateFileW(path.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr,
+  // LocalPath checked the canonical form; the final-name check below expects
+  // exactly this literal spelling.
+  const std::wstring native = L"\\\\?\\" + path;
+  file->reset(CreateFileW(native.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr,
       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (file->get() == INVALID_HANDLE_VALUE) return GetLastError();
   BY_HANDLE_FILE_INFORMATION info{};
@@ -1455,7 +1469,8 @@ DWORD Session::PinArchives(const wire::SpawnIdentity& identity, std::vector<Hand
     pins->push_back(std::move(pin));
   }
   if (!found_base) return ERROR_INVALID_DATA;
-  Handle directory(CreateFileW(parent.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+  const std::wstring native_parent = ExtendedLengthPath(parent);
+  Handle directory(CreateFileW(native_parent.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (directory.get() == INVALID_HANDLE_VALUE) return GetLastError();
@@ -1633,7 +1648,8 @@ DWORD Session::DesktopGrants(const std::wstring& package, bool enabled) {
   LocalMemory own_sid(desktop);
   for (const auto& path : {data_ + L"\\data\\" + package, data_ + L"\\user_de\\0\\" + package,
       data_ + L"\\misc\\profiles\\cur\\0\\" + package}) {
-    const DWORD attributes = GetFileAttributesW(path.c_str());
+    const std::wstring native = ExtendedLengthPath(path);
+    const DWORD attributes = GetFileAttributesW(native.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
       const DWORD error = GetLastError();
       if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
@@ -1885,7 +1901,8 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
       if (status != ERROR_SUCCESS) return status;
       for (const auto& path : {data_ + L"\\data\\" + entry.package,
            data_ + L"\\user_de\\0\\" + entry.package}) {
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const std::wstring native = ExtendedLengthPath(path);
+        if (GetFileAttributesW(native.c_str()) == INVALID_FILE_ATTRIBUTES) {
           const DWORD error = GetLastError();
           if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
           return error;
@@ -1919,7 +1936,8 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
     for (const auto& path : {entry.apk.substr(0, entry.apk.find_last_of(L'\\')),
          data_ + L"\\data\\" + entry.package, data_ + L"\\user_de\\0\\" + entry.package,
          data_ + L"\\system\\storage-policy\\" + entry.package}) {
-      if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      const std::wstring native = ExtendedLengthPath(path);
+      if (GetFileAttributesW(native.c_str()) == INVALID_FILE_ATTRIBUTES) {
         if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) continue;
         return GetLastError();
       }
@@ -1932,7 +1950,8 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
       if (status != ERROR_SUCCESS) return status;
     }
     const std::wstring profile = data_ + L"\\misc\\profiles\\cur\\0\\" + entry.package;
-    if (GetFileAttributesW(profile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    const std::wstring native_profile = ExtendedLengthPath(profile);
+    if (GetFileAttributesW(native_profile.c_str()) != INVALID_FILE_ATTRIBUTES) {
       const std::wstring archive = root_ + L"\\retired-app-state";
       status = PrivateDirectory(archive, nullptr, false);
       if (status != ERROR_SUCCESS) return status;
@@ -1940,8 +1959,9 @@ DWORD Session::PrepareOwner(Entry& entry, ProtectedOwnerJournal& journal) {
       if (CoCreateGuid(&nonce) != S_OK) return ERROR_GEN_FAILURE;
       wchar_t suffix[40]{};
       if (!StringFromGUID2(nonce, suffix, 40)) return ERROR_GEN_FAILURE;
-      if (!MoveFileExW(profile.c_str(), (archive + L"\\profile-" + suffix).c_str(), MOVEFILE_WRITE_THROUGH)) return GetLastError();
-      if (!CreateDirectoryW(profile.c_str(), nullptr)) return GetLastError();
+      const std::wstring retired = ExtendedLengthPath(archive + L"\\profile-" + suffix);
+      if (!MoveFileExW(native_profile.c_str(), retired.c_str(), MOVEFILE_WRITE_THROUGH)) return GetLastError();
+      if (!CreateDirectoryW(native_profile.c_str(), nullptr)) return GetLastError();
       status = container::Grant(profile, service_profile_->sid.value, FILE_ALL_ACCESS, true);
       if (status != ERROR_SUCCESS) return status;
     } else if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) return GetLastError();
@@ -1995,14 +2015,15 @@ DWORD Session::GrantAppFiles(Entry& entry) {
   const std::wstring package = entry.package;
   for (const auto& path : {data_ + L"\\data\\" + package, data_ + L"\\user_de\\0\\" + package,
       data_ + L"\\misc\\profiles\\cur\\0\\" + package}) {
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+    if (GetFileAttributesW(ExtendedLengthPath(path).c_str()) == INVALID_FILE_ATTRIBUTES) continue;
     status = container::Grant(path, entry.profile->sid.value, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE, true);
     if (status != ERROR_SUCCESS) return status;
   }
   status = GrantProtectedStoragePolicy(data_, package, entry.profile->sid.value);
   if (status != ERROR_SUCCESS) return status;
   const std::wstring properties = data_ + L"\\system\\gesher-properties";
-  if (GetFileAttributesW(properties.c_str()) != INVALID_FILE_ATTRIBUTES) {
+  const std::wstring native_properties = ExtendedLengthPath(properties);
+  if (GetFileAttributesW(native_properties.c_str()) != INVALID_FILE_ATTRIBUTES) {
     status = container::Grant(properties, runtime_capability_.value, FILE_GENERIC_READ, true);
   }
   if (status == ERROR_SUCCESS && entry.unisolated) {
@@ -2013,7 +2034,7 @@ DWORD Session::GrantAppFiles(Entry& entry) {
     if (status == ERROR_SUCCESS) status = GrantPrivateSystemViewReader(system_view_, user);
     if (status == ERROR_SUCCESS) status = DesktopGrants(package, true);
     if (status == ERROR_SUCCESS) status = GrantProtectedStoragePolicy(data_, package, user);
-    if (status == ERROR_SUCCESS && GetFileAttributesW(properties.c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (status == ERROR_SUCCESS && GetFileAttributesW(native_properties.c_str()) != INVALID_FILE_ATTRIBUTES)
       status = container::Grant(properties, user, FILE_GENERIC_READ, true);
   }
   return status;
@@ -2139,7 +2160,10 @@ DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
   auto resources = std::make_shared<CompilerResources>();
   resources->profile = profile; resources->error = &cleanup_.profile_error;
   const auto admit = [&](const std::wstring& path, bool directory, DWORD rights) -> DWORD {
-    Handle pin(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
+    // The read-only inputs include system-view framework jars and app paths
+    // beyond MAX_PATH. The check below still compares the requested path.
+    const std::wstring native = ExtendedLengthPath(path);
+    Handle pin(CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
         directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr));
     if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
@@ -2185,7 +2209,8 @@ DWORD Session::SpawnCompiler(Entry& requester, const wire::Request& request,
   if (command.size() >= 30000) return ERROR_BUFFER_OVERFLOW;
   phase = "compiler.standard-handles";
   Handle input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
-  Handle log(CreateFileW((root_ + L"\\logs\\dexopt.log").c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+  const std::wstring dexopt_log = ExtendedLengthPath(root_ + L"\\logs\\dexopt.log");
+  Handle log(CreateFileW(dexopt_log.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (input.get() == INVALID_HANDLE_VALUE || log.get() == INVALID_HANDLE_VALUE) return GetLastError();
   SID_AND_ATTRIBUTES cap{runtime_capability_.value, SE_GROUP_ENABLED};
@@ -2900,7 +2925,8 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   if (status != ERROR_SUCCESS) return status;
   status = PrepareData(desktop.get(), executable);
   if (status != ERROR_SUCCESS) return status;
-  if (options_.persistent_device && !DeleteFileW((data_ + L"\\system\\gesher-device.ready").c_str())) {
+  const std::wstring stale_ready = ExtendedLengthPath(data_ + L"\\system\\gesher-device.ready");
+  if (options_.persistent_device && !DeleteFileW(stale_ready.c_str())) {
     const DWORD error = GetLastError();
     if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return error;
   }
@@ -3038,7 +3064,7 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   if (options_.persistent_device) {
     const ULONGLONG deadline = GetTickCount64() + 90000;
     const std::string expected = std::to_string(server->launch->pid());
-    const std::wstring ready_path = data_ + L"\\system\\gesher-device.ready";
+    const std::wstring ready_path = ExtendedLengthPath(data_ + L"\\system\\gesher-device.ready");
     bool found = false;
     while (GetTickCount64() < deadline && WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT &&
         WaitForSingleObject(server->launch->process(), 0) == WAIT_TIMEOUT) {
@@ -3102,9 +3128,11 @@ DWORD Session::PublishDesktopState(const Entry& server) {
   append("servicemanager", manager_->process(), manager_->pid());
   append("system_server", server.launch->process(), server.launch->pid());
   const std::wstring directory = data_ + L"\\system";
-  if (!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
-  const std::wstring temporary = directory + L"\\gesher-device.native.tmp";
+  const std::wstring native_directory = ExtendedLengthPath(directory);
+  if (!CreateDirectoryW(native_directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
+  const std::wstring temporary = ExtendedLengthPath(directory + L"\\gesher-device.native.tmp");
   const std::wstring target = directory + L"\\gesher-device";
+  const std::wstring native_target = ExtendedLengthPath(target);
   {
     Handle file(CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -3114,7 +3142,7 @@ DWORD Session::PublishDesktopState(const Entry& server) {
     if (written != text.size()) return ERROR_WRITE_FAULT;
     if (!FlushFileBuffers(file.get())) return GetLastError();
   }
-  if (!MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+  if (!MoveFileExW(temporary.c_str(), native_target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     return GetLastError();
   return desktop_state_file_.Remember(target);
 }
@@ -3175,7 +3203,7 @@ DWORD Session::OpenControlPanel() try {
   DWORD status = DesktopInstallation(&installed);
   if (status != ERROR_SUCCESS) return status;
   const auto script = installed + L"\\gesher-control-panel.ps1";
-  if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
+  if (GetFileAttributesW(ExtendedLengthPath(script).c_str()) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
   wchar_t windows[MAX_PATH]{}; if (!GetWindowsDirectoryW(windows, MAX_PATH)) return GetLastError();
   const auto image = std::wstring(windows) + L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
   std::wstring environment;
@@ -3200,7 +3228,7 @@ bool Session::AppFailureNoticeAvailable(const Entry& entry) {
   std::wstring installed;
   return !GesherWebViewRestartArguments(entry.package).empty() &&
       DesktopInstallation(&installed) == ERROR_SUCCESS &&
-      GetFileAttributesW((installed + L"\\gesher-launch.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+      GetFileAttributesW(ExtendedLengthPath(installed + L"\\gesher-launch.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 // The desktop notice for an admitted app whose WebView failed unhandled, after
@@ -3228,7 +3256,7 @@ DWORD Session::StartAppFailureNotice(const std::wstring& package) try {
   DWORD status = DesktopInstallation(&installed);
   if (status != ERROR_SUCCESS) return status;
   const auto image = installed + L"\\gesher-launch.exe";
-  if (GetFileAttributesW(image.c_str()) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
+  if (GetFileAttributesW(ExtendedLengthPath(image).c_str()) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
   std::wstring environment;
   status = DesktopLaunchEnvironment(&environment);
   if (status != ERROR_SUCCESS) return status;
@@ -3251,7 +3279,7 @@ DWORD Session::StartAppFailureNotice(const std::wstring& package) try {
 static std::wstring NfcReaderMarkings(const std::wstring& directory) {
   constexpr DWORD kMaxBytes = 4096;  // nfc_session.h's kMaxMarkingsText
   if (directory.empty()) return {};
-  const HANDLE file = CreateFileW((directory + L"\\nfc-readers").c_str(), GENERIC_READ,
+  const HANDLE file = CreateFileW(ExtendedLengthPath(directory + L"\\nfc-readers").c_str(), GENERIC_READ,
       FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (file == INVALID_HANDLE_VALUE) return {};
   std::string bytes(kMaxBytes + 1, '\0');
@@ -3425,20 +3453,23 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
   struct StageCleanup {
     std::vector<std::pair<std::wstring, Handle>> directories;
     std::vector<std::wstring> files;
+    // Every name here extends the LocalPath-validated stage root, so the
+    // literal \\?\ spelling names it exactly, without DOS device mapping.
     DWORD Pin(const std::wstring& path) {
-      Handle pin(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      const std::wstring native = L"\\\\?\\" + path;
+      Handle pin(CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
       if (pin.get() == INVALID_HANDLE_VALUE) return GetLastError();
       BY_HANDLE_FILE_INFORMATION info{};
       if (!GetFileInformationByHandle(pin.get(), &info)) return GetLastError();
       if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
         return ERROR_ACCESS_DENIED;
-      directories.emplace_back(path, std::move(pin)); return ERROR_SUCCESS;
+      directories.emplace_back(native, std::move(pin)); return ERROR_SUCCESS;
     }
+    // Both lists hold extended-length paths: the destructor allocates nothing.
     ~StageCleanup() {
       const ULONGLONG deadline = GetTickCount64() + 2000;
-      const auto retire = [deadline](const std::wstring& path, bool directory) {
-        const auto native_path = L"\\\\?\\" + path;
+      const auto retire = [deadline](const std::wstring& native_path, bool directory) {
         for (;;) {
           if (directory ? RemoveDirectoryW(native_path.c_str()) : DeleteFileW(native_path.c_str())) return;
           const DWORD error = GetLastError();
@@ -3506,10 +3537,12 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
       const auto stage_input = [&](const std::wstring& source_path) -> DWORD {
         // The caller's token opens the chosen input. No service privilege is used
         // to read an arbitrary path, and the retained source excludes changes.
+        // LocalPath (or its companion listing) already fixed the canonical
+        // form: keep the literal name, so nul.apk is a file, not a device.
+        const auto source_name = L"\\\\?\\" + source_path;
         phase("operator.input-impersonation");
         if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
         phase("operator.open-input");
-        const auto source_name = L"\\\\?\\" + source_path;
         HANDLE source = CreateFileW(source_name.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         DWORD error = source == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
@@ -3523,7 +3556,7 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
         const auto leaf = source_path.substr(source_path.find_last_of(L'\\') + 1);
         const std::wstring staged = slot + L"\\" + leaf;
         const std::wstring staged_native = L"\\\\?\\" + staged;
-        stage_cleanup.files.push_back(staged);
+        stage_cleanup.files.push_back(staged_native);
         phase("operator.stage-input");
         Handle output(CreateFileW(staged_native.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -3558,8 +3591,9 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
   const bool backup = request.operation == PrivateDeviceOperation::kBackup;
   if (backup) {
     if (!LocalPath(arguments[1])) return ERROR_INVALID_NAME;
+    const std::wstring destination = ExtendedLengthPath(arguments[1]);
     if (!ImpersonateLoggedOnUser(caller_token)) return GetLastError();
-    output.reset(CreateFileW(arguments[1].c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+    output.reset(CreateFileW(destination.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     const DWORD error = output.get() == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     if (!RevertToSelf()) std::abort();
@@ -3568,9 +3602,10 @@ DWORD Session::ExecuteOperator(const PrivateDeviceRequest& request, HANDLE calle
     // stdout. It never receives permission to traverse the user's directories.
     arguments.resize(1);
   } else {
-    stage_cleanup.files.push_back(work + L"\\result.txt");
+    const std::wstring result_path = ExtendedLengthPath(work + L"\\result.txt");
+    stage_cleanup.files.push_back(result_path);
     phase("operator.output-file");
-    output.reset(CreateFileW((work + L"\\result.txt").c_str(), GENERIC_READ | GENERIC_WRITE,
+    output.reset(CreateFileW(result_path.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (output.get() == INVALID_HANDLE_VALUE) return GetLastError();
   }
@@ -4139,7 +4174,8 @@ DWORD LaunchProtectedApk(const std::wstring& executable, const wchar_t* apk_path
       sizeof(initial), &initial_bytes)) return GetLastError();
   if (initial.dwCurrentState != SERVICE_STOPPED) return ERROR_BUSY;
   stage("launch.open-apk");
-  const Handle source(CreateFileW(apk_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+  const std::wstring native_apk = ExtendedLengthPath(apk_path);
+  const Handle source(CreateFileW(native_apk.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (source.get() == INVALID_HANDLE_VALUE) return GetLastError();
   std::wstring digest;

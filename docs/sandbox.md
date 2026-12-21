@@ -3,8 +3,10 @@
 The installed launcher uses the machine protected runtime for ordinary device
 commands. Each application runs in its own Windows AppContainer, under a separate
 service identity; its private data is under `%ProgramData%/Gesher Protected Android`
-with service/package ACLs. The interactive Windows user has no direct access to
-isolated packages' private data. Android permission checks and authenticated
+with service/package ACLs. That root leaves little of `MAX_PATH` for
+applications' names, so the protected service opens the names it builds there
+in `\\?\` form via `gesher::ExtendedLengthPath` (issue #906). The interactive
+Windows user has no direct access to isolated packages' private data. Android permission checks and authenticated
 Binder admission remain in force. See [the keystore threat model](keystore.md).
 
 The native Binder broker uses the private service identity in Windows session

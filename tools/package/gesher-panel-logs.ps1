@@ -12,6 +12,32 @@ function Write-PanelLog([string] $message) {
     } catch { }
 }
 
+# A startup timing line: "startup: <milestone> at <N> ms", N counted from the start of
+# gesher-control-panel.ps1 ($script:PanelStartup), or the given milliseconds. Only names
+# and numbers: no paths, user or app data. Never fails the caller.
+function Write-PanelStartupTiming([string] $milestone, $milliseconds = $null, [string] $detail = '') {
+    try {
+        if (-not $script:PanelStartup) { return }
+        if ($null -eq $milliseconds) { $milliseconds = $script:PanelStartup.Clock.ElapsedMilliseconds }
+        $line = "startup: $milestone at $([long]$milliseconds) ms"
+        if ($detail) { $line += " ($detail)" }
+        Write-PanelLog $line
+    } catch { }
+}
+
+# The native helper's startup line: "helper ready", or "helper failed" with only the
+# exception's type name (its message may hold a path). Never fails the caller.
+function Write-PanelHelperTiming {
+    try {
+        if (-not $script:PanelStartup) { return }
+        $details = @()
+        if ($script:PanelStartup.HelperError) { $details += [string]$script:PanelStartup.HelperError }
+        if ($null -ne $script:PanelStartup.ProcessMs) { $details += "process started $($script:PanelStartup.ProcessMs) ms before the script" }
+        $milestone = if ($script:PanelStartup.HelperError) { 'helper failed' } else { 'helper ready' }
+        Write-PanelStartupTiming $milestone $script:PanelStartup.HelperMs ($details -join '; ')
+    } catch { }
+}
+
 # Run collection outside the dispatcher so UAC and large logs do not freeze
 # heartbeat/close processing in the Control Center.
 function Start-PanelDiagnostics([string] $Action) {

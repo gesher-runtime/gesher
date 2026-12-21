@@ -71,6 +71,9 @@ function Update-PanelMetadataWatch {
 }
 
 function Invoke-PanelMetadataVisibilityChanged {
+    # Before the first load the window shows its empty views; Invoke-PanelInitialLoad
+    # reads everything once it has rendered, and sets the visibility state then.
+    if ($script:LiveState.InitialLoadPending) { return }
     if (-not (Test-PanelMetadataVisible)) {
         $script:LiveState.InitialShowPending = $false
         $script:LiveState.WasVisible = $false
@@ -87,6 +90,7 @@ function Invoke-PanelMetadataVisibilityChanged {
 
 function Invoke-PanelMetadataActivated {
     try {
+        if ($script:LiveState.InitialLoadPending) { return }
         if ($script:LiveState.InitialShowPending -and (Test-PanelMetadataVisible)) {
             $script:LiveState.InitialShowPending = $false
             $script:LiveState.WasVisible = $true

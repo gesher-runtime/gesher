@@ -778,6 +778,10 @@
       "en": "All files access",
       "he": "גישה לכל הקבצים"
     },
+    "cp_access_full_screen": {
+      "en": "Full-screen notifications",
+      "he": "התראות במסך מלא"
+    },
     "cp_access_overlay": {
       "en": "Display over other apps",
       "he": "הצגה מעל יישומים אחרים"

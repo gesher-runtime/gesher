@@ -268,7 +268,12 @@ Behaviour, in short (details in the classes' comments and ADR 0038):
   device stopped (Gesher's toast activator starts it; the intents are kept in
   `system/notifications`); uninstalling a package removes its toasts and app id; NotificationListenerServices of installed packages are bound while
   notifications are posted (onListenerConnected, onNotificationPosted,
-  onNotificationRemoved, getActiveNotifications).
+  onNotificationRemoved, getActiveNotifications). Full-screen intents follow
+  USE_FULL_SCREEN_INTENT as in AOSP: `canUseFullScreenIntent` answers it, and a
+  post without it drops the intent (the click falls back to it; requesting apps
+  get FLAG_FSI_REQUESTED_BUT_DENIED). Windows has no Android lock screen, so an
+  allowed one shows as Android shows it while the device is in use (by its
+  channel's importance) and is not launched.
 - Wake locks: one power request of the system server naming the holders
   (`powercfg /requests`); released with the lock or its process.
 - Battery: present/level/plugged/status; a PC without a battery is on AC,
@@ -511,7 +516,12 @@ or MODE_IGNORED for usage access) through `AppOpsService`: persisted with the
 package's signing identity, app-op watchers notified, and read by the app's own check
 (`Settings.canDrawOverlays`, `Settings.System.canWrite`,
 `PackageManager.canRequestPackageInstalls` and usage stats). Every switch starts off (each op's default; the appop
-permissions themselves are never granted). Battery optimization
+permissions themselves are never granted). Full-screen notifications
+(`OP_USE_FULL_SCREEN_INTENT`, read by `NotificationManager.canUseFullScreenIntent`) is the
+exception: USE_FULL_SCREEN_INTENT is normal|appop, granted at install, so a requesting app
+starts allowed (MODE_DEFAULT) and the switch turns it off with MODE_ERRORED. Settings writes
+this one by UID; Gesher writes the package mode, because legacy apps share UID 10000. An app
+targeting below Android 10 is always allowed and has no switch. Battery optimization
 (`settings:ignore_battery_optimizations`, for an app requesting
 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) is a Settings choice that is not an app-op (ADR 0098).
 The Control Center reads and writes them with
@@ -538,7 +548,7 @@ validated. The installer app launches the returned confirmation intent. If its s
 requires a decision, the intent opens Install unknown apps and the server checks the
 source on close. The user confirms the specific APK on Windows, then the server checks
 authorization again before publishing package code. Trusted install sources keep their
-existing Windows confirmation. Exact alarms and full-screen intents have no switch.
+existing Windows confirmation. Exact alarms have no switch.
 
 `ACTION_INSTALL_PACKAGE` and `ACTION_VIEW` of an APK `content://` URI (issue #695) resolve
 first to the package installer (`android/com.gesher.server.InstallStart`, as AOSP's

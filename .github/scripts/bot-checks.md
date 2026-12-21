@@ -136,3 +136,10 @@ Contracts: [workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs
 [check runs](https://docs.github.com/en/rest/checks/runs),
 [commit statuses](https://docs.github.com/en/rest/commits/statuses),
 [required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+
+## Moderation
+
+`moderation.yml` is separate from the required checks: it deletes comments,
+and closes issues, that ask readers to run a command which downloads a script
+and runs it. It uses the workflow token, not the App. See
+[moderation.md](moderation.md).
