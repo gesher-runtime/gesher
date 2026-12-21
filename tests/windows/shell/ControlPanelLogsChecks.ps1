@@ -165,7 +165,43 @@ password=first\u000ASAFE_MARKER
 phone: +972-50-123-4567
 IPv4 192.0.2.42 IPv6 fe80::42 MAC 12:34:56:78:9a:bc
 O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
+12-20 18:31:29.591  1234  5678 D GmsGcmRegistration: handle Account x regId:fSAFEMARKER:APA91bSAFE_MARKER
+12-20 18:31:29.592  1234  5678 D GcmService: GCM IN GMS regId: fSAFEMARKER:APA91bSAFE_MARKER
+{"registration_id":"SAFE_MARKER","registrationId":"SAFE_MARKER"}
+SID=g.SAFE_MARKER
+LSID=g.SAFE_MARKER
 '@
+        # Encoded credentials: an OAuth token inside a protobuf-like request,
+        # wrapped at 76 columns as Android Base64.DEFAULT logs it, plus
+        # unwrapped url-safe and short encodings. Only the encoded form is in
+        # the fixture, so every encoded fragment must be absent afterwards.
+        $utf8 = [Text.Encoding]::UTF8
+        $request = [byte[]](@(0x0a, 0x41) + $utf8.GetBytes('ya29.SAFE_MARKER_' + ('A1b2' * 12)) +
+            @(0x12, 0x0b) + $utf8.GetBytes('Europe/Test') + @(0x1a, 0x05) + $utf8.GetBytes('Model') + (1..40))
+        $wrapped = [Convert]::ToBase64String($request, [Base64FormattingOptions]::InsertLineBreaks) -split "`r`n"
+        if ($wrapped.Count -lt 3 -or $wrapped[0].Length -ne 76 -or $wrapped[-1].Length -ge 64) { throw 'Wrapped fixture shape changed' }
+        $encodedPrivate = [Collections.Generic.List[string]]::new()
+        $encodedLines = [Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $wrapped.Count; ++$i) {
+            $encodedPrivate.Add($wrapped[$i])
+            $encodedLines.Add('12-20 18:31:30.134  1234  5678 D GmsGcmRegistration: ' + $(if ($i -eq 0) { 'Registration request: ' } else { '' }) + $wrapped[$i])
+        }
+        $urlSafe = [Convert]::ToBase64String([byte[]](@(0xfb, 0xff) + $request)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        $short = [Convert]::ToBase64String([byte[]](@(0x0a, 0x10) + $utf8.GetBytes('ya29.SAFE_MARK') + @(0xfe, 0xff))).Replace('+', '-').Replace('/', '_')
+        if ($short.Length -ge 64) { throw 'Short encoded fixture is too long' }
+        $keyed = [Convert]::ToBase64String([byte[]](@(0x0a, 0x30) + $request))
+        foreach ($value in @($urlSafe, $short, $keyed)) { $encodedPrivate.Add($value) }
+        $encodedLines.Add('12-20 18:31:30.200  1234  5678 D Sync: blob ' + $urlSafe + ' done')
+        $encodedLines.Add('12-20 18:31:30.202  1234  5678 D Sync: payload=' + $keyed)
+        $encodedLines.Add('12-20 18:31:30.201  1234  5678 D Sync: short ' + $short + ' done')
+        # Ordinary diagnostics keep short encodings, separators and digests.
+        $pin = 'sha256/' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes('gesher')))
+        $iconHash = [Convert]::ToBase64String($utf8.GetBytes('icon-hash-16byte'))
+        $separator = '-' * 72
+        $encodedLines.Add("12-20 18:31:31.000  1234  5678 E CertPin: pin $pin")
+        $encodedLines.Add("12-20 18:31:31.001  1234  5678 D IconCache: hash $iconHash kept")
+        $encodedLines.Add("12-20 18:31:31.002  1234  5678 I Separator: $separator")
+        $fixture += "`n" + ($encodedLines -join "`n") + "`n"
         $personal = Join-Path $logs 'SAFE_MARKER document.log'
         [IO.File]::WriteAllText($personal, $fixture, [Text.UTF8Encoding]::new($false))
         [IO.File]::WriteAllBytes((Join-Path $logs 'SAFE_MARKER.logcat'), [Text.Encoding]::UTF8.GetBytes('GOLG SAFE_MARKER'))
@@ -183,10 +219,10 @@ O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
                 try { $combined += $reader.ReadToEnd() } finally { $reader.Dispose() }
             }
         } finally { $archive.Dispose() }
-        foreach ($private in @('SAFE_MARKER','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime)) {
+        foreach ($private in @(@('SAFE_MARKER','fSAFEMARKER','APA91b','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime) + $encodedPrivate)) {
             if ($combined.Contains($private)) { throw "Private fixture survived filtering: $private" }
         }
-        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3','stage=data.desktop-owner-root.validate','private_directory_reason=ace_desktop_user')) {
+        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3','stage=data.desktop-owner-root.validate','private_directory_reason=ace_desktop_user',"CertPin: pin $pin","IconCache: hash $iconHash kept","Separator: $separator",'GmsGcmRegistration: Registration request: <filtered>','GmsGcmRegistration: handle Account x <filtered>')) {
             if (-not $combined.Contains($technical)) { throw "Useful diagnostics lost: $technical" }
         }
         if ([IO.File]::ReadAllText($personal) -cne $fixture) { throw 'Filtering changed source bytes' }
@@ -205,7 +241,25 @@ O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
             ('{"password": "begin\"' + "`nSAFE_MARKER`"}"),
             ('{"password": "begin\", test' + "`nSAFE_MARKER`"}"),
             ("password='foo\'" + "`nSAFE_MARKER'"),
-            "-----BEGIN RSA PRIVATE KEY-----`nSAFE_MARKER"
+            # Values after a bare plural and open credential elements.
+            "secrets:`n  db: SAFE_MARKER",
+            "credentials:`n  github: SAFE_MARKER",
+            "passwords =`n    SAFE_MARKER",
+            "tokens:`n- SAFE_MARKER",
+            "<Password>`nSAFE_MARKER`n</Password>",
+            "<setting name=`"Password`" serializeAs=`"String`">`n<value>SAFE_MARKER</value>",
+            "<string name=`"auth_token`">first`nSAFE_MARKER</string>",
+            "<add key=`"ApiKey`"`n     value=`"SAFE_MARKER`"/>",
+            "<Token>first`n  SAFE_MARKER</Token>",
+            "<Token>first`nSAFE_MARKER</Token>",
+            "<settings><Password>`n<Value>SAFE_MARKER</Value>",
+            "I Http: body <Token>first`n   SAFE_MARKER</Token>",
+            "api_keys:`n- SAFE_MARKER",
+            # A curl command continued on the next records, with a user:password
+            # value that may continue too.
+            ('curl https://example.test \' + "`n" + '  -u admin:SAFE_MARKER \' + "`n" + '  -X POST'),
+            ('curl.exe https://example.test `' + "`n" + '  -u admin:SAFE_MARKER `' + "`n" + '  -X POST'),
+            ('curl https://example.test ^' + "`n" + '-u admin:SAFE_MARKER ^' + "`n" + '-X POST')
         )
         $caseSource = Join-Path $scratch 'cases'
         [void][IO.Directory]::CreateDirectory($caseSource)
@@ -217,6 +271,273 @@ O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
         $caseTarget = Join-Path $scratch 'case-filtered'
         if (Write-FilteredDiagnostics $caseSource $caseTarget $true) { throw 'Ambiguous physical continuations accepted' }
         if (@(Get-ChildItem -LiteralPath $caseTarget).Count -ne 1) { throw 'Ambiguous file contents leaked' }
+        # Cookies, tokens and credentials of any service, by field, header,
+        # query parameter or format. Each case pins what survives.
+        $encodedGitHub = [Convert]::ToBase64String($utf8.GetBytes('id ghp_SAFE_MARKER1'))
+        $encodedAws = [Convert]::ToBase64String($utf8.GetBytes('k=AKIASAFEMARKER0'))
+        if ($encodedGitHub.Length -ge 64 -or $encodedAws.Length -ge 64) { throw 'Short encoded credential fixture is too long' }
+        $credentialCases = [ordered]@{
+            ('Enc: blob ' + $encodedGitHub + ' done') = 'Enc: blob <filtered> done'
+            ('Enc: blob ' + $encodedAws + ' done') = 'Enc: blob <filtered> done'
+            'Net: headers {Cookie: SID=SAFE_MARKER; HSID=SAFE_MARKER}' = 'Net: headers {<filtered>'
+            'Net: Set-Cookie: __Secure-1PSID=SAFE_MARKER; Path=/; Secure' = 'Net: <filtered>'
+            'Net: Authorization: Digest response="SAFE_MARKER"' = 'Net: <filtered>'
+            'Net: Proxy-Authorization: Negotiate SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Goog-Spatula: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Goog-Iap-Jwt-Assertion: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Auth-Token: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Service-Key: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Custom-Secret: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: authTokens: [SAFE_MARKER]' = 'Net: <filtered>'
+            'Web: cookie a=SAFE_MARKER; b=SAFE_MARKER' = 'Web: <filtered>'
+            'Web: values HSID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values APISID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values SAPISID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values SIDCC=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values NID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values __Host-GAPS=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values SESSION=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values PHPSESSID=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values ASP.NET_SessionId=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values connect.sid=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values sid=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values pwd=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values db_pwd=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values passphrase: SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values private_key=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values AccountKey=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values SharedAccessSignature=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values aws_access_key_id = SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: redirect callback?code=SAFE_MARKER&state=x' = 'Web: redirect callback?<filtered>'
+            'Web: redirect callback#id_token=SAFE_MARKER' = 'Web: redirect callback#<filtered>'
+            'Web: sas sv=2020&sig=SAFE_MARKER&se=1' = 'Web: sas sv=2020&<filtered>'
+            'Web: signed ?X-Amz-Signature=SAFE_MARKER' = 'Web: signed ?<filtered>'
+            'Web: maps ?key=SAFE_MARKER' = 'Web: maps ?<filtered>'
+            'Web: proxy //SAFE_MARKER:SAFE_MARKER@proxy.test:8080 ok' = 'Web: proxy <filtered> ok'
+            'Fmt: unsigned eyJhbGciOiJub25lIn0.eyJTQUZFX01BUktFUiI6MX0. done' = 'Fmt: unsigned <filtered> done'
+            'Fmt: google 4/0ASAFE_MARKER_0123456789abcdef done' = 'Fmt: google <filtered> done'
+            'Fmt: google AIzaSAFE_MARKER_0123456789abcdefghijklm done' = 'Fmt: google <filtered> done'
+            'Fmt: google GOCSPX-SAFE_MARKER done' = 'Fmt: google <filtered> done'
+            'Fmt: google oauth2rt_1/SAFE_MARKER done' = 'Fmt: google <filtered> done'
+            'Fmt: github ghp_SAFEMARKER0123456789abcdefghij done' = 'Fmt: github <filtered> done'
+            'Fmt: github github_pat_11SAFE_MARKER_0123456789 done' = 'Fmt: github <filtered> done'
+            'Fmt: gitlab glpat-SAFE_MARKER_0123456789 done' = 'Fmt: gitlab <filtered> done'
+            'Fmt: slack xoxb-0123456789-SAFE_MARKER done' = 'Fmt: slack <filtered> done'
+            'Fmt: aws AKIASAFEMARKER012345 done' = 'Fmt: aws <filtered> done'
+            'Fmt: stripe sk_live_SAFEMARKER0123 done' = 'Fmt: stripe <filtered> done'
+            'Fmt: sk-style sk-proj-SAFE_MARKER_0123456789 done' = 'Fmt: sk-style <filtered> done'
+            'Fmt: fcm id=fSAFE_MARKER:APA91bSAFE_MARKER done' = 'Fmt: fcm id=<filtered> done'
+            'Fmt: msa EwBwSAFEMARKER0123456789abcdefghijklmnopqrstuvwxyz done' = 'Fmt: msa <filtered> done'
+            'Fmt: msa M.R3_BAY.-SAFE_MARKER0123456789abc done' = 'Fmt: msa <filtered> done'
+            # PowerShell, curl and other command-line credentials.
+            'Ps: -Credential $cred -Password SAFE_MARKER' = 'Ps: <filtered>'
+            'Ps: Get-Thing -Token SAFE_MARKER -Name x' = 'Ps: Get-Thing <filtered>'
+            'Ps: Get-Thing -ApiKey SAFE_MARKER' = 'Ps: Get-Thing <filtered>'
+            'Ps: ConvertTo-SecureString "SAFE_MARKER" -AsPlainText -Force' = 'Ps: <filtered>'
+            "Ps: New-Object PSCredential('u', (ConvertTo-SecureString 'SAFE_MARKER' -AsPlainText -Force))" = "Ps: New-Object PSCredential('u', (<filtered>"
+            'Cli: curl -u admin:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
+            'Cli: curl -uadmin:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
+            'Cli: curl -U proxy:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
+            'Cli: curl -u "my user:SAFE MARKER" example.test' = 'Cli: curl <filtered>'
+            'Cli: curl.exe -s -ubob:SAFE_MARKER example.test' = 'Cli: curl.exe -s <filtered>'
+            'Cli: curl --proxy-user proxy:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
+            'Cli: openssl enc -pass pass:SAFE_MARKER' = 'Cli: openssl enc <filtered>'
+            'Cli: app --pass SAFE_MARKER' = 'Cli: app <filtered>'
+            'Cli: app --key SAFE_MARKER' = 'Cli: app <filtered>'
+            'Web: values api_keys=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values ClientKeys: SAFE_MARKER' = 'Web: values <filtered>'
+            # XML credential elements and entries.
+            'Xml: <Password>SAFE_MARKER</Password>' = 'Xml: <filtered><<filtered>'
+            'Xml: <entry key="password">SAFE_MARKER</entry>' = 'Xml: <filtered><<filtered>'
+            'Xml: <string name="auth_token">SAFE_MARKER</string>' = 'Xml: <string <filtered>'
+            'Xml: <add key="ApiKey" value="SAFE_MARKER" />' = 'Xml: <filtered>'
+            'Xml: <pass>SAFE_MARKER</pass>' = 'Xml: <filtered><<filtered>'
+            'Json: {"pin":"SAFE_MARKER","pass":"SAFE_MARKER"}' = 'Json: {"<filtered>'
+            # Further headers and session cookies.
+            'Net: Cookie2: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: Set-Cookie2: a=SAFE_MARKER' = 'Net: <filtered>'
+            'Net: WWW-Authenticate: Negotiate SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Firebase-AppCheck: SAFE_MARKER' = 'Net: <filtered>'
+            'Web: values laravel_session=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values auth_session=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values ESTSAUTHPERSISTENT=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values cf_clearance=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values __cf_bm=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values ASPSESSIONIDQASDFGHJ=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values max_tokens=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values secrets: [SAFE_MARKER]' = 'Web: values <filtered>'
+            'Web: values token=nullSAFE_MARKER' = 'Web: values <filtered>'
+            'Web: cookie uid=SAFE_MARKER_0123456789' = 'Web: <filtered>'
+            # Ordinary diagnostics that resemble those names stay intact.
+            'W Resources: Drawable not found resId=0x7f080123 theme=AppTheme' = $null
+            'SafetySource { mId=x, mTitleResId=12345, mSummaryResId=678 }' = $null
+            'I Theme: applying themeResId=0x7f1301a2 to activity MainActivity' = $null
+            'D BLE: ScanResult{device=x, advertisingSid=255, txPower=127}' = $null
+            'Desktop SID: S-1-5-18 access=granted' = $null
+            'I WinEvent: TargetUserSid: S-1-5-18 LogonType: 5' = $null
+            'E Installer: exit_code=3 errorCode=0x80070005 resultCode=-1' = $null
+            'D KeyEvent: keyCode=KEYCODE_A key=29 cacheKey=7 hotkey=none' = $null
+            'I Package: signature=valid state=installed' = $null
+            'D Settings: sync_adapter_registration_ids_count=3 next=4' = $null
+            'I Browser: Cookies are disabled for this profile' = $null
+            'D Http: cookie-less request completed in 23 ms' = $null
+            'I Locale: sk-SK selected, task-switcher-configuration-enabled-for-everything' = $null
+            'E Crash: java.lang.IllegalStateException: akiaSOMETHINGLOWERCASE1 Ewa not found' = $null
+            'I Model: m.sid.value m.resid=7 nid count 3' = $null
+            'Ps: Get-Process -Name gesher -Id 4' = $null
+            'Cli: ps -u root' = $null
+            'Cli: python -u script.py: error' = $null
+            'Cli: docker run -u 1000:1000 gesher/img' = $null
+            'Cli: gesher.exe -update:check -verbose' = $null
+            '   at Gesher.Auth.TokenService.<RefreshToken>d__5.MoveNext() in Service.cs:line 42' = $null
+            '   at Gesher.Panel.<GetSession>b__12_0()' = $null
+            '   at <GetToken>d__5.MoveNext()' = $null
+            'I Input: keys: 3 api_keys=2 hotkeys: none' = $null
+            'java.lang.ClassCastException: Optional<AccessToken> cannot be cast' = $null
+            'D Http: Map<String, Token> entries=2 List<Cookie> size=3' = $null
+            'D Ndk: std::cout << (failures == 0 ? "PASS" : "FAIL")' = $null
+            'D Cfg: <Pin>4 <bypass>1 <compass>2' = $null
+            'I Llm: tokens=5 max_tokens=4096 prompt_tokens=100 completion_tokens=412' = $null
+            'I AppContainer tokens: 3 capabilities: 12' = $null
+            'I Flags: hasToken=FALSE password=null setCookie: true clientKey: (none) hasAccessKey=false' = $null
+            'D Crypt: cookies: 4 secrets: 3 credentials: none password=""' = $null
+            'I Store: Loaded tokens:' = $null
+            'I CookieSync: cookies synced count=12' = $null
+            'I Gesher: cookie support enabled, mode = strict' = $null
+            'D Net: Cookie jar has 0 cookies; cookieStore=empty' = $null
+            'D Net: cookie policy=strict' = $null
+            'viewlife: cookie write callback=true stored=true ms=12' = $null
+            'PASS WebView process fixture: x handled=true new-view-js hidden-cookie-service callbacks=0' = $null
+            'D Config: cache-key=thumb_42 partition-key=p1 Idempotency-Key: 1234' = $null
+            'D Config: Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' = $null
+            'D Cmd: app --copy-and-update-profile-key now' = $null
+            'D Http: ?code=403 forbidden' = $null
+            'D Sync: SESSION_STATE=ACTIVE SESSION_ID_GENERATOR=v2' = $null
+            'D Config: SESSION: started NID: 42' = $null
+            'D Tag: EYJABCDEFGHIJKLMNOP kept' = $null
+            'D Net: Proxy-Authenticate scheme: NTLM' = $null
+            'Gesher protected startup: stage=data.desktop-owner-root.validate win32=5 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none broker_exit=0x00000001 system_server_exit=0xc0000005 runtime_acl_phase=apply runtime_acl_path=outside-runtime private_directory_reason=ace_desktop_user' = $null
+        }
+        foreach ($case in $credentialCases.GetEnumerator()) {
+            $expected = $(if ($null -eq $case.Value) { $case.Key } else { $case.Value })
+            $actual = [GesherDiagnosticsFilter]::Redact($case.Key, [string[]]@())
+            if ($actual -cne $expected) { throw "Credential filtering changed: '$($case.Key)' became '$actual', expected '$expected'" }
+        }
+        # A private key block is removed up to its end marker, across records
+        # and whatever their indentation; the file itself is kept.
+        $keySource = Join-Path $scratch 'private-key'
+        [void][IO.Directory]::CreateDirectory($keySource)
+        $keyLog = @(
+            'before the block',
+            'key: -----BEGIN OPENSSH PRIVATE KEY-----',
+            '  SAFE_MARKER indented',
+            'SAFE_MARKER plain',
+            '-----END OPENSSH PRIVATE KEY----- after the block',
+            '{"private_key": "-----BEGIN PRIVATE KEY-----\nSAFE_MARKER\n-----END PRIVATE KEY-----\n", "type": "service_account"}',
+            'between blocks',
+            '-----BEGIN EC PRIVATE KEY-----',
+            'SAFE_MARKER unterminated',
+            'also SAFE_MARKER') -join "`n"
+        [IO.File]::WriteAllText((Join-Path $keySource 'key.log'), $keyLog)
+        $keyTarget = Join-Path $scratch 'private-key-filtered'
+        if (-not (Write-FilteredDiagnostics $keySource $keyTarget $true)) { throw 'Private key block omitted the whole file' }
+        $keyFiltered = [IO.File]::ReadAllLines((Join-Path $keyTarget 'log-0001.txt')) -join '|'
+        $keyExpected = @('before the block', 'key: <filtered>', '<filtered>', '<filtered>', '<filtered> after the block',
+            '{"<filtered>', 'between blocks', '<filtered>', '<filtered>', '<filtered>') -join '|'
+        if ($keyFiltered -cne $keyExpected) { throw "Private key block filtering changed: $keyFiltered" }
+        # Android preferences, indented JSON and a bare plural that ends its
+        # line before an unindented record keep their file; only the
+        # credential values are removed.
+        $xmlSource = Join-Path $scratch 'xml'
+        [void][IO.Directory]::CreateDirectory($xmlSource)
+        $xmlLog = @(
+            '<map>',
+            '    <string name="auth_token">SAFE_MARKER</string>',
+            '    <string name="refresh_token">SAFE_MARKER</string>',
+            '    <boolean name="first_run" value="false" />',
+            '</map>',
+            '{',
+            '  "password": "SAFE_MARKER",',
+            '  "count": 3',
+            '}',
+            'I Store: Loaded tokens:',
+            'I Store: count=3') -join "`n"
+        [IO.File]::WriteAllText((Join-Path $xmlSource 'prefs.log'), $xmlLog)
+        $xmlTarget = Join-Path $scratch 'xml-filtered'
+        if (-not (Write-FilteredDiagnostics $xmlSource $xmlTarget $true)) { throw 'Android preferences or indented JSON omitted the whole file' }
+        $xmlFiltered = [IO.File]::ReadAllLines((Join-Path $xmlTarget 'log-0001.txt')) -join '|'
+        $xmlExpected = @('<map>', '    <string <filtered>', '    <string <filtered>', '    <boolean <filtered>', '<<filtered>',
+            '{', '  "<filtered>', '  "count": 3', '}', 'I Store: Loaded tokens:', 'I Store: count=3') -join '|'
+        if ($xmlFiltered -cne $xmlExpected) { throw "Preferences filtering changed: $xmlFiltered" }
+        # Long whitespace runs around a field separator are read once: the
+        # file is neither slowed down nor omitted after a timeout.
+        $spaces = ' ' * 60000
+        $linearCases = [ordered]@{
+            ('tokens' + $spaces + ':') = $null
+            ('tokens' + $spaces + '=' + $spaces + '5') = $null
+            ('I x: cookies' + $spaces + ': 4 password=' + $spaces + 'SAFE_MARKER') = ('I x: cookies' + $spaces + ': 4 <filtered>')
+        }
+        foreach ($case in $linearCases.GetEnumerator()) {
+            $expected = $(if ($null -eq $case.Value) { $case.Key } else { $case.Value })
+            if ([GesherDiagnosticsFilter]::Redact($case.Key, [string[]]@()) -cne $expected) { throw 'Long separator whitespace changed filtering' }
+        }
+        $linearSource = Join-Path $scratch 'linear'
+        [void][IO.Directory]::CreateDirectory($linearSource)
+        [IO.File]::WriteAllText((Join-Path $linearSource 'spaces.log'), ('tokens' + $spaces + ":`nnext"))
+        $linearTarget = Join-Path $scratch 'linear-filtered'
+        if (-not (Write-FilteredDiagnostics $linearSource $linearTarget $true)) { throw 'Long separator whitespace omitted the file' }
+        if (([IO.File]::ReadAllLines((Join-Path $linearTarget 'log-0001.txt')) -join '|') -cne ('tokens' + $spaces + ':|next')) { throw 'Long separator whitespace changed the file' }
+        # A value that may continue on an indented record still omits the file.
+        $openSource = Join-Path $scratch 'open-element'
+        [void][IO.Directory]::CreateDirectory($openSource)
+        [IO.File]::WriteAllText((Join-Path $openSource 'open.log'), "<string name=`"auth_token`">`n    SAFE_MARKER`n</string>")
+        if (Write-FilteredDiagnostics $openSource (Join-Path $scratch 'open-filtered') $true) { throw 'Open credential element accepted' }
+        # Continued curl commands, placeholders, personal fields before list
+        # items and logcat tags keep their file; only the values go.
+        $keptSource = Join-Path $scratch 'kept'
+        [void][IO.Directory]::CreateDirectory($keptSource)
+        $keptLog = @(
+            'curl https://example.test \',
+            '  -X POST \',
+            '  -u admin:SAFE_MARKER',
+            'curl.exe https://example.test `',
+            '  -u admin:SAFE_MARKER',
+            'curl https://example.test ^',
+            '-u admin:SAFE_MARKER',
+            'docker run -u 1000:1000 gesher/img',
+            'I Pkg: package name: com.example.app',
+            '- installed',
+            'usage: gesher-cli login --token <token>',
+            '  --token <token>',
+            '      Use the given token',
+            'D Net: example: Authorization: Bearer <token>',
+            'E Config: unexpected element <Password>',
+            '   at Gesher.Config.Load()',
+            'System.Xml.XmlException: Unexpected element <AccessToken> in response',
+            '   at System.Xml.XmlReader.Read()',
+            '<Password>',
+            '</Password>',
+            'keys: 5',
+            '- item',
+            '12-21 10:00:00.000  1234  5678 E Auth    : [GoogleAuthUtil] GetToken failed with status code: NeedPermission',
+            'W/Auth: [AccountManager] account not found',
+            'I/GmsAuth( 1234): getToken() ok',
+            'I/Foo: Auth: Bearer SAFE_MARKER',
+            'W/Auth: Bearer SAFE_MARKER',
+            '12-21 10:00:00.001  1234  5678 I Token   : SAFE_MARKER',
+            'I/Password( 12): SAFE_MARKER') -join "`n"
+        [IO.File]::WriteAllText((Join-Path $keptSource 'kept.log'), $keptLog)
+        $keptTarget = Join-Path $scratch 'kept-filtered'
+        if (-not (Write-FilteredDiagnostics $keptSource $keptTarget $true)) { throw 'Unambiguous records omitted the whole file' }
+        $keptFiltered = [IO.File]::ReadAllLines((Join-Path $keptTarget 'log-0001.txt')) -join '|'
+        $keptExpected = @('curl <filtered>', '  -X POST \', '  <filtered>', 'curl.exe <filtered>', '  <filtered>', 'curl <filtered>', '<filtered>',
+            'docker run -u 1000:1000 gesher/img', 'I Pkg: package <filtered>', '- installed', 'usage: gesher-cli login <filtered>', '  <filtered>',
+            '      Use the given token', 'D Net: example: <filtered>', 'E Config: unexpected element <filtered>', '   at Gesher.Config.Load()',
+            'System.Xml.XmlException: Unexpected element <filtered>', '   at System.Xml.XmlReader.Read()', '<filtered>', '<<filtered>', 'keys: 5', '- item',
+            '12-21 10:00:00.000  <filtered> E Auth    : [GoogleAuthUtil] GetToken failed with status code: NeedPermission',
+            'W/Auth: [AccountManager] account not found', 'I/GmsAuth( 1234): getToken() ok', 'I/Foo: <filtered>', 'W/Auth: <filtered>',
+            '12-21 10:00:00.001  <filtered> I <filtered>', 'I/<filtered>') -join '|'
+        if ($keptFiltered -cne $keptExpected) { throw "Unambiguous record filtering changed: $keptFiltered" }
         # Exercise the protected collector boundary too; the ZIP and filtering
         # are production code. Actual UAC/native authentication runs in Windows.
         [IO.File]::WriteAllBytes($native, [byte[]]@())

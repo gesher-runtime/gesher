@@ -183,18 +183,90 @@ collection reports and `root-security.txt` are replaced by a fixed-label
 logcat and unknown formats are omitted; the process text logs carry the mirrored
 messages. Full export retains the originals when that extra evidence is needed.
 
-Known patterns cover credential fields and headers, Google tokens and JWTs,
-account protocol records, local Windows user/computer/domain names, absolute
-paths, common relative Windows paths, URLs, email addresses, phone/long decimal
-numbers, user SIDs and network/device identifiers. Common percent and Unicode
-escapes are decoded before matching. Path-bearing and sensitive-field tails may
+Cookies, tokens, passwords and other credentials are removed whatever service
+they belong to:
+
+- HTTP headers anywhere in a line (`Cookie`, `Set-Cookie`, `Cookie2`,
+  `Set-Cookie2`, `Authorization` and `Proxy-Authorization` with any scheme,
+  `WWW-Authenticate`, `X-Api-Key`, `X-Auth-Token`, `X-Goog-*` credential
+  headers, `X-Firebase-AppCheck`, `X-Hub-Signature` and any `*-Token`,
+  `*-Secret` or `X-*-Key` header), and cookie lists right after the word
+  `cookie` (`cookie a=1; b=2`). A line such as `cookie policy=strict` stays.
+- Credential fields in `name=value`, `name: value`, JSON and `--name value`
+  form (and the JSON members `"pin"` and `"pass"`): tokens, secrets, passwords (`pwd`, `passphrase`), credentials, API,
+  access, account and private keys (also plural: `keys`, `api_keys`), access signatures (`access_signature`,
+  `SharedAccessSignature`), `auth` and `authorization` fields, `sessionid` and
+  `session_id` fields, and session cookies (`SID`, `HSID`, `APISID`, `LSID`, `NID`,
+  `SESSION`, `__Secure-*`, `__Host-*`, `PHPSESSID`, `JSESSIONID`,
+  `ASPSESSIONID*`, `connect.sid`, `*_session`, `ESTSAUTHPERSISTENT`,
+  `cf_clearance`, `__cf_bm` and the like). A field whose value only says
+  whether a credential is set (`true`, `false`, `null`, `none`, an empty
+  string) stays, as do counts after plural names (`tokens=5`,
+  `max_tokens=4096`, `cookies: 4`), a bare plural ending its line (when the
+  next line is not indented and is not a `- ` list item), names such
+  as `resId`, `SESSION_STATE` or `cache-key`, and a `SID` field whose value is
+  a Windows SID. `signature=valid` and other plain `signature` fields stay.
+- Command-line credentials: PowerShell and other single-dash parameters
+  (`-Password`, `-Token`, `-ApiKey`, `-Credential`, `-pass`), secure strings
+  built with `ConvertTo-SecureString`, and `user:password` after curl's `-u`,
+  `-U`, `--user` or `--proxy-user`. `-u` counts only on curl command lines,
+  including the lines a curl command continues on after a trailing `\`, `` ` ``
+  or `^`, so `docker run -u 1000:1000` and `-update:check` stay.
+- XML credential elements and entries with their text (`<Password>`, `<pass>`,
+  `<entry key="password">`, Android preferences such as
+  `<string name="auth_token">`, `<add key="ApiKey" value="...">`). A `<` right
+  after a name is a generic type or a compiler-generated member and stays
+  (`Optional<AccessToken>`, `TokenService.<RefreshToken>d__5.MoveNext()`,
+  `<GetToken>d__5.MoveNext()`). A placeholder ends its value (`--token
+  <token>`, `Authorization: Bearer <token>`, `unexpected element <Password>`).
+- Logcat headers stay: in threadtime (`1234  5678 E Auth    : `) and brief
+  (`W/Auth: `, `E/Auth( 1234): `) records the tag names the component that
+  logs, so tags such as `Auth` and `GmsAuth` are kept and only the message is
+  filtered. A tag named after another credential or personal detail
+  (`Token`, `Password`, `Account`) is removed with its message.
+- Credential query parameters and fragments (`access_token`, `id_token`, OAuth
+  `code` unless it is a number, `sig`, `X-Amz-Signature`, `key` and the like),
+  user names and passwords in URLs, and private key blocks up to their end
+  marker, across lines.
+- Credential formats wherever they appear: JWTs, Google OAuth access, refresh,
+  master and authorization-code tokens, Google API keys and OAuth client
+  secrets, GitHub, GitLab, Slack, Stripe, Hugging Face, npm and SendGrid
+  tokens, `sk-` style API keys, Stripe webhook secrets, AWS access key IDs,
+  FCM registration tokens with their instance ID, Microsoft account tokens
+  and Android account-manager tokens.
+- Base64/base64url runs of 64 characters or more, and shorter runs whose
+  decoded text contains a credential marker: `ya29.`, `1//`, `4/0`, `eyJ`,
+  `aas_et/`, `oauth2_4/`, `oauth2rt_`, `APA91b`, `AIza`, `GOCSPX-`, `ghp_`-style,
+  `github_pat_`, `glpat-`, `xox`, `xapp-`, `sk_`/`rk_` live and test keys,
+  `sk-`, `whsec_`, `hf_`, `npm_`, `SG.`, `AKIA`, `ASIA`, `EwA`-`EwD`, `M.C`,
+  `M.R`, `Bearer `, `Basic `, `SID=`, a private key marker, or the words
+  token, secret, password, cookie or Authorization.
+
+Other known patterns cover account protocol records, local Windows
+user/computer/domain names, absolute paths, common relative Windows paths,
+URLs, email addresses, phone/long decimal numbers, user SIDs and
+network/device identifiers. Common percent and Unicode escapes are decoded
+before matching. Path-bearing and sensitive-field tails may
 be dropped to avoid guessing the end of an unquoted value. Stack frames,
 exception class names, standard leading timestamps and Windows error codes are
 preserved where they do not contain a matching personal detail.
 
 Text is processed as strict UTF-8 with bounded lines and regex timeouts. Invalid
-text, private-key blocks and ambiguous escaped-quote or multiline credentials cause that file to
-be omitted, with a visibly partial result. A filter setup or archive-write failure
+text and ambiguous escaped-quote or multiline credentials cause that file to
+be omitted, with a visibly partial result. Multiline credentials include a
+credential value continued on an indented line or a `- ` list item (a personal
+detail such as `package name:` only on an indented line), a value that ends
+with a line continuation (`\`, and on curl command lines also `` ` `` or `^`),
+values listed under a bare plural (`secrets:`, `api_keys:`, `passwords =`),
+a credential entry whose start tag or text does not close on its line
+(`<setting name="Password">` before its `<value>`, a preference value that
+holds a newline), a credential element whose start tag does not close on its
+line, and, in a line of XML tags, a credential element left open at the end
+of the line (`<Password>` alone, `<Token>first`, `<packageSourceCredentials>`)
+unless the next line starts with an end tag. In other text an element open at
+the end of a line is a placeholder or a message, as in usage text or an
+exception, and the file stays unless a later line ends such an element without
+starting it (`</Token>`). A filter setup or archive-write failure
 never falls back to a full archive. Cancellation leaves an existing destination
 untouched. Neither mode uploads anything.
 
