@@ -142,6 +142,43 @@ function Refresh-Dashboard {
     } else { $script:LiveState.PendingSince = $null; $script:LiveState.PendingFirst = $null }
 }
 
+# The first show only: raise the window above the others and ask Windows to activate it.
+# The Topmost toggle puts it in front even when Windows' foreground lock refuses the
+# activation (the user clicked another window during a slow start). A minimized window
+# stays minimized, and later refreshes never take the focus.
+function Show-PanelWindowInFront {
+    if ($window.WindowState -eq 'Minimized') { return }
+    $window.Topmost = $true
+    $window.Topmost = $false
+    $null = $window.Activate()
+}
+
+# The first Refresh-Dashboard, run after the window's first render (from its first
+# ContentRendered) so that reading the runtime's state and the installed apps does not
+# keep the window from appearing. Until then the window's visibility and activation do
+# not refresh (Invoke-PanelMetadataVisibilityChanged/Activated), and the live refresh
+# starts only here. A failure is left to the live refresh to retry, as for any refresh.
+function Invoke-PanelInitialLoad {
+    if (-not $script:LiveState.InitialLoadPending) { return }
+    $script:LiveState.InitialLoadPending = $false
+    if ($script:ActionState.Closed) { return }
+    $clock = if ($script:PanelStartup) { $script:PanelStartup.Clock } else { $null }
+    $began = if ($clock) { $clock.ElapsedMilliseconds } else { 0 }
+    try {
+        Refresh-Dashboard
+        # Read while shown: the first live refresh tick must not read it all again.
+        # Read while minimized, Refresh-Dashboard left the first show pending instead.
+        $script:LiveState.WasVisible = [bool](Test-PanelMetadataVisible)
+        $took = if ($clock) { "took $($clock.ElapsedMilliseconds - $began) ms" } else { '' }
+        Write-PanelStartupTiming 'first refresh done' $null $took
+    } catch {
+        $script:LiveState.WasVisible = $false
+        Write-PanelStartupTiming 'first refresh failed' $null $_.Exception.GetType().Name
+    } finally {
+        $script:LiveTimer.Start()
+    }
+}
+
 # Always release the action guard: a transient refresh failure is retried by the timer.
 function Complete-DashboardAction {
     try { Refresh-Dashboard } finally { Set-Busy $false }

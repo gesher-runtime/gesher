@@ -12,6 +12,19 @@ function Write-PanelLog([string] $message) {
     } catch { }
 }
 
+# A startup timing line: "startup: <milestone> at <N> ms", N counted from the start of
+# gesher-control-panel.ps1 ($script:PanelStartup), or the given milliseconds. Only names
+# and numbers: no paths, user or app data. Never fails the caller.
+function Write-PanelStartupTiming([string] $milestone, $milliseconds = $null, [string] $detail = '') {
+    try {
+        if (-not $script:PanelStartup) { return }
+        if ($null -eq $milliseconds) { $milliseconds = $script:PanelStartup.Clock.ElapsedMilliseconds }
+        $line = "startup: $milestone at $([long]$milliseconds) ms"
+        if ($detail) { $line += " ($detail)" }
+        Write-PanelLog $line
+    } catch { }
+}
+
 # Run collection outside the dispatcher so UAC and large logs do not freeze
 # heartbeat/close processing in the Control Center.
 function Start-PanelDiagnostics([string] $Action) {

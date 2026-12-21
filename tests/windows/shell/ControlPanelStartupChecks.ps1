@@ -11,7 +11,8 @@ if ($errors.Count) { throw ($errors | Out-String) }
 foreach ($name in 'Sync-PrivateDesktopState', 'Get-PrivateDeviceStatus', 'Get-PublicAppStamp',
         'Get-FileStamp', 'Get-StateStamp', 'Get-AppFilesStamp', 'Test-PanelMetadataVisible',
         'Request-PanelMetadataRefresh', 'Update-PanelMetadataWatch', 'Refresh-Dashboard',
-        'Invoke-PanelMetadataVisibilityChanged', 'Invoke-PanelMetadataActivated', 'Invoke-LiveRefreshTick') {
+        'Invoke-PanelMetadataVisibilityChanged', 'Invoke-PanelMetadataActivated', 'Invoke-LiveRefreshTick',
+        'Invoke-PanelInitialLoad', 'Show-PanelWindowInFront', 'Write-PanelStartupTiming', 'Write-PanelLog') {
     $definition = @($ast.FindAll({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $false))
@@ -72,6 +73,7 @@ function Update-MicrogView { }
 function Update-StoreView { }
 function Get-InstalledApps {
     $script:Reads++
+    if ($script:FailRead) { throw [IO.IOException]::new('fixture read failure') }
     return [IO.File]::ReadAllText($script:PackagesPath)
 }
 function Update-AppsView($installed, [hashtable] $ReadStamps = $null) {
@@ -158,6 +160,105 @@ try {
         $script:MetadataMonitor = $null
         $context.Drain()
     }
+
+    # The window is shown before its first read: the first ContentRendered brings it to
+    # the front once and posts Invoke-PanelInitialLoad (Background priority), which reads
+    # once and only then starts the live refresh.
+    $top = @($ast.EndBlock.Statements | Where-Object { $_ -isnot [Management.Automation.Language.FunctionDefinitionAst] })
+    Assert-Startup (@($top | Where-Object {
+        $_ -is [Management.Automation.Language.PipelineAst] -and
+            $_.PipelineElements[0] -is [Management.Automation.Language.CommandAst] -and
+            $_.PipelineElements[0].GetCommandName() -eq 'Refresh-Dashboard'
+    }).Count -eq 0) 'The first refresh runs before the window is shown'
+    Assert-Startup (@($top | Where-Object { $_.Extent.Text -match 'LiveTimer\.Start\(' }).Count -eq 0) 'The live refresh starts before the first load'
+    $rendered = @($ast.FindAll({ param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Member.Value -eq 'Add_ContentRendered' -and $node.Extent.Text.Contains('Invoke-PanelInitialLoad')
+    }, $true))
+    Assert-Startup ($rendered.Count -eq 1) 'Expected one ContentRendered handler that starts the first load'
+    $renderedText = $rendered[0].Extent.Text
+    foreach ($needle in 'Show-PanelWindowInFront', "Write-PanelStartupTiming 'window shown'",
+            'Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background') {
+        Assert-Startup ($renderedText.Contains($needle)) "The first ContentRendered lost: $needle"
+    }
+    Assert-Startup (@($top | Where-Object { $_.Extent.Text -like "Write-PanelStartupTiming 'helper ready'*" }).Count -eq 1) 'The helper timing is not logged'
+
+    $script:PanelLogFile = Join-Path $fixture 'logs/control-panel.log'
+    $script:PanelStartup = @{ Clock = [Diagnostics.Stopwatch]::StartNew(); ProcessMs = 5; HelperMs = 7; Shown = $false }
+    $script:LiveTimer = [PSCustomObject]@{ Starts = 0 }
+    $script:LiveTimer | Add-Member -MemberType ScriptMethod -Name Start -Value { $this.Starts++ }
+    foreach ($scenario in 'shown', 'shown-minimized', 'first-read-fails') {
+        [IO.File]::WriteAllText($script:PackagesPath, 'first!')
+        $script:Reads = 0; $script:Shown = $null; $script:IsBusy = $false
+        $script:MutateDuringRender = $false; $script:ExtraPaths = @(); $script:FailRead = $false
+        $script:LiveTimer.Starts = 0
+        $script:ActionState = @{ Closed = $false }
+        $window = @{ IsVisible = $false; WindowState = 'Normal' }
+        $script:ViewState = @{ AppFiles = @() }
+        $script:LiveState = @{ Stamp = $null; AppsStamp = $null; PendingSince = $null; PendingFirst = $null;
+            Tick = 0; WasVisible = $false; RecoveryAt = $null; InitialLoadPending = $true }
+        $context = [PanelStartupContext]::new()
+        $script:MetadataMonitor = [Gesher.PanelChangeMonitor]::new($context)
+        $script:MetadataMonitor.add_Changed($changed)
+        # ShowDialog: the window is visible (or minimized) and activated before it renders.
+        $window.IsVisible = $true
+        if ($scenario -eq 'shown-minimized') { $window.WindowState = 'Minimized' }
+        Invoke-PanelMetadataVisibilityChanged
+        Invoke-PanelMetadataActivated
+        $context.Drain()
+        Assert-Startup ($script:Reads -eq 0 -and $script:LiveTimer.Starts -eq 0) "$scenario read before the window rendered"
+        $script:FailRead = ($scenario -eq 'first-read-fails')
+        Invoke-PanelInitialLoad
+        $script:FailRead = $false
+        Assert-Startup ($script:Reads -eq 1 -and $script:LiveTimer.Starts -eq 1 -and -not $script:LiveState.InitialLoadPending) "$scenario first load did not read once and start the live refresh"
+        Invoke-PanelInitialLoad
+        Assert-Startup ($script:Reads -eq 1 -and $script:LiveTimer.Starts -eq 1) "$scenario loaded twice"
+        $context.Drain()
+        if ($scenario -eq 'shown-minimized') {
+            $window.WindowState = 'Normal'
+            Invoke-PanelMetadataVisibilityChanged
+            Invoke-PanelMetadataActivated
+        }
+        if ($scenario -eq 'first-read-fails') {
+            Assert-Startup (-not $script:LiveState.WasVisible) 'A failed first read was taken as shown'
+            Invoke-LiveRefreshTick
+            Assert-Startup ($script:Reads -eq 2 -and $script:Shown -ceq 'first!') 'The live refresh did not retry a failed first read'
+        } else {
+            Assert-Startup ($script:Shown -ceq 'first!') "$scenario did not show the first read"
+            $script:LiveState.RecoveryAt = [DateTime]::MinValue
+            Invoke-LiveRefreshTick
+            Assert-Startup ($script:Reads -eq 1 -and -not $script:LiveState.PendingSince) "$scenario read again on the first live tick"
+        }
+        $script:MetadataMonitor.Dispose()
+        $script:MetadataMonitor = $null
+        $context.Drain()
+    }
+    # A load after the window closed reads nothing and starts nothing.
+    $script:LiveState = @{ InitialLoadPending = $true }
+    $script:ActionState = @{ Closed = $true }
+    $script:Reads = 0; $script:LiveTimer.Starts = 0
+    Invoke-PanelInitialLoad
+    Assert-Startup ($script:Reads -eq 0 -and $script:LiveTimer.Starts -eq 0) 'A closed panel loaded its dashboard'
+
+    # In front on the first show only when not minimized: Topmost on and off, then Activate.
+    $window = [PSCustomObject]@{ WindowState = 'Minimized'; Sets = [Collections.Generic.List[bool]]::new(); Activations = 0 }
+    $window | Add-Member -MemberType ScriptProperty -Name Topmost -Value { $false } -SecondValue { param($value) $this.Sets.Add([bool]$value) }
+    $window | Add-Member -MemberType ScriptMethod -Name Activate -Value { $this.Activations++; $true }
+    Show-PanelWindowInFront
+    Assert-Startup ($window.Activations -eq 0 -and $window.Sets.Count -eq 0) 'A minimized panel was brought to the front'
+    $window.WindowState = 'Normal'
+    Show-PanelWindowInFront
+    Assert-Startup ($window.Activations -eq 1 -and ($window.Sets -join ',') -eq 'True,False') 'The panel was not brought to the front'
+
+    # The timing lines hold names and numbers only.
+    Write-PanelStartupTiming 'helper ready' 7 'process started 5 ms before the script'
+    $log = @([IO.File]::ReadAllLines($script:PanelLogFile))
+    Assert-Startup ($log.Count -eq 4) "Unexpected startup log lines: $($log -join ' | ')"
+    foreach ($line in $log) {
+        Assert-Startup ($line -cmatch '\A\d{4}-\d\d-\d\d \d\d:\d\d:\d\d startup: (first refresh done|first refresh failed|helper ready) at \d+ ms( \((took \d+ ms|IOException|process started 5 ms before the script)\))?\z') "Unexpected startup log line: $line"
+    }
+    Assert-Startup (@($log -clike '*first refresh failed*(IOException)').Count -eq 1) 'A failed first read was not logged'
+    Assert-Startup ($log[-1].EndsWith('startup: helper ready at 7 ms (process started 5 ms before the script)')) 'The helper timing line changed'
     Write-Host "PASS: control panel startup snapshots ($script:Checks checks; quiet startup performs one read)"
 } finally {
     if ($script:MetadataMonitor) { $script:MetadataMonitor.Dispose() }

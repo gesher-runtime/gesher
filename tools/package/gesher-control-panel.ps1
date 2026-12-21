@@ -2,6 +2,13 @@
 # Gesher Control Center (לוח הבקרה של גשר) - GUI Dashboard for apps and Google Play services.
 
 $ErrorActionPreference = 'Stop'
+# Startup timings for logs\control-panel.log (Write-PanelStartupTiming), in milliseconds
+# since this script began, so a slow start (such as the first after an update) can be
+# diagnosed: the native helper ready, the window shown and the first refresh done.
+$script:PanelStartup = @{ Clock = [Diagnostics.Stopwatch]::StartNew(); ProcessMs = $null; HelperMs = $null; Shown = $false }
+try {
+    $script:PanelStartup.ProcessMs = [long]([DateTime]::Now - [Diagnostics.Process]::GetCurrentProcess().StartTime).TotalMilliseconds
+} catch { }
 $here = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Resolve-Path (Join-Path $PWD 'tools/package')).Path }
 . (Join-Path $here 'gesher-runtime-files.ps1')
 $root = Set-GesherProfileEnvironment $here
@@ -32,6 +39,7 @@ try {
     . (Join-Path $here 'gesher-panel-native.ps1')
     [Gesher.Win32ShellGroup]::SetCurrentProcessExplicitAppUserModelID("Gesher.ControlPanel")
 } catch { }
+$script:PanelStartup.HelperMs = $script:PanelStartup.Clock.ElapsedMilliseconds
 
 . (Join-Path $here 'gesher-ui.ps1')
 . (Join-Path $here 'gesher-update.ps1')
@@ -65,13 +73,16 @@ $flowDirection = if ($isHe) { 'RightToLeft' } else { 'LeftToRight' }
 $script:IsBusy = $false
 $script:ActionState = @{ Worker = $null; Completing = $false; Closed = $false; CloseRequested = $false; Message = '' }
 $script:ViewState = @{ Device = $null; Microg = $null; Store = $null; AppsSignature = $null; AppFiles = @(); Icons = @{}; AppItems = @() }
-$script:LiveState = @{ Stamp = $null; AppsStamp = $null; PendingSince = $null; PendingFirst = $null; Tick = 0; WasVisible = $false; RecoveryAt = $null }
+# InitialLoadPending: the first Refresh-Dashboard has not run yet (Invoke-PanelInitialLoad).
+$script:LiveState = @{ Stamp = $null; AppsStamp = $null; PendingSince = $null; PendingFirst = $null; Tick = 0; WasVisible = $false; RecoveryAt = $null; InitialLoadPending = $true }
 $script:MetadataMonitor = $null
 $script:UpdatingCameraView = $false
 $script:UpdatingPcStorageView = $false
 
 # Saved settings, runtime state and the installed apps.
 . (Join-Path $here 'gesher-panel-logs.ps1')
+Write-PanelStartupTiming 'helper ready' $script:PanelStartup.HelperMs $(
+    if ($null -ne $script:PanelStartup.ProcessMs) { "process started $($script:PanelStartup.ProcessMs) ms before the script" })
 . (Join-Path $here 'gesher-panel-preferences.ps1')
 . (Join-Path $here 'gesher-panel-proxy.ps1')
 . (Join-Path $here 'gesher-panel-runtime.ps1')
@@ -197,8 +208,24 @@ $script:AppSearchView.Clear.Add_Click({
 })
 $window.Add_ContentRendered({
     Update-PanelWindowLayout
-    Start-PanelUpdateCheck -Automatic
-    try { Invoke-PanelRequest } catch { }
+    if ($script:PanelStartup.Shown) {
+        Start-PanelUpdateCheck -Automatic
+        try { Invoke-PanelRequest } catch { }
+        return
+    }
+    # First show: the window is on screen before its data is read. Bring it to the
+    # front once (a slow start can let Windows open it behind what the user clicked
+    # meanwhile), then load the dashboard after this render, and only then check for
+    # updates and take an App info request, in their order before the window showed first.
+    $script:PanelStartup.Shown = $true
+    Write-PanelStartupTiming 'window shown'
+    Show-PanelWindowInFront
+    $null = $window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{
+        Invoke-PanelInitialLoad
+        if ($script:ActionState.Closed) { return }
+        Start-PanelUpdateCheck -Automatic
+        try { Invoke-PanelRequest } catch { }
+    })
 })
 
 # Toggle device handler
@@ -385,9 +412,8 @@ $script:LiveTimer.Add_Tick({
     }
 })
 
-# Initial load
-Refresh-Dashboard
-$script:LiveTimer.Start()
+# Initial load: once the window is on screen (its first ContentRendered runs
+# Invoke-PanelInitialLoad, which then starts the live refresh).
 try { $window.ShowDialog() | Out-Null }
 finally {
     $script:LiveTimer.Stop()
