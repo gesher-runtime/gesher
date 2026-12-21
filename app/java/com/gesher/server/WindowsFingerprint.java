@@ -39,7 +39,11 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
     private boolean mReaderSeen;  // mLock: availability answered AVAILABLE or NOT_ENROLLED
     private boolean mQuerying;    // mLock: a nativeAvailability is running
     private int mActiveSessions;  // mLock: native prompts started and not yet released
-    /** mLock: the requests of the native prompts shown and not yet released. */
+    /**
+     * mLock: the requests of the native prompts starting or shown and not yet released.
+     * nativeStart shows the prompt before it returns, so a request is listed from before
+     * the start: an app re-authenticating meanwhile finds its prompt in front.
+     */
     private final List<Request> mLivePrompts = new ArrayList<>();
     private int mNextId;
 
@@ -159,11 +163,11 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
         }
     }
 
-    /** A native prompt was released ({@code shown}, its request), or never started (null). */
-    private void sessionEnded(Request shown) {
+    /** A native prompt for {@code request} was released, or never started. */
+    private void sessionEnded(Request request) {
         synchronized (mLock) {
             mActiveSessions--;
-            if (shown != null) mLivePrompts.remove(shown);
+            mLivePrompts.remove(request);
         }
     }
 
@@ -190,6 +194,7 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
         synchronized (mLock) {
             id = ++mNextId;
             mActiveSessions++;  // nativeStart opens the prompt's WinBio session
+            mLivePrompts.add(request);  // and shows the prompt before it returns
         }
         int[] out = new int[2];
         long handle;
@@ -203,20 +208,17 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
             handle = 0;
             out[1] = 0;
         } catch (RuntimeException | Error e) {
-            sessionEnded(null);
+            sessionEnded(request);
             throw e;
         }
         if (handle == 0) {
-            sessionEnded(null);
+            sessionEnded(request);
             // The interface forbids reporting before verify returns.
             int result = out[1] == REASON_NOT_FOREGROUND ? NOT_FOREGROUND : FAILED;
             Thread t = new Thread(() -> listener.onResult(result), "auth-fingerprint-" + id);
             t.setDaemon(true);
             t.start();
             return () -> { };
-        }
-        synchronized (mLock) {
-            mLivePrompts.add(request);
         }
         Session session = new Session(handle, request);
         Thread t = new Thread(() -> session.run(listener), "auth-fingerprint-" + id);

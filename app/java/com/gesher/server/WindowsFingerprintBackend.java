@@ -59,8 +59,8 @@ public interface WindowsFingerprintBackend {
 
     /**
      * Whether the window in the foreground is a reader prompt this backend shows for the
-     * process {@code pid} of {@code uid}, started and not yet released (one that is closing
-     * included). The prompt is the system server's window over the app's, so while it has
+     * process {@code pid} of {@code uid}, from its start (the prompt shows while the start
+     * still waits) until it is released (one that is closing included). The prompt is the system server's window over the app's, so while it has
      * the focus Windows' foreground process is the system server; as SystemUI's
      * BiometricPrompt over an app leaves that app on top, the prompt then stands for its
      * app's window: the app's next authenticate that goes to the reader, on either API, is

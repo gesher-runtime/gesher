@@ -1932,6 +1932,51 @@ public final class AuthServiceContracts {
         }
         check(completed.await(2, TimeUnit.SECONDS) && !wrapper.promptInFrontOwnedBy(1000, 1234),
                 "a released prompt no longer stands for its app");
+
+        // The prompt is in front while nativeStart still waits: it stands for its app from
+        // before the start returns, and no longer once a start that showed nothing returns.
+        for (boolean fails : new boolean[] {false, true}) {
+            FingerprintNative.Call starting = FingerprintNative.prepare();
+            CountDownLatch entered = new CountDownLatch(1), gate = new CountDownLatch(1);
+            CountDownLatch ended = new CountDownLatch(1);
+            AtomicInteger result = new AtomicInteger(-100);
+            FingerprintNative.startEntered = entered;
+            FingerprintNative.startGate = gate;
+            FingerprintNative.startFails = fails;
+            Thread starter = new Thread(() -> wrapper.verify(
+                    new WindowsFingerprintBackend.Request(1000, 1234, "fixture", "", "", "", "", false),
+                    new WindowsFingerprintBackend.Listener() {
+                        public void onFailedAttempt() {}
+                        public void onResult(int r) { result.set(r); ended.countDown(); }
+                    }));
+            starter.setDaemon(true);
+            starter.start();
+            try {
+                check(entered.await(2, TimeUnit.SECONDS) && wrapper.promptInFrontOwnedBy(1000, 1234),
+                        "a prompt in front while its native start waits stands for its app, fails=" + fails);
+                check(!wrapper.promptInFrontOwnedBy(1001, 1234),
+                        "only for the uid it is starting for, fails=" + fails);
+            } finally {
+                gate.countDown();
+                starter.join(2000);
+                FingerprintNative.startGate = null;
+                FingerprintNative.startEntered = null;
+                FingerprintNative.startFails = false;
+            }
+            if (fails) {
+                check(!starter.isAlive() && !wrapper.promptInFrontOwnedBy(1000, 1234)
+                                && ended.await(2, TimeUnit.SECONDS)
+                                && result.get() == WindowsFingerprintBackend.FAILED,
+                        "a start that showed no prompt leaves nothing standing for its app");
+            } else {
+                check(!starter.isAlive() && wrapper.promptInFrontOwnedBy(1000, 1234),
+                        "the started prompt goes on standing for its app");
+                starting.terminal.countDown();
+                starting.allowRelease.countDown();
+                check(ended.await(2, TimeUnit.SECONDS) && !wrapper.promptInFrontOwnedBy(1000, 1234),
+                        "and stops once released");
+            }
+        }
         FingerprintNative.promptOwner = 0;
     }
 
@@ -2057,7 +2102,17 @@ final class FingerprintNative {
         hr[0] = 0;
         return availabilityAnswer;
     }
-    static long start() { return prepared.handle; }
+    // The start: held at startGate while one is set (the prompt shown, nativeStart not yet
+    // returned), counting down startEntered; startFails makes it show no prompt (handle 0).
+    static volatile CountDownLatch startGate, startEntered;
+    static volatile boolean startFails;
+    static long start() {
+        CountDownLatch entered = startEntered;
+        if (entered != null) entered.countDown();
+        CountDownLatch gate = startGate;
+        if (gate != null) await(gate);
+        return startFails ? 0 : prepared.handle;
+    }
     /** The process whose window owns the prompt in front, as Windows would answer. */
     static volatile int promptOwner;
     static int foregroundPromptOwner() { return promptOwner; }

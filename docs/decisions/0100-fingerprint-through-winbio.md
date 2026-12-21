@@ -52,7 +52,7 @@ PowerShell probes (WinBio through P/Invoke, no Gesher code):
   the keyboard or mouse has been used since: a user who clicks into the app keeps it.
   While the prompt has the focus, Windows' foreground process is the system server, not
   the app. As SystemUI's BiometricPrompt over an app leaves that app on top, a live
-  prompt in front (started and not yet released, one that is closing included) stands
+  prompt in front (from its start until released, one that is closing included) stands
   for the app window that owns it: the app's next request on either API is not from the
   background, and a new prompt replacing one that is still in front starts over the same
   window. That holds only for a request that goes to the reader: a BiometricPrompt
