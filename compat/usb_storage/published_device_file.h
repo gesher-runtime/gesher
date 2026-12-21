@@ -4,6 +4,8 @@
 #include <cstring>
 #include <string>
 
+#include "../framework/extended_length_path.h"
+
 namespace gesher::usb_storage {
 // An ephemeral device-state receipt, not an owner journal or application data.
 // Retain the actual published object so its FileID cannot be recycled while the
@@ -16,8 +18,9 @@ class PublishedDeviceFile {
   ~PublishedDeviceFile() { if (pin_ != INVALID_HANDLE_VALUE) CloseHandle(pin_); }
   DWORD Remember(const std::wstring& path) {
     if (pin_ != INVALID_HANDLE_VALUE) return ERROR_ALREADY_INITIALIZED;
-    path_ = path;
-    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+    // Retire reopens this name: keep its extended-length spelling.
+    path_ = ExtendedLengthPath(path);
+    HANDLE file = CreateFileW(path_.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return GetLastError();

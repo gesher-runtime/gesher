@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../framework/app_container.h"
+#include "../framework/extended_length_path.h"
 
 #include <string>
 #include <string_view>
@@ -18,12 +19,14 @@ inline DWORD GrantProtectedStoragePolicy(const std::wstring& data_root,
       package.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") !=
           std::wstring_view::npos) return ERROR_INVALID_PARAMETER;
   const std::wstring directory = data_root + L"\\system\\storage-policy\\" + std::wstring(package);
-  const DWORD attributes = GetFileAttributesW(directory.c_str());
+  const std::wstring native = ExtendedLengthPath(directory);
+  const DWORD attributes = GetFileAttributesW(native.c_str());
   if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError();
   if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
     return ERROR_ACCESS_DENIED;
   }
-  const DWORD policy = GetFileAttributesW((directory + L"\\policy").c_str());
+  const std::wstring native_policy = ExtendedLengthPath(directory + L"\\policy");
+  const DWORD policy = GetFileAttributesW(native_policy.c_str());
   if (policy == INVALID_FILE_ATTRIBUTES) return GetLastError();
   if (policy & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return ERROR_ACCESS_DENIED;
   // Only this package's metadata directory. Children inherit read permission,

@@ -2,6 +2,7 @@
 #include "private_system_view.h"
 #include "private_assets_internal.h"
 #include "../framework/app_container.h"
+#include "../framework/extended_length_path.h"
 #include "../elf/system_linker_image.h"
 #include <aclapi.h>
 #include <bcrypt.h>
@@ -207,7 +208,8 @@ void CaDirectory(const std::wstring& path, PSID private_sid, PSID server_sid, PS
 void BoundGenerations(const std::wstring& path) {
   // A caller may retain a DELETE-access pin. This read-only opener must share
   // that access; the pin's own sharing still excludes deletion and renaming.
-  Owned directory; directory.file=CreateFileW(path.c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+  const auto native=ExtendedLengthPath(path);
+  Owned directory; directory.file=CreateFileW(native.c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
   Need(directory.file!=INVALID_HANDLE_VALUE,GetLastError()); std::array<BYTE,4096> buffer{}; bool restart=true; unsigned count=0;
   for (;;) {
     if (!GetFileInformationByHandleEx(directory.file,restart?FileIdBothDirectoryRestartInfo:FileIdBothDirectoryInfo,buffer.data(),static_cast<DWORD>(buffer.size()))) { Need(GetLastError()==ERROR_NO_MORE_FILES,GetLastError()); break; }
@@ -245,7 +247,8 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
   // SystemServer and apps are contained and cannot create system files.
   const auto linker=system_linker::image::BuildImage();
   const auto name=Hex(LinkerIdentity(identity,linker)),target=parent+L"\\system-"+name,stage=parent+L"\\building-"+name;
-  step("data.private-system-view.target-existence");const DWORD existing=GetFileAttributesW(target.c_str());
+  const auto target_native=ExtendedLengthPath(target);
+  step("data.private-system-view.target-existence");const DWORD existing=GetFileAttributesW(target_native.c_str());
   if(existing==INVALID_FILE_ATTRIBUTES) {
     Need(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND,GetLastError());
     step("data.private-system-view.generation-limit");BoundGenerations(parent);
@@ -257,7 +260,7 @@ DWORD PreparePrivateSystemView(const std::wstring& runtime, const std::wstring& 
     step("data.private-system-view.copy-hash");Check(SourceContent(copied,&actual));CheckLinker(copied,linker);
     step("data.private-system-view.source-recheck");Check(private_assets::Hash(pins->source,true,&after));Need(actual==content&&after==identity,ERROR_CRC);
     copied={};
-    step("data.private-system-view.publish");Win(MoveFileExW(stage.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH));
+    step("data.private-system-view.publish");Win(MoveFileExW(ExtendedLengthPath(stage).c_str(),target_native.c_str(),MOVEFILE_WRITE_THROUGH));
   }
   step("data.private-system-view.target-pin");Check(private_assets::Pin(target,Omit,&pins->assets));std::array<BYTE,32> actual{};
   step("data.private-system-view.target-hash");Check(SourceContent(pins->assets,&actual));Need(actual==content,ERROR_CRC);CheckLinker(pins->assets,linker);

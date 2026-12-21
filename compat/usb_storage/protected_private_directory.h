@@ -12,6 +12,8 @@
 #include <aclapi.h>
 #include <sddl.h>
 
+#include "../framework/extended_length_path.h"
+
 #include <cstring>
 #include <memory>
 #include <string>
@@ -152,10 +154,11 @@ inline DWORD PrivateDirectory(const std::wstring& path, PSID runtime_user = null
       SDDL_REVISION_1, &raw, nullptr)) return fail(Reason::kPolicyDescriptor, GetLastError());
   const LocalMemory security(raw);
   SECURITY_ATTRIBUTES attributes{sizeof(attributes), raw, FALSE};
-  if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
+  const std::wstring native = ExtendedLengthPath(path);
+  if (!CreateDirectoryW(native.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
     return fail(Reason::kCreate, GetLastError());
   }
-  const File directory(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER,
+  const File directory(CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_OWNER,
       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (directory.get() == INVALID_HANDLE_VALUE) return fail(Reason::kOpen, GetLastError());
