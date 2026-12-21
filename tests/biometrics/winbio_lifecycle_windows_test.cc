@@ -43,6 +43,45 @@ static_assert(offsetof(WinbioAsyncResult, parameters.verify.reject) ==
 static_assert(kNotifyCallback == WINBIO_ASYNC_NOTIFY_CALLBACK);
 static_assert(kOperationClose == WINBIO_OPERATION_CLOSE);
 static_assert(kOperationVerify == WINBIO_OPERATION_VERIFY);
+// The unit list WinBioEnumBiometricUnits fills, read by index.
+static_assert(sizeof(WinbioUnitSchema) == sizeof(WINBIO_UNIT_SCHEMA));
+static_assert(offsetof(WinbioUnitSchema, unit_id) == offsetof(WINBIO_UNIT_SCHEMA, UnitId));
+static_assert(offsetof(WinbioUnitSchema, pool_type) == offsetof(WINBIO_UNIT_SCHEMA, PoolType));
+static_assert(offsetof(WinbioUnitSchema, biometric_factor) ==
+              offsetof(WINBIO_UNIT_SCHEMA, BiometricFactor));
+static_assert(offsetof(WinbioUnitSchema, sensor_sub_type) ==
+              offsetof(WINBIO_UNIT_SCHEMA, SensorSubType));
+static_assert(offsetof(WinbioUnitSchema, capabilities) ==
+              offsetof(WINBIO_UNIT_SCHEMA, Capabilities));
+static_assert(offsetof(WinbioUnitSchema, device_instance_id) ==
+              offsetof(WINBIO_UNIT_SCHEMA, DeviceInstanceId));
+static_assert(offsetof(WinbioUnitSchema, description) ==
+              offsetof(WINBIO_UNIT_SCHEMA, Description));
+static_assert(offsetof(WinbioUnitSchema, manufacturer) ==
+              offsetof(WINBIO_UNIT_SCHEMA, Manufacturer));
+static_assert(offsetof(WinbioUnitSchema, model) == offsetof(WINBIO_UNIT_SCHEMA, Model));
+static_assert(offsetof(WinbioUnitSchema, serial_number) ==
+              offsetof(WINBIO_UNIT_SCHEMA, SerialNumber));
+static_assert(offsetof(WinbioUnitSchema, firmware_major) ==
+              offsetof(WINBIO_UNIT_SCHEMA, FirmwareVersion));
+// The identity WinBioVerify and WinBioEnumEnrollments read.
+static_assert(sizeof(WinbioIdentity) == sizeof(WINBIO_IDENTITY));
+static_assert(offsetof(WinbioIdentity, type) == offsetof(WINBIO_IDENTITY, Type));
+static_assert(offsetof(WinbioIdentity, value) == offsetof(WINBIO_IDENTITY, Value));
+static_assert(offsetof(WinbioIdentity, value.sid.size) ==
+              offsetof(WINBIO_IDENTITY, Value.AccountSid.Size));
+static_assert(offsetof(WinbioIdentity, value.sid.data) ==
+              offsetof(WINBIO_IDENTITY, Value.AccountSid.Data));
+static_assert(sizeof(std::declval<WinbioIdentity&>().value.sid.data) ==
+              sizeof(std::declval<WINBIO_IDENTITY&>().Value.AccountSid.Data));
+static_assert(kTypeFingerprint == WINBIO_TYPE_FINGERPRINT);
+static_assert(kPoolSystem == WINBIO_POOL_SYSTEM);
+static_assert(kIdTypeSid == WINBIO_ID_TYPE_SID);
+static_assert(kSubtypeAny == WINBIO_SUBTYPE_ANY);
+static_assert(kUnknownId == WINBIO_E_UNKNOWN_ID);
+static_assert(kCanceledHr == WINBIO_E_CANCELED);
+static_assert(kNoMatch == WINBIO_E_NO_MATCH);
+static_assert(kBadCapture == WINBIO_E_BAD_CAPTURE);
 #endif
 
 std::atomic<int> checks{0}, failures{0};

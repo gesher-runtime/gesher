@@ -174,6 +174,11 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
             handle = nativeStart(request.pid, request.title, request.subtitle,
                     request.description, request.negativeText, request.credentialAllowed,
                     request.attemptsLeft, out);
+        } catch (OutOfMemoryError e) {
+            // The prompt's texts could not be handed to Windows: no prompt, FAILED.
+            SystemServer.log("fingerprint: the prompt's text did not reach Windows: " + e);
+            handle = 0;
+            out[1] = 0;
         } catch (RuntimeException | Error e) {
             sessionEnded();
             throw e;

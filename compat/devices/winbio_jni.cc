@@ -31,19 +31,13 @@ fingerprint::Verification* FromHandle(jlong handle) {
   return reinterpret_cast<fingerprint::Verification*>(static_cast<intptr_t>(handle));
 }
 
-// A Java string as UTF-16; `present` is false for null.
-std::wstring Text(JNIEnv* env, jstring value, bool* present) {
+// A Java string as UTF-16 in *text; `present` is false for null. False when the VM
+// could not give the characters: an OutOfMemoryError is then pending, and the
+// caller makes no further JNI call before it returns to Java.
+bool Text(JNIEnv* env, jstring value, std::wstring* text, bool* present) {
   *present = value != nullptr;
-  if (value == nullptr) return std::wstring();
-  const jchar* chars = env->GetStringChars(value, nullptr);
-  if (chars == nullptr) {
-    *present = false;
-    return std::wstring();
-  }
-  std::wstring text(reinterpret_cast<const wchar_t*>(chars),
-                    static_cast<size_t>(env->GetStringLength(value)));
-  env->ReleaseStringChars(value, chars);
-  return text;
+  *text = gesher::jni::WideStringOf(env, value);
+  return !env->ExceptionCheck();
 }
 
 jint WindowsFingerprint_availability(JNIEnv* env, jclass, jintArray hrOut) {
@@ -61,12 +55,15 @@ jlong WindowsFingerprint_start(JNIEnv* env, jclass, jint pid, jstring title, jst
                                jstring description, jstring negative,
                                jboolean credentialAllowed, jint attemptsLeft,
                                jintArray out) {
-  bool has_title, has_subtitle, has_description, has_negative;
-  std::wstring title_text = Text(env, title, &has_title);
-  std::wstring subtitle_text = Text(env, subtitle, &has_subtitle);
-  std::wstring description_text = Text(env, description, &has_description);
-  std::wstring negative_text = Text(env, negative, &has_negative);
-  fingerprint::Prompt prompt;
+  bool has_title = false, has_subtitle = false, has_description = false, has_negative = false;
+  std::wstring title_text, subtitle_text, description_text, negative_text;
+  if (!Text(env, title, &title_text, &has_title) ||
+      !Text(env, subtitle, &subtitle_text, &has_subtitle) ||
+      !Text(env, description, &description_text, &has_description) ||
+      !Text(env, negative, &negative_text, &has_negative)) {
+    return 0;  // the pending OutOfMemoryError reaches WindowsFingerprint.verify
+  }
+  fingerprint::Prompt prompt{};
   prompt.title = title_text.c_str();
   prompt.subtitle = has_subtitle ? subtitle_text.c_str() : nullptr;
   prompt.description = has_description ? description_text.c_str() : nullptr;
