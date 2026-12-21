@@ -53,8 +53,20 @@ function Show-ModernConfirmDialog {
     $script:ConfirmCancelDefault = [bool]$CancelIsDefault
     return $script:ConfirmAnswer
 }
-function Show-ModernMessageDialog([string] $Title, [string] $Message, [bool] $IsError) {
-    $script:Messages.Add([PSCustomObject]@{ Message = $Message; Thread = [Threading.Thread]::CurrentThread.ManagedThreadId })
+function Show-ModernMessageDialog([string] $Title, [string] $Message, [bool] $IsError, [switch] $OfferPermissionRepair) {
+    $script:Messages.Add([PSCustomObject]@{ Message = $Message; Thread = [Threading.Thread]::CurrentThread.ManagedThreadId
+        OfferRepair = [bool]$OfferPermissionRepair })
+    # The real dialog returns whether Repair permissions was chosen only when it offers it.
+    if ($OfferPermissionRepair) { return $script:RepairChoice }
+}
+# gesher-panel-repair.ps1's follow-ups, which run only once the action released the dashboard.
+function Start-PanelPermissionRepair {
+    $script:RepairCalls.Add([PSCustomObject]@{ Kind = 'start'; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
+    return $false
+}
+function Show-PanelPermissionRepairResult([int] $Code) {
+    $script:RepairCalls.Add([PSCustomObject]@{ Kind = 'result'; Code = $Code; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
+    return $false
 }
 function Refresh-Dashboard {
     $script:Refreshes++
@@ -67,6 +79,8 @@ function Reset-Action {
     $script:UpdateState = @{ Phase = 'Idle' }
     $script:IsBusy = $false
     $script:Messages = [Collections.Generic.List[object]]::new()
+    $script:RepairChoice = $false
+    $script:RepairCalls = [Collections.Generic.List[object]]::new()
     $script:Refreshes = 0; $script:FailRefresh = $false
     $script:Fixture = @{ Delay = 0; Exit = 0; MicrogExit = 0; DownloadFails = $false; NativeLogs = $true; LargeOutput = $false; ExitHost = $false; Hang = $false; SyncExit = 0; Listed = ''; ListedCalls = 0 }
     Save-ActionFixture
@@ -324,12 +338,30 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
             $expected = Get-GesherText 'cp_action_failed' @(15)
             if ($command -eq 'start') { $expected += "`n`n" + (Get-GesherText 'cp_start_drive_help') }
             Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq $expected) 'Drive failure lost its localized recovery guidance or changed an unrelated operation'
+            Assert-Action (-not $script:Messages[0].OfferRepair -and $script:RepairCalls.Count -eq 0) 'A drive failure offered the permission repair'
             Assert-Action ($calls.Count -eq 1 -and $calls[0].Parts.Count -eq 1 -and $calls[0].Parts[0] -eq $command) 'Drive failure guessed a drive or retried a mutation'
+        }
+        foreach ($choose in $false, $true) {
+            Reset-Action
+            $script:Fixture.Exit = 5; Save-ActionFixture
+            $script:RepairChoice = $choose
+            [void](Start-PanelAction 'Device' @{ Command = 'start' }); Drain-Action
+            $calls = Read-ActionCalls
+            Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq
+                ((Get-GesherText 'cp_action_failed' @(5)) + "`n`n" + (Get-GesherText 'cp_start_permission_help'))) 'A start refused access received other advice or lost the repair explanation'
+            Assert-Action ($script:Messages[0].OfferRepair -and $calls.Count -eq 1) 'A start refused access did not offer the repair, or retried'
+            if ($choose) {
+                Assert-Action ($script:RepairCalls.Count -eq 1 -and $script:RepairCalls[0].Kind -eq 'start' -and $script:RepairCalls[0].Released) 'Choosing Repair permissions did not start the repair after the dashboard was released'
+            } else {
+                Assert-Action ($script:RepairCalls.Count -eq 0) 'The repair started without being chosen'
+            }
         }
         Reset-Action
         $script:Fixture.Exit = 5; Save-ActionFixture
-        [void](Start-PanelAction 'Device' @{ Command = 'start' }); Drain-Action
-        Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq (Get-GesherText 'cp_action_failed' @(5))) 'An unrelated startup failure received drive advice'
+        $script:RepairChoice = $true
+        [void](Start-PanelAction 'Device' @{ Command = 'shutdown' }); Drain-Action
+        Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq (Get-GesherText 'cp_action_failed' @(5)) -and
+            -not $script:Messages[0].OfferRepair -and $script:RepairCalls.Count -eq 0) 'A refused shutdown offered the permission repair'
         Reset-Action
         $script:Fixture.Exit = 1060; Save-ActionFixture
         [void](Start-PanelAction 'Device' @{ Command = 'start' }); Drain-Action
@@ -337,6 +369,15 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
             ((Get-GesherText 'cp_action_failed' @(1060)) + "`n`n" + (Get-GesherText 'cp_protected_runtime_missing'))) 'A missing protected runtime lost its setup guidance'
     }
     $script:GesherUiLanguage = 'en'
+
+    # The repair runs as its own operation. Without an installed helper nothing
+    # is elevated and its unfinished result is shown once the dashboard is released.
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/package/gesher-panel-repair.ps1') -Destination $here
+    Reset-Action
+    [void](Start-PanelAction 'PermissionRepair' @{ DesktopSid = 'S-1-5-21-1-2-3-1001' }); Drain-Action
+    Assert-Action ($script:Messages.Count -eq 0 -and (Read-ActionCalls).Count -eq 0) 'The repair operation reported an error or ran a device command'
+    Assert-Action ($script:RepairCalls.Count -eq 1 -and $script:RepairCalls[0].Kind -eq 'result' -and $script:RepairCalls[0].Code -eq 2 -and
+        $script:RepairCalls[0].Released) 'The repair result was not shown, or was shown before the dashboard was released'
 
     Reset-Action
     $literal = Join-Path $here "שלום [x] '{1};`$data.apk"

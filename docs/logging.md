@@ -233,6 +233,44 @@ a `data.protected-parent` stage with `win32=5`. New diagnostics distinguish
 `data.protected-parent.grant` (adding the exact runtime traversal grant). Export
 diagnostics rather than opening protected log directories through Explorer.
 
+#### From the Control Center
+
+When **Start Device** fails with `win32=5` (exit code 5), the error dialog
+explains this cause and offers **Repair permissions…**. The Control Center
+cannot read the broker's startup record itself (only SYSTEM and Administrators
+can), so it offers the action for every start refused access and lets the
+helper decide. Choosing it shows a confirmation that names what is removed and
+that apps and data are kept; only then is the installed helper started
+elevated, and Windows asks for administrator approval. The Control Center passes
+the SID of the desktop user it runs as, read before elevation, so an
+administrator who approves from another account does not substitute their own.
+The helper runs with `-FromStartupRecord`: it reads
+`protected-startup.log` in the installed `Gesher Raw USB Broker` directory and
+continues only when that record ends with
+`private_directory_reason=ace_desktop_user` for `win32=5` at
+`data.protected-parent.validate` (the container) or
+`data.desktop-owner-root.validate` (the desktop user's own
+`Gesher Protected Android\<desktop SID>` directory). It then removes that one
+grant from that directory under the rules below, or changes nothing. The
+dialog reports the result: removed, with an offer to start the device again;
+administrator approval declined; the record does not show this grant;
+different permissions, a link or an unsupported drive (refused, nothing
+changed); the record could not be read; or an unfinished repair with its exit
+code. Nothing runs automatically and nothing is reset recursively. If both
+directories carry the grant, the next start reports the second one and the
+dialog offers the repair again.
+
+| Helper exit code (`-FromStartupRecord`) | Meaning |
+| --- | --- |
+| `0` | The one grant was removed and verified; a backup was written |
+| `10` | The last startup record does not show this grant; nothing changed |
+| `11` | Different or unexpected permissions or ownership; refused, nothing changed |
+| `12` | A link or a location other than a fixed local drive; refused, nothing changed |
+| `13` | The startup record could not be read; nothing changed |
+| other | The repair did not complete; export diagnostics |
+
+#### From an administrator PowerShell
+
 For this specific accidental grant, close Gesher/Explorer windows and open
 Windows PowerShell **as administrator**, then invoke the installed helper with
 the original desktop user's exact SID from a **full, private** diagnostics ACL report:
@@ -243,14 +281,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Progr
 
 Use the actual installation directory when it differs. When UAC uses a different
 administrator account, keep the affected desktop user's SID; do not substitute
-the administrator's SID. `-ExecutionPolicy Bypass` applies to this process only;
+the administrator's SID. The SID is a local (`S-1-5-21-…`) or Microsoft Entra ID
+(`S-1-12-1-…`) account. For a failure at `data.desktop-owner-root.validate`, add
+`-Target DesktopOwnerRoot` to repair that user's
+`Gesher Protected Android\<desktop SID>` directory instead of the container.
+`-ExecutionPolicy Bypass` applies to this process only;
 it does not change the machine or user execution policy.
 
-The helper pins the local ProgramData path and protected container, rejects
+The helper pins the local ProgramData path and protected container (and, for
+`DesktopOwnerRoot`, the desktop user's directory named by the validated SID), rejects
 reparse points, and accepts only a SYSTEM-owned protected DACL with the exact
 reported Explorer grant and the expected SYSTEM, Administrators, runtime and
 AppContainer grants. It flushes a create-new, administrator-protected DACL backup
-inside the protected container, using a root-relative native create on the held
+inside the repaired directory, using a root-relative native create on the held
 directory handle with reparse refusal, before removing that **one ACE**. The resulting
 DACL is verified on the same held directory object. Owner, SACL, all other ACEs,
 application files and descendant DACLs remain unchanged. The protected
@@ -258,7 +301,7 @@ inheritance boundary is preserved; Windows may normalize the DACL's
 `AUTO_INHERITED` bookkeeping flag. The native startup trust check stays strict;
 this is an explicit repair, never an automatic bypass.
 
-The command prints the backup location and only reports the container repair.
+The command prints the backup location and only reports that directory's repair.
 It does not certify the integrity of data previously exposed through altered
 permissions, repair other directories, or promise that Android will start. If
 another startup failure remains, export diagnostics again. Unknown trustees,

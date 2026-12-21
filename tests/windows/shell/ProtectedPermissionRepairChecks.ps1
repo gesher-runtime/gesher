@@ -285,6 +285,62 @@ try {
         finally { $heldRoot.Dispose() }
     }
     Write-Output 'Root-relative backup: in-place post-pin reparse mutation did not write outside the pinned directory.'
+    # The desktop user's own directory below the container (startup stage
+    # data.desktop-owner-root.validate): the same single grant is removed there,
+    # and neither the container above it nor the profile root below it changes.
+    $ownerAnchor = New-RepairRoot 'owner-root' "O:SYG:SYD:P$basic$runtimeAce"
+    $ownerContainer = Join-Path $ownerAnchor 'Gesher Protected Android'
+    $ownerRoot = Join-Path $ownerContainer $desktop
+    [PermissionRepairFixture]::Directory($ownerRoot, "O:SYG:SYD:P$basic$explorer(A;;0x1000a0;;;$runtime)")
+    $profileRoot = Join-Path $ownerRoot 'desktop-0123'
+    [PermissionRepairFixture]::Directory($profileRoot, "O:SYG:SYD:P$basic(A;OICI;FA;;;$runtime)")
+    $containerBefore = (Get-Acl -LiteralPath $ownerContainer).Sddl
+    $profileBefore = (Get-Acl -LiteralPath $profileRoot).Sddl
+    $ownerBefore = [Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $ownerRoot).Sddl).GetSddlForm(
+        [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
+    $ownerBackup = [GesherPermissionRepair]::RepairOwnerRootAtAnchor($ownerAnchor, $desktop, $runtime)
+    $ownerAfter = Get-Acl -LiteralPath $ownerRoot
+    $ownerAces = @($ownerAfter.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    Assert-Repair (@($ownerAces | Where-Object { $_.IdentityReference.Value -eq $desktop }).Count -eq 0) 'Explorer grant remains on the desktop-owner directory'
+    Assert-Repair (@($ownerAces | Where-Object { $_.IdentityReference.Value -eq $runtime }).Count -eq 1) 'Runtime traversal grant changed on the desktop-owner directory'
+    Assert-Repair ($ownerAfter.AreAccessRulesProtected -and $ownerAfter.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') 'Desktop-owner directory boundary or owner changed'
+    Assert-Repair ((Get-Acl -LiteralPath $ownerContainer).Sddl -ceq $containerBefore) 'Desktop-owner repair changed the container'
+    Assert-Repair ((Get-Acl -LiteralPath $profileRoot).Sddl -ceq $profileBefore) 'Desktop-owner repair changed the profile root below it'
+    Assert-Repair ((Split-Path -Parent $ownerBackup) -ceq $ownerRoot -and [IO.File]::ReadAllText($ownerBackup).Contains($ownerBefore)) 'Desktop-owner backup missing or outside its directory'
+    function Assert-OwnerRefused([string] $Anchor, [string] $Sid = $desktop, [int] $Exit = 11) {
+        $root = Join-Path (Join-Path $Anchor 'Gesher Protected Android') $Sid
+        $before = if (Test-Path -LiteralPath $root) { (Get-Acl -LiteralPath $root).Sddl } else { $null }
+        $filesBefore = if ($before) { @(Get-ChildItem -LiteralPath $root -Force).Count } else { 0 }
+        $code = $null
+        try { [void][GesherPermissionRepair]::RepairOwnerRootAtAnchor($Anchor, $Sid, $runtime) }
+        catch { $code = Get-GesherRepairFailureExit $_.Exception }
+        Assert-Repair ($code -eq $Exit) "Unsafe desktop-owner fixture was not refused as $Exit (got $code)"
+        if ($before) {
+            Assert-Repair ((Get-Acl -LiteralPath $root).Sddl -ceq $before) 'Refused desktop-owner repair changed its security'
+            Assert-Repair (@(Get-ChildItem -LiteralPath $root -Force).Count -eq $filesBefore) 'Refused desktop-owner repair created files'
+        }
+    }
+    Assert-OwnerRefused $ownerAnchor # A second invocation must not reset a healthy directory.
+    Assert-OwnerRefused $ownerAnchor 'S-1-5-21-1-2-3-1001' 1 # Another user's directory does not exist: nothing is created.
+    Assert-Repair (-not (Test-Path -LiteralPath (Join-Path $ownerContainer 'S-1-5-21-1-2-3-1001'))) 'A refused desktop-owner repair created a directory'
+    function New-OwnerRoot([string] $Name, [string] $Sddl) {
+        $anchor = New-RepairRoot $Name "O:SYG:SYD:P$basic$runtimeAce"
+        [PermissionRepairFixture]::Directory((Join-Path (Join-Path $anchor 'Gesher Protected Android') $desktop), $Sddl)
+        return $anchor
+    }
+    Assert-OwnerRefused (New-OwnerRoot 'owner-unknown-trustee' "O:SYG:SYD:P$basic$explorer(A;;0x1000a0;;;$runtime)(A;;FR;;;BU)")
+    Assert-OwnerRefused (New-OwnerRoot 'owner-unexpected-flags' "O:SYG:SYD:P$basic(A;;FA;;;$desktop)(A;;0x1000a0;;;$runtime)")
+    Assert-OwnerRefused (New-OwnerRoot 'owner-unexpected-rights' "O:SYG:SYD:P$basic(A;OICI;0x1301bf;;;$desktop)(A;;0x1000a0;;;$runtime)")
+    Assert-OwnerRefused (New-OwnerRoot 'owner-unprotected' "O:SYG:SYD:$basic$explorer(A;;0x1000a0;;;$runtime)")
+    Assert-OwnerRefused (New-OwnerRoot 'owner-wrong-owner' "O:BAG:SYD:P$basic$explorer(A;;0x1000a0;;;$runtime)")
+    $ownerTarget = New-OwnerRoot 'owner-junction-target' "O:SYG:SYD:P$basic$explorer(A;;0x1000a0;;;$runtime)"
+    $linkedOwnerAnchor = New-RepairRoot 'owner-junction' "O:SYG:SYD:P$basic$runtimeAce"
+    $linkedOwner = Join-Path (Join-Path $linkedOwnerAnchor 'Gesher Protected Android') $desktop
+    $null = New-Item -ItemType Junction -Path $linkedOwner -Target (Join-Path (Join-Path $ownerTarget 'Gesher Protected Android') $desktop)
+    try {
+        Assert-OwnerRefused $linkedOwnerAnchor $desktop 12
+    } finally { (Get-Item -LiteralPath $linkedOwner -Force).Delete() }
+    Write-Output 'Desktop-owner directory repair: exact grant removed below an unchanged container; refusals and links passed.'
     Write-Output 'Protected permission repair: exact grant removed; backup, data, descendant ACLs, trust boundaries and reparse refusal passed.'
 } finally {
     if ($null -ne $childObserver) { $childObserver.Dispose() }

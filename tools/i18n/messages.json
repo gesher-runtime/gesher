@@ -830,6 +830,70 @@
       "en": "The protected Android runtime is not installed on this PC (Windows reports that its service does not exist). Run protected-runtime-setup.exe from the folder that contains gesher-app.exe and approve the administrator prompt, then try again. The standard Gesher Setup installs it automatically.",
       "he": "רכיב ההפעלה המוגן של גשר אינו מותקן במחשב זה (Windows מדווח שהשירות שלו אינו קיים). יש להפעיל את protected-runtime-setup.exe מהתיקייה שבה נמצא gesher-app.exe ולאשר את בקשת הרשאות מנהל, ואז לנסות שוב. התקנה רגילה של גשר מתקינה אותו באופן אוטומטי."
     },
+    "cp_start_permission_help": {
+      "en": "Windows denied access while starting the device. If Gesher's protected data folder was opened in File Explorer and Continue was chosen, Windows added a permission for your account that the protected system refuses. Repair permissions checks Gesher's startup record and removes only that permission. Do not change folder permissions manually or delete data.",
+      "he": "Windows מנע גישה בזמן הפעלת המערכת. אם תיקיית הנתונים המוגנת של גשר נפתחה בסייר הקבצים ונבחר \"המשך\", Windows הוסיף לחשבון שלך הרשאה שהמערכת המוגנת דוחה. \"תיקון הרשאות\" בודק את רשומת ההפעלה של גשר ומסיר רק את ההרשאה הזו. אין לשנות הרשאות תיקיות ידנית או למחוק נתונים."
+    },
+    "cp_btn_repair_permissions": {
+      "en": "Repair permissions…",
+      "he": "תיקון הרשאות…"
+    },
+    "cp_permission_repair_title": {
+      "en": "Repair permissions",
+      "he": "תיקון הרשאות"
+    },
+    "cp_permission_repair_confirm": {
+      "en": "When Gesher's protected data folder is opened in File Explorer and Continue is chosen, Windows adds a permission for your account to it. The protected system refuses to start while that permission is there.",
+      "he": "כשתיקיית הנתונים המוגנת של גשר נפתחת בסייר הקבצים ונבחר \"המשך\", Windows מוסיף לה הרשאה לחשבון שלך. המערכת המוגנת לא תופעל כל עוד ההרשאה הזו קיימת."
+    },
+    "cp_permission_repair_confirm_detail": {
+      "en": "Gesher first checks its startup record. Only if the record shows this permission is the one permission Windows added for your account removed. Your apps and data are kept, nothing else is changed, and a backup of the folder's previous permissions is saved. Windows will ask for administrator approval.",
+      "he": "גשר בודק תחילה את רשומת ההפעלה שלו. רק אם הרשומה מראה את ההרשאה הזו, תוסר ההרשאה היחידה ש־Windows הוסיף לחשבון שלך. האפליקציות והנתונים נשמרים, שום דבר אחר אינו משתנה, וגיבוי של ההרשאות הקודמות של התיקייה נשמר. Windows יבקש אישור מנהל."
+    },
+    "cp_permission_repair_confirm_button": {
+      "en": "Repair",
+      "he": "תיקון"
+    },
+    "cp_permission_repair_running": {
+      "en": "Repairing permissions…",
+      "he": "מתקן הרשאות…"
+    },
+    "cp_permission_repair_done": {
+      "en": "The permission Windows added for your account was removed. Your apps and data were not changed. Start the device now?",
+      "he": "ההרשאה ש־Windows הוסיף לחשבון שלך הוסרה. האפליקציות והנתונים לא השתנו. להפעיל את המערכת עכשיו?"
+    },
+    "cp_permission_repair_later": {
+      "en": "Not now",
+      "he": "לא עכשיו"
+    },
+    "cp_permission_repair_cancelled": {
+      "en": "Administrator approval was not given. Nothing was changed.",
+      "he": "לא ניתן אישור מנהל. דבר לא שונה."
+    },
+    "cp_permission_repair_not_applicable": {
+      "en": "Gesher's startup record does not show the permission Windows adds in File Explorer, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "רשומת ההפעלה של גשר אינה מראה את ההרשאה ש־Windows מוסיף בסייר הקבצים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_permission_repair_refused": {
+      "en": "The folder's permissions differ from what Windows adds in File Explorer, so nothing was changed. Export diagnostics and ask for help; do not change folder permissions manually.",
+      "he": "ההרשאות של התיקייה שונות ממה ש־Windows מוסיף בסייר הקבצים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה; אין לשנות הרשאות תיקיות ידנית."
+    },
+    "cp_permission_repair_refused_location": {
+      "en": "The protected data folder is a link or is not on a fixed local drive, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "תיקיית הנתונים המוגנת היא קישור או שאינה בכונן מקומי קבוע, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_permission_repair_record_unavailable": {
+      "en": "Gesher's startup record could not be read, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "לא ניתן לקרוא את רשומת ההפעלה של גשר, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_permission_repair_failed": {
+      "en": "The permission repair did not complete (code {0}). Export diagnostics and ask for help; do not change folder permissions manually.",
+      "he": "תיקון ההרשאות לא הושלם (קוד {0}). יש לייצא לוגים ולבקש עזרה; אין לשנות הרשאות תיקיות ידנית."
+    },
+    "cp_permission_repair_unavailable": {
+      "en": "Repair permissions is not available for this Windows account.",
+      "he": "תיקון הרשאות אינו זמין עבור חשבון Windows זה."
+    },
     "cp_action_finish": {
       "en": "Wait for the current operation to finish before closing.",
       "he": "יש להמתין לסיום הפעולה הנוכחית לפני הסגירה."

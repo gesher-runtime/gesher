@@ -179,6 +179,8 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
     $SubTitle = if ($OptionalText) { $literalMessage } else { $null }
     $ConfirmText = $literalMessage; $CancelText = $literalMessage
     $IsDanger = $true; $IsWarning = $false; $IsError = $OptionalText
+    # A start refused access offers Repair permissions beside diagnostics.
+    $OfferPermissionRepair = $OptionalText
     $flowDirection = if ($script:GesherUiLanguage -eq 'he') { 'RightToLeft' } else { 'LeftToRight' }
     . ([scriptblock]::Create(($statements[0..($loadAt - 1)] | ForEach-Object { $_.Extent.Text }) -join [Environment]::NewLine))
     $viewName = if ($FunctionName -eq 'Show-ModernConfirmDialog') { 'confirm' } else { 'message' }
@@ -229,6 +231,13 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
             Assert-Dialog ($script:DiagnosticsAction -ceq 'Export') 'Error action invokes full diagnostics export'
         } else {
             Assert-Dialog ($diagnostics.Visibility -eq 'Collapsed' -and $null -eq $diagnostics.Handler) 'Information dialog does not offer error diagnostics'
+        }
+        $repair = $dialog.FindName('BtnRepair')
+        if ($OfferPermissionRepair) {
+            Assert-Dialog ($repair.Visibility -eq 'Visible' -and $repair.Content -ceq (Get-GesherText 'cp_btn_repair_permissions') -and
+                $null -ne $repair.Handler -and -not $choice.Repair) 'A refused start offers Repair permissions with its localized label'
+        } else {
+            Assert-Dialog ($repair.Visibility -eq 'Collapsed' -and $null -eq $repair.Handler) 'Other messages do not offer Repair permissions'
         }
     }
 }

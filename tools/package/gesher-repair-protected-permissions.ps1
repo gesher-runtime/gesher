@@ -1,7 +1,12 @@
 # Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
-param([string] $DesktopSid)
+param([string] $DesktopSid,
+    [ValidateSet('ProtectedParent','DesktopOwnerRoot')][string] $Target = 'ProtectedParent',
+    [switch] $FromStartupRecord)
 # Explicit administrator recovery for the single Explorer "Continue" grant.
 # Android startup keeps rejecting unexpected protected-root permissions.
+# -FromStartupRecord (the Control Center's Repair permissions action) repairs
+# only the directory the broker's last startup record names for that grant,
+# and reports the outcome as one of the exit codes defined below.
 function Initialize-GesherPermissionRepair {
     if ('GesherPermissionRepair' -as [type]) { return }
     Add-Type -TypeDefinition @'
@@ -16,6 +21,13 @@ using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 public static class GesherPermissionRepair {
+    // A refusal: the helper recognized something it does not repair and
+    // changed nothing. Location covers links and unsupported drives.
+    public sealed class Refused : InvalidOperationException {
+        public readonly bool Location;
+        public Refused(string message, bool location) : base(message) { Location = location; }
+    }
+    static Refused Refuse(string message) { return new Refused(message, false); }
     const uint ReadAttributes = 0x80, ReadControl = 0x20000, MaximumAllowed = 0x02000000;
     const uint DirectoryFlags = 0x02000000 | 0x00200000, ShareReadWrite = 3;
     const uint OwnerInformation = 1, DaclInformation = 4;
@@ -65,7 +77,7 @@ public static class GesherPermissionRepair {
         try {
             FileInformation info; Check(GetFileInformationByHandle(handle, out info), "Inspect " + path);
             if ((info.Attributes & 0x10) == 0 || (info.Attributes & 0x400) != 0)
-                throw new InvalidOperationException("Not a real directory: " + path);
+                throw new Refused("Not a real directory: " + path, true);
             return handle;
         } catch { handle.Dispose(); throw; }
     }
@@ -96,34 +108,34 @@ public static class GesherPermissionRepair {
     static RawAcl ValidatedAcl(RawSecurityDescriptor original, string desktop, string runtime) {
         if (original.Owner == null || original.Owner.Value != "S-1-5-18" ||
             original.DiscretionaryAcl == null || (original.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0)
-            throw new InvalidOperationException("Expected a SYSTEM-owned protected DACL; no repair performed");
+            throw Refuse("Expected a SYSTEM-owned protected DACL; no repair performed");
         bool system = false, administrators = false; int removed = 0;
         var result = new RawAcl(original.DiscretionaryAcl.Revision, original.DiscretionaryAcl.Count);
         foreach (GenericAce item in original.DiscretionaryAcl) {
             var ace = item as CommonAce;
             if (ace == null || ace.IsCallback || ace.AceQualifier != AceQualifier.AccessAllowed)
-                throw new InvalidOperationException("Unsupported ACE; no repair performed");
+                throw Refuse("Unsupported ACE; no repair performed");
             string sid = ace.SecurityIdentifier.Value;
             if (sid == desktop) {
                 if (ace.AceFlags != (AceFlags.ObjectInherit | AceFlags.ContainerInherit) || ace.AccessMask != FullControl || ++removed != 1)
-                    throw new InvalidOperationException("Desktop grant differs from Explorer Continue; no repair performed");
+                    throw Refuse("Desktop grant differs from Explorer Continue; no repair performed");
                 continue;
             }
             if (sid == "S-1-5-18" || sid == "S-1-5-32-544") {
                 if (ace.AccessMask != FullControl || ace.AceFlags != (AceFlags.ObjectInherit | AceFlags.ContainerInherit))
-                    throw new InvalidOperationException("Unexpected administrator/system grant; no repair performed");
+                    throw Refuse("Unexpected administrator/system grant; no repair performed");
                 if (sid == "S-1-5-18") system = true; else administrators = true;
             } else if (sid == runtime || PackageSid(sid)) {
                 if (ace.AccessMask != Traverse || ace.AceFlags != AceFlags.None)
-                    throw new InvalidOperationException("Unexpected runtime/package grant; no repair performed");
+                    throw Refuse("Unexpected runtime/package grant; no repair performed");
             } else if (sid == "S-1-3-4") {
                 if (ace.AccessMask != ReadControl || ace.AceFlags != AceFlags.None)
-                    throw new InvalidOperationException("Unexpected OWNER RIGHTS grant; no repair performed");
-            } else throw new InvalidOperationException("Unrecognized trustee " + sid + "; no repair performed");
+                    throw Refuse("Unexpected OWNER RIGHTS grant; no repair performed");
+            } else throw Refuse("Unrecognized trustee " + sid + "; no repair performed");
             result.InsertAce(result.Count, item.Copy());
         }
         if (!system || !administrators || removed != 1)
-            throw new InvalidOperationException("Expected exactly one Explorer grant and full SYSTEM/Administrators grants; no repair performed");
+            throw Refuse("Expected exactly one Explorer grant and full SYSTEM/Administrators grants; no repair performed");
         return result;
     }
     sealed class HeldBackup : IDisposable {
@@ -188,25 +200,44 @@ public static class GesherPermissionRepair {
             } catch { if (stream != null) stream.Dispose(); else file.Dispose(); throw; }
         } finally { LocalFree(descriptor); }
     }
-    public static string Repair(string programData, string desktopSid) {
+    // A local account or a Microsoft Entra ID account: the desktop users the
+    // broker names its per-user directory after. Never a group or service.
+    public static string DesktopUser(string desktopSid) {
+        var desktop = new SecurityIdentifier(desktopSid);
+        if (!System.Text.RegularExpressions.Regex.IsMatch(desktop.Value, @"\AS-1-(?:5-21|12-1)-(?:[0-9]+-){3}[0-9]+\z"))
+            throw new ArgumentException("Specify the original desktop user's S-1-5-21 or S-1-12-1 SID");
+        return desktop.Value;
+    }
+    public static string Repair(string programData, string desktopSid) { return Repair(programData, desktopSid, false); }
+    // ownerRoot: the desktop user's own directory below the container
+    // (startup stage data.desktop-owner-root.validate), which the broker
+    // creates with the same SYSTEM-owned protected DACL and runtime traverse grant.
+    public static string Repair(string programData, string desktopSid, bool ownerRoot) {
         using (var identity = WindowsIdentity.GetCurrent()) {
             var principal = new WindowsPrincipal(identity);
             if (!principal.IsInRole(WindowsBuiltInRole.Administrator)) throw new InvalidOperationException("Run Windows PowerShell as administrator");
         }
-        var desktop = new SecurityIdentifier(desktopSid);
-        if (!System.Text.RegularExpressions.Regex.IsMatch(desktop.Value, @"\AS-1-5-21-(?:[0-9]+-){3}[0-9]+\z"))
-            throw new ArgumentException("Specify the original desktop user's S-1-5-21 SID");
+        string desktop = DesktopUser(desktopSid);
         string runtime = ((SecurityIdentifier)new NTAccount("NT SERVICE", "GesherProtectedRuntime").Translate(typeof(SecurityIdentifier))).Value;
-        return RepairAtAnchor(programData, desktop.Value, runtime);
+        return ownerRoot ? RepairOwnerRootAtAnchor(programData, desktop, runtime) : RepairAtAnchor(programData, desktop, runtime);
     }
     // Same production path used by isolated Windows fixtures; only the anchor and
     // exact runtime SID differ. No arbitrary target child path can be supplied.
     public static string RepairAtAnchor(string anchor, string desktop, string runtime) {
+        return RepairPinned(anchor, desktop, runtime, false);
+    }
+    // The desktop user's directory, named by that user's validated SID: the only
+    // name below the container this helper ever opens.
+    public static string RepairOwnerRootAtAnchor(string anchor, string desktop, string runtime) {
+        return RepairPinned(anchor, DesktopUser(desktop), runtime, true);
+    }
+    static string RepairPinned(string anchor, string desktop, string runtime, bool ownerRoot) {
         anchor = Path.GetFullPath(anchor).TrimEnd('\\');
         string drive = Path.GetPathRoot(anchor);
         if (String.IsNullOrEmpty(drive) || drive.Length != 3 || drive[1] != ':' || GetDriveType(drive) != 3)
-            throw new InvalidOperationException("Only a fixed local drive is supported");
-        string path = Path.Combine(anchor, Container);
+            throw new Refused("Only a fixed local drive is supported", true);
+        string container = Path.Combine(anchor, Container);
+        string path = ownerRoot ? Path.Combine(container, desktop) : container;
         var pins = new List<SafeFileHandle>();
         try {
             // Every component is opened without following reparse points and held
@@ -216,6 +247,7 @@ public static class GesherPermissionRepair {
             foreach (string part in anchor.Substring(drive.Length).Split(new char[]{'\\'}, StringSplitOptions.RemoveEmptyEntries)) {
                 current = Path.Combine(current, part); pins.Add(Pin(current, false));
             }
+            if (ownerRoot) pins.Add(Pin(container, false));
             var root = Pin(path, true); pins.Add(root);
             var original = Read(root); var repaired = ValidatedAcl(original, desktop, runtime);
             using (var heldBackup = Backup(root, path, desktop, original)) {
@@ -223,7 +255,7 @@ public static class GesherPermissionRepair {
             var before = Read(root);
             if (before.Owner.Value != original.Owner.Value || before.ControlFlags != original.ControlFlags ||
                 !Equal(Bytes(before.DiscretionaryAcl), Bytes(original.DiscretionaryAcl)))
-                throw new InvalidOperationException("Root security changed during backup; no repair performed. Backup: " + backup);
+                throw Refuse("Root security changed during backup; no repair performed. Backup: " + backup);
             byte[] bytes = Bytes(repaired);
             // SetSecurityInfo performs user-mode automatic inheritance over
             // existing descendants on supported Windows hosts, even though its
@@ -249,16 +281,83 @@ public static class GesherPermissionRepair {
 }
 '@
 }
-function Repair-GesherProtectedRootPermissions([string] $DesktopSid) {
+function Repair-GesherProtectedRootPermissions([string] $DesktopSid,
+    [ValidateSet('ProtectedParent','DesktopOwnerRoot')][string] $Target = 'ProtectedParent') {
     Initialize-GesherPermissionRepair
     $anchor = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
     if ([string]::IsNullOrWhiteSpace($anchor)) { throw 'Windows ProgramData location is unavailable' }
-    [GesherPermissionRepair]::Repair($anchor, $DesktopSid)
+    [GesherPermissionRepair]::Repair($anchor, $DesktopSid, $Target -eq 'DesktopOwnerRoot')
+}
+# Exit codes of -FromStartupRecord. The Control Center shows each one; a
+# cancelled administrator prompt never starts this script (ERROR_CANCELLED).
+$script:GesherRepairExit = @{ Repaired = 0; Failed = 1; NotApplicable = 10; RefusedPermissions = 11
+    RefusedLocation = 12; RecordUnavailable = 13 }
+# The directory whose validation the broker's last startup record reports as
+# failing with ERROR_ACCESS_DENIED because of an allow entry for the desktop
+# user (private_directory_reason=ace_desktop_user), or $null. The record is
+# one fixed-format line; its reason code is always its last field.
+function Get-GesherStartupRepairTarget([AllowNull()][string] $Record) {
+    if ([string]::IsNullOrEmpty($Record)) { return $null }
+    $line = $Record.TrimEnd("`r", "`n")
+    if ($line.Contains("`n") -or $line.Contains("`r")) { return $null }
+    $match = [regex]::Match($line, '\AGesher protected startup: stage=(?<stage>[a-z0-9.-]+) win32=(?<win32>[0-9]+) (?:[^ ]+ )*private_directory_reason=(?<reason>[a-z_]+)\z')
+    if (-not $match.Success -or $match.Groups['win32'].Value -cne '5' -or $match.Groups['reason'].Value -cne 'ace_desktop_user') {
+        return $null
+    }
+    switch -CaseSensitive ($match.Groups['stage'].Value) {
+        'data.protected-parent.validate' { return 'ProtectedParent' }
+        'data.desktop-owner-root.validate' { return 'DesktopOwnerRoot' }
+    }
+    return $null
+}
+# The installed broker's last startup record. Only SYSTEM and Administrators
+# can read or write it; this helper reads it elevated and never follows a link.
+function Read-GesherProtectedStartupRecord {
+    $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
+    if ([string]::IsNullOrWhiteSpace($programFiles)) { return $null }
+    $path = Join-Path $programFiles 'Gesher Raw USB Broker\protected-startup.log'
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 4096) {
+        return $null
+    }
+    return [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII)
+}
+# Classifies a repair failure for -FromStartupRecord: a refusal changed nothing.
+function Get-GesherRepairFailureExit([Exception] $Failure) {
+    $cause = $Failure
+    while ($cause -is [Management.Automation.MethodInvocationException] -and $null -ne $cause.InnerException) { $cause = $cause.InnerException }
+    if ($cause.GetType().FullName -eq 'GesherPermissionRepair+Refused') {
+        if ($cause.Location) { return $script:GesherRepairExit.RefusedLocation }
+        return $script:GesherRepairExit.RefusedPermissions
+    }
+    return $script:GesherRepairExit.Failed
 }
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
     if ([string]::IsNullOrWhiteSpace($DesktopSid)) { throw 'Specify -DesktopSid with the original desktop user SID from diagnostics.' }
-    $backup = Repair-GesherProtectedRootPermissions $DesktopSid
-    Write-Output "Removed the matching Explorer grant from the protected container only. DACL backup: $backup"
+    if ($FromStartupRecord) {
+        $record = $null
+        try { $record = Read-GesherProtectedStartupRecord } catch { }
+        if ($null -eq $record) {
+            Write-Output 'The protected startup record could not be read. Nothing was changed.'
+            exit $script:GesherRepairExit.RecordUnavailable
+        }
+        # A separate variable: $Target's ValidateSet would reject $null.
+        $recordTarget = Get-GesherStartupRepairTarget $record
+        if (-not $recordTarget) {
+            Write-Output 'The last protected startup did not fail because of a grant for the desktop user. Nothing was changed.'
+            exit $script:GesherRepairExit.NotApplicable
+        }
+        try { $backup = Repair-GesherProtectedRootPermissions $DesktopSid $recordTarget }
+        catch {
+            Write-Output $_.Exception.Message
+            exit (Get-GesherRepairFailureExit $_.Exception)
+        }
+        Write-Output "Removed the matching Explorer grant ($recordTarget) only. DACL backup: $backup"
+        exit $script:GesherRepairExit.Repaired
+    }
+    $backup = Repair-GesherProtectedRootPermissions $DesktopSid $Target
+    $what = if ($Target -eq 'DesktopOwnerRoot') { "the desktop user's directory in the protected container" } else { 'the protected container' }
+    Write-Output "Removed the matching Explorer grant from $what only. DACL backup: $backup"
     Write-Output 'No application files or descendant permissions were changed. Try starting Gesher again; export diagnostics if another failure remains.'
 }

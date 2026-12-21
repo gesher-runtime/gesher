@@ -226,6 +226,7 @@ $btnMicrogSettings.Add_Click({
 # Accounts, runtime actions, installing apps, per-app actions and support.
 . (Join-Path $here 'gesher-panel-accounts.ps1')
 . (Join-Path $here 'gesher-panel-background-actions.ps1')
+. (Join-Path $here 'gesher-panel-repair.ps1')
 . (Join-Path $here 'gesher-panel-install.ps1')
 . (Join-Path $here 'gesher-panel-app-actions.ps1')
 . (Join-Path $here 'gesher-panel-support.ps1')

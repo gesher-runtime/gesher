@@ -1,0 +1,204 @@
+# Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+# The Control Center's Repair permissions action and the repair helper's
+# -FromStartupRecord decision. Runs on Windows PowerShell 5.1 and PowerShell 7;
+# the checks that need a Windows account or process run on Windows only. The
+# repair of real ACLs is ProtectedPermissionRepairChecks.ps1 (administrator).
+param([string] $PanelPath = (Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'))
+$ErrorActionPreference = 'Stop'
+$package = Split-Path ([IO.Path]::GetFullPath($PanelPath))
+$onWindows = $PSVersionTable.PSEdition -ne 'Core' -or $IsWindows
+$script:Checks = 0
+function Assert-Repair([bool] $Condition, [string] $Message) {
+    if (-not $Condition) { throw $Message }
+    $script:Checks++
+}
+
+# --- The helper reads the record; only its two Explorer-grant stages qualify.
+. (Join-Path $package 'gesher-repair-protected-permissions.ps1')
+function New-StartupRecord([string] $Stage, [string] $Win32 = '5', [string] $Reason = 'ace_desktop_user', [string] $Middle = '') {
+    # The broker's exact field order (RecordStartup in protected_runtime_session.cc).
+    $line = "Gesher protected startup: stage=$Stage win32=$Win32 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none$Middle"
+    if ($Reason) { $line += " private_directory_reason=$Reason" }
+    return $line + "`r`n"
+}
+Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.protected-parent.validate')) -ceq 'ProtectedParent') 'Container grant not recognized'
+Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-owner-root.validate')) -ceq 'DesktopOwnerRoot') 'Desktop-owner grant not recognized'
+Assert-Repair ((Get-GesherStartupRepairTarget ((New-StartupRecord 'data.protected-parent.validate').TrimEnd())) -ceq 'ProtectedParent') 'A record without its line end was not recognized'
+Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-owner-root.validate' -Middle ' broker_exit=0xc0000135 runtime_acl_phase=query-dacl runtime_acl_path=a b')) -ceq 'DesktopOwnerRoot') 'Optional fields hid the reason'
+foreach ($case in @(
+        @{ Name = 'another reason'; Record = (New-StartupRecord 'data.protected-parent.validate' -Reason 'ace_other_account') },
+        @{ Name = 'a capability'; Record = (New-StartupRecord 'data.desktop-owner-root.validate' -Reason 'ace_capability') },
+        @{ Name = 'no reason'; Record = (New-StartupRecord 'data.protected-parent.validate' -Reason '') },
+        @{ Name = 'another error'; Record = (New-StartupRecord 'data.protected-parent.validate' -Win32 '87') },
+        @{ Name = 'error 50'; Record = (New-StartupRecord 'data.protected-parent.validate' -Win32 '50') },
+        @{ Name = 'the grant stage'; Record = (New-StartupRecord 'data.protected-parent.grant') },
+        @{ Name = 'the private root'; Record = (New-StartupRecord 'data.desktop-private-root.validate') },
+        @{ Name = 'a protected directory'; Record = (New-StartupRecord 'data.protected-directories.validate') },
+        @{ Name = 'an installation-state root'; Record = (New-StartupRecord 'data.installation-state-owner') },
+        @{ Name = 'a longer reason'; Record = (New-StartupRecord 'data.protected-parent.validate' -Reason 'ace_desktop_user_x') },
+        @{ Name = 'an upper-case stage'; Record = (New-StartupRecord 'DATA.PROTECTED-PARENT.VALIDATE') },
+        @{ Name = 'a reason before another field'; Record = ((New-StartupRecord 'data.protected-parent.validate').TrimEnd() + " extra=1`r`n") },
+        @{ Name = 'two records'; Record = ((New-StartupRecord 'data.protected-directories.validate' -Reason 'ace_other_account') + (New-StartupRecord 'data.protected-parent.validate')) },
+        @{ Name = 'a prefixed line'; Record = ('x' + (New-StartupRecord 'data.protected-parent.validate')) },
+        @{ Name = 'the begin record'; Record = "Gesher protected startup: stage=desktop.begin win32=0 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none`r`n" },
+        @{ Name = 'an empty record'; Record = '' },
+        @{ Name = 'no record'; Record = $null })) {
+    Assert-Repair ($null -eq (Get-GesherStartupRepairTarget $case.Record)) "A record with $($case.Name) selected a repair"
+}
+Initialize-GesherPermissionRepair
+function Get-WrappedExit([Exception] $Exception) {
+    return Get-GesherRepairFailureExit ([Management.Automation.MethodInvocationException]::new('wrapped', $Exception))
+}
+Assert-Repair ((Get-WrappedExit ([GesherPermissionRepair+Refused]::new('Unrecognized trustee; no repair performed', $false))) -eq 11) 'A permission refusal was not reported as a refusal'
+Assert-Repair ((Get-WrappedExit ([GesherPermissionRepair+Refused]::new('Not a real directory', $true))) -eq 12) 'A link refusal was not reported as a location refusal'
+Assert-Repair ((Get-GesherRepairFailureExit ([GesherPermissionRepair+Refused]::new('x', $false))) -eq 11) 'An unwrapped refusal was not classified'
+Assert-Repair ((Get-WrappedExit ([ComponentModel.Win32Exception]::new(5, 'Write root DACL'))) -eq 1) 'A failed write was reported as a refusal'
+Assert-Repair ((Get-WrappedExit ([InvalidOperationException]::new('Root ACL readback differs; export diagnostics.'))) -eq 1) 'An unverified write was reported as a refusal'
+Assert-Repair ([GesherPermissionRepair+Refused]::new('x', $false) -is [InvalidOperationException]) 'Existing callers no longer see refusals as InvalidOperationException'
+Assert-Repair ($script:GesherRepairExit.Repaired -eq 0 -and $script:GesherRepairExit.Failed -eq 1 -and $script:GesherRepairExit.NotApplicable -eq 10 -and
+    $script:GesherRepairExit.RefusedPermissions -eq 11 -and $script:GesherRepairExit.RefusedLocation -eq 12 -and $script:GesherRepairExit.RecordUnavailable -eq 13) 'Helper exit codes changed without the Control Center texts'
+if ($onWindows) {
+    Assert-Repair ([GesherPermissionRepair]::DesktopUser('S-1-5-21-1-2-3-1001') -ceq 'S-1-5-21-1-2-3-1001') 'A local account was not accepted'
+    Assert-Repair ([GesherPermissionRepair]::DesktopUser('S-1-12-1-1-2-3-4') -ceq 'S-1-12-1-1-2-3-4') 'A Microsoft Entra ID account was not accepted'
+    foreach ($sid in 'S-1-5-32-544', 'S-1-5-18', 'S-1-1-0', 'S-1-5-21-1-2-3', 'S-1-15-2-1-2-3-4-5-6-7', '..\S-1-5-21-1-2-3-4', 'S-1-5-21-1-2-3-4\..') {
+        $refused = $false
+        try { [void][GesherPermissionRepair]::DesktopUser($sid) } catch { $refused = $true }
+        Assert-Repair $refused "A non-user SID was accepted as the desktop user: $sid"
+        $refused = $false
+        # The owner-root name is the SID itself: a malformed one must never become a path.
+        try { [void][GesherPermissionRepair]::RepairOwnerRootAtAnchor([IO.Path]::GetTempPath(), $sid, 'S-1-5-18') } catch { $refused = $true }
+        Assert-Repair $refused "An owner-root repair accepted the SID $sid"
+    }
+}
+
+# --- The Control Center side, in the panel's chosen language (no host lookup).
+$savedLanguage = $env:GESHER_PANEL_UI_LANGUAGE
+$env:GESHER_PANEL_UI_LANGUAGE = 'en'
+try { . (Join-Path $package 'gesher-ui.ps1') }
+finally { $env:GESHER_PANEL_UI_LANGUAGE = $savedLanguage }
+. (Join-Path $package 'gesher-panel-repair.ps1')
+$sid = 'S-1-5-21-1004336348-1177238915-682003330-1001'
+foreach ($valid in $sid, 'S-1-12-1-3355550393-1111111111-2222222222-3333333333') {
+    Assert-Repair (Test-PanelDesktopSid $valid) "A desktop user SID was rejected: $valid"
+}
+foreach ($invalid in @($null, '', 'S-1-5-18', 'S-1-5-32-544', 's-1-5-21-1-2-3-4', 'S-1-5-21-1-2-3', 'S-1-5-21-1-2-3-4-5',
+        "S-1-5-21-1-2-3-4`n", 'S-1-5-21-1-2-3-4 -Target DesktopOwnerRoot', 'S-1-5-21-1-2-3-4" -X "', 'S-1-5-21-a-2-3-4')) {
+    Assert-Repair (-not (Test-PanelDesktopSid $invalid)) "An invalid SID was accepted: $invalid"
+}
+$helperPath = if ($onWindows) { "C:\Users\O'Brien Test\AppData\Local\Programs\Gesher " + [char]0x05e9 + '\gesher-repair-protected-permissions.ps1' }
+    else { "/tmp/O'Brien Test/Gesher " + [char]0x05e9 + '/gesher-repair-protected-permissions.ps1' }
+$arguments = Get-PanelPermissionRepairArguments $helperPath $sid
+Assert-Repair ($arguments -ceq ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $helperPath + '" -DesktopSid ' + $sid + ' -FromStartupRecord')) "Unexpected helper command line: $arguments"
+foreach ($case in @(
+        @{ Script = $helperPath; Sid = 'S-1-5-21-1-2-3-4 -Target DesktopOwnerRoot' },
+        @{ Script = $helperPath; Sid = 'S-1-5-32-544' },
+        @{ Script = 'gesher-repair-protected-permissions.ps1'; Sid = $sid },
+        @{ Script = ($helperPath + '" -Command "x'); Sid = $sid },
+        @{ Script = ''; Sid = $sid })) {
+    $refused = $false
+    try { [void](Get-PanelPermissionRepairArguments $case.Script $case.Sid) } catch { $refused = $true }
+    Assert-Repair $refused "A command line was built for script '$($case.Script)' and SID '$($case.Sid)'"
+}
+# No helper installed: nothing is started and the result is an unfinished repair.
+$missing = Join-Path ([IO.Path]::GetTempPath()) ('gesher-no-repair-' + [guid]::NewGuid().ToString('N'))
+Assert-Repair ((Invoke-PanelPermissionRepair $missing $sid) -eq 2) 'A missing helper did not report an unfinished repair'
+
+foreach ($language in 'en', 'he') {
+    $script:GesherUiLanguage = $language
+    foreach ($code in 0, 10, 11, 12, 13, 1223) {
+        $text = Get-PanelPermissionRepairMessage $code
+        Assert-Repair ($text -ceq (Get-GesherText $script:PanelPermissionRepairTexts[$code])) "Exit code $code lost its text ($language)"
+    }
+    foreach ($code in 1, 2, 5, 87) {
+        Assert-Repair ((Get-PanelPermissionRepairMessage $code) -ceq (Get-GesherText 'cp_permission_repair_failed' @($code))) "Exit code $code was not reported as unfinished ($language)"
+    }
+    $distinct = @(0, 10, 11, 12, 13, 1223, 1 | ForEach-Object { Get-PanelPermissionRepairMessage $_ } | Select-Object -Unique)
+    Assert-Repair ($distinct.Count -eq 7) "Two outcomes share one text ($language)"
+}
+$script:GesherUiLanguage = 'en'
+
+# The dialogs, with the panel's own dialogs and action starter replaced.
+function Show-ModernConfirmDialog {
+    param([Parameter(Mandatory)][string] $Title, [Parameter(Mandatory)][string] $Message, [string] $Detail = $null,
+        [string] $ConfirmText = '', [string] $CancelText = '', [switch] $IsDanger, [switch] $IsWarning, $IconImage = $null,
+        [string] $SubTitle = $null, [switch] $CancelIsDefault, [string] $SpecialAccessPackage = $null, [switch] $CloseOnly,
+        [string] $AlternativeText = $null, $OwnerWindow = $null)
+    $script:Shown.Add([PSCustomObject]@{ Kind = 'confirm'; Title = $Title; Message = $Message; Detail = $Detail; Confirm = $ConfirmText; Cancel = $CancelText })
+    return $script:Answer
+}
+function Show-ModernMessageDialog([string] $Title, [string] $Message, [bool] $IsError, [switch] $OfferPermissionRepair) {
+    $script:Shown.Add([PSCustomObject]@{ Kind = 'message'; Title = $Title; Message = $Message; IsError = $IsError })
+}
+function Start-PanelAction([string] $operation, $request, [string] $message = '') {
+    $script:Actions.Add([PSCustomObject]@{ Operation = $operation; Request = $request; Message = $message })
+    return $true
+}
+function Reset-Dialogs([bool] $Answer) {
+    $script:Shown = [Collections.Generic.List[object]]::new()
+    $script:Actions = [Collections.Generic.List[object]]::new()
+    $script:Answer = $Answer
+}
+Reset-Dialogs $true
+Assert-Repair (Show-PanelPermissionRepairResult 0) 'A repaired folder did not start the device after the user agreed'
+Assert-Repair ($script:Shown.Count -eq 1 -and $script:Shown[0].Kind -eq 'confirm' -and $script:Shown[0].Message -ceq (Get-GesherText 'cp_permission_repair_done') -and
+    $script:Shown[0].Confirm -ceq (Get-GesherText 'cp_btn_start')) 'The repair result did not offer to start the device'
+Assert-Repair ($script:Actions.Count -eq 1 -and $script:Actions[0].Operation -ceq 'Device' -and $script:Actions[0].Request.Command -ceq 'start') 'Starting again did not start the device'
+Reset-Dialogs $false
+Assert-Repair (-not (Show-PanelPermissionRepairResult 0)) 'Declining the start reported an action'
+Assert-Repair ($script:Actions.Count -eq 0) 'The device started without the user''s answer'
+foreach ($case in @(@{ Code = 1223; Error = $false }, @{ Code = 10; Error = $true }, @{ Code = 11; Error = $true },
+        @{ Code = 12; Error = $true }, @{ Code = 13; Error = $true }, @{ Code = 1; Error = $true })) {
+    Reset-Dialogs $true
+    [void](Show-PanelPermissionRepairResult $case.Code)
+    Assert-Repair ($script:Actions.Count -eq 0 -and $script:Shown.Count -eq 1 -and $script:Shown[0].Kind -eq 'message' -and
+        $script:Shown[0].IsError -eq $case.Error -and $script:Shown[0].Message -ceq (Get-PanelPermissionRepairMessage $case.Code)) "Exit code $($case.Code) was not reported as is"
+}
+# The confirmation precedes elevation; the SID is the panel user's, read unelevated.
+$script:FixtureSid = $sid
+function Get-PanelDesktopSid { return $script:FixtureSid }
+Reset-Dialogs $false
+Assert-Repair (-not (Start-PanelPermissionRepair)) 'A declined confirmation reported an action'
+Assert-Repair ($script:Actions.Count -eq 0 -and $script:Shown.Count -eq 1 -and $script:Shown[0].Message -ceq (Get-GesherText 'cp_permission_repair_confirm') -and
+    $script:Shown[0].Detail -ceq (Get-GesherText 'cp_permission_repair_confirm_detail')) 'The repair ran without its explanation'
+Reset-Dialogs $true
+Assert-Repair (Start-PanelPermissionRepair) 'A confirmed repair did not start'
+Assert-Repair ($script:Actions.Count -eq 1 -and $script:Actions[0].Operation -ceq 'PermissionRepair' -and $script:Actions[0].Request.DesktopSid -ceq $sid -and
+    $script:Actions[0].Request.Count -eq 1 -and $script:Actions[0].Message -ceq (Get-GesherText 'cp_permission_repair_running')) 'The repair did not receive exactly the desktop SID'
+function Get-PanelDesktopSid { throw 'not a desktop user' }
+Reset-Dialogs $true
+Assert-Repair (-not (Start-PanelPermissionRepair)) 'A repair started without a desktop user SID'
+Assert-Repair ($script:Actions.Count -eq 0 -and $script:Shown.Count -eq 1 -and $script:Shown[0].Message -ceq (Get-GesherText 'cp_permission_repair_unavailable')) 'A missing desktop SID was not explained'
+. (Join-Path $package 'gesher-panel-repair.ps1')
+
+if ($onWindows) {
+    # The real reader: this process's own account.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $current = $identity.User.Value } finally { $identity.Dispose() }
+    if (Test-PanelDesktopSid $current) { Assert-Repair ((Get-PanelDesktopSid) -ceq $current) 'The desktop SID is not this process user''s' }
+    # Windows splits the command line into exactly the helper's parameters.
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("gesher repair O'Brien " + [char]0x05e9 + ' ' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($fixture)
+    try {
+        $script = Join-Path $fixture 'gesher-repair-protected-permissions.ps1'
+        $received = Join-Path $fixture 'received.json'
+        [IO.File]::WriteAllText($script, @'
+param([string] $DesktopSid, [string] $Target = 'unset', [switch] $FromStartupRecord)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'received.json'), (@{ Sid = $DesktopSid; Target = $Target; FromRecord = [bool]$FromStartupRecord; Extra = @($args).Count } | ConvertTo-Json))
+exit 11
+'@, [Text.UTF8Encoding]::new($true))
+        $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'))
+        $start.Arguments = Get-PanelPermissionRepairArguments $script $sid
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $process = [Diagnostics.Process]::Start($start)
+        try { $process.WaitForExit(); $code = $process.ExitCode } finally { $process.Dispose() }
+        $seen = [IO.File]::ReadAllText($received) | ConvertFrom-Json
+        Assert-Repair ($code -eq 11 -and $seen.Sid -ceq $sid -and $seen.Target -ceq 'unset' -and $seen.FromRecord -and $seen.Extra -eq 0) 'The helper did not receive exactly the SID and -FromStartupRecord, or its exit code was lost'
+    } finally { Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# The worker offers the repair only for a refused start, and runs the helper in its own operation.
+$actions = [IO.File]::ReadAllText((Join-Path $package 'gesher-panel-actions.ps1'))
+Assert-Repair ($actions.Contains('if ($LASTEXITCODE -eq 5 -and $arguments.Count -eq 1 -and $arguments[0] -eq ''start'') {')) 'The repair offer is no longer limited to a start refused access'
+Assert-Repair ($actions.Contains('$outcome.RepairResult = Invoke-PanelPermissionRepair $here ([string]$request.DesktopSid)')) 'The repair operation no longer runs the installed helper'
+Write-Output "Control Center permission repair: $($script:Checks) checks passed."

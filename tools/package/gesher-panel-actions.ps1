@@ -64,6 +64,9 @@ function New-PanelActionWorker([string] $operation, $request) {
             # Trusted source from this panel, shared with the synchronous helper
             # contracts. No path, label or package is interpolated into source.
             . ([scriptblock]::Create("function Install-PanelApk {`n$installDefinition`n}"))
+            # Set when the device failed to start with ERROR_ACCESS_DENIED: the
+            # failure dialog then offers Repair permissions (gesher-panel-repair.ps1).
+            $outcome = @{ PermissionRepair = $false; RepairResult = $null }
             function Invoke-PanelApp([string[]] $arguments) {
                 $global:LASTEXITCODE = 0
                 & (Join-Path $here 'gesher-app.ps1') @arguments 6>$null | Out-Null
@@ -78,6 +81,13 @@ function New-PanelActionWorker([string] $operation, $request) {
                     # runtime (GesherUsbAuthority/GesherProtectedRuntime) is not registered.
                     if ($LASTEXITCODE -eq 1060) {
                         $message += "`n`n" + (Get-GesherText 'cp_protected_runtime_missing')
+                    }
+                    # ERROR_ACCESS_DENIED also has other causes. Only the elevated
+                    # helper can read the startup record that says which, so the
+                    # repair is offered, explained and confirmed, never applied here.
+                    if ($LASTEXITCODE -eq 5 -and $arguments.Count -eq 1 -and $arguments[0] -eq 'start') {
+                        $message += "`n`n" + (Get-GesherText 'cp_start_permission_help')
+                        $outcome.PermissionRepair = $true
                     }
                     throw $message
                 }
@@ -175,10 +185,14 @@ function New-PanelActionWorker([string] $operation, $request) {
                             Start-Sleep -Milliseconds 1000
                         }
                     }
+                    'PermissionRepair' {
+                        . (Join-Path $here 'gesher-panel-repair.ps1')
+                        $outcome.RepairResult = Invoke-PanelPermissionRepair $here ([string]$request.DesktopSid)
+                    }
                     default { throw 'Unknown dashboard operation.' }
                 }
             } catch { $failures.Add($_.Exception.Message) }
-            [PSCustomObject]@{ Errors = $failures.ToArray() }
+            [PSCustomObject]@{ Errors = $failures.ToArray(); PermissionRepair = $outcome.PermissionRepair; RepairResult = $outcome.RepairResult }
         }
         $owner = {
             param($body, $here, $operation, $request, $installDefinition, $language, $cancel, $publicShell, $settleMs)
