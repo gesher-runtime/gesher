@@ -1289,6 +1289,8 @@ public final class PackageManagerService extends IPackageManager.Default {
      * on these (a RECORD_AUDIO or location permission implies the feature unless the app
      * marks it not required), so an absent one hides an app the device can run.
      * FEATURE_SECURE_LOCK_SCREEN follows Windows Hello ({@link #addSecureLockScreenFeature}).
+     * FEATURE_FINGERPRINT follows the Windows Biometric Framework's reader
+     * ({@link #addFingerprintFeature}).
      * The rest (docs/system-features.md lists every SDK feature and why it is or is not
      * here) follow what Windows has when the system server starts: FEATURE_WEBVIEW with a
      * WebView2 Runtime behind android.webkit.WebView ({@link #addWebViewFeature}),
@@ -1347,6 +1349,15 @@ public final class PackageManagerService extends IPackageManager.Default {
             // No runtime natives (a host JVM loading the class): no verifier to report.
         }
         try {
+            // A fingerprint reader the Windows Biometric Framework uses (ADR 0100), enrolled
+            // or not: AuthService's Class 2 sensor. The same reader auth and fingerprint use.
+            WindowsFingerprint reader = WindowsFingerprint.system();
+            addFingerprintFeature(FEATURES, reader == null
+                    ? WindowsFingerprintBackend.NO_HARDWARE : reader.availability());
+        } catch (LinkageError e) {
+            // No runtime natives (a host JVM loading the class): no reader to report.
+        }
+        try {
             addPrintingFeature(FEATURES, PrintManagerService.supported());
         } catch (LinkageError e) {
             // No runtime natives (a host JVM loading the class): no printing to report.
@@ -1376,6 +1387,19 @@ public final class PackageManagerService extends IPackageManager.Default {
         addWifiFeature(FEATURES, com.gesher.net.WindowsWifi.hardware());
         // ro.opengles.version, set before app processes start (they may read it).
         glEsVersion();
+    }
+
+    /**
+     * FEATURE_FINGERPRINT when Windows has a fingerprint reader the Windows Biometric
+     * Framework can use (ADR 0100). As on Android, it names the hardware, so it is there
+     * before the user enrolls a finger; it is not there when the reader cannot be queried.
+     */
+    static void addFingerprintFeature(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features, int availability) {
+        if (availability == WindowsFingerprintBackend.AVAILABLE
+                || availability == WindowsFingerprintBackend.NOT_ENROLLED) {
+            addFeature(features, PackageManager.FEATURE_FINGERPRINT);
+        }
     }
 
     /**

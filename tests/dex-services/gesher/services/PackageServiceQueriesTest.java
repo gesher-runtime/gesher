@@ -284,6 +284,24 @@ public final class PackageServiceQueriesTest {
         } catch (ReflectiveOperationException e) {
             throw new AssertionError("Cannot query credential-verifier capability", e);
         }
+        // FEATURE_FINGERPRINT follows the system server's fingerprint reader (ADR 0100):
+        // a reader the Windows Biometric Framework lists, enrolled or not; none without
+        // natives or in the protected runtime. CI runners have no reader.
+        try {
+            Class<?> reader = Class.forName("com.gesher.server.WindowsFingerprint");
+            java.lang.reflect.Method system = reader.getDeclaredMethod("system");
+            java.lang.reflect.Method availability = reader.getDeclaredMethod("availability");
+            system.setAccessible(true);
+            availability.setAccessible(true);
+            Object fingerprint = system.invoke(null);
+            int state = fingerprint == null ? 1 /* NO_HARDWARE */
+                    : (Integer) availability.invoke(fingerprint);
+            require(service.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT, 0)
+                            == (state == 0 /* AVAILABLE */ || state == 2 /* NOT_ENROLLED */),
+                    "Fingerprint feature disagrees with the fingerprint reader (" + state + ")");
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Cannot query the fingerprint reader", e);
+        }
 
         int[] hardware;
         try {
