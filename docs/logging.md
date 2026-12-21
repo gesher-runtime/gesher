@@ -186,27 +186,49 @@ messages. Full export retains the originals when that extra evidence is needed.
 Cookies, tokens, passwords and other credentials are removed whatever service
 they belong to:
 
-- HTTP headers anywhere in a line (`Cookie`, `Set-Cookie`, `Authorization` and
-  `Proxy-Authorization` with any scheme, `X-Api-Key`, `X-Auth-Token`,
-  `X-Goog-*` credential headers and any `*-Token`, `*-Key` or `*-Secret`
-  header) and cookie lists after the word `cookie`.
+- HTTP headers anywhere in a line (`Cookie`, `Set-Cookie`, `Cookie2`,
+  `Set-Cookie2`, `Authorization` and `Proxy-Authorization` with any scheme,
+  `WWW-Authenticate`, `X-Api-Key`, `X-Auth-Token`, `X-Goog-*` credential
+  headers, `X-Firebase-AppCheck`, `X-Hub-Signature` and any `*-Token`,
+  `*-Secret` or `X-*-Key` header), and cookie lists right after the word
+  `cookie` (`cookie a=1; b=2`). A line such as `cookie policy=strict` stays.
 - Credential fields in `name=value`, `name: value`, JSON and `--name value`
-  form: tokens, secrets, passwords (`pwd`, `passphrase`), API, access, account
-  and private keys, signatures, auth and session fields, and session cookies
-  (`SID`, `HSID`, `APISID`, `LSID`, `NID`, `__Secure-*`, `__Host-*`,
-  `PHPSESSID`, `JSESSIONID`, `connect.sid` and the like). Names such as
-  `resId`, and a `SID` field whose value is a Windows SID, are kept.
+  form: tokens, secrets, passwords (`pwd`, `passphrase`), credentials, API,
+  access, account and private keys, access signatures (`access_signature`,
+  `SharedAccessSignature`), `auth` and `authorization` fields, `sessionid` and
+  `session_id` fields, and session cookies (`SID`, `HSID`, `APISID`, `LSID`, `NID`,
+  `SESSION`, `__Secure-*`, `__Host-*`, `PHPSESSID`, `JSESSIONID`,
+  `ASPSESSIONID*`, `connect.sid`, `*_session`, `ESTSAUTHPERSISTENT`,
+  `cf_clearance`, `__cf_bm` and the like). A field whose value only says
+  whether a credential is set (`true`, `false`, `null`, `none`, an empty
+  string) stays, as do counts after plural names (`tokens=5`,
+  `max_tokens=4096`, `cookies: 4`), a bare plural ending its line, names such
+  as `resId`, `SESSION_STATE` or `cache-key`, and a `SID` field whose value is
+  a Windows SID. `signature=valid` and other plain `signature` fields stay.
+- Command-line credentials: PowerShell and other single-dash parameters
+  (`-Password`, `-Token`, `-ApiKey`, `-Credential`, `-pass`), secure strings
+  built with `ConvertTo-SecureString`, and `user:password` after curl's `-u`,
+  `-U`, `--user` or `--proxy-user`.
+- XML credential elements and entries with their text (`<Password>`,
+  `<entry key="password">`, Android preferences such as
+  `<string name="auth_token">`, `<add key="ApiKey" value="...">`).
 - Credential query parameters and fragments (`access_token`, `id_token`, OAuth
-  `code`, `sig`, `X-Amz-Signature`, `key` and the like), user names and
-  passwords in URLs, and private key blocks up to their end marker, across
-  lines.
+  `code` unless it is a number, `sig`, `X-Amz-Signature`, `key` and the like),
+  user names and passwords in URLs, and private key blocks up to their end
+  marker, across lines.
 - Credential formats wherever they appear: JWTs, Google OAuth access, refresh,
   master and authorization-code tokens, Google API keys and OAuth client
-  secrets, GitHub, GitLab, Slack, Stripe, OpenAI/Anthropic, Hugging Face, npm
-  and SendGrid tokens, AWS access key IDs, FCM registration tokens with their
-  instance ID, Microsoft account tokens and Android account-manager tokens.
+  secrets, GitHub, GitLab, Slack, Stripe, Hugging Face, npm and SendGrid
+  tokens, `sk-` style API keys, Stripe webhook secrets, AWS access key IDs,
+  FCM registration tokens with their instance ID, Microsoft account tokens
+  and Android account-manager tokens.
 - Base64/base64url runs of 64 characters or more, and shorter runs whose
-  decoded text contains one of these credentials.
+  decoded text contains a credential marker: `ya29.`, `1//`, `4/0`, `eyJ`,
+  `aas_et/`, `oauth2_4/`, `oauth2rt_`, `APA91b`, `AIza`, `GOCSPX-`, `ghp_`-style,
+  `github_pat_`, `glpat-`, `xox`, `xapp-`, `sk_`/`rk_` live and test keys,
+  `sk-`, `whsec_`, `hf_`, `npm_`, `SG.`, `AKIA`, `ASIA`, `EwA`-`EwD`, `M.C`,
+  `M.R`, `Bearer `, `Basic `, `SID=`, a private key marker, or the words
+  token, secret, password, cookie or Authorization.
 
 Other known patterns cover account protocol records, local Windows
 user/computer/domain names, absolute paths, common relative Windows paths,

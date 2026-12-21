@@ -306,10 +306,44 @@ LSID=g.SAFE_MARKER
             'Fmt: slack xoxb-0123456789-SAFE_MARKER done' = 'Fmt: slack <filtered> done'
             'Fmt: aws AKIASAFEMARKER012345 done' = 'Fmt: aws <filtered> done'
             'Fmt: stripe sk_live_SAFEMARKER0123 done' = 'Fmt: stripe <filtered> done'
-            'Fmt: openai sk-proj-SAFE_MARKER_0123456789 done' = 'Fmt: openai <filtered> done'
+            'Fmt: sk-style sk-proj-SAFE_MARKER_0123456789 done' = 'Fmt: sk-style <filtered> done'
             'Fmt: fcm id=fSAFE_MARKER:APA91bSAFE_MARKER done' = 'Fmt: fcm id=<filtered> done'
             'Fmt: msa EwBwSAFEMARKER0123456789abcdefghijklmnopqrstuvwxyz done' = 'Fmt: msa <filtered> done'
             'Fmt: msa M.R3_BAY.-SAFE_MARKER0123456789abc done' = 'Fmt: msa <filtered> done'
+            # PowerShell, curl and other command-line credentials.
+            'Ps: -Credential $cred -Password SAFE_MARKER' = 'Ps: <filtered>'
+            'Ps: Get-Thing -Token SAFE_MARKER -Name x' = 'Ps: Get-Thing <filtered>'
+            'Ps: Get-Thing -ApiKey SAFE_MARKER' = 'Ps: Get-Thing <filtered>'
+            'Ps: ConvertTo-SecureString "SAFE_MARKER" -AsPlainText -Force' = 'Ps: <filtered>'
+            "Ps: New-Object PSCredential('u', (ConvertTo-SecureString 'SAFE_MARKER' -AsPlainText -Force))" = "Ps: New-Object PSCredential('u', (<filtered>"
+            'Cli: curl -u admin:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
+            'Cli: curl -uadmin:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
+            'Cli: curl -U proxy:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
+            'Cli: curl -u "my user:SAFE MARKER" example.test' = 'Cli: curl <filtered>'
+            'Cli: curl --proxy-user proxy:SAFE_MARKER example.test' = 'Cli: curl <filtered>'
+            'Cli: openssl enc -pass pass:SAFE_MARKER' = 'Cli: openssl enc <filtered>'
+            'Cli: app --pass SAFE_MARKER' = 'Cli: app <filtered>'
+            'Cli: app --key SAFE_MARKER' = 'Cli: app <filtered>'
+            # XML credential elements and entries.
+            'Xml: <Password>SAFE_MARKER</Password>' = 'Xml: <filtered><<filtered>'
+            'Xml: <entry key="password">SAFE_MARKER</entry>' = 'Xml: <filtered><<filtered>'
+            'Xml: <string name="auth_token">SAFE_MARKER</string>' = 'Xml: <string <filtered>'
+            'Xml: <add key="ApiKey" value="SAFE_MARKER" />' = 'Xml: <filtered>'
+            # Further headers and session cookies.
+            'Net: Cookie2: SAFE_MARKER' = 'Net: <filtered>'
+            'Net: Set-Cookie2: a=SAFE_MARKER' = 'Net: <filtered>'
+            'Net: WWW-Authenticate: Negotiate SAFE_MARKER' = 'Net: <filtered>'
+            'Net: X-Firebase-AppCheck: SAFE_MARKER' = 'Net: <filtered>'
+            'Web: values laravel_session=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values auth_session=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values ESTSAUTHPERSISTENT=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values cf_clearance=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values __cf_bm=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values ASPSESSIONIDQASDFGHJ=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values max_tokens=SAFE_MARKER' = 'Web: values <filtered>'
+            'Web: values secrets: [SAFE_MARKER]' = 'Web: values <filtered>'
+            'Web: values token=nullSAFE_MARKER' = 'Web: values <filtered>'
+            'Web: cookie uid=SAFE_MARKER_0123456789' = 'Web: <filtered>'
             # Ordinary diagnostics that resemble those names stay intact.
             'W Resources: Drawable not found resId=0x7f080123 theme=AppTheme' = $null
             'SafetySource { mId=x, mTitleResId=12345, mSummaryResId=678 }' = $null
@@ -326,6 +360,28 @@ LSID=g.SAFE_MARKER
             'I Locale: sk-SK selected, task-switcher-configuration-enabled-for-everything' = $null
             'E Crash: java.lang.IllegalStateException: akiaSOMETHINGLOWERCASE1 Ewa not found' = $null
             'I Model: m.sid.value m.resid=7 nid count 3' = $null
+            'Ps: Get-Process -Name gesher -Id 4' = $null
+            'Cli: ps -u root' = $null
+            'Cli: python -u script.py: error' = $null
+            'I Llm: tokens=5 max_tokens=4096 prompt_tokens=100 completion_tokens=412' = $null
+            'I AppContainer tokens: 3 capabilities: 12' = $null
+            'I Flags: hasToken=FALSE password=null setCookie: true clientKey: (none) hasAccessKey=false' = $null
+            'D Crypt: cookies: 4 secrets: 3 credentials: none password=""' = $null
+            'I Store: Loaded tokens:' = $null
+            'I CookieSync: cookies synced count=12' = $null
+            'I Gesher: cookie support enabled, mode = strict' = $null
+            'D Net: Cookie jar has 0 cookies; cookieStore=empty' = $null
+            'D Net: cookie policy=strict' = $null
+            'viewlife: cookie write callback=true stored=true ms=12' = $null
+            'PASS WebView process fixture: x handled=true new-view-js hidden-cookie-service callbacks=0' = $null
+            'D Config: cache-key=thumb_42 partition-key=p1 Idempotency-Key: 1234' = $null
+            'D Config: Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' = $null
+            'D Cmd: app --copy-and-update-profile-key now' = $null
+            'D Http: ?code=403 forbidden' = $null
+            'D Sync: SESSION_STATE=ACTIVE SESSION_ID_GENERATOR=v2' = $null
+            'D Config: SESSION: started NID: 42' = $null
+            'D Tag: EYJABCDEFGHIJKLMNOP kept' = $null
+            'D Net: Proxy-Authenticate scheme: NTLM' = $null
             'Gesher protected startup: stage=data.desktop-owner-root.validate win32=5 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none broker_exit=0x00000001 system_server_exit=0xc0000005 runtime_acl_phase=apply runtime_acl_path=outside-runtime private_directory_reason=ace_desktop_user' = $null
         }
         foreach ($case in $credentialCases.GetEnumerator()) {
@@ -355,6 +411,34 @@ LSID=g.SAFE_MARKER
         $keyExpected = @('before the block', 'key: <filtered>', '<filtered>', '<filtered>', '<filtered> after the block',
             '{"<filtered>', 'between blocks', '<filtered>', '<filtered>', '<filtered>') -join '|'
         if ($keyFiltered -cne $keyExpected) { throw "Private key block filtering changed: $keyFiltered" }
+        # Android preferences, indented JSON and a bare plural that ends its
+        # line keep their file; only the credential values are removed.
+        $xmlSource = Join-Path $scratch 'xml'
+        [void][IO.Directory]::CreateDirectory($xmlSource)
+        $xmlLog = @(
+            '<map>',
+            '    <string name="auth_token">SAFE_MARKER</string>',
+            '    <string name="refresh_token">SAFE_MARKER</string>',
+            '    <boolean name="first_run" value="false" />',
+            '</map>',
+            '{',
+            '  "password": "SAFE_MARKER",',
+            '  "count": 3',
+            '}',
+            'I Store: Loaded tokens:',
+            '    count=3') -join "`n"
+        [IO.File]::WriteAllText((Join-Path $xmlSource 'prefs.log'), $xmlLog)
+        $xmlTarget = Join-Path $scratch 'xml-filtered'
+        if (-not (Write-FilteredDiagnostics $xmlSource $xmlTarget $true)) { throw 'Android preferences or indented JSON omitted the whole file' }
+        $xmlFiltered = [IO.File]::ReadAllLines((Join-Path $xmlTarget 'log-0001.txt')) -join '|'
+        $xmlExpected = @('<map>', '    <string <filtered>', '    <string <filtered>', '    <boolean <filtered>', '<<filtered>',
+            '{', '  "<filtered>', '  "count": 3', '}', 'I Store: Loaded tokens:', '    count=3') -join '|'
+        if ($xmlFiltered -cne $xmlExpected) { throw "Preferences filtering changed: $xmlFiltered" }
+        # A value that may continue on an indented record still omits the file.
+        $openSource = Join-Path $scratch 'open-element'
+        [void][IO.Directory]::CreateDirectory($openSource)
+        [IO.File]::WriteAllText((Join-Path $openSource 'open.log'), "<string name=`"auth_token`">`n    SAFE_MARKER`n</string>")
+        if (Write-FilteredDiagnostics $openSource (Join-Path $scratch 'open-filtered') $true) { throw 'Open credential element accepted' }
         # Exercise the protected collector boundary too; the ZIP and filtering
         # are production code. Actual UAC/native authentication runs in Windows.
         [IO.File]::WriteAllBytes($native, [byte[]]@())

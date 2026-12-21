@@ -19,37 +19,86 @@ public static class GesherDiagnosticsFilter {
     // read once. A name in the first group may carry any prefix
     // (X-Goog-Api-Key, aws_secret_access_key, ASP.NET_SessionId); the
     // others are whole names.
-    const string KeyNames = @"(?:(?<=tokens?|secrets?|passwords?|passwd|passphrase|passcode|[._\-]pwd|cookies?|authorization|auth|credentials?|sessionid|session_id|apikey|api_key|api-key|-key|(?:private|secret|access|account|signing|encryption|session|master|client|app|subscription|license)[_-]?key(?:[_-]?id)?|access[_-]?signature|jwt|email|phone|ssid|bssid|username|user_name|user|account|android[_ -]?id|reg[_ -]?ids?|registration[_ -]?ids?|imei|imsi|serial|device[_ -]?id|computername|hostname|name|address|latitude|longitude" +
-        @"|(?<![\w.\-])(?:pwd|x-goog-spatula|x-goog-iap-jwt-assertion|(?-i:NID|SESSION[A-Z0-9_]*)|__(?:secure|host)-[\w.\-]*)" +
+    const string KeyNames = @"(?<=token|secret|password|passwd|passphrase|passcode|[._\-]pwd|cookie2?|authorization|auth|credential|sessionid|session_id|apikey|api_key|api-key|(?<![\w.\-])x-[\w.\-]*-key|(?:private|secret|access|account|signing|encryption|session|master|client|app|subscription|license)[_-]?key(?:[_-]?id)?|access[_-]?signature|jwt|email|phone|ssid|bssid|username|user_name|user|account|android[_ -]?id|reg[_ -]?ids?|registration[_ -]?ids?|imei|imsi|serial|device[_ -]?id|computername|hostname|name|address|latitude|longitude" +
+        @"|(?<![\w.\-])(?:pwd|--key|--pass|x-goog-spatula|x-goog-iap-jwt-assertion|(?:www|proxy)-authenticate|x-firebase-appcheck|x-hub-signature(?:-256)?|estsauth(?:persistent)?|cf_clearance|__cf_bm|__(?:secure|host)-[\w.\-]*)" +
         // Credential query parameters (OAuth codes, signed-URL signatures,
         // API keys) outside a URL whose scheme already drops the tail.
-        @"|[?&#](?:code|sig|signature|key|x-amz-signature|x-goog-signature))" +
+        @"|[?&#](?:code|sig|signature|key|x-amz-signature|x-goog-signature)" +
+        // Plural names, and session cookies named after their framework
+        // (laravel_session, auth_session).
+        @"|" + Plurals + @"|[._\-]session" +
+        // Upper-case session cookies; case keeps "Session" prose out.
+        @"|" + UpperSessions +
         // Session cookies (SID, HSID, APISID, LSID, SIDCC, PHPSESSID,
         // connect.sid; __Secure-1PSID above). Case keeps resId/themeResId-
-        // style names out, and a Windows SID value is left to the SID rule.
-        @"|(?<=(?<![\w.\-])sid|[._\-]sid|(?<![\w.\-])(?-i:[A-Z0-9]*SID(?:CC|TS)?))(?!(?:\(\))?[""']?\s*[:=]\s*[""']?S-1-\d))";
+        // style names out.
+        @"|" + Sids + ")";
+    const string Plurals = @"tokens|secrets|passwords|cookies|credentials";
+    const string UpperSessions = @"(?<![\w.\-])(?-i:NID|SESSION|ASPSESSIONID[A-Z]{8})";
+    const string Sids = @"(?<![\w.\-])sid|[._\-]sid|(?<![\w.\-])(?-i:[A-Z0-9]*SID(?:CC|TS)?)";
+    // A named field that holds no credential, read from the end of its name.
+    // These checks run only for the few names that match KeyNames, in a
+    // separate expression so that the scan for names stays simple.
+    const string Separator = @"(?:\(\))?[""']?\s*[:=]?\s*";
+    const string ValueEnd = @"(?:[\s,;&)}\]]|$)";
+    static readonly Regex Unlabeled = Pattern(@"\G(?:" +
+        // A value that only says a credential is absent or present.
+        Separator + @"(?:""(?:true|false|null|none|nil|undefined|empty)""|'(?:true|false|null|none|nil|undefined|empty)'|true|false|null|none|nil|undefined|empty|\(none\)|\(null\)|""""|'')" + ValueEnd +
+        // A count after a plural name (tokens=5, max_tokens=4096, cookies: 4)
+        // or a numeric status code (?code=403).
+        @"|(?<=" + Plurals + @"|[._\-]session|[?&#]code)" + Separator + @"[""']?[+-]?\d+(?:\.\d+)?[""']?" + ValueEnd +
+        // A bare plural ending its line ("Loaded tokens:") introduces no value.
+        @"|(?<=(?<![\w.\-])(?:" + Plurals + @"))(?:\(\))?[""']?\s*[:=]\s*$" +
+        // Upper-case session names count only as cookie assignments, so that
+        // "SESSION: started" and "NID: 42" stay.
+        @"|(?<=" + UpperSessions + @")(?!(?:\(\))?[""']?\s*=)" +
+        // A Windows SID value is left to the SID rule.
+        @"|(?<=" + Sids + @")(?:\(\))?[""']?\s*[:=]\s*[""']?S-1-\d)");
     const string Name = @"(?>[\w.\-]+)";
-    static readonly Regex Fields = Pattern(@"(?<![\w.\-])(?:" + Name + @"(?=(?:\(\))?[""']?\s*[:=])" + KeyNames + @"(?:\(\))?[""']?\s*[:=]\s*" +
-                                           @"|--" + Name + @"(?=(?:\(\))?[""']?\s)" + KeyNames + @"(?:\(\))?[""']?\s+)");
+    const string XmlNames = @"password|passwd|passphrase|token|tokens|secret|apikey|api_key|api-key|credential|credentials|cookie|cookies|sessionid|session_id|session";
+    static readonly Regex Fields = Pattern(@"(?<![\w.\-])(?:" + Name + @"(?=(?:\(\))?[""']?\s*[:=])" + KeyNames + @"(?<end>)(?:\(\))?[""']?\s*[:=]\s*" +
+                                           @"|--" + Name + @"(?=(?:\(\))?[""']?\s)" + KeyNames + @"(?<end>)(?:\(\))?[""']?\s+" +
+                                           // PowerShell and other single-dash credential parameters
+                                           // (-Password x, -Token x, -ApiKey x, openssl -passin x).
+                                           @"|-\w*(?:password|passwd|passphrase|token|secret|apikey|credential)\s+|-pass(?:in|out)?\s+" +
+                                           // user:password after curl -u/-U (--user and --proxy-user above).
+                                           @"|-u\s*(?=""[^""\r\n]*:[^""\r\n]|'[^'\r\n]*:[^'\r\n]|[^\s""':]+:\S))");
+    static Match NextField(Match field, string line) {
+        while (field.Success && field.Groups["end"].Success && Unlabeled.IsMatch(line, field.Groups["end"].Index))
+            field = field.NextMatch();
+        return field;
+    }
     // A private key block may span records; every record up to its end
     // marker is removed.
     static readonly Regex PrivateKeyBegin = Pattern(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----");
     static readonly Regex PrivateKeyEnd = Pattern(@"-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----");
+    static readonly Regex XmlAttribute = Pattern(@"\G\s+[\w.\-:]+\s*=\s*[""']");
     static readonly Regex BareScheme = Pattern(@"\b(?:Bearer|Basic|account64)\s*$");
     static readonly Regex[] Rules = new Regex[] {
         // Well-known credential formats, whatever field or text carries them:
         // JWT/JWS/JWE and other encoded JSON, Google OAuth access, refresh,
         // master and authorization-code tokens, Google API keys and OAuth
-        // client secrets, GitHub, GitLab, Slack, Stripe, OpenAI/Anthropic,
+        // client secrets, GitHub, GitLab, Slack, Stripe, sk- style API keys,
         // Hugging Face, npm and SendGrid tokens, AWS access key IDs and
         // Microsoft account tokens.
-        Pattern(@"\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*|\b(?:ya29\.|aas_et/|oauth2_4/|oauth2rt_|1//)[^\s<>""']+|\b4/0[A-Za-z0-9_-]{20,}" +
+        Pattern(@"(?-i:\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*)|\b(?:ya29\.|aas_et/|oauth2_4/|oauth2rt_|1//)[^\s<>""']+|\b4/0[A-Za-z0-9_-]{20,}" +
                 @"|(?-i:\b(?:AIza[0-9A-Za-z_-]{35}|GOCSPX-[0-9A-Za-z_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}" +
                 @"|xox[abeoprs]-[A-Za-z0-9_-]{8,}|xapp-[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}" +
                 @"|hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b" +
                 @"|Ew[A-D][A-Za-z0-9+/_-]{40,}={0,2}|M\.[CR]\d+_[A-Z0-9]+\.[A-Za-z0-9!*$_.-]{20,}))"),
-        // Cookie lists without a field separator ("cookie a=1; b=2").
-        Pattern(@"\b(?:set-)?cookies?\b[^=]{0,64}=.*"),
+        // Cookie lists without a field separator ("cookie a=1; b=2",
+        // "cookies [sid=...]"): the word is followed directly by a cookie
+        // whose value ends in ';' or is long. "cookie policy=strict" and
+        // "cookies synced count=12" stay.
+        Pattern(@"\b(?:set-)?cookies?2?\b[\s:""'\[(]*[^\s=;,""'()\[\]]+=(?:[^\s;]*;|[^\s;]{16,}).*"),
+        // A PowerShell secure string built from plain text.
+        Pattern(@"\bConvertTo-SecureString\b.*"),
+        // XML credential elements and entries, with their text up to the
+        // next tag: <Password>x</Password>, <entry key="password">x</entry>,
+        // Android preferences <string name="auth_token">x</string> and
+        // <add key="ApiKey" value="x"/>.
+        Pattern(@"<(?>[\w.\-:]+)(?<=" + XmlNames + @")(?>\s[^<>]*)?>[^<]*" +
+                @"|<(?>[\w.\-:]+)[^<>]*?\s(?:[\w.\-]+:)?(?:key|name)\s*=\s*[""'](?>[^""'<>]*)(?<=" + XmlNames + @")[""'](?>[^<>]*)>?[^<]*"),
         // Credentials in the user part of a scheme-less URL.
         Pattern(@"//[^\s/?#@:]+:[^\s/?#@]*@[^\s/?#]*"),
         Pattern(@"\b(?:Bearer|Basic)\s+.*|\baccount64\s+.*"),
@@ -92,7 +141,8 @@ public static class GesherDiagnosticsFilter {
     static readonly string[] EncodedSecrets = new string[] {
         "ya29.", "1//", "eyJ", "aas_et/", "oauth2_4/", "oauth2rt_", "APA91b", "Bearer ", "Basic ", "PRIVATE KEY",
         "-----BEGIN", "AIza", "GOCSPX-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xox",
-        "AKIA", "ASIA", "sk_live_", "rk_live_", "sk_test_", "sk-", "SID=", "token", "Token", "secret", "Secret",
+        "AKIA", "ASIA", "sk_live_", "rk_live_", "sk_test_", "rk_test_", "sk-", "hf_", "npm_", "SG.", "xapp-", "whsec_",
+        "EwA", "EwB", "EwC", "EwD", "M.C", "M.R", "4/0", "SID=", "token", "Token", "secret", "Secret",
         "password", "Password", "Cookie", "cookie", "Authorization"
     };
     static bool DecodesToSecret(string run) {
@@ -206,11 +256,14 @@ public static class GesherDiagnosticsFilter {
         if (continuation) line = EncodedTail.Replace(line, "<filtered>", 1);
         if (BareScheme.IsMatch(line))
             throw new InvalidDataException("Sensitive multiline content");
-        Match firstField = Fields.Match(line);
-        hasSensitiveField = firstField.Success && !open.PrivateKey;
-        if (hasSensitiveField && escapedQuotes)
+        Match firstField = NextField(Fields.Match(line), line);
+        bool labeled = firstField.Success && !open.PrivateKey;
+        if (labeled && escapedQuotes)
             throw new InvalidDataException("Ambiguous escaped credential field");
-        for (Match sensitive = firstField; hasSensitiveField && sensitive.Success; sensitive = sensitive.NextMatch()) {
+        // Whether the last credential value of this record may continue on
+        // an indented next record.
+        hasSensitiveField = false;
+        for (Match sensitive = firstField; labeled && sensitive.Success; sensitive = NextField(sensitive.NextMatch(), line)) {
             string value = line.Substring(sensitive.Index + sensitive.Length).Trim();
             // A physical continuation could otherwise be exported as a new,
             // unlabeled line. Omit the file when the boundary is ambiguous.
@@ -222,8 +275,23 @@ public static class GesherDiagnosticsFilter {
             if (value[0] == '\"' || value[0] == '\'') {
                 int closing = value.IndexOf(value[0], 1);
                 string tail = value.Substring(closing + 1).TrimStart();
-                if (tail.Length != 0 && tail[0] != ',' && tail[0] != '}' && tail[0] != ']')
+                // JSON, an XML attribute before the end of its tag or
+                // before another quoted attribute, or a command-line
+                // argument (--password "x" next, -u "user:x" next).
+                string label = sensitive.Value.TrimEnd();
+                bool argument = label[label.Length - 1] != ':' && label[label.Length - 1] != '=';
+                if (tail.Length != 0 && tail[0] != ',' && tail[0] != '}' && tail[0] != ']' && tail[0] != '>' &&
+                    !tail.StartsWith("/>", StringComparison.Ordinal) && !XmlAttribute.IsMatch(value, closing + 1) &&
+                    !(argument && Char.IsWhiteSpace(value[closing + 1])))
                     throw new InvalidDataException("Ambiguous quoted field");
+                // A quoted value whose JSON member or XML element closes on
+                // this record cannot continue on the next one, so indented
+                // JSON and Android preferences files stay.
+                tail = tail.TrimEnd();
+                hasSensitiveField = !(tail.Length == 0 || tail[0] == ',' || tail[0] == '}' || tail[0] == ']' ||
+                                      tail.EndsWith("/>", StringComparison.Ordinal) || (tail[0] == '>' && tail.IndexOf("</", StringComparison.Ordinal) >= 0));
+            } else {
+                hasSensitiveField = true;
             }
         }
         if (firstField.Success) line = line.Substring(0, firstField.Index) + "<filtered>";
