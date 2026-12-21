@@ -165,7 +165,43 @@ password=first\u000ASAFE_MARKER
 phone: +972-50-123-4567
 IPv4 192.0.2.42 IPv6 fe80::42 MAC 12:34:56:78:9a:bc
 O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
+12-20 18:31:29.591  1234  5678 D GmsGcmRegistration: handle Account x regId:fSAFEMARKER:APA91bSAFE_MARKER
+12-20 18:31:29.592  1234  5678 D GcmService: GCM IN GMS regId: fSAFEMARKER:APA91bSAFE_MARKER
+{"registration_id":"SAFE_MARKER","registrationId":"SAFE_MARKER"}
+SID=g.SAFE_MARKER
+LSID=g.SAFE_MARKER
 '@
+        # Encoded credentials: an OAuth token inside a protobuf-like request,
+        # wrapped at 76 columns as Android Base64.DEFAULT logs it, plus
+        # unwrapped url-safe and short encodings. Only the encoded form is in
+        # the fixture, so every encoded fragment must be absent afterwards.
+        $utf8 = [Text.Encoding]::UTF8
+        $request = [byte[]](@(0x0a, 0x41) + $utf8.GetBytes('ya29.SAFE_MARKER_' + ('A1b2' * 12)) +
+            @(0x12, 0x0b) + $utf8.GetBytes('Europe/Test') + @(0x1a, 0x05) + $utf8.GetBytes('Model') + (1..40))
+        $wrapped = [Convert]::ToBase64String($request, [Base64FormattingOptions]::InsertLineBreaks) -split "`r`n"
+        if ($wrapped.Count -lt 3 -or $wrapped[0].Length -ne 76 -or $wrapped[-1].Length -ge 64) { throw 'Wrapped fixture shape changed' }
+        $encodedPrivate = [Collections.Generic.List[string]]::new()
+        $encodedLines = [Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $wrapped.Count; ++$i) {
+            $encodedPrivate.Add($wrapped[$i])
+            $encodedLines.Add('12-20 18:31:30.134  1234  5678 D GmsGcmRegistration: ' + $(if ($i -eq 0) { 'Registration request: ' } else { '' }) + $wrapped[$i])
+        }
+        $urlSafe = [Convert]::ToBase64String([byte[]](@(0xfb, 0xff) + $request)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        $short = [Convert]::ToBase64String([byte[]](@(0x0a, 0x10) + $utf8.GetBytes('ya29.SAFE_MARK') + @(0xfe, 0xff))).Replace('+', '-').Replace('/', '_')
+        if ($short.Length -ge 64) { throw 'Short encoded fixture is too long' }
+        $keyed = [Convert]::ToBase64String([byte[]](@(0x0a, 0x30) + $request))
+        foreach ($value in @($urlSafe, $short, $keyed)) { $encodedPrivate.Add($value) }
+        $encodedLines.Add('12-20 18:31:30.200  1234  5678 D Sync: blob ' + $urlSafe + ' done')
+        $encodedLines.Add('12-20 18:31:30.202  1234  5678 D Sync: payload=' + $keyed)
+        $encodedLines.Add('12-20 18:31:30.201  1234  5678 D Sync: short ' + $short + ' done')
+        # Ordinary diagnostics keep short encodings, separators and digests.
+        $pin = 'sha256/' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes('gesher')))
+        $iconHash = [Convert]::ToBase64String($utf8.GetBytes('icon-hash-16byte'))
+        $separator = '-' * 72
+        $encodedLines.Add("12-20 18:31:31.000  1234  5678 E CertPin: pin $pin")
+        $encodedLines.Add("12-20 18:31:31.001  1234  5678 D IconCache: hash $iconHash kept")
+        $encodedLines.Add("12-20 18:31:31.002  1234  5678 I Separator: $separator")
+        $fixture += "`n" + ($encodedLines -join "`n") + "`n"
         $personal = Join-Path $logs 'SAFE_MARKER document.log'
         [IO.File]::WriteAllText($personal, $fixture, [Text.UTF8Encoding]::new($false))
         [IO.File]::WriteAllBytes((Join-Path $logs 'SAFE_MARKER.logcat'), [Text.Encoding]::UTF8.GetBytes('GOLG SAFE_MARKER'))
@@ -183,10 +219,10 @@ O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
                 try { $combined += $reader.ReadToEnd() } finally { $reader.Dispose() }
             }
         } finally { $archive.Dispose() }
-        foreach ($private in @('SAFE_MARKER','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime)) {
+        foreach ($private in @(@('SAFE_MARKER','fSAFEMARKER','APA91b','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime) + $encodedPrivate)) {
             if ($combined.Contains($private)) { throw "Private fixture survived filtering: $private" }
         }
-        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3','stage=data.desktop-owner-root.validate','private_directory_reason=ace_desktop_user')) {
+        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3','stage=data.desktop-owner-root.validate','private_directory_reason=ace_desktop_user',"CertPin: pin $pin","IconCache: hash $iconHash kept","Separator: $separator",'GmsGcmRegistration: Registration request: <filtered>','GmsGcmRegistration: handle Account x <filtered>')) {
             if (-not $combined.Contains($technical)) { throw "Useful diagnostics lost: $technical" }
         }
         if ([IO.File]::ReadAllText($personal) -cne $fixture) { throw 'Filtering changed source bytes' }
