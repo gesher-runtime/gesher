@@ -419,6 +419,9 @@ LSID=g.SAFE_MARKER
             'Gesher protected startup: stage=data.desktop-owner-root.validate win32=5 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none broker_exit=0x00000001 system_server_exit=0xc0000005 runtime_acl_phase=apply runtime_acl_path=outside-runtime private_directory_reason=ace_desktop_user' = $null
             # The data conflict the Control Center's Choose data reads (ADR 0101), kept whole when filtered.
             'Gesher protected startup: stage=data.private-migration.target-conflict win32=183 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none' = $null
+            # A protected data folder the broker may not read, and existing data kept without an old folder.
+            'Gesher protected startup: stage=data.private-migration.target-existing-unreadable win32=5 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none' = $null
+            'Gesher protected startup: stage=data.private-migration.legacy-absent win32=5 profile_cleanup_win32=0 privilege_restore_win32=0 portable_commit_win32=0 launch_stage=none' = $null
         }
         foreach ($case in $credentialCases.GetEnumerator()) {
             $expected = $(if ($null -eq $case.Value) { $case.Key } else { $case.Value })
