@@ -330,6 +330,9 @@ class FakeProcessFailedArgs final : public ICoreWebView2ProcessFailedEventArgs3 
   explicit FakeProcessFailedArgs(int level) : level_(level) {}
   const wchar_t* module = L"C:\\Windows\\System32\\injected.dll";
   HRESULT module_result = S_OK;
+  COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+  COREWEBVIEW2_PROCESS_FAILED_REASON reason = COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
+  const wchar_t* description = L"";
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
     *out = nullptr;
     if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, IID_ICoreWebView2ProcessFailedEventArgs) ||
@@ -348,19 +351,19 @@ class FakeProcessFailedArgs final : public ICoreWebView2ProcessFailedEventArgs3 
     return remaining;
   }
   HRESULT STDMETHODCALLTYPE get_ProcessFailedKind(COREWEBVIEW2_PROCESS_FAILED_KIND* value) override {
-    *value = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+    *value = kind;
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE get_Reason(COREWEBVIEW2_PROCESS_FAILED_REASON* reason) override {
-    *reason = COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
+  HRESULT STDMETHODCALLTYPE get_Reason(COREWEBVIEW2_PROCESS_FAILED_REASON* value) override {
+    *value = reason;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_ExitCode(int* exit_code) override {
     *exit_code = static_cast<int>(0xc0000005u);
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE get_ProcessDescription(LPWSTR* description) override {
-    *description = CoCopy(L"");
+  HRESULT STDMETHODCALLTYPE get_ProcessDescription(LPWSTR* value) override {
+    *value = CoCopy(description);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_FrameInfosForFailedProcess(ICoreWebView2FrameInfoCollection**) override {
@@ -751,14 +754,28 @@ void ControllerWaitsForCompleteSetup() {
 
 // ProcessFailed's log detail through the production ProcessFailedDetail: each
 // field only when the runtime's interface answers it, nothing for an older one,
-// and every interface queried is released.
+// the module's file name before the path fields, crash_reports only for a browser
+// or renderer exit or a crash, and every interface queried is released.
 void ProcessFailedDetailFields() {
-  const std::wstring kModule = L" module=C:\\Windows\\System32\\injected.dll";
+  const std::wstring kModule = L" module_file=injected.dll module=C:\\Windows\\System32\\injected.dll";
   const std::wstring kReports = L" crash_reports=C:\\Data\\app_webview\\EBWebView\\Crashpad\\reports";
-  auto detail = [](int args_level, int env_level, HRESULT module_result = S_OK) {
-    auto* args = new FakeProcessFailedArgs(args_level);
-    args->module_result = module_result;
-    FakeFailureEnvironment* env = env_level ? new FakeFailureEnvironment(env_level) : nullptr;
+  struct Case {
+    int args_level;
+    int env_level;
+    HRESULT module_result = S_OK;
+    COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+    COREWEBVIEW2_PROCESS_FAILED_REASON reason = COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
+    const wchar_t* description = L"";
+    const wchar_t* module = L"C:\\Windows\\System32\\injected.dll";
+  };
+  auto detail = [](const Case& c) {
+    auto* args = new FakeProcessFailedArgs(c.args_level);
+    args->module_result = c.module_result;
+    args->kind = c.kind;
+    args->reason = c.reason;
+    args->description = c.description;
+    args->module = c.module;
+    FakeFailureEnvironment* env = c.env_level ? new FakeFailureEnvironment(c.env_level) : nullptr;
     const std::wstring result = ProcessFailedDetail(args, env);
     assert(args->refs() == 1);
     args->Release();
@@ -769,15 +786,61 @@ void ProcessFailedDetailFields() {
     return result;
   };
   // An empty process description is left out, as before.
-  assert(detail(3, 11) == L"reason=3 exit=0xc0000005" + kModule + kReports);
-  assert(detail(3, 1) == L"reason=3 exit=0xc0000005" + kModule);
-  assert(detail(3, 0) == L"reason=3 exit=0xc0000005" + kModule);
-  assert(detail(2, 11) == L"reason=3 exit=0xc0000005" + kReports);
-  assert(detail(2, 1) == L"reason=3 exit=0xc0000005");
-  assert(detail(1, 1).empty());
-  assert(detail(1, 11) == kReports.substr(1));
+  assert(detail({3, 11}) == L"reason=3 exit=0xc0000005" + kModule + kReports);
+  assert(detail({3, 1}) == L"reason=3 exit=0xc0000005" + kModule);
+  assert(detail({3, 0}) == L"reason=3 exit=0xc0000005" + kModule);
+  assert(detail({2, 11}) == L"reason=3 exit=0xc0000005" + kReports);
+  assert(detail({2, 1}) == L"reason=3 exit=0xc0000005");
+  assert(detail({1, 1}).empty());
+  // Without ...Args2 the reason is unknown; a browser exit still gets the folder.
+  assert(detail({1, 11}) == kReports.substr(1));
   // The runtime does not know the module: no field, the others stay.
-  assert(detail(3, 11, E_FAIL) == L"reason=3 exit=0xc0000005" + kReports);
+  assert(detail({3, 11, E_FAIL}) == L"reason=3 exit=0xc0000005" + kReports);
+  // A process description with spaces: every field in order, one space apart,
+  // the path fields last.
+  {
+    Case c{3, 11};
+    c.description = L"Microsoft Edge WebView2";
+    assert(detail(c) ==
+           L"reason=3 exit=0xc0000005 process=Microsoft Edge WebView2" + kModule + kReports);
+  }
+  // A renderer exit gets the folder too.
+  {
+    Case c{3, 11};
+    c.kind = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+    c.reason = COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED;
+    assert(detail(c) == L"reason=2 exit=0xc0000005" + kModule + kReports);
+  }
+  // A utility, GPU or unresponsive event gets the folder only when it crashed.
+  {
+    Case c{3, 11};
+    c.kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED;
+    c.reason = COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+    c.description = L"Network Service";
+    assert(detail(c) == L"reason=0 exit=0xc0000005 process=Network Service" + kModule);
+    c.kind = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE;
+    c.reason = COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE;
+    c.description = L"";
+    assert(detail(c) == L"reason=1 exit=0xc0000005" + kModule);
+    c.kind = COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED;
+    c.reason = COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
+    assert(detail(c) == L"reason=3 exit=0xc0000005" + kModule + kReports);
+    // Without ...Args2 the reason is unknown, so a GPU exit gets no folder.
+    c.args_level = 1;
+    assert(detail(c).empty());
+  }
+  // module_file is the name after the last separator, either kind; a bare name
+  // is both fields; a path ending in a separator gives no file name.
+  {
+    Case c{3, 0};
+    c.module = L"C:/Program Files/Thing/hook.dll";
+    assert(detail(c) ==
+           L"reason=3 exit=0xc0000005 module_file=hook.dll module=C:/Program Files/Thing/hook.dll");
+    c.module = L"hook.dll";
+    assert(detail(c) == L"reason=3 exit=0xc0000005 module_file=hook.dll module=hook.dll");
+    c.module = L"C:\\Thing\\";
+    assert(detail(c) == L"reason=3 exit=0xc0000005 module=C:\\Thing\\");
+  }
   assert(ProcessFailedDetail(nullptr, nullptr).empty());
 }
 

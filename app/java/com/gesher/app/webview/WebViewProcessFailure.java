@@ -22,8 +22,10 @@ public final class WebViewProcessFailure extends RuntimeException {
     private WebViewProcessFailure(int kind, String detail) {
         super((kind == BROWSER_PROCESS_EXITED ? "WebView2's browser process" : "WebView2's renderer process")
                 + " exited (kind " + kind + ")"
-                + (detail != null && !detail.isEmpty() ? " [" + detail + "]" : "")
-                + " and WebViewClient.onRenderProcessGone did not handle it");
+                + " and WebViewClient.onRenderProcessGone did not handle it"
+                // Last: the detail may end in paths, which the filtered diagnostics
+                // export cuts to the end of the line.
+                + (detail != null && !detail.isEmpty() ? " [" + detail + "]" : ""));
         mKind = kind;
     }
 
@@ -31,7 +33,8 @@ public final class WebViewProcessFailure extends RuntimeException {
      * The failure that ends the app for an unhandled failure of {@code kind}, or null for
      * kinds that are not a browser or renderer exit (an unresponsive renderer, a frame's,
      * a utility, GPU or plugin process): those are only logged, as before.
-     * {@code detail} is the native side's reason/exit code/process description.
+     * {@code detail} is the native side's ProcessFailed detail (reason, exit code,
+     * process, module, crash report folder).
      */
     static WebViewProcessFailure unhandled(int kind, String detail) {
         if (kind != BROWSER_PROCESS_EXITED && kind != RENDER_PROCESS_EXITED) return null;

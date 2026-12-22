@@ -55,7 +55,10 @@ enum Event : int32_t {
   kDownload = 13,      // id: total bytes (-1 unknown); a: url; b: MIME type;
                        // c: Content-Disposition
   kFocus = 14,         // arg: 1 gained, 0 lost, 2 tab past the end, 3 before the start
-  kProcessFailed = 15, // arg: COREWEBVIEW2_PROCESS_FAILED_KIND; a: reason/exit code/process, if known
+  kProcessFailed = 15, // arg: COREWEBVIEW2_PROCESS_FAILED_KIND; a: what the runtime
+                       // says, if known: reason, exit code, process, module
+                       // (file name and path), crash report folder
+                       // (ProcessFailedDetail in webview_host.cc)
   kNewWindow = 16,     // id: request id (CompleteNewWindow); arg: 1 if user
                        // initiated; a: url; b: "dialog" for a popup's features
   kCapture = 17,       // id: callback id; arg: HRESULT; bytes: PNG

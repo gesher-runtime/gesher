@@ -366,14 +366,20 @@ std::wstring Hex(HRESULT hr) {
 
 // ProcessFailed's detail, for the log (docs/webview.md, "A failed WebView2
 // process"): what the runtime says about the failure, each field only when its
-// interface is there and gives it, space-separated, e.g.
-//   reason=3 exit=0xc0000005 process=... module=C:\...\foo.dll crash_reports=C:\...\reports
+// interface is there and gives it, space-separated, in this order, e.g.
+//   reason=3 exit=0xc0000005 process=... module_file=foo.dll module=C:\...\foo.dll
+//   crash_reports=C:\...\reports
 // ICoreWebView2ProcessFailedEventArgs2: the reason (COREWEBVIEW2_PROCESS_FAILED_REASON:
 // crashed, terminated, launch failed, out of memory...), the exit code (an NTSTATUS
 // such as 0xc0000022 when the sandbox denied it) and which process it was.
 // ICoreWebView2ProcessFailedEventArgs3: the module the crash happened in, when the
-// runtime knows it. ICoreWebView2Environment11 (of `env`, the failed WebView's
-// environment): the folder Crashpad writes this environment's crash reports to.
+// runtime knows it: its file name alone (module_file) and its full path (module).
+// ICoreWebView2Environment11 (of `env`, the failed WebView's environment): the
+// folder Crashpad writes this environment's crash reports to, only for a browser
+// or renderer exit or a crash, not for every utility, GPU or unresponsive event.
+// The path fields come last: the filtered diagnostics export
+// (tools/package/gesher-diagnostics-filter.ps1) cuts a line from its first path
+// to its end, so what comes before them, module_file included, stays there.
 // Only reads: nothing here changes how a failure is handled.
 std::wstring ProcessFailedDetail(ICoreWebView2ProcessFailedEventArgs* args,
                                  ICoreWebView2Environment* env) {
@@ -385,6 +391,10 @@ std::wstring ProcessFailedDetail(ICoreWebView2ProcessFailedEventArgs* args,
     detail += value;
   };
   if (args == nullptr) return detail;
+  COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+  if (FAILED(args->get_ProcessFailedKind(&kind)))
+    kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+  bool crashed = false;
   Com<ICoreWebView2ProcessFailedEventArgs2> failed;
   if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2,
                                      reinterpret_cast<void**>(failed.Put()))) &&
@@ -392,8 +402,12 @@ std::wstring ProcessFailedDetail(ICoreWebView2ProcessFailedEventArgs* args,
     COREWEBVIEW2_PROCESS_FAILED_REASON reason = COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
     int exit_code = 0;
     CoString description;
-    if (SUCCEEDED(failed->get_Reason(&reason))) add(L"reason", std::to_wstring(static_cast<int>(reason)));
-    if (SUCCEEDED(failed->get_ExitCode(&exit_code))) add(L"exit", Hex(static_cast<HRESULT>(exit_code)));
+    if (SUCCEEDED(failed->get_Reason(&reason))) {
+      add(L"reason", std::to_wstring(static_cast<int>(reason)));
+      crashed = reason == COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
+    }
+    if (SUCCEEDED(failed->get_ExitCode(&exit_code)))
+      add(L"exit", Hex(static_cast<HRESULT>(exit_code)));
     if (SUCCEEDED(failed->get_ProcessDescription(description.Put())) && !description.str().empty())
       add(L"process", description.str());
   }
@@ -402,11 +416,19 @@ std::wstring ProcessFailedDetail(ICoreWebView2ProcessFailedEventArgs* args,
                                      reinterpret_cast<void**>(failed3.Put()))) &&
       failed3) {
     CoString module;
-    if (SUCCEEDED(failed3->get_FailureSourceModulePath(module.Put())) && !module.str().empty())
-      add(L"module", module.str());
+    if (SUCCEEDED(failed3->get_FailureSourceModulePath(module.Put())) && !module.str().empty()) {
+      const std::wstring path = module.str();
+      const size_t slash = path.find_last_of(L"\\/");
+      const std::wstring file = slash == std::wstring::npos ? path : path.substr(slash + 1);
+      if (!file.empty()) add(L"module_file", file);
+      add(L"module", path);
+    }
   }
+  const bool browser_or_renderer =
+      kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ||
+      kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
   Com<ICoreWebView2Environment11> env11;
-  if (env != nullptr &&
+  if ((browser_or_renderer || crashed) && env != nullptr &&
       SUCCEEDED(env->QueryInterface(IID_ICoreWebView2Environment11,
                                     reinterpret_cast<void**>(env11.Put()))) &&
       env11) {

@@ -587,25 +587,37 @@ when the runtime gives it (`ProcessFailedDetail` in `webview_host.cc`):
   `COREWEBVIEW2_PROCESS_FAILED_REASON` as a number, the exit code (an NTSTATUS,
   such as `0xc0000005` for an access violation or `0xc0000022` when the sandbox
   denied something) and the process's description;
-- `module` (`ICoreWebView2ProcessFailedEventArgs3::FailureSourceModulePath`):
-  the full path of the module (DLL or EXE) the crash happened in, when the
-  runtime can tell; it tells a crash in WebView2's own code from one in a DLL
+- `module_file` and `module`
+  (`ICoreWebView2ProcessFailedEventArgs3::FailureSourceModulePath`): the file
+  name and the full path of the module (DLL or EXE) the crash happened in, when
+  the runtime can tell; it tells a crash in WebView2's own code from one in a DLL
   that something else injected into the process;
 - `crash_reports` (`ICoreWebView2Environment11::FailureReportFolderPath`): the
   folder where WebView2's Crashpad writes this environment's crash reports
   (minidumps), normally `EBWebView\Crashpad\reports` under the user data
-  folder.
+  folder; only for a browser exit (kind 0), a renderer exit (kind 1) or a
+  failure whose reason is a crash (3), not for every utility, GPU or
+  unresponsive event.
 
-For example `WebView2's process failed (kind 0) [reason=3 exit=0xc0000005
-process=... module=C:\...\example.dll crash_reports=C:\...\app_webview\EBWebView\Crashpad\reports];
-the app did not handle it`. The fields only add to the log line: how a failure
-is handled does not depend on them. `tests/native/webview_document_script_test.cc`
-checks them with fake event args and environments at each interface level.
+The fields come in this order, the paths last, and the bracket comes last on the
+line, for example `WebView2's process failed (kind 0); the app did not handle it
+[reason=3 exit=0xc0000005 process=... module_file=example.dll
+module=C:\...\example.dll crash_reports=C:\...\EBWebView\Crashpad\reports]`
+(`WebViewProcessFailure`'s message, which the crash report carries, ends the
+same way). The filtered diagnostics export
+([logging.md](logging.md#filtered-export-from-the-control-center)) cuts a line
+from its first path to its end, so it keeps the kind, whether the app handled
+it, `reason`, `exit`, `process` and `module_file`, and drops `module` and
+`crash_reports`; the full export keeps the paths. The fields only add to the
+log line: how a failure is handled does not depend on them.
+`tests/native/webview_document_script_test.cc` checks them with fake event args
+and environments at each interface level.
 
 After a browser process exit the native side drops the dead shared
 environment, and the hidden host that answers `CookieManager`/`WebStorage`
-calls without a live WebView is replaced on its next use, so an app that handles the failure (returns true) and creates a new
-WebView gets a working one. When the app does not handle a browser exit (kind 0)
+calls without a live WebView is replaced on its next use, so an app that
+handles the failure (returns true) and creates a new WebView gets a working
+one. When the app does not handle a browser exit (kind 0)
 or a renderer exit (kind 1), Android ends the app's process; Gesher raises
 `WebViewProcessFailure` through the main Looper, so the process ends through
 its ordinary uncaught-failure path (exit 1). A WebView on another Looper throws
