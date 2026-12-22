@@ -2,7 +2,7 @@
 
 Status: decided by the maintainer, 2026-12-22 (#900, #892). Keeping protected
 data automatically when there is no old folder (2, `legacy-absent`; added
-after #918) is pending the maintainer's confirmation.
+after #918) was decided by the maintainer the same day.
 
 ## Context
 
@@ -139,8 +139,8 @@ receipt) failed at `data.private-migration.empty-intent` with
 Control Center's choice needs an old folder, and with only one copy there is
 nothing to choose. Keeping it follows from the maintainer's rule for these
 starts (an empty protected folder continues automatically, two copies with
-data are the user's choice), since there is only one copy; this case is
-pending the maintainer's confirmation.
+data are the user's choice), since there is only one copy. The maintainer
+confirmed this case on 2026-12-22.
 
 The helper is the installed `gesher-resolve-data-conflict.ps1`. Following the
 **Repair permissions…** action (#916), the Control Center passes only the
@@ -187,8 +187,7 @@ folder Gesher created there since is another folder).
   older data by the user, protected data by an administrator.
 - An existing empty protected folder, an old folder with no files, or a
   protected folder with data and no old folder no longer blocks the first
-  start. Keeping the last one automatically is pending the maintainer's
-  confirmation.
+  start. The maintainer decided that the last one is kept automatically.
 - The helper handles the default desktop profile only. A conflict in another
   profile is still reported by its stage; its helper call reports
   "not applicable" unless the default profile has the same conflict.
