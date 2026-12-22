@@ -670,14 +670,17 @@ bool EfsEncrypted(HANDLE file) {
 // deny the broker that reading cannot be told empty or holding data, so it is
 // neither adopted, kept nor offered as a choice: it fails at the distinct stage
 // data.private-migration.target-existing-unreadable with ERROR_ACCESS_DENIED
-// (ADR 0101), and nothing is changed.
+// (ADR 0101), and nothing is changed. A target being deleted
+// (STATUS_DELETE_PENDING, which Windows also reports as ERROR_ACCESS_DENIED) is
+// not a permissions question: it keeps the stage of the step that looked.
 Handle OpenExistingTarget(HANDLE parent, std::wstring_view leaf, const char** stage) {
   Handle target;
   try { target.value = Open(parent, leaf, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL,
       FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); }
   catch (const Failure& failure) {
     if (failure.code == ERROR_FILE_NOT_FOUND || failure.code == ERROR_PATH_NOT_FOUND) return target;
-    if (failure.code == ERROR_ACCESS_DENIED && stage) *stage = "data.private-migration.target-existing-unreadable";
+    if (failure.code == ERROR_ACCESS_DENIED && !failure.delete_pending && stage)
+      *stage = "data.private-migration.target-existing-unreadable";
     throw;
   }
   return target;

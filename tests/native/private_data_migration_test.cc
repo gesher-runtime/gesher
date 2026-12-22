@@ -187,7 +187,32 @@ void CheckExistingTarget(const std::wstring& base, HANDLE token) {
   Check(Restrict(target, kEveryone), "restore the reader");
   Check(Names(target) == std::vector<std::wstring>{L"app.db"} && DeleteFileW((target + L"\\app.db").c_str()) &&
       RemoveDirectoryW(target.c_str()), "the unreadable target is unchanged");
-  std::puts("existing target: absent, empty (adopted), child, empty child directory, EA, stream, file and unreadable passed");
+  // A target being deleted (STATUS_DELETE_PENDING, reported as access denied)
+  // is not an unreadable one: it fails at the stage of the step that looked.
+  Check(CreateDirectoryW(target.c_str(), nullptr), "target to delete");
+  {
+    // The handle that keeps it pending has no DELETE access, so a later open
+    // that does not share delete meets the pending deletion, not a sharing
+    // violation.
+    auto holding = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    {
+      auto deleting = File(target, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+      FILE_DISPOSITION_INFO disposition{TRUE};
+      Check(SetFileInformationByHandle(deleting.value, FileDispositionInfo, &disposition, sizeof(disposition)), "mark the target for deletion");
+    }
+    verified = 0;
+    const DWORD pending = inspect(verify, &id);
+    if (pending != ERROR_ACCESS_DENIED && UnderWine()) {
+      std::puts("existing target: delete-pending case skipped (Wine reopens a directory marked for deletion)");
+    } else {
+      Check(pending == ERROR_ACCESS_DENIED && verified == 0 && !std::strcmp(stage, "data.private-migration.target-existing"),
+          "a target being deleted keeps the stage of the step that looked, not the unreadable one");
+      std::puts("existing target: target being deleted keeps its stage");
+    }
+  }
+  Check(GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES, "the target marked for deletion is gone");
+  std::puts("existing target: absent, empty (adopted), child, empty child directory, EA, stream, file, unreadable and being deleted passed");
 
   primitive_phase = "target after the old runtime stopped";
   // The second look, after the old runtime's processes are stopped, happens
