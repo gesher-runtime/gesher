@@ -16,6 +16,7 @@
 #include <shellapi.h>
 #include <jni.h>
 #include <stdio.h>
+#include <string.h>
 #include "../locale/ui_locale.h"
 #include "../usb_storage/protected_runtime_role.h"
 #include "../windows/dialog_owner.h"
@@ -64,7 +65,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
   return JNI_VERSION_1_6;
 }
 
-static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
+/* DPAPI under the user's key with a fixed per-format entropy, for the system server.
+ * A DPAPI failure throws SecurityException, or, with `error_out`, returns NULL and stores
+ * the Win32 error there instead (the caller tells a damaged blob from a failure now). */
+static jbyteArray CryptFor(JNIEnv* env, jbyteArray input, BOOL protect, const char* purpose,
+                           const WCHAR* description, const char* tag, DWORD* error_out) {
   if (!RequireServer(env)) return NULL;
   if (input == NULL) {
     Fail(env, "java/lang/IllegalArgumentException", "Missing account payload");
@@ -88,10 +93,9 @@ static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
   DATA_BLOB source = {(DWORD)size, bytes};
   DATA_BLOB output = {0, NULL};
   // Fixed application entropy scopes blobs to this format; DPAPI supplies the key.
-  BYTE purpose[] = "Gesher account store v1";
-  DATA_BLOB entropy = {(DWORD)(sizeof(purpose) - 1), purpose};
+  DATA_BLOB entropy = {(DWORD)strlen(purpose), (BYTE*)purpose};
   BOOL ok = protect
-      ? CryptProtectData(&source, L"Gesher accounts", &entropy, NULL, NULL,
+      ? CryptProtectData(&source, description, &entropy, NULL, NULL,
                          CRYPTPROTECT_UI_FORBIDDEN, &output)
       : CryptUnprotectData(&source, NULL, &entropy, NULL, NULL,
                            CRYPTPROTECT_UI_FORBIDDEN, &output);
@@ -99,8 +103,12 @@ static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
   SecureZeroMemory(bytes, (SIZE_T)size);
   HeapFree(GetProcessHeap(), 0, bytes);
   if (!ok) {
-    fprintf(stderr, "account-store: DPAPI operation=%s win32=%lu\n",
+    fprintf(stderr, "%s: DPAPI operation=%s win32=%lu\n", tag,
         protect ? "protect" : "unprotect", (unsigned long)error);
+    if (error_out != NULL) {
+      *error_out = error;
+      return NULL;
+    }
     Fail(env, "java/lang/SecurityException", "Windows account protection failed");
     return NULL;
   }
@@ -113,6 +121,11 @@ static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
   return result;
 }
 
+static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
+  return CryptFor(env, input, protect, "Gesher account store v1", L"Gesher accounts",
+                  "account-store", NULL);
+}
+
 JNIEXPORT jbyteArray GESHER_NATIVE
 Java_com_gesher_server_AccountSecretStore_nativeProtect(JNIEnv* env, jclass cls, jbyteArray input) {
   (void)cls; return Crypt(env, input, TRUE);
@@ -121,6 +134,27 @@ Java_com_gesher_server_AccountSecretStore_nativeProtect(JNIEnv* env, jclass cls,
 JNIEXPORT jbyteArray GESHER_NATIVE
 Java_com_gesher_server_AccountSecretStore_nativeUnprotect(JNIEnv* env, jclass cls, jbyteArray input) {
   (void)cls; return Crypt(env, input, FALSE);
+}
+
+/* The keystore's Windows Hello root record, GKR1 (ADR 0102 decision 1). A DPAPI failure
+ * returns NULL with its Win32 error in error[0]: the root tells a damaged record (an
+ * integrity failure) from one that cannot be opened now. */
+JNIEXPORT jbyteArray GESHER_NATIVE
+Java_com_gesher_server_HelloKeyRoot_nativeCrypt(JNIEnv* env, jclass cls, jbyteArray input,
+                                                jboolean protect, jintArray error) {
+  (void)cls;
+  if (error == NULL || (*env)->GetArrayLength(env, error) < 1) {
+    Fail(env, "java/lang/IllegalArgumentException", "Missing keystore root error slot");
+    return NULL;
+  }
+  DWORD failure = ERROR_SUCCESS;
+  jbyteArray result = CryptFor(env, input, protect ? TRUE : FALSE, "Gesher keystore root GKR1",
+                               L"Gesher keystore root", "keystore-root", &failure);
+  if (result == NULL && failure != ERROR_SUCCESS && !(*env)->ExceptionCheck(env)) {
+    jint code = (jint)failure;
+    (*env)->SetIntArrayRegion(env, error, 0, 1, &code);
+  }
+  return result;
 }
 
 #include "keystore_crypto.inc"

@@ -17,8 +17,8 @@ import java.util.concurrent.ThreadFactory;
  * returned, and then reports, once, through the completion. When that thread cannot be
  * started, create or sign ends the native operation itself (cancel, then await, which
  * the native grace after a cancel bounds to about 5 s) and throws, with no completion.
- * Nothing calls this yet; the root of ADR 0102 step 3 will, in the system server of the
- * desktop runtime only.
+ * Its one caller is the keystore's Windows Hello root ({@link HelloKeyRoot}, ADR 0102
+ * step 3), in the system server of the desktop runtime only.
  */
 final class WindowsHelloKeys implements WindowsHelloKeyBackend {
     /** E_UNEXPECTED and E_OUTOFMEMORY, for failures found on this side of the natives. */
