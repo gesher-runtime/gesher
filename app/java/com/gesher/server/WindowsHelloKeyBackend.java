@@ -70,7 +70,8 @@ public interface WindowsHelloKeyBackend {
      * else ALREADY_EXISTS) behind Windows Hello's dialog, for process {@code pid}, which must
      * own the foreground window. On SUCCESS, {@link Result#bytes} is the new public key
      * (SubjectPublicKeyInfo). {@code completion} is called exactly once, on any thread, and
-     * never before this returns.
+     * never before this returns; or, when this throws (no thread could be started for the
+     * operation), never: the dialog is then already closed and nothing is left running.
      */
     Operation create(int pid, String name, boolean replace, Completion completion);
 
@@ -78,7 +79,8 @@ public interface WindowsHelloKeyBackend {
      * Signs {@code data} with the credential {@code name} behind Windows Hello's dialog, for
      * process {@code pid}, which must own the foreground window. On SUCCESS,
      * {@link Result#bytes} is the signature. NOT_FOUND when the credential is gone.
-     * {@code completion} is called exactly once, on any thread, and never before this returns.
+     * {@code completion} is called exactly once, on any thread, and never before this returns;
+     * or never when this throws, as for {@link #create}.
      */
     Operation sign(int pid, String name, byte[] data, Completion completion);
 

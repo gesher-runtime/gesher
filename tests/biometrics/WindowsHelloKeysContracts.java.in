@@ -16,7 +16,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -37,6 +39,8 @@ public final class WindowsHelloKeysContracts {
         notStarted();
         createLifecycle();
         signLifecycle();
+        completionAfterReturn();
+        threadNotStarted();
         resultNames();
         pkcs1();
         System.out.println(checks + " checks, " + failures + " failures");
@@ -139,8 +143,146 @@ public final class WindowsHelloKeysContracts {
         KeysNative.startOut = new int[] {WindowsHelloKeyBackend.SUCCESS, 0};
         recorder = new Recorder();
         keys.sign(17, "Gesher keystore 1", new byte[32], recorder);
-        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.FAILED,
-                "no operation and no failure reported is still FAILED");
+        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.FAILED
+                && recorder.result().hresult == 0x8000FFFF,
+                "no operation and no failure reported is still FAILED, with E_UNEXPECTED");
+        KeysNative.startOut = new int[] {WindowsHelloKeyBackend.FAILED, 0};
+        recorder = new Recorder();
+        keys.sign(17, "Gesher keystore 1", new byte[32], recorder);
+        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.FAILED
+                && recorder.result().hresult == 0x8000FFFF,
+                "a failure without an HRESULT is E_UNEXPECTED");
+        KeysNative.startOut = new int[] {WindowsHelloKeyBackend.FAILED, 0x80070005};
+        recorder = new Recorder();
+        keys.sign(17, "Gesher keystore 1", new byte[32], recorder);
+        check(recorder.await() && recorder.result().hresult == 0x80070005,
+                "a failure with one keeps it");
+        KeysNative.startOut = new int[] {WindowsHelloKeyBackend.NOT_FOREGROUND, 0};
+        recorder = new Recorder();
+        keys.sign(17, "Gesher keystore 1", new byte[32], recorder);
+        check(recorder.await() && recorder.result().hresult == 0,
+                "an outcome that is not a failure keeps HRESULT 0");
+    }
+
+    /** Threads whose start() holds the caller until the worker ends or 300 ms pass. */
+    static final class HoldingThreads implements ThreadFactory {
+        final AtomicBoolean stillRunningAfterHold = new AtomicBoolean();
+
+        @Override
+        public Thread newThread(Runnable work) {
+            return new Thread(work) {
+                @Override
+                public synchronized void start() {
+                    super.start();
+                    try {
+                        join(300);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    stillRunningAfterHold.set(isAlive());
+                }
+            };
+        }
+    }
+
+    static void completionAfterReturn() throws Exception {
+        for (long handle : new long[] {7, 0}) {
+            KeysNative.reset();
+            HoldingThreads threads = new HoldingThreads();
+            WindowsHelloKeys keys = WindowsHelloKeys.create(threads);
+            KeysNative.startHandle = handle;
+            KeysNative.startOut = new int[] {WindowsHelloKeyBackend.NOT_FOREGROUND, 0};
+            KeysNative.awaitResult = new int[] {WindowsHelloKeyBackend.SUCCESS, 0};
+            KeysNative.awaitBytes = new byte[] {0x30};
+            AtomicBoolean returned = new AtomicBoolean();
+            AtomicBoolean sawReturned = new AtomicBoolean();
+            Recorder recorder = new Recorder() {
+                @Override
+                public void onResult(WindowsHelloKeyBackend.Result r) {
+                    sawReturned.set(returned.get());
+                    super.onResult(r);
+                }
+            };
+            String what = handle == 0 ? "an operation that never started" : "a native operation";
+            keys.create(23, "Gesher keystore 2", false, recorder);
+            returned.set(true);
+            check(threads.stillRunningAfterHold.get(),
+                    "for " + what + " that ends at once, the worker waits for create to return");
+            check(recorder.await() && sawReturned.get(),
+                    "and reports only after create has returned (" + what + ")");
+            if (handle != 0) {
+                check(count("release 7") == 1, "the finished operation is still released");
+            }
+        }
+    }
+
+    static final class FailingThreads implements ThreadFactory {
+        final int mode;
+
+        FailingThreads(int mode) {
+            this.mode = mode;
+        }
+
+        @Override
+        public Thread newThread(Runnable work) {
+            switch (mode) {
+                case 0:
+                    throw new OutOfMemoryError("unable to create native thread");
+                case 1:
+                    return null;
+                default:
+                    return new Thread(work) {
+                        @Override
+                        public synchronized void start() {
+                            throw new OutOfMemoryError("unable to create native thread");
+                        }
+                    };
+            }
+        }
+    }
+
+    static void threadNotStarted() throws Exception {
+        String[] modes = {"a thread factory that throws", "a thread factory that returns null",
+                "a thread whose start throws"};
+        for (int mode = 0; mode < modes.length; mode++) {
+            KeysNative.reset();
+            WindowsHelloKeys keys = WindowsHelloKeys.create(new FailingThreads(mode));
+            KeysNative.startHandle = 11;
+            KeysNative.awaitResult = new int[] {WindowsHelloKeyBackend.CANCELED, 0};
+            Recorder recorder = new Recorder();
+            Throwable thrown = null;
+            try {
+                keys.create(23, "Gesher keystore 2", false, recorder);
+            } catch (Throwable t) {
+                thrown = t;
+            }
+            check(thrown != null, "with " + modes[mode] + ", create throws");
+            check(KeysNative.calls.indexOf("cancel 11") >= 0
+                    && KeysNative.calls.indexOf("cancel 11") < KeysNative.calls.indexOf("await 11")
+                    && KeysNative.calls.indexOf("await 11") < KeysNative.calls.indexOf("release 11")
+                    && count("await 11") == 1 && count("release 11") == 1,
+                    "after the dialog is cancelled, awaited and released once (" + modes[mode] + ")");
+            check(KeysNative.awaitThread == Thread.currentThread(),
+                    "on the caller's thread (" + modes[mode] + ")");
+            Thread.sleep(50);
+            check(recorder.count.get() == 0, "and the completion is never called (" + modes[mode] + ")");
+
+            KeysNative.calls.clear();
+            KeysNative.startHandle = 0;
+            KeysNative.startOut = new int[] {WindowsHelloKeyBackend.NOT_FOREGROUND, 0};
+            recorder = new Recorder();
+            thrown = null;
+            try {
+                keys.sign(23, "Gesher keystore 2", new byte[32], recorder);
+            } catch (Throwable t) {
+                thrown = t;
+            }
+            Thread.sleep(50);
+            check(thrown != null && recorder.count.get() == 0
+                    && KeysNative.calls.equals(List.of("start")),
+                    "a sign that never started throws too, with nothing to end and no completion ("
+                    + modes[mode] + ")");
+        }
     }
 
     static void createLifecycle() throws Exception {
@@ -304,7 +446,7 @@ public final class WindowsHelloKeysContracts {
         }
     }
 
-    static final class Recorder implements WindowsHelloKeyBackend.Completion {
+    static class Recorder implements WindowsHelloKeyBackend.Completion {
         final AtomicInteger count = new AtomicInteger();
         final AtomicReference<WindowsHelloKeyBackend.Result> result = new AtomicReference<>();
         final CountDownLatch done = new CountDownLatch(1);
@@ -345,6 +487,7 @@ public final class WindowsHelloKeysContracts {
         static volatile int[] awaitResult;
         static volatile byte[] awaitBytes;
         static volatile boolean awaitOutOfMemory;
+        static volatile Thread awaitThread;
         static final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
 
         static void reset() {
@@ -362,6 +505,7 @@ public final class WindowsHelloKeysContracts {
             awaitResult = new int[] {WindowsHelloKeyBackend.FAILED, 0x80004005};
             awaitBytes = null;
             awaitOutOfMemory = false;
+            awaitThread = null;
             calls.clear();
         }
 
@@ -407,6 +551,7 @@ public final class WindowsHelloKeysContracts {
 
         static byte[] await(long handle, int[] out) {
             calls.add("await " + handle);
+            awaitThread = Thread.currentThread();
             entered.countDown();
             try {
                 gate.await(5, TimeUnit.SECONDS);

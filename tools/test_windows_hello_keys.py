@@ -6,7 +6,9 @@ package, imports and public visibility; WindowsHelloKeys' JNI declarations are r
 by calls into KeysNative, a scripted double of compat/devices/hello_key_jni.cc defined
 in tests/biometrics/WindowsHelloKeysContracts.java.in. The contracts cover the backend
 without natives, result and HRESULT mapping, argument limits, exactly one completion off
-the caller's thread, cancel and release ordering, an OutOfMemoryError while the
+the caller's thread and only after create or sign has returned, cancel and release
+ordering, a worker thread that cannot be started (the dialog cancelled, awaited and
+released on the caller's thread, no completion), an OutOfMemoryError while the
 signature is handed over, stable log names, and the PKCS#1 v1.5 check the Windows Hello
 root applies to its first signature. No Windows call is made; the native backend's own
 contracts are tests/biometrics/hello_key_windows_test.cc.
