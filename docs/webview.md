@@ -580,14 +580,44 @@ runtime, WebViews stay empty and gesher-app logs why; apps do not crash.
 
 **A failed WebView2 process.** `ProcessFailed` reaches the app as
 `WebViewClient.onRenderProcessGone` (`didCrash()` true). The log line names the
-failure kind and, where the runtime gives them
-(`ICoreWebView2ProcessFailedEventArgs2`), its reason, exit code and process, for
-example `WebView2's process failed (kind 0) [reason=3 exit=0xc0000005
-process=...]; the app did not handle it`. After a browser process exit the
-native side drops the dead shared environment, and the hidden host that answers
-`CookieManager`/`WebStorage` calls without a live WebView is replaced on its
-next use, so an app that handles the failure (returns true) and creates a new
-WebView gets a working one. When the app does not handle a browser exit (kind 0)
+failure kind and, in brackets, what the runtime says about it, each field only
+when the runtime gives it (`ProcessFailedDetail` in `webview_host.cc`):
+
+- `reason`, `exit`, `process` (`ICoreWebView2ProcessFailedEventArgs2`): the
+  `COREWEBVIEW2_PROCESS_FAILED_REASON` as a number, the exit code (an NTSTATUS,
+  such as `0xc0000005` for an access violation or `0xc0000022` when the sandbox
+  denied something) and the process's description;
+- `module_file` and `module`
+  (`ICoreWebView2ProcessFailedEventArgs3::FailureSourceModulePath`): the file
+  name and the full path of the module (DLL or EXE) the crash happened in, when
+  the runtime can tell; it tells a crash in WebView2's own code from one in a DLL
+  that something else injected into the process;
+- `crash_reports` (`ICoreWebView2Environment11::FailureReportFolderPath`): the
+  folder where WebView2's Crashpad writes this environment's crash reports
+  (minidumps), normally `EBWebView\Crashpad\reports` under the user data
+  folder; only for a browser exit (kind 0), a renderer exit (kind 1) or a
+  failure whose reason is a crash (3), not for every utility, GPU or
+  unresponsive event.
+
+The fields come in this order, the paths last, and the bracket comes last on the
+line, for example `WebView2's process failed (kind 0); the app did not handle it
+[reason=3 exit=0xc0000005 process=... module_file=example.dll
+module=C:\...\example.dll crash_reports=C:\...\EBWebView\Crashpad\reports]`
+(`WebViewProcessFailure`'s message, which the crash report carries, ends the
+same way). The filtered diagnostics export
+([logging.md](logging.md#filtered-export-from-the-control-center)) cuts a line
+from its first path to its end, so it keeps the kind, whether the app handled
+it, `reason`, `exit`, `process` and `module_file`, and drops `module` and
+`crash_reports`; the full export keeps the paths. The fields only add to the
+log line: how a failure is handled does not depend on them.
+`tests/native/webview_document_script_test.cc` checks them with fake event args
+and environments at each interface level.
+
+After a browser process exit the native side drops the dead shared
+environment, and the hidden host that answers `CookieManager`/`WebStorage`
+calls without a live WebView is replaced on its next use, so an app that
+handles the failure (returns true) and creates a new WebView gets a working
+one. When the app does not handle a browser exit (kind 0)
 or a renderer exit (kind 1), Android ends the app's process; Gesher raises
 `WebViewProcessFailure` through the main Looper, so the process ends through
 its ordinary uncaught-failure path (exit 1). A WebView on another Looper throws
@@ -642,7 +672,13 @@ The mapping is `WebViewDataDirectory.java`, tested by
 Chromium's occlusion tracking is off
 (`--disable-features=CalculateNativeWinOcclusion`), so a WebView keeps
 drawing in a window that is covered or off the desktop;
-`$GESHER_WEBVIEW_ARGS` adds browser arguments.
+`$GESHER_WEBVIEW_ARGS` adds browser arguments. It reaches only apps that run
+in the ordinary (unprotected) runtime: the protected runtime builds each app's
+environment from its own fixed list and an allowlist of the settings its
+clients may pass (`Session::Environment` and `Session::AllowedEnvironment` in
+`compat/usb_storage/protected_runtime_session.cc`), and
+`GESHER_WEBVIEW_ARGS` is in neither, so a protected app, isolated or not, never
+sees it, and setting it cannot change how WebView2 starts there.
 
 ## Tests
 

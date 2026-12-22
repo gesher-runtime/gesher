@@ -2851,10 +2851,14 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                         return WebView.RENDERER_PRIORITY_IMPORTANT;
                     }
                 });
-                // a: the reason, exit code and process description, when the runtime gives them.
+                // a: what the runtime says about the failure, when it gives it: reason,
+                // exit code, process, module (file name, then path) and crash report folder
+                // (ProcessFailedDetail in webview_host.cc). It comes last, after whether
+                // the app handled it: the filtered diagnostics export cuts a line from its
+                // first path to its end.
                 GesherWebView.log("WebView2's process failed (kind " + arg + ")"
-                        + (a != null && !a.isEmpty() ? " [" + a + "]" : "")
-                        + (handled ? "" : "; the app did not handle it"));
+                        + (handled ? "" : "; the app did not handle it")
+                        + (a != null && !a.isEmpty() ? " [" + a + "]" : ""));
                 // Android ends the app's process when a gone renderer is not handled. A
                 // browser or renderer exit does the same here: an ordinary uncaught
                 // failure out of the main Looper (exit 1, the desktop crash notice),

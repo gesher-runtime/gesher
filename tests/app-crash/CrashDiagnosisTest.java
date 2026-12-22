@@ -76,9 +76,10 @@ public final class CrashDiagnosisTest {
                 .unhandled(1, null);
         check(browser instanceof com.gesher.app.webview.WebViewProcessFailure
                 && ((com.gesher.app.webview.WebViewProcessFailure) browser).kind() == 0);
-        check(browser.getMessage().contains("browser process")
-                && browser.getMessage().contains("[reason=3 exit=0xc0000005]")
-                && browser.getMessage().contains("onRenderProcessGone did not handle it"));
+        // The detail comes last: it may end in paths, which the filtered diagnostics
+        // export cuts to the end of the line.
+        check(browser.getMessage().equals("WebView2's browser process exited (kind 0) and"
+                + " WebViewClient.onRenderProcessGone did not handle it [reason=3 exit=0xc0000005]"));
         check(renderer != null && renderer.getMessage().contains("renderer process")
                 && !renderer.getMessage().contains("["));
         // Unresponsive, frame, utility, sandbox helper, GPU, plugin and unknown failures
