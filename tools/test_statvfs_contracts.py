@@ -30,6 +30,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host-source", type=Path, default=ROOT / "compat/posix/src/system.cc")
     parser.add_argument("--guest-source", type=Path, default=ROOT / "compat/bionic/posix_bionic.cc")
+    parser.add_argument("--client-source", type=Path, default=ROOT / "compat/posix/src/rooted_storage_client.cc")
     parser.add_argument("--header", type=Path, default=ROOT / "compat/posix/include/sys/statvfs.h")
     parser.add_argument("--cxx", default=os.environ.get("CXX", "c++"))
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
@@ -49,11 +50,17 @@ def main() -> int:
     host_implementation = section(host, "// --- statvfs ---", "// --- mount ---")
     rooted_storage = "gesher::storage_root::HasBroker()" in host_implementation
     wire_declarations = ""
+    client_implementation = ""
     if rooted_storage:
         wire_header = ROOT / "compat/posix/include/gesher/rooted_storage_wire.h"
         wire_declarations = re.sub(r"^#pragma once$\n", "", wire_header.read_text(encoding="utf-8"), flags=re.M)
+        # The production names the denied-path route compares (#924).
+        client = args.client_source.read_text(encoding="utf-8")
+        client_implementation = (section(client, "std::wstring AbsoluteDosPath(", "int Call(") +
+                                 section(client, "bool IsAndroidDataDirectory(", "Selection Lookup(const std::wstring& mapped)"))
     replacements = {
         "@ROOTED_STORAGE_WIRE@": wire_declarations,
+        "@ROOTED_STORAGE_CLIENT@": client_implementation,
         "@HOST_TYPES@": section(header, "typedef unsigned long long fsblkcnt_t;", "#define ST_RDONLY"),
         "@FILL_IMPLEMENTATION@": section(host, "void FillStatvfs(", '\n}  // namespace\n\nextern "C"'),
         "@HOST_IMPLEMENTATION@": host_implementation,
