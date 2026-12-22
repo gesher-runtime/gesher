@@ -682,6 +682,13 @@ public final class AccountManagerService extends IAccountManager.Default {
             Caller c) {
         if (c.system) return filterAccounts(type, targetCaller(packageName));
         if (packageName.equals(c.name)) return filterAccounts(type, c);
+        // Android's getAccountsByTypeForPackage reads for another package only for
+        // the system and the type's authenticator. Any other caller is answered,
+        // not refused: without a type it gets its own accounts (as
+        // getAccountsAsUser), and for a type it does not manage nothing. microG's
+        // account provider makes this call for the app that queried it, so a
+        // SecurityException here reaches that app (Gmail) as its own failure.
+        if (type == null) return filterAccounts(null, c);
         // Authenticators query which of their own accounts a client may already
         // see (microG's account provider uses this for calling applications).
         // As Android's getAccountsByTypeForPackage for the managing authenticator
@@ -689,10 +696,13 @@ public final class AccountManagerService extends IAccountManager.Default {
         // offered (USER_MANAGED_NOT_VISIBLE) but not explicit denials. It changes no
         // visibility and grants no credential access.
         Authenticator authenticator = authenticator(type);
-        if (authenticator == null || !authenticator.service.getPackageName().equals(c.name)
-                || !callerUnchanged(c)) throw new SecurityException("Account client mismatch");
+        if (authenticator == null || !authenticator.service.getPackageName().equals(c.name)) {
+            return new Account[0];
+        }
+        if (!callerUnchanged(c)) throw new SecurityException("Account client mismatch");
         Caller target = targetCaller(packageName);
-        if (target.code == null) throw new SecurityException("Unknown account client package");
+        // An unknown package: Android answers nothing (NameNotFoundException).
+        if (target.code == null) return new Account[0];
         List<Account> result = new ArrayList<>();
         for (Map.Entry<Account, Entry> item : mAccounts.entrySet()) {
             Account account = item.getKey(); Entry entry = item.getValue();
