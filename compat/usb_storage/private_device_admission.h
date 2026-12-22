@@ -14,7 +14,9 @@ namespace gesher::usb_storage {
 //
 // Returns ERROR_SUCCESS with the lock held, ERROR_CANCELLED once the client
 // process has exited, or ERROR_OPERATION_ABORTED once the service is stopping.
-// A live client keeps waiting, as before.
+// A live client keeps waiting, as before. Any other wait result is returned
+// as an error, never as ERROR_SUCCESS. Waiters poll, so admission is not
+// strictly first come, first served; the work under the lock is short.
 template <class Lockable>
 DWORD AcquireAdmission(Lockable& lock, HANDLE stop, HANDLE client, DWORD poll_milliseconds = 50) {
   const HANDLE waits[] = {stop, client};
@@ -23,7 +25,10 @@ DWORD AcquireAdmission(Lockable& lock, HANDLE stop, HANDLE client, DWORD poll_mi
     const DWORD waited = WaitForMultipleObjects(2, waits, FALSE, poll_milliseconds);
     if (waited == WAIT_OBJECT_0) return ERROR_OPERATION_ABORTED;
     if (waited == WAIT_OBJECT_0 + 1) return ERROR_CANCELLED;
-    if (waited != WAIT_TIMEOUT) return GetLastError();
+    if (waited != WAIT_TIMEOUT) {
+      const DWORD error = waited == WAIT_FAILED ? GetLastError() : ERROR_INVALID_HANDLE;
+      return error != ERROR_SUCCESS ? error : ERROR_INVALID_HANDLE;
+    }
   }
 }
 }  // namespace gesher::usb_storage

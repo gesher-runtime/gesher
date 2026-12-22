@@ -27,7 +27,8 @@ std::thread HoldUntil(std::mutex& lock, HANDLE held, HANDLE release) {
   return std::thread([&lock, held, release] {
     std::lock_guard guard(lock);
     SetEvent(held);
-    WaitForSingleObject(release, INFINITE);
+    // Bounded, so an admission that blocks fails a check instead of hanging.
+    WaitForSingleObject(release, 10000);
   });
 }
 }  // namespace
