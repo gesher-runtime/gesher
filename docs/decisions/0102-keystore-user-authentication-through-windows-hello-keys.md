@@ -164,10 +164,13 @@ consider only if such machines turn up, without changing the key envelope's cont
   `r` is wiped after use (section 3 says how long a timeout window keeps it).
 - The root is created the first time any app generates an auth-bound key while none exists
   (or the existing one is gone): `RequestCreateAsync` plus the first `RequestSignAsync`,
-  owned by the app's window. This is the only prompt not asked for by an authentication;
-  the maintainer accepted that it appears automatically at that first generation, with no
-  Gesher setting ahead of time (maintainer decision 2). `R` is public to every app of the
-  user.
+  owned by the app's window. Both prompted on the probe machine; whether a sign right after
+  the create, in the same process, reuses the creation's confirmation is not measured yet
+  (validation plan). So the setup is one prompt, or two in a row if Windows does not reuse
+  that confirmation (to be measured). These are the only prompts not asked for by an
+  authentication; the maintainer accepted that the setup appears automatically at that
+  first generation, with no Gesher setting ahead of time (maintainer decision 2). `R` is
+  public to every app of the user.
 - **The signature must be deterministic, checked at creation.** Before anything is
   wrapped, the system server verifies that first signature `sig(c)` as RSA PKCS#1 v1.5
   with SHA-256 against the credential's public key (the SPKI `RetrievePublicKey` returns).
@@ -332,8 +335,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
 
 1. An app that creates a key requiring authentication no longer gets
    "Secure lock screen must be enabled" when Windows Hello is set up.
-2. The first such key on a Windows account shows one Windows Hello prompt (setting up
-   Gesher's Windows Hello key), over the app's window. Again after a Windows Hello reset.
+2. The first such key on a Windows account shows Windows Hello's prompt to set up Gesher's
+   Windows Hello key, over the app's window: one prompt, or two in a row if Windows does not
+   reuse the creation's confirmation for the first signature (to be measured). Again after
+   a Windows Hello reset.
 3. Fingerprint login in an app that uses a `CryptoObject` shows Windows Hello's own dialog
    ("Making sure it's you"), not Gesher's fingerprint dialog and not the app's text, once
    per use; the user can touch the reader or choose the PIN.
@@ -406,7 +411,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    signature and every failing HRESULT are `FAILED` with that HRESULT. The backend also
    offers the root's PKCS#1 v1.5 check (`verifiesAsPkcs1Sha256`).
 3. The root (GKR1) in the system server and the four `auth` transactions, with contract
-   tests; still no caller in apps.
+   tests; still no caller in apps. When the root's `create` (or its first `sign`) ends
+   `CANCELED` or `FAILED`, the root calls `delete(name)` (no UI) for the credential it was
+   creating, so that abandoned or half-created credentials do not pile up in the user's
+   Windows Hello container; a cancel that Windows ignored may still create it late.
 4. App provider: `KeyStoreCryptoOperation` on every SPI, per-use and timeout state
    machines, `GKU1`/`GKS7`, `KeyInfo`, generation accepted when available; host tests.
 5. `AuthService`/`FingerprintService`: `operationId` routing, the Hello dialog, STRONG by
@@ -439,9 +447,10 @@ The three questions this record asked were answered as its recommendations:
    device credential, accepting that Windows Hello's dialog always offers the PIN and does
    not say whether the finger or the PIN was used. Most banking apps check
    `BIOMETRIC_STRONG` before they offer fingerprint login.
-2. **The one-time setup prompt.** Creating Gesher's Windows Hello key prompts once, and
-   that prompt appears automatically at the first auth-bound key generation of a Windows
-   account (again after a Windows Hello reset). There is no Gesher setting to create it
-   ahead of time.
+2. **The one-time setup prompt.** Creating Gesher's Windows Hello key and its first
+   signature prompt once, or twice in a row if Windows does not reuse the creation's
+   confirmation for that signature (to be measured), and the setup appears automatically
+   at the first auth-bound key generation of a Windows account (again after a Windows
+   Hello reset). There is no Gesher setting to create it ahead of time.
 3. **Protected runtime.** Not in this first track. A later phase lets the desktop-user
    host sign the root challenge for the protected runtime (implementation step 7).

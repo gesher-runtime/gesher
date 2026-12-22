@@ -83,7 +83,10 @@ Operation* StartSign(DWORD pid, const wchar_t* name, size_t name_length, const u
 //
 // After Cancel the wait is bounded: when Windows has not ended the operation
 // within `cancel_grace_ms`, it is abandoned and Await returns kCanceled; its
-// late result is never read.
+// late result is never read. An abandoned create may still finish inside
+// Windows, so after a create that ends kCanceled or kFailed the caller (the
+// root of ADR 0102 step 3) calls Delete(name), which shows no UI, so that
+// orphaned credentials do not pile up in the user's container.
 int Await(Operation* op, std::vector<uint8_t>* out, HRESULT* hr,
           DWORD cancel_grace_ms = kCancelGraceMs);
 

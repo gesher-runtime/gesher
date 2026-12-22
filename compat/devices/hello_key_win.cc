@@ -30,6 +30,10 @@ void Log(const char* call, HRESULT hr) {
   fprintf(stderr, "gesher hello-key: %s failed: 0x%08lx\n", call, static_cast<unsigned long>(hr));
 }
 
+// FindWindowW matches any visible "Credential Dialog Xaml Host", also one that
+// another process asked for. That is bounded as in Chromium: it is only brought
+// in front while the requesting app is itself the foreground window, and only
+// for the first kFrontWindowMs after the start.
 HWND WindowsPromptWindow() {
   HWND window = FindWindowW(kPromptClass, nullptr);
   return window != nullptr && IsWindowVisible(window) ? window : nullptr;
