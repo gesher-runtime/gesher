@@ -253,6 +253,7 @@ final class UserAuthKeyContracts {
 
     static File rootFile() { return new File(directory, "system/keystore-root.sealed"); }
     static File refusalFile() { return new File(directory, "system/keystore-root-refused"); }
+    static File validityFile() { return new File(directory, "system/keystore-auth-validity"); }
 
     static HelloKeyRoot newRoot() {
         return new HelloKeyRoot(keys, () -> deviceSecure, build::get, rootFile(), refusalFile(),
@@ -262,7 +263,7 @@ final class UserAuthKeyContracts {
     /** A fresh system server over the same files and the same Windows Hello. */
     static void restart() {
         root = newRoot();
-        releases = new UserAuthReleases(keyHost, root);
+        releases = new UserAuthReleases(keyHost, root, validityFile());
         AuthServiceContracts.TestHost host = new AuthServiceContracts.TestHost();
         service = new AuthService(host, new DeviceCredential(null, 0), null, releases);
         binder = StandIn.of(IAuthService.class, service).asInterface();
@@ -1175,6 +1176,51 @@ final class UserAuthKeyContracts {
         releases.confirmed(APP, CRED, again.rootKey, again.rootId, handle);
         check(release(APP, later).status == UserAuthKeys.OK,
                 "a per-use confirmation also opens the app's timeout windows of that type");
+
+        // The validities seen outlive a restart of the system server, per package and type.
+        check(String.valueOf(bytesOf(validityFile())).equals(
+                        "gesher keystore auth validity v1\n" + APP + " 0 30 " + BANK + "\n"),
+                "the longest validity seen is kept in data/system per package and type (biometric, credential)");
+        restart();
+        Unwrapped restarted = unwrap(root);
+        releases.confirmed(APP, STRONG, restarted.rootKey, restarted.rootId, 0);
+        check(!releases.holdsRootKey(),
+                "a biometric confirmation keeps no r for an app whose timeout keys allow only the device credential");
+        releases.confirmed(APP, CRED, restarted.rootKey, restarted.rootId, 0);
+        check(releases.holdsRootKey() && release(APP, later).status == UserAuthKeys.OK,
+                "after a restart of the system server, the first confirmation then RELEASE opens the key's window");
+        AppKey either = new AppKey(BANK, timeout(BOTH, 90), made[0]);
+        release(APP, either);
+        check(String.valueOf(bytesOf(validityFile())).equals(
+                        "gesher keystore auth validity v1\n" + APP + " 90 90 " + BANK + "\n"),
+                "a longer validity seen replaces the kept one for each type the key allows");
+
+        // Unreadable or malformed validities start from none; nothing else breaks.
+        try {
+            Files.write(validityFile().toPath(), ("gesher keystore auth validity v1\n"
+                    + "x 1 2 " + BANK + "\n" + APP + " 0 45 " + BANK + "\n" + APP + " -1 5 "
+                    + SHOP + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        restart();
+        Unwrapped parsed = unwrap(root);
+        SystemClock.testNow += 1_000;
+        releases.confirmed(APP, CRED, parsed.rootKey, parsed.rootId, 0);
+        SystemClock.testNow += 44_000;
+        keyHost.runDue();
+        check(releases.holdsRootKey() && release(APP, later).status == UserAuthKeys.NOT_AUTHENTICATED,
+                "malformed validity lines are skipped and well-formed ones kept (45 s here)");
+
+        // A removed package's validities go with it.
+        releases.packageRemoved(BANK);
+        check(String.valueOf(bytesOf(validityFile())).equals("gesher keystore auth validity v1\n"),
+                "a removed package's validities are removed from data/system");
+        restart();
+        Unwrapped removed = unwrap(root);
+        releases.confirmed(APP, CRED, removed.rootKey, removed.rootId, 0);
+        check(!releases.holdsRootKey() && release(APP, later).status == UserAuthKeys.NOT_AUTHENTICATED,
+                "after the package is removed, a confirmation keeps no r for it");
     }
 
     // --- the protocol ---------------------------------------------------------------------------

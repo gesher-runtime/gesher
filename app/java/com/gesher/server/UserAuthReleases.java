@@ -9,6 +9,11 @@ import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.SystemClock;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -39,9 +44,12 @@ import java.util.Map;
  * against the caller's uid), the key's id and its policy (checked against the confirmation),
  * so a process that lies about any of them derives a key that does not decrypt. {@code r}
  * stays in memory only while a timeout window of an app that confirmed can still be used:
- * the longest validity among that app's timeout keys this service has seen; it is then
- * wiped. A confirmed handle not redeemed is dropped after {@value #CONFIRMED_HANDLE_MS} ms,
- * and every handle of a process when that process dies.
+ * the longest validity, among that app's timeout keys this service has seen at RELEASE,
+ * that allows the confirmation's type; it is then wiped. Those validities are kept per
+ * package and type in {@code data/system/keystore-auth-validity}, so a restart of the
+ * system server does not forget them, and are forgotten when the package is removed
+ * ({@link #packageRemoved}). A confirmed handle not redeemed is dropped after
+ * {@value #CONFIRMED_HANDLE_MS} ms, and every handle of a process when that process dies.
  *
  * <p>Step 3 of ADR 0102: no app calls these yet, and nothing calls {@link #confirmed} yet
  * (step 5 routes BiometricPrompt's {@code operationId} to the root's prompt).
@@ -67,8 +75,11 @@ final class UserAuthReleases {
     /** Per-use operations a uid may have waiting; the oldest is dropped beyond this. */
     static final int MAX_OPERATIONS_PER_UID = 16;
 
+    private static final String VALIDITY_HEADER = "gesher keystore auth validity v1";
+
     private final Host mHost;
     private final HelloKeyRoot mRoot;  // null: no root here (protected runtime, no natives)
+    private final File mValidityFile;  // null: the validities seen are kept in memory only
     private final SecureRandom mRandom;
 
     private final Object mLock = new Object();
@@ -76,21 +87,31 @@ final class UserAuthReleases {
     private final Map<Long, Operation> mOperations = new HashMap<>();
     /** Death watches of the processes that registered operations; mLock. */
     private final Map<IBinder, Client> mClients = new HashMap<>();
-    /** Per uid: its confirmations and the longest timeout validity seen; mLock. */
+    /** Per uid: its confirmations; mLock. */
     private final Map<Integer, Confirmations> mConfirmations = new HashMap<>();
+    /** Per package: its uid and its longest timeout validity seen, per type; mLock. */
+    private final Map<String, Validity> mValidity = new HashMap<>();
     /** r while a timeout window can use it; mLock. */
     private byte[] mRootKey;
     private byte[] mRootKeyRootId;
     private long mRootKeyUntil;
 
+    /** Without a file: the validities seen are forgotten with the process. */
     UserAuthReleases(Host host, HelloKeyRoot root) {
-        this(host, root, new SecureRandom());
+        this(host, root, null);
     }
 
-    UserAuthReleases(Host host, HelloKeyRoot root, SecureRandom random) {
+    /** @param validityFile where the validities seen are kept, or null for memory only */
+    UserAuthReleases(Host host, HelloKeyRoot root, File validityFile) {
+        this(host, root, validityFile, new SecureRandom());
+    }
+
+    UserAuthReleases(Host host, HelloKeyRoot root, File validityFile, SecureRandom random) {
         mHost = java.util.Objects.requireNonNull(host);
         mRoot = root;
+        mValidityFile = validityFile;
         mRandom = random;
+        loadValidity();
     }
 
     /** The root, or null where there is none. */
@@ -251,9 +272,8 @@ final class UserAuthReleases {
         byte[] rootKey;
         synchronized (mLock) {
             // Seen, so the next confirmation of this app keeps r for this key's window.
+            learnLocked(uid, request);
             Confirmations confirmations = confirmationsLocked(uid);
-            confirmations.longestSeconds = Math.max(confirmations.longestSeconds,
-                    request.policy.seconds);
             if (current != UserAuthKeys.OK) return Answer.of(current);
             if (!confirmations.within(request.policy, now) || !rootKeyUsableLocked(rootId, now)) {
                 return Answer.of(UserAuthKeys.NOT_AUTHENTICATED);
@@ -298,11 +318,9 @@ final class UserAuthReleases {
         long now = SystemClock.elapsedRealtime();
         final Operation operation;
         synchronized (mLock) {
-            Confirmations confirmations = confirmationsLocked(uid);
-            confirmations.record(type, now);
-            if (confirmations.longestSeconds > 0) {
-                keepRootKeyLocked(rootKey, rootId, now + confirmations.longestSeconds * 1000L);
-            }
+            confirmationsLocked(uid).record(type, now);
+            int longest = longestLocked(uid, type);
+            if (longest > 0) keepRootKeyLocked(rootKey, rootId, now + longest * 1000L);
             if (handle == 0) return UserAuthKeys.OK;
             Operation candidate = mOperations.get(handle);
             if (candidate == null || candidate.uid != uid
@@ -451,11 +469,10 @@ final class UserAuthReleases {
         }
     }
 
-    /** A uid's confirmations by type and the longest timeout validity seen for it. */
+    /** A uid's confirmations by type. */
     private static final class Confirmations {
         long biometricAt = -1;
         long credentialAt = -1;
-        int longestSeconds;
 
         void record(int type, long now) {
             if (type == UserAuthKeys.AUTH_BIOMETRIC_STRONG) biometricAt = now;
@@ -477,6 +494,123 @@ final class UserAuthReleases {
         boolean within(UserAuthKeys.Policy policy, long now) {
             long at = last(policy.types);
             return at >= 0 && now - at <= policy.seconds * 1000L;
+        }
+    }
+
+    // --- the validities seen ---------------------------------------------------------------
+
+    /** A package's uid and its longest timeout validity seen, per authentication type. */
+    private static final class Validity {
+        int uid;
+        int biometricSeconds;
+        int credentialSeconds;
+
+        Validity(int uid, int biometricSeconds, int credentialSeconds) {
+            this.uid = uid;
+            this.biometricSeconds = biometricSeconds;
+            this.credentialSeconds = credentialSeconds;
+        }
+    }
+
+    /** Records a timeout key's validity for its package; written when it grows. */
+    private void learnLocked(int uid, Request request) {
+        Validity validity = mValidity.get(request.packageName);
+        boolean changed = false;
+        if (validity == null) {
+            validity = new Validity(uid, 0, 0);
+            mValidity.put(request.packageName, validity);
+            changed = true;
+        } else if (validity.uid != uid) {  // the package was installed again under another uid
+            validity.uid = uid;
+            validity.biometricSeconds = 0;
+            validity.credentialSeconds = 0;
+            changed = true;
+        }
+        int seconds = request.policy.seconds;
+        if (request.policy.allows(UserAuthKeys.AUTH_BIOMETRIC_STRONG)
+                && seconds > validity.biometricSeconds) {
+            validity.biometricSeconds = seconds;
+            changed = true;
+        }
+        if (request.policy.allows(UserAuthKeys.AUTH_DEVICE_CREDENTIAL)
+                && seconds > validity.credentialSeconds) {
+            validity.credentialSeconds = seconds;
+            changed = true;
+        }
+        if (changed) writeValidityLocked();
+    }
+
+    /** The longest validity seen among {@code uid}'s timeout keys that allow {@code type}. */
+    private int longestLocked(int uid, int type) {
+        int longest = 0;
+        for (Validity validity : mValidity.values()) {
+            if (validity.uid != uid) continue;
+            longest = Math.max(longest, type == UserAuthKeys.AUTH_BIOMETRIC_STRONG
+                    ? validity.biometricSeconds : validity.credentialSeconds);
+        }
+        return longest;
+    }
+
+    /** The package is gone (uninstalled, or its data cleared): its validities with it. */
+    void packageRemoved(String packageName) {
+        synchronized (mLock) {
+            if (mValidity.remove(packageName) != null) writeValidityLocked();
+        }
+    }
+
+    /**
+     * Reads the validities seen; a file that cannot be read starts from none (the next
+     * RELEASE of each key records it again).
+     */
+    private void loadValidity() {
+        if (mValidityFile == null) return;
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(mValidityFile.toPath(), StandardCharsets.UTF_8);
+        } catch (NoSuchFileException none) {
+            return;
+        } catch (IOException | RuntimeException unreadable) {
+            SystemServer.log("auth: user-auth key validities not read: " + unreadable);
+            return;
+        }
+        if (lines.isEmpty() || !VALIDITY_HEADER.equals(lines.get(0))) {
+            SystemServer.log("auth: user-auth key validities not read: unknown format");
+            return;
+        }
+        synchronized (mLock) {
+            for (String line : lines.subList(1, lines.size())) {
+                String[] fields = line.split(" ", -1);
+                try {
+                    if (fields.length != 4 || fields[3].isEmpty()) {
+                        throw new NumberFormatException("fields");
+                    }
+                    int uid = Integer.parseInt(fields[0]);
+                    int biometric = Integer.parseInt(fields[1]);
+                    int credential = Integer.parseInt(fields[2]);
+                    if (biometric < 0 || credential < 0) throw new NumberFormatException("seconds");
+                    mValidity.put(fields[3], new Validity(uid, biometric, credential));
+                } catch (NumberFormatException malformed) {
+                    SystemServer.log("auth: malformed user-auth key validity line skipped");
+                }
+            }
+        }
+    }
+
+    /** Writes the validities seen, atomically: {@code uid biometric credential package}. */
+    private void writeValidityLocked() {
+        if (mValidityFile == null) return;
+        StringBuilder text = new StringBuilder(VALIDITY_HEADER).append('\n');
+        for (Map.Entry<String, Validity> entry : mValidity.entrySet()) {
+            Validity validity = entry.getValue();
+            text.append(validity.uid).append(' ').append(validity.biometricSeconds).append(' ')
+                    .append(validity.credentialSeconds).append(' ').append(entry.getKey())
+                    .append('\n');
+        }
+        try {
+            HelloKeyRoot.atomicWrite(mValidityFile, new byte[0],
+                    text.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            SystemServer.log("auth: user-auth key validities not written: " + e);
         }
     }
 

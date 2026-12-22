@@ -435,9 +435,13 @@ public final class Services {
         AuthServiceHost authHost = new AuthServiceHost(am, atm, pm, trust.asInterface());
         WindowsFingerprint fingerprintReader = WindowsFingerprint.system();
         // The keystore's user-authentication keys (ADR 0102): auth's extension transactions
-        // over the Windows Hello root, which exists only in the desktop runtime.
-        UserAuthReleases releases = new UserAuthReleases(authHost,
-                HelloKeyRoot.system(credential));
+        // over the Windows Hello root, which exists only in the desktop runtime. The timeout
+        // validities each package's keys showed outlive a restart and go with the package.
+        HelloKeyRoot helloKeyRoot = HelloKeyRoot.system(credential);
+        UserAuthReleases releases = new UserAuthReleases(authHost, helloKeyRoot,
+                helloKeyRoot == null ? null
+                        : new java.io.File(Device.dataDir(), "system/keystore-auth-validity"));
+        pm.onPackageRemoval(releases::packageRemoved);
         AuthService auth = new AuthService(authHost, credential, fingerprintReader, releases);
         services.put(Context.AUTH_SERVICE, StandIn.of(
                 android.hardware.biometrics.IAuthService.class, auth).asBinder());

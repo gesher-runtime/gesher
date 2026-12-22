@@ -240,9 +240,15 @@ consider only if such machines turn up, without changing the key envelope's cont
   confirmation of an allowed type for this app is younger than the key's timeout, else
   `init` throws `UserNotAuthenticatedException`. A confirmation that should open such a
   window must have unwrapped `r` (section 6); the system server keeps `r` in memory only
-  while a window of that app can still be used (at most the longest validity duration
-  among that app's timeout keys it has seen), then wipes it. Windows' own session unlock
-  is not a confirmation: it yields no signature.
+  while a window of that app can still be used (at most the longest validity duration,
+  among that app's timeout keys it has seen, that allows the confirmation's type), then
+  wipes it. It keeps those validities per package and type in `data/system` (not `r`, not
+  the confirmations), so the first confirmation after a restart of the system server opens
+  a window as on Android, and forgets them when the package is removed. The app's provider
+  shows a new timeout key to `auth` with one `RELEASE` right after generating it (answered
+  `NOT_AUTHENTICATED` unless a window is already open), so that a confirmation right after
+  generation keeps `r` for it. Windows' own session unlock is not a confirmation: it yields
+  no signature.
 - `getLastAuthenticationTime(authenticators)` answers the last such confirmation for the
   caller (elapsed realtime), else `BIOMETRIC_NO_AUTHENTICATION`.
 
@@ -446,13 +452,16 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    generation creates), `REGISTER`, `REDEEM` and `RELEASE` on `auth` through
    `StandIn.Extension` (`UserAuthKeys` holds the codes, statuses, the policy's encoding,
    the HKDF info and the derivation the app's provider will share); a uid keeps at most 16
-   waiting per-use operations. `confirmed(...)` and `lastConfirmation(...)` are the entry
+   waiting per-use operations. The longest validity seen at `RELEASE` per package and type
+   is kept in `data/system/keystore-auth-validity` (written atomically when it grows,
+   removed with the package through the package manager's removal cleanup). `confirmed(...)` and `lastConfirmation(...)` are the entry
    points step 5's prompt calls after `HelloKeyRoot.unwrap`; until then no key is ever
    released, and no authenticator id is current. Contracts:
    `tools/test_auth_service_contracts.py` (`tests/biometrics/UserAuthKeyContracts.java.in`)
    over a software Windows Hello key double.
 4. App provider: `KeyStoreCryptoOperation` on every SPI, per-use and timeout state
-   machines, `GKU1`/`GKS7`, `KeyInfo`, generation accepted when available; host tests.
+   machines (a timeout key's generation ends with one `RELEASE`, section 3),
+   `GKU1`/`GKS7`, `KeyInfo`, generation accepted when available; host tests.
 5. `AuthService`/`FingerprintService`: `operationId` routing, the Hello dialog, STRONG by
    state, `getAuthenticatorIds`, `getLastAuthenticationTime`; contract tests; amend
    ADR 0091 decisions 5 and 10, ADR 0100 "Never a key", docs/keystore.md,

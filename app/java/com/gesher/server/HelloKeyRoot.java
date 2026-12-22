@@ -456,7 +456,8 @@ final class HelloKeyRoot {
         atomicWrite(mFile, MAGIC, sealed);
     }
 
-    private static void atomicWrite(File file, byte[] head, byte[] body) throws IOException {
+    /** Writes {@code head} then {@code body} to {@code file} through a synced temporary file. */
+    static void atomicWrite(File file, byte[] head, byte[] body) throws IOException {
         File directory = file.getParentFile();
         if (directory != null && !directory.isDirectory() && !directory.mkdirs()) {
             throw new IOException("cannot create " + directory);
