@@ -671,7 +671,8 @@ final class UserAuthReleases {
             readValidityLocked();
             if (mValidityUnread) {
                 // Replacing it now would lose what it holds; the next write tries again.
-                SystemServer.log("auth: user-auth key validities not written: the file is not read yet");
+                SystemServer.log(
+                        "auth: user-auth key validities not written: the file is not read yet");
                 return;
             }
         }

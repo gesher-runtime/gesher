@@ -1771,6 +1771,125 @@ final class UserAuthKeyContracts {
                 "a package removed while the file could not be read stays removed when it is read");
     }
 
+    /** The validity file cannot be read for a moment (it is a directory), in this process. */
+    static void validityUnreadable() {
+        File aside = new File(directory, "validity-aside");
+        check(validityFile().renameTo(aside) && validityFile().mkdir(), "(the validities are made unreadable)");
+    }
+
+    static void validityReadable() {
+        File aside = new File(directory, "validity-aside");
+        check(validityFile().delete() && aside.renameTo(validityFile()), "(the validities are readable again)");
+    }
+
+    /** How a validity file read late merges with what was learned before it was read. */
+    static void validityMerges() {
+        String header = "gesher keystore auth validity v1";
+        String notRead = "auth: user-auth key validities not written: the file is not read yet";
+        String failedWrite = "auth: user-auth key validities not written: java";
+
+        // A longer validity learned for the same uid before the file is read is kept.
+        Reply[] made = new Reply[1];
+        confirmableRoot(made);
+        writeValidity(header + "\n" + APP + " 30 30 " + BANK + "\n");
+        restartWithValidityUnreadable();
+        validityUnreadable();
+        long notReadLogged = SystemServer.count(notRead);
+        long failedLogged = SystemServer.count(failedWrite);
+        AppKey both = new AppKey(BANK, timeout(BOTH, 3600), made[0]);
+        check(release(APP, both).status == UserAuthKeys.NOT_AUTHENTICATED,
+                "(a RELEASE learns BANK's one-hour key while the file cannot be read)");
+        check(SystemServer.count(notRead) == notReadLogged + 1
+                        && SystemServer.count(failedWrite) == failedLogged,
+                "a validity file that still cannot be read is not written: no replacement is even attempted");
+        validityReadable();
+        releases.packageRemoved(SHOP);  // a write: the file is read, merged, then written
+        check(validityLines().equals(Set.of(header, APP + " 3600 3600 " + BANK)),
+                "a validity learned before the file is read that is longer than the file's is kept, for each type");
+
+        // A package installed again under another uid before the file is read: the file's
+        // validities are the old installation's, never the new uid's.
+        Unwrapped r = confirmableRoot(made);
+        writeValidity(header + "\n" + APP + " 0 3600 " + BANK + "\n");
+        restartWithValidityUnreadable();
+        int reinstalled = 10300;
+        keyHost.packages.put(APP, Set.of());
+        keyHost.packages.put(reinstalled, Set.of(BANK));
+        validityUnreadable();
+        AppKey anew = new AppKey(BANK, timeout(CRED, 30), made[0]);
+        check(release(reinstalled, anew).status == UserAuthKeys.NOT_AUTHENTICATED,
+                "(the reinstalled package's RELEASE learns its 30 s key while the file cannot be read)");
+        validityReadable();
+        long at = SystemClock.testNow;
+        releases.confirmed(reinstalled, CRED, r.rootKey, r.rootId, 0);  // reads the file
+        check(releases.holdsRootKey() && release(reinstalled, anew).status == UserAuthKeys.OK,
+                "after the file is read, the new uid's confirmation keeps r for its window");
+        SystemClock.testNow = at + 31_000;
+        keyHost.runDue();
+        check(!releases.holdsRootKey(),
+                "for the new key's 30 s, not the old installation's hour from the file");
+        release(OTHER_APP, new AppKey(SHOP, timeout(CRED, 60), made[0]));  // the next write
+        check(validityLines().equals(Set.of(header, reinstalled + " 0 30 " + BANK,
+                        OTHER_APP + " 0 60 " + SHOP)),
+                "and the next write keeps only the new uid's validity for the package");
+
+        // A file that cannot be read but could be replaced (a link to a directory): kept.
+        confirmableRoot(made);
+        writeValidity(header + "\n" + APP + " 0 3600 " + BANK + "\n");
+        java.nio.file.Path file = validityFile().toPath();
+        java.nio.file.Path aside = new File(directory, "validity-aside").toPath();
+        java.nio.file.Path target = new File(directory, "validity-target").toPath();
+        boolean linked;
+        try {
+            Files.move(file, aside);
+            Files.createDirectories(target);
+            Files.createSymbolicLink(file, target);
+            linked = true;
+        } catch (IOException | UnsupportedOperationException | SecurityException unsupported) {
+            linked = false;
+            System.out.println("note: no symbolic links here; the replaceable unreadable file is not checked");
+            try {
+                if (!Files.exists(file)) Files.move(aside, file);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        if (linked) {
+            restart();
+            notReadLogged = SystemServer.count(notRead);
+            check(release(APP, new AppKey(BANK, timeout(CRED, 30), made[0])).status
+                            == UserAuthKeys.NOT_AUTHENTICATED,
+                    "(a RELEASE learns BANK's 30 s key while the file cannot be read)");
+            check(Files.isSymbolicLink(file) && SystemServer.count(notRead) == notReadLogged + 1,
+                    "a validity file that cannot be read is not replaced, even where a replacement would succeed");
+            try {
+                Files.delete(file);
+                Files.move(aside, file);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            releases.packageRemoved(SHOP);  // a write: read at last, merged
+            check(validityLines().equals(Set.of(header, APP + " 0 3600 " + BANK)),
+                    "and once it can be read, what it held is kept");
+        }
+
+        // A file that is not UTF-8 can never be read: it starts from none and is replaced.
+        confirmableRoot(made);
+        String notUtf8 = "auth: user-auth key validities not read: not UTF-8";
+        long notUtf8Logged = SystemServer.count(notUtf8);
+        try {
+            Files.write(validityFile().toPath(), new byte[] {'g', (byte) 0xff, (byte) 0xfe, '\n'});
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        restart();
+        check(SystemServer.count(notUtf8) == notUtf8Logged + 1,
+                "a validity file that is not UTF-8 is logged as such at boot");
+        release(APP, new AppKey(BANK, timeout(CRED, 30), made[0]));
+        check(validityLines().equals(Set.of(header, APP + " 0 30 " + BANK)),
+                "and it is replaced at the next write, from none");
+    }
+
     /** Whose validities keep r, and for how long. */
     static void rootKeyWindows() {
         // Another uid's timeout key does not keep r for this uid's confirmation.
@@ -1995,6 +2114,7 @@ final class UserAuthKeyContracts {
         releaseNotDerived();
         rootKeyWindows();
         validityReadLater();
+        validityMerges();
         SystemClock.testNow = -1;
     }
 }
