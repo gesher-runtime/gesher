@@ -418,20 +418,21 @@ void CheckKeptOrAdopted(const std::wstring& base) {
       *id = KeptExistingTarget(states.value, pinned.value, L"data", root.value, verify, &stage); return DWORD(ERROR_SUCCESS);
     } catch (const Failure& failure) { return failure.code; }
   };
+  bool kept_as_is = false;
   const auto adopt = [&](const std::function<void(HANDLE)>& check, FILE_ID_INFO* id) {
-    verified = 0; sealed = 0;
-    try { *id = AdoptEmptyTarget(pinned.value, L"data", check, seal, &stage); return DWORD(ERROR_SUCCESS); }
+    verified = 0; sealed = 0; kept_as_is = true;
+    try { *id = AdoptOrKeepTarget(pinned.value, L"data", check, seal, &kept_as_is, &stage); return DWORD(ERROR_SUCCESS); }
     catch (const Failure& failure) { return failure.code; }
   };
   FILE_ID_INFO id{};
   Check(keep(true, &id) == ERROR_SUCCESS && Zero(id) && verified == 0, "no target is not kept");
-  Check(adopt(verify, &id) == ERROR_SUCCESS && Zero(id) && sealed == 0, "no target is not adopted");
+  Check(adopt(verify, &id) == ERROR_SUCCESS && Zero(id) && sealed == 0 && !kept_as_is, "no target is not adopted");
   // An empty target without an old folder: adopted after the checks, then sealed.
   Check(CreateDirectoryW(target.c_str(), nullptr), "empty protected target");
   FILE_ID_INFO expected{};
   { auto directory = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS); expected = Id(directory.value); }
   Check(keep(false, &id) == ERROR_SUCCESS && Zero(id) && verified == 0, "an empty target without a receipt is not kept as is");
-  Check(adopt(verify, &id) == ERROR_SUCCESS && Same(id, expected) && verified == 1 && sealed == 1 &&
+  Check(adopt(verify, &id) == ERROR_SUCCESS && Same(id, expected) && verified == 1 && sealed == 1 && !kept_as_is &&
       !std::strcmp(stage, "data.private-migration.target-adopt-seal"), "an empty target without an old folder is adopted and sealed");
   Check(adopt([](HANDLE) { throw Failure{ERROR_ACCESS_DENIED}; }, &id) == ERROR_ACCESS_DENIED && sealed == 0 &&
       !std::strcmp(stage, "data.private-migration.target-existing-security"), "an untrusted empty target is neither adopted nor sealed");
@@ -449,12 +450,19 @@ void CheckKeptOrAdopted(const std::wstring& base) {
     Check(denied_keep == ERROR_ACCESS_DENIED && verified == 0 && !std::strcmp(stage, "data.private-migration.target-existing-unreadable"),
         "an unreadable target is not kept");
   }
-  // Data in the target without an old folder or a receipt: still ambiguous.
+  // Data in the target without an old folder: there is nothing to choose, so
+  // it is kept as it is, only after the security check, and never sealed.
   const std::vector<BYTE> content{4, 5, 6};
   Put(target + L"\\app.db", content);
-  Check(adopt(verify, &id) == ERROR_ALREADY_EXISTS && verified == 0 && sealed == 0 &&
-      !std::strcmp(stage, "data.private-migration.empty-intent"), "a target with data and no old folder fails at empty-intent");
-  Check(keep(false, &id) == ERROR_SUCCESS && Zero(id), "a target with data and no receipt is not kept");
+  Check(adopt(verify, &id) == ERROR_SUCCESS && Same(id, expected) && kept_as_is && verified == 1 && sealed == 0 &&
+      !std::strcmp(stage, "data.private-migration.legacy-absent"), "a target with data and no old folder is kept as it is");
+  Check(adopt([](HANDLE) { throw Failure{ERROR_ACCESS_DENIED}; }, &id) == ERROR_ACCESS_DENIED && sealed == 0 &&
+      !std::strcmp(stage, "data.private-migration.legacy-absent"), "an untrusted target with data and no old folder is not kept");
+  {
+    auto file = File(target + L"\\app.db", GENERIC_READ, FILE_SHARE_READ);
+    Check(ReadSmall(file.value) == content && Names(target) == std::vector<std::wstring>{L"app.db"}, "keeping without an old folder changes nothing");
+  }
+  Check(keep(false, &id) == ERROR_SUCCESS && Zero(id), "without a receipt the receipt check keeps nothing");
   // The old folder holds data: the choice stays the user's.
   Put(legacy + L"\\data\\com.example\\old.db", content);
   Check(keep(true, &id) == ERROR_SUCCESS && Zero(id) && verified == 0 && !std::strcmp(stage, "data.private-migration.legacy-empty"),
@@ -462,8 +470,8 @@ void CheckKeptOrAdopted(const std::wstring& base) {
   // The old folder holds no files: the protected data is kept as it is.
   Check(DeleteFileW((legacy + L"\\data\\com.example\\old.db").c_str()), "empty the old folder");
   Check(keep(true, &id) == ERROR_SUCCESS && Same(id, expected) && verified == 1, "an old folder without files keeps the target");
-  Check(keep(false, &id) == ERROR_SUCCESS && Zero(id), "without an old folder, only a receipt keeps data");
-  Check(adopt(verify, &id) == ERROR_ALREADY_EXISTS, "the kept data was not adopted as empty");
+  Check(keep(false, &id) == ERROR_SUCCESS && Zero(id), "without an old folder the receipt check alone keeps nothing (AdoptOrKeepTarget keeps it)");
+  Check(adopt(verify, &id) == ERROR_SUCCESS && kept_as_is && sealed == 0, "the kept data was not adopted as empty");
   bool untrusted = false;
   try { auto root = File(legacy, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
     (void)KeptExistingTarget(states.value, pinned.value, L"data", root.value, [](HANDLE) { throw Failure{ERROR_ACCESS_DENIED}; }, &stage); }
@@ -521,7 +529,7 @@ void CheckKeptOrAdopted(const std::wstring& base) {
   Check(DeleteFileW((legacy + L"\\data\\com.example\\recreated.db").c_str()) && RemoveDirectoryW((legacy + L"\\data\\com.example\\cache").c_str()) &&
       RemoveDirectoryW((legacy + L"\\data\\com.example").c_str()) && RemoveDirectoryW((legacy + L"\\data").c_str()) &&
       RemoveDirectoryW((legacy + L"\\user_de").c_str()) && RemoveDirectoryW(legacy.c_str()), "remove old folder fixture");
-  std::puts("kept or adopted target: absent, empty adopted and sealed, untrusted, data without old folder, old folder with and without files, completed journal passed");
+  std::puts("kept or adopted target: absent, empty adopted and sealed, untrusted, data kept without old folder, old folder with and without files, completed journal passed");
 }
 }
 int wmain() try {

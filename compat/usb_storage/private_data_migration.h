@@ -40,9 +40,9 @@ struct PrivateDataMigration {
 // is atomically published only after stream/EA verification and DPAPI rewrap.
 // A first start that finds the target already present (ADR 0101) keeps it as
 // it is, copying nothing and leaving the old folder untouched, when the user's
-// receipt names exactly it or the old desktop data folder holds no files. An
-// empty target is otherwise adopted and sealed (and copied into in place when
-// there is old data). With data in it and files in the old folder, it fails at
+// receipt names exactly it, or the old desktop data folder holds no files or is
+// absent and the target holds data. An empty target is otherwise adopted and
+// sealed (and copied into in place when there is old data). With data in it and files in the old folder, it fails at
 // data.private-migration.target-conflict with ERROR_ALREADY_EXISTS and changes
 // nothing; the Control Center then lets the user choose.
 DWORD MigratePrivateData(const PrivateDataMigration& migration);
