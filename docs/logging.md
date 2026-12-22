@@ -404,3 +404,73 @@ These diagnostics describe the operation that failed. They do not establish
 who changed a directory, repair an ACL, change a validation decision or resolve
 the underlying startup failure. The reason remains available in the filtered
 export. A full export is not needed to share this fixed code.
+
+### Two copies of the data: `data.private-migration.target-conflict`
+
+The first protected start (no migration journal for this desktop user and
+profile) copies the old desktop data folder (`%LOCALAPPDATA%\Gesher\data`) into
+the protected data folder. When the protected data folder already exists
+([ADR 0101](decisions/0101-existing-protected-data-at-first-migration.md)):
+
+- If it is empty (no file or folder, extended attribute or alternate stream)
+  and its owner and permissions are the protected ones, the migration adopts
+  it and copies into it. Nothing needs to be done; a crash during the copy is
+  recovered on the next start. A protected folder that fails the permission
+  check stops at `data.private-migration.target-existing-security`.
+- If it holds anything, nothing is changed or stopped, and startup fails with
+  `stage=data.private-migration.target-conflict win32=183`. Gesher 0.4.3 and
+  earlier reported this case, empty folder included, as
+  `stage=data.private-migration.source-authorization win32=183`.
+
+The record carries no path. It stays whole in the filtered export.
+
+#### Choose data, from the Control Center
+
+When **Start Device** fails with exit code 183, the error dialog explains that
+Gesher found two copies of its data and offers **Choose data…**. The choice
+dialog offers **Keep current data** (the protected system's apps and data stay
+in use; the old desktop folder is moved away) and **Import older data** (the
+protected folder is moved away and the old desktop data is imported as on a
+first start). Either way nothing is deleted, and Windows asks for administrator
+approval. As with **Repair permissions…**, the Control Center passes only the
+SID of the desktop user it runs as, read before elevation, and the answer.
+
+The installed `gesher-resolve-data-conflict.ps1 -FromStartupRecord` continues
+only when `protected-startup.log` in the `Gesher Raw USB Broker` directory is
+exactly that record. It handles the default desktop profile. It takes the
+desktop user's local application data folder from the account's Windows
+profile, pins every component of the three paths without following links, and
+moves the folder that is not used, whole, into
+
+```
+<Program Files>\Gesher Raw USB Broker\installation-state\<desktop SID>\desktop-<profile hash>\data-conflict-recovery\<UTC time>-<keep-protected|import-legacy>-<id>\
+    legacy-data\     (Keep current data: the old desktop data folder)
+    protected-data\  (Import older data: the protected data folder)
+    choice.txt       (what was moved from where, started and completed times)
+```
+
+Only SYSTEM and Administrators can open it, and Gesher never reads it again.
+To go back, an administrator can move the folder back once the device is
+stopped. Backups accumulate there; an administrator can delete them once
+they are no longer needed. `choice.txt` is written before the move: a record
+without `Completed UTC` means the move did not finish (a `Not moved UTC` line
+says it failed and nothing was moved). For **Keep current data** the helper
+first writes `data-migration-keep-protected` beside the migration journals.
+It names the protected data folder by volume and file identity, and the next
+start adopts exactly that folder (`data.private-migration.kept-target`,
+`kept-commit`) instead of reporting `empty-intent` with `win32=183`. A receipt
+that someone other than SYSTEM or Administrators could have written fails at
+`data.private-migration.kept-receipt`.
+
+| Helper exit code (`-FromStartupRecord`) | Meaning |
+| --- | --- |
+| `0` | The folder that is not used was moved into the recovery folder and verified |
+| `10` | The last startup record is not this conflict, or one of the folders is no longer there; nothing changed |
+| `11` | A folder's owner is not what Gesher creates; refused, nothing changed |
+| `12` | A link, a location other than a fixed local drive, or the folder to move on another volume than the recovery folder; refused, nothing changed |
+| `13` | The startup record could not be read; nothing changed |
+| `14` | The folder to move is open in another program; nothing was moved |
+| other | The move did not complete; export diagnostics |
+
+Do not move or delete data folders by hand to get past this error: the next
+start treats whatever it finds as the user's data.
