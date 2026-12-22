@@ -644,11 +644,25 @@ Selection persists user-managed visibility for the original caller's code identi
 and returns only Android's account-name/type result. It grants no credential scope
 or authenticated status. Add requires an explicit user action and account-type
 choice, uses the installed authenticator's validated activity/session, and returns
-to account selection without granting visibility automatically. The account-type
-choice names each type by its authenticator's label, read from the authenticator's
-own resources in the device's locales, followed by the type (microG's `Google
-(com.google)`); a type whose authenticator has no label is shown as the type alone. Missing native UI,
+to account selection without granting visibility automatically. Missing native UI,
 invalid responses and unsupported requests cancel instead of synthesizing an account.
+
+The account-type choice names each type by its authenticator's label, read from the
+authenticator's own resources in the device's locales, followed by the type in
+parentheses (microG's `Google (com.google)`), as Settings lists account types. A
+type the request's `allowableAccountTypes` does not allow is not offered, and no
+authenticator's label is read for it. The type alone is shown when several
+authenticator services claim it, or when its authenticator's label is missing,
+unreadable, empty once cleaned or the same as the type. The authenticator writes both its label and its type, so neither can reorder,
+hide or crowd out a row: the label drops format characters (direction overrides and
+isolates, zero-width characters and marks), controls, surrogates, private-use and
+unassigned code points and the invisible Hangul and Braille fillers; every space or
+line break becomes one space, with none at either end; and at most 40 code points
+remain, the last an ellipsis when it was cut, never splitting a character. The type
+in parentheses is isolated left to right so an RTL interface keeps it in order, and
+in every row (account rows too) each character of a type other than an ASCII letter,
+digit, `.`, `_` or `-` is shown as its `\uXXXX` escape; the type that is added or
+returned is never changed.
 
 An activity starting another package can pass its captured window mode to that
 package's fresh process. Its application thread, PID and package must match its

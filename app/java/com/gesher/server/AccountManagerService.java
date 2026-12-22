@@ -130,21 +130,57 @@ public final class AccountManagerService extends IAccountManager.Default {
     }
 
     /**
-     * An authenticator's label as the account chooser shows it: one line of at most
-     * {@link #MAX_TYPE_LABEL} characters, or null when it has none.
+     * An authenticator's label as the account chooser shows it, or null when nothing
+     * visible is left (the chooser then shows the type alone). The label is the
+     * authenticator's own text, so it is reduced to what can neither reorder nor hide
+     * the row: format (bidi, zero-width), control, surrogate, private-use and unassigned
+     * code points and the invisible Hangul and Braille fillers are dropped; every kind
+     * of space or line break becomes one plain space, with none at either end; at most
+     * {@link #MAX_TYPE_LABEL} code points remain, the last one an ellipsis when cut.
      */
     static String typeLabelText(CharSequence label) {
         if (label == null) return null;
-        StringBuilder text = new StringBuilder(Math.min(label.length(), MAX_TYPE_LABEL));
-        for (int i = 0; i < label.length() && text.length() < MAX_TYPE_LABEL; i++) {
-            char c = label.charAt(i);
-            text.append(Character.isISOControl(c) ? ' ' : c);
+        String text = label.toString();
+        // Room for one code point past the cap, and a space before it: reaching it means a cut.
+        int[] kept = new int[MAX_TYPE_LABEL + 2];
+        int count = 0;
+        boolean space = false;
+        for (int i = 0; i < text.length() && count <= MAX_TYPE_LABEL; ) {
+            int c = text.codePointAt(i);
+            i += Character.charCount(c);
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c)) {
+                space = count > 0;
+                continue;
+            }
+            if (hiddenInLabel(c)) continue;
+            if (space) {
+                kept[count++] = ' ';
+                space = false;
+            }
+            if (count <= MAX_TYPE_LABEL) kept[count++] = c;
         }
-        String value = text.toString().trim();
-        return value.isEmpty() ? null : value;
+        if (count > MAX_TYPE_LABEL) {
+            count = MAX_TYPE_LABEL - 1;
+            while (count > 0 && kept[count - 1] == ' ') count--;
+            kept[count++] = '\u2026';
+        }
+        return count == 0 ? null : new String(kept, 0, count);
     }
 
-    static final int MAX_TYPE_LABEL = 200;
+    /** A code point a label must not carry: it is invisible or changes the text's order. */
+    private static boolean hiddenInLabel(int c) {
+        switch (Character.getType(c)) {
+            case Character.FORMAT: case Character.CONTROL: case Character.SURROGATE:
+            case Character.PRIVATE_USE: case Character.UNASSIGNED:
+                return true;
+            default:
+                // Letters that render as nothing: Hangul fillers and the blank Braille cell.
+                return c == 0x3164 || c == 0x115F || c == 0x1160 || c == 0xFFA0 || c == 0x2800;
+        }
+    }
+
+    /** The most code points of an authenticator's label the chooser shows. */
+    static final int MAX_TYPE_LABEL = 40;
 
     private final ActivityManagerService mAm;
     private final PackageManagerService mPm;
@@ -463,16 +499,30 @@ public final class AccountManagerService extends IAccountManager.Default {
             }
         }
         /**
-         * How the chooser names an account type it offers to add: the authenticator's label
-         * with the type, as {@code "Google (com.google)"}; the type alone without a label.
+         * The label of each type's authenticator, for the chooser's type step (as Settings
+         * lists account types), from one read of the installed authenticators; null where
+         * the chooser shows the type alone: the request does not allow the type, no single
+         * authenticator claims it, or that authenticator has no label (or its label is the type).
          */
-        String typeLabel(String type) {
-            Authenticator owner;
+        List<String> typeLabels(List<String> types) {
+            Set<String> wanted = new HashSet<>(types);
+            Map<String, Authenticator> owners = new HashMap<>();
+            Set<String> shared = new HashSet<>();
             synchronized (AccountManagerService.this) {
-                owner = permittedType(type) ? authenticator(type) : null;
+                for (Authenticator a : authenticators()) {
+                    if (!wanted.contains(a.type) || !permittedType(a.type)) continue;
+                    // As authenticator(type): a type several services claim has no owner.
+                    Authenticator found = owners.putIfAbsent(a.type, a);
+                    if (found != null && !found.service.equals(a.service)) shared.add(a.type);
+                }
             }
-            String label = owner == null ? null : owner.labelText;
-            return label == null || label.equals(type) ? type : label + " (" + type + ")";
+            List<String> result = new ArrayList<>(types.size());
+            for (String type : types) {
+                Authenticator owner = shared.contains(type) ? null : owners.get(type);
+                String label = owner == null ? null : owner.labelText;
+                result.add(label == null || label.equals(type) ? null : label);
+            }
+            return result;
         }
         Intent select(Account account, AccountChooser.Lifetime lifetime) {
             synchronized (AccountManagerService.this) {
@@ -1882,7 +1932,8 @@ public final class AccountManagerService extends IAccountManager.Default {
         if (label == 0) return null;
         try {
             return typeLabelText(res.getText(label));
-        } catch (Resources.NotFoundException e) {
+        } catch (RuntimeException e) {
+            // A label that cannot be read leaves the type unnamed, not the authenticator unused.
             return null;
         }
     }

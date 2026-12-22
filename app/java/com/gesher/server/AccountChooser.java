@@ -30,6 +30,35 @@ final class AccountChooser {
     private static native int nativeChoose(String packageName, String[] labels,
             boolean canAdd, BooleanSupplier isActive);
 
+    /**
+     * A type's row in the type step: the authenticator's label, already reduced to visible
+     * text without direction controls, then the type in parentheses, isolated left to right
+     * so that an RTL interface or label cannot reorder it; the type alone without a label.
+     */
+    static String typeRow(String label, String type) {
+        String shown = displayType(type);
+        return label == null ? shown : label + " \u2066(" + shown + ")\u2069";
+    }
+
+    /**
+     * An account type as the dialog shows it. The authenticator chooses the type, so every
+     * character but an ASCII letter, digit, '.', '_' or '-' is shown as its {@code \\uXXXX}
+     * escape; the type itself, used to add or select, is never changed.
+     */
+    static String displayType(String type) {
+        StringBuilder shown = new StringBuilder(type.length());
+        for (int i = 0; i < type.length(); i++) {
+            char c = type.charAt(i);
+            if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+                    || c == '.' || c == '_' || c == '-') {
+                shown.append(c);
+            } else {
+                shown.append(String.format(java.util.Locale.ROOT, "\\u%04X", (int) c));
+            }
+        }
+        return shown.toString();
+    }
+
     static boolean handles(Intent intent) {
         return intent != null && COMPONENT.equals(intent.getComponent());
     }
@@ -66,7 +95,7 @@ final class AccountChooser {
                 String[] labels = new String[accounts.size()];
                 for (int i = 0; i < labels.length; i++) {
                     Account account = accounts.get(i);
-                    labels[i] = account.name + " (" + account.type + ")";
+                    labels[i] = account.name + " (" + displayType(account.type) + ")";
                 }
                 int selected = mDialog.choose(mSession.packageName(), labels,
                         !types.isEmpty(), this::active);
@@ -78,9 +107,10 @@ final class AccountChooser {
                 if (selected != -2 || types.isEmpty()) break;
                 // Adding and choosing an account are separate explicit decisions. A type is
                 // shown by its authenticator's label, as Settings lists it, with the type.
+                List<String> names = mSession.typeLabels(types);
                 String[] typeLabels = new String[types.size()];
                 for (int i = 0; i < typeLabels.length; i++) {
-                    typeLabels[i] = mSession.typeLabel(types.get(i));
+                    typeLabels[i] = typeRow(names.get(i), types.get(i));
                 }
                 int type = mDialog.choose(mSession.packageName(), typeLabels, false, this::active);
                 if (!active() || type < 0 || type >= types.size()) break;

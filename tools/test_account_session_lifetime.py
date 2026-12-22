@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compile the whole production account service and test Answer lifetimes/deadlines.
+"""Compile the whole production account service and test Answer lifetimes/deadlines,
+and the account chooser's authenticator labels.
 
 The fixture supplies synthetic authenticator metadata and existing host JNI
 identity/allocation boundaries; no production Java method is replaced.
@@ -46,7 +47,8 @@ def main():
                         str(ROOT/'tests/account-session/AccountHostRemovalHost.java'),
                         str(ROOT/'tests/account-session/AccountHostAuthenticatorHost.java'),
                         str(ROOT/'tests/account-session/AccountExplicitRemovalRaceHost.java'),
-                        str(ROOT/'tests/account-session/AccountRetirementLockHost.java')],check=True)
+                        str(ROOT/'tests/account-session/AccountRetirementLockHost.java'),
+                        str(ROOT/'tests/account-session/AccountTypeLabelHost.java')],check=True)
         cleaner=work/'cleaner/sun/misc'; cleaner.mkdir(parents=True)
         for entry in (args.core_classes/'sun/misc').glob('Cleaner*.class'):
             shutil.copy2(entry,cleaner/entry.name)
@@ -54,7 +56,7 @@ def main():
         for fixture, arguments in (('AccountSessionLifetimeHost', ()),
                 ('AccountSessionTimeoutHost', ()), ('AccountRetirementHost', ()),
                 ('AccountHostRemovalHost', ()),
-                ('AccountHostAuthenticatorHost', ()),
+                ('AccountHostAuthenticatorHost', ()), ('AccountTypeLabelHost', ()),
                 ('AccountExplicitRemovalRaceHost', (str(work/'cleaner'),)),
                 ('AccountRetirementLockHost', ('false',)), ('AccountRetirementLockHost', ('true',))):
             if fixture == 'AccountRetirementLockHost': env['GESHER_MICROG_SPOOF']='1'
