@@ -396,9 +396,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   (a PSS or garbage double): credential deleted, no `GKR1`, the stage logged, no STRONG,
   no second prompt on the same Windows build and one new attempt after a build change.
   Since step 3 these contracts cover the root (creation, the PKCS#1 v1.5 gate with PSS,
-  garbage and other-key doubles, the per-build refusal, lost roots, the unwrap) and the four
-  transactions (handles across uids, one redemption, process death, expiry, the timeout
-  clock, tampered package and policy); the STRONG matrix, `operationId` routing, result
+  garbage and other-key doubles, the per-build refusal, lost roots, records that cannot be
+  read now against records that never can, the creation's waiters and deaths, the unwrap)
+  and the four transactions (handles across uids, one redemption, process death, expiry,
+  the timeout clock and its validities across restarts, tampered package, policy and `E`); the STRONG matrix, `operationId` routing, result
   types and prompt cancellation come with step 5.
 - **Native** (step 2, done): the KeyCredential backend (`compat/devices/hello_key_win.cc`)
   against a controlled WinRT boundary (`tests/biometrics/hello_key_windows_test.cc`: fake

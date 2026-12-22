@@ -20,11 +20,12 @@ cache (one bounded query at boot, none while a prompt is live); and AOSP's permi
 IAuthService method through the Binder-facing path. With UserAuthKeys, HelloKeyRoot and
 UserAuthReleases (ADR 0102 step 3; tests/biometrics/UserAuthKeyContracts.java.in) compiled
 the same way, the contracts also cover the Windows Hello root over a software Windows Hello
-key double (creation, the PKCS#1 v1.5 gate and its per-build refusal, lost roots, the
-unwrap) and auth's four user-auth key transactions through the Binder-facing path (handles,
-one redemption per confirmed handle and uid, process death and expiry, timeout windows,
-tampered requests). No Windows, WinBio, DPAPI or hardware-backed authentication is
-exercised.
+key double (creation, the PKCS#1 v1.5 gate and its per-build refusal, lost roots, records
+that cannot be read now, through HelloKeyRoot.Dpapi over a stand-in for its natives too,
+the unwrap) and auth's four user-auth key transactions through the Binder-facing path
+(handles, one redemption per confirmed handle and uid, process death and expiry, timeout
+windows and their validities across restarts, tampered requests). No Windows, WinBio,
+DPAPI or hardware-backed authentication is exercised.
 Use --source-ref to run the contracts against another revision of the sources.
 """
 from __future__ import annotations
