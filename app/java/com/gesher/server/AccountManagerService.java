@@ -132,11 +132,14 @@ public final class AccountManagerService extends IAccountManager.Default {
     /**
      * An authenticator's label as the account chooser shows it, or null when nothing
      * visible is left (the chooser then shows the type alone). The label is the
-     * authenticator's own text, so it is reduced to what can neither reorder nor hide
-     * the row: format (bidi, zero-width), control, surrogate, private-use and unassigned
-     * code points and the invisible Hangul and Braille fillers are dropped; every kind
-     * of space or line break becomes one plain space, with none at either end; at most
-     * {@link #MAX_TYPE_LABEL} code points remain, the last one an ellipsis when cut.
+     * authenticator's own text, so it is reduced to visible text that cannot reorder the
+     * row: format code points (direction controls, zero-width spaces, joiners and
+     * non-joiners), controls, surrogates, private-use and unassigned code points, the
+     * invisible Hangul and Braille fillers and the default-ignorable marks (variation
+     * selectors among them) are dropped; every kind of space or line break becomes one
+     * plain space, with none at either end; at most {@link #MAX_TYPE_LABEL} code points
+     * remain, the last one an ellipsis when cut. The chooser puts the type ahead of it, so
+     * a label that is still too wide for the row loses its own end, never the type.
      */
     static String typeLabelText(CharSequence label) {
         if (label == null) return null;
@@ -175,7 +178,15 @@ public final class AccountManagerService extends IAccountManager.Default {
                 return true;
             default:
                 // Letters that render as nothing: Hangul fillers and the blank Braille cell.
-                return c == 0x3164 || c == 0x115F || c == 0x1160 || c == 0xFFA0 || c == 0x2800;
+                if (c == 0x3164 || c == 0x115F || c == 0x1160 || c == 0xFFA0 || c == 0x2800) {
+                    return true;
+                }
+                // Default-ignorable nonspacing marks (not format characters): the combining
+                // grapheme joiner, variation selectors, the Khmer inherent vowels, the
+                // Mongolian free variation selectors and the Khitan filler.
+                return c == 0x034F || c >= 0xFE00 && c <= 0xFE0F || c >= 0xE0100 && c <= 0xE01EF
+                        || c == 0x17B4 || c == 0x17B5 || c >= 0x180B && c <= 0x180D
+                        || c == 0x180F || c == 0x16FE4;
         }
     }
 

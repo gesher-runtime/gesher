@@ -197,18 +197,18 @@ public final class AccountChooserTest {
         // The type step names each authenticator by its label, with the type (issue #887:
         // a bare "com.google"), from the authenticator APK's own resources. The fixture
         // registers three usable authenticators (private, custom, account), all labelled
-        // @string/app_name; each row is that label with its type isolated left to right.
+        // @string/app_name; each row is the type isolated left to right, then that label.
         @SuppressWarnings("unchecked") List<String> offered=(List<String>)method(sessionType,"types").invoke(session(new Intent()));
         List<String> expectedRows=new ArrayList<>();
-        for(String t:offered) expectedRows.add("Gesher Device Services \u2066("+t+")\u2069");
-        require(offered.contains(TYPE) && offered.contains("com.gesher.devsvc.private") && offered.contains("com.gesher.devsvc.custom")
+        for(String t:offered) expectedRows.add("\u2066"+t+"\u2069 \u2014 Gesher Device Services");
+        require(offered.size()==3 && offered.contains(TYPE) && offered.contains("com.gesher.devsvc.private") && offered.contains("com.gesher.devsvc.custom")
                 && Arrays.asList(typeRows.get()).equals(expectedRows),
                 "Type picker did not show each authenticator's label: "+Arrays.toString(typeRows.get()));
         AtomicReference<String[]> onlyRows=new AtomicReference<>(); AtomicInteger onlyDialogs=new AtomicInteger();
         run(session(new Intent().putExtra("allowableAccountTypes",new String[]{TYPE})),a->{
             if(onlyDialogs.incrementAndGet()==1) return -2; onlyRows.set((String[])a[1]); return -1;
         },new AtomicInteger(),launches);
-        require(onlyRows.get()!=null && Arrays.asList(onlyRows.get()).equals(Arrays.asList("Gesher Device Services \u2066("+TYPE+")\u2069")),
+        require(onlyRows.get()!=null && Arrays.asList(onlyRows.get()).equals(Arrays.asList("\u2066"+TYPE+"\u2069 \u2014 Gesher Device Services")),
                 "Type picker for one allowed type: "+Arrays.toString(onlyRows.get()));
         Method typeLabels=method(sessionType,"typeLabels",List.class);
         require(Arrays.asList((String)null).equals(typeLabels.invoke(session(new Intent().putExtra("allowableAccountTypes",new String[]{"other.type"})),
@@ -216,8 +216,8 @@ public final class AccountChooserTest {
         require(Arrays.asList("Gesher Device Services",null).equals(typeLabels.invoke(session(new Intent()),Arrays.asList(TYPE,"unknown.type"))),
                 "A type without an authenticator was not shown as itself");
         Method typeRow=method(chooserType,"typeRow",String.class,String.class);
-        require("unknown.type".equals(typeRow.invoke(null,null,"unknown.type")),"An unlabelled type was not shown as itself");
-        require("odd\\u0020type\\u202E".equals(typeRow.invoke(null,null,"odd type\u202E")),"An account type's display was not escaped");
+        require("\u2066unknown.type\u2069".equals(typeRow.invoke(null,null,"unknown.type")),"An unlabelled type was not shown as itself, isolated");
+        require("\u2066odd\\u0020type\\u202E\u2069".equals(typeRow.invoke(null,null,"odd type\u202E")),"An account type's display was not escaped");
         Method labelText=method(service,"typeLabelText",CharSequence.class);
         require("Google".equals(labelText.invoke(null," Google\n")) && labelText.invoke(null," \t ")==null
                 && labelText.invoke(null,(Object)null)==null,"Authenticator label not reduced to one trimmed line");

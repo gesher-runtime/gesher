@@ -3,8 +3,9 @@ import java.lang.reflect.Method;
 
 /**
  * The account chooser's type rows (issue #887): the production label sanitizer and row
- * text. An authenticator writes its own label and type, so neither may reorder, hide or
- * crowd out the row the user picks.
+ * text. An authenticator writes its own label and type, so the label may not reorder the
+ * row, and the type comes first so that a label too wide for the row loses its own end,
+ * never the type.
  */
 public final class AccountTypeLabelHost {
     static int checks;
@@ -94,19 +95,57 @@ public final class AccountTypeLabelHost {
             check(wellFormed(text) && text.codePointCount(0, text.length()) <= cap, "split pair at " + n);
         }
 
-        // The row: the label, then the type isolated left to right; the type alone without one.
-        check("Google \u2066(com.google)\u2069".equals(row.invoke(null, "Google", "com.google")), "labelled row");
-        check("com.google".equals(row.invoke(null, null, "com.google")), "unlabelled row");
+        // Default-ignorable nonspacing marks render as nothing and are dropped too.
+        label("ab", "a\u034Fb", "combining grapheme joiner");
+        label("ab", "a\uFE00\uFE0Eb\uFE0F", "variation selectors");
+        label("ab", "a\uDB40\uDD00\uDB40\uDDEFb", "supplementary variation selectors");
+        label("ab", "a\u17B4\u17B5b", "Khmer inherent vowels");
+        label("ab", "a\u180B\u180C\u180D\u180Fb", "Mongolian free variation selectors");
+        label("ab", "a\uD81B\uDFE4b", "Khitan filler");
+        label(null, "\u034F\uFE0F\u17B4\u180B", "only ignorable marks");
+        label("a\u0301", "a\u0301", "an ordinary combining mark is kept");
+        // Joiners are format characters: a joined emoji sequence shows as its parts.
+        label("\ud83d\udc68\ud83d\udc69", "\ud83d\udc68\u200D\ud83d\udc69\uFE0F", "ZWJ sequence split");
+
+        // The row: the type first, isolated left to right, then an em dash and the label;
+        // the isolated type alone without one.
+        check("\u2066com.google\u2069 \u2014 Google".equals(row.invoke(null, "Google", "com.google")), "labelled row");
+        check("\u2066com.google\u2069".equals(row.invoke(null, null, "com.google")), "unlabelled row is isolated");
+        check("\u2066com.google\u2069 \u2014 \u05d2\u05d5\u05d2\u05dc"
+                .equals(row.invoke(null, "\u05d2\u05d5\u05d2\u05dc", "com.google")), "Hebrew label after the type");
+        String wide = label("\uFDFD".repeat(100));
+        String wideRow = (String) row.invoke(null, wide, "com.google");
+        check(wideRow.startsWith("\u2066com.google\u2069 \u2014 ") && wideRow.endsWith("\u2026"),
+                "a wide label follows the type: " + escaped(wideRow));
         check("a-b_c.D9".equals(display.invoke(null, "a-b_c.D9")), "plain type unchanged");
         check("odd\\u0020type\\u202E\\u2066".equals(display.invoke(null, "odd type\u202E\u2066")),
                 "type characters escaped for display");
         check("x\\uD83D\\uDE00".equals(display.invoke(null, "x" + emoji)), "type pair escaped per unit");
-        String longShown = (String) display.invoke(null, "\u05d0".repeat(2000));
-        check(longShown.length() == 256 && longShown.endsWith("\u2026")
-                && longShown.startsWith("\\u05D0"), "long escaped type is cut to 256");
-        check(((String) display.invoke(null, "a".repeat(256))).equals("a".repeat(256)), "256-char type kept whole");
-        check("L \u2066(t\\u2069\\u202E)\u2069".equals(row.invoke(null, "L", "t\u2069\u202E")),
+        check("\u2066t\\u2069\\u202E\u2069 \u2014 L".equals(row.invoke(null, "L", "t\u2069\u202E")),
                 "a type cannot close the row's isolate");
+
+        // The shown type is at most 256 characters, cut only after a whole character.
+        java.lang.reflect.Field displayCap = chooser.getDeclaredField("MAX_DISPLAY_TYPE");
+        displayCap.setAccessible(true);
+        check(displayCap.getInt(null) == 256, "display cap");
+        check(((String) display.invoke(null, "a".repeat(256))).equals("a".repeat(256)), "256-char type kept whole");
+        check(((String) display.invoke(null, "a".repeat(257))).equals("a".repeat(255) + "\u2026"), "257-char type cut");
+        String hebrew = (String) display.invoke(null, "\u05d0".repeat(60));
+        check(hebrew.equals("\\u05D0".repeat(42) + "\u2026"), "60 escapes cut at a whole escape: " + escaped(hebrew));
+        String longShown = (String) display.invoke(null, "\u05d0".repeat(2000));
+        check(longShown.equals("\\u05D0".repeat(42) + "\u2026"), "long escaped type is cut at a whole escape");
+        check(((String) display.invoke(null, "\u05d0".repeat(42))).equals("\\u05D0".repeat(42)),
+                "42 escapes (252) kept whole");
+        String pairType = (String) display.invoke(null, "x" + emoji.repeat(100));
+        check(pairType.equals("x" + "\\uD83D\\uDE00".repeat(21) + "\u2026"),
+                "a pair's escapes are never split: " + escaped(pairType));
+        for (int n = 0; n < 12; n++) {
+            String type = "a".repeat(n) + "\u05d0".repeat(60);
+            String shown = (String) display.invoke(null, type);
+            check(shown.length() <= 256 && shown.endsWith("\u2026")
+                    && (shown.length() - 1 - n) % 6 == 0 && shown.length() - 1 > 256 - 7,
+                    "cut at a whole escape after " + n + ": " + shown.length());
+        }
         System.out.println("AccountTypeLabelHost all passed: " + checks + " checks");
     }
 }
