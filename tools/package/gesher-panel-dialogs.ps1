@@ -311,7 +311,10 @@ function Show-ModernMessageDialog {
         [bool] $IsError = $false,
         # A start refused access: offer Repair permissions. The dialog then
         # returns whether the user chose it (gesher-panel-repair.ps1 runs it).
-        [switch] $OfferPermissionRepair
+        [switch] $OfferPermissionRepair,
+        # A start found two copies of the data: offer Choose data, the same way
+        # (gesher-panel-data-conflict.ps1).
+        [switch] $OfferDataConflict
     )
 
     $badgeBg = if ($IsError) { '#FFDAD6' } else { '#D8E9FF' }
@@ -331,10 +334,10 @@ function Show-ModernMessageDialog {
         $diagnostics.Add_Click({ Start-PanelDiagnostics 'Export' })
     }
     $choice = @{ Repair = $false }
-    if ($OfferPermissionRepair) {
+    if ($OfferPermissionRepair -or $OfferDataConflict) {
         $repair = $dialog.FindName('BtnRepair')
         $repair.Visibility = 'Visible'
-        $repair.Content = Get-GesherText 'cp_btn_repair_permissions'
+        $repair.Content = Get-GesherText $(if ($OfferDataConflict) { 'cp_btn_choose_data' } else { 'cp_btn_repair_permissions' })
         $repair.Add_Click({ $choice.Repair = $true; $dialog.Close() })
     }
     $dialog.Owner = $window
@@ -342,5 +345,5 @@ function Show-ModernMessageDialog {
     $btnOk = $dialog.FindName('BtnOk')
     $btnOk.Add_Click({ $dialog.Close() })
     $dialog.ShowDialog() | Out-Null
-    if ($OfferPermissionRepair) { return [bool]$choice.Repair }
+    if ($OfferPermissionRepair -or $OfferDataConflict) { return [bool]$choice.Repair }
 }

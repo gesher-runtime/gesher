@@ -259,6 +259,7 @@ $btnMicrogSettings.Add_Click({
 . (Join-Path $here 'gesher-panel-accounts.ps1')
 . (Join-Path $here 'gesher-panel-background-actions.ps1')
 . (Join-Path $here 'gesher-panel-repair.ps1')
+. (Join-Path $here 'gesher-panel-data-conflict.ps1')
 . (Join-Path $here 'gesher-panel-install.ps1')
 . (Join-Path $here 'gesher-panel-app-actions.ps1')
 . (Join-Path $here 'gesher-panel-support.ps1')
