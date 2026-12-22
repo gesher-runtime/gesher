@@ -268,6 +268,7 @@ int register_gesher_speech(JNIEnv* env);  // speech_jni.cc
 int register_gesher_captions(JNIEnv* env);  // caption_jni.cc
 int register_gesher_speech_recognition(JNIEnv* env);  // speech_recognition_jni.cc
 int register_gesher_hello(JNIEnv* env);  // hello_jni.cc
+int register_gesher_hello_keys(JNIEnv* env);  // hello_key_jni.cc
 int register_gesher_nfc(JNIEnv* env);  // nfc/nfc_jni.cc
 int register_gesher_share(JNIEnv* env);  // share_jni.cc
 int register_gesher_fingerprint(JNIEnv* env);  // winbio_jni.cc
@@ -283,6 +284,7 @@ int register_gesher_devices(JNIEnv* env) {
   register_gesher_captions(env);
   register_gesher_speech_recognition(env);
   register_gesher_hello(env);
+  register_gesher_hello_keys(env);
   register_gesher_nfc(env);
   register_gesher_share(env);
   register_gesher_fingerprint(env);

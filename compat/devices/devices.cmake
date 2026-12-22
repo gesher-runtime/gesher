@@ -18,6 +18,9 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/camera_mf.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/devices_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/hello_jni.cc
+  # Windows Hello keys (ADR 0102 step 2): no production caller yet.
+  ${CMAKE_SOURCE_DIR}/compat/devices/hello_key_jni.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/hello_key_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/hello_owner.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/hello_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/location_win.cc
