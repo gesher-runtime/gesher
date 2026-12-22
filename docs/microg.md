@@ -337,7 +337,12 @@ enumeration unless the authenticator changed that default. As on Android,
 `getAccountsByTypeForPackage` called by the type's authenticator also returns
 accounts that are `USER_MANAGED_NOT_VISIBLE` to the client, but never explicit
 denials. microG's account provider (`com.google.android.gms.auth.accounts`)
-uses this call to list the accounts it may offer a calling app.
+uses this call to list the accounts it may offer a calling app. Called for
+another package by any other application, it answers as Android does rather
+than refusing: no accounts for a type the caller does not manage or for an
+unknown package, and without a type the caller's own accounts. The provider
+makes this call for the app that queried it, so a refusal there would reach
+that app (Gmail) as its own failure.
 
 Token requests bind the real declared authenticator service and retain the
 authenticated requesting application's identity. Normal token access requires
