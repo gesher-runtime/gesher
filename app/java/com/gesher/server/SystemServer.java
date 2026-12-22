@@ -320,7 +320,7 @@ public final class SystemServer {
                 } else {
                     File apk = new File(androidRoot, "priv-app/" + name + "/base.apk");
                     if (!apk.isFile()) continue;
-                    staged = MicrogAddons.load(apk, name);
+                    staged = MicrogAddons.loadStaged(apk, name);
                 }
                 ApkPackage p = selectStagedAddon(packages, name, staged);
                 if (p == null) {

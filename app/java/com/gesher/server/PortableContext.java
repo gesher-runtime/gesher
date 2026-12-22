@@ -24,6 +24,17 @@ final class PortableContext {
     static boolean matchesReceipt(String stored, String value) {
         return receipt(value).equals(stored) || acceptsLegacy() && value.equals(stored);
     }
+    /**
+     * Whether {@code stored} is a receipt that this context could match: its own, or,
+     * where it accepts them, one stored before portable contexts. Another context's
+     * receipts are not this context's to change.
+     */
+    static boolean ownsReceipt(String stored) {
+        if (stored == null) return false;
+        String context = current();
+        if (context != null && stored.startsWith("pc-" + context + ":")) return true;
+        return acceptsLegacy() && !stored.startsWith("pc-");
+    }
     static boolean acceptsSettings(Properties props) {
         String context = current(), stored = props.getProperty("portable_context");
         return context == null || context.equals(stored) || stored == null && acceptsLegacy();

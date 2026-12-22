@@ -13,6 +13,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Properties;
+import java.util.UUID;
 
 /** The desktop user's authorization for one installed APK generation. */
 final class SandboxOptOut {
@@ -31,6 +32,18 @@ final class SandboxOptOut {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             String[] hashes = Arrays.stream(signers).map(signer ->
                     HexFormat.of().formatHex(digest.digest(signer.toByteArray()))).sorted().toArray(String[]::new);
+            if (pkg.isStagedAddon()) {
+                // A bundled addon (microG) is staged again at every device start, with a
+                // new parse time (MicrogAddons): that would revoke the approval at each
+                // restart (#915). Its installation owner and the exact APK content
+                // verified at staging are the generation. Another owner (the slot was
+                // retired, for instance by uninstalling an ordinary app of that name)
+                // or any other APK needs a new approval.
+                String owner = pkg.enabledStateOwner();
+                if (owner == null) throw new SecurityException("The staged addon has no installation owner");
+                return "staged:" + UUID.fromString(owner) + ":" + pkg.versionCode() + ":"
+                        + pkg.stagedAddonSha256() + ":" + String.join(",", hashes);
+            }
             return pkg.firstInstallTime() + ":" + pkg.versionCode() + ":" + pkg.apkPath + ":"
                     + String.join(",", hashes);
         } catch (NoSuchAlgorithmException impossible) {
@@ -38,6 +51,7 @@ final class SandboxOptOut {
         }
     }
 
+    /** A read-only query, as `app-isolation PACKAGE` reports it; it changes nothing. */
     static synchronized boolean isApproved(ApkPackage pkg) {
         try {
             Properties approved = PrivateStateFile.read(file().toPath());
@@ -46,6 +60,42 @@ final class SandboxOptOut {
         } catch (IOException | IllegalArgumentException | SecurityException malformed) {
             return false;
         }
+    }
+
+    /**
+     * The decision for a launch of the current {@code pkg}, made durable. An isolated
+     * launch of a protected package moves its data back to private storage (the private
+     * runtime does so when the launch is not approved). So a stored approval that this
+     * portable context honours but that names another generation is removed first:
+     * otherwise it could match again, for instance when an earlier staged microG APK
+     * returns, and approve a launch whose data is already private, which the runtime
+     * refuses. Only a launch revokes. A status query, which starts nothing, does not.
+     * An approval stored under another portable context is never removed here: it
+     * cannot match in this one, and that context's own data may still be unisolated.
+     * An approval file that cannot be read or rewritten throws: the private runtime's
+     * launch then fails rather than leave an approval its private data no longer has.
+     */
+    static synchronized boolean approveLaunch(PackageManagerService pm, ApkPackage pkg) throws IOException {
+        Properties approved = PrivateStateFile.read(file().toPath());
+        String stored = approved == null ? null : approved.getProperty(pkg.packageName);
+        if (stored == null) return false;
+        String current;
+        try {
+            current = receipt(pkg);
+        } catch (IllegalArgumentException | SecurityException unverifiable) {
+            // An unverifiable package launches isolated, so its approval ends here too:
+            // a kept approval could match again once it verifies, after this launch
+            // already moved the data to private storage.
+            current = null;
+        }
+        if (current != null && PortableContext.matchesReceipt(stored, current)) return true;
+        // A stale record (an update already replaced it) cannot revoke its successor's approval.
+        if (PortableContext.ownsReceipt(stored) && pm.get(pkg.packageName) == pkg
+                && !pm.isRemovalPending(pkg.packageName)) {
+            approved.remove(pkg.packageName);
+            PrivateStateFile.write(file().toPath(), approved);
+        }
+        return false;
     }
 
     private static synchronized void write(String packageName, String receipt) throws IOException {
