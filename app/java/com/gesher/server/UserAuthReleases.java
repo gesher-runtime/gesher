@@ -91,6 +91,13 @@ final class UserAuthReleases {
     private final Map<Integer, Confirmations> mConfirmations = new HashMap<>();
     /** Per package: its uid and its longest timeout validity seen, per type; mLock. */
     private final Map<String, Validity> mValidity = new HashMap<>();
+    /**
+     * The validity file exists but could not be read yet (mLock): it is read again, and
+     * merged, before it is written; it is never replaced while it cannot be read.
+     */
+    private boolean mValidityUnread;
+    /** Packages removed while the file could not be read: not taken back from it; mLock. */
+    private final java.util.Set<String> mValidityForgotten = new java.util.HashSet<>();
     /** r while a timeout window can use it; mLock. */
     private byte[] mRootKey;
     private byte[] mRootKeyRootId;
@@ -111,7 +118,9 @@ final class UserAuthReleases {
         mRoot = root;
         mValidityFile = validityFile;
         mRandom = random;
-        loadValidity();
+        synchronized (mLock) {
+            readValidityLocked();
+        }
     }
 
     /** The root, or null where there is none. */
@@ -343,6 +352,7 @@ final class UserAuthReleases {
         final Operation operation;
         synchronized (mLock) {
             confirmationsLocked(uid).record(type, now);
+            if (mValidityUnread) readValidityLocked();
             int longest = longestLocked(uid, type);
             if (longest > 0) keepRootKeyLocked(rootKey, rootId, now + longest * 1000L);
             if (handle == 0) return UserAuthKeys.OK;
@@ -580,51 +590,91 @@ final class UserAuthReleases {
     /** The package is gone (uninstalled, or its data cleared): its validities with it. */
     void packageRemoved(String packageName) {
         synchronized (mLock) {
-            if (mValidity.remove(packageName) != null) writeValidityLocked();
+            boolean known = mValidity.remove(packageName) != null;
+            if (mValidityUnread) {
+                mValidityForgotten.add(packageName);
+                known = true;  // the file may hold it
+            }
+            if (known) writeValidityLocked();
         }
     }
 
     /**
-     * Reads the validities seen; a file that cannot be read starts from none (the next
-     * RELEASE of each key records it again).
+     * Reads the validities seen and merges them with those learned since (for the same uid,
+     * the longer of each type; a package installed again under another uid, or removed,
+     * since keeps what this process knows). A file that does not exist, or whose contents
+     * can never be read (an unknown format, not UTF-8), starts from none and is replaced at
+     * the next write. One that cannot be read now (any other I/O error) is marked unread:
+     * it is read again at the next confirmation and before any write, and never replaced
+     * until it has been read.
      */
-    private void loadValidity() {
+    private void readValidityLocked() {
         if (mValidityFile == null) return;
         List<String> lines;
         try {
             lines = Files.readAllLines(mValidityFile.toPath(), StandardCharsets.UTF_8);
         } catch (NoSuchFileException none) {
+            validityReadLocked();
+            return;
+        } catch (java.nio.charset.CharacterCodingException malformed) {
+            SystemServer.log("auth: user-auth key validities not read: not UTF-8");
+            validityReadLocked();
             return;
         } catch (IOException | RuntimeException unreadable) {
-            SystemServer.log("auth: user-auth key validities not read: " + unreadable);
+            if (!mValidityUnread) {
+                SystemServer.log("auth: user-auth key validities not read now: " + unreadable);
+            }
+            mValidityUnread = true;
             return;
         }
         if (lines.isEmpty() || !VALIDITY_HEADER.equals(lines.get(0))) {
             SystemServer.log("auth: user-auth key validities not read: unknown format");
+            validityReadLocked();
             return;
         }
-        synchronized (mLock) {
-            for (String line : lines.subList(1, lines.size())) {
-                String[] fields = line.split(" ", -1);
-                try {
-                    if (fields.length != 4 || fields[3].isEmpty()) {
-                        throw new NumberFormatException("fields");
-                    }
-                    int uid = Integer.parseInt(fields[0]);
-                    int biometric = Integer.parseInt(fields[1]);
-                    int credential = Integer.parseInt(fields[2]);
-                    if (biometric < 0 || credential < 0) throw new NumberFormatException("seconds");
-                    mValidity.put(fields[3], new Validity(uid, biometric, credential));
-                } catch (NumberFormatException malformed) {
-                    SystemServer.log("auth: malformed user-auth key validity line skipped");
+        for (String line : lines.subList(1, lines.size())) {
+            String[] fields = line.split(" ", -1);
+            try {
+                if (fields.length != 4 || fields[3].isEmpty()) {
+                    throw new NumberFormatException("fields");
                 }
+                int uid = Integer.parseInt(fields[0]);
+                int biometric = Integer.parseInt(fields[1]);
+                int credential = Integer.parseInt(fields[2]);
+                if (biometric < 0 || credential < 0) throw new NumberFormatException("seconds");
+                String packageName = fields[3];
+                if (mValidityForgotten.contains(packageName)) continue;  // removed since
+                Validity learned = mValidity.get(packageName);
+                if (learned == null) {
+                    mValidity.put(packageName, new Validity(uid, biometric, credential));
+                } else if (learned.uid == uid) {  // learned since: the longer of the two
+                    learned.biometricSeconds = Math.max(learned.biometricSeconds, biometric);
+                    learned.credentialSeconds = Math.max(learned.credentialSeconds, credential);
+                }  // else installed again under another uid since: the file's is stale
+            } catch (NumberFormatException malformed) {
+                SystemServer.log("auth: malformed user-auth key validity line skipped");
             }
         }
+        if (mValidityUnread) SystemServer.log("auth: user-auth key validities read");
+        validityReadLocked();
+    }
+
+    private void validityReadLocked() {
+        mValidityUnread = false;
+        mValidityForgotten.clear();
     }
 
     /** Writes the validities seen, atomically: {@code uid biometric credential package}. */
     private void writeValidityLocked() {
         if (mValidityFile == null) return;
+        if (mValidityUnread) {
+            readValidityLocked();
+            if (mValidityUnread) {
+                // Replacing it now would lose what it holds; the next write tries again.
+                SystemServer.log("auth: user-auth key validities not written: the file is not read yet");
+                return;
+            }
+        }
         StringBuilder text = new StringBuilder(VALIDITY_HEADER).append('\n');
         for (Map.Entry<String, Validity> entry : mValidity.entrySet()) {
             Validity validity = entry.getValue();

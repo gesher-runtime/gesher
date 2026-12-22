@@ -1537,6 +1537,56 @@ final class UserAuthKeyContracts {
                 "after the package is removed, a confirmation keeps no r for it");
     }
 
+    static void writeValidity(String text) {
+        try {
+            Files.createDirectories(validityFile().toPath().getParent());
+            Files.write(validityFile().toPath(), text.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** A restart while the validity file cannot be read (it is a directory for a moment). */
+    static void restartWithValidityUnreadable() {
+        File aside = new File(directory, "validity-aside");
+        check(validityFile().renameTo(aside) && validityFile().mkdir(), "(the validities are made unreadable)");
+        restart();
+        check(validityFile().delete() && aside.renameTo(validityFile()), "(the validities are readable again)");
+    }
+
+    static Set<String> validityLines() {
+        return new HashSet<>(Arrays.asList(String.valueOf(bytesOf(validityFile())).split("\n")));
+    }
+
+    /** A validity file that cannot be read for a moment is never replaced by what was learned since. */
+    static void validityReadLater() {
+        Reply[] made = new Reply[1];
+        Unwrapped r = confirmableRoot(made);
+        String header = "gesher keystore auth validity v1";
+        writeValidity(header + "\n" + OTHER_APP + " 0 60 " + SHOP + "\n" + APP + " 0 3600 " + BANK + "\n");
+        restartWithValidityUnreadable();
+        AppKey key = new AppKey(BANK, timeout(CRED, 30), made[0]);
+        check(release(APP, key).status == UserAuthKeys.NOT_AUTHENTICATED, "(a RELEASE learns BANK's 30 s key)");
+        check(validityLines().equals(Set.of(header, OTHER_APP + " 0 60 " + SHOP, APP + " 0 3600 " + BANK)),
+                "a validity file not read at boot is read again before it is written: every package's validities are kept, the longest of each");
+
+        // A confirmation reads it again too: the other app's window from the file is used.
+        restartWithValidityUnreadable();
+        releases.confirmed(OTHER_APP, CRED, r.rootKey, r.rootId, 0);
+        check(releases.holdsRootKey(),
+                "a validity file not read at boot is read again at the next confirmation: its windows keep r");
+
+        // A package removed while the file could not be read is not taken back from it.
+        restartWithValidityUnreadable();
+        File aside = new File(directory, "validity-aside");
+        check(validityFile().renameTo(aside) && validityFile().mkdir(), "(the validities are made unreadable)");
+        releases.packageRemoved(SHOP);
+        check(validityFile().delete() && aside.renameTo(validityFile()), "(the validities are readable again)");
+        release(APP, key);
+        check(validityLines().equals(Set.of(header, APP + " 0 3600 " + BANK)),
+                "a package removed while the file could not be read stays removed when it is read");
+    }
+
     /** A RELEASE whose derivation fails after its request was checked: not the caller's fault. */
     static void releaseNotDerived() {
         Reply[] made = new Reply[1];
@@ -1706,6 +1756,7 @@ final class UserAuthKeyContracts {
         perUseOperations();
         timeoutWindows();
         releaseNotDerived();
+        validityReadLater();
         SystemClock.testNow = -1;
     }
 }
