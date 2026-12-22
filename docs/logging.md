@@ -412,7 +412,9 @@ profile, or an empty one) copies the old desktop data folder
 (`%LOCALAPPDATA%\Gesher\data`) into the protected data folder. When the
 protected data folder already exists
 ([ADR 0101](decisions/0101-existing-protected-data-at-first-migration.md)),
-before anything is stopped or written but the journal:
+it decides as follows before anything is stopped or written but the journal
+(with old data to copy, it looks again once the old runtime is stopped; see
+the empty folder and the conflict below):
 
 - If the Control Center's keep receipt names exactly this protected folder,
   it is kept as it is, with or without an old folder, and the old folder is
@@ -459,6 +461,24 @@ before anything is stopped or written but the journal:
   folder; such a folder is now kept, as above.
 
 The record carries no path. It stays whole in the filtered export.
+
+A protected folder with data and no old folder that fails the permission
+check (`stage=data.private-migration.legacy-absent win32=5`; `kept-target`
+or `legacy-empty` with `win32=5` are the same check) is not kept and nothing
+in it changes. The check looks at that folder alone: it must be owned by
+SYSTEM, must not inherit its permissions, and may allow only SYSTEM,
+Administrators, OWNER RIGHTS and the protected runtime's own identities.
+Gesher creates it that way, so they were changed since; opening it in
+Explorer and choosing **Continue** adds the desktop user. **Repair
+permissions…** does not cover this folder: it removes that grant only from
+the protected container and the desktop user's own
+`Gesher Protected Android\<desktop SID>` folder, and for this record its
+helper reports that the record does not show that grant and changes nothing
+(exit code 10). Gesher has no repair for the data folder: do not reset its
+permissions, take ownership of it or of what it contains, or move it to get
+past the error (with no folder there, the next start creates a new, empty
+data folder and the device starts without the data). Export diagnostics
+instead; nothing is lost while the folder stays as it is.
 
 #### Choose data, from the Control Center
 
@@ -551,27 +571,55 @@ account's migration journal (`data-migration-<hash>.journal` in
 which only administrators can change), and from then on every start uses
 exactly the protected folder that journal names and nothing else.
 
+That directory also holds records of the protected data folder in use: for
+each app, `package-identity-<id>.journal` (whether the app runs isolated, and
+the identities of its folders inside the protected data folder), and for each
+change of an app's isolation its own `data-migration-<hash>.journal` and
+`migration-*-<id>` archive of that app's earlier files. Against another data
+folder they name folders that are not there, and the app or the start fails
+(for example with `win32=1656`, `ERROR_NOT_SAME_OBJECT`). So when going back
+after a start, an administrator moves the account's **migration records**
+with the folder they describe: every item in that directory whose name starts
+with `data-migration-` (the journals and the `data-migration-keep-protected`
+receipt), `package-identity-` or `migration-`. Everything else there stays
+(the `Gesher.A.…` folders, `revoked.…` files, `documents-drive` and
+`data-conflict-recovery`). With no records, the next start is a first start
+again, and every app starts isolated: an app the restored data runs without
+isolation is refused when it is opened until **Disable isolation…** is chosen
+for it again in the Control Center's **Isolation** menu; its data is not
+affected. Go back after a start only if no app that both copies hold was
+uninstalled since the choice: Gesher records an uninstalled app's identity
+outside the data folder and refuses it if the restored data still holds it,
+and the device then does not start (`installation.owner-journal`). In that
+case, export diagnostics instead.
+
 - **Keep current data, device not started since.** Move `legacy-data` from its
   backup folder back as `%LOCALAPPDATA%\Gesher\data` (if a `data` folder was
   created there since, move it aside first). The keep receipt would still keep
   the protected data, and Start Device would then use it, so instead an
   administrator runs the installed helper again from an elevated PowerShell,
   with the desktop user's SID (`whoami /user` in the user's own session):
-  `powershell -NoProfile -ExecutionPolicy Bypass -File "<Gesher folder>\gesher-resolve-data-conflict.ps1" -DesktopSid <SID> -Choice ImportLegacy -FromStartupRecord`,
-  where `<Gesher folder>` is Gesher's installation folder (by default the
-  desktop user's `%LOCALAPPDATA%\Programs\Gesher`). It removes the receipt
-  and moves the protected folder into the recovery folder, as **Import older
-  data** does; the next start imports the older data.
+  `powershell -NoProfile -ExecutionPolicy Bypass -File "<folder>\gesher-resolve-data-conflict.ps1" -DesktopSid <SID> -Choice ImportLegacy -FromStartupRecord`.
+  Gesher installs the helper only in its installation folder (by default the
+  desktop user's `%LOCALAPPDATA%\Programs\Gesher`; there is no copy under
+  Program Files), which the desktop user and the programs they run can
+  change. So do not run it from there as administrator: copy it into a new
+  folder only administrators can change (for example under
+  `%ProgramFiles%`), check that it is the file Gesher installed (for example
+  by comparing its `Get-FileHash` with the same Gesher version's copy on a
+  computer you trust), and give that folder as `<folder>`. It removes the
+  receipt and moves the protected folder into the recovery folder, as
+  **Import older data** does; the next start imports the older data.
 - **Keep current data, device started since.** The journal names the kept
   protected folder, so putting `legacy-data` back alone changes nothing. To
   import the older data instead, an administrator moves the protected data
   folder (`%ProgramData%\Gesher Protected Android\<desktop SID>\desktop-<profile hash>\data`)
   into a folder only administrators can open on the same drive, such as a
-  `data-conflict-recovery` folder beside the journal, and moves the account's
-  `data-migration-<hash>.journal` and `data-migration-keep-protected` there
-  too; then `legacy-data` is moved back as `%LOCALAPPDATA%\Gesher\data`
-  (moving aside any `data` folder created there since). The next start is a
-  first start again and imports it.
+  new folder inside the `data-conflict-recovery` folder beside the journal,
+  and moves the account's migration records (above), the keep receipt
+  included, there too; then `legacy-data` is moved back as
+  `%LOCALAPPDATA%\Gesher\data` (moving aside any `data` folder created there
+  since). The next start is a first start again and imports it.
 - **Import older data, device not started since.** An administrator moves
   `protected-data` from its recovery folder back as the protected data folder
   (`%ProgramData%\Gesher Protected Android\<desktop SID>\desktop-<profile hash>\data`).
@@ -583,15 +631,16 @@ exactly the protected folder that journal names and nothing else.
   `migration-identities-<id>` and `migration-readonly-<id>`), and removed
   the files from the old desktop folder, leaving its folders. To return to the
   earlier protected data, an administrator moves the new protected data folder
-  into the `data-conflict-recovery` folder beside the journal, moves the
-  account's `data-migration-<hash>.journal` and those three `migration-*-<id>` items
-  there too, and moves `protected-data` back as the protected data folder. The
+  into a new folder inside the `data-conflict-recovery` folder beside the
+  journal, moves the account's migration records (above), these archives
+  included, there too, and moves `protected-data` back as the protected data
+  folder. The
   next start finds no journal and an old folder without files (or none) and
   keeps the restored folder as it is (`data.private-migration.legacy-empty` or
   `legacy-absent`, then `kept-commit`); if the old folder holds files again,
-  it stops at the conflict and offers the choice. Without moving the journal,
-  the start fails with `win32=1656` (`ERROR_NOT_SAME_OBJECT`), because the
-  journal names the imported folder.
+  it stops at the conflict and offers the choice. Without moving the
+  journal, the start fails with `win32=1656` (`ERROR_NOT_SAME_OBJECT`),
+  because the journal names the imported folder.
 
 Do not move or delete data folders by hand otherwise, to get past this error:
 the next start treats whatever it finds as the user's data.

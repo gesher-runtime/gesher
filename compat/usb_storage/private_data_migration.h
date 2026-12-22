@@ -38,13 +38,17 @@ struct PrivateDataMigration {
 // A private phase journal prevents a failed/partial copy from authorizing boot.
 // Source is pinned, bounded, no-follow, single-link and writer-exclusive. Target
 // is atomically published only after stream/EA verification and DPAPI rewrap.
-// A first start that finds the target already present (ADR 0101) keeps it as
-// it is, copying nothing and leaving the old folder untouched, when the user's
-// receipt names exactly it, or the old desktop data folder holds no files or is
-// absent and the target holds data. An empty target is otherwise adopted and
-// sealed (and copied into in place when there is old data). With data in it and files in the old folder, it fails at
-// data.private-migration.target-conflict with ERROR_ALREADY_EXISTS and changes
-// nothing; the Control Center then lets the user choose.
+// A first start that finds the target already present (ADR 0101):
+// - kept as it is (nothing copied, the old desktop data folder untouched) when
+//   the user's keep receipt names exactly this target, when the old folder
+//   holds no files, or when there is no old folder and the target holds data;
+// - otherwise, when empty, adopted and sealed, then copied into in place (old
+//   folder with files) or used as the empty start (no old folder);
+// - with data in it and files in the old folder, refused at
+//   data.private-migration.target-conflict with ERROR_ALREADY_EXISTS, changing
+//   nothing; the Control Center then lets the user choose;
+// - when the broker may not read it, refused at
+//   data.private-migration.target-existing-unreadable with ERROR_ACCESS_DENIED.
 DWORD MigratePrivateData(const PrivateDataMigration& migration);
 // Real user-scoped DPAPI operation, useful independently for Windows contract
 // probes. No plaintext file or machine-scope protection is used.

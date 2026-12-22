@@ -1,7 +1,8 @@
 # 0101: Existing protected data at the first desktop-data migration
 
-Status: decided by the maintainer, 2026-12-22 (#900, #892); kept protected
-data without an old folder decided the same day, after #918.
+Status: decided by the maintainer, 2026-12-22 (#900, #892). Keeping protected
+data automatically when there is no old folder (2, `legacy-absent`; added
+after #918) is pending the maintainer's confirmation.
 
 ## Context
 
@@ -28,8 +29,12 @@ device or install anything, and the stage named the wrong step.
 The fail-closed rule stays for data: Gesher never overwrites or merges a
 protected folder that holds anything, and adopts one as it is only when the
 user chose it or nothing else could be meant. A fresh start (no journal, or an
-empty one) that finds the protected folder decides as follows, before it stops
-anything or writes anything but the journal:
+empty one) that finds the protected folder decides as follows. It decides
+before it stops anything or writes anything but the journal, with one
+exception: with old data to copy, the protected folder is looked at again
+once the old runtime's processes are stopped (3), so data that appeared while
+they stopped is found only then, and the start fails with the conflict of 4
+after that stop, still writing nothing.
 
 1. **The user chose to keep exactly this folder** (a receipt, below): the
    folder is kept as it is, whether or not an old folder exists. Commands
@@ -77,8 +82,11 @@ anything or writes anything but the journal:
    - without an old folder, it becomes the empty start's target, as a folder
      the start creates itself would.
 4. **Protected folder with data, old folder with files, no receipt.** The
-   migration fails before it stops anything or writes anything, at the distinct
-   stage `data.private-migration.target-conflict` with `ERROR_ALREADY_EXISTS`.
+   migration fails without writing anything, at the distinct stage
+   `data.private-migration.target-conflict` with `ERROR_ALREADY_EXISTS`: before
+   it stops anything when the data was there at the first look, or right after
+   the old runtime's processes are stopped when it appeared while they
+   stopped.
    The user decides in the Control Center (**Choose data…**):
 
    - **Keep current data.** The protected data stays in use. The elevated
@@ -114,7 +122,9 @@ anything or writes anything but the journal:
    stage of the step that checked it.
 
 In short, for a fresh start without a receipt that names the protected folder
-(with one, the folder is kept, whatever the old folder holds):
+(with one, a folder Gesher may read and that passes the security check is kept,
+whatever the old folder holds; one it may not read still fails at
+`target-existing-unreadable`):
 
 | Protected folder | No old folder | Old folder without files | Old folder with files |
 | --- | --- | --- | --- |
@@ -127,9 +137,10 @@ Until this follow-up, a protected folder with data and no old folder (and no
 receipt) failed at `data.private-migration.empty-intent` with
 `ERROR_ALREADY_EXISTS`, which left the user with no way to start: the
 Control Center's choice needs an old folder, and with only one copy there is
-nothing to choose. The maintainer's rule for these starts (an empty
-protected folder continues automatically, two copies with data are the
-user's choice) keeps it.
+nothing to choose. Keeping it follows from the maintainer's rule for these
+starts (an empty protected folder continues automatically, two copies with
+data are the user's choice), since there is only one copy; this case is
+pending the maintainer's confirmation.
 
 The helper is the installed `gesher-resolve-data-conflict.ps1`. Following the
 **Repair permissions…** action (#916), the Control Center passes only the
@@ -176,7 +187,8 @@ folder Gesher created there since is another folder).
   older data by the user, protected data by an administrator.
 - An existing empty protected folder, an old folder with no files, or a
   protected folder with data and no old folder no longer blocks the first
-  start.
+  start. Keeping the last one automatically is pending the maintainer's
+  confirmation.
 - The helper handles the default desktop profile only. A conflict in another
   profile is still reported by its stage; its helper call reports
   "not applicable" unless the default profile has the same conflict.
@@ -195,10 +207,18 @@ folder Gesher created there since is another folder).
   with Import older data (after Keep current data; Start Device would keep the
   protected data, since the receipt names it). Once a start has completed the
   journal, it names the folder in use and every later start uses only that
-  folder, so going back also means an administrator moves that journal (and,
-  after an import, the archive of the original files beside it) into the
-  recovery folder with the folder it names; the next start is then a first
-  start again and decides as above. `docs/logging.md`, "Going back", has the
-  steps.
+  folder, so going back also means an administrator moves the account's
+  migration records into the recovery folder with the folder they describe:
+  that journal, after an import the archive of the original files beside it,
+  and the records of each app's folders inside the data folder
+  (`package-identity-<id>.journal`, and the journal and archive of each change
+  of an app's isolation), which would otherwise name folders of the other copy
+  and fail with `ERROR_NOT_SAME_OBJECT`. The next start is then a first start
+  again and decides as above; every app starts isolated, so an app the
+  restored data runs without isolation needs **Disable isolation…** again
+  before it opens. An app uninstalled meanwhile is recorded outside the data
+  folder and refused if the restored data still holds it, so in that case
+  going back after a start is not supported and diagnostics are exported
+  instead. `docs/logging.md`, "Going back", has the steps.
 - Logging and the helper's exit codes: `docs/logging.md`, "Two copies of the
   data".
