@@ -33,6 +33,7 @@
 #include "protected_signal.h"
 #include "protected_startup_exits.h"
 #include "protected_profile_name.h"
+#include "protected_process_name.h"
 #include "protected_owner_journal.h"
 #include "protected_owner_marker.h"
 #include "protected_owner_jobs.h"
@@ -2272,7 +2273,7 @@ DWORD Session::Spawn(Entry& requester, const wire::Request& request,
   const std::wstring process_name = Wide(identity.process);
   if (!PackageName(entry->package) || !HexDigest(entry->digest) || !HexDigest(entry->signer) ||
       !ValidInstallationOwner(entry->installation) ||
-      (process_name != entry->package && !process_name.starts_with(entry->package + L":"))) return ERROR_INVALID_PARAMETER;
+      !app_process::Admitted(entry->package, process_name)) return ERROR_INVALID_PARAMETER;
   std::vector<std::wstring> environment;
   std::map<std::wstring, bool> keys;
   while (!reader.empty()) {
