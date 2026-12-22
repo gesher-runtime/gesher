@@ -30,6 +30,9 @@ if (-not $ProfileRoot) {
 $ProfileRoot = [IO.Path]::GetFullPath($ProfileRoot)
 $portableRoot = Get-GesherPortableRoot $RuntimeDir
 $downloadRoot = if ($portableRoot) { Join-Path $ProfileRoot 'downloads' } else { $env:TEMP }
+# The microG release -AutoDownload fetches (gesher.iss MicrogRelease and its URLs;
+# keep them together).
+$microgRelease = 'v0.3.19.252432'
 $marker = Join-Path $ProfileRoot 'microg.enabled'
 $packages = 'com.google.android.gms', 'com.android.vending', 'com.google.android.gsf'
 function Initialize-MicrogDefaults([string] $ProfileRoot) {
@@ -162,13 +165,22 @@ function Save-MicrogDownload([string] $Uri, [string] $Target) {
 }
 if ($AutoDownload) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $downloadDir = Join-Path $downloadRoot "gesher-microg-downloads"
+    # One folder per release: an APK cached by an earlier release's download is
+    # never staged (and recorded) as this one.
+    $downloadCache = Join-Path $downloadRoot "gesher-microg-downloads"
+    $downloadDir = Join-Path $downloadCache $microgRelease
     New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
+    # Earlier releases' downloads (and the unversioned files of releases before
+    # this layout) are never used again.
+    Get-ChildItem -LiteralPath $downloadCache -Force | Where-Object {
+        $_.Name -cne $microgRelease -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     if (-not $GmsCoreApk) {
         $gmsTarget = Join-Path $downloadDir 'com.google.android.gms.apk'
         if (-not (Test-Path $gmsTarget)) {
             Write-Host "Downloading official microG Services (GmsCore)..."
-            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/v0.3.19.252432/com.google.android.gms-252432038.apk" $gmsTarget
+            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/$microgRelease/com.google.android.gms-252432038.apk" $gmsTarget
         }
         $GmsCoreApk = $gmsTarget
     }
@@ -176,7 +188,7 @@ if ($AutoDownload) {
         $vendingTarget = Join-Path $downloadDir 'com.android.vending.apk'
         if (-not (Test-Path $vendingTarget)) {
             Write-Host "Downloading official microG Companion..."
-            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/v0.3.19.252432/com.android.vending-85222538.apk" $vendingTarget
+            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/$microgRelease/com.android.vending-85222538.apk" $vendingTarget
         }
         $CompanionApk = $vendingTarget
     }
@@ -282,7 +294,7 @@ try {
     $passed = @('GmsCoreApk', 'CompanionApk', 'GsfProxyApk' |
         Where-Object { $PSBoundParameters.ContainsKey($_) }).Count
     $stagedRelease = if ($Release) { $Release }
-        elseif ($AutoDownload -and -not $passed) { 'v0.3.19.252432' }
+        elseif ($AutoDownload -and -not $passed) { $microgRelease }
     if ($stagedRelease) {
         Set-Content -LiteralPath $releaseFile -Value $stagedRelease -Encoding ASCII
     } elseif (Test-Path -LiteralPath $releaseFile) {

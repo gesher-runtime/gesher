@@ -90,7 +90,11 @@ offers the update, checked (a silent run keeps `/TASKS`, `/MERGETASKS` and the
 previous choice, and goes on without the optional downloads if they fail).
 `gesher-app-microg.ps1` records the release right after staging: the `-Release`
 Setup passes with its own downloads, or the one `-AutoDownload` fetches when no
-APK is passed; staging other APKs or `-Remove` clears it. The update replaces only the verified APK slots, keeping
+APK is passed; staging other APKs or `-Remove` clears it. `-AutoDownload` keeps
+its downloads in one folder per release (`gesher-microg-downloads\<release>` in
+`%TEMP%`, or in a portable profile's `downloads`) and deletes earlier releases'
+downloads, so an APK cached for an earlier release is never staged, or recorded,
+as the current one. The update replaces only the verified APK slots, keeping
 microG's data and accounts.
 
 ## Optional downloads that fail

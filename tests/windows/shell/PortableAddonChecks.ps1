@@ -98,12 +98,23 @@ exit ([int]$env:GESHER_ADDON_CHECK_EXIT)
 
     # microG's automatic downloads: an interrupted one (or a stopped Control Center
     # operation) must not leave an APK a later run would take as downloaded.
-    $microgCache = Join-Path $downloads 'gesher-microg-downloads'
+    $microgRelease = [regex]::Match($setup, '(?m)^#define MicrogRelease "(v[0-9.]+)"').Groups[1].Value
+    Assert-Addon ($microgRelease -and [IO.File]::ReadAllText($addon).Contains("`$microgRelease = '$microgRelease'")) 'Setup and the microG helper disagree on the microG release'
+    $microgRoot = Join-Path $downloads 'gesher-microg-downloads'
+    $microgCache = Join-Path $microgRoot $microgRelease
     $gmsCache = Join-Path $microgCache 'com.google.android.gms.apk'
+    # An earlier release's cached APKs (the unversioned layout, or another release's
+    # folder) are removed and never staged as this release.
+    New-Item -ItemType Directory -Path (Join-Path $microgRoot 'v0.0.0') -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $microgRoot 'com.google.android.gms.apk'), 'previous release')
+    [IO.File]::WriteAllText((Join-Path $microgRoot 'v0.0.0/com.google.android.gms.apk'), 'previous release')
     $probe.FailDownload = $true
     $failed = $false
     try { & $addon -AutoDownload -ProfileRoot $targetProfile -RuntimeDir $runtime } catch { $failed = $true }
     Assert-Addon $failed 'Interrupted microG download unexpectedly succeeded'
+    Assert-Addon (-not (Test-Path -LiteralPath (Join-Path $microgRoot 'com.google.android.gms.apk')) -and
+        -not (Test-Path -LiteralPath (Join-Path $microgRoot 'v0.0.0'))) 'An earlier release''s cached microG APK was kept'
+    Assert-Addon ($probe.DownloadUri -clike "https://github.com/microg/GmsCore/releases/download/$microgRelease/*") 'microG download regressed from the pinned release'
     Assert-Addon (-not (Test-Path -LiteralPath $gmsCache) -and -not (Test-Path -LiteralPath ($gmsCache + '.partial'))) 'Interrupted microG download left a file a retry would reuse'
     # A killed helper (a stopped Control Center operation) runs no cleanup: its
     # partial file must be replaced, never promoted or reused.
