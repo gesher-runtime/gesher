@@ -23,7 +23,8 @@ import java.security.spec.X509EncodedKeySpec;
  * PKCS#1 v1.5 SHA-256 ({@link #verifiesAsPkcs1Sha256}) before it derives a secret from it
  * (ADR 0102 decision 1).
  *
- * <p>Step 2 of ADR 0102: nothing calls this yet.
+ * <p>Step 2 of ADR 0102; its one caller is the keystore's Windows Hello root
+ * ({@link HelloKeyRoot}, step 3) in the system server.
  */
 public interface WindowsHelloKeyBackend {
     // Results 0..6 are Windows' KeyCredentialStatus.
