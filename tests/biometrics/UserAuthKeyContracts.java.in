@@ -1421,6 +1421,31 @@ final class UserAuthKeyContracts {
                 "after the package is removed, a confirmation keeps no r for it");
     }
 
+    /** A RELEASE whose derivation fails after its request was checked: not the caller's fault. */
+    static void releaseNotDerived() {
+        Reply[] made = new Reply[1];
+        Unwrapped r = confirmableRoot(made);
+        AppKey key = new AppKey(BANK, timeout(CRED, 30), made[0]);
+        release(APP, key);  // seen: the app has a 30 s key
+        // r is held, but it is not a private key the derivation can use.
+        releases.confirmed(APP, CRED, new byte[] {1, 2, 3}, r.rootId, 0);
+        check(releases.holdsRootKey(), "(an r that cannot derive is held)");
+        String internal = "auth: internal error in user-auth key request " + UserAuthKeys.RELEASE;
+        long internalLogged = SystemServer.count(internal);
+        long malformedLogged = SystemServer.count("auth: malformed user-auth key request");
+        Reply failed = release(APP, key);
+        check(failed.handled && failed.status == UserAuthKeys.UNAVAILABLE && failed.first == null
+                        && SystemServer.count(internal) == internalLogged + 1
+                        && SystemServer.count("auth: malformed user-auth key request") == malformedLogged,
+                "a RELEASE whose key is not derived after its request was checked: UNAVAILABLE, logged as an internal error");
+        SystemClock.testNow += 31_000;  // that window ends and its r is wiped
+        keyHost.runDue();
+        releases.confirmed(APP, CRED, r.rootKey, r.rootId, 0);
+        Reply retried = release(APP, key);
+        check(retried.status == UserAuthKeys.OK && Arrays.equals(retried.first, key.kek()),
+                "and the same RELEASE succeeds after the next confirmation");
+    }
+
     // --- the protocol ---------------------------------------------------------------------------
 
     static void protocol() {
@@ -1563,6 +1588,7 @@ final class UserAuthKeyContracts {
         rootUnreadable();
         perUseOperations();
         timeoutWindows();
+        releaseNotDerived();
         SystemClock.testNow = -1;
     }
 }

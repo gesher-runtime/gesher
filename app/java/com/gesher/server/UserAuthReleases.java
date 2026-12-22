@@ -305,8 +305,10 @@ final class UserAuthReleases {
         try {
             return new Answer(UserAuthKeys.OK, derive(rootKey, request), null, 0);
         } catch (GeneralSecurityException | RuntimeException failed) {
-            SystemServer.log("auth: user-auth key not derived: " + failed.getClass().getName());
-            return Answer.of(UserAuthKeys.BAD_REQUEST);
+            // The request was checked already: not the caller's fault; it may ask again.
+            SystemServer.log("auth: internal error in user-auth key request "
+                    + UserAuthKeys.RELEASE + ": key not derived: " + failed.getClass().getName());
+            return Answer.of(UserAuthKeys.UNAVAILABLE);
         } finally {
             Arrays.fill(rootKey, (byte) 0);
         }
