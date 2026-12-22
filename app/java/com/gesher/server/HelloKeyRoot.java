@@ -415,8 +415,8 @@ final class HelloKeyRoot {
         }
 
         private static byte[] read(DataInputStream in, int length) throws IOException {
-            byte[] out = new byte[length];
-            in.readFully(out);
+            byte[] out = in.readNBytes(length);
+            if (out.length != length) throw new java.io.EOFException();
             return out;
         }
     }
