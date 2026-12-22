@@ -47,8 +47,8 @@ import java.util.Map;
  * the longest validity, among that app's timeout keys this service has seen at RELEASE,
  * that allows the confirmation's type; it is then wiped. Those validities are kept per
  * package and type in {@code data/system/keystore-auth-validity}, so a restart of the
- * system server does not forget them, and are forgotten when the package is removed
- * ({@link #packageRemoved}). A confirmed handle not redeemed is dropped after
+ * system server does not forget them, and are forgotten when the package is removed or its
+ * data is cleared ({@link #packageRemoved}). A confirmed handle not redeemed is dropped after
  * {@value #CONFIRMED_HANDLE_MS} ms, and every handle of a process when that process dies.
  *
  * <p>Step 3 of ADR 0102: no app calls these yet, and nothing calls {@link #confirmed} yet

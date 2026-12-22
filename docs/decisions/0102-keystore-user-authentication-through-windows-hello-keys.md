@@ -244,7 +244,8 @@ consider only if such machines turn up, without changing the key envelope's cont
   among that app's timeout keys it has seen, that allows the confirmation's type), then
   wipes it. It keeps those validities per package and type in `data/system` (not `r`, not
   the confirmations), so the first confirmation after a restart of the system server opens
-  a window as on Android, and forgets them when the package is removed. The app's provider
+  a window as on Android, and forgets them when the package is removed or its data is
+  cleared. The app's provider
   shows a new timeout key to `auth` with one `RELEASE` right after generating it (answered
   `NOT_AUTHENTICATED` unless a window is already open), so that a confirmation right after
   generation keeps `r` for it. Windows' own session unlock is not a confirmation: it yields
@@ -465,7 +466,8 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    An ephemeral `E` must be a point of P-256 (else `BAD_REQUEST`); an unexpected failure
    serving a well-formed request is logged and answered `UNAVAILABLE`. The longest validity seen at `RELEASE` per package and type
    is kept in `data/system/keystore-auth-validity` (written atomically when it grows,
-   removed with the package through the package manager's removal cleanup). `confirmed(...)` and `lastConfirmation(...)` are the entry
+   never replaced while it cannot be read, and forgotten when the package is removed or
+   its data is cleared, through the package manager's removal cleanup). `confirmed(...)` and `lastConfirmation(...)` are the entry
    points step 5's prompt calls after `HelloKeyRoot.unwrap`; until then no key is ever
    released, and no authenticator id is current. Contracts:
    `tools/test_auth_service_contracts.py` (`tests/biometrics/UserAuthKeyContracts.java.in`)
