@@ -358,9 +358,11 @@ final class HelloKeyRoot {
 
     // --- the record ------------------------------------------------------------------------
 
-    /** A record that exists but cannot be read now (never cached, never replaced). */
-    private static final Record UNREADABLE_NOW =
-            new Record("", new byte[0], new byte[0], new byte[0], new byte[0], new byte[0]);
+    /**
+     * A record that exists but cannot be read now (never cached, never replaced). A marker
+     * compared by identity only: it holds no fields, so nothing can use it as key material.
+     */
+    private static final Record UNREADABLE_NOW = new Record("", null, null, null, null, null);
 
     /** One GKR1 record. */
     private static final class Record {
