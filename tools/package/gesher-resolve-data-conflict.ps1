@@ -141,8 +141,15 @@ public static class GesherDataConflict {
         if ((info.Attributes & 0x10) == 0 || (info.Attributes & 0x400) != 0)
             throw new Refused("Not a real directory: " + path, true);
     }
+    // The extended-length form of a full drive path: a path longer than
+    // MAX_PATH (a recovery folder under a long SID, a long profile) opens
+    // whether or not the host process is long-path aware, instead of looking
+    // missing. Paths here are already full and normalized.
+    static string Win32Path(string path) {
+        return path.Length >= 3 && path[1] == ':' && path[2] == '\\' ? @"\\?\" + path : path;
+    }
     static SafeFileHandle Pin(string path, uint access, uint share) {
-        var handle = CreateFile(path, access, share, IntPtr.Zero, 3, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+        var handle = CreateFile(Win32Path(path), access, share, IntPtr.Zero, 3, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
         if (handle.IsInvalid) { handle.Dispose(); throw Error("Cannot pin " + path); }
         try { RealDirectory(handle, path); return handle; } catch { handle.Dispose(); throw; }
     }
@@ -237,7 +244,7 @@ public static class GesherDataConflict {
     // Whether the object with this identity is still at path (a folder Gesher
     // created there again since is another object).
     static bool StillAt(string path, FileIdInformation moved) {
-        var handle = CreateFile(path, ReadAttributes, ShareAll, IntPtr.Zero, 3, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+        var handle = CreateFile(Win32Path(path), ReadAttributes, ShareAll, IntPtr.Zero, 3, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
         if (handle.IsInvalid) {
             int error = Marshal.GetLastWin32Error(); handle.Dispose();
             if (error == 2 || error == 3) return false;

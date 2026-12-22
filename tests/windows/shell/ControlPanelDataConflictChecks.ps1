@@ -89,6 +89,9 @@ $removeAt = $helperSource.IndexOf('int removed = RemoveReceipt(stateHandle);')
 Assert-Conflict ($removeAt -gt $recordAt -and $moveAt -gt $removeAt) 'Import older data no longer removes an earlier keep receipt before the move'
 Assert-Conflict ($helperSource.Contains('return error < 0 ? (int)RtlNtStatusToDosError(error) : 0;')) 'Removing the receipt ignores the result of the delete'
 Assert-Conflict (-not $helperSource.Contains('Directory.Exists(movedPath)') -and $helperSource.Contains('if (StillAt(movedPath, movedId))')) 'The move is verified by name instead of by identity'
+# A path longer than MAX_PATH is opened in its extended form, never taken for a missing folder.
+Assert-Conflict ($helperSource.Contains('var handle = CreateFile(Win32Path(path), access, share,') -and $helperSource.Contains('var handle = CreateFile(Win32Path(path), ReadAttributes, ShareAll,') -and
+    ([regex]::Matches($helperSource, '\bCreateFile\(').Count -eq 3)) 'A folder is opened by a path that can exceed MAX_PATH'
 if ($onWindows) {
     Assert-Conflict ([GesherDataConflict]::DesktopUser('S-1-5-21-1-2-3-1001') -ceq 'S-1-5-21-1-2-3-1001') 'A local account was not accepted'
     Assert-Conflict ([GesherDataConflict]::DesktopUser('S-1-12-1-1-2-3-4') -ceq 'S-1-12-1-1-2-3-4') 'A Microsoft Entra ID account was not accepted'
@@ -129,14 +132,19 @@ public static class DataConflictFixture {
     static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, out FileIdInformation information, uint size);
-    public static SafeFileHandle OpenDirectory(string path, uint share) {
-        var handle = CreateFile(path, 0x80, share, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+    // Fixture paths are longer than MAX_PATH, which a host that is not
+    // long-path aware fails as missing.
+    public static SafeFileHandle OpenDirectory(string path, uint access, uint share) {
+        var handle = CreateFile(@"\\?\" + path, access, share, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
         if (handle.IsInvalid) { int error = Marshal.GetLastWin32Error(); handle.Dispose(); throw new Win32Exception(error, "Open " + path); }
         return handle;
     }
+    // Held as a program that lists the folder holds it: a handle with only
+    // FILE_READ_ATTRIBUTES takes no part in sharing and never stops a move.
+    public static SafeFileHandle HoldDirectory(string path) { return OpenDirectory(path, 0x81, 3); }
     public sealed class Identity { public ulong Volume; public byte[] FileId; }
     public static Identity Of(string path) {
-        using (var handle = OpenDirectory(path, 7)) {
+        using (var handle = OpenDirectory(path, 0x80, 7)) {
             FileIdInformation id;
             if (!GetFileInformationByHandleEx(handle, 0x12, out id, 24)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Identity of " + path);
             return new Identity { Volume = id.VolumeSerialNumber, FileId = id.FileId };
@@ -304,11 +312,11 @@ public static class DataConflictFixture {
 
         # A folder held open without delete sharing: in use, nothing moved.
         $fixture = New-ConflictFixture 'in-use'
-        $held = [DataConflictFixture]::OpenDirectory($fixture.Legacy, 3)
+        $held = [DataConflictFixture]::HoldDirectory($fixture.Legacy)
         try { Assert-Conflict ((Invoke-Choice $fixture $true) -eq 14) 'An older folder in use was not reported as in use' }
         finally { $held.Dispose() }
         Assert-Conflict ((Test-Path -LiteralPath $fixture.Legacy) -and -not (Test-Path -LiteralPath (Join-Path $fixture.State $receiptName))) 'An older folder in use was moved or left a receipt'
-        $held = [DataConflictFixture]::OpenDirectory($fixture.Target, 3)
+        $held = [DataConflictFixture]::HoldDirectory($fixture.Target)
         try { Assert-Conflict ((Invoke-Choice $fixture $false) -eq 14) 'A protected folder in use was not reported as in use' }
         finally { $held.Dispose() }
         Assert-Conflict (Test-Path -LiteralPath $fixture.Target) 'A protected folder in use was moved'
