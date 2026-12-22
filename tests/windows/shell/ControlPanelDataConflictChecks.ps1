@@ -74,13 +74,42 @@ $receiptAt = $helperSource.IndexOf('WriteAll(file, KeptTargetText(targetId.Volum
 $moveAt = $helperSource.IndexOf('Rename(moved, operationHandle, leaf, false);')
 Assert-Conflict ($recordAt -gt 0 -and $receiptAt -gt $recordAt -and $moveAt -gt $receiptAt) 'The record, the receipt and the move are no longer in crash-safe order'
 Assert-Conflict (-not $helperSource.Contains('Directory.Delete') -and -not $helperSource.Contains('Remove-Item')) 'The helper deletes a folder'
+# Every refusal that ties the folders to this account comes before the first
+# object is created: a migration journal (exit 10), an old folder outside the
+# account's profile or owned by someone else (exit 11).
+$firstCreate = $helperSource.IndexOf('try { recoveryHandle = CreateRelative(container, rootLeaf, true, 3, DirectoryWrite, sddl); }')
+foreach ($guard in 'if (String.IsNullOrEmpty(profile) || !InProfile(legacy, profile))', 'if (MigrationJournalPresent(state))',
+        'ExpectDesktopOwner(gesherHandle, gesher, desktop); ExpectDesktopOwner(legacyHandle, legacy, desktop);') {
+    $at = $helperSource.IndexOf($guard)
+    Assert-Conflict ($at -gt 0 -and $firstCreate -gt $at) "A refusal no longer precedes every change: $guard"
+}
+# Import older data removes an earlier keep receipt before it moves anything;
+# a receipt that stays stops the move.
+$removeAt = $helperSource.IndexOf('int removed = RemoveReceipt(stateHandle);')
+Assert-Conflict ($removeAt -gt $recordAt -and $moveAt -gt $removeAt) 'Import older data no longer removes an earlier keep receipt before the move'
+Assert-Conflict ($helperSource.Contains('return error < 0 ? (int)RtlNtStatusToDosError(error) : 0;')) 'Removing the receipt ignores the result of the delete'
+Assert-Conflict (-not $helperSource.Contains('Directory.Exists(movedPath)') -and $helperSource.Contains('if (StillAt(movedPath, movedId))')) 'The move is verified by name instead of by identity'
 if ($onWindows) {
     Assert-Conflict ([GesherDataConflict]::DesktopUser('S-1-5-21-1-2-3-1001') -ceq 'S-1-5-21-1-2-3-1001') 'A local account was not accepted'
     Assert-Conflict ([GesherDataConflict]::DesktopUser('S-1-12-1-1-2-3-4') -ceq 'S-1-12-1-1-2-3-4') 'A Microsoft Entra ID account was not accepted'
     foreach ($sid in 'S-1-5-32-544', 'S-1-5-18', 'S-1-1-0', 'S-1-5-21-1-2-3', 'S-1-15-2-1-2-3-4-5-6-7', '..\S-1-5-21-1-2-3-4') {
         $refused = $false
-        try { [void][GesherDataConflict]::ResolveAtAnchors($env:TEMP, $env:TEMP, $env:TEMP, $sid, $true, [DateTime]::UtcNow, $false) } catch { $refused = $true }
+        try { [void][GesherDataConflict]::ResolveAtAnchors($env:TEMP, $env:TEMP, $env:TEMP, $env:TEMP, $sid, $true, [DateTime]::UtcNow, $false) } catch { $refused = $true }
         Assert-Conflict $refused "A data choice accepted the SID $sid"
+    }
+    # The old folder is the desktop user's (or a remnant SYSTEM sealed), never another account's.
+    $user = 'S-1-5-21-1-2-3-1001'
+    Assert-Conflict ([GesherDataConflict]::DesktopOwnerAccepted($user, $user) -and [GesherDataConflict]::DesktopOwnerAccepted('S-1-5-18', $user)) 'The desktop user or SYSTEM was refused as the old folder owner'
+    foreach ($owner in 'S-1-5-21-1-2-3-1002', 'S-1-5-32-544', 'S-1-5-21-1-2-3-100', 'S-1-1-0') {
+        Assert-Conflict (-not [GesherDataConflict]::DesktopOwnerAccepted($owner, $user)) "The owner $owner was accepted for another account's old folder"
+    }
+    # Inside the profile from ProfileList, after normalization.
+    Assert-Conflict ([GesherDataConflict]::InProfile('C:\Users\Ann\AppData\Local\Gesher\data', 'C:\Users\Ann') -and
+        [GesherDataConflict]::InProfile('c:\users\ann\AppData\Local\Gesher\data', 'C:\Users\Ann\') -and
+        [GesherDataConflict]::InProfile('C:\Users\Ann', 'C:\Users\Ann')) 'A folder in the profile was refused'
+    foreach ($outside in 'C:\Users\Anna\AppData\Local\Gesher\data', 'C:\Users\Bob\AppData\Local\Gesher\data', 'C:\Users\Ann\..\Bob\Gesher\data',
+            'D:\Users\Ann\Gesher\data', 'C:\Users') {
+        Assert-Conflict (-not [GesherDataConflict]::InProfile($outside, 'C:\Users\Ann')) "The folder $outside was taken to be in the profile"
     }
 }
 
@@ -126,7 +155,7 @@ public static class DataConflictFixture {
     $root = [IO.Path]::GetFullPath((Join-Path $env:TEMP ('gesher-data-conflict-' + [guid]::NewGuid().ToString('N'))))
     function New-ConflictFixture([string] $Name) {
         $fixture = @{ ProgramData = (Join-Path $root "$Name\ProgramData"); ProgramFiles = (Join-Path $root "$Name\Program Files");
-            LocalAppData = (Join-Path $root "$Name\Users\O'Brien\AppData\Local") }
+            Profile = (Join-Path $root "$Name\Users\O'Brien"); LocalAppData = (Join-Path $root "$Name\Users\O'Brien\AppData\Local") }
         $fixture.Target = Join-Path $fixture.ProgramData "Gesher Protected Android\$sid\$realm\data"
         $fixture.State = Join-Path $fixture.ProgramFiles "Gesher Raw USB Broker\installation-state\$sid\$realm"
         $fixture.Legacy = Join-Path $fixture.LocalAppData 'Gesher\data'
@@ -139,19 +168,22 @@ public static class DataConflictFixture {
     }
     function Invoke-Choice($Fixture, [bool] $Keep) {
         try {
-            return [GesherDataConflict]::ResolveAtAnchors($Fixture.ProgramData, $Fixture.ProgramFiles, $Fixture.LocalAppData, $sid, $Keep,
+            return [GesherDataConflict]::ResolveAtAnchors($Fixture.ProgramData, $Fixture.ProgramFiles, $Fixture.LocalAppData, $Fixture.Profile, $sid, $Keep,
                 [DateTime]::new(2026, 12, 22, 10, 11, 12, [DateTimeKind]::Utc), $false)
         } catch { return [int](Get-GesherDataConflictFailureExit $_.Exception) }
     }
     $recoveryName = [GesherDataConflict]::Recovery
+    $backupName = [GesherDataConflict]::Backup
     $receiptName = [GesherDataConflict]::KeptReceipt
     try {
-        # Keep the current protected data: the older folder moves, whole, into
-        # recovery; the receipt names exactly the protected folder.
+        # Keep the current protected data: the older folder moves, whole, into a
+        # backup folder beside it in the user's own Gesher folder; the receipt
+        # names exactly the protected folder.
         $fixture = New-ConflictFixture 'keep'
         $expectedReceipt = (Get-FixtureReceipt $fixture.Target)
         $folder = Invoke-Choice $fixture $true
-        Assert-Conflict ($folder -is [string] -and $folder.StartsWith((Join-Path $fixture.State $recoveryName) + '\20261222T101112Z-keep-protected-')) "Unexpected recovery folder: $folder"
+        Assert-Conflict ($folder -is [string] -and $folder.StartsWith((Join-Path (Split-Path $fixture.Legacy) $backupName) + '\20261222T101112Z-keep-protected-')) "Unexpected backup folder: $folder"
+        Assert-Conflict (-not (Test-Path -LiteralPath (Join-Path $fixture.State $recoveryName))) 'Keeping the protected data created the administrators'' recovery folder'
         Assert-Conflict (-not (Test-Path -LiteralPath $fixture.Legacy) -and (Test-Path -LiteralPath (Split-Path $fixture.Legacy))) 'The older folder is still in place, or its parent was moved'
         Assert-Conflict ([IO.File]::ReadAllText((Join-Path $folder 'legacy-data\data\com.example\old.txt')) -ceq 'older data') 'The older data was not kept whole in recovery'
         Assert-Conflict ([IO.File]::ReadAllText((Join-Path $fixture.Target 'data\com.example\new.txt')) -ceq 'protected data') 'The protected data changed'
@@ -168,16 +200,70 @@ public static class DataConflictFixture {
         Assert-Conflict ($second -is [string] -and $second -cne $folder -and (Test-Path -LiteralPath (Join-Path $folder 'legacy-data\data\com.example\old.txt')) -and
             (Test-Path -LiteralPath (Join-Path $second 'legacy-data\again'))) 'A second choice replaced the first recovery folder'
 
+        # The move is verified by identity: a folder created again under the old
+        # name (commands Gesher runs itself do) is another folder.
+        [void][IO.Directory]::CreateDirectory($fixture.Legacy)
+        Assert-Conflict (-not [GesherDataConflict]::SameFolderAt($fixture.Legacy, (Join-Path $folder 'legacy-data')) -and
+            [GesherDataConflict]::SameFolderAt((Join-Path $folder 'legacy-data'), (Join-Path $folder 'legacy-data')) -and
+            -not [GesherDataConflict]::SameFolderAt((Join-Path $fixture.Legacy 'missing'), (Join-Path $folder 'legacy-data'))) 'A folder created again under the old name was taken for the moved one'
+        [IO.Directory]::Delete($fixture.Legacy)
+
         # Import the older data: the protected folder moves, whole, into recovery
-        # and no receipt is written.
+        # and an earlier keep receipt is removed first.
         $fixture = New-ConflictFixture 'import'
+        [IO.File]::WriteAllText((Join-Path $fixture.State $receiptName), 'earlier choice')
         $folder = Invoke-Choice $fixture $false
         Assert-Conflict ($folder -is [string] -and (Split-Path -Leaf $folder).StartsWith('20261222T101112Z-import-legacy-')) "Unexpected recovery folder: $folder"
         Assert-Conflict (-not (Test-Path -LiteralPath $fixture.Target) -and (Test-Path -LiteralPath (Split-Path $fixture.Target))) 'The protected folder is still in place, or its parent was moved'
         Assert-Conflict ([IO.File]::ReadAllText((Join-Path $folder 'protected-data\data\com.example\new.txt')) -ceq 'protected data') 'The protected data was not kept whole in recovery'
         Assert-Conflict ([IO.File]::ReadAllText((Join-Path $fixture.Legacy 'data\com.example\old.txt')) -ceq 'older data') 'The older data changed'
         Assert-Conflict (-not (Test-Path -LiteralPath (Join-Path $fixture.State $receiptName))) 'Importing the older data wrote a keep receipt'
-        Assert-Conflict ([IO.File]::ReadAllText((Join-Path $folder 'choice.txt')).Contains("Choice: import-legacy`r`nDesktop SID: $sid`r`n")) 'The import record is wrong'
+        $record = [IO.File]::ReadAllText((Join-Path $folder 'choice.txt'))
+        Assert-Conflict ($record.Contains("Choice: import-legacy`r`nDesktop SID: $sid`r`n") -and $record.Contains('Removed earlier keep receipt UTC: ') -and
+            $record.Contains('Completed UTC: ')) "The import record is wrong: $record"
+        Assert-Conflict (-not (Test-Path -LiteralPath (Join-Path (Split-Path $fixture.Legacy) $backupName))) 'Importing the older data created a backup folder beside it'
+
+        # A keep receipt that cannot be removed stops the import before anything moves.
+        $fixture = New-ConflictFixture 'import-receipt-held'
+        [IO.File]::WriteAllText((Join-Path $fixture.State $receiptName), 'earlier choice')
+        $held = [IO.File]::Open((Join-Path $fixture.State $receiptName), 'Open', 'Read', 'None')
+        try { Assert-Conflict ((Invoke-Choice $fixture $false) -eq 1) 'A receipt that stayed did not stop the import' }
+        finally { $held.Dispose() }
+        Assert-Conflict ((Test-Path -LiteralPath (Join-Path $fixture.Target 'data\com.example\new.txt')) -and (Test-Path -LiteralPath (Join-Path $fixture.State $receiptName))) 'The protected folder moved although the receipt stayed'
+        $records = @(Get-ChildItem -LiteralPath (Join-Path $fixture.State $recoveryName) -Recurse -Filter 'choice.txt')
+        Assert-Conflict ($records.Count -eq 1 -and [IO.File]::ReadAllText($records[0].FullName).Contains('earlier keep receipt not removed, Windows error 32')) 'The record does not say why nothing moved'
+
+        # Keep, then a move that fails (a file in the older folder is open): the
+        # receipt is removed again and the record says so.
+        $fixture = New-ConflictFixture 'keep-move-fails'
+        $open = [IO.File]::Open((Join-Path $fixture.Legacy 'data\com.example\old.txt'), 'Open', 'Read', 'Read')
+        try { $code = Invoke-Choice $fixture $true } finally { $open.Dispose() }
+        Assert-Conflict ($code -eq 14 -and (Test-Path -LiteralPath (Join-Path $fixture.Legacy 'data\com.example\old.txt')) -and
+            -not (Test-Path -LiteralPath (Join-Path $fixture.State $receiptName))) "A failed move kept its receipt or moved the folder (exit $code)"
+        $records = @(Get-ChildItem -LiteralPath (Join-Path (Split-Path $fixture.Legacy) $backupName) -Recurse -Filter 'choice.txt')
+        $record = [IO.File]::ReadAllText($records[0].FullName)
+        Assert-Conflict ($records.Count -eq 1 -and $record.Contains('Not moved UTC: ') -and $record.Contains("Keep receipt removed`r`n") -and -not $record.Contains('Completed')) "The failed move's record is wrong: $record"
+
+        # A migration journal for the account: no first-migration conflict; nothing changes.
+        $fixture = New-ConflictFixture 'journal'
+        $journal = Join-Path $fixture.State ('data-migration-' + ('0' * 64) + '.journal')
+        [IO.File]::WriteAllBytes($journal, [byte[]](1..8))
+        foreach ($keep in $true, $false) { Assert-Conflict ((Invoke-Choice $fixture $keep) -eq 10) 'A choice ran although a migration journal exists' }
+        Assert-Conflict ((Test-Path -LiteralPath $fixture.Target) -and (Test-Path -LiteralPath $fixture.Legacy) -and
+            -not (Test-Path -LiteralPath (Join-Path $fixture.State $recoveryName)) -and -not (Test-Path -LiteralPath (Join-Path (Split-Path $fixture.Legacy) $backupName)) -and
+            -not (Test-Path -LiteralPath (Join-Path $fixture.State $receiptName))) 'A migration journal did not stop the choice before any change'
+        # An empty journal is one interrupted before its first phase, as for the broker.
+        [IO.File]::WriteAllBytes($journal, [byte[]]@())
+        Assert-Conflict ((Invoke-Choice $fixture $true) -is [string]) 'An empty migration journal stopped the choice'
+
+        # An old folder outside the account's profile (a user-writable setting
+        # can name any folder): refused, nothing changes.
+        $fixture = New-ConflictFixture 'outside-profile'
+        $fixture.Profile = Join-Path $root 'outside-profile\Users\Someone'
+        foreach ($keep in $true, $false) { Assert-Conflict ((Invoke-Choice $fixture $keep) -eq 11) 'An old folder outside the profile was not refused' }
+        Assert-Conflict ((Test-Path -LiteralPath $fixture.Target) -and (Test-Path -LiteralPath $fixture.Legacy) -and
+            -not (Test-Path -LiteralPath (Join-Path $fixture.State $recoveryName)) -and -not (Test-Path -LiteralPath (Join-Path (Split-Path $fixture.Legacy) $backupName))) 'A refused profile changed a folder'
+
 
         # Not (or no longer) a conflict: nothing is created or moved.
         foreach ($missing in 'Target', 'Legacy', 'State') {
@@ -186,7 +272,8 @@ public static class DataConflictFixture {
             foreach ($keep in $true, $false) {
                 Assert-Conflict ((Invoke-Choice $fixture $keep) -eq 10) "A missing $missing folder was not reported as not applicable"
             }
-            Assert-Conflict (-not (Test-Path -LiteralPath (Join-Path $fixture.State $recoveryName)) -and -not (Test-Path -LiteralPath (Join-Path $fixture.State $receiptName))) "A missing $missing folder still created recovery"
+            Assert-Conflict (-not (Test-Path -LiteralPath (Join-Path $fixture.State $recoveryName)) -and -not (Test-Path -LiteralPath (Join-Path $fixture.State $receiptName)) -and
+                -not (Test-Path -LiteralPath (Join-Path (Join-Path $fixture.LocalAppData 'Gesher') $backupName))) "A missing $missing folder still created recovery"
             foreach ($other in 'Target', 'Legacy') {
                 if ($other -ne $missing) { Assert-Conflict (Test-Path -LiteralPath $fixture[$other]) "A missing $missing folder moved the $other folder" }
             }
@@ -201,8 +288,19 @@ public static class DataConflictFixture {
         Assert-Conflict ((Invoke-Choice $fixture $true) -eq 12) 'A linked older folder was not refused as a location'
         Assert-Conflict ((Invoke-Choice $fixture $false) -eq 12) 'A linked older folder was not refused for the import either'
         Assert-Conflict ((Test-Path -LiteralPath (Join-Path $elsewhere 'data\com.example\old.txt')) -and (Test-Path -LiteralPath $fixture.Target) -and
-            -not (Test-Path -LiteralPath (Join-Path $fixture.State $recoveryName))) 'A refused link changed a folder'
+            -not (Test-Path -LiteralPath (Join-Path $fixture.State $recoveryName)) -and -not (Test-Path -LiteralPath (Join-Path (Split-Path $fixture.Legacy) $backupName))) 'A refused link changed a folder'
         [IO.Directory]::Delete($fixture.Legacy)
+
+        # A link where the user's backup folder should be: refused, nothing moved through it.
+        $fixture = New-ConflictFixture 'backup-link'
+        $elsewhere = Join-Path $root 'backup-link\elsewhere'
+        [void][IO.Directory]::CreateDirectory($elsewhere)
+        $backupLink = Join-Path (Split-Path $fixture.Legacy) $backupName
+        & cmd.exe /d /c "mklink /J `"$backupLink`" `"$elsewhere`"" | Out-Null
+        Assert-Conflict ($LASTEXITCODE -eq 0) 'Fixture backup junction was not created'
+        Assert-Conflict ((Invoke-Choice $fixture $true) -eq 12) 'A linked backup folder was not refused as a location'
+        Assert-Conflict ((Test-Path -LiteralPath (Join-Path $fixture.Legacy 'data\com.example\old.txt')) -and @(Get-ChildItem -LiteralPath $elsewhere -Force).Count -eq 0) 'A linked backup folder received data'
+        [IO.Directory]::Delete($backupLink)
 
         # A folder held open without delete sharing: in use, nothing moved.
         $fixture = New-ConflictFixture 'in-use'
@@ -263,8 +361,16 @@ foreach ($language in 'en', 'he') {
     foreach ($code in 1, 2, 5, 183) {
         Assert-Conflict ((Get-PanelDataConflictMessage $code) -ceq (Get-GesherText 'cp_data_conflict_failed' @($code))) "Exit code $code was not reported as unfinished ($language)"
     }
-    $distinct = @(0, 10, 11, 12, 13, 14, 1223, 1 | ForEach-Object { Get-PanelDataConflictMessage $_ } | Select-Object -Unique)
-    Assert-Conflict ($distinct.Count -eq 8) "Two outcomes share one text ($language)"
+    $distinct = @((@(0, 10, 11, 12, 13, 14, 1223, 1 | ForEach-Object { Get-PanelDataConflictMessage $_ }) + @(Get-PanelDataConflictMessage 0 'KeepProtected')) | Select-Object -Unique)
+    Assert-Conflict ($distinct.Count -eq 9) "Two outcomes share one text ($language)"
+    # A completed move says where the folder that is not used went, which differs by answer.
+    Assert-Conflict ((Get-PanelDataConflictMessage 0 'KeepProtected') -ceq (Get-GesherText 'cp_data_conflict_done_keep') -and
+        (Get-PanelDataConflictMessage 0 'ImportLegacy') -ceq (Get-GesherText 'cp_data_conflict_done')) "A completed move does not name where the data went ($language)"
+    foreach ($code in 10, 14) {
+        Assert-Conflict ((Get-PanelDataConflictMessage $code 'KeepProtected') -ceq (Get-PanelDataConflictMessage $code 'ImportLegacy')) "Exit code $code depends on the answer ($language)"
+    }
+    # The offer says "if": the Control Center cannot read the startup record.
+    Assert-Conflict ((Get-GesherText 'cp_start_data_conflict_help').StartsWith($(if ($language -eq 'he') { [string][char]0x05d0 + [char]0x05dd + ' ' } else { 'If ' }))) "The offer states two copies as fact ($language)"
     $keep = Get-GesherText 'cp_data_conflict_keep'; $import = Get-GesherText 'cp_data_conflict_import'
     $detail = Get-GesherText 'cp_data_conflict_choose_detail'
     Assert-Conflict ($keep -cne $import -and $detail.StartsWith($keep + ':') -and $detail.Contains("`n" + $import + ':')) "The explanation does not name both answers as the buttons do ($language)"
@@ -322,6 +428,9 @@ Assert-Conflict ($script:Shown.Count -eq 1 -and $script:Shown[0].Message -ceq (G
     $script:Actions[0].Request.Command -ceq 'start') 'The result did not offer to start the device'
 Reset-Dialogs $false
 Assert-Conflict (-not (Show-PanelDataConflictResult 0) -and $script:Actions.Count -eq 0) 'The device started without the user''s answer'
+Reset-Dialogs $false
+[void](Show-PanelDataConflictResult 0 'KeepProtected')
+Assert-Conflict ($script:Shown.Count -eq 1 -and $script:Shown[0].Message -ceq (Get-GesherText 'cp_data_conflict_done_keep')) 'Keeping the protected data did not say where the older data went'
 foreach ($case in @(@{ Code = 1223; Error = $false }, @{ Code = 10; Error = $true }, @{ Code = 11; Error = $true }, @{ Code = 12; Error = $true },
         @{ Code = 13; Error = $true }, @{ Code = 14; Error = $true }, @{ Code = 1; Error = $true })) {
     Reset-Dialogs $true
@@ -359,4 +468,7 @@ exit 14
 $actions = [IO.File]::ReadAllText((Join-Path $package 'gesher-panel-actions.ps1'))
 Assert-Conflict ($actions.Contains('if ($LASTEXITCODE -eq 183 -and $arguments.Count -eq 1 -and $arguments[0] -eq ''start'') {')) 'The choice is no longer limited to a start that found two copies of the data'
 Assert-Conflict ($actions.Contains('$outcome.DataConflictResult = Invoke-PanelDataConflict $here ([string]$request.DesktopSid) ([string]$request.Choice) ([int64]$request.WindowHandle)')) 'The choice no longer runs the installed helper with the user''s answer and the window handle'
+Assert-Conflict ($actions.Contains('$outcome.DataConflictChoice = [string]$request.Choice') -and $actions.Contains('DataConflictChoice = $outcome.DataConflictChoice')) 'The worker no longer returns the answer its result belongs to'
+$background = [IO.File]::ReadAllText((Join-Path $package 'gesher-panel-background-actions.ps1'))
+Assert-Conflict ($background.Contains('[void](Show-PanelDataConflictResult $conflictResult $conflictChoice)')) 'The result is no longer shown for the answer that ran'
 Write-Output "Control Center data conflict choice: $($script:Checks) checks passed."

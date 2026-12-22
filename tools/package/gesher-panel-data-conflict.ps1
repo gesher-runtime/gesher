@@ -1,15 +1,16 @@
 ﻿# Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 # Choose data: offered after the device fails to start with
 # ERROR_ALREADY_EXISTS. A first protected start that finds the old desktop data
-# folder and a protected data folder that already holds data, without a
-# migration journal, changes neither and stops at
+# folder with files in it and a protected data folder that already holds data,
+# without a migration journal, changes neither and stops at
 # data.private-migration.target-conflict (ADR 0101). The user chooses which
 # copy to keep: the current protected data, or the older desktop data, imported
 # as on a first start. On administrator approval, the installed
 # gesher-resolve-data-conflict.ps1 -FromStartupRecord reads the broker's startup
 # record (only administrators can read it) and moves the folder that is not
-# used, whole, into a recovery folder only administrators can open, or changes
-# nothing. Nothing is deleted. Dot-sourced by gesher-control-panel.ps1 (its
+# used, whole, or changes nothing: the older data into a backup folder in the
+# user's own Gesher folder, the protected data into a recovery folder only
+# administrators can list. Nothing is deleted. Dot-sourced by gesher-control-panel.ps1 (its
 # dialogs) and by the action worker for the elevated run
 # (Invoke-PanelDataConflict), after gesher-panel-repair.ps1, whose desktop SID,
 # window handle and elevated start rules it shares.
@@ -72,7 +73,12 @@ function Invoke-PanelDataConflict([string] $Here, [string] $Sid, [string] $Choic
     try { $process.WaitForExit(); return [int]$process.ExitCode } finally { $process.Dispose() }
 }
 
-function Get-PanelDataConflictMessage([int] $Code) {
+# A completed move names where the folder that is not used went, which differs
+# by answer: Keep current data moves the older data into the user's own Gesher
+# folder, Import older data moves the protected data where only administrators
+# can list it.
+function Get-PanelDataConflictMessage([int] $Code, [string] $Choice = 'ImportLegacy') {
+    if ($Code -eq 0 -and $Choice -ceq 'KeepProtected') { return Get-GesherText 'cp_data_conflict_done_keep' }
     $key = $script:PanelDataConflictTexts[$Code]
     if ($key) { return Get-GesherText $key }
     return Get-GesherText 'cp_data_conflict_failed' @($Code)
@@ -98,9 +104,9 @@ function Start-PanelDataConflict {
 
 # After the elevated helper: its outcome, and after a move the offer to start
 # the device again (never started without the user's answer).
-function Show-PanelDataConflictResult([int] $Code) {
+function Show-PanelDataConflictResult([int] $Code, [string] $Choice = 'ImportLegacy') {
     $title = Get-GesherText 'cp_data_conflict_title'
-    $message = Get-PanelDataConflictMessage $Code
+    $message = Get-PanelDataConflictMessage $Code $Choice
     if ($Code -eq 0) {
         $start = Show-ModernConfirmDialog -Title $title -Message $message `
             -ConfirmText (Get-GesherText 'cp_btn_start') -CancelText (Get-GesherText 'cp_permission_repair_later')

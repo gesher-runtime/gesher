@@ -4,21 +4,30 @@ param([string] $DesktopSid,
     [switch] $FromStartupRecord)
 # The user's choice after a migration data conflict (ADR 0101). The first
 # protected start found both the old desktop data folder
-# (%LOCALAPPDATA%\Gesher\data) and a protected data folder that already holds
-# data, without a migration journal, and refused to choose
+# (%LOCALAPPDATA%\Gesher\data), with files in it, and a protected data folder
+# that already holds data, without a migration journal, and refused to choose
 # (stage=data.private-migration.target-conflict win32=183). The Control Center
 # runs this helper elevated with -FromStartupRecord after the user chose:
-#   KeepProtected  the protected data stays in use. The old desktop folder is
-#                  moved into the recovery folder, after a receipt that names
-#                  the protected folder by identity lets the next start adopt it.
-#   ImportLegacy   the protected folder is moved into the recovery folder, and
-#                  the next start migrates the old desktop data as a first start.
-# Nothing is deleted: the folder that is not used is moved, whole, into
-# <installation-state>\<SID>\desktop-<default profile>\data-conflict-recovery\
-# <time>-<choice>\ (only SYSTEM and Administrators can open it), with a
-# choice.txt record written before the move and completed after it. Every
-# path component is pinned without following links; anything unexpected
-# refuses before a change. Only the default desktop profile is handled.
+#   KeepProtected  the protected data stays in use. A receipt that names the
+#                  protected folder by identity lets the next start keep it;
+#                  then the old desktop folder is moved into a backup folder
+#                  in the user's own %LOCALAPPDATA%\Gesher\data-conflict-backup\
+#                  (same volume; the user can move it back without an
+#                  administrator).
+#   ImportLegacy   any earlier keep receipt is removed, and the protected folder
+#                  is moved into <installation-state>\<SID>\desktop-<default
+#                  profile>\data-conflict-recovery\ (only SYSTEM and
+#                  Administrators can list it; the moved folder keeps its own
+#                  permissions). The next start migrates the old desktop data as
+#                  a first start.
+# Nothing is deleted: the folder that is not used is moved, whole, into a new
+# <time>-<choice>-<id>\ folder, with a choice.txt record written before the move
+# and completed after it. Every path component is pinned without following
+# links; anything unexpected refuses before a change: a migration journal for
+# the account (it no longer has a first migration), an old folder outside the
+# account's Windows profile or not owned by the account (or by SYSTEM, for a
+# remnant an earlier migration sealed). Only the default desktop profile is
+# handled.
 function Initialize-GesherDataConflict {
     if ('GesherDataConflict' -as [type]) { return }
     Add-Type -TypeDefinition @'
@@ -54,6 +63,8 @@ public static class GesherDataConflict {
     public const string DefaultRealm = "desktop-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     public const string KeptReceipt = "data-migration-keep-protected";
     public const string Recovery = "data-conflict-recovery";
+    // Beside the old desktop data folder, in %LOCALAPPDATA%\Gesher.
+    public const string Backup = "data-conflict-backup";
     const uint ReadAttributes = 0x80, ReadControl = 0x20000, Synchronize = 0x100000, Delete = 0x10000;
     const uint ListDirectory = 1;
     // A directory something is created or moved into: list, add file, add
@@ -139,6 +150,11 @@ public static class GesherDataConflict {
     // none can be renamed or replaced by a link while the move runs. A
     // missing component means the folders are not in conflict (any more).
     static SafeFileHandle PinChain(string path, List<SafeFileHandle> pins, uint leafAccess, uint leafShare) {
+        return PinChain(path, pins, leafAccess, leafShare, ReadAttributes | ReadControl);
+    }
+    // parentAccess: the access the leaf's parent is held with, for a folder
+    // created beside the leaf.
+    static SafeFileHandle PinChain(string path, List<SafeFileHandle> pins, uint leafAccess, uint leafShare, uint parentAccess) {
         string drive = Path.GetPathRoot(path);
         if (String.IsNullOrEmpty(drive) || drive.Length != 3 || drive[1] != ':' || GetDriveType(drive) != 3)
             throw new Refused("Only a fixed local drive is supported: " + path, true);
@@ -148,7 +164,8 @@ public static class GesherDataConflict {
         for (int i = 0; i < parts.Length; i++) {
             current = Path.Combine(current, parts[i]);
             bool leaf = i == parts.Length - 1;
-            try { pins.Add(Pin(current, leaf ? leafAccess : ReadAttributes | ReadControl, leaf ? leafShare : ShareReadWrite)); }
+            uint access = leaf ? leafAccess : i == parts.Length - 2 ? parentAccess : ReadAttributes | ReadControl;
+            try { pins.Add(Pin(current, access, leaf ? leafShare : ShareReadWrite)); }
             catch (Win32Exception e) {
                 if (Missing(e)) throw new NotApplicable("Not present: " + current);
                 if (leaf && (e.NativeErrorCode == 5 || e.NativeErrorCode == 32)) throw new InUse("In use: " + current, e);
@@ -168,15 +185,65 @@ public static class GesherDataConflict {
         for (int i = 0; i < 16; i++) if (a.FileId[i] != b.FileId[i]) return false;
         return true;
     }
-    static void ExpectOwner(SafeFileHandle handle, string path, bool systemOnly) {
+    static string Owner(SafeFileHandle handle, string path) {
         IntPtr owner, group, dacl, sacl, descriptor;
         uint error = GetSecurityInfo(handle, 1, 1, out owner, out group, out dacl, out sacl, out descriptor);
         if (error != 0) throw new Win32Exception((int)error, "Read the owner of " + path);
-        try {
-            var sid = new SecurityIdentifier(owner);
-            if (sid.Value != "S-1-5-18" && (systemOnly || sid.Value != "S-1-5-32-544"))
-                throw new Refused("Unexpected owner " + sid.Value + " of " + path + "; nothing was changed", false);
-        } finally { LocalFree(descriptor); }
+        try { return new SecurityIdentifier(owner).Value; } finally { LocalFree(descriptor); }
+    }
+    static void ExpectOwner(SafeFileHandle handle, string path, bool systemOnly) {
+        string sid = Owner(handle, path);
+        if (sid != "S-1-5-18" && (systemOnly || sid != "S-1-5-32-544"))
+            throw new Refused("Unexpected owner " + sid + " of " + path + "; nothing was changed", false);
+    }
+    // The old desktop data folder and its Gesher parent belong to the desktop
+    // user, or to SYSTEM where an earlier migration sealed a remnant. Anything
+    // else is not this user's data, whatever the user's registry names.
+    public static bool DesktopOwnerAccepted(string owner, string desktopSid) {
+        return owner == "S-1-5-18" || String.Equals(owner, DesktopUser(desktopSid), StringComparison.Ordinal);
+    }
+    static void ExpectDesktopOwner(SafeFileHandle handle, string path, string desktopSid) {
+        string sid = Owner(handle, path);
+        if (!DesktopOwnerAccepted(sid, desktopSid))
+            throw new Refused("Unexpected owner " + sid + " of " + path + "; nothing was changed", false);
+    }
+    // Whether path is profile or inside it, after normalization. The profile
+    // comes from ProfileList (HKLM), which the user cannot change; the local
+    // application data setting the path came from is the user's own.
+    public static bool InProfile(string path, string profile) {
+        string inner = Path.GetFullPath(path).TrimEnd('\\'), outer = Path.GetFullPath(profile).TrimEnd('\\');
+        if (outer.Length < 3) return false;
+        return inner.Length >= outer.Length && String.Compare(inner, 0, outer, 0, outer.Length, StringComparison.OrdinalIgnoreCase) == 0 &&
+            (inner.Length == outer.Length || inner[outer.Length] == '\\');
+    }
+    // A non-empty migration journal for this account and profile: the
+    // broker has begun (or finished) a migration, so the account no longer
+    // has the first-migration conflict this helper resolves. An empty journal
+    // is one interrupted before its first durable phase, as the broker treats
+    // it. The installation-state directory is pinned while it is listed.
+    public static bool MigrationJournalPresent(string state) {
+        foreach (FileSystemInfo entry in new DirectoryInfo(state).GetFileSystemInfos("data-migration-*")) {
+            if (!entry.Name.StartsWith("data-migration-", StringComparison.OrdinalIgnoreCase) ||
+                !entry.Name.EndsWith(".journal", StringComparison.OrdinalIgnoreCase)) continue;
+            if ((entry.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return true;
+            if (((FileInfo)entry).Length != 0) return true;
+        }
+        return false;
+    }
+    // For fixtures: whether the folder at other is the object at path.
+    public static bool SameFolderAt(string path, string other) {
+        using (var pinned = Pin(other, ReadAttributes, ShareAll)) return StillAt(path, Identity(pinned));
+    }
+    // Whether the object with this identity is still at path (a folder Gesher
+    // created there again since is another object).
+    static bool StillAt(string path, FileIdInformation moved) {
+        var handle = CreateFile(path, ReadAttributes, ShareAll, IntPtr.Zero, 3, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid) {
+            int error = Marshal.GetLastWin32Error(); handle.Dispose();
+            if (error == 2 || error == 3) return false;
+            throw new Win32Exception(error, "Inspect " + path);
+        }
+        using (handle) return Same(Identity(handle), moved);
     }
     // What the recovery folder, its records and the receipt are created with:
     // owned by Administrators, readable and writable only by SYSTEM and them.
@@ -249,50 +316,75 @@ public static class GesherDataConflict {
     static string Stamp(DateTime now) { return now.ToUniversalTime().ToString("yyyy-MM-dd'T'HH':'mm':'ss'.'fff'Z'", CultureInfo.InvariantCulture); }
 
     // The desktop user's choice: KeepProtected or ImportLegacy. Returns the
-    // recovery folder that now holds the folder that is not used.
-    public static string Resolve(string programData, string programFiles, string localAppData, string desktopSid, bool keepProtected) {
+    // folder that now holds the folder that is not used.
+    public static string Resolve(string programData, string programFiles, string localAppData, string profile, string desktopSid, bool keepProtected) {
         using (var identity = WindowsIdentity.GetCurrent()) {
             if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
                 throw new InvalidOperationException("Run Windows PowerShell as administrator");
         }
-        return ResolveAtAnchors(programData, programFiles, localAppData, desktopSid, keepProtected, DateTime.UtcNow, true);
+        return ResolveAtAnchors(programData, programFiles, localAppData, profile, desktopSid, keepProtected, DateTime.UtcNow, true);
     }
-    // The same production path for isolated fixtures: only the three anchors
-    // differ. Without installed (production) the owners the broker gives its
-    // folders are not required and new objects inherit their security.
-    public static string ResolveAtAnchors(string programData, string programFiles, string localAppData, string desktopSid,
+    // The same production path for isolated fixtures: only the anchors
+    // differ. Without installed (production) the owners the broker and the
+    // desktop user give their folders are not required and new objects
+    // inherit their security.
+    public static string ResolveAtAnchors(string programData, string programFiles, string localAppData, string profile, string desktopSid,
             bool keepProtected, DateTime now, bool installed) {
         string desktop = DesktopUser(desktopSid);
         string realm = Path.Combine(Path.Combine(Path.Combine(Path.GetFullPath(programData).TrimEnd('\\'), Container), desktop), DefaultRealm);
         string target = Path.Combine(realm, "data");
         string state = Path.Combine(Path.Combine(Path.Combine(Path.Combine(Path.GetFullPath(programFiles).TrimEnd('\\'), Broker), "installation-state"), desktop), DefaultRealm);
-        string legacy = Path.Combine(Path.Combine(Path.GetFullPath(localAppData).TrimEnd('\\'), "Gesher"), "data");
+        string gesher = Path.Combine(Path.GetFullPath(localAppData).TrimEnd('\\'), "Gesher");
+        string legacy = Path.Combine(gesher, "data");
+        if (String.IsNullOrEmpty(profile) || !InProfile(legacy, profile))
+            throw new Refused("The old desktop data folder " + legacy + " is not in the account's Windows profile; nothing was changed", false);
         var pins = new List<SafeFileHandle>();
         try {
             // The folder that moves is held with DELETE; the other only read.
             uint moving = Delete | ReadAttributes | ReadControl | ListDirectory | Synchronize;
             uint reading = ReadAttributes | ReadControl | ListDirectory | Synchronize;
             var targetHandle = PinChain(target, pins, keepProtected ? reading : moving, keepProtected ? ShareReadWrite : ShareAll);
-            var legacyHandle = PinChain(legacy, pins, keepProtected ? moving : reading, keepProtected ? ShareAll : ShareReadWrite);
+            // Keep: the backup folder is created beside the old folder, in Gesher.
+            var legacyHandle = PinChain(legacy, pins, keepProtected ? moving : reading, keepProtected ? ShareAll : ShareReadWrite,
+                keepProtected ? DirectoryWrite : ReadAttributes | ReadControl);
+            var gesherHandle = pins[pins.Count - 2];
             var stateHandle = PinChain(state, pins, DirectoryWrite, ShareReadWrite);
-            string sddl = installed ? AdministratorsOnly : null;
-            if (installed) { ExpectOwner(stateHandle, state, false); ExpectOwner(targetHandle, target, true); }
+            if (MigrationJournalPresent(state))
+                throw new NotApplicable("A migration journal exists for this account; nothing was changed");
+            if (installed) {
+                ExpectOwner(stateHandle, state, false); ExpectOwner(targetHandle, target, true);
+                ExpectDesktopOwner(gesherHandle, gesher, desktop); ExpectDesktopOwner(legacyHandle, legacy, desktop);
+            }
             var moved = keepProtected ? legacyHandle : targetHandle;
             string movedPath = keepProtected ? legacy : target;
-            FileInformation movedInfo, stateInfo;
-            if (!GetFileInformationByHandle(moved, out movedInfo) || !GetFileInformationByHandle(stateHandle, out stateInfo)) throw Error("Inspect volumes");
-            if (movedInfo.Volume != stateInfo.Volume)
-                throw new Refused("The folder to move is on another volume than " + state + "; nothing was changed", true);
+            // Keep: the user's own backup folder, inheriting the Gesher folder's
+            // permissions. Import: the recovery folder only administrators can list.
+            var container = keepProtected ? gesherHandle : stateHandle;
+            string containerPath = keepProtected ? gesher : state;
+            string rootLeaf = keepProtected ? Backup : Recovery;
+            string sddl = installed && !keepProtected ? AdministratorsOnly : null;
+            FileInformation movedInfo, containerInfo;
+            if (!GetFileInformationByHandle(moved, out movedInfo) || !GetFileInformationByHandle(container, out containerInfo)) throw Error("Inspect volumes");
+            if (movedInfo.Volume != containerInfo.Volume)
+                throw new Refused("The folder to move is on another volume than " + containerPath + "; nothing was changed", true);
             var movedId = Identity(moved);
             var targetId = Identity(targetHandle);
 
             string choice = keepProtected ? "keep-protected" : "import-legacy";
             string leaf = keepProtected ? "legacy-data" : "protected-data";
-            var recoveryHandle = CreateRelative(stateHandle, Recovery, true, 3, DirectoryWrite, sddl); pins.Add(recoveryHandle); // FILE_OPEN_IF
-            RealDirectory(recoveryHandle, Path.Combine(state, Recovery));
-            if (installed) ExpectOwner(recoveryHandle, Path.Combine(state, Recovery), false);
+            string root = Path.Combine(containerPath, rootLeaf);
+            SafeFileHandle recoveryHandle;
+            try { recoveryHandle = CreateRelative(container, rootLeaf, true, 3, DirectoryWrite, sddl); } // FILE_OPEN_IF
+            catch (Win32Exception e) {
+                // ERROR_REPARSE_POINT_ENCOUNTERED: a link where the folder should be.
+                if (e.NativeErrorCode == 4395) throw new Refused("A link is at " + root + "; nothing was changed", true);
+                throw;
+            }
+            pins.Add(recoveryHandle);
+            RealDirectory(recoveryHandle, root);
+            if (installed && !keepProtected) ExpectOwner(recoveryHandle, root, false);
             string operation = now.ToUniversalTime().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture) + "-" + choice + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
-            string folder = Path.Combine(Path.Combine(state, Recovery), operation);
+            string folder = Path.Combine(root, operation);
             var operationHandle = CreateRelative(recoveryHandle, operation, true, 2, DirectoryWrite, sddl); pins.Add(operationHandle); // FILE_CREATE
             string destination = Path.Combine(folder, leaf);
             // The record is written and flushed before anything moves: a crash
@@ -304,13 +396,23 @@ public static class GesherDataConflict {
                     "\r\nMoving: " + movedPath + "\r\nTo: " + destination +
                     "\r\nStarted UTC: " + Stamp(now) + "\r\n");
             }
+            if (!keepProtected) {
+                // An earlier Keep current data must not keep a protected folder
+                // that this answer moves away: nothing moves while it stays.
+                int removed = RemoveReceipt(stateHandle);
+                if (removed != 0 && removed != 2) {
+                    AppendRecord(operationHandle, "Not moved UTC: " + Stamp(DateTime.UtcNow) + " (earlier keep receipt not removed, Windows error " + removed + ")\r\n");
+                    throw new InvalidOperationException("An earlier keep receipt could not be removed (Windows error " + removed + "); nothing was moved. Record: " + folder);
+                }
+                if (removed == 0) AppendRecord(operationHandle, "Removed earlier keep receipt UTC: " + Stamp(DateTime.UtcNow) + "\r\n");
+            }
             bool receipt = false;
             try {
                 if (keepProtected) {
                     // The receipt first: if the move then fails, the old folder is
-                    // still there and the next start reports the conflict again.
+                    // still there and the receipt is removed (the record says if not).
                     string temporary = KeptReceipt + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                    using (var file = CreateRelative(stateHandle, temporary, false, 2, 0x130116, sddl)) { // + DELETE
+                    using (var file = CreateRelative(stateHandle, temporary, false, 2, 0x130116, installed ? AdministratorsOnly : null)) { // + DELETE
                         WriteAll(file, KeptTargetText(targetId.VolumeSerialNumber, targetId.FileId));
                         Rename(file, stateHandle, KeptReceipt, true);
                     }
@@ -318,32 +420,42 @@ public static class GesherDataConflict {
                 }
                 Rename(moved, operationHandle, leaf, false);
             } catch (Win32Exception e) {
-                if (receipt) RemoveReceipt(stateHandle);
-                using (var record = CreateRelative(operationHandle, "choice.txt", false, 1, 0x120116, null))
-                    WriteAll(record, "Not moved UTC: " + Stamp(DateTime.UtcNow) + " (Windows error " + e.NativeErrorCode + ")\r\n");
+                string line = "Not moved UTC: " + Stamp(DateTime.UtcNow) + " (Windows error " + e.NativeErrorCode + ")\r\n";
+                if (receipt) {
+                    int removed = RemoveReceipt(stateHandle);
+                    line += removed == 0 ? "Keep receipt removed\r\n" : "Keep receipt not removed (Windows error " + removed + ")\r\n";
+                }
+                AppendRecord(operationHandle, line);
                 if (e.NativeErrorCode == 5 || e.NativeErrorCode == 32 || e.NativeErrorCode == 33)
                     throw new InUse("The folder to move is in use; nothing was moved: " + movedPath, e);
                 if (e.NativeErrorCode == 17) throw new Refused("The folder to move is on another volume; nothing was moved", true);
                 throw;
             }
-            // The same folder, now in recovery, and nothing left under the old name.
+            // The same folder, now in the backup, and nothing with its identity
+            // left under the old name (commands Gesher runs itself may already
+            // have created a new, empty old folder there).
             using (var check = Pin(destination, ReadAttributes | ReadControl, ShareAll)) {
                 if (!Same(Identity(check), movedId)) throw new InvalidOperationException("The moved folder differs; export diagnostics. Record: " + folder);
             }
-            if (Directory.Exists(movedPath)) throw new InvalidOperationException("A folder is still at " + movedPath + "; export diagnostics. Record: " + folder);
-            using (var record = CreateRelative(operationHandle, "choice.txt", false, 1, 0x120116, null))
-                WriteAll(record, "Completed UTC: " + Stamp(DateTime.UtcNow) + "\r\n");
+            if (StillAt(movedPath, movedId)) throw new InvalidOperationException("The folder is still at " + movedPath + "; export diagnostics. Record: " + folder);
+            AppendRecord(operationHandle, "Completed UTC: " + Stamp(DateTime.UtcNow) + "\r\n");
             return folder;
         } finally { for (int i = pins.Count - 1; i >= 0; i--) pins[i].Dispose(); }
     }
-    static void RemoveReceipt(SafeFileHandle state) {
-        try {
-            using (var file = CreateRelative(state, KeptReceipt, false, 1, 0x10000, null)) { // FILE_OPEN, DELETE
-                byte[] disposition = new byte[] { 1 };
-                IoStatusBlock status;
-                NtSetInformationFile(file, out status, disposition, 1, 13); // FileDispositionInformation
-            }
-        } catch (Win32Exception) { }
+    static void AppendRecord(SafeFileHandle operation, string text) {
+        using (var record = CreateRelative(operation, "choice.txt", false, 1, 0x120116, null)) WriteAll(record, text);
+    }
+    // Deletes the keep receipt: 0, or the Windows error (2 when there is none).
+    static int RemoveReceipt(SafeFileHandle state) {
+        SafeFileHandle file;
+        try { file = CreateRelative(state, KeptReceipt, false, 1, 0x10000, null); } // FILE_OPEN, DELETE
+        catch (Win32Exception e) { return e.NativeErrorCode; }
+        using (file) {
+            byte[] disposition = new byte[] { 1 };
+            IoStatusBlock status;
+            int error = NtSetInformationFile(file, out status, disposition, 1, 13); // FileDispositionInformation
+            return error < 0 ? (int)RtlNtStatusToDosError(error) : 0;
+        }
     }
 }
 '@
@@ -372,17 +484,25 @@ function Read-GesherDataConflictRecord {
     }
     return [IO.File]::ReadAllText($path, [Text.Encoding]::ASCII)
 }
-# The desktop user's local application data folder, which the broker reads
-# with the user's own token (FOLDERID_LocalAppData): the user's shell folder
-# setting, relative to the profile Windows lists for the SID. An administrator
-# who approves from another account never substitutes their own.
-function Get-GesherDesktopLocalAppData([string] $Sid) {
+# The profile Windows lists for the SID (HKLM ProfileList, which the user
+# cannot change).
+function Get-GesherDesktopProfile([string] $Sid) {
     $sid = [GesherDataConflict]::DesktopUser($Sid)
     $profiles = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid")
     if (-not $profiles) { throw [GesherDataConflict+NotApplicable]::new('No Windows profile for this account') }
     try { $profilePath = [string]$profiles.GetValue('ProfileImagePath', $null, 'DoNotExpandEnvironmentNames') } finally { $profiles.Dispose() }
     if ([string]::IsNullOrWhiteSpace($profilePath)) { throw [GesherDataConflict+NotApplicable]::new('No Windows profile path for this account') }
-    $profilePath = [Environment]::ExpandEnvironmentVariables($profilePath)
+    return [Environment]::ExpandEnvironmentVariables($profilePath)
+}
+# The desktop user's local application data folder, which the broker reads
+# with the user's own token (FOLDERID_LocalAppData): the user's shell folder
+# setting, relative to the profile Windows lists for the SID. An administrator
+# who approves from another account never substitutes their own. The setting is
+# the user's to change, so the folder must also be inside that profile, and the
+# old data folder the user's own (ResolveAtAnchors).
+function Get-GesherDesktopLocalAppData([string] $Sid, [string] $ProfilePath) {
+    $sid = [GesherDataConflict]::DesktopUser($Sid)
+    $profilePath = $ProfilePath
     $local = Join-Path $profilePath 'AppData\Local'
     $folders = [Microsoft.Win32.Registry]::Users.OpenSubKey("$sid\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
     if ($folders) {
@@ -402,8 +522,9 @@ function Resolve-GesherDataConflict([string] $DesktopSid, [ValidateSet('KeepProt
     $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
     $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath('ProgramFiles') }
     if ([string]::IsNullOrWhiteSpace($programData) -or [string]::IsNullOrWhiteSpace($programFiles)) { throw 'Windows ProgramData or Program Files location is unavailable' }
-    $local = Get-GesherDesktopLocalAppData $DesktopSid
-    [GesherDataConflict]::Resolve($programData, $programFiles, $local, $DesktopSid, $Choice -eq 'KeepProtected')
+    $profilePath = Get-GesherDesktopProfile $DesktopSid
+    $local = Get-GesherDesktopLocalAppData $DesktopSid $profilePath
+    [GesherDataConflict]::Resolve($programData, $programFiles, $local, $profilePath, $DesktopSid, $Choice -eq 'KeepProtected')
 }
 # Classifies a failure: refusals and a missing conflict changed nothing.
 function Get-GesherDataConflictFailureExit([Exception] $Failure) {

@@ -74,8 +74,8 @@ function Start-PanelDataConflict {
     $script:ConflictCalls.Add([PSCustomObject]@{ Kind = 'start'; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
     return $false
 }
-function Show-PanelDataConflictResult([int] $Code) {
-    $script:ConflictCalls.Add([PSCustomObject]@{ Kind = 'result'; Code = $Code; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
+function Show-PanelDataConflictResult([int] $Code, [string] $Choice) {
+    $script:ConflictCalls.Add([PSCustomObject]@{ Kind = 'result'; Code = $Code; Choice = $Choice; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
     return $false
 }
 function Refresh-Dashboard {
@@ -419,7 +419,7 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     [void](Start-PanelAction 'DataConflict' @{ DesktopSid = 'S-1-5-21-1-2-3-1001'; Choice = 'KeepProtected' }); Drain-Action
     Assert-Action ($script:Messages.Count -eq 0 -and (Read-ActionCalls).Count -eq 0 -and $script:RepairCalls.Count -eq 0) 'The data choice reported an error or ran a device command'
     Assert-Action ($script:ConflictCalls.Count -eq 1 -and $script:ConflictCalls[0].Kind -eq 'result' -and $script:ConflictCalls[0].Code -eq 2 -and
-        $script:ConflictCalls[0].Released) 'The data choice result was not shown, or was shown before the dashboard was released'
+        $script:ConflictCalls[0].Choice -ceq 'KeepProtected' -and $script:ConflictCalls[0].Released) 'The data choice result was not shown for its answer, or was shown before the dashboard was released'
 
     Reset-Action
     $literal = Join-Path $here "שלום [x] '{1};`$data.apk"

@@ -31,7 +31,7 @@ function Complete-PanelAction {
     # gesher-panel-repair.ps1: offered after a start refused access; shown after its run.
     $repairOffered = $false; $repairResult = $null; $repairChosen = $false
     # gesher-panel-data-conflict.ps1: offered after a start found two copies of the data.
-    $conflictOffered = $false; $conflictResult = $null; $conflictChosen = $false
+    $conflictOffered = $false; $conflictResult = $null; $conflictChoice = $null; $conflictChosen = $false
     try {
         try {
             $results = @($worker.PowerShell.EndInvoke($worker.Handle))
@@ -40,7 +40,7 @@ function Complete-PanelAction {
                 if ($result.PermissionRepair -eq $true) { $repairOffered = $true }
                 if ($null -ne $result.RepairResult) { $repairResult = [int]$result.RepairResult }
                 if ($result.DataConflict -eq $true) { $conflictOffered = $true }
-                if ($null -ne $result.DataConflictResult) { $conflictResult = [int]$result.DataConflictResult }
+                if ($null -ne $result.DataConflictResult) { $conflictResult = [int]$result.DataConflictResult; $conflictChoice = [string]$result.DataConflictChoice }
                 foreach ($failure in $result.Errors) {
                     if ($failure) { $failures.Add([string]$failure) }
                 }
@@ -75,7 +75,7 @@ function Complete-PanelAction {
     if ($repairChosen) { [void](Start-PanelPermissionRepair) }
     elseif ($null -ne $repairResult -and -not $cancelled) { [void](Show-PanelPermissionRepairResult $repairResult) }
     elseif ($conflictChosen) { [void](Start-PanelDataConflict) }
-    elseif ($null -ne $conflictResult -and -not $cancelled) { [void](Show-PanelDataConflictResult $conflictResult) }
+    elseif ($null -ne $conflictResult -and -not $cancelled) { [void](Show-PanelDataConflictResult $conflictResult $conflictChoice) }
 }
 
 # Asks the running operation to stop: the worker ends its helper processes and
