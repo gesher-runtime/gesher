@@ -90,14 +90,24 @@ bool RestorePrivilege(bool enable) {
   if (!LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &privileges.Privileges[0].Luid)) return false;
   return AdjustTokenPrivileges(token.value, FALSE, &privileges, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS;
 }
-// Replaces a directory's DACL (protected) as its owner may; false when Windows
-// refuses. Owners keep READ_CONTROL and WRITE_DAC, so a fixture can restore it.
+// Replaces a directory's DACL (protected); false when Windows refuses. Owner
+// rights may not cover WRITE_DAC once only SYSTEM is granted (the CI runner's
+// directories are owned by a group whose implicit rights do not apply), so a
+// denied open is retried with SeRestorePrivilege, which this (administrator)
+// test holds, as the restore step needs.
 bool Restrict(const std::wstring& path, const wchar_t* sddl) {
   Local descriptor; PACL acl = nullptr; BOOL present = FALSE, defaulted = FALSE;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.value), nullptr) ||
       !GetSecurityDescriptorDacl(descriptor.value, &present, &acl, &defaulted) || !present) return false;
-  Handle directory(CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-      FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  const auto open = [&] {
+    return CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  };
+  Handle directory(open());
+  if (directory.value == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED && RestorePrivilege(true)) {
+    directory.value = open();
+    RestorePrivilege(false);
+  }
   return directory.value != INVALID_HANDLE_VALUE && SetSecurityInfo(directory.value, SE_FILE_OBJECT,
       DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
 }
