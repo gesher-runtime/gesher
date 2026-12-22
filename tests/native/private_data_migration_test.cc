@@ -87,7 +87,7 @@ bool RestorePrivilege(bool enable) {
   HANDLE raw = nullptr;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &raw)) return false;
   Handle token(raw); TOKEN_PRIVILEGES privileges{1, {{{0, 0}, enable ? DWORD(SE_PRIVILEGE_ENABLED) : DWORD(0)}}};
-  if (!LookupPrivilegeValueW(nullptr, SE_RESTORE_NAME, &privileges.Privileges[0].Luid)) return false;
+  if (!LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &privileges.Privileges[0].Luid)) return false;
   return AdjustTokenPrivileges(token.value, FALSE, &privileges, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS;
 }
 // A first migration that finds the protected target already present (ADR 0101):
