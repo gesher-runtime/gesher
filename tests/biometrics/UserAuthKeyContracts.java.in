@@ -1587,6 +1587,58 @@ final class UserAuthKeyContracts {
                 "a package removed while the file could not be read stays removed when it is read");
     }
 
+    /** Whose validities keep r, and for how long. */
+    static void rootKeyWindows() {
+        // Another uid's timeout key does not keep r for this uid's confirmation.
+        Reply[] made = new Reply[1];
+        Unwrapped r = confirmableRoot(made);
+        AppKey shopKey = new AppKey(SHOP, timeout(CRED, 60), made[0]);
+        release(OTHER_APP, shopKey);  // seen: only the other app has a timeout key
+        releases.confirmed(APP, CRED, r.rootKey, r.rootId, 0);
+        check(!releases.holdsRootKey(),
+                "a confirmation keeps r only for the confirming uid's own timeout keys, not another app's");
+
+        // A package installed again under another uid: its old validities are not the new uid's.
+        r = confirmableRoot(made);
+        AppKey hour = new AppKey(BANK, timeout(CRED, 3600), made[0]);
+        release(APP, hour);  // seen under the first uid
+        int reinstalled = 10300;
+        keyHost.packages.put(APP, Set.of());
+        keyHost.packages.put(reinstalled, Set.of(BANK));
+        AppKey anew = new AppKey(BANK, timeout(CRED, 30), made[0]);
+        check(release(reinstalled, anew).status == UserAuthKeys.NOT_AUTHENTICATED,
+                "(the reinstalled package's first RELEASE records its key)");
+        check(String.valueOf(bytesOf(validityFile())).equals(
+                        "gesher keystore auth validity v1\n" + reinstalled + " 0 30 " + BANK + "\n"),
+                "a package installed again under another uid starts its validities anew (the old uid's longer one dropped)");
+        long at = SystemClock.testNow;
+        releases.confirmed(reinstalled, CRED, r.rootKey, r.rootId, 0);
+        check(releases.holdsRootKey() && release(reinstalled, anew).status == UserAuthKeys.OK,
+                "and the new uid's confirmation keeps r for its window");
+        SystemClock.testNow = at + 31_000;
+        keyHost.runDue();
+        check(!releases.holdsRootKey(),
+                "for the new key's 30 s, not the old installation's hour");
+        releases.confirmed(APP, CRED, r.rootKey, r.rootId, 0);
+        check(!releases.holdsRootKey(), "the old uid's confirmation keeps no r for the package");
+
+        // A shorter window confirmed later does not shorten the r kept for a longer one.
+        r = confirmableRoot(made);
+        AppKey longKey = new AppKey(BANK, timeout(CRED, 3600), made[0]);
+        AppKey shortKey = new AppKey(SHOP, timeout(CRED, 30), made[0]);
+        release(APP, longKey);
+        release(OTHER_APP, shortKey);
+        at = SystemClock.testNow;
+        releases.confirmed(APP, CRED, r.rootKey, r.rootId, 0);
+        SystemClock.testNow = at + 1_000;
+        releases.confirmed(OTHER_APP, CRED, r.rootKey, r.rootId, 0);
+        SystemClock.testNow = at + 60_000;
+        keyHost.runDue();
+        check(releases.holdsRootKey() && release(APP, longKey).status == UserAuthKeys.OK
+                        && release(OTHER_APP, shortKey).status == UserAuthKeys.NOT_AUTHENTICATED,
+                "a later confirmation with a shorter window does not shorten the r kept for a longer one");
+    }
+
     /** A RELEASE whose derivation fails after its request was checked: not the caller's fault. */
     static void releaseNotDerived() {
         Reply[] made = new Reply[1];
@@ -1756,6 +1808,7 @@ final class UserAuthKeyContracts {
         perUseOperations();
         timeoutWindows();
         releaseNotDerived();
+        rootKeyWindows();
         validityReadLater();
         SystemClock.testNow = -1;
     }
