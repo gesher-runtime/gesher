@@ -118,6 +118,8 @@ public final class ApkPackage {
     // transaction may attach a stable UID after validating the complete candidate.
     private boolean mUidPending;
     private boolean mSystemAddon;
+    private boolean mStagedAddon;
+    private String mStagedAddonSha256;
     private boolean mSigningIdentityChecked;
     private Signature[] mVerifiedSignatures;
     // A parsed APK's verified signing identity is immutable. A replacement APK gets
@@ -607,6 +609,32 @@ public final class ApkPackage {
         mSystemAddon = enabled;
     }
     public boolean isSystemAddon() { return mSystemAddon; }
+
+    /**
+     * A bundled addon staged at this device start (MicrogAddons.load): staged again,
+     * in a new code directory and parsed anew, at every start, so its path and parse
+     * time name no installation generation.
+     */
+    void markStagedAddon() { mStagedAddon = true; }
+    boolean isStagedAddon() { return mStagedAddon; }
+
+    /** The staged addon APK's SHA-256, read once; the staged file is read-only. */
+    synchronized String stagedAddonSha256() throws java.io.IOException {
+        if (!mStagedAddon) throw new IllegalStateException("Not a staged addon");
+        if (mStagedAddonSha256 != null) return mStagedAddonSha256;
+        final MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(
+                java.nio.file.Path.of(apkPath), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            byte[] block = new byte[64 * 1024];
+            for (int n; (n = in.read(block)) != -1;) digest.update(block, 0, n);
+        }
+        return mStagedAddonSha256 = java.util.HexFormat.of().formatHex(digest.digest());
+    }
 
     /** Current APK signers after full content verification, never the spoofed identity. */
     public synchronized Signature[] verifiedSignatures() {

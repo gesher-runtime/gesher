@@ -182,7 +182,9 @@ Windows dialog. The app and its child processes then have the full access of
 the Windows account. A change closes running instances so the next launch
 uses the selected mode. Apps start isolated unless the user authorizes an
 exception for the current installation. An updated or reinstalled app needs
-a new authorization.
+a new authorization. The bundled microG addons are staged again at every
+device start; their authorization names the exact staged APK, so it remains
+across restarts until a different microG APK is staged.
 
 ```powershell
 gesher-app app-isolation com.example.app

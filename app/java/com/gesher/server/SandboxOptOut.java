@@ -22,7 +22,7 @@ final class SandboxOptOut {
         return new File(Device.dataDir(), "system/sandbox-opt-outs.properties");
     }
 
-    private static String receipt(ApkPackage pkg) {
+    private static String receipt(ApkPackage pkg) throws IOException {
         Signature[] signers = pkg.verifiedSignatures();
         if (signers == null || signers.length == 0 || pkg.firstInstallTime() <= 0) {
             throw new SecurityException("The installed app has no verified signing identity");
@@ -31,6 +31,14 @@ final class SandboxOptOut {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             String[] hashes = Arrays.stream(signers).map(signer ->
                     HexFormat.of().formatHex(digest.digest(signer.toByteArray()))).sorted().toArray(String[]::new);
+            if (pkg.isStagedAddon()) {
+                // A bundled addon (microG) is staged again at every device start, in a
+                // new code directory with a new parse time (MicrogAddons): those would
+                // revoke the approval at each restart (#915). Its exact verified APK
+                // content is the generation; any other APK needs a new approval.
+                return "staged:" + pkg.versionCode() + ":" + pkg.stagedAddonSha256() + ":"
+                        + String.join(",", hashes);
+            }
             return pkg.firstInstallTime() + ":" + pkg.versionCode() + ":" + pkg.apkPath + ":"
                     + String.join(",", hashes);
         } catch (NoSuchAlgorithmException impossible) {

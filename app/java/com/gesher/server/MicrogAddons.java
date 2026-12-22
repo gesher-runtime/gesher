@@ -49,6 +49,7 @@ public final class MicrogAddons {
         }
         ApkPackage parsed = ApkPackage.parse(apk.getPath());
         parsed.setSystemAddon(true);
+        parsed.markStagedAddon();
         return parsed;
     }
 
