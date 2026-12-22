@@ -591,6 +591,14 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
         const DWORD result = SyncPublicPackage(request, package, desktop);
         if (result != ERROR_SUCCESS) integrated = result;
       }
+      // Any request starts a stopped device, so an upgraded device is often
+      // first started by an app's Start menu shortcut, never by "start". That
+      // launch publishes only its app, and the Control Center lists only
+      // published apps (issue 902): finish the bootstrap after a launch too.
+      if (request.operation == PrivateDeviceOperation::kLaunch) {
+        const DWORD result = SyncPublicPackagesOnStart(request);
+        if (result != ERROR_SUCCESS) integrated = result;
+      }
     } else if (request.operation == PrivateDeviceOperation::kEnsureDevice)
       integrated = SyncPublicPackagesOnStart(request);
     if (integrated != ERROR_SUCCESS) std::fprintf(stderr, "Gesher desktop integration failed (Windows error %lu).\n", static_cast<unsigned long>(integrated));

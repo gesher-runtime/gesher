@@ -271,7 +271,9 @@ After a stop the owner reconciles desktop entries, under a time limit, and only
 while `gesher-app status` reports a running device; it reads the state again
 before each `list` or `sync-shortcuts`, which would start a stopped device.
 After a stopped install it removes the public shell's sync receipt, so the next
-`gesher-app start` (the Control Center's Start) synchronizes every package; on a
+`gesher-app start` (the Control Center's Start) or app launch synchronizes every
+package (any request starts a stopped device, so a launch completes this
+bootstrap as a start does; issue 902); on a
 running device it also runs `sync-shortcuts` now and once more a few seconds
 later. After a stopped uninstall on a running device it reads the device's list
 for a few seconds and removes that package's desktop entry once the package is

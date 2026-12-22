@@ -24,7 +24,7 @@
 
 namespace {
 using namespace gesher::usb_storage;
-PrivateDeviceRequest captured;
+PrivateDeviceRequest captured, captured_launch;
 DWORD transport = ERROR_SUCCESS, response = ERROR_ACCESS_DENIED;
 std::string response_output;
 bool echo_request = false;  // elevated test child only: answer with the request it received
@@ -246,6 +246,33 @@ void StartSynchronization() {
         "metadata and completion record belong to the requested profile only");
     Check(RemoveDirectoryW(unselected.c_str()), "remove unused environment profile");
   }
+  {
+    // Issue 902: an upgraded device first started by an app's shortcut, never
+    // by "start". The launch publishes its app, then the whole device.
+    SyncFixture fixture(L"launch");
+    response_output = "launched\torg.example.first\t1\n";
+    response = 1;
+    Check(Route({L"launch", L"org.example.first"}) == 1, "a failed launch keeps its status");
+    fixture.Requests({Op::kLaunch});
+    Check(!IsFile(fixture.marker), "a failed launch does not synchronize the desktop");
+    response = ERROR_SUCCESS;
+    sync_replies.failed_package = u"org.example.second";
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS,
+        "package sync failure does not undo a successful launch");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(fixture.Metadata(L"org.example.first") && !fixture.Metadata(L"org.example.second") &&
+        !IsFile(fixture.marker), "a launch's incomplete synchronization is not committed");
+    sync_replies.failed_package.clear();
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS, "the next launch retries synchronization");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(fixture.Metadata(L"org.example.first") && fixture.Metadata(L"org.example.second") &&
+        IsFile(fixture.marker), "a launch publishes the apps that were not launched");
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS, "completed synchronization keeps launches fast");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    Check(Route({L"start"}) == ERROR_SUCCESS, "a later start sees the launch's completion record");
+    fixture.Requests({Op::kEnsureDevice});
+    response_output.clear();
+  }
   std::puts("PASS startup synchronization: real routing, receipt files and child processes; IPC and helper stand-ins");
 }
 void ConfirmedInputs() {
@@ -338,6 +365,12 @@ void LaunchFailureFile() {
       static_cast<DWORD>(std::size(previous_locales)));
   Check(previous_length < std::size(previous_locales), "bounded original UI language");
   Check(SetEnvironmentVariableW(L"GESHER_LOCALES", L"en-US"), "select English launch failure text");
+  // A successful launch also synchronizes the selected profile's public shell:
+  // select one that does not exist, never the real %LOCALAPPDATA%\Gesher.
+  const auto absent_profile = std::wstring(temp) + L"gesher-launch-failure-" +
+      std::to_wstring(GetCurrentProcessId()) + L"-absent\\profile";
+  Check(GetFileAttributesW(absent_profile.c_str()) == INVALID_FILE_ATTRIBUTES &&
+      SetEnvironmentVariableW(L"GESHER_PROFILE", absent_profile.c_str()), "select an absent isolated profile");
   transport = ERROR_SUCCESS; response = 1;
   response_output.clear();
   Check(SetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path), "select owned launch error file");
@@ -510,12 +543,15 @@ void LaunchFailureFile() {
   response_output.clear();
   Check(SetEnvironmentVariableW(L"GESHER_LOCALES", previous_length ? previous_locales : nullptr),
       "restore original UI language after isolated error reporting checks");
+  Check(GetFileAttributesW(absent_profile.c_str()) == INVALID_FILE_ATTRIBUTES &&
+      SetEnvironmentVariableW(L"GESHER_PROFILE", nullptr), "launches created no isolated profile");
   std::puts("PASS protected launch failure: actual routing, localized UTF-8, preserved reasons, file guards and exit classification");
 }
 }
 namespace gesher::usb_storage {
 DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply* reply) {
   ++calls; captured = request; reply->status = response; reply->output = response_output;
+  if (request.operation == PrivateDeviceOperation::kLaunch) captured_launch = request;
   if (echo_request) {
     const auto* wide = reinterpret_cast<const wchar_t*>(request.profile.data());
     const int size = WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(request.profile.size()),
@@ -1426,13 +1462,15 @@ int wmain(int argc, wchar_t** argv) {
   SetEnvironmentVariableW(L"GESHER_SURFACE_TRACE_INVALIDATION", L"1");
   SetEnvironmentVariableW(L"GESHER_APP_WINDOW", L"hidden");
   SetEnvironmentVariableW(L"GESHER_LAUNCH_DETACH", L"1");
+  // A successful launch also finishes the public-shell bootstrap (a later
+  // kList here); the launch request itself is the one checked.
   Check(Route({L"launch", L"org.example.app"}) == ERROR_SUCCESS, "installed launch reaches private transport");
-  Check(captured.presentation.display == u"800x400@160" && captured.presentation.surface_trace,
+  Check(captured_launch.presentation.display == u"800x400@160" && captured_launch.presentation.surface_trace,
       "explicit desktop presentation reaches the private realm");
-  Check(captured.arguments == std::vector<std::u16string>{u"org.example.app", u"--hidden-window", u"--detach"},
+  Check(captured_launch.arguments == std::vector<std::u16string>{u"org.example.app", u"--hidden-window", u"--detach"},
       "desktop window and detach choices survive private routing");
   Check(Route({L"launch", L"org.example.app", L"--window", L"--wait"}) == ERROR_SUCCESS &&
-      captured.arguments == std::vector<std::u16string>{u"org.example.app", u"--window", u"--wait"},
+      captured_launch.arguments == std::vector<std::u16string>{u"org.example.app", u"--window", u"--wait"},
       "explicit launch choices override environment defaults");
   const int before = calls;
   SetEnvironmentVariableW(L"GESHER_DISPLAY", L"800x400;injected");
