@@ -101,6 +101,9 @@ bool Restrict(const std::wstring& path, const wchar_t* sddl) {
   return directory.value != INVALID_HANDLE_VALUE && SetSecurityInfo(directory.value, SE_FILE_OBJECT,
       DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
 }
+// Wine does not enforce directory permissions, so a denied reader cannot be
+// tested there; on Windows a permission that is not enforced is a failure.
+bool UnderWine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
 // Only SYSTEM may read it: this (non-service) test process is denied the listing.
 constexpr wchar_t kSystemOnly[] = L"D:P(A;OICI;FA;;;SY)";
 constexpr wchar_t kEveryone[] = L"D:P(A;OICI;FA;;;WD)";
@@ -174,8 +177,8 @@ void CheckExistingTarget(const std::wstring& base, HANDLE token) {
   Check(Restrict(target, kSystemOnly), "deny the reader");
   verified = 0;
   const DWORD unreadable = inspect(verify, &id);
-  if (unreadable == ERROR_ALREADY_EXISTS) {
-    std::puts("existing target: unreadable case skipped (directory permissions are not enforced here)");
+  if (unreadable == ERROR_ALREADY_EXISTS && UnderWine()) {
+    std::puts("existing target: unreadable case skipped (Wine does not enforce directory permissions)");
   } else {
     Check(unreadable == ERROR_ACCESS_DENIED && verified == 0 && !std::strcmp(stage, "data.private-migration.target-existing-unreadable"),
         "a target the reader is denied is reported at its own stage, not adopted");
@@ -442,8 +445,8 @@ void CheckKeptOrAdopted(const std::wstring& base) {
   const char* adopt_stage = stage; const int adopt_sealed = sealed, adopt_verified = verified;
   const DWORD denied_keep = keep(true, &id);
   Check(Restrict(target, kEveryone), "restore the reader");
-  if (denied_adopt == ERROR_SUCCESS) {
-    std::puts("kept or adopted target: unreadable case skipped (directory permissions are not enforced here)");
+  if (denied_adopt == ERROR_SUCCESS && UnderWine()) {
+    std::puts("kept or adopted target: unreadable case skipped (Wine does not enforce directory permissions)");
   } else {
     Check(denied_adopt == ERROR_ACCESS_DENIED && adopt_sealed == 0 && adopt_verified == 0 &&
         !std::strcmp(adopt_stage, "data.private-migration.target-existing-unreadable"), "an unreadable target is neither adopted nor sealed");
