@@ -276,8 +276,7 @@ final class HelloKeyRoot {
                 }
             }
             if (!start) return creation.awaitAsWaiter();
-            if (state.mStaleCredential != null) deleteCredential(state.mStaleCredential);
-            creation.start();
+            creation.start(state.mStaleCredential);
             return creation.await();
         }
     }
@@ -609,9 +608,14 @@ final class HelloKeyRoot {
             this.name = name;
         }
 
-        void start() {
+        /**
+         * Deletes {@code staleCredential} (null: none), then starts the create; whatever
+         * escapes either still ends the creation.
+         */
+        void start(String staleCredential) {
             boolean ended = false;
             try {
+                if (staleCredential != null) deleteCredential(staleCredential);
                 begin();
                 ended = true;
             } finally {
@@ -677,6 +681,10 @@ final class HelloKeyRoot {
             return mCanceled;
         }
 
+        private synchronized boolean finished() {
+            return mFinished;
+        }
+
         /**
          * A completion that ended without an outcome (an Error, or a failure not handled
          * where it happened): UNAVAILABLE, and the credential it was making deleted unless the
@@ -706,6 +714,13 @@ final class HelloKeyRoot {
         }
 
         private void onCreated(WindowsHelloKeyBackend.Result result) {
+            if (finished()) {
+                // A completion after the creation ended (its start failed): nothing follows,
+                // and a credential it made is no one's.
+                SystemServer.log("auth: Windows Hello root creation completed after it ended");
+                if (result.succeeded()) deleteCredential(name);
+                return;
+            }
             if (!result.succeeded()) {
                 SystemServer.log("auth: Windows Hello root not created: " + result);
                 // NOT_FOREGROUND showed nothing; ALREADY_EXISTS is not this creation's.
@@ -762,6 +777,13 @@ final class HelloKeyRoot {
 
         private void onSigned(byte[] spki, byte[] challenge, int attempt,
                 WindowsHelloKeyBackend.Result result) {
+            if (finished()) {
+                // A signature after the creation ended (its start failed): never recorded.
+                SystemServer.log(
+                        "auth: Windows Hello root's first signature completed after it ended");
+                if (result.bytes != null) Arrays.fill(result.bytes, (byte) 0);
+                return;
+            }
             if (result.status == WindowsHelloKeyBackend.NOT_FOREGROUND
                     && attempt < FOREGROUND_RETRIES && !canceled()) {
                 // The create dialog just closed; the app's window may not be in front yet.
@@ -777,6 +799,7 @@ final class HelloKeyRoot {
                 return;
             }
             byte[] signature = result.bytes;
+            Record record;
             try {
                 if (!WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(spki, challenge, signature)) {
                     int build = mWindowsBuild.getAsInt();
@@ -786,26 +809,28 @@ final class HelloKeyRoot {
                     finish(State.of(UserAuthKeys.REFUSED));
                     return;
                 }
-                Record record = wrap(name, spki, challenge, signature);
+                record = wrap(name, spki, challenge, signature);
                 synchronized (mLock) {
                     write(record);
                     mRecord = record;
                     mLoaded = true;
                 }
-                try {
-                    Files.deleteIfExists(mRefusalFile.toPath());
-                } catch (IOException e) {
-                    SystemServer.log("auth: Windows Hello root refusal not cleared: " + e);
-                }
-                SystemServer.log("auth: Windows Hello root created");
-                finish(new State(UserAuthKeys.OK, record.rootId.clone(), record.publicKey.clone()));
             } catch (IOException | GeneralSecurityException | RuntimeException failed) {
                 SystemServer.log("auth: Windows Hello root not written: " + failed);
                 deleteCredential(name);
                 finish(State.of(UserAuthKeys.UNAVAILABLE));
+                return;
             } finally {
                 Arrays.fill(signature, (byte) 0);
             }
+            // GKR1 names the credential now: nothing that fails from here deletes it.
+            try {
+                Files.deleteIfExists(mRefusalFile.toPath());
+            } catch (IOException e) {
+                SystemServer.log("auth: Windows Hello root refusal not cleared: " + e);
+            }
+            SystemServer.log("auth: Windows Hello root created");
+            finish(new State(UserAuthKeys.OK, record.rootId.clone(), record.publicKey.clone()));
         }
 
         /** Ends the creation once: its result, its death watch, mCreation, then mDone. */

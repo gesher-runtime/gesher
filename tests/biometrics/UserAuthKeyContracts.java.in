@@ -22,6 +22,14 @@ final class UserAuthKeyContracts {
         /** Runs once, in the next support query (then cleared). */
         volatile Runnable onSupported;
         volatile Integer openStatus;  // when set, open answers this instead
+        /** Thrown once by the next create or delete, before it does anything. */
+        volatile Error createError, deleteError;
+        /** Thrown once by the next create or sign after its completion is on its way. */
+        volatile RuntimeException createThrowsAfterStart, signThrowsAfterStart;
+        /** Runs once on the creating thread just before the next create returns. */
+        volatile Runnable onCreateReturn;
+        /** Deletes fail (FAILED) and keep the credential. */
+        volatile boolean deleteFails;
         final Map<String, KeyPair> credentials = new ConcurrentHashMap<>();
         final List<String> calls = Collections.synchronizedList(new ArrayList<>());
         final ArrayDeque<Object> createScript = new ArrayDeque<>();
@@ -54,16 +62,23 @@ final class UserAuthKeyContracts {
 
         public Result delete(String name) {
             calls.add("delete " + name);
+            Error error = deleteError;
+            deleteError = null;
+            if (error != null) throw error;
+            if (deleteFails) return new Result(FAILED, 0x80004005, null);
             credentials.remove(name);
             return new Result(SUCCESS, 0, null);
         }
 
         public Operation create(int pid, String name, boolean replace, Completion completion) {
             calls.add("create " + pid + " " + name + " " + replace);
+            Error error = createError;
+            createError = null;
+            if (error != null) throw error;
             Object scripted = nextCreate();
             Runnable before = scripted instanceof Before b ? b.action() : null;
             Object mode = scripted instanceof Before b ? b.mode() : scripted;
-            return later(completion, mode, () -> {
+            Operation operation = later(completion, mode, () -> {
                 if (before != null) before.run();
                 if (mode instanceof Integer status) return new Result(status, 0, null);
                 KeyPair pair = rsa();
@@ -71,6 +86,13 @@ final class UserAuthKeyContracts {
                 if (mode == Mode.BAD_SPKI) return new Result(SUCCESS, 0, new byte[] {0x30, 3, 1, 2, 3});
                 return new Result(SUCCESS, 0, pair.getPublic().getEncoded());
             });
+            RuntimeException thrown = createThrowsAfterStart;
+            createThrowsAfterStart = null;
+            if (thrown != null) throw thrown;
+            Runnable returning = onCreateReturn;
+            onCreateReturn = null;
+            if (returning != null) returning.run();
+            return operation;
         }
 
         public Operation sign(int pid, String name, byte[] data, Completion completion) {
@@ -80,7 +102,7 @@ final class UserAuthKeyContracts {
             Runnable before = scripted instanceof Before b ? b.action() : null;
             Object mode = scripted instanceof Before b ? b.mode() : scripted;
             byte[] copy = data.clone();
-            return later(completion, mode, () -> {
+            Operation operation = later(completion, mode, () -> {
                 if (before != null) before.run();
                 if (mode instanceof Integer status) return new Result(status, 0, null);
                 KeyPair pair = credentials.get(name);
@@ -88,6 +110,10 @@ final class UserAuthKeyContracts {
                 return new Result(SUCCESS, 0, sign(mode == Mode.HOLD ? Mode.PKCS1 : (Mode) mode,
                         pair, copy));
             });
+            RuntimeException thrown = signThrowsAfterStart;
+            signThrowsAfterStart = null;
+            if (thrown != null) throw thrown;
+            return operation;
         }
 
         /** Holds HOLD outcomes until the gate opens (then as OK/PKCS1) or a cancel. */
@@ -242,6 +268,8 @@ final class UserAuthKeyContracts {
         volatile boolean dieOnLink;
         /** Unlinking a watch its death already consumed throws, as a BinderProxy's does. */
         volatile boolean strictUnlink;
+        /** Thrown by every unlink (an Error or a RuntimeException). */
+        volatile Throwable unlinkFailure;
         public void linkToDeath(IBinder.DeathRecipient r, int flags) throws RemoteException {
             synchronized (this) {
                 if (dead) throw new RemoteException();
@@ -250,6 +278,9 @@ final class UserAuthKeyContracts {
             if (dieOnLink) die();
         }
         public synchronized boolean unlinkToDeath(IBinder.DeathRecipient r, int flags) {
+            Throwable failure = unlinkFailure;
+            if (failure instanceof Error error) throw error;
+            if (failure instanceof RuntimeException exception) throw exception;
             boolean removed = recipients.remove(r);
             if (!removed && strictUnlink) {
                 throw new java.util.NoSuchElementException("death link does not exist");
@@ -878,13 +909,18 @@ final class UserAuthKeyContracts {
      * ended or a completion threw back into the backend's thread.
      */
     static <T> T within(java.util.function.Supplier<T> call) {
+        return within(call, 20);
+    }
+
+    /** {@link #within(java.util.function.Supplier)}, waiting at most {@code seconds}. */
+    static <T> T within(java.util.function.Supplier<T> call, int seconds) {
         java.util.concurrent.atomic.AtomicReference<T> answer =
                 new java.util.concurrent.atomic.AtomicReference<>();
         int escaped = keys.escaped.size();
         Thread t = new Thread(() -> answer.set(call.get()));
         t.setDaemon(true);
         t.start();
-        long until = System.nanoTime() + 20_000_000_000L;
+        long until = System.nanoTime() + seconds * 1_000_000_000L;
         while (t.isAlive() && keys.escaped.size() == escaped && System.nanoTime() < until) pause(5);
         try {
             t.join(2_000);
@@ -970,6 +1006,154 @@ final class UserAuthKeyContracts {
                 "a creating process that dies right after its watch is linked: CANCELED, no create prompt");
         check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK && keys.count("create") == 1,
                 "and a later ROOT creates the root");
+    }
+
+    /** Randomness that fails once, for the next request of {@code length} bytes. */
+    static final class FailingRandom extends SecureRandom {
+        private static final long serialVersionUID = 1;
+        final int length;
+        final java.util.concurrent.atomic.AtomicBoolean armed =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        FailingRandom(int length) {
+            this.length = length;
+        }
+        @Override
+        public void nextBytes(byte[] bytes) {
+            if (bytes.length == length && armed.getAndSet(false)) {
+                throw new IllegalStateException("no randomness");
+            }
+            super.nextBytes(bytes);
+        }
+    }
+
+    /** Waits (at most 5 s, never throwing) until a completion threw back into the backend. */
+    static void untilEscaped(int escaped) {
+        long until = System.nanoTime() + 5_000_000_000L;
+        while (keys.escaped.size() <= escaped && System.nanoTime() < until) pause(5);
+    }
+
+    /**
+     * Failures that escape where they happen in a creation (an Error, or a throw past its own
+     * handling): the creation still ends, with its first outcome, and the credential GKR1
+     * names is never deleted.
+     */
+    static void rootCreationEscapes() {
+        // The backend's create throws an Error on the creating thread.
+        fresh();
+        keys.createError = new AssertionError("create failed");
+        Throwable createThrew = null;
+        try {
+            root.ensure(PID, new Client());
+        } catch (AssertionError expected) {
+            createThrew = expected;
+        }
+        check(createThrew != null && keys.count("delete") == 1 && !rootFile().exists(),
+                "a create that throws an Error ends its creation: the Error reaches the caller, the credential it may have made is deleted, no GKR1");
+        HelloKeyRoot.State afterCreate = createThrew == null ? null
+                : within(() -> root.ensure(PID, new Client()), 5);
+        check(afterCreate != null && afterCreate.status == UserAuthKeys.OK
+                        && keys.count("create") == 2,
+                "and a later ensure creates the root: no creation is left running");
+
+        // A lost root's stale credential whose delete throws an Error, before the create.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        String stale = keys.credentials.keySet().iterator().next();
+        keys.credentials.put(stale, rsa());  // its public key changed: the root is lost
+        keys.deleteError = new AssertionError("delete failed");
+        Throwable deleteThrew = null;
+        try {
+            root.ensure(PID, new Client());
+        } catch (AssertionError expected) {
+            deleteThrew = expected;
+        }
+        check(deleteThrew != null && keys.count("create") == 1,
+                "a stale credential's delete that throws an Error reaches the caller before any create prompt");
+        HelloKeyRoot.State afterStale = deleteThrew == null ? null
+                : within(() -> root.ensure(PID, new Client()), 5);
+        check(afterStale != null && afterStale.status == UserAuthKeys.OK
+                        && keys.count("create") == 2 && !keys.credentials.containsKey(stale),
+                "and a later ensure deletes it and creates the root: no creation is left running");
+
+        // The create's completion throws (here the first challenge's randomness).
+        fresh();
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(), sealer,
+                new FailingRandom(32), sleeps::add);
+        HelloKeyRoot.State challengeFailed = within(() -> root.ensure(PID, new Client()));
+        check(challengeFailed != null && challengeFailed.status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("sign") == 0 && keys.credentials.isEmpty()
+                        && !rootFile().exists(),
+                "a create's completion that throws ends its creation: UNAVAILABLE, no signature prompt, credential deleted, no GKR1");
+        HelloKeyRoot.State afterChallenge = challengeFailed == null ? null
+                : within(() -> root.ensure(PID, new Client()), 5);
+        check(afterChallenge != null && afterChallenge.status == UserAuthKeys.OK
+                        && keys.count("create") == 2,
+                "and a later ensure creates the root");
+
+        // A failure after GKR1 is written (here the death watch's unlink, as an Error and as
+        // a RuntimeException), while the creating thread has not yet read the outcome.
+        Throwable[] unlinkFailures = {
+            new AssertionError("unlink failed"), new IllegalStateException("unlink failed")};
+        for (Throwable failure : unlinkFailures) {
+            fresh();
+            Client client = new Client();
+            client.unlinkFailure = failure;
+            int escaped = keys.escaped.size();
+            // The create returns only once the whole creation, failure included, has ended.
+            keys.onCreateReturn = () -> untilEscaped(escaped);
+            HelloKeyRoot.State recorded = within(() -> root.ensure(PID, client));
+            String kind = failure instanceof Error ? "an Error" : "a RuntimeException";
+            check(recorded != null && recorded.status == UserAuthKeys.OK
+                            && keys.escaped.size() == escaped + 1,
+                    "a creation that ended OK keeps that outcome when " + kind
+                            + " escapes after its end (no second outcome replaces it)");
+            check(rootFile().exists() && keys.credentials.size() == 1
+                            && keys.count("delete") == 0,
+                    "a failure after GKR1 is written (" + kind
+                            + ") never deletes the credential GKR1 names");
+            Reply current = rootCall(APP, PID, false, null);
+            check(recorded != null && current.status == UserAuthKeys.OK
+                            && Arrays.equals(current.first, recorded.rootId)
+                            && unwrap(root).status == UserAuthKeys.OK,
+                    "and that root is the current one, and unwraps r (" + kind + ")");
+        }
+
+        // A create whose completion arrives after its start failed: nothing follows it.
+        fresh();
+        keys.createScript.add(Mode.HOLD);
+        keys.createThrowsAfterStart = new IllegalStateException("create failed after starting");
+        HelloKeyRoot.State createFailed = within(() -> root.ensure(PID, new Client()));
+        check(createFailed != null && createFailed.status == UserAuthKeys.UNAVAILABLE,
+                "(a create that throws after its completion is on its way: UNAVAILABLE)");
+        long deletes = keys.count("delete");
+        keys.gate.countDown();  // the completion arrives now, with a credential made
+        long until = System.nanoTime() + 5_000_000_000L;
+        while (keys.count("delete") == deletes && keys.count("sign") == 0
+                && System.nanoTime() < until) {
+            pause(5);
+        }
+        check(keys.count("sign") == 0 && keys.credentials.isEmpty() && !rootFile().exists(),
+                "a create's completion after its creation ended starts no signature prompt, and the credential it made is deleted");
+
+        // A first signature whose completion arrives after its start failed: never recorded.
+        fresh();
+        keys.signScript.add(Mode.HOLD);
+        keys.signThrowsAfterStart = new IllegalStateException("sign failed after starting");
+        keys.deleteFails = true;  // the credential stays, so a late signature would verify
+        HelloKeyRoot.State signFailed = within(() -> root.ensure(PID, new Client()));
+        check(signFailed != null && signFailed.status == UserAuthKeys.UNAVAILABLE
+                        && !rootFile().exists(),
+                "(a first signature that throws after its completion is on its way: UNAVAILABLE)");
+        String late = "auth: Windows Hello root's first signature completed after it ended";
+        long lateLogged = SystemServer.count(late);
+        keys.gate.countDown();  // the signature arrives now
+        long lateUntil = System.nanoTime() + 5_000_000_000L;
+        while (SystemServer.count(late) == lateLogged && !rootFile().exists()
+                && System.nanoTime() < lateUntil) {
+            pause(5);
+        }
+        check(!rootFile().exists() && rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "a first signature after its creation ended is never recorded: no GKR1, no root");
     }
 
     static void rootLost() {
@@ -1803,6 +1987,7 @@ final class UserAuthKeyContracts {
         rootFailures();
         rootEdges();
         rootCreationEnds();
+        rootCreationEscapes();
         rootLost();
         rootUnreadable();
         perUseOperations();
