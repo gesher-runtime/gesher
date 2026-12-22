@@ -707,6 +707,22 @@ FILE_ID_INFO ExistingTarget(HANDLE parent, std::wstring_view leaf, const std::fu
   Need(!Zero(id), ERROR_INVALID_DATA);
   return id;
 }
+// The fresh migration's second look at the target, once the old runtime's
+// processes are stopped, whatever the first look before them found (adopted;
+// zero when there was no target). inspect is that first check again
+// (ExistingTarget), so data that appeared meanwhile fails at
+// data.private-migration.target-conflict and an unreadable or untrusted folder
+// at its own stage. Otherwise the identity found now is the one the journal
+// records: the same empty directory, an empty directory that appeared since
+// (adopted under the same checks, as if it had been there), or none when it
+// disappeared. Another directory than the adopted one fails with
+// ERROR_NOT_SAME_OBJECT.
+FILE_ID_INFO TargetAfterStop(const FILE_ID_INFO& adopted, const std::function<FILE_ID_INFO()>& inspect, const char** stage) {
+  const auto again = inspect();
+  if (stage) *stage = "data.private-migration.target-adopt";
+  if (!Zero(adopted) && !Zero(again)) Need(Same(again, adopted), ERROR_NOT_SAME_OBJECT);
+  return again;
+}
 // Phase two's destination: the target when it is already published (an empty
 // directory adopted at phase one, whose identity the journal holds, or a
 // generation renamed into place before phase three), otherwise the stage that
@@ -982,13 +998,15 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
   }
   mark("data.private-migration.stop-legacy");
   Need(bool(migration.stop_legacy), ERROR_INVALID_PARAMETER); const auto stopped = migration.stop_legacy(); Need(stopped == ERROR_SUCCESS, stopped);
-  if (fresh && !Zero(adopted)) {
-    // Once no legacy writer remains, the same directory must still be empty.
-    // Its identity enters the journal with the source inventory (phase one).
-    const auto again = existing_target();
-    mark("data.private-migration.target-adopt");
-    if (!Zero(again)) Need(Same(again, adopted), ERROR_NOT_SAME_OBJECT);
-    state.target = again;
+  if (fresh) {
+    // Once no legacy writer remains, the target is checked again in every
+    // case, also when the first look found none: an adopted directory must be
+    // the same and still empty, and one that appeared since is a conflict or
+    // adopted as if it had been there. Its identity enters the journal with the
+    // source inventory (phase one); without it phase two would take any
+    // directory found under the target's name for a generation already renamed
+    // into place and copy into it.
+    state.target = TargetAfterStop(adopted, existing_target, migration.diagnostic_stage);
   }
   mark("data.private-migration.journal-create");
   if (journal.value == INVALID_HANDLE_VALUE) journal.value = Open(journal_root.get(), name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_CREATE, false, 0, security.sd.value);

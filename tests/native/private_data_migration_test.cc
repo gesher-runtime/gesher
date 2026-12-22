@@ -186,6 +186,34 @@ void CheckExistingTarget(const std::wstring& base, HANDLE token) {
       RemoveDirectoryW(target.c_str()), "the unreadable target is unchanged");
   std::puts("existing target: absent, empty (adopted), child, empty child directory, EA, stream, file and unreadable passed");
 
+  primitive_phase = "target after the old runtime stopped";
+  // The second look, after the old runtime's processes are stopped, happens
+  // whatever the first look found, and records what it finds now.
+  const auto after_stop = [&](const FILE_ID_INFO& adopted, FILE_ID_INFO* found) {
+    try { *found = TargetAfterStop(adopted, [&] { return ExistingTarget(pinned.value, L"data", verify, &stage); }, &stage); return DWORD(ERROR_SUCCESS); }
+    catch (const Failure& failure) { return failure.code; }
+  };
+  const FILE_ID_INFO none{};
+  Check(after_stop(none, &id) == ERROR_SUCCESS && Zero(id), "still no target after the stop");
+  Check(CreateDirectoryW(target.c_str(), nullptr), "a target appears after the first look");
+  { auto directory = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS); expected = Id(directory.value); }
+  Check(after_stop(none, &id) == ERROR_SUCCESS && Same(id, expected) && !std::strcmp(stage, "data.private-migration.target-adopt"),
+      "an empty target that appeared after the first look is recorded, not taken for a published generation");
+  Check(after_stop(expected, &id) == ERROR_SUCCESS && Same(id, expected), "the adopted target is still the same after the stop");
+  Put(target + L"\\app.db", content);
+  Check(after_stop(none, &id) == ERROR_ALREADY_EXISTS && !std::strcmp(stage, "data.private-migration.target-conflict"),
+      "data that appeared after the first look is a conflict");
+  Check(after_stop(expected, &id) == ERROR_ALREADY_EXISTS && !std::strcmp(stage, "data.private-migration.target-conflict"),
+      "data written into the adopted target before the stop is a conflict");
+  Check(DeleteFileW((target + L"\\app.db").c_str()), "remove the data again");
+  Check(CreateDirectoryW((parent + L"\\other").c_str(), nullptr) && RemoveDirectoryW(target.c_str()) &&
+      MoveFileW((parent + L"\\other").c_str(), target.c_str()), "replace the target after the first look");
+  Check(after_stop(expected, &id) == ERROR_NOT_SAME_OBJECT && !std::strcmp(stage, "data.private-migration.target-adopt"),
+      "another directory than the adopted one is refused after the stop");
+  Check(RemoveDirectoryW(target.c_str()), "the target disappears after the first look");
+  Check(after_stop(expected, &id) == ERROR_SUCCESS && Zero(id), "a vanished adopted target is no longer recorded");
+  std::puts("target after the stop: absent, appeared empty, same, data appeared, replaced and vanished passed");
+
   primitive_phase = "adopted target publication";
   const auto journal_path = parent + L"\\journal";
   auto journal = File(journal_path, GENERIC_READ | GENERIC_WRITE, 0, CREATE_NEW);
