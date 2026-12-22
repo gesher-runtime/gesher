@@ -10,8 +10,8 @@ Handle File(const std::wstring& path, DWORD access, DWORD share, DWORD create = 
   Handle file(CreateFileW(path.c_str(), access, share, nullptr, create, flags, nullptr)); Check(file.value != INVALID_HANDLE_VALUE, "open"); return file;
 }
 void Put(const std::wstring& path, const std::vector<BYTE>& bytes) { auto file = File(path, GENERIC_READ | GENERIC_WRITE, 0, CREATE_ALWAYS); Write(file.value, bytes); }
-void PutEa(const std::wstring& path) {
-  auto file = File(path, GENERIC_READ | GENERIC_WRITE, 0);
+void PutEa(const std::wstring& path, DWORD flags = 0) {
+  auto file = File(path, GENERIC_READ | GENERIC_WRITE, 0, OPEN_EXISTING, flags);
   const char name[] = "GESHER.USER.XATTR", value[] = "private-xattr";
   std::vector<BYTE> bytes(8 + sizeof(name) + sizeof(value)); bytes[5] = sizeof(name) - 1;
   const USHORT size = sizeof(value); std::memcpy(bytes.data() + 6, &size, 2); std::memcpy(bytes.data() + 8, name, sizeof(name)); std::memcpy(bytes.data() + 8 + sizeof(name), value, sizeof(value));
@@ -74,6 +74,215 @@ void CheckSourceResume(const std::wstring& base, HANDLE token) {
   Check(DeleteFileW(other.c_str()) && DeleteFileW(leaf.c_str()) && DeleteFileW(path.c_str()), "delete resume files");
   Check(RemoveDirectoryW(source.c_str()) && RemoveDirectoryW(replacement.c_str()), "delete resume roots");
 }
+std::vector<std::wstring> Names(const std::wstring& directory) {
+  auto handle = File(directory, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  return Children(handle.value);
+}
+Journal ReadJournal(HANDLE file) {
+  const auto bytes = ReadSmall(file); Journal state; Check(bytes.size() == sizeof(state), "journal size");
+  std::memcpy(&state, bytes.data(), sizeof(state)); return state;
+}
+// Lets this (administrator) test create SYSTEM-owned objects as the service does.
+bool RestorePrivilege(bool enable) {
+  HANDLE raw = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &raw)) return false;
+  Handle token(raw); TOKEN_PRIVILEGES privileges{1, {{{0, 0}, enable ? DWORD(SE_PRIVILEGE_ENABLED) : DWORD(0)}}};
+  if (!LookupPrivilegeValueW(nullptr, SE_RESTORE_NAME, &privileges.Privileges[0].Luid)) return false;
+  return AdjustTokenPrivileges(token.value, FALSE, &privileges, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS;
+}
+// A first migration that finds the protected target already present (ADR 0101):
+// an empty directory is adopted by identity, anything in it is a conflict that
+// changes nothing, and the adopted directory survives an interrupted copy.
+void CheckExistingTarget(const std::wstring& base, HANDLE token) {
+  primitive_phase = "existing protected target";
+  const auto parent = base + L"-target-parent", target = parent + L"\\data";
+  Check(CreateDirectoryW(parent.c_str(), nullptr), "target parent");
+  auto pinned = File(parent, FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  const char* stage = "";
+  int verified = 0;
+  const auto verify = [&](HANDLE) { ++verified; };
+  const auto inspect = [&](const std::function<void(HANDLE)>& check, FILE_ID_INFO* id) {
+    try { *id = ExistingTarget(pinned.value, L"data", check, &stage); return DWORD(ERROR_SUCCESS); }
+    catch (const Failure& failure) { return failure.code; }
+  };
+  FILE_ID_INFO id{};
+  Check(inspect(verify, &id) == ERROR_SUCCESS && Zero(id) && verified == 0 &&
+      !std::strcmp(stage, "data.private-migration.target-existing"), "absent target is not adopted");
+  Check(CreateDirectoryW(target.c_str(), nullptr), "empty target");
+  FILE_ID_INFO expected{};
+  { auto directory = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS); expected = Id(directory.value); }
+  Check(inspect(verify, &id) == ERROR_SUCCESS && Same(id, expected) && verified == 1, "empty, verified target adopted by identity");
+  Check(inspect([](HANDLE) { throw Failure{ERROR_ACCESS_DENIED}; }, &id) == ERROR_ACCESS_DENIED &&
+      !std::strcmp(stage, "data.private-migration.target-existing-security"), "an untrusted empty target is refused at its security check");
+  // Any content: the conflict stage, ERROR_ALREADY_EXISTS, and nothing changes.
+  const std::vector<BYTE> content{7, 8, 9};
+  Put(target + L"\\app.db", content);
+  Check(inspect(verify, &id) == ERROR_ALREADY_EXISTS && !std::strcmp(stage, "data.private-migration.target-conflict"),
+      "target with a child is a conflict");
+  {
+    auto file = File(target + L"\\app.db", GENERIC_READ, FILE_SHARE_READ);
+    Check(ReadSmall(file.value) == content && Names(target) == std::vector<std::wstring>{L"app.db"}, "conflict leaves the target unchanged");
+  }
+  Check(DeleteFileW((target + L"\\app.db").c_str()), "remove child");
+  Check(CreateDirectoryW((target + L"\\user_de").c_str(), nullptr), "empty child directory");
+  Check(inspect(verify, &id) == ERROR_ALREADY_EXISTS && !std::strcmp(stage, "data.private-migration.target-conflict"),
+      "target with only an empty child directory is a conflict");
+  Check(RemoveDirectoryW((target + L"\\user_de").c_str()), "remove child directory");
+  PutEa(target, FILE_FLAG_BACKUP_SEMANTICS);
+  Check(inspect(verify, &id) == ERROR_ALREADY_EXISTS && !std::strcmp(stage, "data.private-migration.target-conflict"),
+      "target with only an extended attribute is a conflict");
+  { auto directory = File(target, GENERIC_READ | GENERIC_WRITE, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    Check(!Eas(directory.value).empty(), "conflict keeps the extended attribute"); EraseEas(directory.value); }
+  Check(inspect(verify, &id) == ERROR_SUCCESS && Same(id, expected), "target empty again after the attribute is removed");
+  Put(target + L":gesher-note", content);
+  Check(inspect(verify, &id) == ERROR_ALREADY_EXISTS && !std::strcmp(stage, "data.private-migration.target-conflict"),
+      "target with only an alternate stream is a conflict");
+  Check(DeleteFileW((target + L":gesher-note").c_str()), "remove target stream");
+  Check(RemoveDirectoryW(target.c_str()), "remove empty target");
+  Put(target, content);
+  Check(inspect(verify, &id) == ERROR_DIRECTORY && !std::strcmp(stage, "data.private-migration.target-existing"),
+      "a file at the target is refused before the conflict stage");
+  Check(DeleteFileW(target.c_str()), "remove target file");
+  std::puts("existing target: absent, empty (adopted), child, empty child directory, EA, stream and file passed");
+
+  primitive_phase = "adopted target publication";
+  const auto journal_path = parent + L"\\journal";
+  auto journal = File(journal_path, GENERIC_READ | GENERIC_WRITE, 0, CREATE_NEW);
+  Check(CreateDirectoryW(target.c_str(), nullptr), "adopted target");
+  { auto directory = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS); expected = Id(directory.value); }
+  Journal state; state.phase = 2; state.target = expected; Save(journal.value, state);
+  const auto destination = [&](bool* published) {
+    return PublicationDestination(pinned.value, L"data", L"migration-stage", state, journal.value, nullptr, published, &stage);
+  };
+  bool published = false;
+  {
+    auto chosen = destination(&published);
+    Check(published && Same(Id(chosen.value), expected) && Same(ReadJournal(journal.value).target, expected),
+        "the adopted target is the publication destination and stays journaled");
+  }
+  // Recopying into the adopted target after an interrupted copy (the
+  // crash-and-retry recovery). Created objects carry the private descriptor
+  // with a SYSTEM owner, which needs SeRestorePrivilege outside the service.
+  const auto copier = User(token);
+  Security security(reinterpret_cast<const TOKEN_USER*>(copier.data())->User.Sid);
+  const auto private_objects = [&] {
+    if (!RestorePrivilege(true)) return false;
+    try {
+      Handle probe(Open(pinned.value, L"descriptor-probe", FILE_ALL_ACCESS, FILE_CREATE, true, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value));
+      FILE_DISPOSITION_INFO remove{TRUE}; Win(SetFileInformationByHandle(probe.value, FileDispositionInfo, &remove, sizeof(remove)));
+      security.Verify(probe.value); return true;
+    } catch (const Failure&) { return false; }
+  };
+  if (private_objects()) {
+    const auto recovery = base + L"-adopted-recovery";
+    Check(CreateDirectoryW(recovery.c_str(), nullptr) && CreateDirectoryW((recovery + L"\\sub").c_str(), nullptr), "recovery tree");
+    Put(recovery + L"\\a", {1, 2, 3}); Put(recovery + L"\\sub\\b", content);
+    PrivateDataMigration unused;
+    {
+      auto root = File(recovery, FILE_ALL_ACCESS, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+      auto saved = Inventory(root.value);
+      {
+        auto chosen = destination(&published);
+        CopyTree(saved, chosen.value, security, unused, false);
+      }
+      // The interruption: one object missing, another only partly written.
+      Check(DeleteFileW((target + L"\\sub\\b").c_str()), "interrupt: remove a copied file");
+      { auto partial = File(target + L"\\a", GENERIC_READ | GENERIC_WRITE, 0); const BYTE one = 1; Write(partial.value, {&one, 1}); }
+      {
+        auto chosen = destination(&published);
+        Check(published && Same(Id(chosen.value), expected), "retry selects the same adopted target");
+        CopyTree(saved, chosen.value, security, unused, false);
+        auto copied = Inventory(chosen.value);
+        Check(InventoryDigest(copied, false) == InventoryDigest(saved, false), "retry completes the adopted target exactly");
+      }
+      Check(Same(ReadJournal(journal.value).target, expected), "retry keeps the adopted identity journaled");
+    }
+    for (const auto& path : {target + L"\\sub\\b", target + L"\\a", recovery + L"\\sub\\b", recovery + L"\\a"}) {
+      SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL); Check(DeleteFileW(path.c_str()), "remove copied file");
+    }
+    Check(RemoveDirectoryW((target + L"\\sub").c_str()) && RemoveDirectoryW((recovery + L"\\sub").c_str()) &&
+        RemoveDirectoryW(recovery.c_str()), "remove copied directories");
+    RestorePrivilege(false);
+    std::puts("adopted target: interrupted copy recovered in place passed");
+  } else {
+    RestorePrivilege(false);
+    std::puts("adopted target: interrupted-copy recovery skipped (cannot create SYSTEM-owned private objects here)");
+  }
+  // Another directory under the target's name is never copied into.
+  // (Created before the original is removed, so no file system can reuse its identity.)
+  Check(CreateDirectoryW((parent + L"\\other").c_str(), nullptr) && RemoveDirectoryW(target.c_str()) &&
+      MoveFileW((parent + L"\\other").c_str(), target.c_str()), "replace the adopted target");
+  const auto before = ReadSmall(journal.value);
+  bool replaced = false;
+  try { auto chosen = destination(&published); } catch (const Failure& failure) { replaced = failure.code == ERROR_NOT_SAME_OBJECT; }
+  Check(replaced && !std::strcmp(stage, "data.private-migration.target-adopted-identity") && ReadSmall(journal.value) == before,
+      "a replaced adopted target is refused without a journal change");
+  // The adopted target is gone: the journal forgets it before the stage is created.
+  Check(RemoveDirectoryW(target.c_str()), "remove the adopted target");
+  {
+    auto chosen = destination(&published);
+    Check(!published && Zero(ReadJournal(journal.value).target) && Zero(state.target), "a vanished adopted target leaves the journal");
+    Check(Names(parent) == std::vector<std::wstring>({L"journal", L"migration-stage"}), "a stage replaces the vanished target");
+  }
+  // A generation renamed into place before phase three (no adopted identity) is recopied, as before.
+  Check(MoveFileW((parent + L"\\migration-stage").c_str(), target.c_str()), "publish the stage");
+  {
+    const auto unchanged = ReadSmall(journal.value);
+    auto chosen = destination(&published);
+    Check(published && ReadSmall(journal.value) == unchanged, "a published generation without adoption is unchanged");
+  }
+  journal.close(); pinned.close();
+  Check(RemoveDirectoryW(target.c_str()) && DeleteFileW(journal_path.c_str()), "remove publication fixture");
+
+  primitive_phase = "kept protected target receipt";
+  FILE_ID_INFO sample{}; sample.VolumeSerialNumber = 0x0123456789abcdefULL;
+  for (BYTE i = 0; i < 16; ++i) sample.FileId.Identifier[i] = i;
+  // The same literal is checked against gesher-resolve-data-conflict.ps1's writer.
+  Check(KeptTargetText(sample) == "Gesher kept protected data v1 volume=0123456789abcdef file=000102030405060708090a0b0c0d0e0f\r\n",
+      "kept-target receipt text");
+  Check(CreateDirectoryW(target.c_str(), nullptr), "kept target");
+  { auto directory = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS); expected = Id(directory.value); }
+  pinned = File(parent, FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+  const auto receipt = parent + L"\\data-migration-keep-protected";
+  const auto kept = [&](const FILE_ID_INFO& identity, bool* result) {
+    try { *result = KeptTarget(pinned.value, identity, &stage); return DWORD(ERROR_SUCCESS); }
+    catch (const Failure& failure) { return failure.code; }
+  };
+  bool chosen = true;
+  Check(kept(expected, &chosen) == ERROR_SUCCESS && !chosen, "no receipt is no choice");
+  const auto write_receipt = [&](const std::wstring& sddl, const std::string& text) {
+    Local descriptor; Check(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+        reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.value), nullptr), "receipt descriptor");
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor.value, FALSE};
+    Handle file(CreateFileW(receipt.c_str(), GENERIC_READ | GENERIC_WRITE, 0, &attributes, CREATE_NEW, 0, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) return GetLastError();
+    Write(file.value, {reinterpret_cast<const BYTE*>(text.data()), text.size()}); return DWORD(ERROR_SUCCESS);
+  };
+  const auto user = User(token);
+  const auto self = SidText(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid);
+  Check(write_receipt(L"D:P(A;;FA;;;" + self + L")", KeptTargetText(expected)) == ERROR_SUCCESS, "user receipt");
+  Check(kept(expected, &chosen) == ERROR_ACCESS_DENIED && !std::strcmp(stage, "data.private-migration.kept-receipt"),
+      "a receipt a desktop user could write is refused");
+  Check(DeleteFileW(receipt.c_str()), "remove user receipt");
+  // An elevated administrator's receipt: owner Administrators, SYSTEM and Administrators only.
+  const DWORD administrator = write_receipt(L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", KeptTargetText(expected));
+  if (administrator == ERROR_SUCCESS) {
+    Check(kept(expected, &chosen) == ERROR_SUCCESS && chosen, "administrator receipt keeps exactly its target");
+    Check(kept(sample, &chosen) == ERROR_SUCCESS && !chosen, "a receipt for another directory is no choice");
+    Check(DeleteFileW(receipt.c_str()), "remove administrator receipt");
+    Check(write_receipt(L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", "Gesher kept protected data v1\r\n") == ERROR_SUCCESS, "malformed receipt");
+    Check(kept(expected, &chosen) == ERROR_SUCCESS && !chosen, "a malformed receipt is no choice");
+    Check(DeleteFileW(receipt.c_str()), "remove malformed receipt");
+    std::puts("kept-target receipt: absent, desktop-writable, administrator, other directory and malformed passed");
+  } else {
+    Check(administrator == ERROR_INVALID_OWNER, "administrator receipt creation");
+    std::puts("kept-target receipt: administrator receipt skipped (not an elevated administrator)");
+  }
+  pinned.close();
+  Check(RemoveDirectoryW(target.c_str()) && RemoveDirectoryW(parent.c_str()), "remove kept fixture");
+}
 }
 int wmain() try {
   HANDLE raw_token = nullptr; Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE, &raw_token), "token"); Handle token(raw_token);
@@ -119,6 +328,7 @@ int wmain() try {
   std::puts("retained-parent publication, stable FileID and nonreplacement passed");
   primitive_phase = "source inventory journal resume";
   CheckSourceResume(base, token.value);
+  CheckExistingTarget(base, token.value);
   const auto source = base + L"-source", recovery = base + L"-recovery";
   primitive_phase = "data inventory and retirement";
   Check(CreateDirectoryW(source.c_str(), nullptr), "source dir"); Check(CreateDirectoryW(recovery.c_str(), nullptr), "recovery dir");
