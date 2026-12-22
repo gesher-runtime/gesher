@@ -9,6 +9,8 @@
 // Includes compat/webview/webview_host.cc directly to exercise the actual
 // production dispatch, completion, cancellation and readiness helpers against an
 // in-process fake ICoreWebView2 on the real Windows STA. No renderer is created.
+// Also checks ProcessFailed's log detail (ProcessFailedDetail) against fake
+// event args and environments at each SDK interface level.
 #include "../../compat/webview/webview_host.cc"
 
 #include <assert.h>
@@ -309,6 +311,135 @@ class CreationProbe final : public ICoreWebView2Environment {
       ICoreWebView2NewBrowserVersionAvailableEventHandler*, EventRegistrationToken*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE remove_NewBrowserVersionAvailable(EventRegistrationToken) override { return E_NOTIMPL; }
  private:
+  ULONG refs_ = 1;
+};
+
+// A ProcessFailed event's args as WebView2 gives them, at each SDK level: `level`
+// 1 answers only ICoreWebView2ProcessFailedEventArgs, 2 also ...Args2, 3 also
+// ...Args3. The strings are CoTaskMemAlloc'd, as WebView2's are (the caller frees).
+LPWSTR CoCopy(const wchar_t* text) {
+  const size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
+  auto* copy = static_cast<LPWSTR>(CoTaskMemAlloc(bytes));
+  assert(copy != nullptr);
+  memcpy(copy, text, bytes);
+  return copy;
+}
+
+class FakeProcessFailedArgs final : public ICoreWebView2ProcessFailedEventArgs3 {
+ public:
+  explicit FakeProcessFailedArgs(int level) : level_(level) {}
+  const wchar_t* module = L"C:\\Windows\\System32\\injected.dll";
+  HRESULT module_result = S_OK;
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+    *out = nullptr;
+    if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, IID_ICoreWebView2ProcessFailedEventArgs) ||
+        (level_ >= 2 && IsEqualIID(iid, IID_ICoreWebView2ProcessFailedEventArgs2)) ||
+        (level_ >= 3 && IsEqualIID(iid, IID_ICoreWebView2ProcessFailedEventArgs3))) {
+      *out = static_cast<ICoreWebView2ProcessFailedEventArgs3*>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG remaining = --refs_;
+    if (!remaining) delete this;
+    return remaining;
+  }
+  HRESULT STDMETHODCALLTYPE get_ProcessFailedKind(COREWEBVIEW2_PROCESS_FAILED_KIND* value) override {
+    *value = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE get_Reason(COREWEBVIEW2_PROCESS_FAILED_REASON* reason) override {
+    *reason = COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE get_ExitCode(int* exit_code) override {
+    *exit_code = static_cast<int>(0xc0000005u);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE get_ProcessDescription(LPWSTR* description) override {
+    *description = CoCopy(L"");
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE get_FrameInfosForFailedProcess(ICoreWebView2FrameInfoCollection**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE get_FailureSourceModulePath(LPWSTR* value) override {
+    *value = nullptr;
+    if (FAILED(module_result)) return module_result;
+    *value = CoCopy(module);
+    return S_OK;
+  }
+  ULONG refs() const { return refs_; }
+
+ private:
+  int level_;
+  ULONG refs_ = 1;
+};
+
+// An environment that answers ICoreWebView2Environment11 (FailureReportFolderPath)
+// when `level` is 11, and only ICoreWebView2Environment otherwise.
+class FakeFailureEnvironment final : public ICoreWebView2Environment11 {
+ public:
+  explicit FakeFailureEnvironment(int level) : level_(level) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+    *out = nullptr;
+    if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, IID_ICoreWebView2Environment) ||
+        (level_ >= 11 && IsEqualIID(iid, IID_ICoreWebView2Environment11))) {
+      *out = static_cast<ICoreWebView2Environment11*>(this);
+      AddRef();
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG remaining = --refs_;
+    if (!remaining) delete this;
+    return remaining;
+  }
+  HRESULT STDMETHODCALLTYPE get_FailureReportFolderPath(LPWSTR* value) override {
+    *value = CoCopy(L"C:\\Data\\app_webview\\EBWebView\\Crashpad\\reports");
+    return S_OK;
+  }
+  // Nothing else is called.
+  HRESULT STDMETHODCALLTYPE CreateCoreWebView2Controller(
+      HWND, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateWebResourceResponse(
+      IStream*, int, LPCWSTR, LPCWSTR, ICoreWebView2WebResourceResponse**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE get_BrowserVersionString(LPWSTR*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE add_NewBrowserVersionAvailable(
+      ICoreWebView2NewBrowserVersionAvailableEventHandler*, EventRegistrationToken*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE remove_NewBrowserVersionAvailable(EventRegistrationToken) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateWebResourceRequest(
+      LPCWSTR, LPCWSTR, IStream*, LPCWSTR, ICoreWebView2WebResourceRequest**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateCoreWebView2CompositionController(
+      HWND, ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateCoreWebView2PointerInfo(ICoreWebView2PointerInfo**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetAutomationProviderForWindow(HWND, IUnknown**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE add_BrowserProcessExited(
+      ICoreWebView2BrowserProcessExitedEventHandler*, EventRegistrationToken*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE remove_BrowserProcessExited(EventRegistrationToken) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreatePrintSettings(ICoreWebView2PrintSettings**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE get_UserDataFolder(LPWSTR*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE add_ProcessInfosChanged(
+      ICoreWebView2ProcessInfosChangedEventHandler*, EventRegistrationToken*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE remove_ProcessInfosChanged(EventRegistrationToken) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetProcessInfos(ICoreWebView2ProcessInfoCollection**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateContextMenuItem(
+      LPCWSTR, IStream*, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND, ICoreWebView2ContextMenuItem**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateCoreWebView2ControllerOptions(ICoreWebView2ControllerOptions**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateCoreWebView2ControllerWithOptions(
+      HWND, ICoreWebView2ControllerOptions*, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateCoreWebView2CompositionControllerWithOptions(
+      HWND, ICoreWebView2ControllerOptions*,
+      ICoreWebView2CreateCoreWebView2CompositionControllerCompletedHandler*) override { return E_NOTIMPL; }
+  ULONG refs() const { return refs_; }
+
+ private:
+  int level_;
   ULONG refs_ = 1;
 };
 
@@ -618,9 +749,42 @@ void ControllerWaitsForCompleteSetup() {
   }
 }
 
+// ProcessFailed's log detail through the production ProcessFailedDetail: each
+// field only when the runtime's interface answers it, nothing for an older one,
+// and every interface queried is released.
+void ProcessFailedDetailFields() {
+  const std::wstring kModule = L" module=C:\\Windows\\System32\\injected.dll";
+  const std::wstring kReports = L" crash_reports=C:\\Data\\app_webview\\EBWebView\\Crashpad\\reports";
+  auto detail = [](int args_level, int env_level, HRESULT module_result = S_OK) {
+    auto* args = new FakeProcessFailedArgs(args_level);
+    args->module_result = module_result;
+    FakeFailureEnvironment* env = env_level ? new FakeFailureEnvironment(env_level) : nullptr;
+    const std::wstring result = ProcessFailedDetail(args, env);
+    assert(args->refs() == 1);
+    args->Release();
+    if (env) {
+      assert(env->refs() == 1);
+      env->Release();
+    }
+    return result;
+  };
+  // An empty process description is left out, as before.
+  assert(detail(3, 11) == L"reason=3 exit=0xc0000005" + kModule + kReports);
+  assert(detail(3, 1) == L"reason=3 exit=0xc0000005" + kModule);
+  assert(detail(3, 0) == L"reason=3 exit=0xc0000005" + kModule);
+  assert(detail(2, 11) == L"reason=3 exit=0xc0000005" + kReports);
+  assert(detail(2, 1) == L"reason=3 exit=0xc0000005");
+  assert(detail(1, 1).empty());
+  assert(detail(1, 11) == kReports.substr(1));
+  // The runtime does not know the module: no field, the others stay.
+  assert(detail(3, 11, E_FAIL) == L"reason=3 exit=0xc0000005" + kReports);
+  assert(ProcessFailedDetail(nullptr, nullptr).empty());
+}
+
 }  // namespace
 
 int main() {
+  ProcessFailedDetailFields();
   PendingStartupCoalescingAndOrdering();
   InterleavedNavigationsAndEmptyClear();
   ScriptFailuresBlockDependentNavigation();
@@ -629,5 +793,5 @@ int main() {
   ControllerCompletionLeavesCallback();
   ControllerWaitsForCompleteSetup();
   assert(Host::ShutdownIdle(10000) == 1);
-  puts("webview_document_script_test: actual startup, script, cancellation, failure, and lifecycle queues passed");
+  puts("webview_document_script_test: actual startup, script, cancellation, failure, and lifecycle queues and process failure detail passed");
 }

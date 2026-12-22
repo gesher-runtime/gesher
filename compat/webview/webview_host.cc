@@ -364,6 +364,59 @@ std::wstring Hex(HRESULT hr) {
   return buf;
 }
 
+// ProcessFailed's detail, for the log (docs/webview.md, "A failed WebView2
+// process"): what the runtime says about the failure, each field only when its
+// interface is there and gives it, space-separated, e.g.
+//   reason=3 exit=0xc0000005 process=... module=C:\...\foo.dll crash_reports=C:\...\reports
+// ICoreWebView2ProcessFailedEventArgs2: the reason (COREWEBVIEW2_PROCESS_FAILED_REASON:
+// crashed, terminated, launch failed, out of memory...), the exit code (an NTSTATUS
+// such as 0xc0000022 when the sandbox denied it) and which process it was.
+// ICoreWebView2ProcessFailedEventArgs3: the module the crash happened in, when the
+// runtime knows it. ICoreWebView2Environment11 (of `env`, the failed WebView's
+// environment): the folder Crashpad writes this environment's crash reports to.
+// Only reads: nothing here changes how a failure is handled.
+std::wstring ProcessFailedDetail(ICoreWebView2ProcessFailedEventArgs* args,
+                                 ICoreWebView2Environment* env) {
+  std::wstring detail;
+  auto add = [&detail](const wchar_t* key, const std::wstring& value) {
+    if (!detail.empty()) detail += L' ';
+    detail += key;
+    detail += L'=';
+    detail += value;
+  };
+  if (args == nullptr) return detail;
+  Com<ICoreWebView2ProcessFailedEventArgs2> failed;
+  if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2,
+                                     reinterpret_cast<void**>(failed.Put()))) &&
+      failed) {
+    COREWEBVIEW2_PROCESS_FAILED_REASON reason = COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+    int exit_code = 0;
+    CoString description;
+    if (SUCCEEDED(failed->get_Reason(&reason))) add(L"reason", std::to_wstring(static_cast<int>(reason)));
+    if (SUCCEEDED(failed->get_ExitCode(&exit_code))) add(L"exit", Hex(static_cast<HRESULT>(exit_code)));
+    if (SUCCEEDED(failed->get_ProcessDescription(description.Put())) && !description.str().empty())
+      add(L"process", description.str());
+  }
+  Com<ICoreWebView2ProcessFailedEventArgs3> failed3;
+  if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs3,
+                                     reinterpret_cast<void**>(failed3.Put()))) &&
+      failed3) {
+    CoString module;
+    if (SUCCEEDED(failed3->get_FailureSourceModulePath(module.Put())) && !module.str().empty())
+      add(L"module", module.str());
+  }
+  Com<ICoreWebView2Environment11> env11;
+  if (env != nullptr &&
+      SUCCEEDED(env->QueryInterface(IID_ICoreWebView2Environment11,
+                                    reinterpret_cast<void**>(env11.Put()))) &&
+      env11) {
+    CoString reports;
+    if (SUCCEEDED(env11->get_FailureReportFolderPath(reports.Put())) && !reports.str().empty())
+      add(L"crash_reports", reports.str());
+  }
+  return detail;
+}
+
 // --- The environment -------------------------------------------------------
 
 std::mutex g_config_mutex;
@@ -1980,29 +2033,7 @@ bool AddHandlers(const std::shared_ptr<Impl>& shared) {
                         COREWEBVIEW2_PROCESS_FAILED_KIND kind =
                             COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
                         args->get_ProcessFailedKind(&kind);
-                        // Why, when the runtime says (ICoreWebView2ProcessFailedEventArgs2):
-                        // its reason (COREWEBVIEW2_PROCESS_FAILED_REASON: crashed, terminated,
-                        // launch failed, out of memory...), the exit code (an NTSTATUS such as
-                        // 0xc0000022 when the sandbox denied it) and which process it was.
-                        std::wstring detail;
-                        Com<ICoreWebView2ProcessFailedEventArgs2> failed;
-                        if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2,
-                                                           reinterpret_cast<void**>(failed.Put()))) &&
-                            failed) {
-                          COREWEBVIEW2_PROCESS_FAILED_REASON reason =
-                              COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
-                          int exit_code = 0;
-                          CoString description;
-                          if (SUCCEEDED(failed->get_Reason(&reason)))
-                            detail += L"reason=" + std::to_wstring(static_cast<int>(reason));
-                          if (SUCCEEDED(failed->get_ExitCode(&exit_code)))
-                            detail += (detail.empty() ? L"" : L" ") + std::wstring(L"exit=") +
-                                      Hex(static_cast<HRESULT>(exit_code));
-                          if (SUCCEEDED(failed->get_ProcessDescription(description.Put())) &&
-                              !description.str().empty())
-                            detail += (detail.empty() ? L"" : L" ") + std::wstring(L"process=") +
-                                      description.str();
-                        }
+                        std::wstring detail = ProcessFailedDetail(args, impl->env.get());
                         // The browser process ended with this environment: a WebView the app
                         // creates from now on (after handling onRenderProcessGone) needs a
                         // new environment, as WebView2's own samples recreate it after a
