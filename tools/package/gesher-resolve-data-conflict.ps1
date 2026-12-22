@@ -313,7 +313,8 @@ public static class GesherDataConflict {
             if (error < 0) throw new Win32Exception((int)RtlNtStatusToDosError(error), "Move into " + leaf);
         } finally { if (held) directory.DangerousRelease(); }
     }
-    // Appends and flushes; the handle stays open (a receipt is renamed after).
+    // Appends and flushes; the handle stays open (a receipt is renamed after,
+    // and the record gets its later lines through the same handle).
     static void WriteAll(SafeFileHandle file, string text) {
         byte[] bytes = new UTF8Encoding(false).GetBytes(text);
         uint written;
@@ -396,22 +397,25 @@ public static class GesherDataConflict {
             string destination = Path.Combine(folder, leaf);
             // The record is written and flushed before anything moves: a crash
             // leaves either the folder in place or the folder in recovery, and
-            // this record says which move was started.
-            using (var record = CreateRelative(operationHandle, "choice.txt", false, 2, 0x120116, sddl)) {
-                WriteAll(record, "Gesher data conflict choice v1\r\nChoice: " + choice + "\r\nDesktop SID: " + desktop +
-                    "\r\nProtected data folder: " + target + "\r\nOld desktop data folder: " + legacy +
-                    "\r\nMoving: " + movedPath + "\r\nTo: " + destination +
-                    "\r\nStarted UTC: " + Stamp(now) + "\r\n");
-            }
+            // this record says which move was started. It is created once and
+            // held, unshared, until the helper ends: every later line goes
+            // through this handle, never by its name again, so nothing put
+            // under that name meanwhile (a link to another file, in a backup
+            // folder the desktop user can change) is ever written to.
+            var record = CreateRelative(operationHandle, "choice.txt", false, 2, 0x120116, sddl); pins.Add(record); // FILE_CREATE
+            WriteAll(record, "Gesher data conflict choice v1\r\nChoice: " + choice + "\r\nDesktop SID: " + desktop +
+                "\r\nProtected data folder: " + target + "\r\nOld desktop data folder: " + legacy +
+                "\r\nMoving: " + movedPath + "\r\nTo: " + destination +
+                "\r\nStarted UTC: " + Stamp(now) + "\r\n");
             if (!keepProtected) {
                 // An earlier Keep current data must not keep a protected folder
                 // that this answer moves away: nothing moves while it stays.
                 int removed = RemoveReceipt(stateHandle);
                 if (removed != 0 && removed != 2) {
-                    AppendRecord(operationHandle, "Not moved UTC: " + Stamp(DateTime.UtcNow) + " (earlier keep receipt not removed, Windows error " + removed + ")\r\n");
+                    WriteAll(record, "Not moved UTC: " + Stamp(DateTime.UtcNow) + " (earlier keep receipt not removed, Windows error " + removed + ")\r\n");
                     throw new InvalidOperationException("An earlier keep receipt could not be removed (Windows error " + removed + "); nothing was moved. Record: " + folder);
                 }
-                if (removed == 0) AppendRecord(operationHandle, "Removed earlier keep receipt UTC: " + Stamp(DateTime.UtcNow) + "\r\n");
+                if (removed == 0) WriteAll(record, "Removed earlier keep receipt UTC: " + Stamp(DateTime.UtcNow) + "\r\n");
             }
             bool receipt = false;
             try {
@@ -432,7 +436,7 @@ public static class GesherDataConflict {
                     int removed = RemoveReceipt(stateHandle);
                     line += removed == 0 ? "Keep receipt removed\r\n" : "Keep receipt not removed (Windows error " + removed + ")\r\n";
                 }
-                AppendRecord(operationHandle, line);
+                WriteAll(record, line);
                 if (e.NativeErrorCode == 5 || e.NativeErrorCode == 32 || e.NativeErrorCode == 33)
                     throw new InUse("The folder to move is in use; nothing was moved: " + movedPath, e);
                 if (e.NativeErrorCode == 17) throw new Refused("The folder to move is on another volume; nothing was moved", true);
@@ -445,12 +449,9 @@ public static class GesherDataConflict {
                 if (!Same(Identity(check), movedId)) throw new InvalidOperationException("The moved folder differs; export diagnostics. Record: " + folder);
             }
             if (StillAt(movedPath, movedId)) throw new InvalidOperationException("The folder is still at " + movedPath + "; export diagnostics. Record: " + folder);
-            AppendRecord(operationHandle, "Completed UTC: " + Stamp(DateTime.UtcNow) + "\r\n");
+            WriteAll(record, "Completed UTC: " + Stamp(DateTime.UtcNow) + "\r\n");
             return folder;
         } finally { for (int i = pins.Count - 1; i >= 0; i--) pins[i].Dispose(); }
-    }
-    static void AppendRecord(SafeFileHandle operation, string text) {
-        using (var record = CreateRelative(operation, "choice.txt", false, 1, 0x120116, null)) WriteAll(record, text);
     }
     // Deletes the keep receipt: 0, or the Windows error (2 when there is none).
     static int RemoveReceipt(SafeFileHandle state) {

@@ -69,11 +69,19 @@ try { $empty = -join ($sha.ComputeHash([byte[]]@()) | ForEach-Object { $_.ToStri
 Assert-Conflict ([GesherDataConflict]::DefaultRealm -ceq "desktop-$empty") 'The default realm is not the hash of the empty profile'
 $helperSource = [IO.File]::ReadAllText((Join-Path $package 'gesher-resolve-data-conflict.ps1'))
 # The order that keeps a crash consistent: record, receipt, move; no delete of data.
-$recordAt = $helperSource.IndexOf('using (var record = CreateRelative(operationHandle, "choice.txt", false, 2,')
+$recordAt = $helperSource.IndexOf('var record = CreateRelative(operationHandle, "choice.txt", false, 2,')
 $receiptAt = $helperSource.IndexOf('WriteAll(file, KeptTargetText(targetId.VolumeSerialNumber, targetId.FileId));')
 $moveAt = $helperSource.IndexOf('Rename(moved, operationHandle, leaf, false);')
 Assert-Conflict ($recordAt -gt 0 -and $receiptAt -gt $recordAt -and $moveAt -gt $receiptAt) 'The record, the receipt and the move are no longer in crash-safe order'
 Assert-Conflict (-not $helperSource.Contains('Directory.Delete') -and -not $helperSource.Contains('Remove-Item')) 'The helper deletes a folder'
+# The record is created once (FILE_CREATE, never through a link) and held for
+# the helper's whole run: every later line goes through that handle, never by
+# its name, so a name swapped in the meantime is never written to.
+Assert-Conflict ([regex]::Matches($helperSource, '"choice\.txt"').Count -eq 1 -and $helperSource.Contains('pins.Add(record);') -and
+    -not $helperSource.Contains('AppendRecord')) 'The choice record is opened again by its name after it was created'
+foreach ($line in 'WriteAll(record, "Completed UTC: "', 'WriteAll(record, line);', 'WriteAll(record, "Removed earlier keep receipt UTC: "') {
+    Assert-Conflict ($helperSource.Contains($line)) "A later record line is no longer written through the held handle: $line"
+}
 # Every refusal that ties the folders to this account comes before the first
 # object is created: a migration journal (exit 10), an old folder outside the
 # account's profile or owned by someone else (exit 11).
