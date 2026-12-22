@@ -188,11 +188,26 @@ public final class AccountChooserTest {
         require(candidates(session(one)).isEmpty(),"Replacement client inherited chooser access"); set(caller,"code",clientCode);
         require(launches.get()==0,"A selection or cancellation launched Add");
         AtomicInteger addDialogs=new AtomicInteger();
+        AtomicReference<String[]> typeRows=new AtomicReference<>();
         require(run(session(new Intent()),a->{
             int n=addDialogs.incrementAndGet();
             if(n==1){require((Boolean)a[2],"Registered type cannot be added");return -2;}
-            require(!(Boolean)a[2],"Type picker offered recursive Add");return -1;
+            require(!(Boolean)a[2],"Type picker offered recursive Add");typeRows.set((String[])a[1]);return -1;
         },new AtomicInteger(),launches)==null && addDialogs.get()==2 && launches.get()==0,"Add did not require a separate explicit type choice");
+        // The type step names the authenticator by its label, with the type (issue #887:
+        // a bare "com.google"), from the authenticator APK's own resources.
+        require(Arrays.asList(typeRows.get()).equals(Arrays.asList("Gesher Device Services ("+TYPE+")")),
+                "Type picker did not show the authenticator's label: "+Arrays.toString(typeRows.get()));
+        Method typeLabel=method(sessionType,"typeLabel",String.class);
+        require(TYPE.equals(typeLabel.invoke(session(new Intent().putExtra("allowableAccountTypes",new String[]{"other.type"})),TYPE)),
+                "A type the request does not allow was described by its authenticator");
+        require("unknown.type".equals(typeLabel.invoke(session(new Intent()),"unknown.type")),
+                "A type without an authenticator was not shown as itself");
+        Method labelText=method(service,"typeLabelText",CharSequence.class);
+        require("Google".equals(labelText.invoke(null," Google\n")) && labelText.invoke(null," \t ")==null
+                && labelText.invoke(null,(Object)null)==null,"Authenticator label not reduced to one trimmed line");
+        require("a b".equals(labelText.invoke(null,"a\u0000b")),"Control character kept in an authenticator label");
+        require(((String)labelText.invoke(null,new String(new char[5000]).replace('\0','x'))).length()==200,"Authenticator label not bounded");
 
         // Exercise the actual platform-component route with an attached synthetic activity.
         Object tasks=make(atm,new Class<?>[]{pm},packages);

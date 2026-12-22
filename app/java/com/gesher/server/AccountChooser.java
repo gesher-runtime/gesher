@@ -76,9 +76,13 @@ final class AccountChooser {
                     finish(result); return;
                 }
                 if (selected != -2 || types.isEmpty()) break;
-                // Adding and choosing an account are separate explicit decisions.
-                int type = mDialog.choose(mSession.packageName(), types.toArray(new String[0]),
-                        false, this::active);
+                // Adding and choosing an account are separate explicit decisions. A type is
+                // shown by its authenticator's label, as Settings lists it, with the type.
+                String[] typeLabels = new String[types.size()];
+                for (int i = 0; i < typeLabels.length; i++) {
+                    typeLabels[i] = mSession.typeLabel(types.get(i));
+                }
+                int type = mDialog.choose(mSession.packageName(), typeLabels, false, this::active);
                 if (!active() || type < 0 || type >= types.size()) break;
                 if (!mSession.add(types.get(type), mLauncher, this::active)) break;
             }

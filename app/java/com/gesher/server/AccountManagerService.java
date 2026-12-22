@@ -107,10 +107,17 @@ public final class AccountManagerService extends IAccountManager.Default {
         final ComponentName service;
         final int label, icon, smallIcon, preferences;
         final boolean customTokens;
+        /** The label's text in the device's locales (null: none), for the account chooser. */
+        final String labelText;
         long removalEpoch;
 
         Authenticator(String type, ComponentName service, int label, int icon, int smallIcon,
                 int preferences, boolean customTokens) {
+            this(type, service, label, icon, smallIcon, preferences, customTokens, null);
+        }
+
+        Authenticator(String type, ComponentName service, int label, int icon, int smallIcon,
+                int preferences, boolean customTokens, String labelText) {
             this.type = type;
             this.service = service;
             this.label = label;
@@ -118,8 +125,26 @@ public final class AccountManagerService extends IAccountManager.Default {
             this.smallIcon = smallIcon;
             this.preferences = preferences;
             this.customTokens = customTokens;
+            this.labelText = labelText;
         }
     }
+
+    /**
+     * An authenticator's label as the account chooser shows it: one line of at most
+     * {@link #MAX_TYPE_LABEL} characters, or null when it has none.
+     */
+    static String typeLabelText(CharSequence label) {
+        if (label == null) return null;
+        StringBuilder text = new StringBuilder(Math.min(label.length(), MAX_TYPE_LABEL));
+        for (int i = 0; i < label.length() && text.length() < MAX_TYPE_LABEL; i++) {
+            char c = label.charAt(i);
+            text.append(Character.isISOControl(c) ? ' ' : c);
+        }
+        String value = text.toString().trim();
+        return value.isEmpty() ? null : value;
+    }
+
+    static final int MAX_TYPE_LABEL = 200;
 
     private final ActivityManagerService mAm;
     private final PackageManagerService mPm;
@@ -436,6 +461,18 @@ public final class AccountManagerService extends IAccountManager.Default {
                 }
                 return result;
             }
+        }
+        /**
+         * How the chooser names an account type it offers to add: the authenticator's label
+         * with the type, as {@code "Google (com.google)"}; the type alone without a label.
+         */
+        String typeLabel(String type) {
+            Authenticator owner;
+            synchronized (AccountManagerService.this) {
+                owner = permittedType(type) ? authenticator(type) : null;
+            }
+            String label = owner == null ? null : owner.labelText;
+            return label == null || label.equals(type) ? type : label + " (" + type + ")";
         }
         Intent select(Account account, AccountChooser.Lifetime lifetime) {
             synchronized (AccountManagerService.this) {
@@ -1806,6 +1843,8 @@ public final class AccountManagerService extends IAccountManager.Default {
             metrics.setToDefaults();
             Configuration config = new Configuration();
             config.setToDefaults();
+            // The device's locales, as the app's own Resources read them (the label).
+            config.setLocales(com.gesher.app.locale.SystemLocale.locales());
             Resources res = new Resources(assets, metrics, config);
             try (XmlResourceParser parser = res.getXml(xml)) {
                 int event;
@@ -1821,18 +1860,29 @@ public final class AccountManagerService extends IAccountManager.Default {
                 type = typeId != 0 ? res.getString(typeId)
                         : parser.getAttributeValue(ANDROID_NS, "accountType");
                 if (type == null || type.isEmpty()) return null;
-                return new Authenticator(type, component,
-                        parser.getAttributeResourceValue(ANDROID_NS, "label", 0),
+                int label = parser.getAttributeResourceValue(ANDROID_NS, "label", 0);
+                return new Authenticator(type, component, label,
                         parser.getAttributeResourceValue(ANDROID_NS, "icon", 0),
                         parser.getAttributeResourceValue(ANDROID_NS, "smallIcon", 0),
                         parser.getAttributeResourceValue(ANDROID_NS, "accountPreferences", 0),
                         parser.getAttributeBooleanValue(ANDROID_NS, "customTokens", false)
                                 || Boolean.TRUE.equals(service.metaData.get(
-                                        AccountManager.AUTHENTICATOR_META_DATA_NAME + ".customTokens")));
+                                        AccountManager.AUTHENTICATOR_META_DATA_NAME + ".customTokens")),
+                        labelText(res, label));
             }
         } catch (Exception e) {
             SystemServer.log(TAG + "the authenticator of " + component.flattenToShortString()
                     + " was not read: " + e);
+            return null;
+        }
+    }
+
+    /** The label resource's text, as Settings' account type list reads it (null: none). */
+    private static String labelText(Resources res, int label) {
+        if (label == 0) return null;
+        try {
+            return typeLabelText(res.getText(label));
+        } catch (Resources.NotFoundException e) {
             return null;
         }
     }

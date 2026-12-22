@@ -644,7 +644,10 @@ Selection persists user-managed visibility for the original caller's code identi
 and returns only Android's account-name/type result. It grants no credential scope
 or authenticated status. Add requires an explicit user action and account-type
 choice, uses the installed authenticator's validated activity/session, and returns
-to account selection without granting visibility automatically. Missing native UI,
+to account selection without granting visibility automatically. The account-type
+choice names each type by its authenticator's label, read from the authenticator's
+own resources in the device's locales, followed by the type (microG's `Google
+(com.google)`); a type whose authenticator has no label is shown as the type alone. Missing native UI,
 invalid responses and unsupported requests cancel instead of synthesizing an account.
 
 An activity starting another package can pass its captured window mode to that
