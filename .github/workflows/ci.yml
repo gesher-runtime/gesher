@@ -529,6 +529,17 @@ jobs:
         run: |
           & .\hello-owner.exe
           if ($LASTEXITCODE -ne 0) { throw 'Windows Hello prompt-owner contracts failed' }
+      - name: Build actual Windows Hello key contracts (ADR 0102)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /Icompat\devices tests\biometrics\hello_key_windows_test.cc compat\devices\hello_key_win.cc compat\devices\hello_owner.cc compat\devices\hello_win.cc compat\devices\winrt.cc /Fe:hello-key-windows.exe ole32.lib user32.lib
+      - name: Windows Hello key support, statuses, cancellation and owner refusal without UI
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & .\hello-key-windows.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Hello key contracts failed' }
       - name: Build fingerprint prompt timer failure contracts without WinBio (ADR 0100)
         if: ${{ !cancelled() }}
         shell: cmd
@@ -1349,6 +1360,9 @@ jobs:
       - name: Biometric and device-credential auth service contracts (ADR 0091)
         if: matrix.group == 'java'
         run: python3 tools/test_auth_service_contracts.py --java-home "$JAVA_HOME"
+      - name: Windows Hello key backend contracts (ADR 0102)
+        if: matrix.group == 'java'
+        run: python3 tools/test_windows_hello_keys.py --java-home "$JAVA_HOME"
 
       - name: MediaDataSource adapter contracts with checked JNI and UBSan
         if: matrix.group == 'media'

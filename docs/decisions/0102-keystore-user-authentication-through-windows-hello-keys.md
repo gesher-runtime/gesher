@@ -8,7 +8,9 @@ protected by a Windows Hello key and released only after a fresh Windows Hello c
 (fingerprint or PIN), for that operation or within the key's validity duration; no prompt
 when an app loads; existing keys stay as they are, with no migration; losing Windows Hello
 (reset, TPM cleared) loses those keys; the DPAPI store of every other key is unchanged.
-Nothing here is implemented except the manual probe `tests/biometrics/hello_key_probe.cc`.
+Implemented so far: the manual probe `tests/biometrics/hello_key_probe.cc` (step 1) and the
+native KeyCredential backend with its JNI and Java backend, which nothing calls yet
+(step 2, `compat/devices/hello_key_win.cc`, `WindowsHelloKeys`).
 
 ## Context
 
@@ -377,9 +379,13 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   process death; root creation with a first signature that does not verify as PKCS#1 v1.5
   (a PSS or garbage double): credential deleted, no `GKR1`, the stage logged, no STRONG,
   no second prompt on the same Windows build and one new attempt after a build change.
-- **Native**: the KeyCredential backend (`compat/devices/hello_key_win.cc`) against a
-  controlled WinRT boundary on the Windows CI runners (MSVC `/W4 /WX`, as the WinBio
-  fixtures), and its unsupported path under Wine.
+- **Native** (step 2, done): the KeyCredential backend (`compat/devices/hello_key_win.cc`)
+  against a controlled WinRT boundary (`tests/biometrics/hello_key_windows_test.cc`: fake
+  activation factories, credentials and asynchronous operations; status and HRESULT
+  mapping, cancellation, owner refusal, bringing the dialog to the front, reference
+  counts) on both Windows CI runners (MSVC `/W4 /WX`, as the WinBio fixtures), and its
+  unsupported path and the fakes under Wine. The Java backend over doubles of its natives
+  (`tools/test_windows_hello_keys.py`).
 - **Real machine only**: `tests/apps/keystore` extended with auth-bound keys and a
   `CryptoObject` prompt; reboot survival; Hello reset; finger enrollment change; a banking
   app's fingerprint login.
@@ -389,6 +395,16 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
 1. This record and the probe; the probe's results on a real machine. Done.
 2. Native KeyCredential backend and JNI (availability, open, create, sign with cancel and
    owner window), Java `WindowsHelloKeyBackend` with no production caller; native tests.
+   Done: `compat/devices/hello_key_win.{h,cc}` and `hello_key_jni.cc`, with
+   `WindowsHelloKeyBackend` and `WindowsHelloKeys` (null without the natives). Create and
+   sign start only for a process that owns the foreground window (else `NOT_FOREGROUND`,
+   no dialog), use the plain calls, and bring Windows Hello's dialog ("Credential Dialog
+   Xaml Host") in front of that window for its first 3 s while the app is still in front;
+   the window-owned calls wait for their published definitions. Cancel goes through
+   `IAsyncInfo` with a 5 s grace, after which the operation is abandoned unread. Every
+   `KeyCredentialStatus` is reported as itself; an unknown status, an empty key or
+   signature and every failing HRESULT are `FAILED` with that HRESULT. The backend also
+   offers the root's PKCS#1 v1.5 check (`verifiesAsPkcs1Sha256`).
 3. The root (GKR1) in the system server and the four `auth` transactions, with contract
    tests; still no caller in apps.
 4. App provider: `KeyStoreCryptoOperation` on every SPI, per-use and timeout state

@@ -50,6 +50,7 @@ STEP_GROUPS = {
     'Text-to-speech engine contracts (docs/tts.md)': 'java',
     'Speech recognition service contracts (docs/speech-recognition.md)': 'java',
     'Biometric and device-credential auth service contracts (ADR 0091)': 'java',
+    'Windows Hello key backend contracts (ADR 0102)': 'java',
     'Settings context bootstrap and deferred construction contracts': 'java',
     'Control Center request publication and launcher cleanup': 'java',
     'APK native library filename contracts': 'java',
@@ -208,6 +209,7 @@ SCRIPT_GROUPS = {
     'tools/test_webview_owned_streams.py': {'media'},
     'tools/test_webview_popup_script.py': {'java'},
     'tools/test_wide_ascii_performance_evidence.py': {'native'},
+    'tools/test_windows_hello_keys.py': {'java'},
     'tools/test_zygote_child_lifetime.py': {'java'},
 }
 

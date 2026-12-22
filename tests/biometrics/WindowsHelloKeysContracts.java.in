@@ -1,0 +1,435 @@
+// Host contracts for com.gesher.server.WindowsHelloKeys and WindowsHelloKeyBackend
+// (ADR 0102 step 2), compiled by tools/test_windows_hello_keys.py. Both production files
+// are pasted below unchanged apart from their package and imports; WindowsHelloKeys'
+// JNI declarations are replaced by calls into KeysNative, a scripted double of
+// compat/devices/hello_key_jni.cc. No Windows call is made.
+
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.MGF1ParameterSpec;
+import java.security.spec.PSSParameterSpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class WindowsHelloKeysContracts {
+    static int checks;
+    static int failures;
+
+    static void check(boolean ok, String what) {
+        checks++;
+        if (!ok) failures++;
+        System.out.println((ok ? "PASS " : "FAIL ") + what);
+    }
+
+    public static void main(String[] args) throws Exception {
+        linking();
+        supportedAndOpen();
+        arguments();
+        notStarted();
+        createLifecycle();
+        signLifecycle();
+        resultNames();
+        pkcs1();
+        System.out.println(checks + " checks, " + failures + " failures");
+        if (failures != 0) System.exit(1);
+    }
+
+    static void linking() {
+        KeysNative.reset();
+        KeysNative.linked = false;
+        check(WindowsHelloKeys.create() == null, "without the natives there is no backend");
+        KeysNative.reset();
+        check(WindowsHelloKeys.create() != null, "with them there is one");
+        check(KeysNative.calls.equals(List.of("cancel 0")),
+                "and creating it asks Windows nothing");
+    }
+
+    static void supportedAndOpen() {
+        KeysNative.reset();
+        WindowsHelloKeys keys = WindowsHelloKeys.create();
+        KeysNative.supported = 1;
+        check(keys.supported() == WindowsHelloKeyBackend.SUPPORTED, "1 is SUPPORTED");
+        KeysNative.supported = 0;
+        check(keys.supported() == WindowsHelloKeyBackend.NOT_SUPPORTED, "0 is NOT_SUPPORTED");
+        KeysNative.supported = -1;
+        check(keys.supported() == WindowsHelloKeyBackend.FAILED, "-1 is FAILED");
+        KeysNative.supported = 7;
+        check(keys.supported() == WindowsHelloKeyBackend.FAILED, "an unknown answer is FAILED");
+
+        byte[] spki = {0x30, 0x0d, 0x01};
+        KeysNative.script(WindowsHelloKeyBackend.SUCCESS, 0, spki);
+        WindowsHelloKeyBackend.Result r = keys.open("Gesher keystore 1");
+        check(r.succeeded() && Arrays.equals(r.bytes, spki) && "Gesher keystore 1".equals(KeysNative.name),
+                "open returns the public key of the named credential");
+        KeysNative.script(WindowsHelloKeyBackend.SUCCESS, 0, null);
+        r = keys.open("Gesher keystore 1");
+        check(r.status == WindowsHelloKeyBackend.FAILED && r.bytes == null,
+                "an open that succeeds without a key is FAILED");
+        KeysNative.script(WindowsHelloKeyBackend.NOT_FOUND, 0, spki);
+        r = keys.open("Gesher keystore 1");
+        check(r.status == WindowsHelloKeyBackend.NOT_FOUND && r.bytes == null,
+                "NOT_FOUND carries no bytes");
+        KeysNative.script(42, 0, null);
+        r = keys.open("Gesher keystore 1");
+        check(r.status == WindowsHelloKeyBackend.FAILED && r.hresult == 0x8000FFFF,
+                "a status unknown here is FAILED with E_UNEXPECTED");
+        KeysNative.script(WindowsHelloKeyBackend.FAILED, 0x80004001, null);
+        r = keys.open("Gesher keystore 1");
+        check(r.status == WindowsHelloKeyBackend.FAILED && r.hresult == 0x80004001,
+                "a failure keeps Windows' HRESULT");
+
+        KeysNative.script(WindowsHelloKeyBackend.SUCCESS, 0, null);
+        check(keys.delete("Gesher keystore 1").succeeded(), "delete reports success");
+        KeysNative.script(WindowsHelloKeyBackend.FAILED, 0x80090016, null);
+        r = keys.delete("Gesher keystore 1");
+        check(r.status == WindowsHelloKeyBackend.FAILED && r.hresult == 0x80090016,
+                "and Windows' HRESULT when it fails");
+    }
+
+    static void arguments() {
+        KeysNative.reset();
+        WindowsHelloKeys keys = WindowsHelloKeys.create();
+        KeysNative.calls.clear();
+        String tooLong = "x".repeat(WindowsHelloKeyBackend.MAX_NAME_LENGTH + 1);
+        for (String name : new String[] {null, "", tooLong}) {
+            check(throwsIllegalArgument(() -> keys.open(name)), "open refuses a bad name");
+            check(throwsIllegalArgument(() -> keys.delete(name)), "delete refuses a bad name");
+            check(throwsIllegalArgument(() -> keys.create(1, name, false, r -> { })),
+                    "create refuses a bad name");
+            check(throwsIllegalArgument(() -> keys.sign(1, name, new byte[32], r -> { })),
+                    "sign refuses a bad name");
+        }
+        for (byte[] data : new byte[][] {null, new byte[0],
+                new byte[WindowsHelloKeyBackend.MAX_SIGN_BYTES + 1]}) {
+            check(throwsIllegalArgument(() -> keys.sign(1, "Gesher keystore 1", data, r -> { })),
+                    "sign refuses no data or too much");
+        }
+        check(KeysNative.calls.isEmpty(), "a refused argument reaches no native");
+    }
+
+    static void notStarted() throws Exception {
+        KeysNative.reset();
+        WindowsHelloKeys keys = WindowsHelloKeys.create();
+        KeysNative.startHandle = 0;
+        KeysNative.startOut = new int[] {WindowsHelloKeyBackend.NOT_FOREGROUND, 0};
+        Recorder recorder = new Recorder();
+        keys.create(17, "Gesher keystore 1", false, recorder);
+        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.NOT_FOREGROUND,
+                "a create for an app not in front reports NOT_FOREGROUND");
+        check(recorder.thread != Thread.currentThread(), "on another thread than the caller's");
+        Thread.sleep(50);
+        check(recorder.count.get() == 1, "exactly once");
+        check(!KeysNative.calls.contains("await") && !KeysNative.calls.contains("release"),
+                "with no native operation to await or release");
+
+        KeysNative.startOut = new int[] {WindowsHelloKeyBackend.NOT_FOUND, 0};
+        recorder = new Recorder();
+        keys.sign(17, "Gesher keystore 1", new byte[32], recorder);
+        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.NOT_FOUND,
+                "a sign whose credential is gone reports NOT_FOUND");
+        KeysNative.startOut = new int[] {WindowsHelloKeyBackend.SUCCESS, 0};
+        recorder = new Recorder();
+        keys.sign(17, "Gesher keystore 1", new byte[32], recorder);
+        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.FAILED,
+                "no operation and no failure reported is still FAILED");
+    }
+
+    static void createLifecycle() throws Exception {
+        KeysNative.reset();
+        WindowsHelloKeys keys = WindowsHelloKeys.create();
+        KeysNative.startHandle = 5;
+        byte[] spki = {0x30, 0x22};
+        KeysNative.awaitResult = new int[] {WindowsHelloKeyBackend.SUCCESS, 0};
+        KeysNative.awaitBytes = spki;
+        KeysNative.gate = new CountDownLatch(1);
+        Recorder recorder = new Recorder();
+        WindowsHelloKeyBackend.Operation op = keys.create(23, "Gesher keystore 2", true, recorder);
+        check(KeysNative.pid == 23 && "Gesher keystore 2".equals(KeysNative.name) && KeysNative.replace,
+                "create passes the pid, the name and replace");
+        check(KeysNative.entered.await(2, TimeUnit.SECONDS), "the operation is awaited");
+        check(recorder.count.get() == 0, "nothing is reported while the dialog shows");
+        op.cancel();
+        check(KeysNative.calls.contains("cancel 5"), "cancel reaches the native operation");
+        KeysNative.gate.countDown();
+        check(recorder.await() && recorder.result().succeeded()
+                && Arrays.equals(recorder.result().bytes, spki),
+                "a created credential reports its public key");
+        Thread.sleep(50);
+        check(recorder.count.get() == 1, "exactly once");
+        check(count("release 5") == 1 && KeysNative.calls.indexOf("release 5")
+                > KeysNative.calls.indexOf("await 5"), "released once, after the await");
+        int cancels = count("cancel 5");
+        op.cancel();
+        check(count("cancel 5") == cancels, "a cancel after the release reaches no native");
+
+        for (int status : new int[] {WindowsHelloKeyBackend.USER_CANCELED,
+                WindowsHelloKeyBackend.ALREADY_EXISTS, WindowsHelloKeyBackend.SECURITY_DEVICE_LOCKED,
+                WindowsHelloKeyBackend.CANCELED, WindowsHelloKeyBackend.USER_PREFERS_PASSWORD}) {
+            KeysNative.awaitResult = new int[] {status, 0};
+            KeysNative.awaitBytes = spki;
+            KeysNative.gate = new CountDownLatch(0);
+            recorder = new Recorder();
+            keys.create(23, "Gesher keystore 2", false, recorder);
+            check(recorder.await() && recorder.result().status == status
+                    && recorder.result().bytes == null,
+                    "an outcome other than success is reported as itself, with no bytes");
+        }
+        KeysNative.awaitResult = new int[] {99, 0};
+        recorder = new Recorder();
+        keys.create(23, "Gesher keystore 2", false, recorder);
+        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.FAILED,
+                "an unknown outcome is FAILED");
+    }
+
+    static void signLifecycle() throws Exception {
+        KeysNative.reset();
+        WindowsHelloKeys keys = WindowsHelloKeys.create();
+        KeysNative.startHandle = 9;
+        byte[] challenge = new byte[32];
+        Arrays.fill(challenge, (byte) 0xA5);
+        byte[] signature = new byte[256];
+        Arrays.fill(signature, (byte) 0x5A);
+        KeysNative.awaitResult = new int[] {WindowsHelloKeyBackend.SUCCESS, 0};
+        KeysNative.awaitBytes = signature;
+        Recorder recorder = new Recorder();
+        keys.sign(31, "Gesher keystore 3", challenge, recorder);
+        check(recorder.await() && recorder.result().succeeded()
+                && Arrays.equals(recorder.result().bytes, signature),
+                "a sign reports the signature");
+        check(KeysNative.pid == 31 && Arrays.equals(KeysNative.data, challenge),
+                "over the data given, for the pid given");
+
+        KeysNative.awaitBytes = null;
+        recorder = new Recorder();
+        keys.sign(31, "Gesher keystore 3", challenge, recorder);
+        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.FAILED,
+                "a success without a signature is FAILED");
+
+        KeysNative.calls.clear();
+        KeysNative.awaitOutOfMemory = true;
+        recorder = new Recorder();
+        keys.sign(31, "Gesher keystore 3", challenge, recorder);
+        check(recorder.await() && recorder.result().status == WindowsHelloKeyBackend.FAILED
+                && recorder.result().hresult == 0x8007000E,
+                "a signature the VM has no room for is FAILED with E_OUTOFMEMORY");
+        Thread.sleep(50);
+        check(recorder.count.get() == 1 && count("release 9") == 1,
+                "reported once, and the operation is still released");
+    }
+
+    static void resultNames() {
+        String[] expected = {"failed", "success", "unknown-error", "not-found", "user-canceled",
+                "user-prefers-password", "already-exists", "security-device-locked", "canceled",
+                "not-foreground"};
+        boolean ok = true;
+        for (int status = -1; status <= 8; status++) {
+            ok &= expected[status + 1].equals(WindowsHelloKeyBackend.resultName(status));
+        }
+        check(ok && "failed".equals(WindowsHelloKeyBackend.resultName(57)),
+                "every result has a stable log name");
+    }
+
+    static void pkcs1() throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        KeyPair pair = generator.generateKeyPair();
+        byte[] spki = pair.getPublic().getEncoded();
+        byte[] challenge = new byte[32];
+        Arrays.fill(challenge, (byte) 0x3C);
+
+        Signature pkcs1 = Signature.getInstance("SHA256withRSA");
+        pkcs1.initSign(pair.getPrivate());
+        pkcs1.update(challenge);
+        byte[] deterministic = pkcs1.sign();
+        check(WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(spki, challenge, deterministic),
+                "a PKCS#1 v1.5 SHA-256 signature verifies");
+
+        Signature pss = Signature.getInstance("RSASSA-PSS");
+        pss.setParameter(new PSSParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, 32, 1));
+        pss.initSign(pair.getPrivate());
+        pss.update(challenge);
+        byte[] randomized = pss.sign();
+        check(!WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(spki, challenge, randomized),
+                "a PSS signature of the same data does not (the root is refused)");
+
+        byte[] other = challenge.clone();
+        other[0] ^= 1;
+        check(!WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(spki, other, deterministic),
+                "a signature of other data does not");
+        KeyPair second = generator.generateKeyPair();
+        check(!WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(second.getPublic().getEncoded(),
+                challenge, deterministic), "another key's signature does not");
+        check(!WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(new byte[] {1, 2, 3}, challenge,
+                deterministic), "a public key that does not parse does not");
+        KeyPairGenerator ec = KeyPairGenerator.getInstance("EC");
+        ec.initialize(256);
+        check(!WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(ec.generateKeyPair().getPublic()
+                .getEncoded(), challenge, deterministic), "an EC public key does not");
+        check(!WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(null, challenge, deterministic)
+                && !WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(spki, null, deterministic)
+                && !WindowsHelloKeyBackend.verifiesAsPkcs1Sha256(spki, challenge, null),
+                "nothing verifies without all three");
+        // KeyFactory and X509EncodedKeySpec are what the backend parses with.
+        PublicKey parsed = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(spki));
+        check(parsed.equals(pair.getPublic()), "the SPKI form is the one Windows returns");
+    }
+
+    static int count(String call) {
+        int n = 0;
+        synchronized (KeysNative.calls) {
+            for (String c : KeysNative.calls) if (c.equals(call)) n++;
+        }
+        return n;
+    }
+
+    interface Call {
+        void run();
+    }
+
+    static boolean throwsIllegalArgument(Call call) {
+        try {
+            call.run();
+            return false;
+        } catch (IllegalArgumentException expected) {
+            return true;
+        }
+    }
+
+    static final class Recorder implements WindowsHelloKeyBackend.Completion {
+        final AtomicInteger count = new AtomicInteger();
+        final AtomicReference<WindowsHelloKeyBackend.Result> result = new AtomicReference<>();
+        final CountDownLatch done = new CountDownLatch(1);
+        volatile Thread thread;
+
+        @Override
+        public void onResult(WindowsHelloKeyBackend.Result r) {
+            thread = Thread.currentThread();
+            result.set(r);
+            count.incrementAndGet();
+            done.countDown();
+        }
+
+        boolean await() throws InterruptedException {
+            return done.await(3, TimeUnit.SECONDS);
+        }
+
+        WindowsHelloKeyBackend.Result result() {
+            return result.get();
+        }
+    }
+
+    /** The scripted double of hello_key_jni.cc. */
+    static final class KeysNative {
+        static volatile boolean linked;
+        static volatile int supported;
+        static volatile int status;
+        static volatile int hresult;
+        static volatile byte[] bytes;
+        static volatile String name;
+        static volatile int pid;
+        static volatile boolean replace;
+        static volatile byte[] data;
+        static volatile long startHandle;
+        static volatile int[] startOut;
+        static volatile CountDownLatch gate;
+        static volatile CountDownLatch entered;
+        static volatile int[] awaitResult;
+        static volatile byte[] awaitBytes;
+        static volatile boolean awaitOutOfMemory;
+        static final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
+
+        static void reset() {
+            linked = true;
+            supported = 0;
+            script(0, 0, null);
+            name = null;
+            pid = -1;
+            replace = false;
+            data = null;
+            startHandle = 0;
+            startOut = new int[] {WindowsHelloKeyBackend.FAILED, 0x80004005};
+            gate = new CountDownLatch(0);
+            entered = new CountDownLatch(1);
+            awaitResult = new int[] {WindowsHelloKeyBackend.FAILED, 0x80004005};
+            awaitBytes = null;
+            awaitOutOfMemory = false;
+            calls.clear();
+        }
+
+        static void script(int s, int hr, byte[] b) {
+            status = s;
+            hresult = hr;
+            bytes = b;
+        }
+
+        static int supported(int[] hr) {
+            calls.add("supported");
+            hr[0] = 0;
+            return supported;
+        }
+
+        static byte[] open(String n, int[] out) {
+            calls.add("open");
+            name = n;
+            out[0] = status;
+            out[1] = hresult;
+            return bytes;
+        }
+
+        static int delete(String n, int[] hr) {
+            calls.add("delete");
+            name = n;
+            hr[0] = hresult;
+            return status;
+        }
+
+        static long start(int p, String n, boolean r, byte[] d, int[] out) {
+            calls.add("start");
+            pid = p;
+            name = n;
+            replace = r;
+            data = d == null ? null : d.clone();
+            if (startHandle == 0) {
+                out[0] = startOut[0];
+                out[1] = startOut[1];
+            }
+            return startHandle;
+        }
+
+        static byte[] await(long handle, int[] out) {
+            calls.add("await " + handle);
+            entered.countDown();
+            try {
+                gate.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            if (awaitOutOfMemory) throw new OutOfMemoryError("scripted");
+            out[0] = awaitResult[0];
+            out[1] = awaitResult[1];
+            return awaitBytes;
+        }
+
+        static void cancel(long handle) {
+            if (!linked) throw new UnsatisfiedLinkError("no natives in this runtime");
+            calls.add("cancel " + handle);
+        }
+
+        static void release(long handle) {
+            calls.add("release " + handle);
+        }
+    }
+}
+
+// PRODUCTION_KEY_BACKEND
+
+// PRODUCTION_HELLO_KEYS
