@@ -665,6 +665,23 @@ bool EfsEncrypted(HANDLE file) {
   BY_HANDLE_FILE_INFORMATION info{}; Win(GetFileInformationByHandle(file, &info));
   return (info.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED) != 0;
 }
+// The existing protected target, opened to read what it holds and its
+// security; an invalid handle when there is none. A target whose permissions
+// deny the broker that reading cannot be told empty or holding data, so it is
+// neither adopted, kept nor offered as a choice: it fails at the distinct stage
+// data.private-migration.target-existing-unreadable with ERROR_ACCESS_DENIED
+// (ADR 0101), and nothing is changed.
+Handle OpenExistingTarget(HANDLE parent, std::wstring_view leaf, const char** stage) {
+  Handle target;
+  try { target.value = Open(parent, leaf, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL,
+      FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); }
+  catch (const Failure& failure) {
+    if (failure.code == ERROR_FILE_NOT_FOUND || failure.code == ERROR_PATH_NOT_FOUND) return target;
+    if (failure.code == ERROR_ACCESS_DENIED && stage) *stage = "data.private-migration.target-existing-unreadable";
+    throw;
+  }
+  return target;
+}
 // A fresh migration (no journal) that finds the protected target already
 // present. An empty directory (no child, extended attribute or alternate
 // stream, and not EFS-encrypted) that passes the same security check as every
@@ -677,13 +694,8 @@ FILE_ID_INFO ExistingTarget(HANDLE parent, std::wstring_view leaf, const std::fu
                             const char** stage) {
   const auto mark = [stage](const char* phase) { if (stage) *stage = phase; };
   mark("data.private-migration.target-existing");
-  Handle target;
-  try { target.value = Open(parent, leaf, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL,
-      FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); }
-  catch (const Failure& failure) {
-    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
-    return {};
-  }
+  Handle target = OpenExistingTarget(parent, leaf, stage);
+  if (target.value == INVALID_HANDLE_VALUE) return {};
   Info(target.value, true);
   mark("data.private-migration.target-existing-security");
   verify(target.value);
@@ -801,13 +813,8 @@ FILE_ID_INFO KeptExistingTarget(HANDLE journal_root, HANDLE parent, std::wstring
     const std::function<void(HANDLE)>& verify, const char** stage) {
   const auto mark = [stage](const char* phase) { if (stage) *stage = phase; };
   mark("data.private-migration.target-existing");
-  Handle target;
-  try { target.value = Open(parent, leaf, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL,
-      FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); }
-  catch (const Failure& failure) {
-    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
-    return {};
-  }
+  Handle target = OpenExistingTarget(parent, leaf, stage);
+  if (target.value == INVALID_HANDLE_VALUE) return {};
   Info(target.value, true); const auto id = Id(target.value); Need(!Zero(id), ERROR_INVALID_DATA);
   if (KeptTarget(journal_root, id, stage)) mark("data.private-migration.kept-target");
   else {
@@ -829,22 +836,22 @@ FILE_ID_INFO AdoptEmptyTarget(HANDLE parent, std::wstring_view leaf, const std::
     const std::function<void(HANDLE)>& seal, const char** stage) {
   const auto mark = [stage](const char* phase) { if (stage) *stage = phase; };
   mark("data.private-migration.empty-intent");
-  Handle target;
-  try { target.value = Open(parent, leaf, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL |
-      WRITE_DAC | WRITE_OWNER, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); }
-  catch (const Failure& failure) {
-    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
-    return {};
-  }
+  Handle target = OpenExistingTarget(parent, leaf, stage);
+  if (target.value == INVALID_HANDLE_VALUE) return {};
   Info(target.value, true);
+  const auto id = Id(target.value); Need(!Zero(id), ERROR_INVALID_DATA);
   if (!EmptyDirectory(target.value)) throw Failure{ERROR_ALREADY_EXISTS};
   mark("data.private-migration.target-existing-security");
   verify(target.value);
   mark("data.private-migration.target-existing-encrypted");
   Need(!EfsEncrypted(target.value), ERROR_FILE_ENCRYPTED);
+  // Only an empty, trusted directory is opened to change its security: the
+  // same directory, by identity, as the one just inspected.
   mark("data.private-migration.target-adopt-seal");
-  seal(target.value);
-  const auto id = Id(target.value); Need(!Zero(id), ERROR_INVALID_DATA);
+  Handle sealing(Open(parent, leaf, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER, FILE_OPEN, true,
+      FILE_SHARE_READ | FILE_SHARE_WRITE));
+  Info(sealing.value, true); Need(Same(id, Id(sealing.value)), ERROR_NOT_SAME_OBJECT);
+  seal(sealing.value);
   return id;
 }
 // The completed (phase four) journal of a start that keeps the existing target

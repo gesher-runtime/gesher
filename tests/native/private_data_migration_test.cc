@@ -90,6 +90,20 @@ bool RestorePrivilege(bool enable) {
   if (!LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &privileges.Privileges[0].Luid)) return false;
   return AdjustTokenPrivileges(token.value, FALSE, &privileges, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS;
 }
+// Replaces a directory's DACL (protected) as its owner may; false when Windows
+// refuses. Owners keep READ_CONTROL and WRITE_DAC, so a fixture can restore it.
+bool Restrict(const std::wstring& path, const wchar_t* sddl) {
+  Local descriptor; PACL acl = nullptr; BOOL present = FALSE, defaulted = FALSE;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.value), nullptr) ||
+      !GetSecurityDescriptorDacl(descriptor.value, &present, &acl, &defaulted) || !present) return false;
+  Handle directory(CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  return directory.value != INVALID_HANDLE_VALUE && SetSecurityInfo(directory.value, SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
+}
+// Only SYSTEM may read it: this (non-service) test process is denied the listing.
+constexpr wchar_t kSystemOnly[] = L"D:P(A;OICI;FA;;;SY)";
+constexpr wchar_t kEveryone[] = L"D:P(A;OICI;FA;;;WD)";
 // A first migration that finds the protected target already present (ADR 0101):
 // an empty directory is adopted by identity, anything in it is a conflict that
 // changes nothing, and the adopted directory survives an interrupted copy.
@@ -153,7 +167,24 @@ void CheckExistingTarget(const std::wstring& base, HANDLE token) {
   Check(inspect(verify, &id) == ERROR_DIRECTORY && !std::strcmp(stage, "data.private-migration.target-existing"),
       "a file at the target is refused before the conflict stage");
   Check(DeleteFileW(target.c_str()), "remove target file");
-  std::puts("existing target: absent, empty (adopted), child, empty child directory, EA, stream and file passed");
+  // A target with data whose permissions deny the reader cannot be told empty
+  // or not: a distinct stage, before its security check, and nothing changes.
+  Check(CreateDirectoryW(target.c_str(), nullptr), "unreadable target");
+  Put(target + L"\\app.db", content);
+  Check(Restrict(target, kSystemOnly), "deny the reader");
+  verified = 0;
+  const DWORD unreadable = inspect(verify, &id);
+  if (unreadable == ERROR_ALREADY_EXISTS) {
+    std::puts("existing target: unreadable case skipped (directory permissions are not enforced here)");
+  } else {
+    Check(unreadable == ERROR_ACCESS_DENIED && verified == 0 && !std::strcmp(stage, "data.private-migration.target-existing-unreadable"),
+        "a target the reader is denied is reported at its own stage, not adopted");
+    std::puts("existing target: unreadable target reported at its own stage");
+  }
+  Check(Restrict(target, kEveryone), "restore the reader");
+  Check(Names(target) == std::vector<std::wstring>{L"app.db"} && DeleteFileW((target + L"\\app.db").c_str()) &&
+      RemoveDirectoryW(target.c_str()), "the unreadable target is unchanged");
+  std::puts("existing target: absent, empty (adopted), child, empty child directory, EA, stream, file and unreadable passed");
 
   primitive_phase = "adopted target publication";
   const auto journal_path = parent + L"\\journal";
@@ -376,6 +407,20 @@ void CheckKeptOrAdopted(const std::wstring& base) {
       !std::strcmp(stage, "data.private-migration.target-adopt-seal"), "an empty target without an old folder is adopted and sealed");
   Check(adopt([](HANDLE) { throw Failure{ERROR_ACCESS_DENIED}; }, &id) == ERROR_ACCESS_DENIED && sealed == 0 &&
       !std::strcmp(stage, "data.private-migration.target-existing-security"), "an untrusted empty target is neither adopted nor sealed");
+  // A target the reader is denied is neither adopted, sealed nor kept.
+  Check(Restrict(target, kSystemOnly), "deny the reader");
+  const DWORD denied_adopt = adopt(verify, &id);
+  const char* adopt_stage = stage; const int adopt_sealed = sealed, adopt_verified = verified;
+  const DWORD denied_keep = keep(true, &id);
+  Check(Restrict(target, kEveryone), "restore the reader");
+  if (denied_adopt == ERROR_SUCCESS) {
+    std::puts("kept or adopted target: unreadable case skipped (directory permissions are not enforced here)");
+  } else {
+    Check(denied_adopt == ERROR_ACCESS_DENIED && adopt_sealed == 0 && adopt_verified == 0 &&
+        !std::strcmp(adopt_stage, "data.private-migration.target-existing-unreadable"), "an unreadable target is neither adopted nor sealed");
+    Check(denied_keep == ERROR_ACCESS_DENIED && verified == 0 && !std::strcmp(stage, "data.private-migration.target-existing-unreadable"),
+        "an unreadable target is not kept");
+  }
   // Data in the target without an old folder or a receipt: still ambiguous.
   const std::vector<BYTE> content{4, 5, 6};
   Put(target + L"\\app.db", content);
