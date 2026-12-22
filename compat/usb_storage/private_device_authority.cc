@@ -1,4 +1,5 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+#include "private_device_admission.h"
 #include "private_device_control.h"
 #include "private_device_wire.h"
 #include "private_device_diagnostics.h"
@@ -206,7 +207,11 @@ class Authority {
       state = found->second;
     }
     manager_lock.unlock();
-    std::unique_lock state_lock(state->mutex);
+    // A request whose client has gone must release its pipe instance instead
+    // of waiting behind a long realm start or stop (issue 887).
+    std::unique_lock state_lock(state->mutex, std::defer_lock);
+    const DWORD admitted = AcquireAdmission(state_lock, stop_, client);
+    if (admitted != ERROR_SUCCESS) return admitted;
     manager_lock.lock();
     // A USB reservation may have won before this realm acquired its admission
     // lock. A reservation never waits behind a starting or stopping realm.
