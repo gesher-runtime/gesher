@@ -191,8 +191,11 @@ consider only if such machines turn up, without changing the key envelope's cont
   is caught by the AES-GCM tag on `r`: the unwrap fails closed, is logged as
   `auth.hello-key.root-unwrap-failed`, and is treated as a lost root (below).
 - Root lost: `OpenAsync` answers `NotFound`, or the credential's public key no longer hashes
-  to `rootId`. Every auth-bound key of that root is then permanently invalid; a new root is
-  created at the next auth-bound key generation.
+  to `rootId`, or the `GKR1` record can never be read again (malformed, or its DPAPI seal
+  damaged). Every auth-bound key of that root is then permanently invalid; a new root is
+  created at the next auth-bound key generation. A root that cannot be checked right now
+  (Windows Hello, the file or DPAPI failing for the moment) is not lost: its keys are
+  unavailable until it can be, and it is never replaced meanwhile.
 
 ### 2. Auth-bound keys: a new envelope, only for them
 
@@ -432,10 +435,14 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    credential; a first signature refused as `NOT_FOREGROUND` right after the create dialog
    closed is tried again up to 10 times, 100 ms apart. A `ROOT` that may create blocks its
    binder call until the creation ends; concurrent ones wait for the same creation, and
-   the creating process's death cancels its dialog. A root that cannot be checked now
-   (`OpenAsync` failing) is `UNAVAILABLE` and never replaced; a record DPAPI cannot open,
-   like a credential not found, a changed public key or an unwrap that fails the AES-GCM
-   tag, is a lost root. `UserAuthReleases` serves `ROOT` (with a create flag: only a
+   the creating process's death cancels its dialog. A root that cannot be checked now is
+   `UNAVAILABLE`, read again at the next call and never replaced: `OpenAsync` failing, the
+   record's file not read (an I/O error, a sharing violation), or DPAPI unavailable (no
+   natives) or failing with anything but an integrity error. A record that can never be
+   read (not `GKR1`, an unknown version or format, or a seal DPAPI rejects as damaged:
+   `ERROR_INVALID_DATA`, `NTE_BAD_DATA`, `CRYPT_E_BAD_MSG`, its Win32 error passed up from
+   `account_crypto.c`), like a credential not found, a changed public key or an unwrap that
+   fails the AES-GCM tag, is a lost root. `UserAuthReleases` serves `ROOT` (with a create flag: only a
    generation creates), `REGISTER`, `REDEEM` and `RELEASE` on `auth` through
    `StandIn.Extension` (`UserAuthKeys` holds the codes, statuses, the policy's encoding,
    the HKDF info and the derivation the app's provider will share); a uid keeps at most 16

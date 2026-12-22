@@ -171,7 +171,7 @@ final class UserAuthKeyContracts {
         public byte[] open(byte[] sealed) throws IOException {
             if (sealed.length < 4 || sealed[0] != 'S' || sealed[1] != 'E' || sealed[2] != 'A'
                     || sealed[3] != 'L') {
-                throw new IOException("DPAPI authentication failed");
+                throw new HelloKeyRoot.Damaged("DPAPI integrity check failed");
             }
             byte[] out = new byte[sealed.length - 4];
             for (int i = 0; i < out.length; i++) out[i] = (byte) (sealed[i + 4] ^ 0x5a);
@@ -241,6 +241,7 @@ final class UserAuthKeyContracts {
     static File directory;
     static FakeKeys keys;
     static Sealer sealer;
+    static HelloKeyRoot.Sealer rootSealer;  // the root's sealer at the next restart
     static KeyHost keyHost;
     static boolean deviceSecure;
     static final AtomicInteger build = new AtomicInteger(BUILD);
@@ -255,7 +256,7 @@ final class UserAuthKeyContracts {
 
     static HelloKeyRoot newRoot() {
         return new HelloKeyRoot(keys, () -> deviceSecure, build::get, rootFile(), refusalFile(),
-                sealer, new SecureRandom(), sleeps::add);
+                rootSealer, new SecureRandom(), sleeps::add);
     }
 
     /** A fresh system server over the same files and the same Windows Hello. */
@@ -277,6 +278,9 @@ final class UserAuthKeyContracts {
         SystemClock.testNow = 1_000_000;
         keys = new FakeKeys();
         sealer = new Sealer();
+        rootSealer = sealer;
+        AccountSecretStore.loaded = false;
+        HostDpapi.failure = 0;
         keyHost = new KeyHost();
         keyHost.packages.put(APP, Set.of(BANK));
         keyHost.packages.put(OTHER_APP, Set.of(SHOP));
@@ -790,6 +794,133 @@ final class UserAuthKeyContracts {
                 "and is replaced by the next creation");
     }
 
+    /** A sealer that cannot open anything now for its first {@code failures} opens. */
+    static final class Flaky implements HelloKeyRoot.Sealer {
+        final AtomicInteger failures;
+        final AtomicInteger opens = new AtomicInteger();
+        Flaky(int failures) { this.failures = new AtomicInteger(failures); }
+        public byte[] seal(byte[] plain) { return sealer.seal(plain); }
+        public byte[] open(byte[] sealed) throws IOException {
+            opens.incrementAndGet();
+            if (failures.getAndDecrement() > 0) throw new IOException("sharing violation");
+            return sealer.open(sealed);
+        }
+    }
+
+    static byte[] fileBytes() {
+        try {
+            return Files.readAllBytes(rootFile().toPath());
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    static void writeRootFile(byte[] bytes) {
+        try {
+            Files.write(rootFile().toPath(), bytes);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** A record that cannot be read now is not a lost root; one that never can be is. */
+    static void rootUnreadable() {
+        fresh();
+        Reply created = rootCall(APP, PID, true, new Client());
+        AppKey key = new AppKey(BANK, perUse(BOTH), created);
+        AppKey timed = new AppKey(BANK, timeout(CRED, 60), created);
+        byte[] before = fileBytes();
+
+        // DPAPI fails for a while (a sharing violation, a busy service): UNAVAILABLE, retried.
+        Flaky flaky = new Flaky(4);
+        rootSealer = flaky;
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "a GKR1 that cannot be opened now: ROOT answers UNAVAILABLE, not NO_ROOT");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && Arrays.equals(fileBytes(), before),
+                "ROOT with create does not replace a root it cannot read now: no prompt, GKR1 unchanged");
+        check(register(APP, new Client(), key).status == UserAuthKeys.UNAVAILABLE
+                        && release(APP, timed).status == UserAuthKeys.UNAVAILABLE,
+                "REGISTER and RELEASE answer UNAVAILABLE meanwhile, never INVALIDATED");
+        check(flaky.opens.get() == 4, "every call tries to read the record again (nothing cached)");
+        Reply back = rootCall(APP, PID, false, null);
+        check(back.status == UserAuthKeys.OK && Arrays.equals(back.first, created.first)
+                        && register(APP, new Client(), key).status == UserAuthKeys.OK
+                        && flaky.opens.get() == 5,
+                "once it can be opened the same root and its keys are back, and the record is cached");
+
+        // The file itself cannot be read now.
+        restart();
+        File aside = new File(directory, "aside");
+        check(rootFile().renameTo(aside) && rootFile().mkdir(), "(the record is made unreadable)");
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1,
+                "a GKR1 whose file cannot be read now is UNAVAILABLE and never replaced");
+        check(rootFile().delete() && aside.renameTo(rootFile()), "(the record is readable again)");
+        check(Arrays.equals(rootCall(APP, PID, false, null).first, created.first),
+                "and the same root is back once it can be read");
+
+        // DPAPI in the system server (HelloKeyRoot.Dpapi over the natives' stand-in).
+        fresh();
+        AccountSecretStore.loaded = true;
+        rootSealer = new HelloKeyRoot.Dpapi();
+        restart();
+        Reply sealed = rootCall(APP, PID, true, new Client());
+        check(sealed.status == UserAuthKeys.OK, "a root sealed with DPAPI is made");
+        AccountSecretStore.loaded = false;
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1,
+                "without the DPAPI natives the root is UNAVAILABLE, never lost or replaced");
+        AccountSecretStore.loaded = true;
+        for (int win32 : new int[] {5 /* ERROR_ACCESS_DENIED */, 0x8009000B /* NTE_BAD_KEY_STATE */,
+                1450 /* ERROR_NO_SYSTEM_RESOURCES */}) {
+            HostDpapi.failure = win32;
+            restart();
+            check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                            && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                            && keys.count("create") == 1,
+                    "a DPAPI failure other than an integrity one (win32 0x"
+                            + Integer.toHexString(win32) + ") is UNAVAILABLE, never lost");
+        }
+        HostDpapi.failure = 0;
+        check(Arrays.equals(rootCall(APP, PID, false, null).first, sealed.first),
+                "the same root is read once DPAPI opens it");
+        check(HelloKeyRoot.damagedSeal(13) && HelloKeyRoot.damagedSeal(0x80090005)
+                        && HelloKeyRoot.damagedSeal(0x8009200D) && !HelloKeyRoot.damagedSeal(5)
+                        && !HelloKeyRoot.damagedSeal(0x8009000B),
+                "ERROR_INVALID_DATA, NTE_BAD_DATA and CRYPT_E_BAD_MSG are a damaged seal, nothing else");
+        HostDpapi.failure = 13;
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "a record DPAPI finds damaged (ERROR_INVALID_DATA) is a lost root");
+        HostDpapi.failure = 0;
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and is replaced by the next creation");
+
+        // Never readable: not GKR1, or an unknown version inside a good seal.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        writeRootFile("not a root".getBytes(StandardCharsets.US_ASCII));
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "a file that is not GKR1 is a lost root");
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        byte[] plain = {0, 0, 0, 2, 0, 0};  // version 2
+        byte[] seal = sealer.seal(plain);
+        byte[] file = new byte[4 + seal.length];
+        file[0] = 'G'; file[1] = 'K'; file[2] = 'R'; file[3] = '1';
+        System.arraycopy(seal, 0, file, 4, seal.length);
+        writeRootFile(file);
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "a GKR1 of an unknown version is a lost root");
+    }
+
     // --- per-use operations -------------------------------------------------------------------
 
     static Unwrapped confirmableRoot(Reply[] out) {
@@ -1125,6 +1256,7 @@ final class UserAuthKeyContracts {
         rootRefusal();
         rootFailures();
         rootLost();
+        rootUnreadable();
         perUseOperations();
         timeoutWindows();
         SystemClock.testNow = -1;

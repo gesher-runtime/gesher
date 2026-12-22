@@ -74,10 +74,11 @@ SOURCES = {
                                          "final class UserAuthReleases"),
 }
 # The root's DPAPI is the only native declaration replaced: the contracts give the root a
-# sealer double, and the host has no DPAPI.
-ROOT_NATIVE = ("private static native byte[] nativeCrypt(byte[] bytes, boolean protect);",
-               "private static byte[] nativeCrypt(byte[] bytes, boolean protect) {"
-               " throw new UnsatisfiedLinkError(\"host has no DPAPI\"); }")
+# sealer double, and the host has no DPAPI; HostDpapi stands in for the natives' answers
+# (none loaded, a Win32 error, or a reversible transformation) to exercise HelloKeyRoot.Dpapi.
+ROOT_NATIVE = ("private static native byte[] nativeCrypt(byte[] bytes, boolean protect, int[] error);",
+               "private static byte[] nativeCrypt(byte[] bytes, boolean protect, int[] error) {"
+               " return HostDpapi.crypt(bytes, protect, error); }")
 
 
 def read(relative: str, ref: str | None) -> str:

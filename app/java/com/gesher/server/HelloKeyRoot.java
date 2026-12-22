@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
@@ -56,9 +57,13 @@ import javax.crypto.spec.SecretKeySpec;
  * do not pile up in the user's Windows Hello container.
  *
  * <p>The root is lost when the credential is not found (a Windows Hello or PIN reset, a
- * cleared TPM), when its public key no longer hashes to {@code rootId}, or when an unwrap's
- * signature no longer opens {@code r} ({@value #STAGE_UNWRAP_FAILED}): every key of that root
- * is then permanently invalid, and the next {@link #ensure} creates a new root.
+ * cleared TPM), when its public key no longer hashes to {@code rootId}, when an unwrap's
+ * signature no longer opens {@code r} ({@value #STAGE_UNWRAP_FAILED}), or when its record can
+ * never be read (not GKR1, an unknown version or format, or a seal that fails DPAPI's
+ * integrity check): every key of that root is then permanently invalid, and the next
+ * {@link #ensure} creates a new root. A root that cannot be checked now (the credential not
+ * opened, the record's file not read, DPAPI unavailable or failing otherwise) is
+ * UNAVAILABLE, tried again at the next call, and never replaced.
  *
  * <p>Step 3 of ADR 0102: {@code auth}'s transactions ({@link UserAuthReleases}) use it; no
  * app calls them yet.
@@ -68,8 +73,20 @@ final class HelloKeyRoot {
     interface Sealer {
         byte[] seal(byte[] plain) throws IOException;
 
-        /** The plain record; IOException when it cannot be opened (also a tampered seal). */
+        /**
+         * The plain record. {@link Damaged} when the seal fails its integrity check (it can
+         * never be opened); any other IOException when it cannot be opened now.
+         */
         byte[] open(byte[] sealed) throws IOException;
+    }
+
+    /** A sealed record that fails its integrity check: it can never be opened. */
+    static final class Damaged extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        Damaged(String message) {
+            super(message);
+        }
     }
 
     /** The root as ROOT answers it: a {@link UserAuthKeys} status, rootId and R when OK. */
@@ -139,7 +156,7 @@ final class HelloKeyRoot {
     private final LongConsumer mSleepMs;
 
     private final Object mLock = new Object();
-    private boolean mLoaded;     // mLock
+    private boolean mLoaded;     // mLock: mRecord is the file's (not set while unreadable now)
     private Record mRecord;      // mLock: the GKR1 record, null without one
     private Creation mCreation;  // mLock: the root being created
 
@@ -313,6 +330,10 @@ final class HelloKeyRoot {
 
     // --- the record ------------------------------------------------------------------------
 
+    /** A record that exists but cannot be read now (never cached, never replaced). */
+    private static final Record UNREADABLE_NOW =
+            new Record("", new byte[0], new byte[0], new byte[0], new byte[0], new byte[0]);
+
     /** One GKR1 record. */
     private static final class Record {
         final String name;
@@ -373,33 +394,54 @@ final class HelloKeyRoot {
     }
 
     /**
-     * The record, read once. One that cannot be read or opened is a lost root: its key
-     * cannot be recovered (logged; the next creation replaces the file).
+     * The record, read once it can be. A record that can never be read (not GKR1, an
+     * unknown version or format, a seal that fails its integrity check) is a lost root: its
+     * key cannot be recovered (logged; the next creation replaces the file). One that cannot
+     * be read now (a file error, DPAPI unavailable or failing otherwise) is
+     * {@link #UNREADABLE_NOW}: UNAVAILABLE, never replaced, and read again at the next call.
      */
     private Record loadLocked() {
         if (mLoaded) return mRecord;
-        if (!mFile.exists()) {
+        byte[] file;
+        try {
+            file = Files.readAllBytes(mFile.toPath());
+        } catch (NoSuchFileException none) {
+            mRecord = null;
             mLoaded = true;
             return null;
+        } catch (IOException | RuntimeException | OutOfMemoryError failed) {
+            SystemServer.log("auth: Windows Hello root record not read now: " + failed);
+            return UNREADABLE_NOW;
         }
-        byte[] plain = null;
+        if (file.length <= MAGIC.length || file.length > MAX_RECORD_BYTES
+                || !Arrays.equals(MAGIC, Arrays.copyOf(file, MAGIC.length))) {
+            return lostLocked("not a GKR1 record");
+        }
+        byte[] plain;
         try {
-            byte[] file = Files.readAllBytes(mFile.toPath());
-            if (file.length <= MAGIC.length || file.length > MAX_RECORD_BYTES
-                    || !Arrays.equals(MAGIC, Arrays.copyOf(file, MAGIC.length))) {
-                throw new IOException("not a GKR1 record");
-            }
             plain = mSealer.open(Arrays.copyOfRange(file, MAGIC.length, file.length));
+        } catch (Damaged damaged) {
+            return lostLocked("its seal is damaged (" + damaged.getMessage() + ")");
+        } catch (IOException | RuntimeException | OutOfMemoryError failed) {
+            SystemServer.log("auth: Windows Hello root record not opened now: " + failed);
+            return UNREADABLE_NOW;
+        }
+        try {
             mRecord = Record.decode(plain);
-        } catch (IOException | RuntimeException unreadable) {
-            SystemServer.log("auth: Windows Hello root record unreadable, treated as lost: "
-                    + unreadable.getClass().getName());
-            mRecord = null;
+        } catch (IOException | RuntimeException malformed) {
+            return lostLocked(malformed.getClass().getName());
         } finally {
-            if (plain != null) Arrays.fill(plain, (byte) 0);
+            Arrays.fill(plain, (byte) 0);
         }
         mLoaded = true;
         return mRecord;
+    }
+
+    private Record lostLocked(String why) {
+        SystemServer.log("auth: Windows Hello root record unreadable, treated as lost: " + why);
+        mRecord = null;
+        mLoaded = true;
+        return null;
     }
 
     private void write(Record record) throws IOException {
@@ -442,6 +484,7 @@ final class HelloKeyRoot {
     /** Checks the record's credential without UI. */
     private State verify(Record record) {
         if (record == null) return State.of(UserAuthKeys.NO_ROOT);
+        if (record == UNREADABLE_NOW) return State.of(UserAuthKeys.UNAVAILABLE);
         WindowsHelloKeyBackend.Result opened;
         try {
             opened = mKeys.open(record.name);
@@ -763,8 +806,13 @@ final class HelloKeyRoot {
         }
     }
 
-    /** User-scoped DPAPI with the root's own entropy (compat/credentials/account_crypto.c). */
-    private static final class Dpapi implements Sealer {
+    /**
+     * User-scoped DPAPI with the root's own entropy (compat/credentials/account_crypto.c).
+     * Opening a blob that fails DPAPI's integrity check ({@link #damagedSeal}) is
+     * {@link Damaged}; every other failure, the natives' absence included, is an IOException
+     * of the moment.
+     */
+    static final class Dpapi implements Sealer {
         @Override
         public byte[] seal(byte[] plain) throws IOException {
             return crypt(plain, true);
@@ -776,16 +824,28 @@ final class HelloKeyRoot {
         }
 
         private static byte[] crypt(byte[] bytes, boolean protect) throws IOException {
+            int[] error = new int[1];
+            byte[] out;
             try {
                 AccountSecretStore.ensureLoaded();
-                byte[] out = nativeCrypt(bytes, protect);
-                if (out == null || out.length == 0) throw new IOException("DPAPI failed");
-                return out;
+                out = nativeCrypt(bytes, protect, error);
             } catch (LinkageError | SecurityException failed) {
                 throw new IOException("Windows Hello root protection is unavailable", failed);
             }
+            if (out == null) {
+                String why = "DPAPI failed: win32 0x" + Integer.toHexString(error[0]);
+                if (!protect && damagedSeal(error[0])) throw new Damaged(why);
+                throw new IOException(why);
+            }
+            if (out.length == 0) throw new IOException("DPAPI returned nothing");
+            return out;
         }
     }
 
-    private static native byte[] nativeCrypt(byte[] bytes, boolean protect);
+    /** ERROR_INVALID_DATA, NTE_BAD_DATA and CRYPT_E_BAD_MSG: the blob itself is damaged. */
+    static boolean damagedSeal(int win32) {
+        return win32 == 13 || win32 == 0x80090005 || win32 == 0x8009200D;
+    }
+
+    private static native byte[] nativeCrypt(byte[] bytes, boolean protect, int[] error);
 }

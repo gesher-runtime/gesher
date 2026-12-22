@@ -29,6 +29,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
@@ -2346,7 +2347,23 @@ final class Device {
 }
 
 final class AccountSecretStore {
-    static void ensureLoaded() { throw new UnsatisfiedLinkError("host has no DPAPI"); }
+    // The contracts load "the natives" only to exercise HelloKeyRoot.Dpapi over HostDpapi.
+    static volatile boolean loaded;
+    static void ensureLoaded() { if (!loaded) throw new UnsatisfiedLinkError("host has no DPAPI"); }
+}
+
+// HelloKeyRoot.nativeCrypt's answers: a Win32 error when set, else a reversible transformation.
+final class HostDpapi {
+    static volatile int failure;
+    static byte[] crypt(byte[] bytes, boolean protect, int[] error) {
+        if (failure != 0) {
+            error[0] = failure;
+            return null;
+        }
+        byte[] out = bytes.clone();
+        for (int i = 0; i < out.length; i++) out[i] ^= (byte) 0x33;
+        return out;
+    }
 }
 
 abstract class WindowsHelloKeys implements WindowsHelloKeyBackend {
