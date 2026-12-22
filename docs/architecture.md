@@ -300,7 +300,7 @@ launch's `GESHER_LAUNCH_ERROR_FILE`. A launch from the elevated half of a split
 token ("Run as administrator") starts none, and such a process does nothing; an
 administrator without a split token (UAC off, the built-in Administrator) runs
 it from every launch. It skips the packages the launch just published, and it
-never starts the device: before the list, and before each package's receipt
+avoids starting a stopped device: right before the list, and before each package's receipt
 once it holds that package's publish lock (see below), it asks for the device's
 state, and it ends without an error once the device is no longer running (the
 user may have stopped it since the launch). An attempt that ended incomplete
