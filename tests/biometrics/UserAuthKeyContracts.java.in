@@ -92,6 +92,8 @@ final class UserAuthKeyContracts {
 
         /** Holds HOLD outcomes until the gate opens (then as OK/PKCS1) or a cancel. */
         volatile CountDownLatch gate = new CountDownLatch(1);
+        /** What a completion threw back into the backend's thread. */
+        final List<Throwable> escaped = Collections.synchronizedList(new ArrayList<>());
 
         /** Completes on another thread, never before the call returns. */
         private Operation later(Completion completion, Object mode,
@@ -115,7 +117,11 @@ final class UserAuthKeyContracts {
                         throw new IllegalStateException(e);
                     }
                 }
-                completion.onResult(result);
+                try {
+                    completion.onResult(result);
+                } catch (Throwable thrown) {
+                    escaped.add(thrown);
+                }
             });
             worker.setDaemon(true);
             worker.start();
@@ -232,12 +238,23 @@ final class UserAuthKeyContracts {
     static final class Client implements IBinder {
         final List<IBinder.DeathRecipient> recipients = new ArrayList<>();
         boolean dead;
-        public synchronized void linkToDeath(IBinder.DeathRecipient r, int flags) throws RemoteException {
-            if (dead) throw new RemoteException();
-            recipients.add(r);
+        /** Dies right after a death watch is linked. */
+        volatile boolean dieOnLink;
+        /** Unlinking a watch its death already consumed throws, as a BinderProxy's does. */
+        volatile boolean strictUnlink;
+        public void linkToDeath(IBinder.DeathRecipient r, int flags) throws RemoteException {
+            synchronized (this) {
+                if (dead) throw new RemoteException();
+                recipients.add(r);
+            }
+            if (dieOnLink) die();
         }
         public synchronized boolean unlinkToDeath(IBinder.DeathRecipient r, int flags) {
-            return recipients.remove(r);
+            boolean removed = recipients.remove(r);
+            if (!removed && strictUnlink) {
+                throw new java.util.NoSuchElementException("death link does not exist");
+            }
+            return removed;
         }
         void die() {
             List<IBinder.DeathRecipient> now;
@@ -854,6 +871,105 @@ final class UserAuthKeyContracts {
         check(rootCall(OTHER_APP, OTHER_PID, true, new Client()).status == UserAuthKeys.OK
                         && keys.count("create") == 2,
                 "and that request asking again creates the root");
+    }
+
+    /**
+     * {@code call} on a daemon thread: its answer, or null when it has not ended 2 s after it
+     * ended or a completion threw back into the backend's thread.
+     */
+    static <T> T within(java.util.function.Supplier<T> call) {
+        java.util.concurrent.atomic.AtomicReference<T> answer =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        int escaped = keys.escaped.size();
+        Thread t = new Thread(() -> answer.set(call.get()));
+        t.setDaemon(true);
+        t.start();
+        long until = System.nanoTime() + 20_000_000_000L;
+        while (t.isAlive() && keys.escaped.size() == escaped && System.nanoTime() < until) pause(5);
+        try {
+            t.join(2_000);
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+        return answer.get();
+    }
+
+    /** A creation's completion that throws, or a client that goes at the edges: none is left stuck. */
+    static void rootCreationEnds() {
+        // A sealer that throws an Error in the first signature's completion.
+        fresh();
+        java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger(1);
+        rootSealer = new HelloKeyRoot.Sealer() {
+            public byte[] seal(byte[] plain) throws IOException {
+                if (errors.getAndDecrement() > 0) throw new AssertionError("sealer failed");
+                return sealer.seal(plain);
+            }
+            public byte[] open(byte[] sealed) throws IOException { return sealer.open(sealed); }
+        };
+        restart();
+        Client watched = new Client();
+        Reply broken = within(() -> rootCall(APP, PID, true, watched));
+        check(broken != null && broken.status == UserAuthKeys.UNAVAILABLE
+                        && keys.credentials.isEmpty() && !rootFile().exists() && watched.links() == 0
+                        && root.creationWaiters() == 0,
+                "a completion that throws an Error ends its creation: UNAVAILABLE, credential deleted, no GKR1, no death watch left");
+        Reply after = broken == null ? null : within(() -> rootCall(APP, PID, true, new Client()));
+        check(after != null && after.status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and a later ROOT creates the root: no creation is left running");
+
+        // A failure not handled where it happens (here the retry's pause) in a completion.
+        fresh();
+        java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger(1);
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(), sealer,
+                new SecureRandom(), millis -> {
+                    if (failures.getAndDecrement() > 0) throw new IllegalStateException("no sleep");
+                });
+        keys.signScript.add(WindowsHelloKeyBackend.NOT_FOREGROUND);
+        HelloKeyRoot.State thrown = within(() -> root.ensure(PID, new Client()));
+        check(thrown != null && thrown.status == UserAuthKeys.UNAVAILABLE && keys.credentials.isEmpty()
+                        && !rootFile().exists(),
+                "a completion that throws a RuntimeException ends its creation: UNAVAILABLE, credential deleted, no GKR1");
+        HelloKeyRoot.State made = thrown == null ? null : within(() -> root.ensure(PID, new Client()));
+        check(made != null && made.status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and a later ensure creates the root");
+
+        // The creating process dies while the dialog is up, and its binder refuses the unlink
+        // of the watch its death consumed (as a BinderProxy does).
+        fresh();
+        keys.createScript.add(Mode.HOLD);
+        Client strict = new Client();
+        strict.strictUnlink = true;
+        java.util.concurrent.atomic.AtomicReference<Reply> outcome =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread caller = new Thread(() -> outcome.set(rootCall(APP, PID, true, strict)));
+        caller.setDaemon(true);
+        caller.start();
+        waitFor(() -> keys.count("create") == 1 && strict.links() == 1);
+        int escaped = keys.escaped.size();
+        strict.die();
+        waitFor(() -> !caller.isAlive() || keys.escaped.size() > escaped);
+        try {
+            caller.join(2_000);
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+        check(outcome.get() != null && outcome.get().status == UserAuthKeys.CANCELED
+                        && keys.credentials.isEmpty() && keys.escaped.size() == escaped,
+                "a death whose watch can no longer be unlinked still ends the creation: CANCELED, nothing thrown at the backend");
+        Reply next = outcome.get() == null ? null : within(() -> rootCall(APP, PID, true, new Client()));
+        check(next != null && next.status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and a later ROOT creates the root");
+
+        // The creating process dies right after its death watch is linked: no prompt at all.
+        fresh();
+        Client brief = new Client();
+        brief.dieOnLink = true;
+        Reply gone = within(() -> rootCall(APP, PID, true, brief));
+        check(gone != null && gone.status == UserAuthKeys.CANCELED && keys.count("create") == 0
+                        && keys.count("cancel") == 0 && brief.links() == 0,
+                "a creating process that dies right after its watch is linked: CANCELED, no create prompt");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK && keys.count("create") == 1,
+                "and a later ROOT creates the root");
     }
 
     static void rootLost() {
@@ -1584,6 +1700,7 @@ final class UserAuthKeyContracts {
         rootRefusal();
         rootFailures();
         rootEdges();
+        rootCreationEnds();
         rootLost();
         rootUnreadable();
         perUseOperations();

@@ -599,7 +599,8 @@ final class HelloKeyRoot {
         private State mResult;                               // before mDone
         private WindowsHelloKeyBackend.Operation mOperation; // guarded by this
         private boolean mCanceled;                           // guarded by this: client died
-        private boolean mLinked;
+        private boolean mLinked;                             // guarded by this
+        private boolean mFinished;                           // guarded by this
         int waiters;                                         // mLock: besides the starter
 
         Creation(int pid, IBinder client, String name) {
@@ -609,14 +610,30 @@ final class HelloKeyRoot {
         }
 
         void start() {
+            boolean ended = false;
+            try {
+                begin();
+                ended = true;
+            } finally {
+                if (!ended) abandoned();
+            }
+        }
+
+        private void begin() {
             if (client != null) {
                 try {
                     client.linkToDeath(this, 0);
-                    mLinked = true;
+                    synchronized (this) {
+                        mLinked = true;
+                    }
                 } catch (RemoteException dead) {
                     synchronized (this) {
                         mCanceled = true;
                     }
+                    finish(State.of(UserAuthKeys.CANCELED));
+                    return;
+                }
+                if (canceled()) {  // it died right after the link: no prompt
                     finish(State.of(UserAuthKeys.CANCELED));
                     return;
                 }
@@ -660,7 +677,35 @@ final class HelloKeyRoot {
             return mCanceled;
         }
 
+        /**
+         * A completion that ended without an outcome (an Error, or a failure not handled
+         * where it happened): UNAVAILABLE, and the credential it was making deleted unless the
+         * record already names it, so that no creation is left running.
+         */
+        private void abandoned() {
+            try {
+                SystemServer.log("auth: Windows Hello root creation ended without an outcome");
+                boolean recorded;
+                synchronized (mLock) {
+                    recorded = mRecord != null && mRecord.name.equals(name);
+                }
+                if (!recorded) deleteCredential(name);
+            } finally {
+                finish(State.of(UserAuthKeys.UNAVAILABLE));
+            }
+        }
+
         private void created(WindowsHelloKeyBackend.Result result) {
+            boolean ended = false;
+            try {
+                onCreated(result);
+                ended = true;
+            } finally {
+                if (!ended) abandoned();
+            }
+        }
+
+        private void onCreated(WindowsHelloKeyBackend.Result result) {
             if (!result.succeeded()) {
                 SystemServer.log("auth: Windows Hello root not created: " + result);
                 // NOT_FOREGROUND showed nothing; ALREADY_EXISTS is not this creation's.
@@ -705,6 +750,17 @@ final class HelloKeyRoot {
         }
 
         private void signed(byte[] spki, byte[] challenge, int attempt,
+                WindowsHelloKeyBackend.Result result) {
+            boolean ended = false;
+            try {
+                onSigned(spki, challenge, attempt, result);
+                ended = true;
+            } finally {
+                if (!ended) abandoned();
+            }
+        }
+
+        private void onSigned(byte[] spki, byte[] challenge, int attempt,
                 WindowsHelloKeyBackend.Result result) {
             if (result.status == WindowsHelloKeyBackend.NOT_FOREGROUND
                     && attempt < FOREGROUND_RETRIES && !canceled()) {
@@ -752,16 +808,33 @@ final class HelloKeyRoot {
             }
         }
 
+        /** Ends the creation once: its result, its death watch, mCreation, then mDone. */
         private void finish(State state) {
-            if (mLinked) {
+            boolean linked;
+            synchronized (this) {
+                if (mFinished) return;
+                mFinished = true;
+                linked = mLinked;
                 mLinked = false;
-                client.unlinkToDeath(this, 0);
-            }
-            synchronized (mLock) {
-                if (mCreation == this) mCreation = null;
             }
             mResult = state;
-            mDone.countDown();
+            try {
+                if (linked) {
+                    try {
+                        client.unlinkToDeath(this, 0);
+                    } catch (java.util.NoSuchElementException alreadyUnlinked) {
+                        // Its death already consumed the link.
+                    }
+                }
+            } finally {
+                try {
+                    synchronized (mLock) {
+                        if (mCreation == this) mCreation = null;
+                    }
+                } finally {
+                    mDone.countDown();
+                }
+            }
         }
 
         /**
