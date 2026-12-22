@@ -666,7 +666,7 @@ jobs:
         run: python3 tools/test_protected_storage_publication.py --java-home "$JAVA_HOME"
 
       - name: Desktop app isolation approval generations, including restaged microG (#915)
-        run: python3 tools/test_sandbox_opt_out.py
+        run: python3 tools/test_sandbox_opt_out.py --java-home "$JAVA_HOME"
 
       - name: Authenticated installed APK report boundary contracts
         run: python3 tools/test_installed_apk_report.py --java-home "$JAVA_HOME"

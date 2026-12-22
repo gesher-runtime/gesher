@@ -96,6 +96,13 @@ public final class MicrogTest {
                     .matches("com\\.google\\.android\\.gms-[0-9]+") && !base.canWrite()
                     && (Boolean) apkClass.getMethod("isSystemAddon").invoke(staged),
                     "private official addon must be an immutable package generation");
+            // Its isolation approval names the APK digest recorded as it was verified.
+            Method stagedDigest = apkClass.getDeclaredMethod("stagedAddonSha256");
+            stagedDigest.setAccessible(true);
+            String expectedDigest = java.util.HexFormat.of().formatHex(java.security.MessageDigest
+                    .getInstance("SHA-256").digest(java.nio.file.Files.readAllBytes(base.toPath())));
+            require(expectedDigest.equals(stagedDigest.invoke(staged)),
+                    "private official addon must record its verified APK digest");
             java.nio.file.Files.delete(input);
             ServiceRecoveryTest.main(new String[] {args[1]});
         }

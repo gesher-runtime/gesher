@@ -104,6 +104,21 @@ final class AppSandbox {
     }
 
     /**
+     * The desktop user's isolation exception for this launch. Here an isolated launch
+     * moves no data, so an approval file that cannot be read or rewritten launches the
+     * app isolated, as before.
+     */
+    private static boolean approvedForLaunch(PackageManagerService pm, ApkPackage pkg) {
+        try {
+            return SandboxOptOut.approveLaunch(pm, pkg);
+        } catch (IOException failure) {
+            SystemServer.log("sandbox: isolation approvals unavailable for " + pkg.packageName
+                    + ", launching isolated: " + failure.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * Prepares the package's container and starts {@code commandLine} in it. Grants are
      * idempotent: an ACE already there is not written (or propagated) again.
      */
@@ -111,7 +126,7 @@ final class AppSandbox {
             PackageManagerService pm, ApkPackage pkg,
             String packageName, boolean internet, long startSeq, Zygote.StandaloneInput input) {
         pm.preparePackageResources(pkg);
-        if (SystemServer.isProtectedDevice() && input == null && SandboxOptOut.isApproved(pkg)) {
+        if (SystemServer.isProtectedDevice() && input == null && approvedForLaunch(pm, pkg)) {
             ExternalStorageAccess.syncPackage(pm, pkg);
             SystemServer.log("sandbox: explicit operator opt-out for " + packageName);
             return Zygote.spawnUnisolatedApprovedApp(commandLine, env, logFile.getPath(), pkg, startSeq);

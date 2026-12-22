@@ -42,7 +42,7 @@ import java.util.*;
 final class NetworkAccess { static boolean localNetwork(ApkPackage p) { return false; } static boolean hostLoopback(ApkPackage p) { return false; } }
 // Authorization selection is an explicit boundary. Production spawn must
 // replace caller-supplied isolation flags with this selected decision.
-final class SandboxOptOut { static boolean approved; static boolean isApproved(ApkPackage p) { return approved; } }
+final class SandboxOptOut { static boolean approved; static boolean approveLaunch(PackageManagerService pm, ApkPackage p) { return approved; } }
 final class PackageManagerService {
     void preparePackageResources(ApkPackage pkg) { ResourcePublication.publish(pkg); }
 }

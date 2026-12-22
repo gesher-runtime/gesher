@@ -183,8 +183,10 @@ the Windows account. A change closes running instances so the next launch
 uses the selected mode. Apps start isolated unless the user authorizes an
 exception for the current installation. An updated or reinstalled app needs
 a new authorization. The bundled microG addons are staged again at every
-device start; their authorization names the exact staged APK, so it remains
-across restarts until a different microG APK is staged.
+device start; their authorization names the exact staged APK and the addon's
+installation, so it remains across restarts. A different microG APK starts
+isolated, and that launch ends the authorization: staging the earlier APK
+again does not restore it.
 
 ```powershell
 gesher-app app-isolation com.example.app

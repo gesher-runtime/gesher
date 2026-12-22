@@ -118,8 +118,8 @@ public final class ApkPackage {
     // transaction may attach a stable UID after validating the complete candidate.
     private boolean mUidPending;
     private boolean mSystemAddon;
-    private boolean mStagedAddon;
-    private String mStagedAddonSha256;
+    // The SHA-256 of a bundled addon's APK, recorded as the system server stages it.
+    private volatile String mStagedAddonSha256;
     private boolean mSigningIdentityChecked;
     private Signature[] mVerifiedSignatures;
     // A parsed APK's verified signing identity is immutable. A replacement APK gets
@@ -611,29 +611,26 @@ public final class ApkPackage {
     public boolean isSystemAddon() { return mSystemAddon; }
 
     /**
-     * A bundled addon staged at this device start (MicrogAddons.load): staged again,
-     * in a new code directory and parsed anew, at every start, so its path and parse
-     * time name no installation generation.
+     * Marks a bundled addon the system server staged at this device start, with the
+     * SHA-256 of the APK it verified (MicrogAddons.loadStaged and loadPrivate). Such an
+     * addon is staged again, and parsed anew, at every start, so its parse time (and in
+     * the private runtime its code directory) names no installation generation. The
+     * digest is recorded once, before publication; no later decision reads the APK.
      */
-    void markStagedAddon() { mStagedAddon = true; }
-    boolean isStagedAddon() { return mStagedAddon; }
+    void markStagedAddon(String sha256) {
+        if (sha256 == null || !sha256.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Invalid staged addon digest");
+        }
+        if (mStagedAddonSha256 != null) throw new IllegalStateException("Addon already staged");
+        mStagedAddonSha256 = sha256;
+    }
+    boolean isStagedAddon() { return mStagedAddonSha256 != null; }
 
-    /** The staged addon APK's SHA-256, read once; the staged file is read-only. */
-    synchronized String stagedAddonSha256() throws java.io.IOException {
-        if (!mStagedAddon) throw new IllegalStateException("Not a staged addon");
-        if (mStagedAddonSha256 != null) return mStagedAddonSha256;
-        final MessageDigest digest;
-        try {
-            digest = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new AssertionError(impossible);
-        }
-        try (java.io.InputStream in = java.nio.file.Files.newInputStream(
-                java.nio.file.Path.of(apkPath), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            byte[] block = new byte[64 * 1024];
-            for (int n; (n = in.read(block)) != -1;) digest.update(block, 0, n);
-        }
-        return mStagedAddonSha256 = java.util.HexFormat.of().formatHex(digest.digest());
+    /** The staged addon APK's SHA-256, recorded when the system server verified it. */
+    String stagedAddonSha256() {
+        String sha256 = mStagedAddonSha256;
+        if (sha256 == null) throw new IllegalStateException("Not a staged addon");
+        return sha256;
     }
 
     /** Current APK signers after full content verification, never the spoofed identity. */
