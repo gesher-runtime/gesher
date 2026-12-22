@@ -287,41 +287,52 @@ Its bootstrap publishes every installed package and then writes
 `.packages-synced-v1`; until that receipt exists, `gesher-app start` and every
 successful app launch run it again (any request starts a stopped device, so an
 upgraded device is often first started from an app's shortcut; issue 902). A
-launch publishes its own app's records before it returns, since
-`gesher-launch` reads them, and leaves the rest to a hidden
-`gesher-app public-shell-catch-up` process of its own: the launch's exit still
-means that the activity started (or, with `--wait`, that the app ended). That
-process inherits no handle or console, leaves the launch's job where Windows
-allows it (`gesher-launch`'s job does not; it ends the job only when the launch
-is cancelled before it returns), never prompts for a portable password and
-never elevates. A launch from the elevated half of a split token ("Run as
-administrator") starts none, and such a process does nothing; an administrator
-without a split token (UAC off, the built-in Administrator) runs it from every
-launch. It skips the packages the launch just published, and it never starts
-the device: before the list and before each package it asks for the device's
+launch publishes its own app's records before it returns, since `gesher-launch`
+reads them, and leaves the rest to a hidden `gesher-app public-shell-catch-up`
+process of its own: the launch's exit still means that the activity started
+(or, with `--wait`, that the app ended). That process inherits no handle or
+console, leaves the launch's job where Windows allows it (`gesher-launch`'s job
+does not; it ends the job only when the launch is cancelled before it returns),
+never prompts for a portable password and never elevates. It gives itself NUL
+standard handles (inherited by its helpers), works in the folder of
+`gesher-app.exe` rather than the launch's current directory, and drops the
+launch's `GESHER_LAUNCH_ERROR_FILE`. A launch from the elevated half of a split
+token ("Run as administrator") starts none, and such a process does nothing; an
+administrator without a split token (UAC off, the built-in Administrator) runs
+it from every launch. It skips the packages the launch just published, and it
+never starts the device: before the list, and before each package's receipt
+once it holds that package's publish lock (see below), it asks for the device's
 state, and it ends without an error once the device is no longer running (the
 user may have stopped it since the launch). An attempt that ended incomplete
 because a package's own receipt or registration failed is recorded in
 `.packages-sync-attempt` and holds later launches' attempts off for four hours,
 so a package that can never be published does not cost every launch a full
 synchronization. An attempt that could not reach the device (stopped, busy, a
-restarting service, locked portable data) or was interrupted removes or leaves
-no record, so the next launch retries; `start` always retries, and a completed
-bootstrap removes the record. `.bootstrap.lock` (held for a whole bootstrap)
-and `.publish.lock` (held while an install, launch, `sync-shortcuts`,
-uninstall or bootstrap asks the device for one package's receipt and runs
-`public-shell-helper` for it) are opened without sharing and deleted with
-their handle; taking one creates the cache folder, and a missing profile folder
-above it, as the helper did before. A catch-up that finds the bootstrap lock
-held leaves the work to its holder; `start` waits up to two minutes for it,
-reads the completion record again, and completes what it left (after a longer
-wait it reports a desktop integration failure, and the next `start` retries).
-Each registration waits up to 30 seconds for another, so two processes never
-register the same package at once (each would find no record and name the
-second Start menu shortcut `Label (package)`). A lock file that its last holder
-is still deleting refuses opens for a moment and is retried for up to two
-seconds. The Control Center's reconciliation after a stopped uninstall runs
-`public-shell-helper remove` directly, without these locks.
+restarting service, locked portable data), whose device answered a package's
+request as busy, aborted, not ready or not active, that found the device no
+longer running when it read the state again before recording, or that was
+interrupted removes or leaves no record, so the next launch retries; `start`
+always retries, and a completed bootstrap removes the record. `.bootstrap.lock`
+(held for a whole bootstrap) and `.publish.lock` (held while an install,
+launch, `sync-shortcuts` or bootstrap asks the device for one package's receipt
+and runs `public-shell-helper` for it, and while an uninstall runs the helper's
+`remove`) are opened without sharing and deleted with their handle; taking one
+creates the cache folder, and a missing profile folder above it, as the helper
+did before. A catch-up that finds the bootstrap lock held leaves the work to
+its holder; `start` waits up to two minutes for it, reads the completion record
+again, and completes what it left (after a longer wait it reports a desktop
+integration failure, and the next `start` retries). Each registration waits up
+to 30 seconds for another, retrying every 20 milliseconds, so two processes
+never register the same package at once (each would find no record and name the
+second Start menu shortcut `Label (package)`). A loop that registers several
+packages (a bootstrap, or an install or `sync-shortcuts` of several) leaves the
+publish lock free for 150 milliseconds between two of them, so a single
+registration waiting for it (an install's or a launch's own) gets it at the
+next package rather than missing every short gap for its whole wait. A lock
+file that its last holder is still deleting refuses opens for a moment and is
+retried for up to two seconds. The Control Center's reconciliation after a
+stopped uninstall runs `public-shell-helper remove` directly, without these
+locks.
 
 Closing the window while an operation runs asks whether to stop it (Enter keeps
 waiting). If the user confirms, no new operation starts and the window closes
