@@ -8,9 +8,11 @@ protected by a Windows Hello key and released only after a fresh Windows Hello c
 (fingerprint or PIN), for that operation or within the key's validity duration; no prompt
 when an app loads; existing keys stay as they are, with no migration; losing Windows Hello
 (reset, TPM cleared) loses those keys; the DPAPI store of every other key is unchanged.
-Implemented so far: the manual probe `tests/biometrics/hello_key_probe.cc` (step 1) and the
-native KeyCredential backend with its JNI and Java backend, which nothing calls yet
-(step 2, `compat/devices/hello_key_win.cc`, `WindowsHelloKeys`).
+Implemented so far: the manual probe `tests/biometrics/hello_key_probe.cc` (step 1), the
+native KeyCredential backend with its JNI and Java backend (step 2,
+`compat/devices/hello_key_win.cc`, `WindowsHelloKeys`), and the root (`GKR1`) in the system
+server with `auth`'s four transactions, which no app calls yet and no prompt confirms yet
+(step 3, `HelloKeyRoot`, `UserAuthReleases`, `UserAuthKeys`).
 
 ## Context
 
@@ -224,8 +226,8 @@ consider only if such machines turn up, without changing the key envelope's cont
   as Android, so `CryptoObject` works with any keystore key.
 - **Per-use key** (`timeout == 0`): `init` checks the stored authorization as today,
   checks the root and the authenticator id (else `KeyPermanentlyInvalidatedException`, as
-  `canUserAuthorizationSucceed`), draws a nonzero handle and registers
-  `(handle, package, GKU1 policy, E)` with `auth`. No key material is in the process yet.
+  `canUserAuthorizationSucceed`) and registers `(package, key id, GKU1 policy, E)` with
+  `auth`, which draws a nonzero handle for it. No key material is in the process yet.
   The first data call redeems the handle: `auth` returns the `KEK` once, only if a
   confirmation for that handle and caller succeeded, and forgets it. Before a
   confirmation, the data calls fail with Android's exceptions (above). Reuse after
@@ -384,6 +386,11 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   process death; root creation with a first signature that does not verify as PKCS#1 v1.5
   (a PSS or garbage double): credential deleted, no `GKR1`, the stage logged, no STRONG,
   no second prompt on the same Windows build and one new attempt after a build change.
+  Since step 3 these contracts cover the root (creation, the PKCS#1 v1.5 gate with PSS,
+  garbage and other-key doubles, the per-build refusal, lost roots, the unwrap) and the four
+  transactions (handles across uids, one redemption, process death, expiry, the timeout
+  clock, tampered package and policy); the STRONG matrix, `operationId` routing, result
+  types and prompt cancellation come with step 5.
 - **Native** (step 2, done): the KeyCredential backend (`compat/devices/hello_key_win.cc`)
   against a controlled WinRT boundary (`tests/biometrics/hello_key_windows_test.cc`: fake
   activation factories, credentials and asynchronous operations; status and HRESULT
@@ -415,6 +422,28 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    `CANCELED` or `FAILED`, the root calls `delete(name)` (no UI) for the credential it was
    creating, so that abandoned or half-created credentials do not pile up in the user's
    Windows Hello container; a cancel that Windows ignored may still create it late.
+   Done: `HelloKeyRoot` keeps the credential `Gesher keystore <16 hex digits>` and its
+   record in `data/system/keystore-root.sealed` (`GKR1`, then the record sealed with
+   user-scoped DPAPI under its own entropy, `compat/credentials/account_crypto.c`), and a
+   refused Windows build in `data/system/keystore-root-refused`. It exists only in the
+   desktop runtime with the natives (none in the protected runtime). A create that ends in
+   anything but success, `NOT_FOREGROUND` (nothing shown) or `ALREADY_EXISTS` (not this
+   creation's), and a first signature that ends in anything but success, delete the
+   credential; a first signature refused as `NOT_FOREGROUND` right after the create dialog
+   closed is tried again up to 10 times, 100 ms apart. A `ROOT` that may create blocks its
+   binder call until the creation ends; concurrent ones wait for the same creation, and
+   the creating process's death cancels its dialog. A root that cannot be checked now
+   (`OpenAsync` failing) is `UNAVAILABLE` and never replaced; a record DPAPI cannot open,
+   like a credential not found, a changed public key or an unwrap that fails the AES-GCM
+   tag, is a lost root. `UserAuthReleases` serves `ROOT` (with a create flag: only a
+   generation creates), `REGISTER`, `REDEEM` and `RELEASE` on `auth` through
+   `StandIn.Extension` (`UserAuthKeys` holds the codes, statuses, the policy's encoding,
+   the HKDF info and the derivation the app's provider will share); a uid keeps at most 16
+   waiting per-use operations. `confirmed(...)` and `lastConfirmation(...)` are the entry
+   points step 5's prompt calls after `HelloKeyRoot.unwrap`; until then no key is ever
+   released, and no authenticator id is current. Contracts:
+   `tools/test_auth_service_contracts.py` (`tests/biometrics/UserAuthKeyContracts.java.in`)
+   over a software Windows Hello key double.
 4. App provider: `KeyStoreCryptoOperation` on every SPI, per-use and timeout state
    machines, `GKU1`/`GKS7`, `KeyInfo`, generation accepted when available; host tests.
 5. `AuthService`/`FingerprintService`: `operationId` routing, the Hello dialog, STRONG by
