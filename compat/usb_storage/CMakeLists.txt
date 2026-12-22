@@ -129,6 +129,12 @@ target_link_options(gesher-filesystem-host PRIVATE -municode)
 target_include_directories(gesher-filesystem-host PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../posix/include)
 target_link_libraries(gesher-filesystem-host PRIVATE ole32 uuid shell32 user32 gdi32 comctl32 windowscodecs shlwapi mincore)
 
+add_executable(private_device_admission_test EXCLUDE_FROM_ALL
+  ${CMAKE_CURRENT_LIST_DIR}/../../tests/native/private_device_admission_test.cc)
+set_target_properties(private_device_admission_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_compile_options(private_device_admission_test PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_options(private_device_admission_test PRIVATE -municode)
+
 add_executable(private_device_diagnostics_test EXCLUDE_FROM_ALL
   ${CMAKE_CURRENT_LIST_DIR}/../../tests/native/private_device_diagnostics_test.cc)
 set_target_properties(private_device_diagnostics_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
