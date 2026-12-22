@@ -66,7 +66,8 @@ function New-PanelActionWorker([string] $operation, $request) {
             . ([scriptblock]::Create("function Install-PanelApk {`n$installDefinition`n}"))
             # Set when the device failed to start with ERROR_ACCESS_DENIED: the
             # failure dialog then offers Repair permissions (gesher-panel-repair.ps1).
-            $outcome = @{ PermissionRepair = $false; RepairResult = $null }
+            # DataConflict: with ERROR_ALREADY_EXISTS, Choose data (gesher-panel-data-conflict.ps1).
+            $outcome = @{ PermissionRepair = $false; RepairResult = $null; DataConflict = $false; DataConflictResult = $null }
             function Invoke-PanelApp([string[]] $arguments) {
                 $global:LASTEXITCODE = 0
                 & (Join-Path $here 'gesher-app.ps1') @arguments 6>$null | Out-Null
@@ -88,6 +89,14 @@ function New-PanelActionWorker([string] $operation, $request) {
                     if ($LASTEXITCODE -eq 5 -and $arguments.Count -eq 1 -and $arguments[0] -eq 'start') {
                         $message += "`n`n" + (Get-GesherText 'cp_start_permission_help')
                         $outcome.PermissionRepair = $true
+                    }
+                    # ERROR_ALREADY_EXISTS: a first start found the old desktop data and
+                    # protected data that already exists (ADR 0101), or another cause
+                    # only the startup record names. The elevated helper reads it; the
+                    # choice is offered, explained and made by the user, never here.
+                    if ($LASTEXITCODE -eq 183 -and $arguments.Count -eq 1 -and $arguments[0] -eq 'start') {
+                        $message += "`n`n" + (Get-GesherText 'cp_start_data_conflict_help')
+                        $outcome.DataConflict = $true
                     }
                     throw $message
                 }
@@ -189,10 +198,16 @@ function New-PanelActionWorker([string] $operation, $request) {
                         . (Join-Path $here 'gesher-panel-repair.ps1')
                         $outcome.RepairResult = Invoke-PanelPermissionRepair $here ([string]$request.DesktopSid) ([int64]$request.WindowHandle)
                     }
+                    'DataConflict' {
+                        . (Join-Path $here 'gesher-panel-repair.ps1')
+                        . (Join-Path $here 'gesher-panel-data-conflict.ps1')
+                        $outcome.DataConflictResult = Invoke-PanelDataConflict $here ([string]$request.DesktopSid) ([string]$request.Choice) ([int64]$request.WindowHandle)
+                    }
                     default { throw 'Unknown dashboard operation.' }
                 }
             } catch { $failures.Add($_.Exception.Message) }
-            [PSCustomObject]@{ Errors = $failures.ToArray(); PermissionRepair = $outcome.PermissionRepair; RepairResult = $outcome.RepairResult }
+            [PSCustomObject]@{ Errors = $failures.ToArray(); PermissionRepair = $outcome.PermissionRepair; RepairResult = $outcome.RepairResult
+                DataConflict = $outcome.DataConflict; DataConflictResult = $outcome.DataConflictResult }
         }
         $owner = {
             param($body, $here, $operation, $request, $installDefinition, $language, $cancel, $publicShell, $settleMs)

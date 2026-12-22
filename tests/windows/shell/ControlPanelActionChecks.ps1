@@ -53,11 +53,12 @@ function Show-ModernConfirmDialog {
     $script:ConfirmCancelDefault = [bool]$CancelIsDefault
     return $script:ConfirmAnswer
 }
-function Show-ModernMessageDialog([string] $Title, [string] $Message, [bool] $IsError, [switch] $OfferPermissionRepair) {
+function Show-ModernMessageDialog([string] $Title, [string] $Message, [bool] $IsError, [switch] $OfferPermissionRepair, [switch] $OfferDataConflict) {
     $script:Messages.Add([PSCustomObject]@{ Message = $Message; Thread = [Threading.Thread]::CurrentThread.ManagedThreadId
-        OfferRepair = [bool]$OfferPermissionRepair })
-    # The real dialog returns whether Repair permissions was chosen only when it offers it.
+        OfferRepair = [bool]$OfferPermissionRepair; OfferConflict = [bool]$OfferDataConflict })
+    # The real dialog returns whether Repair permissions (or Choose data) was chosen only when it offers it.
     if ($OfferPermissionRepair) { return $script:RepairChoice }
+    if ($OfferDataConflict) { return $script:ConflictChoice }
 }
 # gesher-panel-repair.ps1's follow-ups, which run only once the action released the dashboard.
 function Start-PanelPermissionRepair {
@@ -66,6 +67,15 @@ function Start-PanelPermissionRepair {
 }
 function Show-PanelPermissionRepairResult([int] $Code) {
     $script:RepairCalls.Add([PSCustomObject]@{ Kind = 'result'; Code = $Code; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
+    return $false
+}
+# gesher-panel-data-conflict.ps1's follow-ups, under the same rule.
+function Start-PanelDataConflict {
+    $script:ConflictCalls.Add([PSCustomObject]@{ Kind = 'start'; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
+    return $false
+}
+function Show-PanelDataConflictResult([int] $Code) {
+    $script:ConflictCalls.Add([PSCustomObject]@{ Kind = 'result'; Code = $Code; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
     return $false
 }
 function Refresh-Dashboard {
@@ -81,6 +91,8 @@ function Reset-Action {
     $script:Messages = [Collections.Generic.List[object]]::new()
     $script:RepairChoice = $false
     $script:RepairCalls = [Collections.Generic.List[object]]::new()
+    $script:ConflictChoice = $false
+    $script:ConflictCalls = [Collections.Generic.List[object]]::new()
     $script:Refreshes = 0; $script:FailRefresh = $false
     $script:Fixture = @{ Delay = 0; Exit = 0; MicrogExit = 0; DownloadFails = $false; NativeLogs = $true; LargeOutput = $false; ExitHost = $false; Hang = $false; SyncExit = 0; Listed = ''; ListedCalls = 0 }
     Save-ActionFixture
@@ -362,6 +374,29 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
         [void](Start-PanelAction 'Device' @{ Command = 'shutdown' }); Drain-Action
         Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq (Get-GesherText 'cp_action_failed' @(5)) -and
             -not $script:Messages[0].OfferRepair -and $script:RepairCalls.Count -eq 0) 'A refused shutdown offered the permission repair'
+        Assert-Action (-not $script:Messages[0].OfferConflict -and $script:ConflictCalls.Count -eq 0) 'A refused shutdown offered the data choice'
+        # ERROR_ALREADY_EXISTS on start: Choose data, explained, and run only when chosen (ADR 0101).
+        foreach ($choose in $false, $true) {
+            Reset-Action
+            $script:Fixture.Exit = 183; Save-ActionFixture
+            $script:ConflictChoice = $choose
+            [void](Start-PanelAction 'Device' @{ Command = 'start' }); Drain-Action
+            $calls = Read-ActionCalls
+            Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq
+                ((Get-GesherText 'cp_action_failed' @(183)) + "`n`n" + (Get-GesherText 'cp_start_data_conflict_help'))) 'A start with two copies of the data lost the explanation'
+            Assert-Action ($script:Messages[0].OfferConflict -and -not $script:Messages[0].OfferRepair -and $calls.Count -eq 1 -and $script:RepairCalls.Count -eq 0) 'A data conflict did not offer Choose data alone, or retried'
+            if ($choose) {
+                Assert-Action ($script:ConflictCalls.Count -eq 1 -and $script:ConflictCalls[0].Kind -eq 'start' -and $script:ConflictCalls[0].Released) 'Choosing Choose data did not start it after the dashboard was released'
+            } else {
+                Assert-Action ($script:ConflictCalls.Count -eq 0) 'The data choice started without being chosen'
+            }
+        }
+        Reset-Action
+        $script:Fixture.Exit = 183; Save-ActionFixture
+        $script:ConflictChoice = $true
+        [void](Start-PanelAction 'Device' @{ Command = 'shutdown' }); Drain-Action
+        Assert-Action ($script:Messages.Count -eq 1 -and $script:Messages[0].Message -ceq (Get-GesherText 'cp_action_failed' @(183)) -and
+            -not $script:Messages[0].OfferConflict -and $script:ConflictCalls.Count -eq 0) 'A shutdown that failed with 183 offered the data choice'
         Reset-Action
         $script:Fixture.Exit = 1060; Save-ActionFixture
         [void](Start-PanelAction 'Device' @{ Command = 'start' }); Drain-Action
@@ -378,6 +413,13 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     Assert-Action ($script:Messages.Count -eq 0 -and (Read-ActionCalls).Count -eq 0) 'The repair operation reported an error or ran a device command'
     Assert-Action ($script:RepairCalls.Count -eq 1 -and $script:RepairCalls[0].Kind -eq 'result' -and $script:RepairCalls[0].Code -eq 2 -and
         $script:RepairCalls[0].Released) 'The repair result was not shown, or was shown before the dashboard was released'
+    # The data choice too: without an installed helper, its unfinished result.
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/package/gesher-panel-data-conflict.ps1') -Destination $here
+    Reset-Action
+    [void](Start-PanelAction 'DataConflict' @{ DesktopSid = 'S-1-5-21-1-2-3-1001'; Choice = 'KeepProtected' }); Drain-Action
+    Assert-Action ($script:Messages.Count -eq 0 -and (Read-ActionCalls).Count -eq 0 -and $script:RepairCalls.Count -eq 0) 'The data choice reported an error or ran a device command'
+    Assert-Action ($script:ConflictCalls.Count -eq 1 -and $script:ConflictCalls[0].Kind -eq 'result' -and $script:ConflictCalls[0].Code -eq 2 -and
+        $script:ConflictCalls[0].Released) 'The data choice result was not shown, or was shown before the dashboard was released'
 
     Reset-Action
     $literal = Join-Path $here "שלום [x] '{1};`$data.apk"
