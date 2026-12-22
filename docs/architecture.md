@@ -294,20 +294,34 @@ means that the activity started (or, with `--wait`, that the app ended). That
 process inherits no handle or console, leaves the launch's job where Windows
 allows it (`gesher-launch`'s job does not; it ends the job only when the launch
 is cancelled before it returns), never prompts for a portable password and
-never elevates; an elevated launch starts none. It skips the packages the
-launch just published. A launch-triggered attempt is recorded in
+never elevates. A launch from the elevated half of a split token ("Run as
+administrator") starts none, and such a process does nothing; an administrator
+without a split token (UAC off, the built-in Administrator) runs it from every
+launch. It skips the packages the launch just published, and it never starts
+the device: before the list and before each package it asks for the device's
+state, and it ends without an error once the device is no longer running (the
+user may have stopped it since the launch). An attempt that ended incomplete
+because a package's own receipt or registration failed is recorded in
 `.packages-sync-attempt` and holds later launches' attempts off for four hours,
 so a package that can never be published does not cost every launch a full
-synchronization; `start` always retries, and a completed bootstrap removes the
-record. `.bootstrap.lock` (held for a whole bootstrap) and `.publish.lock` (held
-while an install, launch, `sync-shortcuts`, uninstall or bootstrap runs
-`public-shell-helper` for one package) are opened without sharing and deleted
-with their handle. A catch-up that finds the bootstrap lock held leaves the
-work to its holder; `start` waits up to two minutes for it and then completes
-what it left (after a longer wait it reports a desktop integration failure, and
-the next `start` retries). Each registration waits up to 30 seconds for
-another, so two processes never register the same package at once (each would
-find no record and name the second Start menu shortcut `Label (package)`).
+synchronization. An attempt that could not reach the device (stopped, busy, a
+restarting service, locked portable data) or was interrupted removes or leaves
+no record, so the next launch retries; `start` always retries, and a completed
+bootstrap removes the record. `.bootstrap.lock` (held for a whole bootstrap)
+and `.publish.lock` (held while an install, launch, `sync-shortcuts`,
+uninstall or bootstrap asks the device for one package's receipt and runs
+`public-shell-helper` for it) are opened without sharing and deleted with
+their handle; taking one creates the cache folder, and a missing profile folder
+above it, as the helper did before. A catch-up that finds the bootstrap lock
+held leaves the work to its holder; `start` waits up to two minutes for it,
+reads the completion record again, and completes what it left (after a longer
+wait it reports a desktop integration failure, and the next `start` retries).
+Each registration waits up to 30 seconds for another, so two processes never
+register the same package at once (each would find no record and name the
+second Start menu shortcut `Label (package)`). A lock file that its last holder
+is still deleting refuses opens for a moment and is retried for up to two
+seconds. The Control Center's reconciliation after a stopped uninstall runs
+`public-shell-helper remove` directly, without these locks.
 
 Closing the window while an operation runs asks whether to stop it (Enter keeps
 waiting). If the user confirms, no new operation starts and the window closes

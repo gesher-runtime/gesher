@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,10 +33,17 @@ int calls = 0, checks = 0;
 struct SyncReplies {
   bool enabled = false;
   DWORD list_transport = ERROR_SUCCESS, list_status = ERROR_SUCCESS;
+  PortableUnlockPrompt list_prompt = PortableUnlockPrompt::kNone;
   std::string list_output = "package\torg.example.first\tFirst\npackage\torg.example.second\tSecond\n";
-  std::u16string failed_package;
+  std::u16string failed_package;            // the device refuses its receipt
+  std::u16string unreachable_package;       // its receipt request fails in transport
+  DWORD status_transport = ERROR_SUCCESS;
+  int ready_statuses = -1;                  // status replies "ready" this many times (-1: always), then "stopped"
+  std::wstring publish_lock;                // asked for a receipt while this file did not exist:
+  int unlocked_queries = 0;                 //   counted here
   std::vector<PrivateDeviceRequest> requests;
 } sync_replies;
+std::atomic<int> ensure_requests{0};  // read by fixture threads
 void Check(bool value, const char* message) {
   ++checks;
   if (!value) { std::fprintf(stderr, "FAIL private desktop route: %s\n", message); std::exit(1); }
@@ -56,8 +64,10 @@ struct CatchUpStart {
 };
 struct CatchUpFixture {
   std::vector<CatchUpStart> starts;
-  bool elevated = false;          // the launching token is elevated
+  TOKEN_ELEVATION_TYPE elevation = TokenElevationTypeDefault;  // the launching token's
   DWORD failure = ERROR_SUCCESS;  // CreateProcess fails
+  std::wstring pending_lock;      // a lock file that stays pending deletion
+  ULONGLONG pending_until = 0;    // until this tick
 } catch_up;
 std::vector<std::wstring> CommandArguments(const std::wstring& command) {
   int count = 0;
@@ -71,7 +81,7 @@ std::vector<std::wstring> CommandArguments(const std::wstring& command) {
 namespace gesher::shell {
 BOOL StartCatchUpFixture(const std::wstring& executable, const std::wstring& command,
                          DWORD flags, BOOL inherit_handles);
-bool ElevatedTokenFixture();
+TOKEN_ELEVATION_TYPE ElevationTypeFixture();
 BOOL StartCatchUpFixture(const std::wstring& executable, const std::wstring& command,
                          DWORD flags, BOOL inherit_handles) {
   wchar_t module[32768]{};
@@ -89,7 +99,12 @@ BOOL StartCatchUpFixture(const std::wstring& executable, const std::wstring& com
   if (catch_up.failure != ERROR_SUCCESS) { SetLastError(catch_up.failure); return FALSE; }
   return TRUE;
 }
-bool ElevatedTokenFixture() { return catch_up.elevated; }
+TOKEN_ELEVATION_TYPE ElevationTypeFixture() { return catch_up.elevation; }
+bool LockPendingDeletionFixture(const std::wstring& path);
+bool LockPendingDeletionFixture(const std::wstring& path) {
+  return CompareStringOrdinal(path.c_str(), -1, catch_up.pending_lock.c_str(), -1, TRUE) == CSTR_EQUAL &&
+      GetTickCount64() < catch_up.pending_until;
+}
 }
 namespace {
 // Runs a recorded catch-up command in this process, as its own process would.
@@ -199,7 +214,7 @@ struct SyncFixture {
     Check(CreateDirectoryW(profile.c_str(), nullptr), "create fresh owned startup profile");
     Check(SetEnvironmentVariableW(L"GESHER_PROFILE", profile.c_str()) &&
         SetEnvironmentVariableW(L"GESHER_TEST_PUBLIC_SHELL_CACHE", cache.c_str()), "select isolated startup profile");
-    sync_replies = {}; sync_replies.enabled = true;
+    sync_replies = {}; sync_replies.enabled = true; sync_replies.publish_lock = publish_lock;
     transport = response = ERROR_SUCCESS;
     catch_up = {};
   }
@@ -214,6 +229,7 @@ struct SyncFixture {
     for (const auto& path : {marker, attempt, cache + L"\\.fail-helper-second"})
       if (IsFile(path)) Check(DeleteFileW(path.c_str()), "remove owned startup fixture state");
     Check(!IsFile(bootstrap_lock) && !IsFile(publish_lock), "no public shell lock outlives its holder");
+    Check(sync_replies.unlocked_queries == 0, "every package's receipt is asked for under the publish lock");
     if (GetFileAttributesW(cache.c_str()) != INVALID_FILE_ATTRIBUTES)
       Check(RemoveDirectoryW(cache.c_str()), "remove empty public cache");
     Check(RemoveDirectoryW(profile.c_str()), "remove owned startup profile");
@@ -349,7 +365,8 @@ void StartSynchronization() {
         CompareStringOrdinal(arguments[2].c_str(), -1, fixture.profile.c_str(), -1, TRUE) == CSTR_EQUAL,
         "the catch-up keeps the launch's profile and skips the app the launch published");
     Check(RunCatchUp(catch_up.starts[0]) == ERROR_READ_FAULT, "the catch-up process reports its package failure");
-    fixture.Requests({Op::kList, Op::kPublicShell});
+    // It confirms that the device still runs before each request that would start it.
+    fixture.Requests({Op::kStatus, Op::kList, Op::kStatus, Op::kPublicShell});
     Check(fixture.Metadata(L"org.example.first") && !fixture.Metadata(L"org.example.second") &&
         !IsFile(fixture.marker) && IsFile(fixture.attempt),
         "an incomplete catch-up is not committed and records its attempt");
@@ -367,7 +384,7 @@ void StartSynchronization() {
     fixture.Requests({Op::kLaunch, Op::kPublicShell});
     Check(catch_up.starts.size() == 1 && RunCatchUp(catch_up.starts[0]) == ERROR_SUCCESS,
         "the catch-up is retried once the back-off passed");
-    fixture.Requests({Op::kList, Op::kPublicShell});
+    fixture.Requests({Op::kStatus, Op::kList, Op::kStatus, Op::kPublicShell});
     Check(fixture.Metadata(L"org.example.first") && fixture.Metadata(L"org.example.second") &&
         IsFile(fixture.marker) && !IsFile(fixture.attempt),
         "a launch's catch-up publishes the apps that were not launched and clears its attempt");
@@ -386,7 +403,7 @@ void StartSynchronization() {
     response_output = "launched\torg.example.first\t1\n";
     Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1 &&
         RunCatchUp(catch_up.starts[0]) == ERROR_READ_FAULT, "a failed catch-up");
-    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kList, Op::kPublicShell});
+    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kStatus, Op::kList, Op::kStatus, Op::kPublicShell});
     response_output.clear();
     sync_replies.failed_package.clear();
     Check(IsFile(fixture.attempt) && Route({L"start"}) == ERROR_SUCCESS,
@@ -405,7 +422,9 @@ void StartSynchronization() {
     response_output.clear();
     HANDLE running = HoldLock(fixture.bootstrap_lock);
     Check(running != INVALID_HANDLE_VALUE, "another catch-up is running");
+    const ULONGLONG skipped = GetTickCount64();
     Check(RunCatchUp(catch_up.starts[0]) == ERROR_SUCCESS, "a second catch-up ends without error");
+    Check(GetTickCount64() - skipped < 1000, "a second catch-up does not wait for the running one");
     fixture.Requests({});
     Check(!IsFile(fixture.marker) && !IsFile(fixture.attempt),
         "a skipped catch-up neither synchronizes nor uses the back-off");
@@ -433,11 +452,29 @@ void StartSynchronization() {
   {
     SyncFixture fixture(L"catch-up guards");
     response_output = "launched\torg.example.first\t1\n";
-    catch_up.elevated = true;
+    catch_up.elevation = TokenElevationTypeFull;
     Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.empty(),
         "an elevated launch leaves the catch-up to an ordinary launch or start");
     fixture.Requests({Op::kLaunch, Op::kPublicShell});
-    catch_up.elevated = false; catch_up.failure = ERROR_ACCESS_DENIED;
+    Check(Route({L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up"}) == ERROR_SUCCESS,
+        "a catch-up process in the elevated half of a split token ends");
+    fixture.Requests({});
+    // An administrator without a split token (UAC off, the built-in
+    // Administrator) is elevated in every launch, and a limited token is the
+    // ordinary one: both run the catch-up.
+    for (const auto type : {TokenElevationTypeDefault, TokenElevationTypeLimited}) {
+      catch_up.elevation = type;
+      Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1,
+          "a launch without the elevated half of a split token starts the catch-up");
+      fixture.Requests({Op::kLaunch, Op::kPublicShell});
+      sync_replies.list_output.clear();  // the catch-up then completes with nothing to publish
+      Check(!catch_up.starts.empty() && RunCatchUp(catch_up.starts[0]) == ERROR_SUCCESS && IsFile(fixture.marker),
+          "the catch-up process runs for that token too");
+      fixture.Requests({Op::kStatus, Op::kList});
+      Check(DeleteFileW(fixture.marker.c_str()), "forget the completed synchronization");
+      catch_up.starts.clear();
+    }
+    catch_up.failure = ERROR_ACCESS_DENIED;
     Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1,
         "a catch-up that cannot start does not change the launch's status");
     fixture.Requests({Op::kLaunch, Op::kPublicShell});
@@ -456,6 +493,207 @@ void StartSynchronization() {
     }
     fixture.Requests({});
     Check(!IsFile(fixture.marker) && !IsFile(fixture.attempt), "rejected catch-ups change nothing");
+  }
+  {
+    // The user stops the device after the launch: the catch-up never starts it
+    // again, and the next launch retries.
+    SyncFixture fixture(L"stopped device");
+    Check(MakeDirectory(fixture.cache) && WriteText(fixture.attempt, "") && SetAge(fixture.attempt, 5 * kHour),
+        "an expired attempt record");
+    sync_replies.ready_statuses = 0;
+    Check(Route({L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up"}) == ERROR_SUCCESS,
+        "a catch-up for a stopped device ends without error");
+    fixture.Requests({Op::kStatus});
+    Check(!IsFile(fixture.marker) && !IsFile(fixture.attempt),
+        "a stopped device is neither listed nor holds the next launch off");
+    sync_replies.ready_statuses = 2;
+    Check(Route({L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up"}) == ERROR_SUCCESS,
+        "a catch-up whose device stops midway ends without error");
+    fixture.Requests({Op::kStatus, Op::kList, Op::kStatus, Op::kPublicShell, Op::kStatus});
+    Check(fixture.Metadata(L"org.example.first") && !fixture.Metadata(L"org.example.second") &&
+        !IsFile(fixture.marker) && !IsFile(fixture.attempt),
+        "the catch-up stops at the first package after the device stopped");
+    sync_replies.ready_statuses = -1; sync_replies.status_transport = ERROR_PIPE_BUSY;
+    Check(Route({L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up"}) == ERROR_PIPE_BUSY,
+        "a catch-up that cannot ask for the device's state reports it");
+    fixture.Requests({Op::kStatus});
+    Check(!IsFile(fixture.attempt), "an unanswered state request does not hold the next launch off");
+    sync_replies.status_transport = ERROR_SUCCESS;
+    Check(Route({L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up"}) == ERROR_SUCCESS &&
+        IsFile(fixture.marker), "a later catch-up completes");
+    fixture.Requests({Op::kStatus, Op::kList, Op::kStatus, Op::kPublicShell, Op::kStatus, Op::kPublicShell});
+  }
+  {
+    // Failing to reach the device is retried by the next launch; only a
+    // package's own failure holds launches off.
+    SyncFixture fixture(L"transient");
+    response_output = "launched\torg.example.first\t1\n";
+    for (const DWORD failure : {DWORD{ERROR_BUSY}, DWORD{ERROR_SERVICE_NOT_ACTIVE}}) {
+      sync_replies.list_transport = failure;
+      Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1 &&
+          RunCatchUp(catch_up.starts[0]) == static_cast<int>(failure), "the catch-up cannot reach the device");
+      fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kStatus, Op::kList});
+      Check(!IsFile(fixture.attempt) && !IsFile(fixture.marker), "a transport failure does not hold launches off");
+      catch_up.starts.clear();
+    }
+    sync_replies.list_transport = ERROR_SUCCESS; sync_replies.list_status = ERROR_ACCESS_DENIED;
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1 &&
+        RunCatchUp(catch_up.starts[0]) == ERROR_ACCESS_DENIED, "the device refuses the list");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kStatus, Op::kList});
+    Check(!IsFile(fixture.attempt), "a refused list does not hold launches off");
+    catch_up.starts.clear();
+    sync_replies.list_status = ERROR_SUCCESS; sync_replies.unreachable_package = u"org.example.second";
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1 &&
+        RunCatchUp(catch_up.starts[0]) == ERROR_BUSY, "a package's request cannot reach the device");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kStatus, Op::kList, Op::kStatus, Op::kPublicShell});
+    Check(!IsFile(fixture.attempt) && !fixture.Metadata(L"org.example.second"),
+        "a package that could not be asked for does not hold launches off");
+    catch_up.starts.clear();
+    // Locked portable data: the hidden process never shows the password prompt.
+    sync_replies.unreachable_package.clear();
+    sync_replies.list_prompt = PortableUnlockPrompt::kUnlock; sync_replies.list_status = ERROR_INVALID_PASSWORD;
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1,
+        "a launch starts the catch-up");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    struct PromptWatch {
+      DWORD thread = GetCurrentThreadId();
+      volatile LONG stop = 0, prompts = 0;
+    } watch;
+    HANDLE watcher = CreateThread(nullptr, 0, [](void* context) -> DWORD {
+      auto* watched = static_cast<PromptWatch*>(context);
+      while (!InterlockedCompareExchange(&watched->stop, 0, 0)) {
+        EnumThreadWindows(watched->thread, [](HWND window, LPARAM state) -> BOOL {
+          wchar_t name[16]{};
+          if (GetClassNameW(window, name, static_cast<int>(std::size(name))) && std::wstring(name) == L"#32770") {
+            InterlockedIncrement(&reinterpret_cast<PromptWatch*>(state)->prompts);
+            PostMessageW(window, WM_CLOSE, 0, 0);
+          }
+          return TRUE;
+        }, reinterpret_cast<LPARAM>(watched));
+        Sleep(20);
+      }
+      return 0;
+    }, &watch, 0, nullptr);
+    Check(watcher != nullptr, "watch for a password prompt");
+    Check(RunCatchUp(catch_up.starts[0]) == ERROR_CANCELLED, "locked portable data cancels the catch-up");
+    InterlockedExchange(&watch.stop, 1);
+    WaitForSingleObject(watcher, INFINITE); CloseHandle(watcher);
+    Check(watch.prompts == 0 && !captured.portable_unlock, "the catch-up never prompts for the portable password");
+    fixture.Requests({Op::kStatus, Op::kList});
+    Check(!IsFile(fixture.attempt) && !IsFile(fixture.marker), "locked portable data does not hold launches off");
+    sync_replies.list_prompt = PortableUnlockPrompt::kNone; sync_replies.list_status = ERROR_SUCCESS;
+    catch_up.starts.clear();
+    response_output.clear();
+  }
+  {
+    // A launch whose own app could not be published leaves it to the catch-up.
+    SyncFixture fixture(L"launch publish failure");
+    response_output = "launched\torg.example.first\t1\n";
+    sync_replies.failed_package = u"org.example.first";
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1,
+        "a launch whose app was not published");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    Check(CommandArguments(catch_up.starts[0].command).size() == 4,
+        "the catch-up does not skip an app that the launch failed to publish");
+    sync_replies.failed_package.clear();
+    Check(RunCatchUp(catch_up.starts[0]) == ERROR_SUCCESS && fixture.Metadata(L"org.example.first") &&
+        IsFile(fixture.marker), "the catch-up publishes it");
+    fixture.Requests({Op::kStatus, Op::kList, Op::kStatus, Op::kPublicShell, Op::kStatus, Op::kPublicShell});
+    response_output.clear();
+  }
+  {
+    // "start" waits for a running catch-up and reads its completion record
+    // again once it holds the lock: nothing is published twice.
+    SyncFixture fixture(L"completed while waiting");
+    Check(MakeDirectory(fixture.cache), "public shell cache");
+    struct Completion { HANDLE lock; std::wstring marker; int started; } completion{
+        HoldLock(fixture.bootstrap_lock), fixture.marker, ensure_requests.load()};
+    Check(completion.lock != INVALID_HANDLE_VALUE, "another catch-up is running");
+    HANDLE finisher = CreateThread(nullptr, 0, [](void* context) -> DWORD {
+      auto* running = static_cast<Completion*>(context);
+      // Completes once "start" has started the device and is waiting for it.
+      for (int i = 0; i < 1000 && ensure_requests.load() == running->started; ++i) Sleep(10);
+      Sleep(400);
+      const bool written = WriteText(running->marker, "Gesher public shell bootstrap v1\n");
+      CloseHandle(running->lock);
+      return written ? 0 : 1;
+    }, &completion, 0, nullptr);
+    Check(finisher != nullptr, "the running catch-up completes shortly");
+    Check(Route({L"start"}) == ERROR_SUCCESS, "start during a catch-up that completes");
+    DWORD finished = 1;
+    WaitForSingleObject(finisher, INFINITE);
+    Check(GetExitCodeThread(finisher, &finished) && finished == 0, "the running catch-up wrote its record");
+    CloseHandle(finisher);
+    fixture.Requests({Op::kEnsureDevice});
+  }
+  {
+    // A lock whose holder just closed it is pending deletion (access denied)
+    // for a moment: retried, but not for the whole wait.
+    SyncFixture fixture(L"pending deletion");
+    Check(MakeDirectory(fixture.cache), "public shell cache");
+    struct Pending { HANDLE lingering; DWORD ms; };
+    // Windows refuses to open a file pending deletion until its last handle
+    // closes. Wine does not, and the launcher's open is refused for as long.
+    const auto pending = [&](Pending* state) -> HANDLE {
+      HANDLE closing = CreateFileW(fixture.publish_lock.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE |
+          FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+      state->lingering = CreateFileW(fixture.publish_lock.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ |
+          FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+      FILE_DISPOSITION_INFO disposition{TRUE};
+      Check(closing != INVALID_HANDLE_VALUE && state->lingering != INVALID_HANDLE_VALUE &&
+          SetFileInformationByHandle(closing, FileDispositionInfo, &disposition, sizeof(disposition)),
+          "delete the publish lock while a handle to it stays open");
+      if (closing != INVALID_HANDLE_VALUE) CloseHandle(closing);
+      HANDLE probe = CreateFileW(fixture.publish_lock.c_str(), GENERIC_READ, 0, nullptr, OPEN_ALWAYS,
+          FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+      if (probe != INVALID_HANDLE_VALUE || GetLastError() != ERROR_ACCESS_DENIED) {
+        if (probe != INVALID_HANDLE_VALUE) CloseHandle(probe);
+        CloseHandle(state->lingering); state->lingering = INVALID_HANDLE_VALUE;
+        catch_up.pending_lock = fixture.publish_lock;
+        catch_up.pending_until = GetTickCount64() + state->ms;
+      }
+      return CreateThread(nullptr, 0, [](void* context) -> DWORD {
+        auto* deleting = static_cast<Pending*>(context);
+        Sleep(deleting->ms);
+        if (deleting->lingering != INVALID_HANDLE_VALUE) CloseHandle(deleting->lingering);
+        return 0;
+      }, state, 0, nullptr);
+    };
+    response_output = "launched\torg.example.first\t1\n";
+    Pending brief{INVALID_HANDLE_VALUE, 400};
+    HANDLE releaser = pending(&brief);
+    Check(releaser != nullptr, "the pending deletion ends shortly");
+    ULONGLONG waited = GetTickCount64();
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && fixture.Metadata(L"org.example.first"),
+        "a launch publishes its app once the pending deletion ends");
+    Check(GetTickCount64() - waited >= 300, "the launch waited for the pending deletion");
+    WaitForSingleObject(releaser, INFINITE); CloseHandle(releaser);
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    Check(DeleteFileW((fixture.cache + L"\\org.example.first\\metadata.properties").c_str()) &&
+        RemoveDirectoryW((fixture.cache + L"\\org.example.first").c_str()), "forget the published app");
+    Pending stuck{INVALID_HANDLE_VALUE, 5000};
+    releaser = pending(&stuck);
+    Check(releaser != nullptr, "a deletion that stays pending");
+    waited = GetTickCount64();
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && !fixture.Metadata(L"org.example.first"),
+        "a lock that stays denied fails the app's publication, not the launch");
+    const ULONGLONG denied = GetTickCount64() - waited;
+    Check(denied >= 1500 && denied < 4000, "a lock that stays denied is given up after about two seconds");
+    fixture.Requests({Op::kLaunch});
+    WaitForSingleObject(releaser, INFINITE); CloseHandle(releaser);
+    catch_up.pending_lock.clear();
+    response_output.clear();
+  }
+  {
+    // A profile folder that does not exist yet (the public-shell helper used
+    // to make it): the lock makes it.
+    SyncFixture fixture(L"absent profile");
+    Check(RemoveDirectoryW(fixture.profile.c_str()), "the profile folder does not exist yet");
+    response_output = "launched\torg.example.first\t1\n";
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && fixture.Metadata(L"org.example.first"),
+        "a launch publishes its app into a profile folder that did not exist");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    response_output.clear();
   }
   std::puts("PASS startup synchronization: real routing, receipt files and child processes; IPC and helper stand-ins");
 }
@@ -751,15 +989,24 @@ DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply*
   }
   if (sync_replies.enabled) {
     sync_replies.requests.push_back(request);
+    if (request.operation == PrivateDeviceOperation::kEnsureDevice) ++ensure_requests;
     if (transport != ERROR_SUCCESS || response != ERROR_SUCCESS) return transport;
+    if (request.operation == PrivateDeviceOperation::kStatus) {
+      if (sync_replies.ready_statuses == 0) { reply->output = "stopped\n"; }
+      else { reply->output = "ready\n"; if (sync_replies.ready_statuses > 0) --sync_replies.ready_statuses; }
+      return sync_replies.status_transport;
+    }
     if (request.operation == PrivateDeviceOperation::kList) {
       reply->status = sync_replies.list_status;
       reply->output = sync_replies.list_output;
+      reply->portable_prompt = sync_replies.list_prompt;
       return sync_replies.list_transport;
     }
     if (request.operation == PrivateDeviceOperation::kPublicShell) {
       if (request.arguments.size() != 1) return ERROR_INVALID_PARAMETER;
       const auto& package = request.arguments[0];
+      if (!sync_replies.publish_lock.empty() && !IsFile(sync_replies.publish_lock)) ++sync_replies.unlocked_queries;
+      if (package == sync_replies.unreachable_package) return ERROR_BUSY;
       if (package == sync_replies.failed_package) reply->status = ERROR_READ_FAULT;
       else reply->output = PublicReceipt(std::string(package.begin(), package.end()));
     }
