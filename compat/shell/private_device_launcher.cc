@@ -17,6 +17,11 @@
 namespace gesher::shell {
 #ifdef GESHER_TEST_PRIVATE_ELEVATION
 BOOL ExecuteElevationFixture(SHELLEXECUTEINFOW* run);
+// The detached public-shell catch-up's process creation and the token check
+// before it (Wine and CI runners are elevated).
+BOOL StartCatchUpFixture(const std::wstring& executable, const std::wstring& command,
+                         DWORD flags, BOOL inherit_handles);
+bool ElevatedTokenFixture();
 #endif
 namespace {
 std::wstring Lower(std::wstring value) {
@@ -105,6 +110,94 @@ std::wstring PublicShellCachePath(const std::wstring& selected_profile) {
 }
 constexpr wchar_t kPublicShellSynced[] = L"\\.packages-synced-v1";
 constexpr char kPublicShellSyncReceipt[] = "Gesher public shell bootstrap v1\n";
+// When a launch last began the catch-up (its last write time). A package that
+// can never be published must not repeat the whole synchronization on every
+// launch; "start" ignores it and a completed synchronization removes it.
+constexpr wchar_t kPublicShellSyncAttempt[] = L"\\.packages-sync-attempt";
+constexpr ULONGLONG kLaunchCatchUpBackoff = 4ULL * 60 * 60 * 10000000;  // 4 hours, in FILETIME units
+// Cross-process locks in the public shell cache, opened without sharing and
+// deleted when their handle closes (also when the process holding it ends).
+// The bootstrap lock is held for a whole catch-up; the publish lock for each
+// public-shell-helper run that writes a package's records and shortcuts, so two
+// processes never register the same package at once (AppShell.registerPublic
+// would see no record twice and name the second shortcut "Label (package)").
+// Order: bootstrap, then publish; nothing waits for bootstrap holding publish.
+constexpr wchar_t kPublicShellBootstrapLock[] = L"\\.bootstrap.lock";
+constexpr wchar_t kPublicShellPublishLock[] = L"\\.publish.lock";
+constexpr DWORD kStartBootstrapWaitMs = 120000;  // "start" waits for a running catch-up
+constexpr DWORD kPublishLockWaitMs = 30000;      // one helper run
+class PublicShellLock {
+ public:
+  PublicShellLock() = default;
+  PublicShellLock(const PublicShellLock&) = delete;
+  PublicShellLock& operator=(const PublicShellLock&) = delete;
+  ~PublicShellLock() { if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_); }
+  // ERROR_SUCCESS once held; ERROR_TIMEOUT while another process still holds
+  // it after `wait_ms`; another error when the lock file cannot be made.
+  DWORD Acquire(const std::wstring& cache, const wchar_t* name, DWORD wait_ms) {
+    if (!CreateDirectoryW(cache.c_str(), nullptr)) {
+      const DWORD status = GetLastError();
+      if (status != ERROR_ALREADY_EXISTS) return status;
+    }
+    const std::wstring path = cache + name;
+    const ULONGLONG deadline = GetTickCount64() + wait_ms;
+    for (;;) {
+      handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+          FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      if (handle_ != INVALID_HANDLE_VALUE) return ERROR_SUCCESS;
+      const DWORD status = GetLastError();
+      // A holder refuses sharing; a closing holder's file is pending deletion
+      // (access denied) for a moment. A directory or read-only file in its
+      // place is not a holder and would refuse every open.
+      if (status != ERROR_SHARING_VIOLATION && status != ERROR_ACCESS_DENIED) return status;
+      if (status == ERROR_ACCESS_DENIED) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))) return status;
+      }
+      if (GetTickCount64() >= deadline) return ERROR_TIMEOUT;
+      Sleep(50);
+    }
+  }
+ private:
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+ULONGLONG FileTimeNow() {
+  FILETIME now{}; GetSystemTimeAsFileTime(&now);
+  return (static_cast<ULONGLONG>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+}
+bool LaunchCatchUpBackedOff(const std::wstring& cache) {
+  WIN32_FILE_ATTRIBUTE_DATA data{};
+  if (!GetFileAttributesExW((cache + kPublicShellSyncAttempt).c_str(), GetFileExInfoStandard, &data) ||
+      (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+  const ULONGLONG attempted = (static_cast<ULONGLONG>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+      data.ftLastWriteTime.dwLowDateTime;
+  const ULONGLONG now = FileTimeNow();
+  // A stamp from the future (the clock was set back) does not hold retries off.
+  return attempted <= now && now - attempted < kLaunchCatchUpBackoff;
+}
+DWORD RecordLaunchCatchUpAttempt(const std::wstring& cache) {
+  HANDLE file = CreateFileW((cache + kPublicShellSyncAttempt).c_str(), GENERIC_WRITE, 0, nullptr,
+      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return GetLastError();
+  const ULONGLONG now = FileTimeNow();
+  FILETIME stamp{static_cast<DWORD>(now), static_cast<DWORD>(now >> 32)};
+  const DWORD status = SetFileTime(file, nullptr, nullptr, &stamp) ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(file);
+  return status;
+}
+bool ElevatedToken() {
+#ifdef GESHER_TEST_PRIVATE_ELEVATION
+  return ElevatedTokenFixture();
+#else
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return true;
+  TOKEN_ELEVATION elevation{}; DWORD size = 0;
+  const bool known = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size);
+  CloseHandle(token);
+  return !known || elevation.TokenIsElevated;
+#endif
+}
 bool PublicShellSynced(const std::wstring& cache) {
   HANDLE file = CreateFileW((cache + kPublicShellSynced).c_str(), GENERIC_READ,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -143,6 +236,7 @@ DWORD MarkPublicShellSynced(const std::wstring& cache) {
   if (status == ERROR_SUCCESS && !MoveFileExW(temporary, (cache + kPublicShellSynced).c_str(),
       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) status = GetLastError();
   DeleteFileW(temporary);
+  if (status == ERROR_SUCCESS) DeleteFileW((cache + kPublicShellSyncAttempt).c_str());
   return status;
 }
 DWORD DesktopShell(const std::wstring& selected_profile, const std::wstring& operation,
@@ -176,12 +270,16 @@ DWORD DesktopShell(const std::wstring& selected_profile, const std::wstring& ope
     if (!GetExitCodeProcess(process.hProcess, &status)) status = GetLastError();
   CloseHandle(process.hProcess); return status;
 }
-DWORD CallDesktop(usb_storage::PrivateDeviceRequest& request, usb_storage::PrivateDeviceReply* reply) {
+// A non-interactive caller (the hidden catch-up after a launch) never shows the
+// portable password prompt: nobody waits for it, and its work is retryable.
+DWORD CallDesktop(usb_storage::PrivateDeviceRequest& request, usb_storage::PrivateDeviceReply* reply,
+                  bool interactive = true) {
   using usb_storage::PortableUnlockPrompt;
   for (unsigned attempt = 0;; ++attempt) {
     *reply = {};
     const DWORD status = usb_storage::CallPrivateDevice(request, reply);
     if (status != ERROR_SUCCESS || reply->portable_prompt == PortableUnlockPrompt::kNone) return status;
+    if (!interactive) return ERROR_CANCELLED;
     const bool setup = reply->portable_prompt == PortableUnlockPrompt::kSetup;
     if (reply->status != (setup ? ERROR_PASSWORD_RESTRICTION : ERROR_INVALID_PASSWORD)) return ERROR_INVALID_DATA;
     if (attempt == 3) return ERROR_INVALID_PASSWORD;
@@ -191,13 +289,23 @@ DWORD CallDesktop(usb_storage::PrivateDeviceRequest& request, usb_storage::Priva
     if (prompted != ERROR_SUCCESS) return prompted;
   }
 }
+// Runs public-shell-helper OPERATION under the publish lock (see above).
+DWORD PublishDesktopShell(const std::wstring& selected_profile, const std::wstring& operation,
+                          const std::wstring& value, bool desktop) {
+  const std::wstring cache = PublicShellCachePath(selected_profile);
+  if (cache.empty()) return ERROR_PATH_NOT_FOUND;
+  PublicShellLock lock;
+  const DWORD status = lock.Acquire(cache, kPublicShellPublishLock, kPublishLockWaitMs);
+  if (status != ERROR_SUCCESS) return status;
+  return DesktopShell(selected_profile, operation, value, desktop);
+}
 DWORD SyncPublicPackage(const usb_storage::PrivateDeviceRequest& operation, const std::u16string& package,
-                        bool desktop) {
+                        bool desktop, bool interactive = true) {
   usb_storage::PrivateDeviceRequest request;
   request.operation = usb_storage::PrivateDeviceOperation::kPublicShell;
   request.profile = operation.profile; request.arguments.push_back(package);
   usb_storage::PrivateDeviceReply reply;
-  DWORD status = CallDesktop(request, &reply);
+  DWORD status = CallDesktop(request, &reply, interactive);
   if (status != ERROR_SUCCESS) return status;
   if (reply.status) return reply.status;
   wchar_t directory[32768]{}, path[32768]{};
@@ -208,7 +316,7 @@ DWORD SyncPublicPackage(const usb_storage::PrivateDeviceRequest& operation, cons
   DWORD written = 0;
   if (!WriteFile(file, reply.output.data(), static_cast<DWORD>(reply.output.size()), &written, nullptr) ||
       written != reply.output.size() || !FlushFileBuffers(file)) status = ERROR_WRITE_FAULT;
-  else status = DesktopShell(std::wstring(operation.profile.begin(), operation.profile.end()), L"sync", path, desktop);
+  else status = PublishDesktopShell(std::wstring(operation.profile.begin(), operation.profile.end()), L"sync", path, desktop);
   CloseHandle(file); DeleteFileW(path); return status;
 }
 std::vector<std::u16string> ReceiptPackages(const std::string& output) {
@@ -227,24 +335,96 @@ std::vector<std::u16string> ReceiptPackages(const std::string& output) {
   }
   return packages;
 }
-DWORD SyncPublicPackagesOnStart(const usb_storage::PrivateDeviceRequest& operation) {
+bool PackageName(std::u16string_view name) {
+  return !name.empty() && name.size() <= 255 && std::all_of(name.begin(), name.end(), [](char16_t ch) {
+    return (ch >= u'a' && ch <= u'z') || (ch >= u'A' && ch <= u'Z') || (ch >= u'0' && ch <= u'9') ||
+        ch == u'_' || ch == u'.';
+  });
+}
+// Who runs the bootstrap that publishes every installed package. "start" (the
+// Control Center's Start) waits for a catch-up that is already running, then
+// retries whatever it left. The catch-up after a launch runs in a hidden
+// process of its own (StartLaunchCatchUp); it leaves the work to a running one
+// and is held off for kLaunchCatchUpBackoff after it last began.
+enum class PublicShellCatchUp { kStart, kAfterLaunch };
+DWORD SyncPublicPackagesOnStart(const usb_storage::PrivateDeviceRequest& operation, PublicShellCatchUp trigger,
+                                const std::vector<std::u16string>& published = {}) {
   const auto cache = PublicShellCachePath(std::wstring(operation.profile.begin(), operation.profile.end()));
   if (cache.empty()) return ERROR_PATH_NOT_FOUND;
   if (PublicShellSynced(cache)) return ERROR_SUCCESS;
+  const bool launch = trigger == PublicShellCatchUp::kAfterLaunch;
+  PublicShellLock lock;
+  DWORD status = lock.Acquire(cache, kPublicShellBootstrapLock, launch ? 0 : kStartBootstrapWaitMs);
+  // Only a whole catch-up holds this lock, and it writes the completion record.
+  if (status == ERROR_TIMEOUT && launch) return ERROR_SUCCESS;
+  if (status != ERROR_SUCCESS) return status;
+  if (PublicShellSynced(cache)) return ERROR_SUCCESS;  // the one waited for completed it
+  if (launch) {
+    if (LaunchCatchUpBackedOff(cache)) return ERROR_SUCCESS;
+    status = RecordLaunchCatchUpAttempt(cache);
+    if (status != ERROR_SUCCESS) return status;
+  }
   usb_storage::PrivateDeviceRequest request;
   request.operation = usb_storage::PrivateDeviceOperation::kList;
   request.profile = operation.profile;
   usb_storage::PrivateDeviceReply reply;
-  DWORD status = CallDesktop(request, &reply);
+  status = CallDesktop(request, &reply, !launch);
   if (status != ERROR_SUCCESS) return status;
   if (reply.status != ERROR_SUCCESS) return reply.status;
   // One existing package does not prove the upgrade's cache is complete: an
-  // earlier launch or an interrupted bootstrap may have published only it.
+  // earlier launch or an interrupted bootstrap may have published only it. The
+  // launch that started this catch-up already published its own packages.
   for (const auto& package : ReceiptPackages(reply.output)) {
-    const DWORD result = SyncPublicPackage(operation, package, false);
+    if (std::find(published.begin(), published.end(), package) != published.end()) continue;
+    const DWORD result = SyncPublicPackage(operation, package, false, !launch);
     if (result != ERROR_SUCCESS) status = result;
   }
   return status == ERROR_SUCCESS ? MarkPublicShellSynced(cache) : status;
+}
+constexpr wchar_t kCatchUpCommand[] = L"public-shell-catch-up";
+// Any request starts a stopped device, so an upgraded device is often first
+// started by an app's Start menu shortcut, never by "start". That launch
+// publishes only its app, and the Control Center lists only published apps
+// (issue 902). The launch starts the rest of the bootstrap in a hidden process
+// and returns: gesher-launch reads this process's exit as "the activity
+// started", and a --wait launch returns when the app exits. The new process
+// shares no handles and has no console at all (DETACHED_PROCESS: a new hidden
+// console's host can keep a caller's output pipe open until it ends; its
+// helpers then get hidden consoles of their own), leaves the caller's job
+// where Windows allows it and never elevates. An elevated launch (an
+// administrator's console) leaves it to the next ordinary launch or "start"
+// rather than write the user's desktop entries elevated.
+DWORD StartLaunchCatchUp(const usb_storage::PrivateDeviceRequest& operation,
+                         const std::vector<std::u16string>& published) {
+  const std::wstring profile(operation.profile.begin(), operation.profile.end());
+  const auto cache = PublicShellCachePath(profile);
+  if (cache.empty()) return ERROR_PATH_NOT_FOUND;
+  if (PublicShellSynced(cache) || LaunchCatchUpBackedOff(cache) || ElevatedToken()) return ERROR_SUCCESS;
+  std::vector<wchar_t> module(32768);
+  const DWORD count = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
+  if (!count || count >= module.size()) return ERROR_INVALID_NAME;
+  const std::wstring executable(module.data(), count);
+  std::wstring command = Quote(executable) + L" --private-profile " + Quote(profile) + L" " + kCatchUpCommand;
+  for (const auto& package : published)
+    if (PackageName(package)) command += L" --published " + std::wstring(package.begin(), package.end());
+  constexpr DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+#ifdef GESHER_TEST_PRIVATE_ELEVATION
+  return StartCatchUpFixture(executable, command, flags | CREATE_BREAKAWAY_FROM_JOB, FALSE)
+      ? ERROR_SUCCESS : GetLastError();
+#else
+  STARTUPINFOW startup{}; startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process{};
+  BOOL started = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+      flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &startup, &process);
+  // gesher-launch's job (and others) allow no breakaway. Its job ends its
+  // processes only when the user cancels before this process has exited.
+  if (!started && GetLastError() == ERROR_ACCESS_DENIED)
+    started = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+        flags, nullptr, nullptr, &startup, &process);
+  if (!started) return GetLastError();
+  CloseHandle(process.hThread); CloseHandle(process.hProcess);
+  return ERROR_SUCCESS;
+#endif
 }
 bool PrintObservedExit(const std::string& output, DWORD status) {
   bool observed = false;
@@ -409,6 +589,20 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   }
   if (start >= argc) return ERROR_INVALID_PARAMETER;
   const auto command = Lower(argv[start]);
+  if (command == kCatchUpCommand) {
+    // Only StartLaunchCatchUp's own hidden process: never elevated, no output.
+    if (elevated_retry || !account_key.empty()) return ERROR_INVALID_PARAMETER;
+    std::vector<std::u16string> published;
+    for (int i = start + 1; i < argc; i += 2) {
+      if (i + 1 >= argc || std::wstring_view(argv[i]) != L"--published") return ERROR_INVALID_PARAMETER;
+      const std::wstring_view name(argv[i + 1]);
+      published.emplace_back(name.begin(), name.end());
+      if (!PackageName(published.back())) return ERROR_INVALID_PARAMETER;
+    }
+    usb_storage::PrivateDeviceRequest request;
+    request.profile.assign(reinterpret_cast<const char16_t*>(profile.data()), profile.size());
+    return static_cast<int>(SyncPublicPackagesOnStart(request, PublicShellCatchUp::kAfterLaunch, published));
+  }
   if ((elevated_retry || IsUserAnAdmin()) && command == L"app-isolation" && argc == start + 3 &&
       Lower(argv[start + 2]) == L"unisolated") {
     const std::wstring warning = L"Run " + std::wstring(argv[start + 1]) +
@@ -584,23 +778,23 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   if (status == ERROR_SUCCESS && !elevated_retry) {
     DWORD integrated = ERROR_SUCCESS;
     if (request.operation == PrivateDeviceOperation::kUninstall && request.arguments.size() == 1) {
-      integrated = DesktopShell(profile, L"remove", std::wstring(request.arguments[0].begin(), request.arguments[0].end()), false);
+      integrated = PublishDesktopShell(profile, L"remove", std::wstring(request.arguments[0].begin(), request.arguments[0].end()), false);
     } else if (request.operation == PrivateDeviceOperation::kInstall || request.operation == PrivateDeviceOperation::kLaunch || command == L"sync-shortcuts") {
       const bool desktop = std::find(request.arguments.begin(), request.arguments.end(), u"--desktop-shortcut") != request.arguments.end();
+      std::vector<std::u16string> published;
       for (const auto& package : ReceiptPackages(reply.output)) {
         const DWORD result = SyncPublicPackage(request, package, desktop);
         if (result != ERROR_SUCCESS) integrated = result;
+        else published.push_back(package);
       }
-      // Any request starts a stopped device, so an upgraded device is often
-      // first started by an app's Start menu shortcut, never by "start". That
-      // launch publishes only its app, and the Control Center lists only
-      // published apps (issue 902): finish the bootstrap after a launch too.
+      // gesher-launch reads the launched app's own records once this returns
+      // (its splash and icon), so they stay synchronous; the rest is not.
       if (request.operation == PrivateDeviceOperation::kLaunch) {
-        const DWORD result = SyncPublicPackagesOnStart(request);
+        const DWORD result = StartLaunchCatchUp(request, published);
         if (result != ERROR_SUCCESS) integrated = result;
       }
     } else if (request.operation == PrivateDeviceOperation::kEnsureDevice)
-      integrated = SyncPublicPackagesOnStart(request);
+      integrated = SyncPublicPackagesOnStart(request, PublicShellCatchUp::kStart);
     if (integrated != ERROR_SUCCESS) std::fprintf(stderr, "Gesher desktop integration failed (Windows error %lu).\n", static_cast<unsigned long>(integrated));
   }
   const bool application_exit = request.operation == PrivateDeviceOperation::kLaunch && PrintObservedExit(reply.output, status);

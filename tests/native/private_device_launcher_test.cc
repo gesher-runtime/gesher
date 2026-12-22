@@ -24,7 +24,7 @@
 
 namespace {
 using namespace gesher::usb_storage;
-PrivateDeviceRequest captured, captured_launch;
+PrivateDeviceRequest captured;
 DWORD transport = ERROR_SUCCESS, response = ERROR_ACCESS_DENIED;
 std::string response_output;
 bool echo_request = false;  // elevated test child only: answer with the request it received
@@ -47,6 +47,81 @@ std::optional<int> Route(std::initializer_list<const wchar_t*> arguments) {
   for (auto& argument : owned) argv.push_back(argument.data());
   return gesher::shell::RoutePrivateDevice(static_cast<int>(argv.size()), argv.data());
 }
+// The launch's hidden public-shell catch-up: its process creation is recorded,
+// never performed, and the test runs the recorded command line in-process.
+struct CatchUpStart {
+  std::wstring executable, command;
+  DWORD flags = 0;
+  BOOL inherit = TRUE;
+};
+struct CatchUpFixture {
+  std::vector<CatchUpStart> starts;
+  bool elevated = false;          // the launching token is elevated
+  DWORD failure = ERROR_SUCCESS;  // CreateProcess fails
+} catch_up;
+std::vector<std::wstring> CommandArguments(const std::wstring& command) {
+  int count = 0;
+  wchar_t** split = CommandLineToArgvW(command.c_str(), &count);
+  std::vector<std::wstring> result;
+  for (int i = 0; split && i < count; ++i) result.emplace_back(split[i]);
+  if (split) LocalFree(split);
+  return result;
+}
+}
+namespace gesher::shell {
+BOOL StartCatchUpFixture(const std::wstring& executable, const std::wstring& command,
+                         DWORD flags, BOOL inherit_handles);
+bool ElevatedTokenFixture();
+BOOL StartCatchUpFixture(const std::wstring& executable, const std::wstring& command,
+                         DWORD flags, BOOL inherit_handles) {
+  wchar_t module[32768]{};
+  const DWORD length = GetModuleFileNameW(nullptr, module, static_cast<DWORD>(std::size(module)));
+  const auto argv = CommandArguments(command);
+  Check(length && length < std::size(module) && executable == module && argv.size() >= 4 &&
+      argv[0] == executable && argv[1] == L"--private-profile" && argv[3] == L"public-shell-catch-up",
+      "the catch-up runs this same image with an explicit profile");
+  // An empty profile is the real %LOCALAPPDATA%\Gesher, which no check selects.
+  Check(argv.size() >= 4 && !argv[2].empty(), "the catch-up never names the real profile in this test");
+  Check(!inherit_handles && (flags & DETACHED_PROCESS) && (flags & CREATE_BREAKAWAY_FROM_JOB) &&
+      !(flags & (CREATE_NEW_CONSOLE | CREATE_NO_WINDOW)),
+      "the catch-up shares no handle or console and leaves the launch's job");
+  catch_up.starts.push_back({executable, command, flags, inherit_handles});
+  if (catch_up.failure != ERROR_SUCCESS) { SetLastError(catch_up.failure); return FALSE; }
+  return TRUE;
+}
+bool ElevatedTokenFixture() { return catch_up.elevated; }
+}
+namespace {
+// Runs a recorded catch-up command in this process, as its own process would.
+std::optional<int> RunCatchUp(const CatchUpStart& start) {
+  auto owned = CommandArguments(start.command);
+  std::vector<wchar_t*> argv;
+  for (auto& argument : owned) argv.push_back(argument.data());
+  return gesher::shell::RoutePrivateDevice(static_cast<int>(argv.size()), argv.data());
+}
+// Holds a public shell lock as another process would: no sharing, deleted on close.
+HANDLE HoldLock(const std::wstring& path) {
+  return CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+      FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+}
+DWORD WINAPI ReleaseLockLater(void* lock) {
+  Sleep(400);
+  CloseHandle(static_cast<HANDLE>(lock));
+  return 0;
+}
+bool SetAge(const std::wstring& path, ULONGLONG hundred_nanoseconds) {
+  HANDLE file = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  FILETIME now{}; GetSystemTimeAsFileTime(&now);
+  const ULONGLONG then = ((static_cast<ULONGLONG>(now.dwHighDateTime) << 32) | now.dwLowDateTime) -
+      hundred_nanoseconds;
+  FILETIME stamp{static_cast<DWORD>(then), static_cast<DWORD>(then >> 32)};
+  const bool ok = SetFileTime(file, nullptr, nullptr, &stamp);
+  CloseHandle(file);
+  return ok;
+}
+constexpr ULONGLONG kHour = 60ULL * 60 * 10000000;
 std::string PublicReceipt(const std::string& package) {
   return "format=Gesher public shell v1\npackage=" + package +
       "\nowner=00000000-0000-0000-0000-000000000001\nlabel=Startup fixture\n"
@@ -111,18 +186,22 @@ int PublicShellHelper(int argc, wchar_t** argv) {
       ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
 }
 struct SyncFixture {
-  std::wstring profile, cache, marker;
+  std::wstring profile, cache, marker, attempt, bootstrap_lock, publish_lock;
   explicit SyncFixture(const wchar_t* name) {
     wchar_t temp[32768]{};
     Check(GetTempPathW(static_cast<DWORD>(std::size(temp)), temp) != 0, "startup fixture temporary root");
     profile = std::wstring(temp) + L"gesher start sync " + std::to_wstring(GetCurrentProcessId()) + L" " + name;
     cache = profile + L"\\public-shell";
     marker = cache + L"\\.packages-synced-v1";
+    attempt = cache + L"\\.packages-sync-attempt";
+    bootstrap_lock = cache + L"\\.bootstrap.lock";
+    publish_lock = cache + L"\\.publish.lock";
     Check(CreateDirectoryW(profile.c_str(), nullptr), "create fresh owned startup profile");
     Check(SetEnvironmentVariableW(L"GESHER_PROFILE", profile.c_str()) &&
         SetEnvironmentVariableW(L"GESHER_TEST_PUBLIC_SHELL_CACHE", cache.c_str()), "select isolated startup profile");
     sync_replies = {}; sync_replies.enabled = true;
     transport = response = ERROR_SUCCESS;
+    catch_up = {};
   }
   ~SyncFixture() {
     for (const auto* package : {L"org.example.first", L"org.example.second"}) {
@@ -132,8 +211,9 @@ struct SyncFixture {
       if (GetFileAttributesW(directory.c_str()) != INVALID_FILE_ATTRIBUTES)
         Check(RemoveDirectoryW(directory.c_str()), "remove owned package directory");
     }
-    for (const auto& path : {marker, cache + L"\\.fail-helper-second"})
+    for (const auto& path : {marker, attempt, cache + L"\\.fail-helper-second"})
       if (IsFile(path)) Check(DeleteFileW(path.c_str()), "remove owned startup fixture state");
+    Check(!IsFile(bootstrap_lock) && !IsFile(publish_lock), "no public shell lock outlives its holder");
     if (GetFileAttributesW(cache.c_str()) != INVALID_FILE_ATTRIBUTES)
       Check(RemoveDirectoryW(cache.c_str()), "remove empty public cache");
     Check(RemoveDirectoryW(profile.c_str()), "remove owned startup profile");
@@ -248,30 +328,134 @@ void StartSynchronization() {
   }
   {
     // Issue 902: an upgraded device first started by an app's shortcut, never
-    // by "start". The launch publishes its app, then the whole device.
+    // by "start". The launch publishes its app and returns; a hidden process of
+    // its own publishes the rest of the device.
     SyncFixture fixture(L"launch");
     response_output = "launched\torg.example.first\t1\n";
     response = 1;
     Check(Route({L"launch", L"org.example.first"}) == 1, "a failed launch keeps its status");
     fixture.Requests({Op::kLaunch});
-    Check(!IsFile(fixture.marker), "a failed launch does not synchronize the desktop");
+    Check(catch_up.starts.empty() && !IsFile(fixture.marker), "a failed launch does not synchronize the desktop");
     response = ERROR_SUCCESS;
     sync_replies.failed_package = u"org.example.second";
     Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS,
-        "package sync failure does not undo a successful launch");
-    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kList, Op::kPublicShell, Op::kPublicShell});
+        "the catch-up does not change a successful launch");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    Check(catch_up.starts.size() == 1 && fixture.Metadata(L"org.example.first") &&
+        !fixture.Metadata(L"org.example.second"),
+        "the launch publishes its own app and leaves the rest to the catch-up process");
+    const auto arguments = CommandArguments(catch_up.starts[0].command);
+    Check(arguments.size() == 6 && arguments[4] == L"--published" && arguments[5] == L"org.example.first" &&
+        CompareStringOrdinal(arguments[2].c_str(), -1, fixture.profile.c_str(), -1, TRUE) == CSTR_EQUAL,
+        "the catch-up keeps the launch's profile and skips the app the launch published");
+    Check(RunCatchUp(catch_up.starts[0]) == ERROR_READ_FAULT, "the catch-up process reports its package failure");
+    fixture.Requests({Op::kList, Op::kPublicShell});
     Check(fixture.Metadata(L"org.example.first") && !fixture.Metadata(L"org.example.second") &&
-        !IsFile(fixture.marker), "a launch's incomplete synchronization is not committed");
+        !IsFile(fixture.marker) && IsFile(fixture.attempt),
+        "an incomplete catch-up is not committed and records its attempt");
     sync_replies.failed_package.clear();
-    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS, "the next launch retries synchronization");
-    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    catch_up.starts.clear();
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS, "a launch within the back-off succeeds");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    Check(catch_up.starts.empty() && !IsFile(fixture.marker),
+        "a recent attempt holds later launches' catch-up off");
+    Check(Route({L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up"}) == ERROR_SUCCESS,
+        "a catch-up process started within the back-off ends");
+    fixture.Requests({});
+    Check(SetAge(fixture.attempt, 5 * kHour), "let the back-off pass");
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS, "the next launch after the back-off");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    Check(catch_up.starts.size() == 1 && RunCatchUp(catch_up.starts[0]) == ERROR_SUCCESS,
+        "the catch-up is retried once the back-off passed");
+    fixture.Requests({Op::kList, Op::kPublicShell});
     Check(fixture.Metadata(L"org.example.first") && fixture.Metadata(L"org.example.second") &&
-        IsFile(fixture.marker), "a launch publishes the apps that were not launched");
+        IsFile(fixture.marker) && !IsFile(fixture.attempt),
+        "a launch's catch-up publishes the apps that were not launched and clears its attempt");
+    catch_up.starts.clear();
     Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS, "completed synchronization keeps launches fast");
     fixture.Requests({Op::kLaunch, Op::kPublicShell});
-    Check(Route({L"start"}) == ERROR_SUCCESS, "a later start sees the launch's completion record");
+    Check(catch_up.starts.empty(), "a completed synchronization starts no catch-up");
+    Check(Route({L"start"}) == ERROR_SUCCESS, "a later start sees the catch-up's completion record");
     fixture.Requests({Op::kEnsureDevice});
     response_output.clear();
+  }
+  {
+    // "start" retries a failure the launches are holding off.
+    SyncFixture fixture(L"start retry");
+    sync_replies.failed_package = u"org.example.second";
+    response_output = "launched\torg.example.first\t1\n";
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1 &&
+        RunCatchUp(catch_up.starts[0]) == ERROR_READ_FAULT, "a failed catch-up");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell, Op::kList, Op::kPublicShell});
+    response_output.clear();
+    sync_replies.failed_package.clear();
+    Check(IsFile(fixture.attempt) && Route({L"start"}) == ERROR_SUCCESS,
+        "start ignores the launches' back-off");
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(IsFile(fixture.marker) && !IsFile(fixture.attempt), "start completes synchronization");
+  }
+  {
+    // Concurrent catch-ups: a second one leaves the work to the one running,
+    // "start" waits for it, and package registrations never overlap.
+    SyncFixture fixture(L"locks");
+    response_output = "launched\torg.example.first\t1\n";
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1,
+        "a launch starts its catch-up");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    response_output.clear();
+    HANDLE running = HoldLock(fixture.bootstrap_lock);
+    Check(running != INVALID_HANDLE_VALUE, "another catch-up is running");
+    Check(RunCatchUp(catch_up.starts[0]) == ERROR_SUCCESS, "a second catch-up ends without error");
+    fixture.Requests({});
+    Check(!IsFile(fixture.marker) && !IsFile(fixture.attempt),
+        "a skipped catch-up neither synchronizes nor uses the back-off");
+    HANDLE releaser = CreateThread(nullptr, 0, ReleaseLockLater, running, 0, nullptr);
+    Check(releaser != nullptr, "the running catch-up ends shortly");
+    const ULONGLONG waited = GetTickCount64();
+    Check(Route({L"start"}) == ERROR_SUCCESS, "start during a running catch-up");
+    Check(GetTickCount64() - waited >= 300, "start waits for the running catch-up");
+    WaitForSingleObject(releaser, INFINITE); CloseHandle(releaser);
+    fixture.Requests({Op::kEnsureDevice, Op::kList, Op::kPublicShell, Op::kPublicShell});
+    Check(IsFile(fixture.marker), "start then finishes what the catch-up left");
+    HANDLE publishing = HoldLock(fixture.publish_lock);
+    Check(publishing != INVALID_HANDLE_VALUE, "another process is registering a package");
+    releaser = CreateThread(nullptr, 0, ReleaseLockLater, publishing, 0, nullptr);
+    Check(releaser != nullptr, "that registration ends shortly");
+    response_output = "launched\torg.example.second\t1\n";
+    const ULONGLONG registered = GetTickCount64();
+    Check(Route({L"launch", L"org.example.second"}) == ERROR_SUCCESS && fixture.Metadata(L"org.example.second"),
+        "a launch publishes its app after the other registration");
+    Check(GetTickCount64() - registered >= 300, "a launch waits for another package registration");
+    WaitForSingleObject(releaser, INFINITE); CloseHandle(releaser);
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    response_output.clear();
+  }
+  {
+    SyncFixture fixture(L"catch-up guards");
+    response_output = "launched\torg.example.first\t1\n";
+    catch_up.elevated = true;
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.empty(),
+        "an elevated launch leaves the catch-up to an ordinary launch or start");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    catch_up.elevated = false; catch_up.failure = ERROR_ACCESS_DENIED;
+    Check(Route({L"launch", L"org.example.first"}) == ERROR_SUCCESS && catch_up.starts.size() == 1,
+        "a catch-up that cannot start does not change the launch's status");
+    fixture.Requests({Op::kLaunch, Op::kPublicShell});
+    response_output.clear();
+    for (const auto& arguments : std::vector<std::vector<const wchar_t*>>{
+             {L"--private-elevated", L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up"},
+             {L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up", L"--published"},
+             {L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up", L"--published", L"a b"},
+             {L"--private-profile", fixture.profile.c_str(), L"public-shell-catch-up", L"extra", L"a"}}) {
+      std::vector<std::wstring> owned{L"isolated-routing-fixture.exe"};
+      for (const auto* argument : arguments) owned.emplace_back(argument);
+      std::vector<wchar_t*> argv;
+      for (auto& argument : owned) argv.push_back(argument.data());
+      Check(gesher::shell::RoutePrivateDevice(static_cast<int>(argv.size()), argv.data()) == ERROR_INVALID_PARAMETER,
+          "the catch-up accepts only its own arguments, never elevated");
+    }
+    fixture.Requests({});
+    Check(!IsFile(fixture.marker) && !IsFile(fixture.attempt), "rejected catch-ups change nothing");
   }
   std::puts("PASS startup synchronization: real routing, receipt files and child processes; IPC and helper stand-ins");
 }
@@ -551,7 +735,6 @@ void LaunchFailureFile() {
 namespace gesher::usb_storage {
 DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply* reply) {
   ++calls; captured = request; reply->status = response; reply->output = response_output;
-  if (request.operation == PrivateDeviceOperation::kLaunch) captured_launch = request;
   if (echo_request) {
     const auto* wide = reinterpret_cast<const wchar_t*>(request.profile.data());
     const int size = WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(request.profile.size()),
@@ -1462,17 +1645,23 @@ int wmain(int argc, wchar_t** argv) {
   SetEnvironmentVariableW(L"GESHER_SURFACE_TRACE_INVALIDATION", L"1");
   SetEnvironmentVariableW(L"GESHER_APP_WINDOW", L"hidden");
   SetEnvironmentVariableW(L"GESHER_LAUNCH_DETACH", L"1");
-  // A successful launch also finishes the public-shell bootstrap (a later
-  // kList here); the launch request itself is the one checked.
-  Check(Route({L"launch", L"org.example.app"}) == ERROR_SUCCESS, "installed launch reaches private transport");
-  Check(captured_launch.presentation.display == u"800x400@160" && captured_launch.presentation.surface_trace,
+  // A successful launch makes no other IPC call: it starts the public-shell
+  // catch-up as a process of its own (recorded here, never run).
+  int before = calls;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_SUCCESS && calls == before + 1,
+      "installed launch reaches private transport");
+  Check(catch_up.starts.size() == 1 && CommandArguments(catch_up.starts[0].command).size() == 4 &&
+      CommandArguments(catch_up.starts[0].command)[2] == L"c:\\isolated route fixture",
+      "a successful launch starts the catch-up for its own profile");
+  Check(captured.presentation.display == u"800x400@160" && captured.presentation.surface_trace,
       "explicit desktop presentation reaches the private realm");
-  Check(captured_launch.arguments == std::vector<std::u16string>{u"org.example.app", u"--hidden-window", u"--detach"},
+  Check(captured.arguments == std::vector<std::u16string>{u"org.example.app", u"--hidden-window", u"--detach"},
       "desktop window and detach choices survive private routing");
   Check(Route({L"launch", L"org.example.app", L"--window", L"--wait"}) == ERROR_SUCCESS &&
-      captured_launch.arguments == std::vector<std::u16string>{u"org.example.app", u"--window", u"--wait"},
+      captured.arguments == std::vector<std::u16string>{u"org.example.app", u"--window", u"--wait"},
       "explicit launch choices override environment defaults");
-  const int before = calls;
+  catch_up = {};
+  before = calls;
   SetEnvironmentVariableW(L"GESHER_DISPLAY", L"800x400;injected");
   Check(Route({L"list"}) == ERROR_INVALID_PARAMETER && calls == before,
       "malformed presentation is rejected before IPC");

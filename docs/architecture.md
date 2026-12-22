@@ -272,8 +272,7 @@ while `gesher-app status` reports a running device; it reads the state again
 before each `list` or `sync-shortcuts`, which would start a stopped device.
 After a stopped install it removes the public shell's sync receipt, so the next
 `gesher-app start` (the Control Center's Start) or app launch synchronizes every
-package (any request starts a stopped device, so a launch completes this
-bootstrap as a start does; issue 902); on a
+package (see below); on a
 running device it also runs `sync-shortcuts` now and once more a few seconds
 later. After a stopped uninstall on a running device it reads the device's list
 for a few seconds and removes that package's desktop entry once the package is
@@ -282,6 +281,33 @@ operation or its reconciliation are not shown: the refreshed dashboard shows
 the resulting state. A stopped microG change leaves the device stopped; its
 staged files replace the active ones only after every download and verification
 succeeded.
+
+The Control Center lists only the apps published in `<profile>\public-shell`.
+Its bootstrap publishes every installed package and then writes
+`.packages-synced-v1`; until that receipt exists, `gesher-app start` and every
+successful app launch run it again (any request starts a stopped device, so an
+upgraded device is often first started from an app's shortcut; issue 902). A
+launch publishes its own app's records before it returns, since
+`gesher-launch` reads them, and leaves the rest to a hidden
+`gesher-app public-shell-catch-up` process of its own: the launch's exit still
+means that the activity started (or, with `--wait`, that the app ended). That
+process inherits no handle or console, leaves the launch's job where Windows
+allows it (`gesher-launch`'s job does not; it ends the job only when the launch
+is cancelled before it returns), never prompts for a portable password and
+never elevates; an elevated launch starts none. It skips the packages the
+launch just published. A launch-triggered attempt is recorded in
+`.packages-sync-attempt` and holds later launches' attempts off for four hours,
+so a package that can never be published does not cost every launch a full
+synchronization; `start` always retries, and a completed bootstrap removes the
+record. `.bootstrap.lock` (held for a whole bootstrap) and `.publish.lock` (held
+while an install, launch, `sync-shortcuts`, uninstall or bootstrap runs
+`public-shell-helper` for one package) are opened without sharing and deleted
+with their handle. A catch-up that finds the bootstrap lock held leaves the
+work to its holder; `start` waits up to two minutes for it and then completes
+what it left (after a longer wait it reports a desktop integration failure, and
+the next `start` retries). Each registration waits up to 30 seconds for
+another, so two processes never register the same package at once (each would
+find no record and name the second Start menu shortcut `Label (package)`).
 
 Closing the window while an operation runs asks whether to stop it (Enter keeps
 waiting). If the user confirms, no new operation starts and the window closes
