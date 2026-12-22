@@ -423,22 +423,40 @@ before anything is stopped or written but the journal:
   extended attribute or alternate stream), the protected folder is kept the
   same way (`data.private-migration.legacy-empty`, then `kept-commit`). The
   empty old tree stays where it is; nothing reads it again.
+- If there is no old folder and the protected folder holds data, it is kept
+  the same way (`data.private-migration.legacy-absent`, then `kept-commit`):
+  there is no older data to choose instead.
 - If the protected folder is empty (no file or folder, extended attribute or
   alternate stream) and its owner and permissions are the protected ones, it
   is adopted and sealed with the protected permissions
   (`data.private-migration.target-adopt-seal`), then the old data is copied
   into it, or, with no old folder, it is used as the new empty data folder.
   Nothing needs to be done; a crash during the copy is recovered on the next
-  start. A protected folder that fails the permission check stops at
-  `data.private-migration.target-existing-security`; an EFS-encrypted one at
-  `data.private-migration.target-existing-encrypted` with `win32=6002`.
-- If it holds anything and the old folder holds files, nothing is changed or
-  stopped, and startup fails with
+  start. The folder is looked at again after the old runtime is stopped,
+  whatever the first look found: data that appeared meanwhile is the conflict
+  below, an empty folder that appeared is adopted the same way, and another
+  folder than the adopted one stops at `data.private-migration.target-adopt`
+  with `win32=1656`. A protected folder that fails the permission check stops
+  at `data.private-migration.target-existing-security` (or, when it would be
+  kept, at `kept-target`, `legacy-empty` or `legacy-absent`) with `win32=5`;
+  an EFS-encrypted one at `data.private-migration.target-existing-encrypted`
+  with `win32=6002`.
+- If Gesher may not read the protected folder (its permissions deny the
+  broker listing it, reading its extended attributes or its security),
+  whether it holds data cannot be told: it is neither adopted, kept nor
+  offered as a choice, nothing is changed, and startup fails with
+  `stage=data.private-migration.target-existing-unreadable win32=5`. Gesher
+  creates this folder readable by SYSTEM, so its permissions were changed
+  since; export diagnostics.
+- If it holds anything and the old folder holds files, nothing is changed
+  (nor stopped, unless the data appeared only while the old runtime was being
+  stopped), and startup fails with
   `stage=data.private-migration.target-conflict win32=183`. Gesher 0.4.3 and
   earlier reported this case, empty folder included, as
   `stage=data.private-migration.source-authorization win32=183`.
-- If it holds anything and there is no old folder, startup still fails at
-  `data.private-migration.empty-intent` with `win32=183`.
+- Earlier versions failed with `data.private-migration.empty-intent` and
+  `win32=183` when the protected folder held data and there was no old
+  folder; such a folder is now kept, as above.
 
 The record carries no path. It stays whole in the filtered export.
 
@@ -468,7 +486,8 @@ user's local application data folder from the account's Windows profile and
 requires the old data folder to be inside the profile path Windows lists for
 the SID (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`),
 and the old `data` folder and its `Gesher` parent to be owned by the desktop
-user (or by SYSTEM, for a remnant an earlier migration sealed). It pins every
+user (or by SYSTEM, for a remnant an earlier migration sealed, or by the
+Administrators group, for a folder an elevated administrator created). It pins every
 component of the paths without following links and moves the folder that is
 not used, whole:
 
@@ -485,20 +504,21 @@ Import older data:
 ```
 
 The backup in `%LOCALAPPDATA%\Gesher` is created with the permissions it
-inherits from the user's Gesher folder, so the user can open it, or move
-`legacy-data` back as `%LOCALAPPDATA%\Gesher\data` once the device is stopped,
-without an administrator; the moved folder keeps its own permissions.
-Uninstalling Gesher removes `%LOCALAPPDATA%\Gesher`, this backup included, as
-it removes the old data folder itself. The
+inherits from the user's Gesher folder, so the user can open it and copy files
+out of it without an administrator; the moved folder keeps its own
+permissions. Uninstalling Gesher removes `%LOCALAPPDATA%\Gesher`, this backup
+included, as it removes the old data folder itself. The
 recovery folder under the broker's installation directory is created for
 SYSTEM and Administrators only, so only they can list it; the moved protected
 folder keeps its own protected permissions (SYSTEM, Administrators and the
 protected runtime's identities), so it never becomes readable by the desktop
-user. To go back, an administrator can move it back once the device is stopped.
-Gesher never reads either folder again, and backups accumulate; delete them
-once they are no longer needed. `choice.txt` is written before the move: a
+user. Gesher never reads either folder again by itself, and backups
+accumulate; delete them once they are no longer needed (see **Going back**
+below first). `choice.txt` is written before the move: a
 record without `Completed UTC` means the move did not finish (a `Not moved
-UTC` line says it failed and nothing was moved). For **Keep current data** the
+UTC` line says it failed and nothing was moved). The helper creates it once
+and holds it open until it ends, writing every later line through that
+handle. For **Keep current data** the
 helper first writes `data-migration-keep-protected` beside the migration
 journals. It names the protected data folder by volume and file identity, and
 the next start keeps exactly that folder (`data.private-migration.kept-target`,
@@ -520,5 +540,58 @@ at its destination, and nothing with its identity is left under the old name.
 | `14` | The folder to move is open in another program; nothing was moved (close it, start the device again, then choose) |
 | other | The move did not complete (or an earlier keep receipt could not be removed); export diagnostics |
 
-Do not move or delete data folders by hand to get past this error: the next
-start treats whatever it finds as the user's data.
+#### Going back
+
+A choice can be undone; nothing was deleted. Do every step with the device
+stopped (**Stop Device**), and move folders whole, on the same drive, so they
+keep their own permissions. What to do depends on whether the device has
+started since the choice: the first start after it records the outcome in the
+account's migration journal (`data-migration-<hash>.journal` in
+`<Program Files>\Gesher Raw USB Broker\installation-state\<desktop SID>\desktop-<profile hash>\`,
+which only administrators can change), and from then on every start uses
+exactly the protected folder that journal names and nothing else.
+
+- **Keep current data, device not started since.** Move `legacy-data` from its
+  backup folder back as `%LOCALAPPDATA%\Gesher\data` (if a `data` folder was
+  created there since, move it aside first). The keep receipt would still keep
+  the protected data, and Start Device would then use it, so instead an
+  administrator runs the installed helper again from an elevated PowerShell,
+  with the desktop user's SID (`whoami /user` in the user's own session):
+  `powershell -NoProfile -ExecutionPolicy Bypass -File "<Gesher folder>\gesher-resolve-data-conflict.ps1" -DesktopSid <SID> -Choice ImportLegacy -FromStartupRecord`,
+  where `<Gesher folder>` is Gesher's installation folder (by default the
+  desktop user's `%LOCALAPPDATA%\Programs\Gesher`). It removes the receipt
+  and moves the protected folder into the recovery folder, as **Import older
+  data** does; the next start imports the older data.
+- **Keep current data, device started since.** The journal names the kept
+  protected folder, so putting `legacy-data` back alone changes nothing. To
+  import the older data instead, an administrator moves the protected data
+  folder (`%ProgramData%\Gesher Protected Android\<desktop SID>\desktop-<profile hash>\data`)
+  into a folder only administrators can open on the same drive, such as a
+  `data-conflict-recovery` folder beside the journal, and moves the account's
+  `data-migration-<hash>.journal` and `data-migration-keep-protected` there
+  too; then `legacy-data` is moved back as `%LOCALAPPDATA%\Gesher\data`
+  (moving aside any `data` folder created there since). The next start is a
+  first start again and imports it.
+- **Import older data, device not started since.** An administrator moves
+  `protected-data` from its recovery folder back as the protected data folder
+  (`%ProgramData%\Gesher Protected Android\<desktop SID>\desktop-<profile hash>\data`).
+  The next start finds both copies again, stops at
+  `data.private-migration.target-conflict`, and offers **Choose data…** again.
+- **Import older data, device started since.** That start copied the older
+  data into a new protected data folder, kept an administrator-only archive of
+  the original files beside the journal (`migration-originals-<id>`, with
+  `migration-identities-<id>` and `migration-readonly-<id>`), and removed
+  the files from the old desktop folder, leaving its folders. To return to the
+  earlier protected data, an administrator moves the new protected data folder
+  into the `data-conflict-recovery` folder beside the journal, moves the
+  account's `data-migration-<hash>.journal` and those three `migration-*-<id>` items
+  there too, and moves `protected-data` back as the protected data folder. The
+  next start finds no journal and an old folder without files (or none) and
+  keeps the restored folder as it is (`data.private-migration.legacy-empty` or
+  `legacy-absent`, then `kept-commit`); if the old folder holds files again,
+  it stops at the conflict and offers the choice. Without moving the journal,
+  the start fails with `win32=1656` (`ERROR_NOT_SAME_OBJECT`), because the
+  journal names the imported folder.
+
+Do not move or delete data folders by hand otherwise, to get past this error:
+the next start treats whatever it finds as the user's data.
