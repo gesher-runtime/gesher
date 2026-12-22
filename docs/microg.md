@@ -649,7 +649,8 @@ invalid responses and unsupported requests cancel instead of synthesizing an acc
 
 The account-type choice names each type by its authenticator's label, read from the
 authenticator's own resources in the device's locales, as Settings lists account
-types. Each row shows the type first, isolated left to right, then an em dash and
+types. The type itself is read without a locale, so it never changes with the
+device's language. Each row shows the type first, isolated left to right, then an em dash and
 the label (`com.google — Google` for microG). A type the request's
 `allowableAccountTypes` does not allow is not offered, and its authenticator's label
 (read with every installed authenticator's metadata) is not used. The type alone is
@@ -665,7 +666,7 @@ combining grapheme joiner and variation selectors. Because zero-width joiners an
 variation selectors are dropped, a joined emoji sequence may show as its separate
 emoji. Every space or line break becomes one space, with none at either end, and at
 most 40 code points remain, the last an ellipsis when it was cut, never splitting a
-character. The chooser's list does not wrap or scroll sideways, so a label that is
+surrogate pair. The chooser's list does not wrap or scroll sideways, so a label that is
 still too wide (fullwidth letters or emoji, for example) is cut at the row's end;
 the type comes first so that it stays visible: at the left edge in a left-to-right
 interface, and at the right edge, where reading starts, in a right-to-left one. In

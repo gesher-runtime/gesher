@@ -1904,8 +1904,8 @@ public final class AccountManagerService extends IAccountManager.Default {
             metrics.setToDefaults();
             Configuration config = new Configuration();
             config.setToDefaults();
-            // The device's locales, as the app's own Resources read them (the label).
-            config.setLocales(com.gesher.app.locale.SystemLocale.locales());
+            // The descriptor (the account type above all) is read without a locale, as before,
+            // so a type never changes with the device's language; only the label is localized.
             Resources res = new Resources(assets, metrics, config);
             try (XmlResourceParser parser = res.getXml(xml)) {
                 int event;
@@ -1929,11 +1929,27 @@ public final class AccountManagerService extends IAccountManager.Default {
                         parser.getAttributeBooleanValue(ANDROID_NS, "customTokens", false)
                                 || Boolean.TRUE.equals(service.metaData.get(
                                         AccountManager.AUTHENTICATOR_META_DATA_NAME + ".customTokens")),
-                        labelText(res, label));
+                        localizedLabel(assets, metrics, config, label));
             }
         } catch (Exception e) {
             SystemServer.log(TAG + "the authenticator of " + component.flattenToShortString()
                     + " was not read: " + e);
+            return null;
+        }
+    }
+
+    /**
+     * The label in the device's locales, as the app's own Resources read it. It is read last:
+     * these Resources share the descriptor's AssetManager and reconfigure it.
+     */
+    private static String localizedLabel(AssetManager assets, DisplayMetrics metrics,
+            Configuration config, int label) {
+        if (label == 0) return null;
+        try {
+            Configuration local = new Configuration(config);
+            local.setLocales(com.gesher.app.locale.SystemLocale.locales());
+            return labelText(new Resources(assets, metrics, local), label);
+        } catch (RuntimeException e) {
             return null;
         }
     }
