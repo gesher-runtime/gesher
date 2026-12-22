@@ -434,7 +434,11 @@ public final class Services {
         // with the same credential confirmation.
         AuthServiceHost authHost = new AuthServiceHost(am, atm, pm, trust.asInterface());
         WindowsFingerprint fingerprintReader = WindowsFingerprint.system();
-        AuthService auth = new AuthService(authHost, credential, fingerprintReader);
+        // The keystore's user-authentication keys (ADR 0102): auth's extension transactions
+        // over the Windows Hello root, which exists only in the desktop runtime.
+        UserAuthReleases releases = new UserAuthReleases(authHost,
+                HelloKeyRoot.system(credential));
+        AuthService auth = new AuthService(authHost, credential, fingerprintReader, releases);
         services.put(Context.AUTH_SERVICE, StandIn.of(
                 android.hardware.biometrics.IAuthService.class, auth).asBinder());
         atm.setAuthService(auth);

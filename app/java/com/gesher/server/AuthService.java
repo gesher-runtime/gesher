@@ -72,8 +72,13 @@ import java.util.Map;
  * BiometricService does. The reader is not a HAL sensor: it has no sensor id, no
  * properties, no authenticator id and no key, so the calls about those answer as for a
  * device whose sensors bind none.
+ *
+ * <p>The keystore's calls for keys that require user authentication (ADR 0102 section 4,
+ * {@link UserAuthKeys}) are Gesher extension transactions on this binder, served by
+ * {@link UserAuthReleases} over the Windows Hello root. No app makes them yet, and no
+ * prompt confirms a key yet (ADR 0102 step 5).
  */
-public final class AuthService extends IAuthService.Default {
+public final class AuthService extends IAuthService.Default implements StandIn.Extension {
     /** What the service asks of the rest of the system server. */
     public interface Host {
         /** Whether pid/uid holds {@code permission} (the system server holds all). */
@@ -131,6 +136,7 @@ public final class AuthService extends IAuthService.Default {
     private final Host mHost;
     private final DeviceCredential mCredential;
     private final WindowsFingerprintBackend mFingerprint;  // null: no reader natives
+    private final UserAuthReleases mReleases;  // null: no user-auth key transactions
     private final Object mLock = new Object();
     private long mNextRequestId = 1;  // guarded by mLock
     private Session mSession;         // guarded by mLock: the prompt being shown
@@ -147,9 +153,33 @@ public final class AuthService extends IAuthService.Default {
 
     /** @param fingerprint the PC's fingerprint reader, or null without one */
     AuthService(Host host, DeviceCredential credential, WindowsFingerprintBackend fingerprint) {
+        this(host, credential, fingerprint, null);
+    }
+
+    /**
+     * @param fingerprint the PC's fingerprint reader, or null without one
+     * @param releases the user-auth key transactions (ADR 0102), or null to answer none
+     */
+    AuthService(Host host, DeviceCredential credential, WindowsFingerprintBackend fingerprint,
+            UserAuthReleases releases) {
         mHost = java.util.Objects.requireNonNull(host);
         mCredential = java.util.Objects.requireNonNull(credential);
         mFingerprint = fingerprint;
+        mReleases = releases;
+    }
+
+    // --- Gesher's extension transactions (ADR 0102 section 4) -------------------------------
+
+    /**
+     * ROOT, REGISTER, REDEEM and RELEASE ({@link UserAuthKeys}), authenticated by the calling
+     * uid; no permission is required, as none is to use one's own keystore keys on Android.
+     */
+    @Override
+    public boolean onExtensionTransaction(int code, android.os.Parcel data,
+            android.os.Parcel reply, int flags) {
+        if (mReleases == null) return false;
+        return mReleases.onTransaction(code, data, reply, Binder.getCallingUid(),
+                Binder.getCallingPid());
     }
 
     // --- the confirm-credential activity ----------------------------------------------------

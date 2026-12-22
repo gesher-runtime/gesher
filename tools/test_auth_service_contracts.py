@@ -17,8 +17,14 @@ owner counts as having left the foreground; the fingerprint reader as a Class 2
 sensor (ADR 0100) on BiometricPrompt and the legacy FingerprintManager, their shared
 lockout and the refusal of key-bound and Strong requests; WindowsFingerprint's availability
 cache (one bounded query at boot, none while a prompt is live); and AOSP's permission on every
-IAuthService method through the Binder-facing path. No Windows, WinBio or hardware-backed
-authentication is exercised.
+IAuthService method through the Binder-facing path. With UserAuthKeys, HelloKeyRoot and
+UserAuthReleases (ADR 0102 step 3; tests/biometrics/UserAuthKeyContracts.java.in) compiled
+the same way, the contracts also cover the Windows Hello root over a software Windows Hello
+key double (creation, the PKCS#1 v1.5 gate and its per-build refusal, lost roots, the
+unwrap) and auth's four user-auth key transactions through the Binder-facing path (handles,
+one redemption per confirmed handle and uid, process death and expiry, timeout windows,
+tampered requests). No Windows, WinBio, DPAPI or hardware-backed authentication is
+exercised.
 Use --source-ref to run the contracts against another revision of the sources.
 """
 from __future__ import annotations
@@ -55,7 +61,23 @@ SOURCES = {
     # The Binder-facing dispatch: every IAuthService call an app makes goes through it.
     "// PRODUCTION_STANDIN": ("app/java/com/gesher/server/StandIn.java",
                               "public final class StandIn", "final class StandIn"),
+    # ADR 0102: the Windows Hello root and the user-auth key transactions on auth.
+    "// PRODUCTION_KEY_BACKEND": ("app/java/com/gesher/server/WindowsHelloKeyBackend.java",
+                                  "public interface WindowsHelloKeyBackend",
+                                  "interface WindowsHelloKeyBackend"),
+    "// PRODUCTION_USER_AUTH_KEYS": ("app/java/com/gesher/server/UserAuthKeys.java",
+                                     "public final class UserAuthKeys", "final class UserAuthKeys"),
+    "// PRODUCTION_HELLO_KEY_ROOT": ("app/java/com/gesher/server/HelloKeyRoot.java",
+                                     "final class HelloKeyRoot", "final class HelloKeyRoot"),
+    "// PRODUCTION_USER_AUTH_RELEASES": ("app/java/com/gesher/server/UserAuthReleases.java",
+                                         "final class UserAuthReleases",
+                                         "final class UserAuthReleases"),
 }
+# The root's DPAPI is the only native declaration replaced: the contracts give the root a
+# sealer double, and the host has no DPAPI.
+ROOT_NATIVE = ("private static native byte[] nativeCrypt(byte[] bytes, boolean protect);",
+               "private static byte[] nativeCrypt(byte[] bytes, boolean protect) {"
+               " throw new UnsatisfiedLinkError(\"host has no DPAPI\"); }")
 
 
 def read(relative: str, ref: str | None) -> str:
@@ -96,9 +118,17 @@ def main() -> None:
                 if source.count(old) != 1:
                     raise SystemExit(f"{relative}: expected one JNI declaration {declaration}")
                 source = source.replace(old, "private static " + declaration + " { " + body + " }")
+        if marker == "// PRODUCTION_HELLO_KEY_ROOT":
+            declarations = re.findall(r"\bstatic native ", source)
+            if source.count(ROOT_NATIVE[0]) != 1 or len(declarations) != 1:
+                raise SystemExit(f"{relative}: expected exactly the JNI declaration nativeCrypt")
+            source = source.replace(*ROOT_NATIVE)
         if public not in source:
             raise SystemExit(f"{relative}: expected '{public}'")
         harness = harness.replace(marker, source.replace(public, private, 1))
+    # The ADR 0102 contracts are their own file, compiled with the harness.
+    harness = harness.replace("// USER_AUTH_KEY_CONTRACTS",
+                              (ROOT / "tests/biometrics/UserAuthKeyContracts.java.in").read_text())
     executable = lambda name: str(Path(args.java_home) / "bin" / name) if args.java_home else name
     with tempfile.TemporaryDirectory(prefix="gesher-auth-") as temporary:
         work = Path(temporary)

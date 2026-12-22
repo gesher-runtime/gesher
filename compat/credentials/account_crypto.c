@@ -16,6 +16,7 @@
 #include <shellapi.h>
 #include <jni.h>
 #include <stdio.h>
+#include <string.h>
 #include "../locale/ui_locale.h"
 #include "../usb_storage/protected_runtime_role.h"
 #include "../windows/dialog_owner.h"
@@ -64,7 +65,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
   return JNI_VERSION_1_6;
 }
 
-static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
+/* DPAPI under the user's key with a fixed per-format entropy, for the system server. */
+static jbyteArray CryptFor(JNIEnv* env, jbyteArray input, BOOL protect, const char* purpose,
+                           const WCHAR* description, const char* tag) {
   if (!RequireServer(env)) return NULL;
   if (input == NULL) {
     Fail(env, "java/lang/IllegalArgumentException", "Missing account payload");
@@ -88,10 +91,9 @@ static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
   DATA_BLOB source = {(DWORD)size, bytes};
   DATA_BLOB output = {0, NULL};
   // Fixed application entropy scopes blobs to this format; DPAPI supplies the key.
-  BYTE purpose[] = "Gesher account store v1";
-  DATA_BLOB entropy = {(DWORD)(sizeof(purpose) - 1), purpose};
+  DATA_BLOB entropy = {(DWORD)strlen(purpose), (BYTE*)purpose};
   BOOL ok = protect
-      ? CryptProtectData(&source, L"Gesher accounts", &entropy, NULL, NULL,
+      ? CryptProtectData(&source, description, &entropy, NULL, NULL,
                          CRYPTPROTECT_UI_FORBIDDEN, &output)
       : CryptUnprotectData(&source, NULL, &entropy, NULL, NULL,
                            CRYPTPROTECT_UI_FORBIDDEN, &output);
@@ -99,7 +101,7 @@ static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
   SecureZeroMemory(bytes, (SIZE_T)size);
   HeapFree(GetProcessHeap(), 0, bytes);
   if (!ok) {
-    fprintf(stderr, "account-store: DPAPI operation=%s win32=%lu\n",
+    fprintf(stderr, "%s: DPAPI operation=%s win32=%lu\n", tag,
         protect ? "protect" : "unprotect", (unsigned long)error);
     Fail(env, "java/lang/SecurityException", "Windows account protection failed");
     return NULL;
@@ -113,6 +115,11 @@ static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
   return result;
 }
 
+static jbyteArray Crypt(JNIEnv* env, jbyteArray input, BOOL protect) {
+  return CryptFor(env, input, protect, "Gesher account store v1", L"Gesher accounts",
+                  "account-store");
+}
+
 JNIEXPORT jbyteArray GESHER_NATIVE
 Java_com_gesher_server_AccountSecretStore_nativeProtect(JNIEnv* env, jclass cls, jbyteArray input) {
   (void)cls; return Crypt(env, input, TRUE);
@@ -121,6 +128,15 @@ Java_com_gesher_server_AccountSecretStore_nativeProtect(JNIEnv* env, jclass cls,
 JNIEXPORT jbyteArray GESHER_NATIVE
 Java_com_gesher_server_AccountSecretStore_nativeUnprotect(JNIEnv* env, jclass cls, jbyteArray input) {
   (void)cls; return Crypt(env, input, FALSE);
+}
+
+/* The keystore's Windows Hello root record, GKR1 (ADR 0102 decision 1). */
+JNIEXPORT jbyteArray GESHER_NATIVE
+Java_com_gesher_server_HelloKeyRoot_nativeCrypt(JNIEnv* env, jclass cls, jbyteArray input,
+                                                jboolean protect) {
+  (void)cls;
+  return CryptFor(env, input, protect ? TRUE : FALSE, "Gesher keystore root GKR1",
+                  L"Gesher keystore root", "keystore-root");
 }
 
 #include "keystore_crypto.inc"
