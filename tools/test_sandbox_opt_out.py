@@ -190,6 +190,11 @@ public class SandboxOptOutHost {
         PM.apk=ownerless;
         try {change("unisolated");throw new AssertionError("ownerless staged approval");}
         catch(SecurityException expected){check(ATM.stops==stops);}
+        // The current record's launch, unverifiable, goes isolated and ends the approval with it.
+        check(!SandboxOptOut.approveLaunch(PM,ownerless) && !stored().containsKey(NAME));
+        PM.apk=xRestarted;
+        check(change("unisolated").equals("unisolated") && ATM.stops==++stops);
+        check(SandboxOptOut.approveLaunch(PM,xRestarted));
         // A status query of another staged APK starts nothing and revokes nothing.
         ApkPackage y=ApkPackage.staged("/app/com.example.app-504/base.apk",504,"y1",OWNER);
         PM.apk=y;

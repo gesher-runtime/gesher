@@ -83,9 +83,12 @@ final class SandboxOptOut {
         try {
             current = receipt(pkg);
         } catch (IllegalArgumentException | SecurityException unverifiable) {
-            return false;
+            // An unverifiable package launches isolated, so its approval ends here too:
+            // a kept approval could match again once it verifies, after this launch
+            // already moved the data to private storage.
+            current = null;
         }
-        if (PortableContext.matchesReceipt(stored, current)) return true;
+        if (current != null && PortableContext.matchesReceipt(stored, current)) return true;
         // A stale record (an update already replaced it) cannot revoke its successor's approval.
         if (PortableContext.ownsReceipt(stored) && pm.get(pkg.packageName) == pkg
                 && !pm.isRemovalPending(pkg.packageName)) {
