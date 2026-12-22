@@ -1,0 +1,385 @@
+# 0102: AndroidKeyStore keys that require user authentication, released by a Windows Hello key (auth track)
+
+Status: proposed (design draft, phase 3 of [ADR 0091](0091-biometric-and-device-credential-via-windows-hello.md)).
+Scope approved by the maintainer: keys an app marks as requiring user authentication are
+protected by a Windows Hello key and released only after a fresh Windows Hello confirmation
+(fingerprint or PIN), for that operation or within the key's validity duration; no prompt
+when an app loads; existing keys stay as they are, with no migration; losing Windows Hello
+(reset, TPM cleared) loses those keys; the DPAPI store of every other key is unchanged.
+The questions at the end are for the maintainer. Nothing here is implemented except the
+manual probe `tests/biometrics/hello_key_probe.cc`.
+
+## Context
+
+Banking apps log in with a key created with `setUserAuthenticationRequired(true)` (or
+`setUserAuthenticationParameters(timeout, AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)`)
+and a `BiometricPrompt.CryptoObject`: `Cipher.init` with that key, `BiometricPrompt.authenticate(crypto, ...)`,
+then `doFinal` once the prompt succeeds. Before showing fingerprint login they check
+`BiometricManager.canAuthenticate(BIOMETRIC_STRONG)`.
+
+Gesher today (docs/keystore.md, ADR 0091 decisions 5 and 10, ADR 0100 "Never a key"):
+
+- the software keystore refuses keys requiring authentication with Android's
+  "Secure lock screen must be enabled ..." / "At least one biometric must be enrolled ..."
+  (`AndroidKeyStoreSecretKeys.checkUserAuthentication`);
+- `CryptoObject.getOpId()` throws in the app, because Gesher's SPIs are not
+  `KeyStoreCryptoOperation`s; `AuthService` and `FingerprintService` refuse `operationId != 0`
+  with `HW_UNAVAILABLE`;
+- the fingerprint reader is Class 2 (`BIOMETRIC_WEAK`), so `canAuthenticate(BIOMETRIC_STRONG)`
+  is `BIOMETRIC_ERROR_NO_HARDWARE` (insufficient strength);
+- `getAuthenticatorIds()` is empty and `getLastAuthenticationTime` answers
+  `BIOMETRIC_NO_AUTHENTICATION`;
+- the protected runtime (private service identity) offers no credential at all.
+
+Closed PR #794 (`AuthGate`, `keywrap_win`, ADR "0099-tpm-keystore-wrap" on its branch)
+wrapped the whole store under a Platform Crypto Provider key unwrapped once per process,
+and gated auth-bound keys on a timestamp from `auth`. It was rejected because it wrapped
+every keystore and because nothing bound a key's release to a confirmation: the timestamp
+gate was software alone and the TPM unwrap happened once, without a Hello prompt. What is
+reused from it: run-time loading of the Windows DLLs, an AES-GCM envelope that fails closed
+and preserves bytes it cannot open, `SystemClock.elapsedRealtime()` as the cross-process
+clock for authentication times, and the contract-test fixtures for `operationId` routing.
+
+## Android contracts (android-16.0.0_r4, `platform/frameworks/base`)
+
+- `BiometricPrompt.CryptoObject.getOpId()` and `FingerprintManager.CryptoObject` call
+  `AndroidKeyStoreProvider.getKeyStoreOperationHandle(primitive)`: it takes the `Signature`,
+  `Mac`, `Cipher` or `KeyAgreement`'s current SPI, throws `IllegalStateException` if it is
+  not initialized and `IllegalArgumentException` unless it implements
+  `android.security.keystore.KeyStoreCryptoOperation` (`long getOperationHandle()`, @hide).
+- `AndroidKeyStoreCipherSpiBase.ensureKeystoreOperationInitialized` creates the keystore2
+  operation at `init`; `KeyStoreCryptoOperationUtils.getOrMakeOperationChallenge` returns
+  keystore2's challenge when the key needs authentication for this operation, after
+  `canUserAuthorizationSucceed(key)` (the key's secure ids still include the root SID or
+  every current biometric SID, else `KeyPermanentlyInvalidatedException` at `init`), and a
+  random long otherwise. So every keystore primitive has a nonzero handle.
+- A per-use key (`timeout == 0`) initializes without authentication; the data calls fail
+  until an auth token whose challenge is the operation's handle arrives:
+  `Cipher.doFinal` → `IllegalBlockSizeException` caused by `KeyStoreException`
+  (`KM_ERROR_KEY_USER_NOT_AUTHENTICATED`), `Signature.sign` → `SignatureException`,
+  `Mac.doFinal` → `ProviderException("Keystore operation failed")`. A primitive reused after
+  `doFinal` starts a new operation, which needs a new token.
+- A timeout key (`timeout > 0`) is authorized by any auth token of an allowed type younger
+  than the timeout; without one, `init` throws `UserNotAuthenticatedException`
+  (`getInvalidKeyException`: `KM_ERROR_KEY_USER_NOT_AUTHENTICATED`).
+- `KeyStore2ParameterUtils.addSids`: `STRONG | DEVICE_CREDENTIAL` binds the root SID (it
+  survives biometric changes); `STRONG` alone binds every current biometric SID when
+  `isInvalidatedByBiometricEnrollment()` (the default), else the root SID; generation with
+  `STRONG` throws `IllegalStateException("At least one biometric must be enrolled ...")`
+  when `getAuthenticatorIds()` is empty. `ALLOW_WHILE_ON_BODY` needs a timeout and is
+  ignored by a device without an on-body sensor.
+- `KeyInfo`: `isUserAuthenticationRequired`, `getUserAuthenticationType`,
+  `getUserAuthenticationValidityDurationSeconds`,
+  `isUserAuthenticationRequirementEnforcedBySecureHardware`,
+  `isUserAuthenticationValidWhileOnBody`, `isInvalidatedByBiometricEnrollment`.
+- ADR 0091's tables hold for `canAuthenticate`, the prompt's callbacks and
+  `KeyguardManager`.
+
+## Windows mechanisms compared
+
+All three were checked against Microsoft's reference pages and, where those are silent,
+against two shipping users of the API (Chromium's `crypto/user_verifying_key_win.cc` and
+KeePassXC's `src/quickunlock/WindowsHello.cpp`).
+
+**(a) `Windows.Security.Credentials.KeyCredentialManager`** (documented, Windows 10 1507+).
+`IsSupportedAsync` (no UI); `RequestCreateAsync(name, FailIfExists | ReplaceExisting)`
+creates an RSA-2048 Windows Hello key for the current user (shows Windows Hello's prompt);
+`OpenAsync(name)` opens it without UI; `KeyCredential.RetrievePublicKey` (no UI);
+`RequestSignAsync(buffer)` shows Windows Hello's own prompt — fingerprint, face or PIN,
+whatever the user set up — on every call and returns a signature; `DeleteAsync`. The key
+lives in the Windows Hello (NGC) container, in the TPM when there is one. A Windows Hello
+reset or PIN reset deletes the container: `OpenAsync` then answers `NotFound`.
+- It signs only: no decrypt. A wrapping secret must be derived from a signature, which
+  requires a deterministic signature. Microsoft's class page says "PKCS #1 RSA PSS with
+  SHA256" (PSS is randomized), while Chromium selects only `RSA_PKCS1_SHA256` for these
+  keys and KeePassXC derives its database key as SHA-256 of the signature of a stored
+  challenge, which would never decrypt again with PSS. Measuring this is the first gate
+  (`hello_key_probe sign`).
+- Desktop owner window: Windows builds before the 28000-series SDK offer no owner for
+  `RequestCreateAsync`/`RequestSignAsync`; Chromium and KeePassXC find the
+  "Credential Dialog Xaml Host" window and bring it to the front. The 28000-series
+  reference (prerelease) adds `KeyCredentialManager.RequestCreateForWindowAsync(WindowId, ...)`,
+  `KeyCredential.RequestSignForWindowAsync(WindowId, IBuffer)`,
+  `RequestDeriveSharedSecretAsync(WindowId, message, encryptedRequest)` and a
+  `KeyCredentialCacheConfiguration`, which are the direct fit once released.
+- The prompt's text is Windows' own; the app's title is not shown.
+
+**(b) NCrypt with the Microsoft Passport Key Storage Provider** (`MS_NGC_KEY_STORAGE_PROVIDER`).
+KeyCredentialManager's keys are NGC keys in this provider (visible with
+`certutil -csp "Microsoft Passport Key Storage Provider" -user -key`). Opened or created
+directly through NCrypt, a key accepts `NCRYPT_WINDOW_HANDLE_PROPERTY` (owner) and
+`NCRYPT_USE_CONTEXT_PROPERTY` (the prompt's text), and RSA-OAEP `NCryptDecrypt`, so the
+public part can wrap silently and only the unwrap prompts. But a per-use prompt needs the
+undocumented `NgcCacheType` property (known only from `cryptngc.dll` strings and the
+KeePassWinHello plugin; Microsoft Q&A 2100684 has no answer), and creating NGC keys
+directly is not a documented third-party path. A Windows update can change either
+without notice.
+
+**(c) A TPM key in the Microsoft Platform Crypto Provider with `NCRYPT_UI_POLICY`**.
+The UI policy is a key-specific password (CryptUI's "strong key protection"), not Windows
+Hello: no fingerprint, a second secret for the user, and providers may refuse the policy
+(`NTE_NOT_SUPPORTED`, as PR #794 found). Not invalidated by a Hello reset. Rejected.
+
+| | (a) KeyCredentialManager | (b) NGC through NCrypt | (c) PCP + UI policy |
+|---|---|---|---|
+| Fingerprint or PIN, Windows Hello's prompt | yes | yes | no (key password) |
+| Prompt on every use | yes (documented "prompts the user") | only with undocumented `NgcCacheType` | password each use |
+| Silent wrap of a new key | no (sign only): needs the root design below | yes (public-key encrypt) | yes |
+| No prompt at load / open | yes (`OpenAsync`) | yes | yes |
+| Owner window, own text | 28000+ only (prerelease); text fixed | yes, yes | yes |
+| Survives reboot | yes | yes | yes |
+| Lost on Hello reset / TPM clear | yes | yes | TPM clear only |
+| Documented for desktop apps | yes | no | yes |
+| Service account (protected runtime) | no Hello container | no | possible, but no Hello |
+
+**Recommendation: (a)**, documented and in production use for exactly this (Chromium's
+user-verifying keys, KeePassXC's quick unlock), with Microsoft adding window-owned and
+derive variants. Its one gap, no silent wrap, is closed by a per-user root below. If the
+probe finds the signature randomized, the same design switches its root unwrap to (b)'s
+`NCryptDecrypt` (or `RequestDeriveSharedSecretAsync` where released) without changing the
+key envelope's contract.
+
+## Decision
+
+### 1. One Windows Hello root per Windows user, used by the system server
+
+- The system server (desktop identity) owns one KeyCredential, `Gesher keystore <random id>`,
+  and a root file in its own data directory (`GKR1`, sealed with DPAPI like other Gesher
+  data): the credential name, `rootId` = SHA-256 of the credential's public key (SPKI), a
+  random 32-byte challenge `c`, a P-256 public key `R`, and the P-256 private key `r`
+  encrypted with AES-256-GCM under `HKDF-SHA256(sig(c), "gesher root v1")`, where `sig(c)` is
+  the KeyCredential's signature of `c`.
+- Unwrapping `r` needs a Windows Hello prompt (`RequestSignAsync(c)`); nothing else does.
+  `r` is wiped after use (section 3 says how long a timeout window keeps it).
+- The root is created the first time any app generates an auth-bound key while none exists
+  (or the existing one is gone): `RequestCreateAsync` plus the first `RequestSignAsync`,
+  owned by the app's window. This is the only prompt not asked for by an authentication
+  (open question 2). `R` is public to every app of the user.
+- Root lost: `OpenAsync` answers `NotFound`, or the credential's public key no longer hashes
+  to `rootId`. Every auth-bound key of that root is then permanently invalid; a new root is
+  created at the next auth-bound key generation.
+
+### 2. Auth-bound keys: a new envelope, only for them
+
+- Generation and `KeyStore.setEntry` with authentication run in the app's provider as
+  today, then: ask `auth` for `(rootId, R)` (Gesher extension transaction, section 4), make
+  an ephemeral P-256 pair `(e, E)`, `KEK = HKDF-SHA256(ECDH(e, R), salt = rootId,
+  info = "gesher user-auth v1" ‖ package ‖ key UUID ‖ policy)`, encrypt the key material
+  with AES-256-GCM (AAD: the same info and the stored authorization), wipe `e`, `KEK` and
+  the material. `policy` is the authentication type, the validity seconds, the
+  invalidated-by-enrollment flag and, when that flag binds, the authenticator id
+  (section 5). No prompt (except the one-time root creation).
+- The entry is stored as a `GKU1` record (rootId, policy, `E`, nonce, ciphertext) inside the
+  existing GKP1/DPAPI store. The inner store format becomes `GKS7` only while the store
+  holds such a key, as GKS5 is written only while a usage count exists; a store without
+  one keeps writing GKS6 and stays readable by earlier versions. Other entries are
+  untouched.
+- Releasing: the system server, after the confirmation section 3 requires, computes
+  `ECDH(r, E)` with the same HKDF info and returns only that key's `KEK` to the calling
+  process. Because the policy, package and key UUID are inside the HKDF info, a process
+  that lies about any of them gets a key that does not decrypt (`KeyPermanentlyInvalidatedException`);
+  the system server checks the package against the caller's uid and the policy against
+  the confirmation before deriving.
+- The app decrypts the material for that operation only and wipes it after `doFinal`,
+  `sign`, `generateSecret` or abandonment. Public-key operations stay ordinary software
+  operations, as today.
+
+### 3. Operations, the operation handle and timeouts
+
+- Every Gesher keystore SPI (Cipher, Signature, Mac, KeyAgreement) implements
+  `KeyStoreCryptoOperation`. A key without authentication answers a random nonzero handle,
+  as Android, so `CryptoObject` works with any keystore key.
+- **Per-use key** (`timeout == 0`): `init` checks the stored authorization as today,
+  checks the root and the authenticator id (else `KeyPermanentlyInvalidatedException`, as
+  `canUserAuthorizationSucceed`), draws a nonzero handle and registers
+  `(handle, package, GKU1 policy, E)` with `auth`. No key material is in the process yet.
+  The first data call redeems the handle: `auth` returns the `KEK` once, only if a
+  confirmation for that handle and caller succeeded, and forgets it. Before a
+  confirmation, the data calls fail with Android's exceptions (above). Reuse after
+  `doFinal` draws a new handle and needs a new confirmation. A confirmed handle not
+  redeemed is dropped when the process dies or after 5 minutes.
+- **Timeout key** (`timeout > 0`): `init` asks `auth` for the `KEK`; it is returned when a
+  confirmation of an allowed type for this app is younger than the key's timeout, else
+  `init` throws `UserNotAuthenticatedException`. A confirmation that should open such a
+  window must have unwrapped `r` (section 6); the system server keeps `r` in memory only
+  while a window of that app can still be used (at most the longest validity duration
+  among that app's timeout keys it has seen), then wipes it. Windows' own session unlock
+  is not a confirmation: it yields no signature.
+- `getLastAuthenticationTime(authenticators)` answers the last such confirmation for the
+  caller (elapsed realtime), else `BIOMETRIC_NO_AUTHENTICATION`.
+
+### 4. The calls between the app's keystore and `auth`
+
+Gesher extension transactions on the `auth` binder (`StandIn.Extension`), authenticated
+by the calling uid: `ROOT` (rootId and `R`; may create the root, section 1), `REGISTER`
+(per-use handle), `REDEEM` (per-use `KEK`, once), `RELEASE` (timeout `KEK`). They carry no
+key material other than one `KEK`, over the same binder that already carries the app's
+prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop refusing
+`operationId != 0` and route it to section 6.
+
+### 5. What is reported
+
+- **One fingerprint sensor, two strengths by state.** The WinBio reader (ADR 0100) is
+  reported `BIOMETRIC_STRONG` only when all hold: the desktop runtime (not protected);
+  Windows 22000+ (ADR 0091); `KeyCredentialManager.IsSupportedAsync`; Windows Hello
+  available for the user (`DeviceCredential`); the root usable or creatable; and the reader
+  has at least one finger enrolled for this user. Otherwise it stays `BIOMETRIC_WEAK`
+  exactly as ADR 0100, and without a reader nothing is biometric. No STRONG claim without
+  a Windows Hello key that releases keys: an unconfigured, disabled or busy-for-10-minutes
+  Windows Hello (ADR 0091 decision 7) drops STRONG.
+- `getAuthenticatorIds()` answers `[id]` while STRONG: `id` is a 64-bit hash of the user's
+  SID and the reader's enrolled set (units and sub-factors from `WinBioEnumEnrollments`).
+  A finger added or removed changes it, which invalidates `STRONG`-only keys with
+  `setInvalidatedByBiometricEnrollment(true)`. Removing a finger and enrolling the same
+  finger index again between two reads is not seen (documented limit).
+- `canAuthenticate(BIOMETRIC_STRONG)`: `SUCCESS` in the state above; `NONE_ENROLLED` with a
+  reader and Windows Hello but no finger; `NO_HARDWARE` otherwise. `DEVICE_CREDENTIAL` and
+  `KeyguardManager.isDeviceSecure()` stay ADR 0091's single `DeviceCredential` answer.
+- Generation with authentication: `STRONG | DEVICE_CREDENTIAL` or `DEVICE_CREDENTIAL` is
+  accepted when `isDeviceSecure()` and KeyCredentialManager is supported; `STRONG` alone when
+  STRONG is reported; otherwise today's refusals and messages, unchanged.
+- `KeyInfo` of an auth-bound key: `isUserAuthenticationRequired() == true`, the type,
+  validity, on-body and invalidated-by-enrollment values as stored,
+  `isUserAuthenticationRequirementEnforcedBySecureHardware() == false` (the release is
+  gated by the Windows Hello key, which is in the TPM when there is one, but the per-use
+  and timeout rules and the operation itself run in software), `SECURITY_LEVEL_SOFTWARE`,
+  `isInsideSecureHardware() == false`, as all Gesher keys.
+- `setUserAuthenticationValidWhileOnBody(true)` with a timeout is accepted and has no effect
+  (no on-body sensor, as on such a phone). `setUnlockedDeviceRequired`,
+  `setUserConfirmationRequired`, `setUserPresenceRequired`, StrongBox and attestation stay
+  refused.
+
+### 6. The prompt: Windows Hello's own, once
+
+- A request that needs a key binding (an `operationId` of an auth-bound key) or `STRONG`
+  is confirmed by `RequestSignAsync(c)` on the root: Windows Hello's own dialog, where the
+  user touches the reader or types the PIN. Gesher's WinBio dialog is not shown first: one
+  prompt. Its success both verifies the user and unwraps `r`.
+- A `CryptoObject` of a key without authentication, and a `STRONG` request without one,
+  use the same dialog (there is nothing to release; the confirmation is still Windows Hello's).
+  While no root exists yet, those two are confirmed by `UserConsentVerifier` instead, so
+  that they never trigger the root's creation.
+- A `BIOMETRIC_WEAK`-only request without a `CryptoObject` keeps ADR 0100's WinBio dialog
+  (a finger match), and a `DEVICE_CREDENTIAL` confirmation keeps ADR 0091's
+  `UserConsentVerifier` (it shows the app's text), except for an app that holds timeout keys
+  of that type: its confirmation is the root signature, so that the window opens.
+- Owner window: `RequestSignForWindowAsync`/`RequestCreateForWindowAsync` with the app's
+  foreground window (ADR 0091 decision 11's rule) where Windows has them; otherwise the
+  plain calls, then the dialog is brought in front of the app (Chromium's method), and
+  owner-leaves-foreground cancels as ADR 0091 decision 12 (cancel through `IAsyncInfo`).
+- Results: success → `onAuthenticationSucceeded` with
+  `AUTHENTICATION_RESULT_TYPE_BIOMETRIC` when the request did not allow `DEVICE_CREDENTIAL`,
+  and `..._DEVICE_CREDENTIAL` when it did (Windows does not say whether the finger or the
+  PIN was used: open question 1); `FingerprintManager` reports `isStrongBiometric` true.
+  `UserCanceled` → `BIOMETRIC_ERROR_USER_CANCELED`; `NotFound` or a changed root →
+  the request ends `BIOMETRIC_ERROR_HW_UNAVAILABLE` and the key reports
+  `KeyPermanentlyInvalidatedException` at its next `init`; `SecurityDeviceLocked` →
+  `BIOMETRIC_ERROR_LOCKOUT`; `UserPrefersPassword`, `UnknownError`, an HRESULT →
+  `BIOMETRIC_ERROR_HW_UNAVAILABLE`. One terminal callback per request, as today.
+- Nothing is prompted when an app starts, reads its store or lists aliases: `OpenAsync`
+  and `RetrievePublicKey` show no UI.
+
+### 7. Where it does not run
+
+- **Protected runtime**: the private system server has no Windows Hello container; no
+  STRONG, no auth-bound keys (today's refusals), as ADR 0091 has it for credentials. A
+  later phase could ask the desktop-user host (the one serving location and NFC,
+  `desktop_media_host.cc`) to sign the root challenge (open question 3).
+- **Remote Desktop**: Windows Hello is normally unavailable in a remote session; the keys
+  stay, and requests end `HW_UNAVAILABLE` (timeout keys: `UserNotAuthenticatedException`)
+  until the user is back at the console. To be measured.
+- **Windows Hello disabled by policy, not set up, or Windows below 22000**: no STRONG and
+  no new auth-bound keys; existing ones stay unusable but intact until Windows Hello
+  returns (they are lost only if its container is deleted).
+
+## User-visible changes
+
+1. An app that creates a key requiring authentication no longer gets
+   "Secure lock screen must be enabled" when Windows Hello is set up.
+2. The first such key on a Windows account shows one Windows Hello prompt (setting up
+   Gesher's Windows Hello key), over the app's window. Again after a Windows Hello reset.
+3. Fingerprint login in an app that uses a `CryptoObject` shows Windows Hello's own dialog
+   ("Making sure it's you"), not Gesher's fingerprint dialog and not the app's text, once
+   per use; the user can touch the reader or choose the PIN.
+4. `canAuthenticate(BIOMETRIC_STRONG)` succeeds on a PC with an enrolled reader and Windows
+   Hello; apps that hid fingerprint login now offer it.
+5. After a Windows Hello reset, a PIN reset ("I forgot my PIN"), clearing the TPM, or adding
+   or removing a finger (for keys invalidated by enrollment), those apps report their key
+   invalid and ask the user to log in again.
+6. Apps that confirm the device credential and then use a timeout key see Windows Hello's
+   dialog without their own text.
+7. Nothing changes in the protected runtime, for keys without authentication, or for apps
+   that use only `BIOMETRIC_WEAK` or the device credential without keys.
+
+## Validation plan
+
+- **Measured so far**: `tests/biometrics/hello_key_probe.cc` builds with llvm-mingw
+  (`-static`). Under Wine 9 the WinRT classes activate; `IsSupportedAsync` answers false and
+  `OpenAsync`, `RequestCreateAsync`, `DeleteAsync` return `E_NOTIMPL`: Wine can run the
+  unsupported path only.
+- **On a real Windows Hello machine, before implementation** (the probe, with a person
+  present): `sign` twice gives identical signatures and which padding verifies (gate for
+  (a)); each `sign` shows a prompt (no silent cache); `open` shows none; `create` prompts
+  once and whether a `sign` right after it prompts again; behavior over Remote Desktop;
+  the `GetIids` list on 26100 and newer builds (the window-owned interfaces).
+- **Host contract tests** (`tools/test_android_keystore.py`, `AndroidKeyStoreContractTest`):
+  with an in-process double of the four `auth` transactions and a software root: handles
+  for every primitive; per-use refusal before confirmation with Android's exception per
+  primitive; one redemption per handle; a new handle after reuse; timeout keys inside and
+  outside their window; tampered policy, package or ciphertext → invalid; root change and
+  authenticator-id change → invalid at `init`; `KeyInfo`; GKS6 unchanged without auth keys,
+  GKS7 with one, earlier versions still reading GKS6; DPAPI path unchanged.
+- **Service contract tests** (`tools/test_auth_service_contracts.py`): the STRONG matrix
+  (no reader, no finger, no Hello, disabled, busy past 10 minutes, protected runtime, old
+  Windows: never STRONG), `operationId` routing on both APIs, a handle confirmed for one
+  uid not redeemable by another, the timeout clock, result types, cancellation and
+  process death.
+- **Native**: the KeyCredential backend (`compat/devices/hello_key_win.cc`) against a
+  controlled WinRT boundary on the Windows CI runners (MSVC `/W4 /WX`, as the WinBio
+  fixtures), and its unsupported path under Wine.
+- **Real machine only**: `tests/apps/keystore` extended with auth-bound keys and a
+  `CryptoObject` prompt; reboot survival; Hello reset; finger enrollment change; a banking
+  app's fingerprint login.
+
+## Implementation plan (PR-sized)
+
+1. This record and the probe; the probe's results on a real machine.
+2. Native KeyCredential backend and JNI (availability, open, create, sign with cancel and
+   owner window), Java `WindowsHelloKeyBackend` with no production caller; native tests.
+3. The root (GKR1) in the system server and the four `auth` transactions, with contract
+   tests; still no caller in apps.
+4. App provider: `KeyStoreCryptoOperation` on every SPI, per-use and timeout state
+   machines, `GKU1`/`GKS7`, `KeyInfo`, generation accepted when available; host tests.
+5. `AuthService`/`FingerprintService`: `operationId` routing, the Hello dialog, STRONG by
+   state, `getAuthenticatorIds`, `getLastAuthenticationTime`; contract tests; amend
+   ADR 0091 decisions 5 and 10, ADR 0100 "Never a key", docs/keystore.md,
+   docs/system-features.md.
+6. Fixture app and real-machine validation.
+7. (If question 3 is yes) the protected runtime's desktop-host signer.
+
+Estimate: steps 2 to 6 about three to four weeks of work; step 7 about one more.
+
+## Rejected alternatives
+
+- **Wrap the whole store** (PR #794): protects keys without authentication behind a
+  prompt-less TPM unwrap and does not bind any release to a confirmation.
+- **UserConsentVerifier, then release a DPAPI- or TPM-protected key**: the release would
+  not depend on the verification (ADR 0091 "done halfway").
+- **One prompt from Gesher's WinBio dialog, then Windows Hello**: two prompts, and the
+  WinBio match itself releases nothing.
+- **A key per Android key in Windows Hello**: a Windows Hello prompt at every generation
+  (the credential's creation prompts) and credentials left behind by uninstalled apps.
+
+## Questions for the maintainer
+
+1. **What `STRONG` means here.** Windows Hello's dialog always offers the PIN, and Windows
+   does not say which was used. Report the reader as `BIOMETRIC_STRONG` (and
+   `AUTHENTICATION_RESULT_TYPE_BIOMETRIC` for requests that do not allow the credential),
+   knowing a PIN entry may stand behind it — or keep STRONG off, so that only apps using
+   `DEVICE_CREDENTIAL`-capable keys work? Most banking apps check `BIOMETRIC_STRONG`.
+2. **The one-time setup prompt.** Creating Gesher's Windows Hello key needs a Windows Hello
+   prompt, which comes during the first auth-bound key generation of a Windows account
+   (an app that did not ask to authenticate). Accept that, or create it from a Gesher
+   setting ahead of time (then generation before the setting still fails as today)?
+3. **Protected runtime.** It is the installed default and offers none of this. Should a
+   later phase let the desktop-user host sign the root challenge for it?
