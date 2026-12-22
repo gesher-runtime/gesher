@@ -202,8 +202,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     segments are `PROT_NONE` (the caller's own with file views; mapped
     `PROT_NONE` when segments are copied, as without placeholders, which
     loads anywhere also do). If the span exceeds `reserved_size` the call
-    fails with bionic's text (`reserved address space <reserved_size - span>
-    smaller than <span> bytes needed for "<realpath>"`) without touching the
+    fails with bionic's text (`reserved address space <span - reserved_size>
+    smaller than <span> bytes needed for "<realpath>"`: the bytes missing,
+    positive, as bionic prints it from Android 10 on) without touching the
     reservation; only the span is checked against the end of the address
     space. bionic maps over whatever is at `reserved_addr`; gesher-base's
     `MAP_FIXED` replaces only its own mappings, each within one mapping of the
