@@ -202,6 +202,8 @@ final class UserAuthReleases {
         int current = checkRoot(request);
         if (current != UserAuthKeys.OK) return Answer.of(current);
         synchronized (mLock) {
+            // Prune first: dropping this process's only operation also drops its watch.
+            pruneLocked(uid);
             Client watch = mClients.get(client);
             if (watch == null) {
                 watch = new Client(client);
@@ -216,7 +218,6 @@ final class UserAuthReleases {
             do {
                 handle = mRandom.nextLong();
             } while (handle == 0 || mOperations.containsKey(handle));
-            pruneLocked(uid);
             mOperations.put(handle, new Operation(handle, uid, client, request,
                     SystemClock.elapsedRealtime()));
             return new Answer(UserAuthKeys.OK, null, null, handle);

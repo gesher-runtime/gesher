@@ -1011,6 +1011,37 @@ final class UserAuthKeyContracts {
                         && releases.isOperation(APP, handles.get(handles.size() - 1)),
                 "a uid keeps at most " + UserAuthReleases.MAX_OPERATIONS_PER_UID
                         + " waiting operations; the oldest is dropped");
+        many.die();
+
+        // The dropped oldest operation was its process's only one: the process registering
+        // again is still watched, and its death drops the new operation.
+        Client procP = new Client(), procQ = new Client();
+        SystemClock.testNow += 1;
+        long pOld = register(APP, procP, key).handle;
+        for (int i = 1; i < UserAuthReleases.MAX_OPERATIONS_PER_UID; i++) {
+            SystemClock.testNow += 1;
+            register(APP, procQ, key);
+        }
+        SystemClock.testNow += 1;
+        long pNew = register(APP, procP, key).handle;
+        check(!releases.isOperation(APP, pOld) && releases.isOperation(APP, pNew) && procP.links() == 1,
+                "a process whose only operation was pruned by its own REGISTER keeps its death watch");
+        procP.die();
+        check(!releases.isOperation(APP, pNew),
+                "and its death drops the operation it registered last");
+
+        // One process's death leaves another live process's operations alone.
+        Client survivor = new Client(), victim = new Client();
+        long kept = register(APP, survivor, key).handle;
+        long dropped = register(APP, victim, key).handle;
+        releases.confirmed(APP, STRONG, r.rootKey, r.rootId, kept);
+        victim.die();
+        Reply survived = redeem(APP, kept);
+        check(!releases.isOperation(APP, dropped) && survived.status == UserAuthKeys.OK
+                        && Arrays.equals(survived.first, key.kek()),
+                "a process's death drops only its own operations: another's confirmed handle still redeems");
+        procQ.die();
+        survivor.die();
 
         // Requests that are refused.
         check(register(APP, new Client(), new AppKey(BANK, timeout(BOTH, 30), created)).status
