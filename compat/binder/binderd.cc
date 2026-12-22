@@ -2578,10 +2578,13 @@ void ServeAndroidDataCapacity(HANDLE pipe, In in) {
   uint32_t version = 0;
   if (!in.Get(&version) || version != wire::kVersion || in.p != in.end) return FinishRecordReply(pipe, EINVAL);
   // A refused peer gets an answer, as ServeDataAncestor's does, not a closed pipe.
+  // An app the operator runs unisolated has no AppContainer (#924). It is still
+  // an authenticated app of this device, and the capacity of a volume its
+  // desktop token can already reach discloses nothing; refusing it left its
+  // StatFs("/data") on the fallback.
   const auto guest = AuthenticateBroker(pipe);
   if (!guest) return FinishRecordReply(pipe, EACCES);
-  if ((guest->role != peer::Role::kApplication && guest->role != peer::Role::kSystemServer) ||
-      guest->generation.principal.container.size == 0) {
+  if (guest->role != peer::Role::kApplication && guest->role != peer::Role::kSystemServer) {
     RecordAndroidDataCapacityFailure("android-data-capacity-peer", ERROR_ACCESS_DENIED);
     return FinishRecordReply(pipe, EACCES);
   }
