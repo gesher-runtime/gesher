@@ -26,7 +26,8 @@ param([string] $DesktopSid,
 # links; anything unexpected refuses before a change: a migration journal for
 # the account (it no longer has a first migration), an old folder outside the
 # account's Windows profile or not owned by the account (or by SYSTEM, for a
-# remnant an earlier migration sealed). Only the default desktop profile is
+# remnant an earlier migration sealed, or by Administrators, for one an
+# elevated administrator created). Only the default desktop profile is
 # handled.
 function Initialize-GesherDataConflict {
     if ('GesherDataConflict' -as [type]) { return }
@@ -204,10 +205,17 @@ public static class GesherDataConflict {
             throw new Refused("Unexpected owner " + sid + " of " + path + "; nothing was changed", false);
     }
     // The old desktop data folder and its Gesher parent belong to the desktop
-    // user, or to SYSTEM where an earlier migration sealed a remnant. Anything
-    // else is not this user's data, whatever the user's registry names.
+    // user, to SYSTEM where an earlier migration sealed a remnant, or to the
+    // local Administrators group, which Windows makes the owner of what an
+    // elevated administrator creates (Gesher run as administrator, or an
+    // installer). Only a process with the Administrators group enabled, or
+    // SYSTEM, can make that group an owner; a standard user, or the desktop
+    // user's own unelevated token, cannot, so it vouches for the folder as
+    // much as SYSTEM does. Anything else (another account, a group the user
+    // belongs to) is not this user's data, whatever the user's registry names.
+    // The receipts and the recovery folder already accept the same two owners.
     public static bool DesktopOwnerAccepted(string owner, string desktopSid) {
-        return owner == "S-1-5-18" || String.Equals(owner, DesktopUser(desktopSid), StringComparison.Ordinal);
+        return owner == "S-1-5-18" || owner == "S-1-5-32-544" || String.Equals(owner, DesktopUser(desktopSid), StringComparison.Ordinal);
     }
     static void ExpectDesktopOwner(SafeFileHandle handle, string path, string desktopSid) {
         string sid = Owner(handle, path);

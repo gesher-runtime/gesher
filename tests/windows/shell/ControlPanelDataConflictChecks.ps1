@@ -108,10 +108,12 @@ if ($onWindows) {
         try { [void][GesherDataConflict]::ResolveAtAnchors($env:TEMP, $env:TEMP, $env:TEMP, $env:TEMP, $sid, $true, [DateTime]::UtcNow, $false) } catch { $refused = $true }
         Assert-Conflict $refused "A data choice accepted the SID $sid"
     }
-    # The old folder is the desktop user's (or a remnant SYSTEM sealed), never another account's.
+    # The old folder is the desktop user's (or a remnant SYSTEM sealed, or one an
+    # elevated administrator created, owned by Administrators), never another account's.
     $user = 'S-1-5-21-1-2-3-1001'
-    Assert-Conflict ([GesherDataConflict]::DesktopOwnerAccepted($user, $user) -and [GesherDataConflict]::DesktopOwnerAccepted('S-1-5-18', $user)) 'The desktop user or SYSTEM was refused as the old folder owner'
-    foreach ($owner in 'S-1-5-21-1-2-3-1002', 'S-1-5-32-544', 'S-1-5-21-1-2-3-100', 'S-1-1-0') {
+    Assert-Conflict ([GesherDataConflict]::DesktopOwnerAccepted($user, $user) -and [GesherDataConflict]::DesktopOwnerAccepted('S-1-5-18', $user) -and
+        [GesherDataConflict]::DesktopOwnerAccepted('S-1-5-32-544', $user)) 'The desktop user, SYSTEM or Administrators was refused as the old folder owner'
+    foreach ($owner in 'S-1-5-21-1-2-3-1002', 'S-1-5-32-545', 'S-1-5-32-546', 'S-1-5-11', 'S-1-5-21-1-2-3-500', 'S-1-5-21-1-2-3-100', 'S-1-1-0') {
         Assert-Conflict (-not [GesherDataConflict]::DesktopOwnerAccepted($owner, $user)) "The owner $owner was accepted for another account's old folder"
     }
     # Inside the profile from ProfileList, after normalization.
