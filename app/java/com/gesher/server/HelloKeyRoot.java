@@ -20,11 +20,13 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.spec.ECGenParameterSpec;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.BooleanSupplier;
@@ -94,11 +96,18 @@ final class HelloKeyRoot {
         final int status;
         final byte[] rootId;
         final byte[] publicKey;
+        /** NO_ROOT only: a credential under the record's name that is no longer the root's. */
+        private final String mStaleCredential;
 
         State(int status, byte[] rootId, byte[] publicKey) {
+            this(status, rootId, publicKey, null);
+        }
+
+        private State(int status, byte[] rootId, byte[] publicKey, String staleCredential) {
             this.status = status;
             this.rootId = rootId;
             this.publicKey = publicKey;
+            mStaleCredential = staleCredential;
         }
 
         static State of(int status) {
@@ -134,6 +143,9 @@ final class HelloKeyRoot {
     static final String CREDENTIAL_PREFIX = "Gesher keystore ";
     static final String STAGE_NOT_PKCS1 = "auth.hello-key.root-signature-not-pkcs1";
     static final String STAGE_UNWRAP_FAILED = "auth.hello-key.root-unwrap-failed";
+    static final String STAGE_PUBLIC_KEY_UNREADABLE = "auth.hello-key.root-public-key-unreadable";
+    /** Requests that may wait for one creation besides the one that started it. */
+    static final int MAX_CREATION_WAITERS = 8;
     /** Signing right after the create dialog closes may find the app not yet in front again. */
     static final int FOREGROUND_RETRIES = 10;
     static final long FOREGROUND_RETRY_MS = 100;
@@ -230,9 +242,12 @@ final class HelloKeyRoot {
     /**
      * The current root, created first when there is none (ADR 0102 decision 1): Windows
      * Hello's prompts for the foreground window of {@code pid}. Blocks until the creation
-     * ends; a request while another creation runs waits for that one. {@code client}'s death
-     * (null: none to watch) cancels a creation this call started. A root that cannot be
-     * checked now (UNAVAILABLE) is never replaced.
+     * ends; a request while another creation runs waits for that one (at most
+     * {@value #MAX_CREATION_WAITERS} wait; more are UNAVAILABLE at once). {@code client}'s
+     * death (null: none to watch) cancels a creation this call started; the requests that
+     * waited for it are then UNAVAILABLE, and may ask again. A root that cannot be checked
+     * now (UNAVAILABLE) is never replaced; a credential under a lost record's name that is no
+     * longer the root's is deleted before the new root is created.
      */
     State ensure(int pid, IBinder client) {
         while (true) {
@@ -253,10 +268,24 @@ final class HelloKeyRoot {
                     creation = new Creation(pid, client, newName());
                     mCreation = creation;
                     start = true;
+                } else if (creation.waiters >= MAX_CREATION_WAITERS) {
+                    SystemServer.log("auth: too many requests wait for the Windows Hello root");
+                    return State.of(UserAuthKeys.UNAVAILABLE);
+                } else {
+                    creation.waiters++;
                 }
             }
-            if (start) creation.start();
+            if (!start) return creation.awaitAsWaiter();
+            if (state.mStaleCredential != null) deleteCredential(state.mStaleCredential);
+            creation.start();
             return creation.await();
+        }
+    }
+
+    /** Requests waiting for the creation running now, besides its starter (diagnostics). */
+    int creationWaiters() {
+        synchronized (mLock) {
+            return mCreation == null ? 0 : mCreation.waiters;
         }
     }
 
@@ -500,7 +529,7 @@ final class HelloKeyRoot {
         if (!opened.succeeded()) return State.of(UserAuthKeys.UNAVAILABLE);
         if (!Arrays.equals(sha256(opened.bytes), record.rootId)) {
             SystemServer.log("auth: Windows Hello root's public key changed: its keys are invalid");
-            return State.of(UserAuthKeys.NO_ROOT);
+            return new State(UserAuthKeys.NO_ROOT, null, null, record.name);
         }
         return new State(UserAuthKeys.OK, record.rootId.clone(), record.publicKey.clone());
     }
@@ -569,8 +598,9 @@ final class HelloKeyRoot {
         private final CountDownLatch mDone = new CountDownLatch(1);
         private State mResult;                               // before mDone
         private WindowsHelloKeyBackend.Operation mOperation; // guarded by this
-        private boolean mCanceled;                           // guarded by this
+        private boolean mCanceled;                           // guarded by this: client died
         private boolean mLinked;
+        int waiters;                                         // mLock: besides the starter
 
         Creation(int pid, IBinder client, String name) {
             this.pid = pid;
@@ -584,6 +614,9 @@ final class HelloKeyRoot {
                     client.linkToDeath(this, 0);
                     mLinked = true;
                 } catch (RemoteException dead) {
+                    synchronized (this) {
+                        mCanceled = true;
+                    }
                     finish(State.of(UserAuthKeys.CANCELED));
                     return;
                 }
@@ -635,7 +668,15 @@ final class HelloKeyRoot {
                         && result.status != WindowsHelloKeyBackend.ALREADY_EXISTS) {
                     deleteCredential(name);
                 }
-                finish(State.of(status(result.status)));
+                finish(State.of(canceled() ? UserAuthKeys.CANCELED : status(result.status)));
+                return;
+            }
+            if (!isRsaPublicKey(result.bytes)) {
+                // Not a refusal of this Windows build: nothing was learned about its signatures.
+                SystemServer.log(STAGE_PUBLIC_KEY_UNREADABLE + ": Windows build "
+                        + mWindowsBuild.getAsInt());
+                deleteCredential(name);
+                finish(State.of(UserAuthKeys.UNAVAILABLE));
                 return;
             }
             byte[] challenge = new byte[CHALLENGE_BYTES];
@@ -675,7 +716,8 @@ final class HelloKeyRoot {
             if (!result.succeeded()) {
                 SystemServer.log("auth: Windows Hello root's first signature ended " + result);
                 deleteCredential(name);
-                finish(State.of(status(result.status)));
+                // The client's death during the retries is a cancel, whatever Windows said.
+                finish(State.of(canceled() ? UserAuthKeys.CANCELED : status(result.status)));
                 return;
             }
             byte[] signature = result.bytes;
@@ -720,6 +762,18 @@ final class HelloKeyRoot {
             }
             mResult = state;
             mDone.countDown();
+        }
+
+        /**
+         * The creation's outcome for a request that waited for it: a cancel by the starter's
+         * death is UNAVAILABLE for the waiter, whose own process may ask again.
+         */
+        State awaitAsWaiter() {
+            State result = await();
+            if (result.status == UserAuthKeys.CANCELED && canceled()) {
+                return State.of(UserAuthKeys.UNAVAILABLE);
+            }
+            return result;
         }
 
         State await() {
@@ -780,6 +834,17 @@ final class HelloKeyRoot {
         byte[] aad = Arrays.copyOf(ROOT_INFO, ROOT_INFO.length + rootId.length);
         System.arraycopy(rootId, 0, aad, ROOT_INFO.length, rootId.length);
         return aad;
+    }
+
+    /** Whether {@code spki} is an RSA public key (X.509 SubjectPublicKeyInfo). */
+    private static boolean isRsaPublicKey(byte[] spki) {
+        if (spki == null || spki.length == 0) return false;
+        try {
+            KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(spki));
+            return true;
+        } catch (GeneralSecurityException | RuntimeException unreadable) {
+            return false;
+        }
     }
 
     static byte[] sha256(byte[] data) {

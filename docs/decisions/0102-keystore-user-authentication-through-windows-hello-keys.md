@@ -439,9 +439,17 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    anything but success, `NOT_FOREGROUND` (nothing shown) or `ALREADY_EXISTS` (not this
    creation's), and a first signature that ends in anything but success, delete the
    credential; a first signature refused as `NOT_FOREGROUND` right after the create dialog
-   closed is tried again up to 10 times, 100 ms apart. A `ROOT` that may create blocks its
-   binder call until the creation ends; concurrent ones wait for the same creation, and
-   the creating process's death cancels its dialog. A root that cannot be checked now is
+   closed is tried again up to 10 times, 100 ms apart (the creating process's death
+   meanwhile ends it `CANCELED`). A created credential whose public key cannot be read is
+   deleted and logged as `auth.hello-key.root-public-key-unreadable` (`UNAVAILABLE`), never
+   remembered as a refusal of the build. A `ROOT` that may create blocks its binder call
+   until the creation ends; concurrent ones wait for the same creation (at most 8; more are
+   `UNAVAILABLE` at once), and the creating process's death cancels its dialog: that
+   request is `CANCELED`, those that waited are `UNAVAILABLE` and may ask again. When a lost
+   root's credential is still there under its name (its public key changed), it is deleted
+   before the new root is created; the credential of a record that can never be read
+   cannot be named, so it stays in the user's Windows Hello container (a known leftover,
+   one per such loss). A root that cannot be checked now is
    `UNAVAILABLE`, read again at the next call and never replaced: `OpenAsync` failing, the
    record's file not read (an I/O error, a sharing violation), or DPAPI unavailable (no
    natives) or failing with anything but an integrity error. A record that can never be

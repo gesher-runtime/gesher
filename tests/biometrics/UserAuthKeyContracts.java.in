@@ -12,10 +12,15 @@ final class UserAuthKeyContracts {
     // --- doubles -------------------------------------------------------------------------
 
     /** A signature or an outcome the double gives for a create or a sign. */
-    enum Mode { OK, PKCS1, PSS, GARBAGE, OTHER_KEY, HOLD }
+    enum Mode { OK, PKCS1, PSS, GARBAGE, OTHER_KEY, HOLD, BAD_SPKI }
+
+    /** A script entry that runs {@code action} on the completing thread, then gives {@code mode}. */
+    record Before(Runnable action, Object mode) { }
 
     static final class FakeKeys implements WindowsHelloKeyBackend {
         volatile int supported = SUPPORTED;
+        /** Runs once, in the next support query (then cleared). */
+        volatile Runnable onSupported;
         volatile Integer openStatus;  // when set, open answers this instead
         final Map<String, KeyPair> credentials = new ConcurrentHashMap<>();
         final List<String> calls = Collections.synchronizedList(new ArrayList<>());
@@ -32,7 +37,12 @@ final class UserAuthKeyContracts {
             }
         }
 
-        public int supported() { return supported; }
+        public int supported() {
+            Runnable hook = onSupported;
+            onSupported = null;
+            if (hook != null) hook.run();
+            return supported;
+        }
 
         public Result open(String name) {
             calls.add("open " + name);
@@ -50,11 +60,15 @@ final class UserAuthKeyContracts {
 
         public Operation create(int pid, String name, boolean replace, Completion completion) {
             calls.add("create " + pid + " " + name + " " + replace);
-            Object mode = nextCreate();
+            Object scripted = nextCreate();
+            Runnable before = scripted instanceof Before b ? b.action() : null;
+            Object mode = scripted instanceof Before b ? b.mode() : scripted;
             return later(completion, mode, () -> {
+                if (before != null) before.run();
                 if (mode instanceof Integer status) return new Result(status, 0, null);
                 KeyPair pair = rsa();
                 credentials.put(name, pair);
+                if (mode == Mode.BAD_SPKI) return new Result(SUCCESS, 0, new byte[] {0x30, 3, 1, 2, 3});
                 return new Result(SUCCESS, 0, pair.getPublic().getEncoded());
             });
         }
@@ -62,9 +76,12 @@ final class UserAuthKeyContracts {
         public Operation sign(int pid, String name, byte[] data, Completion completion) {
             calls.add("sign " + pid + " " + name);
             signedLengths.add(data.length);
-            Object mode = nextSign();
+            Object scripted = nextSign();
+            Runnable before = scripted instanceof Before b ? b.action() : null;
+            Object mode = scripted instanceof Before b ? b.mode() : scripted;
             byte[] copy = data.clone();
             return later(completion, mode, () -> {
+                if (before != null) before.run();
                 if (mode instanceof Integer status) return new Result(status, 0, null);
                 KeyPair pair = credentials.get(name);
                 if (pair == null) return new Result(NOT_FOUND, 0, null);
@@ -706,6 +723,137 @@ final class UserAuthKeyContracts {
                 "GKR1 that cannot be written: UNAVAILABLE and the credential is deleted");
     }
 
+    static void rootEdges() {
+        // The creating process dies after the create, before the first signature: canceled.
+        fresh();
+        Client dying = new Client();
+        keys.createScript.add(new Before(dying::die, Mode.OK));
+        Reply beforeSign = rootCall(APP, PID, true, dying);
+        check(beforeSign.status == UserAuthKeys.CANCELED && keys.count("sign") == 0
+                        && keys.credentials.isEmpty() && !rootFile().exists(),
+                "a death between the create and the first signature cancels: no signature prompt, credential deleted, no GKR1");
+
+        // The creating process dies while a first signature refused as not in the foreground is
+        // tried again: CANCELED, not NOT_FOREGROUND.
+        fresh();
+        Client leaving = new Client();
+        keys.signScript.add(WindowsHelloKeyBackend.NOT_FOREGROUND);
+        keys.signScript.add(new Before(leaving::die, WindowsHelloKeyBackend.NOT_FOREGROUND));
+        Reply leftDuringRetry = rootCall(APP, PID, true, leaving);
+        check(leftDuringRetry.status == UserAuthKeys.CANCELED && keys.count("sign") == 2
+                        && keys.credentials.isEmpty() && !rootFile().exists(),
+                "a death during the not-in-foreground retries answers CANCELED and deletes the credential");
+
+        // A credential public key that cannot be read: a distinct stage, never a refusal.
+        fresh();
+        long stage = SystemServer.count(HelloKeyRoot.STAGE_PUBLIC_KEY_UNREADABLE + ": Windows build " + BUILD);
+        long refusals = SystemServer.count(HelloKeyRoot.STAGE_NOT_PKCS1);
+        keys.createScript.add(Mode.BAD_SPKI);
+        Reply unreadableKey = rootCall(APP, PID, true, new Client());
+        check(unreadableKey.status == UserAuthKeys.UNAVAILABLE && keys.count("sign") == 0
+                        && keys.credentials.isEmpty() && !rootFile().exists(),
+                "a created credential whose public key cannot be read: UNAVAILABLE, no signature prompt, credential deleted");
+        check(SystemServer.count(HelloKeyRoot.STAGE_PUBLIC_KEY_UNREADABLE + ": Windows build " + BUILD) == stage + 1
+                        && SystemServer.count(HelloKeyRoot.STAGE_NOT_PKCS1) == refusals,
+                "it logs its own stage with the Windows build, not the PKCS#1 refusal's");
+        check(!refusalFile().exists() && root.usableOrCreatable()
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK,
+                "and it is not remembered as a refusal of this build: the next request creates the root");
+
+        // A lost root whose credential is still there under its name (its public key changed):
+        // that credential is deleted before the new root is created.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        String old = keys.credentials.keySet().iterator().next();
+        keys.credentials.put(old, rsa());
+        int before = keys.calls.size();
+        Reply replaced = rootCall(APP, PID, true, new Client());
+        List<String> after;
+        synchronized (keys.calls) {
+            after = new ArrayList<>(keys.calls.subList(before, keys.calls.size()));
+        }
+        int deleted = after.indexOf("delete " + old);
+        int created = -1;
+        for (int i = 0; i < after.size(); i++) if (after.get(i).startsWith("create ")) { created = i; break; }
+        check(replaced.status == UserAuthKeys.OK && deleted >= 0 && created > deleted
+                        && !keys.credentials.containsKey(old),
+                "a root whose credential's public key changed: that credential is deleted before the new root is created");
+
+        // A creation that finishes between a request's check and its start: the request
+        // answers that root and starts no second creation.
+        fresh();
+        keys.createScript.add(Mode.HOLD);
+        java.util.concurrent.atomic.AtomicReference<Reply> starter = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread first = new Thread(() -> starter.set(rootCall(APP, PID, true, new Client())));
+        first.start();
+        waitFor(() -> keys.count("create") == 1);
+        keys.onSupported = () -> {  // the second request, between its check and its start
+            keys.gate.countDown();
+            join(first);
+        };
+        HelloKeyRoot.State late = root.ensure(OTHER_PID, new Client());
+        check(late.status == UserAuthKeys.OK && starter.get().status == UserAuthKeys.OK
+                        && Arrays.equals(late.rootId, starter.get().first) && keys.count("create") == 1,
+                "a request that finds the root made meanwhile answers it, with no second creation");
+
+        // At most 8 requests wait for one creation; more are UNAVAILABLE at once.
+        fresh();
+        keys.createScript.add(Mode.HOLD);
+        java.util.concurrent.atomic.AtomicReference<Reply> making = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread maker = new Thread(() -> making.set(rootCall(APP, PID, true, new Client())));
+        maker.start();
+        waitFor(() -> keys.count("create") == 1);
+        List<Thread> waiting = new ArrayList<>();
+        List<HelloKeyRoot.State> answers = Collections.synchronizedList(new ArrayList<>());
+        for (int i = 0; i < HelloKeyRoot.MAX_CREATION_WAITERS; i++) {
+            Thread t = new Thread(() -> answers.add(root.ensure(OTHER_PID, new Client())));
+            t.start();
+            waiting.add(t);
+        }
+        waitFor(() -> root.creationWaiters() == HelloKeyRoot.MAX_CREATION_WAITERS);
+        java.util.concurrent.atomic.AtomicReference<HelloKeyRoot.State> extra =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread beyond = new Thread(() -> extra.set(root.ensure(OTHER_PID, new Client())));
+        beyond.start();
+        try {
+            beyond.join(3_000);  // at once: the creation is still held
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+        check(extra.get() != null && extra.get().status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1,
+                "a request beyond " + HelloKeyRoot.MAX_CREATION_WAITERS + " waiting for one creation is UNAVAILABLE at once");
+        keys.gate.countDown();
+        join(maker);
+        join(beyond);
+        for (Thread t : waiting) join(t);
+        check(making.get().status == UserAuthKeys.OK && answers.size() == HelloKeyRoot.MAX_CREATION_WAITERS
+                        && answers.stream().allMatch(a -> a.status == UserAuthKeys.OK),
+                "the waiting requests get the root that creation made");
+
+        // The starter dies: it is CANCELED, a request that waited is UNAVAILABLE and may ask again.
+        fresh();
+        keys.createScript.add(Mode.HOLD);
+        Client starterProcess = new Client();
+        java.util.concurrent.atomic.AtomicReference<Reply> starterAnswer = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<Reply> waiterAnswer = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread starting = new Thread(() -> starterAnswer.set(rootCall(APP, PID, true, starterProcess)));
+        starting.start();
+        waitFor(() -> keys.count("create") == 1 && starterProcess.links() == 1);
+        Thread waiter = new Thread(() -> waiterAnswer.set(rootCall(OTHER_APP, OTHER_PID, true, new Client())));
+        waiter.start();
+        waitFor(() -> root.creationWaiters() == 1);
+        starterProcess.die();
+        join(starting);
+        join(waiter);
+        check(starterAnswer.get().status == UserAuthKeys.CANCELED
+                        && waiterAnswer.get().status == UserAuthKeys.UNAVAILABLE,
+                "the starter's death: the starter CANCELED, a request that waited UNAVAILABLE (retryable)");
+        check(rootCall(OTHER_APP, OTHER_PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 2,
+                "and that request asking again creates the root");
+    }
+
     static void rootLost() {
         fresh();
         Reply created = rootCall(APP, PID, true, new Client());
@@ -1332,6 +1480,7 @@ final class UserAuthKeyContracts {
         rootCreation();
         rootRefusal();
         rootFailures();
+        rootEdges();
         rootLost();
         rootUnreadable();
         perUseOperations();
