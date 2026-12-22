@@ -186,6 +186,16 @@ bool StatDataAncestor(const std::wstring& mapped, wire::DataAncestor* result) {
   return binder_endpoint::QueryDataAncestor(path, result) == 0;
 }
 
+bool IsAndroidDataDirectory(const std::wstring& mapped) {
+  // Lexical names resolve as Windows resolves them for the open that failed.
+  const auto path = AbsoluteDosPath(mapped);
+  const auto root = ExternalStorageDataRoot();
+  const auto data = root.empty() ? std::wstring{} : AbsoluteDosPath(root);
+  if (path.size() > 3 && !data.empty() && path.size() == data.size() && Within(path, data)) return true;
+  wire::DataAncestor info{};
+  return StatDataAncestor(mapped, &info);
+}
+
 Selection Lookup(const std::wstring& mapped) {
   auto drop = drop_mount::Lookup(mapped);
   if (drop.matched) return {true, drop.error, wire::kCredential, std::move(drop.relative), drop.alias};

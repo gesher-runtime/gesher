@@ -260,18 +260,24 @@ static void reply() {
   check("an unauthenticated peer answers EACCES, not a closed pipe", serve({wire::kVersion}) == status(-EACCES));
   check("an unauthenticated peer queries nothing", opens == 0 && disk_queries == 0);
 
+  // #924: an app the operator runs unisolated has no AppContainer.
   reset();
   authenticated->generation.principal.container.size = 0;
-  check("an uncontained app answers EACCES", serve({wire::kVersion}) == status(-EACCES));
-  check("an uncontained app is recorded and queries nothing",
+  check("an uncontained (unisolated) app gets its status and three capacities",
+        serve({wire::kVersion}) == expected && recorded({}));
+
+  reset();
+  authenticated->role = peer::Role::kOperator;
+  check("another role answers EACCES", serve({wire::kVersion}) == status(-EACCES));
+  check("another role is recorded and queries nothing",
         recorded({{"android-data-capacity-peer", ERROR_ACCESS_DENIED}}) && opens == 0 && disk_queries == 0);
   replies.clear();
   check("a refused peer that asks again is answered but not recorded again",
         serve({wire::kVersion}) == status(-EACCES) && recorded({{"android-data-capacity-peer", ERROR_ACCESS_DENIED}}));
 
   reset();
-  authenticated->role = peer::Role::kOperator;
-  check("another role answers EACCES", serve({wire::kVersion}) == status(-EACCES));
+  authenticated->role = peer::Role::kServiceManager;
+  check("the service manager answers EACCES", serve({wire::kVersion}) == status(-EACCES));
 
   reset();
   authenticated->role = peer::Role::kSystemServer;

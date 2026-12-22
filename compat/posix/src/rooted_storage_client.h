@@ -47,6 +47,11 @@ int StatAndroidData(rooted_storage_wire::Filesystem* filesystem);
 // Only after a direct attributes open fails with access denied. The caller
 // must already have applied the ordinary path policy.
 bool StatDataAncestor(const std::wstring& mapped, rooted_storage_wire::DataAncestor* result);
+// Whether a path whose attributes open was denied is on the volume that
+// StatAndroidData reports: the profile's Android data directory itself (the
+// name Environment.getDataDirectory() returns, issue #924), or a directory
+// the broker confirms through StatDataAncestor. Same caller contract.
+bool IsAndroidDataDirectory(const std::wstring& mapped);
 
 // Return 0 or positive Linux errno. A successful Open returns a real, owned,
 // non-inheritable kernel handle, never a reusable numeric protocol identifier.

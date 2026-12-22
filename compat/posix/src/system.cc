@@ -318,6 +318,12 @@ int statvfs(const char* path, struct statvfs* buf) {
       return result;
     }
     DWORD error = GetLastError();
+    // A protected app may not open the profile's Android data directory by
+    // its full name, the one Environment.getDataDirectory() returns (#924),
+    // nor the directories that lead to its own data. They are on the volume
+    // the broker reports for the literal /data, and StatFs on them succeeds.
+    if (error == ERROR_ACCESS_DENIED && gesher::storage_root::HasBroker() &&
+        gesher::storage_root::IsAndroidDataDirectory(windows)) return StatvfsAndroidData(buf);
     bool missing = error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND;
     if (!missing || !allow_ancestor || !ParentFilesystemPath(&windows)) {
       SetLastError(error);

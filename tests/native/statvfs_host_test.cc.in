@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <locale>
 #include <map>
 #include <string>
@@ -196,10 +197,19 @@ static HANDLE HandleFromFd(int fd) {
 // In a protected process a held disk object can identify its volume even
 // when the process cannot list the root of that volume.
 static bool protected_process;
-static int capacity_error, android_data_error;
-static std::wstring app_data_directory, credential_root;
+static int capacity_error, android_data_error, android_data_queries;
+static std::wstring app_data_directory, credential_root, android_data_root;
 static std::vector<std::pair<std::wstring, uint32_t>> rooted_opens;
+// Directories the broker confirms through StatDataAncestor, and each query.
+static std::vector<std::wstring> data_ancestors, ancestor_queries;
 [[maybe_unused]] static std::wstring ExternalStorageAppDataDirectory() { return app_data_directory; }
+[[maybe_unused]] static std::wstring ExternalStorageDataRoot() { return android_data_root; }
+constexpr int CSTR_EQUAL = 2;
+constexpr bool TRUE = true;
+static int CompareStringOrdinal(const wchar_t* a, int a_size, const wchar_t* b, int b_size, bool ignore_case) {
+  if (a_size != 1 || b_size != 1 || !ignore_case) std::abort();
+  return std::towupper(*a) == std::towupper(*b) ? CSTR_EQUAL : 1;
+}
 static int QueryFilesystemCapacity(HANDLE h, rooted_storage_wire::Filesystem* out) {
   if (!protected_process) std::abort();
   if (capacity_error) return capacity_error;
@@ -214,10 +224,18 @@ struct Selection {
   explicit operator bool() const { return !path.empty(); }
 };
 static bool HasBroker() { return protected_process; }
+namespace wire = rooted_storage_wire;
+static bool StatDataAncestor(const std::wstring& mapped, wire::DataAncestor* result) {
+  if (!protected_process || result == nullptr) std::abort();
+  ancestor_queries.push_back(mapped);
+  return std::find(data_ancestors.begin(), data_ancestors.end(), mapped) != data_ancestors.end();
+}
+@ROOTED_STORAGE_CLIENT@
 static Selection Lookup(const std::wstring& path) { return {path == credential_root ? path : std::wstring()}; }
 static std::wstring DescriptorPath(HANDLE) { return {}; }
 static int StatAndroidData(rooted_storage_wire::Filesystem* out) {
   if (!protected_process) std::abort();
+  ++android_data_queries;
   if (android_data_error) return android_data_error;
   const auto& v = volumes.at(L"\\\\?\\C:\\");
   *out = {v.avail, v.total, v.free};
@@ -303,6 +321,10 @@ static void reset() {
   wrong_open_contract = closed_borrowed = short_final_size = short_full_size = false;
 #if STATVFS_HAS_ROOTED_STORAGE
   gesher::rooted_opens.clear();
+  gesher::data_ancestors.clear();
+  gesher::ancestor_queries.clear();
+  gesher::android_data_root.clear();
+  gesher::android_data_queries = 0;
 #endif
   const std::wstring c = L"\\\\?\\C:\\", d = L"\\\\?\\D:\\", unc = L"\\\\?\\UNC\\server\\share\\";
   volumes[c] = {UINT64_C(90000000000), UINT64_C(120000000000), UINT64_C(100000000000)};
@@ -553,6 +575,83 @@ static void protected_storage(const Route& route) {
         path_call(route, "/data", &out) == -1 && errno == EIO && opened_paths.empty());
   lifetime();
   gesher::android_data_error = 0;
+
+  // #924: Environment.getDataDirectory() is the profile's data directory by
+  // its full name, which a protected app cannot open. It and the directories
+  // the broker confirms are on the volume the broker reports for /data.
+  const auto denied_data = [&] {
+    reset();
+    gesher::protected_process = true;
+    gesher::android_data_root = L"\\profile\\data";
+    add_entry(L"C:\\profile\\data", c + L"profile\\data", c, true);
+    add_entry(L"C:\\profile\\data\\data", c + L"profile\\data\\data", c, true);
+    add_entry(L"C:\\profile\\data2", c + L"profile\\data2", c, true);
+    add_entry(L"C:\\profile\\data\\system", c + L"profile\\data\\system", c, true);
+    for (const wchar_t* path : {L"C:\\profile\\data", L"C:\\profile\\data\\", L"C:\\profile\\DATA",
+                                L"C:\\profile\\data\\data", L"C:\\profile\\data2",
+                                L"C:\\profile\\data\\system", L"C:\\profile"})
+      open_errors[path] = ERROR_ACCESS_DENIED;
+    disk_error = ERROR_ACCESS_DENIED;
+  };
+  denied_data();
+  check("a denied full Android data path answers from the broker (#924)",
+        path_call(route, "/profile/data", &out) == 0 && matches(out, c) && gesher::android_data_queries == 1);
+  check("the Android data directory itself needs no ancestor query", gesher::ancestor_queries.empty());
+  check("the broker route queries no root path", disk_paths.empty() && volume_paths.empty());
+  lifetime();
+  denied_data();
+  check("a trailing separator names the same Android data directory",
+        path_call(route, "/profile/data/", &out) == 0 && matches(out, c) && gesher::android_data_queries == 1);
+  lifetime();
+  denied_data();
+  open_errors.erase(L"C:\\profile\\data\\data");
+  open_errors[L"C:\\profile\\data\\data\\absent"] = ERROR_PATH_NOT_FOUND;
+  check("an openable child of the Android data directory keeps its own handle",
+        path_call(route, "/profile/data/data", &out) == 0 && matches(out, c) && gesher::android_data_queries == 0);
+  lifetime();
+  denied_data();
+  gesher::data_ancestors = {L"C:\\profile\\data\\data", L"C:\\profile"};
+  check("a broker-confirmed data directory answers from the broker",
+        path_call(route, "/profile/data/data", &out) == 0 && matches(out, c) && gesher::android_data_queries == 1);
+  check("the broker confirms the exact denied directory",
+        gesher::ancestor_queries == std::vector<std::wstring>{L"C:\\profile\\data\\data"});
+  check("a broker-confirmed parent of the Android data directory answers too",
+        path_call(route, "/profile", &out) == 0 && matches(out, c) && gesher::android_data_queries == 2);
+  lifetime();
+  denied_data();
+  check("a missing name under the Android data directory answers for its volume",
+        path_call(route, "/profile/data/absent", &out) == 0 && matches(out, c) && gesher::android_data_queries == 1);
+  check("the missing name's fallback stops at the Android data directory",
+        opened_paths == std::vector<std::wstring>{L"C:\\profile\\data\\absent", L"C:\\profile\\data"});
+  lifetime();
+  for (const char* path : {"/profile/data2", "/profile/DATA", "/profile/data/system"}) {
+    denied_data();
+    check("a denied directory the broker does not confirm keeps EACCES",
+          path_call(route, path, &out) == -1 && errno == EACCES && gesher::android_data_queries == 0);
+    check("an unconfirmed directory is asked about once and never queried for capacity",
+          gesher::ancestor_queries.size() == 1 && disk_paths.empty() && volume_paths.empty());
+    lifetime();
+  }
+  denied_data();
+  gesher::android_data_error = EACCES;
+  gesher::app_data_directory = L"C:\\profile\\data\\data\\com.example";
+  add_entry(gesher::app_data_directory, c + L"profile\\data\\data\\com.example", c, true);
+  check("a refused broker falls back to the app's own data directory for the full path",
+        path_call(route, "/profile/data", &out) == 0 && matches(out, c) &&
+        opened_paths.back() == gesher::app_data_directory);
+  lifetime();
+  denied_data();
+  gesher::android_data_error = EIO;
+  gesher::app_data_directory.clear();
+  check("without a fallback the full path reports the broker's error",
+        path_call(route, "/profile/data", &out) == -1 && errno == EIO);
+  lifetime();
+  gesher::android_data_error = 0;
+  denied_data();
+  gesher::protected_process = false;
+  check("without a broker a denied Android data path keeps EACCES",
+        path_call(route, "/profile/data", &out) == -1 && errno == EACCES && gesher::android_data_queries == 0);
+  lifetime();
   gesher::protected_process = false;
 #else
   (void)route;
