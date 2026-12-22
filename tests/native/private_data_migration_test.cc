@@ -90,6 +90,33 @@ bool RestorePrivilege(bool enable) {
   if (!LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &privileges.Privileges[0].Luid)) return false;
   return AdjustTokenPrivileges(token.value, FALSE, &privileges, 0, nullptr, nullptr) && GetLastError() == ERROR_SUCCESS;
 }
+// Replaces a directory's DACL (protected); false when Windows refuses. Owner
+// rights may not cover WRITE_DAC once only SYSTEM is granted (the CI runner's
+// directories are owned by a group whose implicit rights do not apply), so a
+// denied open is retried with SeRestorePrivilege, which this (administrator)
+// test holds, as the restore step needs.
+bool Restrict(const std::wstring& path, const wchar_t* sddl) {
+  Local descriptor; PACL acl = nullptr; BOOL present = FALSE, defaulted = FALSE;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.value), nullptr) ||
+      !GetSecurityDescriptorDacl(descriptor.value, &present, &acl, &defaulted) || !present) return false;
+  const auto open = [&] {
+    return CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  };
+  Handle directory(open());
+  if (directory.value == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED && RestorePrivilege(true)) {
+    directory.value = open();
+    RestorePrivilege(false);
+  }
+  return directory.value != INVALID_HANDLE_VALUE && SetSecurityInfo(directory.value, SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
+}
+// Wine does not enforce directory permissions, so a denied reader cannot be
+// tested there; on Windows a permission that is not enforced is a failure.
+bool UnderWine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
+// Only SYSTEM may read it: this (non-service) test process is denied the listing.
+constexpr wchar_t kSystemOnly[] = L"D:P(A;OICI;FA;;;SY)";
+constexpr wchar_t kEveryone[] = L"D:P(A;OICI;FA;;;WD)";
 // A first migration that finds the protected target already present (ADR 0101):
 // an empty directory is adopted by identity, anything in it is a conflict that
 // changes nothing, and the adopted directory survives an interrupted copy.
@@ -153,7 +180,77 @@ void CheckExistingTarget(const std::wstring& base, HANDLE token) {
   Check(inspect(verify, &id) == ERROR_DIRECTORY && !std::strcmp(stage, "data.private-migration.target-existing"),
       "a file at the target is refused before the conflict stage");
   Check(DeleteFileW(target.c_str()), "remove target file");
-  std::puts("existing target: absent, empty (adopted), child, empty child directory, EA, stream and file passed");
+  // A target with data whose permissions deny the reader cannot be told empty
+  // or not: a distinct stage, before its security check, and nothing changes.
+  Check(CreateDirectoryW(target.c_str(), nullptr), "unreadable target");
+  Put(target + L"\\app.db", content);
+  Check(Restrict(target, kSystemOnly), "deny the reader");
+  verified = 0;
+  const DWORD unreadable = inspect(verify, &id);
+  if (unreadable == ERROR_ALREADY_EXISTS && UnderWine()) {
+    std::puts("existing target: unreadable case skipped (Wine does not enforce directory permissions)");
+  } else {
+    Check(unreadable == ERROR_ACCESS_DENIED && verified == 0 && !std::strcmp(stage, "data.private-migration.target-existing-unreadable"),
+        "a target the reader is denied is reported at its own stage, not adopted");
+    std::puts("existing target: unreadable target reported at its own stage");
+  }
+  Check(Restrict(target, kEveryone), "restore the reader");
+  Check(Names(target) == std::vector<std::wstring>{L"app.db"} && DeleteFileW((target + L"\\app.db").c_str()) &&
+      RemoveDirectoryW(target.c_str()), "the unreadable target is unchanged");
+  // A target being deleted (STATUS_DELETE_PENDING, reported as access denied)
+  // is not an unreadable one: it fails at the stage of the step that looked.
+  Check(CreateDirectoryW(target.c_str(), nullptr), "target to delete");
+  {
+    // The handle that keeps it pending has no DELETE access, so a later open
+    // that does not share delete meets the pending deletion, not a sharing
+    // violation.
+    auto holding = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    {
+      auto deleting = File(target, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+      FILE_DISPOSITION_INFO disposition{TRUE};
+      Check(SetFileInformationByHandle(deleting.value, FileDispositionInfo, &disposition, sizeof(disposition)), "mark the target for deletion");
+    }
+    verified = 0;
+    const DWORD pending = inspect(verify, &id);
+    if (pending != ERROR_ACCESS_DENIED && UnderWine()) {
+      std::puts("existing target: delete-pending case skipped (Wine reopens a directory marked for deletion)");
+    } else {
+      Check(pending == ERROR_ACCESS_DENIED && verified == 0 && !std::strcmp(stage, "data.private-migration.target-existing"),
+          "a target being deleted keeps the stage of the step that looked, not the unreadable one");
+      std::puts("existing target: target being deleted keeps its stage");
+    }
+  }
+  Check(GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES, "the target marked for deletion is gone");
+  std::puts("existing target: absent, empty (adopted), child, empty child directory, EA, stream, file, unreadable and being deleted passed");
+
+  primitive_phase = "target after the old runtime stopped";
+  // The second look, after the old runtime's processes are stopped, happens
+  // whatever the first look found, and records what it finds now.
+  const auto after_stop = [&](const FILE_ID_INFO& adopted, FILE_ID_INFO* found) {
+    try { *found = TargetAfterStop(adopted, [&] { return ExistingTarget(pinned.value, L"data", verify, &stage); }, &stage); return DWORD(ERROR_SUCCESS); }
+    catch (const Failure& failure) { return failure.code; }
+  };
+  const FILE_ID_INFO none{};
+  Check(after_stop(none, &id) == ERROR_SUCCESS && Zero(id), "still no target after the stop");
+  Check(CreateDirectoryW(target.c_str(), nullptr), "a target appears after the first look");
+  { auto directory = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS); expected = Id(directory.value); }
+  Check(after_stop(none, &id) == ERROR_SUCCESS && Same(id, expected) && !std::strcmp(stage, "data.private-migration.target-adopt"),
+      "an empty target that appeared after the first look is recorded, not taken for a published generation");
+  Check(after_stop(expected, &id) == ERROR_SUCCESS && Same(id, expected), "the adopted target is still the same after the stop");
+  Put(target + L"\\app.db", content);
+  Check(after_stop(none, &id) == ERROR_ALREADY_EXISTS && !std::strcmp(stage, "data.private-migration.target-conflict"),
+      "data that appeared after the first look is a conflict");
+  Check(after_stop(expected, &id) == ERROR_ALREADY_EXISTS && !std::strcmp(stage, "data.private-migration.target-conflict"),
+      "data written into the adopted target before the stop is a conflict");
+  Check(DeleteFileW((target + L"\\app.db").c_str()), "remove the data again");
+  Check(CreateDirectoryW((parent + L"\\other").c_str(), nullptr) && RemoveDirectoryW(target.c_str()) &&
+      MoveFileW((parent + L"\\other").c_str(), target.c_str()), "replace the target after the first look");
+  Check(after_stop(expected, &id) == ERROR_NOT_SAME_OBJECT && !std::strcmp(stage, "data.private-migration.target-adopt"),
+      "another directory than the adopted one is refused after the stop");
+  Check(RemoveDirectoryW(target.c_str()), "the target disappears after the first look");
+  Check(after_stop(expected, &id) == ERROR_SUCCESS && Zero(id), "a vanished adopted target is no longer recorded");
+  std::puts("target after the stop: absent, appeared empty, same, data appeared, replaced and vanished passed");
 
   primitive_phase = "adopted target publication";
   const auto journal_path = parent + L"\\journal";
@@ -359,29 +456,51 @@ void CheckKeptOrAdopted(const std::wstring& base) {
       *id = KeptExistingTarget(states.value, pinned.value, L"data", root.value, verify, &stage); return DWORD(ERROR_SUCCESS);
     } catch (const Failure& failure) { return failure.code; }
   };
+  bool kept_as_is = false;
   const auto adopt = [&](const std::function<void(HANDLE)>& check, FILE_ID_INFO* id) {
-    verified = 0; sealed = 0;
-    try { *id = AdoptEmptyTarget(pinned.value, L"data", check, seal, &stage); return DWORD(ERROR_SUCCESS); }
+    verified = 0; sealed = 0; kept_as_is = true;
+    try { *id = AdoptOrKeepTarget(pinned.value, L"data", check, seal, &kept_as_is, &stage); return DWORD(ERROR_SUCCESS); }
     catch (const Failure& failure) { return failure.code; }
   };
   FILE_ID_INFO id{};
   Check(keep(true, &id) == ERROR_SUCCESS && Zero(id) && verified == 0, "no target is not kept");
-  Check(adopt(verify, &id) == ERROR_SUCCESS && Zero(id) && sealed == 0, "no target is not adopted");
+  Check(adopt(verify, &id) == ERROR_SUCCESS && Zero(id) && sealed == 0 && !kept_as_is, "no target is not adopted");
   // An empty target without an old folder: adopted after the checks, then sealed.
   Check(CreateDirectoryW(target.c_str(), nullptr), "empty protected target");
   FILE_ID_INFO expected{};
   { auto directory = File(target, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS); expected = Id(directory.value); }
   Check(keep(false, &id) == ERROR_SUCCESS && Zero(id) && verified == 0, "an empty target without a receipt is not kept as is");
-  Check(adopt(verify, &id) == ERROR_SUCCESS && Same(id, expected) && verified == 1 && sealed == 1 &&
+  Check(adopt(verify, &id) == ERROR_SUCCESS && Same(id, expected) && verified == 1 && sealed == 1 && !kept_as_is &&
       !std::strcmp(stage, "data.private-migration.target-adopt-seal"), "an empty target without an old folder is adopted and sealed");
   Check(adopt([](HANDLE) { throw Failure{ERROR_ACCESS_DENIED}; }, &id) == ERROR_ACCESS_DENIED && sealed == 0 &&
       !std::strcmp(stage, "data.private-migration.target-existing-security"), "an untrusted empty target is neither adopted nor sealed");
-  // Data in the target without an old folder or a receipt: still ambiguous.
+  // A target the reader is denied is neither adopted, sealed nor kept.
+  Check(Restrict(target, kSystemOnly), "deny the reader");
+  const DWORD denied_adopt = adopt(verify, &id);
+  const char* adopt_stage = stage; const int adopt_sealed = sealed, adopt_verified = verified;
+  const DWORD denied_keep = keep(true, &id);
+  Check(Restrict(target, kEveryone), "restore the reader");
+  if (denied_adopt == ERROR_SUCCESS && UnderWine()) {
+    std::puts("kept or adopted target: unreadable case skipped (Wine does not enforce directory permissions)");
+  } else {
+    Check(denied_adopt == ERROR_ACCESS_DENIED && adopt_sealed == 0 && adopt_verified == 0 &&
+        !std::strcmp(adopt_stage, "data.private-migration.target-existing-unreadable"), "an unreadable target is neither adopted nor sealed");
+    Check(denied_keep == ERROR_ACCESS_DENIED && verified == 0 && !std::strcmp(stage, "data.private-migration.target-existing-unreadable"),
+        "an unreadable target is not kept");
+  }
+  // Data in the target without an old folder: there is nothing to choose, so
+  // it is kept as it is, only after the security check, and never sealed.
   const std::vector<BYTE> content{4, 5, 6};
   Put(target + L"\\app.db", content);
-  Check(adopt(verify, &id) == ERROR_ALREADY_EXISTS && verified == 0 && sealed == 0 &&
-      !std::strcmp(stage, "data.private-migration.empty-intent"), "a target with data and no old folder fails at empty-intent");
-  Check(keep(false, &id) == ERROR_SUCCESS && Zero(id), "a target with data and no receipt is not kept");
+  Check(adopt(verify, &id) == ERROR_SUCCESS && Same(id, expected) && kept_as_is && verified == 1 && sealed == 0 &&
+      !std::strcmp(stage, "data.private-migration.legacy-absent"), "a target with data and no old folder is kept as it is");
+  Check(adopt([](HANDLE) { throw Failure{ERROR_ACCESS_DENIED}; }, &id) == ERROR_ACCESS_DENIED && sealed == 0 &&
+      !std::strcmp(stage, "data.private-migration.legacy-absent"), "an untrusted target with data and no old folder is not kept");
+  {
+    auto file = File(target + L"\\app.db", GENERIC_READ, FILE_SHARE_READ);
+    Check(ReadSmall(file.value) == content && Names(target) == std::vector<std::wstring>{L"app.db"}, "keeping without an old folder changes nothing");
+  }
+  Check(keep(false, &id) == ERROR_SUCCESS && Zero(id), "without a receipt the receipt check keeps nothing");
   // The old folder holds data: the choice stays the user's.
   Put(legacy + L"\\data\\com.example\\old.db", content);
   Check(keep(true, &id) == ERROR_SUCCESS && Zero(id) && verified == 0 && !std::strcmp(stage, "data.private-migration.legacy-empty"),
@@ -389,8 +508,8 @@ void CheckKeptOrAdopted(const std::wstring& base) {
   // The old folder holds no files: the protected data is kept as it is.
   Check(DeleteFileW((legacy + L"\\data\\com.example\\old.db").c_str()), "empty the old folder");
   Check(keep(true, &id) == ERROR_SUCCESS && Same(id, expected) && verified == 1, "an old folder without files keeps the target");
-  Check(keep(false, &id) == ERROR_SUCCESS && Zero(id), "without an old folder, only a receipt keeps data");
-  Check(adopt(verify, &id) == ERROR_ALREADY_EXISTS, "the kept data was not adopted as empty");
+  Check(keep(false, &id) == ERROR_SUCCESS && Zero(id), "without an old folder the receipt check alone keeps nothing (AdoptOrKeepTarget keeps it)");
+  Check(adopt(verify, &id) == ERROR_SUCCESS && kept_as_is && sealed == 0, "the kept data was not adopted as empty");
   bool untrusted = false;
   try { auto root = File(legacy, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
     (void)KeptExistingTarget(states.value, pinned.value, L"data", root.value, [](HANDLE) { throw Failure{ERROR_ACCESS_DENIED}; }, &stage); }
@@ -448,7 +567,7 @@ void CheckKeptOrAdopted(const std::wstring& base) {
   Check(DeleteFileW((legacy + L"\\data\\com.example\\recreated.db").c_str()) && RemoveDirectoryW((legacy + L"\\data\\com.example\\cache").c_str()) &&
       RemoveDirectoryW((legacy + L"\\data\\com.example").c_str()) && RemoveDirectoryW((legacy + L"\\data").c_str()) &&
       RemoveDirectoryW((legacy + L"\\user_de").c_str()) && RemoveDirectoryW(legacy.c_str()), "remove old folder fixture");
-  std::puts("kept or adopted target: absent, empty adopted and sealed, untrusted, data without old folder, old folder with and without files, completed journal passed");
+  std::puts("kept or adopted target: absent, empty adopted and sealed, untrusted, data kept without old folder, old folder with and without files, completed journal passed");
 }
 }
 int wmain() try {

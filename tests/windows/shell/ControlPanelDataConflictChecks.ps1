@@ -69,11 +69,19 @@ try { $empty = -join ($sha.ComputeHash([byte[]]@()) | ForEach-Object { $_.ToStri
 Assert-Conflict ([GesherDataConflict]::DefaultRealm -ceq "desktop-$empty") 'The default realm is not the hash of the empty profile'
 $helperSource = [IO.File]::ReadAllText((Join-Path $package 'gesher-resolve-data-conflict.ps1'))
 # The order that keeps a crash consistent: record, receipt, move; no delete of data.
-$recordAt = $helperSource.IndexOf('using (var record = CreateRelative(operationHandle, "choice.txt", false, 2,')
+$recordAt = $helperSource.IndexOf('var record = CreateRelative(operationHandle, "choice.txt", false, 2,')
 $receiptAt = $helperSource.IndexOf('WriteAll(file, KeptTargetText(targetId.VolumeSerialNumber, targetId.FileId));')
 $moveAt = $helperSource.IndexOf('Rename(moved, operationHandle, leaf, false);')
 Assert-Conflict ($recordAt -gt 0 -and $receiptAt -gt $recordAt -and $moveAt -gt $receiptAt) 'The record, the receipt and the move are no longer in crash-safe order'
 Assert-Conflict (-not $helperSource.Contains('Directory.Delete') -and -not $helperSource.Contains('Remove-Item')) 'The helper deletes a folder'
+# The record is created once (FILE_CREATE, never through a link) and held for
+# the helper's whole run: every later line goes through that handle, never by
+# its name, so a name swapped in the meantime is never written to.
+Assert-Conflict ([regex]::Matches($helperSource, '"choice\.txt"').Count -eq 1 -and $helperSource.Contains('pins.Add(record);') -and
+    -not $helperSource.Contains('AppendRecord')) 'The choice record is opened again by its name after it was created'
+foreach ($line in 'WriteAll(record, "Completed UTC: "', 'WriteAll(record, line);', 'WriteAll(record, "Removed earlier keep receipt UTC: "') {
+    Assert-Conflict ($helperSource.Contains($line)) "A later record line is no longer written through the held handle: $line"
+}
 # Every refusal that ties the folders to this account comes before the first
 # object is created: a migration journal (exit 10), an old folder outside the
 # account's profile or owned by someone else (exit 11).
@@ -100,10 +108,12 @@ if ($onWindows) {
         try { [void][GesherDataConflict]::ResolveAtAnchors($env:TEMP, $env:TEMP, $env:TEMP, $env:TEMP, $sid, $true, [DateTime]::UtcNow, $false) } catch { $refused = $true }
         Assert-Conflict $refused "A data choice accepted the SID $sid"
     }
-    # The old folder is the desktop user's (or a remnant SYSTEM sealed), never another account's.
+    # The old folder is the desktop user's (or a remnant SYSTEM sealed, or one an
+    # elevated administrator created, owned by Administrators), never another account's.
     $user = 'S-1-5-21-1-2-3-1001'
-    Assert-Conflict ([GesherDataConflict]::DesktopOwnerAccepted($user, $user) -and [GesherDataConflict]::DesktopOwnerAccepted('S-1-5-18', $user)) 'The desktop user or SYSTEM was refused as the old folder owner'
-    foreach ($owner in 'S-1-5-21-1-2-3-1002', 'S-1-5-32-544', 'S-1-5-21-1-2-3-100', 'S-1-1-0') {
+    Assert-Conflict ([GesherDataConflict]::DesktopOwnerAccepted($user, $user) -and [GesherDataConflict]::DesktopOwnerAccepted('S-1-5-18', $user) -and
+        [GesherDataConflict]::DesktopOwnerAccepted('S-1-5-32-544', $user)) 'The desktop user, SYSTEM or Administrators was refused as the old folder owner'
+    foreach ($owner in 'S-1-5-21-1-2-3-1002', 'S-1-5-32-545', 'S-1-5-32-546', 'S-1-5-11', 'S-1-5-21-1-2-3-500', 'S-1-5-21-1-2-3-100', 'S-1-1-0') {
         Assert-Conflict (-not [GesherDataConflict]::DesktopOwnerAccepted($owner, $user)) "The owner $owner was accepted for another account's old folder"
     }
     # Inside the profile from ProfileList, after normalization.
