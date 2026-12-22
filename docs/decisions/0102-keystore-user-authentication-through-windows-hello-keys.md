@@ -1,13 +1,14 @@
 # 0102: AndroidKeyStore keys that require user authentication, released by a Windows Hello key (auth track)
 
-Status: proposed (design draft, phase 3 of [ADR 0091](0091-biometric-and-device-credential-via-windows-hello.md)).
+Status: proposed (design, phase 3 of [ADR 0091](0091-biometric-and-device-credential-via-windows-hello.md));
+the maintainer's decisions on its three questions are recorded (2026-12-22), and the probe
+has been run on a real Windows Hello machine.
 Scope approved by the maintainer: keys an app marks as requiring user authentication are
 protected by a Windows Hello key and released only after a fresh Windows Hello confirmation
 (fingerprint or PIN), for that operation or within the key's validity duration; no prompt
 when an app loads; existing keys stay as they are, with no migration; losing Windows Hello
 (reset, TPM cleared) loses those keys; the DPAPI store of every other key is unchanged.
-The questions at the end are for the maintainer. Nothing here is implemented except the
-manual probe `tests/biometrics/hello_key_probe.cc`.
+Nothing here is implemented except the manual probe `tests/biometrics/hello_key_probe.cc`.
 
 ## Context
 
@@ -93,15 +94,22 @@ reset or PIN reset deletes the container: `OpenAsync` then answers `NotFound`.
   requires a deterministic signature. Microsoft's class page says "PKCS #1 RSA PSS with
   SHA256" (PSS is randomized), while Chromium selects only `RSA_PKCS1_SHA256` for these
   keys and KeePassXC derives its database key as SHA-256 of the signature of a stored
-  challenge, which would never decrypt again with PSS. Measuring this is the first gate
-  (`hello_key_probe sign`).
+  challenge, which would never decrypt again with PSS. Measured (`hello_key_probe sign`,
+  Windows build 10.0.26300, see the validation plan): two signatures of one challenge were
+  byte-identical and verify as PKCS#1 v1.5 SHA-256, not as PSS. That is one machine, so
+  the root checks it again on every machine where it is created (decision 1).
 - Desktop owner window: Windows builds before the 28000-series SDK offer no owner for
   `RequestCreateAsync`/`RequestSignAsync`; Chromium and KeePassXC find the
   "Credential Dialog Xaml Host" window and bring it to the front. The 28000-series
   reference (prerelease) adds `KeyCredentialManager.RequestCreateForWindowAsync(WindowId, ...)`,
   `KeyCredential.RequestSignForWindowAsync(WindowId, IBuffer)`,
   `RequestDeriveSharedSecretAsync(WindowId, message, encryptedRequest)` and a
-  `KeyCredentialCacheConfiguration`, which are the direct fit once released.
+  `KeyCredentialCacheConfiguration`, which are the direct fit once released. On build
+  26300 the probe's credential lists, besides `IKeyCredential` {9585EF8D-...} and
+  `IWeakReferenceSource`, two interfaces Microsoft's published headers do not name yet
+  ({3B7C5E09-7B72-5A05-B2F0-7119CA3FD5DF} and {050DEB3B-B19C-4635-9DF6-5650D66C62B1});
+  they may be the window-owned ones. Gesher uses none of them until their definitions are
+  published; until then it uses the plain calls and brings the dialog to the front.
 - The prompt's text is Windows' own; the app's title is not shown.
 
 **(b) NCrypt with the Microsoft Passport Key Storage Provider** (`MS_NGC_KEY_STORAGE_PROVIDER`).
@@ -134,10 +142,11 @@ Hello: no fingerprint, a second secret for the user, and providers may refuse th
 
 **Recommendation: (a)**, documented and in production use for exactly this (Chromium's
 user-verifying keys, KeePassXC's quick unlock), with Microsoft adding window-owned and
-derive variants. Its one gap, no silent wrap, is closed by a per-user root below. If the
-probe finds the signature randomized, the same design switches its root unwrap to (b)'s
-`NCryptDecrypt` (or `RequestDeriveSharedSecretAsync` where released) without changing the
-key envelope's contract.
+derive variants. Its one gap, no silent wrap, is closed by a per-user root below. The
+probe confirmed it on a real machine: one prompt to create, none to open, one prompt per
+signature, and deterministic PKCS#1 v1.5 signatures. Where a machine signs otherwise, the
+root is refused there (decision 1) rather than switched to (b): (b) stays the fallback to
+consider only if such machines turn up, without changing the key envelope's contract.
 
 ## Decision
 
@@ -153,8 +162,27 @@ key envelope's contract.
   `r` is wiped after use (section 3 says how long a timeout window keeps it).
 - The root is created the first time any app generates an auth-bound key while none exists
   (or the existing one is gone): `RequestCreateAsync` plus the first `RequestSignAsync`,
-  owned by the app's window. This is the only prompt not asked for by an authentication
-  (open question 2). `R` is public to every app of the user.
+  owned by the app's window. This is the only prompt not asked for by an authentication;
+  the maintainer accepted that it appears automatically at that first generation, with no
+  Gesher setting ahead of time (maintainer decision 2). `R` is public to every app of the
+  user.
+- **The signature must be deterministic, checked at creation.** Before anything is
+  wrapped, the system server verifies that first signature `sig(c)` as RSA PKCS#1 v1.5
+  with SHA-256 against the credential's public key (the SPKI `RetrievePublicKey` returns).
+  PKCS#1 v1.5 is deterministic, so a signature that verifies this way is the one every
+  later `RequestSignAsync(c)` returns, and this costs no second prompt (signing `c` twice
+  and comparing would prove the same with one more prompt). The probe measured exactly
+  this on build 26300, but that is one machine. When the signature does not verify as
+  PKCS#1 v1.5 (PSS, which is randomized, or anything else), the system server refuses the
+  root: it deletes the credential it just created, writes no `GKR1`, and logs the stable
+  stage `auth.hello-key.root-signature-not-pkcs1` with the Windows build. Auth-bound keys
+  then stay unavailable on that machine (today's refusals at generation) and the reader is
+  never reported `BIOMETRIC_STRONG` (section 5). The refusal is remembered with the
+  Windows build number, so later generations fail without a prompt until the build
+  changes, when one new attempt is made.
+- A root that verified at creation but whose signature changes later (a Windows update)
+  is caught by the AES-GCM tag on `r`: the unwrap fails closed, is logged as
+  `auth.hello-key.root-unwrap-failed`, and is treated as a lost root (below).
 - Root lost: `OpenAsync` answers `NotFound`, or the credential's public key no longer hashes
   to `rootId`. Every auth-bound key of that root is then permanently invalid; a new root is
   created at the next auth-bound key generation.
@@ -219,10 +247,13 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
 
 ### 5. What is reported
 
-- **One fingerprint sensor, two strengths by state.** The WinBio reader (ADR 0100) is
-  reported `BIOMETRIC_STRONG` only when all hold: the desktop runtime (not protected);
+- **One fingerprint sensor, two strengths by state.** The maintainer decided to report the
+  reader as `BIOMETRIC_STRONG` in the state below, accepting that Windows Hello's dialog
+  also offers the PIN and does not say which was used (maintainer decision 1). The WinBio
+  reader (ADR 0100) is reported `BIOMETRIC_STRONG` only when all hold: the desktop runtime (not protected);
   Windows 22000+ (ADR 0091); `KeyCredentialManager.IsSupportedAsync`; Windows Hello
-  available for the user (`DeviceCredential`); the root usable or creatable; and the reader
+  available for the user (`DeviceCredential`); the root usable or creatable (not refused
+  on this Windows build for a signature that is not PKCS#1 v1.5, decision 1); and the reader
   has at least one finger enrolled for this user. Otherwise it stays `BIOMETRIC_WEAK`
   exactly as ADR 0100, and without a reader nothing is biometric. No STRONG claim without
   a Windows Hello key that releases keys: an unconfigured, disabled or busy-for-10-minutes
@@ -269,8 +300,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   owner-leaves-foreground cancels as ADR 0091 decision 12 (cancel through `IAsyncInfo`).
 - Results: success → `onAuthenticationSucceeded` with
   `AUTHENTICATION_RESULT_TYPE_BIOMETRIC` when the request did not allow `DEVICE_CREDENTIAL`,
-  and `..._DEVICE_CREDENTIAL` when it did (Windows does not say whether the finger or the
-  PIN was used: open question 1); `FingerprintManager` reports `isStrongBiometric` true.
+  and `..._DEVICE_CREDENTIAL` when it did. Windows does not say whether the finger or the
+  PIN was used; the maintainer accepted `..._BIOMETRIC` for requests that do not allow the
+  credential although the PIN may have been used (maintainer decision 1).
+  `FingerprintManager` reports `isStrongBiometric` true.
   `UserCanceled` → `BIOMETRIC_ERROR_USER_CANCELED`; `NotFound` or a changed root →
   the request ends `BIOMETRIC_ERROR_HW_UNAVAILABLE` and the key reports
   `KeyPermanentlyInvalidatedException` at its next `init`; `SecurityDeviceLocked` →
@@ -282,9 +315,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
 ### 7. Where it does not run
 
 - **Protected runtime**: the private system server has no Windows Hello container; no
-  STRONG, no auth-bound keys (today's refusals), as ADR 0091 has it for credentials. A
-  later phase could ask the desktop-user host (the one serving location and NFC,
-  `desktop_media_host.cc`) to sign the root challenge (open question 3).
+  STRONG, no auth-bound keys (today's refusals), as ADR 0091 has it for credentials. The
+  maintainer decided that the protected runtime gets this in a later phase, not in this
+  track: the desktop-user host (the one serving location and NFC, `desktop_media_host.cc`)
+  will sign the root challenge for it (maintainer decision 3).
 - **Remote Desktop**: Windows Hello is normally unavailable in a remote session; the keys
   stay, and requests end `HW_UNAVAILABLE` (timeout keys: `UserNotAuthenticatedException`)
   until the user is back at the console. To be measured.
@@ -317,11 +351,18 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   (`-static`). Under Wine 9 the WinRT classes activate; `IsSupportedAsync` answers false and
   `OpenAsync`, `RequestCreateAsync`, `DeleteAsync` return `E_NOTIMPL`: Wine can run the
   unsupported path only.
-- **On a real Windows Hello machine, before implementation** (the probe, with a person
-  present): `sign` twice gives identical signatures and which padding verifies (gate for
-  (a)); each `sign` shows a prompt (no silent cache); `open` shows none; `create` prompts
-  once and whether a `sign` right after it prompts again; behavior over Remote Desktop;
-  the `GetIids` list on 26100 and newer builds (the window-owned interfaces).
+- **Measured on a real Windows Hello machine** (Windows build 10.0.26300, the probe run by
+  hand, 2026-12-22): `create` succeeded after one Windows Hello prompt (about 3.2 s);
+  `open` in a new process took 31 ms with no prompt and returned the same public key
+  (294-byte SPKI); two `RequestSignAsync` calls over one challenge each showed a prompt
+  (about 3.5 s and 3.1 s: no cached confirmation) and returned 256-byte RSA signatures
+  that were byte-identical and verify as PKCS#1 v1.5 SHA-256, not as PSS; `delete`
+  succeeded. So (a) holds: the gate passed on that machine, and decision 1 checks it on
+  every other.
+- **Still to measure on real machines**: whether a `sign` right after `create` in the same
+  process prompts again (the probe ran them as separate processes); behavior over Remote
+  Desktop; the same results on Windows 11 builds 22621 and 26100 and on a PC without a
+  TPM; the definitions of the two unnamed interfaces above, once published.
 - **Host contract tests** (`tools/test_android_keystore.py`, `AndroidKeyStoreContractTest`):
   with an in-process double of the four `auth` transactions and a software root: handles
   for every primitive; per-use refusal before confirmation with Android's exception per
@@ -333,7 +374,9 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   (no reader, no finger, no Hello, disabled, busy past 10 minutes, protected runtime, old
   Windows: never STRONG), `operationId` routing on both APIs, a handle confirmed for one
   uid not redeemable by another, the timeout clock, result types, cancellation and
-  process death.
+  process death; root creation with a first signature that does not verify as PKCS#1 v1.5
+  (a PSS or garbage double): credential deleted, no `GKR1`, the stage logged, no STRONG,
+  no second prompt on the same Windows build and one new attempt after a build change.
 - **Native**: the KeyCredential backend (`compat/devices/hello_key_win.cc`) against a
   controlled WinRT boundary on the Windows CI runners (MSVC `/W4 /WX`, as the WinBio
   fixtures), and its unsupported path under Wine.
@@ -343,7 +386,7 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
 
 ## Implementation plan (PR-sized)
 
-1. This record and the probe; the probe's results on a real machine.
+1. This record and the probe; the probe's results on a real machine. Done.
 2. Native KeyCredential backend and JNI (availability, open, create, sign with cancel and
    owner window), Java `WindowsHelloKeyBackend` with no production caller; native tests.
 3. The root (GKR1) in the system server and the four `auth` transactions, with contract
@@ -355,9 +398,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    ADR 0091 decisions 5 and 10, ADR 0100 "Never a key", docs/keystore.md,
    docs/system-features.md.
 6. Fixture app and real-machine validation.
-7. (If question 3 is yes) the protected runtime's desktop-host signer.
+7. Later phase, not in this track (maintainer decision 3): the protected runtime's
+   desktop-host signer.
 
-Estimate: steps 2 to 6 about three to four weeks of work; step 7 about one more.
+Estimate: steps 3 to 6 about three weeks of work; step 7 about one more.
 
 ## Rejected alternatives
 
@@ -370,16 +414,18 @@ Estimate: steps 2 to 6 about three to four weeks of work; step 7 about one more.
 - **A key per Android key in Windows Hello**: a Windows Hello prompt at every generation
   (the credential's creation prompts) and credentials left behind by uninstalled apps.
 
-## Questions for the maintainer
+## Maintainer decisions (2026-12-22)
 
-1. **What `STRONG` means here.** Windows Hello's dialog always offers the PIN, and Windows
-   does not say which was used. Report the reader as `BIOMETRIC_STRONG` (and
-   `AUTHENTICATION_RESULT_TYPE_BIOMETRIC` for requests that do not allow the credential),
-   knowing a PIN entry may stand behind it — or keep STRONG off, so that only apps using
-   `DEVICE_CREDENTIAL`-capable keys work? Most banking apps check `BIOMETRIC_STRONG`.
-2. **The one-time setup prompt.** Creating Gesher's Windows Hello key needs a Windows Hello
-   prompt, which comes during the first auth-bound key generation of a Windows account
-   (an app that did not ask to authenticate). Accept that, or create it from a Gesher
-   setting ahead of time (then generation before the setting still fails as today)?
-3. **Protected runtime.** It is the installed default and offers none of this. Should a
-   later phase let the desktop-user host sign the root challenge for it?
+The three questions this record asked were answered as its recommendations:
+
+1. **What `STRONG` means here.** Report the reader as `BIOMETRIC_STRONG` in the state of
+   section 5, and `AUTHENTICATION_RESULT_TYPE_BIOMETRIC` for requests that do not allow the
+   device credential, accepting that Windows Hello's dialog always offers the PIN and does
+   not say whether the finger or the PIN was used. Most banking apps check
+   `BIOMETRIC_STRONG` before they offer fingerprint login.
+2. **The one-time setup prompt.** Creating Gesher's Windows Hello key prompts once, and
+   that prompt appears automatically at the first auth-bound key generation of a Windows
+   account (again after a Windows Hello reset). There is no Gesher setting to create it
+   ahead of time.
+3. **Protected runtime.** Not in this first track. A later phase lets the desktop-user
+   host sign the root challenge for the protected runtime (implementation step 7).
