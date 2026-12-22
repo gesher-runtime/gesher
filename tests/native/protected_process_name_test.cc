@@ -49,7 +49,7 @@ int main() {
   for (const wchar_t* bad : {L"", L"unstable", L"system", L".a.b", L"a.b.", L"a..b", L"1a.b",
                              L"a.1b", L"_a.b", L"a._b", L"a-b.c", L"a.b c", L"a.b\\c", L"a.b/c",
                              L"C:\\a.b", L"a.b\"", L"a.b\t", L"\u05d0.b", L"a.b\u00e9"}) {
-    Check(!process::Global(bad), "a name outside Android's global process-name grammar");
+    Check(!process::Global(bad), "a name outside the admitted global process-name grammar");
     Check(!process::Admitted(L"com.example.app", bad), "is refused for a spawn");
   }
   const std::wstring nul(L"a.b\0c.d", 7);

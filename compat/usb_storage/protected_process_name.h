@@ -11,16 +11,19 @@
 // "com.google.android.gms.unstable"). The authority uses the name only to tell
 // the package's own primary process ("<package>") from its other processes;
 // every spawn still runs under the verified package's own identity, profile and
-// isolation mode, whatever its process is called.
+// isolation mode, whatever its process is called. An <application
+// android:process> name is not treated as the primary process, so such an app's
+// launch-scoped ready event and selected-device grant are not given to it.
 // Portable: the session applies this check; host tests run it as is.
 
 #include <string_view>
 
 namespace gesher::usb_storage::app_process {
 
-// Android's global process-name grammar (FrameworkParsingPackageUtils
-// .validateName with a required separator), bounded like a package name:
-// dot-separated segments, each a letter followed by letters, digits or '_'.
+// A stricter subset of Android's global process-name grammar
+// (FrameworkParsingPackageUtils.validateName with a required separator),
+// bounded like a package name: dot-separated non-empty segments, each a letter
+// followed by letters, digits or '_'. "system" is not admitted.
 inline bool Global(std::wstring_view name) {
   if (name.empty() || name.size() > 255) return false;
   bool segment_start = true, separated = false;
