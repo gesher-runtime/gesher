@@ -168,7 +168,7 @@ if ($AutoDownload) {
         $gmsTarget = Join-Path $downloadDir 'com.google.android.gms.apk'
         if (-not (Test-Path $gmsTarget)) {
             Write-Host "Downloading official microG Services (GmsCore)..."
-            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.google.android.gms-252432034.apk" $gmsTarget
+            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/v0.3.19.252432/com.google.android.gms-252432038.apk" $gmsTarget
         }
         $GmsCoreApk = $gmsTarget
     }
@@ -176,7 +176,7 @@ if ($AutoDownload) {
         $vendingTarget = Join-Path $downloadDir 'com.android.vending.apk'
         if (-not (Test-Path $vendingTarget)) {
             Write-Host "Downloading official microG Companion..."
-            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.android.vending-84022634.apk" $vendingTarget
+            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/v0.3.19.252432/com.android.vending-85222538.apk" $vendingTarget
         }
         $CompanionApk = $vendingTarget
     }
@@ -282,7 +282,7 @@ try {
     $passed = @('GmsCoreApk', 'CompanionApk', 'GsfProxyApk' |
         Where-Object { $PSBoundParameters.ContainsKey($_) }).Count
     $stagedRelease = if ($Release) { $Release }
-        elseif ($AutoDownload -and -not $passed) { 'v0.3.17.252432' }
+        elseif ($AutoDownload -and -not $passed) { 'v0.3.19.252432' }
     if ($stagedRelease) {
         Set-Content -LiteralPath $releaseFile -Value $stagedRelease -Encoding ASCII
     } elseif (Test-Path -LiteralPath $releaseFile) {

@@ -16,7 +16,7 @@
 ; The microG release Setup downloads (the URLs in NextButtonClick and
 ; gesher-app-microg.ps1 -AutoDownload; keep them together). gesher-app-microg.ps1
 ; records it in MicrogVersionFile, so a later update offers the newer release.
-#define MicrogRelease "v0.3.17.252432"
+#define MicrogRelease "v0.3.19.252432"
 
 [Setup]
 AppId={{6A1F3C2E-5B7D-4E8A-9C0F-1D2E3F4A5B6C}
@@ -594,9 +594,9 @@ begin
     begin
       // The three microG APKs are one component: the rest are not fetched once one fails.
       Failed := False;
-      if DownloadOptional('https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.google.android.gms-252432034.apk',
+      if DownloadOptional('https://github.com/microg/GmsCore/releases/download/v0.3.19.252432/com.google.android.gms-252432038.apk',
            'com.google.android.gms.apk', Cancelled, Failed, Error) then
-        if DownloadOptional('https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.android.vending-84022634.apk',
+        if DownloadOptional('https://github.com/microg/GmsCore/releases/download/v0.3.19.252432/com.android.vending-85222538.apk',
              'com.android.vending.apk', Cancelled, Failed, Error) then
           DownloadOptional('https://github.com/microg/GsfProxy/releases/download/v0.1.0/GsfProxy.apk',
             'com.google.android.gsf.apk', Cancelled, Failed, Error);
