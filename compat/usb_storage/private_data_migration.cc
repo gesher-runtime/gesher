@@ -171,13 +171,18 @@ struct Security {
     Win(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
         reinterpret_cast<PSECURITY_DESCRIPTOR*>(&sd.value), nullptr));
   }
-  void Seal(HANDLE file) const {
-    BOOL ignored = FALSE, present = FALSE; PSID owner = nullptr; PACL acl = nullptr;
+  // The owner and protected DACL of the private descriptor. With label, also
+  // its integrity label, so an existing directory matches one created with it.
+  void Seal(HANDLE file, bool label = false) const {
+    BOOL ignored = FALSE, present = FALSE; PSID owner = nullptr; PACL acl = nullptr, sacl = nullptr;
     Win(GetSecurityDescriptorOwner(sd.value, &owner, &ignored));
     Win(GetSecurityDescriptorDacl(sd.value, &present, &acl, &ignored)); Need(present && acl);
-    const auto status = SetSecurityInfo(file, SE_FILE_OBJECT,
-        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        owner, nullptr, acl, nullptr);
+    SECURITY_INFORMATION information = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    if (label) {
+      present = FALSE; Win(GetSecurityDescriptorSacl(sd.value, &present, &sacl, &ignored)); Need(present && sacl);
+      information |= LABEL_SECURITY_INFORMATION;
+    }
+    const auto status = SetSecurityInfo(file, SE_FILE_OBJECT, information, owner, nullptr, acl, sacl);
     Need(status == ERROR_SUCCESS, status);
   }
   void Verify(HANDLE file, bool fresh_private_object = false,
@@ -651,6 +656,208 @@ std::vector<Node> InventoryMigrationSource(const PrivateDataMigration& migration
   }
   return nodes;
 }
+bool Zero(const FILE_ID_INFO& id) { const FILE_ID_INFO zero{}; return !std::memcmp(&id, &zero, sizeof(id)); }
+// No child, extended attribute or alternate stream.
+bool EmptyDirectory(HANDLE directory) { return Children(directory).empty() && Eas(directory).empty() && Streams(directory).empty(); }
+// EFS: everything later created in such a directory would be encrypted for
+// whoever creates it, not readable by the private identity.
+bool EfsEncrypted(HANDLE file) {
+  BY_HANDLE_FILE_INFORMATION info{}; Win(GetFileInformationByHandle(file, &info));
+  return (info.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED) != 0;
+}
+// A fresh migration (no journal) that finds the protected target already
+// present. An empty directory (no child, extended attribute or alternate
+// stream, and not EFS-encrypted) that passes the same security check as every
+// published target is returned by identity: the migration adopts it as its
+// publication destination and seals it before the copy. Anything else in it is
+// data this migration neither overwrites nor adopts:
+// data.private-migration.target-conflict, and the user chooses in the Control
+// Center (ADR 0101). A zero identity means there is no target.
+FILE_ID_INFO ExistingTarget(HANDLE parent, std::wstring_view leaf, const std::function<void(HANDLE)>& verify,
+                            const char** stage) {
+  const auto mark = [stage](const char* phase) { if (stage) *stage = phase; };
+  mark("data.private-migration.target-existing");
+  Handle target;
+  try { target.value = Open(parent, leaf, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL,
+      FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); }
+  catch (const Failure& failure) {
+    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
+    return {};
+  }
+  Info(target.value, true);
+  mark("data.private-migration.target-existing-security");
+  verify(target.value);
+  mark("data.private-migration.target-existing-inventory");
+  if (!EmptyDirectory(target.value)) { mark("data.private-migration.target-conflict"); throw Failure{ERROR_ALREADY_EXISTS}; }
+  mark("data.private-migration.target-existing-encrypted");
+  Need(!EfsEncrypted(target.value), ERROR_FILE_ENCRYPTED);
+  const auto id = Id(target.value);
+  Need(!Zero(id), ERROR_INVALID_DATA);
+  return id;
+}
+// Phase two's destination: the target when it is already published (an empty
+// directory adopted at phase one, whose identity the journal holds, or a
+// generation renamed into place before phase three), otherwise the stage that
+// is renamed into place after the copy. An adopted directory is sealed (seal:
+// the private descriptor's owner, DACL and label) before anything is copied
+// into it, as a stage is created with them. An adopted directory that is gone
+// leaves the journal first, so a later stage is never compared with it.
+Handle PublicationDestination(HANDLE parent, const std::wstring& leaf, const std::wstring& stage_name, Journal& state,
+    HANDLE journal, void* descriptor, const std::function<void(HANDLE)>& seal, bool* published, const char** stage) {
+  const auto mark = [stage](const char* phase) { if (stage) *stage = phase; };
+  Handle destination; *published = false;
+  try { destination.value = Open(parent, leaf, FILE_ALL_ACCESS, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); *published = true; }
+  catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; }
+  if (*published && !Zero(state.target)) {
+    mark("data.private-migration.target-adopted-identity");
+    Need(Same(state.target, Id(destination.value)), ERROR_NOT_SAME_OBJECT);
+    mark("data.private-migration.target-adopt-seal");
+    seal(destination.value);
+    mark("data.private-migration.target-stage");
+  } else if (!*published && !Zero(state.target)) {
+    state.target = {}; Save(journal, state);
+  }
+  if (!*published) destination.value = Open(parent, stage_name, FILE_ALL_ACCESS, FILE_OPEN_IF, true,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, descriptor);
+  return destination;
+}
+// The Control Center's elevated helper (gesher-resolve-data-conflict.ps1)
+// writes this receipt when the user chose to keep the protected data of a
+// target conflict, before it moves the old desktop data into its recovery
+// folder. It names exactly one directory by volume and file identity, and only
+// an administrator or SYSTEM can create it in the journal directory.
+constexpr wchar_t kKeptTargetReceipt[] = L"data-migration-keep-protected";
+std::string KeptTargetText(const FILE_ID_INFO& id) {
+  constexpr char digits[] = "0123456789abcdef";
+  std::string text = "Gesher kept protected data v1 volume=";
+  for (int shift = 60; shift >= 0; shift -= 4) text += digits[(id.VolumeSerialNumber >> shift) & 15];
+  text += " file=";
+  for (const BYTE byte : id.FileId.Identifier) { text += digits[byte >> 4]; text += digits[byte & 15]; }
+  return text + "\r\n";
+}
+// Owned by SYSTEM or Administrators and readable or writable only by them
+// (OWNER RIGHTS limited to READ_CONTROL), as an elevated administrator creates it.
+void AdministratorOnly(HANDLE file) {
+  Local descriptor; PSID owner = nullptr; PACL acl = nullptr;
+  const auto status = GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+      &owner, nullptr, &acl, nullptr, reinterpret_cast<PSECURITY_DESCRIPTOR*>(&descriptor.value));
+  Need(status == ERROR_SUCCESS, status);
+  Need(owner && (IsWellKnownSid(owner, WinLocalSystemSid) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid)), ERROR_ACCESS_DENIED);
+  Need(acl && IsValidAcl(acl), ERROR_ACCESS_DENIED);
+  for (DWORD i = 0; i < acl->AceCount; ++i) {
+    void* raw = nullptr; Win(GetAce(acl, i, &raw));
+    Need(static_cast<ACE_HEADER*>(raw)->AceType == ACCESS_ALLOWED_ACE_TYPE, ERROR_ACCESS_DENIED);
+    const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw);
+    const PSID trustee = const_cast<DWORD*>(&ace->SidStart);
+    Need(IsValidSid(trustee) && (IsWellKnownSid(trustee, WinLocalSystemSid) || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid) ||
+        (IsWellKnownSid(trustee, WinCreatorOwnerRightsSid) && ace->Mask == READ_CONTROL)), ERROR_ACCESS_DENIED);
+  }
+}
+// Whether the user chose to keep exactly this target. No receipt, or one that
+// names another directory, is not a choice; an untrusted receipt fails.
+bool KeptTarget(HANDLE directory, const FILE_ID_INFO& target, const char** stage) {
+  Handle file;
+  try { file.value = Open(directory, kKeptTargetReceipt, GENERIC_READ | READ_CONTROL, FILE_OPEN, false, FILE_SHARE_READ); }
+  catch (const Failure& failure) {
+    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
+    return false;
+  }
+  if (stage) *stage = "data.private-migration.kept-receipt";
+  Info(file.value, false); AdministratorOnly(file.value);
+  Need(Size(file.value) <= 256, ERROR_INVALID_DATA);
+  const auto bytes = ReadSmall(file.value); const auto expected = KeptTargetText(target);
+  return bytes.size() == expected.size() && !std::memcmp(bytes.data(), expected.data(), bytes.size());
+}
+// The old desktop data folder holds no data at all: directories only (or
+// nothing), with no extended attribute or alternate stream on any of them. A
+// file, a link, more than 100000 entries or anything that cannot be read counts
+// as data. Only names and metadata are read; nothing is changed.
+bool LegacyHoldsNoFiles(HANDLE root) try {
+  if (!Eas(root).empty() || !Streams(root).empty()) return false;
+  std::vector<Handle> pending; HANDLE copy = nullptr;
+  Win(DuplicateHandle(GetCurrentProcess(), root, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS));
+  pending.emplace_back(copy); size_t seen = 0;
+  while (!pending.empty()) {
+    Handle directory = std::move(pending.back()); pending.pop_back();
+    for (const auto& leaf : Children(directory.value)) {
+      if (++seen > 100000) return false;
+      Handle child(Open(directory.value, leaf, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA, FILE_OPEN, true,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE));
+      Info(child.value, true);
+      if (!Eas(child.value).empty() || !Streams(child.value).empty()) return false;
+      pending.push_back(std::move(child));
+    }
+  }
+  return true;
+} catch (const Failure&) { return false; }
+// A fresh migration that finds the protected target already present keeps it
+// as it is, with no copy and the old desktop data folder untouched, when the
+// user chose to keep exactly this directory in the Control Center (its receipt)
+// or when the old desktop data folder (legacy; nullptr when absent) holds no
+// files at all, so there is nothing to choose. The kept directory must pass the
+// security check of every published target. Its identity becomes the completed
+// journal's target; zero means it is not kept (or there is no target).
+FILE_ID_INFO KeptExistingTarget(HANDLE journal_root, HANDLE parent, std::wstring_view leaf, HANDLE legacy,
+    const std::function<void(HANDLE)>& verify, const char** stage) {
+  const auto mark = [stage](const char* phase) { if (stage) *stage = phase; };
+  mark("data.private-migration.target-existing");
+  Handle target;
+  try { target.value = Open(parent, leaf, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL,
+      FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); }
+  catch (const Failure& failure) {
+    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
+    return {};
+  }
+  Info(target.value, true); const auto id = Id(target.value); Need(!Zero(id), ERROR_INVALID_DATA);
+  if (KeptTarget(journal_root, id, stage)) mark("data.private-migration.kept-target");
+  else {
+    if (!legacy) return {};
+    mark("data.private-migration.legacy-empty");
+    if (!LegacyHoldsNoFiles(legacy)) return {};
+  }
+  verify(target.value);
+  return id;
+}
+// A fresh start without an old desktop data folder that finds the protected
+// target present. An empty directory has nothing to lose: it is adopted under
+// the checks an adopted target passes at the first migration (no child, EA or
+// stream, the published-target security check, not EFS-encrypted) and sealed as
+// a published stage is. Anything in it stays ambiguous without a receipt and
+// fails at data.private-migration.empty-intent with ERROR_ALREADY_EXISTS. Zero
+// means there is no target.
+FILE_ID_INFO AdoptEmptyTarget(HANDLE parent, std::wstring_view leaf, const std::function<void(HANDLE)>& verify,
+    const std::function<void(HANDLE)>& seal, const char** stage) {
+  const auto mark = [stage](const char* phase) { if (stage) *stage = phase; };
+  mark("data.private-migration.empty-intent");
+  Handle target;
+  try { target.value = Open(parent, leaf, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL |
+      WRITE_DAC | WRITE_OWNER, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); }
+  catch (const Failure& failure) {
+    if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
+    return {};
+  }
+  Info(target.value, true);
+  if (!EmptyDirectory(target.value)) throw Failure{ERROR_ALREADY_EXISTS};
+  mark("data.private-migration.target-existing-security");
+  verify(target.value);
+  mark("data.private-migration.target-existing-encrypted");
+  Need(!EfsEncrypted(target.value), ERROR_FILE_ENCRYPTED);
+  mark("data.private-migration.target-adopt-seal");
+  seal(target.value);
+  const auto id = Id(target.value); Need(!Zero(id), ERROR_INVALID_DATA);
+  return id;
+}
+// The completed (phase four) journal of a start that keeps the existing target
+// as it is: the receipt every later start verifies, as for an empty start.
+void CommitKept(Handle& journal, HANDLE journal_root, const std::wstring& name, void* descriptor,
+    const std::function<void(HANDLE)>& verify, Journal& state, const FILE_ID_INFO& id) {
+  Need(!Zero(id), ERROR_INVALID_PARAMETER);
+  if (journal.value == INVALID_HANDLE_VALUE)
+    journal.value = Open(journal_root, name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_CREATE, false, 0, descriptor);
+  Info(journal.value, false); verify(journal.value);
+  state.version = 3; state.reserved = 1; state.target = id; state.phase = 4;
+  Save(journal.value, state);
+}
 } // namespace
 
 DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
@@ -695,18 +902,27 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_READ_EA | READ_CONTROL, FILE_OPEN, true));
     security.Verify(target.value); Need(Same(state.target, Id(target.value)), ERROR_NOT_SAME_OBJECT); return ERROR_SUCCESS;
   }
+  const auto leaf = target_path.substr(slash + 1);
+  const std::function<void(HANDLE)> verify = [&security](HANDLE file) { security.Verify(file); };
+  const std::function<void(HANDLE)> seal = [&security](HANDLE file) { security.Seal(file, true); security.Verify(file); };
+  const auto commit_kept = [&](const FILE_ID_INFO& id) {
+    mark("data.private-migration.kept-commit");
+    CommitKept(journal, journal_root.get(), name, security.sd.value, verify, state, id);
+  };
   const auto initialize_empty = [&] {
     // The first absence decision is durable before creating the target. A
     // later desktop-only metadata directory must never be imported over a
     // private device which has already admitted applications.
     mark("data.private-migration.empty-intent");
+    FILE_ID_INFO adopted{};
     if (fresh) {
-      try {
-        Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES, FILE_OPEN, true));
-        throw Failure{ERROR_ALREADY_EXISTS};
-      } catch (const Failure& failure) {
-        if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw;
-      }
+      // Existing data without a journal is kept only when the user chose, in
+      // the Control Center, to keep exactly this directory (ADR 0101). An empty
+      // directory is adopted; anything else fails at empty-intent.
+      const auto kept = KeptExistingTarget(journal_root.get(), target_parent.get(), leaf, nullptr, verify, migration.diagnostic_stage);
+      if (!Zero(kept)) { commit_kept(kept); return; }
+      adopted = AdoptEmptyTarget(target_parent.get(), leaf, verify, seal, migration.diagnostic_stage);
+      mark("data.private-migration.empty-intent");
       if (journal.value == INVALID_HANDLE_VALUE)
         journal.value = Open(journal_root.get(), name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
             FILE_CREATE, false, 0, security.sd.value);
@@ -721,7 +937,8 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     // Recovery from an interrupted intent accepts only the still-empty,
     // protected directory. Existing data without a completed receipt stays
     // ambiguous and fails closed; it is never silently adopted or replaced.
-    Need(Children(target.value).empty() && Eas(target.value).empty() && Streams(target.value).empty(), ERROR_DIR_NOT_EMPTY);
+    Need(EmptyDirectory(target.value), ERROR_DIR_NOT_EMPTY);
+    if (!Zero(adopted)) Need(Same(adopted, Id(target.value)), ERROR_NOT_SAME_OBJECT);
     state.target = Id(target.value); state.phase = 4;
     mark("data.private-migration.empty-commit");
     Save(journal.value, state);
@@ -736,15 +953,36 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
     Need(state.phase == 4, ERROR_PATH_NOT_FOUND);
   }
   Need(source != nullptr, ERROR_PATH_NOT_FOUND);
+  if (fresh) {
+    // Before the consent a migration needs: keeping the protected folder copies
+    // nothing and leaves the old folder untouched. The user chose it (a receipt
+    // naming exactly this directory: commands Gesher runs itself, such as the
+    // Explorer extension's, create the old folder again after the helper moved
+    // it), or the old folder holds no files, as one left behind by an earlier
+    // completed migration whose journal is gone.
+    const auto kept = KeptExistingTarget(journal_root.get(), target_parent.get(), leaf, source->get(), verify,
+        migration.diagnostic_stage);
+    if (!Zero(kept)) { commit_kept(kept); return ERROR_SUCCESS; }
+  }
   Need(migration.elevated_consent, ERROR_ELEVATION_REQUIRED);
   mark("data.private-migration.source-authorization");
+  const auto existing_target = [&] { return ExistingTarget(target_parent.get(), leaf, verify, migration.diagnostic_stage); };
+  FILE_ID_INFO adopted{};
   if (fresh) {
     AuthorizeSource(*source, source_path, SourceAuthorization(migration), migration.source_parent_private);
-    try { Handle target(Open(target_parent.get(), target_path.substr(slash + 1), FILE_READ_ATTRIBUTES, FILE_OPEN, true)); throw Failure{ERROR_ALREADY_EXISTS}; }
-    catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; }
+    // A conflict fails here, before any legacy process is stopped or anything is written.
+    adopted = existing_target();
   }
   mark("data.private-migration.stop-legacy");
   Need(bool(migration.stop_legacy), ERROR_INVALID_PARAMETER); const auto stopped = migration.stop_legacy(); Need(stopped == ERROR_SUCCESS, stopped);
+  if (fresh && !Zero(adopted)) {
+    // Once no legacy writer remains, the same directory must still be empty.
+    // Its identity enters the journal with the source inventory (phase one).
+    const auto again = existing_target();
+    mark("data.private-migration.target-adopt");
+    if (!Zero(again)) Need(Same(again, adopted), ERROR_NOT_SAME_OBJECT);
+    state.target = again;
+  }
   mark("data.private-migration.journal-create");
   if (journal.value == INVALID_HANDLE_VALUE) journal.value = Open(journal_root.get(), name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_CREATE, false, 0, security.sd.value);
   security.Verify(journal.value);
@@ -797,13 +1035,12 @@ DWORD MigratePrivateData(const PrivateDataMigration& migration) try {
   if (state.phase == 2) {
     mark("data.private-migration.target-stage");
     const auto stage_name = L"migration-" + suffix;
-    Handle stage;
     bool published = false;
-    try { stage.value = Open(target_parent.get(), target_path.substr(slash + 1), FILE_ALL_ACCESS, FILE_OPEN, true, FILE_SHARE_READ | FILE_SHARE_WRITE); published = true; }
-    catch (const Failure& failure) { if (failure.code != ERROR_FILE_NOT_FOUND && failure.code != ERROR_PATH_NOT_FOUND) throw; }
     // A crash after atomic rename but before phase3 is recovered by recopying
     // from the authenticated private archive and verifying every byte again.
-    if (!published) stage.value = Open(target_parent.get(), stage_name, FILE_ALL_ACCESS, FILE_OPEN_IF, true, FILE_SHARE_READ | FILE_SHARE_WRITE, security.sd.value);
+    // An adopted empty target is copied into in place the same way.
+    Handle stage = PublicationDestination(target_parent.get(), leaf, stage_name, state,
+        journal.value, security.sd.value, seal, &published, migration.diagnostic_stage);
     security.Verify(stage.value);
     CopyTree(saved, stage.value, security, migration, true);
     mark("data.private-migration.target-publish");

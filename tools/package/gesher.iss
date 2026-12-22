@@ -187,6 +187,7 @@ Source: "gesher-panel-storage.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-accounts.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-background-actions.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-repair.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "gesher-panel-data-conflict.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-app-actions.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-support.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -199,6 +200,7 @@ Source: "gesher-diagnostics.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-diagnostics-filter.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-app-context-menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-repair-protected-permissions.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "gesher-resolve-data-conflict.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-actions.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-view.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-theme.xaml"; DestDir: "{app}"; Flags: ignoreversion

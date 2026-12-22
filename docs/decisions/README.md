@@ -143,4 +143,5 @@ Numbers 0063, 0069, 0071 and 0072 have no file.
 | 0098 † | Battery optimization exemptions, decided in the Control Center | proposed | [0098-battery-optimization-exemption.md](0098-battery-optimization-exemption.md) |
 | 0099 | NFC reader mode over the PC's contactless smart-card reader (PC/SC) | proposed | [0099-nfc-reader-mode-over-pcsc.md](0099-nfc-reader-mode-over-pcsc.md) |
 | 0100 | The PC's fingerprint reader as a Class 2 sensor through the Windows Biometric Framework (auth track) | proposed | [0100-fingerprint-through-winbio.md](0100-fingerprint-through-winbio.md) |
+| 0101 | Existing protected data at the first desktop-data migration: adopt an empty folder, let the user choose otherwise | decided by the maintainer | [0101-existing-protected-data-at-first-migration.md](0101-existing-protected-data-at-first-migration.md) |
 | 0102 | AndroidKeyStore keys that require user authentication, released by a Windows Hello key (auth track) | proposed | [0102-keystore-user-authentication-through-windows-hello-keys.md](0102-keystore-user-authentication-through-windows-hello-keys.md) |

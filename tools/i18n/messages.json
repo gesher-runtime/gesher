@@ -898,6 +898,78 @@
       "en": "Repair permissions is not available for this Windows account.",
       "he": "תיקון הרשאות אינו זמין עבור חשבון Windows זה."
     },
+    "cp_start_data_conflict_help": {
+      "en": "If Gesher found two copies of its data, it stopped without changing either one: the protected system's data folder, which already has apps and data, and older data from before the protected system. Choose data first checks Gesher's startup record, then lets you choose which copy to keep; the other is moved to a backup folder, never deleted. Do not move or delete data folders manually.",
+      "he": "אם גשר מצא שני עותקים של הנתונים שלו, ההפעלה נעצרה בלי לשנות אף אחד מהם: תיקיית הנתונים של המערכת המוגנת, שכבר יש בה אפליקציות ונתונים, ונתונים ישנים יותר מלפני המערכת המוגנת. \"בחירת נתונים\" בודקת תחילה את רשומת ההפעלה של גשר, ואז מאפשרת לבחור איזה עותק לשמור; העותק השני מועבר לתיקיית גיבוי ולעולם אינו נמחק. אין להעביר או למחוק תיקיות נתונים ידנית."
+    },
+    "cp_btn_choose_data": {
+      "en": "Choose data…",
+      "he": "בחירת נתונים…"
+    },
+    "cp_data_conflict_title": {
+      "en": "Choose data",
+      "he": "בחירת נתונים"
+    },
+    "cp_data_conflict_choose": {
+      "en": "Which data should Gesher use? If Gesher found its current data (the protected system's) and older data from before the protected system, it cannot tell which one to use. It checks its startup record first, and changes nothing if the record does not show this.",
+      "he": "באילו נתונים גשר ישתמש? אם גשר מצא את הנתונים הנוכחיים שלו (של המערכת המוגנת) ונתונים ישנים יותר מלפני המערכת המוגנת, הוא אינו יכול לדעת באיזה מהם להשתמש. גשר בודק תחילה את רשומת ההפעלה שלו, ואינו משנה דבר אם הרשומה אינה מראה זאת."
+    },
+    "cp_data_conflict_choose_detail": {
+      "en": "Keep current data: the apps and data of the protected system stay as they are, and the older data is moved to a backup folder in your own Gesher folder, where you can open it.\nImport older data: the protected system's current apps and data are moved to a backup folder whose contents only an administrator can list, and the older data is imported as on a first start.\nNothing is deleted either way. Windows will ask for administrator approval.",
+      "he": "שמירת הנתונים הנוכחיים: האפליקציות והנתונים של המערכת המוגנת נשארים כפי שהם, והנתונים הישנים מועברים לתיקיית גיבוי בתוך תיקיית גשר שלך, שבה אפשר לפתוח אותם.\nייבוא הנתונים הישנים: האפליקציות והנתונים הנוכחיים של המערכת המוגנת מועברים לתיקיית גיבוי שרק מנהל יכול להציג את תוכנה, והנתונים הישנים מיובאים כמו בהפעלה ראשונה.\nבשני המקרים דבר אינו נמחק. Windows יבקש אישור מנהל."
+    },
+    "cp_data_conflict_keep": {
+      "en": "Keep current data",
+      "he": "שמירת הנתונים הנוכחיים"
+    },
+    "cp_data_conflict_import": {
+      "en": "Import older data",
+      "he": "ייבוא הנתונים הישנים"
+    },
+    "cp_data_conflict_running": {
+      "en": "Moving the data that is not used to a backup folder…",
+      "he": "מעביר את הנתונים שלא ייעשה בהם שימוש לתיקיית גיבוי…"
+    },
+    "cp_data_conflict_done": {
+      "en": "Done. The protected system's previous apps and data were moved to a backup folder whose contents only an administrator can list; nothing was deleted. Start the device now?",
+      "he": "הפעולה הושלמה. האפליקציות והנתונים הקודמים של המערכת המוגנת הועברו לתיקיית גיבוי שרק מנהל יכול להציג את תוכנה; דבר לא נמחק. להפעיל את המערכת עכשיו?"
+    },
+    "cp_data_conflict_done_keep": {
+      "en": "Done. The older data was moved to the data-conflict-backup folder in your own Gesher folder (%LOCALAPPDATA%\\Gesher), where you can open it; nothing was deleted. Start the device now?",
+      "he": "הפעולה הושלמה. הנתונים הישנים הועברו לתיקייה data-conflict-backup בתוך תיקיית גשר שלך (%LOCALAPPDATA%\\Gesher), שבה אפשר לפתוח אותם; דבר לא נמחק. להפעיל את המערכת עכשיו?"
+    },
+    "cp_data_conflict_cancelled": {
+      "en": "Administrator approval was not given. Nothing was changed.",
+      "he": "לא ניתן אישור מנהל. דבר לא שונה."
+    },
+    "cp_data_conflict_not_applicable": {
+      "en": "Gesher's startup record does not show two copies of its data, one of them is no longer there, or Gesher has already migrated the data of this account, so nothing was changed. Start the device again; if it still fails, export diagnostics and ask for help.",
+      "he": "רשומת ההפעלה של גשר אינה מראה שני עותקים של הנתונים, אחד מהם כבר אינו קיים, או שגשר כבר העביר את הנתונים של חשבון זה, ולכן דבר לא שונה. יש להפעיל את המערכת שוב; אם היא עדיין נכשלת, יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_data_conflict_refused": {
+      "en": "The data folders are not as Gesher expects (for example, their owner differs, or the older data is outside your Windows profile), so nothing was changed. Export diagnostics and ask for help; do not move or delete data folders manually.",
+      "he": "תיקיות הנתונים אינן כפי שגשר מצפה (למשל, הבעלים שלהן שונה, או שהנתונים הישנים נמצאים מחוץ לפרופיל Windows שלך), ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה; אין להעביר או למחוק תיקיות נתונים ידנית."
+    },
+    "cp_data_conflict_refused_location": {
+      "en": "A data folder is a link, is not on a fixed local drive, or is on a different drive than its backup folder, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "תיקיית נתונים היא קישור, אינה בכונן מקומי קבוע, או נמצאת בכונן אחר מתיקיית הגיבוי שלה, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_data_conflict_record_unavailable": {
+      "en": "Gesher's startup record could not be read, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "לא ניתן לקרוא את רשומת ההפעלה של גשר, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_data_conflict_in_use": {
+      "en": "The folder to move is open in another program (for example File Explorer, or an app of the older Gesher), so nothing was moved. Close it, start the device again, then choose.",
+      "he": "התיקייה שיש להעביר פתוחה בתוכנה אחרת (למשל סייר הקבצים, או אפליקציה של גשר הישן), ולכן דבר לא הועבר. יש לסגור אותה, להפעיל את המערכת שוב, ואז לבחור."
+    },
+    "cp_data_conflict_failed": {
+      "en": "Choosing the data did not complete (code {0}). Export diagnostics and ask for help; do not move or delete data folders manually.",
+      "he": "בחירת הנתונים לא הושלמה (קוד {0}). יש לייצא לוגים ולבקש עזרה; אין להעביר או למחוק תיקיות נתונים ידנית."
+    },
+    "cp_data_conflict_unavailable": {
+      "en": "Choosing data is not available for this Windows account.",
+      "he": "בחירת נתונים אינה זמינה עבור חשבון Windows זה."
+    },
     "cp_action_finish": {
       "en": "Wait for the current operation to finish before closing.",
       "he": "יש להמתין לסיום הפעולה הנוכחית לפני הסגירה."

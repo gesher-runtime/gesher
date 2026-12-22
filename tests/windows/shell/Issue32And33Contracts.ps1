@@ -158,7 +158,7 @@ Write-Host "PASS: $($script:DialogChecks - $beforeActionChecks) production dialo
 # Run the actual XAML preparation and post-load text assignments. Only WPF
 # construction is modeled, using controls named by the production XAML itself.
 function Start-PanelDiagnostics([string] $Action) { $script:DiagnosticsAction = $Action }
-function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
+function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText, [bool] $DataConflict = $false) {
     $definition = $panelAst.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $FunctionName
     }, $false)
@@ -179,8 +179,10 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
     $SubTitle = if ($OptionalText) { $literalMessage } else { $null }
     $ConfirmText = $literalMessage; $CancelText = $literalMessage
     $IsDanger = $true; $IsWarning = $false; $IsError = $OptionalText
-    # A start refused access offers Repair permissions beside diagnostics.
-    $OfferPermissionRepair = $OptionalText
+    # A start refused access offers Repair permissions beside diagnostics; a start
+    # that found two copies of the data offers Choose data in the same place.
+    $OfferPermissionRepair = $OptionalText -and -not $DataConflict
+    $OfferDataConflict = $OptionalText -and $DataConflict
     $flowDirection = if ($script:GesherUiLanguage -eq 'he') { 'RightToLeft' } else { 'LeftToRight' }
     . ([scriptblock]::Create(($statements[0..($loadAt - 1)] | ForEach-Object { $_.Extent.Text }) -join [Environment]::NewLine))
     $viewName = if ($FunctionName -eq 'Show-ModernConfirmDialog') { 'confirm' } else { 'message' }
@@ -236,6 +238,9 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
         if ($OfferPermissionRepair) {
             Assert-Dialog ($repair.Visibility -eq 'Visible' -and $repair.Content -ceq (Get-GesherText 'cp_btn_repair_permissions') -and
                 $null -ne $repair.Handler -and -not $choice.Repair) 'A refused start offers Repair permissions with its localized label'
+        } elseif ($OfferDataConflict) {
+            Assert-Dialog ($repair.Visibility -eq 'Visible' -and $repair.Content -ceq (Get-GesherText 'cp_btn_choose_data') -and
+                $null -ne $repair.Handler -and -not $choice.Repair) 'A start with two copies of the data offers Choose data with its localized label'
         } else {
             Assert-Dialog ($repair.Visibility -eq 'Collapsed' -and $null -eq $repair.Handler) 'Other messages do not offer Repair permissions'
         }
@@ -247,6 +252,7 @@ foreach ($language in 'en', 'he') {
     foreach ($optional in $true, $false) {
         Test-PreparedDialogText 'Show-ModernConfirmDialog' $optional
         Test-PreparedDialogText 'Show-ModernMessageDialog' $optional
+        if ($optional) { Test-PreparedDialogText 'Show-ModernMessageDialog' $true $true }
     }
 }
 Write-Host "PASS: $($script:DialogChecks - $beforeTextChecks) production dialog text preparation checks"
