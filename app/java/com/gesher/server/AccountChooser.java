@@ -43,11 +43,14 @@ final class AccountChooser {
     /**
      * An account type as the dialog shows it. The authenticator chooses the type, so every
      * character but an ASCII letter, digit, '.', '_' or '-' is shown as its {@code \\uXXXX}
-     * escape; the type itself, used to add or select, is never changed.
+     * escape; the type itself, used to add or select, is never changed. The shown text is cut
+     * at {@link #MAX_DISPLAY_TYPE} characters so that escaping cannot push a row past what the
+     * dialog accepts.
      */
     static String displayType(String type) {
-        StringBuilder shown = new StringBuilder(type.length());
+        StringBuilder shown = new StringBuilder(Math.min(type.length(), MAX_DISPLAY_TYPE));
         for (int i = 0; i < type.length(); i++) {
+            if (shown.length() > MAX_DISPLAY_TYPE) break;
             char c = type.charAt(i);
             if (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
                     || c == '.' || c == '_' || c == '-') {
@@ -56,8 +59,14 @@ final class AccountChooser {
                 shown.append(String.format(java.util.Locale.ROOT, "\\u%04X", (int) c));
             }
         }
+        if (shown.length() > MAX_DISPLAY_TYPE) {
+            shown.setLength(MAX_DISPLAY_TYPE - 1);
+            shown.append('\u2026');
+        }
         return shown.toString();
     }
+
+    static final int MAX_DISPLAY_TYPE = 256;
 
     static boolean handles(Intent intent) {
         return intent != null && COMPONENT.equals(intent.getComponent());

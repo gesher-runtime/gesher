@@ -101,6 +101,10 @@ public final class AccountTypeLabelHost {
         check("odd\\u0020type\\u202E\\u2066".equals(display.invoke(null, "odd type\u202E\u2066")),
                 "type characters escaped for display");
         check("x\\uD83D\\uDE00".equals(display.invoke(null, "x" + emoji)), "type pair escaped per unit");
+        String longShown = (String) display.invoke(null, "\u05d0".repeat(2000));
+        check(longShown.length() == 256 && longShown.endsWith("\u2026")
+                && longShown.startsWith("\\u05D0"), "long escaped type is cut to 256");
+        check(((String) display.invoke(null, "a".repeat(256))).equals("a".repeat(256)), "256-char type kept whole");
         check("L \u2066(t\\u2069\\u202E)\u2069".equals(row.invoke(null, "L", "t\u2069\u202E")),
                 "a type cannot close the row's isolate");
         System.out.println("AccountTypeLabelHost all passed: " + checks + " checks");
