@@ -142,11 +142,13 @@ final class UserAuthReleases {
 
     /**
      * A {@link UserAuthKeys} transaction from {@code uid}/{@code pid}; false for any other
-     * code. A malformed request is answered BAD_REQUEST.
+     * code. A request that cannot be read is answered BAD_REQUEST; an unexpected failure
+     * while serving one is logged as an internal error and answered UNAVAILABLE.
      */
     boolean onTransaction(int code, Parcel data, Parcel reply, int uid, int pid) {
         if (code < UserAuthKeys.ROOT || code > UserAuthKeys.RELEASE) return false;
         data.enforceInterface(UserAuthKeys.DESCRIPTOR);
+        java.util.function.Supplier<Answer> call = null;
         Answer answer;
         try {
             switch (code) {
@@ -154,7 +156,7 @@ final class UserAuthReleases {
                     boolean create = data.readInt() != 0;
                     IBinder client = data.readStrongBinder();
                     data.enforceNoDataAvail();
-                    answer = root(uid, pid, create, client);
+                    call = () -> root(uid, pid, create, client);
                     break;
                 }
                 case UserAuthKeys.REGISTER: {
@@ -165,13 +167,14 @@ final class UserAuthReleases {
                     byte[] ephemeral = data.createByteArray();
                     byte[] rootId = data.createByteArray();
                     data.enforceNoDataAvail();
-                    answer = register(uid, client, packageName, keyId, policy, ephemeral, rootId);
+                    call = () -> register(uid, client, packageName, keyId, policy, ephemeral,
+                            rootId);
                     break;
                 }
                 case UserAuthKeys.REDEEM: {
                     long handle = data.readLong();
                     data.enforceNoDataAvail();
-                    answer = redeem(uid, handle);
+                    call = () -> redeem(uid, handle);
                     break;
                 }
                 default: {
@@ -181,15 +184,26 @@ final class UserAuthReleases {
                     byte[] ephemeral = data.createByteArray();
                     byte[] rootId = data.createByteArray();
                     data.enforceNoDataAvail();
-                    answer = release(uid, packageName, keyId, policy, ephemeral, rootId);
+                    call = () -> release(uid, packageName, keyId, policy, ephemeral, rootId);
                     break;
                 }
             }
+            answer = null;
         } catch (RuntimeException malformed) {
             // A short or overlong Parcel; nothing was recorded.
             SystemServer.log("auth: malformed user-auth key request " + code + ": "
                     + malformed.getClass().getName());
             answer = Answer.of(UserAuthKeys.BAD_REQUEST);
+        }
+        if (call != null) {
+            try {
+                answer = call.get();
+            } catch (RuntimeException failed) {
+                // Not the caller's fault: the request was well formed; it may ask again.
+                SystemServer.log("auth: internal error in user-auth key request " + code + ": "
+                        + failed);
+                answer = Answer.of(UserAuthKeys.UNAVAILABLE);
+            }
         }
         if (reply != null) {
             reply.writeNoException();
@@ -247,10 +261,18 @@ final class UserAuthReleases {
 
     /** REDEEM: a confirmed operation's key encryption key, once. */
     Answer redeem(int uid, long handle) {
+        long now = SystemClock.elapsedRealtime();
         synchronized (mLock) {
             Operation operation = mOperations.get(handle);
             // Another uid's handle is answered as an unknown one.
             if (operation == null || operation.uid != uid || operation.kek == null) {
+                return Answer.of(UserAuthKeys.NOT_AUTHENTICATED);
+            }
+            if (now - operation.confirmedAt >= CONFIRMED_HANDLE_MS) {
+                // Its expiry is due even if the delayed drop has not run yet.
+                Arrays.fill(operation.kek, (byte) 0);
+                operation.kek = null;
+                removeLocked(operation);
                 return Answer.of(UserAuthKeys.NOT_AUTHENTICATED);
             }
             removeLocked(operation);
@@ -345,8 +367,9 @@ final class UserAuthReleases {
             }
             if (operation.kek != null) Arrays.fill(operation.kek, (byte) 0);
             operation.kek = kek;
+            operation.confirmedAt = now;
         }
-        mHost.schedule(() -> expire(operation), CONFIRMED_HANDLE_MS);
+        mHost.schedule(() -> expire(operation, now), CONFIRMED_HANDLE_MS);
         return UserAuthKeys.OK;
     }
 
@@ -435,7 +458,8 @@ final class UserAuthReleases {
         final IBinder client;
         final Request request;
         final long registeredAt;
-        byte[] kek;  // mLock: set by a confirmation, handed out once
+        byte[] kek;          // mLock: set by a confirmation, handed out once
+        long confirmedAt;    // mLock: when kek was set (elapsed realtime)
 
         Operation(long handle, int uid, IBinder client, Request request, long registeredAt) {
             this.handle = handle;
@@ -668,9 +692,13 @@ final class UserAuthReleases {
         }
     }
 
-    private void expire(Operation operation) {
+    /** Drops a confirmed operation whose latest confirmation is the one at {@code confirmedAt}. */
+    private void expire(Operation operation, long confirmedAt) {
         synchronized (mLock) {
-            if (mOperations.get(operation.handle) != operation || operation.kek == null) return;
+            if (mOperations.get(operation.handle) != operation || operation.kek == null
+                    || operation.confirmedAt != confirmedAt) {
+                return;  // redeemed, dropped, or confirmed again since: a later drop is due
+            }
             Arrays.fill(operation.kek, (byte) 0);
             operation.kek = null;
             removeLocked(operation);

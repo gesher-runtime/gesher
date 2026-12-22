@@ -460,7 +460,9 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    generation creates), `REGISTER`, `REDEEM` and `RELEASE` on `auth` through
    `StandIn.Extension` (`UserAuthKeys` holds the codes, statuses, the policy's encoding,
    the HKDF info and the derivation the app's provider will share); a uid keeps at most 16
-   waiting per-use operations. The longest validity seen at `RELEASE` per package and type
+   waiting per-use operations, and `REDEEM` itself refuses a confirmation 5 minutes old.
+   An ephemeral `E` must be a point of P-256 (else `BAD_REQUEST`); an unexpected failure
+   serving a well-formed request is logged and answered `UNAVAILABLE`. The longest validity seen at `RELEASE` per package and type
    is kept in `data/system/keystore-auth-validity` (written atomically when it grows,
    removed with the package through the package manager's removal cleanup). `confirmed(...)` and `lastConfirmation(...)` are the entry
    points step 5's prompt calls after `HelloKeyRoot.unwrap`; until then no key is ever

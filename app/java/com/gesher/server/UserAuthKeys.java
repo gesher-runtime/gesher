@@ -4,6 +4,7 @@
  */
 package com.gesher.server;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
@@ -11,8 +12,10 @@ import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECFieldFp;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.ECParameterSpec;
+import java.security.spec.ECPoint;
 import java.security.spec.EllipticCurve;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
@@ -70,7 +73,9 @@ public final class UserAuthKeys {
     public static final int NOT_AUTHENTICATED = 3;
     /**
      * Windows Hello cannot be used or asked right now (not set up, disabled, a failed
-     * query, the protected runtime): no root is created, existing keys stay intact.
+     * query, the protected runtime, a root record that cannot be read now, or an unexpected
+     * failure serving the request): no root is created, existing keys stay intact, and the
+     * request may be made again.
      */
     public static final int UNAVAILABLE = 4;
     /** The user (or the client's death) canceled the root's setup prompt. */
@@ -249,7 +254,7 @@ public final class UserAuthKeys {
 
     /**
      * A P-256 public key from its SubjectPublicKeyInfo; GeneralSecurityException for any
-     * other encoding or curve.
+     * other encoding or curve, and for a point that is not on P-256 (or is infinity).
      */
     public static ECPublicKey p256PublicKey(byte[] spki) throws GeneralSecurityException {
         if (spki == null || spki.length == 0 || spki.length > 512) {
@@ -259,7 +264,24 @@ public final class UserAuthKeys {
         if (!(key instanceof ECPublicKey) || !isP256(((ECPublicKey) key).getParams())) {
             throw new java.security.spec.InvalidKeySpecException("not a P-256 public key");
         }
+        if (!onP256(((ECPublicKey) key).getW())) {
+            throw new java.security.spec.InvalidKeySpecException("not a point of P-256");
+        }
         return (ECPublicKey) key;
+    }
+
+    /** Whether {@code w} is a finite point of P-256: y^2 = x^3 + ax + b (mod p), x, y < p. */
+    private static boolean onP256(ECPoint w) throws GeneralSecurityException {
+        if (w == null || ECPoint.POINT_INFINITY.equals(w)) return false;
+        EllipticCurve curve = p256().getCurve();
+        BigInteger p = ((ECFieldFp) curve.getField()).getP();
+        BigInteger x = w.getAffineX(), y = w.getAffineY();
+        if (x == null || y == null || x.signum() < 0 || y.signum() < 0 || x.compareTo(p) >= 0
+                || y.compareTo(p) >= 0) {
+            return false;
+        }
+        BigInteger right = x.pow(3).add(curve.getA().multiply(x)).add(curve.getB()).mod(p);
+        return y.multiply(y).mod(p).equals(right);
     }
 
     /** secp256r1's parameters. */

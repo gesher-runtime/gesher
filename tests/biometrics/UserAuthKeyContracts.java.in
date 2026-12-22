@@ -201,7 +201,9 @@ final class UserAuthKeyContracts {
         final List<long[]> due = new ArrayList<>();
         final List<Runnable> work = new ArrayList<>();
         long authenticatorId;
+        volatile RuntimeException ownershipFailure;  // the package manager failing unexpectedly
         public synchronized boolean ownsPackage(int uid, String name) {
+            if (ownershipFailure != null) throw ownershipFailure;
             return packages.getOrDefault(uid, Set.of()).contains(name);
         }
         public synchronized void schedule(Runnable task, long delayMs) {
@@ -1134,6 +1136,33 @@ final class UserAuthKeyContracts {
         check(redeem(APP, h3).status == UserAuthKeys.NOT_AUTHENTICATED && !releases.isOperation(APP, h3),
                 "a confirmed handle not redeemed is dropped after 5 minutes");
 
+        // REDEEM checks the confirmation's age itself, even when the delayed drop runs late.
+        long late = register(APP, new Client(), key).handle;
+        releases.confirmed(APP, STRONG, r.rootKey, r.rootId, late);
+        SystemClock.testNow += UserAuthReleases.CONFIRMED_HANDLE_MS;  // the drop has not run
+        check(redeem(APP, late).status == UserAuthKeys.NOT_AUTHENTICATED && !releases.isOperation(APP, late),
+                "REDEEM refuses a confirmation 5 minutes old though its delayed drop has not run yet");
+        keyHost.runDue();
+
+        // A second confirmation of the same handle: the first one's drop does not cut it short.
+        long twice = register(APP, new Client(), key).handle;
+        releases.confirmed(APP, STRONG, r.rootKey, r.rootId, twice);
+        SystemClock.testNow += 4 * 60 * 1000;
+        releases.confirmed(APP, CRED, r.rootKey, r.rootId, twice);
+        SystemClock.testNow += 60 * 1000;  // the first confirmation's drop is due now
+        keyHost.runDue();
+        Reply second = redeem(APP, twice);
+        check(second.status == UserAuthKeys.OK && Arrays.equals(second.first, key.kek()),
+                "a handle confirmed again is kept 5 minutes from its latest confirmation");
+        long again = register(APP, new Client(), key).handle;
+        releases.confirmed(APP, STRONG, r.rootKey, r.rootId, again);
+        SystemClock.testNow += 60 * 1000;
+        releases.confirmed(APP, STRONG, r.rootKey, r.rootId, again);
+        SystemClock.testNow += UserAuthReleases.CONFIRMED_HANDLE_MS;
+        keyHost.runDue();
+        check(!releases.isOperation(APP, again),
+                "and is dropped 5 minutes after that latest confirmation");
+
         // The process dies: its handles go, confirmed or not.
         Client dying = new Client();
         long h4 = register(APP, dying, key).handle, h5 = register(APP, dying, key).handle;
@@ -1221,6 +1250,27 @@ final class UserAuthKeyContracts {
             p.writeByteArray(key.rootId);
         });
         check(p384.status == UserAuthKeys.BAD_REQUEST, "REGISTER with an E on another curve: BAD_REQUEST");
+        for (byte[] offCurve : new byte[][] {offCurve(key.ephemeral.getPublic().getEncoded()),
+                xNotBelowP(key.ephemeral.getPublic().getEncoded())}) {
+            Reply notOnCurve = transact(APP, PID, UserAuthKeys.REGISTER, p -> {
+                p.writeStrongBinder(new Client());
+                p.writeString(BANK);
+                p.writeByteArray(key.id);
+                p.writeByteArray(key.policy.encode());
+                p.writeByteArray(offCurve);
+                p.writeByteArray(key.rootId);
+            });
+            AppKey timedKey = new AppKey(BANK, timeout(BOTH, 30), created);
+            Reply releaseOff = transact(APP, PID, UserAuthKeys.RELEASE, p -> {
+                p.writeString(BANK);
+                p.writeByteArray(timedKey.id);
+                p.writeByteArray(timedKey.policy.encode());
+                p.writeByteArray(offCurve);
+                p.writeByteArray(timedKey.rootId);
+            });
+            check(notOnCurve.status == UserAuthKeys.BAD_REQUEST && releaseOff.status == UserAuthKeys.BAD_REQUEST,
+                    "an E whose point is not on P-256 (or a coordinate not below p): BAD_REQUEST at REGISTER and RELEASE");
+        }
 
         // A process that lies about its key's policy or id derives a key that does not decrypt.
         long lied = register(APP, new Client(), key, BANK, perUse(CRED).encode()).handle;
@@ -1418,6 +1468,20 @@ final class UserAuthKeyContracts {
         });
         check(extra.handled && extra.status == UserAuthKeys.BAD_REQUEST,
                 "a request with data left over is answered BAD_REQUEST");
+        // An unexpected failure while serving a well-formed request is not the caller's fault.
+        Reply rootForKey = rootCall(APP, PID, true, new Client());
+        AppKey served = new AppKey(BANK, perUse(BOTH), rootForKey);
+        long malformedLogged = SystemServer.count("auth: malformed user-auth key request");
+        long internalLogged = SystemServer.count("auth: internal error in user-auth key request");
+        keyHost.ownershipFailure = new IllegalStateException("package manager failed");
+        Reply failing = register(APP, new Client(), served);
+        keyHost.ownershipFailure = null;
+        check(failing.handled && failing.status == UserAuthKeys.UNAVAILABLE
+                        && SystemServer.count("auth: internal error in user-auth key request") == internalLogged + 1
+                        && SystemServer.count("auth: malformed user-auth key request") == malformedLogged,
+                "an unexpected failure while serving a request is logged as an internal error and answered UNAVAILABLE");
+        check(register(APP, new Client(), served).status == UserAuthKeys.OK,
+                "and the same request succeeds once the failure is gone");
         boolean wrongInterface;
         try {
             Binder.callingUid = APP;
@@ -1450,6 +1514,20 @@ final class UserAuthKeyContracts {
         binder = StandIn.of(IAuthService.class, service).asInterface();
         check(!transact(APP, PID, UserAuthKeys.ROOT, p -> { p.writeInt(0); p.writeStrongBinder(null); }).handled,
                 "an AuthService without the transactions handles none of them");
+    }
+
+    /** A P-256 SubjectPublicKeyInfo whose point is moved off the curve (its last y byte). */
+    static byte[] offCurve(byte[] spki) {
+        byte[] out = spki.clone();
+        out[out.length - 1] ^= 1;
+        return out;
+    }
+
+    /** A P-256 SubjectPublicKeyInfo whose x coordinate is 2^256 - 1, not below p. */
+    static byte[] xNotBelowP(byte[] spki) {
+        byte[] out = spki.clone();
+        Arrays.fill(out, out.length - 64, out.length - 32, (byte) 0xff);
+        return out;
     }
 
     static byte[] made256() {
