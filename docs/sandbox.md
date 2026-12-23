@@ -57,6 +57,18 @@ private directories and refreshes native storage identities before relaunch;
 backup exports only the selected package to the explicitly selected destination.
 Interrupted maintenance is recovered before application admission.
 
+When the machine-wide authority service (`GesherUsbAuthority`) is not running, a
+command that needs the device (`start`, a launch, `list`, an install) first
+starts it through `gesher-usb-authority.exe start-service`, which asks Windows
+for administrator approval. `gesher-app status` and `desktop-state`, the state
+queries the Control Center runs on its own every few seconds while its window is
+shown, never start the service and never retry elevated, so they never ask for
+approval: with the service stopped they fail with `ERROR_SERVICE_NOT_ACTIVE`
+(1062) and say on stderr that the service is not running. The Control Center
+shows that as a stopped device (with Start, which starts the service, and the
+staged Google Play services choice); any other failed status still reads as an
+unavailable device.
+
 Listing accounts still requires Windows elevation. The elevated launcher sends
 only a successful account list back to the requesting launcher over a one-use
 local pipe. Its DACL retains the requesting Windows user's access and permits

@@ -55,12 +55,23 @@ function Sync-PrivateDesktopState {
         }
     } catch { Write-PanelLog "desktop state: $($_.Exception.Message)" }
 }
+# The live refresh reads this every few seconds while the window is shown. status never
+# starts the authority service (GesherUsbAuthority), which would ask Windows for
+# administrator approval; with the service not running it ends with
+# ERROR_SERVICE_NOT_ACTIVE (1062). No device can be reached without the service, so
+# that reads as stopped; Start (or opening an app) starts the service.
 function Get-PrivateDeviceStatus {
     $native = Join-Path $here 'gesher-app.exe'
     if (-not (Test-Path -LiteralPath $native -PathType Leaf)) { return $null }
+    # A failed status writes a line to stderr, which Windows PowerShell 5.1 turns into an
+    # ErrorRecord; under the panel's ErrorActionPreference Stop that would end the call
+    # before its exit code is read. This function's own preference keeps the code.
+    $ErrorActionPreference = 'Continue'
     try {
+        $global:LASTEXITCODE = $null
         $reply = (& $native status 2>$null | Out-String).Trim()
         if ($LASTEXITCODE -eq 0 -and $reply -in @('ready', 'stopped')) { return $reply }
+        if ($LASTEXITCODE -eq 1062) { return 'stopped' }
     } catch { }
     return $null
 }

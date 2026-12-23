@@ -12,6 +12,7 @@
 #include "../../compat/framework/held_installation_code.h"
 #include <aclapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <fcntl.h>
 #include <io.h>
 #include <algorithm>
@@ -1772,6 +1773,64 @@ void AccountElevation() {
   response = saved_response; response_output = saved_output; elevation = {};
   std::puts("PASS account elevation: launcher parent path, real child, reply channel, stdout, stderr and status");
 }
+
+// The Control Center's own state queries (status, desktop-state and its claim)
+// with the authority service stopped, or answering that elevation is required:
+// one authority call, no elevated run (no UAC prompt), and the service's status
+// on the exit code. A command that needs the device still starts the service.
+void StateQueriesNeverElevate() {
+  const DWORD saved_transport = transport, saved_response = response;
+  const std::string saved_output = response_output;
+  wchar_t saved_profile[32768]{};
+  const DWORD saved_profile_length = GetEnvironmentVariableW(L"GESHER_PROFILE", saved_profile,
+      static_cast<DWORD>(std::size(saved_profile)));
+  Check(saved_profile_length < std::size(saved_profile) &&
+      SetEnvironmentVariableW(L"GESHER_PROFILE", L"C:\\Isolated Route Fixture"), "select an isolated profile");
+  const std::vector<std::vector<const wchar_t*>> queries = {
+      {L"status"}, {L"STATUS"}, {L"desktop-state"},
+      {L"desktop-state", L"claim", L"0000000000000000001-0123456789abcdef0123456789abcdef.request"}};
+  response_output.clear();
+  for (const auto& query : queries) {
+    // The service is stopped (or between stop and start): CallPrivateDevice's answer.
+    transport = ERROR_SERVICE_NOT_ACTIVE; response = ERROR_SUCCESS;
+    elevation = {}; elevation.launch_failure = ERROR_CANCELLED;  // nothing runs if it were asked
+    int before = calls;
+    auto result = CaptureRoute(query);
+    Check(static_cast<DWORD>(result.rc) == ERROR_SERVICE_NOT_ACTIVE && calls == before + 1 &&
+        elevation.calls == 0 && result.out.empty(),
+        "a state query with the authority service stopped does not start it");
+    Check(result.err.find("(status 1062)") != std::string::npos && result.err.find("not running") != std::string::npos,
+        "a state query names the stopped service on stderr");
+    // The authority answers that elevation is required: no elevated start either.
+    transport = ERROR_SUCCESS; response = ERROR_ELEVATION_REQUIRED;
+    elevation = {}; elevation.launch_failure = ERROR_CANCELLED;
+    before = calls;
+    result = CaptureRoute(query);
+    Check(static_cast<DWORD>(result.rc) == ERROR_ELEVATION_REQUIRED && calls == before + 1 && elevation.calls == 0,
+        "a state query never retries elevated");
+  }
+  // Commands that need the device keep starting the service, through the
+  // authority's own elevated start-service; a declined prompt is their status.
+  PWSTR programs = nullptr;
+  Check(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, KF_FLAG_DONT_VERIFY, nullptr, &programs)),
+      "resolve the authority's folder");
+  const std::wstring authority = std::wstring(programs) + L"\\Gesher Raw USB Broker\\gesher-usb-authority.exe";
+  CoTaskMemFree(programs);
+  for (const auto& command : std::vector<std::vector<const wchar_t*>>{{L"start"}, {L"list"}, {L"launch", L"org.example.app"}}) {
+    transport = ERROR_SERVICE_NOT_ACTIVE; response = ERROR_SUCCESS;
+    elevation = {}; elevation.launch_failure = ERROR_CANCELLED;
+    const int before = calls;
+    const auto result = CaptureRoute(command);
+    Check(static_cast<DWORD>(result.rc) == ERROR_CANCELLED && calls == before + 1 && elevation.calls == 1 &&
+        elevation.file == authority && elevation.parameters == L"start-service" &&
+        result.err.find("not running") == std::string::npos,
+        "a command that needs the device still starts the stopped authority service");
+  }
+  transport = saved_transport; response = saved_response; response_output = saved_output; elevation = {};
+  Check(SetEnvironmentVariableW(L"GESHER_PROFILE", saved_profile_length ? saved_profile : nullptr),
+      "restore the profile selection");
+  std::puts("PASS state queries: a stopped authority service is not started and no elevation is asked for");
+}
 #endif
 
 // Real Windows access checks and pipe opens against Receiver's production
@@ -2011,6 +2070,7 @@ int wmain(int argc, wchar_t** argv) {
 #ifdef GESHER_TEST_PRIVATE_ELEVATION
   ReaderRetention();
   AccountElevation();
+  StateQueriesNeverElevate();
 #endif
   HeldCodeCheck();
   PublishedFiles();
