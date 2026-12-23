@@ -516,7 +516,7 @@ try {
         try { [void][GesherPermissionRepair]::RepairInstallationStateAtAnchor($Anchor, $desktop, $Level) }
         catch { $code = Get-GesherRepairFailureExit $_.Exception }
         $case = $script:StateNames[$Anchor]
-        Assert-Repair ($code -eq $Exit) "Unsafe installation-state fixture $case was not refused as $Exit (got $code)"
+        Assert-Repair ($code -eq $Exit) "Unsafe installation-state fixture $case was not refused as $Exit (got $code); before: $before"
         Assert-Repair ((Get-StateState $Paths) -ceq $before) "A refused installation-state repair ($case) changed security or created files"
     }
     # Files directly in a repaired directory: File Explorer's Continue gave each
@@ -674,11 +674,19 @@ try {
         @{ Name = 'state-deny'; Root = "$stateGranted(D;;FA;;;S-1-5-21-1-2-3-1001)"; Owner = $stateHealthy; Profile = $stateHealthy; Level = 0 },
         # Neither SYSTEM nor Administrators: the desktop user owns it.
         @{ Name = 'state-wrong-owner'; Root = "O:${desktop}G:SYD:P$basic$explorer"; Owner = $stateHealthy; Profile = $stateHealthy; Level = 0 },
-        @{ Name = 'state-unprotected'; Root = "O:SYG:SYD:$basic$explorer"; Owner = $stateHealthy; Profile = $stateHealthy; Level = 0 },
+        # Written unprotected (AI, no P) after creation: a directory created with an
+        # explicit DACL that has neither flag is presented by GetSecurityInfo as
+        # protected, so it would not test the refusal of an unprotected DACL.
+        @{ Name = 'state-unprotected'; Root = $stateGranted; SetRoot = "O:SYG:SYD:AI$basic$explorer"; Owner = $stateHealthy; Profile = $stateHealthy; Level = 0 },
         # Valid grants above a profile directory that must be refused: nothing above it changes either.
         @{ Name = 'state-refused-below'; Root = $stateGranted; Owner = $stateGranted; Profile = "$stateGranted(A;;FR;;;BU)"; Level = 0 })
     foreach ($case in $refusals) {
         $refusedAnchor = New-StateChain $case.Name $case.Root $case.Owner @{ $profileA = $case.Profile }
+        if ($case.ContainsKey('SetRoot')) {
+            [PermissionRepairFixture]::Secure((Get-StatePath $refusedAnchor), $case.SetRoot)
+            $setAcl = Get-Acl -LiteralPath (Get-StatePath $refusedAnchor)
+            Assert-Repair (-not $setAcl.AreAccessRulesProtected -and @(Get-DesktopEntries $setAcl.Sddl).Count -eq 1) "Fixture $($case.Name) is not an unprotected root with the grant: $($setAcl.Sddl)"
+        }
         Assert-StateRefused $refusedAnchor $case.Level 11 (Get-ChainPaths $refusedAnchor)
     }
     # Refusals for a file in a directory to repair (the profile directory, the
