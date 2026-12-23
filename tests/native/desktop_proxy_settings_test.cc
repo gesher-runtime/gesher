@@ -1,7 +1,8 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // The desktop proxy settings as the protected runtime uses them
 // (compat/net/desktop_proxy_settings.h): Chromium's switches for a protected
-// app's WebView2, and the loopback endpoints its WFP policy admits. Pure
+// app's WebView2 (only for a proxy the app's network rules let it reach), and
+// the loopback endpoints its WFP policy admits. Pure
 // functions; the WFP rules themselves are native_network_policy_test's. The
 // switches are checked with Windows' own command-line parser
 // (CommandLineToArgvW, which Chromium's command line uses).
@@ -60,7 +61,8 @@ bool ExactSwitches(const proxy::Settings& settings) {
              bypass = proxy::detail::Trim(settings.bypass);
   std::vector<std::wstring> expected{L"--before"};
   switch (mode) {
-    case proxy::Mode::kInvalid: if (!arguments.empty()) return false; expected.clear(); break;
+    case proxy::Mode::kInvalid:
+    case proxy::Mode::kUnreachable: if (!arguments.empty()) return false; expected.clear(); break;
     case proxy::Mode::kPac: expected.push_back(L"--proxy-pac-url=" + pac); break;
     case proxy::Mode::kFixed:
       expected.push_back(L"--proxy-server=" + server);
@@ -69,7 +71,7 @@ bool ExactSwitches(const proxy::Settings& settings) {
     case proxy::Mode::kAutoDetect: expected.push_back(L"--proxy-auto-detect"); break;
     case proxy::Mode::kDirect: expected.push_back(L"--no-proxy-server"); break;
   }
-  if (mode == proxy::Mode::kInvalid) return true;
+  if (mode == proxy::Mode::kInvalid || mode == proxy::Mode::kUnreachable) return true;
   expected.push_back(L"--after");
   return Argv(arguments) == expected;
 }
@@ -84,6 +86,39 @@ std::wstring Arguments(bool auto_detect, const wchar_t* pac, const wchar_t* serv
   std::wstring out;
   *mode = proxy::ChromiumArguments(settings, &out);
   return out;
+}
+// An isolated app's reach: INTERNET, and the LAN and PC-localhost grants as
+// given. The PC is DESKTOP-PC (also desktop-pc.corp.example) at 192.168.1.20
+// and 2001:db8:1::20, on the on-link subnets 192.168.1.0/24 and
+// 203.0.113.0/24 (a global subnet on the LAN).
+proxy::Address A4(uint8_t a, uint8_t b, uint8_t c, uint8_t d) { return {4, {a, b, c, d}}; }
+proxy::Reach Isolated(bool lan, bool host, int* reads = nullptr) {
+  proxy::Reach reach;
+  reach.internet = true;
+  reach.private_network = lan;
+  reach.host_loopback = host;
+  reach.host_names = {L"DESKTOP-PC", L"desktop-pc", L"desktop-pc.corp.example."};
+  reach.host_network = [reads](proxy::HostNetwork* network) {
+    if (reads) ++*reads;
+    proxy::Address own6{6, {0x20, 0x01, 0x0d, 0xb8, 0, 1}};
+    own6.bytes[15] = 0x20;
+    network->addresses = {A4(127, 0, 0, 1), A4(192, 168, 1, 20), own6};
+    network->on_link = {{A4(192, 168, 1, 0), 24}, {A4(203, 0, 113, 0), 24}, {A4(0, 0, 0, 0), 0}};
+    return true;
+  };
+  return reach;
+}
+// The mode for these settings and this reach; the switches must be
+// ChromiumArguments' own exactly, or none for kUnreachable.
+proxy::Mode ModeFor(const proxy::Reach& reach, const wchar_t* server, const wchar_t* pac = L"",
+                    bool auto_detect = false) {
+  const proxy::Settings settings{auto_detect, pac, server, L""};
+  std::wstring arguments, unrestricted;
+  const auto mode = proxy::ChromiumArguments(settings, reach, &arguments);
+  proxy::ChromiumArguments(settings, &unrestricted);
+  if (mode == proxy::Mode::kUnreachable ? !arguments.empty() : arguments != unrestricted)
+    return proxy::Mode::kInvalid;
+  return mode;
 }
 }  // namespace
 
@@ -201,6 +236,98 @@ int main() {
     std::wstring many;
     for (int port = 1; port <= 40; ++port) many += L"127.0.0.1:" + std::to_wstring(port) + L";";
     Check(Endpoints(many.c_str()).size() == proxy::kMaxLocalEndpoints, "bounded number of endpoints");
+  }
+
+  // Only a proxy the app can reach becomes its WebView's switch; one its
+  // rules block gives none (kUnreachable), and the WebView goes direct.
+  {
+    using M = proxy::Mode;
+    const auto none = Isolated(false, false), lan = Isolated(true, false), host = Isolated(false, true),
+               all = Isolated(true, true);
+    Check(ModeFor(none, L"127.0.0.1:8080") == M::kFixed, "a loopback proxy: switch without grants");
+    Check(ModeFor(none, L"localhost:8080") == M::kFixed && ModeFor(none, L"[::1]:8080") == M::kFixed,
+          "localhost and ::1: switch without grants");
+    Check(ModeFor(none, L"192.168.1.5:3128") == M::kUnreachable, "a LAN proxy without the LAN grant: no switch");
+    Check(ModeFor(lan, L"192.168.1.5:3128") == M::kFixed, "a LAN proxy with the LAN grant: switch");
+    Check(ModeFor(host, L"192.168.1.5:3128") == M::kUnreachable, "the PC-localhost grant does not reach the LAN");
+    for (const auto* server : {L"10.1.2.3:8080", L"172.16.0.9:8080", L"100.64.0.1:8080", L"169.254.3.4:8080",
+                               L"[fe80::1]:8080", L"[fe80::1%25eth0]:8080", L"[fd00::5]:8080",
+                               L"[::ffff:192.168.1.5]:8080", L"203.0.113.7:8080", L"proxy:8080",
+                               L"proxy.local:8080", L"proxy.home.arpa:8080", L"http://PROXY.Local.:3128"}) {
+      Check(ModeFor(none, server) == M::kUnreachable && ModeFor(lan, server) == M::kFixed,
+            "LAN ranges, on-link subnets and LAN names need the LAN grant");
+    }
+    for (const auto* server : {L"desktop-pc:8080", L"DESKTOP-PC.corp.example:8080", L"desktop-pc.local:8080",
+                               L"192.168.1.20:8080", L"[2001:db8:1::20]:8080"}) {
+      Check(ModeFor(none, server) == M::kUnreachable && ModeFor(lan, server) == M::kUnreachable &&
+                ModeFor(host, server) == M::kFixed,
+            "the PC's own name or address needs the PC-localhost grant, not the LAN grant");
+    }
+    Check(ModeFor(none, L"proxy.example.com:8080") == M::kFixed && ModeFor(none, L"198.51.100.7:8080") == M::kFixed &&
+              ModeFor(none, L"[2001:db8::7]:8080") == M::kFixed && ModeFor(none, L"https://proxy.example:443") == M::kFixed,
+          "a public proxy, by name or address: switch with INTERNET");
+    Check(ModeFor(none, L"http=127.0.0.1:8080;socks=10.0.0.5:1080") == M::kUnreachable &&
+              ModeFor(lan, L"http=127.0.0.1:8080;socks=10.0.0.5:1080") == M::kFixed,
+          "every server of a per-scheme list must be reachable");
+    Check(ModeFor(none, L"127.0.0.1:8080;direct://") == M::kFixed, "direct:// names no server");
+    Check(ModeFor(none, L"quic://127.0.0.1:443") == M::kUnreachable && ModeFor(host, L"quic://127.0.0.1:443") == M::kFixed,
+          "loopback the permits do not admit needs the PC-localhost grant");
+    Check(ModeFor(none, L"filter.localhost:8080") == M::kUnreachable && ModeFor(host, L"filter.localhost:8080") == M::kFixed,
+          "*.localhost is loopback");
+    {
+      std::wstring many;
+      for (int port = 1; port <= 17; ++port) many += L"127.0.0.1:" + std::to_wstring(port) + L";";
+      Check(ModeFor(none, many.c_str()) == M::kUnreachable, "loopback beyond the admitted 16 is not reached");
+    }
+    for (const auto* server : {L"127.1:8080", L"0x7f.0.0.1:8080", L"2130706433:8080", L"10.1:8080",
+                               L"pr%6fxy.example:8080", L"[::]:8080", L"[zz::1]:8080", L"quic://proxy.example"}) {
+      Check(ModeFor(lan, server) == M::kUnreachable && ModeFor(host, server) == M::kUnreachable &&
+                ModeFor(all, server) == M::kFixed,
+            "a host Gesher cannot judge needs every grant");
+    }
+    // The PAC script's own address, judged the same way.
+    Check(ModeFor(none, L"", L"http://127.0.0.1:9000/proxy.pac") == M::kPac, "a loopback PAC script: switch");
+    Check(ModeFor(none, L"", L"http://192.168.1.2/proxy.pac") == M::kUnreachable,
+          "a PAC script on the LAN without the LAN grant: no switch");
+    Check(ModeFor(lan, L"", L"http://192.168.1.2/proxy.pac") == M::kPac, "a PAC script on the LAN with the grant");
+    Check(ModeFor(none, L"", L"http://wpad/wpad.dat") == M::kUnreachable, "a PAC script on a LAN name: no switch");
+    Check(ModeFor(none, L"", L"https://pac.example.com/proxy.pac") == M::kPac, "a public PAC script: switch");
+    Check(ModeFor(none, L"", L"http://desktop-pc:8080/proxy.pac") == M::kUnreachable &&
+              ModeFor(host, L"", L"http://desktop-pc:8080/proxy.pac") == M::kPac,
+          "a PAC script by the PC's name needs the PC-localhost grant");
+    Check(ModeFor(none, L"", L"file://C:/proxy.pac") == M::kUnreachable && ModeFor(all, L"", L"file://C:/proxy.pac") == M::kPac,
+          "a PAC URL that is not http(s) is not judged");
+    Check(ModeFor(none, L"127.0.0.1:8080", L"http://192.168.1.2/proxy.pac") == M::kUnreachable,
+          "the mode stays the PR's: an unreachable PAC script gives no switches, not the server's");
+    // Automatic detection and no proxy are unchanged.
+    Check(ModeFor(none, L"", L"", true) == M::kAutoDetect, "automatic detection: unchanged");
+    Check(ModeFor(none, L"") == M::kDirect, "no proxy: unchanged");
+    // No INTERNET: nothing is reached.
+    proxy::Reach offline = Isolated(true, true);
+    offline.internet = false;
+    Check(ModeFor(offline, L"127.0.0.1:8080") == M::kUnreachable && ModeFor(offline, L"proxy.example.com:80") == M::kUnreachable,
+          "without INTERNET no proxy is reached");
+    // Not in an AppContainer: Gesher's rules do not apply.
+    proxy::Reach unisolated;
+    unisolated.unrestricted = true;
+    Check(ModeFor(unisolated, L"192.168.1.5:3128") == M::kFixed && ModeFor(unisolated, L"desktop-pc:8080") == M::kFixed,
+          "an unisolated app keeps every switch");
+    // The PC's addresses are read once, and only for an address literal.
+    int reads = 0;
+    const auto counted = Isolated(false, false, &reads);
+    ModeFor(counted, L"127.0.0.1:8080;localhost:8081;proxy.example:80");
+    Check(reads == 0, "names and loopback need no address table");
+    reads = 0;
+    std::wstring arguments;
+    proxy::ChromiumArguments(proxy::Settings{false, L"", L"198.51.100.7:80;198.51.100.8:80", L""}, counted, &arguments);
+    Check(reads == 1, "the address table is read once");
+    proxy::Reach unreadable = Isolated(true, false);
+    unreadable.host_network = [](proxy::HostNetwork*) { return false; };
+    Check(ModeFor(unreadable, L"198.51.100.7:8080") == M::kUnreachable && ModeFor(unreadable, L"127.0.0.1:8080") == M::kFixed &&
+              ModeFor(unreadable, L"proxy.example:8080") == M::kFixed,
+          "without the PC's addresses an address literal is not judged; loopback and names are");
+    // Hardening first: a refused value is still kInvalid.
+    Check(ModeFor(none, L"10.0.0.1:8080\\") == M::kInvalid, "an unusable value is still refused as before");
   }
 
   // The publication: subscribers hear only changes, while alive.

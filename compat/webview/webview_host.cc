@@ -6,6 +6,10 @@
 #include "../net/desktop_proxy_settings.h"
 #include "../net/desktop_resources_snapshot.h"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 #include <shobjidl.h>
 #include <bcrypt.h>
 #include <urlmon.h>
@@ -536,6 +540,123 @@ class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions,
   std::wstring target_ = L"86.0.616.0";
 };
 
+// What this process's app may reach (net::desktop_proxy::Reach): the logical
+// grants on its AppContainer token (the capabilities gesherInternet, gesherLan
+// and gesherHostLoopback, which NativeNetworkPolicy's WFP rules follow, as the
+// broker reads them in brokered_network.cc), the PC's names, and its addresses
+// and on-link prefixes when an address literal needs them. A process outside
+// an AppContainer (an unisolated app) is not restricted by Gesher's rules. A
+// token that cannot be read grants nothing: a judged proxy then gets no
+// switches, as before the desktop settings were given.
+bool TokenCapability(const TOKEN_GROUPS& groups, const wchar_t* name) {
+  using Derive = BOOL(WINAPI*)(LPCWSTR, PSID**, DWORD*, PSID**, DWORD*);
+  const HMODULE module = GetModuleHandleW(L"kernelbase.dll");
+  const auto derive = module ? reinterpret_cast<Derive>(reinterpret_cast<void*>(
+      GetProcAddress(module, "DeriveCapabilitySidsFromName"))) : nullptr;
+  PSID* group_sids = nullptr;
+  PSID* capability_sids = nullptr;
+  DWORD group_count = 0, capability_count = 0;
+  if (!derive || !derive(name, &group_sids, &group_count, &capability_sids, &capability_count)) return false;
+  bool found = false;
+  for (DWORD i = 0; i < groups.GroupCount && capability_sids && capability_count; ++i) {
+    const auto& group = groups.Groups[i];
+    if ((group.Attributes & SE_GROUP_ENABLED) && !(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) &&
+        EqualSid(group.Sid, capability_sids[0]))
+      found = true;
+  }
+  for (DWORD i = 0; group_sids && i < group_count; ++i) LocalFree(group_sids[i]);
+  LocalFree(group_sids);
+  for (DWORD i = 0; capability_sids && i < capability_count; ++i) LocalFree(capability_sids[i]);
+  LocalFree(capability_sids);
+  return found;
+}
+
+bool HostNetwork(net::desktop_proxy::HostNetwork* network) {
+  using Addresses = NETIO_STATUS(WINAPI*)(ADDRESS_FAMILY, PMIB_UNICASTIPADDRESS_TABLE*);
+  using Routes = NETIO_STATUS(WINAPI*)(ADDRESS_FAMILY, PMIB_IPFORWARD_TABLE2*);
+  using Free = void(WINAPI*)(PVOID);
+  static const HMODULE module = LoadLibraryExW(L"iphlpapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  const auto procedure = [](const char* name) {
+    return module ? reinterpret_cast<void*>(GetProcAddress(module, name)) : nullptr;
+  };
+  const auto addresses = reinterpret_cast<Addresses>(procedure("GetUnicastIpAddressTable"));
+  const auto routes = reinterpret_cast<Routes>(procedure("GetIpForwardTable2"));
+  const auto release = reinterpret_cast<Free>(procedure("FreeMibTable"));
+  if (!addresses || !routes || !release) return false;
+  const auto convert = [](const SOCKADDR_INET& in, net::desktop_proxy::Address* out) {
+    if (in.si_family == AF_INET) {
+      *out = {4, {}};
+      memcpy(out->bytes.data(), &in.Ipv4.sin_addr, 4);
+      return true;
+    }
+    if (in.si_family == AF_INET6) {
+      *out = {6, {}};
+      memcpy(out->bytes.data(), &in.Ipv6.sin6_addr, 16);
+      return true;
+    }
+    return false;
+  };
+  PMIB_UNICASTIPADDRESS_TABLE unicast = nullptr;
+  if (addresses(AF_UNSPEC, &unicast) != NO_ERROR || !unicast) return false;
+  for (ULONG i = 0; i < unicast->NumEntries && i < 16384; ++i) {
+    net::desktop_proxy::Address address;
+    if (convert(unicast->Table[i].Address, &address)) network->addresses.push_back(address);
+  }
+  release(unicast);
+  PMIB_IPFORWARD_TABLE2 table = nullptr;
+  if (routes(AF_UNSPEC, &table) != NO_ERROR || !table) return false;
+  for (ULONG i = 0; i < table->NumEntries && i < 16384; ++i) {
+    const auto& row = table->Table[i];
+    net::desktop_proxy::Address next_hop;
+    if (!row.DestinationPrefix.PrefixLength || !convert(row.NextHop, &next_hop) ||
+        next_hop.bytes != std::array<uint8_t, 16>{})
+      continue;
+    net::desktop_proxy::Prefix prefix;
+    if (convert(row.DestinationPrefix.Prefix, &prefix.address)) {
+      prefix.bits = row.DestinationPrefix.PrefixLength;
+      network->on_link.push_back(prefix);
+    }
+  }
+  release(table);
+  return true;
+}
+
+net::desktop_proxy::Reach ProcessReach() {
+  net::desktop_proxy::Reach reach;
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    DWORD contained = 0, size = 0;
+    if (GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof(contained), &size)) {
+      if (!contained) {
+        reach.unrestricted = true;
+      } else {
+        size = 0;
+        GetTokenInformation(token, TokenCapabilities, nullptr, 0, &size);
+        std::vector<BYTE> bytes(size >= offsetof(TOKEN_GROUPS, Groups) && size <= 65536 ? size : 0);
+        if (!bytes.empty() && GetTokenInformation(token, TokenCapabilities, bytes.data(), size, &size)) {
+          const auto& groups = *reinterpret_cast<const TOKEN_GROUPS*>(bytes.data());
+          if (groups.GroupCount <= 256 &&
+              bytes.size() >= offsetof(TOKEN_GROUPS, Groups) + groups.GroupCount * sizeof(SID_AND_ATTRIBUTES)) {
+            reach.internet = TokenCapability(groups, L"gesherInternet");
+            reach.private_network = TokenCapability(groups, L"gesherLan");
+            reach.host_loopback = TokenCapability(groups, L"gesherHostLoopback");
+          }
+        }
+      }
+    }
+    CloseHandle(token);
+  }
+  for (const auto format : {ComputerNameNetBIOS, ComputerNameDnsHostname, ComputerNameDnsFullyQualified,
+                            ComputerNamePhysicalNetBIOS, ComputerNamePhysicalDnsHostname,
+                            ComputerNamePhysicalDnsFullyQualified}) {
+    wchar_t name[256];
+    DWORD length = static_cast<DWORD>(std::size(name));
+    if (GetComputerNameExW(format, name, &length) && length) reach.host_names.emplace_back(name, length);
+  }
+  reach.host_network = HostNetwork;
+  return reach;
+}
+
 // In the protected runtime WebView2 runs under the private runtime account,
 // whose own Windows proxy settings are not the user's. The desktop user's
 // settings, which the authority publishes for the app (proxy.properties, also
@@ -583,8 +704,11 @@ std::wstring DesktopProxyArguments() {
   settings.pac_url = properties["autoConfigUrl"];
   settings.proxy = properties["proxy"];
   settings.bypass = properties["bypass"];
+  // A proxy or PAC script this app's network rules block (a LAN proxy
+  // without the LAN grant, the PC's own name without the PC-localhost grant)
+  // gets no switches: the WebView goes direct, as before (docs/webview.md).
   std::wstring arguments;
-  const auto mode = net::desktop_proxy::ChromiumArguments(settings, &arguments);
+  const auto mode = net::desktop_proxy::ChromiumArguments(settings, ProcessReach(), &arguments);
   fprintf(stderr, "gesher-webview: the desktop proxy settings: %s\n", net::desktop_proxy::ModeName(mode));
   return arguments;
 }

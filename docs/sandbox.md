@@ -219,11 +219,12 @@ transparent filter's redirection already applies to them, while an Android
 client that uses a configured proxy on loopback still needs the PC-localhost
 grant (the broker admits only the grant).
 
-**Known limitation (pending a maintainer decision):** only loopback proxies are
-admitted. When the desktop user's proxy is on the LAN or names the PC by its
-own name or LAN address, an isolated app without the LAN (or PC-localhost)
-grant still gets that proxy in its WebView's switches (docs/webview.md), and its
-pages fail to connect instead of going direct.
+Only loopback proxies are admitted. When the desktop user's proxy or PAC
+script is on the LAN, or names the PC by its own name or address, an isolated
+app without the LAN (or PC-localhost) grant does not get it in its WebView's
+switches: its WebView goes direct, as before (docs/webview.md, "Proxy settings
+and local content filters in the protected runtime", which gives the exact
+rule; a dotted name is judged by the name alone, without resolving it).
 
 ### App isolation settings
 

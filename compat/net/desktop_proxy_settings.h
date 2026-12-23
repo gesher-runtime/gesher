@@ -8,11 +8,16 @@
 // - LocalEndpoints: the loopback endpoints those settings name (a proxy
 //   server on this PC, or the PAC script's own address), the only PC-localhost
 //   destinations the authority admits for an app without the PC-localhost grant.
+// - ChromiumArguments with a Reach: the same switches, or none when the proxy
+//   or PAC script they name is one the app's network rules do not let it reach
+//   (a LAN proxy without the LAN grant, the PC's own name without the
+//   PC-localhost grant), so that its WebView goes direct as before.
 //
 // Pure functions without Winsock, shared by the authority and the WebView host.
 #pragma once
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,7 +32,7 @@ struct Settings {
 };
 
 // What ChromiumArguments chose, for the log (values are not logged).
-enum class Mode { kInvalid, kPac, kFixed, kAutoDetect, kDirect };
+enum class Mode { kInvalid, kPac, kFixed, kAutoDetect, kDirect, kUnreachable };
 
 inline const char* ModeName(Mode mode) {
   switch (mode) {
@@ -35,6 +40,9 @@ inline const char* ModeName(Mode mode) {
     case Mode::kFixed: return "proxy server";
     case Mode::kAutoDetect: return "automatic detection";
     case Mode::kDirect: return "no proxy";
+    case Mode::kUnreachable:
+      return "a proxy or PAC script this app's network access does not reach "
+             "(no switches: the runtime account's settings apply, as before)";
     case Mode::kInvalid: break;
   }
   return "not usable as switches (the runtime account's settings apply)";
@@ -274,18 +282,17 @@ inline uint16_t DefaultPort(std::wstring_view scheme) {
 }
 }  // namespace detail
 
-// The loopback endpoints of WinHTTP's proxy list ("host:port",
+namespace detail {
+// Each entry of WinHTTP's proxy list ("host:port",
 // "http=host:port;https=host:port", "socks=host:port", with optional
-// "scheme://"; ';', ',' and whitespace separate entries) and of the PAC
-// script's own URL. A PAC script's answers and WPAD are not known in advance:
-// they are not included (docs/webview.md).
-inline std::vector<LocalEndpoint> LocalEndpoints(const Settings& settings) {
-  std::vector<LocalEndpoint> endpoints;
-  const std::wstring_view list(settings.proxy);
+// "scheme://"; ';', ',' and whitespace separate entries), lower-cased, as the
+// proxy's scheme and the rest ("host[:port][/...]").
+template <typename Entry>
+void ForEachProxy(std::wstring_view list, Entry&& entry_fn) {
   size_t at = 0;
   while (at < list.size()) {
     const auto end = list.find_first_of(L"; \t,\r\n", at);
-    const auto entry = detail::LowerText(list.substr(at, end == std::wstring_view::npos ? std::wstring_view::npos : end - at));
+    const auto entry = LowerText(list.substr(at, end == std::wstring_view::npos ? std::wstring_view::npos : end - at));
     at = end == std::wstring_view::npos ? list.size() : end + 1;
     if (entry.empty()) continue;
     std::wstring_view value(entry), key;
@@ -295,12 +302,23 @@ inline std::vector<LocalEndpoint> LocalEndpoints(const Settings& settings) {
     const auto separator = value.find(L"://");
     if (separator != std::wstring_view::npos) { scheme = value.substr(0, separator); value = value.substr(separator + 3); }
     else if (key == L"https" || key == L"ftp") scheme = L"http";  // "https=host" is an HTTP proxy for https URLs
+    entry_fn(scheme, value);
+  }
+}
+}  // namespace detail
+
+// The loopback endpoints of WinHTTP's proxy list (detail::ForEachProxy) and
+// of the PAC script's own URL. A PAC script's answers and WPAD are not known
+// in advance: they are not included (docs/webview.md).
+inline std::vector<LocalEndpoint> LocalEndpoints(const Settings& settings) {
+  std::vector<LocalEndpoint> endpoints;
+  detail::ForEachProxy(settings.proxy, [&endpoints](std::wstring_view scheme, std::wstring_view value) {
     const uint16_t default_port = detail::DefaultPort(scheme);
     std::wstring host;
     uint16_t port = 0;
     if (default_port && detail::Authority(value, default_port, &host, &port))
       detail::LoopbackHost(host, port, &endpoints);
-  }
+  });
   const auto pac = detail::LowerText(detail::Trim(settings.pac_url));
   const auto separator = pac.find(L"://");
   if (separator != std::wstring::npos) {
@@ -312,6 +330,238 @@ inline std::vector<LocalEndpoint> LocalEndpoints(const Settings& settings) {
       detail::LoopbackHost(host, port, &endpoints);
   }
   return endpoints;
+}
+
+// What an isolated (AppContainer) app's WebView can reach, mirroring
+// NativeNetworkPolicy's WFP rules (docs/sandbox.md): with INTERNET, public
+// destinations and the loopback endpoints LocalEndpoints admits; the LAN (the
+// private ranges and on-link subnets) only with the LAN grant; loopback and
+// the PC's own addresses only with the PC-localhost grant; nothing without
+// INTERNET.
+struct Address {
+  uint32_t family = 0;                 // 4 or 6
+  std::array<uint8_t, 16> bytes{};     // network byte order; IPv4 in the first 4
+};
+struct Prefix {
+  Address address;
+  uint8_t bits = 0;
+};
+// The PC's own unicast addresses and its on-link route prefixes (no next hop,
+// a nonzero length), as NativeNetworkPolicy reads them.
+struct HostNetwork {
+  std::vector<Address> addresses;
+  std::vector<Prefix> on_link;
+};
+struct Reach {
+  // Not in an AppContainer (an unisolated app): Gesher's rules do not apply.
+  bool unrestricted = false;
+  bool internet = false, private_network = false, host_loopback = false;
+  // The PC's own names (NetBIOS, DNS host and fully qualified names).
+  std::vector<std::wstring> host_names;
+  // Reads HostNetwork; called at most once, only for an address literal.
+  // Absent, or false: such an address cannot be judged and is not reached.
+  std::function<bool(HostNetwork*)> host_network;
+};
+
+// Where a proxy's host is, as the app's rules see it.
+enum class Destination {
+  kLocalProxy,  // loopback endpoints that LocalEndpoints admits (all of them)
+  kLoopback,    // other loopback: needs the PC-localhost grant
+  kHost,        // the PC's own address or name: needs the PC-localhost grant
+  kPrivate,     // the LAN: needs the LAN grant
+  kPublic,      // anything else: INTERNET suffices
+  kUnknown,     // not judged: reached only with every grant
+};
+
+namespace detail {
+inline bool InPrefix(const Address& address, const Address& prefix, uint8_t bits) {
+  if (address.family != prefix.family || bits > (address.family == 4 ? 32 : 128)) return false;
+  for (size_t i = 0; bits; ++i) {
+    const uint8_t take = bits >= 8 ? 8 : bits;
+    const uint8_t mask = static_cast<uint8_t>(0xff << (8 - take));
+    if ((address.bytes[i] & mask) != (prefix.bytes[i] & mask)) return false;
+    bits = static_cast<uint8_t>(bits - take);
+  }
+  return true;
+}
+// The ranges NativeNetworkPolicy always treats as private (Snapshot in
+// native_network_policy.cc), whatever the routes say.
+inline bool FixedPrivate(const Address& address) {
+  const auto& b = address.bytes;
+  if (address.family == 4)
+    return b[0] == 0 || b[0] == 10 || (b[0] == 100 && (b[1] & 0xc0) == 64) || (b[0] == 169 && b[1] == 254) ||
+           (b[0] == 172 && (b[1] & 0xf0) == 16) || (b[0] == 192 && b[1] == 168) || (b[0] & 0xe0) == 224;
+  return (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) || b[0] == 0xff;
+}
+inline bool EndsWith(std::wstring_view text, std::wstring_view suffix) {
+  return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
+}
+// The URL standard's "ends in a number": a host Chromium reads as an IPv4
+// address (127.1, 0x7f.1, 2130706433), unless it is a strict dotted quad.
+inline bool EndsInNumber(std::wstring_view name) {
+  const auto dot = name.rfind(L'.');
+  const auto last = dot == std::wstring_view::npos ? name : name.substr(dot + 1);
+  if (last.empty()) return false;
+  bool digits = true;
+  for (wchar_t c : last) digits = digits && c >= L'0' && c <= L'9';
+  if (digits) return true;
+  if (last.size() < 2 || last[0] != L'0' || last[1] != L'x') return false;
+  for (wchar_t c : last.substr(2))
+    if (HexDigit(c) < 0) return false;
+  return true;
+}
+inline std::wstring HostName(std::wstring_view name) {
+  std::wstring out = LowerText(Trim(name));
+  if (!out.empty() && out.back() == L'.') out.pop_back();
+  return out;
+}
+
+// Classifies the hosts of one settings' proxies for one app.
+class Classifier {
+ public:
+  Classifier(const Settings& settings, const Reach& reach) : admitted_(LocalEndpoints(settings)), reach_(reach) {}
+
+  Destination Classify(std::wstring_view host, uint16_t port) {
+    std::vector<LocalEndpoint> loopback;
+    if (LoopbackHost(host, port, &loopback)) {
+      for (const auto& endpoint : loopback) {
+        bool admitted = false;
+        for (const auto& known : admitted_) admitted = admitted || known == endpoint;
+        if (!admitted) return Destination::kLoopback;
+      }
+      return Destination::kLocalProxy;
+    }
+    std::wstring name = LowerText(host);
+    const bool bracketed = name.size() >= 2 && name.front() == L'[' && name.back() == L']';
+    if (bracketed) name = name.substr(1, name.size() - 2);
+    else if (!name.empty() && name.back() == L'.') name.pop_back();
+    if (name.empty()) return Destination::kUnknown;
+    if (bracketed) {
+      // A zone (fe80::1%12) names a link: the address is link-local anyway.
+      const auto zone = name.find(L'%');
+      std::array<uint8_t, 16> v6{};
+      if (!ParseIpv6(std::wstring_view(name).substr(0, zone), &v6) || v6 == std::array<uint8_t, 16>{})
+        return Destination::kUnknown;
+      Address address{6, v6};
+      bool mapped = v6[10] == 0xff && v6[11] == 0xff;
+      for (size_t i = 0; i < 10; ++i) mapped = mapped && v6[i] == 0;
+      if (mapped) {
+        // Windows classifies mapped IPv4 traffic at its IPv4 layers.
+        address = Address{4, {}};
+        for (size_t i = 0; i < 4; ++i) address.bytes[i] = v6[12 + i];
+      }
+      return ClassifyAddress(address);
+    }
+    std::array<uint8_t, 4> v4{};
+    if (ParseIpv4(name, &v4)) {
+      Address address{4, {}};
+      for (size_t i = 0; i < 4; ++i) address.bytes[i] = v4[i];
+      return ClassifyAddress(address);
+    }
+    // A name. Chromium resolves it when it connects; Gesher judges it by the
+    // name alone. Anything Chromium could read otherwise than as written
+    // (non-ASCII, escapes, a numeric IPv4 form) is not judged.
+    for (wchar_t c : name)
+      if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_' || c == L'.'))
+        return Destination::kUnknown;
+    if (EndsInNumber(name)) return Destination::kUnknown;
+    // Chromium answers *.localhost with loopback itself.
+    if (EndsWith(name, L".localhost")) return Destination::kLoopback;
+    for (const auto& own : reach_.host_names) {
+      const auto pc = HostName(own);
+      if (pc.empty()) continue;
+      if (name == pc || name == pc + L".local") return Destination::kHost;
+    }
+    // A single-label name (resolved through the DNS suffix, LLMNR or
+    // NetBIOS), an mDNS name (.local) or a home network name (.home.arpa) is
+    // on the LAN.
+    if (name.find(L'.') == std::wstring::npos || EndsWith(name, L".local") || EndsWith(name, L".home.arpa"))
+      return Destination::kPrivate;
+    return Destination::kPublic;
+  }
+
+  bool Reachable(Destination destination) const {
+    if (reach_.unrestricted) return true;
+    if (!reach_.internet) return false;
+    switch (destination) {
+      case Destination::kLocalProxy:
+      case Destination::kPublic: return true;
+      case Destination::kLoopback:
+      case Destination::kHost: return reach_.host_loopback;
+      case Destination::kPrivate: return reach_.private_network;
+      case Destination::kUnknown: break;
+    }
+    return reach_.private_network && reach_.host_loopback;
+  }
+
+  // The PAC script's own URL: only http and https are judged by their host.
+  bool PacReachable(std::wstring_view pac_url) {
+    const auto pac = LowerText(Trim(pac_url));
+    const auto separator = pac.find(L"://");
+    if (separator == std::wstring::npos) return Reachable(Destination::kUnknown);
+    const std::wstring_view scheme(pac.data(), separator);
+    std::wstring host;
+    uint16_t port = 0;
+    if ((scheme != L"http" && scheme != L"https") ||
+        !Authority(std::wstring_view(pac).substr(separator + 3), DefaultPort(scheme), &host, &port))
+      return Reachable(Destination::kUnknown);
+    return Reachable(Classify(host, port));
+  }
+
+  // Every proxy server of the list; direct:// entries name none.
+  bool ServersReachable(std::wstring_view list) {
+    bool reachable = true;
+    ForEachProxy(list, [this, &reachable](std::wstring_view scheme, std::wstring_view value) {
+      if (!reachable || scheme == L"direct") return;
+      std::wstring host;
+      uint16_t port = 0;
+      reachable = Authority(value, DefaultPort(scheme), &host, &port) ? Reachable(Classify(host, port))
+                                                                      : Reachable(Destination::kUnknown);
+    });
+    return reachable;
+  }
+
+ private:
+  Destination ClassifyAddress(const Address& address) {
+    if (!read_) {
+      read_ = true;
+      known_ = reach_.host_network && reach_.host_network(&network_);
+    }
+    if (!known_) return Destination::kUnknown;
+    for (const auto& own : network_.addresses)
+      if (InPrefix(address, own, address.family == 4 ? 32 : 128)) return Destination::kHost;
+    if (FixedPrivate(address)) return Destination::kPrivate;
+    for (const auto& prefix : network_.on_link)
+      if (prefix.bits && InPrefix(address, prefix.address, prefix.bits)) return Destination::kPrivate;
+    return Destination::kPublic;
+  }
+
+  std::vector<LocalEndpoint> admitted_;
+  const Reach& reach_;
+  bool read_ = false, known_ = false;
+  HostNetwork network_;
+};
+}  // namespace detail
+
+// The switches for one app (docs/webview.md): ChromiumArguments', unless the
+// PAC script's URL or a proxy server they name is a destination the app's
+// network rules (reach) block. Then none at all (kUnreachable): its WebView
+// uses the runtime account's settings, as it did before the desktop user's
+// settings were given to WebView2, instead of a proxy it cannot connect to.
+// Automatic detection and no proxy are given as ChromiumArguments gives them;
+// WPAD's answer is not known in advance.
+inline Mode ChromiumArguments(const Settings& settings, const Reach& reach, std::wstring* arguments) {
+  std::wstring candidate;
+  const Mode mode = ChromiumArguments(settings, &candidate);
+  arguments->clear();
+  if (!reach.unrestricted && (mode == Mode::kPac || mode == Mode::kFixed)) {
+    detail::Classifier classifier(settings, reach);
+    if (!(mode == Mode::kPac ? classifier.PacReachable(settings.pac_url)
+                             : classifier.ServersReachable(detail::Trim(settings.proxy))))
+      return Mode::kUnreachable;
+  }
+  *arguments = std::move(candidate);
+  return mode;
 }
 
 }  // namespace gesher::net::desktop_proxy
