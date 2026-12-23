@@ -710,12 +710,16 @@ try {
         @{ Name = 'state-file-explicit-and-inherited'; Sddl = "O:SYG:SYD:AI(A;;FR;;;$desktop)$inheritedAces" },
         @{ Name = 'state-file-other-mask'; Sddl = "O:SYG:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FR;;;$desktop)" },
         @{ Name = 'state-file-deny'; Sddl = "O:SYG:SYD:AI(D;;FA;;;$desktop)$inheritedAces" },
-        @{ Name = 'state-file-two-copies'; Sddl = "$fileInherited(A;ID;FA;;;$desktop)" },
         @{ Name = 'state-file-user-owner'; Sddl = "O:${desktop}G:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;$desktop)" },
         @{ Name = 'state-file-user-owner-only'; Sddl = "O:${desktop}G:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)" },
         @{ Name = 'state-file-other-trustee'; Sddl = "O:SYG:SYD:AI(A;;FA;;;BU)$inheritedAces" },
         @{ Name = 'state-file-protected-everyone'; Sddl = 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;WD)' },
-        @{ Name = 'state-file-protected-copy'; Sddl = "O:SYG:SYD:P(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;$desktop)" },
+        # Inheritance turned off with the inherited entries kept, as File
+        # Explorer does: a protected copy of the grant as an explicit entry. (A
+        # second inherited copy of the grant, or inherited entries under P, can
+        # only be written raw, and GetSecurityInfo, which the broker and the
+        # helper read through, never presents them as written.)
+        @{ Name = 'state-file-protected-copy'; Sddl = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$desktop)" },
         # A file that is changed holds nothing but what it inherited for SYSTEM,
         # Administrators and the desktop user (as the broker creates its files),
         # though a file that is left as it is may grant a service or a package.
