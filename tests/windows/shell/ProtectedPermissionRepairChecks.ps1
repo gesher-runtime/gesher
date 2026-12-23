@@ -510,13 +510,17 @@ try {
     function Get-StateState([string[]] $Paths) {
         return (@($Paths | ForEach-Object { $_ + '|' + (Get-Acl -LiteralPath $_).Sddl + '|' + @(Get-ChildItem -LiteralPath $_ -Force).Count }) -join "`n")
     }
-    function Assert-StateRefused([string] $Anchor, [int] $Level, [int] $Exit, [string[]] $Paths) {
+    # $Reason, when given, is a part of the refusal's message: the fixture is
+    # refused for that reason, not for another one that gives the same exit.
+    function Assert-StateRefused([string] $Anchor, [int] $Level, [int] $Exit, [string[]] $Paths, [string] $Reason = $null) {
         $before = Get-StateState $Paths
         $code = $null
+        $message = $null
         try { [void][GesherPermissionRepair]::RepairInstallationStateAtAnchor($Anchor, $desktop, $Level) }
-        catch { $code = Get-GesherRepairFailureExit $_.Exception }
+        catch { $code = Get-GesherRepairFailureExit $_.Exception; $message = $_.Exception.GetBaseException().Message }
         $case = $script:StateNames[$Anchor]
         Assert-Repair ($code -eq $Exit) "Unsafe installation-state fixture $case was not refused as $Exit (got $code); before: $before"
+        if ($Reason) { Assert-Repair ($message -like "*$Reason*") "Installation-state fixture $case was refused for another reason: $message" }
         Assert-Repair ((Get-StateState $Paths) -ceq $before) "A refused installation-state repair ($case) changed security or created files"
     }
     # Files directly in a repaired directory: File Explorer's Continue gave each
@@ -696,9 +700,12 @@ try {
             }
             Set-Acl -LiteralPath (Get-StatePath $refusedAnchor) -AclObject $setAcl
             $setAcl = Get-Acl -LiteralPath (Get-StatePath $refusedAnchor)
-            Assert-Repair (-not $setAcl.AreAccessRulesProtected -and @(Get-DesktopEntries $setAcl.Sddl).Count -eq 1) "Fixture $($case.Name) is not an unprotected root with the grant: $($setAcl.Sddl)"
+            Assert-Repair (-not $setAcl.AreAccessRulesProtected -and @(Get-DesktopEntries $setAcl.Sddl).Count -eq 1 -and
+                @('S-1-5-18', 'S-1-5-32-544') -contains $setAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value) "Fixture $($case.Name) is not an unprotected root with the grant: $($setAcl.Sddl)"
         }
-        Assert-StateRefused $refusedAnchor $case.Level 11 (Get-ChainPaths $refusedAnchor)
+        $reason = $null
+        if ($case.ContainsKey('Unprotect')) { $reason = 'owned protected DACL' }
+        Assert-StateRefused $refusedAnchor $case.Level 11 (Get-ChainPaths $refusedAnchor) $reason
     }
     # Refusals for a file in a directory to repair (the profile directory, the
     # root and the desktop user's directory carry the grant too, so nothing
@@ -716,10 +723,12 @@ try {
         @{ Name = 'state-file-protected-everyone'; Sddl = 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;WD)' },
         # Inheritance turned off with the inherited entries kept, as File
         # Explorer does: a protected copy of the grant as an explicit entry. (A
-        # second inherited copy of the grant, or inherited entries under P, can
-        # only be written raw, and GetSecurityInfo, which the broker and the
-        # helper read through, never presents them as written.)
+        # second inherited copy of the grant can only be written raw, and
+        # GetSecurityInfo presents it as one: see state-file-two-copies below.)
         @{ Name = 'state-file-protected-copy'; Sddl = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$desktop)" },
+        # Inherited entries under P, written raw: refused whether Windows
+        # presents the inherited flags or not.
+        @{ Name = 'state-file-protected-inherited'; Sddl = "O:SYG:SYD:P(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;$desktop)" },
         # A file that is changed holds nothing but what it inherited for SYSTEM,
         # Administrators and the desktop user (as the broker creates its files),
         # though a file that is left as it is may grant a service or a package.
@@ -738,6 +747,19 @@ try {
         New-StateFile $beside $fileInherited
         Assert-StateRefused $fileAnchor 2 11 ((Get-ChainPaths $fileAnchor) + @($file, $beside))
     }
+    # A second inherited copy of the grant written raw (the desktop user, who
+    # holds full control there, can write any DACL): GetSecurityInfo presents
+    # one copy, and the helper writes the whole DACL it computed, so no copy
+    # stays. Checked on the raw DACL.
+    $twoCopies = New-StateChain 'state-file-two-copies' $stateHealthy $stateHealthy @{ $profileA = $stateGranted }
+    $twoFile = Get-StatePath $twoCopies $desktop, $profileA, 'documents-drive'
+    New-StateFile $twoFile "$fileInherited(A;ID;FA;;;$desktop)" "T`n"
+    $twoObserver = [PermissionRepairFixture]::Observe($twoFile)
+    try {
+        Assert-Repair (@(Get-DesktopEntries (Get-SnapshotDescriptor ([PermissionRepairFixture]::Snapshot($twoObserver)))).Count -eq 2) 'The raw fixture does not hold two copies of the grant'
+        [void][GesherPermissionRepair]::RepairInstallationStateAtAnchor($twoCopies, $desktop, 2)
+        Assert-Repair (@(Get-DesktopEntries (Get-SnapshotDescriptor ([PermissionRepairFixture]::Snapshot($twoObserver)))).Count -eq 0) 'A raw copy of the grant stayed on the file'
+    } finally { $twoObserver.Dispose() }
     # A file whose full path is longer than MAX_PATH (260) in a profile
     # directory to repair: the helper lists and opens it through held handles,
     # removes its inherited copy of the grant and backs it up beside it.
