@@ -166,14 +166,19 @@ This removes a conditional duplicate present since the November 5 microG
 integration: the first certificate-compatibility check used to reopen an APK
 whose parsed object had already fully verified it. It is separate from the
 November 19 addition of full verification to ordinary UID boot admission, which
-remains mandatory. `tools/test_microg_identity.py` exercises actual official
-Companion and exact-pinned GSF APKs, tampered contents, a new generation at the
-same path and a valid v1 signature with a changed ZIP comment that must fail the
+remains mandatory. `tools/test_microg_identity.py` exercises a pinned official
+Companion test fixture (the v0.3.17 release's APK, not the bundled release) and
+the exact-pinned GSF APK, tampered contents, a new generation at the same path
+and a valid v1 signature with a changed ZIP comment that must fail the
 whole-file pin. It also counts digest input through production verification:
-after Companion's full verification, the additional policy check hashes its
-753-byte certificate instead of reopening the 4,210,169-byte APK. The test uses
-constructed Android manifest objects on the host; `MicrogTest` retains ART
-parser coverage. These are operation counts, not Windows startup timings.
+after the fixture Companion's full verification, the additional policy check
+hashes its 753-byte certificate instead of reopening that 4,210,169-byte v0.3.17
+APK. The test uses constructed Android manifest objects on the host;
+`MicrogTest` retains ART parser coverage. These are operation counts, not
+Windows startup timings.
+With `--release-apk`, the same runner checks that the GmsCore and Companion files
+Setup downloads (the URLs in `gesher.iss`) pass the production addon gates under
+the pinned microG signer; CI downloads them from microG's release for that check.
 
 ## Permissions and application identity
 
