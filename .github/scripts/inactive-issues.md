@@ -35,9 +35,12 @@ An author without write access can generally reopen only an issue they
 closed themselves, not one the bot closed, which is why the comment asks for a
 new issue or a comment.
 
-If an earlier run posted the comment but failed to close the issue, and the
-comment is still the latest one, the issue is closed without a second comment.
-An issue that is reopened and goes quiet again gets a new comment. Titles and
+A close that fails right after the comment is retried once in the same run.
+If it still fails, the run fails and the issue stays open with the comment;
+the comment moved its last activity, so it is listed again only after another
+30 days and then closed without a second comment, as long as nothing happened
+on it after the comment. An issue that is reopened and goes quiet again gets a
+new comment. Titles and
 bodies are never written to the log; failures report only the API status, and
 the run fails after trying every issue. Issues are handled one at a time with a
 short pause, so a first sweep over many old issues stays under GitHub's rate

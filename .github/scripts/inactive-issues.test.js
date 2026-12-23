@@ -86,15 +86,17 @@ test('the notice is in English, marked, and points to a new issue on the latest 
   assert.doesNotMatch(text, /[\u0590-\u05ff]/);
 });
 
-test('an earlier notice is reused only when it is the last comment and the issue was not closed after it', () => {
+test('an earlier notice is reused only when it is the last comment and nothing happened after it', () => {
   const open = issue(1, '2026-10-01T00:00:00Z');
   assert.equal(needsNotice(open, [], BOT), true);
   assert.equal(needsNotice(open, [notice('2026-10-01T00:00:00Z')], BOT), false);
   assert.equal(needsNotice(open, [notice('2026-10-01T00:00:00Z'), {user: {login: 'someone'}, body: 'still broken',
     created_at: '2026-10-02T00:00:00Z'}], BOT), true);
   assert.equal(needsNotice(open, [notice('2026-10-01T00:00:00Z', 'impostor')], BOT), true);
-  assert.equal(needsNotice({...open, closed_at: '2026-10-01T00:00:05Z'}, [notice('2026-10-01T00:00:00Z')], BOT), true);
-  assert.equal(needsNotice({...open, closed_at: '2026-09-01T00:00:00Z'}, [notice('2026-10-01T00:00:00Z')], BOT), false);
+  // Reopened later without a comment: GitHub clears closed_at and moves updated_at.
+  assert.equal(needsNotice(issue(1, '2026-10-05T00:00:00Z'), [notice('2026-10-01T00:00:00Z')], BOT), true);
+  // The notice itself moved updated_at a few seconds after it was posted (a close that failed).
+  assert.equal(needsNotice(issue(1, '2026-10-01T00:00:05Z'), [notice('2026-10-01T00:00:00Z')], BOT), false);
 });
 
 test('a real run comments on and closes as not planned only inactive issues, and stops listing at active ones', async () => {

@@ -337,7 +337,7 @@ class QueueWorkflows(unittest.TestCase):
             'GESHER_BOT_SLUG': '${{ steps.gesher-bot.outputs.app-slug }}',
             'DRY_RUN': "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"})
         self.assertIn("require('./.github/scripts/inactive-issues.js')", close['with']['script'])
-        self.assertIn("dryRun: process.env.DRY_RUN === 'true'", close['with']['script'])
+        self.assertIn("dryRun: process.env.DRY_RUN !== 'false'", close['with']['script'])
         self.assertNotIn('${{', close['with']['script'])
 
     def test_non_pr_required_checks_reject_every_skip(self):

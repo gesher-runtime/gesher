@@ -37,13 +37,14 @@ function isInactive(issue, cutoff) {
     Number.isFinite(Date.parse(issue.updated_at)) && Date.parse(issue.updated_at) < cutoff.getTime();
 }
 
-// The bot's notice can be reused only when it is the latest comment and the
-// issue was not closed after it (a close after it means the issue was closed,
-// reopened and has gone quiet again, which deserves a new notice).
+// The bot's notice can be reused only when it is the latest comment and
+// nothing happened on the issue after it: a reopen, edit or label change moves
+// updated_at (GitHub clears closed_at when an issue is reopened).
+const REUSE_SLACK_MS = 60 * 1000;
 function needsNotice(issue, comments, botLogin) {
   const last = comments[comments.length - 1];
   if (!last || !String(last.body || '').includes(MARKER) || last.user?.login !== botLogin) return true;
-  return Boolean(issue.closed_at) && Date.parse(issue.closed_at) >= Date.parse(last.created_at);
+  return !(Date.parse(issue.updated_at) - Date.parse(last.created_at) <= REUSE_SLACK_MS);
 }
 
 async function findCandidates(github, repo, cutoff) {
@@ -95,7 +96,10 @@ async function run({github, context, core, dryRun, appSlug = '', now = new Date(
       if (needsNotice(issue, comments, botLogin)) {
         await github.rest.issues.createComment({...repo, issue_number: number, body: closeNotice(repo)});
       }
-      await github.rest.issues.update({...repo, issue_number: number, state: 'closed', state_reason: 'not_planned'});
+      // The notice moved updated_at, so an issue left open here would not be
+      // listed again for 30 days: retry the close once in this run.
+      const close = () => github.rest.issues.update({...repo, issue_number: number, state: 'closed', state_reason: 'not_planned'});
+      try { await close(); } catch (error) { await sleep(PAUSE_MS * 2); await close(); }
       core.info(`Closed #${number} as not planned (last activity ${issue.updated_at}).`);
       closed.push(number);
     } catch (error) {
