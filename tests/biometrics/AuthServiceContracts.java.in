@@ -2360,14 +2360,14 @@ final class HostDpapi {
     static volatile int failure;
     /** The user's DPAPI key: a blob sealed under an earlier one answers NTE_BAD_KEY_STATE. */
     static volatile byte key;
-    /** The natives' logon session (0: unknown) and domain controller answer. */
+    /** The natives' logon session (0: unknown) and kind of account. */
     static volatile long logonSession;
-    static volatile int domainController;
+    static volatile int accountKind;
     static void reset() {
         failure = 0;
         key = 0x33;
         logonSession = 0x1234;
-        domainController = 0;
+        accountKind = 0;
     }
     static byte[] crypt(byte[] bytes, boolean protect, int[] error) {
         if (failure != 0) {

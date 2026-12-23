@@ -22,11 +22,12 @@ UserAuthReleases (ADR 0102 step 3; tests/biometrics/UserAuthKeyContracts.java.in
 the same way, the contracts also cover the Windows Hello root over a software Windows Hello
 key double (creation, the PKCS#1 v1.5 gate and its per-build refusal, lost roots, records
 that cannot be read now, through HelloKeyRoot.Dpapi over a stand-in for its natives too,
-NTE_BAD_KEY_STATE after an administrator's password reset against a domain away for now
-(a seal round trip, two logon sessions, the domain controller, the record set aside), a
-setup the user declines and its offer again, the unwrap) and auth's four user-auth key transactions through the Binder-facing path
-(handles, one redemption per confirmed handle and uid, process death and expiry, timeout
-windows and their validities across restarts, tampered requests). No Windows, WinBio,
+NTE_BAD_KEY_STATE after an administrator's password reset, lost only on a local account
+(a seal round trip, two logon sessions, the kind of account, the records set aside), a
+setup the user declines and its offer again, the unwrap) and auth's four user-auth key
+transactions through the Binder-facing path (handles, one redemption per confirmed handle
+and uid, process death and expiry, timeout windows and their validities across restarts,
+tampered requests). No Windows, WinBio,
 DPAPI or hardware-backed authentication is exercised.
 Use --source-ref to run the contracts against another revision of the sources.
 """
@@ -79,13 +80,13 @@ SOURCES = {
 # The root's DPAPI and account natives are the only native declarations replaced: the
 # contracts give the root a sealer and an account double, and the host has no DPAPI;
 # HostDpapi stands in for the natives' answers (none loaded, a Win32 error, a key the
-# password reset replaced, or a reversible transformation; a logon session and a domain
-# controller's answer) to exercise HelloKeyRoot.Dpapi.
+# password reset replaced, or a reversible transformation; a logon session and the kind of
+# account) to exercise HelloKeyRoot.Dpapi.
 ROOT_NATIVES = {
     "byte[] nativeCrypt(byte[] bytes, boolean protect, int[] error)":
         "return HostDpapi.crypt(bytes, protect, error);",
     "long nativeLogonSession()": "return HostDpapi.logonSession;",
-    "int nativeDomainController()": "return HostDpapi.domainController;",
+    "int nativeAccountKind()": "return HostDpapi.accountKind;",
 }
 
 

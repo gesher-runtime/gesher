@@ -6,7 +6,6 @@ package com.gesher.server;
 
 import android.os.IBinder;
 import android.os.RemoteException;
-import android.os.SystemClock;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -69,18 +68,24 @@ import javax.crypto.spec.SecretKeySpec;
  * UNAVAILABLE, tried again at the next call, and never replaced.
  *
  * <p>{@code NTE_BAD_KEY_STATE} ({@value #STAGE_BAD_KEY_STATE}) is what an administrator's
- * reset of the Windows user's password leaves (the user's DPAPI and Windows Hello keys no
- * longer open), but a domain account away from its domain controller can answer it for a
- * while and recover (ADR 0102 section 1, maintainer decision 4). So it is a lost root only
- * when DPAPI itself no longer opens the record and that is not of the moment: a fresh seal
- * and open with the user's current DPAPI key succeeds, the same record failed in an earlier
- * logon session too ({@code keystore-root-bad-key-state} remembers the record's hash and the
- * session that first failed), and a domain account's domain controller answers. Until then
- * the root is UNAVAILABLE, nothing is cached as lost and nothing is deleted. When Windows
- * Hello answers {@code NTE_BAD_KEY_STATE} (opening the credential, an unwrap's signature),
- * the record is read again through DPAPI and the same rule decides. A record DPAPI declared
- * lost is set aside as {@code keystore-root.sealed.unreadable} before a new root replaces
- * it, and a lost credential whose name is known is deleted only once the new root exists.
+ * reset of a local Windows account's password leaves (the user's DPAPI and Windows Hello keys
+ * no longer open), ADR 0102 section 1, maintainer decision 4. Only a local account of this
+ * computer is ever declared lost on it: a domain account's DPAPI survives a reset (the
+ * domain's DPAPI backup key, MS-BKRP), so there it is the domain's infrastructure failing
+ * (a domain controller out of reach); and an Entra ID account's answer after a reset is not
+ * measured yet. A domain, Entra ID or unknown account stays UNAVAILABLE, logged as
+ * {@value #STAGE_BAD_KEY_STATE_NOT_LOCAL}. A local account's root is lost only when DPAPI
+ * itself no longer opens the record and that is not of the moment: a fresh seal and open
+ * with the user's current DPAPI key succeeds, and the same record failed in an earlier logon
+ * session too ({@code keystore-root-bad-key-state} remembers the record's hash and the
+ * session that first failed). Until then the root is UNAVAILABLE, nothing is cached as lost
+ * and nothing is deleted. The kind of account and the logon session are read once per
+ * process, never under the root's lock. When Windows Hello answers
+ * {@code NTE_BAD_KEY_STATE} (opening the credential, an unwrap's signature), the record is
+ * read again through DPAPI and the same rule decides. A record DPAPI declared lost is set
+ * aside as {@code keystore-root.sealed.unreadable-} and its hash before a new root replaces
+ * it (earlier ones are kept), and a lost credential whose name is known is deleted only once
+ * the new root exists.
  *
  * <p>When the user cancels the setup's Windows Hello dialog (its create or its first
  * signature ends {@code UserCanceled}), the decline is remembered
@@ -109,25 +114,26 @@ final class HelloKeyRoot {
     /**
      * What the DPAPI path asks of the Windows account before it declares a record that DPAPI
      * answers {@code NTE_BAD_KEY_STATE} for lost (ADR 0102 section 1, maintainer decision 4).
+     * Asked once per process, never under the root's lock.
      */
     interface Account {
-        /** Not a domain account: a local, Microsoft or Entra ID account. */
+        /**
+         * A local account of this computer (its SID in the computer's own account domain),
+         * also one signed in with a Microsoft account: the only kind ever declared lost.
+         */
         int LOCAL = 0;
-        /** A domain account whose domain controller answered. */
-        int DOMAIN_REACHABLE = 1;
-        /** A domain account whose domain controller did not answer. */
-        int DOMAIN_UNREACHABLE = 2;
-        /** It could not be told. */
+        /** An Active Directory domain account: never declared lost. */
+        int DOMAIN = 1;
+        /** An Entra ID account (S-1-12-1-...): never declared lost (not measured yet). */
+        int ENTRA = 2;
+        /** It could not be told: never declared lost. */
         int UNKNOWN = -1;
 
         /** The Windows logon session the system server runs in; null when unknown. */
         String logonSession();
 
-        /**
-         * {@link #LOCAL}, or whether the user's domain controller answers now
-         * (DsGetDcName, rediscovered); may block for seconds.
-         */
-        int domainController();
+        /** The kind of the Windows user's account, from its SID and the local LSA only. */
+        int kind();
     }
 
     /**
@@ -200,6 +206,9 @@ final class HelloKeyRoot {
     static final String STAGE_BAD_KEY_STATE = "auth.hello-key.root-bad-key-state";
     /** A record DPAPI answered NTE_BAD_KEY_STATE for, declared lost under its rule. */
     static final String STAGE_BAD_KEY_STATE_LOST = "auth.hello-key.root-bad-key-state-lost";
+    /** NTE_BAD_KEY_STATE on an account that is not local: never lost, UNAVAILABLE. */
+    static final String STAGE_BAD_KEY_STATE_NOT_LOCAL =
+            "auth.hello-key.root-bad-key-state-not-local";
     /** The user canceled the setup's dialog: no setup is shown again until it is offered. */
     static final String STAGE_SETUP_DECLINED = "auth.hello-key.root-setup-declined";
     /**
@@ -213,8 +222,6 @@ final class HelloKeyRoot {
     /** Signing right after the create dialog closes may find the app not yet in front again. */
     static final int FOREGROUND_RETRIES = 10;
     static final long FOREGROUND_RETRY_MS = 100;
-    /** How long an answer about the domain controller is reused (DsGetDcName may block). */
-    static final long DOMAIN_RECHECK_MS = 60_000;
 
     private static final byte[] MAGIC = {'G', 'K', 'R', '1'};
     private static final int VERSION = 1;
@@ -232,13 +239,16 @@ final class HelloKeyRoot {
     private final File mRefusalFile;
     private final File mDeclinedFile;
     private final File mBadKeyStateFile;
-    private final File mUnreadableFile;
     private final Sealer mSealer;
     private final Account mAccount;
     private final SecureRandom mRandom;
     private final LongConsumer mSleepMs;
     /** This system server's start: the session when Windows' logon session is unknown. */
     private final String mStart;
+    /** Guards the one read of {@link #mIdentity}; never taken under {@link #mLock}. */
+    private final Object mIdentityLock = new Object();
+    /** The account's kind and logon session, read once per process (null: not yet). */
+    private volatile Identity mIdentity;
 
     private final Object mLock = new Object();
     private boolean mLoaded;     // mLock: mRecord is the file's (not set while unreadable now)
@@ -246,9 +256,7 @@ final class HelloKeyRoot {
                                  // unreadable now, for the name of its credential)
     private Creation mCreation;  // mLock: the root being created
     private String mLostCredential;  // mLock: a lost root's credential, deleted after a new root
-    private boolean mSetAside;   // mLock: the file is a record DPAPI declared lost
-    private long mDomainAt;      // mLock: when the domain controller was last asked (0: never)
-    private int mDomain;         // mLock: its answer then
+    private String mSetAside;    // mLock: the hash of the record DPAPI declared lost, if any
 
     /**
      * @param keys Windows Hello keys
@@ -260,7 +268,7 @@ final class HelloKeyRoot {
      * @param declinedFile where a setup the user canceled is remembered
      * @param account the Windows account, for a record DPAPI answers NTE_BAD_KEY_STATE for;
      *     {@code file}'s directory also holds {@code keystore-root-bad-key-state}, and
-     *     {@code file}{@code .unreadable} is a record set aside
+     *     {@code file}{@code .unreadable-}hash are records set aside
      */
     HelloKeyRoot(WindowsHelloKeyBackend keys, BooleanSupplier deviceSecure,
             IntSupplier windowsBuild, File file, File refusalFile, File declinedFile,
@@ -273,7 +281,6 @@ final class HelloKeyRoot {
         mDeclinedFile = declinedFile;
         mBadKeyStateFile = new File(file.getAbsoluteFile().getParentFile(),
                 "keystore-root-bad-key-state");
-        mUnreadableFile = new File(file.getPath() + ".unreadable");
         mSealer = sealer;
         mAccount = account;
         mRandom = random;
@@ -353,6 +360,7 @@ final class HelloKeyRoot {
 
     /** The current root, without UI: OK with rootId and R, NO_ROOT, or UNAVAILABLE. */
     State current() {
+        identity();
         Record record;
         synchronized (mLock) {
             record = loadLocked();
@@ -373,6 +381,7 @@ final class HelloKeyRoot {
      * DPAPI that cannot seal and open now is UNAVAILABLE without a prompt.
      */
     State ensure(int pid, IBinder client) {
+        identity();
         while (true) {
             Record seen;
             synchronized (mLock) {
@@ -431,6 +440,7 @@ final class HelloKeyRoot {
      * otherwise {@code done} is never called (NO_ROOT, UNAVAILABLE).
      */
     Unwrap unwrap(int pid, Unwrapped done) {
+        identity();
         Record record;
         synchronized (mLock) {
             record = loadLocked();
@@ -618,25 +628,35 @@ final class HelloKeyRoot {
      * A record DPAPI answered NTE_BAD_KEY_STATE for: lost only when all of these hold, else
      * {@link #UNREADABLE_NOW} (nothing cached, nothing deleted, asked again at the next call):
      * <ol>
+     * <li>the account is a local account of this computer ({@link Account#LOCAL}): a domain
+     *     account's DPAPI survives an administrator's reset (the domain's backup key), so
+     *     there it is the domain failing for now; an Entra ID account is not measured yet;
+     *     and an account that could not be told is never lost;
      * <li>DPAPI seals and opens with the user's current key now (it is the record's key that
      *     no longer opens, not DPAPI that fails);
      * <li>the same record (its hash) already failed so in another logon session, remembered
-     *     in {@code keystore-root-bad-key-state} (a domain away for a while recovers within
-     *     one, an administrator's reset does not);
-     * <li>the account is not a domain account, or its domain controller answers (a domain
-     *     account away from it may not open what DPAPI sealed until it is back).
+     *     in {@code keystore-root-bad-key-state} (a failure of the moment ends within one, an
+     *     administrator's reset does not).
      * </ol>
      */
     private Record badKeyStateLocked(byte[] file, Damaged damaged) {
         SystemServer.log(STAGE_BAD_KEY_STATE + ": the record's seal (" + damaged.getMessage()
                 + ")");
+        Identity identity = mIdentity;  // read before the lock was taken; never asked here
+        int kind = identity == null ? Account.UNKNOWN : identity.kind;
+        if (kind != Account.LOCAL) {
+            SystemServer.log(STAGE_BAD_KEY_STATE_NOT_LOCAL + ": " + kindName(kind)
+                    + " account, whose DPAPI an administrator's reset does not lose (or not"
+                    + " known to): the Windows Hello root is unavailable, never lost");
+            return UNREADABLE_NOW;
+        }
         if (!sealerWorksNow()) {
             SystemServer.log("auth: DPAPI does not seal and open now either: the Windows Hello"
                     + " root is unavailable, not lost");
             return UNREADABLE_NOW;
         }
         String hash = hex(sha256(file));
-        String session = session();
+        String session = identity.session;
         String[] seen = readBadKeyState();
         if (seen == null || !seen[0].equals(hash)) {
             rememberBadKeyState(hash, session);
@@ -647,46 +667,70 @@ final class HelloKeyRoot {
                     + " only: unavailable, not lost");
             return UNREADABLE_NOW;
         }
-        int domain = domainControllerLocked();
-        if (domain != Account.LOCAL && domain != Account.DOMAIN_REACHABLE) {
-            SystemServer.log("auth: the domain controller does not answer ("
-                    + (domain == Account.DOMAIN_UNREACHABLE ? "unreachable" : "unknown")
-                    + "): the Windows Hello root is unavailable, not lost");
-            return UNREADABLE_NOW;
-        }
-        SystemServer.log(STAGE_BAD_KEY_STATE_LOST + ": failed since another logon session, "
-                + (domain == Account.LOCAL ? "not a domain account" : "the domain controller"
-                + " answers") + ": its keys are invalid");
-        if (mRecord != null) mLostCredential = mRecord.name;  // the same file, read earlier
-        mSetAside = true;
+        SystemServer.log(STAGE_BAD_KEY_STATE_LOST + ": failed since another logon session, a"
+                + " local account: its keys are invalid");
+        // Under this rule the record normally failed since this process started, so its
+        // credential cannot be named; mRecord is set only when this process opened the same
+        // file before (the remembered failure was then not forgotten).
+        if (mRecord != null) mLostCredential = mRecord.name;
+        mSetAside = hash;
         return lostLocked("its DPAPI key no longer opens it (" + damaged.getMessage() + ")");
     }
 
-    /** The logon session, or this system server's start when Windows does not say. */
-    private String session() {
-        String session = null;
-        try {
-            if (mAccount != null) session = mAccount.logonSession();
-        } catch (RuntimeException failed) {
-            SystemServer.log("auth: logon session not read: " + failed);
+    private static String kindName(int kind) {
+        switch (kind) {
+            case Account.DOMAIN:
+                return "a domain";
+            case Account.ENTRA:
+                return "an Entra ID";
+            default:
+                return "an unknown";
         }
-        return session == null || session.isEmpty() ? mStart : session;
     }
 
-    /** The domain controller's answer, asked at most every {@value #DOMAIN_RECHECK_MS} ms. */
-    private int domainControllerLocked() {
-        long now = SystemClock.elapsedRealtime();
-        if (mDomainAt != 0 && now - mDomainAt < DOMAIN_RECHECK_MS) return mDomain;
-        int answer;
-        try {
-            answer = mAccount == null ? Account.UNKNOWN : mAccount.domainController();
-        } catch (RuntimeException failed) {
-            SystemServer.log("auth: domain controller not asked: " + failed);
-            answer = Account.UNKNOWN;
+    /** The Windows account's kind and the logon session, for the rest of this process. */
+    private static final class Identity {
+        final int kind;
+        final String session;
+
+        Identity(int kind, String session) {
+            this.kind = kind;
+            this.session = session;
         }
-        mDomain = answer;
-        mDomainAt = now == 0 ? 1 : now;
-        return answer;
+    }
+
+    /**
+     * Reads the account's kind and the logon session once per process, never under
+     * {@link #mLock} (under it, what was read before, or null). A session Windows does not
+     * give is this system server's start; a kind that is none of {@link Account}'s, or that
+     * could not be read, is {@link Account#UNKNOWN} (never lost).
+     */
+    private Identity identity() {
+        Identity known = mIdentity;
+        if (known != null || Thread.holdsLock(mLock)) return known;
+        synchronized (mIdentityLock) {
+            if (mIdentity != null) return mIdentity;
+            int kind = Account.UNKNOWN;
+            String session = null;
+            if (mAccount != null) {
+                try {
+                    kind = mAccount.kind();
+                } catch (RuntimeException failed) {
+                    SystemServer.log("auth: Windows account kind not read: " + failed);
+                }
+                try {
+                    session = mAccount.logonSession();
+                } catch (RuntimeException failed) {
+                    SystemServer.log("auth: logon session not read: " + failed);
+                }
+            }
+            if (kind != Account.LOCAL && kind != Account.DOMAIN && kind != Account.ENTRA) {
+                kind = Account.UNKNOWN;
+            }
+            mIdentity = new Identity(kind,
+                    session == null || session.isEmpty() ? mStart : session);
+            return mIdentity;
+        }
     }
 
     /** {hash, session} from keystore-root-bad-key-state, or null. */
@@ -744,7 +788,8 @@ final class HelloKeyRoot {
     private static String hex(byte[] bytes) {
         StringBuilder out = new StringBuilder(bytes.length * 2);
         for (byte b : bytes) {
-            out.append(Character.forDigit((b >> 4) & 0xf, 16)).append(Character.forDigit(b & 0xf, 16));
+            out.append(Character.forDigit((b >> 4) & 0xf, 16))
+                    .append(Character.forDigit(b & 0xf, 16));
         }
         return out.toString();
     }
@@ -757,21 +802,33 @@ final class HelloKeyRoot {
     }
 
     /**
-     * Moves a record DPAPI declared lost aside, to {@code keystore-root.sealed.unreadable}
-     * (replacing one set aside earlier), before a new root replaces it: should the
-     * declaration have been wrong, its bytes are still there. Throws when it cannot.
+     * Moves the record DPAPI declared lost ({@code hash}, its SHA-256 in hex) aside, to
+     * {@code keystore-root.sealed.unreadable-} and the hash's first 16 digits, before a new root
+     * replaces it: should the declaration have been wrong, its bytes are still there. Records
+     * set aside earlier are kept (another name); one already kept under this name with the
+     * same bytes is enough. Throws when it cannot.
      */
-    private void setAsideLocked() throws IOException {
-        try {
+    private void setAsideLocked(String hash) throws IOException {
+        File target = new File(mFile.getPath() + ".unreadable-" + hash.substring(0, 16));
+        if (target.exists()) {
+            byte[] kept = target.isFile() ? Files.readAllBytes(target.toPath()) : null;
+            byte[] current;
             try {
-                Files.move(mFile.toPath(), mUnreadableFile.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(mFile.toPath(), mUnreadableFile.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING);
+                current = Files.readAllBytes(mFile.toPath());
+            } catch (NoSuchFileException gone) {
+                return;  // nothing to keep
             }
+            if (!Arrays.equals(kept, current)) {
+                throw new IOException(target.getName() + " holds something else");
+            }
+            SystemServer.log("auth: the lost Windows Hello root's record is already kept as "
+                    + target.getName());
+            return;
+        }
+        try {
+            Files.move(mFile.toPath(), target.toPath());  // never replaces
             SystemServer.log("auth: the lost Windows Hello root's record is kept as "
-                    + mUnreadableFile.getName());
+                    + target.getName());
         } catch (NoSuchFileException gone) {
             // Nothing to keep.
         }
@@ -856,6 +913,7 @@ final class HelloKeyRoot {
      * it (Windows Hello failing for the moment) or another record replaced it meanwhile.
      */
     private int recheck(Record record) {
+        identity();
         synchronized (mLock) {
             if (mRecord != record) return UserAuthKeys.UNAVAILABLE;
             mLoaded = false;
@@ -1173,11 +1231,11 @@ final class HelloKeyRoot {
                     // The user set the root up: a decline no longer holds, also when the
                     // record cannot be written below.
                     clearDecline("a root is made");
-                    if (mSetAside) setAsideLocked();
+                    if (mSetAside != null) setAsideLocked(mSetAside);
                     write(record);
                     mRecord = record;
                     mLoaded = true;
-                    mSetAside = false;
+                    mSetAside = null;
                     stale = mLostCredential;
                     mLostCredential = null;
                 }
@@ -1346,7 +1404,8 @@ final class HelloKeyRoot {
      * user's password, or a domain account away from its domain controller), is
      * {@link Damaged}; every other failure, the natives' absence included, is an IOException
      * of the moment. As the {@link Account}: the system server's logon session (its token's
-     * AuthenticationId) and the user's domain controller (DsGetDcName, rediscovered).
+     * AuthenticationId, the smaller of a UAC split token's two) and the kind of the user's
+     * account (its SID against this computer's account domain, no network).
      */
     static final class Dpapi implements Sealer, Account {
         @Override
@@ -1362,16 +1421,15 @@ final class HelloKeyRoot {
         }
 
         @Override
-        public int domainController() {
+        public int kind() {
             int answer;
             try {
                 AccountSecretStore.ensureLoaded();
-                answer = nativeDomainController();
+                answer = nativeAccountKind();
             } catch (LinkageError | SecurityException failed) {
                 return UNKNOWN;
             }
-            return answer == LOCAL || answer == DOMAIN_REACHABLE || answer == DOMAIN_UNREACHABLE
-                    ? answer : UNKNOWN;
+            return answer == LOCAL || answer == DOMAIN || answer == ENTRA ? answer : UNKNOWN;
         }
 
         @Override
@@ -1411,9 +1469,12 @@ final class HelloKeyRoot {
 
     private static native byte[] nativeCrypt(byte[] bytes, boolean protect, int[] error);
 
-    /** The system server's logon session (its token's AuthenticationId), 0 when unknown. */
+    /**
+     * The system server's logon session (its token's AuthenticationId, or its UAC linked
+     * token's when smaller), 0 when unknown.
+     */
     private static native long nativeLogonSession();
 
-    /** {@link Account}'s answer for the Windows user's domain (may block for seconds). */
-    private static native int nativeDomainController();
+    /** {@link Account}'s kind of the Windows user's account (no network). */
+    private static native int nativeAccountKind();
 }

@@ -262,15 +262,19 @@ final class UserAuthKeyContracts {
         }
     }
 
-    /** The Windows account's double: a logon session and the domain controller's answer. */
+    /** The Windows account's double: a logon session and the kind of account. */
     static final class Account implements HelloKeyRoot.Account {
         volatile String session = "logon 1";
-        volatile int domain = LOCAL;
-        final AtomicInteger domainChecks = new AtomicInteger();
-        public String logonSession() { return session; }
-        public int domainController() {
-            domainChecks.incrementAndGet();
-            return domain;
+        volatile int kind = LOCAL;
+        final AtomicInteger sessionReads = new AtomicInteger();
+        final AtomicInteger kindReads = new AtomicInteger();
+        public String logonSession() {
+            sessionReads.incrementAndGet();
+            return session;
+        }
+        public int kind() {
+            kindReads.incrementAndGet();
+            return kind;
         }
     }
 
@@ -371,7 +375,32 @@ final class UserAuthKeyContracts {
     static File declinedFile() { return new File(directory, "system/keystore-root-declined"); }
     static File validityFile() { return new File(directory, "system/keystore-auth-validity"); }
     static File badKeyStateFile() { return new File(directory, "system/keystore-root-bad-key-state"); }
-    static File unreadableFile() { return new File(directory, "system/keystore-root.sealed.unreadable"); }
+    /** Where {@code record} is set aside once DPAPI declared it lost. */
+    static File unreadableFile(byte[] record) {
+        String hash = hexOf(HelloKeyRoot.sha256(record));
+        return new File(directory, "system/keystore-root.sealed.unreadable-" + hash.substring(0, 16));
+    }
+
+    static String hexOf(byte[] bytes) {
+        StringBuilder out = new StringBuilder();
+        for (byte b : bytes) out.append(String.format("%02x", b & 0xff));
+        return out.toString();
+    }
+
+    static String readText(File file) {
+        try {
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.US_ASCII);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** The records set aside. */
+    static int unreadableCount() {
+        String[] names = new File(directory, "system").list(
+                (dir, name) -> name.startsWith("keystore-root.sealed.unreadable"));
+        return names == null ? 0 : names.length;
+    }
 
     static HelloKeyRoot newRoot() {
         return new HelloKeyRoot(keys, () -> deviceSecure, build::get, rootFile(), refusalFile(),
@@ -1450,9 +1479,9 @@ final class UserAuthKeyContracts {
                 "a GKR1 of an unknown version is a lost root");
     }
 
-    static byte[] unreadableBytes() {
+    static byte[] unreadableBytes(byte[] record) {
         try {
-            return Files.readAllBytes(unreadableFile().toPath());
+            return Files.readAllBytes(unreadableFile(record).toPath());
         } catch (IOException e) {
             return null;
         }
@@ -1465,9 +1494,9 @@ final class UserAuthKeyContracts {
 
     /**
      * DPAPI answers NTE_BAD_KEY_STATE for the record: an administrator reset the user's
-     * password, or a domain account is away from its domain controller for now. Lost only
-     * when DPAPI seals and opens now, the same record failed in another logon session, and a
-     * domain account's domain controller answers; otherwise UNAVAILABLE, nothing cached.
+     * password, or DPAPI fails for now. Lost only on a local account, when DPAPI seals and
+     * opens now and the same record failed in another logon session; otherwise (a domain,
+     * Entra ID or unknown account too) UNAVAILABLE, nothing cached.
      */
     static void rootDpapiBadKeyState() {
         fresh();
@@ -1525,10 +1554,25 @@ final class UserAuthKeyContracts {
                         && !Arrays.equals(after.first, before.first)
                         && rootCall(APP, PID, false, null).status == UserAuthKeys.OK,
                 "the next creation makes a new root, which is read back");
-        check(Arrays.equals(unreadableBytes(), oldFile) && !badKeyStateFile().exists(),
-                "the lost record is kept as keystore-root.sealed.unreadable, not overwritten, and the remembered failure is forgotten");
+        check(Arrays.equals(unreadableBytes(oldFile), oldFile) && unreadableCount() == 1
+                        && !badKeyStateFile().exists(),
+                "the lost record is kept as keystore-root.sealed.unreadable-<hash>, and the remembered failure is forgotten");
         check(keys.credentials.containsKey(oldName),
                 "the earlier credential cannot be named from a record this system server never opened, so it stays (a known leftover)");
+
+        // A second loss of a local account's root keeps the first record set aside too.
+        byte[] secondFile = fileBytes();
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 3";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK,
+                "(the next root is lost the same way, and a third one is made)");
+        check(unreadableCount() == 2 && Arrays.equals(unreadableBytes(oldFile), oldFile)
+                        && Arrays.equals(unreadableBytes(secondFile), secondFile),
+                "each lost record is set aside under its own name: an earlier one is never overwritten");
 
         // DPAPI cannot seal and open now either: DPAPI failing, not the record's key.
         fresh();
@@ -1551,31 +1595,91 @@ final class UserAuthKeyContracts {
         check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
                 "and lost once DPAPI seals and opens with the user's current key");
 
-        // A domain account: lost only while its domain controller answers.
+        // A marker left by another record, in another logon session: not this record's.
         fresh();
         rootCall(APP, PID, true, new Client());
         sealer.reset();
+        writeText(badKeyStateFile(), "00".repeat(32) + " logon 0\n");
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1,
+                "a failure remembered for another record, in another logon session, does not make a new record's failure lost: UNAVAILABLE");
+        check(readText(badKeyStateFile()).equals(
+                        hexOf(HelloKeyRoot.sha256(fileBytes())) + " logon 1\n"),
+                "the remembered failure is now this record's, in this logon session");
+        account.session = "logon 2";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "and lost once this record fails in another logon session too");
+
+        // Domain, Entra ID and unknown accounts: never lost, however long it lasts.
+        int[] notLocal = {HelloKeyRoot.Account.DOMAIN, HelloKeyRoot.Account.ENTRA,
+                HelloKeyRoot.Account.UNKNOWN, 7 /* none of Account's kinds */};
+        String[] what = {"a domain account (its DPAPI survives an administrator's reset)",
+                "an Entra ID account (not measured yet)", "an account that cannot be told",
+                "an answer that is none of Account's kinds"};
+        for (int i = 0; i < notLocal.length; i++) {
+            fresh();
+            account.kind = notLocal[i];
+            restart();
+            Reply made = rootCall(APP, PID, true, new Client());
+            AppKey madeKey = new AppKey(BANK, perUse(BOTH), made);
+            byte[] madeFile = fileBytes();
+            long notLocalLogged = SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_NOT_LOCAL);
+            long lostLogged = SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST);
+            sealer.reset();
+            for (int session = 1; session <= 3; session++) {
+                account.session = "logon " + session;
+                restart();
+                rootCall(APP, PID, false, null);
+            }
+            check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                            && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                            && register(APP, new Client(), madeKey).status == UserAuthKeys.UNAVAILABLE
+                            && keys.count("create") == 1 && keys.count("delete") == 0
+                            && Arrays.equals(fileBytes(), madeFile) && unreadableCount() == 0
+                            && !badKeyStateFile().exists()
+                            && SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_NOT_LOCAL) > notLocalLogged
+                            && SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST) == lostLogged,
+                    what[i] + ": NTE_BAD_KEY_STATE in three logon sessions stays UNAVAILABLE, never lost (logged as root-bad-key-state-not-local)");
+            sealer.restore();
+            check(Arrays.equals(rootCall(APP, PID, false, null).first, made.first)
+                            && register(APP, new Client(), madeKey).status == UserAuthKeys.OK,
+                    what[i] + ": once DPAPI opens the record again, the same root and its keys are back");
+        }
+
+        // The account and the logon session are read once per process, before the lock.
+        fresh();
+        account.kindReads.set(0);
+        account.sessionReads.set(0);
+        rootCall(APP, PID, true, new Client());
+        rootCall(APP, PID, false, null);
+        sealer.reset();
+        rootCall(APP, PID, false, null);
+        rootCall(APP, PID, false, null);
+        check(account.kindReads.get() == 1 && account.sessionReads.get() == 1,
+                "the kind of account and the logon session are read once per process");
         restart();
         rootCall(APP, PID, false, null);
-        account.session = "logon 2";
-        account.domain = HelloKeyRoot.Account.DOMAIN_UNREACHABLE;
+        check(account.kindReads.get() == 2 && account.sessionReads.get() == 2,
+                "(and again by the next process)");
+
+        // A logon session Windows did not give at first is the process's start for its life.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        sealer.reset();
+        account.session = null;
         restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "(the record fails with no logon session from Windows)");
+        account.session = "logon 2";
         check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
-                        && account.domainChecks.get() == 1,
-                "a domain account whose domain controller does not answer: UNAVAILABLE, not lost");
-        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
-                        && account.domainChecks.get() == 1 && keys.count("create") == 1,
-                "the domain controller is asked at most once a minute (it may block)");
-        account.domain = HelloKeyRoot.Account.UNKNOWN;
-        SystemClock.testNow += HelloKeyRoot.DOMAIN_RECHECK_MS;
-        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
-                        && account.domainChecks.get() == 2,
-                "a domain that cannot be told: UNAVAILABLE, not lost");
-        account.domain = HelloKeyRoot.Account.DOMAIN_REACHABLE;
-        SystemClock.testNow += HelloKeyRoot.DOMAIN_RECHECK_MS;
-        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
-                        && account.domainChecks.get() == 3,
-                "a domain account whose domain controller answers: lost");
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "a logon session that Windows gives only later in the same process is not a second logon session: UNAVAILABLE");
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "(the next process, in a logon session Windows gives, finds it lost)");
 
         // A failure that cannot be remembered is never lost.
         fresh();
@@ -1599,14 +1703,14 @@ final class UserAuthKeyContracts {
         rootCall(APP, PID, false, null);
         account.session = "logon 2";
         restart();
-        check(unreadableFile().mkdirs() && createFile(new File(unreadableFile(), "busy")),
-                "(keystore-root.sealed.unreadable cannot be replaced)");
+        check(unreadableFile(kept).mkdirs() && createFile(new File(unreadableFile(kept), "busy")),
+                "(keystore-root.sealed.unreadable-<hash> is taken by something else)");
         check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
                         && Arrays.equals(fileBytes(), kept) && keys.credentials.size() == 1,
                 "a lost record that cannot be set aside is not overwritten: UNAVAILABLE, the new credential deleted");
-        check(new File(unreadableFile(), "busy").delete() && unreadableFile().delete()
+        check(new File(unreadableFile(kept), "busy").delete() && unreadableFile(kept).delete()
                         && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
-                        && Arrays.equals(unreadableBytes(), kept),
+                        && Arrays.equals(unreadableBytes(kept), kept),
                 "and the next creation sets it aside and makes the root");
 
         // Through HelloKeyRoot.Dpapi over the natives' stand-in, as the sealer and the account.
@@ -1619,36 +1723,39 @@ final class UserAuthKeyContracts {
         Reply made = rootCall(APP, PID, true, new Client());
         byte[] madeFile = fileBytes();
         check(made.status == UserAuthKeys.OK && natives.logonSession().equals("logon 1234")
-                        && natives.domainController() == HelloKeyRoot.Account.LOCAL,
-                "(a root sealed with DPAPI; the logon session and domain from the natives)");
+                        && natives.kind() == HelloKeyRoot.Account.LOCAL,
+                "(a root sealed with DPAPI; the logon session and the kind of account from the natives)");
         HostDpapi.key++;  // an administrator reset the password
         restartWith(natives);
         check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
                 "DPAPI's NTE_BAD_KEY_STATE in the first logon session: UNAVAILABLE");
         HostDpapi.logonSession = 0x5678;
-        HostDpapi.domainController = 7;  // not an answer the natives give
+        HostDpapi.accountKind = 7;  // not an answer the natives give
         restartWith(natives);
-        check(natives.domainController() == HelloKeyRoot.Account.UNKNOWN
+        check(natives.kind() == HelloKeyRoot.Account.UNKNOWN
                         && rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
                 "an answer of the natives that is none of theirs is UNKNOWN: not lost");
-        HostDpapi.domainController = HelloKeyRoot.Account.DOMAIN_UNREACHABLE;
-        restartWith(natives);
-        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
-                "another logon session whose domain controller does not answer: UNAVAILABLE");
-        HostDpapi.domainController = HelloKeyRoot.Account.DOMAIN_REACHABLE;
+        for (int kind : new int[] {HelloKeyRoot.Account.DOMAIN, HelloKeyRoot.Account.ENTRA}) {
+            HostDpapi.accountKind = kind;
+            restartWith(natives);
+            check(natives.kind() == kind
+                            && rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                    "another logon session of a " + (kind == HelloKeyRoot.Account.DOMAIN
+                            ? "domain" : "Entra ID") + " account, from the natives: UNAVAILABLE, not lost");
+        }
+        HostDpapi.accountKind = HelloKeyRoot.Account.LOCAL;
         restartWith(natives);
         check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
-                "and lost once it answers");
+                "and lost on a local account");
         Reply remade = rootCall(APP, PID, true, new Client());
         check(remade.status == UserAuthKeys.OK && !Arrays.equals(remade.first, made.first)
-                        && Arrays.equals(unreadableBytes(), madeFile)
+                        && Arrays.equals(unreadableBytes(madeFile), madeFile)
                         && rootCall(APP, PID, false, null).status == UserAuthKeys.OK,
                 "a new root is made under the new DPAPI key, the lost record set aside");
 
         // Without a logon session from Windows, each start of the system server counts as one.
         HostDpapi.key++;
         HostDpapi.logonSession = 0;
-        HostDpapi.domainController = HelloKeyRoot.Account.LOCAL;
         restartWith(natives);
         check(natives.logonSession() == null
                         && rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
@@ -1659,8 +1766,8 @@ final class UserAuthKeyContracts {
                 "and lost at the next start");
         AccountSecretStore.loaded = false;
         check(natives.logonSession() == null
-                        && natives.domainController() == HelloKeyRoot.Account.UNKNOWN,
-                "without the natives: no logon session, the domain UNKNOWN");
+                        && natives.kind() == HelloKeyRoot.Account.UNKNOWN,
+                "without the natives: no logon session, the kind of account UNKNOWN");
     }
 
     /** {@link #restart} with {@code natives} as the root's account. */
@@ -2491,8 +2598,8 @@ final class UserAuthKeyContracts {
                 "the next ROOT with create makes a new root with a new rootId");
         check(signedAt >= 0 && deletedAt > signedAt && !keys.credentials.containsKey(name),
                 "the unusable credential is deleted once the new root is made, not before");
-        check(Arrays.equals(unreadableBytes(), oldFile),
-                "the lost record is kept as keystore-root.sealed.unreadable");
+        check(Arrays.equals(unreadableBytes(oldFile), oldFile),
+                "the lost record is kept as keystore-root.sealed.unreadable-<hash>");
         check(register(APP, new Client(), key).status == UserAuthKeys.INVALIDATED
                         && rootCall(APP, PID, false, null).status == UserAuthKeys.OK,
                 "an earlier key stays invalid under the new root, which opens");
@@ -2554,7 +2661,7 @@ final class UserAuthKeyContracts {
         Reply remade = rootCall(APP, PID, true, new Client());
         check(remade.status == UserAuthKeys.OK && !Arrays.equals(remade.first, kept.first)
                         && keys.count("create") == 2 && !keys.credentials.containsKey(keptName)
-                        && Arrays.equals(unreadableBytes(), keptFile),
+                        && Arrays.equals(unreadableBytes(keptFile), keptFile),
                 "and the next creation makes a new root, then deletes the old credential and keeps the old record aside");
 
         // A creation Windows Hello refuses with NTE_BAD_KEY_STATE fails as any other.
