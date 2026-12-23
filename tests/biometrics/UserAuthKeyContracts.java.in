@@ -17,11 +17,18 @@ final class UserAuthKeyContracts {
     /** A script entry that runs {@code action} on the completing thread, then gives {@code mode}. */
     record Before(Runnable action, Object mode) { }
 
+    /** A script entry: the call fails (FAILED) with Windows' {@code hresult}. */
+    record Failed(int hresult) { }
+
+    static final int E_FAIL = 0x80004005;
+
     static final class FakeKeys implements WindowsHelloKeyBackend {
         volatile int supported = SUPPORTED;
         /** Runs once, in the next support query (then cleared). */
         volatile Runnable onSupported;
         volatile Integer openStatus;  // when set, open answers this instead
+        volatile int openHresult = E_FAIL;  // with openStatus
+        volatile String openStatusFor;  // openStatus for this name only (null: every name)
         /** Thrown once by the next create or delete, before it does anything. */
         volatile Error createError, deleteError;
         /** Thrown once by the next create or sign after its completion is on its way. */
@@ -54,7 +61,11 @@ final class UserAuthKeyContracts {
 
         public Result open(String name) {
             calls.add("open " + name);
-            if (openStatus != null) return new Result(openStatus, 0x80004005, null);
+            Integer status = openStatus;
+            String only = openStatusFor;
+            if (status != null && (only == null || only.equals(name))) {
+                return new Result(status, openHresult, null);
+            }
             KeyPair pair = credentials.get(name);
             if (pair == null) return new Result(NOT_FOUND, 0, null);
             return new Result(SUCCESS, 0, pair.getPublic().getEncoded());
@@ -81,6 +92,7 @@ final class UserAuthKeyContracts {
             Operation operation = later(completion, mode, () -> {
                 if (before != null) before.run();
                 if (mode instanceof Integer status) return new Result(status, 0, null);
+                if (mode instanceof Failed failed) return new Result(FAILED, failed.hresult(), null);
                 KeyPair pair = rsa();
                 credentials.put(name, pair);
                 if (mode == Mode.BAD_SPKI) return new Result(SUCCESS, 0, new byte[] {0x30, 3, 1, 2, 3});
@@ -105,6 +117,7 @@ final class UserAuthKeyContracts {
             Operation operation = later(completion, mode, () -> {
                 if (before != null) before.run();
                 if (mode instanceof Integer status) return new Result(status, 0, null);
+                if (mode instanceof Failed failed) return new Result(FAILED, failed.hresult(), null);
                 KeyPair pair = credentials.get(name);
                 if (pair == null) return new Result(NOT_FOUND, 0, null);
                 return new Result(SUCCESS, 0, sign(mode == Mode.HOLD ? Mode.PKCS1 : (Mode) mode,
@@ -207,24 +220,61 @@ final class UserAuthKeyContracts {
         }
     }
 
-    /** DPAPI's double: a marked, reversible transformation that fails on anything else. */
+    /**
+     * DPAPI's double: a marked, reversible transformation that fails on anything else. Its
+     * key byte stands for the user's DPAPI key: after {@link #reset} (an administrator's
+     * password reset) what was sealed before answers NTE_BAD_KEY_STATE, and {@link #restore}
+     * (a domain controller back) opens it again.
+     */
     static final class Sealer implements HelloKeyRoot.Sealer {
         final AtomicInteger seals = new AtomicInteger();
+        /** Seals of a GKR1 record (its version, 1, first); the rest are probes. */
+        final AtomicInteger recordSeals = new AtomicInteger();
+        final AtomicInteger opens = new AtomicInteger();
+        volatile byte key = 'L';
+        /** Runs before every seal (null: none). */
+        volatile Runnable onSeal;
+        void reset() { key++; }
+        void restore() { key = 'L'; }
         public byte[] seal(byte[] plain) {
             seals.incrementAndGet();
+            if (plain.length > 4 && plain[0] == 0 && plain[1] == 0 && plain[2] == 0 && plain[3] == 1) {
+                recordSeals.incrementAndGet();
+            }
+            Runnable hook = onSeal;
+            if (hook != null) hook.run();
             byte[] out = new byte[plain.length + 4];
-            out[0] = 'S'; out[1] = 'E'; out[2] = 'A'; out[3] = 'L';
+            out[0] = 'S'; out[1] = 'E'; out[2] = 'A'; out[3] = key;
             for (int i = 0; i < plain.length; i++) out[i + 4] = (byte) (plain[i] ^ 0x5a);
             return out;
         }
         public byte[] open(byte[] sealed) throws IOException {
-            if (sealed.length < 4 || sealed[0] != 'S' || sealed[1] != 'E' || sealed[2] != 'A'
-                    || sealed[3] != 'L') {
+            opens.incrementAndGet();
+            if (sealed.length < 4 || sealed[0] != 'S' || sealed[1] != 'E' || sealed[2] != 'A') {
                 throw new HelloKeyRoot.Damaged("DPAPI integrity check failed");
+            }
+            if (sealed[3] != key) {
+                throw new HelloKeyRoot.Damaged("win32 0x8009000b", true);
             }
             byte[] out = new byte[sealed.length - 4];
             for (int i = 0; i < out.length; i++) out[i] = (byte) (sealed[i + 4] ^ 0x5a);
             return out;
+        }
+    }
+
+    /** The Windows account's double: a logon session and the kind of account. */
+    static final class Account implements HelloKeyRoot.Account {
+        volatile String session = "logon 1";
+        volatile int kind = LOCAL;
+        final AtomicInteger sessionReads = new AtomicInteger();
+        final AtomicInteger kindReads = new AtomicInteger();
+        public String logonSession() {
+            sessionReads.incrementAndGet();
+            return session;
+        }
+        public int kind() {
+            kindReads.incrementAndGet();
+            return kind;
         }
     }
 
@@ -309,6 +359,8 @@ final class UserAuthKeyContracts {
     static FakeKeys keys;
     static Sealer sealer;
     static HelloKeyRoot.Sealer rootSealer;  // the root's sealer at the next restart
+    static Account account;
+    static HelloKeyRoot.Account rootAccount;  // the root's account at the next restart
     static KeyHost keyHost;
     static boolean deviceSecure;
     static final AtomicInteger build = new AtomicInteger(BUILD);
@@ -320,11 +372,39 @@ final class UserAuthKeyContracts {
 
     static File rootFile() { return new File(directory, "system/keystore-root.sealed"); }
     static File refusalFile() { return new File(directory, "system/keystore-root-refused"); }
+    static File declinedFile() { return new File(directory, "system/keystore-root-declined"); }
     static File validityFile() { return new File(directory, "system/keystore-auth-validity"); }
+    static File badKeyStateFile() { return new File(directory, "system/keystore-root-bad-key-state"); }
+    /** Where {@code record} is set aside once DPAPI declared it lost. */
+    static File unreadableFile(byte[] record) {
+        String hash = hexOf(HelloKeyRoot.sha256(record));
+        return new File(directory, "system/keystore-root.sealed.unreadable-" + hash.substring(0, 16));
+    }
+
+    static String hexOf(byte[] bytes) {
+        StringBuilder out = new StringBuilder();
+        for (byte b : bytes) out.append(String.format("%02x", b & 0xff));
+        return out.toString();
+    }
+
+    static String readText(File file) {
+        try {
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.US_ASCII);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** The records set aside. */
+    static int unreadableCount() {
+        String[] names = new File(directory, "system").list(
+                (dir, name) -> name.startsWith("keystore-root.sealed.unreadable"));
+        return names == null ? 0 : names.length;
+    }
 
     static HelloKeyRoot newRoot() {
         return new HelloKeyRoot(keys, () -> deviceSecure, build::get, rootFile(), refusalFile(),
-                rootSealer, new SecureRandom(), sleeps::add);
+                declinedFile(), rootSealer, rootAccount, new SecureRandom(), sleeps::add);
     }
 
     /** A fresh system server over the same files and the same Windows Hello. */
@@ -347,8 +427,10 @@ final class UserAuthKeyContracts {
         keys = new FakeKeys();
         sealer = new Sealer();
         rootSealer = sealer;
+        account = new Account();
+        rootAccount = account;
         AccountSecretStore.loaded = false;
-        HostDpapi.failure = 0;
+        HostDpapi.reset();
         keyHost = new KeyHost();
         keyHost.packages.put(APP, Set.of(BANK));
         keyHost.packages.put(OTHER_APP, Set.of(SHOP));
@@ -552,7 +634,7 @@ final class UserAuthKeyContracts {
             file = new byte[0];
         }
         check(file.length > 4 && file[0] == 'G' && file[1] == 'K' && file[2] == 'R' && file[3] == '1'
-                        && sealer.seals.get() == 1,
+                        && sealer.recordSeals.get() == 1,
                 "GKR1 is written once, its record sealed (DPAPI in production)");
         check(!refusalFile().exists(), "no refusal is remembered after a root is made");
 
@@ -653,7 +735,7 @@ final class UserAuthKeyContracts {
                     "a first signature that is not PKCS#1 v1.5 SHA-256 (" + mode + "): ROOT answers REFUSED");
             check(keys.credentials.isEmpty() && keys.count("delete " + HelloKeyRoot.CREDENTIAL_PREFIX) == 1,
                     "the credential just created is deleted (" + mode + ")");
-            check(!rootFile().exists() && sealer.seals.get() == 0,
+            check(!rootFile().exists() && sealer.recordSeals.get() == 0,
                     "no GKR1 is written (" + mode + ")");
             check(SystemServer.count(HelloKeyRoot.STAGE_NOT_PKCS1 + ": Windows build " + BUILD) == logged + 1,
                     "the stable stage is logged once with the Windows build (" + mode + ")");
@@ -765,11 +847,29 @@ final class UserAuthKeyContracts {
             public byte[] seal(byte[] plain) throws IOException { throw new IOException("disk full"); }
             public byte[] open(byte[] sealed) throws IOException { throw new IOException("no"); }
         };
-        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(), failing,
-                new SecureRandom(), sleeps::add);
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(),
+                declinedFile(), failing, account, new SecureRandom(), sleeps::add);
+        HelloKeyRoot.State unsealable = root.ensure(PID, null);
+        check(unsealable.status == UserAuthKeys.UNAVAILABLE && keys.count("create") == 0
+                        && keys.count("sign") == 0 && !rootFile().exists(),
+                "a DPAPI that cannot seal and open now: UNAVAILABLE before any prompt (no setup shown every time)");
+        check(root.ensure(PID, null).status == UserAuthKeys.UNAVAILABLE && keys.count("create") == 0,
+                "and again at the next request: never a prompt whose record could not be written");
+
+        // DPAPI seals the probe but not the record after the prompts.
+        fresh();
+        HelloKeyRoot.Sealer recordFails = new HelloKeyRoot.Sealer() {
+            public byte[] seal(byte[] plain) throws IOException {
+                if (!keys.credentials.isEmpty()) throw new IOException("disk full");
+                return sealer.seal(plain);
+            }
+            public byte[] open(byte[] sealed) throws IOException { return sealer.open(sealed); }
+        };
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(),
+                declinedFile(), recordFails, account, new SecureRandom(), sleeps::add);
         HelloKeyRoot.State unwritten = root.ensure(PID, null);
-        check(unwritten.status == UserAuthKeys.UNAVAILABLE && keys.credentials.isEmpty()
-                        && !rootFile().exists(),
+        check(unwritten.status == UserAuthKeys.UNAVAILABLE && keys.count("create") == 1
+                        && keys.credentials.isEmpty() && !rootFile().exists(),
                 "GKR1 that cannot be written: UNAVAILABLE and the credential is deleted");
     }
 
@@ -811,7 +911,7 @@ final class UserAuthKeyContracts {
                 "and it is not remembered as a refusal of this build: the next request creates the root");
 
         // A lost root whose credential is still there under its name (its public key changed):
-        // that credential is deleted before the new root is created.
+        // that credential is deleted only once the new root is made.
         fresh();
         rootCall(APP, PID, true, new Client());
         String old = keys.credentials.keySet().iterator().next();
@@ -823,11 +923,19 @@ final class UserAuthKeyContracts {
             after = new ArrayList<>(keys.calls.subList(before, keys.calls.size()));
         }
         int deleted = after.indexOf("delete " + old);
-        int created = -1;
-        for (int i = 0; i < after.size(); i++) if (after.get(i).startsWith("create ")) { created = i; break; }
-        check(replaced.status == UserAuthKeys.OK && deleted >= 0 && created > deleted
+        int signed = -1;
+        for (int i = 0; i < after.size(); i++) if (after.get(i).startsWith("sign ")) { signed = i; break; }
+        check(replaced.status == UserAuthKeys.OK && signed >= 0 && deleted > signed
                         && !keys.credentials.containsKey(old),
-                "a root whose credential's public key changed: that credential is deleted before the new root is created");
+                "a root whose credential's public key changed: that credential is deleted once the new root is made, not before the user's prompts");
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        String kept = keys.credentials.keySet().iterator().next();
+        keys.credentials.put(kept, rsa());
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
+                        && keys.credentials.containsKey(kept) && keys.count("delete " + kept) == 0,
+                "a setup the user cancels deletes nothing of the lost root");
 
         // A creation that finishes between a request's check and its start: the request
         // answers that root and starts no second creation.
@@ -937,7 +1045,10 @@ final class UserAuthKeyContracts {
         java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger(1);
         rootSealer = new HelloKeyRoot.Sealer() {
             public byte[] seal(byte[] plain) throws IOException {
-                if (errors.getAndDecrement() > 0) throw new AssertionError("sealer failed");
+                // The record's seal, after the create (the probe before it passes).
+                if (!keys.credentials.isEmpty() && errors.getAndDecrement() > 0) {
+                    throw new AssertionError("sealer failed");
+                }
                 return sealer.seal(plain);
             }
             public byte[] open(byte[] sealed) throws IOException { return sealer.open(sealed); }
@@ -956,8 +1067,8 @@ final class UserAuthKeyContracts {
         // A failure not handled where it happens (here the retry's pause) in a completion.
         fresh();
         java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger(1);
-        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(), sealer,
-                new SecureRandom(), millis -> {
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(),
+                declinedFile(), sealer, account, new SecureRandom(), millis -> {
                     if (failures.getAndDecrement() > 0) throw new IllegalStateException("no sleep");
                 });
         keys.signScript.add(WindowsHelloKeyBackend.NOT_FOREGROUND);
@@ -1055,30 +1166,26 @@ final class UserAuthKeyContracts {
                         && keys.count("create") == 2,
                 "and a later ensure creates the root: no creation is left running");
 
-        // A lost root's stale credential whose delete throws an Error, before the create.
+        // A lost root's stale credential whose delete throws an Error, after the new root.
         fresh();
         rootCall(APP, PID, true, new Client());
         String stale = keys.credentials.keySet().iterator().next();
         keys.credentials.put(stale, rsa());  // its public key changed: the root is lost
         keys.deleteError = new AssertionError("delete failed");
-        Throwable deleteThrew = null;
-        try {
-            root.ensure(PID, new Client());
-        } catch (AssertionError expected) {
-            deleteThrew = expected;
-        }
-        check(deleteThrew != null && keys.count("create") == 1,
-                "a stale credential's delete that throws an Error reaches the caller before any create prompt");
-        HelloKeyRoot.State afterStale = deleteThrew == null ? null
+        HelloKeyRoot.State staleThrew = within(() -> root.ensure(PID, new Client()), 5);
+        check(staleThrew != null && staleThrew.status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 2 && rootFile().exists(),
+                "a stale credential's delete that throws an Error, after the new root is written, ends the creation UNAVAILABLE");
+        HelloKeyRoot.State afterStale = staleThrew == null ? null
                 : within(() -> root.ensure(PID, new Client()), 5);
         check(afterStale != null && afterStale.status == UserAuthKeys.OK
-                        && keys.count("create") == 2 && !keys.credentials.containsKey(stale),
-                "and a later ensure deletes it and creates the root: no creation is left running");
+                        && keys.count("create") == 2 && keys.credentials.size() == 2,
+                "and a later ensure answers the new root without a prompt: no creation is left running (the stale credential stays, a known leftover)");
 
         // The create's completion throws (here the first challenge's randomness).
         fresh();
-        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(), sealer,
-                new FailingRandom(32), sleeps::add);
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(),
+                declinedFile(), sealer, account, new FailingRandom(32), sleeps::add);
         HelloKeyRoot.State challengeFailed = within(() -> root.ensure(PID, new Client()));
         check(challengeFailed != null && challengeFailed.status == UserAuthKeys.UNAVAILABLE
                         && keys.count("sign") == 0 && keys.credentials.isEmpty()
@@ -1266,6 +1373,14 @@ final class UserAuthKeyContracts {
         }
     }
 
+    static void writeFile(File file, byte[] bytes) {
+        try {
+            Files.write(file.toPath(), bytes);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     static void writeRootFile(byte[] bytes) {
         try {
             Files.write(rootFile().toPath(), bytes);
@@ -1327,8 +1442,8 @@ final class UserAuthKeyContracts {
                         && keys.count("create") == 1,
                 "without the DPAPI natives the root is UNAVAILABLE, never lost or replaced");
         AccountSecretStore.loaded = true;
-        for (int win32 : new int[] {5 /* ERROR_ACCESS_DENIED */, 0x8009000B /* NTE_BAD_KEY_STATE */,
-                1450 /* ERROR_NO_SYSTEM_RESOURCES */}) {
+        for (int win32 : new int[] {5 /* ERROR_ACCESS_DENIED */, 1450 /* ERROR_NO_SYSTEM_RESOURCES */,
+                0x8009000D /* NTE_NO_KEY */}) {
             HostDpapi.failure = win32;
             restart();
             check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
@@ -1370,6 +1485,617 @@ final class UserAuthKeyContracts {
         restart();
         check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
                 "a GKR1 of an unknown version is a lost root");
+    }
+
+    static byte[] unreadableBytes(byte[] record) {
+        try {
+            return Files.readAllBytes(unreadableFile(record).toPath());
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    static String onlyCredential() {
+        check(keys.credentials.size() == 1, "(one credential)");
+        return keys.credentials.keySet().iterator().next();
+    }
+
+    /**
+     * DPAPI answers NTE_BAD_KEY_STATE for the record: an administrator reset the user's
+     * password, or DPAPI fails for now. Lost only on a local account, when DPAPI seals and
+     * opens now and the same record failed in another logon session; otherwise (a domain,
+     * Entra ID or unknown account too) UNAVAILABLE, nothing cached.
+     */
+    static void rootDpapiBadKeyState() {
+        fresh();
+        Reply before = rootCall(APP, PID, true, new Client());
+        String oldName = onlyCredential();
+        AppKey key = new AppKey(BANK, perUse(BOTH), before);
+        byte[] oldFile = fileBytes();
+        String sealStage = HelloKeyRoot.STAGE_BAD_KEY_STATE + ": the record's seal";
+        long seen = SystemServer.count(sealStage);
+        long lost = SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST);
+        sealer.reset();  // the record was sealed under the user's earlier DPAPI key
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1
+                        && SystemServer.count(sealStage) == seen + 1
+                        && SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST) == lost,
+                "a record DPAPI answers NTE_BAD_KEY_STATE for, in the first logon session that sees it: UNAVAILABLE, no prompt, not lost (logged as root-bad-key-state once, not at every call)");
+        check(register(APP, new Client(), key).status == UserAuthKeys.UNAVAILABLE,
+                "its keys are UNAVAILABLE meanwhile, never INVALIDATED");
+        check(badKeyStateFile().exists() && Arrays.equals(fileBytes(), oldFile)
+                        && keys.credentials.containsKey(oldName) && keys.count("delete") == 0,
+                "the failure is remembered (keystore-root-bad-key-state); record and credential are kept");
+        int opens = sealer.opens.get();
+        rootCall(APP, PID, false, null);
+        check(sealer.opens.get() > opens && SystemServer.count(sealStage) == seen + 1,
+                "nothing is cached: the next call reads the record again (and logs nothing again)");
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && SystemServer.count(sealStage) == seen + 2,
+                "a restart of the system server in the same logon session does not make it lost (the next process logs it once again)");
+
+        // The domain controller is back: DPAPI opens the record again.
+        sealer.restore();
+        check(Arrays.equals(rootCall(APP, PID, false, null).first, before.first)
+                        && register(APP, new Client(), key).status == UserAuthKeys.OK
+                        && !badKeyStateFile().exists(),
+                "once DPAPI opens the record again the same root and its keys are back, and the remembered failure is forgotten");
+
+        // It fails again, and again in the next logon session: an administrator's reset.
+        sealer.reset();
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "(the record fails in logon session 1)");
+        account.session = "logon 2";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
+                        && SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST) == lost + 1,
+                "the same record failing again in another logon session, with DPAPI sealing and opening, is a lost root (root-bad-key-state-lost)");
+        check(register(APP, new Client(), key).status == UserAuthKeys.INVALIDATED,
+                "its keys are then permanently invalid");
+        check(Arrays.equals(fileBytes(), oldFile) && keys.credentials.containsKey(oldName)
+                        && keys.count("delete") == 0 && keys.count("create") == 1,
+                "nothing is deleted or created until a generation asks");
+        Reply after = rootCall(APP, PID, true, new Client());
+        check(after.status == UserAuthKeys.OK && keys.count("create") == 2
+                        && !Arrays.equals(after.first, before.first)
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.OK,
+                "the next creation makes a new root, which is read back");
+        check(Arrays.equals(unreadableBytes(oldFile), oldFile) && unreadableCount() == 1
+                        && !badKeyStateFile().exists(),
+                "the lost record is kept as keystore-root.sealed.unreadable-<hash>, and the remembered failure is forgotten");
+        check(keys.credentials.containsKey(oldName),
+                "the earlier credential cannot be named from a record this system server never opened, so it stays (a known leftover)");
+
+        // A second loss of a local account's root keeps the first record set aside too.
+        byte[] secondFile = fileBytes();
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 3";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK,
+                "(the next root is lost the same way, and a third one is made)");
+        check(unreadableCount() == 2 && Arrays.equals(unreadableBytes(oldFile), oldFile)
+                        && Arrays.equals(unreadableBytes(secondFile), secondFile),
+                "each lost record is set aside under its own name: an earlier one is never overwritten");
+
+        // DPAPI cannot seal and open now either: DPAPI failing, not the record's key.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 2";
+        rootSealer = new HelloKeyRoot.Sealer() {
+            public byte[] seal(byte[] plain) throws IOException { throw new IOException("busy"); }
+            public byte[] open(byte[] sealed) throws IOException { return sealer.open(sealed); }
+        };
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1,
+                "a second logon session where DPAPI cannot seal and open a probe: UNAVAILABLE, not lost");
+        rootSealer = sealer;
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "and lost once DPAPI seals and opens with the user's current key");
+
+        // A marker left by another record, in another logon session: not this record's.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        sealer.reset();
+        writeText(badKeyStateFile(), "00".repeat(32) + " logon 0\n");
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1,
+                "a failure remembered for another record, in another logon session, does not make a new record's failure lost: UNAVAILABLE");
+        check(readText(badKeyStateFile()).equals(
+                        hexOf(HelloKeyRoot.sha256(fileBytes())) + " logon 1\n"),
+                "the remembered failure is now this record's, in this logon session");
+        account.session = "logon 2";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "and lost once this record fails in another logon session too");
+
+        // Domain, Entra ID and unknown accounts: never lost, however long it lasts.
+        int[] notLocal = {HelloKeyRoot.Account.DOMAIN, HelloKeyRoot.Account.ENTRA,
+                HelloKeyRoot.Account.UNKNOWN, 7 /* none of Account's kinds */};
+        String[] what = {"a domain account (its DPAPI survives an administrator's reset)",
+                "an Entra ID account (not measured yet)", "an account that cannot be told",
+                "an answer that is none of Account's kinds"};
+        for (int i = 0; i < notLocal.length; i++) {
+            fresh();
+            account.kind = notLocal[i];
+            restart();
+            Reply made = rootCall(APP, PID, true, new Client());
+            AppKey madeKey = new AppKey(BANK, perUse(BOTH), made);
+            byte[] madeFile = fileBytes();
+            long notLocalLogged = SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_NOT_LOCAL);
+            long lostLogged = SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST);
+            sealer.reset();
+            for (int session = 1; session <= 3; session++) {
+                account.session = "logon " + session;
+                restart();
+                rootCall(APP, PID, false, null);
+            }
+            check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                            && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                            && register(APP, new Client(), madeKey).status == UserAuthKeys.UNAVAILABLE
+                            && keys.count("create") == 1 && keys.count("delete") == 0
+                            && Arrays.equals(fileBytes(), madeFile) && unreadableCount() == 0
+                            && !badKeyStateFile().exists()
+                            && SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_NOT_LOCAL) > notLocalLogged
+                            && SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST) == lostLogged,
+                    what[i] + ": NTE_BAD_KEY_STATE in three logon sessions stays UNAVAILABLE, never lost (logged as root-bad-key-state-not-local)");
+            sealer.restore();
+            check(Arrays.equals(rootCall(APP, PID, false, null).first, made.first)
+                            && register(APP, new Client(), madeKey).status == UserAuthKeys.OK,
+                    what[i] + ": once DPAPI opens the record again, the same root and its keys are back");
+        }
+
+        // The account and the logon session are read once per process, before the lock.
+        fresh();
+        account.kindReads.set(0);
+        account.sessionReads.set(0);
+        rootCall(APP, PID, true, new Client());
+        rootCall(APP, PID, false, null);
+        sealer.reset();
+        rootCall(APP, PID, false, null);
+        rootCall(APP, PID, false, null);
+        check(account.kindReads.get() == 1 && account.sessionReads.get() == 1,
+                "the kind of account and the logon session are read once per process");
+        restart();
+        rootCall(APP, PID, false, null);
+        check(account.kindReads.get() == 2 && account.sessionReads.get() == 2,
+                "(and again by the next process)");
+
+        // Without a logon session from Windows, a process never declares the record lost.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        sealer.reset();
+        account.session = null;
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && !badKeyStateFile().exists(),
+                "a record that fails with no logon session from Windows: UNAVAILABLE, nothing remembered");
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && !badKeyStateFile().exists(),
+                "and at every later start without one: never lost, however often the system server starts within one sign-in");
+        account.session = "logon 2";
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "a logon session that Windows gives only later in the same process is not read: UNAVAILABLE");
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && readText(badKeyStateFile()).endsWith(" logon 2\n"),
+                "the next process, in a logon session Windows gives, remembers the failure for the first time");
+        account.session = null;
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && readText(badKeyStateFile()).endsWith(" logon 2\n"),
+                "a later process without a logon session neither loses the record nor replaces the remembered failure");
+        account.session = "logon 3";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "(lost once it fails in another logon session Windows gives)");
+
+        // A failure that cannot be remembered is never lost.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        check(badKeyStateFile().mkdirs() && createFile(new File(badKeyStateFile(), "busy")),
+                "(the remembered failure cannot be written)");
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 2";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "a failure that cannot be remembered is UNAVAILABLE in every logon session, never lost");
+
+        // The lost record cannot be set aside: no new root replaces it.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        byte[] kept = fileBytes();
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 2";
+        restart();
+        check(unreadableFile(kept).mkdirs() && createFile(new File(unreadableFile(kept), "busy")),
+                "(keystore-root.sealed.unreadable-<hash> is taken by something else)");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && Arrays.equals(fileBytes(), kept) && keys.credentials.size() == 1
+                        && keys.count("create") == 1 && keys.count("sign") == 1,
+                "a lost record that cannot be set aside is not overwritten: UNAVAILABLE at every generation, with no setup prompt shown");
+        check(new File(unreadableFile(kept), "busy").delete() && unreadableFile(kept).delete()
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && Arrays.equals(unreadableBytes(kept), kept),
+                "and the next creation sets it aside and makes the root");
+
+        // The name is taken by a file holding other bytes: no prompt either.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        kept = fileBytes();
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 2";
+        restart();
+        writeFile(unreadableFile(kept), "something else".getBytes(StandardCharsets.US_ASCII));
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && Arrays.equals(fileBytes(), kept)
+                        && readText(unreadableFile(kept)).equals("something else"),
+                "keystore-root.sealed.unreadable-<hash> holding other bytes: UNAVAILABLE at every generation without a prompt, both files kept");
+
+        // The same bytes already kept under that name are enough.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        kept = fileBytes();
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 2";
+        restart();
+        writeFile(unreadableFile(kept), kept);
+        Reply over = rootCall(APP, PID, true, new Client());
+        check(over.status == UserAuthKeys.OK && keys.count("create") == 2
+                        && Arrays.equals(unreadableBytes(kept), kept) && unreadableCount() == 1
+                        && !Arrays.equals(fileBytes(), kept),
+                "the lost record already kept under its name with the same bytes: the new root is made");
+
+        // The file changed since its record was declared lost: never copied under that name.
+        fresh();
+        Reply restored = rootCall(APP, PID, true, new Client());
+        kept = fileBytes();
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 2";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "(the record is declared lost)");
+        byte[] reopens = kept.clone();
+        reopens[7] = sealer.key;  // the same record, sealed again with the user's current key
+        writeRootFile(reopens);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && Arrays.equals(fileBytes(), reopens)
+                        && unreadableCount() == 0,
+                "a file that no longer holds the record declared lost (another hash) is not set aside under its name: UNAVAILABLE, no prompt, its bytes kept");
+        check(Arrays.equals(rootCall(APP, PID, false, null).first, restored.first)
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 1,
+                "and it is read again at the next call: the root it holds is back");
+
+        // A write that fails after a lost root whose credential's name is known.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        String knownName = onlyCredential();
+        sealer.reset();
+        earlierSessionFailed();
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        keys.openStatusFor = knownName;
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "(a lost root whose credential this system server can name)");
+        byte[] lostFile = fileBytes();
+        int recordSeals = sealer.recordSeals.get();
+        sealer.onSeal = () -> {
+            if (sealer.recordSeals.get() > recordSeals) throw new IllegalStateException("disk full");
+        };
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 2 && keys.credentials.size() == 1
+                        && keys.credentials.containsKey(knownName)
+                        && Arrays.equals(fileBytes(), lostFile)
+                        && Arrays.equals(unreadableBytes(lostFile), lostFile) && unreadableCount() == 1,
+                "a new record that cannot be written: UNAVAILABLE, the new credential deleted, the lost one kept and the lost record still in its file (no root replaces it yet), its copy kept aside");
+        sealer.onSeal = null;
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 3 && !keys.credentials.containsKey(knownName)
+                        && keys.credentials.size() == 1
+                        && Arrays.equals(unreadableBytes(lostFile), lostFile),
+                "and the lost credential is deleted once a later creation makes the new root, the lost record's copy kept");
+
+        // Through HelloKeyRoot.Dpapi over the natives' stand-in, as the sealer and the account.
+        fresh();
+        AccountSecretStore.loaded = true;
+        HelloKeyRoot.Dpapi dpapi = new HelloKeyRoot.Dpapi();
+        rootSealer = dpapi;
+        HelloKeyRoot.Account natives = dpapi;
+        restartWith(natives);
+        Reply made = rootCall(APP, PID, true, new Client());
+        byte[] madeFile = fileBytes();
+        check(made.status == UserAuthKeys.OK && natives.logonSession().equals("logon 1234")
+                        && natives.kind() == HelloKeyRoot.Account.LOCAL,
+                "(a root sealed with DPAPI; the logon session and the kind of account from the natives)");
+        HostDpapi.key++;  // an administrator reset the password
+        restartWith(natives);
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "DPAPI's NTE_BAD_KEY_STATE in the first logon session: UNAVAILABLE");
+        HostDpapi.logonSession = 0x5678;
+        HostDpapi.accountKind = 7;  // not an answer the natives give
+        restartWith(natives);
+        check(natives.kind() == HelloKeyRoot.Account.UNKNOWN
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "an answer of the natives that is none of theirs is UNKNOWN: not lost");
+        for (int kind : new int[] {HelloKeyRoot.Account.DOMAIN, HelloKeyRoot.Account.ENTRA}) {
+            HostDpapi.accountKind = kind;
+            restartWith(natives);
+            check(natives.kind() == kind
+                            && rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                    "another logon session of a " + (kind == HelloKeyRoot.Account.DOMAIN
+                            ? "domain" : "Entra ID") + " account, from the natives: UNAVAILABLE, not lost");
+        }
+        HostDpapi.accountKind = HelloKeyRoot.Account.LOCAL;
+        restartWith(natives);
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "and lost on a local account");
+        Reply remade = rootCall(APP, PID, true, new Client());
+        check(remade.status == UserAuthKeys.OK && !Arrays.equals(remade.first, made.first)
+                        && Arrays.equals(unreadableBytes(madeFile), madeFile)
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.OK,
+                "a new root is made under the new DPAPI key, the lost record set aside");
+
+        // Without a logon session from Windows, the record is never declared lost.
+        HostDpapi.key++;
+        HostDpapi.logonSession = 0;
+        restartWith(natives);
+        check(natives.logonSession() == null
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE,
+                "without a logon session from the natives: UNAVAILABLE");
+        restartWith(natives);
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && !badKeyStateFile().exists(),
+                "and at the next start too: never lost without a logon session");
+        AccountSecretStore.loaded = false;
+        check(natives.logonSession() == null
+                        && natives.kind() == HelloKeyRoot.Account.UNKNOWN,
+                "without the natives: no logon session, the kind of account UNKNOWN");
+    }
+
+    /**
+     * A record DPAPI declared lost (local account, a second logon session), its credential's
+     * name not known; returns its file's bytes.
+     */
+    static byte[] declaredLost() {
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        byte[] kept = fileBytes();
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        account.session = "logon 2";
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "(the record is declared lost)");
+        return kept;
+    }
+
+    static void deleteRootFile() {
+        try {
+            Files.delete(rootFile().toPath());
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * What becomes of a record DPAPI declared lost when the setup that would replace it ends
+     * without a new root, and the edges of setting it aside: it is copied aside before the
+     * prompts and its own file stays until the new root's record replaces it.
+     */
+    static void rootSetAsideEnds() {
+        // The user cancels the setup: the lost record stays in its file, a copy kept aside.
+        byte[] kept = declaredLost();
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
+                        && Arrays.equals(fileBytes(), kept)
+                        && Arrays.equals(unreadableBytes(kept), kept) && unreadableCount() == 1
+                        && keys.count("create") == 2 && declinedFile().exists(),
+                "a setup the user cancels: the lost record's file is unchanged, and its copy is kept as keystore-root.sealed.unreadable-<hash>");
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED,
+                "it stays lost in this process (NO_ROOT; the decline holds)");
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "the next system server reads it again under the same rule (lost again)");
+        sealer.restore();
+        restart();
+        Reply back = rootCall(APP, PID, false, null);
+        check(back.status == UserAuthKeys.OK && !declinedFile().exists()
+                        && !badKeyStateFile().exists(),
+                "and should the declaration have been wrong (DPAPI opens it again), the same root is back");
+
+        // Every other ending without a new root leaves it in its file too.
+        Object[][] endings = {
+                {"a first signature the user cancels", null, WindowsHelloKeyBackend.USER_CANCELED},
+                {"a create that fails", new Failed(E_FAIL), null},
+                {"a first signature that fails", null, new Failed(E_FAIL)},
+                {"a first signature that is not PKCS#1 v1.5 (refused)", null, Mode.PSS},
+        };
+        for (Object[] ending : endings) {
+            kept = declaredLost();
+            if (ending[1] != null) keys.createScript.add(ending[1]);
+            if (ending[2] != null) keys.signScript.add(ending[2]);
+            int status = rootCall(APP, PID, true, new Client()).status;
+            check(status != UserAuthKeys.OK && Arrays.equals(fileBytes(), kept)
+                            && Arrays.equals(unreadableBytes(kept), kept) && unreadableCount() == 1,
+                    ending[0] + ": the lost record's file is unchanged, its copy kept aside");
+        }
+        kept = declaredLost();
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        rootCall(APP, PID, true, new Client());
+        root.offerSetupAgain();
+        Reply made = rootCall(APP, PID, true, new Client());
+        check(made.status == UserAuthKeys.OK && Arrays.equals(unreadableBytes(kept), kept)
+                        && unreadableCount() == 1 && !Arrays.equals(fileBytes(), kept),
+                "after a canceled setup, the next setup makes the root over the lost record, its one copy kept");
+
+        // A system server that dies during the setup (finish never runs): nothing is lost.
+        kept = declaredLost();
+        final byte[] killed = kept;
+        final boolean[] seen = new boolean[1];
+        keys.createScript.add(new Before(() -> {
+            // The next system server, started while this one's setup is still open.
+            seen[0] = Arrays.equals(fileBytes(), killed)
+                    && Arrays.equals(unreadableBytes(killed), killed)
+                    && newRoot().current().status == UserAuthKeys.NO_ROOT;
+            sealer.restore();
+            HelloKeyRoot.State reread = newRoot().current();
+            seen[0] &= reread.status == UserAuthKeys.OK;
+        }, new Failed(E_FAIL)));
+        rootCall(APP, PID, true, new Client());
+        check(seen[0],
+                "a system server that dies during the setup leaves the lost record in its file: the next one reads it again under the same rule (lost, or its root back once DPAPI opens it)");
+
+        // Another system server's record, written during the setup, is never lost.
+        kept = declaredLost();
+        byte[] valid = kept.clone();
+        valid[7] = sealer.key;  // the same root, sealed again with the user's current key
+        final byte[] other = valid;
+        keys.createScript.add(new Before(() -> writeRootFile(other), new Failed(E_FAIL)));
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && Arrays.equals(fileBytes(), valid)
+                        && Arrays.equals(unreadableBytes(kept), kept),
+                "a record another system server writes during a setup that ends without a root: kept as written, the lost record's copy kept too");
+        check(root.current().status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and it is read at the next call: its root is OK, no second setup");
+        kept = declaredLost();
+        valid = kept.clone();
+        valid[7] = sealer.key;
+        final byte[] overwritten = valid;
+        keys.createScript.add(new Before(() -> writeRootFile(overwritten), Mode.OK));
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && Arrays.equals(fileBytes(), valid) && keys.credentials.size() == 1
+                        && Arrays.equals(unreadableBytes(kept), kept),
+                "a record another system server writes during a setup that makes a root: never overwritten (UNAVAILABLE, the new credential deleted)");
+        check(root.current().status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and it is read at the next call: its root is OK");
+
+        // The copy's name taken by other bytes during the setup: no new root replaces the file.
+        kept = declaredLost();
+        byte[] foreign = "something else".getBytes(StandardCharsets.US_ASCII);
+        final byte[] lost = kept;
+        keys.createScript.add(new Before(() -> {
+            unreadableFile(lost).delete();
+            writeFile(unreadableFile(lost), foreign);
+        }, Mode.OK));
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && Arrays.equals(fileBytes(), kept)
+                        && Arrays.equals(unreadableBytes(kept), foreign),
+                "a set-aside name that holds other bytes when the new root is written: the lost record's file is not replaced (UNAVAILABLE), both kept");
+
+        // The record's file removed after it was declared lost: nothing to set aside.
+        kept = declaredLost();
+        deleteRootFile();
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 2 && unreadableCount() == 0,
+                "a record declared lost whose file is gone before the setup: the new root is made, nothing set aside");
+
+        // A file larger than any record, there or under the set-aside name: never read whole.
+        kept = declaredLost();
+        byte[] large = new byte[64 * 1024 + 1];
+        large[0] = 'G'; large[1] = 'K'; large[2] = 'R'; large[3] = '1';
+        writeRootFile(large);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && Arrays.equals(fileBytes(), large)
+                        && unreadableCount() == 0,
+                "a record's file grown past the largest record since it was declared lost: not set aside, UNAVAILABLE without a prompt, kept");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 2,
+                "and it is read again at the next call (not a record: a lost root, replaced by the next setup)");
+        kept = declaredLost();
+        writeFile(unreadableFile(kept), large);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && Arrays.equals(fileBytes(), kept)
+                        && Arrays.equals(unreadableBytes(kept), large),
+                "a set-aside name holding a file larger than any record: UNAVAILABLE without a prompt, both kept");
+
+        // A record that changed since it was declared lost forgets the lost credential's name.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        String knownName = onlyCredential();
+        kept = fileBytes();
+        sealer.reset();
+        earlierSessionFailed();
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        keys.openStatusFor = knownName;
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "(a lost root whose credential this system server can name)");
+        keys.openStatus = null;
+        byte[] reopens = kept.clone();
+        reopens[7] = sealer.key;  // the same record, sealed again with the user's current key
+        writeRootFile(reopens);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && Arrays.equals(fileBytes(), reopens),
+                "(the file changed since its record was declared lost: UNAVAILABLE, no prompt)");
+        deleteRootFile();
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 2 && keys.credentials.containsKey(knownName)
+                        && keys.count("delete " + knownName) == 0,
+                "the declaration forgotten, the lost credential's name is forgotten with it: a later root does not delete that credential");
+
+        // A record that opens again: its NTE_BAD_KEY_STATE is logged again if it fails again.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        String name = onlyCredential();
+        String sealStage = HelloKeyRoot.STAGE_BAD_KEY_STATE + ": the record's seal";
+        long sealLogged = SystemServer.count(sealStage);
+        sealer.reset();
+        restart();
+        rootCall(APP, PID, false, null);
+        rootCall(APP, PID, false, null);
+        check(SystemServer.count(sealStage) == sealLogged + 1 && badKeyStateFile().exists(),
+                "(the record's seal fails: logged once)");
+        sealer.restore();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.OK
+                        && !badKeyStateFile().exists(),
+                "(it opens again: the remembered failure is forgotten)");
+        sealer.reset();
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        keys.openStatusFor = name;
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && SystemServer.count(sealStage) == sealLogged + 2,
+                "a record that opened again and then fails again in the same process is logged again (root-bad-key-state)");
+        keys.openStatus = null;
+    }
+
+    /** {@link #restart} with {@code natives} as the root's account. */
+    static void restartWith(HelloKeyRoot.Account natives) {
+        rootAccount = natives;
+        restart();
     }
 
     // --- per-use operations -------------------------------------------------------------------
@@ -2099,6 +2825,430 @@ final class UserAuthKeyContracts {
         }
     }
 
+    // --- an administrator's password reset (NTE_BAD_KEY_STATE) -------------------------------
+
+    static int callIndex(String prefix, boolean last) {
+        synchronized (keys.calls) {
+            int found = -1;
+            for (int i = 0; i < keys.calls.size(); i++) {
+                if (keys.calls.get(i).startsWith(prefix)) {
+                    found = i;
+                    if (!last) break;
+                }
+            }
+            return found;
+        }
+    }
+
+    /**
+     * A system server of an earlier logon session that found the record DPAPI answers
+     * NTE_BAD_KEY_STATE for (it remembers the failure), while {@link #root} still holds the
+     * record it read before.
+     */
+    static void earlierSessionFailed() {
+        Account earlier = new Account();
+        earlier.session = "logon 0";
+        HelloKeyRoot other = new HelloKeyRoot(keys, () -> true, build::get, rootFile(),
+                refusalFile(), declinedFile(), sealer, earlier, new SecureRandom(), sleeps::add);
+        check(other.current().status == UserAuthKeys.UNAVAILABLE && badKeyStateFile().exists(),
+                "(an earlier logon session found the record DPAPI answers NTE_BAD_KEY_STATE for)");
+    }
+
+    static void rootBadKeyState() {
+        // Opening the credential fails with NTE_BAD_KEY_STATE while DPAPI still opens the
+        // record: Windows Hello failing for now, not a lost root.
+        fresh();
+        Reply created = rootCall(APP, PID, true, new Client());
+        String name = onlyCredential();
+        AppKey key = new AppKey(BANK, perUse(BOTH), created);
+        AppKey timed = new AppKey(BANK, timeout(CRED, 60), created);
+        check(register(APP, new Client(), key).status == UserAuthKeys.OK,
+                "(a key of the root registers before the reset)");
+        String stage = HelloKeyRoot.STAGE_BAD_KEY_STATE + ": the root's credential";
+        long logged = SystemServer.count(stage);
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        keys.openStatusFor = name;
+        int opens = sealer.opens.get();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && SystemServer.count(stage) == logged + 1 && sealer.opens.get() == opens + 2,
+                "a credential Windows Hello answers NTE_BAD_KEY_STATE for while DPAPI opens the record (read again, uncached): UNAVAILABLE, logged as root-bad-key-state once");
+        check(keys.count("create") == 1 && keys.count("delete") == 0 && rootFile().exists()
+                        && keys.credentials.containsKey(name) && !badKeyStateFile().exists(),
+                "nothing is deleted or created");
+        check(register(APP, new Client(), key).status == UserAuthKeys.UNAVAILABLE
+                        && release(APP, timed).status == UserAuthKeys.UNAVAILABLE,
+                "its keys are UNAVAILABLE meanwhile, never INVALIDATED");
+        keys.openStatus = null;
+        check(Arrays.equals(rootCall(APP, PID, false, null).first, created.first)
+                        && register(APP, new Client(), key).status == UserAuthKeys.OK,
+                "once Windows Hello opens it, the same root and its keys are back");
+
+        // DPAPI answers NTE_BAD_KEY_STATE too, in this logon session only: not lost.
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        sealer.reset();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && badKeyStateFile().exists() && keys.count("delete") == 0,
+                "DPAPI failing too, first seen in this logon session: UNAVAILABLE, the failure remembered, nothing deleted");
+
+        // An administrator reset the password: it failed in an earlier logon session too.
+        fresh();
+        created = rootCall(APP, PID, true, new Client());
+        name = onlyCredential();
+        key = new AppKey(BANK, perUse(BOTH), created);
+        timed = new AppKey(BANK, timeout(CRED, 60), created);
+        byte[] oldFile = fileBytes();
+        sealer.reset();
+        earlierSessionFailed();
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        keys.openStatusFor = name;
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "Windows Hello and DPAPI both answering NTE_BAD_KEY_STATE, since an earlier logon session: a lost root");
+        check(register(APP, new Client(), key).status == UserAuthKeys.INVALIDATED
+                        && release(APP, timed).status == UserAuthKeys.INVALIDATED,
+                "its keys are permanently invalid: INVALIDATED at REGISTER and RELEASE");
+        check(root.usableOrCreatable() && keys.count("delete") == 0 && keys.count("create") == 1
+                        && Arrays.equals(fileBytes(), oldFile),
+                "a new root can be created; nothing is deleted or created until a generation asks");
+        Reply recreated = rootCall(APP, PID, true, new Client());
+        int deletedAt = callIndex("delete " + name, false);
+        int signedAt = callIndex("sign ", true);
+        check(recreated.status == UserAuthKeys.OK && keys.count("create") == 2
+                        && !Arrays.equals(recreated.first, created.first),
+                "the next ROOT with create makes a new root with a new rootId");
+        check(signedAt >= 0 && deletedAt > signedAt && !keys.credentials.containsKey(name),
+                "the unusable credential is deleted once the new root is made, not before");
+        check(Arrays.equals(unreadableBytes(oldFile), oldFile),
+                "the lost record is kept as keystore-root.sealed.unreadable-<hash>");
+        check(register(APP, new Client(), key).status == UserAuthKeys.INVALIDATED
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.OK,
+                "an earlier key stays invalid under the new root, which opens");
+
+        // Its deletion fails too: the new root is made all the same.
+        fresh();
+        Reply first = rootCall(APP, PID, true, new Client());
+        sealer.reset();
+        earlierSessionFailed();
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        keys.openStatusFor = onlyCredential();
+        keys.deleteFails = true;
+        Reply despite = rootCall(APP, PID, true, new Client());
+        check(despite.status == UserAuthKeys.OK && !Arrays.equals(despite.first, first.first)
+                        && keys.count("create") == 2,
+                "a credential that cannot be deleted either does not keep a new root from being made");
+
+        // Another HRESULT on open stays a failure of the moment: nothing is lost.
+        fresh();
+        Reply kept = rootCall(APP, PID, true, new Client());
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = E_FAIL;
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && keys.count("delete") == 0,
+                "an open that fails with another HRESULT is UNAVAILABLE: never lost or replaced");
+        keys.openStatus = null;
+        check(Arrays.equals(rootCall(APP, PID, false, null).first, kept.first),
+                "and the same root is back afterwards");
+
+        // The root's signature fails at an unwrap.
+        String signStage = HelloKeyRoot.STAGE_BAD_KEY_STATE + ": the root's signature";
+        long signed = SystemServer.count(signStage);
+        keys.signScript.add(new Failed(E_FAIL));
+        Unwrapped failed = unwrap(root);
+        check(failed.status == UserAuthKeys.UNAVAILABLE && rootFile().exists()
+                        && Arrays.equals(rootCall(APP, PID, false, null).first, kept.first),
+                "an unwrap whose signature fails with another HRESULT: UNAVAILABLE, the root unchanged");
+        keys.signScript.add(new Failed(HelloKeyRoot.NTE_BAD_KEY_STATE));
+        Unwrapped helloOnly = unwrap(root);
+        check(helloOnly.status == UserAuthKeys.UNAVAILABLE && helloOnly.rootKey == null
+                        && SystemServer.count(signStage) == signed + 1 && rootFile().exists()
+                        && keys.credentials.size() == 1
+                        && Arrays.equals(rootCall(APP, PID, false, null).first, kept.first),
+                "an unwrap whose signature fails with NTE_BAD_KEY_STATE while DPAPI opens the record: UNAVAILABLE, the root unchanged");
+        String keptName = onlyCredential();
+        byte[] keptFile = fileBytes();
+        sealer.reset();
+        earlierSessionFailed();
+        keys.signScript.add(new Failed(HelloKeyRoot.NTE_BAD_KEY_STATE));
+        Unwrapped reset = unwrap(root);
+        check(reset.status == UserAuthKeys.NO_ROOT && reset.rootKey == null
+                        && SystemServer.count(signStage) == signed + 1,
+                "an unwrap whose signature fails with NTE_BAD_KEY_STATE, DPAPI failing since an earlier logon session: NO_ROOT (its signature's failure not logged again: once per process and credential)");
+        check(Arrays.equals(fileBytes(), keptFile) && keys.credentials.containsKey(keptName)
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "that root is lost; its record and credential stay until a new root is made");
+        Reply remade = rootCall(APP, PID, true, new Client());
+        check(remade.status == UserAuthKeys.OK && !Arrays.equals(remade.first, kept.first)
+                        && keys.count("create") == 2 && !keys.credentials.containsKey(keptName)
+                        && Arrays.equals(unreadableBytes(keptFile), keptFile),
+                "and the next creation makes a new root, then deletes the old credential and keeps the old record aside");
+
+        // Windows Hello's answer about a record that another call read again meanwhile.
+        fresh();
+        rootCall(APP, PID, true, new Client());
+        String readAgain = onlyCredential();
+        long lostLogged = SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST);
+        keys.signScript.add(new Before(() -> {
+            // While the prompt is up, another call reads the record again (a new copy) ...
+            keys.openStatus = WindowsHelloKeyBackend.FAILED;
+            keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+            keys.openStatusFor = readAgain;
+            root.current();
+            keys.openStatus = null;
+            // ... and DPAPI then fails, as it did in an earlier logon session.
+            sealer.reset();
+            earlierSessionFailed();
+        }, new Failed(HelloKeyRoot.NTE_BAD_KEY_STATE)));
+        int opensBefore = sealer.opens.get();
+        Unwrapped late = unwrap(root);
+        check(late.status == UserAuthKeys.UNAVAILABLE && late.rootKey == null
+                        && SystemServer.count(HelloKeyRoot.STAGE_BAD_KEY_STATE_LOST) == lostLogged
+                        && rootFile().exists() && keys.credentials.containsKey(readAgain),
+                "an unwrap's NTE_BAD_KEY_STATE about a record another call read again meanwhile decides nothing: UNAVAILABLE, not lost, the record not read again for it");
+        check(sealer.opens.get() > opensBefore, "(the other call read the record again)");
+
+        // A creation Windows Hello refuses with NTE_BAD_KEY_STATE fails as any other.
+        fresh();
+        keys.createScript.add(new Failed(HelloKeyRoot.NTE_BAD_KEY_STATE));
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && !rootFile().exists(),
+                "a create that fails with NTE_BAD_KEY_STATE: UNAVAILABLE, no GKR1");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and the next request may create the root");
+    }
+
+    // --- a setup the user declines ------------------------------------------------------------
+
+    static void writeText(File file, String text) {
+        try {
+            File parent = file.getParentFile();
+            if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("no " + parent);
+            Files.write(file.toPath(), text.getBytes(StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    static void writeDecline() {
+        writeText(declinedFile(), "declined\n");
+    }
+
+    static boolean createFile(File file) {
+        try {
+            return file.createNewFile();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static void rootDeclined() {
+        // The user cancels the setup's create dialog.
+        fresh();
+        long logged = SystemServer.count(HelloKeyRoot.STAGE_SETUP_DECLINED);
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        Reply canceled = rootCall(APP, PID, true, new Client());
+        check(canceled.status == UserAuthKeys.CANCELED && !rootFile().exists()
+                        && keys.credentials.isEmpty(),
+                "a setup the user cancels: that request is CANCELED, no GKR1, no credential");
+        check(declinedFile().exists() && root.setupDeclined()
+                        && SystemServer.count(HelloKeyRoot.STAGE_SETUP_DECLINED) == logged + 1,
+                "the decline is remembered (keystore-root-declined) and logged as root-setup-declined");
+        Reply declined = rootCall(APP, PID, true, new Client());
+        Reply other = rootCall(OTHER_APP, OTHER_PID, true, new Client());
+        check(declined.status == UserAuthKeys.DECLINED && declined.first == null
+                        && other.status == UserAuthKeys.DECLINED && keys.count("create") == 1
+                        && keys.count("sign") == 0,
+                "later generations, from any app, answer DECLINED without a prompt");
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "ROOT without create still answers NO_ROOT");
+        check(!root.usableOrCreatable(), "a declined setup is neither usable nor creatable (no STRONG)");
+        restart();
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED
+                        && keys.count("create") == 1,
+                "the decline outlives the system server");
+
+        // An app opens Android's screen-lock setup (Windows' sign-in options here).
+        service.lockScreenSetupOpened();
+        check(!declinedFile().exists() && !root.setupDeclined() && root.usableOrCreatable()
+                        && keys.count("create") == 1,
+                "opening the screen-lock setup forgets the decline, and shows nothing itself");
+        Reply offered = rootCall(APP, PID, true, new Client());
+        check(offered.status == UserAuthKeys.OK && keys.count("create") == 2 && !declinedFile().exists(),
+                "the next generation shows the setup again, and the root is made");
+        service.lockScreenSetupOpened();
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 2,
+                "opening it again with a root changes nothing");
+
+        // Offered again, and canceled again: remembered again.
+        fresh();
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        rootCall(APP, PID, true, new Client());
+        service.lockScreenSetupOpened();
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED
+                        && keys.count("create") == 2,
+                "a setup offered again and canceled again is declined again");
+
+        // The user cancels the first signature, right after the create.
+        fresh();
+        keys.signScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
+                        && keys.credentials.isEmpty() && declinedFile().exists(),
+                "a first signature the user cancels is a decline too: credential deleted, remembered");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED
+                        && keys.count("create") == 1,
+                "and no setup is shown again");
+
+        // Nothing else is a decline.
+        Object[] others = {
+            WindowsHelloKeyBackend.CANCELED, WindowsHelloKeyBackend.NOT_FOREGROUND,
+            WindowsHelloKeyBackend.SECURITY_DEVICE_LOCKED, WindowsHelloKeyBackend.USER_PREFERS_PASSWORD,
+            WindowsHelloKeyBackend.UNKNOWN_ERROR, new Failed(E_FAIL),
+        };
+        for (Object outcome : others) {
+            fresh();
+            keys.createScript.add(outcome);
+            rootCall(APP, PID, true, new Client());
+            check(!declinedFile().exists()
+                            && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                            && keys.count("create") == 2,
+                    "a create that ends " + (outcome instanceof Integer status
+                            ? WindowsHelloKeyBackend.resultName(status) : "FAILED with E_FAIL")
+                            + " is no decline: the next generation shows the setup");
+        }
+
+        // The creating process's death cancels the dialog for it: no decline.
+        fresh();
+        keys.createScript.add(Mode.HOLD);
+        Client dying = new Client();
+        java.util.concurrent.atomic.AtomicReference<Reply> outcome =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread caller = new Thread(() -> outcome.set(rootCall(APP, PID, true, dying)));
+        caller.start();
+        waitFor(() -> keys.count("create") == 1 && dying.links() == 1);
+        dying.die();
+        join(caller);
+        check(outcome.get().status == UserAuthKeys.CANCELED && !declinedFile().exists(),
+                "a creation canceled by its process's death is no decline");
+        fresh();
+        Client leaving = new Client();
+        keys.createScript.add(new Before(leaving::die, WindowsHelloKeyBackend.USER_CANCELED));
+        check(rootCall(APP, PID, true, leaving).status == UserAuthKeys.CANCELED
+                        && !declinedFile().exists(),
+                "a UserCanceled after the creating process died is no decline either");
+
+        // A request that waited for the creation the user canceled.
+        fresh();
+        keys.createScript.add(new Before(() -> waitFor(() -> root.creationWaiters() == 1),
+                WindowsHelloKeyBackend.USER_CANCELED));
+        java.util.concurrent.atomic.AtomicReference<Reply> starter =
+                new java.util.concurrent.atomic.AtomicReference<>(), waiter =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread a = new Thread(() -> starter.set(rootCall(APP, PID, true, new Client())));
+        a.start();
+        waitFor(() -> keys.count("create") == 1);
+        Thread b = new Thread(() -> waiter.set(rootCall(OTHER_APP, OTHER_PID, true, new Client())));
+        b.start();
+        join(a);
+        join(b);
+        check(starter.get().status == UserAuthKeys.CANCELED && waiter.get().status == UserAuthKeys.CANCELED
+                        && keys.count("create") == 1 && declinedFile().exists()
+                        && SystemServer.count(HelloKeyRoot.STAGE_SETUP_DECLINED) == logged + 5,
+                "a request that waited for the declined setup is CANCELED with it: one prompt, one decline");
+
+        // A decline that cannot be written: logged, and the next generation shows the setup.
+        fresh();
+        File blocker = new File(directory, "system");
+        check(blocker.mkdirs() || blocker.isDirectory(), "(the data directory exists)");
+        File temporary = new File(declinedFile().getPath() + ".tmp");
+        File inside = new File(temporary, "busy");
+        check(temporary.mkdir() && createFile(inside), "(the decline's temporary file cannot be written)");
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        long unwritten = SystemServer.count("auth: Windows Hello root setup decline not remembered");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
+                        && !declinedFile().exists()
+                        && SystemServer.count("auth: Windows Hello root setup decline not remembered")
+                                == unwritten + 1,
+                "a decline that cannot be written is logged and not remembered");
+        check(inside.delete() && temporary.delete()
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK,
+                "and the next generation shows the setup");
+
+        // A decline left behind while a root exists (its removal failed) is cleared once the
+        // root is found usable.
+        fresh();
+        Reply made = rootCall(APP, PID, true, new Client());
+        writeDecline();
+        check(Arrays.equals(rootCall(APP, PID, true, new Client()).first, made.first)
+                        && !declinedFile().exists() && root.usableOrCreatable(),
+                "a root that is found usable is answered and clears a decline left behind");
+        keys.credentials.clear();
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 2,
+                "so once that root is lost, the next generation shows the setup");
+        writeDecline();
+        check(root.usableOrCreatable() && !declinedFile().exists(),
+                "usableOrCreatable (section 5's STRONG check) finds the root usable and clears it too");
+
+        // The creation that the user canceled ends between another request's first check and
+        // its start: that request sees the decline under the lock, and shows no second prompt.
+        fresh();
+        keys.onSupported = UserAuthKeyContracts::writeDecline;  // after the first check
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED
+                        && keys.count("create") == 0,
+                "a decline remembered after a request's first check and before its creation starts: DECLINED, no prompt");
+        fresh();
+        keys.onSupported = () -> writeText(refusalFile(), BUILD + "\n");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.REFUSED
+                        && keys.count("create") == 0,
+                "a refusal remembered meanwhile likewise: REFUSED, no prompt");
+
+        // A decline remembered while a creation the user goes through runs: the root made
+        // deletes it, before its record is written.
+        fresh();
+        keys.createScript.add(Mode.HOLD);
+        List<Boolean> declinedAtSeal = Collections.synchronizedList(new ArrayList<>());
+        sealer.onSeal = () -> declinedAtSeal.add(declinedFile().exists());
+        java.util.concurrent.atomic.AtomicReference<Reply> going =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread maker = new Thread(() -> going.set(rootCall(APP, PID, true, new Client())));
+        maker.start();
+        waitFor(() -> keys.count("create") == 1);
+        writeDecline();
+        keys.gate.countDown();
+        join(maker);
+        check(going.get().status == UserAuthKeys.OK && !declinedFile().exists()
+                        && !declinedAtSeal.isEmpty()
+                        && !declinedAtSeal.get(declinedAtSeal.size() - 1),
+                "a decline is deleted when a root is created, before its record is sealed and written");
+
+        // A refused Windows build is answered first: REFUSED, as before.
+        fresh();
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        rootCall(APP, PID, true, new Client());
+        try {
+            Files.write(refusalFile().toPath(), (BUILD + "\n").getBytes(StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.REFUSED,
+                "a refused Windows build answers REFUSED even after a decline");
+
+        // No root here (the protected runtime, no natives): opening the setup does nothing.
+        AuthService none = new AuthService(new AuthServiceContracts.TestHost(),
+                new DeviceCredential(null, 0), null, null);
+        none.lockScreenSetupOpened();
+        UserAuthReleases rootless = new UserAuthReleases(keyHost, null, null);
+        new AuthService(new AuthServiceContracts.TestHost(), new DeviceCredential(null, 0), null,
+                rootless).lockScreenSetupOpened();
+        check(true, "opening the screen-lock setup without a root does nothing");
+    }
+
     static void run() {
         protocol();
         rootCreation();
@@ -2109,6 +3259,10 @@ final class UserAuthKeyContracts {
         rootCreationEscapes();
         rootLost();
         rootUnreadable();
+        rootDpapiBadKeyState();
+        rootSetAsideEnds();
+        rootBadKeyState();
+        rootDeclined();
         perUseOperations();
         timeoutWindows();
         releaseNotDerived();

@@ -44,6 +44,26 @@ static jint Shell_createShortcut(JNIEnv* env, jclass, jstring link, jstring targ
             ShellString(env, appId)));
 }
 
+// {target, arguments, AppUserModelID, icon} ("" for what the shortcut lacks), or null.
+static jobjectArray Shell_readShortcut(JNIEnv* env, jclass, jstring link) {
+    gesher::shell::ShortcutInfo info;
+    if (!gesher::shell::ReadShortcut(ShellString(env, link), &info)) return nullptr;
+    jclass string = env->FindClass("java/lang/String");
+    if (string == nullptr) return nullptr;
+    jobjectArray result = env->NewObjectArray(4, string, nullptr);
+    env->DeleteLocalRef(string);
+    if (result == nullptr) return nullptr;
+    const std::u16string* fields[] = {&info.target, &info.arguments, &info.app_id, &info.icon};
+    for (jsize i = 0; i < 4; ++i) {
+        jstring value = env->NewString(reinterpret_cast<const jchar*>(fields[i]->data()),
+                                       static_cast<jsize>(fields[i]->size()));
+        if (value == nullptr) return nullptr;  // OutOfMemoryError pending
+        env->SetObjectArrayElement(result, i, value);
+        env->DeleteLocalRef(value);
+    }
+    return result;
+}
+
 static jstring Shell_createDesktopShortcut(JNIEnv* env, jclass, jstring link, jstring target,
                                  jstring arguments, jstring workDir, jstring icon,
                                  jstring description, jstring appId) {
@@ -115,6 +135,7 @@ static const JNINativeMethod gShellMethods[] = {
     {"nativeCreateDesktopShortcut",
      "(" SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING SHELL_STRING
      SHELL_STRING ")" SHELL_STRING, GESHER_JNI(Shell_createDesktopShortcut)},
+    {"nativeReadShortcut", "(" SHELL_STRING ")[" SHELL_STRING, GESHER_JNI(Shell_readShortcut)},
     {"nativeCheckDesktopShortcut", "(" SHELL_STRING SHELL_STRING "Z)Z",
      GESHER_JNI(Shell_checkDesktopShortcut)},
     {"nativeSetProcessAppUserModelId", "(" SHELL_STRING ")I", GESHER_JNI(Shell_setProcessAppId)},

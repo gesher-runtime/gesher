@@ -31,6 +31,22 @@ long CreateShortcut(const std::u16string& link, const std::u16string& target,
                     const std::u16string& icon, const std::u16string& description,
                     const std::u16string& app_id);
 
+// What a shortcut file says, as the Start menu reads it: the target
+// (IShellLinkW::GetPath, environment variables expanded), its arguments, its
+// System.AppUserModel.ID (empty without one) and its icon location (with
+// ",<index>" when the index is not 0).
+struct ShortcutInfo {
+  std::u16string target;
+  std::u16string arguments;
+  std::u16string app_id;
+  std::u16string icon;
+};
+
+// Reads the shortcut `link` (IPersistFile::Load, read only; never resolved)
+// into `info`. False when it is not a regular file (missing, a directory, a
+// reparse point) or not a shell link.
+bool ReadShortcut(const std::u16string& link, ShortcutInfo* info);
+
 // Publishes a new desktop shortcut without replacing any existing item.
 // Returns the file identity and SHA-256 receipt, or an empty string.
 std::u16string CreateDesktopShortcut(const std::u16string& link, const std::u16string& target,

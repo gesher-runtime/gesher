@@ -1617,11 +1617,31 @@ public final class ExactAlarmContractTest {
     private static void accountSettingsLifetime(boolean wire) throws Exception {
         for (String mode : List.of("cancel", "retire", "runtime", "linkage", "worker-error", "overlap")) {
             try (TestHarness h = new TestHarness(wire)) {
-                // Empty isolated account state: these checks neither grant visibility
-                // nor run an authenticator or a credential/storage backend.
+                // Isolated account state with no account and two account types, so the chooser
+                // (as AOSP's) skips the empty list and blocks in its type step. The host JVM
+                // cannot read an app's authenticator XML, so the two authenticators are fixture
+                // records set through the service's fixture seam. The dialog never picks a type:
+                // these checks neither add an account, grant visibility, nor run an
+                // authenticator or a credential/storage backend.
                 Object accounts = make(type("AccountManagerService"), new Class<?>[]{type("ActivityManagerService"),
                         type("PackageManagerService"), boolean.class}, h.am, h.pm, false);
                 ((Map<?, ?>)get(accounts, "mAccounts")).clear();
+                Class<?> authenticatorType = type("AccountManagerService$Authenticator");
+                Class<?>[] authenticatorShape = {String.class, android.content.ComponentName.class,
+                        int.class, int.class, int.class, int.class, boolean.class};
+                List<String> fixtureTypes = List.of("com.gesher.test.account.alpha", "com.gesher.test.account.beta");
+                List<Object> fixtureAuthenticators = List.of(
+                        make(authenticatorType, authenticatorShape, fixtureTypes.get(0),
+                                new android.content.ComponentName(UNPRIV_PKG, UNPRIV_PKG + ".AlphaAuthenticator"), 0, 0, 0, 0, false),
+                        make(authenticatorType, authenticatorShape, fixtureTypes.get(1),
+                                new android.content.ComponentName(USE_EXACT_PKG, USE_EXACT_PKG + ".BetaAuthenticator"), 0, 0, 0, 0, false));
+                Class<?> authenticatorSource = type("AccountManagerService$AuthenticatorSource");
+                set(accounts, "mAuthenticators", java.lang.reflect.Proxy.newProxyInstance(authenticatorSource.getClassLoader(),
+                        new Class<?>[]{authenticatorSource}, (proxy, method, args) -> new ArrayList<>(fixtureAuthenticators)));
+                Method typeRow = type("AccountChooser").getDeclaredMethod("typeRow", String.class, String.class);
+                typeRow.setAccessible(true);
+                String[] expectedRows = {(String)typeRow.invoke(null, null, fixtureTypes.get(0)),
+                        (String)typeRow.invoke(null, null, fixtureTypes.get(1))};
                 Object source = settingsRecord(h, EXACT_PKG, 1, "PAUSED");
                 acknowledgeSettings(h);
                 java.util.concurrent.CountDownLatch shown = new java.util.concurrent.CountDownLatch(1);
@@ -1635,8 +1655,8 @@ public final class ExactAlarmContractTest {
                             worker.set(Thread.currentThread());
                             Thread.currentThread().setUncaughtExceptionHandler((thread, failure) -> uncaught.set(failure));
                             active.set((java.util.function.BooleanSupplier)args[3]);
-                            check(((String[])args[1]).length == 0 && !(boolean)args[2],
-                                    "Account lifetime fixture exposes no account or authenticator choice");
+                            check(java.util.Arrays.equals((String[])args[1], expectedRows) && !(boolean)args[2],
+                                    "Account lifetime fixture shows only the type step for its two types, with no add");
                             shown.countDown();
                             if (!close.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("Account window not released");
                             if (mode.equals("runtime")) throw new IllegalStateException("fixture account open failure");
@@ -1669,6 +1689,8 @@ public final class ExactAlarmContractTest {
                             "Account completion/failure retires its real worker and reservation: " + mode);
                     check((uncaught.get() instanceof AssertionError) == mode.equals("worker-error"),
                             "Worker Error is released and propagated, not converted into a successful account choice");
+                    check(((Map<?, ?>)get(accounts, "mAccounts")).isEmpty(),
+                            "A type step that picks no type adds no account: " + mode);
                     if (mode.equals("overlap")) {
                         check(settings.pending() == 1 && (long)invoke(h.atm, "idleSince", new Class<?>[0]) == 0,
                                 "Account window cleanup cannot clear an independent Settings busy owner");

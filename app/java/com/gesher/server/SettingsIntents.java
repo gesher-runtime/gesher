@@ -13,8 +13,9 @@ import java.util.Map;
 /**
  * Android Settings screens, which Gesher has no Settings APK to show.
  *
- * <p>Apps open them with an implicit {@code android.settings.*} intent. On a phone the
- * Settings app always handles them, so many apps call {@code startActivity} without
+ * <p>Apps open them with an implicit {@code android.settings.*} intent (the screen-lock
+ * setup also with DevicePolicyManager's {@code android.app.action.SET_NEW_PASSWORD}). On a
+ * phone the Settings app always handles them, so many apps call {@code startActivity} without
  * resolving first and treat {@code ActivityNotFoundException} as "the app is missing"
  * (File Manager+'s app list: "Application not found" for every app). Gesher answers the
  * screens it has a counterpart for:
@@ -109,6 +110,14 @@ final class SettingsIntents {
             "android.settings.APP_LOCALE_SETTINGS",
     };
 
+    /**
+     * Windows' sign-in options, which answer Android's screen-lock and biometric setup
+     * (SECURITY_SETTINGS, BIOMETRIC_ENROLL, FINGERPRINT_ENROLL, and DevicePolicyManager's
+     * ACTION_SET_NEW_PASSWORD). Opening it offers a declined Windows Hello root setup again
+     * (ADR 0102 section 1, maintainer decision 5).
+     */
+    static final String LOCK_SCREEN_SETUP = "ms-settings:signinoptions";
+
     /** Device screens Windows Settings has a page for. */
     private static final Map<String, String> WINDOWS = new HashMap<>();
 
@@ -141,9 +150,11 @@ final class SettingsIntents {
                 {"android.intent.action.POWER_USAGE_SUMMARY", "ms-settings:batterysaver-usagedetails"},
                 {"android.settings.DEVICE_INFO_SETTINGS", "ms-settings:about"},
                 {"android.settings.PRIVACY_SETTINGS", "ms-settings:privacy"},
-                {"android.settings.SECURITY_SETTINGS", "ms-settings:signinoptions"},
-                {"android.settings.BIOMETRIC_ENROLL", "ms-settings:signinoptions"},
-                {"android.settings.FINGERPRINT_ENROLL", "ms-settings:signinoptions"},
+                {"android.settings.SECURITY_SETTINGS", LOCK_SCREEN_SETUP},
+                {"android.settings.BIOMETRIC_ENROLL", LOCK_SCREEN_SETUP},
+                {"android.settings.FINGERPRINT_ENROLL", LOCK_SCREEN_SETUP},
+                // DevicePolicyManager.ACTION_SET_NEW_PASSWORD: Settings' screen-lock setup.
+                {"android.app.action.SET_NEW_PASSWORD", LOCK_SCREEN_SETUP},
                 {"android.settings.ZEN_MODE_SETTINGS", "ms-settings:quiethours"},
                 {"android.settings.ZEN_MODE_PRIORITY_SETTINGS", "ms-settings:quiethours"},
                 {"android.settings.NOTIFICATION_SETTINGS", "ms-settings:notifications"},

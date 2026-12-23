@@ -52,6 +52,18 @@ public final class Device {
         return new File(d == null || d.isEmpty() ? "/data" : d).getAbsolutePath();
     }
 
+    /**
+     * A new, empty directory under {@code $ANDROID_DATA/system} for a short-lived copy the
+     * caller deletes. Not {@code java.io.tmpdir}: that comes from the inherited
+     * {@code TMPDIR}, and a Windows value there ({@code C:\...}) is not absolute in the
+     * runtime's path model, so a file under it resolves against the working directory.
+     */
+    public static java.nio.file.Path createSystemTempDirectory(String prefix) throws IOException {
+        java.nio.file.Path system = new File(dataDir(), "system").toPath();
+        java.nio.file.Files.createDirectories(system);
+        return java.nio.file.Files.createTempDirectory(system, prefix);
+    }
+
     public static File stateFile() {
         return new File(dataDir(), "system/gesher-device");
     }

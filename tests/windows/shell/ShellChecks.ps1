@@ -105,6 +105,18 @@ function Test-AppIco([string] $Path, [hashtable] $Pixels) {
 # A shortcut's System.AppUserModel.ID, read from its property store (the shell
 # link object, as the Start menu and the taskbar read it).
 function Get-LinkAppUserModelId([string] $Link) {
+  Initialize-GesherLinkProperties
+  return [GesherLinkProperties]::AppUserModelId($Link)
+}
+
+# Sets a shortcut's System.AppUserModel.ID, as Gesher saves an app's (fixtures of an
+# earlier Gesher's shortcuts; WScript.Shell cannot).
+function Set-LinkAppUserModelId([string] $Link, [string] $Id) {
+  Initialize-GesherLinkProperties
+  [GesherLinkProperties]::SetAppUserModelId($Link, $Id)
+}
+
+function Initialize-GesherLinkProperties {
   if (-not ('GesherLinkProperties' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -152,8 +164,26 @@ public static class GesherLinkProperties {
             Marshal.ReleaseComObject(link);
         }
     }
+
+    public static void SetAppUserModelId(string path, string id) {
+        object link = new ShellLink();
+        try {
+            ((IPersistFile) link).Load(path, 2);  // STGM_READWRITE
+            var key = new PropertyKey { FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), PropertyId = 5 };
+            var value = new PropVariant { vt = 31, p = Marshal.StringToCoTaskMemUni(id) };  // VT_LPWSTR
+            try {
+                int hr = ((IPropertyStore) link).SetValue(ref key, ref value);
+                if (hr == 0) hr = ((IPropertyStore) link).Commit();
+                if (hr != 0) throw new COMException("System.AppUserModel.ID not set", hr);
+            } finally {
+                PropVariantClear(ref value);
+            }
+            ((IPersistFile) link).Save(path, true);
+        } finally {
+            Marshal.ReleaseComObject(link);
+        }
+    }
 }
 '@
   }
-  return [GesherLinkProperties]::AppUserModelId($Link)
 }

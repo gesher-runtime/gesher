@@ -26,11 +26,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
@@ -2358,13 +2361,35 @@ final class AccountSecretStore {
 // HelloKeyRoot.nativeCrypt's answers: a Win32 error when set, else a reversible transformation.
 final class HostDpapi {
     static volatile int failure;
+    /** The user's DPAPI key: a blob sealed under an earlier one answers NTE_BAD_KEY_STATE. */
+    static volatile byte key;
+    /** The natives' logon session (0: unknown) and kind of account. */
+    static volatile long logonSession;
+    static volatile int accountKind;
+    static void reset() {
+        failure = 0;
+        key = 0x33;
+        logonSession = 0x1234;
+        accountKind = 0;
+    }
     static byte[] crypt(byte[] bytes, boolean protect, int[] error) {
         if (failure != 0) {
             error[0] = failure;
             return null;
         }
-        byte[] out = bytes.clone();
-        for (int i = 0; i < out.length; i++) out[i] ^= (byte) 0x33;
+        byte k = key;
+        if (protect) {
+            byte[] out = new byte[bytes.length + 1];
+            out[0] = k;
+            for (int i = 0; i < bytes.length; i++) out[i + 1] = (byte) (bytes[i] ^ k);
+            return out;
+        }
+        if (bytes.length < 1 || bytes[0] != k) {
+            error[0] = 0x8009000B;  // NTE_BAD_KEY_STATE: sealed under another key
+            return null;
+        }
+        byte[] out = new byte[bytes.length - 1];
+        for (int i = 0; i < out.length; i++) out[i] = (byte) (bytes[i + 1] ^ k);
         return out;
     }
 }

@@ -166,14 +166,19 @@ This removes a conditional duplicate present since the November 5 microG
 integration: the first certificate-compatibility check used to reopen an APK
 whose parsed object had already fully verified it. It is separate from the
 November 19 addition of full verification to ordinary UID boot admission, which
-remains mandatory. `tools/test_microg_identity.py` exercises actual official
-Companion and exact-pinned GSF APKs, tampered contents, a new generation at the
-same path and a valid v1 signature with a changed ZIP comment that must fail the
+remains mandatory. `tools/test_microg_identity.py` exercises a pinned official
+Companion test fixture (the v0.3.17 release's APK, not the bundled release) and
+the exact-pinned GSF APK, tampered contents, a new generation at the same path
+and a valid v1 signature with a changed ZIP comment that must fail the
 whole-file pin. It also counts digest input through production verification:
-after Companion's full verification, the additional policy check hashes its
-753-byte certificate instead of reopening the 4,210,169-byte APK. The test uses
-constructed Android manifest objects on the host; `MicrogTest` retains ART
-parser coverage. These are operation counts, not Windows startup timings.
+after the fixture Companion's full verification, the additional policy check
+hashes its 753-byte certificate instead of reopening that 4,210,169-byte v0.3.17
+APK. The test uses constructed Android manifest objects on the host;
+`MicrogTest` retains ART parser coverage. These are operation counts, not
+Windows startup timings.
+With `--release-apk`, the same runner checks that the GmsCore and Companion files
+Setup downloads (the URLs in `gesher.iss`) pass the production addon gates under
+the pinned microG signer; CI downloads them from microG's release for that check.
 
 ## Permissions and application identity
 
@@ -642,10 +647,26 @@ ordinary account enumeration.
 
 Selection persists user-managed visibility for the original caller's code identity
 and returns only Android's account-name/type result. It grants no credential scope
-or authenticated status. Add requires an explicit user action and account-type
-choice, uses the installed authenticator's validated activity/session, and returns
-to account selection without granting visibility automatically. Missing native UI,
-invalid responses and unsupported requests cancel instead of synthesizing an account.
+or authenticated status. Adding an account uses the installed authenticator's
+validated activity/session and returns to account selection without granting
+visibility automatically. Missing native UI, invalid responses and unsupported
+requests cancel instead of synthesizing an account.
+
+The steps follow Android's `ChooseTypeAndAccountActivity` and
+`ChooseAccountTypeActivity`. The relevant account types are the installed
+authenticators' types that the request's `allowableAccountTypes` allows (all of them
+without that filter); `addAccountRequiredFeatures` is passed to the authenticator's
+`addAccount` and does not filter types. With an account to choose, the list is
+shown with Add, and Add leads to the type choice. With no account to choose, the
+list is skipped and the type choice starts at once. The type choice is read when it
+starts: with exactly one relevant type it is skipped and that type's authenticator
+is asked to add an account (an app asking for a Google account with microG as the
+only authenticator goes straight to its sign-in, issue #887); with several the user
+picks one; with none the request ends. A cancelled or failed add, or a cancelled
+type choice, ends the request, as does an add after which there is still no account
+to choose. Unlike Android, which returns the account just added, the list is shown
+again with it, so that choosing it, and the visibility that grants, stays an explicit
+user action.
 
 The account-type choice names each type by its authenticator's label, read from the
 authenticator's own resources in the device's locales, as Settings lists account

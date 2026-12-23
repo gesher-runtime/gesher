@@ -204,12 +204,41 @@ public final class AccountChooserTest {
         require(offered.size()==3 && offered.contains(TYPE) && offered.contains("com.gesher.devsvc.private") && offered.contains("com.gesher.devsvc.custom")
                 && Arrays.asList(typeRows.get()).equals(expectedRows),
                 "Type picker did not show each authenticator's label: "+Arrays.toString(typeRows.get()));
-        AtomicReference<String[]> onlyRows=new AtomicReference<>(); AtomicInteger onlyDialogs=new AtomicInteger();
-        run(session(new Intent().putExtra("allowableAccountTypes",new String[]{TYPE})),a->{
-            if(onlyDialogs.incrementAndGet()==1) return -2; onlyRows.set((String[])a[1]); return -1;
-        },new AtomicInteger(),launches);
-        require(onlyRows.get()!=null && Arrays.asList(onlyRows.get()).equals(Arrays.asList("\u2066"+TYPE+"\u2069 \u2014 Gesher Device Services")),
-                "Type picker for one allowed type: "+Arrays.toString(onlyRows.get()));
+        // One relevant type (issue #887): the type step is skipped, as AOSP's
+        // ChooseAccountTypeActivity returns its only type, and that type's authenticator is
+        // asked to add an account. A type the request allows but no authenticator offers is
+        // not relevant (ChooseTypeAndAccountActivity.getReleventAccountTypes), so this filter
+        // leaves one. This fixture has no ActivityManager to bind the authenticator, so the
+        // add fails and the request ends; tests/account-chooser-flow checks the added type.
+        AtomicInteger onlyDialogs=new AtomicInteger();
+        Intent onlyType=new Intent().putExtra("allowableAccountTypes",new String[]{TYPE,"com.gesher.devsvc.missing"});
+        require(((List<?>)method(sessionType,"types").invoke(session(onlyType))).equals(Arrays.asList(TYPE)),
+                "An allowed type without an authenticator was offered");
+        require(run(session(onlyType),a->{
+            require(onlyDialogs.incrementAndGet()==1,"One relevant type showed the type step: "+Arrays.toString((String[])a[1]));
+            require((Boolean)a[2] && ((String[])a[1]).length>0,"The account list was not shown with Add");
+            return -2;
+        },new AtomicInteger(),launches)==null && onlyDialogs.get()==1 && launches.get()==0,
+                "Add with one relevant type did not skip the type step");
+        // No account to choose (ChooseTypeAndAccountActivity.onCreate): the list is skipped.
+        // One relevant type goes straight to its authenticator, with no dialog at all.
+        ArrayList<Account> noAccounts=new ArrayList<>();
+        AtomicInteger emptyDialogs=new AtomicInteger();
+        require(run(session(new Intent(onlyType).putParcelableArrayListExtra("allowableAccounts",noAccounts)),
+                a->{emptyDialogs.incrementAndGet();return -1;},new AtomicInteger(),launches)==null
+                && emptyDialogs.get()==0 && launches.get()==0,"No account and one type showed a dialog");
+        // No account and no relevant type: nothing to show or add.
+        require(run(session(new Intent().putParcelableArrayListExtra("allowableAccounts",noAccounts)
+                .putExtra("allowableAccountTypes",new String[]{"com.gesher.devsvc.missing"})),
+                a->{emptyDialogs.incrementAndGet();return -1;},new AtomicInteger(),launches)==null
+                && emptyDialogs.get()==0,"No account and no type showed a dialog");
+        // No account and several types: the type step is the first dialog, without Add.
+        AtomicReference<String[]> firstRows=new AtomicReference<>();
+        require(run(session(new Intent().putParcelableArrayListExtra("allowableAccounts",noAccounts)),a->{
+            require(emptyDialogs.incrementAndGet()==1 && !(Boolean)a[2],"No account: the type step was not the only dialog");
+            firstRows.set((String[])a[1]); return -1;
+        },new AtomicInteger(),launches)==null && Arrays.asList(firstRows.get()).equals(expectedRows),
+                "No account and several types did not open the type step: "+Arrays.toString(firstRows.get()));
         Method typeLabels=method(sessionType,"typeLabels",List.class);
         require(Arrays.asList((String)null).equals(typeLabels.invoke(session(new Intent().putExtra("allowableAccountTypes",new String[]{"other.type"})),
                 Arrays.asList(TYPE))),"A type the request does not allow was described by its authenticator");

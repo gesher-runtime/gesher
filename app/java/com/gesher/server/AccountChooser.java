@@ -121,11 +121,48 @@ final class AccountChooser {
     private void finish(Intent data) {
         if (mFinished.compareAndSet(false, true)) mResult.finish(data);
     }
+    /**
+     * The account-type step, as AOSP's ChooseAccountTypeActivity: the relevant types are the
+     * installed authenticators' types that the request allows ({@code allowableAccountTypes});
+     * with none the request ends, exactly one is returned without showing the step, and
+     * otherwise the user picks one. Read when the step starts, as that activity does.
+     *
+     * @return the type to add, or null when none is chosen
+     */
+    private String chooseType() {
+        List<String> types = mSession.types();
+        if (types.isEmpty() || !active()) return null;
+        if (types.size() == 1) return types.get(0);
+        // A type is shown with its authenticator's label, as Settings lists it.
+        List<String> names = mSession.typeLabels(types);
+        String[] typeLabels = new String[types.size()];
+        for (int i = 0; i < typeLabels.length; i++) {
+            typeLabels[i] = typeRow(names.get(i), types.get(i));
+        }
+        int type = mDialog.choose(mSession.packageName(), typeLabels, false, this::active);
+        if (!active() || type < 0 || type >= types.size()) return null;
+        return types.get(type);
+    }
+
     void run() {
         try {
+            // An add has finished in this chooser. AOSP then returns the added account; here
+            // the user still chooses it from the list, since adding grants no visibility.
+            boolean added = false;
             while (active()) {
                 List<Account> accounts = mSession.accounts();
-                List<String> types = mSession.types();
+                if (accounts.isEmpty()) {
+                    // AOSP ChooseTypeAndAccountActivity.onCreate: with no account to choose
+                    // the list is skipped and the type step (one relevant type: straight to
+                    // addAccount) starts at once; a cancel there ends the request. An add
+                    // that leaves nothing to choose ends it too ("unable to find added
+                    // account, pretending the request was canceled").
+                    if (added) break;
+                    String type = chooseType();
+                    if (type == null || !mSession.add(type, mLauncher, this::active)) break;
+                    added = true;
+                    continue;
+                }
                 String[] labels = new String[accounts.size()];
                 for (int i = 0; i < labels.length; i++) {
                     Account account = accounts.get(i);
@@ -133,23 +170,18 @@ final class AccountChooser {
                     labels[i] = account.name + " \u2066(" + displayType(account.type) + ")\u2069";
                 }
                 int selected = mDialog.choose(mSession.packageName(), labels,
-                        !types.isEmpty(), this::active);
+                        !mSession.types().isEmpty(), this::active);
                 if (!active()) break;
                 if (selected >= 0 && selected < accounts.size()) {
                     Intent result = mSession.select(accounts.get(selected), mLifetime);
                     finish(result); return;
                 }
-                if (selected != -2 || types.isEmpty()) break;
-                // Adding and choosing an account are separate explicit decisions. A type is
-                // shown with its authenticator's label, as Settings lists it.
-                List<String> names = mSession.typeLabels(types);
-                String[] typeLabels = new String[types.size()];
-                for (int i = 0; i < typeLabels.length; i++) {
-                    typeLabels[i] = typeRow(names.get(i), types.get(i));
-                }
-                int type = mDialog.choose(mSession.packageName(), typeLabels, false, this::active);
-                if (!active() || type < 0 || type >= types.size()) break;
-                if (!mSession.add(types.get(type), mLauncher, this::active)) break;
+                if (selected != -2) break;
+                // Adding and choosing an account are separate explicit decisions: Add leads
+                // to the type step and the authenticator, never to a selection.
+                String type = chooseType();
+                if (type == null || !mSession.add(type, mLauncher, this::active)) break;
+                added = true;
             }
         } catch (RuntimeException | LinkageError e) {
             // Fail closed without putting account labels, Bundles or native errors in logs.

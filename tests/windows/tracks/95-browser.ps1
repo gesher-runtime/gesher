@@ -51,6 +51,7 @@ Check 'services: Settings screens reach the Control Center or Windows Settings; 
   & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcpBrowser" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
     -Xint '-Xusejit:false' -cp (NoDrive "$Dir/services-tests.dex") gesher.services.SettingsIntentsTest (NoDrive "$Dir/components.apk")
 } @('SettingsIntentsTest: Settings screens reach the Control Center or Windows Settings',
+  'SettingsIntentsTest: the screen-lock setup opens Windows'' sign-in options and offers the root setup again',
   'SettingsIntentsTest: component enabled states are kept and applied',
   'SettingsIntentsTest: storage stats measure the app''s files',
   'SettingsIntentsTest all passed:')

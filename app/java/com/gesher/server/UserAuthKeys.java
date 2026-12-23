@@ -37,7 +37,8 @@ import javax.crypto.spec.SecretKeySpec;
  *     R} (the root's P-256 public key, X.509 SubjectPublicKeyInfo), null unless OK. With
  *     {@code create} 1 and no root, the system server creates one behind Windows Hello's
  *     prompts for the calling process's window, and the call returns when that ends; the
- *     client's death cancels it.
+ *     client's death cancels it. After the user canceled that setup, {@link #DECLINED}
+ *     without a prompt until it is offered again.
  * <li>{@link #REGISTER}: {@code IBinder client, String package, byte[] keyUuid, byte[] policy,
  *     byte[] E, byte[] rootId}; answers {@code long handle}, nonzero when OK: the per-use
  *     operation's handle, valid until it is redeemed, its process dies, 5 minutes after a
@@ -78,7 +79,10 @@ public final class UserAuthKeys {
      * request may be made again.
      */
     public static final int UNAVAILABLE = 4;
-    /** The user (or the client's death) canceled the root's setup prompt. */
+    /**
+     * The user (or the client's death) canceled the root's setup prompt; a cancel by the
+     * user is remembered, and later requests answer {@link #DECLINED}.
+     */
     public static final int CANCELED = 5;
     /** The calling process does not own the foreground window: no prompt was shown. */
     public static final int NOT_FOREGROUND = 6;
@@ -88,6 +92,13 @@ public final class UserAuthKeys {
     public static final int LOCKED_OUT = 8;
     /** The request is malformed, or names a package that is not the caller's. */
     public static final int BAD_REQUEST = 9;
+    /**
+     * The user canceled the setup of the Windows Hello root earlier, and it has not been
+     * offered again since: no root is created and no prompt is shown (the app's generation
+     * fails as on a phone without a secure lock screen). Android's screen-lock or biometric
+     * setup, opened by an app, offers it again ({@link HelloKeyRoot#offerSetupAgain}).
+     */
+    public static final int DECLINED = 10;
 
     /** KeyProperties.AUTH_DEVICE_CREDENTIAL and AUTH_BIOMETRIC_STRONG. */
     public static final int AUTH_DEVICE_CREDENTIAL = 1;

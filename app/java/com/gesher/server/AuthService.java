@@ -182,6 +182,19 @@ public final class AuthService extends IAuthService.Default implements StandIn.E
                 Binder.getCallingPid());
     }
 
+    /**
+     * An app opened Android's screen-lock or biometric setup (SECURITY_SETTINGS,
+     * BIOMETRIC_ENROLL, FINGERPRINT_ENROLL, ACTION_SET_NEW_PASSWORD), which Gesher answers
+     * with Windows' sign-in options: the flow through which Android's apps send the user to
+     * set up what a key that requires authentication needs. A Windows Hello root setup the
+     * user declined is offered again at the next such key's generation (ADR 0102 section 1,
+     * maintainer decision 5). Shows nothing now.
+     */
+    void lockScreenSetupOpened() {
+        HelloKeyRoot root = mReleases == null ? null : mReleases.root();
+        if (root != null) root.offerSetupAgain();
+    }
+
     // --- the confirm-credential activity ----------------------------------------------------
 
     /**

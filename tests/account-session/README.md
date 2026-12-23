@@ -69,3 +69,16 @@ updated recipient receives the original account name/type once. A replacement
 installation receives no old removal notification. A failed protected-store
 write retains both accounts and emits no notification. The same scheduling
 probe reproduces the old capture-after-unlock race using `--source-ref`.
+
+The runner also checks the account chooser's steps (issue #887) with
+`tests/account-chooser-flow`: the production `AccountChooser.java`, compiled
+unchanged against the framework and core classes alone, runs with a recording
+stand-in for `AccountManagerService.ChooserSession`, a scripted dialog and a log
+sink. It checks the list and type steps that Android's `ChooseTypeAndAccountActivity`
+and `ChooseAccountTypeActivity` show or skip: no account and one relevant type adds
+that type with no dialog; several types open the type choice first; with accounts the
+list is shown with Add, and Add with one type adds it without the type choice; a
+cancelled, failed or empty add ends the request without repeating it; and the type
+choice reads the types when it starts. The real session's type and account filters
+are covered by `AccountChooserTest` in the Windows guest. `--source-ref` also takes
+`AccountChooser.java` from that ref.

@@ -261,7 +261,7 @@ public final class AppShell {
         if (launcher.equals("true")) {
             String folder = Shell.programsFolder();
             if (folder == null || !Shell.makeDirectories(folder + "\\" + FOLDER)) throw new java.io.IOException("Start menu is unavailable");
-            String link = linkPath(folder + "\\" + FOLDER, label, pkg, old == null ? null : old.getProperty("link"));
+            String link = publicLinkPath(folder + "\\" + FOLDER, label, pkg, old == null ? null : old.getProperty("link"), executable);
             int status = Shell.createShortcut(link, executable, "launch " + pkg, gesher, iconPath,
                     text("run_app", label + " (" + pkg + ")"), appUserModelId(pkg));
             if (status != 0) throw new java.io.IOException("Cannot create Start menu shortcut: " + status);
@@ -275,6 +275,15 @@ public final class AppShell {
             for (String field : List.of("desktop_link", "desktop_link_receipt")) if (old != null && old.containsKey(field)) record.setProperty(field, old.getProperty(field));
             Device.write(new File(dir, RECORD), record);
         } else {
+            // An earlier Gesher's shortcut of the package that no record names goes too, as a
+            // recorded one does (publicLinkPath).
+            String folder = Shell.programsFolder();
+            String plain = folder == null ? null : folder + "\\" + FOLDER + "\\" + fileName(label) + ".lnk";
+            if (plain != null && (old == null || !plain.equalsIgnoreCase(old.getProperty("link", "")))
+                    && Shell.exists(plain) && gesherAppShortcut(plain, pkg, executable)) {
+                Properties unrecorded = new Properties(); unrecorded.setProperty("link", plain);
+                removeShortcut(unrecorded);
+            }
             removeShortcut(old); removeDesktopLink(old); java.nio.file.Files.deleteIfExists(new File(dir, RECORD).toPath());
         }
         writeLauncherRecord(pkg, launcher.equals("true"));
@@ -1401,6 +1410,47 @@ public final class AppShell {
                 }
             }
         }
+    }
+
+    /**
+     * The Start menu shortcut {@link #registerPublic} makes or updates: {@link #linkPath}'s,
+     * except that {@code <label>.lnk} is the package's own, though no record names it ({@code
+     * mine} is another or none), when it is this Gesher's shortcut of the package ({@link
+     * #gesherAppShortcut}). Gesher 0.3 and earlier recorded their shortcuts in the device's
+     * data, which the desktop user's public shell cache cannot read since 0.4 (the protected
+     * store); without this, an upgraded profile's first publication made a second shortcut,
+     * {@code <label> (<package>).lnk}, beside the earlier one (issue 902), and the earlier one
+     * kept its icon in the sealed data. That shortcut is updated in place, and a recorded
+     * {@code <label> (<package>).lnk} (or a shortcut under an earlier label) that a 0.4.0-0.4.3
+     * publication made beside it is removed by the caller as any replaced shortcut.
+     */
+    static String publicLinkPath(String folder, String label, String packageName, String mine,
+            String executable) {
+        String plain = folder + "\\" + fileName(label) + ".lnk";
+        if (!plain.equalsIgnoreCase(mine) && Shell.exists(plain)
+                && gesherAppShortcut(plain, packageName, executable)) {
+            log("Start menu shortcut " + plain + ": " + packageName
+                    + "'s from an earlier Gesher, updated in place"
+                    + (mine != null ? " (replacing " + mine + ")" : ""));
+            return plain;
+        }
+        return linkPath(folder, label, packageName, mine);
+    }
+
+    /**
+     * Whether the shortcut {@code link} is one this Gesher made for {@code packageName}, as
+     * every Gesher since 0.2 made an app's Start menu shortcut: it runs {@code executable}
+     * (this install's gesher-launch.exe; the same folder, as the installer keeps it) with
+     * exactly {@code launch <package>}, and carries the package's AppUserModelID ({@link
+     * #appUserModelId}). A shortcut the user made, another program's, or another package's is
+     * none: it is left alone. Reading it changes nothing.
+     */
+    static boolean gesherAppShortcut(String link, String packageName, String executable) {
+        String[] shortcut = Shell.readShortcut(link);
+        return shortcut != null && shortcut.length == 4
+                && executable.replace('/', '\\').equalsIgnoreCase(shortcut[0].replace('/', '\\'))
+                && ("launch " + packageName).equals(shortcut[1])
+                && appUserModelId(packageName).equals(shortcut[2]);
     }
 
     /**
