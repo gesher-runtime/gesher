@@ -2625,6 +2625,7 @@ jobs:
           $recordsPlain = { (Get-Content -LiteralPath $lifecycleShortcutRecord -Raw -ErrorAction SilentlyContinue) -match '(?m)^link=.*\\\\Gesher Lifecycle\.lnk\r?$' }
           $out = Invoke-InstalledGesher uninstall com.gesher.lifecycle 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $lnk)) { Write-Host $out; throw "gesher-app uninstall com.gesher.lifecycle failed (exit $LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force -Path $appsFolder | Out-Null
           $legacy = $wsh.CreateShortcut($lnk)
           $legacy.TargetPath = "$app\gesher-launch.exe"
           $legacy.Arguments = 'launch com.gesher.lifecycle'
@@ -2656,6 +2657,7 @@ jobs:
           # The user's own shortcut of that name: left alone, the app's is the qualified one.
           $out = Invoke-InstalledGesher uninstall com.gesher.lifecycle 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $lnk)) { Write-Host $out; throw "gesher-app uninstall com.gesher.lifecycle failed (exit $LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force -Path $appsFolder | Out-Null
           $own = $wsh.CreateShortcut($lnk)
           $own.TargetPath = "$env:SystemRoot\System32\notepad.exe"
           $own.Save()
