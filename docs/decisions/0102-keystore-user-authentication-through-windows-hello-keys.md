@@ -233,54 +233,65 @@ consider only if such machines turn up, without changing the key envelope's cont
   - Only a local account of this computer is ever declared lost: its SID (`S-1-5-21-...`)
     is in the computer's own account domain (`LsaQueryInformationPolicy`'s
     `PolicyAccountDomainInformation`), which also covers a local account signed in with a
-    Microsoft account. A **domain account** (an `S-1-5-21-...` SID of another domain) is
-    never declared lost: DPAPI's domain backup key (MS-BKRP) keeps a domain user's DPAPI
-    data across an administrator's reset, so a lasting `NTE_BAD_KEY_STATE` there is the
-    domain's infrastructure failing (a domain controller out of reach over a VPN, a site
-    with only a read-only domain controller), not the reset. An **Entra ID account**
-    (`S-1-12-1-...`) is never declared lost until what it answers after a reset is measured
-    (section 7). An account whose kind cannot be told is never declared lost either. For
-    these the root stays `UNAVAILABLE` for as long as DPAPI answers so, logged as
-    `auth.hello-key.root-bad-key-state-not-local` with the kind of account; their keys are
-    back whenever DPAPI opens the record again, and a Windows Hello reset (`NotFound`) still
-    loses the root as on any account. The kind of account is read from the system server's
-    token and the local LSA only (no network, no domain controller), once per process and
-    never under the root's lock (`HelloKeyRoot.Dpapi` as its `Account`:
-    `nativeAccountKind` in `account_crypto.c`).
+    Microsoft account (counted as local; what it answers after a reset is still to be
+    measured, section 7). A **domain account** (an `S-1-5-21-...` SID of another domain, or
+    of the computer's primary domain, `PolicyPrimaryDomainInformation`: on a domain
+    controller the account domain is the domain itself) is never declared lost: DPAPI's
+    domain backup key (MS-BKRP) keeps a domain user's DPAPI data across an administrator's
+    reset, so a lasting `NTE_BAD_KEY_STATE` there is the domain's infrastructure failing (a
+    domain controller out of reach over a VPN, a site with only a read-only domain
+    controller), not the reset. An **Entra ID account** (`S-1-12-1-...`) is never declared
+    lost until what it answers after a reset is measured (section 7). An account whose kind
+    cannot be told is never declared lost either. For these the root stays `UNAVAILABLE` for
+    as long as DPAPI answers so, logged as `auth.hello-key.root-bad-key-state-not-local`
+    with the kind of account; their keys are back whenever DPAPI opens the record again, and
+    a Windows Hello reset (`NotFound`) still loses the root as on any account. The kind of
+    account is read from the system server's token and the local LSA only (no network, no
+    domain controller), once per process and never under the root's lock
+    (`HelloKeyRoot.Dpapi` as its `Account`: `nativeAccountKind` in `account_crypto.c`).
   - On a local account, DPAPI answering `NTE_BAD_KEY_STATE` for the record (logged as
-    `auth.hello-key.root-bad-key-state`) is `UNAVAILABLE`, never cached as lost, and checked
-    again at every call, until both of these hold: (i) a fresh seal and open of a probe with
-    the user's current DPAPI key succeeds; (ii) the same record (its SHA-256) already failed
-    so in another Windows logon session, remembered in `data/system/keystore-root-bad-key-state`
-    with the session, and forgotten whenever the record opens again. A failure remembered
-    for another record (another hash) is replaced by this record's, with this session, and
-    counts for nothing. Then the root is lost (logged as
-    `auth.hello-key.root-bad-key-state-lost`). A failure that cannot be remembered is never
-    lost. Under this rule a real reset on a local account is recognized from the next
-    sign-in after the one in which it was first seen, not at once.
+    `auth.hello-key.root-bad-key-state`, once per process and record, not at every call) is
+    `UNAVAILABLE`, never cached as lost, and checked again at every call, until both of
+    these hold: (i) a fresh seal and open of a probe with the user's current DPAPI key
+    succeeds; (ii) the same record (its SHA-256) already failed so in another Windows logon
+    session, remembered in `data/system/keystore-root-bad-key-state` with the session, and
+    forgotten whenever the record opens again. A failure remembered for another record
+    (another hash) is replaced by this record's, with this session, and counts for nothing.
+    Then the root is lost (logged as `auth.hello-key.root-bad-key-state-lost`). A failure
+    that cannot be remembered is never lost. Under this rule a real reset on a local account
+    is recognized from the next sign-in after the one in which it was first seen, not at
+    once.
   - The logon session is the system server's token's `AuthenticationId`, read once per
     process (`nativeLogonSession`), so a session Windows gives only after a first failed
     read does not count as a second one. Under UAC one sign-in has two tokens (the filtered
     and the elevated one), each with its own `AuthenticationId`; the smaller of the token's
     and its linked token's (`TokenLinkedToken`) is used, so a system server started
     elevated and one started without elevation in the same sign-in count as one session.
-    Known limit: without a session from Windows, the system server's start counts as the
-    session, so two starts within one sign-in count as two.
+    A process to which Windows gives no session never declares the record lost (it stays
+    `UNAVAILABLE`, as on an account whose kind cannot be told) and remembers nothing: two
+    of its starts within one sign-in cannot be told from two sign-ins.
   - Windows Hello answering `NTE_BAD_KEY_STATE` (`OpenAsync`, or an unwrap's
     `RequestSignAsync`) reads the record again through DPAPI, uncached, and the rules above
     decide: while DPAPI still opens the record it is Windows Hello failing for the moment
-    (`UNAVAILABLE`, nothing deleted).
+    (`UNAVAILABLE`, nothing deleted). An answer about a record that another call has read
+    again meanwhile decides nothing (`UNAVAILABLE`).
   - Nothing of a lost root is deleted before the user went through the new setup: a record
     DPAPI declared lost is moved to `data/system/keystore-root.sealed.unreadable-<hash>`
     (the first 16 hex digits of its SHA-256; records set aside earlier are kept, never
-    overwritten; if it cannot be moved, no new root is written) right before the new record
-    is written, and a credential whose name is known (a public key that changed) is deleted
-    only once the new root exists. A record DPAPI declared lost has normally never been
-    opened by the running system server (the rule needs a failure in an earlier logon
-    session), so its credential's name is not known: it stays in the user's Windows Hello
-    container (a known leftover, one per such loss). Only when the running system server
-    opened that record before, and another one in another logon session had already
-    remembered its failure, is its credential named and deleted after the new root.
+    overwritten, and the same bytes already kept under that name are enough) at the
+    generation that creates the new root, before its prompts. If it cannot be moved (the
+    name holds other bytes, the move fails), no setup is shown and the generation is
+    `UNAVAILABLE`, so the user is never prompted for a root that could not be written. If
+    the file no longer holds the record declared lost (another SHA-256: written since), it
+    is not moved under that name: it stays, the declaration is forgotten, the generation is
+    `UNAVAILABLE` without a prompt and the file is read again at the next call. A credential
+    whose name is known (a public key that changed) is deleted only once the new root
+    exists, and is kept when the new record cannot be written. A record DPAPI declared lost
+    has normally never been opened by the running system server (the rule needs a failure in
+    an earlier logon session), so its credential's name is not known: it stays in the user's
+    Windows Hello container (a known leftover, one per such loss). Only when the running
+    system server opened that record before, and another one in another logon session had
+    already remembered its failure, is its credential named and deleted after the new root.
 
 ### 2. Auth-bound keys: a new envelope, only for them
 
@@ -487,9 +498,11 @@ it by sending the user to the screen-lock or biometric setup, which offers the s
   `OpenAsync`, `RequestSignAsync`), and that a new sign-in then gets a new logon session
   (`AuthenticationId`) and a probe that seals and opens; what an Entra ID account's DPAPI
   and Windows Hello key answer after a reset (until then its root is never declared lost,
-  section 1); and whether a domain account's Windows Hello key can answer it lastingly
-  while DPAPI opens the record (its root then stays `UNAVAILABLE` until a Windows Hello
-  reset);
+  section 1); what a local account signed in with a Microsoft account (counted as a local
+  account, section 1) answers after its password is reset or changed online, and whether
+  its DPAPI survives that, since its root can be declared lost on `NTE_BAD_KEY_STATE`; and
+  whether a domain account's Windows Hello key can answer it lastingly while DPAPI opens
+  the record (its root then stays `UNAVAILABLE` until a Windows Hello reset);
   whether a `sign` right after `create` in the same process prompts again (the probe ran
   them as separate processes); behavior over Remote Desktop; the same results on Windows 11
   builds 22621 and 26100 and on a PC without a TPM; the definitions of the two unnamed
@@ -512,9 +525,13 @@ it by sending the user to the screen-lock or biometric setup, which offers the s
   garbage and other-key doubles, the per-build refusal, lost roots, records that cannot be
   read now against records that never can, `NTE_BAD_KEY_STATE` from DPAPI, `OpenAsync` and
   an unwrap under section 1's rule (local accounts only, domain, Entra ID and unknown
-  accounts never lost, the probe, two logon sessions read once per process, a failure
-  remembered for another record, a failure that cannot be remembered, each lost record set
-  aside under its own name, the old credential deleted only after the new root) against
+  accounts never lost, the probe, two logon sessions read once per process, a process
+  without a logon session from Windows never declaring a loss, logged once per process and
+  record, a failure remembered for another record, a failure that cannot be remembered, each
+  lost record set aside under its own name before the setup's prompts and none shown when it
+  cannot be or the file changed since, an answer about a record read again meanwhile, the
+  old credential deleted only after the new root and kept when the new record is not
+  written) against
   other HRESULTs, the creation's waiters and deaths, a
   setup the user declines (remembered across restarts, offered again by the screen-lock
   setup, cleared by a root made or found, checked again under the lock), the unwrap)
@@ -580,22 +597,22 @@ it by sending the user to the screen-lock or biometric setup, which offers the s
    `account_crypto.c`), like a credential not found, a changed public key or an unwrap that
    fails the AES-GCM tag, is a lost root. `NTE_BAD_KEY_STATE` from DPAPI on the record, from
    `OpenAsync` or from an unwrap's `RequestSignAsync` is logged as
-   `auth.hello-key.root-bad-key-state` with where it failed, and is a lost root only under
-   section 1's rule (maintainer decision 4): a local account only (domain, Entra ID and
-   unknown accounts stay `UNAVAILABLE`, logged as
+   `auth.hello-key.root-bad-key-state` with where it failed (once per process and record),
+   and is a lost root only under section 1's rule (maintainer decision 4): a local account
+   only (domain, Entra ID and unknown accounts stay `UNAVAILABLE`, logged as
    `auth.hello-key.root-bad-key-state-not-local`), the probe and two logon sessions
    (`keystore-root-bad-key-state`), the account's kind and logon session read once per
    process outside the root's lock (`HelloKeyRoot.Dpapi` as its `Account`:
    `nativeAccountKind` and `nativeLogonSession` in `account_crypto.c`, no network call);
-   the lost record is then kept as `keystore-root.sealed.unreadable-<hash>`, never
-   overwriting one kept before. Any other failing HRESULT
-   stays `UNAVAILABLE`. A create or first signature the user cancels (`UserCanceled`) is
-   remembered in `data/system/keystore-root-declined`: until an app opens the screen-lock
-   setup (`AuthService.lockScreenSetupOpened`, from `ActivityTaskManagerService` through
-   `sLockScreenSetupOpened` when `ms-settings:signinoptions` opened) or a root is made or
-   found usable, `ROOT` with create answers `DECLINED` without a prompt (section 1,
-   maintainer decision 5); a decline that cannot be written is logged and the next
-   generation shows the setup.
+   the lost record is then kept as `keystore-root.sealed.unreadable-<hash>` before the new
+   setup's prompts, never overwriting one kept before (no prompt when it cannot be kept).
+   Any other failing HRESULT stays `UNAVAILABLE`. A create or first signature the user
+   cancels (`UserCanceled`) is remembered in `data/system/keystore-root-declined`: until an
+   app opens the screen-lock setup (`AuthService.lockScreenSetupOpened`, from
+   `ActivityTaskManagerService` through `sLockScreenSetupOpened` when
+   `ms-settings:signinoptions` opened) or a root is made or found usable, `ROOT` with create
+   answers `DECLINED` without a prompt (section 1, maintainer decision 5); a decline that
+   cannot be written is logged and the next generation shows the setup.
    `UserAuthReleases` serves `ROOT` (with a create flag: only a
    generation creates), `REGISTER`, `REDEEM` and `RELEASE` on `auth` through
    `StandIn.Extension` (`UserAuthKeys` holds the codes, statuses, the policy's encoding,

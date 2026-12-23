@@ -28,6 +28,8 @@ import java.security.SecureRandom;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
@@ -80,12 +82,15 @@ import javax.crypto.spec.SecretKeySpec;
  * session too ({@code keystore-root-bad-key-state} remembers the record's hash and the
  * session that first failed). Until then the root is UNAVAILABLE, nothing is cached as lost
  * and nothing is deleted. The kind of account and the logon session are read once per
- * process, never under the root's lock. When Windows Hello answers
+ * process, never under the root's lock; a process Windows gave no logon session never
+ * declares the record lost. When Windows Hello answers
  * {@code NTE_BAD_KEY_STATE} (opening the credential, an unwrap's signature), the record is
- * read again through DPAPI and the same rule decides. A record DPAPI declared lost is set
- * aside as {@code keystore-root.sealed.unreadable-} and its hash before a new root replaces
- * it (earlier ones are kept), and a lost credential whose name is known is deleted only once
- * the new root exists.
+ * read again through DPAPI and the same rule decides; each of these is logged once per
+ * process and record. A record DPAPI declared lost is set aside as
+ * {@code keystore-root.sealed.unreadable-} and its hash before the setup of a new root is
+ * shown (earlier ones are kept; one that cannot be set aside, or a file that changed since,
+ * shows no setup), and a lost credential whose name is known is deleted only once the new
+ * root exists.
  *
  * <p>When the user cancels the setup's Windows Hello dialog (its create or its first
  * signature ends {@code UserCanceled}), the decline is remembered
@@ -243,12 +248,12 @@ final class HelloKeyRoot {
     private final Account mAccount;
     private final SecureRandom mRandom;
     private final LongConsumer mSleepMs;
-    /** This system server's start: the session when Windows' logon session is unknown. */
-    private final String mStart;
     /** Guards the one read of {@link #mIdentity}; never taken under {@link #mLock}. */
     private final Object mIdentityLock = new Object();
     /** The account's kind and logon session, read once per process (null: not yet). */
     private volatile Identity mIdentity;
+    /** What {@link #logOnce} logged in this process. */
+    private final Set<String> mLogged = ConcurrentHashMap.newKeySet();
 
     private final Object mLock = new Object();
     private boolean mLoaded;     // mLock: mRecord is the file's (not set while unreadable now)
@@ -285,9 +290,6 @@ final class HelloKeyRoot {
         mAccount = account;
         mRandom = random;
         mSleepMs = sleepMs;
-        byte[] start = new byte[8];
-        random.nextBytes(start);
-        mStart = "start " + hex(start);
     }
 
     /**
@@ -378,7 +380,8 @@ final class HelloKeyRoot {
      * now (UNAVAILABLE) is never replaced; a credential under a lost record's name is deleted
      * only after the new root is made (one whose name is not known stays). While the user's
      * decline of the setup is remembered and no root exists, DECLINED without a prompt; a
-     * DPAPI that cannot seal and open now is UNAVAILABLE without a prompt.
+     * DPAPI that cannot seal and open now, or a record DPAPI declared lost that cannot be set
+     * aside first, is UNAVAILABLE without a prompt.
      */
     State ensure(int pid, IBinder client) {
         identity();
@@ -411,6 +414,7 @@ final class HelloKeyRoot {
                     // (both written before it ends): never a second prompt right after.
                     if (refusedOnThisBuild()) return State.of(UserAuthKeys.REFUSED);
                     if (setupDeclined()) return State.of(UserAuthKeys.DECLINED);
+                    if (!setAsideBeforeSetupLocked()) return State.of(UserAuthKeys.UNAVAILABLE);
                     creation = new Creation(pid, client, newName());
                     mCreation = creation;
                     start = true;
@@ -424,6 +428,24 @@ final class HelloKeyRoot {
             if (!start) return creation.awaitAsWaiter();
             creation.start();
             return creation.await();
+        }
+    }
+
+    /**
+     * Sets aside the record DPAPI declared lost, if any, before the setup's prompts: one that
+     * cannot be (its name taken by other bytes, the file not moved, or the file changed since)
+     * would fail every generation after both prompts, so none is shown (false).
+     */
+    private boolean setAsideBeforeSetupLocked() {
+        if (mSetAside == null) return true;
+        try {
+            setAsideLocked(mSetAside);
+            mSetAside = null;
+            return true;
+        } catch (IOException | RuntimeException failed) {
+            SystemServer.log("auth: the lost Windows Hello root's record is not set aside: no"
+                    + " setup is shown: " + failed);
+            return false;
         }
     }
 
@@ -632,39 +654,47 @@ final class HelloKeyRoot {
      *     account's DPAPI survives an administrator's reset (the domain's backup key), so
      *     there it is the domain failing for now; an Entra ID account is not measured yet;
      *     and an account that could not be told is never lost;
+     * <li>Windows gave this process its logon session (without one, two failures cannot be
+     *     told to be in two sign-ins);
      * <li>DPAPI seals and opens with the user's current key now (it is the record's key that
      *     no longer opens, not DPAPI that fails);
      * <li>the same record (its hash) already failed so in another logon session, remembered
      *     in {@code keystore-root-bad-key-state} (a failure of the moment ends within one, an
      *     administrator's reset does not).
      * </ol>
+     * What it logs is logged once per process and record (its hash), not at every call.
      */
     private Record badKeyStateLocked(byte[] file, Damaged damaged) {
-        SystemServer.log(STAGE_BAD_KEY_STATE + ": the record's seal (" + damaged.getMessage()
-                + ")");
+        String hash = hex(sha256(file));
+        logOnce(hash + " seal", STAGE_BAD_KEY_STATE + ": the record's seal ("
+                + damaged.getMessage() + ")");
         Identity identity = mIdentity;  // read before the lock was taken; never asked here
         int kind = identity == null ? Account.UNKNOWN : identity.kind;
         if (kind != Account.LOCAL) {
-            SystemServer.log(STAGE_BAD_KEY_STATE_NOT_LOCAL + ": " + kindName(kind)
+            logOnce(hash + " not local", STAGE_BAD_KEY_STATE_NOT_LOCAL + ": " + kindName(kind)
                     + " account, whose DPAPI an administrator's reset does not lose (or not"
                     + " known to): the Windows Hello root is unavailable, never lost");
             return UNREADABLE_NOW;
         }
-        if (!sealerWorksNow()) {
-            SystemServer.log("auth: DPAPI does not seal and open now either: the Windows Hello"
-                    + " root is unavailable, not lost");
+        String session = identity.session;
+        if (session == null) {
+            logOnce(hash + " no session", "auth: Windows gave no logon session: the Windows"
+                    + " Hello root is unavailable, never lost in this process");
             return UNREADABLE_NOW;
         }
-        String hash = hex(sha256(file));
-        String session = identity.session;
+        if (!sealerWorksNow()) {
+            logOnce(hash + " probe", "auth: DPAPI does not seal and open now either: the"
+                    + " Windows Hello root is unavailable, not lost");
+            return UNREADABLE_NOW;
+        }
         String[] seen = readBadKeyState();
         if (seen == null || !seen[0].equals(hash)) {
             rememberBadKeyState(hash, session);
             return UNREADABLE_NOW;
         }
         if (seen[1].equals(session)) {
-            SystemServer.log("auth: the Windows Hello root's record failed in this logon session"
-                    + " only: unavailable, not lost");
+            logOnce(hash + " this session", "auth: the Windows Hello root's record failed in"
+                    + " this logon session only: unavailable, not lost");
             return UNREADABLE_NOW;
         }
         SystemServer.log(STAGE_BAD_KEY_STATE_LOST + ": failed since another logon session, a"
@@ -675,6 +705,11 @@ final class HelloKeyRoot {
         if (mRecord != null) mLostCredential = mRecord.name;
         mSetAside = hash;
         return lostLocked("its DPAPI key no longer opens it (" + damaged.getMessage() + ")");
+    }
+
+    /** Logs {@code message} the first time {@code key} is seen in this process. */
+    private void logOnce(String key, String message) {
+        if (mLogged.add(key)) SystemServer.log(message);
     }
 
     private static String kindName(int kind) {
@@ -691,6 +726,7 @@ final class HelloKeyRoot {
     /** The Windows account's kind and the logon session, for the rest of this process. */
     private static final class Identity {
         final int kind;
+        /** Null when Windows gave none: a record is then never declared lost. */
         final String session;
 
         Identity(int kind, String session) {
@@ -702,8 +738,8 @@ final class HelloKeyRoot {
     /**
      * Reads the account's kind and the logon session once per process, never under
      * {@link #mLock} (under it, what was read before, or null). A session Windows does not
-     * give is this system server's start; a kind that is none of {@link Account}'s, or that
-     * could not be read, is {@link Account#UNKNOWN} (never lost).
+     * give is null for the rest of the process (never lost); a kind that is none of
+     * {@link Account}'s, or that could not be read, is {@link Account#UNKNOWN} (never lost).
      */
     private Identity identity() {
         Identity known = mIdentity;
@@ -727,8 +763,7 @@ final class HelloKeyRoot {
             if (kind != Account.LOCAL && kind != Account.DOMAIN && kind != Account.ENTRA) {
                 kind = Account.UNKNOWN;
             }
-            mIdentity = new Identity(kind,
-                    session == null || session.isEmpty() ? mStart : session);
+            mIdentity = new Identity(kind, session == null || session.isEmpty() ? null : session);
             return mIdentity;
         }
     }
@@ -746,14 +781,15 @@ final class HelloKeyRoot {
     }
 
     private void rememberBadKeyState(String hash, String session) {
-        SystemServer.log("auth: the Windows Hello root's record failed for the first time in"
-                + " this logon session: unavailable, lost only if it fails in another");
+        logOnce(hash + " first", "auth: the Windows Hello root's record failed for the first"
+                + " time in this logon session: unavailable, lost only if it fails in another");
         try {
             atomicWrite(mBadKeyStateFile, new byte[0],
                     (hash + " " + session + "\n").getBytes(StandardCharsets.US_ASCII));
         } catch (IOException e) {
             // Never remembered, never lost: the safe side.
-            SystemServer.log("auth: Windows Hello root's NTE_BAD_KEY_STATE not remembered: " + e);
+            logOnce(hash + " not remembered",
+                    "auth: Windows Hello root's NTE_BAD_KEY_STATE not remembered: " + e);
         }
     }
 
@@ -806,18 +842,28 @@ final class HelloKeyRoot {
      * {@code keystore-root.sealed.unreadable-} and the hash's first 16 digits, before a new root
      * replaces it: should the declaration have been wrong, its bytes are still there. Records
      * set aside earlier are kept (another name); one already kept under this name with the
-     * same bytes is enough. Throws when it cannot.
+     * same bytes is enough. Throws when it cannot. A file that no longer holds that record
+     * (another hash: written since it was declared lost) is not moved under its name: it is
+     * kept where it is, the declaration and the lost credential's name are forgotten, the file
+     * is read again at the next call, and this throws.
      */
     private void setAsideLocked(String hash) throws IOException {
+        byte[] current;
+        try {
+            current = Files.readAllBytes(mFile.toPath());
+        } catch (NoSuchFileException gone) {
+            return;  // nothing to keep
+        }
+        if (!hex(sha256(current)).equals(hash)) {
+            mSetAside = null;
+            mLostCredential = null;
+            mRecord = null;
+            mLoaded = false;
+            throw new IOException("the root's record changed since it was declared lost");
+        }
         File target = new File(mFile.getPath() + ".unreadable-" + hash.substring(0, 16));
         if (target.exists()) {
             byte[] kept = target.isFile() ? Files.readAllBytes(target.toPath()) : null;
-            byte[] current;
-            try {
-                current = Files.readAllBytes(mFile.toPath());
-            } catch (NoSuchFileException gone) {
-                return;  // nothing to keep
-            }
             if (!Arrays.equals(kept, current)) {
                 throw new IOException(target.getName() + " holds something else");
             }
@@ -889,8 +935,8 @@ final class HelloKeyRoot {
         }
         if (badKeyState(opened)) {
             // An administrator's password reset, or a domain away for now: DPAPI's answer on
-            // the record decides.
-            SystemServer.log(STAGE_BAD_KEY_STATE + ": the root's credential");
+            // the record decides. Logged once per process and credential.
+            logOnce("credential " + record.name, STAGE_BAD_KEY_STATE + ": the root's credential");
             return State.of(recheck(record));
         }
         if (!opened.succeeded()) return State.of(UserAuthKeys.UNAVAILABLE);
@@ -920,8 +966,8 @@ final class HelloKeyRoot {
             Record again = loadLocked();
             if (again == null) return UserAuthKeys.NO_ROOT;
             if (again != UNREADABLE_NOW) {
-                SystemServer.log("auth: DPAPI still opens the Windows Hello root's record: not"
-                        + " lost; Windows Hello is unavailable for now");
+                logOnce("opens " + record.name, "auth: DPAPI still opens the Windows Hello"
+                        + " root's record: not lost; Windows Hello is unavailable for now");
             }
             return UserAuthKeys.UNAVAILABLE;
         }
