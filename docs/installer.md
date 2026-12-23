@@ -93,8 +93,10 @@ Setup passes with its own downloads, or the one `-AutoDownload` fetches when no
 APK is passed; staging other APKs or `-Remove` clears it. `-AutoDownload` keeps
 its downloads in one folder per release (`gesher-microg-downloads\<release>` in
 `%TEMP%`, or in a portable profile's `downloads`) and deletes earlier releases'
-downloads, so an APK cached for an earlier release is never staged, or recorded,
-as the current one. The update replaces only the verified APK slots, keeping
+downloaded APKs, so an APK cached for an earlier release is never staged, or
+recorded, as the current one. It deletes only its own download names, never
+recursively, and never through a linked (reparse-point) cache or release folder.
+The update replaces only the verified APK slots, keeping
 microG's data and accounts.
 
 ## Optional downloads that fail

@@ -47,11 +47,12 @@ exit ([int]$env:GESHER_ADDON_CHECK_EXIT)
     $apk = Join-Path $work 'supplied.apk'
     [IO.File]::WriteAllText($apk, 'APK boundary fixture')
 
-    $probe = @{ Downloads = 0; FailDownload = $true; DownloadUri = '' }
+    $probe = @{ Downloads = 0; FailDownload = $true; DownloadUri = ''; DownloadUris = [Collections.Generic.List[string]]::new() }
     function Invoke-WebRequest {
         param([string] $Uri, [string] $OutFile, [switch] $UseBasicParsing)
         $probe.Downloads++
         $probe.DownloadUri = $Uri
+        $probe.DownloadUris.Add($Uri)
         [IO.File]::WriteAllText($OutFile, 'APK boundary fixture')
         if ($probe.FailDownload) { throw [IO.IOException]::new('Interrupted fixture download') }
     }
@@ -121,15 +122,88 @@ exit ([int]$env:GESHER_ADDON_CHECK_EXIT)
     [IO.File]::WriteAllText($gmsCache + '.partial', 'stale partial download')
     $probe.FailDownload = $false
     $before = $probe.Downloads
+    $probe.DownloadUris.Clear()
     # No Android runtime in this fixture: staging stops after the downloads.
     $retryError = $null
     try { & $addon -AutoDownload -ProfileRoot $targetProfile -RuntimeDir $runtime } catch { $retryError = $_.Exception.Message }
     Assert-Addon ($retryError -and -not $retryError.Contains('Interrupted fixture download')) "microG retry did not reach runtime staging: $retryError"
     Assert-Addon ($probe.Downloads -eq $before + 3) 'microG retry did not download each addon once'
+    # Setup (gesher.iss) fetches the same files the helper does.
+    foreach ($uri in $probe.DownloadUris) {
+        Assert-Addon ($setup.Contains("DownloadOptional('$uri',")) "Setup and the microG helper disagree on a download: $uri"
+    }
     Assert-Addon ([IO.File]::ReadAllText($gmsCache) -ceq 'APK boundary fixture') 'microG retry promoted a stale partial download'
     foreach ($name in 'com.google.android.gms.apk', 'com.android.vending.apk', 'com.google.android.gsf.apk') {
         $file = Join-Path $microgCache $name
         Assert-Addon ((Test-Path -LiteralPath $file) -and -not (Test-Path -LiteralPath ($file + '.partial'))) "Complete microG download was not promoted: $name"
+    }
+    # The cleanup of earlier releases never reaches through a reparse point: not a
+    # linked cache folder (a portable profile someone else prepared), not a linked
+    # release folder or file in it, and not a link nested in an earlier release's folder.
+    function New-AddonLink([string] $Path, [string] $Target) {
+        try { New-Item -ItemType SymbolicLink -Path $Path -Target $Target -ErrorAction Stop | Out-Null }
+        catch {
+            # Windows without the symbolic-link privilege: a junction for a folder.
+            if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw }
+            if (-not (Test-Path -LiteralPath $Target -PathType Container)) { return $false }
+            New-Item -ItemType Junction -Path $Path -Target $Target | Out-Null
+        }
+        return $true
+    }
+    function New-LinkTarget([string] $Path) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Path 'v0.0.0') | Out-Null
+        foreach ($name in 'com.google.android.gms.apk', 'com.android.vending.apk.partial', 'v0.0.0/com.google.android.gms.apk') {
+            [IO.File]::WriteAllText((Join-Path $Path $name), 'not this cache''s download')
+        }
+    }
+    function Assert-LinkTarget([string] $Path, [string] $What) {
+        foreach ($name in 'com.google.android.gms.apk', 'com.android.vending.apk.partial', 'v0.0.0/com.google.android.gms.apk') {
+            $file = Join-Path $Path $name
+            Assert-Addon ((Test-Path -LiteralPath $file -PathType Leaf) -and
+                [IO.File]::ReadAllText($file) -ceq 'not this cache''s download') "microG cache cleanup deleted through $What`: $name"
+        }
+    }
+    $linkProfile = Join-Path $work 'LinkedCacheProfile'
+    $linkedRoot = Join-Path $work 'LinkedCacheTarget'
+    New-LinkTarget $linkedRoot
+    New-Item -ItemType Directory -Force -Path (Join-Path $linkProfile 'downloads') | Out-Null
+    $null = New-AddonLink (Join-Path $linkProfile 'downloads/gesher-microg-downloads') $linkedRoot
+    $probe.FailDownload = $true
+    $failed = $false
+    try { & $addon -AutoDownload -ProfileRoot $linkProfile -RuntimeDir $runtime } catch { $failed = $true }
+    Assert-Addon $failed 'Interrupted microG download unexpectedly succeeded'
+    Assert-LinkTarget $linkedRoot 'a linked cache folder'
+    $nestedProfile = Join-Path $work 'NestedLinkProfile'
+    $nestedRoot = Join-Path $nestedProfile 'downloads/gesher-microg-downloads'
+    $nestedOld = Join-Path $nestedRoot 'v0.0.1'
+    $linkedRelease = Join-Path $work 'LinkedReleaseTarget'
+    $linkedNested = Join-Path $work 'NestedLinkTarget'
+    $linkedFile = Join-Path $work 'LinkedApk.apk'
+    New-LinkTarget $linkedRelease
+    New-LinkTarget $linkedNested
+    [IO.File]::WriteAllText($linkedFile, 'not this cache''s download')
+    New-Item -ItemType Directory -Force -Path $nestedOld | Out-Null
+    [IO.File]::WriteAllText((Join-Path $nestedOld 'com.google.android.gms.apk'), 'previous release')
+    $null = New-AddonLink (Join-Path $nestedRoot 'v0.0.2') $linkedRelease
+    $null = New-AddonLink (Join-Path $nestedOld 'nested') $linkedNested
+    $fileLinked = New-AddonLink (Join-Path $nestedOld 'com.android.vending.apk') $linkedFile
+    $failed = $false
+    try { & $addon -AutoDownload -ProfileRoot $nestedProfile -RuntimeDir $runtime } catch { $failed = $true }
+    Assert-Addon $failed 'Interrupted microG download unexpectedly succeeded'
+    Assert-LinkTarget $linkedRelease 'a linked release folder'
+    Assert-LinkTarget $linkedNested 'a link nested in an earlier release'
+    if ($fileLinked) {
+        Assert-Addon ([IO.File]::ReadAllText($linkedFile) -ceq 'not this cache''s download') 'microG cache cleanup deleted through a linked APK'
+    }
+    Assert-Addon (-not (Test-Path -LiteralPath (Join-Path $nestedOld 'com.google.android.gms.apk'))) 'An earlier release''s cached microG APK was kept beside a link'
+    Assert-Addon (Test-Path -LiteralPath (Join-Path $nestedOld 'nested')) 'An earlier release''s folder was removed with a link still in it'
+    foreach ($link in (Join-Path $nestedOld 'nested'), (Join-Path $nestedOld 'com.android.vending.apk'),
+            (Join-Path $nestedRoot 'v0.0.2'), (Join-Path $linkProfile 'downloads/gesher-microg-downloads')) {
+        # Only the links themselves, so that the fixture's own cleanup cannot follow them.
+        $item = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            if ($item.PSIsContainer) { [IO.Directory]::Delete($link, $false) } else { [IO.File]::Delete($link) }
+        }
     }
 
     $env:GESHER_PROFILE = $null

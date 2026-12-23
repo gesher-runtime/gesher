@@ -171,11 +171,33 @@ if ($AutoDownload) {
     $downloadDir = Join-Path $downloadCache $microgRelease
     New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
     # Earlier releases' downloads (and the unversioned files of releases before
-    # this layout) are never used again.
-    Get-ChildItem -LiteralPath $downloadCache -Force | Where-Object {
-        $_.Name -cne $microgRelease -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
-    } |
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # this layout) are never used again. Only the known download names, never
+    # recursively and never through a reparse point (a linked cache folder, or one
+    # in it, may point at someone else's files); a release folder goes once empty.
+    $downloadNames = 'com.google.android.gms.apk', 'com.android.vending.apk', 'com.google.android.gsf.apk' |
+        ForEach-Object { $_; "$_.partial" }
+    function Test-MicrogReparsePoint([string] $Path) {
+        return [bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    }
+    function Remove-MicrogDownloads([string] $Directory) {
+        foreach ($name in $downloadNames) {
+            $file = Join-Path $Directory $name
+            if ((Test-Path -LiteralPath $file -PathType Leaf) -and -not (Test-MicrogReparsePoint $file)) {
+                Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if (-not (Test-MicrogReparsePoint $downloadCache)) {
+        Remove-MicrogDownloads $downloadCache
+        Get-ChildItem -LiteralPath $downloadCache -Directory -Force | Where-Object {
+            $_.Name -match '^v[0-9.]+$' -and $_.Name -ne $microgRelease -and
+                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        } | ForEach-Object {
+            Remove-MicrogDownloads $_.FullName
+            # Never recursive: a folder that still holds anything else stays.
+            try { [IO.Directory]::Delete($_.FullName, $false) } catch { }
+        }
+    }
     if (-not $GmsCoreApk) {
         $gmsTarget = Join-Path $downloadDir 'com.google.android.gms.apk'
         if (-not (Test-Path $gmsTarget)) {
