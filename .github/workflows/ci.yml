@@ -833,6 +833,7 @@ jobs:
           tests/windows/shell/ControlPanelRequestChecks.ps1
           tests/windows/shell/ControlPanelSpecialAccessChecks.ps1
           tests/windows/shell/ControlPanelVisitReportChecks.ps1
+          tests/windows/shell/ControlPanelServiceStoppedChecks.ps1
           tests/windows/shell/ControlPanelOpenByDefaultChecks.ps1
           tests/windows/shell/ControlPanelAccountsChecks.ps1
           tests/windows/shell/UpdateChecks.ps1

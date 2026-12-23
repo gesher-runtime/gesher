@@ -105,7 +105,7 @@ function New-PanelActionWorker([string] $operation, $request) {
                 }
             }
             # The dashboard's own state read (Get-PrivateDeviceStatus): it never
-            # starts the device, unlike list or sync-shortcuts.
+            # starts the device or a stopped authority service, unlike list or sync-shortcuts.
             function Test-PanelDeviceReady {
                 try {
                     $global:LASTEXITCODE = 0

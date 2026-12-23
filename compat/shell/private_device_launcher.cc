@@ -893,14 +893,22 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   }
   const bool list_accounts = account_reply::IsList(request);
   if (!account_key.empty() && !list_accounts) return ERROR_INVALID_PARAMETER;
+  // The device state queries the Control Center runs on its own while it is shown
+  // (status every few seconds, desktop-state after a ready status and to claim a
+  // request) never ask Windows for administrator approval: they neither start a
+  // stopped authority service nor retry elevated. With the service not running
+  // they fail with ERROR_SERVICE_NOT_ACTIVE; starting it is left to a command that
+  // needs the device, such as start or launch.
+  const bool state_query = request.operation == PrivateDeviceOperation::kStatus ||
+      command == L"desktop-state";
   usb_storage::PrivateDeviceReply reply;
   DWORD status = CallDesktop(request, &reply);
-  if (!elevated_retry && status == ERROR_SERVICE_NOT_ACTIVE) {
+  if (!elevated_retry && !state_query && status == ERROR_SERVICE_NOT_ACTIVE) {
     status = StartAuthority();
     if (status == ERROR_SUCCESS) status = CallDesktop(request, &reply);
   }
   if (status == ERROR_SUCCESS) status = reply.status;
-  if (!elevated_retry && status == ERROR_ELEVATION_REQUIRED) {
+  if (!elevated_retry && !state_query && status == ERROR_ELEVATION_REQUIRED) {
     std::vector<wchar_t> path(32768);
     const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
     if (!length || length >= path.size()) status = ERROR_INVALID_NAME;
@@ -984,6 +992,8 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
       static_cast<unsigned long>(status));
   if (status == ERROR_SERVICE_DOES_NOT_EXIST && !application_exit) std::fputs(
       "The protected Android runtime is not installed on this PC. Run protected-runtime-setup.exe from the folder that contains gesher-app.exe as administrator, then retry.\n", stderr);
+  if (status == ERROR_SERVICE_NOT_ACTIVE && state_query) std::fputs(
+      "The Gesher device service is not running, so the device cannot be reached. gesher-app start starts it.\n", stderr);
   if (status == ERROR_INVALID_DRIVE) std::fputs(
       "Saved drive-relative document grants need their original Windows drive. Before first import, run gesher-app start --legacy-documents-drive D with the original drive letter.\n", stderr);
   return static_cast<int>(status);
