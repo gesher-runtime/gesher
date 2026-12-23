@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <windows.h>
+#include "local_proxy_endpoints.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -17,6 +18,9 @@ class DesktopResources {
   ~DesktopResources();
   const std::wstring& directory() const { return directory_; }
   bool StageMicrog(const std::wstring& stage) const;
+  // The loopback endpoints of the desktop user's proxy settings, refreshed
+  // with proxy.properties; the session's app network policies subscribe.
+  const std::shared_ptr<LocalProxyEndpoints>& local_proxies() const { return local_proxies_; }
   DWORD RefreshNow(const char** startup_stage = nullptr) { std::lock_guard lock(refresh_mutex_); return Refresh(startup_stage); }
  private:
   DesktopResources() = default;
@@ -29,5 +33,6 @@ class DesktopResources {
   std::thread worker_;
   uint64_t generation_ = 0;
   std::mutex refresh_mutex_;
+  std::shared_ptr<LocalProxyEndpoints> local_proxies_ = std::make_shared<LocalProxyEndpoints>();
 };
 }

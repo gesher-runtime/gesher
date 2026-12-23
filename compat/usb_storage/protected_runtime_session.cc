@@ -1330,7 +1330,10 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
     const network_policy::Grants grants{granted(L"GESHER_INET=1"), granted(L"GESHER_LAN=1"),
                                        granted(L"GESHER_HOST_LOOPBACK=1")};
     if (launch_stage) *launch_stage = "launch.native-network-policy";
-    status = NativeNetworkPolicy::Create(entry->profile->sid.value, identity_->sid(), runtime_ + L"\\binderd.exe", grants, job, &entry->native_network);
+    // The desktop user's local proxy endpoints (a content filter on this PC)
+    // stay reachable without the PC-localhost grant (docs/sandbox.md).
+    status = NativeNetworkPolicy::Create(entry->profile->sid.value, identity_->sid(), runtime_ + L"\\binderd.exe", grants, job,
+        &entry->native_network, desktop_resources_ ? desktop_resources_->local_proxies() : nullptr);
     if (status != ERROR_SUCCESS) return status;
     if (grants.internet) {
       status = container::CapabilitySid(L"internetClient", &internet);

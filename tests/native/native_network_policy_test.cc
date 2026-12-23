@@ -15,6 +15,7 @@
 #include <bcrypt.h>
 namespace storage = gesher::usb_storage;
 namespace container = gesher::appcontainer;
+namespace proxy = gesher::net::desktop_proxy;
 namespace {
 HANDLE foreign_engine = nullptr;
 UINT64 foreign_filter = 0;
@@ -219,6 +220,68 @@ void Check(bool result, const char *label) {
                  GetLastError(), WSAGetLastError());
     std::exit(1);
   }
+}
+// Gesher's actual local-proxy permits for this package, read back from WFP:
+// the transparent-filter redirection permits (connect layers, loopback TCP
+// only) and the exact desktop proxy endpoint permits on port, by family.
+struct LocalProxyFilters { unsigned redirected = 0, endpoint = 0, other_port = 0, endpoint4 = 0, endpoint6 = 0; };
+LocalProxyFilters CountLocalProxyFilters(HANDLE engine, PSID package, USHORT port) {
+  const GUID sublayer{0x930bc2d6,0x906a,0x46ad,{0x98,0xf4,0xb8,0x8e,0xf2,0x2a,0x17,0x67}};
+  const GUID connect4{0xc38d57d1,0x05a7,0x4c33,{0x90,0x4f,0x7f,0xbc,0xee,0xe6,0x0e,0x82}};
+  const GUID connect6{0x4a72393b,0x319f,0x44bc,{0x84,0xc3,0xba,0x54,0xdc,0xb3,0xb6,0xb4}};
+  LocalProxyFilters found;
+  HANDLE enumeration = nullptr;
+  DWORD status = FwpmFilterCreateEnumHandle0(engine, nullptr, &enumeration);
+  SetLastError(status);
+  Check(status == ERROR_SUCCESS, "local-proxy-filter-enumeration");
+  for (unsigned page = 0; page < 64; ++page) {
+    FWPM_FILTER0** filters = nullptr; UINT32 count = 0;
+    status = FwpmFilterEnum0(engine, enumeration, 256, &filters, &count);
+    if (!status) for (UINT32 i = 0; i < count; ++i) {
+      const auto& filter = *filters[i];
+      if (std::memcmp(&filter.subLayerKey, &sublayer, sizeof(sublayer)) || filter.action.type != FWP_ACTION_PERMIT ||
+          filter.weight.type != FWP_UINT64 || !filter.weight.uint64 || *filter.weight.uint64 != 16) continue;
+      bool own = false, redirected = false, loopback_remote = false, tcp = false, ipv6 = false; int remote_port = -1;
+      unsigned protocols = 0, ports = 0;
+      for (UINT32 j = 0; j < filter.numFilterConditions; ++j) {
+        const auto& c = filter.filterCondition[j];
+        if (c.fieldKey.Data1 == 0x71bc78fa && c.conditionValue.type == FWP_SID && EqualSid(c.conditionValue.sid, package)) own = true;
+        if (c.fieldKey.Data1 == 0x632ce23b && c.matchType == FWP_MATCH_FLAGS_ALL_SET && c.conditionValue.type == FWP_UINT32 &&
+            c.conditionValue.uint32 == FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED) redirected = true;
+        if (c.fieldKey.Data1 == 0xc35a604d && c.conditionValue.type == FWP_UINT16) { remote_port = c.conditionValue.uint16; ++ports; }
+        if (c.fieldKey.Data1 == 0x3971ef2b) {
+          ++protocols;
+          tcp = c.matchType == FWP_MATCH_EQUAL && c.conditionValue.type == FWP_UINT8 && c.conditionValue.uint8 == IPPROTO_TCP;
+        }
+        if (c.fieldKey.Data1 == 0xb235ae9a && c.conditionValue.type == FWP_V4_ADDR_MASK && c.conditionValue.v4AddrMask)
+          loopback_remote = (c.conditionValue.v4AddrMask->addr >> 24) == 127 && (c.conditionValue.v4AddrMask->mask >> 24) == 0xff;
+        if (c.fieldKey.Data1 == 0xb235ae9a && c.conditionValue.type == FWP_V6_ADDR_MASK && c.conditionValue.v6AddrMask) {
+          static const UINT8 one[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+          loopback_remote = !std::memcmp(c.conditionValue.v6AddrMask->addr, one, 16) && c.conditionValue.v6AddrMask->prefixLength == 128;
+          ipv6 = true;
+        }
+      }
+      const bool connect = !std::memcmp(&filter.layerKey, &connect4, sizeof(GUID)) ||
+                           !std::memcmp(&filter.layerKey, &connect6, sizeof(GUID));
+      if (!own) continue;
+      // Every local-proxy permit is an outbound loopback rule.
+      Check(connect && loopback_remote, "local-proxy-permit-is-outbound-loopback-only");
+      // ...for TCP alone, redirected UDP included.
+      Check(protocols == 1 && tcp, "local-proxy-permit-is-TCP-only");
+      // The IPv6 permits are at the IPv6 connect layer, the IPv4 ones at IPv4's.
+      Check(!std::memcmp(&filter.layerKey, ipv6 ? &connect6 : &connect4, sizeof(GUID)),
+            "local-proxy-permit-family-matches-layer");
+      if (redirected) { Check(remote_port < 0 && !ports, "redirection-permit-has-no-port"); ++found.redirected; }
+      else if (remote_port == port && ports == 1) { ++found.endpoint; ++(ipv6 ? found.endpoint6 : found.endpoint4); }
+      else ++found.other_port;
+    }
+    FwpmFreeMemory0(reinterpret_cast<void**>(&filters));
+    if (status || !count) break;
+  }
+  FwpmFilterDestroyEnumHandle0(engine, enumeration);
+  std::printf("WFP local proxy permits: redirected=%u endpoint=%u (IPv4 %u, IPv6 %u) other=%u port=%u\n",
+              found.redirected, found.endpoint, found.endpoint4, found.endpoint6, found.other_port, port);
+  return found;
 }
 
 namespace {
@@ -571,9 +634,11 @@ int wmain(int argc, wchar_t **argv) {
   CloseHandle(token);
   const auto private_user = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
   std::unique_ptr<storage::NativeNetworkPolicy> policy;
+  // The session's publication of the desktop user's local proxy endpoints.
+  const auto local_proxies = std::make_shared<storage::LocalProxyEndpoints>();
   const auto configure = [&](bool host, bool private_network) {
     const DWORD status = storage::NativeNetworkPolicy::Create(
-        package.value, private_user, image, {true, private_network, host}, job, &policy);
+        package.value, private_user, image, {true, private_network, host}, job, &policy, local_proxies);
     SetLastError(status);
     Check(status == ERROR_SUCCESS, "actual-WFP-configure");
     if (foreign_filter) {
@@ -801,8 +866,66 @@ int wmain(int argc, wchar_t **argv) {
   probe(false);
   configure(true, false);
   probe(true);
+  {
+    const auto filters = CountLocalProxyFilters(foreign_engine, package.value, ntohs(local.sin_port));
+    Check(!filters.redirected && !filters.endpoint && !filters.other_port,
+          "PC-localhost grant needs no local-proxy permits");
+  }
   configure(false, false);
   probe(false);
+  {
+    // Transparent filters: one redirection permit per connect layer, no port.
+    const auto filters = CountLocalProxyFilters(foreign_engine, package.value, ntohs(local.sin_port));
+    Check(filters.redirected == 2 && !filters.endpoint && !filters.other_port,
+          "transparent-filter redirection permits without the PC-localhost grant");
+  }
+  {
+    // The desktop user's own local proxy: exactly its endpoint becomes
+    // reachable without the PC-localhost grant; another loopback port of the
+    // same address stays blocked. The publication refreshes the running
+    // policy, as DesktopResources' refresh does.
+    SOCKET other = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Check(other != INVALID_SOCKET, "other-loopback-listener");
+    sockaddr_in other_address = local;
+    other_address.sin_port = 0;
+    Check(!setsockopt(other, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&exclusive), sizeof(exclusive)) &&
+              !bind(other, reinterpret_cast<sockaddr*>(&other_address), sizeof(other_address)) && !listen(other, 1),
+          "other-loopback-listener-bind");
+    storage::LocalProxyEndpoints::Endpoint proxy{4, {127, 0, 0, 1}, ntohs(local.sin_port)};
+    local_proxies->Publish({proxy});
+    const auto filters = CountLocalProxyFilters(foreign_engine, package.value, ntohs(local.sin_port));
+    Check(filters.redirected == 2 && filters.endpoint == 1 && filters.endpoint4 == 1 && !filters.other_port,
+          "exactly one IPv4 endpoint permit for the published local proxy");
+    probe(true);
+    probe(false, nullptr, false, other);
+    // "localhost" names both loopback addresses: one IPv4 and one IPv6 (::1)
+    // permit, each at its own family's connect layer (structure only; the
+    // IPv6 connection itself is not probed).
+    {
+      proxy::Settings settings;
+      settings.proxy = L"localhost:" + std::to_wstring(ntohs(local.sin_port));
+      const auto pair = proxy::LocalEndpoints(settings);
+      Check(pair.size() == 2 && pair[0].family == 4 && pair[1].family == 6, "localhost-endpoint-pair");
+      local_proxies->Publish(pair);
+      const auto both = CountLocalProxyFilters(foreign_engine, package.value, ntohs(local.sin_port));
+      Check(both.redirected == 2 && both.endpoint4 == 1 && both.endpoint6 == 1 && !both.other_port,
+            "localhost: one IPv4 and one ::1 endpoint permit");
+      storage::LocalProxyEndpoints::Endpoint v6{6, {}, ntohs(local.sin_port)};
+      v6.address[15] = 1;
+      local_proxies->Publish({v6});
+      const auto only6 = CountLocalProxyFilters(foreign_engine, package.value, ntohs(local.sin_port));
+      Check(only6.redirected == 2 && !only6.endpoint4 && only6.endpoint6 == 1 && !only6.other_port,
+            "[::1]: one IPv6 endpoint permit only");
+      probe(false);
+    }
+    local_proxies->Publish({});
+    const auto removed = CountLocalProxyFilters(foreign_engine, package.value, ntohs(local.sin_port));
+    Check(removed.redirected == 2 && !removed.endpoint && !removed.other_port,
+          "a removed local proxy loses its permit");
+    probe(false);
+    Check(!closesocket(other), "other-loopback-listener-cleanup");
+    std::puts("WFP desktop local proxy: exact published endpoint allowed, other loopback port denied, removal denies");
+  }
   Check(storage::NativeNetworkPolicy::Retire(package.value) == ERROR_SUCCESS,
         "WFP-and-exemption-retirement");
   FWPM_FILTER0* retained = nullptr;

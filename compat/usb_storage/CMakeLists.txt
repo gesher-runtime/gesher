@@ -47,6 +47,17 @@ target_compile_options(native_network_policy_test PRIVATE -Wall -Wextra -Werror 
 target_link_options(native_network_policy_test PRIVATE -municode -static)
 target_link_libraries(native_network_policy_test PRIVATE fwpuclnt iphlpapi ws2_32 advapi32 userenv bcrypt ole32 shell32 uuid netapi32)
 
+# The desktop proxy settings as the protected runtime uses them: WebView2's
+# proxy switches (checked with Windows' CommandLineToArgvW) and the loopback
+# endpoints the WFP policy admits.
+add_executable(desktop_proxy_settings_test EXCLUDE_FROM_ALL
+  ${CMAKE_CURRENT_LIST_DIR}/../../tests/native/desktop_proxy_settings_test.cc)
+set_target_properties(desktop_proxy_settings_test PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_compile_options(desktop_proxy_settings_test PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_options(desktop_proxy_settings_test PRIVATE -static)
+target_link_libraries(desktop_proxy_settings_test PRIVATE shell32)
+
 # Full launch validation needs a disposable LocalSystem test host with an
 # ordinary desktop user logged on. The default invocation tests refusal.
 add_executable(usb_authority_launch_test EXCLUDE_FROM_ALL

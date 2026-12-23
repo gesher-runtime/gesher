@@ -310,16 +310,25 @@ DWORD DesktopResources::Refresh(const char** startup_stage) {
   } } release_proxy{proxy};
   if (!configured && proxy_error != ERROR_FILE_NOT_FOUND) return proxy_error;
   std::string properties;
+  net::desktop_proxy::Settings settings;
+  settings.auto_detect = proxy.fAutoDetect != FALSE;
   Property(&properties, "autoDetect", proxy.fAutoDetect ? L"true" : L"false");
   for (const auto& item : {std::pair{"autoConfigUrl", proxy.lpszAutoConfigUrl},
        std::pair{"proxy", proxy.lpszProxy}, std::pair{"bypass", proxy.lpszProxyBypass}}) {
     const std::wstring_view value(item.second ? item.second : L"");
     if (value.size() > 8192) return ERROR_INVALID_DATA;
-    Property(&properties, item.first, std::string_view(item.first) == "bypass" ? std::wstring(value) : PublicProxyValue(std::wstring(value)));
+    const std::wstring published = std::string_view(item.first) == "bypass" ? std::wstring(value) : PublicProxyValue(std::wstring(value));
+    Property(&properties, item.first, published);
+    (std::string_view(item.first) == "autoConfigUrl" ? settings.pac_url :
+     std::string_view(item.first) == "proxy" ? settings.proxy : settings.bypass) = published;
   }
   stage("data.desktop-resources.proxy-publication");
   status = Write(L"proxy.properties", properties);
   if (status != ERROR_SUCCESS) return status;
+  // The same published settings, as the loopback endpoints apps may reach
+  // (a local filter's proxy); the subscribed WFP rules follow them.
+  stage("data.desktop-resources.local-proxy-endpoints");
+  local_proxies_->Publish(net::desktop_proxy::LocalEndpoints(settings));
   PWSTR profile = nullptr;
   stage("data.desktop-resources.user-profile");
   if (FAILED(SHGetKnownFolderPath(FOLDERID_Profile, KF_FLAG_DONT_VERIFY, token_, &profile))) return ERROR_PATH_NOT_FOUND;
