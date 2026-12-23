@@ -62,6 +62,9 @@ constexpr GUID kApplication{0xd78e1e87,0x8644,0x4ea5,{0x94,0x37,0xd8,0x09,0xec,0
 constexpr GUID kLocalPort{0x0c1ba1af,0x5765,0x453f,{0xaf,0x22,0xa8,0xf7,0x91,0xac,0x77,0x5b}};
 constexpr GUID kLocalAddress{0xd9ee00de,0xc1ef,0x4617,{0xbf,0xe3,0xff,0xd8,0xf5,0xa0,0x89,0x57}};
 constexpr UINT32 kPersistentFilter = 1, kPersistentSublayer = 1;
+// Above the PC-localhost rules (15 with the grant, 14 without) and below the
+// owned-endpoint rules (32/48), within Gesher's sublayer.
+constexpr UINT8 kLocalProxyWeight = 16;
 struct Prefix {
   SOCKADDR_INET address{};
   UINT8 bits = 0;
@@ -196,6 +199,7 @@ struct NativeNetworkPolicy::State {
   std::vector<UINT64> own_filters;
   std::vector<BYTE> sid, user_sid, user_descriptor, app_user_descriptor, broker_application;
   network_policy::Grants grants;
+  std::shared_ptr<LocalProxyEndpoints> local_proxies;
   bool retired = false, own_permitted = false, own_host_allowed = false;
   std::mutex mutex;
   ~State() {
@@ -253,6 +257,71 @@ struct NativeNetworkPolicy::State {
     filter.weight.uint64 = &exact_weight;
     filter.action.type = action;
     filter.numFilterConditions = prefix || loopback ? 2 : 1;
+    filter.filterCondition = conditions.data();
+    return FwpmFilterAdd0(engine, &filter, nullptr, nullptr);
+  }
+  // A loopback permit above the loopback and PC-address rules (14/15), only
+  // with INTERNET, at the connect layers. endpoint: exactly that TCP address
+  // and port (the desktop user's configured local proxy). No endpoint: a
+  // connection that a kernel-mode callout redirected to loopback
+  // (FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED, which only Windows sets
+  // after an ALE connect redirection; a user-mode process cannot set it on
+  // its own connection), which is how transparent local filters proxy.
+  DWORD AddLocalProxy(const GUID &layer, bool ipv4,
+                      const LocalProxyEndpoints::Endpoint *endpoint) {
+    std::vector<FWPM_FILTER_CONDITION0> conditions(endpoint ? 4 : 3);
+    conditions[0].fieldKey = kPackage;
+    conditions[0].matchType = FWP_MATCH_EQUAL;
+    conditions[0].conditionValue.type = FWP_SID;
+    conditions[0].conditionValue.sid = reinterpret_cast<SID *>(sid.data());
+    FWP_V4_ADDR_AND_MASK v4{};
+    FWP_V6_ADDR_AND_MASK v6{};
+    auto &remote = conditions[1];
+    remote.fieldKey = kRemote;
+    remote.matchType = FWP_MATCH_EQUAL;
+    if (ipv4) {
+      // An endpoint's exact address; a redirection anywhere in 127.0.0.0/8.
+      v4.addr = endpoint ? (UINT32{endpoint->address[0]} << 24 | UINT32{endpoint->address[1]} << 16 |
+                            UINT32{endpoint->address[2]} << 8 | endpoint->address[3])
+                         : 0x7f000000u;
+      v4.mask = endpoint ? ~UINT32{0} : 0xff000000u;
+      remote.conditionValue.type = FWP_V4_ADDR_MASK;
+      remote.conditionValue.v4AddrMask = &v4;
+    } else {
+      // ::1 is IPv6's only loopback address.
+      if (endpoint) std::memcpy(v6.addr, endpoint->address.data(), 16);
+      else v6.addr[15] = 1;
+      v6.prefixLength = 128;
+      remote.conditionValue.type = FWP_V6_ADDR_MASK;
+      remote.conditionValue.v6AddrMask = &v6;
+    }
+    if (endpoint) {
+      conditions[2].fieldKey = kPort;
+      conditions[2].matchType = FWP_MATCH_EQUAL;
+      conditions[2].conditionValue.type = FWP_UINT16;
+      conditions[2].conditionValue.uint16 = endpoint->port;
+      conditions[3].fieldKey = kProtocol;
+      conditions[3].matchType = FWP_MATCH_EQUAL;
+      conditions[3].conditionValue.type = FWP_UINT8;
+      conditions[3].conditionValue.uint8 = IPPROTO_TCP;
+    } else {
+      conditions[2].fieldKey = kFlags;
+      conditions[2].matchType = FWP_MATCH_FLAGS_ALL_SET;
+      conditions[2].conditionValue.type = FWP_UINT32;
+      conditions[2].conditionValue.uint32 = FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED;
+    }
+    FWPM_FILTER0 filter{};
+    filter.layerKey = layer;
+    filter.subLayerKey = kSublayer;
+    filter.displayData.name = const_cast<wchar_t *>(
+        endpoint ? L"Gesher desktop local proxy endpoint"
+                 : L"Gesher desktop transparent filter redirection");
+    filter.flags = kPersistentFilter;
+    UINT64 exact_weight = kLocalProxyWeight;
+    filter.weight.type = FWP_UINT64;
+    filter.weight.uint64 = &exact_weight;
+    filter.action.type = FWP_ACTION_PERMIT;
+    filter.numFilterConditions = static_cast<UINT32>(conditions.size());
     filter.filterCondition = conditions.data();
     return FwpmFilterAdd0(engine, &filter, nullptr, nullptr);
   }
@@ -394,6 +463,8 @@ struct NativeNetworkPolicy::State {
     DWORD status = Snapshot(&prefixes);
     if (status)
       return status;
+    const auto proxies = local_proxies ? local_proxies->Current()
+                                       : std::vector<LocalProxyEndpoints::Endpoint>{};
     status = FwpmTransactionBegin0(engine, 0);
     if (status)
       return status;
@@ -410,6 +481,19 @@ struct NativeNetworkPolicy::State {
                    grants.host_loopback ? 15 : 14, nullptr, true);
       const bool ipv4 = !std::memcmp(&layer, &kLayer4, sizeof(GUID)) ||
                         !std::memcmp(&layer, &kReceive4, sizeof(GUID));
+      const bool connect = !std::memcmp(&layer, &kLayer4, sizeof(GUID)) ||
+                           !std::memcmp(&layer, &kLayer6, sizeof(GUID));
+      // Outbound only: the filter's listener accepts, the app never does.
+      // With the PC-localhost grant all loopback is permitted already.
+      if (connect && !grants.host_loopback && !status) {
+        status = AddLocalProxy(layer, ipv4, nullptr);
+        for (const auto &endpoint : proxies) {
+          if (status)
+            break;
+          if ((endpoint.family == 4) == ipv4)
+            status = AddLocalProxy(layer, ipv4, &endpoint);
+        }
+      }
       for (const auto &prefix : prefixes) {
         if (status)
           break;
@@ -460,7 +544,7 @@ NativeNetworkPolicy::NativeNetworkPolicy(std::shared_ptr<State> state)
 NativeNetworkPolicy::~NativeNetworkPolicy() = default;
 DWORD NativeNetworkPolicy::Create(
     PSID package, PSID private_user, const std::wstring& broker_image, network_policy::Grants grants, HANDLE job,
-    std::unique_ptr<NativeNetworkPolicy> *result) try {
+    std::unique_ptr<NativeNetworkPolicy> *result, std::shared_ptr<LocalProxyEndpoints> local_proxies) try {
   if (!package || !IsValidSid(package) || !private_user || !IsValidSid(private_user) || broker_image.empty() || !job || !result)
     return ERROR_INVALID_PARAMETER;
   // There must be one notification publisher per package SID, even when
@@ -469,6 +553,7 @@ DWORD NativeNetworkPolicy::Create(
   std::lock_guard registry_lock(State::registry_mutex);
   auto state = std::make_shared<State>();
   state->grants = grants;
+  state->local_proxies = local_proxies;
   state->user_sid.resize(GetLengthSid(private_user));
   if (!CopySid(static_cast<DWORD>(state->user_sid.size()), state->user_sid.data(), private_user)) return GetLastError();
   wchar_t* user_text = nullptr;
@@ -520,7 +605,8 @@ DWORD NativeNetworkPolicy::Create(
     using Compare = BOOL(WINAPI *)(HANDLE, HANDLE);
     static auto compare = reinterpret_cast<Compare>(GetProcAddress(
         GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
-    if (state->user_sid != expected_user || state->broker_application != expected_app) return ERROR_ACCESS_DENIED;
+    if (state->user_sid != expected_user || state->broker_application != expected_app ||
+        state->local_proxies != local_proxies) return ERROR_ACCESS_DENIED;
     if (!compare || !compare(state->job, job))
       return ERROR_NOT_SAME_OBJECT;
     {
@@ -569,6 +655,10 @@ DWORD NativeNetworkPolicy::Create(
   if (!status) status = state->RemoveOld(true);
   if (!status) status = FwpmTransactionCommit0(state->engine);
   if (status) { FwpmTransactionAbort0(state->engine); return status; }
+  // A change of the desktop user's proxy settings refreshes the rules as a
+  // route change does; a failed refresh terminates the installation job.
+  if (state->local_proxies)
+    state->local_proxies->Subscribe(state, [raw = state.get()] { raw->Changed(); });
   status = NotifyRouteChange2(AF_UNSPEC, State::Route, state.get(), FALSE,
                               &state->routes);
   if (!status)

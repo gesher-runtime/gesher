@@ -2,6 +2,7 @@
 #pragma once
 #include "../binder/loopback_relay.h"
 #include "../binder/network_grants.h"
+#include "local_proxy_endpoints.h"
 #include <memory>
 #include <string>
 #include <windows.h>
@@ -10,11 +11,19 @@ namespace gesher::usb_storage {
 // Owns service-side WFP restrictions for native Windows clients (Chromium does
 // not use Gesher's POSIX socket API). Rules are committed before network
 // capabilities are given to a process and remain after a service crash.
+//
+// With INTERNET and without the PC-localhost grant, two loopback destinations
+// stay reachable so that the desktop user's local content filter keeps
+// working (docs/sandbox.md): a TCP connection to exactly an endpoint that
+// local_proxies lists (the desktop user's own proxy settings), and a
+// connection that a kernel-mode WFP redirector (a transparent filter) has
+// redirected to loopback. Other loopback ports and PC addresses stay blocked.
 class NativeNetworkPolicy {
 public:
   static DWORD Create(PSID package, PSID private_user, const std::wstring& broker_image,
                       network_policy::Grants grants, HANDLE job,
-                      std::unique_ptr<NativeNetworkPolicy> *result);
+                      std::unique_ptr<NativeNetworkPolicy> *result,
+                      std::shared_ptr<LocalProxyEndpoints> local_proxies = {});
   ~NativeNetworkPolicy();
   static DWORD OwnEndpoint(PSID package,
                            const loopback_relay::Endpoint &endpoint,

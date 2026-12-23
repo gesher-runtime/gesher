@@ -174,6 +174,41 @@ Windows certificate stores are published from the actual desktop identity into
 the private runtime; trust-store staging is confined to a writable state child
 of the otherwise immutable system view.
 
+#### Desktop proxy and local content filters
+
+A content filter on the PC listens on loopback: either as a proxy server or PAC
+script in the user's Windows proxy settings, or transparently, with a kernel-mode
+WFP callout that redirects other programs' connections to its local listener.
+Both would fall under the PC-localhost rule. With INTERNET and without the
+PC-localhost grant, `NativeNetworkPolicy` therefore adds two kinds of outbound
+permits (weight 16, above the PC-localhost and PC-address rules at 14/15, at the
+connect layers only, for that package only):
+
+- **Configured endpoints:** each loopback TCP endpoint of the desktop user's
+  proxy server list and PAC script URL (`localhost`, `127.0.0.0/8`, `::1`; at
+  most 16), exact address and port. `DesktopResources` reads the settings while
+  impersonating the actual desktop user (never the service or private account),
+  every 60 seconds and on the system server's refresh, and publishes the
+  endpoints to the session's running policies, which replace their rules in one
+  WFP transaction (a failed refresh terminates the installation job). A removed
+  setting removes its permit. Other loopback ports, other PC addresses and
+  inbound connections stay blocked.
+- **Redirected connections:** a connection to `127.0.0.0/8` or `::1` that
+  carries `FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED`, which Windows sets only
+  after a kernel-mode callout redirected the connection at the
+  [ALE connect-redirect layer](https://learn.microsoft.com/en-us/windows/win32/fwp/using-bind-or-connect-redirection).
+  An app cannot set it on its own connection, so this reaches only the port an
+  administrator-installed redirector chose, and only for connections that
+  redirector took over.
+
+An app can therefore connect directly to the filter's configured proxy port,
+as any proxy client must; it gains no other PC service. With the PC-localhost
+grant every loopback destination is already permitted and these permits are not
+added. POSIX (ART) sockets go through the private broker, which runs outside
+the AppContainer: a transparent filter's redirection already applies to them,
+while an Android client that uses a configured proxy on loopback still needs the
+PC-localhost grant (the broker admits only the grant).
+
 ### App isolation settings
 
 The Control Center's **Isolation** menu and the desktop commands below apply to
