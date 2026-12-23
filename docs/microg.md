@@ -642,10 +642,26 @@ ordinary account enumeration.
 
 Selection persists user-managed visibility for the original caller's code identity
 and returns only Android's account-name/type result. It grants no credential scope
-or authenticated status. Add requires an explicit user action and account-type
-choice, uses the installed authenticator's validated activity/session, and returns
-to account selection without granting visibility automatically. Missing native UI,
-invalid responses and unsupported requests cancel instead of synthesizing an account.
+or authenticated status. Adding an account uses the installed authenticator's
+validated activity/session and returns to account selection without granting
+visibility automatically. Missing native UI, invalid responses and unsupported
+requests cancel instead of synthesizing an account.
+
+The steps follow Android's `ChooseTypeAndAccountActivity` and
+`ChooseAccountTypeActivity`. The relevant account types are the installed
+authenticators' types that the request's `allowableAccountTypes` allows (all of them
+without that filter); `addAccountRequiredFeatures` is passed to the authenticator's
+`addAccount` and does not filter types. With an account to choose, the list is
+shown with Add, and Add leads to the type choice. With no account to choose, the
+list is skipped and the type choice starts at once. The type choice is read when it
+starts: with exactly one relevant type it is skipped and that type's authenticator
+is asked to add an account (an app asking for a Google account with microG as the
+only authenticator goes straight to its sign-in, issue #887); with several the user
+picks one; with none the request ends. A cancelled or failed add, or a cancelled
+type choice, ends the request, as does an add after which there is still no account
+to choose. Unlike Android, which returns the account just added, the list is shown
+again with it, so that choosing it, and the visibility that grants, stays an explicit
+user action.
 
 The account-type choice names each type by its authenticator's label, read from the
 authenticator's own resources in the device's locales, as Settings lists account
