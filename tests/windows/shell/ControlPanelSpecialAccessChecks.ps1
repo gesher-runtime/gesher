@@ -33,7 +33,8 @@ foreach ($name in 'ConvertFrom-SpecialAccessOutput', 'Invoke-PanelSpecialAccess'
     if ($functions.Count -ne 1) { throw "Expected one production function: $name" }
     . ([scriptblock]::Create($functions[0].Extent.Text))
 }
-foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeoutMs', '$script:OrphanSpecialAccessWorkers', '$script:PanelVisitReports') {
+foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeoutMs', '$script:OrphanSpecialAccessWorkers', '$script:PanelVisitReports',
+        '$script:PanelVisitElevationRefused', '$script:PanelVisitReportAttempts', '$script:PanelVisitRetryMaxSeconds') {
     $assignments = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq $variable

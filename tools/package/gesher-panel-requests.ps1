@@ -108,7 +108,7 @@ function Send-PanelSettingsShown([string[]] $tokens) {
     if (-not $tokens.Count) { return }
     $script:PanelVisitReports.Enqueue(@{
         Command = 'settings-shown'; Arguments = @(Get-PanelVisitIdentity) + $tokens
-        Mutations = @(); Worker = $null; RetryAfter = [DateTime]::MinValue
+        Mutations = @(); Worker = $null; RetryAfter = [DateTime]::MinValue; Attempts = 0
     })
 }
 
@@ -116,12 +116,17 @@ function Send-PanelSettingsClosed([string[]] $tokens, [object[]] $mutations = @(
     if (-not $tokens.Count) { return }
     $script:PanelVisitReports.Enqueue(@{
         Command = 'settings-closed'; Arguments = @(Get-PanelVisitIdentity) + $tokens
-        Mutations = $mutations; Worker = $null; RetryAfter = [DateTime]::MinValue
+        Mutations = $mutations; Worker = $null; RetryAfter = [DateTime]::MinValue; Attempts = 0
     })
 }
 
 # Keep reports ordered and retry transport failures while the host is alive. A
 # visit's close is sent only after every settings write from that dialog returned.
+# On the protected runtime each delivery asks Windows for administrator approval. A
+# declined approval (ERROR_CANCELLED) or one Windows could not give
+# (ERROR_ELEVATION_REQUIRED) ends that report: the user is not asked for it again.
+# Other failures are retried with growing delays, a bounded number of times, so no
+# failure can ask again every second.
 function Update-PanelVisitReports {
     $report = $script:PanelVisitReports.Peek()
     if ($report.Worker) {
@@ -133,13 +138,31 @@ function Update-PanelVisitReports {
             $null = $script:PanelVisitReports.Dequeue()
             return
         }
-        Write-PanelLog "$($report.Command): delivery failed ($($result.ExitCode))"
-        $report.RetryAfter = [DateTime]::UtcNow.AddSeconds(1)
+        if ($result.ExitCode -in $script:PanelVisitElevationRefused) {
+            Write-PanelLog "$($report.Command): administrator approval not given ($($result.ExitCode)); not asked again"
+            $null = $script:PanelVisitReports.Dequeue()
+            return
+        }
+        if ($report.Attempts -ge $script:PanelVisitReportAttempts) {
+            Write-PanelLog "$($report.Command): delivery failed ($($result.ExitCode)); given up after $($report.Attempts) attempts"
+            $null = $script:PanelVisitReports.Dequeue()
+            return
+        }
+        $delay = [Math]::Min($script:PanelVisitRetryMaxSeconds, [Math]::Pow(2, $report.Attempts - 1))
+        Write-PanelLog "$($report.Command): delivery failed ($($result.ExitCode)); retrying in $delay s"
+        $report.RetryAfter = [DateTime]::UtcNow.AddSeconds($delay)
     }
     if ($report.RetryAfter -gt [DateTime]::UtcNow) { return }
     foreach ($mutation in $report.Mutations) {
         if (-not (Test-PanelSpecialAccessDone $mutation)) { return }
     }
+    # Also bounds a worker that cannot be started (its failure reaches the heartbeat).
+    if ($report.Attempts -ge $script:PanelVisitReportAttempts) {
+        Write-PanelLog "$($report.Command): not delivered; given up after $($report.Attempts) attempts"
+        $null = $script:PanelVisitReports.Dequeue()
+        return
+    }
+    $report.Attempts++
     $report.Worker = Start-PanelSpecialAccess $report.Arguments $report.Command
 }
 
@@ -252,6 +275,11 @@ $script:ShowingTokens = [Collections.Generic.List[string]]::new()
 $script:SettingsVisitVisible = $false
 $script:SettingsVisitMutations = @()
 $script:PanelVisitReports = [Collections.Generic.Queue[hashtable]]::new()
+# ERROR_CANCELLED (the user declined) and ERROR_ELEVATION_REQUIRED (Windows could not
+# elevate): never retried. Other failures: at most this many attempts, 1, 2, 4... s apart.
+$script:PanelVisitElevationRefused = 1223, 740
+$script:PanelVisitReportAttempts = 5
+$script:PanelVisitRetryMaxSeconds = 60
 function Invoke-PanelRequest {
     # Another start signalled: come to the front even while busy or showing a dialog.
     $raise = $false
