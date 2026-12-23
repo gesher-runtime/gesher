@@ -255,7 +255,10 @@ Name: "webview2"; Description: "{cm:setup_webview}"; Check: not WebView2Installe
 ; offers the update instead, checked; when it already has this release, neither.
 Name: "microg"; Description: "{cm:setup_microg}"; Flags: unchecked; Check: not MicrogInstalled
 Name: "microgupdate"; Description: "{cm:setup_microg_update}"; Check: MicrogOutdated
-Name: "aurora"; Description: "{cm:setup_aurora}"; Flags: unchecked
+; Aurora Store: offered unchecked, unless this profile's public shell records it
+; as installed (AuroraInstalled): an upgrade does not offer it again. A record
+; that cannot be read keeps the offer.
+Name: "aurora"; Description: "{cm:setup_aurora}"; Flags: unchecked; Check: not AuroraInstalled
 
 [Icons]
 Name: "{autoprograms}\{cm:setup_control_panel}"; Filename: "{app}\gesher-launch.exe"; Parameters: "control-panel"; WorkingDir: "{app}"; IconFilename: "{app}\gesher.ico"; Check: not IsPortableInstall
@@ -461,6 +464,65 @@ end;
 function MicrogSelected(): Boolean;
 begin
   Result := WizardIsTaskSelected('microg') or WizardIsTaskSelected('microgupdate');
+end;
+
+// The profile the store task installs into: gesher-app-microg.ps1 (run from
+// {app}, with Setup's environment) uses GESHER_PROFILE when it is set, and
+// otherwise this user's %LOCALAPPDATA%\Gesher (Get-GesherProfileRoot; the tasks
+// page is skipped for a portable install). Setup runs unelevated
+// (PrivilegesRequired=lowest; only protected-runtime-setup.exe is elevated), as
+// the same account as the store helper it starts, so both name one profile.
+function StoreProfile(): String;
+begin
+  Result := GetEnv('GESHER_PROFILE');
+  if Result <> '' then
+    Result := ExpandFileName(Result)
+  else
+    Result := ExpandConstant('{localappdata}\Gesher');
+end;
+
+var
+  AuroraInstalledLogged: Boolean;
+
+// Aurora Store's record in this profile's public shell: the desktop user's
+// copy of the installed packages that the Control Center lists (Get-InstalledApps)
+// and whose Store page shows "installed" from (Update-StoreView). The device's
+// own package list is protected data that Setup cannot read, so this is the only
+// record Setup can rely on without starting Gesher. The device writes it after a
+// committed install (PublicAppShell sync) and deletes it with the package
+// (PublicAppShell remove). Only a complete record counts: its format line and
+// package line, as AppShell.registerPublic writes them. A missing record (an
+// upgrade from Gesher 0.3, or one the device has not published yet, issue 902),
+// an unreadable one or any other content keeps the offer, as before.
+function AuroraInstalled(): Boolean;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+  HasFormat, HasPackage: Boolean;
+  RecordPath, Line: String;
+begin
+  HasFormat := False;
+  HasPackage := False;
+  RecordPath := StoreProfile() + '\public-shell\com.aurora.store\metadata.properties';
+  if FileExists(RecordPath) and LoadStringsFromFile(RecordPath, Lines) then
+    for I := 0 to GetArrayLength(Lines) - 1 do
+    begin
+      Line := Trim(Lines[I]);
+      if Line = 'format=Gesher public shell v1' then
+        HasFormat := True
+      else if Line = 'package=com.aurora.store' then
+        HasPackage := True;
+    end;
+  Result := HasFormat and HasPackage;
+  // Setup may call a task's check more than once: the decision is logged once.
+  if not AuroraInstalledLogged then
+  begin
+    AuroraInstalledLogged := True;
+    if Result then
+      Log('Aurora Store is installed (' + RecordPath + '): its task is not offered.')
+    else
+      Log('Aurora Store is not recorded as installed (' + RecordPath + '): its task is offered.');
+  end;
 end;
 
 var

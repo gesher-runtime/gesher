@@ -8,7 +8,9 @@ theme or the view, or be one the controller supplies at load time. Every text
 key the views and the panel scripts use must exist in English and Hebrew in the
 source catalog tools/i18n/messages.json (ui-messages.json is generated from
 it), and Setup (gesher.iss) must install every view, page and dot-sourced
-panel script.
+panel script. Setup's Aurora Store task must read Aurora's installed record
+where the device writes it and the Control Center's Store page reads it
+(issue 892).
 WPF loading itself is exercised on Windows by the Android*Checks and
 ControlPanel*Checks scripts.
 
@@ -131,6 +133,54 @@ def check_setup(package, scripts, checks):
         checks.expect(entry in setup, f'gesher.iss does not install {name}')
 
 
+def check_store_task(root, package, scripts, checks):
+    """Setup hides its Aurora Store task only for the record the Store page reads."""
+    setup = (package / 'gesher.iss').read_text(encoding='utf-8-sig')
+    task = re.search(r'^Name: "aurora";.*$', setup, re.M)
+    checks.expect(task is not None, 'gesher.iss has no aurora task')
+    if task:
+        checks.expect('Flags: unchecked' in task.group(0), 'the aurora task is no longer offered unchecked')
+        checks.expect('Check: not AuroraInstalled' in task.group(0), 'the aurora task is offered even when Aurora Store is installed')
+    detect = re.search(r'^function AuroraInstalled\(\): Boolean;.*?^end;', setup, re.M | re.S)
+    checks.expect(detect is not None, 'gesher.iss has no AuroraInstalled')
+    body = detect.group(0) if detect else ''
+    record = "StoreProfile() + '\\public-shell\\com.aurora.store\\metadata.properties'"
+    checks.expect(record in body, "AuroraInstalled does not read the profile's public-shell record of com.aurora.store")
+    for line in ('format=Gesher public shell v1', 'package=com.aurora.store'):
+        checks.expect(f"'{line}'" in body, f'AuroraInstalled does not require the line {line}')
+    checks.expect('Result := HasFormat and HasPackage;' in body, 'AuroraInstalled does not require the complete record')
+    profile = re.search(r'^function StoreProfile\(\): String;.*?^end;', setup, re.M | re.S)
+    profile = profile.group(0) if profile else ''
+    checks.expect("GetEnv('GESHER_PROFILE')" in profile and "'{localappdata}\\Gesher'" in profile,
+                  'StoreProfile does not name the profile gesher-app-microg.ps1 installs into')
+    runtime = (package / 'gesher-runtime-files.ps1').read_text(encoding='utf-8-sig')
+    checks.expect("if ($env:GESHER_PROFILE) { return [IO.Path]::GetFullPath($env:GESHER_PROFILE) }" in runtime
+                  and "(Join-Path $appData 'Gesher')" in runtime,
+                  'Get-GesherProfileRoot no longer matches StoreProfile in gesher.iss')
+    # The store helper is started, and Aurora downloaded, only for the selected task.
+    checks.expect("if WizardIsTaskSelected('aurora') and not AuroraSkipped then" in setup,
+                  'Setup passes -InstallStore without the aurora task')
+    # The device's side of the record.
+    app_shell = (root / 'app/java/com/gesher/app/shell/AppShell.java').read_text(encoding='utf-8')
+    checks.expect('"Gesher public shell v1".equals(metadata.getProperty("format"))' in app_shell
+                  and 'List.of("format", "package",' in app_shell
+                  and 'new File(dir, "metadata.properties")' in app_shell,
+                  'AppShell.registerPublic no longer writes the format and package lines AuroraInstalled reads')
+    public_shell = (root / 'app/java/com/gesher/app/shell/PublicAppShell.java').read_text(encoding='utf-8')
+    checks.expect('"metadata.properties"' in public_shell,
+                  'PublicAppShell remove no longer deletes metadata.properties with the package')
+    # The Control Center's side: the same folder, file and package.
+    panel = scripts.get('gesher-control-panel.ps1', '')
+    checks.expect("$script:PublicShellRoot = Join-Path $root 'public-shell'" in panel,
+                  'the Control Center no longer lists apps from <profile>\\public-shell')
+    apps = scripts.get('gesher-panel-apps.ps1', '')
+    checks.expect("Join-Path $directory.FullName 'metadata.properties'" in apps,
+                  'the Control Center no longer reads metadata.properties')
+    refresh = scripts.get('gesher-panel-refresh.ps1', '')
+    checks.expect("$_.Package -eq 'com.aurora.store'" in refresh,
+                  "the Store page no longer recognizes com.aurora.store")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
@@ -144,6 +194,7 @@ def main():
     texts = check_views(package, scripts, checks)
     used = check_texts(args.root / 'tools/i18n/messages.json', scripts, texts, checks)
     check_setup(package, scripts, checks)
+    check_store_task(args.root, package, scripts, checks)
     for message in checks.failures:
         print('FAIL:', message)
     if checks.failures:

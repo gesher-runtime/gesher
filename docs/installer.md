@@ -93,6 +93,39 @@ Setup passes with its own downloads, or the one `-AutoDownload` fetches when no
 APK is passed; staging other APKs or `-Remove` clears it. The update replaces only the verified APK slots, keeping
 microG's data and accounts.
 
+## Aurora Store on update
+
+Setup offers the Aurora Store installation unchecked, as before, unless the
+profile it installs into already records Aurora Store as installed (issue 892).
+It reads the record the Control Center's Store page and app list read: the
+public shell's `<profile>\public-shell\com.aurora.store\metadata.properties`,
+where `<profile>` is `GESHER_PROFILE` when set, otherwise
+`%LOCALAPPDATA%\Gesher` (the profile `gesher-app-microg.ps1 -InstallStore`
+installs into; Setup runs unelevated as the same user). The device writes that
+record once an install is committed (also one committed by Aurora Store itself
+or another store) and deletes it with the package. The device's own package
+list is protected data that Setup does not read, and Setup does not start
+Gesher to ask it. Only a complete record hides the task: one with both
+`format=Gesher public shell v1` and `package=com.aurora.store` lines.
+Anything else keeps the offer: no record (an upgrade from Gesher 0.3 or
+earlier, or a device that has not published its apps since an upgrade, issue
+902), a record Setup cannot read, or other content. Setup's log says which way
+it decided (`Aurora Store is installed (...)` or `Aurora Store is not recorded
+as installed (...)`).
+
+A hidden task is not processed at all: `/TASKS="aurora"` (or `/MERGETASKS`) in
+a silent run installs nothing when Aurora Store is recorded as installed, as
+`/TASKS="microg"` installs nothing when microG is already staged. A fresh
+install, with no profile yet, has no record, so it offers the task. A record
+that a removal failed to delete (desktop cleanup never fails a removal) would
+hide the task, as it keeps Aurora Store listed in the Control Center. Aurora
+Store can still be reinstalled from its APK (`gesher-app install`).
+
+The package job's installer test checks both sides from Setup's log: a fresh
+install offers the task, and an update over a profile with a complete record
+does not. `tools/test_control_center_ui.py` holds Setup's record path and
+lines to the ones the device writes and the Control Center reads.
+
 ## Optional downloads that fail
 
 Setup downloads each optional component (WebView2, the three microG APKs as

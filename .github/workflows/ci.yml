@@ -2405,6 +2405,11 @@ jobs:
           if (-not (Test-Path -LiteralPath "$app\gesher-launch.exe" -PathType Leaf)) {
             throw "Successful standard installer did not publish gesher-launch.exe; full log: $installLog"
           }
+          # A fresh install has no public-shell record of Aurora Store: Setup offers it (AuroraInstalled).
+          if (-not (Select-String -LiteralPath $installLog -SimpleMatch 'Aurora Store is not recorded as installed (' -Quiet)) {
+            throw "A fresh install did not offer the Aurora Store task; full log: $installLog"
+          }
+          'PASS  installer: a fresh install offers the Aurora Store task' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           python tools/test_app_crash_diagnostics.py --launcher "$app\gesher-launch.exe"
           if ($LASTEXITCODE -ne 0) { throw 'Crash dialog host/Windows checks failed' }
           python tools/test_app_crash_runtime.py --runtime "$app" --fixture dist/crashnotice.apk --output out/crash-notice-art
@@ -3369,7 +3374,22 @@ jobs:
             (Get-Item -LiteralPath (Join-Path $app 'core-oj.jar')).IsReadOnly = $true
             $upgradeLog = Join-Path $PWD 'out/installed-private-device/gesher-standard-upgrade.log'
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $upgradeLog) | Out-Null
-            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$upgradeLog`"" -Wait -PassThru
+            # Aurora Store as the device publishes it for the desktop (AppShell.registerPublic):
+            # the update must not offer its task again (issue 892). Only this Setup run sees it.
+            $auroraShell = Join-Path $env:LOCALAPPDATA 'Gesher\public-shell\com.aurora.store'
+            if (Test-Path -LiteralPath $auroraShell) { throw "The CI profile already has $auroraShell" }
+            New-Item -ItemType Directory -Force -Path $auroraShell | Out-Null
+            [IO.File]::WriteAllText((Join-Path $auroraShell 'metadata.properties'),
+              "#Public installed package presentation`r`nformat=Gesher public shell v1`r`npackage=com.aurora.store`r`nlabel=Aurora Store`r`nlauncher=true`r`n",
+              [Text.Encoding]::ASCII)
+            try {
+              $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$upgradeLog`"" -Wait -PassThru
+            } finally {
+              Remove-Item -LiteralPath $auroraShell -Recurse -Force
+            }
+            if (-not (Select-String -LiteralPath $upgradeLog -SimpleMatch 'Aurora Store is installed (' -Quiet)) {
+              $problems += 'the update offered the Aurora Store task although the profile records it as installed'
+            }
             if ($p.ExitCode -ne 0) {
               Write-Host "Upgrade installer log: $upgradeLog"
               Get-Content -LiteralPath $upgradeLog -Tail 120 -ErrorAction SilentlyContinue | Out-Host
@@ -3407,6 +3427,7 @@ jobs:
             throw 'Upgrade reset the disabled automatic update preference'
           }
           'PASS  installer: in-place update retains installed application data, user settings and release version' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          'PASS  installer: an update does not offer the Aurora Store task when the profile records Aurora Store as installed' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           'PASS  installer: upgrade removes English and Hebrew Hello shortcuts and preserves unrelated Start menu entries' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           'PASS  installer: an update with gesher_shellext.dll loaded in another process leaves that process running (Explorer is not closed) and moves the loaded copy aside' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           # Something of the Start menu that is not Gesher's, which uninstalling must keep.
