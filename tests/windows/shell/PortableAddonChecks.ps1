@@ -137,6 +137,27 @@ exit ([int]$env:GESHER_ADDON_CHECK_EXIT)
         $file = Join-Path $microgCache $name
         Assert-Addon ((Test-Path -LiteralPath $file) -and -not (Test-Path -LiteralPath ($file + '.partial'))) "Complete microG download was not promoted: $name"
     }
+    # An APK passed explicitly is used even where it sits among the downloads the
+    # cleanup removes: an earlier release's folder (passed relative to the current
+    # folder) or the unversioned layout (passed through a '..' segment).
+    $passedOld = Join-Path $microgRoot 'v0.0.0/com.google.android.gms.apk'
+    $passedUnversioned = Join-Path $microgRoot 'com.android.vending.apk'
+    New-Item -ItemType Directory -Path (Join-Path $microgRoot 'v0.0.0') -Force | Out-Null
+    [IO.File]::WriteAllText($passedOld, 'passed explicitly')
+    [IO.File]::WriteAllText($passedUnversioned, 'passed explicitly')
+    $probe.FailDownload = $true
+    $failed = $false
+    Push-Location -LiteralPath $microgRoot
+    try {
+        & $addon -AutoDownload -GmsCoreApk 'v0.0.0/com.google.android.gms.apk' `
+            -CompanionApk (Join-Path $microgRoot 'v0.0.0/../com.android.vending.apk') -ProfileRoot $targetProfile -RuntimeDir $runtime
+    } catch { $failed = $true } finally { Pop-Location }
+    Assert-Addon $failed 'Interrupted microG download unexpectedly succeeded'
+    foreach ($passed in $passedOld, $passedUnversioned) {
+        Assert-Addon ((Test-Path -LiteralPath $passed -PathType Leaf) -and
+            [IO.File]::ReadAllText($passed) -ceq 'passed explicitly') "microG cache cleanup deleted an APK passed explicitly: $passed"
+    }
+    Remove-Item -LiteralPath (Join-Path $microgRoot 'v0.0.0'), $passedUnversioned -Recurse -Force
     # The cleanup of earlier releases never reaches through a reparse point: not a
     # linked cache folder (a portable profile someone else prepared), not a linked
     # release folder or file in it, and not a link nested in an earlier release's folder.

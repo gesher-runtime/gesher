@@ -179,10 +179,22 @@ if ($AutoDownload) {
     function Test-MicrogReparsePoint([string] $Path) {
         return [bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
     }
+    # An APK passed explicitly (even a file in a cleaned folder) is used, never cleaned.
+    $passedApks = @($GmsCoreApk, $CompanionApk, $GsfProxyApk) | Where-Object { $_ } | ForEach-Object {
+        [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($_))
+    }
+    function Test-MicrogPassedApk([string] $Path) {
+        $full = [IO.Path]::GetFullPath($Path)
+        foreach ($passed in $passedApks) {
+            if ([string]::Equals($full, $passed, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        return $false
+    }
     function Remove-MicrogDownloads([string] $Directory) {
         foreach ($name in $downloadNames) {
             $file = Join-Path $Directory $name
-            if ((Test-Path -LiteralPath $file -PathType Leaf) -and -not (Test-MicrogReparsePoint $file)) {
+            if ((Test-Path -LiteralPath $file -PathType Leaf) -and -not (Test-MicrogReparsePoint $file) -and
+                    -not (Test-MicrogPassedApk $file)) {
                 Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
             }
         }
