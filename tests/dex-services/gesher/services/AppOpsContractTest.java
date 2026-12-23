@@ -1610,7 +1610,7 @@ public final class AppOpsContractTest {
                     catch (java.util.concurrent.ExecutionException failure) { throw (Exception)failure.getCause(); }
                 });
                 check(h.pm.get(NAME) == h.owner, "A failed durability boundary has not removed the installed package");
-                if (legacy) call(h.pm, "recoveredPackageRemovals", new Class<?>[0]);
+                if (legacy) call(h.pm, "recoveredPackageRemovals", new Class<?>[]{java.util.Set.class}, java.util.Set.of());
                 else call(h.pm, "endPackageRemoval", new Class<?>[]{ApkPackage.class}, h.owner);
                 drain(h); drain(h); awaitCount(watcher.calls, legacy ? 2 : 1);
                 check(h.pm.permissions().checkPermission(sibling.packageName, Manifest.permission.READ_CONTACTS)

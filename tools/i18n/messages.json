@@ -1229,8 +1229,8 @@
       "he": ", {0} פעילויות"
     },
     "package_removal_incomplete": {
-      "en": "⁨{0}⁩ is blocked: its uninstall did not finish ({1}). It cannot run until the uninstall is completed (in the Gesher Control Center, or: gesher-app uninstall {0}).",
-      "he": "היישום ⁨{0}⁩ חסום: הסרת ההתקנה שלו לא הושלמה ({1}). לא ניתן להפעיל אותו עד להשלמת ההסרה (בלוח הבקרה של גשר, או: gesher-app uninstall {0})."
+      "en": "⁨{0}⁩ is blocked: its uninstall did not finish. It cannot run until the uninstall is completed (in the Gesher Control Center, or: gesher-app uninstall {0}).",
+      "he": "היישום ⁨{0}⁩ חסום: הסרת ההתקנה שלו לא הושלמה. לא ניתן להפעיל אותו עד להשלמת ההסרה (בלוח הבקרה של גשר, או: gesher-app uninstall {0})."
     },
     "package_count_one": {
       "en": "{0} installed package",

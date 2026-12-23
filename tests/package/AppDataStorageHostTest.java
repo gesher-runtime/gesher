@@ -461,6 +461,47 @@ public final class AppDataStorageHostTest {
         equal(otherCe, "other private data", "completing the removal touched another package");
     }
 
+    // Two fenced journals without a stop acknowledgment for one installation (an
+    // uninstall retried after a failed revoke, from an older build): startup still keeps
+    // only that package blocked, but resuming cannot choose a journal and refuses.
+    private static void duplicateUnacknowledgedStops(Path root) throws Exception {
+        Path data = root.resolve("unacknowledged-duplicate");
+        System.setProperty("gesher.test.data", data.toString());
+        Path code = data.resolve("app/" + PACKAGE + "-1");
+        Path marker = data.resolve("system/package-enabled-owners/" + PACKAGE);
+        Path ce = data.resolve("data/" + PACKAGE + "/original");
+        String owner = "3d6c1f0a-9b7e-4c25-8f13-2a4b6c8d0e1f";
+        write(code.resolve("base.apk"), "blocked code");
+        write(marker, owner);
+        write(ce, "blocked private data");
+        Map<String, String> installed = Map.of(PACKAGE, code.toString());
+        new PackageRemovalStorage(PACKAGE, code.toString()).beginNativeFence(owner);
+        new PackageRemovalStorage(PACKAGE, code.toString()).beginNativeFence(owner);
+        try (var entries = Files.list(data.resolve("system/uninstall-trash"))) {
+            check(entries.filter(Files::isDirectory).count() == 2, "the fixture did not keep two journals");
+        }
+
+        for (boolean fresh : new boolean[] {false, true}) {
+            check(PackageRemovalStorage.recover(installed, fresh).equals(
+                    Map.of(PACKAGE, PackageRemovalStorage.STOP_UNACKNOWLEDGED)),
+                    "two unfinished journals were not reported as one blocked package");
+        }
+        check(PackageRemovalStorage.reserves(code), "a duplicate unfinished removal lost its journal");
+        equal(ce, "blocked private data", "a duplicate unfinished removal moved the package's data");
+        equal(marker, owner, "a duplicate unfinished removal changed the installation owner");
+        equal(code.resolve("base.apk"), "blocked code", "a duplicate unfinished removal moved the code");
+        try {
+            PackageRemovalStorage.resumeIncomplete(PACKAGE, code.toString());
+            throw new AssertionError("an ambiguous unfinished removal was resumed");
+        } catch (IOException expected) {
+            check(String.valueOf(expected.getMessage()).startsWith("Ambiguous incomplete removal"),
+                    "an ambiguous unfinished removal failed for another reason: " + expected);
+        }
+        try (var entries = Files.list(data.resolve("system/uninstall-trash"))) {
+            check(entries.filter(Files::isDirectory).count() == 2, "a refused resume changed the journals");
+        }
+    }
+
     // Anything but a clean fence without a stop acknowledgment is not this state:
     // recovery keeps failing for the device, as before.
     private static void unacknowledgedStopCorruption(Path root) throws Exception {
@@ -827,6 +868,7 @@ public final class AppDataStorageHostTest {
             nativeRemovalFence(root);
             unacknowledgedNativeStop(root);
             unacknowledgedStopCorruption(root);
+            duplicateUnacknowledgedStops(root);
             heldCodeRemoval(root);
             removalAliases(root);
             removalDoesNotBlockOnStalledFinalizer(root);

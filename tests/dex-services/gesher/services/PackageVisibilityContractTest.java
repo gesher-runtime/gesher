@@ -450,7 +450,18 @@ public final class PackageVisibilityContractTest {
         check(manager.canPackageQuery(A, B) && serviceQuery(pm, A, B), "Removal rollback failed to restore the edge");
         invoke(begin, pm, sibling);
         check(!manager.canPackageQuery(A, B), "Second pending removal retained its edge");
-        invoke(method(PackageManagerService.class, "recoveredPackageRemovals"), pm);
+        Method recovered = method(PackageManagerService.class, "recoveredPackageRemovals", Set.class);
+        Method pending = method(PackageManagerService.class, "isRemovalPending", String.class);
+        // Issue 944: a removal whose native stop was never acknowledged keeps its journal,
+        // so recovery keeps that package pending instead of finishing its removal.
+        invoke(recovered, pm, Set.of(C));
+        check((Boolean) invoke(pending, pm, C), "Recovery released a package with an unfinished removal");
+        check(((Map<?, ?>) get(pm, "mRemoving")).get(C) == sibling,
+                "Recovery replaced or finished the unfinished removal's pending record");
+        check(!manager.canPackageQuery(A, B) && !serviceQuery(pm, A, B),
+                "Recovery of an unfinished removal restored its edge");
+        invoke(recovered, pm, Set.of());
+        check(!(Boolean) invoke(pending, pm, C), "Finished recovery kept the removal pending");
         check(get(pm, "mVisibilitySnapshot") == null, "Recovery retained pending-removal metadata");
         check(manager.canPackageQuery(A, B) && serviceQuery(pm, A, B), "Recovery failed to restore the edge");
         ApkPackage replacement = record(parsed(C), source.uid());
@@ -711,7 +722,7 @@ public final class PackageVisibilityContractTest {
             invoke(end, pm, first);
             check(query(pm, UID_APP_PREFIX + 0, UID_APP_PREFIX + 0), "UID removal rollback failed");
             invoke(begin, pm, first);
-            invoke(method(PackageManagerService.class, "recoveredPackageRemovals"), pm);
+            invoke(method(PackageManagerService.class, "recoveredPackageRemovals", Set.class), pm, Set.of());
             check(Arrays.equals(pm.getPackagesForUid(30_000), uidPackages(30_000)), "Recovered removal lost UID ownership");
             check(query(pm, UID_APP_PREFIX + 0, UID_APP_PREFIX + 0), "Recovered UID view warm-up failed");
             Object retired = get(pm, "mVisibilitySnapshot");

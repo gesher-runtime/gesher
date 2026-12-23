@@ -439,6 +439,20 @@ final class Installer {
         return loaded;
     }
 
+    /**
+     * The installed packages the startup scan found blocked by an unfinished removal.
+     * The system server may replace a loaded record (a staged addon, a command-line APK)
+     * after the scan, so it marks its final selection by these names.
+     */
+    static java.util.Set<String> startupIncompleteRemovals() {
+        return sStartupIncompleteRemovals.keySet();
+    }
+
+    /** Marks every package of the final startup selection whose removal is unfinished. */
+    static void markStartupIncompleteRemovals(List<ApkPackage> selected) {
+        markIncompleteRemovals(selected, sStartupIncompleteRemovals);
+    }
+
     /** One line per package newly found blocked by an unfinished removal. */
     private static void logIncompleteRemovals(Map<String, String> incomplete,
             Map<String, String> known) {
@@ -447,6 +461,14 @@ final class Installer {
             SystemServer.log("package " + blocked.getKey() + " is blocked: its uninstall did not"
                     + " finish (stage: " + blocked.getValue() + "); it cannot run until"
                     + " `gesher-app uninstall " + blocked.getKey() + "` completes the removal");
+        }
+    }
+
+    /** Refuses any install or launch-install of a package whose removal is unfinished. */
+    private void refuseIncompleteRemoval(String pkg) {
+        if (mIncompleteRemovals.containsKey(pkg)) {
+            throw new IllegalStateException("The uninstall of " + pkg + " did not finish;"
+                    + " uninstall it to complete the removal before installing it again");
         }
     }
 
@@ -755,6 +777,9 @@ final class Installer {
         // An ordinary launch may reuse the recorded source without restoring a removed exemption.
         Entry recorded = sessionMetadata == null && !explicitInstall ? recordedSource(original) : null;
         if (recorded != null) {
+            // A blocked package's recorded APK must not take the unchanged path either:
+            // that path would optimize and publish the installation its uninstall fenced.
+            refuseIncompleteRemoval(recorded.packageName);
             ApkPackage parsed = ApkPackage.parseCodeDirectory(recorded.codePath);
             ContactsProviderSupport.checkPackageAdmission(parsed);
             // Only path, size and time matched: verify the installed code against its recorded
@@ -830,11 +855,8 @@ final class Installer {
                 }
                 throw new IllegalArgumentException(message);
             }
-            if (mIncompleteRemovals.containsKey(pkg)) {
-                // Its old installation may be partly revoked: an update must not adopt it.
-                throw new IllegalStateException("The uninstall of " + pkg + " did not finish;"
-                        + " uninstall it to complete the removal before installing it again");
-            }
+            // Its old installation may be partly revoked: an update must not adopt it.
+            refuseIncompleteRemoval(pkg);
             Entry old = mEntries.get(pkg);
             ApkPackage previous = mPm.get(pkg);
             android.content.pm.Signature[] newSigners = parsed.verifiedSignatures();

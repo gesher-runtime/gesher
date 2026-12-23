@@ -147,11 +147,13 @@ Recovery no longer fails the whole device for this one state (issue #944). The
 package stays installed in the registry but is published removal-pending, as
 during an uninstall: it cannot be started or resolved, startup does not restore
 its native installation, and none of its components, resources or external
-storage grants are published. Its data stays in place. Every other package and the device start normally. The system server
-logs `package NAME is blocked: its uninstall did not finish (stage: native-fence
-without native-stopped)`, and `gesher-app status` lists the package with the
-same stage. Installing the same package again is refused until the removal is
-finished.
+storage grants are published. Its data stays in place. A bundled microG addon
+of the same name is not loaded in its place, and a command-line APK of the same
+name starts blocked as well. Every other package and the device start normally.
+The system server logs `package NAME is blocked: its uninstall did not finish
+(stage: native-fence without native-stopped)`, and `gesher-app status` lists
+the package as blocked. Installing the same package again, or launching its
+recorded APK, is refused until the removal is finished.
 
 Uninstalling the package (the Control Center or `gesher-app uninstall NAME`)
 resumes that journal: it verifies the fence owner, asks for the stop again,
@@ -185,9 +187,10 @@ legacy/default-change behavior, forbidden migration from incoming metadata,
 pre/post-rename recovery, collisions, invalid versions, blocked paths, symlinks,
 four independent preparer processes, uninstall rollback/reinstall, recovery
 of the original positional journal format, and an unacknowledged native stop
-(one package blocked, the others recovered, the uninstall resumed, and the
-corrupt variants still rejected). The standalone CI workflow runs this
-host contract suite.
+(one package blocked, the others recovered, the uninstall resumed, the corrupt
+variants still rejected, and two such journals for one package kept blocked but
+refused as ambiguous). The standalone CI workflow runs this host contract
+suite.
 
 Independent QA found and reproduced a subtle ownership bug in the initial
 implementation: under traditional POSIX process-owned locks, closing a canceled
