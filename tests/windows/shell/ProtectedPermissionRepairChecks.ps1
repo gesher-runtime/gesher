@@ -722,9 +722,10 @@ try {
         @{ Name = 'state-file-other-trustee'; Sddl = "O:SYG:SYD:AI(A;;FA;;;BU)$inheritedAces" },
         @{ Name = 'state-file-protected-everyone'; Sddl = 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;WD)' },
         # Inheritance turned off with the inherited entries kept, as File
-        # Explorer does: a protected copy of the grant as an explicit entry. (A
-        # second inherited copy of the grant can only be written raw, and
-        # GetSecurityInfo presents it as one: see state-file-two-copies below.)
+        # Explorer does: a protected copy of the grant as an explicit entry.
+        # (Windows does not keep a second inherited copy of the grant written
+        # raw: the stored DACL holds one, so that case is the single-grant
+        # repair checked by state-long-path.)
         @{ Name = 'state-file-protected-copy'; Sddl = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$desktop)" },
         # Inherited entries under P, written raw: refused whether Windows
         # presents the inherited flags or not.
@@ -747,19 +748,6 @@ try {
         New-StateFile $beside $fileInherited
         Assert-StateRefused $fileAnchor 2 11 ((Get-ChainPaths $fileAnchor) + @($file, $beside))
     }
-    # A second inherited copy of the grant written raw (the desktop user, who
-    # holds full control there, can write any DACL). Windows on the CI images
-    # keeps one copy of the two; either way the helper writes the whole DACL it
-    # computed, so no copy may stay. Checked on the raw DACL.
-    $twoCopies = New-StateChain 'state-file-two-copies' $stateHealthy $stateHealthy @{ $profileA = $stateGranted }
-    $twoFile = Get-StatePath $twoCopies $desktop, $profileA, 'documents-drive'
-    New-StateFile $twoFile "$fileInherited(A;ID;FA;;;$desktop)" "T`n"
-    $twoObserver = [PermissionRepairFixture]::Observe($twoFile)
-    try {
-        Assert-Repair (@(Get-DesktopEntries (Get-SnapshotDescriptor ([PermissionRepairFixture]::Snapshot($twoObserver)))).Count -ge 1) 'The raw fixture does not hold the grant'
-        [void][GesherPermissionRepair]::RepairInstallationStateAtAnchor($twoCopies, $desktop, 2)
-        Assert-Repair (@(Get-DesktopEntries (Get-SnapshotDescriptor ([PermissionRepairFixture]::Snapshot($twoObserver)))).Count -eq 0) 'A raw copy of the grant stayed on the file'
-    } finally { $twoObserver.Dispose() }
     # A file whose full path is longer than MAX_PATH (260) in a profile
     # directory to repair: the helper lists and opens it through held handles,
     # removes its inherited copy of the grant and backs it up beside it.
