@@ -1294,6 +1294,19 @@ jobs:
           python3 tools/test_device_admin_requests.py --java-home "$JAVA_HOME"
           python3 tools/test_zygote_child_lifetime.py --sanitize
 
+      - name: Standalone APK admission staging contract
+        if: matrix.group == 'java'
+        run: |
+          python3 tools/test_apk_admission_staging.py --java-home "$JAVA_HOME"
+          # Negative control: the pre-fix ApkPackage staged under java.io.tmpdir (#941).
+          git fetch --no-tags --depth=1 origin 29572392c4d1535f2696856f19367c67df3708b4
+          if python3 tools/test_apk_admission_staging.py --java-home "$JAVA_HOME" \
+              --source-ref 29572392c4d1535f2696856f19367c67df3708b4 2> "$RUNNER_TEMP/admission-staging-control.txt"; then
+            echo "the pre-fix ApkPackage passed the staging contract" >&2
+            exit 1
+          fi
+          grep -q 'does not stage under' "$RUNNER_TEMP/admission-staging-control.txt"
+
       - name: Audio JNI buffer contracts with checked JNI and UBSan
         if: matrix.group == 'media'
         run: |

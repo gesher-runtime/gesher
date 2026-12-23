@@ -289,7 +289,7 @@ public final class ApkPackage {
 
     /** Verify the same read lease the contained launcher will hand to the APK VM. */
     static ApkPackage parseStandaloneInput(Zygote.StandaloneInput source) throws Exception {
-        var scratch = Files.createTempDirectory("gesher-apk-admission-");
+        var scratch = Device.createSystemTempDirectory("gesher-apk-admission-");
         var snapshot = scratch.resolve("base.apk");
         try {
             source.copyForVerification(snapshot);
