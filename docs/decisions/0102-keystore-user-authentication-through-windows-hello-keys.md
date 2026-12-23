@@ -250,7 +250,8 @@ consider only if such machines turn up, without changing the key envelope's cont
     domain controller), once per process and never under the root's lock
     (`HelloKeyRoot.Dpapi` as its `Account`: `nativeAccountKind` in `account_crypto.c`).
   - On a local account, DPAPI answering `NTE_BAD_KEY_STATE` for the record (logged as
-    `auth.hello-key.root-bad-key-state`, once per process and record, not at every call) is
+    `auth.hello-key.root-bad-key-state`, once per process and record, not at every call;
+    again only if it fails anew after its remembered failure was forgotten) is
     `UNAVAILABLE`, never cached as lost, and checked again at every call, until both of
     these hold: (i) a fresh seal and open of a probe with the user's current DPAPI key
     succeeds; (ii) the same record (its SHA-256) already failed so in another Windows logon
@@ -274,7 +275,8 @@ consider only if such machines turn up, without changing the key envelope's cont
     `RequestSignAsync`) reads the record again through DPAPI, uncached, and the rules above
     decide: while DPAPI still opens the record it is Windows Hello failing for the moment
     (`UNAVAILABLE`, nothing deleted). An answer about a record that another call has read
-    again meanwhile decides nothing (`UNAVAILABLE`).
+    again meanwhile decides nothing (`UNAVAILABLE`). Each is logged as
+    `auth.hello-key.root-bad-key-state` once per process and credential.
   - Nothing of a lost root is deleted before the user went through the new setup: a record
     DPAPI declared lost is moved to `data/system/keystore-root.sealed.unreadable-<hash>`
     (the first 16 hex digits of its SHA-256; records set aside earlier are kept, never
@@ -284,7 +286,17 @@ consider only if such machines turn up, without changing the key envelope's cont
     `UNAVAILABLE`, so the user is never prompted for a root that could not be written. If
     the file no longer holds the record declared lost (another SHA-256: written since), it
     is not moved under that name: it stays, the declaration is forgotten, the generation is
-    `UNAVAILABLE` without a prompt and the file is read again at the next call. A credential
+    `UNAVAILABLE` without a prompt and the file is read again at the next call. Neither file
+    is read past the largest record (64 KiB): a larger one is not the record declared lost.
+    A setup that ends without a new root (the user cancels or declines it, Windows Hello
+    fails or refuses it, the new record is not written, its process dies) puts the record
+    it set aside back under its own name, so that the next system server reads it again
+    under the rule above (should the declaration have been wrong, the root is back); in
+    this process it stays lost and is set aside again before the next setup's prompts. It
+    goes back only to a free name and only while the set-aside file still holds its bytes
+    (the same SHA-256): a record's file written meanwhile is never overwritten (both are
+    kept, that file read again at the next call), and a set-aside file that changed stays
+    where it is (logged). A credential
     whose name is known (a public key that changed) is deleted only once the new root
     exists, and is kept when the new record cannot be written. A record DPAPI declared lost
     has normally never been opened by the running system server (the rule needs a failure in
@@ -529,7 +541,8 @@ it by sending the user to the screen-lock or biometric setup, which offers the s
   without a logon session from Windows never declaring a loss, logged once per process and
   record, a failure remembered for another record, a failure that cannot be remembered, each
   lost record set aside under its own name before the setup's prompts and none shown when it
-  cannot be or the file changed since, an answer about a record read again meanwhile, the
+  cannot be or the file changed since, put back when the setup ends without a new root and
+  never over a file written meanwhile, an answer about a record read again meanwhile, the
   old credential deleted only after the new root and kept when the new record is not
   written) against
   other HRESULTs, the creation's waiters and deaths, a

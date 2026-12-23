@@ -23,11 +23,11 @@ the same way, the contracts also cover the Windows Hello root over a software Wi
 key double (creation, the PKCS#1 v1.5 gate and its per-build refusal, lost roots, records
 that cannot be read now, through HelloKeyRoot.Dpapi over a stand-in for its natives too,
 NTE_BAD_KEY_STATE after an administrator's password reset, lost only on a local account
-(a seal round trip, two logon sessions, the kind of account, the records set aside), a
-setup the user declines and its offer again, the unwrap) and auth's four user-auth key
-transactions through the Binder-facing path (handles, one redemption per confirmed handle
-and uid, process death and expiry, timeout windows and their validities across restarts,
-tampered requests). No Windows, WinBio,
+(a seal round trip, two logon sessions, the kind of account, the records set aside and
+put back), a setup the user declines and its offer again, the unwrap) and auth's four
+user-auth key transactions through the Binder-facing path (handles, one redemption per
+confirmed handle and uid, process death and expiry, timeout windows and their validities
+across restarts, tampered requests). No Windows, WinBio,
 DPAPI or hardware-backed authentication is exercised.
 Use --source-ref to run the contracts against another revision of the sources.
 """
