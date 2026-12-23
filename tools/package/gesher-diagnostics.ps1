@@ -85,15 +85,23 @@ function Export-PanelDiagnostics([string] $Runtime, [string] $ProfileRoot, [stri
     $filtered = $staging + '-filtered'
     $temporaryZip = $Destination + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     $issues = [Collections.Generic.List[string]]::new()
+    # Only these protected collection facts reach a filtered archive: a
+    # numeric exit code and a fixed report flag, never a path or message.
+    $protectedExitCode = $null
+    $protectedReport = 'not-run'
     try {
         $native = Join-Path $Runtime 'gesher-app.exe'
         if ([IO.File]::Exists($native)) {
             $protected = Join-Path $staging 'protected'
             $process = Start-Process -FilePath $native -ArgumentList @('export-logs', ('"' + $protected + '"')) -WindowStyle Hidden -Wait -PassThru
             if ($process.ExitCode -eq 1223) { throw [OperationCanceledException]::new('UAC cancelled') }
+            $protectedExitCode = [int]$process.ExitCode
             $report = Join-Path $protected 'collection.tsv'
             if ($process.ExitCode -ne 0) { $issues.Add("Protected collection exit code: $($process.ExitCode)") }
-            if (-not [IO.File]::Exists($report)) { $issues.Add('The broker did not produce a collection report; protected diagnostics are missing.') }
+            if ([IO.File]::Exists($report)) { $protectedReport = 'present' } else {
+                $protectedReport = 'missing'
+                $issues.Add('The broker did not produce a collection report; protected diagnostics are missing.')
+            }
         }
         # Panel/legacy logs still matter (including pre-migration history).
         $legacy = Join-Path $ProfileRoot 'logs'
@@ -128,7 +136,7 @@ function Export-PanelDiagnostics([string] $Runtime, [string] $ProfileRoot, [stri
         $archiveSource = $staging
         if ($Mode -eq 'Filtered') {
             . (Join-Path $PSScriptRoot 'gesher-diagnostics-filter.ps1')
-            if (-not (Write-FilteredDiagnostics $staging $filtered ($issues.Count -eq 0))) {
+            if (-not (Write-FilteredDiagnostics $staging $filtered ($issues.Count -eq 0) $protectedExitCode $protectedReport)) {
                 $issues.Add('Some files could not be filtered and were omitted.')
             }
             $archiveSource = $filtered
