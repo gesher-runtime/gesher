@@ -97,7 +97,9 @@ downloaded APKs, so an APK cached for an earlier release is never staged, or
 recorded, as the current one. It deletes only its own download names, never
 recursively, and never through a linked (reparse-point) cache or release folder.
 The update replaces only the verified APK slots, keeping
-microG's data and accounts.
+microG's data and accounts. A microG the user ran unisolated starts isolated
+again after the update, since its authorization names the earlier APK, and needs
+a new approval (see [sandbox.md](sandbox.md)).
 
 ## Optional downloads that fail
 
