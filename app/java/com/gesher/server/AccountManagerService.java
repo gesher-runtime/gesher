@@ -214,6 +214,13 @@ public final class AccountManagerService extends IAccountManager.Default {
         void changed(String packageName, String codeIdentity, boolean visibleTransition);
     }
     private VisibilityNotifier mVisibilityNotifier = this::notifyVisibility;
+    /**
+     * Server-local fixture seam; production always reads the installed authenticators.
+     * Host contracts whose JVM cannot read an app's authenticator XML set it by reflection;
+     * it is never exposed through Binder, process settings or any app-reachable path.
+     */
+    private interface AuthenticatorSource { List<Authenticator> installed(); }
+    private AuthenticatorSource mAuthenticators = this::installedAuthenticators;
 
     private static final class CachedToken {
         final String value;
@@ -1851,8 +1858,13 @@ public final class AccountManagerService extends IAccountManager.Default {
         return result;
     }
 
-    /** The installed authenticators, from each package's manifest and XML. */
+    /** The authenticators: in production, always {@link #installedAuthenticators()}. */
     private List<Authenticator> authenticators() {
+        return mAuthenticators.installed();
+    }
+
+    /** The installed authenticators, from each package's manifest and XML. */
+    private List<Authenticator> installedAuthenticators() {
         List<Authenticator> result = new ArrayList<>();
         Intent intent = new Intent(AccountManager.ACTION_AUTHENTICATOR_INTENT);
         for (ResolveInfo ri : mPm.services(intent, null, PackageManager.GET_META_DATA)) {
