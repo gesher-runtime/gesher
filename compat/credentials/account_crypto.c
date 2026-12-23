@@ -200,9 +200,11 @@ enum { KEYSTORE_ACCOUNT_UNKNOWN = -1, KEYSTORE_ACCOUNT_LOCAL = 0, KEYSTORE_ACCOU
 /* The Windows user's kind of account, from its SID and the local LSA alone (no network,
  * nothing that waits for a domain controller): LOCAL when the SID (S-1-5-21-...) is in this
  * computer's own account domain (a local account, also one signed in with a Microsoft
- * account), DOMAIN when it is in another domain, ENTRA for an Entra ID account (S-1-12-1-...).
- * Anything else, or anything that cannot be read, is UNKNOWN. Only a LOCAL account's root
- * can be declared lost on NTE_BAD_KEY_STATE (ADR 0102 section 1, decision 4). */
+ * account), DOMAIN when it is in another domain or in the computer's primary domain (on a
+ * domain controller the account domain is the domain itself), ENTRA for an Entra ID account
+ * (S-1-12-1-...). Anything else, or anything that cannot be read, is UNKNOWN. Only a LOCAL
+ * account's root can be declared lost on NTE_BAD_KEY_STATE (ADR 0102 section 1,
+ * decision 4). */
 JNIEXPORT jint GESHER_NATIVE
 Java_com_gesher_server_HelloKeyRoot_nativeAccountKind(JNIEnv* env, jclass cls) {
   (void)cls;
@@ -243,15 +245,29 @@ Java_com_gesher_server_HelloKeyRoot_nativeAccountKind(JNIEnv* env, jclass cls) {
     return KEYSTORE_ACCOUNT_UNKNOWN;
   }
   PPOLICY_ACCOUNT_DOMAIN_INFO local = NULL;
+  PPOLICY_PRIMARY_DOMAIN_INFO primary = NULL;
   const NTSTATUS queried = LsaQueryInformationPolicy(policy, PolicyAccountDomainInformation,
                                                      (PVOID*)&local);
+  const NTSTATUS primary_queried =
+      LsaQueryInformationPolicy(policy, PolicyPrimaryDomainInformation, (PVOID*)&primary);
   LsaClose(policy);
-  if (queried != 0 || local == NULL) return KEYSTORE_ACCOUNT_UNKNOWN;
-  const BOOL known = local->DomainSid != NULL && IsValidSid(local->DomainSid);
-  const BOOL same = known && EqualSid((PSID)domain_sid, local->DomainSid);
-  LsaFreeMemory(local);
-  if (!known) return KEYSTORE_ACCOUNT_UNKNOWN;
-  return same ? KEYSTORE_ACCOUNT_LOCAL : KEYSTORE_ACCOUNT_DOMAIN;
+  jint kind = KEYSTORE_ACCOUNT_UNKNOWN;
+  if (queried == 0 && local != NULL && primary_queried == 0 && primary != NULL
+      && local->DomainSid != NULL && IsValidSid(local->DomainSid)) {
+    /* A workgroup computer has no primary domain SID. On a domain controller the account
+     * domain is the domain itself, so its users are in the primary domain: DOMAIN. */
+    const BOOL in_primary = primary->Sid != NULL && IsValidSid(primary->Sid)
+        && EqualSid((PSID)domain_sid, primary->Sid);
+    if (in_primary) {
+      kind = KEYSTORE_ACCOUNT_DOMAIN;
+    } else {
+      kind = EqualSid((PSID)domain_sid, local->DomainSid) ? KEYSTORE_ACCOUNT_LOCAL
+                                                           : KEYSTORE_ACCOUNT_DOMAIN;
+    }
+  }
+  if (local != NULL) LsaFreeMemory(local);
+  if (primary != NULL) LsaFreeMemory(primary);
+  return kind;
 }
 
 #include "keystore_crypto.inc"
