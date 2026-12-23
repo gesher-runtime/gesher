@@ -310,6 +310,13 @@ a `data.protected-parent` stage with `win32=5`. New diagnostics distinguish
 `data.protected-parent.validate` (directory/owner/DACL trust validation) from
 `data.protected-parent.grant` (adding the exact runtime traversal grant). Export
 diagnostics rather than opening protected log directories through Explorer.
+The same grant on the broker's own installation state (its `installation-state`
+folder in `<Program Files>\Gesher Raw USB Broker`, that folder's
+`<desktop SID>` folder and that folder's `desktop-<profile hash>` folders) is
+reported at `data.installation-state-root`, `data.installation-state-owner` or
+`data.installation-state-profile`, with `win32=5` and
+`private_directory_reason=ace_desktop_user`. Startup reports only the first
+folder it refuses.
 
 #### From the Control Center
 
@@ -326,26 +333,76 @@ The helper runs with `-FromStartupRecord`: it reads
 `protected-startup.log` in the installed `Gesher Raw USB Broker` directory and
 continues only when that record ends with
 `private_directory_reason=ace_desktop_user` for `win32=5` at
-`data.protected-parent.validate` (the container) or
+`data.protected-parent.validate` (the container),
 `data.desktop-owner-root.validate` (the desktop user's own
-`Gesher Protected Android\<desktop SID>` directory). It then removes that one
-grant from that directory under the rules below, or changes nothing. The
+`Gesher Protected Android\<desktop SID>` directory) or one of the
+installation-state stages above. It then removes that one grant from that
+directory under the rules below, or changes nothing. For an installation-state
+stage it checks the whole installation-state chain of the desktop user it was
+given (`installation-state`, its `<desktop SID>` folder and that folder's
+`desktop-<profile hash>` folders) and removes the grant, in the same run, from
+every folder of the chain that carries it; the folder the record names (for
+`data.installation-state-profile`, one of the profile folders) must carry it.
+**Continue** also gave every file directly in such a folder that inherits its
+permissions an inherited copy of the grant, and the broker reads some of those
+files (`documents-drive`, the `revoked.*` markers) by name; removing the
+folder's entry does not remove those copies, so the helper removes them from
+those files in the same run, before it changes the folders. Gesher creates
+those files with default permissions, so a file that carries the inherited
+grant must carry nothing else but the entries it inherited for SYSTEM and
+Administrators. A file there that the desktop user owns, any other entry for
+the desktop user on it (an explicit one, another access mask, a deny), any
+other entry on a file that carries the grant (explicit, for another trustee,
+a deny included), or, on a file without an entry for the desktop user (such as
+the protected journals, which are left as they are), access for anyone other
+than SYSTEM, Administrators, OWNER RIGHTS, a service or an AppContainer
+package is refused (exit code `11`). So is a folder directly in it that
+inherited the grant or that the desktop user owns: Gesher creates its own
+folders there (the broker the per-app and migration folders, and the elevated
+data-conflict helper `data-conflict-recovery`) with protected permissions,
+which Continue does not change, and they are left as they are. A link, or a
+file with a second hard link, is refused as a link (exit code `12`). Every
+folder of the chain, and every file and folder directly in each folder to
+repair (at most 4096 there, or the repair is refused), is checked before the
+first change, so a refusal anywhere changes nothing. Until a folder is
+repaired, the desktop user can still add or replace entries in it after they
+were checked, so after the last change the helper checks the entries
+directly in each folder repaired again; if the check before the first change
+would now refuse or change one of them (for example because it carries the
+grant, belongs to the desktop user, gives access to another trustee or is a
+link), or would refuse the folder for holding too many entries, it reports an
+unfinished repair (exit code `1`) naming them (the folders are repaired by
+then, so a later run does not find them again: export diagnostics).
+Windows checks permissions when a file or folder is opened, so a program
+that opened one while the grant was there keeps that access until it closes
+it; signing out or restarting Windows closes handles opened earlier. The
 dialog reports the result: removed, with an offer to start the device again;
 administrator approval declined; the record does not show this grant;
 different permissions, a link or an unsupported drive (refused, nothing
 changed); the record could not be read; or an unfinished repair with its exit
-code. Nothing runs automatically and nothing is reset recursively. If both
-directories carry the grant, the next start reports the second one and the
-dialog offers the repair again.
+code. Nothing runs automatically and nothing is reset recursively. If another
+directory outside that chain carries the grant too, the next start reports it
+and the dialog offers the repair again.
+
+The repair does not cover `data.desktop-private-root.validate` (the desktop
+user's `Gesher Protected Android\<desktop SID>\desktop-<profile hash>` folder)
+or `data.protected-directories.validate` (the `data`, `stage`, `logs` and `tmp`
+folders below it and Android's data roots in `data`). Those folders give the
+protected runtime and the device's AppContainers their own full access, and
+the application data below them inherits their permissions, so **Continue** on
+them also changed the permissions of the application files below them, which
+removing the folder's one entry would not undo. For them the helper reports
+that the record does not show this grant (exit code `10`) and changes nothing;
+export diagnostics.
 
 | Helper exit code (`-FromStartupRecord`) | Meaning |
 | --- | --- |
-| `0` | The one grant was removed and verified; a backup was written |
-| `10` | The last startup record does not show this grant, or the directory it names no longer exists; nothing changed |
+| `0` | The grant was removed and verified (for the installation-state chain, from each folder that carried it and, as its inherited copy, from the files directly in those folders); a backup was written in each folder repaired, and one for each file repaired in its folder |
+| `10` | The last startup record does not show this grant, or the directory it names no longer exists (for `data.installation-state-profile`, there is no profile folder); nothing changed |
 | `11` | Different or unexpected permissions or ownership; refused, nothing changed |
-| `12` | A link or a location other than a fixed local drive; refused, nothing changed |
+| `12` | A link (for the installation-state chain, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
 | `13` | The startup record could not be read; nothing changed |
-| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it); export diagnostics |
+| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it, or, for the installation-state chain, an entry added or changed during it would now be refused or changed by the check before the first change); export diagnostics |
 
 #### From an administrator PowerShell
 
@@ -363,6 +420,10 @@ the administrator's SID. The SID is a local (`S-1-5-21-…`) or Microsoft Entra 
 (`S-1-12-1-…`) account. For a failure at `data.desktop-owner-root.validate`, add
 `-Target DesktopOwnerRoot` to repair that user's
 `Gesher Protected Android\<desktop SID>` directory instead of the container.
+For a failure at `data.installation-state-root`, `data.installation-state-owner`
+or `data.installation-state-profile`, add `-Target InstallationStateRoot`,
+`-Target InstallationStateOwner` or `-Target InstallationStateProfile`: the
+helper then repairs that user's installation-state chain, as above.
 `-ExecutionPolicy Bypass` applies to this process only;
 it does not change the machine or user execution policy.
 
@@ -373,13 +434,35 @@ reported Explorer grant and the expected SYSTEM, Administrators, runtime and
 AppContainer grants. It flushes a create-new, administrator-protected DACL backup
 inside the repaired directory, using a root-relative native create on the held
 directory handle with reparse refusal, before removing that **one ACE**. The resulting
-DACL is verified on the same held directory object. Owner, SACL, all other ACEs,
-application files and descendant DACLs remain unchanged. The protected
+DACL is verified on the same held directory object. For the installation-state
+targets, the helper pins the 64-bit Program Files path (the broker's own
+`FOLDERID_ProgramFilesX64`, not the process environment), the broker's directory and
+`installation-state`, the `<desktop SID>` folder named by the validated SID and
+every folder in it named `desktop-` followed by 64 lower-case hexadecimal
+digits (at most 64, listed among at most 4160 entries of the `<desktop SID>`
+folder, or the repair is refused; it opens no other name), and accepts only
+a protected DACL owned by SYSTEM or, as the broker also accepts,
+Administrators (the owner is
+left as it is), with SYSTEM and Administrators full control, optionally OWNER
+RIGHTS limited to read control, and exactly the Explorer grant: the broker
+accepts no runtime or AppContainer grant on these folders, so neither does the
+repair. A folder of the chain without any entry for the desktop user is left
+as it is. It then opens every entry directly in each folder to repair (at most
+4096), listed through the held folder handle and opened relative to it without
+following links, and removes from each file the one inherited copy of the
+Explorer grant, with its own create-new backup in that folder and a readback
+on the same file, under the rules above; it opens nothing below those
+entries. Paths are opened in their extended-length (`\\?\`) form, so a path
+longer than `MAX_PATH` (a long SID and profile folder name) does not look
+missing in Windows PowerShell 5.1. Owner, SACL and all other
+ACEs remain unchanged; for the ProgramData targets, application files and
+descendant DACLs remain unchanged too. The protected
 inheritance boundary is preserved; Windows may normalize the DACL's
 `AUTO_INHERITED` bookkeeping flag. The native startup trust check stays strict;
 this is an explicit repair, never an automatic bypass.
 
-The command prints the backup location and only reports that directory's repair.
+The command prints the backup location (for the installation-state chain, one
+per repaired folder and file) and only reports that repair.
 It does not certify the integrity of data previously exposed through altered
 permissions, repair other directories, or promise that Android will start. If
 another startup failure remains, export diagnostics again. Unknown trustees or
@@ -477,8 +560,9 @@ Administrators, OWNER RIGHTS and the protected runtime's own identities.
 Gesher creates it that way, so they were changed since; opening it in
 Explorer and choosing **Continue** adds the desktop user. **Repair
 permissions…** does not cover this folder: it removes that grant only from
-the protected container and the desktop user's own
-`Gesher Protected Android\<desktop SID>` folder, and for this record its
+the protected container, the desktop user's own
+`Gesher Protected Android\<desktop SID>` folder and the broker's
+installation-state folders, and for this record its
 helper reports that the record does not show that grant and changes nothing
 (exit code 10). Gesher has no repair for the data folder: do not reset its
 permissions, take ownership of it or of what it contains, or move it to get
@@ -576,6 +660,18 @@ account's migration journal (`data-migration-<hash>.journal` in
 `<Program Files>\Gesher Raw USB Broker\installation-state\<desktop SID>\desktop-<profile hash>\`,
 which only administrators can change), and from then on every start uses
 exactly the protected folder that journal names and nothing else.
+
+Make the moves below from an elevated shell (for example `Move-Item` in
+Windows PowerShell run as administrator), not in File Explorer. File Explorer
+cannot open these protected folders without administrator rights, and choosing
+its **Continue** adds a permission for your own account to each folder it
+opens; the protected startup then refuses to start (`win32=5` with
+`private_directory_reason=ace_desktop_user`, for the broker's folders at
+`stage=data.installation-state-root`, `-owner` or `-profile`). **Repair
+permissions…** removes that permission from the `installation-state` folders
+(and its inherited copies from the files directly in them) and from the top
+two `Gesher Protected Android` folders only (see above), not from the data
+folders below them.
 
 That directory also holds records of the protected data folder in use: for
 each app, `package-identity-<id>.journal` (whether the app runs isolated, and

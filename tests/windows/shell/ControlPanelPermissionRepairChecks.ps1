@@ -13,7 +13,7 @@ function Assert-Repair([bool] $Condition, [string] $Message) {
     $script:Checks++
 }
 
-# --- The helper reads the record; only its two Explorer-grant stages qualify.
+# --- The helper reads the record; only its Explorer-grant stages qualify.
 . (Join-Path $package 'gesher-repair-protected-permissions.ps1')
 function New-StartupRecord([string] $Stage, [string] $Win32 = '5', [string] $Reason = 'ace_desktop_user', [string] $Middle = '') {
     # The broker's exact field order (RecordStartup in protected_runtime_session.cc).
@@ -25,6 +25,14 @@ Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.protected
 Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-owner-root.validate')) -ceq 'DesktopOwnerRoot') 'Desktop-owner grant not recognized'
 Assert-Repair ((Get-GesherStartupRepairTarget ((New-StartupRecord 'data.protected-parent.validate').TrimEnd())) -ceq 'ProtectedParent') 'A record without its line end was not recognized'
 Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-owner-root.validate' -Middle ' broker_exit=0xc0000135 runtime_acl_phase=query-dacl runtime_acl_path=a b')) -ceq 'DesktopOwnerRoot') 'Optional fields hid the reason'
+# The broker's installation-state directories (issue #944): each stage names its level of the chain.
+foreach ($case in @(@{ Stage = 'data.installation-state-root'; Target = 'InstallationStateRoot'; Level = 0 },
+        @{ Stage = 'data.installation-state-owner'; Target = 'InstallationStateOwner'; Level = 1 },
+        @{ Stage = 'data.installation-state-profile'; Target = 'InstallationStateProfile'; Level = 2 })) {
+    # Not $target: the dot-sourced helper's ValidateSet parameter is $Target.
+    $mapped = Get-GesherStartupRepairTarget (New-StartupRecord $case.Stage)
+    Assert-Repair ($mapped -ceq $case.Target -and $script:GesherInstallationStateLevels[$mapped] -eq $case.Level) "$($case.Stage) was not mapped to its installation-state level"
+}
 foreach ($case in @(
         @{ Name = 'another reason'; Record = (New-StartupRecord 'data.protected-parent.validate' -Reason 'ace_other_account') },
         @{ Name = 'a capability'; Record = (New-StartupRecord 'data.desktop-owner-root.validate' -Reason 'ace_capability') },
@@ -34,7 +42,13 @@ foreach ($case in @(
         @{ Name = 'the grant stage'; Record = (New-StartupRecord 'data.protected-parent.grant') },
         @{ Name = 'the private root'; Record = (New-StartupRecord 'data.desktop-private-root.validate') },
         @{ Name = 'a protected directory'; Record = (New-StartupRecord 'data.protected-directories.validate') },
-        @{ Name = 'an installation-state root'; Record = (New-StartupRecord 'data.installation-state-owner') },
+        @{ Name = 'an installation-state folder with another reason'; Record = (New-StartupRecord 'data.installation-state-owner' -Reason 'ace_other_account') },
+        @{ Name = 'an installation-state folder with a package'; Record = (New-StartupRecord 'data.installation-state-root' -Reason 'ace_package') },
+        @{ Name = 'an installation-state link'; Record = (New-StartupRecord 'data.installation-state-profile' -Reason 'reparse_point') },
+        @{ Name = 'an installation-state folder with another error'; Record = (New-StartupRecord 'data.installation-state-root' -Win32 '2') },
+        @{ Name = 'an unknown installation-state stage'; Record = (New-StartupRecord 'data.installation-state-root.validate') },
+        @{ Name = 'the profile hash stage'; Record = (New-StartupRecord 'data.desktop-profile-hash') },
+        @{ Name = 'the desktop token stage'; Record = (New-StartupRecord 'data.desktop-token-user') },
         @{ Name = 'a longer reason'; Record = (New-StartupRecord 'data.protected-parent.validate' -Reason 'ace_desktop_user_x') },
         @{ Name = 'an upper-case stage'; Record = (New-StartupRecord 'DATA.PROTECTED-PARENT.VALIDATE') },
         @{ Name = 'a reason before another field'; Record = ((New-StartupRecord 'data.protected-parent.validate').TrimEnd() + " extra=1`r`n") },
@@ -60,10 +74,66 @@ $notFound = [GesherPermissionRepair+Missing]::new('missing', [ComponentModel.Win
 Assert-Repair ((Get-WrappedExit $notFound) -eq 10 -and (Get-GesherRepairFailureExit $notFound) -eq 10) 'A missing directory was not reported as not applicable'
 Assert-Repair ((Get-WrappedExit ([ComponentModel.Win32Exception]::new(3, 'Cannot pin C:\ProgramData'))) -eq 1) 'An unclassified missing path was reported as not applicable'
 $helperSource = [IO.File]::ReadAllText((Join-Path $package 'gesher-repair-protected-permissions.ps1'))
+# Installation-state directories accept no runtime or package grant (the broker validates them
+# with neither) and an Administrators owner (as the broker does); every directory of the chain,
+# and every file and directory directly in each directory to repair, is validated before the
+# first change; files lose their inherited copy of the grant before their directory loses the
+# grant; and a failure after an earlier object was repaired is an unfinished repair, never a refusal.
+$firstChange = $helperSource.IndexOf('backups.Add(RemoveAce(file.Handle')
+Assert-Repair ($helperSource.Contains('} else if (runtime != null && (sid == runtime || PackageSid(sid))) {') -and
+    $helperSource.Contains('repaired[i] = ValidatedAcl(originals[i], desktop, null, true);') -and
+    $helperSource.Contains('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -and
+    ([regex]::Matches($helperSource, [regex]::Escape('if (backups.Count == 0) throw;'))).Count -eq 2 -and
+    $helperSource.IndexOf('if (!named) throw Refuse(') -ge 0 -and $firstChange -ge 0 -and
+    $helperSource.IndexOf('if (!named) throw Refuse(') -lt $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files);') -and
+    $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files);') -lt $firstChange -and
+    $helperSource.IndexOf('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -lt $firstChange -and
+    $firstChange -lt $helperSource.IndexOf('backups.Add(RemoveGrant(handles[i]')) 'The installation-state chain is no longer validated whole, files included, with no runtime grant, before any change'
+# After the last change, the entries of each directory repaired are checked again (the desktop
+# user could add or replace them until then); one that would not be left as it is makes an
+# unfinished repair. At most 4096 entries are checked before (and at most 4096 + 64 listed in
+# the desktop user's directory for its profile directories), listed through the held handle.
+$lastChange = $helperSource.IndexOf('backups.Add(RemoveGrant(handles[i]')
+$recheck = $helperSource.IndexOf('unrepaired.AddRange(Unrepaired(handles[i], paths[i], chains[i], desktop, MaximumEntries + written[i]));')
+Assert-Repair ($recheck -gt $lastChange -and $lastChange -ge 0 -and
+    $helperSource.IndexOf('if (unrepaired.Count > 0) {', $recheck) -gt $recheck -and
+    $helperSource.Contains('foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {') -and
+    $helperSource.Contains('const int MaximumProfiles = 64, MaximumEntries = 4096;') -and
+    $helperSource.Contains('foreach (Entry child in ListEntries(ownerHandle, owner, MaximumEntries + MaximumProfiles)) {') -and
+    -not $helperSource.Contains('Int32.MaxValue') -and
+    $helperSource.Contains('GetFileInformationByHandleEx(directory, first ? 11 : 10, buffer, (uint)buffer.Length)') -and
+    -not $helperSource.Contains('Directory.EnumerateFileSystemEntries(') -and -not $helperSource.Contains('Directory.GetDirectories(')) 'The installation-state entries are no longer listed through the held directory and checked again after the repair'
+# Every full path given to a Win32 call is opened in its extended-length form (Windows
+# PowerShell 5.1 is not long-path aware); messages and backups keep the DOS path.
+Assert-Repair ($helperSource.Contains('var handle = CreateFile(Win32Path(path), writable') -and
+    ([regex]::Matches($helperSource, '(?<!Nt)CreateFile\(')).Count -eq 2) 'A path is opened without its extended-length form'
+# A file directly in a directory to repair: only the inherited Explorer grant is removed; any
+# other entry for the desktop user, an owner other than SYSTEM or Administrators, an untrusted
+# trustee, a link or a second hard link is refused.
+Assert-Repair ($helperSource.Contains('ace.AceFlags != AceFlags.Inherited || ace.AccessMask != FullControl || ++removed != 1)') -and
+    $helperSource.Contains('if (original.Owner == null || (original.Owner.Value != "S-1-5-18" && original.Owner.Value != "S-1-5-32-544"))') -and
+    $helperSource.Contains('if (!TrustedFileTrustee(sid)) throw Refuse(') -and
+    $helperSource.Contains('if (info.Links != 1) throw new Refused(') -and
+    $helperSource.Contains('if ((info.Attributes & 0x400) != 0) throw new Refused("A link is at " + child') -and
+    $helperSource.Contains('if (InheritsDesktop(original, desktop))') -and
+    $helperSource.Contains('throw Refuse("The directory " + child + " belongs to the desktop user;')) 'Files in the installation-state chain are no longer validated'
+# A file that is changed must carry nothing but the entries it inherited for SYSTEM and
+# Administrators besides the grant (Gesher creates these files with default permissions).
+Assert-Repair ($helperSource.Contains('common.AceFlags != AceFlags.Inherited || (sid != "S-1-5-18" && sid != "S-1-5-32-544"))') -and
+    $helperSource.IndexOf('if (!inheritedOnly)') -gt $helperSource.IndexOf('if (removed == 0) return null;')) 'A file that is changed may carry other entries'
+# The record names a profile directory and none exists: not applicable, like any missing directory.
+Assert-Repair ($helperSource.Contains('if (level == 2 && names.Count == 0)') -and
+    $helperSource.Contains('throw new Missing("No desktop profile directory exists;')) 'A missing profile directory is no longer reported as not applicable'
+# Program Files as the broker finds it, not from the process environment.
+Assert-Repair ($helperSource.Contains('new Guid("6D809377-6AF0-444b-8957-A3773F02200E")') -and $helperSource.Contains("GetValue('ProgramW6432Dir')") -and
+    -not $helperSource.Contains('$env:ProgramW6432')) 'Program Files is no longer the broker''s FOLDERID_ProgramFilesX64'
+Assert-Repair ($helperSource.Contains('@"\Adesktop-[0-9a-f]{64}\z"') -and $helperSource.Contains('const string Broker = "Gesher Raw USB Broker", InstallationState = "installation-state";')) 'The installation-state chain names other directories'
+$partial = [InvalidOperationException]::new('Write root DACL. Already repaired, with backups: a', [ComponentModel.Win32Exception]::new(5))
+Assert-Repair ((Get-WrappedExit $partial) -eq 1) 'A partly repaired chain was not reported as an unfinished repair'
 Assert-Repair ($helperSource.Contains('if (ownerRoot) pins.Add(PinTarget(container, false));') -and $helperSource.Contains('var root = PinTarget(path, true); pins.Add(root);') -and
     $helperSource.Contains('if (e.NativeErrorCode == 2 || e.NativeErrorCode == 3)')) 'Only the directory to repair reports a missing path as not applicable'
 # A backup already exists when the root changes during it: an unfinished repair, never "refused, nothing changed".
-Assert-Repair ($helperSource.Contains('throw new InvalidOperationException("Root security changed during backup;') -and
+Assert-Repair ($helperSource.Contains('throw new InvalidOperationException(noun + " security changed during backup;') -and
     -not $helperSource.Contains('Refuse("Root security changed during backup')) 'A change during the backup is no longer reported as an unfinished repair'
 Assert-Repair ($script:GesherRepairExit.Repaired -eq 0 -and $script:GesherRepairExit.Failed -eq 1 -and $script:GesherRepairExit.NotApplicable -eq 10 -and
     $script:GesherRepairExit.RefusedPermissions -eq 11 -and $script:GesherRepairExit.RefusedLocation -eq 12 -and $script:GesherRepairExit.RecordUnavailable -eq 13) 'Helper exit codes changed without the Control Center texts'
@@ -78,6 +148,16 @@ if ($onWindows) {
         # The owner-root name is the SID itself: a malformed one must never become a path.
         try { [void][GesherPermissionRepair]::RepairOwnerRootAtAnchor([IO.Path]::GetTempPath(), $sid, 'S-1-5-18') } catch { $refused = $true }
         Assert-Repair $refused "An owner-root repair accepted the SID $sid"
+        $refused = $false
+        # The installation-state owner directory is named by the SID too.
+        try { [void][GesherPermissionRepair]::RepairInstallationStateAtAnchor([IO.Path]::GetTempPath(), $sid, 1) } catch { $refused = $true }
+        Assert-Repair $refused "An installation-state repair accepted the SID $sid"
+    }
+    foreach ($level in -1, 3) {
+        $refused = $false
+        try { [void][GesherPermissionRepair]::RepairInstallationStateAtAnchor([IO.Path]::GetTempPath(), 'S-1-5-21-1-2-3-1001', $level) }
+        catch { $refused = $_.Exception.InnerException -is [ArgumentOutOfRangeException] }
+        Assert-Repair $refused "An installation-state repair accepted level $level"
     }
 }
 
