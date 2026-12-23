@@ -931,8 +931,8 @@
       "he": "רשומת ההפעלה של גשר אינה מראה את ההרשאה ש־Windows מוסיף בסייר הקבצים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
     },
     "cp_permission_repair_refused": {
-      "en": "The permissions of the folder, or of a file in it, differ from what Windows adds in File Explorer, so nothing was changed. Export diagnostics and ask for help; do not change folder permissions manually.",
-      "he": "ההרשאות של התיקייה, או של קובץ בתוכה, שונות ממה ש־Windows מוסיף בסייר הקבצים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה; אין לשנות הרשאות תיקיות ידנית."
+      "en": "The permissions of the folder or of something in it (a file or a sub-folder) differ from what Windows adds in File Explorer, or the folder holds too many items, so nothing was changed. Export diagnostics and ask for help; do not change folder permissions manually.",
+      "he": "ההרשאות של התיקייה או של משהו בתוכה (קובץ או תיקיית משנה) שונות ממה ש־Windows מוסיף בסייר הקבצים, או שיש בתיקייה יותר מדי פריטים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה; אין לשנות הרשאות תיקיות ידנית."
     },
     "cp_permission_repair_refused_location": {
       "en": "A protected Gesher folder, or a file in it, is a link, or the folder is not on a fixed local drive, so nothing was changed. Export diagnostics and ask for help.",

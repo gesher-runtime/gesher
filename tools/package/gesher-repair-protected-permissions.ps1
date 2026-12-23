@@ -561,11 +561,13 @@ public static class GesherPermissionRepair {
     // (except the chain's own directories) that InspectEntries would not leave
     // as they are now. While the grant was on the directory, until the
     // repair removed it, the desktop user could still create, replace or
-    // relink entries there after they were checked; any such entry (owned by
-    // the desktop user, carrying the inherited grant, a link or a file with a
-    // second hard link) is returned, and the repair is reported unfinished.
-    // An entry that disappeared meanwhile is skipped. limit is the number of
-    // entries checked before plus the backups written here since.
+    // relink entries there after they were checked. Any entry that the check
+    // before the first change would refuse or change (for example one owned by
+    // the desktop user, carrying the inherited grant, granting access to
+    // another trustee, a link or a file with a second hard link), or more
+    // entries than that check allows, is returned, and the repair is reported
+    // unfinished. An entry that disappeared meanwhile is skipped. limit is
+    // the number of entries checked before plus the backups written here since.
     static List<string> Unrepaired(SafeFileHandle root, string path, Dictionary<string, bool> chain, string desktop, int limit) {
         var found = new List<string>();
         List<Entry> entries;
@@ -638,8 +640,10 @@ public static class GesherPermissionRepair {
                 pins.Add(ownerHandle); pinned.Add(owner); paths.Add(owner); handles.Add(ownerHandle); levels.Add(1);
                 var names = new List<string>();
                 // Listed through the held directory: neither a path length limit
-                // nor a change of what the path names applies.
-                foreach (Entry child in ListEntries(ownerHandle, owner, Int32.MaxValue)) {
+                // nor a change of what the path names applies. At most as many
+                // entries as a directory to repair may hold, besides the profile
+                // directories; more are refused before anything changes.
+                foreach (Entry child in ListEntries(ownerHandle, owner, MaximumEntries + MaximumProfiles)) {
                     string name = child.Name;
                     if ((child.Attributes & 0x10) == 0 || !ProfileName.IsMatch(name)) continue;
                     if (names.Count == MaximumProfiles) throw Refuse("Too many profile directories; no repair performed");
@@ -719,7 +723,7 @@ public static class GesherPermissionRepair {
             } catch (Exception e) { throw Unfinished(e, backups); }
             if (unrepaired.Count > 0) {
                 int shown = Math.Min(unrepaired.Count, 8);
-                throw Unfinished(new InvalidOperationException("Entries were added or changed during the repair and still give the desktop user access or are links: " +
+                throw Unfinished(new InvalidOperationException("Entries were added or changed during the repair that the check before it would refuse or change: " +
                     String.Join("; ", unrepaired.GetRange(0, shown).ToArray()) +
                     (unrepaired.Count > shown ? " and " + (unrepaired.Count - shown) + " more" : "") + "."), backups);
             }

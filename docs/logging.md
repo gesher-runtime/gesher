@@ -361,10 +361,12 @@ repair (at most 4096 there, or the repair is refused), is checked before the
 first change, so a refusal anywhere changes nothing. Until a folder is
 repaired, the desktop user can still add or replace entries in it after they
 were checked, so after the last change the helper checks the entries
-directly in each folder repaired again; if one of them now carries the grant,
-belongs to the desktop user or is a link, it reports an unfinished repair
-(exit code `1`) naming them (the folders are repaired by then, so a later
-run does not find them again: export diagnostics).
+directly in each folder repaired again; if the check before the first change
+would now refuse or change one of them (for example because it carries the
+grant, belongs to the desktop user, gives access to another trustee or is a
+link), or would refuse the folder for holding too many entries, it reports an
+unfinished repair (exit code `1`) naming them (the folders are repaired by
+then, so a later run does not find them again: export diagnostics).
 Windows checks permissions when a file or folder is opened, so a program
 that opened one while the grant was there keeps that access until it closes
 it; signing out or restarting Windows closes handles opened earlier. The
@@ -394,7 +396,7 @@ export diagnostics.
 | `11` | Different or unexpected permissions or ownership; refused, nothing changed |
 | `12` | A link (for the installation-state chain, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
 | `13` | The startup record could not be read; nothing changed |
-| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it, or, for the installation-state chain, an entry added or changed during it still carries the grant, belongs to the desktop user or is a link); export diagnostics |
+| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it, or, for the installation-state chain, an entry added or changed during it would now be refused or changed by the check before the first change); export diagnostics |
 
 #### From an administrator PowerShell
 
@@ -431,8 +433,10 @@ targets, the helper pins the 64-bit Program Files path (the broker's own
 `FOLDERID_ProgramFilesX64`, not the process environment), the broker's directory and
 `installation-state`, the `<desktop SID>` folder named by the validated SID and
 every folder in it named `desktop-` followed by 64 lower-case hexadecimal
-digits (at most 64; it opens no other name), and accepts only a protected DACL
-owned by SYSTEM or, as the broker also accepts, Administrators (the owner is
+digits (at most 64, listed among at most 4160 entries of the `<desktop SID>`
+folder, or the repair is refused; it opens no other name), and accepts only
+a protected DACL owned by SYSTEM or, as the broker also accepts,
+Administrators (the owner is
 left as it is), with SYSTEM and Administrators full control, optionally OWNER
 RIGHTS limited to read control, and exactly the Explorer grant: the broker
 accepts no runtime or AppContainer grant on these folders, so neither does the

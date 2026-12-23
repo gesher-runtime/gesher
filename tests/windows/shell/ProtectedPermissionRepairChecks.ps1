@@ -179,6 +179,30 @@ public static class PermissionRepairFixture {
             } finally { LocalFree(descriptor); }
         });
     }
+    // Creates a new file (default security) holding content, reads a file and
+    // deletes one, through the extended-length form of its path, so a path
+    // longer than MAX_PATH works in Windows PowerShell 5.1 too.
+    public static void Write(string path, byte[] content) {
+        // GENERIC_WRITE, no sharing, CREATE_NEW, FILE_ATTRIBUTE_NORMAL.
+        SafeFileHandle file = OpenSecurityHandle(Win32Path(path), 0x40000000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero);
+        if (file.IsInvalid) { int error = Marshal.GetLastWin32Error(); file.Dispose(); throw new Win32Exception(error, "Create fixture file"); }
+        using (var stream = new System.IO.FileStream(file, System.IO.FileAccess.Write)) stream.Write(content, 0, content.Length);
+    }
+    public static byte[] ReadBytes(string path) {
+        // GENERIC_READ, share all, OPEN_EXISTING.
+        SafeFileHandle file = OpenSecurityHandle(Win32Path(path), 0x80000000, 7, IntPtr.Zero, 3, 0x80, IntPtr.Zero);
+        if (file.IsInvalid) { int error = Marshal.GetLastWin32Error(); file.Dispose(); throw new Win32Exception(error, "Open fixture file"); }
+        using (var stream = new System.IO.FileStream(file, System.IO.FileAccess.Read))
+        using (var copy = new System.IO.MemoryStream()) { stream.CopyTo(copy); return copy.ToArray(); }
+    }
+    [DllImport("kernel32.dll", EntryPoint="DeleteFileW", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool DeleteFileNative(string path);
+    // A file that is already gone is not an error.
+    public static void Delete(string path) {
+        if (DeleteFileNative(Win32Path(path))) return;
+        int error = Marshal.GetLastWin32Error();
+        if (error != 2 && error != 3) throw new Win32Exception(error, "Delete fixture file");
+    }
 }
 '@
 function Assert-Repair([bool] $Condition, [string] $Message) { if (-not $Condition) { throw $Message } }
@@ -188,6 +212,37 @@ function Assert-RawUnchanged($Before, $After, [string] $Stage) {
     Assert-Repair ($Before.Bytes -ceq $After.Bytes) "$Stage changed raw owner/group/control/descriptor bytes. Before: $($Before.Sddl) After: $($After.Sddl)"
 }
 $desktop = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+# SDDL text that Windows writes names some SIDs by an alias: the built-in
+# Administrator account (RID 500, the hosted runners' account) is LA, for
+# example. So a SID is never searched for in SDDL text: descriptors are
+# parsed and their entries compared by SecurityIdentifier.
+function ConvertTo-Descriptor($Security) {
+    if ($Security -is [Security.AccessControl.RawSecurityDescriptor]) { return $Security }
+    return New-Object Security.AccessControl.RawSecurityDescriptor ([string] $Security)
+}
+function Get-DesktopEntries($Security) {
+    $acl = (ConvertTo-Descriptor $Security).DiscretionaryAcl
+    if ($null -eq $acl) { return @() }
+    return @($acl | Where-Object { $_ -is [Security.AccessControl.KnownAce] -and $_.SecurityIdentifier.Value -eq $desktop })
+}
+# Exactly one entry for the desktop user: the inherited copy of the Explorer
+# grant (full control) that a file directly in a granted directory carries.
+function Test-InheritedGrant($Security) {
+    $entries = @(Get-DesktopEntries $Security)
+    return ($entries.Count -eq 1 -and $entries[0] -is [Security.AccessControl.CommonAce] -and
+        $entries[0].AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
+        $entries[0].AceFlags -eq [Security.AccessControl.AceFlags]::Inherited -and $entries[0].AccessMask -eq 0x1f01ff)
+}
+# The previous owner and DACL a backup holds, as the helper wrote them.
+function Get-BackupSddl([string] $Path) {
+    $match = [regex]::Match([IO.File]::ReadAllText($Path), 'Original owner/DACL SDDL: ([^\r\n]+)')
+    if (-not $match.Success) { throw "No previous owner and DACL in the backup $Path" }
+    return $match.Groups[1].Value
+}
+# The descriptor a fixture snapshot read, from its exact bytes.
+function Get-SnapshotDescriptor($Snapshot) {
+    return New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList ([Convert]::FromBase64String($Snapshot.Bytes)), 0
+}
 $runtime = 'S-1-5-80-3431330174-1621160175-1968007349-1032732374-2992540973'
 $package = 'S-1-15-2-1244526261-198042309-1900378226-2254857800-999549565-4158126535-3692790379'
 $basic = '(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
@@ -227,6 +282,7 @@ function Assert-Refused([string] $Anchor, [string] $Sid = $desktop) {
 $childObserver = $null
 $fileObserver = $null
 $rootObserver = $null
+$script:LongFile = $null
 try {
     $anchor = New-RepairRoot success "O:SYG:SYD:PAI$basic$explorer$runtimeAce"
     $root = Join-Path $anchor 'Gesher Protected Android'
@@ -479,7 +535,7 @@ try {
         Assert-Repair ([IO.File]::ReadAllText($Path) -ceq $Text) "File content changed: $Path"
         $backup = @($Backups | Where-Object { (Split-Path -Leaf $_).StartsWith('.gesher-file-dacl-') -and [IO.File]::ReadAllText($_).Contains("Path: $Path`r`n") })
         Assert-Repair ($backup.Count -eq 1 -and (Split-Path -Parent $backup[0]) -ceq (Split-Path -Parent $Path) -and
-            [IO.File]::ReadAllText($backup[0]).Contains("(A;ID;FA;;;$desktop)")) "File backup missing or outside the directory of $Path"
+            (Test-InheritedGrant (Get-BackupSddl $backup[0]))) "File backup missing or outside the directory of $Path, or without the inherited grant"
     }
     $chainAnchor = New-StateChain 'state-chain' $stateGranted $stateGranted @{ $profileA = $stateGranted; $profileB = $stateHealthy }
     $chainRoot = Get-StatePath $chainAnchor
@@ -567,9 +623,10 @@ try {
     Assert-Repair (-not (Test-Path -LiteralPath (Get-StatePath $rootOnly $desktop))) 'The installation-state repair created a directory'
     # An Administrators owner is accepted, as the broker accepts it, and stays the owner.
     $adminOwned = New-StateChain 'state-admin-owner' "O:BAG:SYD:P$basic$explorer" $stateHealthy @{ $profileA = $stateHealthy }
+    Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath (Get-StatePath $adminOwned)).Sddl).Count -eq 1) 'The Administrators-owned fixture root does not carry the grant'
     Assert-Repair (@(([GesherPermissionRepair]::RepairInstallationStateAtAnchor($adminOwned, $desktop, 0)) -split '; ').Count -eq 1) 'An Administrators-owned root was not repaired'
     $adminAcl = Get-Acl -LiteralPath (Get-StatePath $adminOwned)
-    Assert-Repair ($adminAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and -not (Get-OwnerAccess (Get-StatePath $adminOwned)).Contains($desktop)) 'An Administrators-owned root kept the grant or changed owner'
+    Assert-Repair ($adminAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and @(Get-DesktopEntries $adminAcl.Sddl).Count -eq 0) 'An Administrators-owned root kept the grant or changed owner'
     # Profile directories: at most 64 are opened; names other than desktop-
     # and 64 lower-case hexadecimal digits are never opened or repaired.
     $profiles = @{}
@@ -579,6 +636,16 @@ try {
     $profiles['desktop-' + (64).ToString('x64')] = $stateHealthy
     $tooManyProfiles = New-StateChain 'state-65-profiles' $stateHealthy $stateGranted $profiles
     Assert-StateRefused $tooManyProfiles 1 11 @((Get-StatePath $tooManyProfiles), (Get-StatePath $tooManyProfiles $desktop))
+    # The desktop user's directory is listed for its profile directories with
+    # at most 4096 + 64 entries, whether or not it is repaired itself: one more
+    # is refused before anything changes.
+    $crowded = New-StateChain 'state-4161-owner-entries' $stateHealthy $stateHealthy @{ $profileA = $stateGranted }
+    $crowdedOwner = Get-StatePath $crowded $desktop
+    [PermissionRepairFixture]::Files($crowdedOwner, 4160, 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+    Assert-StateRefused $crowded 2 11 @((Get-StatePath $crowded), $crowdedOwner, (Get-StatePath $crowded $desktop, $profileA))
+    [IO.File]::Delete((Join-Path $crowdedOwner '000'))
+    Assert-Repair (@(([GesherPermissionRepair]::RepairInstallationStateAtAnchor($crowded, $desktop, 2)) -split '; ').Count -eq 1) 'The profile directory beside 4159 files was not repaired'
+    Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath (Get-StatePath $crowded $desktop, $profileA)).Sddl).Count -eq 0) 'The profile directory beside 4159 files kept the grant'
     $upper = 'desktop-' + ('A' * 64)
     $short = 'desktop-' + ('0' * 63)
     $ignored = New-StateChain 'state-ignored-names' $stateHealthy $stateGranted @{ $upper = $stateGranted; $short = $stateGranted }
@@ -648,12 +715,45 @@ try {
         New-StateFile $beside $fileInherited
         Assert-StateRefused $fileAnchor 2 11 ((Get-ChainPaths $fileAnchor) + @($file, $beside))
     }
+    # A file whose full path is longer than MAX_PATH (260) in a profile
+    # directory to repair: the helper lists and opens it through held handles,
+    # removes its inherited copy of the grant and backs it up beside it.
+    # Windows PowerShell 5.1 is not long-path aware, so the fixture creates,
+    # observes, reads and deletes it only through its extended-length form
+    # (never Get-Acl, Get-ChildItem or Remove-Item).
+    $longChain = New-StateChain 'state-long-path' $stateHealthy $stateHealthy @{ $profileA = $stateGranted }
+    $longProfile = Get-StatePath $longChain $desktop, $profileA
+    $longLeaf = 'long-' + ('l' * 150)
+    $script:LongFile = $longProfile + '\' + $longLeaf
+    Assert-Repair ($script:LongFile.Length -gt 260 -and $longLeaf.Length -lt 256) "The long-path fixture is not longer than MAX_PATH: $($script:LongFile.Length)"
+    [PermissionRepairFixture]::Write($script:LongFile, [Text.Encoding]::ASCII.GetBytes("L`n"))
+    [PermissionRepairFixture]::Secure($script:LongFile, $fileInherited)
+    $longObserver = [PermissionRepairFixture]::Observe($script:LongFile)
+    try {
+        Assert-Repair (Test-InheritedGrant (Get-SnapshotDescriptor ([PermissionRepairFixture]::Snapshot($longObserver)))) 'The long-path fixture file does not carry the inherited grant'
+        $longBackups = @(([GesherPermissionRepair]::RepairInstallationStateAtAnchor($longChain, $desktop, 2)) -split '; ')
+        Assert-Repair ($longBackups.Count -eq 2) "Expected one backup for the long-path file and one for its directory, got $($longBackups -join ', ')"
+        $longAfter = Get-SnapshotDescriptor ([PermissionRepairFixture]::Snapshot($longObserver))
+        $longAces = @($longAfter.DiscretionaryAcl)
+        Assert-Repair ($longAces.Count -eq 2 -and @($longAces | Where-Object { $_ -is [Security.AccessControl.CommonAce] -and
+            $_.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and $_.AceFlags -eq [Security.AccessControl.AceFlags]::Inherited -and
+            $_.SecurityIdentifier.Value -in @('S-1-5-18', 'S-1-5-32-544') }).Count -eq 2) 'The inherited Explorer grant remains, or another entry changed, on the long-path file'
+        Assert-Repair ($longAfter.Owner.Value -eq 'S-1-5-18' -and
+            [int]($longAfter.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) 'The long-path file''s owner or inheritance changed'
+        Assert-Repair ([Text.Encoding]::ASCII.GetString([PermissionRepairFixture]::ReadBytes($script:LongFile)) -ceq "L`n") 'The long-path file''s content changed'
+        $longBackup = @($longBackups | Where-Object { (Split-Path -Leaf $_).StartsWith('.gesher-file-dacl-') })
+        Assert-Repair ($longBackup.Count -eq 1 -and (Split-Path -Parent $longBackup[0]) -ceq $longProfile -and
+            [IO.File]::ReadAllText($longBackup[0]).Contains("Path: $($script:LongFile)`r`n") -and (Test-InheritedGrant (Get-BackupSddl $longBackup[0]))) 'The long-path file''s backup is missing, outside its directory or without its path and grant'
+        Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath $longProfile).Sddl).Count -eq 0) 'The profile directory holding the long-path file kept the grant'
+    } finally { $longObserver.Dispose() }
+    [PermissionRepairFixture]::Delete($script:LongFile)
     # A directory directly in a directory to repair that inherited the grant
     # (one the broker did not create: the broker's own are protected).
     $inheritedChild = New-StateChain 'state-inherited-child' $stateHealthy $stateHealthy @{ $profileA = $stateGranted }
     $inheritedChildPath = Get-StatePath $inheritedChild $desktop, $profileA, 'data-conflict-recovery'
     [void][IO.Directory]::CreateDirectory($inheritedChildPath)
-    Assert-Repair ((Get-OwnerAccess $inheritedChildPath).Contains("ID;FA;;;$desktop")) 'The fixture directory did not inherit the grant'
+    Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath $inheritedChildPath).Sddl | Where-Object {
+        ($_.AceFlags -band [Security.AccessControl.AceFlags]::Inherited) -eq [Security.AccessControl.AceFlags]::Inherited -and $_.AccessMask -eq 0x1f01ff }).Count -eq 1) 'The fixture directory did not inherit the grant'
     Assert-StateRefused $inheritedChild 2 11 ((Get-ChainPaths $inheritedChild) + @($inheritedChildPath))
     # A directory there that the desktop user owns (only the desktop user,
     # while the grant was there, could have created it), whatever its DACL.
@@ -669,10 +769,12 @@ try {
     [PermissionRepairFixture]::Files($manyRoot, 4097, 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)')
     Assert-StateRefused $manyEntries 0 11 @($manyRoot)
     [IO.File]::Delete((Join-Path $manyRoot '000'))
+    Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath $manyRoot).Sddl).Count -eq 1) 'The fixture directory with 4096 entries does not carry the grant'
     Assert-Repair (@(([GesherPermissionRepair]::RepairInstallationStateAtAnchor($manyEntries, $desktop, 0)) -split '; ').Count -eq 1) 'A directory with 4096 entries was not repaired'
-    Assert-Repair (-not (Get-OwnerAccess $manyRoot).Contains($desktop) -and @(Get-ChildItem -LiteralPath $manyRoot -Force).Count -eq 4097) 'The directory with 4096 entries kept the grant or lost an entry'
-    # The check after the last change: entries that the desktop user could
-    # still add or replace until its directory was repaired are found, and the
+    Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath $manyRoot).Sddl).Count -eq 0 -and @(Get-ChildItem -LiteralPath $manyRoot -Force).Count -eq 4097) 'The directory with 4096 entries kept the grant or lost an entry'
+    # The check after the last change: any entry that the check before the
+    # first change would refuse or change (the desktop user could still add or
+    # replace entries until its directory was repaired) is found, and the
     # repair is then reported unfinished; Gesher's own entries are not.
     $verify = New-StateChain 'state-verify' $stateHealthy
     $verifyRoot = Get-StatePath $verify
@@ -691,11 +793,14 @@ try {
     New-StateFile $lateOwned "O:${desktop}G:SYD:P(A;;FA;;;$desktop)"
     $lateDirectory = Join-Path $verifyRoot 'late-directory'
     [PermissionRepairFixture]::Directory($lateDirectory, "O:${desktop}G:SYD:P$basic")
+    # No entry for the desktop user, but access for another trustee.
+    $lateOther = Join-Path $verifyRoot 'late-other'
+    New-StateFile $lateOther "O:SYG:SYD:AI(A;;FR;;;BU)(A;ID;FA;;;SY)(A;ID;FA;;;BA)"
     $lateLink = Join-Path $verifyRoot 'late-link'
     $null = New-Item -ItemType Junction -Path $lateLink -Target $fixture
     try {
         $late = Get-Unrepaired
-        Assert-Repair ($late.Count -eq 4 -and @($lateFile, $lateOwned, $lateDirectory, $lateLink | Where-Object { $late -ccontains $_ }).Count -eq 4) "The check after the repair did not find each late entry: $($late -join ', ')"
+        Assert-Repair ($late.Count -eq 5 -and @($lateFile, $lateOwned, $lateDirectory, $lateOther, $lateLink | Where-Object { $late -ccontains $_ }).Count -eq 5) "The check after the repair did not find each late entry: $($late -join ', ')"
         Assert-Repair (@(Get-Unrepaired 3).Count -eq 1) 'The check after the repair accepted more entries than its limit'
     } finally { (Get-Item -LiteralPath $lateLink -Force).Delete() }
     # A file with a second hard link, and a file or directory that is a link: refused as a link.
@@ -741,13 +846,15 @@ try {
     try {
         Assert-StateRefused $linkedState 0 12 @((Get-StatePath $linkTarget), (Get-StatePath $linkTarget $desktop))
     } finally { (Get-Item -LiteralPath $stateLink -Force).Delete() }
-    Assert-Repair ((Get-OwnerAccess (Get-StatePath $linkTarget)).Contains($desktop)) 'A linked installation-state chain was repaired through its link'
+    Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath (Get-StatePath $linkTarget)).Sddl).Count -eq 1) 'A linked installation-state chain was repaired through its link'
     Write-Output 'Installation-state repair: the chain''s exact grants and their inherited copies on files removed in one run; healthy and unrelated directories, protected files, owners, profile names, refusals and links passed.'
     Write-Output 'Protected permission repair: exact grant removed; backup, data, descendant ACLs, trust boundaries and reparse refusal passed.'
 } finally {
     if ($null -ne $childObserver) { $childObserver.Dispose() }
     if ($null -ne $fileObserver) { $fileObserver.Dispose() }
     if ($null -ne $rootObserver) { $rootObserver.Dispose() }
+    # Remove-Item cannot remove a path from MAX_PATH on in Windows PowerShell 5.1.
+    if ($script:LongFile) { try { [PermissionRepairFixture]::Delete($script:LongFile) } catch { } }
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $stateBase -Recurse -Force -ErrorAction SilentlyContinue
 }

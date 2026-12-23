@@ -91,13 +91,16 @@ Assert-Repair ($helperSource.Contains('} else if (runtime != null && (sid == run
     $firstChange -lt $helperSource.IndexOf('backups.Add(RemoveGrant(handles[i]')) 'The installation-state chain is no longer validated whole, files included, with no runtime grant, before any change'
 # After the last change, the entries of each directory repaired are checked again (the desktop
 # user could add or replace them until then); one that would not be left as it is makes an
-# unfinished repair. At most 4096 entries are checked before, listed through the held handle.
+# unfinished repair. At most 4096 entries are checked before (and at most 4096 + 64 listed in
+# the desktop user's directory for its profile directories), listed through the held handle.
 $lastChange = $helperSource.IndexOf('backups.Add(RemoveGrant(handles[i]')
 $recheck = $helperSource.IndexOf('unrepaired.AddRange(Unrepaired(handles[i], paths[i], chains[i], desktop, MaximumEntries + written[i]));')
 Assert-Repair ($recheck -gt $lastChange -and $lastChange -ge 0 -and
     $helperSource.IndexOf('if (unrepaired.Count > 0) {', $recheck) -gt $recheck -and
     $helperSource.Contains('foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {') -and
     $helperSource.Contains('const int MaximumProfiles = 64, MaximumEntries = 4096;') -and
+    $helperSource.Contains('foreach (Entry child in ListEntries(ownerHandle, owner, MaximumEntries + MaximumProfiles)) {') -and
+    -not $helperSource.Contains('Int32.MaxValue') -and
     $helperSource.Contains('GetFileInformationByHandleEx(directory, first ? 11 : 10, buffer, (uint)buffer.Length)') -and
     -not $helperSource.Contains('Directory.EnumerateFileSystemEntries(') -and -not $helperSource.Contains('Directory.GetDirectories(')) 'The installation-state entries are no longer listed through the held directory and checked again after the repair'
 # Every full path given to a Win32 call is opened in its extended-length form (Windows
