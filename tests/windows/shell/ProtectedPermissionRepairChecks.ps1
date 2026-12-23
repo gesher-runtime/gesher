@@ -674,16 +674,27 @@ try {
         @{ Name = 'state-deny'; Root = "$stateGranted(D;;FA;;;S-1-5-21-1-2-3-1001)"; Owner = $stateHealthy; Profile = $stateHealthy; Level = 0 },
         # Neither SYSTEM nor Administrators: the desktop user owns it.
         @{ Name = 'state-wrong-owner'; Root = "O:${desktop}G:SYD:P$basic$explorer"; Owner = $stateHealthy; Profile = $stateHealthy; Level = 0 },
-        # Written unprotected (AI, no P) after creation: a directory created with an
-        # explicit DACL that has neither flag is presented by GetSecurityInfo as
-        # protected, so it would not test the refusal of an unprotected DACL.
-        @{ Name = 'state-unprotected'; Root = $stateGranted; SetRoot = "O:SYG:SYD:AI$basic$explorer"; Owner = $stateHealthy; Profile = $stateHealthy; Level = 0 },
+        # Inheritance turned back on after creation, as File Explorer's "Enable
+        # inheritance" does: a directory created with an explicit DACL that has
+        # neither P nor AI is presented by GetSecurityInfo as protected, and so is
+        # one written AI with no inherited entry, so neither would test the refusal.
+        @{ Name = 'state-unprotected'; Root = $stateGranted; Unprotect = $true; Owner = $stateHealthy; Profile = $stateHealthy; Level = 0 },
         # Valid grants above a profile directory that must be refused: nothing above it changes either.
         @{ Name = 'state-refused-below'; Root = $stateGranted; Owner = $stateGranted; Profile = "$stateGranted(A;;FR;;;BU)"; Level = 0 })
     foreach ($case in $refusals) {
         $refusedAnchor = New-StateChain $case.Name $case.Root $case.Owner @{ $profileA = $case.Profile }
-        if ($case.ContainsKey('SetRoot')) {
-            [PermissionRepairFixture]::Secure((Get-StatePath $refusedAnchor), $case.SetRoot)
+        if ($case.ContainsKey('Unprotect')) {
+            # A descriptor with no owner or group: Set-Acl writes the DACL alone,
+            # with UNPROTECTED_DACL_SECURITY_INFORMATION, so the parent's
+            # inheritable entries are added as inherited ones.
+            $setAcl = [Security.AccessControl.DirectorySecurity]::new()
+            $setAcl.SetAccessRuleProtection($false, $false)
+            foreach ($sid in 'S-1-5-18', 'S-1-5-32-544', $desktop) {
+                $setAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                    [Security.Principal.SecurityIdentifier]::new($sid), 'FullControl',
+                    'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+            }
+            Set-Acl -LiteralPath (Get-StatePath $refusedAnchor) -AclObject $setAcl
             $setAcl = Get-Acl -LiteralPath (Get-StatePath $refusedAnchor)
             Assert-Repair (-not $setAcl.AreAccessRulesProtected -and @(Get-DesktopEntries $setAcl.Sddl).Count -eq 1) "Fixture $($case.Name) is not an unprotected root with the grant: $($setAcl.Sddl)"
         }
