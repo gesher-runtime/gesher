@@ -4012,8 +4012,14 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     if (SettingsIntents.LOCK_SCREEN_SETUP.equals(settings.windowsUri)) {
                         // Android's screen-lock or biometric setup: a Windows Hello root
                         // setup the user declined is offered again (ADR 0102 section 1,
-                        // maintainer decision 5).
-                        sLockScreenSetupOpened.accept(mAuth);
+                        // maintainer decision 5). Windows' sign-in options are open: a
+                        // failure here never fails the start.
+                        try {
+                            sLockScreenSetupOpened.accept(mAuth);
+                        } catch (RuntimeException failed) {
+                            SystemServer.log("startActivity: " + action + ": the Windows Hello"
+                                    + " root setup was not offered again: " + failed);
+                        }
                     }
                     if (pending != null) {
                         pending.releaseCover = coverWithSettings(source, sourceProcess, intent);

@@ -292,6 +292,14 @@ public final class SettingsIntentsTest {
                     "Wi-Fi settings not handled");
             require(lockScreenSetups.size() == lockScreenActions.length,
                     "Wi-Fi settings offered the root setup again");
+            // An offer that throws never fails a start that opened Windows' sign-in options.
+            lockScreen.set(null, (Consumer<Object>) auth -> {
+                throw new IllegalStateException("the root setup's offer failed");
+            });
+            require(started(start, atm, new Intent("android.settings.SECURITY_SETTINGS"))
+                            && "ms-settings:signinoptions".equals(pages.get(pages.size() - 1)),
+                    "a failing offer of the root setup failed a screen-lock setup that opened");
+            lockScreen.set(null, (Consumer<Object>) auth -> lockScreenSetups.add(auth));
             page.set(null, (Predicate<String>) uri -> false);
             Object notOpened = start.invoke(atm, null,
                     new Intent("android.settings.SECURITY_SETTINGS"), null, "gesher.services",
