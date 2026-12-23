@@ -32,6 +32,8 @@ function Complete-PanelAction {
     $repairOffered = $false; $repairResult = $null; $repairChosen = $false
     # gesher-panel-data-conflict.ps1: offered after a start found two copies of the data.
     $conflictOffered = $false; $conflictResult = $null; $conflictChoice = $null; $conflictChosen = $false
+    # gesher-panel-protected-runtime.ps1: the protected runtime's Setup, shown after its run.
+    $runtimeSetupResult = $null; $runtimeSetupLog = $null
     try {
         try {
             $results = @($worker.PowerShell.EndInvoke($worker.Handle))
@@ -41,6 +43,7 @@ function Complete-PanelAction {
                 if ($null -ne $result.RepairResult) { $repairResult = [int]$result.RepairResult }
                 if ($result.DataConflict -eq $true) { $conflictOffered = $true }
                 if ($null -ne $result.DataConflictResult) { $conflictResult = [int]$result.DataConflictResult; $conflictChoice = [string]$result.DataConflictChoice }
+                if ($null -ne $result.RuntimeSetupResult) { $runtimeSetupResult = [int]$result.RuntimeSetupResult; $runtimeSetupLog = [string]$result.RuntimeSetupLog }
                 foreach ($failure in $result.Errors) {
                     if ($failure) { $failures.Add([string]$failure) }
                 }
@@ -76,6 +79,7 @@ function Complete-PanelAction {
     elseif ($null -ne $repairResult -and -not $cancelled) { [void](Show-PanelPermissionRepairResult $repairResult) }
     elseif ($conflictChosen) { [void](Start-PanelDataConflict) }
     elseif ($null -ne $conflictResult -and -not $cancelled) { [void](Show-PanelDataConflictResult $conflictResult $conflictChoice) }
+    elseif ($null -ne $runtimeSetupResult -and -not $cancelled) { [void](Show-PanelProtectedRuntimeSetupResult $runtimeSetupResult $runtimeSetupLog) }
 }
 
 # Asks the running operation to stop: the worker ends its helper processes and

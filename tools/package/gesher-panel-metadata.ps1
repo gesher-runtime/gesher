@@ -20,7 +20,7 @@ function Get-StateStamp {
     Sync-PrivateDesktopState
     return (@(
         Get-PrivateDeviceStatus
-        if ($script:PrivateDesktop) { $script:PrivateMicrogLoaded }
+        if ($script:PrivateDesktop) { $script:PrivateMicrogLoaded; [bool]$script:ProtectedRuntimeMissing }
         Get-PublicAppStamp
         Get-FileStamp (Join-Path $root 'data/system/gesher-device.ready')
         Get-FileStamp (Join-Path $root 'data/system/packages.list')

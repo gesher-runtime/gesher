@@ -26,6 +26,7 @@ function Set-Busy([bool] $busy, [string] $msg = '') {
     # every action ends with a full Refresh-Dashboard before it clears the busy state.
     $script:IsBusy = $busy
     $btnToggleDevice.IsEnabled = -not $busy
+    if ($script:ProtectedRuntimeView -and $script:ProtectedRuntimeView.Button) { $script:ProtectedRuntimeView.Button.IsEnabled = -not $busy }
     $servicesCards.IsEnabled = -not $busy
     $applicationsSection.IsEnabled = -not $busy
     $window.AllowDrop = -not $busy
@@ -122,6 +123,7 @@ function Refresh-Dashboard {
     # stopped changing. Commit the observed stamps only after the whole refresh succeeds.
     if (-not $script:LiveState.PendingSince) { Request-PanelMetadataRefresh }
     Update-DeviceView (Get-DeviceStatus)
+    if (Get-Command Update-ProtectedRuntimeView -ErrorAction SilentlyContinue) { Update-ProtectedRuntimeView }
     Update-MicrogView (Get-MicrogStatus)
     if (Get-Command Update-CameraView -ErrorAction SilentlyContinue) { Update-CameraView }
     if (Get-Command Update-PcStorageView -ErrorAction SilentlyContinue) { Update-PcStorageView }

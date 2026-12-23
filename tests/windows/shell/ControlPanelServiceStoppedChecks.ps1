@@ -70,8 +70,9 @@ $script:ViewState = @{ Device = $null }
 $window = @{ IsVisible = $true; WindowState = 'Normal' }
 
 # The stand-in answers as gesher-app.exe does in each state: ready (desktop-state gives
-# the microG record), stopped, the service not running (1062) and a declined
-# administrator approval from an older launcher (ERROR_CANCELLED, 1223).
+# the microG record), stopped, the service not running (1062), a declined
+# administrator approval from an older launcher (ERROR_CANCELLED, 1223) and the
+# protected runtime not installed on this PC (ERROR_SERVICE_DOES_NOT_EXIST, 1060).
 $windowsPowerShell = $PSVersionTable.PSEdition -ne 'Core'
 try {
     if ($windowsPowerShell) {
@@ -83,7 +84,7 @@ public static class GesherServiceStoppedAppFixture {
         var directory = Path.GetDirectoryName(typeof(GesherServiceStoppedAppFixture).Assembly.Location);
         File.AppendAllText(Path.Combine(directory, "calls.log"), string.Join(" ", args) + Environment.NewLine);
         var mode = File.ReadAllText(Path.Combine(directory, "mode.txt")).Trim();
-        int status = mode == "service-stopped" ? 1062 : mode == "declined" ? 1223 : 0;
+        int status = mode == "service-stopped" ? 1062 : mode == "declined" ? 1223 : mode == "missing" ? 1060 : 0;
         if (status != 0) {
             Console.Error.WriteLine("Gesher private device operation failed (status " + status + ").");
             return status;
@@ -102,7 +103,7 @@ public static class GesherServiceStoppedAppFixture {
             $directory = $global:ServiceStoppedFixtureDirectory
             [IO.File]::AppendAllText((Join-Path $directory 'calls.log'), ($args -join ' ') + [Environment]::NewLine)
             $state = [IO.File]::ReadAllText((Join-Path $directory 'mode.txt')).Trim()
-            $status = if ($state -eq 'service-stopped') { 1062 } elseif ($state -eq 'declined') { 1223 } else { 0 }
+            $status = if ($state -eq 'service-stopped') { 1062 } elseif ($state -eq 'declined') { 1223 } elseif ($state -eq 'missing') { 1060 } else { 0 }
             if ($status) {
                 # As Windows PowerShell 5.1 delivers a redirected native stderr line.
                 Write-Error "Gesher private device operation failed (status $status)."
@@ -172,6 +173,30 @@ public static class GesherServiceStoppedAppFixture {
     Assert-Stopped ($null -eq (Get-PrivateDeviceStatus)) 'Another failure reads as an unavailable device'
     Sync-PrivateDesktopState
     Assert-Stopped (@(Get-Calls | Where-Object { $_ -ceq 'desktop-state' }).Count -eq 0 -and $script:PrivateMicrogLoaded -eq $false) 'An unavailable device has no desktop state to read'
+
+    # The protected runtime is not installed on this PC (issue #947): the device is unavailable
+    # (as for any other failure), $script:ProtectedRuntimeMissing says so (the home screen then offers to install it), and the
+    # live refresh still runs only its status queries: nothing is installed or elevated on its own.
+    Use-Device 'missing'
+    Assert-Stopped ($null -eq (Get-PrivateDeviceStatus) -and $script:ProtectedRuntimeMissing -eq $true) 'A missing protected runtime does not read as unavailable and missing'
+    Assert-Stopped ($LASTEXITCODE -eq 1060) "The stand-in answered ERROR_SERVICE_DOES_NOT_EXIST ($LASTEXITCODE)"
+    $missingStamp = Get-StateStamp
+    Use-Device 'missing'
+    foreach ($tick in 1..2) { Invoke-RecoveryTick }
+    $seen = Get-Calls
+    Assert-Stopped ($seen.Count -eq 6 -and @($seen | Where-Object { $_ -cne 'status' }).Count -eq 0) "A missing runtime's recovery ticks run only their status queries: $($seen -join '; ')"
+    Assert-Stopped ($script:Shown.Count -eq 2 -and $script:ProtectedRuntimeMissing -eq $true) 'A missing runtime was not read on every tick'
+    Use-Device 'declined'
+    Assert-Stopped ($null -eq (Get-PrivateDeviceStatus) -and $script:ProtectedRuntimeMissing -eq $false) 'Another failure reads as a missing runtime'
+    Assert-Stopped ((Get-StateStamp) -cne $missingStamp) 'The recovery stamp does not tell a missing runtime from another failure'
+    Use-Device 'missing'
+    [void](Get-PrivateDeviceStatus)
+    Use-Device 'stopped'
+    Assert-Stopped ((Get-PrivateDeviceStatus) -ceq 'stopped' -and $script:ProtectedRuntimeMissing -eq $false) 'An installed runtime still reads as missing'
+    Use-Device 'missing'
+    [void](Get-PrivateDeviceStatus)
+    Use-Device 'service-stopped'
+    Assert-Stopped ((Get-PrivateDeviceStatus) -ceq 'stopped' -and $script:ProtectedRuntimeMissing -eq $false) 'A stopped service still reads as a missing runtime'
 
     # Every command the Control Center runs on its own while shown is a state query, which
     # the native launcher never lets start the authority service.

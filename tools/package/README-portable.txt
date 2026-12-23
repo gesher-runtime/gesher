@@ -15,17 +15,21 @@ moving the folder or safely ejecting a USB drive. Keep a backup of Data.
 Android apps run through Gesher's protected runtime, a Windows component that
 is installed once on each PC, and each app is isolated in its own Windows
 AppContainer by default. Extracting the portable folder does not install it.
-On every PC where you use this portable copy, run App\protected-runtime-setup.exe
-once and approve the administrator prompt. Keep it in App, beside the other
-runtime files: copying only that file elsewhere does not work. If Gesher
-reports that the protected Android runtime is not installed on this PC
-(status 1060), run it and try again.
+On every PC where you use this portable copy, install it once: when it is
+missing, the Control Center's home screen shows "The protected runtime is not
+installed on this PC" with an "Install protected runtime" button. Click it
+and approve the administrator prompt. Nothing is installed until you click it.
+You can also run App\protected-runtime-setup.exe yourself and approve the
+administrator prompt. Keep it in App, beside the other runtime files: copying
+only that file elsewhere does not work. If Gesher reports that the protected
+Android runtime is not installed on this PC (status 1060), install it either
+way and try again.
 
 The protected runtime needs the Microsoft Edge WebView2 Runtime installed for
-all users. If it is missing, protected-runtime-setup.exe says so before
-installing anything; install WebView2 for all users as administrator, then run
-it again. Hardware features depend on the computer and on the permissions you
-grant.
+all users. If it is missing, protected-runtime-setup.exe (and the Control
+Center's button) says so before installing anything; install WebView2 for all
+users as administrator, then try again. Hardware features depend on the
+computer and on the permissions you grant.
 
 This is an experimental runtime and its isolation has limits. Read
 security-notice.txt (or security-notice.he.txt) before installing apps. Only
@@ -48,3 +52,5 @@ A portable update replaces the runtime files in App and Gesher.exe and keeps Dat
 Unlike the standard Setup, it does not install or update the protected runtime on
 the PC, so apps keep running on the version installed earlier. After updating,
 run App\protected-runtime-setup.exe again and approve the administrator prompt.
+The Control Center's "Install protected runtime" button appears only while the
+protected runtime is not installed on the PC at all.

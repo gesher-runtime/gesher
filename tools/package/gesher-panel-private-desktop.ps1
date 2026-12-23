@@ -59,8 +59,13 @@ function Sync-PrivateDesktopState {
 # starts the authority service (GesherUsbAuthority), which would ask Windows for
 # administrator approval; with the service not running it ends with
 # ERROR_SERVICE_NOT_ACTIVE (1062). No device can be reached without the service, so
-# that reads as stopped; Start (or opening an app) starts the service.
+# that reads as stopped; Start (or opening an app) starts the service. With the protected
+# runtime not installed on this PC the service does not exist (ERROR_SERVICE_DOES_NOT_EXIST,
+# 1060): the device is unavailable, and $script:ProtectedRuntimeMissing says why
+# (gesher-panel-protected-runtime.ps1 offers to install it).
+$script:ProtectedRuntimeMissing = $false
 function Get-PrivateDeviceStatus {
+    $script:ProtectedRuntimeMissing = $false
     $native = Join-Path $here 'gesher-app.exe'
     if (-not (Test-Path -LiteralPath $native -PathType Leaf)) { return $null }
     # A failed status writes a line to stderr, which Windows PowerShell 5.1 turns into an
@@ -72,6 +77,7 @@ function Get-PrivateDeviceStatus {
         $reply = (& $native status 2>$null | Out-String).Trim()
         if ($LASTEXITCODE -eq 0 -and $reply -in @('ready', 'stopped')) { return $reply }
         if ($LASTEXITCODE -eq 1062) { return 'stopped' }
+        if ($LASTEXITCODE -eq 1060) { $script:ProtectedRuntimeMissing = $true }
     } catch { }
     return $null
 }

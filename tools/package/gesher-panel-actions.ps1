@@ -67,8 +67,10 @@ function New-PanelActionWorker([string] $operation, $request) {
             # Set when the device failed to start with ERROR_ACCESS_DENIED: the
             # failure dialog then offers Repair permissions (gesher-panel-repair.ps1).
             # DataConflict: with ERROR_ALREADY_EXISTS, Choose data (gesher-panel-data-conflict.ps1);
-            # its result is shown with the answer it ran.
-            $outcome = @{ PermissionRepair = $false; RepairResult = $null; DataConflict = $false; DataConflictResult = $null; DataConflictChoice = $null }
+            # its result is shown with the answer it ran. RuntimeSetupResult: the protected
+            # runtime's Setup (gesher-panel-protected-runtime.ps1) and the log it wrote.
+            $outcome = @{ PermissionRepair = $false; RepairResult = $null; DataConflict = $false; DataConflictResult = $null; DataConflictChoice = $null
+                RuntimeSetupResult = $null; RuntimeSetupLog = $null }
             function Invoke-PanelApp([string[]] $arguments) {
                 $global:LASTEXITCODE = 0
                 & (Join-Path $here 'gesher-app.ps1') @arguments 6>$null | Out-Null
@@ -207,11 +209,17 @@ function New-PanelActionWorker([string] $operation, $request) {
                         $outcome.DataConflictResult = Invoke-PanelDataConflict $here ([string]$request.DesktopSid) ([string]$request.Choice) ([int64]$request.WindowHandle)
                         $outcome.DataConflictChoice = [string]$request.Choice
                     }
+                    'ProtectedRuntimeSetup' {
+                        . (Join-Path $here 'gesher-panel-protected-runtime.ps1')
+                        $outcome.RuntimeSetupLog = [string]$request.Log
+                        $outcome.RuntimeSetupResult = Invoke-PanelProtectedRuntimeSetup $here ([string]$request.Log) ([int64]$request.WindowHandle)
+                    }
                     default { throw 'Unknown dashboard operation.' }
                 }
             } catch { $failures.Add($_.Exception.Message) }
             [PSCustomObject]@{ Errors = $failures.ToArray(); PermissionRepair = $outcome.PermissionRepair; RepairResult = $outcome.RepairResult
-                DataConflict = $outcome.DataConflict; DataConflictResult = $outcome.DataConflictResult; DataConflictChoice = $outcome.DataConflictChoice }
+                DataConflict = $outcome.DataConflict; DataConflictResult = $outcome.DataConflictResult; DataConflictChoice = $outcome.DataConflictChoice
+                RuntimeSetupResult = $outcome.RuntimeSetupResult; RuntimeSetupLog = $outcome.RuntimeSetupLog }
         }
         $owner = {
             param($body, $here, $operation, $request, $installDefinition, $language, $cancel, $publicShell, $settleMs)
