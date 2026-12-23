@@ -317,7 +317,7 @@ menu shortcut, as a launcher lists it
 | Shortcut | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Gesher Apps\<label>.lnk` (FOLDERID_Programs; `<label> (<package>).lnk` if another app has that label) |
 | Command | `<app>\gesher-launch.exe launch <package>`, in `<app>` (an older Gesher without it: `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<app>\gesher-app.ps1" launch <package>`) |
 | Name | the app's label in the default locale (`android:label`, else the package name) |
-| Icon | `%LOCALAPPDATA%\Gesher\data\data\<package>\gesher-shell\icon.ico` |
+| Icon | `%LOCALAPPDATA%\Gesher\public-shell\<package>\icon.ico` (Gesher 0.3 and earlier: `%LOCALAPPDATA%\Gesher\data\data\<package>\gesher-shell\icon.ico`) |
 | AppUserModelID | `Gesher.App.<package>` (`System.AppUserModel.ID` in the link) |
 
 - **When**: `gesher-app install APK` (also Install in the
@@ -332,6 +332,26 @@ menu shortcut, as a launcher lists it
   through `PackageInstaller` removes them (ADR 0028's amendment). A failure never
   fails the install, the removal or the launch. `GESHER_SHORTCUTS=0` turns
   shortcuts off; runs from a build folder without `gesher-app.cmd` make none.
+- **Upgrading from Gesher 0.3 or earlier** (issue 902): those versions recorded
+  which shortcut was the app's in the device's data, which the desktop user's
+  public shell (`public-shell\<package>\shortcut.properties`) cannot read since
+  0.4. When an app's publication finds no record naming `<label>.lnk` but that
+  shortcut is this Gesher's shortcut of the package (it runs this install's
+  `gesher-launch.exe` with exactly `launch <package>` and carries
+  `Gesher.App.<package>`, read with `IShellLinkW` and its property store), it
+  updates that shortcut in place (target, this install's icon, AppUserModelID)
+  and records it, rather than making `<label> (<package>).lnk` beside it. A pair
+  that 0.4.0-0.4.3 left (the plain shortcut unrecorded, `<label>
+  (<package>).lnk` recorded) becomes the plain shortcut: the recorded one is
+  removed, as any replaced shortcut is. A package that no longer has a launcher
+  activity has that earlier shortcut removed, as its record's would be. A
+  shortcut of that name that is anything else (the user's own, another
+  program's or another package's, one without the AppUserModelID, one that runs
+  another program or another install, a link to another file) is never read as
+  the app's and is left as it is. Only `<label>.lnk` under the app's current
+  label is recognized: an earlier shortcut under a label the app no longer has
+  stays until the user removes it. Nothing is read or changed in portable Gesher
+  or with `GESHER_SHORTCUTS=0`.
 - **Desktop shortcut**: only when the user asks for one, with the check box of
   the [confirmation](#opening-an-apk-from-explorer) (`gesher-app install APK
   --desktop-shortcut`): the same link (target, arguments, icon, description,

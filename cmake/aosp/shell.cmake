@@ -38,6 +38,14 @@ add_executable(desktop_shortcut_test EXCLUDE_FROM_ALL
 set_property(TARGET desktop_shortcut_test PROPERTY LINK_LIBRARIES "")
 target_compile_options(desktop_shortcut_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(desktop_shortcut_test PRIVATE ole32 shell32 advapi32 bcrypt)
+# What AppShell.gesherAppShortcut compares: ReadShortcut on shortcuts CreateShortcut
+# saved, and on what is no shortcut file (issue 902).
+add_executable(shortcut_read_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/shortcut_read_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/shell/shell_win32.cc)
+set_property(TARGET shortcut_read_test PROPERTY LINK_LIBRARIES "")
+target_compile_options(shortcut_read_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(shortcut_read_test PRIVATE ole32 shell32 advapi32 bcrypt)
 add_executable(gesher-app ${CMAKE_SOURCE_DIR}/compat/shell/gesher_app.cc
   ${CMAKE_SOURCE_DIR}/compat/shell/private_device_launcher.cc
   ${CMAKE_SOURCE_DIR}/compat/usb_storage/private_device_client.cc)
