@@ -333,11 +333,12 @@ final class UserAuthKeyContracts {
 
     static File rootFile() { return new File(directory, "system/keystore-root.sealed"); }
     static File refusalFile() { return new File(directory, "system/keystore-root-refused"); }
+    static File declinedFile() { return new File(directory, "system/keystore-root-declined"); }
     static File validityFile() { return new File(directory, "system/keystore-auth-validity"); }
 
     static HelloKeyRoot newRoot() {
         return new HelloKeyRoot(keys, () -> deviceSecure, build::get, rootFile(), refusalFile(),
-                rootSealer, new SecureRandom(), sleeps::add);
+                declinedFile(), rootSealer, new SecureRandom(), sleeps::add);
     }
 
     /** A fresh system server over the same files and the same Windows Hello. */
@@ -778,8 +779,8 @@ final class UserAuthKeyContracts {
             public byte[] seal(byte[] plain) throws IOException { throw new IOException("disk full"); }
             public byte[] open(byte[] sealed) throws IOException { throw new IOException("no"); }
         };
-        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(), failing,
-                new SecureRandom(), sleeps::add);
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(),
+                declinedFile(), failing, new SecureRandom(), sleeps::add);
         HelloKeyRoot.State unwritten = root.ensure(PID, null);
         check(unwritten.status == UserAuthKeys.UNAVAILABLE && keys.credentials.isEmpty()
                         && !rootFile().exists(),
@@ -969,8 +970,8 @@ final class UserAuthKeyContracts {
         // A failure not handled where it happens (here the retry's pause) in a completion.
         fresh();
         java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger(1);
-        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(), sealer,
-                new SecureRandom(), millis -> {
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(),
+                declinedFile(), sealer, new SecureRandom(), millis -> {
                     if (failures.getAndDecrement() > 0) throw new IllegalStateException("no sleep");
                 });
         keys.signScript.add(WindowsHelloKeyBackend.NOT_FOREGROUND);
@@ -1090,8 +1091,8 @@ final class UserAuthKeyContracts {
 
         // The create's completion throws (here the first challenge's randomness).
         fresh();
-        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(), sealer,
-                new FailingRandom(32), sleeps::add);
+        root = new HelloKeyRoot(keys, () -> true, build::get, rootFile(), refusalFile(),
+                declinedFile(), sealer, new FailingRandom(32), sleeps::add);
         HelloKeyRoot.State challengeFailed = within(() -> root.ensure(PID, new Client()));
         check(challengeFailed != null && challengeFailed.status == UserAuthKeys.UNAVAILABLE
                         && keys.count("sign") == 0 && keys.credentials.isEmpty()
@@ -2236,6 +2237,189 @@ final class UserAuthKeyContracts {
                 "and the next request may create the root");
     }
 
+    // --- a setup the user declines ------------------------------------------------------------
+
+    static boolean createFile(File file) {
+        try {
+            return file.createNewFile();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static void rootDeclined() {
+        // The user cancels the setup's create dialog.
+        fresh();
+        long logged = SystemServer.count(HelloKeyRoot.STAGE_SETUP_DECLINED);
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        Reply canceled = rootCall(APP, PID, true, new Client());
+        check(canceled.status == UserAuthKeys.CANCELED && !rootFile().exists()
+                        && keys.credentials.isEmpty(),
+                "a setup the user cancels: that request is CANCELED, no GKR1, no credential");
+        check(declinedFile().exists() && root.setupDeclined()
+                        && SystemServer.count(HelloKeyRoot.STAGE_SETUP_DECLINED) == logged + 1,
+                "the decline is remembered (keystore-root-declined) and logged as root-setup-declined");
+        Reply declined = rootCall(APP, PID, true, new Client());
+        Reply other = rootCall(OTHER_APP, OTHER_PID, true, new Client());
+        check(declined.status == UserAuthKeys.DECLINED && declined.first == null
+                        && other.status == UserAuthKeys.DECLINED && keys.count("create") == 1
+                        && keys.count("sign") == 0,
+                "later generations, from any app, answer DECLINED without a prompt");
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "ROOT without create still answers NO_ROOT");
+        check(!root.usableOrCreatable(), "a declined setup is neither usable nor creatable (no STRONG)");
+        restart();
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED
+                        && keys.count("create") == 1,
+                "the decline outlives the system server");
+
+        // An app opens Android's screen-lock setup (Windows' sign-in options here).
+        service.lockScreenSetupOpened();
+        check(!declinedFile().exists() && !root.setupDeclined() && root.usableOrCreatable()
+                        && keys.count("create") == 1,
+                "opening the screen-lock setup forgets the decline, and shows nothing itself");
+        Reply offered = rootCall(APP, PID, true, new Client());
+        check(offered.status == UserAuthKeys.OK && keys.count("create") == 2 && !declinedFile().exists(),
+                "the next generation shows the setup again, and the root is made");
+        service.lockScreenSetupOpened();
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                        && keys.count("create") == 2,
+                "opening it again with a root changes nothing");
+
+        // Offered again, and canceled again: remembered again.
+        fresh();
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        rootCall(APP, PID, true, new Client());
+        service.lockScreenSetupOpened();
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED
+                        && keys.count("create") == 2,
+                "a setup offered again and canceled again is declined again");
+
+        // The user cancels the first signature, right after the create.
+        fresh();
+        keys.signScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
+                        && keys.credentials.isEmpty() && declinedFile().exists(),
+                "a first signature the user cancels is a decline too: credential deleted, remembered");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED
+                        && keys.count("create") == 1,
+                "and no setup is shown again");
+
+        // Nothing else is a decline.
+        Object[] others = {
+            WindowsHelloKeyBackend.CANCELED, WindowsHelloKeyBackend.NOT_FOREGROUND,
+            WindowsHelloKeyBackend.SECURITY_DEVICE_LOCKED, WindowsHelloKeyBackend.USER_PREFERS_PASSWORD,
+            WindowsHelloKeyBackend.UNKNOWN_ERROR, new Failed(E_FAIL),
+        };
+        for (Object outcome : others) {
+            fresh();
+            keys.createScript.add(outcome);
+            rootCall(APP, PID, true, new Client());
+            check(!declinedFile().exists()
+                            && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
+                            && keys.count("create") == 2,
+                    "a create that ends " + (outcome instanceof Integer status
+                            ? WindowsHelloKeyBackend.resultName(status) : "FAILED with E_FAIL")
+                            + " is no decline: the next generation shows the setup");
+        }
+
+        // The creating process's death cancels the dialog for it: no decline.
+        fresh();
+        keys.createScript.add(Mode.HOLD);
+        Client dying = new Client();
+        java.util.concurrent.atomic.AtomicReference<Reply> outcome =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread caller = new Thread(() -> outcome.set(rootCall(APP, PID, true, dying)));
+        caller.start();
+        waitFor(() -> keys.count("create") == 1 && dying.links() == 1);
+        dying.die();
+        join(caller);
+        check(outcome.get().status == UserAuthKeys.CANCELED && !declinedFile().exists(),
+                "a creation canceled by its process's death is no decline");
+        fresh();
+        Client leaving = new Client();
+        keys.createScript.add(new Before(leaving::die, WindowsHelloKeyBackend.USER_CANCELED));
+        check(rootCall(APP, PID, true, leaving).status == UserAuthKeys.CANCELED
+                        && !declinedFile().exists(),
+                "a UserCanceled after the creating process died is no decline either");
+
+        // A request that waited for the creation the user canceled.
+        fresh();
+        keys.createScript.add(new Before(() -> waitFor(() -> root.creationWaiters() == 1),
+                WindowsHelloKeyBackend.USER_CANCELED));
+        java.util.concurrent.atomic.AtomicReference<Reply> starter =
+                new java.util.concurrent.atomic.AtomicReference<>(), waiter =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread a = new Thread(() -> starter.set(rootCall(APP, PID, true, new Client())));
+        a.start();
+        waitFor(() -> keys.count("create") == 1);
+        Thread b = new Thread(() -> waiter.set(rootCall(OTHER_APP, OTHER_PID, true, new Client())));
+        b.start();
+        join(a);
+        join(b);
+        check(starter.get().status == UserAuthKeys.CANCELED && waiter.get().status == UserAuthKeys.CANCELED
+                        && keys.count("create") == 1 && declinedFile().exists()
+                        && SystemServer.count(HelloKeyRoot.STAGE_SETUP_DECLINED) == logged + 5,
+                "a request that waited for the declined setup is CANCELED with it: one prompt, one decline");
+
+        // A decline that cannot be written: logged, and the next generation shows the setup.
+        fresh();
+        File blocker = new File(directory, "system");
+        check(blocker.mkdirs() || blocker.isDirectory(), "(the data directory exists)");
+        File temporary = new File(declinedFile().getPath() + ".tmp");
+        File inside = new File(temporary, "busy");
+        check(temporary.mkdir() && createFile(inside), "(the decline's temporary file cannot be written)");
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        long unwritten = SystemServer.count("auth: Windows Hello root setup decline not remembered");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
+                        && !declinedFile().exists()
+                        && SystemServer.count("auth: Windows Hello root setup decline not remembered")
+                                == unwritten + 1,
+                "a decline that cannot be written is logged and not remembered");
+        check(inside.delete() && temporary.delete()
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK,
+                "and the next generation shows the setup");
+
+        // A decline left behind while a root exists (its removal failed) changes nothing for it.
+        fresh();
+        Reply made = rootCall(APP, PID, true, new Client());
+        try {
+            Files.write(declinedFile().toPath(), "declined\n".getBytes(StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        check(Arrays.equals(rootCall(APP, PID, true, new Client()).first, made.first)
+                        && root.usableOrCreatable(),
+                "a root that exists is answered and usable whatever a decline says");
+        keys.credentials.clear();
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED
+                        && keys.count("create") == 1 && !root.usableOrCreatable(),
+                "once that root is lost, the remembered decline holds until the setup is offered again");
+
+        // A refused Windows build is answered first: REFUSED, as before.
+        fresh();
+        keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
+        rootCall(APP, PID, true, new Client());
+        try {
+            Files.write(refusalFile().toPath(), (BUILD + "\n").getBytes(StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.REFUSED,
+                "a refused Windows build answers REFUSED even after a decline");
+
+        // No root here (the protected runtime, no natives): opening the setup does nothing.
+        AuthService none = new AuthService(new AuthServiceContracts.TestHost(),
+                new DeviceCredential(null, 0), null, null);
+        none.lockScreenSetupOpened();
+        UserAuthReleases rootless = new UserAuthReleases(keyHost, null, null);
+        new AuthService(new AuthServiceContracts.TestHost(), new DeviceCredential(null, 0), null,
+                rootless).lockScreenSetupOpened();
+        check(true, "opening the screen-lock setup without a root does nothing");
+    }
+
     static void run() {
         protocol();
         rootCreation();
@@ -2247,6 +2431,7 @@ final class UserAuthKeyContracts {
         rootLost();
         rootUnreadable();
         rootBadKeyState();
+        rootDeclined();
         perUseOperations();
         timeoutWindows();
         releaseNotDerived();

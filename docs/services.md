@@ -505,6 +505,10 @@ intents nothing resolves (`SettingsIntents`):
 - **Device screens**: a fixed Windows Settings page (Wi-Fi `ms-settings:network-wifi`,
   Bluetooth, location, date, language, display, sound, storage, battery...); the app and
   channel notification screens open `ms-settings:notifications` as before.
+  The screen-lock and biometric setup (`SECURITY_SETTINGS`, `BIOMETRIC_ENROLL`,
+  `FINGERPRINT_ENROLL`) open Windows' sign-in options, `ms-settings:signinoptions`; opening
+  them also offers again a Windows Hello root setup the user canceled, at the app's next
+  generation of a key that requires authentication (ADR 0102 decision 1).
 - Anything else, an app that is not installed, and explicit components stay unresolved
   (`ActivityNotFoundException`). A `startActivityForResult` gets RESULT_CANCELED at once,
   except on an app's details (below).

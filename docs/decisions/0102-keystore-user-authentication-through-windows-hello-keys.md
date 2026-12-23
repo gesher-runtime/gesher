@@ -2,8 +2,8 @@
 
 Status: proposed (design, phase 3 of [ADR 0091](0091-biometric-and-device-credential-via-windows-hello.md));
 the maintainer's decisions on its three questions, and on an administrator's password reset
-after step 3, are recorded (2026-12-22), and the probe has been run on a real Windows Hello
-machine.
+and a declined setup after step 3, are recorded (2026-12-22), and the probe has been run on
+a real Windows Hello machine.
 Scope approved by the maintainer: keys an app marks as requiring user authentication are
 protected by a Windows Hello key and released only after a fresh Windows Hello confirmation
 (fingerprint or PIN), for that operation or within the key's validity duration; no prompt
@@ -174,6 +174,19 @@ consider only if such machines turn up, without changing the key envelope's cont
   authentication; the maintainer accepted that the setup appears automatically at that
   first generation, with no Gesher setting ahead of time (maintainer decision 2). `R` is
   public to every app of the user.
+- **A setup the user cancels is not shown again by itself** (maintainer decision 5). When
+  the user cancels Windows Hello's dialog for the create or the first signature
+  (`UserCanceled`, not the requesting process's death), that request ends `CANCELED` and the
+  decline is remembered in `data/system/keystore-root-declined` (logged as
+  `auth.hello-key.root-setup-declined`). While it is and no root exists, a generation gets
+  `DECLINED` without a prompt and fails as on a phone without a secure lock screen (today's
+  refusals), and the root is not creatable for section 5 (no `STRONG`). The setup is
+  offered again when an app opens Android's screen-lock or biometric setup
+  (`Settings.ACTION_SECURITY_SETTINGS`, `ACTION_BIOMETRIC_ENROLL`,
+  `ACTION_FINGERPRINT_ENROLL`), which Gesher answers with Windows' sign-in options: that is
+  how Android's apps send the user to set up what their keys need, and the next generation
+  shows the setup again. A root, once made, clears the decline. There is no separate Gesher
+  setting for it (decision 2).
 - **The signature must be deterministic, checked at creation.** Before anything is
   wrapped, the system server verifies that first signature `sig(c)` as RSA PKCS#1 v1.5
   with SHA-256 against the credential's public key (the SPKI `RetrievePublicKey` returns).
@@ -275,11 +288,12 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   reader (ADR 0100) is reported `BIOMETRIC_STRONG` only when all hold: the desktop runtime (not protected);
   Windows 22000+ (ADR 0091); `KeyCredentialManager.IsSupportedAsync`; Windows Hello
   available for the user (`DeviceCredential`); the root usable or creatable (not refused
-  on this Windows build for a signature that is not PKCS#1 v1.5, decision 1); and the reader
-  has at least one finger enrolled for this user. Otherwise it stays `BIOMETRIC_WEAK`
-  exactly as ADR 0100, and without a reader nothing is biometric. No STRONG claim without
-  a Windows Hello key that releases keys: an unconfigured, disabled or busy-for-10-minutes
-  Windows Hello (ADR 0091 decision 7) drops STRONG.
+  on this Windows build for a signature that is not PKCS#1 v1.5, and its setup not declined
+  by the user, decision 1); and the reader has at least one finger enrolled for this user.
+  Otherwise it stays `BIOMETRIC_WEAK` exactly as ADR 0100, and without a reader nothing is
+  biometric. No STRONG claim without a Windows Hello key that releases keys: an
+  unconfigured, disabled or busy-for-10-minutes Windows Hello (ADR 0091 decision 7) drops
+  STRONG.
 - `getAuthenticatorIds()` answers `[id]` while STRONG: `id` is a 64-bit hash of the user's
   SID and the reader's enrolled set (units and sub-factors from `WinBioEnumEnrollments`).
   A finger added or removed changes it, which invalidates `STRONG`-only keys with
@@ -355,7 +369,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
 2. The first such key on a Windows account shows Windows Hello's prompt to set up Gesher's
    Windows Hello key, over the app's window: one prompt, or two in a row if Windows does not
    reuse the creation's confirmation for the first signature (to be measured). Again after
-   a Windows Hello reset.
+   a Windows Hello reset. If the user cancels it, it is not shown again by itself: apps'
+   keys that require authentication fail as without a screen lock until an app sends the
+   user to its screen-lock setup (Windows' sign-in options open), after which the next such
+   key shows it again.
 3. Fingerprint login in an app that uses a `CryptoObject` shows Windows Hello's own dialog
    ("Making sure it's you"), not Gesher's fingerprint dialog and not the app's text, once
    per use; the user can touch the reader or choose the PIN.
@@ -409,8 +426,9 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   Since step 3 these contracts cover the root (creation, the PKCS#1 v1.5 gate with PSS,
   garbage and other-key doubles, the per-build refusal, lost roots, records that cannot be
   read now against records that never can, `NTE_BAD_KEY_STATE` from DPAPI, `OpenAsync` and
-  an unwrap as a lost root against other HRESULTs, the creation's waiters and deaths, the
-  unwrap)
+  an unwrap as a lost root against other HRESULTs, the creation's waiters and deaths, a
+  setup the user declines (remembered across restarts, offered again by the screen-lock
+  setup), the unwrap)
   and the four transactions (handles across uids, one redemption, process death, expiry,
   the timeout clock and its validities across restarts, tampered package, policy and `E`); the STRONG matrix, `operationId` routing, result
   types and prompt cancellation come with step 5.
@@ -475,7 +493,13 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    whose public key changed; the DPAPI case cannot name it, so it stays) or from an unwrap's
    `RequestSignAsync` (record and credential removed), each logged as
    `auth.hello-key.root-bad-key-state` with where it failed (maintainer decision 4). Any
-   other failing HRESULT stays `UNAVAILABLE`. `UserAuthReleases` serves `ROOT` (with a create flag: only a
+   other failing HRESULT stays `UNAVAILABLE`. A create or first signature the user cancels
+   (`UserCanceled`) is remembered in `data/system/keystore-root-declined`: until an app
+   opens the screen-lock setup (`AuthService.lockScreenSetupOpened`, from
+   `ActivityTaskManagerService` when `ms-settings:signinoptions` opened) or a root is made,
+   `ROOT` with create answers `DECLINED` without a prompt (maintainer decision 5); a decline
+   that cannot be written is logged and the next generation shows the setup.
+   `UserAuthReleases` serves `ROOT` (with a create flag: only a
    generation creates), `REGISTER`, `REDEEM` and `RELEASE` on `auth` through
    `StandIn.Extension` (`UserAuthKeys` holds the codes, statuses, the policy's encoding,
    the HKDF info and the derivation the app's provider will share); a uid keeps at most 16
@@ -526,7 +550,8 @@ The three questions this record asked were answered as its recommendations:
    signature prompt once, or twice in a row if Windows does not reuse the creation's
    confirmation for that signature (to be measured), and the setup appears automatically
    at the first auth-bound key generation of a Windows account (again after a Windows
-   Hello reset). There is no Gesher setting to create it ahead of time.
+   Hello reset). There is no Gesher setting to create it ahead of time. A setup the user
+   cancels is not shown again by itself (decision 5).
 3. **Protected runtime.** Not in this first track. A later phase lets the desktop-user
    host sign the root challenge for the protected runtime (implementation step 7).
 
@@ -538,3 +563,9 @@ After step 3 the maintainer decided:
    auth-bound keys stayed unavailable for good and no new ones could be made. It is a lost
    root (decision 1): its keys become permanently invalid, as Android reports
    `KeyPermanentlyInvalidatedException`, and the app can make new ones under a new root.
+5. **A setup the user cancels.** Step 3 showed the setup again at every auth-bound key
+   generation while no root existed, also right after the user canceled it. A cancel is
+   remembered, and the setup is not shown again by itself: the app's generation fails as on
+   a phone without a secure lock screen. Android's apps answer that by sending the user to
+   the screen-lock setup; when an app opens it here (Windows' sign-in options), the next
+   generation shows the setup again (decision 1).

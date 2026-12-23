@@ -70,6 +70,13 @@ import javax.crypto.spec.SecretKeySpec;
  * not read, DPAPI unavailable or failing otherwise) is UNAVAILABLE, tried again at the next
  * call, and never replaced.
  *
+ * <p>When the user cancels the setup's Windows Hello dialog (its create or its first
+ * signature ends {@code UserCanceled}), the decline is remembered
+ * ({@value #STAGE_SETUP_DECLINED}): while no root exists, {@link #ensure} answers DECLINED
+ * without a prompt, as a generation on a phone without a secure lock screen fails, until
+ * {@link #offerSetupAgain} (an app opens Android's screen-lock or biometric setup, which
+ * Gesher answers with Windows' sign-in options) lets the next generation show the setup.
+ *
  * <p>Step 3 of ADR 0102: {@code auth}'s transactions ({@link UserAuthReleases}) use it; no
  * app calls them yet.
  */
@@ -160,6 +167,8 @@ final class HelloKeyRoot {
     static final String STAGE_PUBLIC_KEY_UNREADABLE = "auth.hello-key.root-public-key-unreadable";
     /** The credential, its signature or the record's seal failed with NTE_BAD_KEY_STATE. */
     static final String STAGE_BAD_KEY_STATE = "auth.hello-key.root-bad-key-state";
+    /** The user canceled the setup's dialog: no setup is shown again until it is offered. */
+    static final String STAGE_SETUP_DECLINED = "auth.hello-key.root-setup-declined";
     /**
      * NTE_BAD_KEY_STATE ("Key not valid for use in specified state"): what DPAPI answers for
      * data sealed before an administrator reset the Windows user's password (the old
@@ -185,6 +194,7 @@ final class HelloKeyRoot {
     private final IntSupplier mWindowsBuild;
     private final File mFile;
     private final File mRefusalFile;
+    private final File mDeclinedFile;
     private final Sealer mSealer;
     private final SecureRandom mRandom;
     private final LongConsumer mSleepMs;
@@ -201,15 +211,17 @@ final class HelloKeyRoot {
      * @param windowsBuild Windows' build number
      * @param file the GKR1 record
      * @param refusalFile where the build that refused a root is remembered
+     * @param declinedFile where a setup the user canceled is remembered
      */
     HelloKeyRoot(WindowsHelloKeyBackend keys, BooleanSupplier deviceSecure,
-            IntSupplier windowsBuild, File file, File refusalFile, Sealer sealer,
-            SecureRandom random, LongConsumer sleepMs) {
+            IntSupplier windowsBuild, File file, File refusalFile, File declinedFile,
+            Sealer sealer, SecureRandom random, LongConsumer sleepMs) {
         mKeys = java.util.Objects.requireNonNull(keys);
         mDeviceSecure = deviceSecure;
         mWindowsBuild = windowsBuild;
         mFile = file;
         mRefusalFile = refusalFile;
+        mDeclinedFile = declinedFile;
         mSealer = sealer;
         mRandom = random;
         mSleepMs = sleepMs;
@@ -233,7 +245,8 @@ final class HelloKeyRoot {
         File directory = new File(Device.dataDir(), "system");
         return new HelloKeyRoot(keys, credential::available, WindowsHello::windowsBuild,
                 new File(directory, "keystore-root.sealed"),
-                new File(directory, "keystore-root-refused"), new Dpapi(), new SecureRandom(),
+                new File(directory, "keystore-root-refused"),
+                new File(directory, "keystore-root-declined"), new Dpapi(), new SecureRandom(),
                 millis -> {
                     try {
                         Thread.sleep(millis);
@@ -245,11 +258,35 @@ final class HelloKeyRoot {
 
     /**
      * Whether a root is usable or can be created now: Windows Hello is set up for the user,
-     * KeyCredentialManager is supported, and this Windows build has not refused a root.
-     * Asks Windows (IsSupportedAsync) but shows no UI.
+     * KeyCredentialManager is supported, this Windows build has not refused a root, and the
+     * user has not declined its setup (or a root exists all the same). Asks Windows
+     * (IsSupportedAsync, and OpenAsync after a decline) but shows no UI.
      */
     boolean usableOrCreatable() {
-        return creatable() == UserAuthKeys.OK;
+        int creatable = creatable();
+        if (creatable == UserAuthKeys.DECLINED) return current().status == UserAuthKeys.OK;
+        return creatable == UserAuthKeys.OK;
+    }
+
+    /** Whether the user declined the setup and it has not been offered again since. */
+    boolean setupDeclined() {
+        return mDeclinedFile.exists();
+    }
+
+    /**
+     * Forgets a setup the user declined, so that the next generation of an auth-bound key
+     * shows the setup again: called when an app opens Android's screen-lock or biometric
+     * setup (Windows' sign-in options here), the flow through which Android's apps send the
+     * user to set up what their keys need. No prompt is shown now.
+     */
+    void offerSetupAgain() {
+        if (!mDeclinedFile.exists()) return;
+        try {
+            Files.deleteIfExists(mDeclinedFile.toPath());
+            SystemServer.log("auth: Windows Hello root setup offered again");
+        } catch (IOException e) {
+            SystemServer.log("auth: Windows Hello root setup decline not cleared: " + e);
+        }
     }
 
     /** The current root, without UI: OK with rootId and R, NO_ROOT, or UNAVAILABLE. */
@@ -269,7 +306,8 @@ final class HelloKeyRoot {
      * death (null: none to watch) cancels a creation this call started; the requests that
      * waited for it are then UNAVAILABLE, and may ask again. A root that cannot be checked
      * now (UNAVAILABLE) is never replaced; a credential under a lost record's name that is no
-     * longer the root's is deleted before the new root is created.
+     * longer the root's is deleted before the new root is created. While the user's decline
+     * of the setup is remembered and no root exists, DECLINED without a prompt.
      */
     State ensure(int pid, IBinder client) {
         while (true) {
@@ -280,6 +318,10 @@ final class HelloKeyRoot {
             State state = verify(seen);
             if (state.status != UserAuthKeys.NO_ROOT) return state;
             int refusal = creatable();
+            if (refusal == UserAuthKeys.DECLINED) {
+                SystemServer.log("auth: Windows Hello root setup was declined: not shown again"
+                        + " until an app opens the screen-lock setup");
+            }
             if (refusal != UserAuthKeys.OK) return State.of(refusal);
             Creation creation;
             boolean start = false;
@@ -589,6 +631,7 @@ final class HelloKeyRoot {
     private int creatable() {
         if (!mDeviceSecure.getAsBoolean()) return UserAuthKeys.UNAVAILABLE;
         if (refusedOnThisBuild()) return UserAuthKeys.REFUSED;
+        if (setupDeclined()) return UserAuthKeys.DECLINED;
         int supported;
         try {
             supported = mKeys.supported();
@@ -616,6 +659,16 @@ final class HelloKeyRoot {
                     (build + "\n").getBytes(StandardCharsets.US_ASCII));
         } catch (IOException e) {
             SystemServer.log("auth: Windows Hello root refusal not remembered: " + e);
+        }
+    }
+
+    private void rememberDecline() {
+        SystemServer.log(STAGE_SETUP_DECLINED);
+        try {
+            atomicWrite(mDeclinedFile, new byte[0],
+                    "declined\n".getBytes(StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            SystemServer.log("auth: Windows Hello root setup decline not remembered: " + e);
         }
     }
 
@@ -736,6 +789,14 @@ final class HelloKeyRoot {
         }
 
         /**
+         * Whether the user canceled the setup's dialog (Windows' UserCanceled), not the
+         * creating process's death, which cancels the dialog for it.
+         */
+        private boolean declined(WindowsHelloKeyBackend.Result result) {
+            return result.status == WindowsHelloKeyBackend.USER_CANCELED && !canceled();
+        }
+
+        /**
          * A completion that ended without an outcome (an Error, or a failure not handled
          * where it happened): UNAVAILABLE, and the credential it was making deleted unless the
          * record already names it, so that no creation is left running.
@@ -778,6 +839,7 @@ final class HelloKeyRoot {
                         && result.status != WindowsHelloKeyBackend.ALREADY_EXISTS) {
                     deleteCredential(name);
                 }
+                if (declined(result)) rememberDecline();
                 finish(State.of(canceled() ? UserAuthKeys.CANCELED : status(result.status)));
                 return;
             }
@@ -844,6 +906,7 @@ final class HelloKeyRoot {
             if (!result.succeeded()) {
                 SystemServer.log("auth: Windows Hello root's first signature ended " + result);
                 deleteCredential(name);
+                if (declined(result)) rememberDecline();
                 // The client's death during the retries is a cancel, whatever Windows said.
                 finish(State.of(canceled() ? UserAuthKeys.CANCELED : status(result.status)));
                 return;
@@ -878,6 +941,11 @@ final class HelloKeyRoot {
                 Files.deleteIfExists(mRefusalFile.toPath());
             } catch (IOException e) {
                 SystemServer.log("auth: Windows Hello root refusal not cleared: " + e);
+            }
+            try {
+                Files.deleteIfExists(mDeclinedFile.toPath());
+            } catch (IOException e) {
+                SystemServer.log("auth: Windows Hello root setup decline not cleared: " + e);
             }
             SystemServer.log("auth: Windows Hello root created");
             finish(new State(UserAuthKeys.OK, record.rootId.clone(), record.publicKey.clone()));
