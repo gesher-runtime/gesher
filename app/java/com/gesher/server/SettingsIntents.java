@@ -14,8 +14,8 @@ import java.util.Map;
  * Android Settings screens, which Gesher has no Settings APK to show.
  *
  * <p>Apps open them with an implicit {@code android.settings.*} intent (the screen-lock
- * setup also with DevicePolicyManager's {@code android.app.action.SET_NEW_PASSWORD}). On a phone the
- * Settings app always handles them, so many apps call {@code startActivity} without
+ * setup also with DevicePolicyManager's {@code android.app.action.SET_NEW_PASSWORD}). On a
+ * phone the Settings app always handles them, so many apps call {@code startActivity} without
  * resolving first and treat {@code ActivityNotFoundException} as "the app is missing"
  * (File Manager+'s app list: "Application not found" for every app). Gesher answers the
  * screens it has a counterpart for:
