@@ -60,12 +60,15 @@ import javax.crypto.spec.SecretKeySpec;
  *
  * <p>The root is lost when the credential is not found (a Windows Hello or PIN reset, a
  * cleared TPM), when its public key no longer hashes to {@code rootId}, when an unwrap's
- * signature no longer opens {@code r} ({@value #STAGE_UNWRAP_FAILED}), or when its record can
+ * signature no longer opens {@code r} ({@value #STAGE_UNWRAP_FAILED}), when its record can
  * never be read (not GKR1, an unknown version or format, or a seal that fails DPAPI's
- * integrity check): every key of that root is then permanently invalid, and the next
- * {@link #ensure} creates a new root. A root that cannot be checked now (the credential not
- * opened, the record's file not read, DPAPI unavailable or failing otherwise) is
- * UNAVAILABLE, tried again at the next call, and never replaced.
+ * integrity check), or when opening the credential, its signature or the record's seal
+ * fails with {@code NTE_BAD_KEY_STATE} ({@value #STAGE_BAD_KEY_STATE}: an administrator reset
+ * the Windows user's password, so the user's DPAPI and Windows Hello keys no longer open):
+ * every key of that root is then permanently invalid, and the next {@link #ensure} creates a
+ * new root. A root that cannot be checked now (the credential not opened, the record's file
+ * not read, DPAPI unavailable or failing otherwise) is UNAVAILABLE, tried again at the next
+ * call, and never replaced.
  *
  * <p>Step 3 of ADR 0102: {@code auth}'s transactions ({@link UserAuthReleases}) use it; no
  * app calls them yet.
@@ -76,18 +79,29 @@ final class HelloKeyRoot {
         byte[] seal(byte[] plain) throws IOException;
 
         /**
-         * The plain record. {@link Damaged} when the seal fails its integrity check (it can
-         * never be opened); any other IOException when it cannot be opened now.
+         * The plain record. {@link Damaged} when the seal fails its integrity check or the
+         * user's DPAPI key no longer opens it (it can never be opened); any other IOException
+         * when it cannot be opened now.
          */
         byte[] open(byte[] sealed) throws IOException;
     }
 
-    /** A sealed record that fails its integrity check: it can never be opened. */
+    /**
+     * A sealed record that can never be opened: it fails its integrity check, or
+     * ({@link #badKeyState}) the user's DPAPI key no longer opens it.
+     */
     static final class Damaged extends IOException {
         private static final long serialVersionUID = 1L;
+        /** NTE_BAD_KEY_STATE: the user's password was reset by an administrator. */
+        final boolean badKeyState;
 
         Damaged(String message) {
+            this(message, false);
+        }
+
+        Damaged(String message, boolean badKeyState) {
             super(message);
+            this.badKeyState = badKeyState;
         }
     }
 
@@ -144,6 +158,14 @@ final class HelloKeyRoot {
     static final String STAGE_NOT_PKCS1 = "auth.hello-key.root-signature-not-pkcs1";
     static final String STAGE_UNWRAP_FAILED = "auth.hello-key.root-unwrap-failed";
     static final String STAGE_PUBLIC_KEY_UNREADABLE = "auth.hello-key.root-public-key-unreadable";
+    /** The credential, its signature or the record's seal failed with NTE_BAD_KEY_STATE. */
+    static final String STAGE_BAD_KEY_STATE = "auth.hello-key.root-bad-key-state";
+    /**
+     * NTE_BAD_KEY_STATE ("Key not valid for use in specified state"): what DPAPI answers for
+     * data sealed before an administrator reset the Windows user's password (the old
+     * password protected the user's DPAPI key), and what the Windows Hello key answers then.
+     */
+    static final int NTE_BAD_KEY_STATE = 0x8009000B;
     /** Requests that may wait for one creation besides the one that started it. */
     static final int MAX_CREATION_WAITERS = 8;
     /** Signing right after the create dialog closes may find the app not yet in front again. */
@@ -318,6 +340,15 @@ final class HelloKeyRoot {
                 done.onResult(UserAuthKeys.NO_ROOT, null, null);
                 return;
             }
+            if (badKeyState(result)) {
+                // The user's Windows Hello key no longer signs (an administrator's password
+                // reset): the root is lost, as when Windows no longer finds it.
+                SystemServer.log(STAGE_BAD_KEY_STATE
+                        + ": the root's signature: its keys are invalid");
+                lose(record);
+                done.onResult(UserAuthKeys.NO_ROOT, null, null);
+                return;
+            }
             SystemServer.log("auth: Windows Hello root prompt ended " + result);
             done.onResult(status(result.status), null, null);
             return;
@@ -451,6 +482,11 @@ final class HelloKeyRoot {
         try {
             plain = mSealer.open(Arrays.copyOfRange(file, MAGIC.length, file.length));
         } catch (Damaged damaged) {
+            if (damaged.badKeyState) {
+                SystemServer.log(STAGE_BAD_KEY_STATE + ": the record's seal: its keys are invalid");
+                return lostLocked("its DPAPI key no longer opens it ("
+                        + damaged.getMessage() + ")");
+            }
             return lostLocked("its seal is damaged (" + damaged.getMessage() + ")");
         } catch (IOException | RuntimeException | OutOfMemoryError failed) {
             SystemServer.log("auth: Windows Hello root record not opened now: " + failed);
@@ -527,6 +563,13 @@ final class HelloKeyRoot {
             SystemServer.log("auth: Windows Hello root not found: its keys are invalid");
             return State.of(UserAuthKeys.NO_ROOT);
         }
+        if (badKeyState(opened)) {
+            // Lost, as a changed public key: the credential under its name is deleted before
+            // a new root is created (it may refuse that too; nothing depends on it).
+            SystemServer.log(STAGE_BAD_KEY_STATE
+                    + ": the root's credential: its keys are invalid");
+            return new State(UserAuthKeys.NO_ROOT, null, null, record.name);
+        }
         if (!opened.succeeded()) return State.of(UserAuthKeys.UNAVAILABLE);
         if (!Arrays.equals(sha256(opened.bytes), record.rootId)) {
             SystemServer.log("auth: Windows Hello root's public key changed: its keys are invalid");
@@ -536,6 +579,11 @@ final class HelloKeyRoot {
     }
 
     // --- creation --------------------------------------------------------------------------
+
+    /** A Windows Hello key call that failed with NTE_BAD_KEY_STATE. */
+    private static boolean badKeyState(WindowsHelloKeyBackend.Result result) {
+        return !result.succeeded() && result.hresult == NTE_BAD_KEY_STATE;
+    }
 
     /** Why no root can be created now, or OK. */
     private int creatable() {
@@ -974,9 +1022,10 @@ final class HelloKeyRoot {
 
     /**
      * User-scoped DPAPI with the root's own entropy (compat/credentials/account_crypto.c).
-     * Opening a blob that fails DPAPI's integrity check ({@link #damagedSeal}) is
-     * {@link Damaged}; every other failure, the natives' absence included, is an IOException
-     * of the moment.
+     * Opening a blob that fails DPAPI's integrity check ({@link #damagedSeal}), or that the
+     * user's DPAPI key no longer opens (NTE_BAD_KEY_STATE, after an administrator reset the
+     * user's password), is {@link Damaged}; every other failure, the natives' absence
+     * included, is an IOException of the moment.
      */
     static final class Dpapi implements Sealer {
         @Override
@@ -1001,6 +1050,7 @@ final class HelloKeyRoot {
             if (out == null) {
                 String why = "DPAPI failed: win32 0x" + Integer.toHexString(error[0]);
                 if (!protect && damagedSeal(error[0])) throw new Damaged(why);
+                if (!protect && error[0] == NTE_BAD_KEY_STATE) throw new Damaged(why, true);
                 throw new IOException(why);
             }
             if (out.length == 0) throw new IOException("DPAPI returned nothing");

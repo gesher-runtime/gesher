@@ -22,7 +22,7 @@ UserAuthReleases (ADR 0102 step 3; tests/biometrics/UserAuthKeyContracts.java.in
 the same way, the contracts also cover the Windows Hello root over a software Windows Hello
 key double (creation, the PKCS#1 v1.5 gate and its per-build refusal, lost roots, records
 that cannot be read now, through HelloKeyRoot.Dpapi over a stand-in for its natives too,
-the unwrap) and auth's four user-auth key transactions through the Binder-facing path
+NTE_BAD_KEY_STATE after an administrator's password reset, the unwrap) and auth's four user-auth key transactions through the Binder-facing path
 (handles, one redemption per confirmed handle and uid, process death and expiry, timeout
 windows and their validities across restarts, tampered requests). No Windows, WinBio,
 DPAPI or hardware-backed authentication is exercised.

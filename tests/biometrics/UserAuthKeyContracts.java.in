@@ -17,11 +17,18 @@ final class UserAuthKeyContracts {
     /** A script entry that runs {@code action} on the completing thread, then gives {@code mode}. */
     record Before(Runnable action, Object mode) { }
 
+    /** A script entry: the call fails (FAILED) with Windows' {@code hresult}. */
+    record Failed(int hresult) { }
+
+    static final int E_FAIL = 0x80004005;
+
     static final class FakeKeys implements WindowsHelloKeyBackend {
         volatile int supported = SUPPORTED;
         /** Runs once, in the next support query (then cleared). */
         volatile Runnable onSupported;
         volatile Integer openStatus;  // when set, open answers this instead
+        volatile int openHresult = E_FAIL;  // with openStatus
+        volatile String openStatusFor;  // openStatus for this name only (null: every name)
         /** Thrown once by the next create or delete, before it does anything. */
         volatile Error createError, deleteError;
         /** Thrown once by the next create or sign after its completion is on its way. */
@@ -54,7 +61,11 @@ final class UserAuthKeyContracts {
 
         public Result open(String name) {
             calls.add("open " + name);
-            if (openStatus != null) return new Result(openStatus, 0x80004005, null);
+            Integer status = openStatus;
+            String only = openStatusFor;
+            if (status != null && (only == null || only.equals(name))) {
+                return new Result(status, openHresult, null);
+            }
             KeyPair pair = credentials.get(name);
             if (pair == null) return new Result(NOT_FOUND, 0, null);
             return new Result(SUCCESS, 0, pair.getPublic().getEncoded());
@@ -81,6 +92,7 @@ final class UserAuthKeyContracts {
             Operation operation = later(completion, mode, () -> {
                 if (before != null) before.run();
                 if (mode instanceof Integer status) return new Result(status, 0, null);
+                if (mode instanceof Failed failed) return new Result(FAILED, failed.hresult(), null);
                 KeyPair pair = rsa();
                 credentials.put(name, pair);
                 if (mode == Mode.BAD_SPKI) return new Result(SUCCESS, 0, new byte[] {0x30, 3, 1, 2, 3});
@@ -105,6 +117,7 @@ final class UserAuthKeyContracts {
             Operation operation = later(completion, mode, () -> {
                 if (before != null) before.run();
                 if (mode instanceof Integer status) return new Result(status, 0, null);
+                if (mode instanceof Failed failed) return new Result(FAILED, failed.hresult(), null);
                 KeyPair pair = credentials.get(name);
                 if (pair == null) return new Result(NOT_FOUND, 0, null);
                 return new Result(SUCCESS, 0, sign(mode == Mode.HOLD ? Mode.PKCS1 : (Mode) mode,
@@ -1327,8 +1340,8 @@ final class UserAuthKeyContracts {
                         && keys.count("create") == 1,
                 "without the DPAPI natives the root is UNAVAILABLE, never lost or replaced");
         AccountSecretStore.loaded = true;
-        for (int win32 : new int[] {5 /* ERROR_ACCESS_DENIED */, 0x8009000B /* NTE_BAD_KEY_STATE */,
-                1450 /* ERROR_NO_SYSTEM_RESOURCES */}) {
+        for (int win32 : new int[] {5 /* ERROR_ACCESS_DENIED */, 1450 /* ERROR_NO_SYSTEM_RESOURCES */,
+                0x8009000D /* NTE_NO_KEY */}) {
             HostDpapi.failure = win32;
             restart();
             check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
@@ -1351,6 +1364,25 @@ final class UserAuthKeyContracts {
         HostDpapi.failure = 0;
         check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK && keys.count("create") == 2,
                 "and is replaced by the next creation");
+
+        // An administrator reset the user's password: DPAPI answers NTE_BAD_KEY_STATE.
+        Reply beforeReset = rootCall(APP, PID, false, null);
+        String resetName = keys.credentials.keySet().iterator().next();
+        String sealStage = HelloKeyRoot.STAGE_BAD_KEY_STATE + ": the record's seal";
+        long badKeyState = SystemServer.count(sealStage);
+        HostDpapi.failure = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        restart();
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
+                        && SystemServer.count(sealStage) == badKeyState + 1,
+                "a record DPAPI no longer opens (NTE_BAD_KEY_STATE, a password reset by an administrator) is a lost root, logged as root-bad-key-state");
+        HostDpapi.failure = 0;  // DPAPI seals with the user's new key
+        Reply afterReset = rootCall(APP, PID, true, new Client());
+        check(afterReset.status == UserAuthKeys.OK && keys.count("create") == 3
+                        && !Arrays.equals(afterReset.first, beforeReset.first)
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.OK,
+                "and the next creation makes a new root, which is read back");
+        check(keys.credentials.containsKey(resetName),
+                "the earlier credential cannot be named from that record, so it stays (a known leftover)");
 
         // Never readable: not GKR1, or an unknown version inside a good seal.
         fresh();
@@ -2099,6 +2131,111 @@ final class UserAuthKeyContracts {
         }
     }
 
+    // --- an administrator's password reset (NTE_BAD_KEY_STATE) -------------------------------
+
+    static int callIndex(String prefix, boolean last) {
+        synchronized (keys.calls) {
+            int found = -1;
+            for (int i = 0; i < keys.calls.size(); i++) {
+                if (keys.calls.get(i).startsWith(prefix)) {
+                    found = i;
+                    if (!last) break;
+                }
+            }
+            return found;
+        }
+    }
+
+    static void rootBadKeyState() {
+        // Opening the credential fails with NTE_BAD_KEY_STATE: the root is lost.
+        fresh();
+        Reply created = rootCall(APP, PID, true, new Client());
+        String name = keys.credentials.keySet().iterator().next();
+        AppKey key = new AppKey(BANK, perUse(BOTH), created);
+        AppKey timed = new AppKey(BANK, timeout(CRED, 60), created);
+        check(register(APP, new Client(), key).status == UserAuthKeys.OK,
+                "(a key of the root registers before the reset)");
+        String stage = HelloKeyRoot.STAGE_BAD_KEY_STATE + ": the root's credential";
+        long logged = SystemServer.count(stage);
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        keys.openStatusFor = name;
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
+                        && SystemServer.count(stage) == logged + 1,
+                "a credential Windows Hello answers NTE_BAD_KEY_STATE for is a lost root: NO_ROOT, logged as root-bad-key-state");
+        check(register(APP, new Client(), key).status == UserAuthKeys.INVALIDATED
+                        && release(APP, timed).status == UserAuthKeys.INVALIDATED,
+                "its keys are permanently invalid: INVALIDATED at REGISTER and RELEASE");
+        check(root.usableOrCreatable() && keys.count("delete") == 0 && keys.count("create") == 1,
+                "a new root can be created; nothing is deleted or created until a generation asks");
+        Reply recreated = rootCall(APP, PID, true, new Client());
+        int deletedAt = callIndex("delete " + name, false);
+        int createdAt = callIndex("create ", true);
+        check(recreated.status == UserAuthKeys.OK && keys.count("create") == 2
+                        && !Arrays.equals(recreated.first, created.first),
+                "the next ROOT with create makes a new root with a new rootId");
+        check(deletedAt >= 0 && deletedAt < createdAt && !keys.credentials.containsKey(name),
+                "the unusable credential is deleted before the new root is created");
+        check(register(APP, new Client(), key).status == UserAuthKeys.INVALIDATED
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.OK,
+                "an earlier key stays invalid under the new root, which opens");
+
+        // Its deletion fails too: the new root is made all the same.
+        fresh();
+        Reply first = rootCall(APP, PID, true, new Client());
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = HelloKeyRoot.NTE_BAD_KEY_STATE;
+        keys.openStatusFor = keys.credentials.keySet().iterator().next();
+        keys.deleteFails = true;
+        Reply despite = rootCall(APP, PID, true, new Client());
+        check(despite.status == UserAuthKeys.OK && !Arrays.equals(despite.first, first.first)
+                        && keys.count("create") == 2,
+                "a credential that cannot be deleted either does not keep a new root from being made");
+
+        // Another HRESULT on open stays a failure of the moment: nothing is lost.
+        fresh();
+        Reply kept = rootCall(APP, PID, true, new Client());
+        keys.openStatus = WindowsHelloKeyBackend.FAILED;
+        keys.openHresult = E_FAIL;
+        check(rootCall(APP, PID, false, null).status == UserAuthKeys.UNAVAILABLE
+                        && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && keys.count("create") == 1 && keys.count("delete") == 0,
+                "an open that fails with another HRESULT is UNAVAILABLE: never lost or replaced");
+        keys.openStatus = null;
+        check(Arrays.equals(rootCall(APP, PID, false, null).first, kept.first),
+                "and the same root is back afterwards");
+
+        // The root's signature fails at an unwrap.
+        String signStage = HelloKeyRoot.STAGE_BAD_KEY_STATE + ": the root's signature";
+        long signed = SystemServer.count(signStage);
+        keys.signScript.add(new Failed(E_FAIL));
+        Unwrapped failed = unwrap(root);
+        check(failed.status == UserAuthKeys.UNAVAILABLE && rootFile().exists()
+                        && Arrays.equals(rootCall(APP, PID, false, null).first, kept.first),
+                "an unwrap whose signature fails with another HRESULT: UNAVAILABLE, the root unchanged");
+        keys.signScript.add(new Failed(HelloKeyRoot.NTE_BAD_KEY_STATE));
+        Unwrapped reset = unwrap(root);
+        check(reset.status == UserAuthKeys.NO_ROOT && reset.rootKey == null
+                        && SystemServer.count(signStage) == signed + 1,
+                "an unwrap whose signature fails with NTE_BAD_KEY_STATE answers NO_ROOT, logged as root-bad-key-state");
+        check(!rootFile().exists() && keys.credentials.isEmpty()
+                        && rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT,
+                "that root is lost: its record and credential are removed");
+        Reply remade = rootCall(APP, PID, true, new Client());
+        check(remade.status == UserAuthKeys.OK && !Arrays.equals(remade.first, kept.first)
+                        && keys.count("create") == 2,
+                "and the next creation makes a new root");
+
+        // A creation Windows Hello refuses with NTE_BAD_KEY_STATE fails as any other.
+        fresh();
+        keys.createScript.add(new Failed(HelloKeyRoot.NTE_BAD_KEY_STATE));
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && !rootFile().exists(),
+                "a create that fails with NTE_BAD_KEY_STATE: UNAVAILABLE, no GKR1");
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and the next request may create the root");
+    }
+
     static void run() {
         protocol();
         rootCreation();
@@ -2109,6 +2246,7 @@ final class UserAuthKeyContracts {
         rootCreationEscapes();
         rootLost();
         rootUnreadable();
+        rootBadKeyState();
         perUseOperations();
         timeoutWindows();
         releaseNotDerived();

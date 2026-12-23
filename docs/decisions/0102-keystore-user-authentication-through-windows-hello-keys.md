@@ -1,8 +1,9 @@
 # 0102: AndroidKeyStore keys that require user authentication, released by a Windows Hello key (auth track)
 
 Status: proposed (design, phase 3 of [ADR 0091](0091-biometric-and-device-credential-via-windows-hello.md));
-the maintainer's decisions on its three questions are recorded (2026-12-22), and the probe
-has been run on a real Windows Hello machine.
+the maintainer's decisions on its three questions, and on an administrator's password reset
+after step 3, are recorded (2026-12-22), and the probe has been run on a real Windows Hello
+machine.
 Scope approved by the maintainer: keys an app marks as requiring user authentication are
 protected by a Windows Hello key and released only after a fresh Windows Hello confirmation
 (fingerprint or PIN), for that operation or within the key's validity duration; no prompt
@@ -192,8 +193,12 @@ consider only if such machines turn up, without changing the key envelope's cont
   `auth.hello-key.root-unwrap-failed`, and is treated as a lost root (below).
 - Root lost: `OpenAsync` answers `NotFound`, or the credential's public key no longer hashes
   to `rootId`, or the `GKR1` record can never be read again (malformed, or its DPAPI seal
-  damaged). Every auth-bound key of that root is then permanently invalid; a new root is
-  created at the next auth-bound key generation. A root that cannot be checked right now
+  damaged), or opening the credential, its signature or the record's DPAPI seal fails with
+  `NTE_BAD_KEY_STATE` (logged as `auth.hello-key.root-bad-key-state`): an administrator reset
+  the Windows user's password, so DPAPI no longer opens what the old password protected,
+  and the Windows Hello key fails the same way (maintainer decision 4). Every auth-bound key
+  of that root is then permanently invalid, as Android's `KeyPermanentlyInvalidatedException`;
+  a new root is created at the next auth-bound key generation. A root that cannot be checked right now
   (Windows Hello, the file or DPAPI failing for the moment) is not lost: its keys are
   unavailable until it can be, and it is never replaced meanwhile.
 
@@ -356,9 +361,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    per use; the user can touch the reader or choose the PIN.
 4. `canAuthenticate(BIOMETRIC_STRONG)` succeeds on a PC with an enrolled reader and Windows
    Hello; apps that hid fingerprint login now offer it.
-5. After a Windows Hello reset, a PIN reset ("I forgot my PIN"), clearing the TPM, or adding
-   or removing a finger (for keys invalidated by enrollment), those apps report their key
-   invalid and ask the user to log in again.
+5. After a Windows Hello reset, a PIN reset ("I forgot my PIN"), an administrator's reset of
+   the Windows user's password, clearing the TPM, or adding or removing a finger (for keys
+   invalidated by enrollment), those apps report their key invalid and ask the user to log
+   in again.
 6. Apps that confirm the device credential and then use a timeout key see Windows Hello's
    dialog without their own text.
 7. Nothing changes in the protected runtime, for keys without authentication, or for apps
@@ -378,10 +384,14 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   that were byte-identical and verify as PKCS#1 v1.5 SHA-256, not as PSS; `delete`
   succeeded. So (a) holds: the gate passed on that machine, and decision 1 checks it on
   every other.
-- **Still to measure on real machines**: whether a `sign` right after `create` in the same
-  process prompts again (the probe ran them as separate processes); behavior over Remote
-  Desktop; the same results on Windows 11 builds 22621 and 26100 and on a PC without a
-  TPM; the definitions of the two unnamed interfaces above, once published.
+- **Still to measure on real machines**: which calls answer `NTE_BAD_KEY_STATE` after an
+  administrator resets a local account's password (DPAPI's `CryptUnprotectData` on `GKR1`,
+  `OpenAsync`, `RequestSignAsync`), and whether a domain account offline from its domain
+  controller can answer it for a while and then recover (it would lose its root here);
+  whether a `sign` right after `create` in the same process prompts again (the probe ran
+  them as separate processes); behavior over Remote Desktop; the same results on Windows 11
+  builds 22621 and 26100 and on a PC without a TPM; the definitions of the two unnamed
+  interfaces above, once published.
 - **Host contract tests** (`tools/test_android_keystore.py`, `AndroidKeyStoreContractTest`):
   with an in-process double of the four `auth` transactions and a software root: handles
   for every primitive; per-use refusal before confirmation with Android's exception per
@@ -398,7 +408,9 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   no second prompt on the same Windows build and one new attempt after a build change.
   Since step 3 these contracts cover the root (creation, the PKCS#1 v1.5 gate with PSS,
   garbage and other-key doubles, the per-build refusal, lost roots, records that cannot be
-  read now against records that never can, the creation's waiters and deaths, the unwrap)
+  read now against records that never can, `NTE_BAD_KEY_STATE` from DPAPI, `OpenAsync` and
+  an unwrap as a lost root against other HRESULTs, the creation's waiters and deaths, the
+  unwrap)
   and the four transactions (handles across uids, one redemption, process death, expiry,
   the timeout clock and its validities across restarts, tampered package, policy and `E`); the STRONG matrix, `operationId` routing, result
   types and prompt cancellation come with step 5.
@@ -458,7 +470,12 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    read (not `GKR1`, an unknown version or format, or a seal DPAPI rejects as damaged:
    `ERROR_INVALID_DATA`, `NTE_BAD_DATA`, `CRYPT_E_BAD_MSG`, its Win32 error passed up from
    `account_crypto.c`), like a credential not found, a changed public key or an unwrap that
-   fails the AES-GCM tag, is a lost root. `UserAuthReleases` serves `ROOT` (with a create flag: only a
+   fails the AES-GCM tag, is a lost root. So is `NTE_BAD_KEY_STATE` from DPAPI on the record,
+   from `OpenAsync` (the credential is then deleted before the new root is created, like one
+   whose public key changed; the DPAPI case cannot name it, so it stays) or from an unwrap's
+   `RequestSignAsync` (record and credential removed), each logged as
+   `auth.hello-key.root-bad-key-state` with where it failed (maintainer decision 4). Any
+   other failing HRESULT stays `UNAVAILABLE`. `UserAuthReleases` serves `ROOT` (with a create flag: only a
    generation creates), `REGISTER`, `REDEEM` and `RELEASE` on `auth` through
    `StandIn.Extension` (`UserAuthKeys` holds the codes, statuses, the policy's encoding,
    the HKDF info and the derivation the app's provider will share); a uid keeps at most 16
@@ -512,3 +529,12 @@ The three questions this record asked were answered as its recommendations:
    Hello reset). There is no Gesher setting to create it ahead of time.
 3. **Protected runtime.** Not in this first track. A later phase lets the desktop-user
    host sign the root challenge for the protected runtime (implementation step 7).
+
+After step 3 the maintainer decided:
+
+4. **An administrator's password reset.** When an administrator resets the Windows user's
+   password, the user's DPAPI and Windows Hello keys answer `NTE_BAD_KEY_STATE`. Step 3
+   treated that as a root that cannot be checked now, which is never replaced, so the user's
+   auth-bound keys stayed unavailable for good and no new ones could be made. It is a lost
+   root (decision 1): its keys become permanently invalid, as Android reports
+   `KeyPermanentlyInvalidatedException`, and the app can make new ones under a new root.
