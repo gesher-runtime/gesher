@@ -337,8 +337,22 @@ given (`installation-state`, its `<desktop SID>` folder and that folder's
 `desktop-<profile hash>` folders) and removes the grant, in the same run, from
 every folder of the chain that carries it; the folder the record names (for
 `data.installation-state-profile`, one of the profile folders) must carry it.
-Every folder of the chain is checked before the first change, so a refusal
-anywhere changes nothing. The
+**Continue** also gave every file directly in such a folder that inherits its
+permissions an inherited copy of the grant, and the broker reads some of those
+files (`documents-drive`, the `revoked.*` markers) by name; removing the
+folder's entry does not remove those copies, so the helper removes them from
+those files in the same run, before it changes the folders. A file there that
+the desktop user owns, any other entry for the desktop user on it (an explicit
+one, another access mask, a deny) or access for anyone other than SYSTEM,
+Administrators, OWNER RIGHTS, a service or an AppContainer package is refused
+(exit code `11`); so is a folder directly in it that inherited the grant
+(the broker creates its own folders there, such as the per-app folders, the
+migration folders and `data-conflict-recovery`, with protected permissions,
+which Continue does not change, and leaves them as they are). A link, or a
+file with a second hard link, is refused as a link (exit code `12`). Every
+folder of the chain, and every file and folder directly in each folder to
+repair, is checked before the first change, so a refusal anywhere changes
+nothing. The
 dialog reports the result: removed, with an offer to start the device again;
 administrator approval declined; the record does not show this grant;
 different permissions, a link or an unsupported drive (refused, nothing
@@ -360,10 +374,10 @@ export diagnostics.
 
 | Helper exit code (`-FromStartupRecord`) | Meaning |
 | --- | --- |
-| `0` | The grant was removed and verified (for the installation-state chain, from each folder that carried it); a backup was written in each folder repaired |
-| `10` | The last startup record does not show this grant, or the directory it names no longer exists; nothing changed |
+| `0` | The grant was removed and verified (for the installation-state chain, from each folder that carried it and, as its inherited copy, from the files directly in those folders); a backup was written in each folder repaired, and one for each file repaired in its folder |
+| `10` | The last startup record does not show this grant, or the directory it names no longer exists (for `data.installation-state-profile`, there is no profile folder); nothing changed |
 | `11` | Different or unexpected permissions or ownership; refused, nothing changed |
-| `12` | A link or a location other than a fixed local drive; refused, nothing changed |
+| `12` | A link (for the installation-state chain, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
 | `13` | The startup record could not be read; nothing changed |
 | other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it); export diagnostics |
 
@@ -398,21 +412,29 @@ AppContainer grants. It flushes a create-new, administrator-protected DACL backu
 inside the repaired directory, using a root-relative native create on the held
 directory handle with reparse refusal, before removing that **one ACE**. The resulting
 DACL is verified on the same held directory object. For the installation-state
-targets, the helper pins the Program Files path, the broker's directory and
+targets, the helper pins the 64-bit Program Files path (the broker's own
+`FOLDERID_ProgramFilesX64`, not the process environment), the broker's directory and
 `installation-state`, the `<desktop SID>` folder named by the validated SID and
 every folder in it named `desktop-` followed by 64 lower-case hexadecimal
-digits (it opens no other name), and accepts only a SYSTEM-owned protected DACL
-with SYSTEM and Administrators full control, optionally OWNER RIGHTS limited to
-read control, and exactly the Explorer grant: the broker accepts no runtime or
-AppContainer grant on these folders, so neither does the repair. A folder of
-the chain without any entry for the desktop user is left as it is. Owner, SACL, all other ACEs,
-application files and descendant DACLs remain unchanged. The protected
+digits (at most 64; it opens no other name), and accepts only a protected DACL
+owned by SYSTEM or, as the broker also accepts, Administrators (the owner is
+left as it is), with SYSTEM and Administrators full control, optionally OWNER
+RIGHTS limited to read control, and exactly the Explorer grant: the broker
+accepts no runtime or AppContainer grant on these folders, so neither does the
+repair. A folder of the chain without any entry for the desktop user is left
+as it is. It then opens every entry directly in each folder to repair (at most
+4096) relative to the held folder, without following links, and removes from
+each file the one inherited copy of the Explorer grant, with its own
+create-new backup in that folder and a readback on the same file, under the
+rules above; it opens nothing below those entries. Owner, SACL and all other
+ACEs remain unchanged; for the ProgramData targets, application files and
+descendant DACLs remain unchanged too. The protected
 inheritance boundary is preserved; Windows may normalize the DACL's
 `AUTO_INHERITED` bookkeeping flag. The native startup trust check stays strict;
 this is an explicit repair, never an automatic bypass.
 
 The command prints the backup location (for the installation-state chain, one
-per repaired folder) and only reports that repair.
+per repaired folder and file) and only reports that repair.
 It does not certify the integrity of data previously exposed through altered
 permissions, repair other directories, or promise that Android will start. If
 another startup failure remains, export diagnostics again. Unknown trustees or
@@ -619,8 +641,9 @@ opens; the protected startup then refuses to start (`win32=5` with
 `private_directory_reason=ace_desktop_user`, for the broker's folders at
 `stage=data.installation-state-root`, `-owner` or `-profile`). **Repair
 permissions…** removes that permission from the `installation-state` folders
-and from the top two `Gesher Protected Android` folders only (see above), not
-from the data folders below them.
+(and its inherited copies from the files directly in them) and from the top
+two `Gesher Protected Android` folders only (see above), not from the data
+folders below them.
 
 That directory also holds records of the protected data folder in use: for
 each app, `package-identity-<id>.journal` (whether the app runs isolated, and
