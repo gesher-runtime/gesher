@@ -25,7 +25,8 @@ foreach ($name in 'ConvertFrom-SpecialAccessOutput', 'Invoke-PanelSpecialAccess'
         'Test-PanelPackageName', 'Test-PanelSpecialAccessOp', 'Read-AppSpecialAccessResult',
         'Read-SetSpecialAccessResult', 'Get-AppSpecialAccess', 'Set-AppSpecialAccess', 'ConvertFrom-PanelRequest',
         'Receive-PanelResultTokens', 'Write-PanelLog', 'Get-PanelVisitIdentity',
-        'Send-PanelSettingsShown', 'Send-PanelSettingsClosed', 'Update-PanelVisitReports', 'Complete-PanelVisitReportsOnExit') {
+        'Send-PanelSettingsShown', 'Send-PanelSettingsClosed', 'Update-PanelVisitReports', 'Set-PanelVisitRetry',
+        'Complete-PanelVisitReportsOnExit') {
     $functions = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -33,7 +34,9 @@ foreach ($name in 'ConvertFrom-SpecialAccessOutput', 'Invoke-PanelSpecialAccess'
     if ($functions.Count -ne 1) { throw "Expected one production function: $name" }
     . ([scriptblock]::Create($functions[0].Extent.Text))
 }
-foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeoutMs', '$script:OrphanSpecialAccessWorkers', '$script:PanelVisitReports') {
+foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeoutMs', '$script:OrphanSpecialAccessWorkers', '$script:PanelVisitReports',
+        '$script:PanelVisitElevationRefused', '$script:PanelVisitTransientStatus', '$script:PanelVisitApprovalRetrySeconds',
+        '$script:PanelVisitReportAttempts') {
     $assignments = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq $variable
@@ -221,7 +224,8 @@ Start-Sleep -Seconds 60
 "@)
     $watch.Restart()
     $result = Invoke-PanelSpecialAccess @('com.example.app')
-    Assert-Access ($result.ExitCode -eq -1 -and $watch.ElapsedMilliseconds -lt 20000) 'A launcher that does not answer is given up'
+    Assert-Access ($result.ExitCode -eq -1 -and $result.TimedOut -eq $true -and $watch.ElapsedMilliseconds -lt 20000) 'A launcher that does not answer is given up, marked as timed out'
+    Assert-Access ($null -eq (Read-AppSpecialAccessResult $result) -and $null -eq (Read-SetSpecialAccessResult $result 'android:write_settings')) 'A timed-out query or change is still a failure to its readers'
     $childId = [int]([IO.File]::ReadAllText($childFile))
     Start-Sleep -Milliseconds 500
     $alive = Get-Process -Id $childId -ErrorAction SilentlyContinue

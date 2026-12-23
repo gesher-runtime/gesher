@@ -34,6 +34,8 @@ function ConvertFrom-SpecialAccessOutput([string[]] $lines) {
 
 # Runs gesher-app special-access in its own process (the script ends with exit), hidden;
 # the device authenticates it as the host shell. Returns its exit code and output lines.
+# A launcher that has not exited after SpecialAccessTimeoutMs (on the protected runtime,
+# possibly an administrator approval left unanswered) is ended: ExitCode -1 with TimedOut.
 # Runs in a background runspace for the dialog (Start-PanelSpecialAccess): never on the UI thread.
 function Invoke-PanelSpecialAccess([string[]] $arguments,
         [ValidateSet('special-access', 'device-admin', 'settings-shown', 'settings-closed', 'open-by-default')] [string] $command = 'special-access') {
@@ -59,7 +61,7 @@ function Invoke-PanelSpecialAccess([string[]] $arguments,
                 $null = $killer.WaitForExit(10000); $killer.Dispose()
             } catch { }
             try { if (-not $process.HasExited) { $process.Kill() } } catch { }
-            return [PSCustomObject]@{ ExitCode = -1; Lines = @() }
+            return [PSCustomObject]@{ ExitCode = -1; Lines = @(); TimedOut = $true }
         }
         $process.WaitForExit()
         $null = $errors.Result
