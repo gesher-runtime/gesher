@@ -835,7 +835,7 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   else if (command == L"backup") request.operation = PrivateDeviceOperation::kBackup;
   else if (command == L"sync-shortcuts") request.operation = PrivateDeviceOperation::kList;
   else if (command == L"launch") request.operation = PrivateDeviceOperation::kLaunch;
-  else if (AnyOf(command, {L"proxy", L"windows", L"special-access", L"device-admin", L"accounts",
+  else if (AnyOf(command, {L"proxy", L"windows", L"special-access", L"runtime-permissions", L"device-admin", L"accounts",
       L"settings-closed", L"settings-shown", L"spell-checker", L"mobile-data", L"app-isolation",
       L"view", L"toast-activated", L"network-access", L"desktop-settings", L"sync-shortcuts"})) {
     request.operation = PrivateDeviceOperation::kCommand; first_argument = start;

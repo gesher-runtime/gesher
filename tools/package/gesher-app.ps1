@@ -86,7 +86,7 @@ $trustedAppContainer = $true
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
 if ($Arguments.Count -gt 0 -and $Arguments -notcontains '--single-process' -and $Arguments -notcontains '--system-server') {
   $privateCommands = @('start','status','list','shutdown','install','uninstall','clear-data','backup','launch',
-    'proxy','windows','special-access','device-admin','accounts','settings-closed','settings-shown',
+    'proxy','windows','special-access','runtime-permissions','device-admin','accounts','settings-closed','settings-shown',
     'spell-checker','mobile-data','app-isolation','view','toast-activated','network-access','sync-shortcuts')
   if ($privateCommands -contains $Arguments[0] -or $Arguments[0] -match '\.(apk|apks|apkm|xapk)$') {
     $native = Join-Path $scriptRoot 'gesher-app.exe'

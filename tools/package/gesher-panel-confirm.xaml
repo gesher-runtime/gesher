@@ -50,12 +50,22 @@
                 <StackPanel>
                 <TextBlock Name="DialogMessage" FontSize="15" FontWeight="Normal" Foreground="{StaticResource OnSurfaceVariantBrush}" TextWrapping="Wrap" Margin="0,0,0,6"/>
                 <TextBlock Name="DialogDetail" FontSize="13" Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                <StackPanel Name="RuntimePermissionPanel" Margin="0,18,0,0" Visibility="Collapsed">
+                    <TextBlock Name="RuntimePermissionTitle" FontSize="12" FontWeight="SemiBold"
+                               Foreground="{StaticResource OnSurfaceVariantBrush}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                    <TextBlock Name="RuntimePermissionStatus" FontSize="12"
+                               Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                    <StackPanel Name="RuntimePermissionList"/>
+                    <TextBlock Name="RuntimePermissionError" FontSize="12"
+                               Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
+                </StackPanel>
                 <StackPanel Name="SwitchPanel" Margin="0,12,0,0" Visibility="Collapsed">
                     <TextBlock Name="SwitchTitle" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceVariantBrush}" TextWrapping="Wrap" Margin="0,0,0,6"/>
                     <TextBlock Name="SwitchStatus" FontSize="12" Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
                     <StackPanel Name="SwitchList"/>
                     <TextBlock Name="SwitchError" FontSize="12" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
                 </StackPanel>
+
                 <Button Name="BtnRevokeAdmin" HorizontalAlignment="Left" Margin="0,12,0,0" Visibility="Collapsed"/>
                 <TextBlock Name="AdminStatus" FontSize="13" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
                 </StackPanel>
