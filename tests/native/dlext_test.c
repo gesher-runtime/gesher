@@ -529,9 +529,9 @@ static int run(void) {
     size_t span = span_of("libdlext_a.so", NULL);
     snprintf(expect, sizeof(expect),
              "dlopen failed: reserved address space %zd smaller than %zd bytes needed for \"%s\"",
-             (ssize_t)g_page - (ssize_t)span, (ssize_t)span,
+             (ssize_t)span - (ssize_t)g_page, (ssize_t)span,
              realpath(path, real) ? real : path);
-    check("  with bionic's message: reserved_size - span, span and the file's path",
+    check("  with bionic's message: span - reserved_size (positive), span and the file's path",
           span != 0 && strcmp(error, expect) == 0);
     if (strcmp(error, expect) != 0) printf("    expected: %s\n", expect);
   }
