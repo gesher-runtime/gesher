@@ -12,7 +12,8 @@ find_path(GESHER_CREDENTIAL_JNI jni.h
 add_library(gesher_account_crypto SHARED "${CMAKE_CURRENT_LIST_DIR}/account_crypto.c")
 target_include_directories(gesher_account_crypto PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/include" "${GESHER_CREDENTIAL_JNI}")
-target_link_libraries(gesher_account_crypto PRIVATE crypt32 kernel32 shell32 user32 gdi32)
+target_link_libraries(gesher_account_crypto PRIVATE crypt32 kernel32 shell32 user32 gdi32
+  advapi32 netapi32)
 set_target_properties(gesher_account_crypto PROPERTIES
   PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "gesher_account_crypto")
 target_compile_options(gesher_account_crypto PRIVATE -UNOGDI -Wall -Wextra -Werror)

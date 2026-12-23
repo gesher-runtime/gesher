@@ -14,6 +14,10 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <shellapi.h>
+#include <ntsecapi.h>
+#include <dsgetdc.h>
+#include <lmcons.h>
+#include <lmapibuf.h>
 #include <jni.h>
 #include <stdio.h>
 #include <string.h>
@@ -155,6 +159,90 @@ Java_com_gesher_server_HelloKeyRoot_nativeCrypt(JNIEnv* env, jclass cls, jbyteAr
     (*env)->SetIntArrayRegion(env, error, 0, 1, &code);
   }
   return result;
+}
+
+/* The system server's logon session (its token's AuthenticationId), 0 when it cannot be
+ * read: the keystore's Windows Hello root counts a record DPAPI answers NTE_BAD_KEY_STATE for
+ * as lost only once it failed in two logon sessions (ADR 0102 section 1, decision 4). */
+JNIEXPORT jlong GESHER_NATIVE
+Java_com_gesher_server_HelloKeyRoot_nativeLogonSession(JNIEnv* env, jclass cls) {
+  (void)cls;
+  if (!RequireServer(env)) return 0;
+  HANDLE token = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+  TOKEN_STATISTICS statistics;
+  DWORD size = 0;
+  const BOOL ok = GetTokenInformation(token, TokenStatistics, &statistics,
+                                      sizeof(statistics), &size);
+  CloseHandle(token);
+  if (!ok) return 0;
+  return (jlong)(((ULONGLONG)(DWORD)statistics.AuthenticationId.HighPart << 32)
+      | (ULONGLONG)statistics.AuthenticationId.LowPart);
+}
+
+/* HelloKeyRoot.Account's answers. */
+enum { KEYSTORE_ACCOUNT_UNKNOWN = -1, KEYSTORE_ACCOUNT_LOCAL = 0,
+       KEYSTORE_DOMAIN_REACHABLE = 1, KEYSTORE_DOMAIN_UNREACHABLE = 2 };
+
+/* Whether the Windows user is a domain account, and then whether its domain controller
+ * answers now (DsGetDcName, rediscovered; it may block for seconds). A local account, one
+ * signed in with a Microsoft account, and an Entra ID account (S-1-12) are LOCAL: their
+ * DPAPI does not wait for a domain controller. Anything that cannot be read is UNKNOWN. */
+JNIEXPORT jint GESHER_NATIVE
+Java_com_gesher_server_HelloKeyRoot_nativeDomainController(JNIEnv* env, jclass cls) {
+  (void)cls;
+  if (!RequireServer(env)) return KEYSTORE_ACCOUNT_UNKNOWN;
+  HANDLE token = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return KEYSTORE_ACCOUNT_UNKNOWN;
+  union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } owner;
+  DWORD size = 0;
+  const BOOL read = GetTokenInformation(token, TokenUser, &owner, sizeof(owner), &size);
+  CloseHandle(token);
+  if (!read || owner.user.User.Sid == NULL || !IsValidSid(owner.user.User.Sid)) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  PSID user = owner.user.User.Sid;
+  /* Only S-1-5-21-... accounts can belong to an Active Directory domain. */
+  static const SID_IDENTIFIER_AUTHORITY nt = {SECURITY_NT_AUTHORITY};
+  const PSID_IDENTIFIER_AUTHORITY authority = GetSidIdentifierAuthority(user);
+  if (memcmp(authority, &nt, sizeof(nt)) != 0 || *GetSidSubAuthorityCount(user) < 1
+      || *GetSidSubAuthority(user, 0) != SECURITY_NT_NON_UNIQUE) {
+    return KEYSTORE_ACCOUNT_LOCAL;
+  }
+  /* The account's domain against this computer's own account domain. */
+  BYTE domain_sid[SECURITY_MAX_SID_SIZE];
+  DWORD domain_size = sizeof(domain_sid);
+  if (!GetWindowsAccountDomainSid(user, (PSID)domain_sid, &domain_size)) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  LSA_OBJECT_ATTRIBUTES attributes;
+  ZeroMemory(&attributes, sizeof(attributes));
+  LSA_HANDLE policy = NULL;
+  if (LsaOpenPolicy(NULL, &attributes, POLICY_VIEW_LOCAL_INFORMATION, &policy) != 0) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  PPOLICY_ACCOUNT_DOMAIN_INFO local = NULL;
+  const NTSTATUS queried = LsaQueryInformationPolicy(policy, PolicyAccountDomainInformation,
+                                                     (PVOID*)&local);
+  LsaClose(policy);
+  if (queried != 0 || local == NULL) return KEYSTORE_ACCOUNT_UNKNOWN;
+  const BOOL same = local->DomainSid != NULL && EqualSid((PSID)domain_sid, local->DomainSid);
+  LsaFreeMemory(local);
+  if (same) return KEYSTORE_ACCOUNT_LOCAL;
+  WCHAR name[257];
+  WCHAR domain[257];
+  DWORD name_length = sizeof(name) / sizeof(name[0]);
+  DWORD domain_length = sizeof(domain) / sizeof(domain[0]);
+  SID_NAME_USE use;
+  if (!LookupAccountSidW(NULL, user, name, &name_length, domain, &domain_length, &use)
+      || domain_length == 0) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  PDOMAIN_CONTROLLER_INFOW controller = NULL;
+  const DWORD found = DsGetDcNameW(NULL, domain, NULL, NULL,
+                                   DS_FORCE_REDISCOVERY | DS_IS_FLAT_NAME, &controller);
+  if (controller != NULL) NetApiBufferFree(controller);
+  return found == ERROR_SUCCESS ? KEYSTORE_DOMAIN_REACHABLE : KEYSTORE_DOMAIN_UNREACHABLE;
 }
 
 #include "keystore_crypto.inc"

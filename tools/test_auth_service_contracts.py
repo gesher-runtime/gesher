@@ -22,8 +22,9 @@ UserAuthReleases (ADR 0102 step 3; tests/biometrics/UserAuthKeyContracts.java.in
 the same way, the contracts also cover the Windows Hello root over a software Windows Hello
 key double (creation, the PKCS#1 v1.5 gate and its per-build refusal, lost roots, records
 that cannot be read now, through HelloKeyRoot.Dpapi over a stand-in for its natives too,
-NTE_BAD_KEY_STATE after an administrator's password reset, a setup the user declines and
-its offer again, the unwrap) and auth's four user-auth key transactions through the Binder-facing path
+NTE_BAD_KEY_STATE after an administrator's password reset against a domain away for now
+(a seal round trip, two logon sessions, the domain controller, the record set aside), a
+setup the user declines and its offer again, the unwrap) and auth's four user-auth key transactions through the Binder-facing path
 (handles, one redemption per confirmed handle and uid, process death and expiry, timeout
 windows and their validities across restarts, tampered requests). No Windows, WinBio,
 DPAPI or hardware-backed authentication is exercised.
@@ -75,12 +76,17 @@ SOURCES = {
                                          "final class UserAuthReleases",
                                          "final class UserAuthReleases"),
 }
-# The root's DPAPI is the only native declaration replaced: the contracts give the root a
-# sealer double, and the host has no DPAPI; HostDpapi stands in for the natives' answers
-# (none loaded, a Win32 error, or a reversible transformation) to exercise HelloKeyRoot.Dpapi.
-ROOT_NATIVE = ("private static native byte[] nativeCrypt(byte[] bytes, boolean protect, int[] error);",
-               "private static byte[] nativeCrypt(byte[] bytes, boolean protect, int[] error) {"
-               " return HostDpapi.crypt(bytes, protect, error); }")
+# The root's DPAPI and account natives are the only native declarations replaced: the
+# contracts give the root a sealer and an account double, and the host has no DPAPI;
+# HostDpapi stands in for the natives' answers (none loaded, a Win32 error, a key the
+# password reset replaced, or a reversible transformation; a logon session and a domain
+# controller's answer) to exercise HelloKeyRoot.Dpapi.
+ROOT_NATIVES = {
+    "byte[] nativeCrypt(byte[] bytes, boolean protect, int[] error)":
+        "return HostDpapi.crypt(bytes, protect, error);",
+    "long nativeLogonSession()": "return HostDpapi.logonSession;",
+    "int nativeDomainController()": "return HostDpapi.domainController;",
+}
 
 
 def read(relative: str, ref: str | None) -> str:
@@ -123,9 +129,14 @@ def main() -> None:
                 source = source.replace(old, "private static " + declaration + " { " + body + " }")
         if marker == "// PRODUCTION_HELLO_KEY_ROOT":
             declarations = re.findall(r"\bstatic native ", source)
-            if source.count(ROOT_NATIVE[0]) != 1 or len(declarations) != 1:
-                raise SystemExit(f"{relative}: expected exactly the JNI declaration nativeCrypt")
-            source = source.replace(*ROOT_NATIVE)
+            if len(declarations) != len(ROOT_NATIVES):
+                raise SystemExit(f"{relative}: expected exactly the JNI declarations "
+                                 + ", ".join(ROOT_NATIVES))
+            for declaration, body in ROOT_NATIVES.items():
+                old = "private static native " + declaration + ";"
+                if source.count(old) != 1:
+                    raise SystemExit(f"{relative}: expected one JNI declaration {declaration}")
+                source = source.replace(old, "private static " + declaration + " { " + body + " }")
         if public not in source:
             raise SystemExit(f"{relative}: expected '{public}'")
         harness = harness.replace(marker, source.replace(public, private, 1))

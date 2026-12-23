@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -124,12 +125,19 @@ public final class SettingsIntentsTest {
         Class<?> centerClass = Class.forName("com.gesher.server.ControlCenter");
         Field center = centerClass.getDeclaredField("sOpen");
         center.setAccessible(true);
+        Field lockScreen = atmClass.getDeclaredField("sLockScreenSetupOpened");
+        lockScreen.setAccessible(true);
         Object previousPage = page.get(null);
         Object previousNotifications = notifications.get(null);
         Object previousCenter = center.get(null);
+        Object previousLockScreen = lockScreen.get(null);
         List<String> pages = new ArrayList<>();
         List<String> centers = new ArrayList<>();
+        List<Object> lockScreenSetups = new ArrayList<>();
         try {
+            // Opening the screen-lock setup offers a declined Windows Hello root setup again
+            // (ADR 0102 section 1, maintainer decision 5); recorded here instead.
+            lockScreen.set(null, (Consumer<Object>) auth -> lockScreenSetups.add(auth));
             page.set(null, (Predicate<String>) uri -> pages.add(uri));
             notifications.set(null, (Predicate<String>) uri -> pages.add("notifications:" + uri));
             center.set(null, (Predicate<String>) pkg -> centers.add(String.valueOf(pkg)));
@@ -257,10 +265,46 @@ public final class SettingsIntentsTest {
                     "gesher.services", null, null, -1, null);
             require(Integer.valueOf(ActivityManager.START_INTENT_NOT_RESOLVED).equals(failed),
                     "failed Windows Settings launch reported success");
+            require(lockScreenSetups.isEmpty(),
+                    "a screen other than the screen-lock setup offered the root setup again: "
+                            + lockScreenSetups.size());
+
+            // Android's screen-lock and biometric setup: Windows' sign-in options, and a
+            // declined Windows Hello root setup is offered again.
+            pages.clear();
+            page.set(null, (Predicate<String>) uri -> pages.add(uri));
+            String[] lockScreenActions = {
+                    "android.settings.SECURITY_SETTINGS",
+                    "android.settings.BIOMETRIC_ENROLL",
+                    "android.settings.FINGERPRINT_ENROLL",
+                    "android.app.action.SET_NEW_PASSWORD",  // DevicePolicyManager's
+            };
+            for (int i = 0; i < lockScreenActions.length; i++) {
+                require(started(start, atm, new Intent(lockScreenActions[i])),
+                        lockScreenActions[i] + " not handled");
+                require(pages.size() == i + 1
+                                && "ms-settings:signinoptions".equals(pages.get(i)),
+                        lockScreenActions[i] + " did not open Windows' sign-in options: " + pages);
+                require(lockScreenSetups.size() == i + 1,
+                        lockScreenActions[i] + " did not offer the root setup again");
+            }
+            require(started(start, atm, new Intent("android.settings.WIFI_SETTINGS")),
+                    "Wi-Fi settings not handled");
+            require(lockScreenSetups.size() == lockScreenActions.length,
+                    "Wi-Fi settings offered the root setup again");
+            page.set(null, (Predicate<String>) uri -> false);
+            Object notOpened = start.invoke(atm, null,
+                    new Intent("android.settings.SECURITY_SETTINGS"), null, "gesher.services",
+                    null, null, -1, null);
+            require(Integer.valueOf(ActivityManager.START_INTENT_NOT_RESOLVED).equals(notOpened)
+                            && lockScreenSetups.size() == lockScreenActions.length,
+                    "a screen-lock setup that did not open offered the root setup again");
+            System.out.println("SettingsIntentsTest: the screen-lock setup opens Windows' sign-in options and offers the root setup again");
         } finally {
             page.set(null, previousPage);
             notifications.set(null, previousNotifications);
             center.set(null, previousCenter);
+            lockScreen.set(null, previousLockScreen);
         }
 
         // The request file: one line, replaced whole.

@@ -166,6 +166,16 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     /** A fixed ms-settings: page for an Android Settings screen (SettingsIntents). */
     static volatile java.util.function.Predicate<String> sOpenSettingsPage = WindowsHost::openUrl;
 
+    /**
+     * Android's screen-lock or biometric setup opened Windows' sign-in options
+     * (SettingsIntents.LOCK_SCREEN_SETUP): auth (null before it is set) offers a declined
+     * Windows Hello root setup again. The tests replace it
+     * (gesher.services.SettingsIntentsTest).
+     */
+    static volatile java.util.function.Consumer<AuthService> sLockScreenSetupOpened = auth -> {
+        if (auth != null) auth.lockScreenSetupOpened();
+    };
+
     /** Per-app Settings screens' results, answered as the Control Center's details close. */
     private volatile SettingsResults mSettingsResults;
     private final Object mSettingsResultsLock = new Object();
@@ -4001,9 +4011,9 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     }
                     if (SettingsIntents.LOCK_SCREEN_SETUP.equals(settings.windowsUri)) {
                         // Android's screen-lock or biometric setup: a Windows Hello root
-                        // setup the user declined is offered again (ADR 0102 decision 1).
-                        AuthService auth = mAuth;
-                        if (auth != null) auth.lockScreenSetupOpened();
+                        // setup the user declined is offered again (ADR 0102 section 1,
+                        // maintainer decision 5).
+                        sLockScreenSetupOpened.accept(mAuth);
                     }
                     if (pending != null) {
                         pending.releaseCover = coverWithSettings(source, sourceProcess, intent);

@@ -178,15 +178,27 @@ consider only if such machines turn up, without changing the key envelope's cont
   the user cancels Windows Hello's dialog for the create or the first signature
   (`UserCanceled`, not the requesting process's death), that request ends `CANCELED` and the
   decline is remembered in `data/system/keystore-root-declined` (logged as
-  `auth.hello-key.root-setup-declined`). While it is and no root exists, a generation gets
-  `DECLINED` without a prompt and fails as on a phone without a secure lock screen (today's
-  refusals), and the root is not creatable for section 5 (no `STRONG`). The setup is
-  offered again when an app opens Android's screen-lock or biometric setup
-  (`Settings.ACTION_SECURITY_SETTINGS`, `ACTION_BIOMETRIC_ENROLL`,
-  `ACTION_FINGERPRINT_ENROLL`), which Gesher answers with Windows' sign-in options: that is
-  how Android's apps send the user to set up what their keys need, and the next generation
-  shows the setup again. A root, once made, clears the decline. There is no separate Gesher
-  setting for it (decision 2).
+  `auth.hello-key.root-setup-declined`). The decline is global for the Windows user, as
+  Android's missing screen lock is for the device: while it is remembered and no root
+  exists, a generation from any app gets `DECLINED` without a prompt and fails as on a
+  phone without a secure lock screen (section 4), and the root is not creatable for
+  section 5 (no `STRONG`). The setup is offered again when an app opens Android's
+  screen-lock or biometric setup (`Settings.ACTION_SECURITY_SETTINGS`,
+  `ACTION_BIOMETRIC_ENROLL`, `ACTION_FINGERPRINT_ENROLL`,
+  `DevicePolicyManager.ACTION_SET_NEW_PASSWORD`), which Gesher answers with Windows'
+  sign-in options: that is how Android's apps send the user to set up what their keys
+  need, and the next generation shows the setup again. A root that is made clears the
+  decline before its record is written, and a root found usable clears one left behind. A
+  request that started its creation checks the refusal and the decline again under the
+  root's lock, so a creation that the user canceled just before cannot be followed by a
+  second prompt. There is no separate Gesher setting for it (maintainer decision 2).
+  Known limits (follow-ups): a cancel is counted as a decline whenever the requesting
+  process is still alive, also when the user closed the app's window rather than the
+  dialog (Gesher cannot cheaply tell whether that window still existed when the dialog
+  ended; the Windows Hello key natives would have to report it); and Windows Hello being
+  removed and set up again, or a finger enrolled, does not clear the decline, because
+  Gesher does not observe Windows Hello's availability or enrollment changes (it asks
+  Windows at each request); an app that sends the user to the biometric enrollment does.
 - **The signature must be deterministic, checked at creation.** Before anything is
   wrapped, the system server verifies that first signature `sig(c)` as RSA PKCS#1 v1.5
   with SHA-256 against the credential's public key (the SPKI `RetrievePublicKey` returns).
@@ -206,14 +218,42 @@ consider only if such machines turn up, without changing the key envelope's cont
   `auth.hello-key.root-unwrap-failed`, and is treated as a lost root (below).
 - Root lost: `OpenAsync` answers `NotFound`, or the credential's public key no longer hashes
   to `rootId`, or the `GKR1` record can never be read again (malformed, or its DPAPI seal
-  damaged), or opening the credential, its signature or the record's DPAPI seal fails with
-  `NTE_BAD_KEY_STATE` (logged as `auth.hello-key.root-bad-key-state`): an administrator reset
-  the Windows user's password, so DPAPI no longer opens what the old password protected,
-  and the Windows Hello key fails the same way (maintainer decision 4). Every auth-bound key
-  of that root is then permanently invalid, as Android's `KeyPermanentlyInvalidatedException`;
-  a new root is created at the next auth-bound key generation. A root that cannot be checked right now
-  (Windows Hello, the file or DPAPI failing for the moment) is not lost: its keys are
-  unavailable until it can be, and it is never replaced meanwhile.
+  damaged), or, under the rule below, DPAPI answers `NTE_BAD_KEY_STATE` for the record (an
+  administrator reset the Windows user's password, maintainer decision 4). Every auth-bound
+  key of that root is then permanently invalid, as Android's
+  `KeyPermanentlyInvalidatedException`; a new root is created at the next auth-bound key
+  generation. A root that cannot be checked right now (Windows Hello, the file or DPAPI
+  failing for the moment) is not lost: its keys are unavailable until it can be, and it is
+  never replaced meanwhile.
+- **`NTE_BAD_KEY_STATE` is lost only when it lasts.** After an administrator's reset DPAPI
+  no longer opens what the old password protected, and the Windows Hello key fails the
+  same way; but a domain account away from its domain controller can get the same answer
+  for a while and recover, and apps delete their keys on `KeyPermanentlyInvalidatedException`,
+  so a wrong "lost" would lose the user's data. So:
+  - DPAPI answering `NTE_BAD_KEY_STATE` for the record (logged as
+    `auth.hello-key.root-bad-key-state`) is `UNAVAILABLE`, never cached as lost, and checked
+    again at every call, until all of these hold: (i) a fresh seal and open of a probe with
+    the user's current DPAPI key succeeds; (ii) the same record (its SHA-256) already failed
+    so in another Windows logon session, remembered in `data/system/keystore-root-bad-key-state`
+    with the session (the system server's token's `AuthenticationId`; without it, the system
+    server's start counts as the session), and forgotten whenever the record opens again;
+    (iii) the account is not an Active Directory domain account (a local, Microsoft or
+    Entra ID account), or its domain controller answers `DsGetDcName` with
+    `DS_FORCE_REDISCOVERY` (asked at most once a minute, since it may block). Then the root
+    is lost (logged as `auth.hello-key.root-bad-key-state-lost`). A failure that cannot be
+    remembered is never lost. Under this rule a real reset is recognized at the first
+    sign-in after the one in which it was first seen, not at once.
+  - Windows Hello answering `NTE_BAD_KEY_STATE` (`OpenAsync`, or an unwrap's
+    `RequestSignAsync`) reads the record again through DPAPI, uncached, and the rule above
+    decides: while DPAPI still opens the record it is Windows Hello failing for the moment
+    (`UNAVAILABLE`, nothing deleted).
+  - Nothing of a lost root is deleted before the user went through the new setup: a record
+    DPAPI declared lost is moved to `data/system/keystore-root.sealed.unreadable` (replacing
+    one set aside before; if it cannot be moved, no new root is written) right before the
+    new record is written, and a credential whose name is known (a public key that
+    changed, or a record this system server read before DPAPI failed) is deleted only once
+    the new root exists. A credential whose name only an unreadable record holds stays in
+    the user's Windows Hello container (a known leftover, one per such loss).
 
 ### 2. Auth-bound keys: a new envelope, only for them
 
@@ -280,6 +320,16 @@ key material other than one `KEK`, over the same binder that already carries the
 prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop refusing
 `operationId != 0` and route it to section 6.
 
+`ROOT` with create answers `DECLINED` while the user's decline of the setup holds (section
+1). The app's keystore maps it to Android's answer on a phone without a secure lock screen,
+today's refusal (`AndroidKeyStoreSecretKeys.checkUserAuthentication`): an
+`IllegalStateException` with "Secure lock screen must be enabled to create keys requiring
+user authentication" when the device credential is allowed, or "At least one biometric must
+be enrolled to create keys requiring user authentication for every use" when only a strong
+biometric is, wrapped in an `InvalidAlgorithmParameterException` by `KeyGenerator.init` and
+`KeyPairGenerator.initialize` and in a `KeyStoreException` by `KeyStore.setEntry`. Apps answer
+it by sending the user to the screen-lock or biometric setup, which offers the setup again.
+
 ### 5. What is reported
 
 - **One fingerprint sensor, two strengths by state.** The maintainer decided to report the
@@ -288,8 +338,9 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   reader (ADR 0100) is reported `BIOMETRIC_STRONG` only when all hold: the desktop runtime (not protected);
   Windows 22000+ (ADR 0091); `KeyCredentialManager.IsSupportedAsync`; Windows Hello
   available for the user (`DeviceCredential`); the root usable or creatable (not refused
-  on this Windows build for a signature that is not PKCS#1 v1.5, and its setup not declined
-  by the user, decision 1); and the reader has at least one finger enrolled for this user.
+  on this Windows build for a signature that is not PKCS#1 v1.5, section 1, and its setup
+  not declined by the user, section 1, maintainer decision 5); and the reader has at least
+  one finger enrolled for this user.
   Otherwise it stays `BIOMETRIC_WEAK` exactly as ADR 0100, and without a reader nothing is
   biometric. No STRONG claim without a Windows Hello key that releases keys: an
   unconfigured, disabled or busy-for-10-minutes Windows Hello (ADR 0091 decision 7) drops
@@ -300,7 +351,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   `setInvalidatedByBiometricEnrollment(true)`. Removing a finger and enrolling the same
   finger index again between two reads is not seen (documented limit).
 - `canAuthenticate(BIOMETRIC_STRONG)`: `SUCCESS` in the state above; `NONE_ENROLLED` with a
-  reader and Windows Hello but no finger; `NO_HARDWARE` otherwise. `DEVICE_CREDENTIAL` and
+  reader and Windows Hello but no finger, and also while the user's decline of the root's
+  setup holds (with a reader, an enrolled finger and Windows Hello), so that apps send the
+  user to the biometric enrollment, which offers the setup again (step 5 must report it so);
+  `NO_HARDWARE` otherwise. `DEVICE_CREDENTIAL` and
   `KeyguardManager.isDeviceSecure()` stay ADR 0091's single `DeviceCredential` answer.
 - Generation with authentication: `STRONG | DEVICE_CREDENTIAL` or `DEVICE_CREDENTIAL` is
   accepted when `isDeviceSecure()` and KeyCredentialManager is supported; `STRONG` alone when
@@ -371,17 +425,17 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    reuse the creation's confirmation for the first signature (to be measured). Again after
    a Windows Hello reset. If the user cancels it, it is not shown again by itself: apps'
    keys that require authentication fail as without a screen lock until an app sends the
-   user to its screen-lock setup (Windows' sign-in options open), after which the next such
-   key shows it again.
+   user to its screen-lock or biometric setup (Windows' sign-in options open), after which
+   the next such key shows it again.
 3. Fingerprint login in an app that uses a `CryptoObject` shows Windows Hello's own dialog
    ("Making sure it's you"), not Gesher's fingerprint dialog and not the app's text, once
    per use; the user can touch the reader or choose the PIN.
 4. `canAuthenticate(BIOMETRIC_STRONG)` succeeds on a PC with an enrolled reader and Windows
    Hello; apps that hid fingerprint login now offer it.
 5. After a Windows Hello reset, a PIN reset ("I forgot my PIN"), an administrator's reset of
-   the Windows user's password, clearing the TPM, or adding or removing a finger (for keys
-   invalidated by enrollment), those apps report their key invalid and ask the user to log
-   in again.
+   the Windows user's password (from the next sign-in after the one where it was first
+   seen, section 1), clearing the TPM, or adding or removing a finger (for keys invalidated
+   by enrollment), those apps report their key invalid and ask the user to log in again.
 6. Apps that confirm the device credential and then use a timeout key see Windows Hello's
    dialog without their own text.
 7. Nothing changes in the protected runtime, for keys without authentication, or for apps
@@ -403,8 +457,12 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   every other.
 - **Still to measure on real machines**: which calls answer `NTE_BAD_KEY_STATE` after an
   administrator resets a local account's password (DPAPI's `CryptUnprotectData` on `GKR1`,
-  `OpenAsync`, `RequestSignAsync`), and whether a domain account offline from its domain
-  controller can answer it for a while and then recover (it would lose its root here);
+  `OpenAsync`, `RequestSignAsync`), and that a new sign-in then gets a new logon session
+  (`AuthenticationId`) and a probe that seals and opens; whether a domain account offline
+  from its domain controller answers it for a while and recovers (section 1's rule keeps
+  its root `UNAVAILABLE` meanwhile), how long `DsGetDcName` with `DS_FORCE_REDISCOVERY`
+  blocks then, and what an Entra ID or hybrid-joined account's DPAPI answers after a
+  reset (its account is treated as not a domain account);
   whether a `sign` right after `create` in the same process prompts again (the probe ran
   them as separate processes); behavior over Remote Desktop; the same results on Windows 11
   builds 22621 and 26100 and on a PC without a TPM; the definitions of the two unnamed
@@ -426,9 +484,11 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
   Since step 3 these contracts cover the root (creation, the PKCS#1 v1.5 gate with PSS,
   garbage and other-key doubles, the per-build refusal, lost roots, records that cannot be
   read now against records that never can, `NTE_BAD_KEY_STATE` from DPAPI, `OpenAsync` and
-  an unwrap as a lost root against other HRESULTs, the creation's waiters and deaths, a
+  an unwrap under section 1's rule (the probe, two logon sessions, the domain controller,
+  a failure that cannot be remembered, the record set aside, the old credential deleted
+  only after the new root) against other HRESULTs, the creation's waiters and deaths, a
   setup the user declines (remembered across restarts, offered again by the screen-lock
-  setup), the unwrap)
+  setup, cleared by a root made or found, checked again under the lock), the unwrap)
   and the four transactions (handles across uids, one redemption, process death, expiry,
   the timeout clock and its validities across restarts, tampered package, policy and `E`); the STRONG matrix, `operationId` routing, result
   types and prompt cancellation come with step 5.
@@ -477,9 +537,10 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    remembered as a refusal of the build. A `ROOT` that may create blocks its binder call
    until the creation ends; concurrent ones wait for the same creation (at most 8; more are
    `UNAVAILABLE` at once), and the creating process's death cancels its dialog: that
-   request is `CANCELED`, those that waited are `UNAVAILABLE` and may ask again. When a lost
-   root's credential is still there under its name (its public key changed), it is deleted
-   before the new root is created; the credential of a record that can never be read
+   request is `CANCELED`, those that waited are `UNAVAILABLE` and may ask again. Before a
+   creation shows anything, DPAPI must seal and open a probe (else `UNAVAILABLE` without a
+   prompt). When a lost root's credential is still there under its name, it is deleted
+   only after the new root is created; the credential of a record that can never be read
    cannot be named, so it stays in the user's Windows Hello container (a known leftover,
    one per such loss). A root that cannot be checked now is
    `UNAVAILABLE`, read again at the next call and never replaced: `OpenAsync` failing, the
@@ -488,17 +549,21 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    read (not `GKR1`, an unknown version or format, or a seal DPAPI rejects as damaged:
    `ERROR_INVALID_DATA`, `NTE_BAD_DATA`, `CRYPT_E_BAD_MSG`, its Win32 error passed up from
    `account_crypto.c`), like a credential not found, a changed public key or an unwrap that
-   fails the AES-GCM tag, is a lost root. So is `NTE_BAD_KEY_STATE` from DPAPI on the record,
-   from `OpenAsync` (the credential is then deleted before the new root is created, like one
-   whose public key changed; the DPAPI case cannot name it, so it stays) or from an unwrap's
-   `RequestSignAsync` (record and credential removed), each logged as
-   `auth.hello-key.root-bad-key-state` with where it failed (maintainer decision 4). Any
-   other failing HRESULT stays `UNAVAILABLE`. A create or first signature the user cancels
-   (`UserCanceled`) is remembered in `data/system/keystore-root-declined`: until an app
-   opens the screen-lock setup (`AuthService.lockScreenSetupOpened`, from
-   `ActivityTaskManagerService` when `ms-settings:signinoptions` opened) or a root is made,
-   `ROOT` with create answers `DECLINED` without a prompt (maintainer decision 5); a decline
-   that cannot be written is logged and the next generation shows the setup.
+   fails the AES-GCM tag, is a lost root. `NTE_BAD_KEY_STATE` from DPAPI on the record, from
+   `OpenAsync` or from an unwrap's `RequestSignAsync` is logged as
+   `auth.hello-key.root-bad-key-state` with where it failed, and is a lost root only under
+   section 1's rule (maintainer decision 4): the probe, two logon sessions
+   (`keystore-root-bad-key-state`), and a domain account's domain controller
+   (`HelloKeyRoot.Dpapi` as its `Account`: `nativeLogonSession` and
+   `nativeDomainController` in `account_crypto.c`, `DsGetDcNameW` from netapi32); the lost
+   record is then kept as `keystore-root.sealed.unreadable`. Any other failing HRESULT
+   stays `UNAVAILABLE`. A create or first signature the user cancels (`UserCanceled`) is
+   remembered in `data/system/keystore-root-declined`: until an app opens the screen-lock
+   setup (`AuthService.lockScreenSetupOpened`, from `ActivityTaskManagerService` through
+   `sLockScreenSetupOpened` when `ms-settings:signinoptions` opened) or a root is made or
+   found usable, `ROOT` with create answers `DECLINED` without a prompt (section 1,
+   maintainer decision 5); a decline that cannot be written is logged and the next
+   generation shows the setup.
    `UserAuthReleases` serves `ROOT` (with a create flag: only a
    generation creates), `REGISTER`, `REDEEM` and `RELEASE` on `auth` through
    `StandIn.Extension` (`UserAuthKeys` holds the codes, statuses, the policy's encoding,
@@ -512,7 +577,8 @@ prompts. `AuthService.authenticate` and `FingerprintService.authenticate` stop r
    points step 5's prompt calls after `HelloKeyRoot.unwrap`; until then no key is ever
    released, and no authenticator id is current. Contracts:
    `tools/test_auth_service_contracts.py` (`tests/biometrics/UserAuthKeyContracts.java.in`)
-   over a software Windows Hello key double.
+   over a software Windows Hello key double; the screen-lock setup's hook in
+   `tests/dex-services/gesher/services/SettingsIntentsTest.java`.
 4. App provider: `KeyStoreCryptoOperation` on every SPI, per-use and timeout state
    machines (a timeout key's generation ends with one `RELEASE`, section 3),
    `GKU1`/`GKS7`, `KeyInfo`, generation accepted when available; host tests.
@@ -561,11 +627,16 @@ After step 3 the maintainer decided:
    password, the user's DPAPI and Windows Hello keys answer `NTE_BAD_KEY_STATE`. Step 3
    treated that as a root that cannot be checked now, which is never replaced, so the user's
    auth-bound keys stayed unavailable for good and no new ones could be made. It is a lost
-   root (decision 1): its keys become permanently invalid, as Android reports
+   root (section 1): its keys become permanently invalid, as Android reports
    `KeyPermanentlyInvalidatedException`, and the app can make new ones under a new root.
+   Because apps delete their data with such keys and a domain account away from its domain
+   controller can answer the same for a while, it is lost only when it lasts (section 1's
+   rule: DPAPI seals and opens now, the record failed in two logon sessions, a domain
+   account's domain controller answers), and the lost record is kept aside.
 5. **A setup the user cancels.** Step 3 showed the setup again at every auth-bound key
    generation while no root existed, also right after the user canceled it. A cancel is
    remembered, and the setup is not shown again by itself: the app's generation fails as on
    a phone without a secure lock screen. Android's apps answer that by sending the user to
-   the screen-lock setup; when an app opens it here (Windows' sign-in options), the next
-   generation shows the setup again (decision 1).
+   the screen-lock setup; when an app opens it here (Windows' sign-in options, also for
+   `DevicePolicyManager.ACTION_SET_NEW_PASSWORD`), the next generation shows the setup again
+   (section 1).
