@@ -297,9 +297,13 @@ consider only if such machines turn up, without changing the key envelope's cont
     server that is killed during it (a logoff or shutdown), leaves the record where the
     next system server reads it again under the rule above (should the declaration have
     been wrong, the root is back); in this process it stays lost. A record another system
-    server writes meanwhile is never overwritten and never lost: the new root is then not
-    written (`UNAVAILABLE`, its credential deleted), and a setup that ends without one reads
-    that file again at the next call. A credential
+    server writes during the setup is not overwritten: the file is checked again just
+    before it is replaced, and if it changed the new root is not written (`UNAVAILABLE`,
+    its credential deleted); a setup that ends without one reads that file again at the
+    next call. Only a record that lands in the short window between that check and the
+    rename that replaces the file (the new record's seal and write) could still be
+    replaced; that needs two system servers to finish two confirmed Windows Hello setups
+    within milliseconds. A credential
     whose name is known (a public key that changed) is deleted only once the new root
     exists, and is kept when the new record cannot be written. A record DPAPI declared lost
     has normally never been opened by the running system server (the rule needs a failure in
@@ -546,7 +550,7 @@ it by sending the user to the screen-lock or biometric setup, which offers the s
   lost record copied aside under its own name before the setup's prompts and none shown when
   it cannot be or the file changed since, its own file left in place when the setup ends
   without a new root or its system server dies during it, a record another system server
-  writes during the setup never overwritten, an answer about a record read again meanwhile, the
+  writes during the setup not overwritten, an answer about a record read again meanwhile, the
   old credential deleted only after the new root and kept when the new record is not
   written) against
   other HRESULTs, the creation's waiters and deaths, a
