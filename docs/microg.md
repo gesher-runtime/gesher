@@ -647,6 +647,36 @@ choice, uses the installed authenticator's validated activity/session, and retur
 to account selection without granting visibility automatically. Missing native UI,
 invalid responses and unsupported requests cancel instead of synthesizing an account.
 
+The account-type choice names each type by its authenticator's label, read from the
+authenticator's own resources in the device's locales, as Settings lists account
+types. The type itself is read without a locale, so it never changes with the
+device's language. Each row shows the type first, isolated left to right, then an em dash and
+the label (`com.google — Google` for microG). A type the request's
+`allowableAccountTypes` does not allow is not offered, and its authenticator's label
+(read with every installed authenticator's metadata) is not used. The type alone is
+shown when several authenticator services claim it, or when its authenticator's
+label is missing, unreadable, empty once cleaned or the same as the type.
+
+The authenticator writes both its label and its type, so the label is reduced to
+visible text that cannot reorder the row: it drops format characters (direction
+overrides, embeddings, isolates and marks; zero-width spaces, joiners and
+non-joiners), controls, surrogates, private-use and unassigned code points, the
+invisible Hangul and Braille fillers, and default-ignorable marks such as the
+combining grapheme joiner and variation selectors. Because zero-width joiners and
+variation selectors are dropped, a joined emoji sequence may show as its separate
+emoji. Every space or line break becomes one space, with none at either end, and at
+most 40 code points remain, the last an ellipsis when it was cut, never splitting a
+surrogate pair. The chooser's list does not wrap or scroll sideways, so a label that is
+still too wide (fullwidth letters or emoji, for example) is cut at the row's end;
+the type comes first so that it stays visible: at the left edge in a left-to-right
+interface, and at the right edge, where reading starts, in a right-to-left one. In
+every row (account rows too, where the type follows the account's name in
+parentheses, also isolated left to right) each character of a type other than an
+ASCII letter, digit, `.`, `_` or `-` is shown as its `\uXXXX` escape, and a shown
+type longer than 256 characters is cut after a whole character with an ellipsis;
+the type that is added or returned is never changed. Account names are shown as
+they are.
+
 An activity starting another package can pass its captured window mode to that
 package's fresh process. Its application thread, PID and package must match its
 activity token. A tokenless Context start instead requires that same process to

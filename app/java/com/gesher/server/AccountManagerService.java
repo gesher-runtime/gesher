@@ -107,10 +107,17 @@ public final class AccountManagerService extends IAccountManager.Default {
         final ComponentName service;
         final int label, icon, smallIcon, preferences;
         final boolean customTokens;
+        /** The label's text in the device's locales (null: none), for the account chooser. */
+        final String labelText;
         long removalEpoch;
 
         Authenticator(String type, ComponentName service, int label, int icon, int smallIcon,
                 int preferences, boolean customTokens) {
+            this(type, service, label, icon, smallIcon, preferences, customTokens, null);
+        }
+
+        Authenticator(String type, ComponentName service, int label, int icon, int smallIcon,
+                int preferences, boolean customTokens, String labelText) {
             this.type = type;
             this.service = service;
             this.label = label;
@@ -118,8 +125,73 @@ public final class AccountManagerService extends IAccountManager.Default {
             this.smallIcon = smallIcon;
             this.preferences = preferences;
             this.customTokens = customTokens;
+            this.labelText = labelText;
         }
     }
+
+    /**
+     * An authenticator's label as the account chooser shows it, or null when nothing
+     * visible is left (the chooser then shows the type alone). The label is the
+     * authenticator's own text, so it is reduced to visible text that cannot reorder the
+     * row: format code points (direction controls, zero-width spaces, joiners and
+     * non-joiners), controls, surrogates, private-use and unassigned code points, the
+     * invisible Hangul and Braille fillers and the default-ignorable marks (variation
+     * selectors among them) are dropped; every kind of space or line break becomes one
+     * plain space, with none at either end; at most {@link #MAX_TYPE_LABEL} code points
+     * remain, the last one an ellipsis when cut. The chooser puts the type ahead of it, so
+     * a label that is still too wide for the row loses its own end, never the type.
+     */
+    static String typeLabelText(CharSequence label) {
+        if (label == null) return null;
+        String text = label.toString();
+        // Room for one code point past the cap, and a space before it: reaching it means a cut.
+        int[] kept = new int[MAX_TYPE_LABEL + 2];
+        int count = 0;
+        boolean space = false;
+        for (int i = 0; i < text.length() && count <= MAX_TYPE_LABEL; ) {
+            int c = text.codePointAt(i);
+            i += Character.charCount(c);
+            if (Character.isWhitespace(c) || Character.isSpaceChar(c)) {
+                space = count > 0;
+                continue;
+            }
+            if (hiddenInLabel(c)) continue;
+            if (space) {
+                kept[count++] = ' ';
+                space = false;
+            }
+            if (count <= MAX_TYPE_LABEL) kept[count++] = c;
+        }
+        if (count > MAX_TYPE_LABEL) {
+            count = MAX_TYPE_LABEL - 1;
+            while (count > 0 && kept[count - 1] == ' ') count--;
+            kept[count++] = '\u2026';
+        }
+        return count == 0 ? null : new String(kept, 0, count);
+    }
+
+    /** A code point a label must not carry: it is invisible or changes the text's order. */
+    private static boolean hiddenInLabel(int c) {
+        switch (Character.getType(c)) {
+            case Character.FORMAT: case Character.CONTROL: case Character.SURROGATE:
+            case Character.PRIVATE_USE: case Character.UNASSIGNED:
+                return true;
+            default:
+                // Letters that render as nothing: Hangul fillers and the blank Braille cell.
+                if (c == 0x3164 || c == 0x115F || c == 0x1160 || c == 0xFFA0 || c == 0x2800) {
+                    return true;
+                }
+                // Default-ignorable nonspacing marks (not format characters): the combining
+                // grapheme joiner, variation selectors, the Khmer inherent vowels, the
+                // Mongolian free variation selectors and the Khitan filler.
+                return c == 0x034F || c >= 0xFE00 && c <= 0xFE0F || c >= 0xE0100 && c <= 0xE01EF
+                        || c == 0x17B4 || c == 0x17B5 || c >= 0x180B && c <= 0x180D
+                        || c == 0x180F || c == 0x16FE4;
+        }
+    }
+
+    /** The most code points of an authenticator's label the chooser shows. */
+    static final int MAX_TYPE_LABEL = 40;
 
     private final ActivityManagerService mAm;
     private final PackageManagerService mPm;
@@ -436,6 +508,32 @@ public final class AccountManagerService extends IAccountManager.Default {
                 }
                 return result;
             }
+        }
+        /**
+         * The label of each type's authenticator, for the chooser's type step (as Settings
+         * lists account types), from one read of the installed authenticators; null where
+         * the chooser shows the type alone: the request does not allow the type, no single
+         * authenticator claims it, or that authenticator has no label (or its label is the type).
+         */
+        List<String> typeLabels(List<String> types) {
+            Set<String> wanted = new HashSet<>(types);
+            Map<String, Authenticator> owners = new HashMap<>();
+            Set<String> shared = new HashSet<>();
+            synchronized (AccountManagerService.this) {
+                for (Authenticator a : authenticators()) {
+                    if (!wanted.contains(a.type) || !permittedType(a.type)) continue;
+                    // As authenticator(type): a type several services claim has no owner.
+                    Authenticator found = owners.putIfAbsent(a.type, a);
+                    if (found != null && !found.service.equals(a.service)) shared.add(a.type);
+                }
+            }
+            List<String> result = new ArrayList<>(types.size());
+            for (String type : types) {
+                Authenticator owner = shared.contains(type) ? null : owners.get(type);
+                String label = owner == null ? null : owner.labelText;
+                result.add(label == null || label.equals(type) ? null : label);
+            }
+            return result;
         }
         Intent select(Account account, AccountChooser.Lifetime lifetime) {
             synchronized (AccountManagerService.this) {
@@ -1806,6 +1904,8 @@ public final class AccountManagerService extends IAccountManager.Default {
             metrics.setToDefaults();
             Configuration config = new Configuration();
             config.setToDefaults();
+            // The descriptor (the account type above all) is read without a locale, as before,
+            // so a type never changes with the device's language; only the label is localized.
             Resources res = new Resources(assets, metrics, config);
             try (XmlResourceParser parser = res.getXml(xml)) {
                 int event;
@@ -1821,18 +1921,46 @@ public final class AccountManagerService extends IAccountManager.Default {
                 type = typeId != 0 ? res.getString(typeId)
                         : parser.getAttributeValue(ANDROID_NS, "accountType");
                 if (type == null || type.isEmpty()) return null;
-                return new Authenticator(type, component,
-                        parser.getAttributeResourceValue(ANDROID_NS, "label", 0),
+                int label = parser.getAttributeResourceValue(ANDROID_NS, "label", 0);
+                return new Authenticator(type, component, label,
                         parser.getAttributeResourceValue(ANDROID_NS, "icon", 0),
                         parser.getAttributeResourceValue(ANDROID_NS, "smallIcon", 0),
                         parser.getAttributeResourceValue(ANDROID_NS, "accountPreferences", 0),
                         parser.getAttributeBooleanValue(ANDROID_NS, "customTokens", false)
                                 || Boolean.TRUE.equals(service.metaData.get(
-                                        AccountManager.AUTHENTICATOR_META_DATA_NAME + ".customTokens")));
+                                        AccountManager.AUTHENTICATOR_META_DATA_NAME + ".customTokens")),
+                        localizedLabel(assets, metrics, config, label));
             }
         } catch (Exception e) {
             SystemServer.log(TAG + "the authenticator of " + component.flattenToShortString()
                     + " was not read: " + e);
+            return null;
+        }
+    }
+
+    /**
+     * The label in the device's locales, as the app's own Resources read it. It is read last:
+     * these Resources share the descriptor's AssetManager and reconfigure it.
+     */
+    private static String localizedLabel(AssetManager assets, DisplayMetrics metrics,
+            Configuration config, int label) {
+        if (label == 0) return null;
+        try {
+            Configuration local = new Configuration(config);
+            local.setLocales(com.gesher.app.locale.SystemLocale.locales());
+            return labelText(new Resources(assets, metrics, local), label);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** The label resource's text, as Settings' account type list reads it (null: none). */
+    private static String labelText(Resources res, int label) {
+        if (label == 0) return null;
+        try {
+            return typeLabelText(res.getText(label));
+        } catch (RuntimeException e) {
+            // A label that cannot be read leaves the type unnamed, not the authenticator unused.
             return null;
         }
     }

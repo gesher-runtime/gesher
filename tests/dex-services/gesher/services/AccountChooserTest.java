@@ -188,11 +188,47 @@ public final class AccountChooserTest {
         require(candidates(session(one)).isEmpty(),"Replacement client inherited chooser access"); set(caller,"code",clientCode);
         require(launches.get()==0,"A selection or cancellation launched Add");
         AtomicInteger addDialogs=new AtomicInteger();
+        AtomicReference<String[]> typeRows=new AtomicReference<>();
         require(run(session(new Intent()),a->{
             int n=addDialogs.incrementAndGet();
             if(n==1){require((Boolean)a[2],"Registered type cannot be added");return -2;}
-            require(!(Boolean)a[2],"Type picker offered recursive Add");return -1;
+            require(!(Boolean)a[2],"Type picker offered recursive Add");typeRows.set((String[])a[1]);return -1;
         },new AtomicInteger(),launches)==null && addDialogs.get()==2 && launches.get()==0,"Add did not require a separate explicit type choice");
+        // The type step names each authenticator by its label, with the type (issue #887:
+        // a bare "com.google"), from the authenticator APK's own resources. The fixture
+        // registers three usable authenticators (private, custom, account), all labelled
+        // @string/app_name; each row is the type isolated left to right, then that label.
+        @SuppressWarnings("unchecked") List<String> offered=(List<String>)method(sessionType,"types").invoke(session(new Intent()));
+        List<String> expectedRows=new ArrayList<>();
+        for(String t:offered) expectedRows.add("\u2066"+t+"\u2069 \u2014 Gesher Device Services");
+        require(offered.size()==3 && offered.contains(TYPE) && offered.contains("com.gesher.devsvc.private") && offered.contains("com.gesher.devsvc.custom")
+                && Arrays.asList(typeRows.get()).equals(expectedRows),
+                "Type picker did not show each authenticator's label: "+Arrays.toString(typeRows.get()));
+        AtomicReference<String[]> onlyRows=new AtomicReference<>(); AtomicInteger onlyDialogs=new AtomicInteger();
+        run(session(new Intent().putExtra("allowableAccountTypes",new String[]{TYPE})),a->{
+            if(onlyDialogs.incrementAndGet()==1) return -2; onlyRows.set((String[])a[1]); return -1;
+        },new AtomicInteger(),launches);
+        require(onlyRows.get()!=null && Arrays.asList(onlyRows.get()).equals(Arrays.asList("\u2066"+TYPE+"\u2069 \u2014 Gesher Device Services")),
+                "Type picker for one allowed type: "+Arrays.toString(onlyRows.get()));
+        Method typeLabels=method(sessionType,"typeLabels",List.class);
+        require(Arrays.asList((String)null).equals(typeLabels.invoke(session(new Intent().putExtra("allowableAccountTypes",new String[]{"other.type"})),
+                Arrays.asList(TYPE))),"A type the request does not allow was described by its authenticator");
+        require(Arrays.asList("Gesher Device Services",null).equals(typeLabels.invoke(session(new Intent()),Arrays.asList(TYPE,"unknown.type"))),
+                "A type without an authenticator was not shown as itself");
+        Method typeRow=method(chooserType,"typeRow",String.class,String.class);
+        require("\u2066unknown.type\u2069".equals(typeRow.invoke(null,null,"unknown.type")),"An unlabelled type was not shown as itself, isolated");
+        require("\u2066odd\\u0020type\\u202E\u2069".equals(typeRow.invoke(null,null,"odd type\u202E")),"An account type's display was not escaped");
+        Method labelText=method(service,"typeLabelText",CharSequence.class);
+        require("Google".equals(labelText.invoke(null," Google\n")) && labelText.invoke(null," \t ")==null
+                && labelText.invoke(null,(Object)null)==null,"Authenticator label not reduced to one trimmed line");
+        require("ab".equals(labelText.invoke(null,"a\u0000b")),"Control character kept in an authenticator label");
+        require("Goodevil".equals(labelText.invoke(null,"Good\u202Eevil\u2066\u2069\u200B\u200E\uFEFF\u061C")),
+                "Direction or zero-width character kept in an authenticator label");
+        require("a b c d".equals(labelText.invoke(null,"a\u2028b\u2029c\u00A0\u3000 d")),"Line or space characters not collapsed");
+        require("Google".equals(labelText.invoke(null,"\u3164\u2800\u00A0".repeat(500)+"Google")),"Invisible padding kept in an authenticator label");
+        String capped=(String)labelText.invoke(null,"x".repeat(38)+"\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00");
+        require(capped.equals("x".repeat(38)+"\uD83D\uDE00\u2026") && capped.codePointCount(0,capped.length())==40,
+                "Authenticator label not bounded by whole code points: "+capped);
 
         // Exercise the actual platform-component route with an attached synthetic activity.
         Object tasks=make(atm,new Class<?>[]{pm},packages);
