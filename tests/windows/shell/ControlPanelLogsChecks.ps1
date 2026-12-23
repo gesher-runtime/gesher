@@ -5,9 +5,10 @@ $package = Split-Path ([IO.Path]::GetFullPath($PanelPath))
 . (Join-Path $package 'gesher-diagnostics.ps1')
 $script:Started = [Collections.Generic.List[object]]::new()
 $script:NativeExportExit = 0
+$script:NativeExportWrites = $true
 function Start-Process([string] $FilePath, [string[]] $ArgumentList, [string] $WindowStyle, [switch] $Wait, [switch] $PassThru) {
     if ($ArgumentList[0] -eq 'export-logs') {
-        if ($script:NativeExportExit -ne 1223) {
+        if ($script:NativeExportExit -ne 1223 -and $script:NativeExportWrites) {
             $target = $ArgumentList[1].Trim('"')
             [void][IO.Directory]::CreateDirectory($target)
             [IO.File]::WriteAllText((Join-Path $target 'SAFE_MARKER protected.log'), 'protected win32=87 password=SAFE_MARKER')
@@ -17,6 +18,34 @@ function Start-Process([string] $FilePath, [string[]] $ArgumentList, [string] $W
         return [pscustomobject]@{ ExitCode = $script:NativeExportExit }
     }
     $script:Started.Add([pscustomobject]@{ FilePath = $FilePath; ArgumentList = $ArgumentList })
+}
+# The rebuilt collection.txt of a filtered archive holds only these lines:
+# fixed sentences, a timestamp, True/False, integers and fixed words.
+function Assert-FilteredCollectionReport([string] $ZipPath, [string[]] $Expected) {
+    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $entry = $archive.GetEntry('collection.txt')
+        if (-not $entry) { throw 'Filtered collection report missing' }
+        $reader = [IO.StreamReader]::new($entry.Open())
+        try { $lines = @($reader.ReadToEnd() -split "`r?`n" | Where-Object { $_ }) } finally { $reader.Dispose() }
+    } finally { $archive.Dispose() }
+    $allowed = @(
+        '^Filtered diagnostics\. Review before sharing: free-form application text may contain personal information\.$',
+        '^Cookies, tokens, passwords and other credentials of any service, long encoded data, local identities, paths, URLs, contacts and device/network identifiers are filtered\.$',
+        '^Original filenames, raw logcat, unknown formats and original collection reports are omitted\.$',
+        '^Full diagnostics remain available separately for private troubleshooting\.$',
+        '^Collected UTC: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z$',
+        '^Collection complete: (True|False)$',
+        '^Protected collection: not run$',
+        '^Protected collection exit code: -?\d+$',
+        '^Protected report: (present|missing)$',
+        '^Text files included: \d+$', '^Files omitted by format/report policy: \d+$', '^Files omitted after filtering failure: \d+$')
+    foreach ($line in $lines) {
+        if (-not @($allowed | Where-Object { $line -cmatch $_ }).Count) { throw "Filtered collection report has an unlisted line: $line" }
+    }
+    foreach ($line in $Expected) {
+        if ($lines -cnotcontains $line) { throw "Filtered collection report lacks: $line" }
+    }
 }
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('gesher panel logs ' + [Guid]::NewGuid().ToString('N'))
 try {
@@ -219,6 +248,7 @@ LSID=g.SAFE_MARKER
                 try { $combined += $reader.ReadToEnd() } finally { $reader.Dispose() }
             }
         } finally { $archive.Dispose() }
+        Assert-FilteredCollectionReport $filteredZip @('Collection complete: True', 'Protected collection: not run', 'Files omitted after filtering failure: 3')
         foreach ($private in @(@('SAFE_MARKER','fSAFEMARKER','APA91b','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime) + $encodedPrivate)) {
             if ($combined.Contains($private)) { throw "Private fixture survived filtering: $private" }
         }
@@ -559,6 +589,38 @@ LSID=g.SAFE_MARKER
         } finally { $archive.Dispose() }
         if ($protectedText.Contains('SAFE_MARKER') -or -not $protectedText.Contains('protected win32=87')) {
             throw 'Protected collector output bypassed filtering or was lost'
+        }
+        Assert-FilteredCollectionReport $protectedZip @('Protected collection exit code: 0', 'Protected report: present')
+        # Without the desktop files that fail filtering, only the protected
+        # collector decides whether the export reports a complete collection.
+        foreach ($leaf in @('invalid.log', 'oversized.log', 'embedded-nul.log')) { Remove-Item -LiteralPath (Join-Path $logs $leaf) -Force }
+        if (-not (Export-PanelDiagnostics $runtime $profile (Join-Path $scratch 'protected-complete-filtered.zip'))) { throw 'A complete protected collection reported a partial export' }
+        # A missing protected runtime service (a portable copy only extracted,
+        # or updated from a release before 0.4.0) fails before any report. The
+        # filtered report keeps the numeric code and the missing report, never
+        # the collector's paths or messages.
+        $script:NativeExportExit = 1060
+        $script:NativeExportWrites = $false
+        $serviceMissingZip = Join-Path $scratch 'service-missing-filtered.zip'
+        if (Export-PanelDiagnostics $runtime $profile $serviceMissingZip) { throw 'A missing protected service reported a complete collection' }
+        Assert-FilteredCollectionReport $serviceMissingZip @('Collection complete: False',
+            'Protected collection exit code: 1060', 'Protected report: missing')
+        # A report written but with a failing collector keeps both facts.
+        $script:NativeExportExit = 5
+        $script:NativeExportWrites = $true
+        $partialProtectedZip = Join-Path $scratch 'protected-partial-filtered.zip'
+        if (Export-PanelDiagnostics $runtime $profile $partialProtectedZip) { throw 'A failing protected collector reported a complete collection' }
+        Assert-FilteredCollectionReport $partialProtectedZip @('Collection complete: False',
+            'Protected collection exit code: 5', 'Protected report: present')
+        # Free text cannot enter the rebuilt report through its parameters.
+        $emptySource = Join-Path $scratch 'empty-source'
+        [void][IO.Directory]::CreateDirectory($emptySource)
+        if (-not (Write-FilteredDiagnostics $emptySource (Join-Path $scratch 'good-facts') $false 1060 'missing')) { throw 'Valid protected collection facts were rejected' }
+        foreach ($bad in @(@{ ProtectedExitCode = 1060; ProtectedReport = 'C:\Users\SAFE_MARKER' },
+                           @{ ProtectedExitCode = 'C:\Users\SAFE_MARKER'; ProtectedReport = 'missing' })) {
+            $rejected = $false
+            try { [void](Write-FilteredDiagnostics $emptySource (Join-Path $scratch ('bad-' + [Guid]::NewGuid().ToString('N'))) $false @bad) } catch { $rejected = $true }
+            if (-not $rejected) { throw 'Free text was accepted as a protected collection fact' }
         }
         $script:NativeExportExit = 1223
         $cancelledZip = Join-Path $scratch 'cancelled.zip'

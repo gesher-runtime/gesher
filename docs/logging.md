@@ -179,7 +179,13 @@ native `export-logs` CLI remains a full collection operation.
 Filtering runs on collected copies, never the active logs. The ZIP includes only
 the filtered output directory. Original names become `log-NNNN.txt`, and original
 collection reports and `root-security.txt` are replaced by a fixed-label
-`collection.txt` with collection status and inclusion/omission counts. Binary
+`collection.txt` with collection status and inclusion/omission counts. From the
+protected collection it keeps only fixed facts: `Protected collection: not run`
+when `gesher-app.exe` is absent, otherwise the numeric
+`Protected collection exit code` of `gesher-app export-logs` (1060 when the
+protected runtime service is not installed on the PC, as on a PC where a portable
+copy was only extracted, or updated from a release before 0.4.0) and `Protected report: present` or `missing`. No path,
+name or message from either original report is carried over. Binary
 logcat and unknown formats are omitted; the process text logs carry the mirrored
 messages. Full export retains the originals when that extra evidence is needed.
 

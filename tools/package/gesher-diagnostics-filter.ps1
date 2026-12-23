@@ -1,6 +1,11 @@
 # Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 # Runs only on collected copies. Never falls back to copying an unfiltered file.
-function Write-FilteredDiagnostics([string] $Source, [string] $Destination, [bool] $CollectionComplete) {
+# The original collection reports are never copied. Only these fixed facts
+# from them are rebuilt: whether collection completed, the protected
+# collector's numeric exit code and whether it produced its report.
+function Write-FilteredDiagnostics([string] $Source, [string] $Destination, [bool] $CollectionComplete,
+    [Nullable[int]] $ProtectedExitCode = $null,
+    [ValidateSet('not-run', 'present', 'missing', IgnoreCase = $false)][string] $ProtectedReport = 'not-run') {
     if (-not ('GesherDiagnosticsFilter' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -503,8 +508,18 @@ public static class GesherDiagnosticsFilter {
         'Original filenames, raw logcat, unknown formats and original collection reports are omitted.',
         'Full diagnostics remain available separately for private troubleshooting.',
         "Collected UTC: $([DateTime]::UtcNow.ToString('o'))",
-        "Collection complete: $CollectionComplete",
-        "Text files included: $($count - $failed)", "Files omitted by format/report policy: $omitted",
+        "Collection complete: $CollectionComplete")
+    if ($ProtectedReport -eq 'not-run') {
+        $summary += 'Protected collection: not run'
+    } else {
+        # An integer and one of two fixed words; nothing else from the
+        # protected collector's output is carried over.
+        if ($null -ne $ProtectedExitCode) {
+            $summary += 'Protected collection exit code: ' + ([int]$ProtectedExitCode).ToString([Globalization.CultureInfo]::InvariantCulture)
+        }
+        $summary += "Protected report: $ProtectedReport"
+    }
+    $summary += @("Text files included: $($count - $failed)", "Files omitted by format/report policy: $omitted",
         "Files omitted after filtering failure: $failed")
     [IO.File]::WriteAllLines((Join-Path $Destination 'collection.txt'), [string[]]$summary, [Text.UTF8Encoding]::new($false))
     return $failed -eq 0
