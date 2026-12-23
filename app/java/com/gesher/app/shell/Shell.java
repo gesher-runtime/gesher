@@ -46,6 +46,15 @@ public final class Shell {
                 appUserModelId);
     }
 
+    /**
+     * What the shortcut file {@code link} says, without changing or resolving it: {@code
+     * {target, arguments, AppUserModelID, icon location}}, each "" when it has none; null when
+     * it is not a regular file (missing, a directory, a reparse point) or not a shortcut.
+     */
+    public static String[] readShortcut(String link) {
+        return nativeReadShortcut(link);
+    }
+
     /** Checks or removes precisely the recorded desktop shortcut. */
     public static boolean checkDesktopShortcut(String path, String digest, boolean remove) {
         return digest != null && nativeCheckDesktopShortcut(path, digest, remove);
@@ -117,6 +126,7 @@ public final class Shell {
             String workDir, String icon, String description, String appUserModelId);
     private static native String nativeCreateDesktopShortcut(String link, String target, String arguments,
             String workDir, String icon, String description, String appUserModelId);
+    private static native String[] nativeReadShortcut(String link);
     private static native boolean nativeCheckDesktopShortcut(String path, String digest, boolean remove);
     private static native int nativeSetProcessAppUserModelId(String id);
     private static native String nativeProcessAppUserModelId();

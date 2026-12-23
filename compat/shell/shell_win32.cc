@@ -163,6 +163,65 @@ long CreateShortcut(const std::u16string& link_path, const std::u16string& targe
   return hr;
 }
 
+bool ReadShortcut(const std::u16string& link_path, ShortcutInfo* info) {
+  *info = ShortcutInfo();
+  // Only a shortcut file itself: not a directory, and not a link to another
+  // file, whose contents would be another file's.
+  DWORD attributes = GetFileAttributesW(W(link_path));
+  if (attributes == INVALID_FILE_ATTRIBUTES ||
+      (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    return false;
+  }
+  ComScope com;
+  if (!com.ok()) return false;
+  Ref<IShellLinkW> link;
+  if (FAILED(CoCreateInstance(kClsidShellLink, nullptr, CLSCTX_INPROC_SERVER, kIidShellLinkW,
+                              link.out()))) {
+    return false;
+  }
+  {
+    Ref<IPersistFile> file;
+    if (FAILED(link->QueryInterface(kIidPersistFile, file.out())) ||
+        FAILED(file->Load(W(link_path), STGM_READ))) {
+      return false;
+    }
+  }
+  // Longer than any path or command line a shortcut keeps.
+  constexpr int kChars = 32768;
+  std::wstring buffer(kChars, L'\0');
+  const auto take = [&buffer]() {
+    buffer[kChars - 1] = L'\0';
+    std::u16string value = U(buffer.c_str());
+    buffer.assign(kChars, L'\0');
+    return value;
+  };
+  // S_FALSE: a shortcut to no file system path (target stays empty).
+  if (FAILED(link->GetPath(&buffer[0], kChars, nullptr, 0))) return false;
+  info->target = take();
+  if (FAILED(link->GetArguments(&buffer[0], kChars))) return false;
+  info->arguments = take();
+  int index = 0;
+  if (SUCCEEDED(link->GetIconLocation(&buffer[0], kChars, &index))) {
+    info->icon = take();
+    if (index != 0 && !info->icon.empty()) {
+      std::string digits = std::to_string(index);
+      info->icon += u',';
+      info->icon.append(digits.begin(), digits.end());
+    }
+  }
+  Ref<IPropertyStore> store;
+  if (SUCCEEDED(link->QueryInterface(kIidPropertyStore, store.out()))) {
+    PROPVARIANT value;
+    std::memset(&value, 0, sizeof(value));
+    if (SUCCEEDED(store->GetValue(kAppUserModelId, &value))) {
+      if (value.vt == VT_LPWSTR) info->app_id = U(value.pwszVal);
+      else if (value.vt == VT_BSTR) info->app_id = U(value.bstrVal);
+      PropVariantClear(&value);
+    }
+  }
+  return true;
+}
+
 std::u16string CreateDesktopShortcut(const std::u16string& link, const std::u16string& target,
                     const std::u16string& arguments, const std::u16string& work_dir,
                     const std::u16string& icon, const std::u16string& description,
