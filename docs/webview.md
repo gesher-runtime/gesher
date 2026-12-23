@@ -697,22 +697,43 @@ which Chromium parses as it parses Windows' settings), else
 Windows itself tries detection, then the script, then the server, each falling
 back to the next; Chromium's switches select one mode, so the script and a
 configured server come before detection (as `WindowsProxy` does), which matches
-the desktop on networks without WPAD. A value that a quoted switch cannot hold
-(a quote or a control character) adds no switches, and the log says the settings
-could not be used. The log names the mode, never the values. Unisolated apps
+the desktop on networks without WPAD. Each value is one double-quoted argument
+that Windows' command-line parser (`CommandLineToArgvW`, which Chromium uses)
+must give back whole, so a value containing a quote, a backslash (which would
+escape the closing quote and let the next value add switches of its own) or a
+control character is not used as a switch: such settings add no switches at
+all, WebView2 then uses the runtime account's own settings, and the log says the
+settings could not be used. `desktop_proxy_settings_test` checks the switches
+with the real parser. The log names the mode, never the values. Unisolated apps
 (the desktop user's own identity) and the ordinary runtime get no switches:
 WebView2 reads that user's settings itself.
+
+The switches are fixed when the app's WebView environment is created (the first
+WebView of the process; a refresh of the publication in progress is waited for
+up to 2 seconds). A later change of the desktop user's proxy settings reaches
+the app's WebView after the app restarts, while the WFP permits below follow
+the change at once.
 
 A proxy server or PAC script on this PC (a local content filter) is on
 loopback, which an app reaches only with the PC-localhost grant. Without that
 grant the protected runtime still admits, from the app's AppContainer, exactly
 the loopback TCP endpoints the desktop user's settings name, and connections a
 transparent filter's kernel-mode WFP redirector sent to loopback
-(docs/sandbox.md, "Desktop proxy and local content filters"). A PAC script's
-own address is admitted; the proxies the script returns for a URL, and WPAD's,
-are not known in advance and are not admitted, so a PAC script that answers with
-a server on this PC needs that server in the settings' proxy server too, or the
-app's PC-localhost grant.
+(docs/sandbox.md, "Desktop proxy and local content filters"): any loopback TCP
+port that a kernel-mode redirector chose, whether a content filter's, a VPN or
+zero-trust client's or an antivirus web shield's. The filter or proxy then
+forwards the app's traffic according to its own policy, which can include LAN,
+PC-address and loopback destinations that Gesher would otherwise block for the
+app. A PAC script's own address is admitted; the proxies the script returns for
+a URL, and WPAD's, are not known in advance and are not admitted, so a PAC
+script that answers with a server on this PC needs that server in the settings'
+proxy server too, or the app's PC-localhost grant.
+
+Known limitation (pending a maintainer decision): only loopback proxies are
+admitted. An isolated app without the LAN grant, behind a proxy on the LAN or
+one named by the PC's own name or LAN address, gets `--proxy-server` for an
+address its WFP rules block, and its pages fail to connect instead of going
+direct.
 
 Certificates: WebView2 verifies TLS with Windows' certificate stores as the
 private runtime account. That account's `CurrentUser\Root` is its own, so a

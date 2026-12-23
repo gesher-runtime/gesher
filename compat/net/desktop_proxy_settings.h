@@ -41,10 +41,20 @@ inline const char* ModeName(Mode mode) {
 }
 
 namespace detail {
+// Whether value can be one double-quoted command-line argument that Windows'
+// parser (CommandLineToArgvW, which Chromium uses) gives back unchanged and
+// whole. A quote would end it; a backslash before the closing quote (or a
+// quote) escapes it, so "127.0.0.1:8080\" would run on into the next switch
+// and let the following value add switches of its own. The settings are the
+// desktop user's (HKCU, writable by any program of that user), so neither is
+// accepted, nor control characters. A space is safe inside the quotes (WinHTTP
+// lists and bypass lists may hold some, and Chromium's own Windows reader gets
+// the same string); Trim drops spaces and tabs at the ends, and control
+// characters, tabs included, are refused inside.
 inline bool Quotable(std::wstring_view value) {
   if (value.size() > 8192) return false;
   for (wchar_t c : value)
-    if (c < 0x20 || c == 0x7f || c == L'"') return false;
+    if (c < 0x20 || c == 0x7f || c == L'"' || c == L'\\') return false;
   return true;
 }
 inline std::wstring Trim(std::wstring_view value) {
@@ -68,8 +78,9 @@ inline std::wstring LowerText(std::wstring_view value) {
 // detection, as Gesher's Android proxy does (WindowsProxy.java); a server or
 // script on a network without WPAD is then used exactly as on the desktop.
 // The values are WinHTTP's strings, which Chromium's switches parse with the
-// same parsers as Chromium's own Windows settings reader. A value Chromium's
-// command line cannot hold returns kInvalid and no switches.
+// same parsers as Chromium's own Windows settings reader. A value that cannot
+// be one quoted argument (detail::Quotable: a quote, a backslash or a control
+// character) returns kInvalid and no switches, so no value can add a switch.
 inline Mode ChromiumArguments(const Settings& settings, std::wstring* arguments) {
   arguments->clear();
   const auto pac = detail::Trim(settings.pac_url);

@@ -2,7 +2,11 @@
 // The desktop proxy settings as the protected runtime uses them
 // (compat/net/desktop_proxy_settings.h): Chromium's switches for a protected
 // app's WebView2, and the loopback endpoints its WFP policy admits. Pure
-// functions; the WFP rules themselves are native_network_policy_test's.
+// functions; the WFP rules themselves are native_network_policy_test's. The
+// switches are checked with Windows' own command-line parser
+// (CommandLineToArgvW, which Chromium's command line uses).
+#include <windows.h>
+#include <shellapi.h>
 #include "../../compat/net/desktop_proxy_settings.h"
 #include "../../compat/usb_storage/local_proxy_endpoints.h"
 #include <cstdio>
@@ -34,6 +38,46 @@ std::vector<proxy::LocalEndpoint> Endpoints(const wchar_t* list, const wchar_t* 
   settings.pac_url = pac;
   return proxy::LocalEndpoints(settings);
 }
+// The arguments WebView2's browser process gets, split as Chromium splits them:
+// the switches before and after stand for the host's other arguments, so a
+// value that ran on would change them too.
+std::vector<std::wstring> Argv(const std::wstring& arguments) {
+  const std::wstring line = L"msedgewebview2.exe --before " + arguments + L" --after";
+  int count = 0;
+  wchar_t** argv = CommandLineToArgvW(line.c_str(), &count);
+  std::vector<std::wstring> out;
+  if (!argv) return {L"<CommandLineToArgvW failed>"};
+  for (int i = 1; i < count; ++i) out.emplace_back(argv[i]);
+  LocalFree(argv);
+  return out;
+}
+// Whether the switches, split by Windows, are exactly the intended ones with
+// the settings' (trimmed) values unchanged, or there are none for kInvalid.
+bool ExactSwitches(const proxy::Settings& settings) {
+  std::wstring arguments;
+  const auto mode = proxy::ChromiumArguments(settings, &arguments);
+  const auto pac = proxy::detail::Trim(settings.pac_url), server = proxy::detail::Trim(settings.proxy),
+             bypass = proxy::detail::Trim(settings.bypass);
+  std::vector<std::wstring> expected{L"--before"};
+  switch (mode) {
+    case proxy::Mode::kInvalid: if (!arguments.empty()) return false; expected.clear(); break;
+    case proxy::Mode::kPac: expected.push_back(L"--proxy-pac-url=" + pac); break;
+    case proxy::Mode::kFixed:
+      expected.push_back(L"--proxy-server=" + server);
+      if (!bypass.empty()) expected.push_back(L"--proxy-bypass-list=" + bypass);
+      break;
+    case proxy::Mode::kAutoDetect: expected.push_back(L"--proxy-auto-detect"); break;
+    case proxy::Mode::kDirect: expected.push_back(L"--no-proxy-server"); break;
+  }
+  if (mode == proxy::Mode::kInvalid) return true;
+  expected.push_back(L"--after");
+  return Argv(arguments) == expected;
+}
+bool Contains(const std::vector<std::wstring>& argv, const wchar_t* value) {
+  for (const auto& argument : argv)
+    if (argument == value) return true;
+  return false;
+}
 std::wstring Arguments(bool auto_detect, const wchar_t* pac, const wchar_t* server, const wchar_t* bypass,
                        proxy::Mode* mode) {
   proxy::Settings settings{auto_detect, pac, server, bypass};
@@ -63,6 +107,63 @@ int main() {
             mode == proxy::Mode::kInvalid, "a quote cannot add another switch");
   Check(Arguments(false, L"", L"127.0.0.1:1\n--x", L"", &mode).empty() && mode == proxy::Mode::kInvalid,
         "control characters are refused");
+
+  // Windows' parser: a backslash before the closing quote escapes it, so a
+  // value ending in one would run on and let the next value add switches. The
+  // harness sees that composition inject a switch...
+  Check(Contains(Argv(L"--proxy-server=\"127.0.0.1:8080\\\" --proxy-bypass-list=\"x --ignore-certificate-errors --y=\""),
+                 L"--ignore-certificate-errors"),
+        "the parser: a trailing backslash would let the bypass list add a switch");
+  // ...and ChromiumArguments refuses every backslash and quote.
+  Check(Arguments(false, L"", L"127.0.0.1:8080\\", L"x --ignore-certificate-errors --y=", &mode).empty() &&
+            mode == proxy::Mode::kInvalid, "a trailing backslash in the proxy server adds no switches");
+  Check(Arguments(false, L"", L"127.0.0.1:8080\\", L"x --renderer-cmd-prefix=calc --y=", &mode).empty() &&
+            mode == proxy::Mode::kInvalid, "a trailing backslash cannot add --renderer-cmd-prefix");
+  Check(Arguments(false, L"http://127.0.0.1:9000/proxy.pac\\", L"", L"", &mode).empty() &&
+            mode == proxy::Mode::kInvalid, "a trailing backslash in the PAC URL adds no switches");
+  Check(Arguments(false, L"", L"127.0.0.1:8080", L"<local>\\", &mode).empty() && mode == proxy::Mode::kInvalid,
+        "a trailing backslash in the bypass list adds no switches");
+  Check(Arguments(false, L"", L"127.0.0.1:8080", L"a\\b", &mode).empty() && mode == proxy::Mode::kInvalid,
+        "a backslash anywhere adds no switches");
+  Check(Arguments(false, L"", L"127.0.0.1:8080", L"<local>\" --ignore-certificate-errors", &mode).empty() &&
+            mode == proxy::Mode::kInvalid, "a quote in the bypass list adds no switches");
+  Check(Arguments(false, L"http://127.0.0.1/\"x\".pac", L"", L"", &mode).empty() && mode == proxy::Mode::kInvalid,
+        "embedded quotes in the PAC URL add no switches");
+  {
+    // Spaces stay inside their quoted value: a bypass list that reads like a
+    // switch is only a (useless) bypass entry.
+    const proxy::Settings settings{false, L"", L"127.0.0.1:8080", L"<local>; --some-switch"};
+    Check(ExactSwitches(settings), "a bypass list containing \" --some-switch\" stays one argument");
+    std::wstring arguments;
+    proxy::ChromiumArguments(settings, &arguments);
+    Check(!Contains(Argv(arguments), L"--some-switch"), "no --some-switch argument");
+  }
+  for (const auto& settings : {proxy::Settings{false, L"", L"127.0.0.1:8080", L"<local>;*.corp"},
+                               proxy::Settings{true, L"  http://127.0.0.1:9000/proxy.pac  ", L"", L""},
+                               proxy::Settings{false, L"", L"http=127.0.0.1:8080 https=127.0.0.1:8443", L""},
+                               proxy::Settings{true, L"", L"", L""}, proxy::Settings{}})
+    Check(ExactSwitches(settings), "Windows' parser gives exactly the intended switches");
+  {
+    // Every combination of the characters that matter to Windows' parser:
+    // either no switches, or exactly the intended ones.
+    static constexpr wchar_t kAlphabet[] = L"a1:.\\\" \t;-=<>*/";
+    uint32_t seed = 0x915;
+    const auto next = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    const auto random_value = [&] {
+      std::wstring value;
+      for (unsigned n = next() % 10; n; --n) value.push_back(kAlphabet[next() % (std::size(kAlphabet) - 1)]);
+      return value;
+    };
+    unsigned wrong = 0, valid = 0;
+    for (int i = 0; i < 20000; ++i) {
+      proxy::Settings settings{next() % 2 == 0, next() % 3 ? L"" : random_value(), random_value(), random_value()};
+      if (!ExactSwitches(settings)) ++wrong;
+      std::wstring arguments;
+      if (proxy::ChromiumArguments(settings, &arguments) != proxy::Mode::kInvalid) ++valid;
+    }
+    std::printf("generated settings: %u usable as switches\n", valid);
+    Check(!wrong && valid > 100, "generated settings: no switch but the intended ones");
+  }
 
   // Loopback endpoints of WinHTTP's proxy list.
   Check(Endpoints(L"127.0.0.1:10001") == std::vector{V4(127, 0, 0, 1, 10001)}, "IPv4 loopback server");

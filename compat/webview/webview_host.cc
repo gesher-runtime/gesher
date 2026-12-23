@@ -543,11 +543,26 @@ class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions,
 // a protected app's WebView uses the same proxy (a local content filter's
 // included) as the user's browser. Only proxy switches are added. Outside the
 // protected runtime (no publication) nothing is added: WebView2 reads the
-// user's own settings itself.
+// user's own settings itself. The switches are fixed when the environment is
+// created: a later change of the settings applies after the app restarts
+// (docs/webview.md).
 std::wstring DesktopProxyArguments() {
   std::map<std::wstring, std::string> files;
   net::desktop_resources::Failure failure;
-  const auto snapshot = net::desktop_resources::Snapshot({L"proxy.properties"}, &files, &failure);
+  // The authority republishes the desktop resources every 60 seconds and on
+  // request; during that refresh the publication is not ready, or its
+  // generation changes while it is read. Snapshot retries briefly itself; wait
+  // up to 2 seconds for the refresh to finish, as the switches are given once.
+  const ULONGLONG deadline = GetTickCount64() + 2000;
+  auto snapshot = net::desktop_resources::Snapshot({L"proxy.properties"}, &files, &failure);
+  while (snapshot == net::desktop_resources::Result::kInvalid && GetTickCount64() < deadline &&
+         (!strcmp(failure.stage, "not ready") || !strcmp(failure.stage, "generation changed") ||
+          failure.error == ERROR_SHARING_VIOLATION)) {
+    Sleep(50);
+    files.clear();
+    failure = {};
+    snapshot = net::desktop_resources::Snapshot({L"proxy.properties"}, &files, &failure);
+  }
   if (snapshot == net::desktop_resources::Result::kAbsent) return {};
   if (snapshot != net::desktop_resources::Result::kReady) {
     fprintf(stderr, "gesher-webview: the desktop proxy settings could not be read (%s, error %lu); "
