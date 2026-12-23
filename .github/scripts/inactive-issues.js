@@ -13,6 +13,9 @@ const MARKER = '<!-- gesher-inactive-close-v1 -->';
 // Pause between issues so a first sweep over many old issues stays well under
 // GitHub's secondary rate limit for content-creating requests.
 const PAUSE_MS = 1500;
+// An issue carrying this label is never closed for inactivity (a long-running
+// task, an epic, or a report that is waiting on a fix).
+const EXEMPT_LABEL = 'keep-open';
 
 function closeNotice({owner, repo}) {
   return [
@@ -30,10 +33,15 @@ function cutoffFor(now, days = INACTIVE_DAYS) {
   return new Date(now.getTime() - days * DAY_MS);
 }
 
+function isExempt(issue) {
+  return (issue.labels || []).some((label) =>
+    String(typeof label === 'string' ? label : label?.name || '').toLowerCase() === EXEMPT_LABEL);
+}
+
 // GitHub moves updated_at on comments, edits, label/assignee/milestone
 // changes, closing and reopening. Reactions do not count as activity.
 function isInactive(issue, cutoff) {
-  return !issue.pull_request && issue.state === 'open' &&
+  return !issue.pull_request && issue.state === 'open' && !isExempt(issue) &&
     Number.isFinite(Date.parse(issue.updated_at)) && Date.parse(issue.updated_at) < cutoff.getTime();
 }
 
@@ -82,7 +90,7 @@ async function run({github, context, core, dryRun, appSlug = '', now = new Date(
       // Reread: a comment or edit since the listing keeps the issue open.
       const {data: issue} = await github.rest.issues.get({...repo, issue_number: number});
       if (!isInactive(issue, cutoff)) {
-        core.info(`Kept #${number}: it changed after the listing.`);
+        core.info(`Kept #${number}: it changed after the listing${isExempt(issue) ? ` (labeled ${EXEMPT_LABEL})` : ''}.`);
         continue;
       }
       if (dryRun) {
@@ -124,5 +132,5 @@ async function run({github, context, core, dryRun, appSlug = '', now = new Date(
 }
 
 module.exports = {
-  APP_SLUG, INACTIVE_DAYS, MARKER, PAUSE_MS, closeNotice, cutoffFor, isInactive, needsNotice, findCandidates, run,
+  APP_SLUG, INACTIVE_DAYS, MARKER, PAUSE_MS, EXEMPT_LABEL, closeNotice, cutoffFor, isExempt, isInactive, needsNotice, findCandidates, run,
 };

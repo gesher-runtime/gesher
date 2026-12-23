@@ -10,8 +10,12 @@ An open issue (never a pull request) whose `updated_at` is more than 30 days
 before the run. GitHub moves `updated_at` on a new or edited comment, an edit
 of the title or body, a label, assignee or milestone change, and on closing or
 reopening. Reactions do not move it, so an issue that only received reactions
-is closed. There are no exempt labels, authors or pinned issues: every open
-issue is treated alike.
+is closed.
+
+An issue labeled `keep-open` is never closed for inactivity, however old its
+last activity (for example an epic, a long-running task, or a report waiting
+on a planned fix). Removing the label makes it eligible again. There are no
+exempt authors or pinned issues.
 
 ## What the bot does
 

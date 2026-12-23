@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const inactive = require('./inactive-issues.js');
 
-const {APP_SLUG, MARKER, cutoffFor, isInactive, needsNotice, closeNotice, run} = inactive;
+const {APP_SLUG, MARKER, EXEMPT_LABEL, cutoffFor, isExempt, isInactive, needsNotice, closeNotice, run} = inactive;
 const NOW = new Date('2026-12-23T18:00:00Z');
 const CUTOFF = new Date('2026-11-23T18:00:00Z');
 const BOT = `${APP_SLUG}[bot]`;
@@ -74,6 +74,17 @@ test('pull requests, closed issues and unreadable dates are never inactive issue
   assert.equal(isInactive(issue(1, '2026-01-01T00:00:00Z', {pull_request: {url: 'x'}}), CUTOFF), false);
   assert.equal(isInactive(issue(1, '2026-01-01T00:00:00Z', {state: 'closed'}), CUTOFF), false);
   assert.equal(isInactive(issue(1, undefined), CUTOFF), false);
+});
+
+test('an issue labeled keep-open is never inactive, whatever its age', () => {
+  assert.equal(EXEMPT_LABEL, 'keep-open');
+  const old = '2026-01-01T00:00:00Z';
+  assert.equal(isInactive(issue(1, old, {labels: [{name: 'keep-open'}]}), CUTOFF), false);
+  assert.equal(isInactive(issue(1, old, {labels: [{name: 'bug'}, {name: 'Keep-Open'}]}), CUTOFF), false);
+  assert.equal(isInactive(issue(1, old, {labels: ['keep-open']}), CUTOFF), false);
+  assert.equal(isInactive(issue(1, old, {labels: [{name: 'bug'}, {name: 'keep-open-later'}]}), CUTOFF), true);
+  assert.equal(isInactive(issue(1, old, {labels: []}), CUTOFF), true);
+  assert.equal(isExempt(issue(1, old)), false);
 });
 
 test('the notice is in English, marked, and points to a new issue on the latest release', () => {
@@ -175,4 +186,18 @@ test('a failed close is reported without its text, and the sweep goes on', async
   assert.deepEqual(result.failed, [60]);
   assert.deepEqual(core.warnings, ['Could not close #60: GitHub API returned 502.']);
   assert.equal(core.failed, 'Could not close 1 issue(s): #60.');
+});
+
+test('a keep-open issue is skipped without stopping the listing, also when labeled after the listing', async () => {
+  const github = fakeGithub([
+    issue(70, '2026-09-01T00:00:00Z', {labels: [{name: 'keep-open'}]}),
+    issue(71, '2026-10-01T00:00:00Z'),
+    issue(72, '2026-10-02T00:00:00Z'),
+  ], {changed: {72: {labels: [{name: 'keep-open'}]}}});
+  const core = fakeCore();
+  const result = await run({github, context, core, dryRun: false, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
+  assert.deepEqual(result.closed, [71]);
+  assert.deepEqual(github.calls.filter(([kind]) => kind !== 'get'),
+    [['comment', 71, closeNotice(context.repo)], ['close', 71, 'closed', 'not_planned']]);
+  assert.ok(core.logs.includes('Kept #72: it changed after the listing (labeled keep-open).'));
 });
