@@ -133,6 +133,37 @@ A changed directory or two occupied locations keep the reservation. A
 reader that remains open across boots can continue to consume disk space
 for that generation.
 
+### An uninstall that stopped before its native stop
+
+On a protected device an uninstall writes `native-fence` (the installation
+owner) to its journal, asks the device's authority to revoke and stop the
+installation, and records `native-stopped` only once that stop succeeded.
+Nothing is moved before that acknowledgment. When the revoke fails, or the
+server exits in between, the journal keeps `native-fence` without
+`native-stopped`: the native installation may be partly revoked, so neither
+releasing the fence nor restoring the installation is proven safe.
+
+Recovery no longer fails the whole device for this one state (issue #944). The
+package stays installed in the registry but is published removal-pending, as
+during an uninstall: it cannot be started or resolved, startup does not restore
+its native installation, and none of its components, resources or external
+storage grants are published. Its data stays in place. Every other package and the device start normally. The system server
+logs `package NAME is blocked: its uninstall did not finish (stage: native-fence
+without native-stopped)`, and `gesher-app status` lists the package with the
+same stage. Installing the same package again is refused until the removal is
+finished.
+
+Uninstalling the package (the Control Center or `gesher-app uninstall NAME`)
+resumes that journal: it verifies the fence owner, asks for the stop again,
+acknowledges it and finishes the removal as usual. If the stop fails again, the
+package stays blocked. If a later step fails after an acknowledged stop, the
+uninstall rolls back as any other failed uninstall does.
+
+This applies only to a clean fence for the installed generation: the owner
+marker and APK in place, no quarantined path, no `held-code`. A changed owner,
+an invalid marker, a moved path or a `native-stopped` of another owner still
+fails recovery as before.
+
 The original quarantine names `item-0` through `item-4` retain their exact old
 meaning. Added areas use fixed names `device-protected-data` and `storage-layout`.
 This preserves recovery of old journals and avoids collisions with other PRs
@@ -152,8 +183,10 @@ and `PackageRemovalStorage` sources against only two host boundary adapters
 replacement, directory renames and locks. It covers independent filenames,
 legacy/default-change behavior, forbidden migration from incoming metadata,
 pre/post-rename recovery, collisions, invalid versions, blocked paths, symlinks,
-four independent preparer processes, uninstall rollback/reinstall, and recovery
-of the original positional journal format. The standalone CI workflow runs this
+four independent preparer processes, uninstall rollback/reinstall, recovery
+of the original positional journal format, and an unacknowledged native stop
+(one package blocked, the others recovered, the uninstall resumed, and the
+corrupt variants still rejected). The standalone CI workflow runs this
 host contract suite.
 
 Independent QA found and reproduced a subtle ownership bug in the initial

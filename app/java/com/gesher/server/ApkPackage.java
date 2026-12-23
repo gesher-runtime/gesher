@@ -118,6 +118,10 @@ public final class ApkPackage {
     // transaction may attach a stable UID after validating the complete candidate.
     private boolean mUidPending;
     private boolean mSystemAddon;
+    // Set only by the installer's startup scan: this committed installation's uninstall
+    // stopped before its native stop was acknowledged. The package manager publishes it
+    // removal-pending (unavailable) until its own uninstall finishes the removal.
+    private boolean mRemovalIncomplete;
     // The SHA-256 of a bundled addon's APK, recorded as the system server stages it.
     private volatile String mStagedAddonSha256;
     private boolean mSigningIdentityChecked;
@@ -609,6 +613,8 @@ public final class ApkPackage {
         mSystemAddon = enabled;
     }
     public boolean isSystemAddon() { return mSystemAddon; }
+    void setRemovalIncomplete() { mRemovalIncomplete = true; }
+    boolean removalIncomplete() { return mRemovalIncomplete; }
 
     /**
      * Marks a bundled addon the system server staged at this device start, with the

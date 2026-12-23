@@ -965,6 +965,12 @@ public final class SystemServer {
                 sb.append("\n  ").append(p).append(p.activities.isEmpty() ? ""
                         : text("activities_count", p.activities.size()));
             }
+            if (mInstaller != null) {
+                for (Map.Entry<String, String> blocked : mInstaller.incompleteRemovals().entrySet()) {
+                    sb.append("\n").append(text("package_removal_incomplete", blocked.getKey(),
+                            blocked.getValue()));
+                }
+            }
             return sb.toString();
         }
 

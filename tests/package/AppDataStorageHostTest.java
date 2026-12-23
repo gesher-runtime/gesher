@@ -344,10 +344,10 @@ public final class AppDataStorageHostTest {
         PackageRemovalStorage transaction = new PackageRemovalStorage(PACKAGE, code.toString());
         transaction.beginNativeFence(owner);
         for (boolean fresh : new boolean[] {false, true}) {
-            try {
-                PackageRemovalStorage.recover(installed, fresh);
-                throw new AssertionError("recovery reopened an ambiguously revoked installation");
-            } catch (IOException expected) { }
+            // Neither reopened nor a device-wide failure: only this package stays blocked.
+            check(PackageRemovalStorage.recover(installed, fresh).equals(
+                    Map.of(PACKAGE, PackageRemovalStorage.STOP_UNACKNOWLEDGED)),
+                    "an unacknowledged native stop was not reported as one blocked package");
             check(PackageRemovalStorage.reserves(code), "ambiguous native stop lost its journal");
         }
         transaction.acknowledgeNativeStop(owner);
@@ -379,6 +379,131 @@ public final class AppDataStorageHostTest {
         PackageRemovalStorage.recover(Map.of());
         check(!Files.exists(marker) && !Files.exists(ce) && !PackageRemovalStorage.reserves(code),
                 "committed uninstall restored its retired owner or private data");
+    }
+
+    // Issue 944: an uninstall fenced the installation, then failed (or the server
+    // exited) before the native stop was acknowledged. Startup must keep that one
+    // package blocked, recover everything else, and let its uninstall finish.
+    private static void unacknowledgedNativeStop(Path root) throws Exception {
+        Path data = root.resolve("unacknowledged-stop");
+        System.setProperty("gesher.test.data", data.toString());
+        String other = "fixture.storage.other", committedName = "fixture.storage.committed";
+        Path code = data.resolve("app/" + PACKAGE + "-1");
+        Path marker = data.resolve("system/package-enabled-owners/" + PACKAGE);
+        Path ce = data.resolve("data/" + PACKAGE + "/original");
+        Path otherCode = data.resolve("app/" + other + "-1");
+        Path otherCe = data.resolve("data/" + other + "/kept");
+        Path committedCode = data.resolve("app/" + committedName + "-1");
+        Path committedCe = data.resolve("data/" + committedName + "/retired");
+        String owner = "5b8f2f4e-3c1d-4a8e-9d55-0d0b6a3f7c21";
+        String replacement = "8f9e2a11-7b44-4c3e-a1d2-6e5f4a3b2c10";
+        write(code.resolve("base.apk"), "blocked code");
+        write(marker, owner);
+        write(ce, "blocked private data");
+        write(otherCode.resolve("base.apk"), "other code");
+        write(otherCe, "other private data");
+        write(committedCode.resolve("base.apk"), "committed code");
+        write(committedCe, "retired private data");
+        Map<String, String> installed = Map.of(PACKAGE, code.toString(), other, otherCode.toString());
+
+        PackageRemovalStorage blocked = new PackageRemovalStorage(PACKAGE, code.toString());
+        blocked.beginNativeFence(owner); // the native revoke then failed: no native-stopped
+        PackageRemovalStorage interrupted = new PackageRemovalStorage(other, otherCode.toString());
+        interrupted.stage(); // a precommit removal of another package
+        PackageRemovalStorage committed = new PackageRemovalStorage(committedName, committedCode.toString());
+        committed.stage(); // its registry entry is already gone
+
+        Map<String, String> incomplete = PackageRemovalStorage.recover(installed, true);
+        check(incomplete.equals(Map.of(PACKAGE, PackageRemovalStorage.STOP_UNACKNOWLEDGED)),
+                "recovery did not report exactly the blocked package");
+        equal(otherCe, "other private data", "a blocked package stopped another package's rollback");
+        check(!PackageRemovalStorage.reserves(otherCode), "another package's rollback kept its journal");
+        check(!Files.exists(committedCe) && !Files.exists(committedCode)
+                && !PackageRemovalStorage.reserves(committedCode),
+                "a blocked package stopped another package's committed reap");
+        equal(ce, "blocked private data", "blocking moved the package's data");
+        equal(marker, owner, "blocking changed the installation owner");
+        equal(code.resolve("base.apk"), "blocked code", "blocking moved the package's code");
+        check(PackageRemovalStorage.reserves(code), "blocking released the removal journal");
+        check(PackageRemovalStorage.recover(installed).equals(incomplete),
+                "same-server recovery released the blocked package");
+
+        // Only the exact installed generation resumes, and only by its own owner.
+        check(PackageRemovalStorage.resumeIncomplete(PACKAGE, data.resolve("app/" + PACKAGE + "-2").toString()) == null,
+                "another generation resumed the blocked removal");
+        check(PackageRemovalStorage.resumeIncomplete(other, otherCode.toString()) == null,
+                "a package without an unfinished removal resumed one");
+        PackageRemovalStorage resumed = PackageRemovalStorage.resumeIncomplete(PACKAGE, code.toString());
+        check(resumed != null, "the blocked removal could not be resumed");
+        rejects(() -> resumed.resumeNativeFence(replacement), "another owner resumed the fence");
+        // A failed second stop leaves the same blocked state: the uninstall's failure path
+        // finds nothing to restore and keeps the fence (it then throws).
+        resumed.resumeNativeFence(owner);
+        rejects(() -> resumed.stage((source, dest) -> true), "a resumed removal moved before its stop");
+        resumed.verifyRollbackOwner(owner);
+        resumed.rollback();
+        resumed.verifyRestoredOwner(owner);
+        check(PackageRemovalStorage.recover(installed, true).equals(incomplete),
+                "a failed resume changed the blocked state");
+        equal(ce, "blocked private data", "a failed resume moved the package's data");
+
+        // The uninstall finishes: stop acknowledged, staged, registry committed, reaped.
+        PackageRemovalStorage finish = PackageRemovalStorage.resumeIncomplete(PACKAGE, code.toString());
+        finish.resumeNativeFence(owner);
+        finish.acknowledgeNativeStop(owner);
+        finish.stage();
+        finish.discardCommitted();
+        check(PackageRemovalStorage.recover(Map.of(other, otherCode.toString()), true).isEmpty(),
+                "a completed removal stayed blocked");
+        check(!Files.exists(ce) && !Files.exists(marker) && !Files.exists(code)
+                && !PackageRemovalStorage.reserves(code),
+                "the completed removal kept the blocked package's code, data or journal");
+        equal(otherCe, "other private data", "completing the removal touched another package");
+    }
+
+    // Anything but a clean fence without a stop acknowledgment is not this state:
+    // recovery keeps failing for the device, as before.
+    private static void unacknowledgedStopCorruption(Path root) throws Exception {
+        String owner = "0c4b7a19-52e3-4f6d-8a90-1b2c3d4e5f60";
+        String other = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+        String[] cases = {"moved-data", "owner-changed", "missing-code", "invalid-fence", "other-stopper",
+                "held-code"};
+        for (String kind : cases) {
+            Path data = root.resolve("unacknowledged-" + kind);
+            System.setProperty("gesher.test.data", data.toString());
+            Path code = data.resolve("app/" + PACKAGE + "-1");
+            Path marker = data.resolve("system/package-enabled-owners/" + PACKAGE);
+            Path ce = data.resolve("data/" + PACKAGE + "/original");
+            write(code.resolve("base.apk"), "code");
+            write(marker, owner);
+            write(ce, "private data");
+            Map<String, String> installed = Map.of(PACKAGE, code.toString());
+            PackageRemovalStorage transaction = new PackageRemovalStorage(PACKAGE, code.toString());
+            transaction.beginNativeFence(owner);
+            Path journal;
+            try (var entries = Files.list(data.resolve("system/uninstall-trash"))) {
+                journal = entries.filter(Files::isDirectory).findFirst().orElseThrow();
+            }
+            switch (kind) {
+                case "moved-data" -> Files.move(data.resolve("data/" + PACKAGE), journal.resolve("item-1"));
+                case "owner-changed" -> write(marker, other);
+                case "missing-code" -> Files.delete(code.resolve("base.apk"));
+                case "invalid-fence" -> write(journal.resolve("native-fence"), "not an owner");
+                case "other-stopper" -> write(journal.resolve("native-stopped"), other);
+                case "held-code" -> write(journal.resolve("held-code"), "held");
+                default -> throw new AssertionError(kind);
+            }
+            for (boolean fresh : new boolean[] {false, true}) {
+                rejects(() -> PackageRemovalStorage.recover(installed, fresh),
+                        kind + ": recovery accepted a corrupt unfinished removal");
+                check(PackageRemovalStorage.reserves(code), kind + ": corrupt removal lost its journal");
+            }
+            rejects(() -> {
+                PackageRemovalStorage resumed = PackageRemovalStorage.resumeIncomplete(PACKAGE, code.toString());
+                if (resumed == null) throw new IOException("not resumable");
+                resumed.resumeNativeFence(owner);
+            }, kind + ": a corrupt unfinished removal was resumed");
+        }
     }
 
     // POSIX permissions force the same AccessDeniedException on a real move.
@@ -700,6 +825,8 @@ public final class AppDataStorageHostTest {
             concurrentPreparation(root);
             removalRecovery(root);
             nativeRemovalFence(root);
+            unacknowledgedNativeStop(root);
+            unacknowledgedStopCorruption(root);
             heldCodeRemoval(root);
             removalAliases(root);
             removalDoesNotBlockOnStalledFinalizer(root);
