@@ -81,6 +81,15 @@ import java.util.Properties;
  *                       "special-access TAB op TAB allowed|denied" line each; with OP, the
  *                       user's choice for that switch (com.gesher.server.SpecialAccess);
  *                       exits 3 without starting a device that is not running
+ *     open-by-default PACKAGE [allow|deny | select DOMAIN | unselect DOMAIN]
+ *                       (run by the Control Center) the installed app's "Open by default"
+ *                       (com.gesher.server.OpenByDefault): "open-by-default TAB links TAB
+ *                       allowed|disallowed", then an "open-by-default TAB link TAB DOMAIN TAB
+ *                       verified|selected|none [TAB OWNER TAB verified|selected]" line per
+ *                       link it declares; with allow or deny, the user's choice for "Open
+ *                       supported links"; with select or unselect, for one link (DOMAIN as
+ *                       the rows encode it); exits 3 without starting a device that is not
+ *                       running
  *     settings-closed TOKEN...
  *                       (run by the Control Center) the app details it showed for these
  *                       Settings requests closed: their apps get their results
@@ -142,7 +151,8 @@ public final class Launcher {
                 || arguments.length == 0) throw new SecurityException("Private operator admission required");
         if (!java.util.Set.of("proxy", "windows", "special-access", "device-admin", "accounts",
                 "settings-closed", "settings-shown", "spell-checker", "mobile-data", "app-isolation",
-                "view", "toast-activated", "network-access", "desktop-settings").contains(arguments[0])) {
+                "view", "toast-activated", "network-access", "desktop-settings", "open-by-default")
+                .contains(arguments[0])) {
             throw new IllegalArgumentException("Unsupported private device command");
         }
         sAttachedPrivateDevice = true;
@@ -401,6 +411,7 @@ public final class Launcher {
             }
             case "keys": return keys(rest);
             case "special-access": return specialAccess(rest);
+            case "open-by-default": return openByDefault(rest);
             case "device-admin": return deviceAdmin(rest);
             case "accounts": return accounts(rest);
             case "settings-closed": return settingsClosed(rest, false);
@@ -606,6 +617,45 @@ public final class Launcher {
         }
     }
 
+    /**
+     * {@code open-by-default PACKAGE [allow|deny | select DOMAIN | unselect DOMAIN]}: the
+     * app's "Open by default" state, or the user's choice (the Control Center). As
+     * special-access, it never starts a device.
+     */
+    private static int openByDefault(List<String> args) throws Exception {
+        boolean status = args.size() == 1;
+        boolean link = args.size() == 2 && ("allow".equals(args.get(1)) || "deny".equals(args.get(1)));
+        boolean domain = args.size() == 3 && ("select".equals(args.get(1)) || "unselect".equals(args.get(1)));
+        if (!status && !link && !domain) return usage();
+        if (ensureDevice(false) == null) {
+            log(text("no_device"));
+            return 3;
+        }
+        return openByDefault(gesher(), args, System.out);
+    }
+
+    /**
+     * The device's part of {@code open-by-default}: 0 and the rows; 1 when the device refuses
+     * the request (its message logged); 4 when the running device predates the command.
+     */
+    public static int openByDefault(GesherService.Client gesher, List<String> args,
+            java.io.PrintStream out) throws Exception {
+        String[] rows;
+        try {
+            rows = gesher.openByDefault(args.get(0), args.size() == 1 ? "status" : args.get(1),
+                    args.size() == 3 ? args.get(2) : null);
+        } catch (UnsupportedOperationException e) {
+            log(e.getMessage());
+            return 4;
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException e) {
+            log(e.getMessage());
+            return 1;
+        }
+        for (String row : rows) out.println("open-by-default\t" + row);
+        out.flush();
+        return 0;
+    }
+
     private static int specialAccess(List<String> args) throws Exception {
         if (args.size() != 1 && args.size() != 3 && args.size() < 6) return usage();
         if (args.size() >= 3 && !"allow".equals(args.get(2)) && !"deny".equals(args.get(2))) {
@@ -752,7 +802,7 @@ public final class Launcher {
                 + " [--window | --hidden-window | --headless [--keep-task]] [--detach | --wait]"
                 + " | proxy [[PACKAGE] host:port|socks5://host:port|direct|windows] | windows PACKAGE separate|shared"
                 + " | keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]|keys"
-                + " | special-access PACKAGE [OP allow|deny] | accounts [list | remove TYPE NAME] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | list | status | start"
+                + " | special-access PACKAGE [OP allow|deny] | open-by-default PACKAGE [allow|deny | select DOMAIN | unselect DOMAIN] | accounts [list | remove TYPE NAME] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | list | status | start"
                 + " | protected-launch APK | shutdown | apk-icon APK | apk-info APK OUT [SNAPSHOT_DIR]"
                 + " | app-isolation PACKAGE [isolated|unisolated]"
                 + " | spell-checker list|use COMPONENT|automatic|enable|disable|language ID"

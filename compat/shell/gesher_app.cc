@@ -823,7 +823,7 @@ bool IsKnownCommand(const std::wstring& cmd) {
       L"toast-activated", L"apk-icon",       L"apk-info",     L"proxy",
       L"windows",         L"special-access", L"accounts",     L"device-admin",
       L"settings-closed", L"settings-shown", L"sync-shortcuts", L"cameras",
-      L"spell-checker",   L"mobile-data", L"public-shell-helper"};
+      L"spell-checker",   L"mobile-data", L"public-shell-helper", L"open-by-default"};
   for (const wchar_t* c : kCommands) {
     if (cmd == c) return true;
   }

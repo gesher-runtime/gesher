@@ -877,6 +877,23 @@ public final class SystemServer {
         }
 
         @Override
+        public String[] openByDefault(String packageName, String operation, String domain) {
+            if (!SettingsIntents.validPackageName(packageName)) {
+                throw new IllegalArgumentException("Invalid package name");
+            }
+            if (mServices.pm.get(packageName) == null || mServices.pm.isRemovalPending(packageName)) {
+                throw new IllegalArgumentException("Unknown package: " + packageName);
+            }
+            java.util.List<String> rows = OpenByDefault.apply(mServices.pm.domainVerifications(),
+                    packageName, operation, domain);
+            if (!"status".equals(operation)) {
+                log("open by default: " + packageName + " " + operation
+                        + (domain == null ? "" : " " + domain) + " (the user's choice in the Control Center)");
+            }
+            return rows.toArray(new String[0]);
+        }
+
+        @Override
         public String[] specialAccess(String packageName) {
             return SpecialAccess.rows(SpecialAccess.query(mServices.pm, packageName));
         }

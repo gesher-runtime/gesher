@@ -55,6 +55,8 @@ public final class GesherService extends Binder {
     static final int PRIVATE_DATA = IBinder.FIRST_CALL_TRANSACTION + 21;
     static final int NETWORK_ACCESS = IBinder.FIRST_CALL_TRANSACTION + 22;
     static final int PUBLIC_SHELL = IBinder.FIRST_CALL_TRANSACTION + 23;
+    /** An installed app's "Open by default" (OpenByDefault): its state, or the user's choice. */
+    static final int OPEN_BY_DEFAULT = IBinder.FIRST_CALL_TRANSACTION + 24;
 
     static final String EXIT_DESCRIPTOR = "com.gesher.ILaunchExit";
     static final int EXIT_STATUS = IBinder.FIRST_CALL_TRANSACTION;
@@ -103,6 +105,13 @@ public final class GesherService extends Binder {
         }
         default String publicShell(String packageName) throws Exception {
             throw new UnsupportedOperationException("Public shell metadata is unavailable");
+        }
+        /**
+         * The app's "Open by default" rows (OpenByDefault) after {@code operation}: status,
+         * allow, deny, or select/unselect the encoded {@code domain}.
+         */
+        default String[] openByDefault(String packageName, String operation, String domain) {
+            throw new UnsupportedOperationException("Open by default unavailable");
         }
         /** Host Settings may query/revoke, never silently activate an administrator. */
         default boolean deviceAdmin(String packageName, boolean revoke) {
@@ -184,7 +193,7 @@ public final class GesherService extends Binder {
     @Override
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
             throws RemoteException {
-        if (code < INSTALL || code > PUBLIC_SHELL) {
+        if (code < INSTALL || code > OPEN_BY_DEFAULT) {
             return super.onTransact(code, data, reply, flags);
         }
         data.enforceInterface(DESCRIPTOR);
@@ -206,6 +215,14 @@ public final class GesherService extends Binder {
                     data.enforceNoDataAvail();
                     String result = mDevice.publicShell(packageName);
                     reply.writeNoException(); reply.writeString(result); return true;
+                }
+                case OPEN_BY_DEFAULT: {
+                    String pkg = data.readString(), operation = data.readString(), domain = data.readString();
+                    data.enforceNoDataAvail();
+                    String[] rows = mDevice.openByDefault(pkg, operation, domain);
+                    reply.writeNoException();
+                    reply.writeStringArray(rows);
+                    return true;
                 }
                 case NETWORK_ACCESS: {
                     String packageName = data.readString(), operation = data.readString();
@@ -630,6 +647,30 @@ public final class GesherService extends Binder {
                 reply.readException();
                 return reply.readBoolean();
             } finally { data.recycle(); reply.recycle(); }
+        }
+
+        /**
+         * The installed app's "Open by default" rows after {@code operation} (status, allow,
+         * deny, select or unselect; {@code domain}, encoded, for the last two).
+         */
+        public String[] openByDefault(String packageName, String operation, String domain)
+                throws RemoteException {
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR);
+                data.writeString(java.util.Objects.requireNonNull(packageName));
+                data.writeString(java.util.Objects.requireNonNull(operation));
+                data.writeString(domain);
+                if (!mBinder.transact(OPEN_BY_DEFAULT, data, reply, 0)) throw olderDevice();
+                reply.readException();
+                String[] rows = reply.createStringArray();
+                if (rows == null) throw olderDevice();
+                return rows;
+            } finally {
+                data.recycle();
+                reply.recycle();
+            }
         }
 
         /** The installed app's special access switches: rows of "op-name TAB allowed|denied". */

@@ -251,6 +251,12 @@ public final class PrivateDeviceOperator {
                     System.out.println("device-admin\t" + (active ? "active" : "inactive"));
                     result = 0; break;
                 }
+                case 17: {
+                    if (args.size() != 1) throw new IllegalArgumentException("Expected one Open by default package");
+                    // Read-only: the same rows as Launcher.openByDefault; the choices stay elevated commands.
+                    result = com.gesher.app.Launcher.openByDefault(service, List.of(packageName(args.get(0))), System.out);
+                    break;
+                }
                 default: throw new IllegalArgumentException("Unknown private command");
             }
         } catch (Throwable failure) {

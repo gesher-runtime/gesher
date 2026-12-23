@@ -2035,7 +2035,7 @@ int wmain(int argc, wchar_t** argv) {
   for (const auto* command : {L"start", L"status", L"list", L"shutdown", L"install", L"uninstall", L"clear-data",
        L"backup", L"launch", L"proxy", L"windows", L"special-access", L"device-admin", L"accounts",
        L"settings-closed", L"settings-shown", L"spell-checker", L"mobile-data", L"app-isolation", L"view",
-       L"toast-activated", L"network-access", L"desktop-settings", L"sync-shortcuts"}) {
+       L"toast-activated", L"network-access", L"desktop-settings", L"sync-shortcuts", L"open-by-default"}) {
     const int before = calls;
     const auto result = Route({command});
     Check(result && *result == ERROR_ACCESS_DENIED && calls == before + 1,
@@ -2070,6 +2070,19 @@ int wmain(int argc, wchar_t** argv) {
         captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
         "device admin mutations and extra arguments still require elevation");
   }
+  constexpr auto links = PrivateDeviceOperation::kOpenByDefaultStatus;
+  Check(static_cast<uint32_t>(links) == 17 && private_device_wire::Valid(links, 1) &&
+      !private_device_wire::Valid(links, 0) && !private_device_wire::Valid(links, 2) &&
+      !private_device_wire::Sensitive(links), "the Open by default wire accepts exactly one package for operator case 17");
+  Check(Route({L"open-by-default", L"org.example.app"}) == ERROR_ACCESS_DENIED && captured.operation == links &&
+      captured.arguments == std::vector<std::u16string>{u"org.example.app"},
+      "reading Open by default stays on the original authenticated connection");
+  Check(Route({L"open-by-default", L"org.example.app", L"deny"}) == ERROR_ACCESS_DENIED &&
+      captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
+      "turning an app's links off still requires elevation");
+  Check(Route({L"open-by-default", L"org.example.app", L"select", L"example.com"}) == ERROR_ACCESS_DENIED &&
+      captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
+      "selecting an app's link still requires elevation");
   Check(Route({L"uninstall", L"org.example.app"}) == ERROR_ACCESS_DENIED &&
       captured.operation == PrivateDeviceOperation::kUninstall && private_device_wire::Sensitive(captured.operation),
       "uninstall still requires elevation");
