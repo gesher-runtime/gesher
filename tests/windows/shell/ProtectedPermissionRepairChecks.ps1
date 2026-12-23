@@ -776,7 +776,8 @@ try {
     $inheritedChildPath = Get-StatePath $inheritedChild $desktop, $profileA, 'data-conflict-recovery'
     [void][IO.Directory]::CreateDirectory($inheritedChildPath)
     Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath $inheritedChildPath).Sddl | Where-Object {
-        ($_.AceFlags -band [Security.AccessControl.AceFlags]::Inherited) -eq [Security.AccessControl.AceFlags]::Inherited -and $_.AccessMask -eq 0x1f01ff }).Count -eq 1) 'The fixture directory did not inherit the grant'
+        # AceFlags is a byte enum: -band on it throws in Windows PowerShell 5.1.
+        ([int]$_.AceFlags -band [int][Security.AccessControl.AceFlags]::Inherited) -ne 0 -and $_.AccessMask -eq 0x1f01ff }).Count -eq 1) 'The fixture directory did not inherit the grant'
     Assert-StateRefused $inheritedChild 2 11 ((Get-ChainPaths $inheritedChild) + @($inheritedChildPath))
     # A directory there that the desktop user owns (only the desktop user,
     # while the grant was there, could have created it), whatever its DACL.
@@ -802,14 +803,18 @@ try {
     $verify = New-StateChain 'state-verify' $stateHealthy
     $verifyRoot = Get-StatePath $verify
     New-StateFile (Join-Path $verifyRoot 'documents-drive') "O:SYG:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)"
-    New-StateFile (Join-Path $verifyRoot 'journal') "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;$runtime)(A;;FA;;;$package)"
+    # As the broker protects its journals (Administrators included: the
+    # helper opens each entry for READ_CONTROL without backup intent).
+    New-StateFile (Join-Path $verifyRoot 'journal') "O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$runtime)(A;;FA;;;$package)(A;;RC;;;OW)"
     [PermissionRepairFixture]::Directory((Join-Path $verifyRoot 'data-conflict-recovery'), 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
     function Get-Unrepaired([int] $Limit = 4096) {
         $held = [PermissionRepairFixture]::Pin([GesherPermissionRepair], $verifyRoot, $true)
         try { return @([PermissionRepairFixture]::Unrepaired([GesherPermissionRepair], $held, $verifyRoot, $desktop, $Limit)) }
         finally { $held.Dispose() }
     }
-    Assert-Repair ((Get-Unrepaired).Count -eq 0) 'The check after the repair found one of Gesher''s own entries'
+    $own = @(Get-Unrepaired)
+    Assert-Repair ($own.Count -eq 0) ("The check after the repair found one of Gesher's own entries: " + (@($own | ForEach-Object {
+        if (Test-Path -LiteralPath $_) { $_ + ' ' + (Get-Acl -LiteralPath $_).Sddl } else { $_ } }) -join '; '))
     $lateFile = Join-Path $verifyRoot 'revoked.late'
     New-StateFile $lateFile $fileInherited
     $lateOwned = Join-Path $verifyRoot 'owned'
