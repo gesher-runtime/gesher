@@ -680,6 +680,49 @@ clients may pass (`Session::Environment` and `Session::AllowedEnvironment` in
 `GESHER_WEBVIEW_ARGS` is in neither, so a protected app, isolated or not, never
 sees it, and setting it cannot change how WebView2 starts there.
 
+### Proxy settings and local content filters in the protected runtime
+
+An isolated protected app's WebView2 runs under the private runtime account,
+whose own Internet Options are not the user's. Without an app's
+`ProxyController` override, its environment therefore gets the desktop user's
+Windows proxy settings as Chromium switches, and nothing else:
+`DesktopProxyArguments` in `webview_host.cc` reads `proxy.properties` from the
+desktop resources the authority publishes from the actual desktop user
+(`DesktopResources`, also Android's default proxy through `WindowsProxy`), and
+`ChromiumArguments` (`compat/net/desktop_proxy_settings.h`) turns them into one
+mode: a PAC script's URL (`--proxy-pac-url`), else a proxy server with its
+bypass list (`--proxy-server`, `--proxy-bypass-list`, WinHTTP's own strings,
+which Chromium parses as it parses Windows' settings), else
+`--proxy-auto-detect` when automatic detection is on, else `--no-proxy-server`.
+Windows itself tries detection, then the script, then the server, each falling
+back to the next; Chromium's switches select one mode, so the script and a
+configured server come before detection (as `WindowsProxy` does), which matches
+the desktop on networks without WPAD. A value that a quoted switch cannot hold
+(a quote or a control character) adds no switches, and the log says the settings
+could not be used. The log names the mode, never the values. Unisolated apps
+(the desktop user's own identity) and the ordinary runtime get no switches:
+WebView2 reads that user's settings itself.
+
+A proxy server or PAC script on this PC (a local content filter) is on
+loopback, which an app reaches only with the PC-localhost grant. Without that
+grant the protected runtime still admits, from the app's AppContainer, exactly
+the loopback TCP endpoints the desktop user's settings name, and connections a
+transparent filter's kernel-mode WFP redirector sent to loopback
+(docs/sandbox.md, "Desktop proxy and local content filters"). A PAC script's
+own address is admitted; the proxies the script returns for a URL, and WPAD's,
+are not known in advance and are not admitted, so a PAC script that answers with
+a server on this PC needs that server in the settings' proxy server too, or the
+app's PC-localhost grant.
+
+Certificates: WebView2 verifies TLS with Windows' certificate stores as the
+private runtime account. That account's `CurrentUser\Root` is its own, so a
+filter's root certificate installed in `LocalMachine\Root` (where content
+filters usually install it) is trusted, and one installed only in the desktop
+user's `CurrentUser\Root` is not. Gesher does not relax TLS verification for
+it; installing the certificate in `LocalMachine\Root` makes such a filter's
+pages load. (Android's own TLS, Conscrypt, reads both stores from the desktop
+resources.)
+
 ## Tests
 
 - **The probe** (`probes/webview/webview2_probe.cc`, built by

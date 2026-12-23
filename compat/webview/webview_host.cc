@@ -3,6 +3,8 @@
 
 #include "webview_host.h"
 #include "owned_stream.h"
+#include "../net/desktop_proxy_settings.h"
+#include "../net/desktop_resources_snapshot.h"
 
 #include <shobjidl.h>
 #include <bcrypt.h>
@@ -534,6 +536,44 @@ class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions,
   std::wstring target_ = L"86.0.616.0";
 };
 
+// In the protected runtime WebView2 runs under the private runtime account,
+// whose own Windows proxy settings are not the user's. The desktop user's
+// settings, which the authority publishes for the app (proxy.properties, also
+// Android's default proxy: WindowsProxy.java), become Chromium's switches, so
+// a protected app's WebView uses the same proxy (a local content filter's
+// included) as the user's browser. Only proxy switches are added. Outside the
+// protected runtime (no publication) nothing is added: WebView2 reads the
+// user's own settings itself.
+std::wstring DesktopProxyArguments() {
+  std::map<std::wstring, std::string> files;
+  net::desktop_resources::Failure failure;
+  const auto snapshot = net::desktop_resources::Snapshot({L"proxy.properties"}, &files, &failure);
+  if (snapshot == net::desktop_resources::Result::kAbsent) return {};
+  if (snapshot != net::desktop_resources::Result::kReady) {
+    fprintf(stderr, "gesher-webview: the desktop proxy settings could not be read (%s, error %lu); "
+            "WebView2 uses the runtime account's settings\n", failure.stage,
+            static_cast<unsigned long>(failure.error));
+    return {};
+  }
+  std::map<std::string, std::wstring> properties;
+  if (!net::desktop_resources::Properties(files[L"proxy.properties"], &properties) ||
+      !properties.contains("autoDetect") || !properties.contains("autoConfigUrl") ||
+      !properties.contains("proxy") || !properties.contains("bypass")) {
+    fprintf(stderr, "gesher-webview: the desktop proxy settings are malformed; "
+            "WebView2 uses the runtime account's settings\n");
+    return {};
+  }
+  net::desktop_proxy::Settings settings;
+  settings.auto_detect = properties["autoDetect"] == L"true";
+  settings.pac_url = properties["autoConfigUrl"];
+  settings.proxy = properties["proxy"];
+  settings.bypass = properties["bypass"];
+  std::wstring arguments;
+  const auto mode = net::desktop_proxy::ChromiumArguments(settings, &arguments);
+  fprintf(stderr, "gesher-webview: the desktop proxy settings: %s\n", net::desktop_proxy::ModeName(mode));
+  return arguments;
+}
+
 // Calls fn with the environment (or null and the error), creating it first.
 // The WebView thread.
 void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn) {
@@ -552,14 +592,18 @@ void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn)
   }
   g_env_waiting.push_back(std::move(fn));
   g_env_state = EnvState::kCreating;
-  std::wstring user_data, args;
+  std::wstring user_data, args, proxy;
   {
     std::lock_guard<std::mutex> lock(g_config_mutex);
     user_data = g_user_data;
     args = g_browser_args;
-    if (!g_proxy_args.empty()) args = args.empty() ? g_proxy_args : args + L" " + g_proxy_args;
+    proxy = g_proxy_args;
     g_env_started = true;
   }
+  // An app's ProxyController override comes first, as on Android; without
+  // one, the desktop user's settings in the protected runtime.
+  if (proxy.empty()) proxy = DesktopProxyArguments();
+  if (!proxy.empty()) args = args.empty() ? proxy : args + L" " + proxy;
   // Chromium stops drawing windows it thinks are covered or off the desktop
   // (tests show windows off it); an app's WebView draws whenever it is shown.
   // Android's accessibility bridge consumes Chromium's native UIA provider.
