@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the production App Links verifier and domain verification state on a host JVM.
 
-AppLinkVerifier, DomainVerifications and PasskeyJson are compiled unchanged with the
+AppLinkVerifier, DomainVerifications, PasskeyJson and OpenByDefault (the Control Center's
+"Open by default") are compiled unchanged with the
 contracts in tests/app-links. Statement lists come from a local HTTPS server whose
 throwaway certificate (generated here with keytool) only the test's connector trusts;
 packages and verification results of the state contracts are explicit fixtures
@@ -20,6 +21,7 @@ SOURCES = [
     "app/java/com/gesher/server/AppLinkVerifier.java",
     "app/java/com/gesher/server/DomainVerifications.java",
     "app/java/com/gesher/server/PasskeyJson.java",
+    "app/java/com/gesher/server/OpenByDefault.java",
 ]
 
 

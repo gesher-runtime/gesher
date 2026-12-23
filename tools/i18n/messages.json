@@ -762,6 +762,58 @@
       "en": "Here you can allow or deny this application's special access. You can launch or uninstall it from the app list in the Gesher Control Center.",
       "he": "כאן אפשר לאשר או לשלול את הגישה המיוחדת של היישום הזה. אפשר להפעיל או להסיר אותו מרשימת היישומים בלוח הבקרה של גשר."
     },
+    "cp_links_title": {
+      "en": "Open by default",
+      "he": "פתיחה כברירת מחדל"
+    },
+    "cp_links_intro": {
+      "en": "Choose how to open web links for this app",
+      "he": "כאן בוחרים איך לפתוח ביישום הזה קישורים לדפי אינטרנט"
+    },
+    "cp_links_footer": {
+      "en": "An app can verify links to automatically open in the app.",
+      "he": "יישומים יכולים לאמת קישורים כך שייפתחו בהם באופן אוטומטי."
+    },
+    "cp_links_open_supported": {
+      "en": "Open supported links",
+      "he": "פתיחת קישורים נתמכים"
+    },
+    "cp_links_category": {
+      "en": "Links to open in this app",
+      "he": "קישורים שייפתחו ביישום הזה"
+    },
+    "cp_links_verified": {
+      "en": "Verified links ({0})",
+      "he": "קישורים מאומתים ({0})"
+    },
+    "cp_links_verified_note": {
+      "en": "These links are verified and automatically open in this app.",
+      "he": "הקישורים האלה מאומתים ונפתחים באופן אוטומטי ביישום הזה."
+    },
+    "cp_links_supported": {
+      "en": "Supported links ({0})",
+      "he": "קישורים נתמכים ({0})"
+    },
+    "cp_links_opens_in": {
+      "en": "Opens in {0}",
+      "he": "נפתח ביישום {0}"
+    },
+    "cp_links_none": {
+      "en": "This app declares no supported links.",
+      "he": "היישום הזה לא מצהיר על קישורים נתמכים."
+    },
+    "cp_links_loading": {
+      "en": "Reading the app's links from the Gesher device...",
+      "he": "קורא את הקישורים של היישום מסביבת גשר..."
+    },
+    "cp_links_unavailable": {
+      "en": "Gesher could not read this application's links. If the Gesher device is stopped, start it and open this screen again.",
+      "he": "גשר לא הצליח לקרוא את הקישורים של היישום הזה. אם סביבת גשר כבויה, יש להפעיל אותה ולפתוח שוב את המסך הזה."
+    },
+    "cp_links_failed": {
+      "en": "Could not change \"{0}\".",
+      "he": "לא ניתן היה לשנות את \"{0}\"."
+    },
     "cp_access_title": {
       "en": "Special app access (on Android, you allow these in Settings):",
       "he": "הרשאות גישה מיוחדות (באנדרואיד מאשרים אותן בהגדרות):"

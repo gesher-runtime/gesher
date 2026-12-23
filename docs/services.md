@@ -499,6 +499,8 @@ intents nothing resolves (`SettingsIntents`):
   the app as `package:` data or the APP_PACKAGE extra): Gesher's Control Center on that
   app's details (`ControlCenter`: immutable records in `data/system/control-panel-requests`, opened through
   `data/system/gesher-control-panel.lnk`). A Control Center already open shows it.
+  Open by default (`APP_OPEN_BY_DEFAULT_SETTINGS`) opens the app's Open by default
+  screen instead (the record's third line, `open-by-default`; docs/app-links.md).
 - **List screens** (apps, sync, accounts, Settings itself): the Control Center.
 - **Device screens**: a fixed Windows Settings page (Wi-Fi `ms-settings:network-wifi`,
   Bluetooth, location, date, language, display, sound, storage, battery...); the app and

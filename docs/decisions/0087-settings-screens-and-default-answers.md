@@ -156,3 +156,15 @@ attached live process whose recorded installation is still current, and check th
 after reading the decision; the usage check repeats after a scan. A process retained from an
 earlier installation therefore never uses a grant made to its replacement. Own-UID storage
 queries, current shared-UID peers and system or shell callers are unchanged.
+
+## Addendum: Open by default (issue #887)
+
+`APP_OPEN_BY_DEFAULT_SETTINGS` is a Settings screen of its own (`AppLaunchSettings`), not
+App info. Its request record carries the screen as a third line (`open-by-default`; any
+other value, or a screen without a package, is refused by the server and by the panel), and
+the Control Center shows the app's Open by default instead of its details: "Open supported
+links" and the app's verified and supported links, written to the device's domain
+verification state (`OpenByDefault`; docs/app-links.md "Open by default"). The visit, its
+token and the covered activity behave as for App info. App info offers the same screen.
+A two-line record keeps its meaning, so details requests are unchanged; an older panel
+reads a three-line record as malformed and only comes to the front.

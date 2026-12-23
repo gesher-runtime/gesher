@@ -179,6 +179,30 @@ public final class SettingsIntentsTest {
             require(pages.size() == 4 && pages.get(3).equals("notifications:ms-settings:notifications"),
                     "notification settings took another path: " + pages);
 
+            // Open by default is a Settings screen of its own (AppLaunchSettings): the
+            // Control Center shows the app's Open by default, not its App info.
+            Class<?> intents = Class.forName("com.gesher.server.SettingsIntents");
+            Method resolve = intents.getDeclaredMethod("resolve", Intent.class, Predicate.class);
+            resolve.setAccessible(true);
+            Class<?> target = Class.forName("com.gesher.server.SettingsIntents$Target");
+            Field targetPackage = target.getDeclaredField("packageName");
+            Field targetScreen = target.getDeclaredField("screen");
+            targetPackage.setAccessible(true);
+            targetScreen.setAccessible(true);
+            Predicate<String> installed = PACKAGE::equals;
+            Object links = resolve.invoke(null, new Intent("android.settings.APP_OPEN_BY_DEFAULT_SETTINGS",
+                    Uri.fromParts("package", PACKAGE, null)), installed);
+            require(links != null && PACKAGE.equals(targetPackage.get(links))
+                    && "open-by-default".equals(targetScreen.get(links)),
+                    "Open by default did not name its screen: " + links);
+            Object info = resolve.invoke(null, details, installed);
+            require(info != null && targetScreen.get(info) == null, "App info named a screen: " + info);
+            require(resolve.invoke(null, new Intent("android.settings.APP_OPEN_BY_DEFAULT_SETTINGS",
+                    Uri.fromParts("package", "org.example.absent", null)), installed) == null,
+                    "Open by default of an absent app resolved");
+            require(resolve.invoke(null, new Intent("android.settings.APP_OPEN_BY_DEFAULT_SETTINGS"),
+                    installed) == null, "Open by default without an app resolved");
+
             // Role requests without an installed role controller return RESULT_CANCELED
             // rather than crashing apps with ActivityNotFoundException.
             require(started(start, atm, new Intent("android.app.role.action.REQUEST_ROLE")

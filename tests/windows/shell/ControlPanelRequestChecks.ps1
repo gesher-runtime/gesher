@@ -264,6 +264,40 @@ try {
     Assert-Request ($window.Activations -eq $activations + 1) 'The main-panel request was lost'
     Assert-Request (@(Get-ChildItem -LiteralPath $script:PanelRequestsDir).Count -eq 0) 'Claimed queue or temporary files were left behind'
 
+    # APP_OPEN_BY_DEFAULT_SETTINGS (ControlCenter.publishRequest's third line): the app's
+    # Open by default screen instead of its App info, answering the visit's token as it closes.
+    $script:ShownLinks = [System.Collections.Generic.List[string]]::new()
+    function Show-OpenByDefaultDialog([string] $pkg) {
+        Assert-Request ($script:ShowingPackage -ceq $pkg -and $script:ShowingAppInfo) 'Open by default is not the visit of its request'
+        $script:ShownLinks.Add("$pkg " + ($script:ShowingTokens -join ','))
+    }
+    $linksToken = '44444444444444444444444444444444'
+    $shownDetails = $script:Shown.Count
+    $path = Write-QueuedRequest 'com.example.links' $linksToken
+    [IO.File]::WriteAllText($path, "com.example.links`n$linksToken`nopen-by-default`n")
+    $before = $script:Reported.Count
+    Invoke-PanelRequest
+    Assert-Request ($script:ShownLinks.Count -eq 1 -and $script:ShownLinks[0] -ceq "com.example.links $linksToken" -and
+        $script:Shown.Count -eq $shownDetails) 'An Open by default request did not show its screen'
+    Assert-Request ($script:Reported.Count -eq $before + 1 -and $script:Reported[-1] -eq $linksToken) 'Open by default did not answer its visit'
+    $path = Write-QueuedRequest 'com.example.links' ''
+    [IO.File]::WriteAllText($path, "com.example.links`n`nopen-by-default`n")
+    Invoke-PanelRequest
+    Assert-Request ($script:ShownLinks.Count -eq 2 -and $script:ShownLinks[1] -ceq 'com.example.links ' -and
+        $script:Reported.Count -eq $before + 1) 'A tokenless Open by default request was lost or invented a result'
+    foreach ($record in "com.example.links`n`nopen-by-default-x`n", "`n`nopen-by-default`n",
+            "com.example.links`n$linksToken`nopen-by-default`nextra`n", "com.example.links`n`nOpen-By-Default`n") {
+        $path = Write-QueuedRequest 'com.example.links' ''
+        [IO.File]::WriteAllText($path, $record)
+        $parsed = ConvertFrom-QueuedPanelRequest $record
+        Assert-Request ($null -eq $parsed) "A malformed screen record was accepted: $($record -replace "`n", '|')"
+        Invoke-PanelRequest
+        Assert-Request ($script:ShownLinks.Count -eq 2 -and $script:Shown.Count -eq $shownDetails) 'A malformed screen record reached a dialog'
+    }
+    $plain = ConvertFrom-QueuedPanelRequest "com.example.links`n$linksToken`n"
+    Assert-Request ($plain.Package -ceq 'com.example.links' -and $null -eq $plain.Screen) 'A two-line record named a screen'
+    Assert-Request (@(Get-ChildItem -LiteralPath $script:PanelRequestsDir).Count -eq 0) 'Claimed screen requests were left behind'
+
     # Two panel processes around Reopen may inspect the same record. Only one owns it.
     $script:InjectBeforeClaim = Write-QueuedRequest 'com.example.a' $raceA
     $script:NestedClaim = $null

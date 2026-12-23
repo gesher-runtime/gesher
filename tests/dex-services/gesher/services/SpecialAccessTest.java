@@ -484,6 +484,62 @@ public final class SpecialAccessTest {
             check((Integer)launcher.invoke(null, older, List.of(APP), out) == 4 && printed.size() == 0,
                     "An older device exits 4 with no row");
 
+            // Open by default (OpenByDefault; its domain state has host contracts in
+            // tools/test_app_links_contracts.py): the same host-only transaction, the client
+            // and the launcher's rows and exit codes.
+            List<String> linkCalls = new java.util.ArrayList<>();
+            Object linksDevice = Proxy.newProxyInstance(deviceType.getClassLoader(), new Class<?>[]{deviceType}, (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "openByDefault":
+                        linkCalls.add(args[0] + " " + args[1] + " " + args[2]);
+                        if (!APP.equals(args[0])) throw new IllegalArgumentException("Unknown package: " + args[0]);
+                        if ("taken.example".equals(args[2])) throw new IllegalStateException("taken.example is verified by another app");
+                        return new String[]{"links\t" + ("deny".equals(args[1]) ? "disallowed" : "allowed"),
+                                "link\texample.com\t" + ("select".equals(args[1]) ? "selected" : "none")};
+                    case "touch": return null;
+                    default: throw new AssertionError("Unexpected device call " + method.getName());
+                }
+            });
+            IBinder linksService = (IBinder)make(type("GesherService"), new Class<?>[]{deviceType}, linksDevice);
+            int linksCode = (Integer)field(type("GesherService"), "OPEN_BY_DEFAULT").get(null);
+            as(APP_UID, APP_PID, () -> rejects(SecurityException.class, () -> {
+                Parcel linkData = Parcel.obtain(), linkReply = Parcel.obtain();
+                try {
+                    linkData.writeInterfaceToken(descriptor); linkData.writeString(APP);
+                    linkData.writeString("select"); linkData.writeString("example.com");
+                    linksService.transact(linksCode, linkData, linkReply, 0);
+                    linkReply.readException();
+                } finally { linkData.recycle(); linkReply.recycle(); }
+            }));
+            check(linkCalls.isEmpty(), "An attached app cannot choose another app's links");
+            Object linksClient = clientConstructor.newInstance(linksService);
+            Method links = Class.forName("com.gesher.app.Launcher").getDeclaredMethod("openByDefault",
+                    type("GesherService$Client"), List.class, java.io.PrintStream.class);
+            links.setAccessible(true);
+            printed.reset();
+            check((Integer)links.invoke(null, linksClient, List.of(APP), out) == 0
+                    && printed.toString("UTF-8").replace("\r", "").equals(
+                            "open-by-default\tlinks\tallowed\nopen-by-default\tlink\texample.com\tnone\n"),
+                    "open-by-default prints the screen's rows: " + printed.toString("UTF-8"));
+            printed.reset();
+            check((Integer)links.invoke(null, linksClient, List.of(APP, "select", "example.com"), out) == 0
+                    && printed.toString("UTF-8").contains("open-by-default\tlink\texample.com\tselected"),
+                    "open-by-default select prints the new state");
+            printed.reset();
+            check((Integer)links.invoke(null, linksClient, List.of(APP, "deny"), out) == 0
+                    && printed.toString("UTF-8").startsWith("open-by-default\tlinks\tdisallowed"),
+                    "open-by-default deny prints the new state");
+            printed.reset();
+            check((Integer)links.invoke(null, linksClient, List.of(APP, "select", "taken.example"), out) == 1
+                    && printed.size() == 0, "A refused selection exits 1 with no row");
+            check((Integer)links.invoke(null, linksClient, List.of("fixture.absent"), out) == 1
+                    && printed.size() == 0, "An unknown package exits 1");
+            check(linkCalls.equals(List.of(APP + " status null", APP + " select example.com", APP + " deny null",
+                    APP + " select taken.example", "fixture.absent status null")),
+                    "Each command reaches the device once, as given: " + linkCalls);
+            check((Integer)links.invoke(null, older, List.of(APP), out) == 4 && printed.size() == 0,
+                    "An older device's open-by-default exits 4 with no row");
+
             // A stale package generation is refused before anything is written (package mode).
             ApkPackage replaced = pkg(APP, APP_UID, (byte)17, requested);
             int overlay = ops.checkRawMode(AppOpsManager.OP_SYSTEM_ALERT_WINDOW, APP_UID, APP);

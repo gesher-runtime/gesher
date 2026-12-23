@@ -179,6 +179,7 @@ Source: "gesher-panel-metadata.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-apps.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-refresh.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-access.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "gesher-panel-links.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-requests.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-dialogs.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gesher-panel-updates.ps1"; DestDir: "{app}"; Flags: ignoreversion

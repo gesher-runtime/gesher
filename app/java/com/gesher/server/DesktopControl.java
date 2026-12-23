@@ -60,7 +60,10 @@ public final class DesktopControl {
                     try (var stream = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) { bytes = stream.readNBytes(1025); }
                     if (bytes.length > 1024) throw new IOException("Invalid public panel request");
                     String[] fields = new String(bytes, StandardCharsets.UTF_8).split("\n", -1);
-                    if (fields.length < 2 || fields.length > 3 || !fields[0].matches("([A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+)?")
+                    // An app screen (ControlCenter.SCREENS) is a third line of an app's request.
+                    boolean screen = fields.length == 4 && !fields[0].isEmpty()
+                            && ControlCenter.SCREENS.contains(fields[2]) && fields[3].isEmpty();
+                    if (fields.length < 2 || (fields.length > 3 && !screen) || !fields[0].matches("([A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+)?")
                             || !fields[1].matches("([0-9a-f]{32})?")) throw new IOException("Invalid public panel request");
                     emit(out, "request/" + name, bytes);
                 }

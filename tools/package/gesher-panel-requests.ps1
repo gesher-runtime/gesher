@@ -20,18 +20,22 @@ function Read-PanelRequest {
 
 # The package and result token are one immutable record (ControlCenter.publishRequest).
 # A legacy single-line record has no embedded token; its old result files are taken
-# only after its details become the owned visit.
+# only after its details become the owned visit. A third line names one of the app's
+# screens (ControlCenter.SCREENS: open-by-default) shown instead of its App info.
 function ConvertFrom-QueuedPanelRequest([string] $text) {
     if ($null -eq $text -or $text.Length -gt 1024) { return $null }
     $lines = @($text -split "`r?`n")
     while ($lines.Count -gt 1 -and $lines[-1] -eq '') { $lines = @($lines[0..($lines.Count - 2)]) }
-    if ($lines.Count -gt 2) { return $null }
+    if ($lines.Count -gt 3) { return $null }
     $package = ConvertFrom-PanelRequest $lines[0]
-    $token = if ($lines.Count -eq 2) { $lines[1] } else { '' }
+    $token = if ($lines.Count -ge 2) { $lines[1] } else { '' }
     if ($token -and ($token -cnotmatch '^[0-9a-f]{32}$' -or -not $package)) { return $null }
+    $screen = if ($lines.Count -eq 3) { $lines[2] } else { '' }
+    if ($screen -and ($screen -cne 'open-by-default' -or -not $package)) { return $null }
     return [PSCustomObject]@{
         Package = $(if ($package) { $package.Package } else { $null })
         Tokens = [string[]]$(if ($token) { @($token) } else { @() })
+        Screen = $(if ($screen) { $screen } else { $null })
     }
 }
 
@@ -67,7 +71,7 @@ function Receive-PanelRequest([string] $Package = '') {
         # value too; a second read adds I/O and can lose the visit on a transient error.
         Remove-Item -LiteralPath $taken -Force -ErrorAction SilentlyContinue
         # Malformed legacy records still raise the main panel, as the old protocol did.
-        if (-not $request) { $request = [PSCustomObject]@{ Package = $null; Tokens = [string[]]@() } }
+        if (-not $request) { $request = [PSCustomObject]@{ Package = $null; Tokens = [string[]]@(); Screen = $null } }
         return $request
     }
     return $null
@@ -234,6 +238,7 @@ function Show-AppInfoDialog([string] $pkg, [switch] $FromList, [System.Windows.W
         -CancelText (Get-GesherText 'cp_app_info_close') `
         -IconImage $item.IconImage `
         -SpecialAccessPackage $pkg `
+        -OfferOpenByDefault:(-not $FromList) `
         -OwnerWindow $OwnerWindow `
         -CloseOnly
 }
@@ -281,7 +286,11 @@ function Invoke-PanelRequest {
         Set-PanelShowing $request.Package
         Add-PanelShowingTokens $request.Tokens
         Add-PanelShowingTokens (Receive-PanelResultTokens $request.Package)
-        try { Show-AppInfoDialog $request.Package }
+        try {
+            # Settings' Open by default is a screen of its own (AppLaunchSettings).
+            if ($request.Screen -ceq 'open-by-default') { Show-OpenByDefaultDialog $request.Package }
+            else { Show-AppInfoDialog $request.Package }
+        }
         finally {
             $tokens = $script:ShowingTokens.ToArray()
             $script:ShowingTokens.Clear()

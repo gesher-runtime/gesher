@@ -113,6 +113,11 @@ function Show-AndroidAppInfoWindow([string]$pkg, [switch]$Inline) {
         $dialogOwner = if ($Inline) { $window } else { $info }
         Show-AppInfoDialog $pkg -FromList -OwnerWindow $dialogOwner
     })
+    $info.FindName('AppInfoOpenByDefault').Add_Click({
+        if ($script:IsBusy) { return }
+        $dialogOwner = if ($Inline) { $window } else { $info }
+        Show-OpenByDefaultDialog $pkg -OwnerWindow $dialogOwner
+    })
     $clearButton.Add_Click({
         if ($script:PrivateDesktop -or -not $dir -or $null -ne $storageState.Clear -or $script:IsBusy) { return }
         $confirm = Show-ModernConfirmDialog -Title (Get-GesherText 'android_clear_cache') -Message (Get-GesherText 'android_cache_confirm') -ConfirmText (Get-GesherText 'android_clear_cache') -CancelText (Get-GesherText 'android_cancel') -OwnerWindow $(if ($Inline) { $window } else { $info })

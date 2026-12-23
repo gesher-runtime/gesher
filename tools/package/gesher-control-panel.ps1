@@ -169,6 +169,7 @@ $script:AppSearchView = @{
 # camera and storage screens.
 . (Join-Path $here 'gesher-panel-refresh.ps1')
 . (Join-Path $here 'gesher-panel-access.ps1')
+. (Join-Path $here 'gesher-panel-links.ps1')
 . (Join-Path $here 'gesher-panel-requests.ps1')
 . (Join-Path $here 'gesher-panel-dialogs.ps1')
 . (Join-Path $here 'gesher-panel-updates.ps1')

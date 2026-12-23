@@ -14,7 +14,7 @@ import java.nio.charset.StandardCharsets;
 class Device { static String root; public static String dataDir() { return root; } }
 class SystemServer { static boolean isProtectedDevice() { return true; } }
 class ProtectedRuntime { static boolean enabled() { return true; } }
-class ControlCenter { static final int MAX_QUEUED = 32; }
+class ControlCenter { static final int MAX_QUEUED = 32; static final Set<String> SCREENS = Set.of("open-by-default"); }
 public class DesktopControlHost {
   static int checks;
   static void check(boolean okay) { ++checks; if (!okay) throw new AssertionError("check " + checks); }
@@ -35,6 +35,9 @@ public class DesktopControlHost {
     Path queue = Files.createDirectory(system.resolve("control-panel-requests"));
     String name = "0000000000000000001-" + "a".repeat(32) + ".request";
     Files.writeString(queue.resolve(name), "example.app\n" + "a".repeat(32) + "\n");
+    // Open by default: the app's screen is a third line of the same record.
+    String links = "0000000000000000002-host-" + "b".repeat(32) + ".request";
+    Files.writeString(queue.resolve(links), "example.app\n\nopen-by-default\n");
     String state = DesktopControl.publicState("@desktop");
     check(state.equals(DesktopControl.publicState("@desktop")));
     Set<String> names = new HashSet<>();
@@ -43,7 +46,15 @@ public class DesktopControlHost {
       names.add(fields[0]); String value = new String(Base64.getDecoder().decode(fields[1]), StandardCharsets.ISO_8859_1);
       check(!value.contains("DO_NOT_EXPORT"));
     }
-    check(names.equals(Set.of("camera.properties", "pc-storage.properties", "proxy.properties", "app-windows.properties", "request/" + name)));
+    check(names.equals(Set.of("camera.properties", "pc-storage.properties", "proxy.properties", "app-windows.properties",
+        "request/" + name, "request/" + links)));
+    // Any other third line, or a screen without an app, is not a request the panel may read.
+    for (String bad : List.of("example.app\n\nopen-by-default-x\n", "\n\nopen-by-default\n",
+        "example.app\n\nopen-by-default\nextra\n")) {
+      Files.writeString(queue.resolve(links), bad);
+      rejects(() -> DesktopControl.publicState("@desktop"));
+    }
+    Files.delete(queue.resolve(links));
     rejects(() -> DesktopControl.publicState("@panel-claim:../accounts-secret"));
     rejects(() -> DesktopControl.publicState("@accounts-secret"));
     check(Files.exists(system.resolve("accounts-secret")));

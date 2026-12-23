@@ -21,7 +21,8 @@ import java.util.Map;
  * <ul>
  * <li>A screen about one installed app ({@code package:} data, or the app package extra):
  *     Gesher's Control Center, on that app's details (uninstall, and the special access
- *     switches the app requests: {@link SpecialAccess}).
+ *     switches the app requests: {@link SpecialAccess}); "Open by default" on that app's
+ *     Open by default screen ({@link OpenByDefault}).
  * <li>A device screen Windows has: the matching {@code ms-settings:} page.
  * <li>The app list, accounts and sync, Settings' main page: the Control Center.
  * </ul>
@@ -32,30 +33,43 @@ final class SettingsIntents {
     private SettingsIntents() {
     }
 
-    /** What an intent opens: a fixed ms-settings URI, or the Control Center (on a package). */
+    /** The Control Center screen for APP_OPEN_BY_DEFAULT_SETTINGS (AOSP AppLaunchSettings). */
+    static final String SCREEN_OPEN_BY_DEFAULT = "open-by-default";
+
+    /**
+     * What an intent opens: a fixed ms-settings URI, or the Control Center (on a package,
+     * optionally on one of its screens: {@link #SCREEN_OPEN_BY_DEFAULT}).
+     */
     static final class Target {
         final String windowsUri;
         final boolean controlCenter;
         final String packageName;
+        /** The app's screen in the Control Center; null for its App info. */
+        final String screen;
 
-        private Target(String windowsUri, boolean controlCenter, String packageName) {
+        private Target(String windowsUri, boolean controlCenter, String packageName, String screen) {
             this.windowsUri = windowsUri;
             this.controlCenter = controlCenter;
             this.packageName = packageName;
+            this.screen = screen;
         }
 
         static Target windows(String uri) {
-            return new Target(uri, false, null);
+            return new Target(uri, false, null, null);
         }
 
         static Target controlCenter(String packageName) {
-            return new Target(null, true, packageName);
+            return new Target(null, true, packageName, null);
+        }
+
+        static Target controlCenter(String packageName, String screen) {
+            return new Target(null, true, packageName, packageName == null ? null : screen);
         }
 
         @Override
         public String toString() {
             return controlCenter ? "control-center:" + (packageName == null ? "" : packageName)
-                    : windowsUri;
+                    + (screen == null ? "" : "/" + screen) : windowsUri;
         }
     }
 
@@ -205,7 +219,10 @@ final class SettingsIntents {
         if (contains(APP_SCREENS, action)) {
             String pkg = packageOf(intent);
             if (pkg != null && validPackageName(pkg) && installed.test(pkg)) {
-                return Target.controlCenter(pkg);
+                // Open by default is a screen of its own in Settings (AppLaunchSettings),
+                // not App info: the Control Center shows it directly.
+                return Target.controlCenter(pkg, "android.settings.APP_OPEN_BY_DEFAULT_SETTINGS".equals(action)
+                        ? SCREEN_OPEN_BY_DEFAULT : null);
             }
             // An app screen for a package Gesher does not have: Settings would show its
             // "not found" (or, without data, the list) - the Control Center's list.

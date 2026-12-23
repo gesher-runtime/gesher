@@ -814,6 +814,10 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   // Revocation and every other device-admin form remain sensitive commands.
   else if (command == L"device-admin" && argc == start + 2)
     request.operation = PrivateDeviceOperation::kDeviceAdminStatus;
+  // The same for an app's Open by default: reading it is not a sensitive command;
+  // the user's choices (allow, deny, select, unselect) are.
+  else if (command == L"open-by-default" && argc == start + 2)
+    request.operation = PrivateDeviceOperation::kOpenByDefaultStatus;
   else if (command == L"app-isolation" && (argc == start + 2 ||
       (argc == start + 3 && std::wstring_view(argv[start + 2]) == L"status"))) {
     request.operation = PrivateDeviceOperation::kIsolationStatus;
@@ -837,7 +841,8 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   else if (command == L"launch") request.operation = PrivateDeviceOperation::kLaunch;
   else if (AnyOf(command, {L"proxy", L"windows", L"special-access", L"device-admin", L"accounts",
       L"settings-closed", L"settings-shown", L"spell-checker", L"mobile-data", L"app-isolation",
-      L"view", L"toast-activated", L"network-access", L"desktop-settings", L"sync-shortcuts"})) {
+      L"view", L"toast-activated", L"network-access", L"desktop-settings", L"sync-shortcuts",
+      L"open-by-default"})) {
     request.operation = PrivateDeviceOperation::kCommand; first_argument = start;
   } else {
     const auto dot = command.find_last_of(L'.');
