@@ -591,9 +591,14 @@ LSID=g.SAFE_MARKER
             throw 'Protected collector output bypassed filtering or was lost'
         }
         Assert-FilteredCollectionReport $protectedZip @('Protected collection exit code: 0', 'Protected report: present')
-        # A missing protected runtime service (portable extraction or update)
-        # fails before any report. The filtered report keeps the numeric code
-        # and the missing report, never the collector's paths or messages.
+        # Without the desktop files that fail filtering, only the protected
+        # collector decides whether the export reports a complete collection.
+        foreach ($leaf in @('invalid.log', 'oversized.log', 'embedded-nul.log')) { Remove-Item -LiteralPath (Join-Path $logs $leaf) -Force }
+        if (-not (Export-PanelDiagnostics $runtime $profile (Join-Path $scratch 'protected-complete-filtered.zip'))) { throw 'A complete protected collection reported a partial export' }
+        # A missing protected runtime service (a portable copy only extracted,
+        # or updated from a release before 0.4.0) fails before any report. The
+        # filtered report keeps the numeric code and the missing report, never
+        # the collector's paths or messages.
         $script:NativeExportExit = 1060
         $script:NativeExportWrites = $false
         $serviceMissingZip = Join-Path $scratch 'service-missing-filtered.zip'

@@ -5,7 +5,7 @@
 # collector's numeric exit code and whether it produced its report.
 function Write-FilteredDiagnostics([string] $Source, [string] $Destination, [bool] $CollectionComplete,
     [Nullable[int]] $ProtectedExitCode = $null,
-    [ValidateSet('not-run', 'present', 'missing')][string] $ProtectedReport = 'not-run') {
+    [ValidateSet('not-run', 'present', 'missing', IgnoreCase = $false)][string] $ProtectedReport = 'not-run') {
     if (-not ('GesherDiagnosticsFilter' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;

@@ -183,8 +183,8 @@ collection reports and `root-security.txt` are replaced by a fixed-label
 protected collection it keeps only fixed facts: `Protected collection: not run`
 when `gesher-app.exe` is absent, otherwise the numeric
 `Protected collection exit code` of `gesher-app export-logs` (1060 when the
-protected runtime service is not installed on the PC, as after a portable
-extraction or update) and `Protected report: present` or `missing`. No path,
+protected runtime service is not installed on the PC, as on a PC where a portable
+copy was only extracted, or updated from a release before 0.4.0) and `Protected report: present` or `missing`. No path,
 name or message from either original report is carried over. Binary
 logcat and unknown formats are omitted; the process text logs carry the mirrored
 messages. Full export retains the originals when that extra evidence is needed.

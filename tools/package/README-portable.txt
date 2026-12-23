@@ -44,6 +44,7 @@ The Control Center updater keeps the current portable runtime directory and Data
 To update manually with Setup, select portable mode and choose the existing App
 directory (or the runtime directory of a flat portable installation). Back up Data
 first. Never install the standard mode over a portable runtime directory.
-A portable update replaces the files in App only; unlike the standard Setup, it
-does not install or update the protected runtime on the PC. After updating, run
-App\protected-runtime-setup.exe again and approve the administrator prompt.
+A portable update replaces the runtime files in App and Gesher.exe and keeps Data.
+Unlike the standard Setup, it does not install or update the protected runtime on
+the PC, so apps keep running on the version installed earlier. After updating,
+run App\protected-runtime-setup.exe again and approve the administrator prompt.
