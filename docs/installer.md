@@ -41,7 +41,24 @@ moving the folder.
 Apps run through the installed protected Windows runtime, using a private local
 working profile and AppContainer isolation. The portable drive receives the
 encrypted snapshot. The protected runtime and all-users WebView2 are host
-prerequisites and require Windows administrator consent when installed. A copied
+prerequisites and require Windows administrator consent when installed.
+Extracting or updating the portable package never installs the protected
+runtime. While a portable Control Center's device status reports that the
+runtime's service does not exist (`ERROR_SERVICE_DOES_NOT_EXIST`, 1060) and
+`protected-runtime-setup.exe` is beside its runtime files, its home screen shows
+an "Install protected runtime" card. Only a press of that button runs
+`protected-runtime-setup.exe` elevated (the `runas` verb, so Windows asks for
+administrator approval), with the arguments the standard Setup gives it
+(`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=...`; the log is the profile's
+`logs\protected-runtime-setup.log`, which a diagnostics export collects). The
+Control Center stays responsive and its actions are disabled while Setup runs.
+A declined prompt is only reported in the status line; another exit code is
+shown with its code, or as the missing all-users WebView2 Runtime when the log
+gives that reason; after success the status refreshes and the Control Center
+offers to start the device. A standard installation shows no button: its Setup
+installs the runtime itself and fails if it could not, so running Setup again
+repairs it (`gesher-panel-protected-runtime.ps1`,
+`tests/windows/shell/ControlPanelProtectedRuntimeChecks.ps1`). A copied
 profile preserves Android data and keys, but Windows document/drive selections
 and app-isolation exceptions require fresh consent on the destination PC.
 

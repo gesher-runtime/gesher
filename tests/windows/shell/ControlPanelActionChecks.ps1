@@ -78,6 +78,11 @@ function Show-PanelDataConflictResult([int] $Code, [string] $Choice) {
     $script:ConflictCalls.Add([PSCustomObject]@{ Kind = 'result'; Code = $Code; Choice = $Choice; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
     return $false
 }
+# gesher-panel-protected-runtime.ps1's result, under the same rule.
+function Show-PanelProtectedRuntimeSetupResult([int] $Code, [string] $Log) {
+    $script:RuntimeCalls.Add([PSCustomObject]@{ Kind = 'result'; Code = $Code; Log = $Log; Released = (-not $script:ActionState.Worker -and -not $script:ActionState.Completing -and -not $script:IsBusy) })
+    return $false
+}
 function Refresh-Dashboard {
     $script:Refreshes++
     if ($script:FailRefresh) { throw 'fixture refresh failed' }
@@ -93,6 +98,7 @@ function Reset-Action {
     $script:RepairCalls = [Collections.Generic.List[object]]::new()
     $script:ConflictChoice = $false
     $script:ConflictCalls = [Collections.Generic.List[object]]::new()
+    $script:RuntimeCalls = [Collections.Generic.List[object]]::new()
     $script:Refreshes = 0; $script:FailRefresh = $false
     $script:Fixture = @{ Delay = 0; Exit = 0; MicrogExit = 0; DownloadFails = $false; NativeLogs = $true; LargeOutput = $false; ExitHost = $false; Hang = $false; SyncExit = 0; Listed = ''; ListedCalls = 0 }
     Save-ActionFixture
@@ -162,6 +168,8 @@ $btnInstallUpdate = [Windows.Controls.Button]::new()
 $btnReopenPanel = [Windows.Controls.Button]::new()
 $servicesCards = [Windows.Controls.StackPanel]::new()
 $applicationsSection = [Windows.Controls.GroupBox]::new()
+# The home screen's Install protected runtime button (gesher-panel-protected-runtime.ps1).
+$script:ProtectedRuntimeView = @{ Card = [Windows.Controls.Border]::new(); Button = [Windows.Controls.Button]::new() }
 try {
     # The real panel loads its UI helper before starting an action. Warm that
     # parent-only language reader before varying TEMP beyond the ANSI code page;
@@ -270,14 +278,16 @@ exit $cfg.MicrogExit
     $worker = $script:ActionState.Worker
     Assert-Action ($worker -and -not $worker.Handle.IsCompleted) 'Start waited for the blocking helper'
     Assert-Action ($script:IsBusy -and -not $btnToggleDevice.IsEnabled -and -not $servicesCards.IsEnabled -and
-        -not $applicationsSection.IsEnabled -and -not $window.AllowDrop -and -not $btnInstallUpdate.IsEnabled) 'Mutation controls remained enabled'
+        -not $applicationsSection.IsEnabled -and -not $window.AllowDrop -and -not $btnInstallUpdate.IsEnabled -and
+        -not $script:ProtectedRuntimeView.Button.IsEnabled) 'Mutation controls remained enabled'
     Assert-Action (-not (Start-PanelAction 'Device' @{ Command = 'shutdown' })) 'Concurrent mutation was admitted'
     Assert-Action (-not (Test-PanelActionClose)) 'Close abandoned an active mutation'
     Assert-Action ($statusMessage.Text -eq (Get-GesherText 'cp_action_finish')) 'Deferred close did not explain itself'
     Drain-Action
     Assert-Action ($script:PumpTicks -ge 3) 'WPF dispatcher did not keep ticking during helper execution'
     Assert-Action ($worker.Disposed -and -not $script:ActionState.Worker -and -not $script:IsBusy) 'Completed worker was retained or busy state stuck'
-    Assert-Action ($btnToggleDevice.IsEnabled -and $servicesCards.IsEnabled -and $applicationsSection.IsEnabled -and $window.AllowDrop) 'Controls did not recover after completion'
+    Assert-Action ($btnToggleDevice.IsEnabled -and $servicesCards.IsEnabled -and $applicationsSection.IsEnabled -and $window.AllowDrop -and
+        $script:ProtectedRuntimeView.Button.IsEnabled) 'Controls did not recover after completion'
     Assert-Action ($script:Refreshes -eq 1 -and $script:Messages.Count -eq 0) "Successful action did not complete once (refreshes=$script:Refreshes errors=$($script:Messages | ConvertTo-Json -Compress))"
     Complete-PanelAction
     Assert-Action ($script:Refreshes -eq 1) 'Completion executed twice'
@@ -420,6 +430,16 @@ $ok = [Gesher.PanelActionNative]::GetExitCodeProcess([IntPtr]::Zero, [ref]$code)
     Assert-Action ($script:Messages.Count -eq 0 -and (Read-ActionCalls).Count -eq 0 -and $script:RepairCalls.Count -eq 0) 'The data choice reported an error or ran a device command'
     Assert-Action ($script:ConflictCalls.Count -eq 1 -and $script:ConflictCalls[0].Kind -eq 'result' -and $script:ConflictCalls[0].Code -eq 2 -and
         $script:ConflictCalls[0].Choice -ceq 'KeepProtected' -and $script:ConflictCalls[0].Released) 'The data choice result was not shown for its answer, or was shown before the dashboard was released'
+    # The protected runtime's Setup too: with no protected-runtime-setup.exe beside the
+    # runtime files nothing is elevated, and its unfinished result (2) is shown, with the
+    # log it was given, once the dashboard is released.
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/package/gesher-panel-protected-runtime.ps1') -Destination $here
+    Reset-Action
+    $runtimeLog = Join-Path $here 'logs\protected-runtime-setup.log'
+    [void](Start-PanelAction 'ProtectedRuntimeSetup' @{ Log = $runtimeLog; WindowHandle = 0 }); Drain-Action
+    Assert-Action ($script:Messages.Count -eq 0 -and (Read-ActionCalls).Count -eq 0 -and $script:RepairCalls.Count -eq 0 -and $script:ConflictCalls.Count -eq 0) 'The protected runtime Setup reported an error or ran a device command'
+    Assert-Action ($script:RuntimeCalls.Count -eq 1 -and $script:RuntimeCalls[0].Kind -eq 'result' -and $script:RuntimeCalls[0].Code -eq 2 -and
+        $script:RuntimeCalls[0].Log -ceq $runtimeLog -and $script:RuntimeCalls[0].Released) 'The protected runtime Setup result was not shown with its log, or was shown before the dashboard was released'
 
     Reset-Action
     $literal = Join-Path $here "שלום [x] '{1};`$data.apk"
