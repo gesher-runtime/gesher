@@ -10,6 +10,12 @@ import java.util.*;
 /** Private removal quarantine. A reinstall can never inherit an undeleted old data path. */
 final class PackageRemovalStorage {
     private static final String ADJACENT_LOGS = "adjacent-v1";
+    /**
+     * The one incomplete stage that keeps a single package blocked instead of failing
+     * recovery: an uninstall fenced its installation, but no native stop was ever
+     * acknowledged. Nothing was moved, so neither rollback nor release is proven safe.
+     */
+    static final String STOP_UNACKNOWLEDGED = "native-fence without native-stopped";
     // Server-local failure injection for locked-remnant recovery fixtures, never a Binder setting.
     private static java.util.function.Predicate<Path> sReaper = PackageRemovalStorage::deleteNoFollow;
     private final Path root, directory, logs;
@@ -194,6 +200,36 @@ final class PackageRemovalStorage {
         return owner + "\n" + info.fileKey();
     }
 
+    /**
+     * Resumes this exact installation's fence from {@link #resumeIncomplete}. The stop
+     * is requested again and acknowledged before anything moves, as in a new removal.
+     */
+    void resumeNativeFence(String owner) throws IOException {
+        if (!readOwner(directory.resolve("native-fence")).equals(owner)) {
+            throw new IOException("Removal owner changed: " + name);
+        }
+        verifyIncompleteRemoval(owner);
+        fencedCode = generationIdentity(root.resolve(code), owner);
+    }
+
+    /**
+     * A fence without a stop acknowledgment is only the state that a removal leaves
+     * before stage(): every path still at its original location, the original owner
+     * and APK in place. Anything else is not this state and stays a recovery failure.
+     */
+    private void verifyIncompleteRemoval(String owner) throws IOException {
+        if (present(directory.resolve("native-stopped")) || present(directory.resolve("held-code"))) {
+            throw new IOException("Removal is not waiting for a native stop: " + name);
+        }
+        for (Path slot : paths.values()) {
+            if (adjacentLogSlots.contains(slot)) checkParents(slot);
+            if (present(slot)) {
+                throw new IOException("Unacknowledged removal moved package state: " + name);
+            }
+        }
+        verifyRestoredOwner(owner);
+    }
+
     void acknowledgeNativeStop(String owner) throws IOException {
         writeFence("native-stopped", owner);
     }
@@ -224,6 +260,10 @@ final class PackageRemovalStorage {
     }
 
     void stage(java.util.function.BiPredicate<Path, Path> heldCode) throws IOException {
+        // A fenced installation moves nothing until its native stop is acknowledged.
+        if (present(directory.resolve("native-fence")) && !present(directory.resolve("native-stopped"))) {
+            throw new IOException("Native stop is not acknowledged: " + name);
+        }
         for (Map.Entry<Path, Path> path : paths.entrySet()) {
             checkParents(path.getKey());
             if (!present(path.getKey())) continue;
@@ -346,15 +386,22 @@ final class PackageRemovalStorage {
         if (discardAdjacentLogs()) sReaper.test(directory);
     }
 
-    /** Registry is the commit point: restore precommit moves, reap committed quarantine. */
-    static void recover(Map<String, String> installed) throws IOException {
-        recover(installed, false);
+    /**
+     * Registry is the commit point: restore precommit moves, reap committed quarantine.
+     * Returns the installed packages whose removal stopped at {@link #STOP_UNACKNOWLEDGED}
+     * (package name to stage). Their journals are kept; the caller must keep each such
+     * package unavailable until its own uninstall finishes the removal.
+     */
+    static Map<String, String> recover(Map<String, String> installed) throws IOException {
+        return recover(installed, false);
     }
 
-    static void recover(Map<String, String> installed, boolean freshProtectedAuthority) throws IOException {
+    static Map<String, String> recover(Map<String, String> installed, boolean freshProtectedAuthority)
+            throws IOException {
+        Map<String, String> incomplete = new LinkedHashMap<>();
         Path root = deviceRoot();
         Path trash = root.resolve("system/uninstall-trash");
-        if (!Files.isDirectory(trash, LinkOption.NOFOLLOW_LINKS)) return;
+        if (!Files.isDirectory(trash, LinkOption.NOFOLLOW_LINKS)) return incomplete;
         try (DirectoryStream<Path> entries = Files.newDirectoryStream(trash, "uninstall-*")) {
             for (Path entry : entries) {
                 if (!Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue;
@@ -363,9 +410,7 @@ final class PackageRemovalStorage {
                     // A crash before journal publication moved no app paths.
                     deleteNoFollow(entry); continue;
                 }
-                if (Files.size(journal) > 4096) throw new IOException("Oversized removal journal");
-                Properties p = new Properties();
-                try (InputStream in = Files.newInputStream(journal)) { p.load(in); }
+                Properties p = readJournal(journal);
                 String name = p.getProperty("package"), code = p.getProperty("code");
                 if (code == null) throw new IOException("Invalid removal journal");
                 String layout = p.getProperty("log-layout");
@@ -387,6 +432,16 @@ final class PackageRemovalStorage {
                     String owner = null;
                     if (present(fence)) {
                         owner = readOwner(fence);
+                        if (!present(entry.resolve("native-stopped"))) {
+                            // The stop was never acknowledged, so the native installation
+                            // may be partly revoked: releasing the fence or restoring the
+                            // installation is unproven for this one package. Keep the
+                            // journal and the package blocked; every other package and
+                            // the device recover normally. Its uninstall resumes here.
+                            old.verifyIncompleteRemoval(owner);
+                            incomplete.put(name, STOP_UNACKNOWLEDGED);
+                            continue;
+                        }
                         // Only a fresh authenticated device may recover a previously
                         // acknowledged exact process stop without the old broker.
                         if (!freshProtectedAuthority || !owner.equals(readOwner(entry.resolve("native-stopped")))) {
@@ -404,6 +459,51 @@ final class PackageRemovalStorage {
                 else old.discardCommitted();
             }
         }
+        return incomplete;
+    }
+
+    /**
+     * The journal that {@link #recover} reported as {@link #STOP_UNACKNOWLEDGED} for this
+     * exact installed generation, for its uninstall to finish; null when there is none.
+     */
+    static PackageRemovalStorage resumeIncomplete(String name, String codePath) throws IOException {
+        Path root = deviceRoot();
+        Path trash = root.resolve("system/uninstall-trash");
+        if (!Files.isDirectory(trash, LinkOption.NOFOLLOW_LINKS)) return null;
+        Path installed = codePath(new File(codePath).toPath());
+        PackageRemovalStorage found = null;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(trash, "uninstall-*")) {
+            for (Path entry : entries) {
+                Path journal = entry.resolve("journal");
+                if (!Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
+                        || !Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) continue;
+                Properties p = readJournal(journal);
+                String code = p.getProperty("code");
+                if (!name.equals(p.getProperty("package")) || code == null
+                        || !present(entry.resolve("native-fence"))
+                        || present(entry.resolve("native-stopped"))) continue;
+                PackageRemovalStorage transaction = new PackageRemovalStorage(name,
+                        root.resolve(code).toString(), entry, null, false);
+                if (!root.resolve(transaction.code).equals(installed)) continue;
+                String layout = p.getProperty("log-layout");
+                if (layout != null && !ADJACENT_LOGS.equals(layout)) throw new IOException("Invalid removal log layout");
+                Path logRoot = journalLogs(p, true);
+                if (logRoot != null) {
+                    transaction = new PackageRemovalStorage(name, root.resolve(code).toString(), entry,
+                            logRoot, ADJACENT_LOGS.equals(layout));
+                }
+                if (found != null) throw new IOException("Ambiguous incomplete removal: " + name);
+                found = transaction;
+            }
+        }
+        return found;
+    }
+
+    private static Properties readJournal(Path journal) throws IOException {
+        if (Files.size(journal) > 4096) throw new IOException("Oversized removal journal");
+        Properties p = new Properties();
+        try (InputStream in = Files.newInputStream(journal)) { p.load(in); }
+        return p;
     }
 
     /** A surviving journal reserves its original generation until recovery/reaping. */
@@ -416,9 +516,7 @@ final class PackageRemovalStorage {
                 Path journal = entry.resolve("journal");
                 if (!Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)
                         || !Files.isRegularFile(journal, LinkOption.NOFOLLOW_LINKS)) continue;
-                if (Files.size(journal) > 4096) throw new IOException("Oversized removal journal");
-                Properties p = new Properties();
-                try (InputStream in = Files.newInputStream(journal)) { p.load(in); }
+                Properties p = readJournal(journal);
                 String old = p.getProperty("code");
                 if (old == null) throw new IOException("Invalid removal journal");
                 // Validate the complete record before using its path as authority.

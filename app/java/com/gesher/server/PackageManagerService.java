@@ -126,14 +126,26 @@ public final class PackageManagerService extends IPackageManager.Default {
         }
         if (restored) mPermissions.packageRemovalRestored(original);
     }
-    /** Installer holds its monitor and has restored every unresolved precommit journal. */
-    void recoveredPackageRemovals() {
+    /**
+     * Installer holds its monitor and has restored every unresolved precommit journal.
+     * The packages in {@code incomplete} still have an unfinished removal journal: they
+     * stay (or become) removal-pending until their uninstall finishes the removal.
+     */
+    void recoveredPackageRemovals(Set<String> incomplete) {
         List<ApkPackage> restored = new ArrayList<>();
         synchronized (this) {
             List<ApkPackage> previous = new ArrayList<>(mRemoving.values());
+            Map<String, ApkPackage> kept = new LinkedHashMap<>();
+            for (String name : incomplete) {
+                ApkPackage blocked = mPackages.get(name);
+                if (blocked == null) continue;
+                if (!mRemoving.containsKey(name)) revokePackageResourceIndex(name);
+                kept.put(name, blocked);
+            }
             try {
-                mRemoving = new LinkedHashMap<>(); mVisibilitySnapshot = null;
+                mRemoving = kept; mVisibilitySnapshot = null;
                 for (ApkPackage original : previous) {
+                    if (kept.get(original.packageName) == original) continue;
                     if (mPermissions.finishPackageRemoval(original)) restored.add(original);
                 }
             } finally { publishPackageResourceIndexes(); }
@@ -282,6 +294,11 @@ public final class PackageManagerService extends IPackageManager.Default {
             }
             if (map.put(p.packageName, p) != null) throw new IllegalArgumentException("Duplicate installed package");
         }
+        // An installed package whose uninstall is incomplete starts as it was left: its
+        // removal pending, so no component, data or resource of it is published.
+        Map<String, ApkPackage> removing = new LinkedHashMap<>();
+        for (ApkPackage p : map.values()) if (p.removalIncomplete()) removing.put(p.packageName, p);
+        if (!removing.isEmpty()) mRemoving = removing;
         if (cohost) {
             publishPackages(map);
             enabledStore();

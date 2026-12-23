@@ -96,6 +96,12 @@ final class Installer {
     static IOException sTestCodeManifestFailure;
     private final Map<String, String[]> mCodeDigests;
     private boolean mRemovalActive;
+    // Installed packages whose uninstall stopped before its native stop was acknowledged
+    // (package to stage, PackageRemovalStorage.STOP_UNACKNOWLEDGED). They stay
+    // removal-pending until their own uninstall finishes the removal. The startup scan
+    // records them before the package manager and this installer exist.
+    private static volatile Map<String, String> sStartupIncompleteRemovals = Map.of();
+    private volatile Map<String, String> mIncompleteRemovals = Map.of();
 
     private Installer(PackageManagerService pm, ActivityTaskManagerService atm,
             Map<String, Entry> entries) throws IOException {
@@ -348,7 +354,10 @@ final class Installer {
         Map<String, Entry> entries = readRegistry();
         Map<String, String> installed = new LinkedHashMap<>();
         for (Entry entry : entries.values()) installed.put(entry.packageName, entry.codePath);
-        PackageRemovalStorage.recover(installed, SystemServer.isProtectedDevice());
+        Map<String, String> incomplete = PackageRemovalStorage.recover(installed,
+                SystemServer.isProtectedDevice());
+        logIncompleteRemovals(incomplete, Map.of());
+        sStartupIncompleteRemovals = Map.copyOf(incomplete);
         // Code directories no entry names: an uninstall or update that could not delete
         // them (a file still open), or one that did not finish.
         java.util.Set<String> kept = new java.util.HashSet<>();
@@ -382,7 +391,7 @@ final class Installer {
                 }
             }
             if (digestsChanged[0]) writeRegistry(entries, readAttributions(), digests);
-            return result;
+            return markIncompleteRemovals(result, incomplete);
         }
         int workers = Math.min(list.size(),
                 Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors())));
@@ -419,7 +428,53 @@ final class Installer {
             pool.shutdownNow();
         }
         if (digestsChanged[0]) writeRegistry(entries, readAttributions(), digests);
-        return result;
+        return markIncompleteRemovals(result, incomplete);
+    }
+
+    private static List<ApkPackage> markIncompleteRemovals(List<ApkPackage> loaded,
+            Map<String, String> incomplete) {
+        for (ApkPackage pkg : loaded) {
+            if (incomplete.containsKey(pkg.packageName)) pkg.setRemovalIncomplete();
+        }
+        return loaded;
+    }
+
+    /**
+     * The installed packages the startup scan found blocked by an unfinished removal.
+     * The system server may replace a loaded record (a staged addon, a command-line APK)
+     * after the scan, so it marks its final selection by these names.
+     */
+    static java.util.Set<String> startupIncompleteRemovals() {
+        return sStartupIncompleteRemovals.keySet();
+    }
+
+    /** Marks every package of the final startup selection whose removal is unfinished. */
+    static void markStartupIncompleteRemovals(List<ApkPackage> selected) {
+        markIncompleteRemovals(selected, sStartupIncompleteRemovals);
+    }
+
+    /** One line per package newly found blocked by an unfinished removal. */
+    private static void logIncompleteRemovals(Map<String, String> incomplete,
+            Map<String, String> known) {
+        for (Map.Entry<String, String> blocked : incomplete.entrySet()) {
+            if (known.containsKey(blocked.getKey())) continue;
+            SystemServer.log("package " + blocked.getKey() + " is blocked: its uninstall did not"
+                    + " finish (stage: " + blocked.getValue() + "); it cannot run until"
+                    + " `gesher-app uninstall " + blocked.getKey() + "` completes the removal");
+        }
+    }
+
+    /** Refuses any install or launch-install of a package whose removal is unfinished. */
+    private void refuseIncompleteRemoval(String pkg) {
+        if (mIncompleteRemovals.containsKey(pkg)) {
+            throw new IllegalStateException("The uninstall of " + pkg + " did not finish;"
+                    + " uninstall it to complete the removal before installing it again");
+        }
+    }
+
+    /** Installed packages kept unavailable by an unfinished removal, to stage. */
+    Map<String, String> incompleteRemovals() {
+        return mIncompleteRemovals;
     }
 
     /** Repairs one loaded package's code; false when it is corrupted and must not be loaded. */
@@ -479,6 +534,7 @@ final class Installer {
     static Installer create(PackageManagerService pm, ActivityTaskManagerService atm)
             throws IOException {
         Installer installer = new Installer(pm, atm, readRegistry());
+        installer.mIncompleteRemovals = sStartupIncompleteRemovals;
         installer.restoreInstallSources();
         pm.attachInstallSourceStorage(installer);
         pm.attachInstaller(atm, installer);
@@ -721,6 +777,9 @@ final class Installer {
         // An ordinary launch may reuse the recorded source without restoring a removed exemption.
         Entry recorded = sessionMetadata == null && !explicitInstall ? recordedSource(original) : null;
         if (recorded != null) {
+            // A blocked package's recorded APK must not take the unchanged path either:
+            // that path would optimize and publish the installation its uninstall fenced.
+            refuseIncompleteRemoval(recorded.packageName);
             ApkPackage parsed = ApkPackage.parseCodeDirectory(recorded.codePath);
             ContactsProviderSupport.checkPackageAdmission(parsed);
             // Only path, size and time matched: verify the installed code against its recorded
@@ -796,6 +855,8 @@ final class Installer {
                 }
                 throw new IllegalArgumentException(message);
             }
+            // Its old installation may be partly revoked: an update must not adopt it.
+            refuseIncompleteRemoval(pkg);
             Entry old = mEntries.get(pkg);
             ApkPackage previous = mPm.get(pkg);
             android.content.pm.Signature[] newSigners = parsed.verifiedSignatures();
@@ -1253,8 +1314,10 @@ final class Installer {
 
     private void recoverRemovals() throws IOException {
         if (mRemovalActive) throw new IllegalStateException("Package removal is active");
-        PackageRemovalStorage.recover(codePaths());
-        mPm.recoveredPackageRemovals();
+        Map<String, String> incomplete = Map.copyOf(PackageRemovalStorage.recover(codePaths()));
+        logIncompleteRemovals(incomplete, mIncompleteRemovals);
+        mIncompleteRemovals = incomplete;
+        mPm.recoveredPackageRemovals(incomplete.keySet());
         // Finish a committed owner retirement before any reinstall can publish.
         mPm.reconcileAccountRemovals(mEntries.keySet());
     }
@@ -1281,8 +1344,25 @@ final class Installer {
         final java.util.UUID removalOwner = ProtectedRuntime.enabled()
                 ? java.util.UUID.fromString(target.enabledStateOwner()) : null;
         String container = AppSandbox.installationContainer(target);
-        PackageRemovalStorage quarantine = new PackageRemovalStorage(packageName, e.codePath);
-        mPm.beginPackageRemoval(target);
+        // A removal that stopped before its native stop was acknowledged is finished from
+        // its own journal and fence: nothing in it moved, and the package stayed pending.
+        final boolean resumed = mIncompleteRemovals.containsKey(packageName);
+        PackageRemovalStorage quarantine;
+        if (resumed) {
+            if (!SystemServer.isProtectedDevice()) {
+                throw new IOException("The unfinished removal of " + packageName
+                        + " can only be completed by its protected device");
+            }
+            quarantine = PackageRemovalStorage.resumeIncomplete(packageName, e.codePath);
+            if (quarantine == null || !mPm.isRemovalPending(packageName)) {
+                throw new IOException("Unfinished removal changed: " + packageName);
+            }
+            SystemServer.log("finishing the uninstall of " + packageName + " (stage: "
+                    + mIncompleteRemovals.get(packageName) + ")");
+        } else {
+            quarantine = new PackageRemovalStorage(packageName, e.codePath);
+            mPm.beginPackageRemoval(target);
+        }
         mRemovalActive = true;
         boolean committed = false, restored = false, nativeAttempted = false, nativeStopped = false;
         Attribution metadata = mAttributions.get(packageName);
@@ -1300,7 +1380,8 @@ final class Installer {
             // Retire any background start already queued while capabilities were canceled.
             mAtm.forceStopPackage(packageName);
             if (SystemServer.isProtectedDevice()) {
-                quarantine.beginNativeFence(target.enabledStateOwner());
+                if (resumed) quarantine.resumeNativeFence(target.enabledStateOwner());
+                else quarantine.beginNativeFence(target.enabledStateOwner());
                 nativeAttempted = true;
                 nativeStopped = Zygote.changeProtectedInstallation(target, true);
                 if (!nativeStopped) {
@@ -1325,6 +1406,11 @@ final class Installer {
                 mEntries.put(packageName, e);
                 if (metadata != null) mAttributions.put(packageName, metadata);
                 try {
+                    // Before its stop is requested again, an unfinished removal keeps its
+                    // fence and journal: only a confirmed stop and restore may release them.
+                    if (resumed && !nativeAttempted) {
+                        throw new IOException("The removal of " + packageName + " is still unfinished");
+                    }
                     if (nativeAttempted) quarantine.verifyRollbackOwner(target.enabledStateOwner());
                     quarantine.rollback();
                     if (nativeAttempted) {
@@ -1344,8 +1430,20 @@ final class Installer {
             mRemovalActive = false;
             Dexopt.packagesChanged();
             if (committed || restored) {
+                if (resumed) {
+                    Map<String, String> remaining = new LinkedHashMap<>(mIncompleteRemovals);
+                    remaining.remove(packageName);
+                    mIncompleteRemovals = Map.copyOf(remaining);
+                }
                 mPm.endPackageRemoval(target);
                 reconcileAccountRemovalsBestEffort();
+            } else if (nativeAttempted && !nativeStopped && !mIncompleteRemovals.containsKey(packageName)) {
+                // Fenced, but the native stop was never confirmed: the package stays
+                // pending as the journal records it, and the next startup keeps it so.
+                Map<String, String> blocked = new LinkedHashMap<>(mIncompleteRemovals);
+                blocked.put(packageName, PackageRemovalStorage.STOP_UNACKNOWLEDGED);
+                logIncompleteRemovals(blocked, mIncompleteRemovals);
+                mIncompleteRemovals = Map.copyOf(blocked);
             }
         }
         if (removalOwner != null && !Zygote.retireProtectedInstallation(packageName, removalOwner))

@@ -322,6 +322,13 @@ public final class SystemServer {
                     if (!apk.isFile()) continue;
                     staged = MicrogAddons.loadStaged(apk, name);
                 }
+                if (Installer.startupIncompleteRemovals().contains(name)) {
+                    // The installed package's uninstall is unfinished: neither the staged
+                    // addon nor an update may take its place until the removal finishes.
+                    log("microg addon " + name + ": not loaded, the uninstall of the"
+                            + " installed " + name + " did not finish");
+                    continue;
+                }
                 ApkPackage p = selectStagedAddon(packages, name, staged);
                 if (p == null) {
                     log("microg addon " + name + ": not loaded, the installed " + name
@@ -397,6 +404,10 @@ public final class SystemServer {
             identity.accept();
         }
 
+        // The final selection may hold another record of a package whose uninstall is
+        // unfinished (a command-line APK): mark it by name, so it starts removal-pending.
+        Installer.markStartupIncompleteRemovals(packages);
+
         // Keep one PackageManager and policy writer for this root. An owner-only
         // process starts without publishing an Android device. On request it
         // publishes the usual services on these same live objects.
@@ -437,6 +448,7 @@ public final class SystemServer {
             for (ApkPackage pkg : created.pm.packages()) {
                 if (pkg.uid() >= android.os.Process.FIRST_APPLICATION_UID &&
                         !created.pm.isRemovalPending(pkg.packageName) &&
+                        !Installer.startupIncompleteRemovals().contains(pkg.packageName) &&
                         !Zygote.changeProtectedInstallation(pkg, false))
                     throw new IOException("Cannot recover private installation: " + pkg.packageName);
             }
@@ -964,6 +976,12 @@ public final class SystemServer {
             for (ActivityTaskManagerService.ProcessRecord p : mServices.atm.processes()) {
                 sb.append("\n  ").append(p).append(p.activities.isEmpty() ? ""
                         : text("activities_count", p.activities.size()));
+            }
+            if (mInstaller != null) {
+                // The stage is in the server log; the user text names only the package.
+                for (String blocked : mInstaller.incompleteRemovals().keySet()) {
+                    sb.append("\n").append(text("package_removal_incomplete", blocked));
+                }
             }
             return sb.toString();
         }
