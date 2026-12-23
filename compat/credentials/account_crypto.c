@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <shellapi.h>
+#include <ntsecapi.h>
 #include <jni.h>
 #include <stdio.h>
 #include <string.h>
@@ -155,6 +156,118 @@ Java_com_gesher_server_HelloKeyRoot_nativeCrypt(JNIEnv* env, jclass cls, jbyteAr
     (*env)->SetIntArrayRegion(env, error, 0, 1, &code);
   }
   return result;
+}
+
+/* A token's logon session (its AuthenticationId), 0 when it cannot be read. */
+static ULONGLONG TokenLogonSession(HANDLE token) {
+  TOKEN_STATISTICS statistics;
+  DWORD size = 0;
+  if (!GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &size)) {
+    return 0;
+  }
+  return ((ULONGLONG)(DWORD)statistics.AuthenticationId.HighPart << 32)
+      | (ULONGLONG)statistics.AuthenticationId.LowPart;
+}
+
+/* The system server's logon session, 0 when it cannot be read: the keystore's Windows Hello
+ * root counts a record DPAPI answers NTE_BAD_KEY_STATE for as lost only once it failed in two
+ * logon sessions (ADR 0102 section 1, decision 4). Under UAC one sign-in has two tokens, the
+ * filtered and the elevated one, each with its own AuthenticationId: the smaller of the
+ * token's and its linked token's is answered, so that both count as one sign-in. */
+JNIEXPORT jlong GESHER_NATIVE
+Java_com_gesher_server_HelloKeyRoot_nativeLogonSession(JNIEnv* env, jclass cls) {
+  (void)cls;
+  if (!RequireServer(env)) return 0;
+  HANDLE token = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 0;
+  ULONGLONG session = TokenLogonSession(token);
+  TOKEN_LINKED_TOKEN linked;
+  DWORD size = 0;
+  if (session != 0
+      && GetTokenInformation(token, TokenLinkedToken, &linked, sizeof(linked), &size)) {
+    const ULONGLONG other = TokenLogonSession(linked.LinkedToken);
+    CloseHandle(linked.LinkedToken);
+    if (other != 0 && other < session) session = other;
+  }
+  CloseHandle(token);
+  return (jlong)session;
+}
+
+/* HelloKeyRoot.Account's kinds. */
+enum { KEYSTORE_ACCOUNT_UNKNOWN = -1, KEYSTORE_ACCOUNT_LOCAL = 0, KEYSTORE_ACCOUNT_DOMAIN = 1,
+       KEYSTORE_ACCOUNT_ENTRA = 2 };
+
+/* The Windows user's kind of account, from its SID and the local LSA alone (no network,
+ * nothing that waits for a domain controller): LOCAL when the SID (S-1-5-21-...) is in this
+ * computer's own account domain (a local account, also one signed in with a Microsoft
+ * account), DOMAIN when it is in another domain or in the computer's primary domain (on a
+ * domain controller the account domain is the domain itself), ENTRA for an Entra ID account
+ * (S-1-12-1-...). Anything else, or anything that cannot be read, is UNKNOWN. Only a LOCAL
+ * account's root can be declared lost on NTE_BAD_KEY_STATE (ADR 0102 section 1,
+ * decision 4). */
+JNIEXPORT jint GESHER_NATIVE
+Java_com_gesher_server_HelloKeyRoot_nativeAccountKind(JNIEnv* env, jclass cls) {
+  (void)cls;
+  if (!RequireServer(env)) return KEYSTORE_ACCOUNT_UNKNOWN;
+  HANDLE token = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } owner;
+  DWORD size = 0;
+  const BOOL read = GetTokenInformation(token, TokenUser, &owner, sizeof(owner), &size);
+  CloseHandle(token);
+  if (!read || owner.user.User.Sid == NULL || !IsValidSid(owner.user.User.Sid)) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  PSID user = owner.user.User.Sid;
+  static const SID_IDENTIFIER_AUTHORITY nt = {SECURITY_NT_AUTHORITY};
+  static const SID_IDENTIFIER_AUTHORITY entra = {{0, 0, 0, 0, 0, 12}};
+  const PSID_IDENTIFIER_AUTHORITY authority = GetSidIdentifierAuthority(user);
+  if (*GetSidSubAuthorityCount(user) < 1) return KEYSTORE_ACCOUNT_UNKNOWN;
+  const DWORD first = *GetSidSubAuthority(user, 0);
+  if (memcmp(authority, &entra, sizeof(entra)) == 0 && first == 1) {
+    return KEYSTORE_ACCOUNT_ENTRA;
+  }
+  if (memcmp(authority, &nt, sizeof(nt)) != 0 || first != SECURITY_NT_NON_UNIQUE) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  /* The account's domain against this computer's own account domain. */
+  BYTE domain_sid[SECURITY_MAX_SID_SIZE];
+  DWORD domain_size = sizeof(domain_sid);
+  if (!GetWindowsAccountDomainSid(user, (PSID)domain_sid, &domain_size)) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  LSA_OBJECT_ATTRIBUTES attributes;
+  ZeroMemory(&attributes, sizeof(attributes));
+  LSA_HANDLE policy = NULL;
+  if (LsaOpenPolicy(NULL, &attributes, POLICY_VIEW_LOCAL_INFORMATION, &policy) != 0) {
+    return KEYSTORE_ACCOUNT_UNKNOWN;
+  }
+  PPOLICY_ACCOUNT_DOMAIN_INFO local = NULL;
+  PPOLICY_PRIMARY_DOMAIN_INFO primary = NULL;
+  const NTSTATUS queried = LsaQueryInformationPolicy(policy, PolicyAccountDomainInformation,
+                                                     (PVOID*)&local);
+  const NTSTATUS primary_queried =
+      LsaQueryInformationPolicy(policy, PolicyPrimaryDomainInformation, (PVOID*)&primary);
+  LsaClose(policy);
+  jint kind = KEYSTORE_ACCOUNT_UNKNOWN;
+  if (queried == 0 && local != NULL && primary_queried == 0 && primary != NULL
+      && local->DomainSid != NULL && IsValidSid(local->DomainSid)) {
+    /* A workgroup computer has no primary domain SID. On a domain controller the account
+     * domain is the domain itself, so its users are in the primary domain: DOMAIN. */
+    const BOOL in_primary = primary->Sid != NULL && IsValidSid(primary->Sid)
+        && EqualSid((PSID)domain_sid, primary->Sid);
+    if (in_primary) {
+      kind = KEYSTORE_ACCOUNT_DOMAIN;
+    } else {
+      kind = EqualSid((PSID)domain_sid, local->DomainSid) ? KEYSTORE_ACCOUNT_LOCAL
+                                                           : KEYSTORE_ACCOUNT_DOMAIN;
+    }
+  }
+  if (local != NULL) LsaFreeMemory(local);
+  if (primary != NULL) LsaFreeMemory(primary);
+  return kind;
 }
 
 #include "keystore_crypto.inc"

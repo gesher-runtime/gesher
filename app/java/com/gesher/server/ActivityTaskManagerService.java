@@ -166,6 +166,16 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
     /** A fixed ms-settings: page for an Android Settings screen (SettingsIntents). */
     static volatile java.util.function.Predicate<String> sOpenSettingsPage = WindowsHost::openUrl;
 
+    /**
+     * Android's screen-lock or biometric setup opened Windows' sign-in options
+     * (SettingsIntents.LOCK_SCREEN_SETUP): auth (null before it is set) offers a declined
+     * Windows Hello root setup again. The tests replace it
+     * (gesher.services.SettingsIntentsTest).
+     */
+    static volatile java.util.function.Consumer<AuthService> sLockScreenSetupOpened = auth -> {
+        if (auth != null) auth.lockScreenSetupOpened();
+    };
+
     /** Per-app Settings screens' results, answered as the Control Center's details close. */
     private volatile SettingsResults mSettingsResults;
     private final Object mSettingsResultsLock = new Object();
@@ -3998,6 +4008,18 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                     if (!opened) {
                         if (token != null) settingsResults().discard(token);
                         return ActivityManager.START_INTENT_NOT_RESOLVED;
+                    }
+                    if (SettingsIntents.LOCK_SCREEN_SETUP.equals(settings.windowsUri)) {
+                        // Android's screen-lock or biometric setup: a Windows Hello root
+                        // setup the user declined is offered again (ADR 0102 section 1,
+                        // maintainer decision 5). Windows' sign-in options are open: a
+                        // failure here never fails the start.
+                        try {
+                            sLockScreenSetupOpened.accept(mAuth);
+                        } catch (RuntimeException failed) {
+                            SystemServer.log("startActivity: " + action + ": the Windows Hello"
+                                    + " root setup was not offered again: " + failed);
+                        }
                     }
                     if (pending != null) {
                         pending.releaseCover = coverWithSettings(source, sourceProcess, intent);
