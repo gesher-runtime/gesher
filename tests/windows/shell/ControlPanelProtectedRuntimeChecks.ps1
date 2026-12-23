@@ -242,6 +242,10 @@ foreach ($name in 'Update-ProtectedRuntimeView', 'Refresh-Dashboard', 'Invoke-Li
     Assert-Runtime (-not $text.Contains('Start-PanelProtectedRuntimeSetup') -and -not $text.Contains('ProtectedRuntimeSetup''') -and
         -not $text.Contains('protected-runtime-setup')) "$name starts the runtime Setup on its own"
 }
+$refresh = @($ast.FindAll({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Refresh-Dashboard' }, $true))[0].Extent.Text
+$deviceAt = $refresh.IndexOf('Update-DeviceView (Get-DeviceStatus)'); $cardAt = $refresh.IndexOf('Update-ProtectedRuntimeView')
+Assert-Runtime ($deviceAt -ge 0 -and $cardAt -gt $deviceAt) 'Refresh-Dashboard no longer updates the card after reading the device status'
 $status = @($ast.FindAll({ param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-PrivateDeviceStatus' }, $true))[0].Extent.Text
 Assert-Runtime ($status.Contains('if ($LASTEXITCODE -eq 1060) { $script:ProtectedRuntimeMissing = $true }') -and

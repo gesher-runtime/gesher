@@ -77,6 +77,9 @@ function Invoke-PanelProtectedRuntimeSetup([string] $Here, [string] $Log, [int64
     $start = New-PanelProtectedRuntimeSetupStartInfo $setup $Log $WindowHandle
     # The log's folder exists before the elevated Setup writes to it.
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Log))
+    # An earlier run's log must not give its reason to a run that fails before
+    # the Setup writes its own log.
+    try { [IO.File]::Delete($Log) } catch { }
     try { $process = [Diagnostics.Process]::Start($start) }
     catch {
         $cause = $_.Exception
