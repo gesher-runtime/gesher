@@ -731,10 +731,12 @@ proxy server too, or the app's PC-localhost grant.
 
 Only loopback proxies are admitted by those permits. A proxy elsewhere is
 given to an isolated app's WebView only when the app's own network rules reach
-it; otherwise the app's WebView gets no proxy switches at all and goes direct,
-as it did before the desktop settings were given to WebView2 (with the runtime
-account's own settings; the log says "a proxy or PAC script this app's network
-access does not reach").
+it; otherwise the app's WebView gets no proxy switches at all and uses the
+private runtime account's own Windows settings, as it did before the desktop
+settings were given to WebView2: usually that means connecting directly, or
+through what WPAD finds where the network offers it (automatic detection is
+Windows' default for an account). The log says "a proxy or PAC script this
+app's network access does not reach".
 `ChromiumArguments` with the app's `Reach` (`DesktopProxyArguments` reads the
 grants from the process's AppContainer token: `gesherInternet`, `gesherLan`,
 `gesherHostLoopback`) judges the host of the PAC script's URL in PAC mode, or
@@ -747,24 +749,47 @@ the same rules as `NativeNetworkPolicy`:
   loopback (another scheme's or a 17th endpoint, `*.localhost`) needs the
   PC-localhost grant;
 - the PC's own addresses, and its own names (NetBIOS, DNS host and fully
-  qualified names, and the host name with `.local`): the PC-localhost grant
-  (the LAN grant does not reach them);
+  qualified names, and the host name with `.local`; not resolved): the
+  PC-localhost grant (the LAN grant does not reach them);
 - the LAN: the private ranges NativeNetworkPolicy always blocks (`0/8`,
   `10/8`, `100.64/10`, `169.254/16`, `172.16/12`, `192.168/16`, `224/3`,
   `fc00::/7`, `fe80::/10`, `ff00::/8`, IPv4-mapped addresses as IPv4), the
-  PC's on-link subnets, and names that only the LAN resolves (a single-label
-  name, `.local`, `.home.arpa`): the LAN grant;
-- any other address or name: INTERNET suffices;
+  PC's on-link subnets, and, when a name cannot be resolved (below), names
+  that only the LAN resolves (a single-label name, `.local`, `.home.arpa`):
+  the LAN grant;
+- any other address, or a name that cannot be resolved: INTERNET suffices;
 - a host Gesher cannot judge without resolving it the way Chromium might (a
   numeric IPv4 form other than a dotted quad such as `127.1`, a name with
   escapes or non-ASCII characters, an IPv6 literal it cannot parse, a PAC URL
-  that is not `http` or `https`, or an address literal when the PC's address
-  table cannot be read): only with every grant.
+  that is not `http` or `https`, `::`, or an address, literal or resolved,
+  when the PC's address table cannot be read): only with every grant.
 
-Names are judged by the name alone, never resolved: a dotted name that the
-LAN's DNS resolves to a LAN or PC address (`proxy.corp.example` at
-`10.0.0.5`) is still given, and an app without the needed grant fails behind
-it. The mode is chosen first, as above: an unreachable PAC script gives no
+Any other name (`proxy.corp.example`, `proxy.lan`, `desktop-pc.lan`, `wpad`)
+is resolved, in the app's own AppContainer, with Windows' resolver
+(`GetAddrInfoExW`, both address families, every name space: DNS, LLMNR,
+NetBIOS and mDNS, as Chromium's system resolver looks a proxy's name up;
+`compat/net/system_resolver.h`), and every address it gives is judged as an
+address literal would be (an address on loopback as the same address written in
+the settings: admitted only for an endpoint the settings name with that address
+and port). The name is reached only if every one of its addresses is: Chromium
+may connect to any of them, in both families and in the resolver's order, so
+the switch is given only when no choice can be blocked; a name with a public
+and a LAN address needs the LAN grant. A name is resolved once per judgment,
+and only when the answer can matter (with INTERNET, without both the LAN and
+PC-localhost grants). All the names of the settings share 1.5 seconds; a lookup
+that fails, gives no address or does not finish in the time left (it is then
+cancelled) leaves the name to the rules above, by the name alone. The answer is
+the one at the time the WebView environment is created: a proxy whose name
+later resolves elsewhere (or a change of the PC's on-link subnets) is judged
+again when the app restarts, while the WFP rules follow such changes at once.
+Chromium itself treats only `localhost` and `*.localhost` as loopback without
+resolving (`net::IsLocalHostname`); names such as `localhost.localdomain` or
+`localhost6` are resolved like any other name.
+
+The grants are read from the token of the process the WebView starts in.
+Changing an app's grants closes its running instances (docs/sandbox.md, "Network
+access"), so the next launch's WebView is judged with the new grants. The mode
+is chosen first, as above: an unreachable PAC script gives no
 switches even when a reachable server is also configured. Automatic detection
 and no proxy are given unchanged (WPAD's answer is not known in advance), and
 an app's own `ProxyController` override still comes first. Unisolated apps are

@@ -1,15 +1,25 @@
 // Gesher: the WebView2 host behind android.webkit.WebView (webview_host.h,
 // docs/webview.md).
 
-#include "webview_host.h"
-#include "owned_stream.h"
-#include "../net/desktop_proxy_settings.h"
-#include "../net/desktop_resources_snapshot.h"
-
+// Winsock's headers must come before <windows.h>, which webview_host.h's
+// headers include (without WIN32_LEAN_AND_MEAN in the probe's build,
+// <windows.h> would bring the old winsock.h first). winsock2.h includes
+// <windows.h> itself, so GDI, which webview2_sdk.h needs and the main build's
+// NOGDI leaves out, is let in here as webview2_sdk.h lets it in.
+#ifdef NOGDI
+#undef NOGDI
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
+
+#include "webview_host.h"
+#include "owned_stream.h"
+#include "../net/desktop_proxy_settings.h"
+#include "../net/desktop_resources_snapshot.h"
+#include "../net/system_resolver.h"
+
 #include <shobjidl.h>
 #include <bcrypt.h>
 #include <urlmon.h>
@@ -543,8 +553,9 @@ class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions,
 // What this process's app may reach (net::desktop_proxy::Reach): the logical
 // grants on its AppContainer token (the capabilities gesherInternet, gesherLan
 // and gesherHostLoopback, which NativeNetworkPolicy's WFP rules follow, as the
-// broker reads them in brokered_network.cc), the PC's names, and its addresses
-// and on-link prefixes when an address literal needs them. A process outside
+// broker reads them in brokered_network.cc), the PC's names, its addresses
+// and on-link prefixes when an address needs them, and the system resolver
+// for a proxy's name (system_resolver.h). A process outside
 // an AppContainer (an unisolated app) is not restricted by Gesher's rules. A
 // token that cannot be read grants nothing: a judged proxy then gets no
 // switches, as before the desktop settings were given.
@@ -654,6 +665,10 @@ net::desktop_proxy::Reach ProcessReach() {
     if (GetComputerNameExW(format, name, &length) && length) reach.host_names.emplace_back(name, length);
   }
   reach.host_network = HostNetwork;
+  // A proxy's name is judged by the addresses it resolves to here, in the
+  // app's own AppContainer as Chromium would resolve it; all names of the
+  // settings share 1.5 seconds, after which a name is judged by the name.
+  reach.resolve = net::desktop_proxy::SystemResolver(1500);
   return reach;
 }
 
@@ -705,8 +720,9 @@ std::wstring DesktopProxyArguments() {
   settings.proxy = properties["proxy"];
   settings.bypass = properties["bypass"];
   // A proxy or PAC script this app's network rules block (a LAN proxy
-  // without the LAN grant, the PC's own name without the PC-localhost grant)
-  // gets no switches: the WebView goes direct, as before (docs/webview.md).
+  // without the LAN grant, the PC's own name or address without the
+  // PC-localhost grant) gets no switches: the WebView uses the runtime
+  // account's own settings, as before (docs/webview.md).
   std::wstring arguments;
   const auto mode = net::desktop_proxy::ChromiumArguments(settings, ProcessReach(), &arguments);
   fprintf(stderr, "gesher-webview: the desktop proxy settings: %s\n", net::desktop_proxy::ModeName(mode));

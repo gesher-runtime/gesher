@@ -114,26 +114,18 @@ DWORD Snapshot(std::vector<Prefix> *result) {
   if (result->size() > 2048)
     return ERROR_NOT_ENOUGH_QUOTA;
   // Non-routable/private ranges must remain private even when a VPN supplies
-  // an explicit gateway for them. A global on-link subnet is private too.
-  for (const auto &[text, bits] : {std::pair{L"0.0.0.0", 8},
-                                   {L"10.0.0.0", 8},
-                                   {L"100.64.0.0", 10},
-                                   {L"169.254.0.0", 16},
-                                   {L"172.16.0.0", 12},
-                                   {L"192.168.0.0", 16},
-                                   {L"224.0.0.0", 3},
-                                   {L"fc00::", 7},
-                                   {L"fe80::", 10},
-                                   {L"ff00::", 8}}) {
+  // an explicit gateway for them. A global on-link subnet is private too. The
+  // WebView's proxy judgment uses the same table (desktop_proxy_settings.h).
+  for (const auto &range : net::desktop_proxy::kFixedPrivateRanges) {
     Prefix prefix;
-    prefix.address.si_family = wcschr(text, L':') ? AF_INET6 : AF_INET;
-    if (InetPtonW(prefix.address.si_family, text,
-                  prefix.address.si_family == AF_INET
-                      ? static_cast<void *>(&prefix.address.Ipv4.sin_addr)
-                      : static_cast<void *>(&prefix.address.Ipv6.sin6_addr)) !=
-        1)
-      return ERROR_INVALID_DATA;
-    prefix.bits = static_cast<UINT8>(bits);
+    if (range.address.family == 4) {
+      prefix.address.si_family = AF_INET;
+      std::memcpy(&prefix.address.Ipv4.sin_addr, range.address.bytes.data(), 4);
+    } else {
+      prefix.address.si_family = AF_INET6;
+      std::memcpy(&prefix.address.Ipv6.sin6_addr, range.address.bytes.data(), 16);
+    }
+    prefix.bits = range.bits;
     result->push_back(prefix);
   }
   return ERROR_SUCCESS;

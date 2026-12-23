@@ -220,11 +220,14 @@ client that uses a configured proxy on loopback still needs the PC-localhost
 grant (the broker admits only the grant).
 
 Only loopback proxies are admitted. When the desktop user's proxy or PAC
-script is on the LAN, or names the PC by its own name or address, an isolated
-app without the LAN (or PC-localhost) grant does not get it in its WebView's
-switches: its WebView goes direct, as before (docs/webview.md, "Proxy settings
-and local content filters in the protected runtime", which gives the exact
-rule; a dotted name is judged by the name alone, without resolving it).
+script is on the LAN, or names the PC by its own name or address (directly,
+or by a name that resolves there), an isolated app without the LAN (or
+PC-localhost) grant does not get it in its WebView's switches: its WebView
+uses the private runtime account's own settings, as before (usually direct;
+docs/webview.md, "Proxy settings and local content filters in the protected
+runtime", which gives the exact rule: a name is judged by every address
+Windows' resolver gives for it within a short time, and by the name alone when
+it cannot be resolved).
 
 ### App isolation settings
 

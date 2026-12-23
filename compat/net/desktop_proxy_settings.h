@@ -11,15 +11,21 @@
 // - ChromiumArguments with a Reach: the same switches, or none when the proxy
 //   or PAC script they name is one the app's network rules do not let it reach
 //   (a LAN proxy without the LAN grant, the PC's own name without the
-//   PC-localhost grant), so that its WebView goes direct as before.
+//   PC-localhost grant), so that its WebView uses the runtime account's own
+//   settings as before. A proxy's name is judged by the addresses the system
+//   resolver gives for it (Reach::resolve), or by the name when that fails.
 //
-// Pure functions without Winsock, shared by the authority and the WebView host.
+// Pure functions without Winsock, shared by the authority and the WebView host
+// (the resolver and the PC's address table are given as functions;
+// system_resolver.h is the WebView host's resolver).
 #pragma once
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gesher::net::desktop_proxy {
@@ -346,6 +352,21 @@ struct Prefix {
   Address address;
   uint8_t bits = 0;
 };
+// The ranges NativeNetworkPolicy always treats as private, whatever the routes
+// say (its Snapshot adds exactly these): one table for both, so the WebView's
+// judgment and the WFP rules cannot drift apart.
+inline constexpr std::array<Prefix, 10> kFixedPrivateRanges{{
+    {{4, {0, 0, 0, 0}}, 8},          // 0.0.0.0/8
+    {{4, {10, 0, 0, 0}}, 8},         // 10.0.0.0/8
+    {{4, {100, 64, 0, 0}}, 10},      // 100.64.0.0/10
+    {{4, {169, 254, 0, 0}}, 16},     // 169.254.0.0/16
+    {{4, {172, 16, 0, 0}}, 12},      // 172.16.0.0/12
+    {{4, {192, 168, 0, 0}}, 16},     // 192.168.0.0/16
+    {{4, {224, 0, 0, 0}}, 3},        // 224.0.0.0/3
+    {{6, {0xfc, 0x00}}, 7},          // fc00::/7
+    {{6, {0xfe, 0x80}}, 10},         // fe80::/10
+    {{6, {0xff, 0x00}}, 8},          // ff00::/8
+}};
 // The PC's own unicast addresses and its on-link route prefixes (no next hop,
 // a nonzero length), as NativeNetworkPolicy reads them.
 struct HostNetwork {
@@ -358,10 +379,44 @@ struct Reach {
   bool internet = false, private_network = false, host_loopback = false;
   // The PC's own names (NetBIOS, DNS host and fully qualified names).
   std::vector<std::wstring> host_names;
-  // Reads HostNetwork; called at most once, only for an address literal.
-  // Absent, or false: such an address cannot be judged and is not reached.
+  // Reads HostNetwork; called at most once, only for an address (a literal,
+  // or a name's resolved address). Absent, or false: such an address cannot
+  // be judged and is reached only with every grant.
   std::function<bool(HostNetwork*)> host_network;
+  // Resolves a DNS name to its addresses with the system resolver (both
+  // families), as Chromium resolves a proxy's name when it connects, within a
+  // bounded time (WithinBudget); false when it fails, times out or gives no
+  // address. Called at most once per name, and only when the answer can matter
+  // (INTERNET without both the LAN and PC-localhost grants); never for an
+  // address literal, localhost, *.localhost or the PC's own names. Absent, or
+  // false: the name is judged by the name alone.
+  std::function<bool(std::wstring_view name, std::vector<Address>*)> resolve;
 };
+
+// A Reach::resolve that gives every lookup what remains of one budget of
+// budget_ms, counted from the first lookup (now_ms is a monotonic clock in
+// milliseconds); once the budget is spent, lookup is not called and the name
+// is judged by the name alone. lookup waits at most timeout_ms.
+inline std::function<bool(std::wstring_view, std::vector<Address>*)> WithinBudget(
+    uint64_t budget_ms, std::function<uint64_t()> now_ms,
+    std::function<bool(std::wstring_view, uint32_t timeout_ms, std::vector<Address>*)> lookup) {
+  struct State {
+    bool started = false;
+    uint64_t deadline = 0;
+  };
+  auto state = std::make_shared<State>();
+  return [state, budget_ms, now_ms = std::move(now_ms), lookup = std::move(lookup)](
+             std::wstring_view name, std::vector<Address>* out) {
+    const uint64_t now = now_ms();
+    if (!state->started) {
+      state->started = true;
+      state->deadline = now + budget_ms;
+    }
+    if (now >= state->deadline) return false;
+    const uint64_t left = state->deadline - now;
+    return lookup(name, static_cast<uint32_t>(left > 0xffffffffu ? 0xffffffffu : left), out);
+  };
+}
 
 // Where a proxy's host is, as the app's rules see it.
 enum class Destination {
@@ -384,14 +439,11 @@ inline bool InPrefix(const Address& address, const Address& prefix, uint8_t bits
   }
   return true;
 }
-// The ranges NativeNetworkPolicy always treats as private (Snapshot in
-// native_network_policy.cc), whatever the routes say.
+// kFixedPrivateRanges.
 inline bool FixedPrivate(const Address& address) {
-  const auto& b = address.bytes;
-  if (address.family == 4)
-    return b[0] == 0 || b[0] == 10 || (b[0] == 100 && (b[1] & 0xc0) == 64) || (b[0] == 169 && b[1] == 254) ||
-           (b[0] == 172 && (b[1] & 0xf0) == 16) || (b[0] == 192 && b[1] == 168) || (b[0] & 0xe0) == 224;
-  return (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) || b[0] == 0xff;
+  for (const auto& range : kFixedPrivateRanges)
+    if (InPrefix(address, range.address, range.bits)) return true;
+  return false;
 }
 inline bool EndsWith(std::wstring_view text, std::wstring_view suffix) {
   return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
@@ -421,7 +473,10 @@ class Classifier {
  public:
   Classifier(const Settings& settings, const Reach& reach) : admitted_(LocalEndpoints(settings)), reach_(reach) {}
 
-  Destination Classify(std::wstring_view host, uint16_t port) {
+  // resolvable, when given, is set to the host's name when the result is the name
+  // heuristic's below (a name that resolving can judge better), else cleared.
+  Destination Classify(std::wstring_view host, uint16_t port, std::wstring* resolvable = nullptr) {
+    if (resolvable) resolvable->clear();
     std::vector<LocalEndpoint> loopback;
     if (LoopbackHost(host, port, &loopback)) {
       for (const auto& endpoint : loopback) {
@@ -442,15 +497,7 @@ class Classifier {
       std::array<uint8_t, 16> v6{};
       if (!ParseIpv6(std::wstring_view(name).substr(0, zone), &v6) || v6 == std::array<uint8_t, 16>{})
         return Destination::kUnknown;
-      Address address{6, v6};
-      bool mapped = v6[10] == 0xff && v6[11] == 0xff;
-      for (size_t i = 0; i < 10; ++i) mapped = mapped && v6[i] == 0;
-      if (mapped) {
-        // Windows classifies mapped IPv4 traffic at its IPv4 layers.
-        address = Address{4, {}};
-        for (size_t i = 0; i < 4; ++i) address.bytes[i] = v6[12 + i];
-      }
-      return ClassifyAddress(address);
+      return ClassifyAddress(Unmapped(Address{6, v6}));
     }
     std::array<uint8_t, 4> v4{};
     if (ParseIpv4(name, &v4)) {
@@ -458,8 +505,9 @@ class Classifier {
       for (size_t i = 0; i < 4; ++i) address.bytes[i] = v4[i];
       return ClassifyAddress(address);
     }
-    // A name. Chromium resolves it when it connects; Gesher judges it by the
-    // name alone. Anything Chromium could read otherwise than as written
+    // A name. Chromium resolves it when it connects; HostReachable resolves
+    // it the same way, and judges it by the name alone (below) when that
+    // fails. Anything Chromium could read otherwise than as written
     // (non-ASCII, escapes, a numeric IPv4 form) is not judged.
     for (wchar_t c : name)
       if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_' || c == L'.'))
@@ -472,6 +520,7 @@ class Classifier {
       if (pc.empty()) continue;
       if (name == pc || name == pc + L".local") return Destination::kHost;
     }
+    if (resolvable) *resolvable = name;
     // A single-label name (resolved through the DNS suffix, LLMNR or
     // NetBIOS), an mDNS name (.local) or a home network name (.home.arpa) is
     // on the LAN.
@@ -494,6 +543,22 @@ class Classifier {
     return reach_.private_network && reach_.host_loopback;
   }
 
+  // Whether the app reaches host:port. A name is resolved (Reach::resolve)
+  // when the answer can matter, and is reached only if every address it
+  // resolves to is: Chromium may connect to any of them (both families, in
+  // the order the resolver gives, falling back from one to the next), so a
+  // switch is given only when no choice can be blocked. When resolving
+  // fails, the name is judged by the name alone (Classify).
+  bool HostReachable(std::wstring_view host, uint16_t port) {
+    std::wstring name;
+    const Destination destination = Classify(host, port, &name);
+    const std::vector<Address>* addresses = name.empty() ? nullptr : Resolved(name);
+    if (!addresses) return Reachable(destination);
+    for (const auto& address : *addresses)
+      if (!Reachable(ClassifyResolved(address, port))) return false;
+    return true;
+  }
+
   // The PAC script's own URL: only http and https are judged by their host.
   bool PacReachable(std::wstring_view pac_url) {
     const auto pac = LowerText(Trim(pac_url));
@@ -505,7 +570,7 @@ class Classifier {
     if ((scheme != L"http" && scheme != L"https") ||
         !Authority(std::wstring_view(pac).substr(separator + 3), DefaultPort(scheme), &host, &port))
       return Reachable(Destination::kUnknown);
-    return Reachable(Classify(host, port));
+    return HostReachable(host, port);
   }
 
   // Every proxy server of the list; direct:// entries name none.
@@ -515,13 +580,63 @@ class Classifier {
       if (!reachable || scheme == L"direct") return;
       std::wstring host;
       uint16_t port = 0;
-      reachable = Authority(value, DefaultPort(scheme), &host, &port) ? Reachable(Classify(host, port))
+      reachable = Authority(value, DefaultPort(scheme), &host, &port) ? HostReachable(host, port)
                                                                       : Reachable(Destination::kUnknown);
     });
     return reachable;
   }
 
  private:
+  // Windows classifies IPv4-mapped IPv6 traffic at its IPv4 layers.
+  static Address Unmapped(const Address& address) {
+    if (address.family != 6) return address;
+    const auto& v6 = address.bytes;
+    bool mapped = v6[10] == 0xff && v6[11] == 0xff;
+    for (size_t i = 0; i < 10; ++i) mapped = mapped && v6[i] == 0;
+    if (!mapped) return address;
+    Address v4{4, {}};
+    for (size_t i = 0; i < 4; ++i) v4.bytes[i] = v6[12 + i];
+    return v4;
+  }
+
+  // Whether resolving a name can change the answer: not when the app reaches
+  // nothing (no INTERNET) or everything (both grants), or is not isolated.
+  bool Resolving() const {
+    return reach_.resolve && !reach_.unrestricted && reach_.internet &&
+           !(reach_.private_network && reach_.host_loopback);
+  }
+
+  // The name's addresses, resolved once per name; null when not resolved.
+  const std::vector<Address>* Resolved(const std::wstring& name) {
+    if (!Resolving()) return nullptr;
+    for (const auto& [known, addresses] : resolved_)
+      if (known == name) return addresses.empty() ? nullptr : &addresses;
+    std::vector<Address> addresses;
+    if (!reach_.resolve(name, &addresses)) addresses.clear();
+    resolved_.emplace_back(name, std::move(addresses));
+    return resolved_.back().second.empty() ? nullptr : &resolved_.back().second;
+  }
+
+  // An address a name resolved to: loopback as a literal would be (the
+  // admitted endpoints at this port, else other loopback), anything else as
+  // ClassifyAddress judges it.
+  Destination ClassifyResolved(const Address& resolved, uint16_t port) {
+    const Address address = Unmapped(resolved);
+    static constexpr std::array<uint8_t, 16> kZero{}, kLoopback6{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    if (address.family != 4 && address.family != 6) return Destination::kUnknown;
+    if (address.family == 6 && address.bytes == kZero) return Destination::kUnknown;
+    if ((address.family == 4 && address.bytes[0] == 127) || (address.family == 6 && address.bytes == kLoopback6)) {
+      LocalEndpoint endpoint{address.family, {}, port};
+      endpoint.address = address.bytes;
+      if (address.family == 4)
+        for (size_t i = 4; i < 16; ++i) endpoint.address[i] = 0;
+      for (const auto& known : admitted_)
+        if (known == endpoint) return Destination::kLocalProxy;
+      return Destination::kLoopback;
+    }
+    return ClassifyAddress(address);
+  }
+
   Destination ClassifyAddress(const Address& address) {
     if (!read_) {
       read_ = true;
@@ -540,6 +655,7 @@ class Classifier {
   const Reach& reach_;
   bool read_ = false, known_ = false;
   HostNetwork network_;
+  std::vector<std::pair<std::wstring, std::vector<Address>>> resolved_;
 };
 }  // namespace detail
 

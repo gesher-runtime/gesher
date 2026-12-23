@@ -469,9 +469,11 @@ processes of packages without it; gesher-app applies it in its own process
   kernel-mode redirector (a content filter, VPN or zero-trust client, or antivirus web
   shield) sends a connection to, are reachable without the PC-localhost grant; the
   filter or proxy then forwards by its own policy, LAN and PC destinations included. A
-  proxy or PAC script on the LAN or named by the PC's name or address is not admitted:
-  an isolated app without the LAN (or PC-localhost) grant gets no proxy switches and its
-  WebView goes direct (docs/webview.md, docs/sandbox.md).
+  proxy or PAC script on the LAN or named by the PC's name or address (also by a name
+  that resolves to such an address) is not admitted: an isolated app without the LAN (or
+  PC-localhost) grant gets no proxy switches, and its WebView uses the private runtime
+  account's own settings, as before (usually direct, or WPAD where the network offers
+  it; docs/webview.md, docs/sandbox.md).
 - **CONNECTIVITY_ACTION**: the connectivity service provides its current sticky value
   on query, without subscribing a null receiver, and sends it to active registered
   receivers when the default

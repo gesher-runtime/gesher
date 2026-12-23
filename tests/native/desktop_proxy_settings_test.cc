@@ -5,13 +5,19 @@
 // the loopback endpoints its WFP policy admits. Pure
 // functions; the WFP rules themselves are native_network_policy_test's. The
 // switches are checked with Windows' own command-line parser
-// (CommandLineToArgvW, which Chromium's command line uses).
+// (CommandLineToArgvW, which Chromium's command line uses). A proxy's name is
+// judged by the addresses an injected resolver gives; the WebView host's real
+// resolver (system_resolver.h) is checked against Windows' own for localhost
+// and its time limit.
+#include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
 #include "../../compat/net/desktop_proxy_settings.h"
+#include "../../compat/net/system_resolver.h"
 #include "../../compat/usb_storage/local_proxy_endpoints.h"
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -108,6 +114,32 @@ proxy::Reach Isolated(bool lan, bool host, int* reads = nullptr) {
   };
   return reach;
 }
+proxy::Address A6(std::initializer_list<uint8_t> head, uint8_t last) {
+  proxy::Address address{6, {}};
+  size_t i = 0;
+  for (uint8_t byte : head) address.bytes[i++] = byte;
+  address.bytes[15] = last;
+  return address;
+}
+// Isolated(lan, host) whose resolver answers from names (a name absent from
+// it fails to resolve), counting each lookup per name.
+proxy::Reach Resolving(bool lan, bool host, std::map<std::wstring, std::vector<proxy::Address>> names,
+                       std::shared_ptr<std::map<std::wstring, int>> lookups) {
+  auto reach = Isolated(lan, host);
+  reach.resolve = [names = std::move(names), lookups](std::wstring_view name, std::vector<proxy::Address>* out) {
+    ++(*lookups)[std::wstring(name)];
+    const auto found = names.find(std::wstring(name));
+    if (found == names.end()) return false;
+    *out = found->second;
+    return true;
+  };
+  return reach;
+}
+int Lookups(const std::shared_ptr<std::map<std::wstring, int>>& lookups) {
+  int total = 0;
+  for (const auto& [name, count] : *lookups) total += count;
+  return total;
+}
 // The mode for these settings and this reach; the switches must be
 // ChromiumArguments' own exactly, or none for kUnreachable.
 proxy::Mode ModeFor(const proxy::Reach& reach, const wchar_t* server, const wchar_t* pac = L"",
@@ -189,15 +221,61 @@ int main() {
       for (unsigned n = next() % 10; n; --n) value.push_back(kAlphabet[next() % (std::size(kAlphabet) - 1)]);
       return value;
     };
-    unsigned wrong = 0, valid = 0;
+    // Host-like values too, so that the Reach overload judges many hosts.
+    static constexpr const wchar_t* kTokens[] = {
+        L"127.0.0.1", L"localhost", L"[::1]", L"10.0.0.5", L"192.168.1.20", L"198.51.100.7", L"[fe80::1]",
+        L"[::ffff:10.0.0.5]", L"proxy", L"proxy.example", L"desktop-pc", L"wpad.local", L"x.localhost", L"127.1",
+        L":8080", L":3128", L":0", L";", L" ", L",", L"http=", L"socks=", L"https://", L"quic://", L"direct://",
+        L"/proxy.pac", L"[", L"]", L"@", L"%2e", L"."};
+    const auto host_like = [&] {
+      std::wstring value;
+      for (unsigned n = next() % 8; n; --n) value += kTokens[next() % std::size(kTokens)];
+      return value;
+    };
+    // Every reach gives ChromiumArguments' own switches exactly, or none
+    // (kUnreachable) and only for a proxy or PAC script; unisolated, or with
+    // every grant, always the switches; without INTERNET, no proxy server or
+    // PAC script (a list of only direct:// entries names none).
+    const std::map<std::wstring, std::vector<proxy::Address>> names{
+        {L"proxy", {A4(10, 0, 0, 5)}}, {L"proxy.example", {A4(198, 51, 100, 7), A4(192, 168, 1, 20)}},
+        {L"wpad.local", {A4(127, 0, 0, 1)}}};
+    auto lookups = std::make_shared<std::map<std::wstring, int>>();
+    proxy::Reach unisolated, offline = Isolated(true, true);
+    unisolated.unrestricted = true;
+    offline.internet = false;
+    const proxy::Reach reaches[] = {Isolated(false, false), Isolated(true, false), Isolated(false, true),
+                                    Isolated(true, true), unisolated, offline,
+                                    Resolving(false, false, names, lookups), Resolving(true, false, names, lookups),
+                                    Resolving(false, true, names, lookups)};
+    unsigned wrong = 0, valid = 0, reach_wrong = 0, unreachable = 0;
     for (int i = 0; i < 20000; ++i) {
-      proxy::Settings settings{next() % 2 == 0, next() % 3 ? L"" : random_value(), random_value(), random_value()};
+      proxy::Settings settings{next() % 2 == 0, next() % 3 ? L"" : (i % 2 ? random_value() : L"http://" + host_like()),
+                               i % 2 ? random_value() : host_like(), random_value()};
       if (!ExactSwitches(settings)) ++wrong;
       std::wstring arguments;
-      if (proxy::ChromiumArguments(settings, &arguments) != proxy::Mode::kInvalid) ++valid;
+      const auto mode = proxy::ChromiumArguments(settings, &arguments);
+      if (mode != proxy::Mode::kInvalid) ++valid;
+      const bool judged = mode == proxy::Mode::kPac || mode == proxy::Mode::kFixed;
+      for (size_t r = 0; r < std::size(reaches); ++r) {
+        std::wstring reached = L"<unset>";
+        const auto reach_mode = proxy::ChromiumArguments(settings, reaches[r], &reached);
+        const bool same = reach_mode == mode && reached == arguments;
+        const bool none = reach_mode == proxy::Mode::kUnreachable && reached.empty();
+        unreachable += none;
+        if (!(same || (judged && none))) ++reach_wrong;
+        if ((r == 3 || r == 4) && !same) ++reach_wrong;  // every grant, unisolated
+        if (r == 5 && judged && !none) {  // without INTERNET: only a list that names no server
+          int servers = 0;
+          proxy::detail::ForEachProxy(proxy::detail::Trim(settings.proxy),
+                                      [&servers](std::wstring_view scheme, std::wstring_view) { servers += scheme != L"direct"; });
+          if (mode != proxy::Mode::kFixed || servers) ++reach_wrong;
+        }
+      }
     }
-    std::printf("generated settings: %u usable as switches\n", valid);
+    std::printf("generated settings: %u usable as switches, %u judged unreachable\n", valid, unreachable);
     Check(!wrong && valid > 100, "generated settings: no switch but the intended ones");
+    Check(!reach_wrong && unreachable > 100,
+          "generated settings with every reach: the same switches, or none for an unreachable proxy");
   }
 
   // Loopback endpoints of WinHTTP's proxy list.
@@ -328,6 +406,201 @@ int main() {
           "without the PC's addresses an address literal is not judged; loopback and names are");
     // Hardening first: a refused value is still kInvalid.
     Check(ModeFor(none, L"10.0.0.1:8080\\") == M::kInvalid, "an unusable value is still refused as before");
+  }
+
+  // A proxy's name is judged by the addresses it resolves to: every one of
+  // them must be reachable. When resolving fails, by the name alone.
+  {
+    using M = proxy::Mode;
+    const std::map<std::wstring, std::vector<proxy::Address>> names{
+        {L"proxy.corp.example", {A4(10, 0, 0, 5)}},
+        {L"proxy.lan", {A4(192, 168, 1, 5)}},
+        {L"proxy.internal", {A6({0xfd, 0x00}, 5)}},
+        {L"desktop-pc.lan", {A4(192, 168, 1, 20)}},
+        {L"pc6.example", {A6({0x20, 0x01, 0x0d, 0xb8, 0, 1}, 0x20)}},
+        {L"mixed.example", {A4(198, 51, 100, 7), A4(10, 0, 0, 5)}},
+        {L"pc-and-lan.example", {A4(192, 168, 1, 20), A4(192, 168, 1, 5)}},
+        {L"public.example", {A4(198, 51, 100, 7), A6({0x20, 0x01, 0x0d, 0xb8}, 7)}},
+        {L"proxy", {A4(198, 51, 100, 9)}},
+        {L"mapped.example", {A6({0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 0}, 5)}},
+        {L"onlink.example", {A4(203, 0, 113, 9)}},
+        {L"loop.example", {A4(127, 0, 0, 1)}},
+        {L"loop6.example", {A6({}, 1)}},
+        {L"empty.example", {}},
+        {L"zero6.example", {A6({}, 0)}},
+    };
+    auto lookups = std::make_shared<std::map<std::wstring, int>>();
+    const auto none = Resolving(false, false, names, lookups), lan = Resolving(true, false, names, lookups),
+               host = Resolving(false, true, names, lookups);
+    Check(ModeFor(none, L"proxy.corp.example:8080") == M::kUnreachable && ModeFor(lan, L"proxy.corp.example:8080") == M::kFixed &&
+              ModeFor(host, L"proxy.corp.example:8080") == M::kUnreachable,
+          "a name at a LAN address needs the LAN grant");
+    for (const auto* server : {L"proxy.lan:3128", L"proxy.internal:3128", L"mapped.example:3128", L"onlink.example:3128"})
+      Check(ModeFor(none, server) == M::kUnreachable && ModeFor(lan, server) == M::kFixed,
+            "names at private, IPv4-mapped private and on-link addresses need the LAN grant");
+    for (const auto* server : {L"desktop-pc.lan:8080", L"pc6.example:8080"})
+      Check(ModeFor(none, server) == M::kUnreachable && ModeFor(lan, server) == M::kUnreachable &&
+                ModeFor(host, server) == M::kFixed,
+            "a name at the PC's own address needs the PC-localhost grant");
+    Check(ModeFor(none, L"mixed.example:8080") == M::kUnreachable && ModeFor(lan, L"mixed.example:8080") == M::kFixed,
+          "a name at public and private addresses needs the grant for every one");
+    Check(ModeFor(lan, L"pc-and-lan.example:8080") == M::kUnreachable &&
+              ModeFor(host, L"pc-and-lan.example:8080") == M::kUnreachable &&
+              ModeFor(Isolated(true, true), L"pc-and-lan.example:8080") == M::kFixed,
+          "a name at the PC's and a LAN address needs both grants");
+    Check(ModeFor(none, L"public.example:8080") == M::kFixed, "a name at public addresses: INTERNET suffices");
+    Check(ModeFor(none, L"proxy:8080") == M::kFixed, "a single-label name at a public address: INTERNET suffices");
+    Check(ModeFor(none, L"loop.example:8080") == M::kUnreachable && ModeFor(none, L"loop6.example:8080") == M::kUnreachable &&
+              ModeFor(host, L"loop.example:8080") == M::kFixed,
+          "a name at loopback is other loopback: the PC-localhost grant");
+    Check(ModeFor(none, L"127.0.0.1:8080;loop.example:8080") == M::kFixed &&
+              ModeFor(none, L"127.0.0.1:8081;loop.example:8080") == M::kUnreachable,
+          "a name at an admitted loopback endpoint (same address and port) is the local proxy");
+    Check(ModeFor(none, L"zero6.example:8080") == M::kUnreachable && ModeFor(lan, L"zero6.example:8080") == M::kUnreachable,
+          "a name at :: is not judged");
+    Check(ModeFor(none, L"", L"http://proxy.corp.example/proxy.pac") == M::kUnreachable &&
+              ModeFor(lan, L"", L"http://proxy.corp.example/proxy.pac") == M::kPac &&
+              ModeFor(none, L"", L"https://public.example/proxy.pac") == M::kPac,
+          "the PAC script's host is resolved the same way");
+    // Resolving fails (or gives nothing): the name alone, as without a resolver.
+    Check(ModeFor(none, L"failing.example:8080") == M::kFixed && ModeFor(none, L"empty.example:8080") == M::kFixed &&
+              ModeFor(none, L"wpad:80") == M::kUnreachable && ModeFor(none, L"printer.local:80") == M::kUnreachable &&
+              ModeFor(lan, L"wpad:80") == M::kFixed,
+          "a name that does not resolve is judged by the name");
+    // Once per name; never for literals, localhost, *.localhost, the PC's own
+    // names or a host that is not judged.
+    lookups->clear();
+    std::wstring arguments;
+    proxy::ChromiumArguments(proxy::Settings{false, L"", L"http=public.example:80;https=public.example:443;socks=proxy:1080", L""},
+                             none, &arguments);
+    Check((*lookups)[L"public.example"] == 1 && (*lookups)[L"proxy"] == 1 && Lookups(lookups) == 2,
+          "each name is resolved once");
+    lookups->clear();
+    ModeFor(host, L"127.0.0.1:1;localhost:2;198.51.100.7:3;[2001:db8::7]:4;x.localhost:5;desktop-pc:6;"
+                  L"DESKTOP-PC.corp.example.:7;desktop-pc.local:8;[::ffff:192.168.1.5]:9");
+    ModeFor(none, L"127.1:8080");
+    ModeFor(none, L"pr%6fxy.example:8080");
+    Check(Lookups(lookups) == 0, "literals, localhost, the PC's names and unjudged hosts are not resolved");
+    // Only when the answer can matter.
+    lookups->clear();
+    auto all = Resolving(true, true, names, lookups);
+    auto offline = Resolving(true, false, names, lookups);
+    offline.internet = false;
+    auto unisolated = Resolving(false, false, names, lookups);
+    unisolated.unrestricted = true;
+    Check(ModeFor(all, L"proxy.corp.example:8080") == M::kFixed && ModeFor(offline, L"public.example:8080") == M::kUnreachable &&
+              ModeFor(unisolated, L"proxy.corp.example:8080") == M::kFixed && Lookups(lookups) == 0,
+          "no lookup with both grants, without INTERNET or unisolated");
+    // Resolved addresses need the PC's address table; unreadable, they are not judged.
+    auto unreadable = Resolving(true, false, names, lookups);
+    unreadable.host_network = [](proxy::HostNetwork*) { return false; };
+    Check(ModeFor(unreadable, L"proxy.corp.example:8080") == M::kUnreachable &&
+              ModeFor(unreadable, L"loop.example:8080") == M::kUnreachable,
+          "without the PC's addresses a resolved address is not judged");
+  }
+
+  // One budget for all the lookups of a judgment.
+  {
+    uint64_t clock = 1000;
+    std::vector<uint32_t> timeouts;
+    auto resolve = proxy::WithinBudget(
+        1500, [&clock] { return clock; },
+        [&timeouts, &clock](std::wstring_view, uint32_t timeout_ms, std::vector<proxy::Address>* out) {
+          timeouts.push_back(timeout_ms);
+          clock += 600;  // each lookup takes 600 ms
+          out->push_back(A4(10, 0, 0, 5));
+          return true;
+        });
+    std::vector<proxy::Address> out;
+    const bool first = resolve(L"a.example", &out), second = resolve(L"b.example", &out),
+               third = resolve(L"c.example", &out), fourth = resolve(L"d.example", &out);
+    Check(first && second && third && !fourth && timeouts == std::vector<uint32_t>{1500, 900, 300},
+          "each lookup gets what remains of the budget; once spent, none is made");
+    uint64_t still = 5;
+    int calls = 0;
+    auto spent = proxy::WithinBudget(0, [&still] { return still; },
+                                     [&calls](std::wstring_view, uint32_t, std::vector<proxy::Address>*) {
+                                       ++calls;
+                                       return true;
+                                     });
+    Check(!spent(L"a.example", &out) && calls == 0, "a zero budget makes no lookup");
+    // A timed-out lookup (false) leaves the name to the heuristic.
+    auto reach = Isolated(false, false);
+    reach.resolve = proxy::WithinBudget(1500, [&clock] { return clock; },
+                                        [&clock](std::wstring_view, uint32_t timeout_ms, std::vector<proxy::Address>*) {
+                                          clock += timeout_ms;
+                                          return false;
+                                        });
+    Check(ModeFor(reach, L"proxy.corp.example:80;proxy.lan:81") == proxy::Mode::kFixed &&
+              ModeFor(reach, L"wpad:80") == proxy::Mode::kUnreachable,
+          "a timed-out lookup leaves the name to the name heuristic");
+  }
+
+  // The WebView host's resolver: Windows' own, bounded.
+  {
+    std::vector<proxy::Address> out;
+    ULONGLONG start = GetTickCount64();
+    const bool local = proxy::ResolveWithin(L"localhost", 5000, &out);
+    bool loopback = !out.empty();
+    for (const auto& address : out)
+      loopback = loopback && ((address.family == 4 && address.bytes[0] == 127) ||
+                              (address.family == 6 && address.bytes == A6({}, 1).bytes));
+    std::printf("localhost: %zu addresses in %llu ms\n", out.size(), GetTickCount64() - start);
+    Check(local && loopback, "Windows' resolver gives localhost's loopback addresses");
+    start = GetTickCount64();
+    Check(!proxy::ResolveWithin(L"localhost", 0, &out) && out.empty() && GetTickCount64() - start < 100,
+          "no time, no lookup");
+    start = GetTickCount64();
+    const bool invalid = proxy::ResolveWithin(L"gesher-proxy-check.invalid", 1500, &out);
+    const ULONGLONG took = GetTickCount64() - start;
+    std::printf(".invalid: %s in %llu ms\n", invalid ? "resolved" : "not resolved", took);
+    Check(!invalid && out.empty() && took < 1500 + 500, "a name that does not resolve fails within its time");
+    Check(!proxy::ResolveWithin(std::wstring_view(L"a\0b", 3), 1000, &out), "a name with NUL is refused");
+  }
+
+  // The fixed private ranges: one table for this judgment and
+  // NativeNetworkPolicy's Snapshot, with the documented contents.
+  {
+    const std::pair<const wchar_t*, uint8_t> documented[] = {
+        {L"0.0.0.0", 8}, {L"10.0.0.0", 8}, {L"100.64.0.0", 10}, {L"169.254.0.0", 16}, {L"172.16.0.0", 12},
+        {L"192.168.0.0", 16}, {L"224.0.0.0", 3}, {L"fc00::", 7}, {L"fe80::", 10}, {L"ff00::", 8}};
+    bool same = std::size(documented) == proxy::kFixedPrivateRanges.size();
+    for (size_t i = 0; same && i < std::size(documented); ++i) {
+      proxy::Address address;
+      std::array<uint8_t, 4> v4{};
+      if (proxy::detail::ParseIpv4(documented[i].first, &v4)) {
+        address.family = 4;
+        for (size_t j = 0; j < 4; ++j) address.bytes[j] = v4[j];
+      } else if (proxy::detail::ParseIpv6(documented[i].first, &address.bytes)) {
+        address.family = 6;
+      }
+      const auto& range = proxy::kFixedPrivateRanges[i];
+      same = range.address.family == address.family && range.address.bytes == address.bytes &&
+             range.bits == documented[i].second;
+    }
+    Check(same, "the fixed private ranges are the documented ones");
+    // The former bit tests, against the table.
+    const auto former = [](const proxy::Address& address) {
+      const auto& b = address.bytes;
+      if (address.family == 4)
+        return b[0] == 0 || b[0] == 10 || (b[0] == 100 && (b[1] & 0xc0) == 64) || (b[0] == 169 && b[1] == 254) ||
+               (b[0] == 172 && (b[1] & 0xf0) == 16) || (b[0] == 192 && b[1] == 168) || (b[0] & 0xe0) == 224;
+      return (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) || b[0] == 0xff;
+    };
+    unsigned differ = 0;
+    for (unsigned first = 0; first < 256; ++first)
+      for (unsigned second = 0; second < 256; ++second) {
+        const proxy::Address v4{4, {static_cast<uint8_t>(first), static_cast<uint8_t>(second), 1, 2}};
+        const proxy::Address v6{6, {static_cast<uint8_t>(first), static_cast<uint8_t>(second), 1, 2}};
+        differ += former(v4) != proxy::detail::FixedPrivate(v4);
+        differ += former(v6) != proxy::detail::FixedPrivate(v6);
+      }
+    Check(!differ, "the table classifies every address as the former bit tests did");
+    Check(!proxy::detail::FixedPrivate(A4(100, 63, 255, 255)) && proxy::detail::FixedPrivate(A4(100, 127, 255, 255)) &&
+              !proxy::detail::FixedPrivate(A4(100, 128, 0, 0)) && !proxy::detail::FixedPrivate(A4(172, 32, 0, 0)) &&
+              !proxy::detail::FixedPrivate(A4(223, 255, 255, 255)) && proxy::detail::FixedPrivate(A4(255, 255, 255, 255)) &&
+              !proxy::detail::FixedPrivate(A6({0xfe, 0xc0}, 1)) && !proxy::detail::FixedPrivate(A6({0x20, 0x01}, 1)),
+          "the ranges' edges");
   }
 
   // The publication: subscribers hear only changes, while alive.
