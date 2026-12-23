@@ -112,6 +112,10 @@
                         <Button Name="AppInfoProxy"
                                 Content="{DynamicResource Text_android_app_network}"
                                 Foreground="#283142"/>
+                        <Border Height="1" Background="#D2DBEB" Margin="12,0"/>
+                        <Button Name="AppInfoOpenByDefault" MinHeight="56"
+                                Content="{DynamicResource Text_cp_links_title}"
+                                Foreground="#283142"/>
                     </StackPanel>
                 </Border>
                 <TextBlock Text="{DynamicResource Text_android_window_options}" FontSize="13"

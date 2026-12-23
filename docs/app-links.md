@@ -138,12 +138,47 @@ links of unverified domains open in the default browser.
   it costs only that package its state, never the other packages' verification
   or the user's choices.
 
+## Open by default
+
+Android's Settings screen for an app's links (`AppLaunchSettings`) is the
+Control Center's **Open by default** screen (issue #887). An app reaches it with
+`Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS` and its `package:` URI (or the
+`APP_PACKAGE` extra): the Control Center comes to the front on that app's Open
+by default instead of its App info (`SettingsIntents`; the request record's
+third line, docs/services.md "Settings screens"), the calling activity is
+covered while it is shown and resumes, with any result it asked for, when it
+closes. The user also reaches it from App info ("Open by default"). It shows
+and changes the same state that `DomainVerificationManager` answers apps and
+that link resolution uses (`OpenByDefault` over `DomainVerifications`):
+
+- **Open supported links**: the link-handling preference
+  (`setDomainVerificationLinkHandlingAllowed`). Off, none of the app's links
+  opens in it, verified ones included, and its links cannot be changed (as in
+  Settings); `getDomainVerificationUserState().isLinkHandlingAllowed()` answers
+  false.
+- **Verified links** open in the app automatically and are shown fixed on: they
+  are the verifier's, not the user's, to change.
+- **Supported links**: every other web domain the app declares, each selected
+  or not (`setDomainVerificationUserSelection`; `DOMAIN_STATE_SELECTED`).
+  Selecting a link that another app has selected moves it here, as Settings'
+  "Add link" does; a link another app has verified names that app and cannot be
+  selected (`ERROR_UNABLE_TO_APPROVE`), as in Settings. A link that another app
+  opens now is shown with "Opens in" and that app's name.
+
+The desktop screen shows every supported link with its own check box, where
+Android lists the selected links and adds others through an "Add link" dialog;
+the choices and their effects are the same. Internationalized domains are shown
+as declared. The Control Center reads and writes the state with
+`gesher-app open-by-default PACKAGE [allow|deny | select DOMAIN | unselect DOMAIN]`
+(a `gesher` service transaction that only the host shell may call; DOMAIN as
+its rows encode it), in the background, and each control shows what the
+device answers. Choices are logged in the system server's log and kept in
+`data/system/domain-verification` like the rest of the state.
+
 ## Not implemented yet
 
-- A Control Center screen for "Open by default" (`APP_OPEN_BY_DEFAULT_SETTINGS`
-  opens the app's Control Center page) and a default-browser setting: users
-  cannot yet select domains, turn link handling off or choose a browser APK as
-  their default; privileged callers can change the first two through the API.
+- A default-browser setting: users cannot choose a browser APK as their
+  default.
 - Dynamic App Links (`setUriRelativeFilterGroups`, Android 15+ relative filters
   from `assetlinks.json`), `FLAG_ACTIVITY_REQUIRE_NON_BROWSER`/`_REQUIRE_DEFAULT`
   and `include` statements.
@@ -164,4 +199,12 @@ Binder service with Android's `IntentFilter`, `ResolveInfo` and
 a link through `sendIntentSender` and the host launch, and checks that browser
 APKs declaring a higher filter priority do not take an unapproved link from the
 Windows browser. Statement-list verdicts in the framework tests are
-fixtures.
+fixtures. The host contracts also run the Control Center's Open by default
+(`OpenByDefault`) against the production state: the rows the screen shows,
+selections moving between apps, a link another app verified refused, "Open
+supported links" off withdrawing every approval, persistence and argument
+encoding. `SpecialAccessTest` covers its `gesher` transaction and launcher rows,
+`SettingsIntentsTest` the routing of `APP_OPEN_BY_DEFAULT_SETTINGS`,
+`ControlCenterHost` the request record, and the Windows checks
+`ControlPanelRequestChecks.ps1` and `ControlPanelOpenByDefaultChecks.ps1` the
+Control Center's request handling, parsing, argument checks and WPF screen.

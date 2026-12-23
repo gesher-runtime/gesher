@@ -36,7 +36,7 @@ function ConvertFrom-SpecialAccessOutput([string[]] $lines) {
 # the device authenticates it as the host shell. Returns its exit code and output lines.
 # Runs in a background runspace for the dialog (Start-PanelSpecialAccess): never on the UI thread.
 function Invoke-PanelSpecialAccess([string[]] $arguments,
-        [ValidateSet('special-access', 'device-admin', 'settings-shown', 'settings-closed')] [string] $command = 'special-access') {
+        [ValidateSet('special-access', 'device-admin', 'settings-shown', 'settings-closed', 'open-by-default')] [string] $command = 'special-access') {
     $appScript = Join-Path $here 'gesher-app.ps1'
     $system = [Environment]::GetFolderPath('System')
     $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $system 'WindowsPowerShell\v1.0\powershell.exe'))
@@ -68,6 +68,12 @@ function Invoke-PanelSpecialAccess([string[]] $arguments,
         if ($command -eq 'device-admin' -and $arguments.Count -eq 2 -and $arguments[1] -ceq 'revoke' -and
                 $process.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($output.Result)) {
             return Invoke-PanelSpecialAccess @($arguments[0]) 'device-admin'
+        }
+        # The same for a choice on Open by default (protected devices elevate it): the
+        # state is read once, so the screen shows what the device now answers.
+        if ($command -eq 'open-by-default' -and $arguments.Count -ge 2 -and
+                $process.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($output.Result)) {
+            return Invoke-PanelSpecialAccess @($arguments[0]) 'open-by-default'
         }
         return [PSCustomObject]@{ ExitCode = $process.ExitCode; Lines = @($output.Result -split "`r?`n") }
     } finally { $process.Dispose() }

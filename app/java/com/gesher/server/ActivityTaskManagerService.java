@@ -3990,7 +3990,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                         if (results != null) results.cancel(old);
                     };
                     boolean opened = settings.controlCenter
-                            ? ControlCenter.open(settings.packageName, token, replaced)
+                            ? ControlCenter.open(settings.packageName, settings.screen, token, replaced)
                             : sOpenSettingsPage.test(settings.windowsUri);
                     SystemServer.log("startActivity: " + action + ": " + settings
                             + (opened ? " opened" : " unavailable")

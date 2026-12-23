@@ -49,6 +49,43 @@ public final class ControlCenterHost {
                     WindowsHost.calls != shellCalls || Zygote.panelCalls != 3) {
                 throw new AssertionError("Service launch did not preserve its request and fixed boundary");
             }
+            // APP_OPEN_BY_DEFAULT_SETTINGS: the screen is a third line of the same immutable
+            // record; any other screen, or a screen without an app, publishes nothing.
+            for (File file : requests.listFiles()) file.delete();
+            if (!ControlCenter.open("com.example.links", "open-by-default", null, null)
+                    || requests.list().length != 1) {
+                throw new AssertionError("An Open by default request was not published");
+            }
+            String record = Files.readString(requests.listFiles()[0].toPath());
+            if (!record.equals("com.example.links\n\nopen-by-default\n")) {
+                throw new AssertionError("Unexpected Open by default record: " + record);
+            }
+            String token = "0123456789abcdef0123456789abcdef";
+            File withToken = ControlCenter.publishRequest(requests, "com.example.links", token, "open-by-default");
+            if (!Files.readString(withToken.toPath()).equals("com.example.links\n" + token + "\nopen-by-default\n")) {
+                throw new AssertionError("The screen did not travel with the visit token");
+            }
+            File details = ControlCenter.publishRequest(requests, "com.example.links", token);
+            if (!Files.readString(details.toPath()).equals("com.example.links\n" + token + "\n")) {
+                throw new AssertionError("A request for the app's details changed form");
+            }
+            int published = requests.list().length;
+            int panelCalls = Zygote.panelCalls;
+            if (ControlCenter.open("com.example.links", "open-by-default-x", null, null)
+                    || ControlCenter.open(null, "open-by-default", null, null)
+                    || requests.list().length != published || Zygote.panelCalls != panelCalls) {
+                throw new AssertionError("An unknown or app-less screen was published or opened");
+            }
+            for (String[] bad : new String[][] {{"com.example.links", "Open-By-Default"}, {null, "open-by-default"}}) {
+                try {
+                    ControlCenter.publishRequest(requests, bad[0], null, bad[1]);
+                    throw new AssertionError("An invalid screen was published: " + bad[1]);
+                } catch (java.io.IOException expected) {
+                    // refused before anything is written
+                }
+            }
+            if (requests.list().length != published) throw new AssertionError("A refused screen left a record");
+            for (File file : requests.listFiles()) file.delete();
             gesher.services.ControlCenterRequestsTest.main(new String[0]);
             System.out.println("ControlCenterHost all passed: desktop and service launcher publication/cleanup");
         } finally {

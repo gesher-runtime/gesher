@@ -56,6 +56,22 @@
                     <StackPanel Name="SwitchList"/>
                     <TextBlock Name="SwitchError" FontSize="12" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
                 </StackPanel>
+                <!-- Open by default (gesher-panel-links.ps1): Android Settings' AppLaunchSettings. -->
+                <StackPanel Name="LinksPanel" Margin="0,12,0,0" Visibility="Collapsed">
+                    <TextBlock Name="LinksStatus" FontSize="12" Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                    <CheckBox Name="LinksAllowed" FontSize="14" FontWeight="SemiBold" Margin="0,2,0,8" Visibility="Collapsed"/>
+                    <StackPanel Name="LinksContent" Visibility="Collapsed">
+                        <TextBlock Name="LinksCategory" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceVariantBrush}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                        <TextBlock Name="LinksVerifiedTitle" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceVariantBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                        <TextBlock Name="LinksVerifiedNote" FontSize="12" Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Margin="0,0,0,4" Visibility="Collapsed"/>
+                        <StackPanel Name="LinksVerifiedList" Margin="0,0,0,8"/>
+                        <TextBlock Name="LinksSupportedTitle" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource OnSurfaceVariantBrush}" TextWrapping="Wrap" Margin="0,0,0,4" Visibility="Collapsed"/>
+                        <StackPanel Name="LinksSupportedList"/>
+                        <TextBlock Name="LinksNone" FontSize="12" Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                    </StackPanel>
+                    <TextBlock Name="LinksError" FontSize="12" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
+                </StackPanel>
+                <Button Name="BtnOpenByDefault" HorizontalAlignment="Left" Margin="0,12,0,0" Visibility="Collapsed"/>
                 <Button Name="BtnRevokeAdmin" HorizontalAlignment="Left" Margin="0,12,0,0" Visibility="Collapsed"/>
                 <TextBlock Name="AdminStatus" FontSize="13" Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
                 </StackPanel>

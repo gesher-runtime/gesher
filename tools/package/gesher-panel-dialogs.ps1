@@ -79,6 +79,10 @@ function Show-ModernConfirmDialog {
         [switch] $CancelIsDefault,
         # App info: the package whose special access switches load in the background.
         [string] $SpecialAccessPackage = $null,
+        # App info offers that package's Open by default screen (gesher-panel-links.ps1).
+        [switch] $OfferOpenByDefault,
+        # Open by default: the package whose links load in the background.
+        [string] $OpenByDefaultPackage = $null,
         # App details can host settings controls without offering an approving action.
         [switch] $CloseOnly,
         # A second answer beside the confirmation (Settings > Device > NFC reader: "Not NFC").
@@ -115,6 +119,13 @@ function Show-ModernConfirmDialog {
     $dialog.Owner = if ($OwnerWindow) { $OwnerWindow } else { $window }
     if ($window.Icon) { $dialog.Icon = $window.Icon }
 
+    if ($OpenByDefaultPackage) { Initialize-PanelOpenByDefaultControls $dialog $OpenByDefaultPackage }
+    if ($SpecialAccessPackage -and $OfferOpenByDefault) {
+        $openByDefault = $dialog.FindName('BtnOpenByDefault')
+        $openByDefault.Content = Get-GesherText 'cp_links_title'
+        $openByDefault.Visibility = 'Visible'
+        $openByDefault.Add_Click({ Show-OpenByDefaultDialog $SpecialAccessPackage -OwnerWindow $dialog })
+    }
     if ($SpecialAccessPackage) {
         Initialize-PanelDeviceAdminControls $dialog $SpecialAccessPackage
         # The switches load and change in background runspaces; a timer of the dialog takes
@@ -212,7 +223,8 @@ function Show-ModernConfirmDialog {
             # Answers still running are disposed by the live timer once they finish.
             if ($accessState.Query) { $script:OrphanSpecialAccessWorkers.Add($accessState.Query); $accessState.Query = $null }
             $mutations = @($accessState.Pending.Values | ForEach-Object { $_.Worker })
-            if ($script:SettingsVisitVisible) { $script:SettingsVisitMutations = $mutations }
+            # An Open by default screen shown over these details may have added its own.
+            if ($script:SettingsVisitVisible) { $script:SettingsVisitMutations = @($script:SettingsVisitMutations) + $mutations }
             foreach ($mutation in $mutations) { $script:OrphanSpecialAccessWorkers.Add($mutation) }
             $accessState.Pending.Clear()
         })
