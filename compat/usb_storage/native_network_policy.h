@@ -15,9 +15,11 @@ namespace gesher::usb_storage {
 // With INTERNET and without the PC-localhost grant, two loopback destinations
 // stay reachable so that the desktop user's local content filter keeps
 // working (docs/sandbox.md): a TCP connection to exactly an endpoint that
-// local_proxies lists (the desktop user's own proxy settings), and a
-// connection that a kernel-mode WFP redirector (a transparent filter) has
-// redirected to loopback. Other loopback ports and PC addresses stay blocked.
+// local_proxies lists (the desktop user's own proxy settings), and a TCP
+// connection that a kernel-mode WFP redirector (a transparent filter, or a
+// VPN, zero-trust or antivirus client) has redirected to loopback, on any port
+// it chose. Other loopback ports and PC addresses stay blocked by these rules;
+// what the filter or proxy forwards is up to its own policy.
 class NativeNetworkPolicy {
 public:
   static DWORD Create(PSID package, PSID private_user, const std::wstring& broker_image,

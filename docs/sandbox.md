@@ -181,8 +181,8 @@ script in the user's Windows proxy settings, or transparently, with a kernel-mod
 WFP callout that redirects other programs' connections to its local listener.
 Both would fall under the PC-localhost rule. With INTERNET and without the
 PC-localhost grant, `NativeNetworkPolicy` therefore adds two kinds of outbound
-permits (weight 16, above the PC-localhost and PC-address rules at 14/15, at the
-connect layers only, for that package only):
+TCP permits (weight 16, above the PC-localhost and PC-address rules at 14/15, at
+the connect layers only, for that package only):
 
 - **Configured endpoints:** each loopback TCP endpoint of the desktop user's
   proxy server list and PAC script URL (`localhost`, `127.0.0.0/8`, `::1`; at
@@ -191,23 +191,39 @@ connect layers only, for that package only):
   every 60 seconds and on the system server's refresh, and publishes the
   endpoints to the session's running policies, which replace their rules in one
   WFP transaction (a failed refresh terminates the installation job). A removed
-  setting removes its permit. Other loopback ports, other PC addresses and
-  inbound connections stay blocked.
-- **Redirected connections:** a connection to `127.0.0.0/8` or `::1` that
+  setting removes its permit.
+- **Redirected connections:** a TCP connection to `127.0.0.0/8` or `::1` that
   carries `FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED`, which Windows sets only
   after a kernel-mode callout redirected the connection at the
   [ALE connect-redirect layer](https://learn.microsoft.com/en-us/windows/win32/fwp/using-bind-or-connect-redirection).
-  An app cannot set it on its own connection, so this reaches only the port an
-  administrator-installed redirector chose, and only for connections that
-  redirector took over.
+  An app cannot set it on its own connection. The permit covers any loopback
+  TCP port that such a redirector chooses, and redirectors are not only content
+  filters: VPN and zero-trust clients and antivirus web shields redirect
+  connections the same way. Whether to narrow it to known ports is not decided
+  yet (#915). Redirected UDP stays blocked.
 
-An app can therefore connect directly to the filter's configured proxy port,
-as any proxy client must; it gains no other PC service. With the PC-localhost
-grant every loopback destination is already permitted and these permits are not
-added. POSIX (ART) sockets go through the private broker, which runs outside
-the AppContainer: a transparent filter's redirection already applies to them,
-while an Android client that uses a configured proxy on loopback still needs the
-PC-localhost grant (the broker admits only the grant).
+What the permits admit is the local filter or proxy itself, not only the app's
+Internet traffic: the filter then forwards the app's connections according to
+its own policy, which may include LAN addresses, the PC's own addresses and
+other loopback services that Gesher's rules would otherwise block for an app
+without the LAN or PC-localhost grant. An app can also connect directly to a
+configured proxy port, as any proxy client must. A proxy or PAC script that
+some other program of the desktop user writes into the user's settings (HKCU)
+is therefore admitted the same way; the endpoints are limited to loopback, and
+nothing else on the PC becomes reachable except through what that listener
+forwards. Other loopback ports, other PC addresses and inbound connections stay
+blocked by Gesher's rules. With the PC-localhost grant every loopback
+destination is already permitted and these permits are not added. POSIX (ART)
+sockets go through the private broker, which runs outside the AppContainer: a
+transparent filter's redirection already applies to them, while an Android
+client that uses a configured proxy on loopback still needs the PC-localhost
+grant (the broker admits only the grant).
+
+**Known limitation (pending a maintainer decision):** only loopback proxies are
+admitted. When the desktop user's proxy is on the LAN or names the PC by its
+own name or LAN address, an isolated app without the LAN (or PC-localhost)
+grant still gets that proxy in its WebView's switches (docs/webview.md), and its
+pages fail to connect instead of going direct.
 
 ### App isolation settings
 

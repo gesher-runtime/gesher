@@ -65,6 +65,10 @@ constexpr UINT32 kPersistentFilter = 1, kPersistentSublayer = 1;
 // Above the PC-localhost rules (15 with the grant, 14 without) and below the
 // owned-endpoint rules (32/48), within Gesher's sublayer.
 constexpr UINT8 kLocalProxyWeight = 16;
+// The remote ports a connection redirected to loopback may have
+// (AddLocalProxy, docs/sandbox.md). Empty: any port a kernel-mode redirector
+// chose; whether to narrow it to known filters' ports is not decided (#915).
+constexpr std::array<UINT16, 0> kRedirectedPorts{};
 struct Prefix {
   SOCKADDR_INET address{};
   UINT8 bits = 0;
@@ -260,55 +264,72 @@ struct NativeNetworkPolicy::State {
     filter.filterCondition = conditions.data();
     return FwpmFilterAdd0(engine, &filter, nullptr, nullptr);
   }
-  // A loopback permit above the loopback and PC-address rules (14/15), only
-  // with INTERNET, at the connect layers. endpoint: exactly that TCP address
+  // A loopback TCP permit above the loopback and PC-address rules (14/15),
+  // only with INTERNET, at the connect layers. endpoint: exactly that address
   // and port (the desktop user's configured local proxy). No endpoint: a
   // connection that a kernel-mode callout redirected to loopback
   // (FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED, which only Windows sets
   // after an ALE connect redirection; a user-mode process cannot set it on
-  // its own connection), which is how transparent local filters proxy.
+  // its own connection), which is how transparent local filters proxy, on
+  // any port in kRedirectedPorts (empty: any port the redirector chose).
   DWORD AddLocalProxy(const GUID &layer, bool ipv4,
                       const LocalProxyEndpoints::Endpoint *endpoint) {
-    std::vector<FWPM_FILTER_CONDITION0> conditions(endpoint ? 4 : 3);
-    conditions[0].fieldKey = kPackage;
-    conditions[0].matchType = FWP_MATCH_EQUAL;
-    conditions[0].conditionValue.type = FWP_SID;
-    conditions[0].conditionValue.sid = reinterpret_cast<SID *>(sid.data());
+    std::vector<FWPM_FILTER_CONDITION0> conditions;
+    const auto add = [&conditions](const GUID &field, FWP_MATCH_TYPE match) -> FWP_CONDITION_VALUE0 & {
+      auto &condition = conditions.emplace_back();
+      condition.fieldKey = field;
+      condition.matchType = match;
+      return condition.conditionValue;
+    };
+    {
+      auto &value = add(kPackage, FWP_MATCH_EQUAL);
+      value.type = FWP_SID;
+      value.sid = reinterpret_cast<SID *>(sid.data());
+    }
     FWP_V4_ADDR_AND_MASK v4{};
     FWP_V6_ADDR_AND_MASK v6{};
-    auto &remote = conditions[1];
-    remote.fieldKey = kRemote;
-    remote.matchType = FWP_MATCH_EQUAL;
-    if (ipv4) {
-      // An endpoint's exact address; a redirection anywhere in 127.0.0.0/8.
-      v4.addr = endpoint ? (UINT32{endpoint->address[0]} << 24 | UINT32{endpoint->address[1]} << 16 |
-                            UINT32{endpoint->address[2]} << 8 | endpoint->address[3])
-                         : 0x7f000000u;
-      v4.mask = endpoint ? ~UINT32{0} : 0xff000000u;
-      remote.conditionValue.type = FWP_V4_ADDR_MASK;
-      remote.conditionValue.v4AddrMask = &v4;
-    } else {
-      // ::1 is IPv6's only loopback address.
-      if (endpoint) std::memcpy(v6.addr, endpoint->address.data(), 16);
-      else v6.addr[15] = 1;
-      v6.prefixLength = 128;
-      remote.conditionValue.type = FWP_V6_ADDR_MASK;
-      remote.conditionValue.v6AddrMask = &v6;
+    {
+      auto &remote = add(kRemote, FWP_MATCH_EQUAL);
+      if (ipv4) {
+        // An endpoint's exact address; a redirection anywhere in 127.0.0.0/8.
+        v4.addr = endpoint ? (UINT32{endpoint->address[0]} << 24 | UINT32{endpoint->address[1]} << 16 |
+                              UINT32{endpoint->address[2]} << 8 | endpoint->address[3])
+                           : 0x7f000000u;
+        v4.mask = endpoint ? ~UINT32{0} : 0xff000000u;
+        remote.type = FWP_V4_ADDR_MASK;
+        remote.v4AddrMask = &v4;
+      } else {
+        // ::1 is IPv6's only loopback address.
+        if (endpoint) std::memcpy(v6.addr, endpoint->address.data(), 16);
+        else v6.addr[15] = 1;
+        v6.prefixLength = 128;
+        remote.type = FWP_V6_ADDR_MASK;
+        remote.v6AddrMask = &v6;
+      }
+    }
+    // Both kinds: TCP only. Proxies and the redirectors of transparent
+    // filters (and of VPN, zero-trust or antivirus web-shield clients) take
+    // TCP connections; a redirected UDP flow stays blocked.
+    {
+      auto &protocol = add(kProtocol, FWP_MATCH_EQUAL);
+      protocol.type = FWP_UINT8;
+      protocol.uint8 = IPPROTO_TCP;
     }
     if (endpoint) {
-      conditions[2].fieldKey = kPort;
-      conditions[2].matchType = FWP_MATCH_EQUAL;
-      conditions[2].conditionValue.type = FWP_UINT16;
-      conditions[2].conditionValue.uint16 = endpoint->port;
-      conditions[3].fieldKey = kProtocol;
-      conditions[3].matchType = FWP_MATCH_EQUAL;
-      conditions[3].conditionValue.type = FWP_UINT8;
-      conditions[3].conditionValue.uint8 = IPPROTO_TCP;
+      auto &port = add(kPort, FWP_MATCH_EQUAL);
+      port.type = FWP_UINT16;
+      port.uint16 = endpoint->port;
     } else {
-      conditions[2].fieldKey = kFlags;
-      conditions[2].matchType = FWP_MATCH_FLAGS_ALL_SET;
-      conditions[2].conditionValue.type = FWP_UINT32;
-      conditions[2].conditionValue.uint32 = FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED;
+      auto &flags = add(kFlags, FWP_MATCH_FLAGS_ALL_SET);
+      flags.type = FWP_UINT32;
+      flags.uint32 = FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED;
+      // WFP ORs conditions with the same field key: each listed port is one
+      // more alternative; none leaves the port unrestricted.
+      for (const UINT16 listed : kRedirectedPorts) {
+        auto &port = add(kPort, FWP_MATCH_EQUAL);
+        port.type = FWP_UINT16;
+        port.uint16 = listed;
+      }
     }
     FWPM_FILTER0 filter{};
     filter.layerKey = layer;
@@ -605,6 +626,10 @@ DWORD NativeNetworkPolicy::Create(
     using Compare = BOOL(WINAPI *)(HANDLE, HANDLE);
     static auto compare = reinterpret_cast<Compare>(GetProcAddress(
         GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles"));
+    // The package's one running policy already follows its session's
+    // publication of the desktop user's local proxy endpoints; another
+    // publisher (another session or desktop user) for the same package is
+    // refused like another private user or broker, never swapped in.
     if (state->user_sid != expected_user || state->broker_application != expected_app ||
         state->local_proxies != local_proxies) return ERROR_ACCESS_DENIED;
     if (!compare || !compare(state->job, job))

@@ -463,8 +463,14 @@ processes of packages without it; gesher-app applies it in its own process
   not given it: without the app's own `ProxyController` override (androidx.webkit, ADR
   0058) the process's WebView2 environment gets no proxy arguments and uses Windows'
   settings. In the protected runtime those are the desktop user's settings, given to
-  WebView2 as Chromium switches, and their loopback proxy endpoints are reachable
-  without the PC-localhost grant (docs/webview.md, docs/sandbox.md).
+  WebView2 as Chromium switches when the app's WebView environment is created (a later
+  change needs an app restart; values with a quote, a backslash or a control character
+  add no switches). Their loopback proxy endpoints, and any loopback TCP port that a
+  kernel-mode redirector (a content filter, VPN or zero-trust client, or antivirus web
+  shield) sends a connection to, are reachable without the PC-localhost grant; the
+  filter or proxy then forwards by its own policy, LAN and PC destinations included. A
+  proxy on the LAN or named by the PC's name is not admitted, so an app without the LAN
+  grant fails behind it rather than going direct (docs/webview.md, docs/sandbox.md).
 - **CONNECTIVITY_ACTION**: the connectivity service provides its current sticky value
   on query, without subscribing a null receiver, and sends it to active registered
   receivers when the default
