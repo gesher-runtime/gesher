@@ -539,17 +539,25 @@ the op and eligibility, and the dialog reads and changes switches in the backgro
 A per-app Settings visit pauses the originating activity while the Control Center covers it.
 A `startActivityForResult` answers on close. Install unknown apps returns `RESULT_OK` when the
 last change in that visit turned the switch on. Other outcomes return `RESULT_CANCELED`.
-A request that has not been displayed expires after 15 minutes. Each queued record carries
+A request that the Control Center has not reported as displayed expires 15 minutes after it
+was made, and the requesting app's screen stays paused until then. Each queued record carries
 its package and result token together, and an atomic rename assigns it to one consumer.
 Newer requests never replace another package's queued visit. The queue and work per UI
 tick are each bounded to 32. A visible visit waits for the same Control Center process
 to report its close and cancels if that process exits unexpectedly. On the protected
-runtime each of these reports (`gesher-app settings-shown` and `settings-closed`) asks
-Windows for administrator approval. When the user declines it, or Windows cannot elevate,
-that report is dropped and never asked for again: without its shown report a visit is
-answered by its close report or expires after 15 minutes; without its close report it is
-answered `RESULT_CANCELED` when that Control Center process exits. Other delivery failures
-are retried after 1, 2, 4 and 8 seconds, then dropped the same way. The updated panel
+runtime each of these reports (`gesher-app settings-shown` and `settings-closed`) can ask
+Windows for administrator approval. Each report is delivered or dropped on its own, so a
+dropped shown report does not drop the close report that follows it. A report is dropped
+after one attempt, with one line in the Control Center log, when the user declines the
+approval, Windows cannot elevate, the approval is left unanswered for 2 minutes, or the run
+fails with any status other than the device being busy, aborted, not ready or not running.
+Only those device statuses, and a delivery that could not run at all, are retried, after
+1, 2, 4 and 8 seconds, then dropped the same way. On the legacy runtime no report asks for
+approval, and any failure other than a declined or impossible elevation is retried the same
+way. A visit without its shown report
+is answered by its close report, or, if that is dropped too, expires 15 minutes after the
+request. A visit whose shown report was delivered but whose close report was dropped is
+answered `RESULT_CANCELED` when that Control Center process exits. The updated panel
 can import older single-file requests; a new server requires the updated panel from the
 same installation.
 

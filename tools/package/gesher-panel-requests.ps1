@@ -120,13 +120,18 @@ function Send-PanelSettingsClosed([string[]] $tokens, [object[]] $mutations = @(
     })
 }
 
-# Keep reports ordered and retry transport failures while the host is alive. A
-# visit's close is sent only after every settings write from that dialog returned.
-# On the protected runtime each delivery asks Windows for administrator approval. A
-# declined approval (ERROR_CANCELLED) or one Windows could not give
-# (ERROR_ELEVATION_REQUIRED) ends that report: the user is not asked for it again.
-# Other failures are retried with growing delays, a bounded number of times, so no
-# failure can ask again every second.
+# Delivers the queued reports in order while the host is alive. A visit's close is sent
+# only after every settings write from that dialog returned. Each report is delivered or
+# dropped on its own: a dropped shown report does not drop the later close report, which
+# still answers the requesting app and releases its screen.
+# On the protected runtime (gesher-app.exe) a delivery can ask Windows for administrator
+# approval, so an attempt there is retried only after a device status that a later attempt
+# can get past, or when no gesher-app ran (the background worker returned no result or
+# could not start). A declined approval, one Windows could not give, one left unanswered
+# until the worker's timeout, and every other exit code end the report after one attempt
+# with one log line. On the legacy runtime no attempt asks for approval, and every failure
+# but a declined or impossible elevation is retried. Retries wait 1, 2, 4... s, a bounded
+# number of times, so no failure can ask again every second.
 function Update-PanelVisitReports {
     $report = $script:PanelVisitReports.Peek()
     if ($report.Worker) {
@@ -138,32 +143,45 @@ function Update-PanelVisitReports {
             $null = $script:PanelVisitReports.Dequeue()
             return
         }
+        $timedOut = $result.PSObject.Properties.Match('TimedOut').Count -and $result.TimedOut
         if ($result.ExitCode -in $script:PanelVisitElevationRefused) {
             Write-PanelLog "$($report.Command): administrator approval not given ($($result.ExitCode)); not asked again"
             $null = $script:PanelVisitReports.Dequeue()
             return
         }
-        if ($report.Attempts -ge $script:PanelVisitReportAttempts) {
-            Write-PanelLog "$($report.Command): delivery failed ($($result.ExitCode)); given up after $($report.Attempts) attempts"
+        if ($script:PrivateDesktop -and $timedOut) {
+            Write-PanelLog "$($report.Command): no answer within $([int]($script:SpecialAccessTimeoutMs / 1000)) s; not asked again"
             $null = $script:PanelVisitReports.Dequeue()
             return
         }
-        $delay = [Math]::Min($script:PanelVisitRetryMaxSeconds, [Math]::Pow(2, $report.Attempts - 1))
-        Write-PanelLog "$($report.Command): delivery failed ($($result.ExitCode)); retrying in $delay s"
-        $report.RetryAfter = [DateTime]::UtcNow.AddSeconds($delay)
+        if ($script:PrivateDesktop -and -not ($result.ExitCode -in $script:PanelVisitTransientStatus -or $result.ExitCode -eq -1)) {
+            Write-PanelLog "$($report.Command): delivery failed ($($result.ExitCode)); not asked again"
+            $null = $script:PanelVisitReports.Dequeue()
+            return
+        }
+        if (-not (Set-PanelVisitRetry $report "delivery failed ($($result.ExitCode))")) { return }
     }
     if ($report.RetryAfter -gt [DateTime]::UtcNow) { return }
     foreach ($mutation in $report.Mutations) {
         if (-not (Test-PanelSpecialAccessDone $mutation)) { return }
     }
-    # Also bounds a worker that cannot be started (its failure reaches the heartbeat).
-    if ($report.Attempts -ge $script:PanelVisitReportAttempts) {
-        Write-PanelLog "$($report.Command): not delivered; given up after $($report.Attempts) attempts"
-        $null = $script:PanelVisitReports.Dequeue()
-        return
-    }
     $report.Attempts++
-    $report.Worker = Start-PanelSpecialAccess $report.Arguments $report.Command
+    try { $report.Worker = Start-PanelSpecialAccess $report.Arguments $report.Command }
+    catch { $null = Set-PanelVisitRetry $report "could not start ($($_.Exception.Message))" }
+}
+
+# After a failed attempt: waits 1, 2, 4... s before the next one, or drops the report after
+# its last. $false when the report was dropped.
+function Set-PanelVisitRetry([hashtable] $report, [string] $failure) {
+    if ($report.Attempts -ge $script:PanelVisitReportAttempts) {
+        Write-PanelLog "$($report.Command): $failure; given up after $($report.Attempts) attempts"
+        $null = $script:PanelVisitReports.Dequeue()
+        return $false
+    }
+    $delay = [Math]::Pow(2, $report.Attempts - 1)
+    Write-PanelLog "$($report.Command): $failure; retrying in $delay s"
+    $report.RetryAfter = [DateTime]::UtcNow.AddSeconds($delay)
+    return $true
 }
 
 # The panel window is already closed; give a committed choice its terminal report
@@ -276,10 +294,13 @@ $script:SettingsVisitVisible = $false
 $script:SettingsVisitMutations = @()
 $script:PanelVisitReports = [Collections.Generic.Queue[hashtable]]::new()
 # ERROR_CANCELLED (the user declined) and ERROR_ELEVATION_REQUIRED (Windows could not
-# elevate): never retried. Other failures: at most this many attempts, 1, 2, 4... s apart.
+# elevate): never retried. On the protected runtime only the device's answers that a later
+# attempt can get past are retried, as TransientDeviceStatus in private_device_launcher.cc:
+# ERROR_BUSY, ERROR_OPERATION_ABORTED, ERROR_NOT_READY and ERROR_SERVICE_NOT_ACTIVE.
+# A retried report has at most this many attempts, 1, 2, 4... s apart.
 $script:PanelVisitElevationRefused = 1223, 740
+$script:PanelVisitTransientStatus = 170, 995, 21, 1062
 $script:PanelVisitReportAttempts = 5
-$script:PanelVisitRetryMaxSeconds = 60
 function Invoke-PanelRequest {
     # Another start signalled: come to the front even while busy or showing a dialog.
     $raise = $false
