@@ -35,7 +35,8 @@ foreach ($name in 'ConvertFrom-SpecialAccessOutput', 'Invoke-PanelSpecialAccess'
     . ([scriptblock]::Create($functions[0].Extent.Text))
 }
 foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeoutMs', '$script:OrphanSpecialAccessWorkers', '$script:PanelVisitReports',
-        '$script:PanelVisitElevationRefused', '$script:PanelVisitTransientStatus', '$script:PanelVisitReportAttempts') {
+        '$script:PanelVisitElevationRefused', '$script:PanelVisitTransientStatus', '$script:PanelVisitApprovalRetrySeconds',
+        '$script:PanelVisitReportAttempts') {
     $assignments = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq $variable

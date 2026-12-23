@@ -108,7 +108,7 @@ function Send-PanelSettingsShown([string[]] $tokens) {
     if (-not $tokens.Count) { return }
     $script:PanelVisitReports.Enqueue(@{
         Command = 'settings-shown'; Arguments = @(Get-PanelVisitIdentity) + $tokens
-        Mutations = @(); Worker = $null; RetryAfter = [DateTime]::MinValue; Attempts = 0
+        Mutations = @(); Worker = $null; RetryAfter = [DateTime]::MinValue; Attempts = 0; ApprovalRetried = $false
     })
 }
 
@@ -116,7 +116,7 @@ function Send-PanelSettingsClosed([string[]] $tokens, [object[]] $mutations = @(
     if (-not $tokens.Count) { return }
     $script:PanelVisitReports.Enqueue(@{
         Command = 'settings-closed'; Arguments = @(Get-PanelVisitIdentity) + $tokens
-        Mutations = $mutations; Worker = $null; RetryAfter = [DateTime]::MinValue; Attempts = 0
+        Mutations = $mutations; Worker = $null; RetryAfter = [DateTime]::MinValue; Attempts = 0; ApprovalRetried = $false
     })
 }
 
@@ -125,13 +125,16 @@ function Send-PanelSettingsClosed([string[]] $tokens, [object[]] $mutations = @(
 # dropped on its own: a dropped shown report does not drop the later close report, which
 # still answers the requesting app and releases its screen.
 # On the protected runtime (gesher-app.exe) a delivery can ask Windows for administrator
-# approval, so an attempt there is retried only after a device status that a later attempt
-# can get past, or when no gesher-app ran (the background worker returned no result or
-# could not start). A declined approval, one Windows could not give, one left unanswered
-# until the worker's timeout, and every other exit code end the report after one attempt
-# with one log line. On the legacy runtime no attempt asks for approval, and every failure
-# but a declined or impossible elevation is retried. Retries wait 1, 2, 4... s, a bounded
-# number of times, so no failure can ask again every second.
+# approval. The device answers a status that a later attempt can get past only to a run
+# that was already approved, so retrying one there always means a new approval prompt:
+# such a status is retried once, after $script:PanelVisitApprovalRetrySeconds s, and ends
+# the report if it comes again. A background worker that failed or returned no result
+# (it could not start, or ended without an exit code) is retried with growing delays.
+# A declined approval, one Windows could not give, one left unanswered until the worker's
+# timeout, and every other exit code end the report after one attempt with one log line.
+# On the legacy runtime no attempt asks for approval, and every failure but a declined or
+# impossible elevation is retried. Growing delays are 1, 2, 4... s, a bounded number of
+# times, so no failure can ask again every second.
 function Update-PanelVisitReports {
     $report = $script:PanelVisitReports.Peek()
     if ($report.Worker) {
@@ -159,7 +162,16 @@ function Update-PanelVisitReports {
             $null = $script:PanelVisitReports.Dequeue()
             return
         }
-        if (-not (Set-PanelVisitRetry $report "delivery failed ($($result.ExitCode))")) { return }
+        if ($script:PrivateDesktop -and $result.ExitCode -in $script:PanelVisitTransientStatus) {
+            # The next attempt is another approval prompt: one more at most, not soon.
+            if ($report.ApprovalRetried) {
+                Write-PanelLog "$($report.Command): delivery failed ($($result.ExitCode)) after one more approval; not asked again"
+                $null = $script:PanelVisitReports.Dequeue()
+                return
+            }
+            $report.ApprovalRetried = $true
+            if (-not (Set-PanelVisitRetry $report "delivery failed ($($result.ExitCode))" $script:PanelVisitApprovalRetrySeconds)) { return }
+        } elseif (-not (Set-PanelVisitRetry $report "delivery failed ($($result.ExitCode))")) { return }
     }
     if ($report.RetryAfter -gt [DateTime]::UtcNow) { return }
     foreach ($mutation in $report.Mutations) {
@@ -170,15 +182,15 @@ function Update-PanelVisitReports {
     catch { $null = Set-PanelVisitRetry $report "could not start ($($_.Exception.Message))" }
 }
 
-# After a failed attempt: waits 1, 2, 4... s before the next one, or drops the report after
-# its last. $false when the report was dropped.
-function Set-PanelVisitRetry([hashtable] $report, [string] $failure) {
+# After a failed attempt: waits $delay s, or 1, 2, 4... s without one, before the next
+# attempt, or drops the report after its last. $false when the report was dropped.
+function Set-PanelVisitRetry([hashtable] $report, [string] $failure, [double] $delay = 0) {
     if ($report.Attempts -ge $script:PanelVisitReportAttempts) {
         Write-PanelLog "$($report.Command): $failure; given up after $($report.Attempts) attempts"
         $null = $script:PanelVisitReports.Dequeue()
         return $false
     }
-    $delay = [Math]::Pow(2, $report.Attempts - 1)
+    if ($delay -le 0) { $delay = [Math]::Pow(2, $report.Attempts - 1) }
     Write-PanelLog "$($report.Command): $failure; retrying in $delay s"
     $report.RetryAfter = [DateTime]::UtcNow.AddSeconds($delay)
     return $true
@@ -296,10 +308,14 @@ $script:PanelVisitReports = [Collections.Generic.Queue[hashtable]]::new()
 # ERROR_CANCELLED (the user declined) and ERROR_ELEVATION_REQUIRED (Windows could not
 # elevate): never retried. On the protected runtime only the device's answers that a later
 # attempt can get past are retried, as TransientDeviceStatus in private_device_launcher.cc:
-# ERROR_BUSY, ERROR_OPERATION_ABORTED, ERROR_NOT_READY and ERROR_SERVICE_NOT_ACTIVE.
-# A retried report has at most this many attempts, 1, 2, 4... s apart.
+# ERROR_BUSY, ERROR_OPERATION_ABORTED, ERROR_NOT_READY and ERROR_SERVICE_NOT_ACTIVE. The
+# device gives them only after an approved prompt (a sensitive request without elevation
+# gets ERROR_ELEVATION_REQUIRED first, private_device_authority.cc), so a report is
+# retried once at most after one of them, PanelVisitApprovalRetrySeconds later. A retried
+# report has at most PanelVisitReportAttempts attempts; other retries are 1, 2, 4... s apart.
 $script:PanelVisitElevationRefused = 1223, 740
 $script:PanelVisitTransientStatus = 170, 995, 21, 1062
+$script:PanelVisitApprovalRetrySeconds = 5
 $script:PanelVisitReportAttempts = 5
 function Invoke-PanelRequest {
     # Another start signalled: come to the front even while busy or showing a dialog.
