@@ -341,18 +341,33 @@ every folder of the chain that carries it; the folder the record names (for
 permissions an inherited copy of the grant, and the broker reads some of those
 files (`documents-drive`, the `revoked.*` markers) by name; removing the
 folder's entry does not remove those copies, so the helper removes them from
-those files in the same run, before it changes the folders. A file there that
-the desktop user owns, any other entry for the desktop user on it (an explicit
-one, another access mask, a deny) or access for anyone other than SYSTEM,
-Administrators, OWNER RIGHTS, a service or an AppContainer package is refused
-(exit code `11`); so is a folder directly in it that inherited the grant
-(the broker creates its own folders there, such as the per-app folders, the
-migration folders and `data-conflict-recovery`, with protected permissions,
-which Continue does not change, and leaves them as they are). A link, or a
+those files in the same run, before it changes the folders. Gesher creates
+those files with default permissions, so a file that carries the inherited
+grant must carry nothing else but the entries it inherited for SYSTEM and
+Administrators. A file there that the desktop user owns, any other entry for
+the desktop user on it (an explicit one, another access mask, a deny), any
+other entry on a file that carries the grant (explicit, for another trustee,
+a deny included), or, on a file without an entry for the desktop user (such as
+the protected journals, which are left as they are), access for anyone other
+than SYSTEM, Administrators, OWNER RIGHTS, a service or an AppContainer
+package is refused (exit code `11`). So is a folder directly in it that
+inherited the grant or that the desktop user owns: Gesher creates its own
+folders there (the broker the per-app and migration folders, and the elevated
+data-conflict helper `data-conflict-recovery`) with protected permissions,
+which Continue does not change, and they are left as they are. A link, or a
 file with a second hard link, is refused as a link (exit code `12`). Every
 folder of the chain, and every file and folder directly in each folder to
-repair, is checked before the first change, so a refusal anywhere changes
-nothing. The
+repair (at most 4096 there, or the repair is refused), is checked before the
+first change, so a refusal anywhere changes nothing. Until a folder is
+repaired, the desktop user can still add or replace entries in it after they
+were checked, so after the last change the helper checks the entries
+directly in each folder repaired again; if one of them now carries the grant,
+belongs to the desktop user or is a link, it reports an unfinished repair
+(exit code `1`) naming them (the folders are repaired by then, so a later
+run does not find them again: export diagnostics).
+Windows checks permissions when a file or folder is opened, so a program
+that opened one while the grant was there keeps that access until it closes
+it; signing out or restarting Windows closes handles opened earlier. The
 dialog reports the result: removed, with an offer to start the device again;
 administrator approval declined; the record does not show this grant;
 different permissions, a link or an unsupported drive (refused, nothing
@@ -379,7 +394,7 @@ export diagnostics.
 | `11` | Different or unexpected permissions or ownership; refused, nothing changed |
 | `12` | A link (for the installation-state chain, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
 | `13` | The startup record could not be read; nothing changed |
-| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it); export diagnostics |
+| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it, or, for the installation-state chain, an entry added or changed during it still carries the grant, belongs to the desktop user or is a link); export diagnostics |
 
 #### From an administrator PowerShell
 
@@ -423,10 +438,13 @@ RIGHTS limited to read control, and exactly the Explorer grant: the broker
 accepts no runtime or AppContainer grant on these folders, so neither does the
 repair. A folder of the chain without any entry for the desktop user is left
 as it is. It then opens every entry directly in each folder to repair (at most
-4096) relative to the held folder, without following links, and removes from
-each file the one inherited copy of the Explorer grant, with its own
-create-new backup in that folder and a readback on the same file, under the
-rules above; it opens nothing below those entries. Owner, SACL and all other
+4096), listed through the held folder handle and opened relative to it without
+following links, and removes from each file the one inherited copy of the
+Explorer grant, with its own create-new backup in that folder and a readback
+on the same file, under the rules above; it opens nothing below those
+entries. Paths are opened in their extended-length (`\\?\`) form, so a path
+longer than `MAX_PATH` (a long SID and profile folder name) does not look
+missing in Windows PowerShell 5.1. Owner, SACL and all other
 ACEs remain unchanged; for the ProgramData targets, application files and
 descendant DACLs remain unchanged too. The protected
 inheritance boundary is preserved; Windows may normalize the DACL's

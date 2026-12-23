@@ -1101,8 +1101,8 @@
       "he": "כשתיקיית הנתונים המוגנת של גשר נפתחת בסייר הקבצים ונבחר \"המשך\", Windows מוסיף לה הרשאה לחשבון שלך. המערכת המוגנת לא תופעל כל עוד ההרשאה הזו קיימת."
     },
     "cp_permission_repair_confirm_detail": {
-      "en": "Gesher first checks its startup record. The permission Windows added for your account is removed only if the record shows it. Your apps and data are kept, nothing else is changed, and a backup of the folder's previous permissions is saved. Windows will ask for administrator approval.",
-      "he": "גשר בודק תחילה את רשומת ההפעלה שלו. ההרשאה ש־Windows הוסיף לחשבון שלך תוסר רק אם הרשומה מראה אותה. האפליקציות והנתונים נשמרים, שום דבר אחר אינו משתנה, וגיבוי של ההרשאות הקודמות של התיקייה נשמר. Windows יבקש אישור מנהל."
+      "en": "Gesher first checks its startup record. The permission Windows added for your account is removed only if the record shows it. Your apps and data are kept, nothing else is changed, and a backup of the previous permissions of each folder or file changed is saved. Windows will ask for administrator approval.",
+      "he": "גשר בודק תחילה את רשומת ההפעלה שלו. ההרשאה ש־Windows הוסיף לחשבון שלך תוסר רק אם הרשומה מראה אותה. האפליקציות והנתונים נשמרים, שום דבר אחר אינו משתנה, וגיבוי של ההרשאות הקודמות של כל תיקייה או קובץ שמשתנה נשמר. Windows יבקש אישור מנהל."
     },
     "cp_permission_repair_confirm_button": {
       "en": "Repair",
@@ -1129,12 +1129,12 @@
       "he": "רשומת ההפעלה של גשר אינה מראה את ההרשאה ש־Windows מוסיף בסייר הקבצים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
     },
     "cp_permission_repair_refused": {
-      "en": "The folder's permissions differ from what Windows adds in File Explorer, so nothing was changed. Export diagnostics and ask for help; do not change folder permissions manually.",
-      "he": "ההרשאות של התיקייה שונות ממה ש־Windows מוסיף בסייר הקבצים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה; אין לשנות הרשאות תיקיות ידנית."
+      "en": "The permissions of the folder, or of a file in it, differ from what Windows adds in File Explorer, so nothing was changed. Export diagnostics and ask for help; do not change folder permissions manually.",
+      "he": "ההרשאות של התיקייה, או של קובץ בתוכה, שונות ממה ש־Windows מוסיף בסייר הקבצים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה; אין לשנות הרשאות תיקיות ידנית."
     },
     "cp_permission_repair_refused_location": {
-      "en": "The protected data folder is a link or is not on a fixed local drive, so nothing was changed. Export diagnostics and ask for help.",
-      "he": "תיקיית הנתונים המוגנת היא קישור או שאינה בכונן מקומי קבוע, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+      "en": "A protected Gesher folder, or a file in it, is a link, or the folder is not on a fixed local drive, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "נמצא קישור במקום תיקייה מוגנת של גשר או קובץ בתוכה, או שהתיקייה אינה בכונן מקומי קבוע, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
     },
     "cp_permission_repair_record_unavailable": {
       "en": "Gesher's startup record could not be read, so nothing was changed. Export diagnostics and ask for help.",

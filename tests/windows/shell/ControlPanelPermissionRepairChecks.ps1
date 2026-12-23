@@ -85,10 +85,25 @@ Assert-Repair ($helperSource.Contains('} else if (runtime != null && (sid == run
     $helperSource.Contains('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -and
     ([regex]::Matches($helperSource, [regex]::Escape('if (backups.Count == 0) throw;'))).Count -eq 2 -and
     $helperSource.IndexOf('if (!named) throw Refuse(') -ge 0 -and $firstChange -ge 0 -and
-    $helperSource.IndexOf('if (!named) throw Refuse(') -lt $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chain, desktop, files);') -and
-    $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chain, desktop, files);') -lt $firstChange -and
+    $helperSource.IndexOf('if (!named) throw Refuse(') -lt $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files);') -and
+    $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files);') -lt $firstChange -and
     $helperSource.IndexOf('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -lt $firstChange -and
     $firstChange -lt $helperSource.IndexOf('backups.Add(RemoveGrant(handles[i]')) 'The installation-state chain is no longer validated whole, files included, with no runtime grant, before any change'
+# After the last change, the entries of each directory repaired are checked again (the desktop
+# user could add or replace them until then); one that would not be left as it is makes an
+# unfinished repair. At most 4096 entries are checked before, listed through the held handle.
+$lastChange = $helperSource.IndexOf('backups.Add(RemoveGrant(handles[i]')
+$recheck = $helperSource.IndexOf('unrepaired.AddRange(Unrepaired(handles[i], paths[i], chains[i], desktop, MaximumEntries + written[i]));')
+Assert-Repair ($recheck -gt $lastChange -and $lastChange -ge 0 -and
+    $helperSource.IndexOf('if (unrepaired.Count > 0) {', $recheck) -gt $recheck -and
+    $helperSource.Contains('foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {') -and
+    $helperSource.Contains('const int MaximumProfiles = 64, MaximumEntries = 4096;') -and
+    $helperSource.Contains('GetFileInformationByHandleEx(directory, first ? 11 : 10, buffer, (uint)buffer.Length)') -and
+    -not $helperSource.Contains('Directory.EnumerateFileSystemEntries(') -and -not $helperSource.Contains('Directory.GetDirectories(')) 'The installation-state entries are no longer listed through the held directory and checked again after the repair'
+# Every full path given to a Win32 call is opened in its extended-length form (Windows
+# PowerShell 5.1 is not long-path aware); messages and backups keep the DOS path.
+Assert-Repair ($helperSource.Contains('var handle = CreateFile(Win32Path(path), writable') -and
+    ([regex]::Matches($helperSource, '(?<!Nt)CreateFile\(')).Count -eq 2) 'A path is opened without its extended-length form'
 # A file directly in a directory to repair: only the inherited Explorer grant is removed; any
 # other entry for the desktop user, an owner other than SYSTEM or Administrators, an untrusted
 # trustee, a link or a second hard link is refused.
@@ -97,7 +112,12 @@ Assert-Repair ($helperSource.Contains('ace.AceFlags != AceFlags.Inherited || ace
     $helperSource.Contains('if (!TrustedFileTrustee(sid)) throw Refuse(') -and
     $helperSource.Contains('if (info.Links != 1) throw new Refused(') -and
     $helperSource.Contains('if ((info.Attributes & 0x400) != 0) throw new Refused("A link is at " + child') -and
-    $helperSource.Contains('if (InheritsDesktop(original, desktop))')) 'Files in the installation-state chain are no longer validated'
+    $helperSource.Contains('if (InheritsDesktop(original, desktop))') -and
+    $helperSource.Contains('throw Refuse("The directory " + child + " belongs to the desktop user;')) 'Files in the installation-state chain are no longer validated'
+# A file that is changed must carry nothing but the entries it inherited for SYSTEM and
+# Administrators besides the grant (Gesher creates these files with default permissions).
+Assert-Repair ($helperSource.Contains('common.AceFlags != AceFlags.Inherited || (sid != "S-1-5-18" && sid != "S-1-5-32-544"))') -and
+    $helperSource.IndexOf('if (!inheritedOnly)') -gt $helperSource.IndexOf('if (removed == 0) return null;')) 'A file that is changed may carry other entries'
 # The record names a profile directory and none exists: not applicable, like any missing directory.
 Assert-Repair ($helperSource.Contains('if (level == 2 && names.Count == 0)') -and
     $helperSource.Contains('throw new Missing("No desktop profile directory exists;')) 'A missing profile directory is no longer reported as not applicable'

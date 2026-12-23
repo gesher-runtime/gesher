@@ -65,6 +65,8 @@ public static class GesherPermissionRepair {
     [DllImport("ntdll.dll")] static extern uint RtlNtStatusToDosError(int status);
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInformation information);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass, [Out] byte[] buffer, uint size);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern uint GetDriveType(string root);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr value);
     [DllImport("advapi32.dll", SetLastError=true)]
@@ -84,8 +86,19 @@ public static class GesherPermissionRepair {
     static void Check(bool success, string operation) {
         if (!success) throw new Win32Exception(Marshal.GetLastWin32Error(), operation);
     }
+    // The extended-length form of a full path, as gesher-resolve-data-conflict
+    // opens its folders: a path longer than MAX_PATH (an installation-state
+    // file below a long SID and profile name) opens whether or not the host
+    // process is long-path aware, instead of looking missing. Only the Win32
+    // call gets this form; messages and backups keep the DOS path.
+    static string Win32Path(string path) {
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal)) return path;
+        if (path.Length >= 3 && path[1] == ':' && path[2] == '\\') return @"\\?\" + path;
+        if (path.StartsWith(@"\\", StringComparison.Ordinal)) return @"\\?\UNC\" + path.Substring(2);
+        return path;
+    }
     static SafeFileHandle Pin(string path, bool writable) {
-        var handle = CreateFile(path, writable ? MaximumAllowed : ReadAttributes | ReadControl,
+        var handle = CreateFile(Win32Path(path), writable ? MaximumAllowed : ReadAttributes | ReadControl,
             ShareReadWrite, IntPtr.Zero, 3, DirectoryFlags, IntPtr.Zero);
         if (handle.IsInvalid) { handle.Dispose(); throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot pin " + path); }
         try {
@@ -381,11 +394,12 @@ public static class GesherPermissionRepair {
     const int MaximumProfiles = 64, MaximumEntries = 4096;
     static readonly System.Text.RegularExpressions.Regex ProfileName =
         new System.Text.RegularExpressions.Regex(@"\Adesktop-[0-9a-f]{64}\z");
-    // Trustees a file in the installation-state chain may grant access to:
-    // SYSTEM, Administrators, OWNER RIGHTS (the owner is SYSTEM or
-    // Administrators), service SIDs (the protected runtime's own identity)
-    // and AppContainer packages (the device's system server). None of them is
-    // the desktop user or a group the desktop user belongs to.
+    // Trustees a file in the installation-state chain that this repair leaves
+    // as it is may grant access to: SYSTEM, Administrators, OWNER RIGHTS (the
+    // owner is SYSTEM or Administrators), service SIDs (the protected
+    // runtime's own identity) and AppContainer packages (the device's system
+    // server), as on the broker's protected journals. None of them is the
+    // desktop user or a group the desktop user belongs to.
     static bool TrustedFileTrustee(string sid) {
         return sid == "S-1-5-18" || sid == "S-1-5-32-544" || sid == "S-1-3-4" || sid.StartsWith("S-1-5-80-", StringComparison.Ordinal) || PackageSid(sid);
     }
@@ -394,16 +408,21 @@ public static class GesherPermissionRepair {
     // copy of the grant (INHERITED_ACE, full control), and the broker reads
     // some of these files (documents-drive, revoked.* markers) without
     // checking their permissions. Returns the DACL without that inherited
-    // copy, or null when the file holds no entry for the desktop user. The
-    // file must be owned by SYSTEM or Administrators (a file the desktop user
-    // created is owned by that user) and grant access only to trusted
-    // trustees; any other entry for the desktop user (explicit, another mask,
-    // a deny) is refused.
+    // copy, or null when the file holds no entry for the desktop user (it is
+    // then left as it is). The file must be owned by SYSTEM or Administrators
+    // (a file the desktop user created is owned by that user) and grant
+    // access only to trusted trustees; any other entry for the desktop user
+    // (explicit, another mask, a deny) is refused. A file that is changed must
+    // hold nothing but what it inherited from its directory: the broker
+    // creates documents-drive, its .pending copies and the revoked.* markers
+    // with default security, so they carry only the directory's inherited
+    // SYSTEM and Administrators entries besides the grant. Any other entry
+    // there (explicit, or for another trustee, a deny included) is refused.
     static RawAcl ValidatedFileAcl(RawSecurityDescriptor original, string desktop, string path) {
         if (original.Owner == null || (original.Owner.Value != "S-1-5-18" && original.Owner.Value != "S-1-5-32-544"))
             throw Refuse("Expected a SYSTEM- or Administrators-owned file: " + path + "; no repair performed");
         if (original.DiscretionaryAcl == null) throw Refuse("A file without access control: " + path + "; no repair performed");
-        int removed = 0;
+        int removed = 0; bool inheritedOnly = true;
         var result = new RawAcl(original.DiscretionaryAcl.Revision, original.DiscretionaryAcl.Count);
         foreach (GenericAce item in original.DiscretionaryAcl) {
             var qualified = item as QualifiedAce;
@@ -420,62 +439,151 @@ public static class GesherPermissionRepair {
                 if (!TrustedFileTrustee(sid)) throw Refuse("Unrecognized trustee " + sid + " on " + path + "; no repair performed");
             } else if (qualified.AceQualifier != AceQualifier.AccessDenied)
                 throw Refuse("Unsupported ACE on " + path + "; no repair performed");
+            var common = item as CommonAce;
+            if (common == null || common.IsCallback || common.AceQualifier != AceQualifier.AccessAllowed ||
+                common.AceFlags != AceFlags.Inherited || (sid != "S-1-5-18" && sid != "S-1-5-32-544"))
+                inheritedOnly = false;
             result.InsertAce(result.Count, item.Copy());
         }
         if (removed == 0) return null;
         if ((original.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0)
             throw Refuse("An inherited entry on the protected file " + path + "; no repair performed");
+        if (!inheritedOnly)
+            throw Refuse("The file " + path + " has entries besides the ones it inherited for SYSTEM, Administrators and the desktop user; no repair performed");
         return result;
     }
     sealed class FileRepair {
         public SafeFileHandle Handle; public string Path; public int Folder;
         public RawSecurityDescriptor Original; public RawAcl Repaired;
     }
-    // Inspects, before the first change, every direct entry of the held
-    // directory root (path) except the chain's own directories (chain). Each
-    // is opened relative to root without following links; a link or a file
-    // with a second hard link is refused. A directory is left as it is unless
-    // it inherited an entry for the desktop user: the broker creates every
-    // directory it keeps here with a protected DACL, so such a directory is
-    // not the broker's, and what is below it is not checked. Files to repair
-    // are added to files, held with WRITE_DAC.
-    static void InspectEntries(SafeFileHandle root, string path, int folder, Dictionary<string, bool> chain, string desktop, List<FileRepair> files) {
-        int count = 0;
-        foreach (string entry in Directory.EnumerateFileSystemEntries(path)) {
-            if (++count > MaximumEntries) throw Refuse("Too many entries in " + path + "; no repair performed");
-            string leaf = Path.GetFileName(entry);
-            if (chain.ContainsKey(leaf)) continue;
-            string child = Path.Combine(path, leaf);
-            SafeFileHandle handle;
-            try { handle = OpenRelative(root, leaf, ReadControl | ReadAttributes | Synchronize, 7, 1, 0x20 | 0x00200000, IntPtr.Zero, "Open " + child); }
-            catch (Win32Exception e) {
-                // ERROR_REPARSE_POINT_ENCOUNTERED: a link on the way.
-                if (e.NativeErrorCode == 4395) throw new Refused("A link is at " + child + "; no repair performed", true);
-                if (e.NativeErrorCode == 5) throw Refuse("Cannot read the permissions of " + child + "; no repair performed");
-                throw;
+    struct Entry { public string Name; public uint Attributes; }
+    // The direct entries of the held directory (at most limit), listed through
+    // the handle itself (FileIdBothDirectoryInfo), so the listing is of the
+    // pinned directory, never of whatever its path names now, and no path
+    // length limit applies. path is for messages only.
+    static List<Entry> ListEntries(SafeFileHandle directory, string path, int limit) {
+        var entries = new List<Entry>();
+        byte[] buffer = new byte[65536];
+        bool first = true;
+        while (true) {
+            // FileIdBothDirectoryRestartInfo (11) starts again at the first
+            // entry; FileIdBothDirectoryInfo (10) continues the listing.
+            if (!GetFileInformationByHandleEx(directory, first ? 11 : 10, buffer, (uint)buffer.Length)) {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 18) break; // ERROR_NO_MORE_FILES
+                if (error == 5) throw Refuse("Cannot list " + path + "; no repair performed");
+                throw new Win32Exception(error, "List " + path);
             }
-            try {
-                FileInformation info; Check(GetFileInformationByHandle(handle, out info), "Inspect " + child);
-                if ((info.Attributes & 0x400) != 0) throw new Refused("A link is at " + child + "; no repair performed", true);
-                var original = Read(handle);
-                if ((info.Attributes & 0x10) != 0) {
-                    if (InheritsDesktop(original, desktop))
-                        throw Refuse("The directory " + child + " inherited the Explorer grant; no repair performed");
-                    continue;
+            first = false;
+            int offset = 0;
+            while (true) {
+                // FILE_ID_BOTH_DIR_INFO: NextEntryOffset at 0, FileAttributes at
+                // 56, FileNameLength (bytes) at 60, FileName at 104.
+                if (offset < 0 || offset > buffer.Length - 104) throw new InvalidOperationException("Malformed listing of " + path);
+                int next = BitConverter.ToInt32(buffer, offset);
+                uint attributes = BitConverter.ToUInt32(buffer, offset + 56);
+                int length = BitConverter.ToInt32(buffer, offset + 60);
+                if (length <= 0 || (length & 1) != 0 || length > buffer.Length - offset - 104)
+                    throw new InvalidOperationException("Malformed listing of " + path);
+                string name = Encoding.Unicode.GetString(buffer, offset + 104, length);
+                if (name != "." && name != "..") {
+                    if (entries.Count >= limit) throw Refuse("Too many entries in " + path + "; no repair performed");
+                    entries.Add(new Entry { Name=name, Attributes=attributes });
                 }
-                if (info.Links != 1) throw new Refused("A file with another hard link: " + child + "; no repair performed", true);
-                var repaired = ValidatedFileAcl(original, desktop, child);
-                if (repaired == null) continue;
+                if (next == 0) break;
+                if (next < 104 || next > buffer.Length - offset) throw new InvalidOperationException("Malformed listing of " + path);
+                offset += next;
+            }
+        }
+        return entries;
+    }
+    // Opens one direct entry of the held directory root (path) relative to
+    // root without following links, and checks it. A link or a file with a
+    // second hard link is refused as a link. A directory is left as it is
+    // unless the desktop user owns it or it inherited an entry for the
+    // desktop user: Gesher creates every directory it keeps here with a
+    // protected DACL, so such a directory is not Gesher's (and only the
+    // desktop user, while the grant was there, could have created one the
+    // desktop user owns); what is below it is not checked. Returns the file
+    // to repair, held with READ_CONTROL, or null when the entry is left as it
+    // is.
+    static FileRepair InspectEntry(SafeFileHandle root, string path, string leaf, string desktop) {
+        string child = Path.Combine(path, leaf);
+        SafeFileHandle handle;
+        try { handle = OpenRelative(root, leaf, ReadControl | ReadAttributes | Synchronize, 7, 1, 0x20 | 0x00200000, IntPtr.Zero, "Open " + child); }
+        catch (Win32Exception e) {
+            // ERROR_REPARSE_POINT_ENCOUNTERED: a link on the way.
+            if (e.NativeErrorCode == 4395) throw new Refused("A link is at " + child + "; no repair performed", true);
+            if (e.NativeErrorCode == 5) throw Refuse("Cannot read the permissions of " + child + "; no repair performed");
+            throw;
+        }
+        bool kept = false;
+        try {
+            FileInformation info; Check(GetFileInformationByHandle(handle, out info), "Inspect " + child);
+            if ((info.Attributes & 0x400) != 0) throw new Refused("A link is at " + child + "; no repair performed", true);
+            var original = Read(handle);
+            if ((info.Attributes & 0x10) != 0) {
+                if (original.Owner != null && original.Owner.Value == desktop)
+                    throw Refuse("The directory " + child + " belongs to the desktop user; no repair performed");
+                if (InheritsDesktop(original, desktop))
+                    throw Refuse("The directory " + child + " inherited the Explorer grant; no repair performed");
+                return null;
+            }
+            if (info.Links != 1) throw new Refused("A file with another hard link: " + child + "; no repair performed", true);
+            var repaired = ValidatedFileAcl(original, desktop, child);
+            if (repaired == null) return null;
+            kept = true;
+            return new FileRepair { Handle=handle, Path=child, Original=original, Repaired=repaired };
+        } finally { if (!kept) handle.Dispose(); }
+    }
+    // Inspects, before the first change, every direct entry (at most 4096) of
+    // the held directory root (path) except the chain's own directories
+    // (chain), with InspectEntry. Files to repair are added to files, held
+    // with WRITE_DAC.
+    static void InspectEntries(SafeFileHandle root, string path, int folder, Dictionary<string, bool> chain, string desktop, List<FileRepair> files) {
+        foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {
+            if (chain.ContainsKey(entry.Name)) continue;
+            var file = InspectEntry(root, path, entry.Name, desktop);
+            if (file == null) continue;
+            try {
                 // The same file object, now with WRITE_DAC: no second lookup by name.
-                var writable = ReOpenFile(handle, ReadControl | WriteDac | ReadAttributes | Synchronize, 7, 0x00200000);
+                var writable = ReOpenFile(file.Handle, ReadControl | WriteDac | ReadAttributes | Synchronize, 7, 0x00200000);
                 if (writable.IsInvalid) {
                     int error = Marshal.GetLastWin32Error(); writable.Dispose();
-                    if (error == 5) throw Refuse("Cannot change the permissions of " + child + "; no repair performed");
-                    throw new Win32Exception(error, "Reopen " + child);
+                    if (error == 5) throw Refuse("Cannot change the permissions of " + file.Path + "; no repair performed");
+                    throw new Win32Exception(error, "Reopen " + file.Path);
                 }
-                files.Add(new FileRepair { Handle=writable, Path=child, Folder=folder, Original=original, Repaired=repaired });
-            } finally { handle.Dispose(); }
+                files.Add(new FileRepair { Handle=writable, Path=file.Path, Folder=folder, Original=file.Original, Repaired=file.Repaired });
+            } finally { file.Handle.Dispose(); }
         }
+    }
+    // After the held directory root (path) was repaired: its direct entries
+    // (except the chain's own directories) that InspectEntries would not leave
+    // as they are now. While the grant was on the directory, until the
+    // repair removed it, the desktop user could still create, replace or
+    // relink entries there after they were checked; any such entry (owned by
+    // the desktop user, carrying the inherited grant, a link or a file with a
+    // second hard link) is returned, and the repair is reported unfinished.
+    // An entry that disappeared meanwhile is skipped. limit is the number of
+    // entries checked before plus the backups written here since.
+    static List<string> Unrepaired(SafeFileHandle root, string path, Dictionary<string, bool> chain, string desktop, int limit) {
+        var found = new List<string>();
+        List<Entry> entries;
+        try { entries = ListEntries(root, path, limit); }
+        catch (Refused e) { found.Add(e.Message); return found; }
+        foreach (Entry entry in entries) {
+            if (chain.ContainsKey(entry.Name)) continue;
+            string child = Path.Combine(path, entry.Name);
+            try {
+                var file = InspectEntry(root, path, entry.Name, desktop);
+                if (file != null) { file.Handle.Dispose(); found.Add(child); }
+            } catch (Refused) { found.Add(child); }
+            catch (Win32Exception e) {
+                if (e.NativeErrorCode == 2 || e.NativeErrorCode == 3) continue;
+                found.Add(child);
+            }
+        }
+        return found;
     }
     // The broker's installation-state chain for one desktop user, below its
     // installation directory: installation-state (startup stage
@@ -490,7 +598,8 @@ public static class GesherPermissionRepair {
     // level 2) must carry that grant. The files directly in each directory
     // repaired lose the inherited copy of the grant too (ValidatedFileAcl).
     // Everything is pinned and validated before the first change, so a
-    // refusal changes nothing.
+    // refusal changes nothing. After the last change the entries of each
+    // directory repaired are checked again (Unrepaired).
     public static string RepairInstallationState(string programFiles, string desktopSid, int level) {
         using (var identity = WindowsIdentity.GetCurrent()) {
             var principal = new WindowsPrincipal(identity);
@@ -528,9 +637,11 @@ public static class GesherPermissionRepair {
             if (ownerHandle != null) {
                 pins.Add(ownerHandle); pinned.Add(owner); paths.Add(owner); handles.Add(ownerHandle); levels.Add(1);
                 var names = new List<string>();
-                foreach (string child in Directory.GetDirectories(owner)) {
-                    string name = Path.GetFileName(child);
-                    if (!ProfileName.IsMatch(name)) continue;
+                // Listed through the held directory: neither a path length limit
+                // nor a change of what the path names applies.
+                foreach (Entry child in ListEntries(ownerHandle, owner, Int32.MaxValue)) {
+                    string name = child.Name;
+                    if ((child.Attributes & 0x10) == 0 || !ProfileName.IsMatch(name)) continue;
                     if (names.Count == MaximumProfiles) throw Refuse("Too many profile directories; no repair performed");
                     names.Add(name);
                 }
@@ -562,23 +673,25 @@ public static class GesherPermissionRepair {
             // The files directly in each directory to repair carry an inherited
             // copy of the grant, which removing the directory's entry does not
             // undo: they are validated too, still before the first change.
+            var chains = new Dictionary<string, bool>[handles.Count];
             for (int i=0; i<handles.Count; i++) {
                 if (repaired[i] == null) continue;
-                var chain = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                chains[i] = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                 for (int j=0; j<paths.Count; j++)
-                    if (levels[j] == levels[i] + 1) chain[Path.GetFileName(paths[j])] = true;
-                InspectEntries(handles[i], paths[i], i, chain, desktop, files);
+                    if (levels[j] == levels[i] + 1) chains[i][Path.GetFileName(paths[j])] = true;
+                InspectEntries(handles[i], paths[i], i, chains[i], desktop, files);
             }
             // No component above or in the chain became a link while it was
             // pinned and listed.
             for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);
             var backups = new List<string>();
+            var written = new int[handles.Count];
             // Files first: until its directory is repaired, an unfinished repair
             // still shows the grant on that directory, so the next run (and
             // the broker's next startup record) finds it again.
             for (int f=0; f<files.Count; f++) {
                 var file = files[f];
-                try { backups.Add(RemoveAce(file.Handle, handles[file.Folder], paths[file.Folder], file.Path, desktop, file.Original, file.Repaired, true)); }
+                try { backups.Add(RemoveAce(file.Handle, handles[file.Folder], paths[file.Folder], file.Path, desktop, file.Original, file.Repaired, true)); written[file.Folder]++; }
                 catch (Exception e) {
                     if (backups.Count == 0) throw;
                     throw Unfinished(e, backups);
@@ -586,11 +699,29 @@ public static class GesherPermissionRepair {
             }
             for (int i=0; i<handles.Count; i++) {
                 if (repaired[i] == null) continue;
-                try { backups.Add(RemoveGrant(handles[i], paths[i], desktop, originals[i], repaired[i])); }
+                try { backups.Add(RemoveGrant(handles[i], paths[i], desktop, originals[i], repaired[i])); written[i]++; }
                 catch (Exception e) {
                     if (backups.Count == 0) throw;
                     throw Unfinished(e, backups);
                 }
+            }
+            // The directories no longer give the desktop user access. Until
+            // they were repaired, the desktop user could still add or replace
+            // entries in them after they were checked: the repair is
+            // unfinished if any entry is found that the check would not have
+            // left as it is.
+            var unrepaired = new List<string>();
+            try {
+                for (int i=0; i<handles.Count; i++) {
+                    if (repaired[i] == null) continue;
+                    unrepaired.AddRange(Unrepaired(handles[i], paths[i], chains[i], desktop, MaximumEntries + written[i]));
+                }
+            } catch (Exception e) { throw Unfinished(e, backups); }
+            if (unrepaired.Count > 0) {
+                int shown = Math.Min(unrepaired.Count, 8);
+                throw Unfinished(new InvalidOperationException("Entries were added or changed during the repair and still give the desktop user access or are links: " +
+                    String.Join("; ", unrepaired.GetRange(0, shown).ToArray()) +
+                    (unrepaired.Count > shown ? " and " + (unrepaired.Count - shown) + " more" : "") + "."), backups);
             }
             return String.Join("; ", backups.ToArray());
         } finally {
