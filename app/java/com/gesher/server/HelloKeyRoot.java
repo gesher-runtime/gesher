@@ -89,11 +89,12 @@ import javax.crypto.spec.SecretKeySpec;
  * declares the record lost. When Windows Hello answers
  * {@code NTE_BAD_KEY_STATE} (opening the credential, an unwrap's signature), the record is
  * read again through DPAPI and the same rule decides; each of these is logged once per
- * process and record. A record DPAPI declared lost is set aside as
+ * process and record. A record DPAPI declared lost is copied aside as
  * {@code keystore-root.sealed.unreadable-} and its hash before the setup of a new root is
  * shown (earlier ones are kept; one that cannot be set aside, or a file that changed since,
- * shows no setup), and a lost credential whose name is known is deleted only once the new
- * root exists.
+ * shows no setup); its own file stays until the new root's record replaces it, so a setup
+ * that ends without one, or a system server that dies during it, leaves it to be read again.
+ * A lost credential whose name is known is deleted only once the new root exists.
  *
  * <p>When the user cancels the setup's Windows Hello dialog (its create or its first
  * signature ends {@code UserCanceled}), the decline is remembered
@@ -264,9 +265,8 @@ final class HelloKeyRoot {
                                  // unreadable now, for the name of its credential)
     private Creation mCreation;  // mLock: the root being created
     private String mLostCredential;  // mLock: a lost root's credential, deleted after a new root
-    private String mSetAside;    // mLock: the hash of the record DPAPI declared lost, if any
-    private String mMovedAside;  // mLock: the hash of the record the running creation moved
-                                 // aside, put back when it ends without a new root
+    private String mSetAside;    // mLock: the hash of the record DPAPI declared lost, if any,
+                                 // kept until a new root's record replaces its file
 
     /**
      * @param keys Windows Hello keys
@@ -386,8 +386,8 @@ final class HelloKeyRoot {
      * only after the new root is made (one whose name is not known stays). While the user's
      * decline of the setup is remembered and no root exists, DECLINED without a prompt; a
      * DPAPI that cannot seal and open now, or a record DPAPI declared lost that cannot be set
-     * aside first, is UNAVAILABLE without a prompt; one set aside for a creation that ends
-     * without a new root is put back ({@link #putBackLocked}).
+     * aside first ({@link #setAsideLocked}: a copy; its file stays until the new root's record
+     * replaces it), is UNAVAILABLE without a prompt.
      */
     State ensure(int pid, IBinder client) {
         identity();
@@ -439,14 +439,14 @@ final class HelloKeyRoot {
 
     /**
      * Sets aside the record DPAPI declared lost, if any, before the setup's prompts: one that
-     * cannot be (its name taken by other bytes, the file not moved, or the file changed since)
-     * would fail every generation after both prompts, so none is shown (false).
+     * cannot be (its name taken by other bytes, the copy not written, or the file changed
+     * since) would fail every generation after both prompts, so none is shown (false). The
+     * declaration stays: the record's file is checked again before the new root replaces it.
      */
     private boolean setAsideBeforeSetupLocked() {
         if (mSetAside == null) return true;
         try {
-            if (setAsideLocked(mSetAside)) mMovedAside = mSetAside;
-            mSetAside = null;
+            setAsideLocked(mSetAside);
             return true;
         } catch (IOException | RuntimeException failed) {
             SystemServer.log("auth: the lost Windows Hello root's record is not set aside: no"
@@ -619,7 +619,7 @@ final class HelloKeyRoot {
         if (mLoaded) return mRecord;
         byte[] file;
         try {
-            file = Files.readAllBytes(mFile.toPath());
+            file = readRecordBytes(mFile.toPath());
         } catch (NoSuchFileException none) {
             mRecord = null;
             mLoaded = true;
@@ -628,7 +628,7 @@ final class HelloKeyRoot {
             SystemServer.log("auth: Windows Hello root record not read now: " + failed);
             return UNREADABLE_NOW;
         }
-        if (file.length <= MAGIC.length || file.length > MAX_RECORD_BYTES
+        if (file == null || file.length <= MAGIC.length
                 || !Arrays.equals(MAGIC, Arrays.copyOf(file, MAGIC.length))) {
             return lostLocked("not a GKR1 record");
         }
@@ -853,23 +853,61 @@ final class HelloKeyRoot {
     }
 
     /**
-     * Moves the record DPAPI declared lost ({@code hash}, its SHA-256 in hex) aside, to
+     * Copies the record DPAPI declared lost ({@code hash}, its SHA-256 in hex) aside, to
      * {@code keystore-root.sealed.unreadable-} and the hash's first 16 digits, before a new root
-     * replaces it: should the declaration have been wrong, its bytes are still there. Records
-     * set aside earlier are kept (another name); one already kept under this name with the
-     * same bytes is enough. True when this call moved the file (false: there was none, or the
-     * same bytes were already kept). Throws when it cannot. A file that no longer holds that
-     * record (another hash, or more than {@value #MAX_RECORD_BYTES} bytes, which the record
-     * declared lost never was: written since) is not moved under its name: it is kept where it
-     * is, the declaration and the lost credential's name are forgotten, the file is read again
-     * at the next call, and this throws. Neither file is read past {@value #MAX_RECORD_BYTES}.
+     * replaces it: should the declaration have been wrong, its bytes are still there. The
+     * record's own file is never moved: it stays until {@link #write} replaces it with the new
+     * root's record, so a setup that ends without one, or a system server that dies during it,
+     * leaves it where the next system server reads it again under the rule of
+     * {@link #badKeyStateLocked}, and another system server's write never removes the only
+     * copy. The copy goes through a synced temporary file in the same directory to a free name
+     * (never replacing); records set aside earlier are kept (another name), and one already kept
+     * under this name with the same bytes is enough. Throws when it cannot. A file that no
+     * longer holds that record (another hash, or more than {@value #MAX_RECORD_BYTES} bytes,
+     * which the record declared lost never was: written since) is not copied under its name: it
+     * is kept where it is, the declaration and the lost credential's name are forgotten, the
+     * file is read again at the next call, and this throws. Neither file is read past
+     * {@value #MAX_RECORD_BYTES}.
      */
-    private boolean setAsideLocked(String hash) throws IOException {
+    private void setAsideLocked(String hash) throws IOException {
+        byte[] current = lostRecordLocked(hash);
+        if (current == null) return;  // nothing to keep
+        File target = setAsideFile(hash);
+        if (target.exists()) {
+            keptAlready(target, current);
+            return;
+        }
+        Path temporary = Files.createTempFile(target.getAbsoluteFile().getParentFile().toPath(),
+                target.getName() + ".", ".tmp");
+        try {
+            try (FileOutputStream stream = new FileOutputStream(temporary.toFile())) {
+                stream.write(current);
+                stream.getFD().sync();
+            }
+            try {
+                Files.move(temporary, target.toPath());  // never replaces
+            } catch (FileAlreadyExistsException meanwhile) {
+                keptAlready(target, current);  // another system server's copy
+                return;
+            }
+            SystemServer.log("auth: the lost Windows Hello root's record is kept as "
+                    + target.getName());
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
+    }
+
+    /**
+     * The record's file while it still holds the record declared lost ({@code hash}), or null
+     * when there is no file. A file that holds something else (written since) forgets the
+     * declaration and the lost credential's name, is read again at the next call, and throws.
+     */
+    private byte[] lostRecordLocked(String hash) throws IOException {
         byte[] current;
         try {
             current = readRecordBytes(mFile.toPath());
         } catch (NoSuchFileException gone) {
-            return false;  // nothing to keep
+            return null;
         }
         if (current == null || !hex(sha256(current)).equals(hash)) {
             mSetAside = null;
@@ -878,65 +916,22 @@ final class HelloKeyRoot {
             mLoaded = false;
             throw new IOException("the root's record changed since it was declared lost");
         }
-        File target = setAsideFile(hash);
-        if (target.exists()) {
-            byte[] kept = target.isFile() ? readRecordBytes(target.toPath()) : null;
-            if (!Arrays.equals(kept, current)) {
-                throw new IOException(target.getName() + " holds something else");
-            }
-            SystemServer.log("auth: the lost Windows Hello root's record is already kept as "
-                    + target.getName());
-            return false;
+        return current;
+    }
+
+    /** Throws unless {@code target}, which exists, holds {@code record}'s bytes. */
+    private static void keptAlready(File target, byte[] record) throws IOException {
+        byte[] kept = target.isFile() ? readRecordBytes(target.toPath()) : null;
+        if (!Arrays.equals(kept, record)) {
+            throw new IOException(target.getName() + " holds something else");
         }
-        try {
-            Files.move(mFile.toPath(), target.toPath());  // never replaces
-            SystemServer.log("auth: the lost Windows Hello root's record is kept as "
-                    + target.getName());
-            return true;
-        } catch (NoSuchFileException gone) {
-            return false;  // nothing to keep
-        }
+        SystemServer.log("auth: the lost Windows Hello root's record is already kept as "
+                + target.getName());
     }
 
     /** Where the record DPAPI declared lost ({@code hash}, its SHA-256 in hex) is set aside. */
     private File setAsideFile(String hash) {
         return new File(mFile.getPath() + ".unreadable-" + hash.substring(0, 16));
-    }
-
-    /**
-     * Puts the record that the creation ending now moved aside back in its place when no new
-     * root was written (the setup canceled, declined, refused or failed, or its record not
-     * written): the record stays declared lost in this process and is set aside again before
-     * the next setup's prompts, and the next system server reads it again under the rule of
-     * {@link #badKeyStateLocked}. Only the same bytes (their SHA-256) go back, and only to a
-     * free name: a set-aside file that changed, or a record's file written meanwhile, is left
-     * as it is (both kept; the record's file is then read again at the next call).
-     */
-    private void putBackLocked() {
-        String hash = mMovedAside;
-        if (hash == null) return;
-        mMovedAside = null;
-        if (mRecord != null) return;  // a new root was written
-        File aside = setAsideFile(hash);
-        try {
-            byte[] kept = aside.isFile() ? readRecordBytes(aside.toPath()) : null;
-            if (kept == null || !hex(sha256(kept)).equals(hash)) {
-                SystemServer.log("auth: the lost Windows Hello root's record is not put back: "
-                        + aside.getName() + " no longer holds it");
-                return;
-            }
-            Files.move(aside.toPath(), mFile.toPath());  // never replaces
-            mSetAside = hash;
-            SystemServer.log("auth: no new Windows Hello root was made: the lost root's record"
-                    + " is put back from " + aside.getName());
-        } catch (FileAlreadyExistsException written) {
-            mLoaded = false;
-            SystemServer.log("auth: the lost Windows Hello root's record is not put back: its"
-                    + " file was written meanwhile (both kept)");
-        } catch (IOException | RuntimeException failed) {
-            SystemServer.log("auth: the lost Windows Hello root's record is not put back: "
-                    + failed);
-        }
     }
 
     /**
@@ -1347,12 +1342,13 @@ final class HelloKeyRoot {
                     // The user set the root up: a decline no longer holds, also when the
                     // record cannot be written below.
                     clearDecline("a root is made");
-                    if (mSetAside != null && setAsideLocked(mSetAside)) mMovedAside = mSetAside;
+                    // The lost record's file is checked (and copied, if not yet) again:
+                    // only the record declared lost, or no file, is replaced below.
+                    if (mSetAside != null) setAsideLocked(mSetAside);
                     write(record);
                     mRecord = record;
                     mLoaded = true;
                     mSetAside = null;
-                    mMovedAside = null;
                     stale = mLostCredential;
                     mLostCredential = null;
                 }
@@ -1400,7 +1396,16 @@ final class HelloKeyRoot {
                     synchronized (mLock) {
                         if (mCreation == this) {
                             mCreation = null;
-                            putBackLocked();
+                            if (mRecord == null && mSetAside != null) {
+                                // No new root: a record another system server wrote over
+                                // the lost one meanwhile is read at the next call.
+                                try {
+                                    lostRecordLocked(mSetAside);
+                                } catch (IOException | RuntimeException changed) {
+                                    SystemServer.log("auth: the lost Windows Hello root's"
+                                            + " record after the setup: " + changed);
+                                }
+                            }
                         }
                     }
                 } finally {

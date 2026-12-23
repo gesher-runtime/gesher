@@ -278,25 +278,28 @@ consider only if such machines turn up, without changing the key envelope's cont
     again meanwhile decides nothing (`UNAVAILABLE`). Each is logged as
     `auth.hello-key.root-bad-key-state` once per process and credential.
   - Nothing of a lost root is deleted before the user went through the new setup: a record
-    DPAPI declared lost is moved to `data/system/keystore-root.sealed.unreadable-<hash>`
+    DPAPI declared lost is copied to `data/system/keystore-root.sealed.unreadable-<hash>`
     (the first 16 hex digits of its SHA-256; records set aside earlier are kept, never
     overwritten, and the same bytes already kept under that name are enough) at the
-    generation that creates the new root, before its prompts. If it cannot be moved (the
-    name holds other bytes, the move fails), no setup is shown and the generation is
-    `UNAVAILABLE`, so the user is never prompted for a root that could not be written. If
-    the file no longer holds the record declared lost (another SHA-256: written since), it
-    is not moved under that name: it stays, the declaration is forgotten, the generation is
-    `UNAVAILABLE` without a prompt and the file is read again at the next call. Neither file
-    is read past the largest record (64 KiB): a larger one is not the record declared lost.
-    A setup that ends without a new root (the user cancels or declines it, Windows Hello
-    fails or refuses it, the new record is not written, its process dies) puts the record
-    it set aside back under its own name, so that the next system server reads it again
-    under the rule above (should the declaration have been wrong, the root is back); in
-    this process it stays lost and is set aside again before the next setup's prompts. It
-    goes back only to a free name and only while the set-aside file still holds its bytes
-    (the same SHA-256): a record's file written meanwhile is never overwritten (both are
-    kept, that file read again at the next call), and a set-aside file that changed stays
-    where it is (logged). A credential
+    generation that creates the new root, before its prompts: only bytes whose SHA-256 is
+    the lost record's, through a synced temporary file in the same directory, moved to that
+    name without replacing anything. If it cannot be copied (the name holds other bytes, the
+    write fails), no setup is shown and the generation is `UNAVAILABLE`, so the user is
+    never prompted for a root that could not be written. If the file no longer holds the
+    record declared lost (another SHA-256: written since), it is not copied under that
+    name: it stays, the declaration is forgotten, the generation is `UNAVAILABLE` without a
+    prompt and the file is read again at the next call. Neither file is read past the
+    largest record (64 KiB): a larger one is not the record declared lost. The record's own
+    file is never moved: it stays until the new root's record replaces it, and only after
+    the file and the copy are checked again (still the lost record, or no file; the copy
+    still its bytes). So a setup that ends without a new root (the user cancels or declines
+    it, Windows Hello fails or refuses it, the new record is not written), or a system
+    server that is killed during it (a logoff or shutdown), leaves the record where the
+    next system server reads it again under the rule above (should the declaration have
+    been wrong, the root is back); in this process it stays lost. A record another system
+    server writes meanwhile is never overwritten and never lost: the new root is then not
+    written (`UNAVAILABLE`, its credential deleted), and a setup that ends without one reads
+    that file again at the next call. A credential
     whose name is known (a public key that changed) is deleted only once the new root
     exists, and is kept when the new record cannot be written. A record DPAPI declared lost
     has normally never been opened by the running system server (the rule needs a failure in
@@ -540,9 +543,10 @@ it by sending the user to the screen-lock or biometric setup, which offers the s
   accounts never lost, the probe, two logon sessions read once per process, a process
   without a logon session from Windows never declaring a loss, logged once per process and
   record, a failure remembered for another record, a failure that cannot be remembered, each
-  lost record set aside under its own name before the setup's prompts and none shown when it
-  cannot be or the file changed since, put back when the setup ends without a new root and
-  never over a file written meanwhile, an answer about a record read again meanwhile, the
+  lost record copied aside under its own name before the setup's prompts and none shown when
+  it cannot be or the file changed since, its own file left in place when the setup ends
+  without a new root or its system server dies during it, a record another system server
+  writes during the setup never overwritten, an answer about a record read again meanwhile, the
   old credential deleted only after the new root and kept when the new record is not
   written) against
   other HRESULTs, the creation's waiters and deaths, a

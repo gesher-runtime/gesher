@@ -1773,7 +1773,7 @@ final class UserAuthKeyContracts {
                         && !Arrays.equals(fileBytes(), kept),
                 "the lost record already kept under its name with the same bytes: the new root is made");
 
-        // The file changed since its record was declared lost: never moved under that name.
+        // The file changed since its record was declared lost: never copied under that name.
         fresh();
         Reply restored = rootCall(APP, PID, true, new Client());
         kept = fileBytes();
@@ -1815,14 +1815,15 @@ final class UserAuthKeyContracts {
         check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
                         && keys.count("create") == 2 && keys.credentials.size() == 1
                         && keys.credentials.containsKey(knownName)
-                        && Arrays.equals(fileBytes(), lostFile) && unreadableCount() == 0,
-                "a new record that cannot be written: UNAVAILABLE, the new credential deleted, the lost one kept and the lost record put back (no root replaces it yet)");
+                        && Arrays.equals(fileBytes(), lostFile)
+                        && Arrays.equals(unreadableBytes(lostFile), lostFile) && unreadableCount() == 1,
+                "a new record that cannot be written: UNAVAILABLE, the new credential deleted, the lost one kept and the lost record still in its file (no root replaces it yet), its copy kept aside");
         sealer.onSeal = null;
         check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.OK
                         && keys.count("create") == 3 && !keys.credentials.containsKey(knownName)
                         && keys.credentials.size() == 1
                         && Arrays.equals(unreadableBytes(lostFile), lostFile),
-                "and the lost credential is deleted once a later creation makes the new root, the lost record set aside again");
+                "and the lost credential is deleted once a later creation makes the new root, the lost record's copy kept");
 
         // Through HelloKeyRoot.Dpapi over the natives' stand-in, as the sealer and the account.
         fresh();
@@ -1910,16 +1911,18 @@ final class UserAuthKeyContracts {
 
     /**
      * What becomes of a record DPAPI declared lost when the setup that would replace it ends
-     * without a new root, and the edges of setting it aside.
+     * without a new root, and the edges of setting it aside: it is copied aside before the
+     * prompts and its own file stays until the new root's record replaces it.
      */
     static void rootSetAsideEnds() {
-        // The user cancels the setup: the lost record is put back, never left set aside.
+        // The user cancels the setup: the lost record stays in its file, a copy kept aside.
         byte[] kept = declaredLost();
         keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
         check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.CANCELED
-                        && Arrays.equals(fileBytes(), kept) && unreadableCount() == 0
+                        && Arrays.equals(fileBytes(), kept)
+                        && Arrays.equals(unreadableBytes(kept), kept) && unreadableCount() == 1
                         && keys.count("create") == 2 && declinedFile().exists(),
-                "a setup the user cancels after the lost record was set aside: the record is put back where it was");
+                "a setup the user cancels: the lost record's file is unchanged, and its copy is kept as keystore-root.sealed.unreadable-<hash>");
         check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
                         && rootCall(APP, PID, true, new Client()).status == UserAuthKeys.DECLINED,
                 "it stays lost in this process (NO_ROOT; the decline holds)");
@@ -1933,7 +1936,7 @@ final class UserAuthKeyContracts {
                         && !badKeyStateFile().exists(),
                 "and should the declaration have been wrong (DPAPI opens it again), the same root is back");
 
-        // Every other ending without a new root puts it back too.
+        // Every other ending without a new root leaves it in its file too.
         Object[][] endings = {
                 {"a first signature the user cancels", null, WindowsHelloKeyBackend.USER_CANCELED},
                 {"a create that fails", new Failed(E_FAIL), null},
@@ -1946,8 +1949,8 @@ final class UserAuthKeyContracts {
             if (ending[2] != null) keys.signScript.add(ending[2]);
             int status = rootCall(APP, PID, true, new Client()).status;
             check(status != UserAuthKeys.OK && Arrays.equals(fileBytes(), kept)
-                            && unreadableCount() == 0,
-                    ending[0] + " after the lost record was set aside: the record is put back");
+                            && Arrays.equals(unreadableBytes(kept), kept) && unreadableCount() == 1,
+                    ending[0] + ": the lost record's file is unchanged, its copy kept aside");
         }
         kept = declaredLost();
         keys.createScript.add(WindowsHelloKeyBackend.USER_CANCELED);
@@ -1956,28 +1959,61 @@ final class UserAuthKeyContracts {
         Reply made = rootCall(APP, PID, true, new Client());
         check(made.status == UserAuthKeys.OK && Arrays.equals(unreadableBytes(kept), kept)
                         && unreadableCount() == 1 && !Arrays.equals(fileBytes(), kept),
-                "after a canceled setup put it back, the next setup sets it aside again and makes the root");
+                "after a canceled setup, the next setup makes the root over the lost record, its one copy kept");
 
-        // Nothing is ever overwritten to put it back.
+        // A system server that dies during the setup (finish never runs): nothing is lost.
         kept = declaredLost();
-        byte[] written = "written meanwhile".getBytes(StandardCharsets.US_ASCII);
-        keys.createScript.add(new Before(() -> writeRootFile(written), new Failed(E_FAIL)));
+        final byte[] killed = kept;
+        final boolean[] seen = new boolean[1];
+        keys.createScript.add(new Before(() -> {
+            // The next system server, started while this one's setup is still open.
+            seen[0] = Arrays.equals(fileBytes(), killed)
+                    && Arrays.equals(unreadableBytes(killed), killed)
+                    && newRoot().current().status == UserAuthKeys.NO_ROOT;
+            sealer.restore();
+            HelloKeyRoot.State reread = newRoot().current();
+            seen[0] &= reread.status == UserAuthKeys.OK;
+        }, new Failed(E_FAIL)));
+        rootCall(APP, PID, true, new Client());
+        check(seen[0],
+                "a system server that dies during the setup leaves the lost record in its file: the next one reads it again under the same rule (lost, or its root back once DPAPI opens it)");
+
+        // Another system server's record, written during the setup, is never lost.
+        kept = declaredLost();
+        byte[] valid = kept.clone();
+        valid[7] = sealer.key;  // the same root, sealed again with the user's current key
+        final byte[] other = valid;
+        keys.createScript.add(new Before(() -> writeRootFile(other), new Failed(E_FAIL)));
         check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
-                        && Arrays.equals(fileBytes(), written)
+                        && Arrays.equals(fileBytes(), valid)
                         && Arrays.equals(unreadableBytes(kept), kept),
-                "a record's file written while the setup ran is not overwritten: the lost record stays set aside, both kept");
-        check(rootCall(APP, PID, false, null).status == UserAuthKeys.NO_ROOT
-                        && Arrays.equals(fileBytes(), written),
-                "and that file is read again at the next call (not GKR1: no root)");
+                "a record another system server writes during a setup that ends without a root: kept as written, the lost record's copy kept too");
+        check(root.current().status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and it is read at the next call: its root is OK, no second setup");
         kept = declaredLost();
-        byte[] other = "something else".getBytes(StandardCharsets.US_ASCII);
-        final byte[] lost = kept;
-        keys.createScript.add(new Before(() -> writeFile(unreadableFile(lost), other),
-                new Failed(E_FAIL)));
+        valid = kept.clone();
+        valid[7] = sealer.key;
+        final byte[] overwritten = valid;
+        keys.createScript.add(new Before(() -> writeRootFile(overwritten), Mode.OK));
         check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
-                        && !rootFile().exists()
-                        && Arrays.equals(unreadableBytes(kept), other),
-                "a set-aside file that no longer holds the lost record's bytes is not put back");
+                        && Arrays.equals(fileBytes(), valid) && keys.credentials.size() == 1
+                        && Arrays.equals(unreadableBytes(kept), kept),
+                "a record another system server writes during a setup that makes a root: never overwritten (UNAVAILABLE, the new credential deleted)");
+        check(root.current().status == UserAuthKeys.OK && keys.count("create") == 2,
+                "and it is read at the next call: its root is OK");
+
+        // The copy's name taken by other bytes during the setup: no new root replaces the file.
+        kept = declaredLost();
+        byte[] foreign = "something else".getBytes(StandardCharsets.US_ASCII);
+        final byte[] lost = kept;
+        keys.createScript.add(new Before(() -> {
+            unreadableFile(lost).delete();
+            writeFile(unreadableFile(lost), foreign);
+        }, Mode.OK));
+        check(rootCall(APP, PID, true, new Client()).status == UserAuthKeys.UNAVAILABLE
+                        && Arrays.equals(fileBytes(), kept)
+                        && Arrays.equals(unreadableBytes(kept), foreign),
+                "a set-aside name that holds other bytes when the new root is written: the lost record's file is not replaced (UNAVAILABLE), both kept");
 
         // The record's file removed after it was declared lost: nothing to set aside.
         kept = declaredLost();
