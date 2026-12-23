@@ -174,6 +174,9 @@ after Companion's full verification, the additional policy check hashes its
 753-byte certificate instead of reopening the 4,210,169-byte APK. The test uses
 constructed Android manifest objects on the host; `MicrogTest` retains ART
 parser coverage. These are operation counts, not Windows startup timings.
+With `--release-apk`, the same runner checks that the GmsCore and Companion files
+Setup downloads (the URLs in `gesher.iss`) pass the production addon gates under
+the pinned microG signer; CI downloads them from microG's release for that check.
 
 ## Permissions and application identity
 

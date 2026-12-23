@@ -791,6 +791,38 @@ jobs:
             --apksig "$RUNNER_TEMP/gesher-apksig.jar" \
             --companion-apk "$microg_identity/Companion.apk" --gsf-apk "$microg_identity/GsfProxy.apk"
 
+      - name: Setup's microG release assets carry the pinned microG signer
+        run: |
+          # The GmsCore and Companion files Setup downloads (gesher.iss, the same URLs as
+          # gesher-app-microg.ps1 -AutoDownload), through the production addon gates.
+          microg_release="$RUNNER_TEMP/gesher-microg-release"
+          mkdir -p "$microg_release"
+          mapfile -t urls < <(grep -o "DownloadOptional('https://github.com/microg/GmsCore/releases/download/[^']*\.apk'" \
+            tools/package/gesher.iss | sed "s/^DownloadOptional('//; s/'\$//")
+          if [[ ${#urls[@]} -ne 2 ]]; then
+            echo "Expected the GmsCore and Companion downloads in gesher.iss, found ${#urls[@]}" >&2
+            exit 1
+          fi
+          assets=()
+          for url in "${urls[@]}"; do
+            file=${url##*/}
+            case $file in
+              com.google.android.gms-*.apk) package=com.google.android.gms ;;
+              com.android.vending-*.apk) package=com.android.vending ;;
+              *) echo "Unexpected microG download in gesher.iss: $url" >&2; exit 1 ;;
+            esac
+            curl --fail --location --retry 3 "$url" --output "$microg_release/$file"
+            assets+=(--release-apk "$package=$microg_release/$file")
+          done
+          if [[ "${assets[*]}" != *com.google.android.gms=* || "${assets[*]}" != *com.android.vending=* ]]; then
+            echo "gesher.iss must download both GmsCore and Companion: ${urls[*]}" >&2
+            exit 1
+          fi
+          python3 tools/test_microg_identity.py --java-home "$JAVA_HOME" \
+            --framework-classes out/framework/classes --core-classes out/coremod \
+            --app-classes out/app/gesher-app-classes.jar \
+            --apksig "$RUNNER_TEMP/gesher-apksig.jar" "${assets[@]}"
+
       - name: Android UI mode policy, persistence and activity configuration contracts
         run: |
           python3 tools/test_ui_mode_native.py
