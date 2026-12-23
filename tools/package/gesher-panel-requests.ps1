@@ -125,9 +125,9 @@ function Send-PanelSettingsClosed([string[]] $tokens, [object[]] $mutations = @(
 # dropped on its own: a dropped shown report does not drop the later close report, which
 # still answers the requesting app and releases its screen.
 # On the protected runtime (gesher-app.exe) a delivery can ask Windows for administrator
-# approval. The device answers a status that a later attempt can get past only to a run
-# that was already approved, so retrying one there always means a new approval prompt:
-# such a status is retried once, after $script:PanelVisitApprovalRetrySeconds s, and ends
+# approval. The device answers a status that a later attempt can get past only after an
+# approval was already asked for, so retrying one there asks again (twice when the
+# authority service must be started first): such a status is retried once, after $script:PanelVisitApprovalRetrySeconds s, and ends
 # the report if it comes again. A background worker that failed or returned no result
 # (it could not start, or ended without an exit code) is retried with growing delays.
 # A declined approval, one Windows could not give, one left unanswered until the worker's
@@ -308,9 +308,10 @@ $script:PanelVisitReports = [Collections.Generic.Queue[hashtable]]::new()
 # ERROR_CANCELLED (the user declined) and ERROR_ELEVATION_REQUIRED (Windows could not
 # elevate): never retried. On the protected runtime only the device's answers that a later
 # attempt can get past are retried, as TransientDeviceStatus in private_device_launcher.cc:
-# ERROR_BUSY, ERROR_OPERATION_ABORTED, ERROR_NOT_READY and ERROR_SERVICE_NOT_ACTIVE. The
-# device gives them only after an approved prompt (a sensitive request without elevation
-# gets ERROR_ELEVATION_REQUIRED first, private_device_authority.cc), so a report is
+# ERROR_BUSY, ERROR_OPERATION_ABORTED, ERROR_NOT_READY and ERROR_SERVICE_NOT_ACTIVE. They
+# come only after an approval was asked for (a sensitive request without elevation gets
+# ERROR_ELEVATION_REQUIRED first, private_device_authority.cc; ERROR_SERVICE_NOT_ACTIVE
+# follows the prompt that starts the authority service), so a report is
 # retried once at most after one of them, PanelVisitApprovalRetrySeconds later. A retried
 # report has at most PanelVisitReportAttempts attempts; other retries are 1, 2, 4... s apart.
 $script:PanelVisitElevationRefused = 1223, 740
