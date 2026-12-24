@@ -31,9 +31,12 @@
 #include "socket_shared.h"
 #include "record_lock_descriptors.h"
 #include "../../binder/brokered_network.h"
+#include "../../binder/abstract_names.h"
+#include "binder_wire.h"
 
 namespace ws = gesher::ws;
 namespace abstract_unix = gesher::abstract_unix;
+namespace abstract_names = gesher::abstract_names;
 using gesher::SocketFd;
 using namespace gesher::sock;
 
@@ -159,15 +162,15 @@ bool IsAbstractName(const ws::Address& address) {
   return address.family == ws::Family::kUnix && address.data_len != 0 && address.data[0] == 0;
 }
 
-// This process's abstract namespace (abstract_unix.h): its TEMP directory,
-// keyed by the application's launch identity. Both come from the identity
-// frozen before guest code runs (storage_policy.cc), never from the mutable
-// process environment, so a guest cannot move its names into another
-// application's namespace.
+// The namespace of a process that no broker serves (abstract_names.h
+// kStandalone, abstract_unix.h): its TEMP directory, keyed by the data root
+// it runs on, from the identity frozen before guest code runs
+// (storage_policy.cc). Every such process is unauthenticated, and all of
+// them share the names, as the broker's unauthenticated callers do.
 const abstract_unix::Scope& AbstractScope() {
   static const abstract_unix::Scope scope = [] {
     const gesher::AbstractNamespaceIdentity identity = gesher::ExternalStorageAbstractNamespaceIdentity();
-    return abstract_unix::ScopeFor(identity.temp_directory, identity.package, identity.data_root);
+    return abstract_unix::ScopeFor(identity.temp_directory, identity.data_root);
   }();
   return scope;
 }
@@ -203,8 +206,11 @@ ws::Address NativeUnixAddress(const abstract_unix::Target& target) {
 }
 
 // connect/sendto to an abstract name: its socket file, or ECONNREFUSED when
-// nobody bound the name.
+// nobody bound the name. Only for a process no broker serves: in an
+// environment the broker's table is the one namespace, and a file of this
+// process's own would be another (connect routes by AbstractRoute first).
 bool MapAbstractTarget(ws::Address* address) {
+  if (gesher::BrokeredEnvironment()) return errno = EOPNOTSUPP, false;
   abstract_unix::Target target;
   if (!LocateAbstractName(*address, &target)) return false;
   DWORD error = 0;
@@ -220,6 +226,27 @@ void ReportAbstractName(ws::SocketDescription& description, bool peer, ws::Addre
   std::lock_guard<std::mutex> lock(description.error_mutex);
   const ws::Address& abstract = peer ? description.abstract_peer : description.abstract_local;
   if (abstract.family == ws::Family::kUnix) *address = abstract;
+}
+
+// The protected runtime: a socket this process got through fork, exec or
+// SCM_RIGHTS, or accepted from such a listener, knows only its transport's
+// native name, which is the broker's. The broker reads the socket's native
+// name itself and answers with the abstract name behind it; the description
+// keeps that answer. Any other name is left as it is.
+void ReportProtectedAbstractName(const SocketFd& state, bool peer, ws::Address* address) {
+  if (!gesher::ProtectedAbstractUnix() || address->family != ws::Family::kUnix || address->data_len < 2 ||
+      address->data[0] == 0) return;
+  std::string name;
+  if (gesher::binder_endpoint::AbstractUnix(peer ? gesher::binder_wire::kAbstractPeerName
+                                                 : gesher::binder_wire::kAbstractName,
+                                            reinterpret_cast<HANDLE>(state.socket), {}, &name) != 0 ||
+      name.size() > abstract_unix::kMaxNameBytes) return;
+  ws::Address abstract{ws::Family::kUnix};
+  memcpy(abstract.data + 1, name.data(), name.size());
+  abstract.data_len = name.size() + 1;
+  *address = abstract;
+  std::lock_guard<std::mutex> lock(state.description->error_mutex);
+  (peer ? state.description->abstract_peer : state.description->abstract_local) = abstract;
 }
 
 // A connection accepted from a listener bound to an abstract name has that
@@ -349,9 +376,37 @@ int BindNative(int fd, SocketFd& state, const ws::Address& address, const ws::Ad
   return EndControl(state, ws::Bind(state.socket, address, state.description));
 }
 
-// bind to an abstract name: reserve its hidden socket file, bind that file,
-// and keep the reservation with the description, so the name is free again
-// and the file gone once the description closes.
+// Where an abstract name goes for this socket: the one namespace of the
+// environment, in whichever broker holds it, or, for a process no broker
+// serves, the standalone processes' namespace (abstract_names.h Route).
+abstract_names::Namespace AbstractRoute(const SocketFd& state, const ws::Address& address) {
+  return abstract_names::Route(ManagesUnixBind(state, address), gesher::ProtectedAbstractUnix(),
+                               gesher::BrokeredEnvironment());
+}
+
+std::string_view AbstractNameBytes(const ws::Address& address) {
+  return {reinterpret_cast<const char*>(address.data) + 1, address.data_len - 1};
+}
+
+// bind in the protected runtime: the broker binds this process's native
+// socket in the environment's table (binderd ServeAbstractUnix), and the
+// description keeps the public name for getsockname.
+int BindProtectedAbstract(SocketFd& state, const ws::Address& public_name) {
+  if (public_name.data_len > abstract_unix::kMaxNameBytes + 1) return errno = EINVAL, -1;
+  if (ws::HasDatagramRelay(state.description) || ws::HasLoopbackRelay(state.description))
+    return errno = EINVAL, -1;  // a pair end is connected, never bound to a name here
+  const int error = gesher::binder_endpoint::AbstractUnix(gesher::binder_wire::kAbstractBind,
+      reinterpret_cast<HANDLE>(state.socket), AbstractNameBytes(public_name));
+  if (error != 0) return errno = error, -1;
+  std::lock_guard<std::mutex> lock(state.description->error_mutex);
+  state.description->abstract_local = public_name;
+  return 0;
+}
+
+// bind to an abstract name in a process no broker serves: reserve its hidden
+// socket file, bind that file, and keep the reservation with the
+// description, so the name is free again and the file gone once the
+// description closes.
 int BindAbstract(int fd, SocketFd& state, const ws::Address& public_name) {
   abstract_unix::Target target;
   if (!LocateAbstractName(public_name, &target)) return -1;
@@ -376,6 +431,35 @@ static std::atomic<int> g_inet_allowed{-1};
 static std::atomic<int> g_token_inet_allowed{-1};
 
 namespace gesher {
+// connect in the protected runtime to an abstract name: the broker resolves
+// it in the environment's table, applies Android's connect policy and
+// connects this process's native socket to the name's transport itself
+// (binderd ServeAbstractUnix). Linux's AF_UNIX connect completes at once,
+// whether the socket blocks or not.
+static int ConnectProtectedAbstract(int fd, SocketFd& state, const ws::Address& address) {
+  if (address.data_len > abstract_unix::kMaxNameBytes + 1) return errno = EINVAL, -1;
+  {
+    record_locks::DescriptorGuard descriptor_guard;
+    SocketFd current;
+    if (!LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
+    std::lock_guard<std::mutex> lock(state.description->error_mutex);
+    if (state.description->connect_operation || state.description->legacy_connect_active) return errno = EALREADY, -1;
+    const auto connection = state.description->state.load();
+    if (connection == ws::ConnectState::kConnected) return errno = EISCONN, -1;
+    if (connection == ws::ConnectState::kConnecting) return errno = EALREADY, -1;
+    state.description->legacy_connect_active = true;
+  }
+  const int error = binder_endpoint::AbstractUnix(binder_wire::kAbstractConnect,
+      reinterpret_cast<HANDLE>(state.socket), AbstractNameBytes(address));
+  {
+    std::lock_guard<std::mutex> lock(state.description->error_mutex);
+    state.description->legacy_connect_active = false;
+    if (error == 0) state.description->state.store(ws::ConnectState::kConnected);
+  }
+  if (error != 0) return errno = error, -1;
+  return 0;
+}
+
 // connect to `address`, as the application gave it (a name, abstract or not).
 static int ConnectToAddress(int fd, SocketFd& state, ws::Address address, ConnectObserver observer,
                             void* context) {
@@ -383,7 +467,14 @@ static int ConnectToAddress(int fd, SocketFd& state, ws::Address address, Connec
       address.data_len != 0 && gesher::ManagedUnixAvailable();
   // The broker resolves an abstract name in the environment's one namespace
   // and decides who may connect; the guest never maps it to a native path.
-  const bool brokered_abstract = IsAbstractName(address) && ManagesUnixBind(state, address);
+  const bool abstract = IsAbstractName(address) && !ws::HasDatagramRelay(state.description);
+  const auto route = abstract ? AbstractRoute(state, address) : abstract_names::Namespace::kStandalone;
+  if (abstract && route == abstract_names::Namespace::kUnavailable) return errno = EOPNOTSUPP, -1;
+  if (abstract && route == abstract_names::Namespace::kProtectedBroker) {
+    if (observer != nullptr) return errno = EOPNOTSUPP, -1;
+    return ConnectProtectedAbstract(fd, state, address);
+  }
+  const bool brokered_abstract = abstract && route == abstract_names::Namespace::kManagedBroker;
   if (!brokered_abstract && !MapUnixPath(&address, false, managed_unix)) return -1;
   if (ws::HasDatagramRelay(state.description)) {
     int result, error;
@@ -781,9 +872,13 @@ int bind(int fd, const struct sockaddr* addr, socklen_t len) {
   ws::Address address;
   if (!ToAddress(addr, len, &address)) return -1;
   if (IsAbstractName(address)) {
-    if (ManagesUnixBind(state, address)) return BindNative(fd, state, ws::Address{ws::Family::kUnix}, address);
-    // No managed broker (the protected runtime, a process run alone): round
-    // 1's per-application names, until the broker holds those too.
+    switch (AbstractRoute(state, address)) {
+      case abstract_names::Namespace::kManagedBroker:
+        return BindNative(fd, state, ws::Address{ws::Family::kUnix}, address);
+      case abstract_names::Namespace::kProtectedBroker: return BindProtectedAbstract(state, address);
+      case abstract_names::Namespace::kUnavailable: return errno = EOPNOTSUPP, -1;
+      case abstract_names::Namespace::kStandalone: break;
+    }
     return BindAbstract(fd, state, address);
   }
   const ws::Address public_name = address;
@@ -936,6 +1031,7 @@ int getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
   const int canonical = SharedUnixName(state.description->shared, false, &address);
   if (canonical < 0 || (canonical == 0 && ws::GetSockName(state.socket, &address, state.description) < 0)) return -1;
   if (canonical == 0) ReportAbstractName(*state.description, false, &address);
+  if (canonical == 0) ReportProtectedAbstractName(state, false, &address);
   // An unnamed AF_UNIX socketpair end (ADR 0088, N44), not its loopback
   // transport; a client's hidden name (BindHiddenName) is no name either.
   if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
@@ -954,6 +1050,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* len) {
   const int canonical = SharedUnixName(state.description->shared, true, &address);
   if (canonical < 0 || (canonical == 0 && ws::GetPeerName(state.socket, &address, state.description) < 0)) return -1;
   if (canonical == 0) ReportAbstractName(*state.description, true, &address);
+  if (canonical == 0) ReportProtectedAbstractName(state, true, &address);
   if (IsUnixPairEnd(*state.description) || gesher::IsHiddenUnixName(address)) address = {ws::Family::kUnix};
   return WriteSocketName(address, addr, len);
 }

@@ -1159,6 +1159,46 @@ int binder_endpoint::CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind)
   return reply[1] ? EACCES : 0;
 }
 
+int binder_endpoint::AbstractUnix(uint32_t kind, HANDLE socket, std::string_view name, std::string* reported) {
+  // Only the protected runtime's broker serves this; a refusal of the lane
+  // itself is EOPNOTSUPP, never a namespace of another kind.
+  if (!ProtectedBinderEndpoint() || !socket || name.size() > 107) return EOPNOTSUPP;
+  const std::wstring pipe_name = RecordPipeName(); if (pipe_name.empty()) return EOPNOTSUPP;
+  RecordPipe pipe{ConnectPipe(pipe_name)}; DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return EOPNOTSUPP;
+  Message request; request.Put<uint32_t>(wire::kAbstractUnix); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
+  request.Put<uint32_t>(kind); request.Put<uint64_t>(reinterpret_cast<uintptr_t>(socket));
+  request.Put<uint32_t>(static_cast<uint32_t>(name.size()));
+  request.bytes.insert(request.bytes.end(), name.begin(), name.end());
+  const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); std::memcpy(request.bytes.data(), &size, 4);
+  const auto deadline = GetTickCount64() + 10000;
+  uint32_t length = 0;
+  int32_t status = 0;
+  if (!binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), static_cast<DWORD>(request.bytes.size()),
+                                  true, deadline) ||
+      !binder_bootstrap::Transfer(pipe.handle, &length, sizeof(length), false, deadline) ||
+      length < sizeof(status) || length > sizeof(status) + sizeof(uint32_t) + 107 ||
+      !binder_bootstrap::Transfer(pipe.handle, &status, sizeof(status), false, deadline) ||
+      !Current().VerifyPipe(pipe.handle))
+    return EOPNOTSUPP;
+  std::string name_bytes;
+  if (length > sizeof(status)) {
+    uint32_t name_length = 0;
+    if (status != 0 || !reported || length < sizeof(status) + sizeof(name_length) ||
+        !binder_bootstrap::Transfer(pipe.handle, &name_length, sizeof(name_length), false, deadline) ||
+        name_length != length - sizeof(status) - sizeof(name_length))
+      return EOPNOTSUPP;
+    name_bytes.resize(name_length);
+    if (name_length && !binder_bootstrap::Transfer(pipe.handle, name_bytes.data(), name_length, false, deadline))
+      return EOPNOTSUPP;
+  }
+  uint32_t acknowledgment[]{sizeof(uint32_t), 1};
+  if (!binder_bootstrap::Transfer(pipe.handle, acknowledgment, sizeof(acknowledgment), true, deadline)) return EOPNOTSUPP;
+  if (status > 0 || status < -4095) return EOPNOTSUPP;
+  if (status == 0 && reported) *reported = std::move(name_bytes);
+  return -status;
+}
+
 HANDLE binder_endpoint::OpenLoopbackRelay(const loopback_relay::Request& operation) {
   if (!(operation.reserved == loopback_relay::kLocalRequest ? UsesProtectedIpc() : UsesProtectedNetwork())) return INVALID_HANDLE_VALUE;
   const std::wstring name = RecordPipeName();

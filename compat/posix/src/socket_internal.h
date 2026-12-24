@@ -569,6 +569,12 @@ bool UnixRightsAvailable();
 // Broker-managed AF_UNIX endpoints (bind/listen/connect/pair registration).
 // The protected endpoint keeps its relay sockets and has no such broker.
 bool ManagedUnixAvailable();
+// The protected runtime's broker holds this process's abstract AF_UNIX
+// names (binder_wire.h kAbstractUnix), for its native sockets.
+bool ProtectedAbstractUnix();
+// A broker serves this process (either runtime): its environment's one
+// abstract namespace is the broker's (abstract_names.h Route).
+bool BrokeredEnvironment();
 // Compatibility probe for the process regression fixture only. Rights v11
 // refuses this retired split deposit with EOPNOTSUPP and zero token words.
 // Production sendmsg uses PrepareSocketSend/SendPreparedSocket so descriptors

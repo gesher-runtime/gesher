@@ -365,7 +365,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'APK information file test compilation failed' }
           & .\apk-info-file-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'APK information file parsing checks failed' }
-      - name: Abstract AF_UNIX names over real Winsock AF_UNIX sockets (#733)
+      - name: Abstract AF_UNIX names of processes no broker serves, over real Winsock AF_UNIX sockets (#733)
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |

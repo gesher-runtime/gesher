@@ -1,10 +1,15 @@
 // gesher-base: Linux's abstract AF_UNIX namespace (unix(7), "Abstract
-// sockets") on Windows, whose AF_UNIX knows only pathnames.
+// sockets") on Windows, whose AF_UNIX knows only pathnames, for processes
+// that no broker serves (abstract_names.h Namespace::kStandalone). In a
+// Gesher environment, either runtime, the broker holds the one namespace and
+// none of this is used.
 //
-// An abstract name lives in a scope: one application's processes. Each name
-// is a hidden socket file in the scope's directory, named by a hash of the
-// scope key and the name's bytes (embedded NULs included), so the file system
-// gives it the cross-process reach and the Windows ACLs of that directory.
+// An abstract name lives in a scope: the standalone processes that run on
+// one data root, all of them unauthenticated, as the broker's
+// unauthenticated callers are one class. Each name is a hidden socket file
+// in the scope's directory, named by a hash of the scope key and the name's
+// bytes (embedded NULs included), so the file system gives it the
+// cross-process reach and the Windows ACLs of that directory.
 // A lock file held open without sharing by the binding process makes the
 // name busy (EADDRINUSE) only while that process is alive: a crashed owner's
 // leftovers are free for the next bind. Win32 only, no Linux headers, so a
@@ -45,12 +50,10 @@ enum class Status {
   kFailed,      // a Windows call failed; see the returned error
 };
 
-// The scope of a process: its TEMP directory, which the protected runtime
-// makes private to one application and shared by all its processes, and the
-// application's identity, which separates applications that share TEMP
-// (the developer device and standalone runs, under one Windows user).
-Scope ScopeFor(std::wstring temporary_directory, std::string_view package,
-               std::wstring_view data_root);
+// The scope of a standalone process: its TEMP directory, and the data root
+// it runs on, which separates standalone runs on different data roots that
+// share TEMP. No application identity: nothing authenticates one here.
+Scope ScopeFor(std::wstring temporary_directory, std::wstring_view data_root);
 
 // The socket file of `name` in `scope`. The directory's 8.3 short form is
 // used when the full path would not fit sun_path.

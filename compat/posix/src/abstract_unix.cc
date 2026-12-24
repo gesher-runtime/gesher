@@ -86,12 +86,10 @@ bool IsMissing(DWORD error) {
 
 }  // namespace
 
-Scope ScopeFor(std::wstring temporary_directory, std::string_view package,
-               std::wstring_view data_root) {
+Scope ScopeFor(std::wstring temporary_directory, std::wstring_view data_root) {
   Scope scope;
   scope.directory = std::move(temporary_directory);
-  scope.key.assign(package);
-  scope.key += '|';
+  scope.key = "standalone|";
   scope.key += Utf8(data_root);
   return scope;
 }

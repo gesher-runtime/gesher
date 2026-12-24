@@ -98,6 +98,8 @@ std::string Device() {
   return device != nullptr ? device : "";
 }
 
+bool NamesBrokerDevice() { return !Device().empty(); }
+
 // One connection per process, one request at a time.
 std::mutex g_mutex;
 HANDLE g_pipe = INVALID_HANDLE_VALUE;
@@ -488,6 +490,10 @@ bool UnixRightsAvailable() {
 bool ManagedUnixAvailable() {
   return !ProtectedBinderEndpoint() && Doorbell() != nullptr && Positions() != nullptr;
 }
+
+bool ProtectedAbstractUnix() { return ProtectedBinderEndpoint() != nullptr; }
+
+bool BrokeredEnvironment() { return ProtectedBinderEndpoint() != nullptr || NamesBrokerDevice(); }
 
 void StartStream(uint16_t port) {
   for (bool sent : {true, false}) {
