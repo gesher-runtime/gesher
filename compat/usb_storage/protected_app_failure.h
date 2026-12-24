@@ -51,7 +51,7 @@ inline Admission Admit(const Caller& caller, const runtime_wire::Request& reques
   if (request.operation != runtime_wire::Operation::kReportWebViewFailure) return Admission::kInvalid;
   if (payload_bytes || request.payload_bytes || request.pid || request.uid || request.target_sdk ||
       request.flags || request.start_time || request.start_sequence || request.lifetime_milliseconds ||
-      request.reserved || request.standard_handles[0] || request.standard_handles[1] ||
+      request.launch_policy || request.standard_handles[0] || request.standard_handles[1] ||
       request.standard_handles[2]) return Admission::kInvalid;
   if (!caller.initialized || caller.system_server || caller.operator_process || caller.fork_child ||
       !caller.root_process || caller.uid < 10000 || caller.uid > 19999 || caller.installation_revoked)
