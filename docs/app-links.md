@@ -175,6 +175,51 @@ its rows encode it), in the background, and each control shows what the
 device answers. Choices are logged in the system server's log and kept in
 `data/system/domain-verification` like the rest of the state.
 
+## Open a link in an app
+
+A link that an app declares but has not verified, and that the user has not
+selected for it, opens in the PC's browser, as on Android. On a phone the user
+can still open such a link in the app, for example by choosing the app when it
+asks. A confirmation link that a payment app sends by email (issue #958) is the
+usual case: its site asks for it to be opened on the phone, and the PC's
+browser cannot help.
+
+The Control Center's **Settings > Apps > Open a link in an app** does this on
+the PC. The user pastes the link and selects **Find apps**. The Control Center
+lists the installed apps whose own filters open the link, and the chosen app
+gets it:
+
+- **Which links.** Only absolute `http` and `https` links with a host, at most
+  2048 characters. The pasted text is trimmed and passed on in its encoded
+  form: an internationalized host as punycode, spaces and quotes escaped. A
+  link with a user name and password, another scheme, or no scheme at all is
+  refused with a message, before the device is asked. Custom schemes already
+  reach their app from Windows (the URL protocols, docs/installer.md).
+- **Which apps.** `gesher-app view-targets URL` (`com.gesher.app.ViewTargets`)
+  asks the package manager, for each installed package, about the intent that
+  `view` starts: `ACTION_VIEW` of the link with `BROWSABLE`, restricted to that
+  package, as a default-only query (`MATCH_DEFAULT_ONLY`, as an activity
+  start). A package-restricted intent is not a domain verification intent, so
+  the package's own filters decide, by scheme, host and path, whatever the
+  verification state. Only exported activities count. A browser APK opens
+  every link and is listed too. The Windows browser and URI handler stand-ins
+  are not listed, since the PC's browser is where the link already opens. The
+  answer is one `view-targets TAB count TAB N` row, then a `view-targets TAB
+  app TAB PACKAGE` row for each package. The Control Center shows the apps by
+  their labels.
+- **No app.** When no installed app opens the link, the dialog says so. It
+  offers no forced open.
+- **Opening.** With one app listed, it is chosen at once. With several, the
+  user chooses. **Open** runs `gesher-app view PACKAGE URL`, the command an
+  app's URL protocol runs. The dialog closes once the activity has started, and
+  otherwise says that the link could not be opened. On a protected device,
+  `view` is an elevated command, so Windows may ask for administrator approval
+  first. Listing the apps is not elevated: on a protected device it is the
+  read-only operator command 18.
+
+Choosing an app here opens one link once. It does not change the app's Open by
+default state.
+
 ## Not implemented yet
 
 - A default-browser setting: users cannot choose a browser APK as their
@@ -208,3 +253,12 @@ encoding. `SpecialAccessTest` covers its `gesher` transaction and launcher rows,
 `ControlCenterHost` the request record, and the Windows checks
 `ControlPanelRequestChecks.ps1` and `ControlPanelOpenByDefaultChecks.ps1` the
 Control Center's request handling, parsing, argument checks and WPF screen.
+`AppLinksResolutionFixture` also runs `ViewTargets` against production
+`PackageManagerService` resolution, before and after a host is verified: every
+app whose filters open a link is listed, a path-restricted filter only for its
+paths, an unexported activity and the Windows stand-ins never, and the listed
+app's `view` intent resolves to it. `private_device_launcher_test` covers the
+read-only `view-targets` route, and `ControlPanelOpenLinkChecks.ps1` covers
+the Control Center's link checks, its parsing of the rows, the launcher's
+process boundary (the link reaches `gesher-app` unchanged) and the WPF
+dialog.

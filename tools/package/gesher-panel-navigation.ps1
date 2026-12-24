@@ -30,7 +30,7 @@ $homeClearSearch = $window.FindName('AndroidHomeClearSearch')
 
 $script:AndroidRoutes = @(
     @{ Key='device'; Id='Device'; Label='android_device'; Match='runtime device start stop nfc reader contactless מכשיר הפעלה קורא כרטיסים' },
-    @{ Key='apps'; Id='Apps'; Label='android_all_apps'; Match='applications apps permissions אפליקציות הרשאות' },
+    @{ Key='apps'; Id='Apps'; Label='android_all_apps'; Match='applications apps permissions links open link אפליקציות הרשאות קישור קישורים' },
     @{ Key='battery'; Id='Battery'; Label='android_battery'; Match='battery power percent charging סוללה טעינה אחוזים' },
     @{ Key='storage'; Id='Storage'; Label='cp_pc_storage_title'; Match='storage drives disks PC folders אחסון כוננים מחשב תיקיות' },
     @{ Key='notifications'; Id='Notifications'; Label='android_notifications'; Match='notification popup alerts heads up התראות קופצות הודעות' },
