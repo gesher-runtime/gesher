@@ -168,8 +168,9 @@ $btnInstallUpdate = [Windows.Controls.Button]::new()
 $btnReopenPanel = [Windows.Controls.Button]::new()
 $servicesCards = [Windows.Controls.StackPanel]::new()
 $applicationsSection = [Windows.Controls.GroupBox]::new()
-# The home screen's Install protected runtime button (gesher-panel-protected-runtime.ps1).
-$script:ProtectedRuntimeView = @{ Card = [Windows.Controls.Border]::new(); Button = [Windows.Controls.Button]::new() }
+# The home screen's Install and Update protected runtime buttons (gesher-panel-protected-runtime.ps1).
+$script:ProtectedRuntimeView = @{ Card = [Windows.Controls.Border]::new(); Button = [Windows.Controls.Button]::new()
+    UpdateCard = [Windows.Controls.Border]::new(); UpdateButton = [Windows.Controls.Button]::new() }
 try {
     # The real panel loads its UI helper before starting an action. Warm that
     # parent-only language reader before varying TEMP beyond the ANSI code page;
@@ -279,7 +280,7 @@ exit $cfg.MicrogExit
     Assert-Action ($worker -and -not $worker.Handle.IsCompleted) 'Start waited for the blocking helper'
     Assert-Action ($script:IsBusy -and -not $btnToggleDevice.IsEnabled -and -not $servicesCards.IsEnabled -and
         -not $applicationsSection.IsEnabled -and -not $window.AllowDrop -and -not $btnInstallUpdate.IsEnabled -and
-        -not $script:ProtectedRuntimeView.Button.IsEnabled) 'Mutation controls remained enabled'
+        -not $script:ProtectedRuntimeView.Button.IsEnabled -and -not $script:ProtectedRuntimeView.UpdateButton.IsEnabled) 'Mutation controls remained enabled'
     Assert-Action (-not (Start-PanelAction 'Device' @{ Command = 'shutdown' })) 'Concurrent mutation was admitted'
     Assert-Action (-not (Test-PanelActionClose)) 'Close abandoned an active mutation'
     Assert-Action ($statusMessage.Text -eq (Get-GesherText 'cp_action_finish')) 'Deferred close did not explain itself'
@@ -287,7 +288,7 @@ exit $cfg.MicrogExit
     Assert-Action ($script:PumpTicks -ge 3) 'WPF dispatcher did not keep ticking during helper execution'
     Assert-Action ($worker.Disposed -and -not $script:ActionState.Worker -and -not $script:IsBusy) 'Completed worker was retained or busy state stuck'
     Assert-Action ($btnToggleDevice.IsEnabled -and $servicesCards.IsEnabled -and $applicationsSection.IsEnabled -and $window.AllowDrop -and
-        $script:ProtectedRuntimeView.Button.IsEnabled) 'Controls did not recover after completion'
+        $script:ProtectedRuntimeView.Button.IsEnabled -and $script:ProtectedRuntimeView.UpdateButton.IsEnabled) 'Controls did not recover after completion'
     Assert-Action ($script:Refreshes -eq 1 -and $script:Messages.Count -eq 0) "Successful action did not complete once (refreshes=$script:Refreshes errors=$($script:Messages | ConvertTo-Json -Compress))"
     Complete-PanelAction
     Assert-Action ($script:Refreshes -eq 1) 'Completion executed twice'

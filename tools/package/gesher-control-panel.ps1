@@ -262,10 +262,17 @@ $btnMicrogSettings.Add_Click({
 . (Join-Path $here 'gesher-panel-repair.ps1')
 . (Join-Path $here 'gesher-panel-data-conflict.ps1')
 . (Join-Path $here 'gesher-panel-protected-runtime.ps1')
-# The home screen's card offering to install the protected runtime (portable Gesher, issue
-# #947). Its button is the only place the runtime's Setup is started from.
+# The home screen's cards offering to install the protected runtime (portable Gesher, issue
+# #947) or to update an older one. Their buttons are the only places the runtime's Setup is
+# started from.
 $script:ProtectedRuntimeView = @{ Card = $window.FindName('ProtectedRuntimeCard'); Button = $window.FindName('BtnInstallProtectedRuntime') }
+$script:ProtectedRuntimeView.UpdateCard = $window.FindName('ProtectedRuntimeUpdateCard')
+$script:ProtectedRuntimeView.UpdateButton = $window.FindName('BtnUpdateProtectedRuntime')
 $script:ProtectedRuntimeView.Button.Add_Click({
+    if ($script:IsBusy) { return }
+    [void](Start-PanelProtectedRuntimeSetup)
+})
+$script:ProtectedRuntimeView.UpdateButton.Add_Click({
     if ($script:IsBusy) { return }
     [void](Start-PanelProtectedRuntimeSetup)
 })

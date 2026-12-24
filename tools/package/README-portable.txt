@@ -50,7 +50,12 @@ directory (or the runtime directory of a flat portable installation). Back up Da
 first. Never install the standard mode over a portable runtime directory.
 A portable update replaces the runtime files in App and Gesher.exe and keeps Data.
 Unlike the standard Setup, it does not install or update the protected runtime on
-the PC, so apps keep running on the version installed earlier. After updating,
-run App\protected-runtime-setup.exe again and approve the administrator prompt.
-The Control Center's "Install protected runtime" button appears only while the
-protected runtime is not installed on the PC at all.
+the PC, so apps keep running on the version installed earlier, and some apps or
+actions may fail until it is updated. When the protected runtime installed on the
+PC is older than this portable copy, the Control Center's home screen shows "The
+protected runtime on this PC is older than this Gesher" with an "Update protected
+runtime" button. Click it and approve the administrator prompt. Nothing is
+updated until you click it. Updating stops the device and closes open Android
+apps; if the device is running, the Control Center asks first. You can also run
+App\protected-runtime-setup.exe again yourself and approve the administrator
+prompt. The button does not appear when the installed version cannot be read.
