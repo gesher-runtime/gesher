@@ -818,6 +818,12 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   // the user's choices (allow, deny, select, unselect) are.
   else if (command == L"open-by-default" && argc == start + 2)
     request.operation = PrivateDeviceOperation::kOpenByDefaultStatus;
+  // Which installed apps open a link (the Control Center's "Open a link in an app") is a
+  // read as well; opening it in one of them stays the sensitive view command.
+  else if (command == L"view-targets") {
+    if (argc != start + 2) return ERROR_INVALID_PARAMETER;
+    request.operation = PrivateDeviceOperation::kViewTargets;
+  }
   else if (command == L"app-isolation" && (argc == start + 2 ||
       (argc == start + 3 && std::wstring_view(argv[start + 2]) == L"status"))) {
     request.operation = PrivateDeviceOperation::kIsolationStatus;

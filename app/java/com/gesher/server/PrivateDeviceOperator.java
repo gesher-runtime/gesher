@@ -257,6 +257,13 @@ public final class PrivateDeviceOperator {
                     result = com.gesher.app.Launcher.openByDefault(service, List.of(packageName(args.get(0))), System.out);
                     break;
                 }
+                case 18: {
+                    if (args.size() != 1) throw new IllegalArgumentException("Expected one link");
+                    // Read-only: which installed apps open the link (ViewTargets); opening it
+                    // in one stays the elevated view command.
+                    result = com.gesher.app.ViewTargets.run(packages(), args.get(0), System.out);
+                    break;
+                }
                 default: throw new IllegalArgumentException("Unknown private command");
             }
         } catch (Throwable failure) {
