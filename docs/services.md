@@ -265,7 +265,17 @@ Behaviour, in short (details in the classes' comments and ADR 0038):
   Android's read rules stay: only the app whose window has Windows' input
   focus, the default input method, or a holder of
   `READ_CLIPBOARD_IN_BACKGROUND` reads the clip, AppOps allowing, and nothing
-  while the Windows session is locked (tests/clipboard/README.md). On the
+  while the Windows session is locked (tests/clipboard/README.md). A clip
+  the app marks sensitive (`ClipDescription.EXTRA_IS_SENSITIVE` in its
+  description's extras, as for a password or a one-time code) stays out of
+  Windows' clipboard history (Win+V) and cloud clipboard sync: it goes on
+  the clipboard with Windows' documented formats
+  `ExcludeClipboardContentFromMonitorProcessing`, and
+  `CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` as a DWORD
+  0 (`compat/windows/clipboard_publication.cc`); a sensitive clip whose
+  formats cannot be registered is not written. It is still pasted as usual.
+  This holds on the desktop device and on the installed device (the write's
+  `kWriteSensitive` flag); a cohost's clip does not carry the marker. On the
   installed device the system server runs in an AppContainer under the
   runtime's own identity, which Windows does not let read the desktop
   user's clipboard in the background or open the foreground window's
@@ -274,7 +284,8 @@ Behaviour, in short (details in the classes' comments and ADR 0038):
   (`compat/windows/brokered_clipboard_wire.h`): the host makes only the
   Windows calls (clipboard sequence, text and HTML, writes and clears, the
   session's lock state, the foreground window's process id and when it was
-  sampled) and every Android decision stays in `ClipboardService`. The
+  sampled, and whether a written clip is sensitive) and every Android
+  decision stays in `ClipboardService`. The
   foreground process counts only when this server started it before that
   sample (`Zygote.startTime`, confirmed running by the authority).
   Primary-clip listeners there are fed by polling the sequence every 250 ms

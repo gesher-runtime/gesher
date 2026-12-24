@@ -127,12 +127,13 @@ class WindowsBackend final : public Backend {
     return read;
   }
 
-  uint32_t Write(const Snapshot& clip) override {
+  uint32_t Write(const Snapshot& clip, bool sensitive) override {
     uint32_t sequence = 0;
     const uint8_t* image = clip.has_image && !clip.image.empty() ? clip.image.data() : nullptr;
     const size_t image_size = image ? clip.image.size() : 0;
     return PublishClipboard(clip.text, clip.has_text, clip.has_html ? clip.html : std::u16string(),
-                            image, image_size, &sequence) ? sequence : 0;
+                            image, image_size, sensitive ? ClipSensitivity::kSensitive : ClipSensitivity::kNormal,
+                            &sequence) ? sequence : 0;
   }
 
   uint32_t Clear() override {
@@ -170,7 +171,7 @@ void Serve(HANDLE pipe, const std::function<bool()>& live) {
     pause = 1;
     Header request;
     if (!Transfer(pipe, &request, sizeof(request), false, Deadline(0, 1500)) ||
-        request.magic != kMagic || request.bytes > kMaxPayload) break;
+        request.magic != kMagic || request.bytes > kMaxRequestPayload) break;
     std::vector<uint8_t> payload(request.bytes);
     if (request.bytes && !Transfer(pipe, payload.data(), request.bytes, false, Deadline(request.bytes, 1500))) break;
     // Every answer is for the live system server that asked.
@@ -201,7 +202,7 @@ void ServeBrokeredClipboard(HANDLE pipe, const std::function<bool()>& live) {
 bool Exchange(HANDLE pipe, uint32_t op, const std::vector<uint8_t>& payload,
               int32_t* status, std::vector<uint8_t>* reply) try {
   reply->clear();
-  if (pipe == nullptr || pipe == INVALID_HANDLE_VALUE || payload.size() > kMaxPayload) return false;
+  if (pipe == nullptr || pipe == INVALID_HANDLE_VALUE || payload.size() > kMaxRequestPayload) return false;
   Header request{kMagic, op, static_cast<uint32_t>(payload.size())};
   if (!Transfer(pipe, &request, sizeof(request), true, Deadline(0, 1500)) ||
       (!payload.empty() && !Transfer(pipe, const_cast<uint8_t*>(payload.data()),

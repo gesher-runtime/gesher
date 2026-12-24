@@ -18,12 +18,16 @@ import java.util.function.BooleanSupplier;
  * to the desktop-user media host, which makes only the Windows calls. Every Android
  * decision (focus, default IME, AppOps, device lock) stays in {@link ClipboardService}.
  * The host carries text and HTML; images copied in Windows are not read through it.
+ * A write tells the host whether the app marked the clip sensitive, so that Windows keeps
+ * it out of clipboard history and cloud clipboard sync.
  */
 final class BrokeredClipboard implements ClipboardService.Host {
     static final int STATE = 1;
     static final int READ = 2;
     static final int WRITE = 3;
     static final int CLEAR = 4;
+    /** WRITE's flags, before its snapshot: the clip is sensitive (EXTRA_IS_SENSITIVE). */
+    static final int WRITE_SENSITIVE = 1;
     private static final byte[] EMPTY = new byte[0];
     private static final int STATE_BYTES = 3 * Integer.BYTES + Long.BYTES;
 
@@ -131,8 +135,16 @@ final class BrokeredClipboard implements ClipboardService.Host {
         return new ClipboardService.Sample(clip.sequence(), clip);
     }
 
-    @Override public int write(String text, String html, byte[] image) {
-        byte[] frame = CohostClipboard.encode(new ClipboardService.Snapshot(0, text, html, image));
+    /** WRITE's payload: {flags} then CohostClipboard's snapshot; null when it is too large. */
+    static byte[] writeFrame(String text, String html, byte[] image, boolean sensitive) {
+        byte[] snapshot = CohostClipboard.encode(new ClipboardService.Snapshot(0, text, html, image));
+        if (snapshot == null) return null;
+        return ByteBuffer.allocate(Integer.BYTES + snapshot.length)
+                .putInt(sensitive ? WRITE_SENSITIVE : 0).put(snapshot).array();
+    }
+
+    @Override public int write(String text, String html, byte[] image, boolean sensitive) {
+        byte[] frame = writeFrame(text, html, image, sensitive);
         return frame == null ? 0 : sequenceFrom(exchange(WRITE, frame));
     }
 

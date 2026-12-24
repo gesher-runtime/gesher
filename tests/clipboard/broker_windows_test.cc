@@ -65,13 +65,45 @@ std::u16string WindowsText() {
   return text;
 }
 
-std::vector<uint8_t> TextFrame(const std::u16string& text) {
+std::vector<uint8_t> TextFrame(const std::u16string& text, bool sensitive = false) {
   broker::Snapshot clip;
   clip.has_text = true;
   clip.text = text;
   std::vector<uint8_t> frame;
-  Check(broker::EncodeSnapshot(clip, &frame), "encode");
+  Check(broker::EncodeWrite(clip, sensitive, &frame), "encode");
   return frame;
+}
+
+// Windows' documented formats that keep a clip out of clipboard history and
+// cloud clipboard, registered by name here independently of the product:
+// present (the two DWORDs zero) exactly for a sensitive write.
+bool SensitiveFormats(bool expected) {
+  const wchar_t* const names[] = {L"ExcludeClipboardContentFromMonitorProcessing",
+                                  L"CanIncludeInClipboardHistory", L"CanUploadToCloudClipboard"};
+  for (const wchar_t* name : names) {
+    const UINT format = RegisterClipboardFormatW(name);
+    if (!format || (IsClipboardFormatAvailable(format) != 0) != expected) return false;
+    if (!expected || name == names[0]) continue;
+    bool opened = false;
+    for (int i = 0; i < 50; ++i) {
+      opened = OpenClipboard(nullptr) != FALSE;
+      if (opened) break;
+      Sleep(10);
+    }
+    if (!opened) return false;
+    DWORD flag = 1;
+    if (HANDLE data = GetClipboardData(format)) {
+      if (GlobalSize(data) >= sizeof(flag)) {
+        if (const void* bytes = GlobalLock(data)) {
+          std::memcpy(&flag, bytes, sizeof(flag));
+          GlobalUnlock(data);
+        }
+      }
+    }
+    CloseClipboard();
+    if (flag != 0) return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -87,6 +119,7 @@ int main() {
     Check(broker::DecodeSequence(Ask(pipe.client, broker::kWrite, TextFrame(from_app), broker::kOk), &written) &&
           written != 0 && written == GetClipboardSequenceNumber(), "write receipt");
     Check(WindowsText() == from_app, "app clip on Windows' clipboard");
+    Check(SensitiveFormats(false), "an ordinary clip is left to clipboard history and cloud sync");
 
     // State: the same sequence and a 20-byte sample.
     const auto state = Ask(pipe.client, broker::kState, {}, broker::kOk);
@@ -122,8 +155,17 @@ int main() {
           "clear receipt");
     Check(!IsClipboardFormatAvailable(CF_UNICODETEXT), "cleared");
 
+    // A clip the app marked sensitive keeps out of clipboard history and cloud sync.
+    const std::u16string secret = u"one-time code 271828";
+    uint32_t sensitive = 0;
+    Check(broker::DecodeSequence(Ask(pipe.client, broker::kWrite, TextFrame(secret, true), broker::kOk),
+                                 &sensitive) && sensitive != 0 && sensitive == GetClipboardSequenceNumber(),
+          "sensitive write receipt");
+    Check(WindowsText() == secret && SensitiveFormats(true), "a sensitive clip carries the exclusion formats");
+
     // The app's clip again, then an unknown request: the host ends the connection.
     Ask(pipe.client, broker::kWrite, TextFrame(from_app), broker::kOk);
+    Check(SensitiveFormats(false), "the next ordinary clip drops the exclusion formats");
     Ask(pipe.client, 99, {}, broker::kInvalid);
     host.join();
     CloseHandle(pipe.client);
@@ -131,6 +173,23 @@ int main() {
   }
   // The host's publication was flushed when it ended: the clip outlives it.
   Check(WindowsText() == from_app, "clip kept after the host ended");
+
+  {
+    // A sensitive clip flushed at the host's end keeps its exclusion formats; a
+    // write with an unknown flag is invalid and leaves the clipboard alone.
+    Connection pipe = Connect();
+    std::thread host([&] { broker::ServeBrokeredClipboard(pipe.server, [] { return true; }); });
+    const std::u16string secret = u"Gesher sensitive \u05e1\u05d5\u05d3";
+    Ask(pipe.client, broker::kWrite, TextFrame(secret, true), broker::kOk);
+    std::vector<uint8_t> unknown = TextFrame(u"never written", true);
+    unknown[3] = 2;
+    Ask(pipe.client, broker::kWrite, unknown, broker::kInvalid);
+    host.join();
+    CloseHandle(pipe.client);
+    CloseHandle(pipe.server);
+    Check(WindowsText() == secret, "an unknown write flag never reaches Windows' clipboard");
+    Check(SensitiveFormats(true), "the flushed sensitive clip keeps its exclusion formats");
+  }
 
   {
     // An idle host whose system server is gone ends within its one-second check,
@@ -146,6 +205,7 @@ int main() {
     Check(!broker::Exchange(pipe.client, broker::kState, {}, &status, &reply), "no answer after the host ended");
     CloseHandle(pipe.client);
   }
-  std::puts("brokered clipboard host: write, state, read, clear, invalid request and flush on Windows' clipboard");
+  std::puts("brokered clipboard host: write, sensitive write, state, read, clear, invalid request and flush "
+            "on Windows' clipboard");
   return 0;
 }

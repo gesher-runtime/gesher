@@ -12,7 +12,8 @@ import java.util.function.BooleanSupplier;
 /**
  * The production BrokeredClipboard on a host JVM (tools/test_clipboard_broker.py), over
  * stand-ins for its boundaries (tests/clipboard/brokered-host): which foreground process
- * counts, one STATE exchange per read access, and the idle close of the connection.
+ * counts, one STATE exchange per read access, a write's sensitive flag, and the idle close
+ * of the connection.
  */
 public final class BrokeredClipboardHost {
     private static int sChecks;
@@ -85,6 +86,38 @@ public final class BrokeredClipboardHost {
         clipboard.removeListener(null);
     }
 
+    static void writes() {
+        // {flags} then CohostClipboard's snapshot: broker_wire_test.cc decodes these bytes.
+        byte[] snapshot = {0, 0, 0, 0, 0, 0, 0, 2, -1, -1, -1, -1, -1, -1, -1, -1, 0x00, 0x41, 0x05, (byte) 0xd0};
+        byte[] sensitive = ByteBuffer.allocate(4 + snapshot.length).putInt(1).put(snapshot).array();
+        byte[] plain = ByteBuffer.allocate(4 + snapshot.length).putInt(0).put(snapshot).array();
+        check(BrokeredClipboard.WRITE_SENSITIVE == 1, "the sensitive flag is the wire's kWriteSensitive");
+        check(java.util.Arrays.equals(BrokeredClipboard.writeFrame("A\u05D0", null, null, true), sensitive),
+                "a sensitive write's frame: flag 1, then the snapshot");
+        check(java.util.Arrays.equals(BrokeredClipboard.writeFrame("A\u05D0", null, null, false), plain),
+                "a plain write's frame: flag 0, then the snapshot");
+
+        AtomicInteger writes = new AtomicInteger();
+        WindowsHost.answer = op -> {
+            if (op != BrokeredClipboard.WRITE) throw new AssertionError("unexpected op " + op);
+            writes.incrementAndGet();
+            return ByteBuffer.allocate(Integer.BYTES).putInt(41 + writes.get()).array();
+        };
+        BrokeredClipboard clipboard = new BrokeredClipboard(() -> false, 60_000);
+        check(clipboard.write("A\u05D0", null, null, true) == 42
+                && java.util.Arrays.equals(WindowsHost.lastPayload(), sensitive),
+                "a sensitive clip is written with its flag");
+        check(clipboard.write("A\u05D0", null, null, false) == 43
+                && java.util.Arrays.equals(WindowsHost.lastPayload(), plain),
+                "a plain clip is written without it");
+        byte[] image = {1, 2, 3};
+        check(clipboard.write("t", "<b>t</b>", image, true) == 44, "a sensitive clip with HTML and an image");
+        ByteBuffer rich = ByteBuffer.wrap(WindowsHost.lastPayload());
+        check(rich.getInt() == 1 && rich.getInt() == 0 && rich.getInt() == 1 && rich.getInt() == 8
+                && rich.getInt() == 3 && rich.remaining() == 2 + 16 + 3, "its flag precedes the whole snapshot");
+        clipboard.removeListener(null);
+    }
+
     static void idleClose() throws InterruptedException {
         WindowsHost.answer = op -> state(9, 0, 0, 0);
         AtomicBoolean listeners = new AtomicBoolean();
@@ -126,6 +159,7 @@ public final class BrokeredClipboardHost {
     public static void main(String[] args) throws Exception {
         foreground();
         readView();
+        writes();
         idleClose();
         System.out.println(sChecks + " BrokeredClipboard checks passed");
     }

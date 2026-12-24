@@ -11,14 +11,18 @@
 // Only the Windows clipboard's own data crosses: its sequence number, the
 // session's lock state, the foreground window's process id with the time it
 // was sampled, the text and HTML on the clipboard, and what the system server
-// writes. This header has no Windows dependency, so its framing and dispatch
-// run in host tests (tools/test_clipboard_broker.py).
+// writes with whether Android marked it sensitive. This header has no Windows
+// dependency, so its framing and dispatch run in host tests
+// (tools/test_clipboard_broker.py).
 //
 // Frames are host-endian headers ({magic, op, bytes} and {magic, status,
 // bytes}) around big-endian payloads. The snapshot payload is exactly
 // CohostClipboard's (com.gesher.server): {sequence, text units, HTML units,
 // image bytes} as 32-bit integers, -1 for an absent part, then UTF-16 units
 // and image bytes. The broker carries text and HTML; it never reads images.
+// A write puts its flags before the snapshot: kWriteSensitive for a clip whose
+// ClipDescription has EXTRA_IS_SENSITIVE, which the host publishes with
+// Windows' formats that keep it out of clipboard history and cloud sync.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -38,18 +42,25 @@ enum Op : uint32_t {
   // -> {previous sequence:i32}; <- {sequence:i32} while it is unchanged, else
   // the snapshot. A failed or racing read is a nonzero status.
   kRead = 2,
-  // -> snapshot (its sequence ignored); <- {sequence:i32}, 0 when not proved.
+  // -> {flags:u32} then a snapshot (its sequence ignored); <- {sequence:i32}, 0
+  // when not proved. A flag other than kWriteSensitive is an invalid request.
   kWrite = 3,
   // <- {sequence:i32}, 0 when not proved.
   kClear = 4,
 };
 inline constexpr int32_t kOk = 0, kFailed = 1, kInvalid = 2;
+// kWrite's flags.
+inline constexpr uint32_t kWriteSensitive = 1u;
+inline constexpr uint32_t kWriteFlags = kWriteSensitive;
 // CohostClipboard's limit exactly (MAX_FRAME_BYTES, and cohost_permission_wire.h's
 // kMaxClipboardPayload): the 64 MiB image plus room for text and HTML, 72 MiB in
 // all, after the snapshot's four lengths.
 inline constexpr uint32_t kMaxImageBytes = 64u * 1024 * 1024;
 inline constexpr uint32_t kSnapshotHeaderBytes = 4 * sizeof(uint32_t);
 inline constexpr uint32_t kMaxPayload = 72u * 1024 * 1024 + kSnapshotHeaderBytes;
+// A request's payload: the largest is a write, its flags and the largest snapshot.
+inline constexpr uint32_t kWriteFlagsBytes = sizeof(uint32_t);
+inline constexpr uint32_t kMaxRequestPayload = kMaxPayload + kWriteFlagsBytes;
 inline constexpr size_t kHeaderBytes = 3 * sizeof(uint32_t);
 inline constexpr size_t kStateBytes = 3 * sizeof(int32_t) + sizeof(int64_t);
 
@@ -123,12 +134,12 @@ inline bool EncodeSnapshot(const Snapshot& clip, std::vector<uint8_t>* out) {
 
 // Exactly CohostClipboard.decode's acceptance: every length -1 or in range,
 // and the payload exactly the declared parts.
-inline bool DecodeSnapshot(const std::vector<uint8_t>& in, Snapshot* clip) {
+inline bool DecodeSnapshot(const uint8_t* in, size_t size, Snapshot* clip) {
   *clip = Snapshot{};
-  if (in.size() < 4 * sizeof(uint32_t) || in.size() > kMaxPayload) return false;
-  const uint32_t sequence = Big32(in.data());
+  if (size < 4 * sizeof(uint32_t) || size > kMaxPayload) return false;
+  const uint32_t sequence = Big32(in);
   const auto length = [&](size_t at, int64_t* value) {
-    const int32_t raw = static_cast<int32_t>(Big32(in.data() + at));
+    const int32_t raw = static_cast<int32_t>(Big32(in + at));
     *value = raw;
     return raw >= -1;
   };
@@ -136,7 +147,7 @@ inline bool DecodeSnapshot(const std::vector<uint8_t>& in, Snapshot* clip) {
   if (!length(4, &text) || !length(8, &html) || !length(12, &image) || image > kMaxImageBytes) return false;
   const uint64_t expected = 2 * static_cast<uint64_t>((text > 0 ? text : 0) + (html > 0 ? html : 0)) +
       static_cast<uint64_t>(image > 0 ? image : 0);
-  if (in.size() - 4 * sizeof(uint32_t) != expected) return false;
+  if (size - 4 * sizeof(uint32_t) != expected) return false;
   size_t at = 4 * sizeof(uint32_t);
   const auto units = [&](int64_t count, std::u16string* part) {
     for (int64_t i = 0; i < count; ++i, at += 2) {
@@ -149,7 +160,36 @@ inline bool DecodeSnapshot(const std::vector<uint8_t>& in, Snapshot* clip) {
   clip->has_html = html >= 0;
   units(html, &clip->html);
   clip->has_image = image >= 0;
-  if (image > 0) clip->image.assign(in.begin() + static_cast<std::ptrdiff_t>(at), in.end());
+  if (image > 0) clip->image.assign(in + at, in + size);
+  return true;
+}
+
+inline bool DecodeSnapshot(const std::vector<uint8_t>& in, Snapshot* clip) {
+  return DecodeSnapshot(in.data(), in.size(), clip);
+}
+
+// A write's payload: its flags, then the snapshot. False, with *out empty, when
+// the snapshot exceeds the frame limits.
+inline bool EncodeWrite(const Snapshot& clip, bool sensitive, std::vector<uint8_t>* out) {
+  std::vector<uint8_t> snapshot;
+  out->clear();
+  if (!EncodeSnapshot(clip, &snapshot)) return false;
+  out->reserve(kWriteFlagsBytes + snapshot.size());
+  PutBig32(out, sensitive ? kWriteSensitive : 0u);
+  out->insert(out->end(), snapshot.begin(), snapshot.end());
+  return true;
+}
+
+// Exactly EncodeWrite's output: known flags only, then a snapshot DecodeSnapshot
+// accepts. The flags field is read before any of the snapshot.
+inline bool DecodeWrite(const std::vector<uint8_t>& in, Snapshot* clip, bool* sensitive) {
+  *clip = Snapshot{};
+  *sensitive = false;
+  if (in.size() < kWriteFlagsBytes || in.size() > kMaxRequestPayload) return false;
+  const uint32_t flags = Big32(in.data());
+  if ((flags & ~kWriteFlags) != 0) return false;
+  if (!DecodeSnapshot(in.data() + kWriteFlagsBytes, in.size() - kWriteFlagsBytes, clip)) return false;
+  *sensitive = (flags & kWriteSensitive) != 0;
   return true;
 }
 
@@ -188,7 +228,8 @@ class Backend {
   // FILETIME read before the first sample. False when it changed or is unknown.
   virtual bool Foreground(uint32_t* pid, uint64_t* sampled) = 0;
   virtual bool Read(Snapshot* clip) = 0;
-  virtual uint32_t Write(const Snapshot& clip) = 0;
+  // A sensitive clip carries Windows' exclusion from history and cloud sync.
+  virtual uint32_t Write(const Snapshot& clip, bool sensitive) = 0;
   virtual uint32_t Clear() = 0;
 };
 
@@ -231,8 +272,9 @@ inline int32_t Dispatch(Backend& backend, uint32_t op, const std::vector<uint8_t
     }
     case kWrite: {
       Snapshot clip;
-      if (!DecodeSnapshot(payload, &clip)) return kInvalid;
-      *reply = EncodeSequence(backend.Write(clip));
+      bool sensitive = false;
+      if (!DecodeWrite(payload, &clip, &sensitive)) return kInvalid;
+      *reply = EncodeSequence(backend.Write(clip, sensitive));
       return kOk;
     }
     case kClear:

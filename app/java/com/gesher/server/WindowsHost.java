@@ -205,12 +205,14 @@ public final class WindowsHost {
     }
 
     /** Exact private publication and complete native buffers bind this one write's sequence.
-     * Zero means unavailable or raced completion; a later sequence always invalidates the receipt. */
-    static int setClipboardSequence(String text, String html, byte[] image) {
+     * Zero means unavailable or raced completion; a later sequence always invalidates the receipt.
+     * A sensitive clip also carries the formats that keep it out of Windows' clipboard history
+     * and cloud clipboard sync. */
+    static int setClipboardSequence(String text, String html, byte[] image, boolean sensitive) {
         if (!available()) return 0;
         try {
-            return image == null ? nativeSetClipboardSequence(text, html)
-                    : nativeSetClipboardRichSequence(text, html, image);
+            return image == null ? nativeSetClipboardSequence(text, html, sensitive)
+                    : nativeSetClipboardRichSequence(text, html, image, sensitive);
         } catch (UnsatisfiedLinkError unavailable) { return 0; }
     }
 
@@ -706,8 +708,9 @@ public final class WindowsHost {
     private static native boolean nativeSetClipboard(String text, String html);
     private static native boolean nativeSetClipboardRich(String text, String html,
             byte[] imageBytes);
-    private static native int nativeSetClipboardSequence(String text, String html);
-    private static native int nativeSetClipboardRichSequence(String text, String html, byte[] image);
+    private static native int nativeSetClipboardSequence(String text, String html, boolean sensitive);
+    private static native int nativeSetClipboardRichSequence(String text, String html, byte[] image,
+            boolean sensitive);
     private static native int nativeClearClipboardSequence();
     private static native boolean nativeRetainClipboardPublisher();
     private static native void nativeReleaseClipboardPublisher();

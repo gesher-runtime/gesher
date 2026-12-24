@@ -19,12 +19,14 @@ public final class WindowsHost {
     }
 
     static volatile IntFunction<byte[]> answer = op -> null;
+    private static byte[] lastPayload;  // guarded by WindowsHost.class
     private static boolean open;  // guarded by WindowsHost.class
     private static long used;  // guarded by WindowsHost.class
     private static int exchanges, opens, closes;  // guarded by WindowsHost.class
 
     static synchronized byte[] brokeredClipboardExchange(int op, byte[] payload) {
         ++exchanges;
+        lastPayload = payload == null ? null : payload.clone();
         if (!open) ++opens;
         open = true;
         byte[] reply = answer.apply(op);
@@ -44,6 +46,7 @@ public final class WindowsHost {
     }
 
     static synchronized int exchanges() { return exchanges; }
+    static synchronized byte[] lastPayload() { return lastPayload == null ? null : lastPayload.clone(); }
     static synchronized int opens() { return opens; }
     static synchronized int closes() { return closes; }
     static synchronized boolean open() { return open; }

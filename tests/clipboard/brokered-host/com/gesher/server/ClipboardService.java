@@ -21,7 +21,7 @@ final class ClipboardService {
             Sample current = sample(0);
             return current == null ? 0 : current.sequence();
         }
-        int write(String text, String html, byte[] image);
+        int write(String text, String html, byte[] image, boolean sensitive);
         int clear();
         void addListener(WindowsHost.Listener listener);
         void removeListener(WindowsHost.Listener listener);

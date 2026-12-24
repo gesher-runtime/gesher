@@ -24,6 +24,26 @@ UINT HtmlFormat() {
   return format;
 }
 
+// Windows' clipboard history and cloud clipboard skip a clip that carries
+// these formats ("Clipboard Formats", Cloud Clipboard and Clipboard History
+// Formats): the first by its presence, the other two as a DWORD 0.
+constexpr const wchar_t* kSensitiveFormatNames[] = {
+    L"ExcludeClipboardContentFromMonitorProcessing",
+    L"CanIncludeInClipboardHistory",
+    L"CanUploadToCloudClipboard",
+};
+constexpr size_t kSensitiveFormatCount = sizeof(kSensitiveFormatNames) / sizeof(kSensitiveFormatNames[0]);
+
+// Zero when a name cannot be registered.
+UINT SensitiveFormat(size_t index) {
+  static const UINT formats[kSensitiveFormatCount] = {
+      RegisterClipboardFormatW(kSensitiveFormatNames[0]),
+      RegisterClipboardFormatW(kSensitiveFormatNames[1]),
+      RegisterClipboardFormatW(kSensitiveFormatNames[2]),
+  };
+  return formats[index];
+}
+
 struct FormatBytes {
   CLIPFORMAT format;
   std::vector<uint8_t> bytes;
@@ -76,7 +96,8 @@ bool HtmlBytes(const std::u16string& html, std::vector<uint8_t>* bytes) {
 }
 
 bool MakeFormats(const std::u16string& text, bool has_text, const std::u16string& html,
-                 const uint8_t* image, size_t image_size, std::vector<FormatBytes>* out) {
+                 const uint8_t* image, size_t image_size, ClipSensitivity sensitivity,
+                 std::vector<FormatBytes>* out) {
   if (has_text) {
     if (text.size() >= (std::numeric_limits<size_t>::max)() / sizeof(char16_t)) return false;
     if (!AddFormat(out, CF_UNICODETEXT, Bytes(text.c_str(), (text.size() + 1) * sizeof(char16_t))))
@@ -97,6 +118,16 @@ bool MakeFormats(const std::u16string& text, bool has_text, const std::u16string
     if (!clipboard_layout::ToPackedV5(original, &preferred)) return false;
     if (!AddFormat(out, CF_DIB, std::move(original))
         || !AddFormat(out, CF_DIBV5, std::move(preferred))) return false;
+  }
+  // Nothing to publish stays a clear, sensitive or not.
+  if (sensitivity == ClipSensitivity::kSensitive && !out->empty()) {
+    // An unregistered format fails the write: a sensitive clip is never
+    // published without its exclusion from history and cloud sync.
+    const DWORD excluded = 0;
+    for (size_t i = 0; i != kSensitiveFormatCount; ++i) {
+      if (!AddFormat(out, static_cast<CLIPFORMAT>(SensitiveFormat(i)), Bytes(&excluded, sizeof(excluded))))
+        return false;
+    }
   }
   return true;
 }
@@ -262,6 +293,7 @@ uint32_t CompletionSequence(Publication* object, HWND read_window) {
   bool same = (wants_text ? has_unicode : !has_text)
       && (IsClipboardFormatAvailable(HtmlFormat()) != 0) == wants_html
       && (wants_image ? image_format == CF_DIBV5 : image_format == 0);
+  // Every published format, a sensitive clip's exclusion formats among them.
   for (const auto& format : object->formats()) {
     if (!SameNativeBytes(format)) same = false;
   }
@@ -542,11 +574,12 @@ bool Publish(std::vector<FormatBytes> formats, uint32_t* written_sequence) {
 }  // namespace
 
 bool PublishClipboard(const std::u16string& text, bool has_text, const std::u16string& html,
-                      const uint8_t* image, size_t image_size, uint32_t* written_sequence) {
+                      const uint8_t* image, size_t image_size, ClipSensitivity sensitivity,
+                      uint32_t* written_sequence) {
   if (written_sequence) *written_sequence = 0;
   try {
     std::vector<FormatBytes> formats;
-    return MakeFormats(text, has_text, html, image, image_size, &formats)
+    return MakeFormats(text, has_text, html, image, image_size, sensitivity, &formats)
         && Publish(std::move(formats), written_sequence);
   } catch (const std::bad_alloc&) { return false; }
 }

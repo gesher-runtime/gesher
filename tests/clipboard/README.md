@@ -58,6 +58,15 @@ callback registrations and current imported-image cache file. Content-provider
 URIs remain provider URIs; their path is never interpreted as a local image
 file. Direct image transfer accepts BMP data, matching the native DIB bridge.
 
+A clip whose description carries `ClipDescription.EXTRA_IS_SENSITIVE` is
+written to Windows as sensitive (`ClipboardSecurityContractTest`), and the
+publication then adds Windows' `ExcludeClipboardContentFromMonitorProcessing`,
+`CanIncludeInClipboardHistory` (DWORD 0) and `CanUploadToCloudClipboard`
+(DWORD 0), which keep it out of clipboard history and cloud sync.
+`publication_windows_test.cc` checks on Windows that these formats are on the
+clipboard exactly for a sensitive clip, beside its text, HTML or image, and
+after the shutdown flush; a sensitive clip with no data is still a clear.
+
 ## The installed device's clipboard host
 
 On the installed device the private system server's AppContainer reaches
@@ -70,11 +79,15 @@ JVM (`BrokeredClipboardHost.java`, with stand-ins for its boundaries in
 `brokered-host/`): a foreground process counts only when this server started
 it before the host's sample (a reused process id or an unknown start time is
 refused), one STATE exchange answers a read access's foreground and lock
-queries, and the connection closes after its idle time with no listener,
+queries, a write carries its sensitive flag ahead of the snapshot (the same
+bytes the wire test decodes; an unknown flag is an invalid request), and the
+connection closes after its idle time with no listener,
 stays open while listeners are polled, reopens on the next request and
 closes with the service. `broker_windows_test.cc` (in `clipboard-access.yml`) runs the host's real
 Windows backend and the system server's client over a private pipe: an app's
-write and its receipt, a Windows copy read back, an unchanged read, clear, an
+write and its receipt, a sensitive write with Windows' exclusion formats
+(dropped again by the next ordinary write, kept through the flush), a write
+with an unknown flag refused, a Windows copy read back, an unchanged read, clear, an
 invalid request ending the connection, the clip kept after the host ends, and
 an idle host ending with its system server. binderd's relay, the authority's
 launch of `gesher-media-host.exe` and the AppContainer system server need the

@@ -77,7 +77,7 @@ Java_com_gesher_server_WindowsHost_nativeBrokeredClipboardExchange(JNIEnv* env, 
     std::vector<uint8_t> payload, reply;
     if (jpayload != nullptr) {
       const jsize size = env->GetArrayLength(jpayload);
-      if (size < 0 || static_cast<uint64_t>(size) > broker::kMaxPayload) return nullptr;
+      if (size < 0 || static_cast<uint64_t>(size) > broker::kMaxRequestPayload) return nullptr;
       payload.resize(static_cast<size_t>(size));
       if (size) env->GetByteArrayRegion(jpayload, 0, size, reinterpret_cast<jbyte*>(payload.data()));
       if (env->ExceptionCheck()) return nullptr;

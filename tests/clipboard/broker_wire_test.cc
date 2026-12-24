@@ -44,6 +44,7 @@ class FakeBackend final : public broker::Backend {
   bool readable = true;
   broker::Snapshot current;
   broker::Snapshot written;
+  bool written_sensitive = false;
   int writes = 0, clears = 0;
   uint32_t write_sequence = 77, clear_sequence = 78;
 
@@ -65,8 +66,9 @@ class FakeBackend final : public broker::Backend {
     *clip = current;
     return true;
   }
-  uint32_t Write(const broker::Snapshot& clip) override {
+  uint32_t Write(const broker::Snapshot& clip, bool sensitive) override {
     written = clip;
+    written_sensitive = sensitive;
     ++writes;
     return write_sequence;
   }
@@ -148,6 +150,68 @@ void SnapshotRejections() {
   Check(!broker::EncodeSnapshot(largest, &frame) && frame.empty(), "one unit over the frame limit not encoded");
   frame.assign(broker::kMaxPayload + 1, 0);
   Check(!broker::DecodeSnapshot(frame, &decoded), "frame over the limit rejected");
+}
+
+void WriteFrames() {
+  // BrokeredClipboard.writeFrame("A\u05D0", null, null, sensitive): {flags} then
+  // CohostClipboard's snapshot (BrokeredClipboardHost.java checks the same bytes).
+  broker::Snapshot clip;
+  clip.has_text = true;
+  clip.text = u"A\u05D0";
+  const std::vector<uint8_t> snapshot = Bytes({0, 0, 0, 0, 0, 0, 0, 2, 0xff, 0xff, 0xff, 0xff,
+                                               0xff, 0xff, 0xff, 0xff, 0x00, 0x41, 0x05, 0xd0});
+  std::vector<uint8_t> frame;
+  Check(broker::EncodeWrite(clip, true, &frame), "encode sensitive write frame");
+  std::vector<uint8_t> expected = Bytes({0, 0, 0, 1});
+  expected.insert(expected.end(), snapshot.begin(), snapshot.end());
+  Check(frame == expected, "sensitive write: flag 1, then the snapshot");
+  Check(broker::EncodeWrite(clip, false, &frame), "encode plain write frame");
+  expected[3] = 0;
+  Check(frame == expected, "plain write: flag 0, then the snapshot");
+
+  broker::Snapshot decoded;
+  bool sensitive = true;
+  Check(broker::DecodeWrite(expected, &decoded, &sensitive) && !sensitive && decoded.has_text &&
+        decoded.text == u"A\u05D0" && !decoded.has_html && !decoded.has_image, "plain write round trip");
+  expected[3] = 1;
+  Check(broker::DecodeWrite(expected, &decoded, &sensitive) && sensitive && decoded.text == u"A\u05D0",
+        "sensitive write round trip");
+
+  // Rejections leave nothing claimed.
+  const auto rejected = [&](const std::vector<uint8_t>& in, const char* what) {
+    broker::Snapshot out;
+    out.has_text = true;
+    bool marked = true;
+    Check(!broker::DecodeWrite(in, &out, &marked) && !marked && !out.has_text, what);
+  };
+  rejected({}, "an empty write rejected");
+  rejected(Bytes({0, 0, 1}), "a write shorter than its flags rejected");
+  rejected(Bytes({0, 0, 0, 1}), "flags with no snapshot rejected");
+  rejected(snapshot, "a snapshot without flags rejected");
+  std::vector<uint8_t> unknown = expected;
+  unknown[3] = 3;
+  rejected(unknown, "an unknown flag beside the sensitive one rejected");
+  unknown[3] = 0;
+  unknown[1] = 1;
+  rejected(unknown, "an unknown flag rejected");
+  std::vector<uint8_t> trailing = expected;
+  trailing.push_back(0);
+  rejected(trailing, "a byte after the snapshot rejected");
+
+  // The largest write: its flags and the largest snapshot, exactly the request limit.
+  static_assert(broker::kMaxRequestPayload == broker::kMaxPayload + 4, "a write's flags beyond the snapshot");
+  broker::Snapshot largest;
+  largest.has_image = true;
+  largest.image.resize(broker::kMaxImageBytes);
+  largest.has_text = true;
+  largest.text.resize((broker::kMaxPayload - 16 - broker::kMaxImageBytes) / 2);
+  Check(broker::EncodeWrite(largest, true, &frame) && frame.size() == broker::kMaxRequestPayload &&
+        broker::DecodeWrite(frame, &decoded, &sensitive) && sensitive &&
+        decoded.image.size() == broker::kMaxImageBytes, "the largest write round trips");
+  largest.text.push_back(u'x');
+  Check(!broker::EncodeWrite(largest, true, &frame) && frame.empty(), "a write over the limit not encoded");
+  frame.assign(broker::kMaxRequestPayload + 1, 0);
+  rejected(frame, "a write over the request limit rejected");
 }
 
 void HtmlFragments() {
@@ -235,16 +299,40 @@ void Writes() {
   clip.text = u"copied in an app";
   clip.has_html = true;
   clip.html = u"<i>copied</i>";
-  Check(broker::EncodeSnapshot(clip, &frame), "encode write");
+  Check(broker::EncodeWrite(clip, false, &frame), "encode write");
   Check(broker::Dispatch(backend, broker::kWrite, frame, &reply) == broker::kOk &&
         reply == SequencePayload(77), "write answers the written sequence");
   Check(backend.writes == 1 && backend.written.has_text && backend.written.text == u"copied in an app" &&
-        backend.written.has_html && backend.written.html == u"<i>copied</i>", "write reaches Windows as sent");
+        backend.written.has_html && backend.written.html == u"<i>copied</i>" && !backend.written_sensitive,
+        "write reaches Windows as sent, not sensitive");
+  std::vector<uint8_t> sensitive;
+  Check(broker::EncodeWrite(clip, true, &sensitive), "encode sensitive write");
+  Check(broker::Dispatch(backend, broker::kWrite, sensitive, &reply) == broker::kOk &&
+        backend.writes == 2 && backend.written_sensitive && backend.written.text == u"copied in an app",
+        "a sensitive write reaches Windows marked sensitive");
+  Check(broker::Dispatch(backend, broker::kWrite, frame, &reply) == broker::kOk &&
+        backend.writes == 3 && !backend.written_sensitive, "the next plain write is not sensitive");
   backend.write_sequence = 0;
   Check(broker::Dispatch(backend, broker::kWrite, frame, &reply) == broker::kOk &&
         reply == SequencePayload(0), "an unproved write answers zero");
   Check(broker::Dispatch(backend, broker::kWrite, Bytes({0, 0, 0}), &reply) == broker::kInvalid &&
-        backend.writes == 2, "a malformed write never reaches Windows");
+        backend.writes == 4, "a malformed write never reaches Windows");
+  // A bare snapshot (the protocol before its flags) is not a write.
+  std::vector<uint8_t> bare;
+  Check(broker::EncodeSnapshot(clip, &bare) &&
+        broker::Dispatch(backend, broker::kWrite, bare, &reply) == broker::kInvalid && backend.writes == 4,
+        "a snapshot without flags is invalid");
+  // An unknown flag is invalid, with or without the sensitive one.
+  for (const uint8_t flag : {uint8_t{2}, uint8_t{3}}) {
+    std::vector<uint8_t> unknown = frame;
+    unknown[3] = flag;
+    Check(broker::Dispatch(backend, broker::kWrite, unknown, &reply) == broker::kInvalid &&
+          backend.writes == 4, "an unknown write flag never reaches Windows");
+  }
+  std::vector<uint8_t> high = frame;
+  high[0] = 0x80;
+  Check(broker::Dispatch(backend, broker::kWrite, high, &reply) == broker::kInvalid && backend.writes == 4,
+        "a high write flag never reaches Windows");
 
   Check(broker::Dispatch(backend, broker::kClear, {}, &reply) == broker::kOk &&
         reply == SequencePayload(78) && backend.clears == 1, "clear answers its sequence");
@@ -259,6 +347,7 @@ int main() {
   static_assert(sizeof(broker::Header) == 12, "header is three 32-bit fields");
   SnapshotLayout();
   SnapshotRejections();
+  WriteFrames();
   HtmlFragments();
   State();
   Reads();

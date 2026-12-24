@@ -56,7 +56,11 @@ public final class ClipboardService extends IClipboard.Default
             Sample current = sample(0);
             return current == null ? 0 : current.sequence();
         }
-        int write(String text, String html, byte[] image);
+        /**
+         * A sensitive clip ({@link ClipDescription#EXTRA_IS_SENSITIVE}) carries Windows'
+         * formats that keep it out of clipboard history and cloud clipboard sync.
+         */
+        int write(String text, String html, byte[] image, boolean sensitive);
         int clear();
         void addListener(WindowsHost.Listener listener);
         void removeListener(WindowsHost.Listener listener);
@@ -94,8 +98,8 @@ public final class ClipboardService extends IClipboard.Default
             }
             return null;
         }
-        public int write(String text, String html, byte[] image) {
-            return WindowsHost.setClipboardSequence(text, html, image);
+        public int write(String text, String html, byte[] image, boolean sensitive) {
+            return WindowsHost.setClipboardSequence(text, html, image, sensitive);
         }
         public int clear() { return WindowsHost.clearClipboardSequence(); }
         public synchronized void addListener(WindowsHost.Listener listener) {
@@ -477,6 +481,12 @@ public final class ClipboardService extends IClipboard.Default
         return new String[] {text.toString(), anyHtml ? html.toString() : null};
     }
 
+    /** The app marked the clip sensitive (a password, a one-time code): AOSP's description extra. */
+    static boolean sensitive(ClipData clip) {
+        android.os.PersistableBundle extras = clip.getDescription().getExtras();
+        return extras != null && extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false);
+    }
+
     private java.io.InputStream openImage(File file) throws IOException {
         if (!SystemServer.isProtectedDevice() || mCallers.isSystem()) {
             return file.isFile() && file.length() > 0 && file.length() <= MAX_IMAGE_BYTES
@@ -569,11 +579,12 @@ public final class ClipboardService extends IClipboard.Default
         start();
         String[] windows = forWindows(saved);
         byte[] image = extractImage(saved);
+        boolean sensitive = sensitive(saved);
         synchronized (mClipboardLock) {
             if (mClosed || !current(identity)) return;
             requireClipOwnersLocked();
             int writtenSequence = mCohost != null ? mCohost.write(windows[0], windows[1], image, tag)
-                    : mHost.available() ? mHost.write(windows[0], windows[1], image) : 0;
+                    : mHost.available() ? mHost.write(windows[0], windows[1], image, sensitive) : 0;
             replaceLocked(saved, source, null, clipUris);
             if (writtenSequence != 0) {
                 mSequence = writtenSequence; mHaveSequence = true;
