@@ -32,11 +32,16 @@
 // to; then it is made again, or, at a link, binderd goes without one
 // (abstract_transport.h PrepareDirectory).
 //
+// A failed check prints what it saw (a WSA error, a result, what a removal
+// left), and "note:" lines, which are not checks, record what each handle of
+// a socket reports after the broker bound or connected it through another.
+//
 //   cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX
 //      tests\native\abstract_native_windows_test.cc /Fe:abstract-native-test.exe
 //      ws2_32.lib bcrypt.lib advapi32.lib
 #include <winsock2.h>
 #include <afunix.h>
+#include <mswsock.h>
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -59,12 +64,45 @@ namespace policy = gesher::android_connect;
 
 int g_checks = 0;
 int g_failures = 0;
+// What the last step of a check saw when it went wrong (a WSA error, a
+// result), printed with that check's FAIL so a CI log says why.
+std::string g_detail;
 
 void Check(const char* what, bool ok) {
   ++g_checks;
   if (!ok) ++g_failures;
-  std::printf("%s: %s\n", what, ok ? "ok" : "FAIL");
+  if (ok || g_detail.empty()) std::printf("%s: %s\n", what, ok ? "ok" : "FAIL");
+  else std::printf("%s: FAIL (%s)\n", what, g_detail.c_str());
+  g_detail.clear();
   std::fflush(stdout);
+}
+
+void Detail(const std::string& text) {
+  if (!g_detail.empty()) g_detail += "; ";
+  g_detail += text;
+}
+
+// A note for the log that is not a check.
+void Note(const std::string& text) {
+  std::printf("note: %s\n", text.c_str());
+  std::fflush(stdout);
+}
+
+// Whether `got` is `want`; if not, the detail names the call and its result.
+bool Is(int got, int want, const char* call) {
+  if (got != want) Detail(std::string(call) + " returned " + std::to_string(got) + ", not " + std::to_string(want));
+  return got == want;
+}
+bool Is(const std::string& got, const std::string& want, const char* call) {
+  if (got != want) Detail(std::string(call) + " gave \"" + got + "\"");
+  return got == want;
+}
+
+// A native Winsock call's result: true on success, else the detail has its
+// WSA error.
+bool Native(bool ok, const char* call) {
+  if (!ok) Detail(std::string(call) + ": WSA error " + std::to_string(WSAGetLastError()));
+  return ok;
 }
 
 policy::SecurityContext App(uint32_t uid, uint16_t target_sdk) {
@@ -120,14 +158,31 @@ std::string Name(native::Table& table, SOCKET socket, bool peer) {
 std::string NativeName(SOCKET socket) {
   SOCKADDR_UN address{};
   int size = sizeof(address);
-  if (getsockname(socket, reinterpret_cast<sockaddr*>(&address), &size) != 0) return {};
+  if (!Native(getsockname(socket, reinterpret_cast<sockaddr*>(&address), &size) == 0, "getsockname")) return {};
   return std::string(address.sun_path, strnlen(address.sun_path, sizeof(address.sun_path)));
+}
+
+// The native name another handle of the same socket reports, as the broker
+// sees it through its own duplicate.
+std::string DuplicateNativeName(SOCKET socket) {
+  HANDLE copy = Copy(socket);
+  SOCKADDR_UN address{};
+  int size = sizeof(address);
+  std::string name;
+  if (getsockname(reinterpret_cast<SOCKET>(copy), reinterpret_cast<sockaddr*>(&address), &size) == 0) {
+    name = std::string(address.sun_path, strnlen(address.sun_path, sizeof(address.sun_path)));
+  } else {
+    name = "<WSA error " + std::to_string(WSAGetLastError()) + ">";
+  }
+  native::CloseCopy(copy);
+  return name;
 }
 
 bool Exchange(SOCKET from, SOCKET to, const char* bytes) {
   const int length = static_cast<int>(std::strlen(bytes));
   char received[16] = {};
-  return send(from, bytes, length, 0) == length && recv(to, received, length, MSG_WAITALL) == length &&
+  return Native(send(from, bytes, length, 0) == length, "send") &&
+         Native(recv(to, received, length, MSG_WAITALL) == length, "recv") &&
          std::memcmp(received, bytes, static_cast<size_t>(length)) == 0;
 }
 
@@ -254,7 +309,9 @@ void TestBindConnect(native::Table& table) {
 
   Socket server(NewUnix());
   Check("bind an abstract name", table.Bind(Copy(server.value), "srv", kAppA, kUidA) == 0);
-  Check("the bound socket's native name is a private transport file", NativeName(server.value).size() > 2);
+  const bool named = NativeName(server.value).size() > 2;
+  if (!named) Detail("the broker's duplicate reports \"" + DuplicateNativeName(server.value) + "\"");
+  Check("the bound socket's native name is a private transport file", named);
   Socket rival(NewUnix());
   Check("another application's bind of the name is EADDRINUSE: one table",
         table.Bind(Copy(rival.value), "srv", kAppB, kUidB) == -EADDRINUSE);
@@ -266,31 +323,34 @@ void TestBindConnect(native::Table& table) {
   Check("a name that does not listen refuses a denied caller before the policy (Linux's order)",
         Connect(table, unbound.value, "srv", kAppB) == -ECONNREFUSED);
 
-  Check("the application listens natively", listen(server.value, 8) == 0);
+  Check("the application listens natively", Native(listen(server.value, 8) == 0, "listen"));
   Socket denied(NewUnix());
-  Check("another application targeting SDK 34 gets EACCES", Connect(table, denied.value, "srv", kAppB) == -EACCES);
+  Check("another application targeting SDK 34 gets EACCES",
+        Is(Connect(table, denied.value, "srv", kAppB), -EACCES, "Connect"));
   Socket client(NewUnix());
-  Check("the binding application's process connects", Connect(table, client.value, "srv", kAppA) == 0);
+  Check("the binding application's process connects", Is(Connect(table, client.value, "srv", kAppA), 0, "Connect"));
   Socket accepted(accept(server.value, nullptr, nullptr));
-  Check("the application accepts natively", accepted.valid());
+  Check("the application accepts natively", Native(accepted.valid(), "accept"));
   Check("bytes cross from the client", accepted.valid() && Exchange(client.value, accepted.value, "ping"));
   Check("bytes cross from the server", accepted.valid() && Exchange(accepted.value, client.value, "pong"));
-  Check("the listener's abstract name comes from its native name", Name(table, server.value, false) == "srv");
-  Check("the accepted socket's own name is the listener's", Name(table, accepted.value, false) == "srv");
-  Check("the client's peer name is the abstract name", Name(table, client.value, true) == "srv");
-  Check("an unbound socket has no abstract name", Name(table, denied.value, false) == "<" + std::to_string(-ENOENT) + ">");
+  Check("the listener's abstract name comes from its native name", Is(Name(table, server.value, false), "srv", "Name"));
+  Check("the accepted socket's own name is the listener's", Is(Name(table, accepted.value, false), "srv", "Name"));
+  Check("the client's peer name is the abstract name", Is(Name(table, client.value, true), "srv", "Name"));
+  Check("an unbound socket has no abstract name",
+        Is(Name(table, denied.value, false), "<" + std::to_string(-ENOENT) + ">", "Name"));
   Check("a denied socket is left as it was: it connects once allowed",
-        Connect(table, denied.value, "srv", kAppA) == 0);
-  Check("a connected socket connects again with EISCONN", Connect(table, client.value, "srv", kAppA) == -EISCONN);
+        Is(Connect(table, denied.value, "srv", kAppA), 0, "Connect"));
+  Check("a connected socket connects again with EISCONN",
+        Is(Connect(table, client.value, "srv", kAppA), -EISCONN, "Connect"));
   Socket second(accept(server.value, nullptr, nullptr));
-  Check("the second connection is accepted", second.valid());
+  Check("the second connection is accepted", Native(second.valid(), "accept"));
 
   const std::string embedded("a\0b", 3);
   Socket first_nul(NewUnix()), prefix_only(NewUnix());
   Check("a name with an embedded NUL binds", table.Bind(Copy(first_nul.value), embedded, kAppA, kUidA) == 0);
   Check("its bytes before the NUL are another name", table.Bind(Copy(prefix_only.value), "a", kAppA, kUidA) == 0);
   Check("the embedded NUL survives the native name",
-        listen(first_nul.value, 1) == 0 && Name(table, first_nul.value, false) == embedded);
+        Native(listen(first_nul.value, 1) == 0, "listen") && Is(Name(table, first_nul.value, false), embedded, "Name"));
   const std::string longest(107, 'x');
   Socket longest_socket(NewUnix());
   Check("a 107-byte name binds", table.Bind(Copy(longest_socket.value), longest, kAppA, kUidA) == 0);
@@ -298,20 +358,22 @@ void TestBindConnect(native::Table& table) {
   Check("a 108-byte name is EINVAL", table.Bind(Copy(too_long.value), std::string(108, 'x'), kAppA, kUidA) == -EINVAL);
 
   Socket legacy(NewUnix());
-  Check("a legacy app (SDK 25) binds", table.Bind(Copy(legacy.value), "legacy", kLegacyA, kUidLegacyA) == 0 &&
-                                           listen(legacy.value, 1) == 0);
+  Check("a legacy app (SDK 25) binds",
+        Is(table.Bind(Copy(legacy.value), "legacy", kLegacyA, kUidLegacyA), 0, "Bind") &&
+            Native(listen(legacy.value, 1) == 0, "listen"));
   Socket legacy_client(NewUnix());
   Check("another legacy app (SDK 25) connects: same domain and level",
-        Connect(table, legacy_client.value, "legacy", kLegacyB) == 0);
+        Is(Connect(table, legacy_client.value, "legacy", kLegacyB), 0, "Connect"));
   Socket modern_client(NewUnix());
   Check("an SDK 34 app cannot connect to it: another domain",
-        Connect(table, modern_client.value, "legacy", kAppA) == -EACCES);
+        Is(Connect(table, modern_client.value, "legacy", kAppA), -EACCES, "Connect"));
 }
 
 void TestLifetime(native::Table& table) {
   Socket server(NewUnix());
   Check("bind and listen for the lifetime cases",
-        table.Bind(Copy(server.value), "life", kAppA, kUidA) == 0 && listen(server.value, 4) == 0);
+        Is(table.Bind(Copy(server.value), "life", kAppA, kUidA), 0, "Bind") &&
+            Native(listen(server.value, 4) == 0, "listen"));
   const std::string file = NativeName(server.value);
   // A second handle of the socket, as fork, exec or SCM_RIGHTS leaves in a
   // process: closing the first does not free the name.
@@ -322,9 +384,10 @@ void TestLifetime(native::Table& table) {
   Check("a carried socket keeps its name after the binder closes its handle",
         table.Bind(Copy(rival.value), "life", kAppB, kUidB) == -EADDRINUSE);
   Socket client(NewUnix());
-  Check("the carried listener still takes connections", Connect(table, client.value, "life", kAppA) == 0);
+  Check("the carried listener still takes connections", Is(Connect(table, client.value, "life", kAppA), 0, "Connect"));
   Socket accepted(accept(carried.value, nullptr, nullptr));
-  Check("and its holder accepts them", accepted.valid() && Exchange(client.value, accepted.value, "life"));
+  Check("and its holder accepts them",
+        Native(accepted.valid(), "accept") && Exchange(client.value, accepted.value, "life"));
   carried.Close();
   Socket late(NewUnix());
   Check("after the last handle closes, connect is ECONNREFUSED at once",
@@ -354,7 +417,12 @@ int Child() {
   std::fflush(stdout);
   char line[32] = {};
   if (!std::fgets(line, sizeof(line), stdin) || std::strcmp(line, "listen\n") != 0) return 4;
-  if (listen(socket_.value, 4) != 0) return 5;
+  if (listen(socket_.value, 4) != 0) {
+    // The parent prints this line in place of "listening".
+    std::printf("listen: WSA error %d\n", WSAGetLastError());
+    std::fflush(stdout);
+    return 5;
+  }
   std::printf("listening\n");
   std::fflush(stdout);
   Socket accepted(accept(socket_.value, nullptr, nullptr));
@@ -414,10 +482,12 @@ void TestOtherProcess(native::Table& table) {
                       GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS);
   Check("duplicate the other process's socket, as the broker does", duplicated);
   Check("bind the other process's socket to a name", duplicated && table.Bind(copy, "process", kAppA, kUidA) == 0);
-  Check("it listens natively once bound",
-        WriteLine(in_write, "listen\n") && ReadLine(out_read, &line) && line == "listening");
+  const bool listening = WriteLine(in_write, "listen\n") && ReadLine(out_read, &line) && line == "listening";
+  if (!listening) Detail("the other process says \"" + line + "\"");
+  Check("it listens natively once bound", listening);
   Socket client(NewUnix());
-  Check("a connect reaches the other process's listener", Connect(table, client.value, "process", kAppA) == 0);
+  Check("a connect reaches the other process's listener",
+        Is(Connect(table, client.value, "process", kAppA), 0, "Connect"));
   char echo[4] = {};
   Check("the other process accepts and echoes",
         send(client.value, "abcd", 4, 0) == 4 && recv(client.value, echo, 4, MSG_WAITALL) == 4 &&
@@ -516,6 +586,107 @@ void TestNamedSockets(native::Table& table, const std::string& scratch) {
   DeleteFileA(path.c_str());
 }
 
+// Notes for the log, not checks: what the application's own handle of a
+// socket says after the broker bound or connected the socket through its
+// duplicate (ADR 0088: a handle's Winsock provider context can stay unbound
+// or unconnected after another handle's bind or connect), and which handles
+// see the socket as it is: a new duplicate, WSADuplicateSocket's, and a
+// handle refreshed with SO_UPDATE_CONNECT_CONTEXT.
+void ProbeHandles(native::Table& table) {
+  const auto wsa = [](bool ok) { return ok ? std::string("ok") : "WSA error " + std::to_string(WSAGetLastError()); };
+  const auto accepting = [](SOCKET socket) {
+    BOOL listening = FALSE;
+    int size = sizeof(listening);
+    if (getsockopt(socket, SOL_SOCKET, SO_ACCEPTCONN, reinterpret_cast<char*>(&listening), &size) != 0)
+      return "WSA error " + std::to_string(WSAGetLastError());
+    return std::string(listening ? "listening" : "not listening");
+  };
+  Socket server(NewUnix());
+  HANDLE broker = Copy(server.value);  // kept, as the table keeps its own
+  if (table.Bind(Copy(server.value), "probe", kAppA, kUidA) != 0) {
+    native::CloseCopy(broker);
+    return Note("probe: the broker's bind failed");
+  }
+  SOCKADDR_UN address{};
+  int size = sizeof(address);
+  Note("probe: getsockname on the application's handle after the broker's bind: " +
+       wsa(getsockname(server.value, reinterpret_cast<sockaddr*>(&address), &size) == 0));
+  Note("probe: getsockname on a new duplicate: " + DuplicateNativeName(server.value));
+  WSAPROTOCOL_INFOW info{};
+  Socket shared;
+  if (WSADuplicateSocketW(server.value, GetCurrentProcessId(), &info) == 0) {
+    shared.value =
+        WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED);
+  }
+  Note("probe: WSADuplicateSocket's handle: " + wsa(shared.valid()));
+  if (shared.valid()) {
+    size = sizeof(address);
+    Note("probe: getsockname on it: " +
+         wsa(getsockname(shared.value, reinterpret_cast<sockaddr*>(&address), &size) == 0));
+  }
+  bool listening = listen(server.value, 4) == 0;
+  Note("probe: listen on the application's handle: " + wsa(listening));
+  if (!listening && shared.valid()) {
+    listening = listen(shared.value, 4) == 0;
+    Note("probe: listen on WSADuplicateSocket's handle: " + wsa(listening));
+  }
+  if (!listening) {
+    HANDLE copy = Copy(server.value);
+    listening = listen(reinterpret_cast<SOCKET>(copy), 4) == 0;
+    Note("probe: listen on a new duplicate: " + wsa(listening));
+    native::CloseCopy(copy);
+  }
+  Note("probe: SO_ACCEPTCONN on the broker's earlier duplicate: " + accepting(reinterpret_cast<SOCKET>(broker)));
+  HANDLE now = Copy(server.value);
+  Note("probe: SO_ACCEPTCONN on a new duplicate: " + accepting(reinterpret_cast<SOCKET>(now)));
+  native::CloseCopy(now);
+  native::CloseCopy(broker);
+  if (!listening) return;
+
+  Socket client(NewUnix());
+  Note("probe: the broker's connect: " + std::to_string(Connect(table, client.value, "probe", kAppA)));
+  // A connection waits once the listener polls readable: no accept below blocks.
+  WSAPOLLFD ready{server.value, POLLRDNORM, 0};
+  const int polled = WSAPoll(&ready, 1, 2000);
+  Note("probe: WSAPoll on the application's handle: " + std::to_string(polled) + ", revents " +
+       std::to_string(ready.revents));
+  if (polled != 1 || !(ready.revents & POLLRDNORM)) return;
+  Socket accepted(accept(server.value, nullptr, nullptr));
+  Note("probe: accept on the application's handle: " + wsa(accepted.valid()));
+  if (!accepted.valid() && shared.valid()) {
+    accepted.value = accept(shared.value, nullptr, nullptr);
+    Note("probe: accept on WSADuplicateSocket's handle: " + wsa(accepted.valid()));
+  }
+  if (!accepted.valid()) {
+    HANDLE copy = Copy(server.value);
+    accepted.value = accept(reinterpret_cast<SOCKET>(copy), nullptr, nullptr);
+    Note("probe: accept on a new duplicate: " + wsa(accepted.valid()));
+    native::CloseCopy(copy);
+  }
+  if (!accepted.valid()) return;
+  const DWORD timeout = 2000;  // no probe waits longer
+  setsockopt(accepted.value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+  setsockopt(client.value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+  char bytes[4] = {};
+  const bool sent = send(client.value, "abcd", 4, 0) == 4;
+  Note("probe: send on the client's own handle after the broker's connect: " + wsa(sent));
+  if (sent) Note("probe: recv on the accepted socket: " + wsa(recv(accepted.value, bytes, 4, MSG_WAITALL) == 4));
+  Note("probe: send on the accepted socket: " + wsa(send(accepted.value, "efgh", 4, 0) == 4));
+  Note("probe: recv on the client's own handle: " + wsa(recv(client.value, bytes, 2, 0) == 2));
+  WSABUF buffer{2, bytes};
+  DWORD received = 0, flags = 0;
+  Note("probe: WSARecv on the client's own handle: " +
+       wsa(WSARecv(client.value, &buffer, 1, &received, &flags, nullptr, nullptr) == 0 && received == 2));
+  size = sizeof(address);
+  Note("probe: getpeername on the client's own handle: " +
+       wsa(getpeername(client.value, reinterpret_cast<sockaddr*>(&address), &size) == 0));
+  Note("probe: SO_UPDATE_CONNECT_CONTEXT on it: " +
+       wsa(setsockopt(client.value, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0) == 0));
+  size = sizeof(address);
+  Note("probe: getpeername after it: " +
+       wsa(getpeername(client.value, reinterpret_cast<sockaddr*>(&address), &size) == 0));
+}
+
 // Names per UID and per environment (here 3 and 5): ENOMEM, as Linux's bind
 // when it cannot take another address; a UID at its limit gets its closed
 // names back at once, the environment within the collector's next pass.
@@ -557,6 +728,30 @@ void TestLimits(native::Table& table) {
 std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
 
 bool Exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+// What is still in `directory`, for the log: each entry's path below it and
+// its attributes in hex.
+std::string Leftovers(const std::string& directory, const std::string& below = "") {
+  std::string list;
+  WIN32_FIND_DATAA found;
+  const HANDLE search = FindFirstFileA((directory + "\\*").c_str(), &found);
+  if (search == INVALID_HANDLE_VALUE) return list;
+  do {
+    const std::string name = found.cFileName;
+    if (name == "." || name == "..") continue;
+    char attributes[16];
+    std::snprintf(attributes, sizeof(attributes), "%lx", static_cast<unsigned long>(found.dwFileAttributes));
+    if (!list.empty()) list += ", ";
+    list += below + name + " (" + attributes + ")";
+    const DWORD kind = found.dwFileAttributes;
+    if ((kind & FILE_ATTRIBUTE_DIRECTORY) && !(kind & FILE_ATTRIBUTE_REPARSE_POINT)) {
+      const std::string inner = Leftovers(directory + "\\" + name, below + name + "\\");
+      if (!inner.empty()) list += ", " + inner;
+    }
+  } while (FindNextFileA(search, &found));
+  FindClose(search);
+  return list;
+}
 
 bool WriteTestFile(const std::string& path, DWORD attributes = FILE_ATTRIBUTE_NORMAL) {
   const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, attributes, nullptr);
@@ -616,10 +811,31 @@ void TestRemove(const std::string& scratch) {
                      MakeDirectory(plain + "\\New folder", "") && WriteTestFile(plain + "\\New folder\\note.txt") &&
                      MakeDirectory(plain + "\\New folder\\deeper", "") && MakeTransport(plain + "\\t");
   Check("a refused directory with transports, files and folders is built", built);
-  Check("it is removed with everything in it",
-        transport::Remove(Wide(plain), &link) == ERROR_SUCCESS && !link && !Exists(plain));
+  const DWORD removed = transport::Remove(Wide(plain), &link);
+  if (removed != ERROR_SUCCESS || link || Exists(plain)) {
+    Detail("Remove returned " + std::to_string(removed) + (link ? ", a link" : "") + ", left [" + Leftovers(plain) +
+           "]");
+  }
+  Check("it is removed with everything in it", removed == ERROR_SUCCESS && !link && !Exists(plain));
   Check("a directory that is not there is nothing to remove",
         transport::Remove(Wide(scratch + "\\remove-missing"), &link) == ERROR_SUCCESS && !link);
+  // Each kind of entry alone, for the log: which of them a removal stops at.
+  const auto alone = [&](const char* kind, const std::string& path, bool made) {
+    bool alone_link = false;
+    const DWORD status = transport::Remove(Wide(path), &alone_link);
+    Note(std::string("removing a directory with ") + kind + (made ? "" : " (not built)") + ": " +
+         std::to_string(status) + (alone_link ? ", a link" : "") +
+         (Exists(path) ? ", left [" + Leftovers(path) + "]" : ""));
+  };
+  const std::string only_transport = scratch + "\\remove-only-transport";
+  alone("a transport", only_transport, MakeDirectory(only_transport, "") && MakeTransport(only_transport + "\\t"));
+  const std::string only_read_only = scratch + "\\remove-only-read-only";
+  alone("a read-only file", only_read_only,
+        MakeDirectory(only_read_only, "") && WriteTestFile(only_read_only + "\\r", FILE_ATTRIBUTE_READONLY));
+  const std::string only_folders = scratch + "\\remove-only-folders";
+  alone("nested folders", only_folders,
+        MakeDirectory(only_folders, "") && MakeDirectory(only_folders + "\\a", "") &&
+            WriteTestFile(only_folders + "\\a\\f") && MakeDirectory(only_folders + "\\a\\b", ""));
   const std::string file = scratch + "\\remove-file";
   Check("a file in the directory's place is removed",
         WriteTestFile(file) && transport::Remove(Wide(file), &link) == ERROR_SUCCESS && !link && !Exists(file));
@@ -733,6 +949,7 @@ int wmain(int argc, wchar_t** argv) {
     TestOtherProcess(table);
     TestForeignHandles(table);
     TestNamedSockets(table, scratch);
+    ProbeHandles(table);
   }
   {
     native::Table limited(prefix, native::Limits{3, 5});

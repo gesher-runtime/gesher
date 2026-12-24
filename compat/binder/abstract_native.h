@@ -223,12 +223,22 @@ inline bool UnixStream(HANDLE socket) {
          info.iAddressFamily == AF_UNIX && info.iSocketType == SOCK_STREAM;
 }
 
-// Whether the socket listens now (SO_ACCEPTCONN). Unknown is no.
+// Whether the socket listens now (SO_ACCEPTCONN). Unknown is no. The
+// application listens through its own handle, after the broker's bind: the
+// broker's handle keeps the Winsock context it had when it bound (ADR 0088:
+// a handle's provider context is not updated by another handle's bind,
+// listen or connect), so the question goes to a new duplicate, whose context
+// Winsock reads from the socket as it is now.
 inline bool Listening(HANDLE socket) {
+  HANDLE current = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), socket, GetCurrentProcess(), &current, 0, FALSE, DUPLICATE_SAME_ACCESS))
+    return false;
   BOOL listening = FALSE;
   int size = sizeof(listening);
-  return NativeOption(AsSocket(socket), SOL_SOCKET, SO_ACCEPTCONN, reinterpret_cast<char*>(&listening), &size) == 0 &&
-         listening != FALSE;
+  const bool known =
+      NativeOption(AsSocket(current), SOL_SOCKET, SO_ACCEPTCONN, reinterpret_cast<char*>(&listening), &size) == 0;
+  if (closesocket(AsSocket(current)) != 0) CloseHandle(current);
+  return known && listening != FALSE;
 }
 
 // Whether `copy` is the last handle of its kernel object. Unknown is no.
@@ -459,10 +469,11 @@ class Table {
   }
 
   // The abstract name behind `socket`'s native name (its own, or its peer's
-  // with `peer`): 0 with `name`, or -ENOENT when that native name is no
-  // bound name's transport. For a process that got the socket through fork,
-  // exec or SCM_RIGHTS, or accepted it from such a listener, which knows only
-  // the native name; the broker reads it from the socket itself.
+  // with `peer`): 0 with `name`, or -ENOENT when the socket has no native
+  // name or that name is no bound name's transport. For a process that got
+  // the socket through fork, exec or SCM_RIGHTS, or accepted it from such a
+  // listener, which knows only the native name; the broker reads it from the
+  // socket itself.
   int Name(HANDLE socket, bool peer, std::string* name) {
     if (!socket) return -EOPNOTSUPP;
     if (!AfdSocket(socket)) return -ENOTSOCK;
@@ -472,7 +483,11 @@ class Table {
     int size = sizeof(storage);
     auto* address = reinterpret_cast<sockaddr*>(&storage);
     if (NativeName(AsSocket(socket), peer, address, &size) != 0) {
-      return WsaErrno(WSAGetLastError());
+      const int error = WSAGetLastError();
+      // Winsock's getsockname of a socket that was never bound is WSAEINVAL;
+      // Linux's has no name, and so no abstract one. getpeername's
+      // WSAENOTCONN stays ENOTCONN, as on Linux.
+      return !peer && error == WSAEINVAL ? -ENOENT : WsaErrno(error);
     }
     const auto* bytes = reinterpret_cast<const char*>(&storage) + sizeof(ADDRESS_FAMILY);
     const size_t available = size > static_cast<int>(sizeof(ADDRESS_FAMILY))
