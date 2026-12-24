@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -56,6 +57,8 @@ SecurityContext App(uint32_t uid, uint16_t target_sdk, AppClass app_class = AppC
 const SecurityContext kAppA = App(10061, 34);
 const SecurityContext kAppB = App(10062, 34);
 const SecurityContext kUnauthenticated = names::ContextOf(names::Caller::kUnknown, 0, std::nullopt);
+SecurityContext LegacyA() { return App(10063, 25); }
+SecurityContext LegacyB() { return App(10064, 25); }
 
 std::string Bytes(const char* data, size_t size) { return std::string(data, size); }
 
@@ -236,6 +239,85 @@ void CallerContexts() {
 
 }  // namespace
 
+// The protected broker's resolution (ResolveNative): the broker learns that
+// a bound socket listens, or that its last reference is gone, only when it
+// asks, and asks in Linux's order.
+struct NativeState {
+  std::map<Endpoint, bool> listening;
+  std::map<Endpoint, bool> released;
+  int released_asks = 0;
+  int listening_asks = 0;
+};
+
+names::NativeResolution<Endpoint> ResolveNative(Registry& registry, NativeState& state, const std::string& name,
+                                                const SecurityContext& client) {
+  return names::ResolveNative(registry, name, client,
+      [&](Endpoint endpoint) { ++state.released_asks; return state.released[endpoint]; },
+      [&](Endpoint endpoint) { ++state.listening_asks; return state.listening[endpoint]; });
+}
+
+void NativeResolutionFollowsLinuxOrder() {
+  Registry registry;
+  NativeState state;
+  auto found = ResolveNative(registry, state, "srv", kAppA);
+  Check(found.status == -ECONNREFUSED && !found.released, "native: a name nobody bound is ECONNREFUSED");
+  Check(state.released_asks == 0 && state.listening_asks == 0, "native: an unbound name asks the socket nothing");
+
+  Check(registry.Bind("srv", 1, kAppA) == 0, "native: bind");
+  Check(registry.Bound("srv") == std::optional<Endpoint>(1) && !registry.Bound("other"),
+        "native: Bound finds the socket of a name that does not listen yet");
+  found = ResolveNative(registry, state, "srv", kAppA);
+  Check(found.status == -ECONNREFUSED, "native: a bound name that does not listen is ECONNREFUSED");
+  found = ResolveNative(registry, state, "srv", kAppB);
+  Check(found.status == -ECONNREFUSED,
+        "native: a denied caller of a name that does not listen gets ECONNREFUSED, not EACCES");
+
+  state.listening[1] = true;
+  found = ResolveNative(registry, state, "srv", kAppB);
+  Check(found.status == -EACCES && found.endpoint == 1 && !found.released,
+        "native: another app targeting SDK 34 gets EACCES once the socket listens");
+  Check(registry.Size() == 1 && registry.Bound("srv") == std::optional<Endpoint>(1),
+        "native: a denied connect leaves the binding as it is");
+  found = ResolveNative(registry, state, "srv", kAppA);
+  Check(found.status == 0 && found.endpoint == 1, "native: the binding app connects to its listener");
+  state.listening[1] = false;  // the broker saw it listen once; listening lasts until the socket goes
+  found = ResolveNative(registry, state, "srv", kAppA);
+  Check(found.status == 0, "native: a listener stays one until its last reference goes");
+
+  state.released[1] = true;
+  found = ResolveNative(registry, state, "srv", kAppB);
+  Check(found.status == -ECONNREFUSED && found.released && found.endpoint == 1,
+        "native: a socket whose last reference is gone frees its name: ECONNREFUSED, even for a denied caller");
+  Check(registry.Size() == 0 && !registry.NameOf(1), "native: the freed name is gone from the table");
+  Check(registry.Bind("srv", 2, kAppB) == 0, "native: another app binds the freed name");
+  found = ResolveNative(registry, state, "srv", kAppB);
+  Check(found.status == -ECONNREFUSED && !found.released, "native: the new binding does not listen yet");
+
+  const std::string embedded = Bytes("a\0b", 3);
+  Check(registry.Bind(embedded, 3, LegacyA()) == 0 && registry.Bind("a", 4, LegacyA()) == 0,
+        "native: a name and its bytes before an embedded NUL are two names");
+  state.listening[3] = true;
+  found = ResolveNative(registry, state, embedded, LegacyB());
+  Check(found.status == 0 && found.endpoint == 3, "native: legacy apps of one domain and level connect");
+  found = ResolveNative(registry, state, "a", LegacyB());
+  Check(found.status == -ECONNREFUSED && found.endpoint == 4, "native: the prefix name does not listen");
+}
+
+void RouteKeepsOneNamespacePerEnvironment() {
+  using names::Namespace;
+  using names::Route;
+  Check(Route(true, false, true) == Namespace::kManagedBroker,
+        "route: a managed socket goes to the unprotected broker's table");
+  Check(Route(false, true, true) == Namespace::kProtectedBroker,
+        "route: the protected runtime goes to its broker's table");
+  Check(Route(true, true, true) == Namespace::kManagedBroker,
+        "route: a managed socket is the managed broker's even if a protected endpoint shows");
+  Check(Route(false, false, true) == Namespace::kUnavailable,
+        "route: a broker that cannot take the socket fails it, never another namespace");
+  Check(Route(false, false, false) == Namespace::kStandalone,
+        "route: only a process no broker serves uses the standalone namespace");
+}
+
 int main() {
   BindTakesTheNameForEveryCaller();
   NamesAreBytes();
@@ -245,6 +327,8 @@ int main() {
   InvalidApplicationsCannotConnect();
   ReleaseFreesTheName();
   CallerContexts();
+  NativeResolutionFollowsLinuxOrder();
+  RouteKeepsOneNamespacePerEnvironment();
   std::printf("abstract names: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
