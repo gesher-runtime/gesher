@@ -85,7 +85,8 @@ public final class ProtectedRuntime {
         authorizedEnvironment.add("GESHER_ISOLATION_APPROVED=" + (SandboxOptOut.approveLaunch(pm, pkg) ? "1" : "0"));
         int pid = Zygote.nativeSpawnProtected(pkg.packageName, processName,
                 Zygote.windowsPath(pkg.apkPath), identity.archives().get(0).sha256(), signerDigest,
-                installationOwner, archiveIdentity(identity), pkg.uid(), targetSdk, startSeq, authorizedEnvironment.stream()
+                installationOwner, archiveIdentity(identity), pkg.uid(), targetSdk,
+                pm.androidLaunchPolicy(pkg, processName), startSeq, authorizedEnvironment.stream()
                         // These are derived from the service's sealed realm and exact
                         // process record. The remaining presentation/network settings
                         // pass through its independently enforced allowlist.

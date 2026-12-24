@@ -159,7 +159,8 @@ public final class UnattachedSecurityDevice {
         try {
             require(lifetime.isBinderAlive() && !canceled.get(), "Fixture controller exited");
             pid = AppSandbox.spawn(command, List.of("GESHER_UID=" + pkg.uid(),
-                    "GESHER_APP_PACKAGE=" + PACKAGE), output, services.pm, pkg, PACKAGE, false, sequence, null);
+                    "GESHER_APP_PACKAGE=" + PACKAGE), output, services.pm, pkg, PACKAGE, false, sequence, null,
+                    AndroidLaunchPolicy.of(services.pm.packages(), pkg, PACKAGE));
             birth = Zygote.childStartTime(pid);
             require(pid > 0 && birth > 0 && unattached(services, pid, sequence),
                     "Enrolled child must have a real creation identity and no Android attachment");

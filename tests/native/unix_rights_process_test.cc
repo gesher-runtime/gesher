@@ -463,6 +463,90 @@ bool UnixPathIs(int fd, bool peer, const std::string& path) {
 
 constexpr const char* kTransferredBindName = "before-listen.sock";
 
+// --- abstract names (#733) --------------------------------------------------------
+//
+// One abstract namespace per environment: every process of the broker sees
+// the same names (unix_bind_abstract, unix_find_abstract), and a name lives
+// until the last reference to its bound socket closes (unix(7)). This broker
+// runs without a launch authority, so every process here is in the
+// unauthenticated class and may connect to the others; the connect policy's
+// EACCES between apps is covered by tests/native/abstract_names_test.cc and
+// HUMAN_TEST.md.
+
+// The name's bytes after the leading NUL travel to a child as hex.
+std::string HexOf(const std::string& bytes) {
+  static const char digits[] = "0123456789abcdef";
+  std::string text;
+  for (unsigned char c : bytes) { text += digits[c >> 4]; text += digits[c & 15]; }
+  return text;
+}
+
+std::string BytesOfHex(const char* text) {
+  std::string bytes;
+  for (size_t i = 0; text[i] && text[i + 1]; i += 2) {
+    auto value = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    bytes += static_cast<char>(value(text[i]) << 4 | value(text[i + 1]));
+  }
+  return bytes;
+}
+
+socklen_t AbstractAddress(const std::string& name, sockaddr_un* address) {
+  *address = {};
+  address->sun_family = AF_UNIX;
+  memcpy(address->sun_path + 1, name.data(), name.size());
+  return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+}
+
+int AbstractBind(const std::string& name) {
+  sockaddr_un address;
+  const socklen_t length = AbstractAddress(name, &address);
+  const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  if (bind(fd, reinterpret_cast<sockaddr*>(&address), length) != 0) {
+    const int error = errno;
+    close(fd);
+    return errno = error, -1;
+  }
+  return fd;
+}
+
+// getsockname/getpeername report the abstract form with its exact length.
+bool AbstractNameIs(int fd, bool peer, const std::string& name) {
+  sockaddr_un address = {};
+  socklen_t size = sizeof(address);
+  const int result = peer ? getpeername(fd, reinterpret_cast<sockaddr*>(&address), &size)
+                          : getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size);
+  return result == 0 && address.sun_family == AF_UNIX &&
+         size == offsetof(sockaddr_un, sun_path) + 1 + name.size() && address.sun_path[0] == 0 &&
+         memcmp(address.sun_path + 1, name.data(), name.size()) == 0;
+}
+
+// Binds argv[2] (hex) and holds it for a second: exit 0, or the bind's errno.
+int ChildAbstractBind(char** argv) {
+  const int fd = AbstractBind(BytesOfHex(argv[2]));
+  if (fd < 0) return errno;
+  close(fd);
+  return 0;
+}
+
+// Connects to argv[2] (hex) and sends 'a': exit 0, or connect's errno, or
+// 200+ for a wrong peer name or a failed send.
+int ChildAbstractConnect(char** argv) {
+  const std::string name = BytesOfHex(argv[2]);
+  sockaddr_un address;
+  const socklen_t length = AbstractAddress(name, &address);
+  const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return 201;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), length) != 0) {
+    const int error = errno;
+    close(fd);
+    return error;
+  }
+  const int status = !AbstractNameIs(fd, true, name) ? 202 : send(fd, "a", 1, 0) != 1 ? 203 : 0;
+  close(fd);
+  return status;
+}
+
 // --- children -------------------------------------------------------------------
 
 // Connects to the parent's listener at argv[2] and sends a pipe's writer;
@@ -1809,6 +1893,95 @@ void DuplicateBrokerKeepsNamedConnection() {
 
 }  // namespace
 
+// Two processes of one environment share abstract names (#733): collisions,
+// ECONNREFUSED, a connection with its names, and release at the last reference.
+int RunAbstractChild(const char* mode, const std::string& name) {
+  Child child;
+  if (!StartChild(mode, -1, HexOf(name), &child)) return -1;
+  return WaitChild(&child);
+}
+
+bool AbstractBindWithin(const std::string& name, ULONGLONG milliseconds, int* fd, int* tries) {
+  const ULONGLONG deadline = GetTickCount64() + milliseconds;
+  *tries = 0;
+  do {
+    ++*tries;
+    *fd = AbstractBind(name);
+    if (*fd >= 0 || errno != EADDRINUSE) break;
+    Sleep(20);
+  } while (GetTickCount64() < deadline);
+  return *fd >= 0;
+}
+
+void AbstractNamespaceAcrossProcesses() {
+  const std::string name = std::string("gesher-733-", 11) + std::to_string(GetCurrentProcessId()) +
+                           std::string("\0bin", 4);
+  int listener = AbstractBind(name);
+  const bool listening = listener >= 0 && listen(listener, 4) == 0;
+  Check("abstract: binds and listens on a name with an inner NUL", listening);
+  if (!listening) { if (listener >= 0) close(listener); return; }
+  Check("abstract: getsockname reports the name whole, with its exact length",
+        AbstractNameIs(listener, false, name));
+  Check("abstract: another process gets EADDRINUSE for the bound name",
+        RunAbstractChild("--abstract-bind", name) == EADDRINUSE);
+  Check("abstract: a name differing after the inner NUL is another name",
+        RunAbstractChild("--abstract-bind", name + "x") == 0);
+  Check("abstract: connect to a name nobody bound is ECONNREFUSED",
+        RunAbstractChild("--abstract-connect", name + "-unbound") == ECONNREFUSED);
+
+  Child connecting;
+  const bool started = StartChild("--abstract-connect", -1, HexOf(name), &connecting);
+  pollfd ready = {listener, POLLIN, 0};
+  const int accepted = started && poll(&ready, 1, 10000) == 1 ? accept(listener, nullptr, nullptr) : -1;
+  const int accept_error = accepted < 0 ? errno : 0;
+  char byte = 0;
+  const timeval timeout = {5, 0};
+  const ssize_t got = accepted >= 0 &&
+      setsockopt(accepted, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0
+      ? recv(accepted, &byte, 1, 0) : -2;
+  const int recv_error = got < 0 ? errno : 0;
+  const bool received = got == 1 && byte == 'a';
+  const int client_status = started ? WaitChild(&connecting) : -1;
+  // The child's exit status says which step failed (ChildAbstractConnect).
+  std::printf("ABSTRACT_CONNECT accepted=%d accept_errno=%d recv=%d recv_errno=%d client_exit=%d\n",
+              accepted >= 0 ? 1 : 0, accept_error, static_cast<int>(got), recv_error, client_status);
+  Check("abstract: another process connects, and its byte arrives", received);
+  Check("abstract: the client saw the listener's name as its peer", client_status == 0);
+  Check("abstract: the accepted socket's own name is the listener's",
+        accepted >= 0 && AbstractNameIs(accepted, false, name));
+  if (accepted >= 0) close(accepted);
+
+  const int bound_only = AbstractBind(name + "-bound");
+  Check("abstract: connect to a bound name that does not listen is ECONNREFUSED",
+        bound_only >= 0 && RunAbstractChild("--abstract-connect", name + "-bound") == ECONNREFUSED);
+  if (bound_only >= 0) close(bound_only);
+
+  // The listener passed to another process keeps its name after this one
+  // closes it; the name goes with the holder's death.
+  Child holder;
+  Rendezvous events;
+  const bool held = events.Create() && StartChild("--hold-ready", listener, events.Arguments(), &holder) &&
+                    events.WaitReady(holder);
+  Check("abstract: a child holds the transferred listener", held);
+  const bool closed = close(listener) == 0;
+  listener = -1;
+  Check("abstract: after this process closes it, the name is still bound (the child holds it)",
+        held && closed && RunAbstractChild("--abstract-bind", name) == EADDRINUSE);
+  const int held_status = held ? RunAbstractChild("--abstract-connect", name) : -1;
+  std::printf("ABSTRACT_HELD_CONNECT client_exit=%d\n", held_status);
+  Check("abstract: and still accepts connections", held_status == 0);
+  const bool killed = held && TerminateProcess(holder.process, 9) != FALSE && WaitChild(&holder) == 9;
+  int rebound = -1, tries = 0;
+  const bool freed = killed && AbstractBindWithin(name, 5000, &rebound, &tries);
+  std::printf("ABSTRACT_LAST_REFERENCE bind_attempts=%d\n", tries);
+  Check("abstract: the holder's death frees the name for a new bind", freed);
+  if (holder.process != nullptr) { TerminateProcess(holder.process, 127); WaitChild(&holder); }
+
+  const bool closed_again = rebound >= 0 && close(rebound) == 0;
+  Check("abstract: closing the only reference frees the name at once",
+        closed_again && RunAbstractChild("--abstract-bind", name) == 0);
+}
+
 int main(int argc, char** argv) {
   if (argc == kChildArgs && strcmp(argv[1], "--receive") == 0) return ChildReceive(argv);
   if (argc == kChildArgs && strcmp(argv[1], "--close") == 0) return ChildClose(argv);
@@ -1823,6 +1996,8 @@ int main(int argc, char** argv) {
   if (argc == kChildArgs + 3 && strcmp(argv[1], "--connect-shared") == 0) return ChildConnectShared(argv);
   if (argc == kChildArgs + 3 && strcmp(argv[1], "--connect-no-io") == 0) return ChildConnectWithoutIo(argv);
   if (argc == kChildArgs + 3 && strcmp(argv[1], "--listen-bound-relative") == 0) return ChildListenTransferredBind(argv);
+  if (argc == 3 && strcmp(argv[1], "--abstract-bind") == 0) return ChildAbstractBind(argv);
+  if (argc == 3 && strcmp(argv[1], "--abstract-connect") == 0) return ChildAbstractConnect(argv);
   // A failed setup must never turn an incomplete child invocation into a
   // fresh parent suite. Report only the bounded mode and count, not handles.
   if (argc != 1) {
@@ -1873,6 +2048,7 @@ int main(int argc, char** argv) {
   NamedListenerGeneration();
   DuplicateBrokerKeepsNamedConnection();
   ReceiverKilled(true);
+  AbstractNamespaceAcrossProcesses();
   std::printf("unix rights processes: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

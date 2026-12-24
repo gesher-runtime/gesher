@@ -404,9 +404,10 @@ DWORD BinderAuthorityControl::FailClosed(DWORD status) {
 
 DWORD BinderAuthorityControl::Exchange(wire::Operation op, uint64_t id, uint32_t uid,
                                        binder::PeerRole role, HANDLE remote_handle,
-                                       const wire::Installation& installation, const wire::Package& package) {
+                                       const wire::Installation& installation, const wire::Package& package,
+                                       uint32_t launch_policy) {
   wire::Request request{wire::kMagic, wire::kVersion, op, uid, id,
-                        reinterpret_cast<uintptr_t>(remote_handle), role, 0, installation, package};
+                        reinterpret_cast<uintptr_t>(remote_handle), role, launch_policy, installation, package};
   DWORD status = Transfer(&request, sizeof(request), true);
   if (status != ERROR_SUCCESS) return FailClosed(status);
   wire::Reply reply{};
@@ -421,7 +422,7 @@ DWORD BinderAuthorityControl::Exchange(wire::Operation op, uint64_t id, uint32_t
 
 DWORD BinderAuthorityControl::Register(uint64_t id, uint32_t uid, binder::PeerRole role,
                                        const AuthorityLaunch& process, std::wstring_view installation,
-                                       std::wstring_view package) {
+                                       std::wstring_view package, uint32_t launch_policy) {
   if (id == 0 || uid > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
       !binder::IsAllowedPeerRole(uid, role)) {
     return ERROR_INVALID_PARAMETER;
@@ -442,7 +443,7 @@ DWORD BinderAuthorityControl::Register(uint64_t id, uint32_t uid, binder::PeerRo
   HANDLE remote = nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), process.process(), broker_, &remote,
                        kTransferRights, FALSE, 0)) return GetLastError();
-  return Exchange(wire::Operation::kRegister, id, uid, role, remote, owner, name);
+  return Exchange(wire::Operation::kRegister, id, uid, role, remote, owner, name, launch_policy);
 }
 
 DWORD BinderAuthorityControl::Revoke(uint64_t id) {

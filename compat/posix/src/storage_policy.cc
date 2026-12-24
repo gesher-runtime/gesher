@@ -273,7 +273,21 @@ struct ProcessIdentity {
   std::wstring data_root_canonical;
   std::wstring user_profile;
   std::vector<std::wstring> runtime_roots;
+  // The TEMP directory the process was launched with: where its abstract
+  // AF_UNIX names live (abstract_unix.h). Appended last, after the fields
+  // every gesher_posix copy in the process already reads.
+  std::wstring temp_directory;
 };
+
+// The TEMP directory the launcher gave this process (the protected runtime
+// makes it private to one application), or GetTempPathW's choice without one.
+std::wstring LaunchTemporaryDirectory() {
+  wchar_t buffer[MAX_PATH + 1];
+  DWORD length = GetEnvironmentVariableW(L"TEMP", buffer, MAX_PATH + 1);
+  if (length == 0 || length > MAX_PATH) length = GetTempPathW(MAX_PATH + 1, buffer);
+  if (length == 0 || length > MAX_PATH) return {};
+  return std::wstring(buffer, length);
+}
 
 extern "C" __declspec(dllexport) ProcessIdentity* gesher_storage_policy_owner_v1() {
   // The launcher calls this before entering guest code. Never consult mutable
@@ -284,6 +298,7 @@ extern "C" __declspec(dllexport) ProcessIdentity* gesher_storage_policy_owner_v1
     if (package) value->package = package;
     const char* uid = getenv("GESHER_UID");
     if (uid) value->uid = uid;
+    value->temp_directory = LaunchTemporaryDirectory();
     value->data_root = EnvDirToWindows(getenv("ANDROID_DATA"));
     if (const wchar_t* root = _wgetenv(L"GESHER_STORAGE_MEDIA_NT_PATH")) value->media_nt_root = root;
     value->policy_path = value->data_root + L"\\system\\storage-policy\\" + Widen(value->package.c_str());
@@ -868,6 +883,11 @@ bool IsBlockedPcSystemPath(const std::wstring& canon_path, const std::wstring& d
 }
 
 void InitializeExternalStoragePolicy() { (void)Identity(); }
+
+AbstractNamespaceIdentity ExternalStorageAbstractNamespaceIdentity() {
+  const ProcessIdentity& identity = Identity();
+  return {identity.package, identity.data_root, identity.temp_directory};
+}
 
 std::wstring ExternalStorageDataRoot() {
   const ProcessIdentity& identity = Identity();

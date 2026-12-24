@@ -36,6 +36,71 @@ replies and file status. Closing a process's last local descriptor leaves any
 inherited descriptors in other processes usable. Passing a route netlink
 descriptor through descriptor transfer or addressing another process is unsupported.
 
+### Abstract AF_UNIX names (#733)
+
+**Not ready for merge:** the unprotected managed path below now has a shared
+name registry and connection-policy consumer. The protected runtime still needs
+its shared namespace, authorization and socket-reference lifetime through the
+broker's local relay; its per-application files do not meet that contract.
+
+The trusted package manager now owns the shared-UID seinfo target-SDK snapshot
+for its lifetime. At boot it takes the admitted members' minimum, including
+members not yet launched; a UID first installed later uses its first admitted
+member's SDK. Adding, updating or partially removing members does not change
+that SDK until the environment restarts. Removing the last member retires the
+group; a newly admitted group starts with its first member's SDK even if its
+numeric app ID is reused. The snapshot keeps raw manifest integers: a value
+outside the transport's 16-bit range is refused at launch, without failing
+package-manager boot or an already committed installation. Ordinary, non-shared packages still use their
+current manifest SDK. This prevents a live shared UID's subsequent processes
+from selecting a different `untrusted_app*` domain solely because its installed
+membership changed. The unprotected broker uses that authenticated policy; the
+protected relay integration remains unfinished. Verified-addon privilege and process-name selectors remain separate
+inputs, as in Android's `SharedUserSetting` and `seapp_contexts`.
+
+A Linux abstract name (`sun_path[0] == '\0'`, [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html)),
+which `LocalServerSocket(String)` and `LocalSocketAddress(String)` use, lives in
+one namespace per Gesher environment, as on Android, where every app shares the
+kernel's one table. The environment's broker (binderd) holds it
+(`compat/binder/abstract_names.h`), keyed by the name's bytes, embedded NULs
+included:
+
+- `bind` of a name that is already bound gives `EADDRINUSE`, whoever asks.
+- `connect` to a name nobody bound, or whose socket does not listen, gives
+  `ECONNREFUSED`.
+- Otherwise Android's connect policy decides, with both SELinux layers: the
+  type-enforcement rule (`domain.te`: `connectto` within one domain) and the MLS
+  constraint (`mls`: equal levels unless one side is `mlstrustedsubject`). The
+  domain and level come from `seapp_contexts` for the process that bound the
+  listener and for the connecting process, from their authenticated broker role,
+  UID and trusted launch policy (`android_connect_policy.h`), never from the
+  guest. A denial gives `EACCES` and leaves the binding as it is. Processes with
+  no authenticated identity form one class that reaches only itself (a Gesher
+  choice for callers that are not apps). An authenticated app whose trusted
+  policy or UID cannot be validated is denied every connection; it never enters
+  that tooling class.
+- The name is freed when the broker's capability collector finds the last
+  reference to the bound socket gone, in any process: fork, exec and
+  `SCM_RIGHTS` keep it, the death of the binding process alone does not free it.
+
+The broker binds the native Winsock transport to a hidden name of its own
+(`%LOCALAPPDATA%\Gesher\u\<device>-<digits>`), in its own security context,
+and connects to it for an authorized caller; the guest library never sends or
+receives that path. The directory grants no AppContainer access, so a sandboxed
+application cannot reach the file directly; without the AppContainer sandbox,
+other processes of the same Windows user could.
+`getsockname`, `getpeername` and `accept` report the abstract form with its
+exact length.
+
+This is the path of the unprotected runtime's managed AF_UNIX stream sockets.
+The protected runtime and a process with no broker still use the earlier
+per-application socket files (`compat/posix/src/abstract_unix.cc`: a hidden
+`gu-<hash>` file in the application's `TEMP`) until the broker's local relay
+carries abstract names there too; between applications those names are not
+shared. Autobind (`bind` with only `sun_family`) is not provided. Only
+`SOCK_STREAM` exists, as for pathnames: Windows AF_UNIX has no datagram or
+seqpacket sockets.
+
 ### Android HttpEngine
 
 `android.net.http` is supplied by gesher-app.jar, including `HttpEngine.Builder`,

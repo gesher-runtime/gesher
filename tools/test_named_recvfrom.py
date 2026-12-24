@@ -40,6 +40,19 @@ def main() -> int:
     public = source[source.index(public_begin):source.index('\nint shutdown(', source.index(public_begin))]
     pair_begin = source.index('bool IsUnixPairEnd(')
     pair = source[pair_begin:source.index('\n}\n', pair_begin) + 3]
+    # The abstract name a description bound or connected to (#733).
+    report_begin = source.find('void ReportAbstractName(')
+    report = source[report_begin:source.index('\n}\n', report_begin) + 3] if report_begin >= 0 else ''
+
+    def function(begin: str) -> str:
+        start = source.index(begin)
+        return source[start:source.index('\n}\n', start) + 3]
+
+    # What an accepted socket reports as its own name, and the real connect
+    # entry point around a scripted native connect (#733).
+    inherit = function('void InheritAbstractName(')
+    connect = '\n'.join(function(begin) for begin in (
+        'bool IsAbstractName(', 'static void RecordAbstractPeer(', 'int ConnectWithObserver('))
     template = (ROOT / 'tests/native/named_recvfrom_host_test.cc.in').read_text()
     if template.count('@RECV_BUFFERS@') != 1:
         raise RuntimeError('Receive fixture boundary is not unique')
@@ -49,7 +62,8 @@ def main() -> int:
         folder = Path(temporary)
         generated, executable = folder / 'receive.cc', folder / 'receive'
         generated.write_text(template.replace('@RECV_BUFFERS@', body).replace('@SHARED_UNIX_NAME@', names)
-                             .replace('@PUBLIC_NAMES@', pair + public))
+                             .replace('@PUBLIC_NAMES@', pair + report + inherit + public)
+                             .replace('@ABSTRACT_CONNECT@', connect))
         command = shlex.split(args.cxx) + [
             '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-pthread',
             '-I' + str(ROOT / 'compat/posix/src'), str(generated), '-o', str(executable),

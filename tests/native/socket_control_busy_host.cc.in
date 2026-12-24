@@ -189,6 +189,7 @@ int NetlinkBind(NetlinkState&, const void*, uint32_t) { return errno = EOPNOTSUP
 @MANAGED_BIND@
 @MANAGED_LISTEN@
 @MANAGED_SHUTDOWN@
+@MANAGED_CONNECT@
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -212,6 +213,17 @@ int DatagramBind(const Address&, const std::shared_ptr<SocketDescription>&) { st
 int RetainedListen(int, const std::shared_ptr<SocketDescription>&) { std::abort(); }
 }
 @OUTER_CLEANUP@
+@IS_ABSTRACT_NAME@
+@MANAGES_UNIX_BIND@
+@BIND_NATIVE@
+// Round 1's per-application abstract name files (abstract_unix.h). A
+// managed stream socket must never take this path: the broker holds the
+// environment's one abstract namespace.
+unsigned g_per_application_binds = 0;
+int BindAbstract(int, SocketFd&, const ws::Address&) {
+  ++g_per_application_binds;
+  return errno = ENOSYS, -1;
+}
 @BIND@
 @LISTEN@
 #if defined(__GNUC__) && !defined(__clang__)
@@ -283,6 +295,91 @@ void NoReplay(int operation, Step response_step, int expected, bool busy_first) 
         captures == 1 && live_pins == 0, "an error ends the pinned control attempt immediately");
   Check(TransportUnlocked(), "error return releases the transport mutex");
 }
+// The name the broker publishes for a bound socket, at the end of the bind
+// request: a pathname with its NUL, or an abstract name (#733) as given, a
+// NUL then the name's bytes, embedded NULs included.
+void PublishedNames() {
+  auto PublishedTail = [](const ws::Address& public_name, const char* bytes, uint32_t length) {
+    Reset();
+    steps = {Status(0)};
+    Check(gesher::ManagedSocketBind(table, address, public_name) == 0 && requests.size() == 1,
+          "managed bind sends one request for the public name");
+    if (requests.size() != 1) return false;
+    const std::vector<uint8_t>& request = requests[0];
+    return request.size() > length + 4 &&
+           Get<uint32_t>(request.data() + request.size() - length - 4) == length &&
+           std::memcmp(request.data() + request.size() - length, bytes, length) == 0;
+  };
+  Reset();
+  Check(PublishedTail(address, "original", 9), "a pathname is published with its NUL");
+  const char abstract_bytes[] = {'\0', 'x', '\0', 'y'};
+  ws::Address abstract{ws::Family::kUnix};
+  std::memcpy(abstract.data, abstract_bytes, sizeof(abstract_bytes));
+  abstract.data_len = sizeof(abstract_bytes);
+  Check(PublishedTail(abstract, abstract_bytes, sizeof(abstract_bytes)),
+        "an abstract name is published whole, without a NUL added");
+  abstract.data_len = 1;
+  Check(PublishedTail(abstract, abstract_bytes, 1), "the empty abstract name is the NUL alone");
+}
+// An abstract name bound on a managed stream socket (#733): the broker binds
+// it in the environment's one namespace. The request carries no native path
+// (length 0) and the public name whole: its NUL, then bytes that may hold NULs.
+ws::Address AbstractAddress(const char* bytes, size_t length) {
+  ws::Address abstract{ws::Family::kUnix};
+  std::memcpy(abstract.data, bytes, length);
+  abstract.data_len = length;
+  return abstract;
+}
+void AbstractBindThroughBroker() {
+  const char name[] = {'\0', 'x', '\0', 'y'};
+  Reset();
+  address = AbstractAddress(name, sizeof(name));
+  g_per_application_binds = 0;
+  steps = {Status(0)};
+  Check(bind(55, nullptr, 0) == 0, "abstract bind: a managed stream socket binds through the broker");
+  Check(g_per_application_binds == 0, "abstract bind: no per-application name file is reserved");
+  Check(requests.size() == 1, "abstract bind: one broker request");
+  const std::vector<uint8_t> request = requests.empty() ? std::vector<uint8_t>(40) : requests[0];
+  Check(request.size() == 40 + sizeof(name) && Get<uint32_t>(request.data() + 4) == gesher::wire::kSocketBind &&
+            Get<uint32_t>(request.data() + 32) == 0 &&
+            Get<uint32_t>(request.data() + 36) == sizeof(name) &&
+            std::memcmp(request.data() + 40, name, sizeof(name)) == 0,
+        "abstract bind: kSocketBind with no native path and the whole public name");
+  Reset();
+  address = AbstractAddress(name, sizeof(name));
+  steps = {Status(-EADDRINUSE)};
+  Check(bind(55, nullptr, 0) == -1 && errno == EADDRINUSE && g_per_application_binds == 0,
+        "abstract bind: the broker's EADDRINUSE reaches the application");
+}
+// connect to an abstract name: the broker resolves it in the one namespace and
+// decides the policy; the name goes whole, up to 108 bytes with its NUL.
+void AbstractConnectThroughBroker() {
+  auto Connect = [](const ws::Address& target, int32_t status, bool* managed) {
+    Reset();
+    Step step = Status(status);
+    Put<uint32_t>(step.body, 1);
+    steps = {step};
+    std::shared_ptr<gesher::SocketTransferPin> pin;
+    gesher::PinSocketTransfer(table, &pin);
+    return gesher::ManagedSocketConnect(pin, target, managed);
+  };
+  const char name[] = {'\0', 'p', '\0', 'q', 'r'};
+  bool managed = false;
+  Check(Connect(AbstractAddress(name, sizeof(name)), -EACCES, &managed) == -1 && errno == EACCES && managed,
+        "abstract connect: the broker's EACCES is the answer, with no native fallback");
+  Check(requests.size() == 1 && Get<uint32_t>(requests[0].data() + 4) == gesher::wire::kSocketConnect &&
+            Get<uint32_t>(requests[0].data() + 32) == sizeof(name) &&
+            std::memcmp(requests[0].data() + 36, name, sizeof(name)) == 0,
+        "abstract connect: kSocketConnect carries the whole abstract name");
+  char longest[108] = {};
+  std::memset(longest + 1, 'z', sizeof(longest) - 1);
+  Check(Connect(AbstractAddress(longest, sizeof(longest)), -ECONNREFUSED, &managed) == -1 &&
+            errno == ECONNREFUSED && requests.size() == 1 && Get<uint32_t>(requests[0].data() + 32) == 108,
+        "abstract connect: a 107-byte name goes whole (108 bytes with its NUL)");
+  Check(Connect(AbstractAddress(name, 1), 0, &managed) == 0 && requests.size() == 1 &&
+            Get<uint32_t>(requests[0].data() + 32) == 1,
+        "abstract connect: the empty abstract name is the NUL alone");
+}
 void Canceled(int operation) {
   Reset();
   replace_on_wait = cancel_case = true;
@@ -310,6 +407,9 @@ void Canceled(int operation) {
 }
 
 int main() {
+  fixture::PublishedNames();
+  fixture::AbstractBindThroughBroker();
+  fixture::AbstractConnectThroughBroker();
   for (int operation : {0, 1, 2}) {
     fixture::StableRetry(operation);
     for (bool busy_first : {false, true}) {

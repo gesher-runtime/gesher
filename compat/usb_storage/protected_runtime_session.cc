@@ -27,6 +27,7 @@
 #include "authority_launch.h"
 #include "authority_peer.h"
 #include "binder_authority_control.h"
+#include "../binder/android_connect_policy.h"
 #include "file_seal_authority.h"
 #include "binder_listener_factory.h"
 #include "block_session.h"
@@ -408,6 +409,8 @@ struct Entry {
   uint64_t root_app = 0;
   uint64_t start_time = 0;
   uint32_t uid = 0;
+  // The package manager's packed android_connect::LaunchPolicy; applications only.
+  uint32_t launch_policy = 0;
   bool system_server = false;
   bool operator_process = false;
   bool fork_child = false;
@@ -1394,7 +1397,8 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
       entry->system_server ? binder::PeerRole::kSystemServer :
           entry->operator_process ? binder::PeerRole::kOperator : binder::PeerRole::kClient, *entry->launch,
       entry->uid >= 10000 ? std::wstring_view(entry->installation) : std::wstring_view{},
-      entry->uid >= 10000 ? std::wstring_view(entry->package) : std::wstring_view{});
+      entry->uid >= 10000 ? std::wstring_view(entry->package) : std::wstring_view{},
+      entry->uid >= 10000 ? entry->launch_policy : 0);
   if (status != ERROR_SUCCESS) return status;
   Entry* pointer = entry.get();
   processes_.emplace(entry->registration, std::move(entry));
@@ -2068,6 +2072,7 @@ DWORD Session::EnrollFork(Entry& parent, const wire::Request& request,
   child->root_app = parent.root_app; child->registration = next_id_++;
   child->package = parent.package; child->signer = parent.signer; child->digest = parent.digest;
   child->apk = parent.apk; child->installation = parent.installation;
+  child->launch_policy = parent.launch_policy;  // a fork runs the parent's code under its UID
   child->profile = parent.profile; child->app_environment = parent.app_environment; child->internet = parent.internet;
   child->block = root->block;
   child->working_directory = parent.working_directory;
@@ -2093,7 +2098,7 @@ DWORD Session::EnrollFork(Entry& parent, const wire::Request& request,
   status = AuthorityPeer::Create(raw, locator.c_str(), &security, &child->peer,
       child->unisolated ? AuthorityPeer::Kind::kTrustedLaunch : AuthorityPeer::Kind::kAppContainer);
   if (status == ERROR_SUCCESS) status = registration_->Register(child->registration, child->uid,
-      binder::PeerRole::kClient, *child->launch, child->installation, child->package);
+      binder::PeerRole::kClient, *child->launch, child->installation, child->package, child->launch_policy);
   if (status != ERROR_SUCCESS) return status;
   Entry* admitted = child.get();
   processes_.emplace(child->registration, std::move(child));
@@ -2304,6 +2309,10 @@ DWORD Session::Spawn(Entry& requester, const wire::Request& request,
   if (status == ERROR_SUCCESS) status = PrepareOwner(*entry, owner_journal);
   if (status != ERROR_SUCCESS) return status;
   entry->uid = request.uid;
+  if (request.launch_policy && !android_connect::LaunchPolicy::Unpack(request.launch_policy)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  entry->launch_policy = request.launch_policy;
   for (const auto* policy : {L"GESHER_INET", L"GESHER_LAN", L"GESHER_HOST_LOOPBACK", L"GESHER_ISOLATION_APPROVED"}) {
     const auto zero = std::wstring(policy) + L"=0", one = std::wstring(policy) + L"=1";
     if (std::find(environment.begin(), environment.end(), zero) == environment.end() &&
@@ -2418,7 +2427,8 @@ DWORD Session::Initialize(Entry& entry, wire::Reply* reply) {
 DWORD Session::Dispatch(Entry& entry, const wire::Request& request,
     const std::vector<std::byte>& payload, wire::Reply* reply) {
   if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
-  if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+  if (request.magic != wire::kMagic || request.version != wire::kVersion ||
+      (request.launch_policy && request.operation != wire::Operation::kSpawn) ||
       request.payload_bytes != payload.size() || request.payload_bytes > wire::kMaximumPayload) return ERROR_INVALID_DATA;
   if (request.operation != wire::Operation::kSpawnCommand && request.operation != wire::Operation::kEnrollFork &&
       (request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2])) return ERROR_INVALID_DATA;
@@ -2591,7 +2601,7 @@ DWORD Session::ResolveProxy(Entry& entry, const wire::Request& request,
         WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT ||
         WaitForSingleObject(entry.launch->process(), 0) != WAIT_TIMEOUT ||
         revoked_installations_.count({entry.package, entry.installation})) return ERROR_ACCESS_DENIED;
-    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.launch_policy ||
         request.operation != wire::Operation::kResolveDesktopProxy || request.payload_bytes != payload.size() ||
         request.pid || request.uid || request.target_sdk || request.flags || request.start_time || request.start_sequence ||
         request.lifetime_milliseconds || request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2])
@@ -2628,7 +2638,7 @@ DWORD Session::ArchiveLegacyKeys(Entry& entry, const wire::Request& request,
   {
     std::lock_guard lock(mutex_);
     if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
-    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.launch_policy ||
         request.operation != wire::Operation::kArchiveLegacyKeys ||
         request.payload_bytes != payload.size() || request.payload_bytes > wire::kMaximumPayload ||
         request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2] ||
@@ -2667,7 +2677,7 @@ DWORD Session::ArchiveLegacyKeys(Entry& entry, const wire::Request& request,
 DWORD Session::ValidateUsbObservation(const Entry& entry, const wire::Request& request,
     const std::vector<std::byte>& payload, UsbQuery* query) try {
   if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
-  if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+  if (request.magic != wire::kMagic || request.version != wire::kVersion || request.launch_policy ||
       request.payload_bytes != payload.size() || request.payload_bytes > wire::kMaximumPayload ||
       request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2] ||
       request.operation != wire::Operation::kUsbObservation || request.uid || request.target_sdk ||
@@ -3821,6 +3831,8 @@ DWORD Session::SpawnCommand(Entry& requester, const wire::Request& request,
   child->parent = requester.registration;
   child->root_app = requester.root_app;
   child->uid = request.flags || requester.uid == 0 ? 0 : root->uid;
+  // A command the app executes stays in the app's domain, as on Android.
+  child->launch_policy = child->uid ? root->launch_policy : 0;
   child->profile = root->profile;
   child->log_mutex = root->log_mutex;
   child->internet = root->internet;

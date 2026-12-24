@@ -676,10 +676,12 @@ struct LocalPair {
     bool linger_on = false, pass_credentials = false;
     int linger_seconds = 0, error = 0;
     std::shared_ptr<const SocketIdentity> identity;
+    // SO_PEERCRED of this end. Both ends of a socketpair report its creator;
+    // the two ends of a named connection report each other's process.
+    LocalCredentials peer;
   } end[2];
   std::mutex mutex;
   uint32_t kind = 0;
-  LocalCredentials creator;
   LocalRightsHooks lifecycle;
 };
 void DiscardLocalQueue(LocalPair& pair, LocalPair::End& end) {
@@ -711,7 +713,7 @@ void LocalNames(DatagramHost& host, UdpHeader* header) {
   auto& pair = *host.local;
   std::lock_guard lock(pair.mutex);
   const auto& own = pair.end[host.local_side]; const auto& peer = pair.end[1 - host.local_side];
-  header->local_kind = pair.kind; header->credentials = pair.creator;
+  header->local_kind = pair.kind; header->credentials = own.peer;
   header->packets = static_cast<uint32_t>(own.packets.size());
   header->readable = pair.kind != 2 ? static_cast<uint32_t>(own.bytes) : own.packets.empty() ? 0 :
       static_cast<uint32_t>(own.packets.front().bytes.size());
@@ -1017,7 +1019,8 @@ int CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind, LocalCredentials
   if (startup) return startup;
   struct Scope { ~Scope() { WSACleanup(); } } cleanup;
   if (!ValidSocketPlaceholder(first, 4, kind != 2) || !ValidSocketPlaceholder(second, 4, kind != 2) || SameObject(first, second)) return WSAENOTSOCK;
-  auto pair = std::make_shared<LocalPair>(); pair->kind = kind; pair->creator = creator; pair->lifecycle = lifecycle;
+  auto pair = std::make_shared<LocalPair>(); pair->kind = kind; pair->lifecycle = lifecycle;
+  pair->end[0].peer = pair->end[1].peer = creator;
   auto left = std::make_shared<DatagramHost>(), right = std::make_shared<DatagramHost>();
   left->identity_owner = std::make_shared<SocketIdentity>(first); first_owner.value = nullptr;
   right->identity_owner = std::make_shared<SocketIdentity>(second); second_owner.value = nullptr;
@@ -1071,12 +1074,13 @@ bool CanonicalLocalMetadata(HANDLE object, uint64_t requested, uint64_t* canonic
   std::lock_guard host_lock(found->mutex);
   if (found->retired || !found->owner_live()) return false;
   const auto& pair = *found->local;
+  const LocalCredentials& peer = pair.end[found->local_side].peer;
   constexpr uint64_t brokered = uint64_t{1} << 63;
-  const uint32_t pid = static_cast<uint32_t>(pair.creator.pid);
-  if ((pid & 3) || (pid >> 2) >= (1u << 25) || pair.creator.uid > INT32_MAX || pair.creator.uid != pair.creator.gid) return false;
+  const uint32_t pid = static_cast<uint32_t>(peer.pid);
+  if ((pid & 3) || (pid >> 2) >= (1u << 25) || peer.uid > INT32_MAX || peer.uid != peer.gid) return false;
   *canonical = brokered | 1u | 16u | (requested & (4u | 8u)) |
       (pair.kind == 1 ? 32u : pair.kind == 2 ? 2u : 34u) |
-      (uint64_t{pid >> 2} << 7) | (uint64_t{pair.creator.uid} << 32);
+      (uint64_t{pid >> 2} << 7) | (uint64_t{peer.uid} << 32);
   return true;
 }
 

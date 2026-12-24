@@ -153,12 +153,12 @@ int32_t AuthenticateSocketIo(SocketIoEndpoint* endpoint) {
                         connection->ports[1 - endpoint->side], connection->datagram && !connection->seqpacket ? 2 : 1);
   }
   int side = -1;
-  std::string hidden, server;
-  const int32_t status = ReadNamedEnd(GetCurrentProcess(), native, &side, &hidden, &server);
+  std::string server;
+  const int32_t status = ReadNamedEnd(GetCurrentProcess(), native, connection->hidden, &side, &server);
   if (status) return status == -EOPNOTSUPP ? -EPERM : status;
   const std::string& native_server = side == 0 && !connection->client_server.empty()
                                        ? connection->client_server : connection->server;
-  return side == endpoint->side && hidden == connection->hidden && server == native_server ? 0 : -EPERM;
+  return side == endpoint->side && server == native_server ? 0 : -EPERM;
 }
 
 int32_t ImportSocketIoRights(const RightsCaller& caller, const SocketIoRequest& request, RightsGroup* group) {

@@ -1,0 +1,250 @@
+// Copyright (C) 2026 The Gesher Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// The broker's one abstract AF_UNIX namespace per Gesher environment (#733,
+// PR #862): bind, listen, connect and release of a name, as Linux does them
+// for every Android app (net/unix/af_unix.c), with the connect checked by
+// Android's two SELinux rules (android_connect_policy.h).
+//
+//   unix_bind_abstract:   a name already bound  -> -EADDRINUSE, whoever asks
+//   unix_find_abstract:   no socket has the name -> -ECONNREFUSED
+//   unix_stream_connect:  not listening -> -ECONNREFUSED, then
+//                         security_unix_stream_connect -> -EACCES (SELinux)
+//   unix(7):              "Abstract sockets automatically disappear when all
+//                          open references to the socket are closed."
+//
+// Portable: no Windows headers. Built on Linux by tools/test_abstract_names.py
+// and on Windows by ci.yml windows-host-contracts (cl /std:c++17 /W4 /WX).
+
+#include "../../compat/binder/abstract_names.h"
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <string>
+
+namespace {
+
+namespace names = gesher::abstract_names;
+namespace policy = gesher::android_connect;
+using policy::AppClass;
+using policy::LaunchPolicy;
+using policy::SecurityContext;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("FAIL  %s\n", what.c_str());
+  }
+}
+
+// The broker keys a binding by the bound socket's identity; any ordered
+// value stands for it here.
+using Endpoint = int;
+using Registry = names::Registry<Endpoint>;
+
+// An installed app of Android user 0.
+SecurityContext App(uint32_t uid, uint16_t target_sdk, AppClass app_class = AppClass::kOrdinary) {
+  return names::ContextOf(names::Caller::kApplication, uid, LaunchPolicy{app_class, target_sdk});
+}
+
+const SecurityContext kAppA = App(10061, 34);
+const SecurityContext kAppB = App(10062, 34);
+const SecurityContext kUnauthenticated = names::ContextOf(names::Caller::kUnknown, 0, std::nullopt);
+
+std::string Bytes(const char* data, size_t size) { return std::string(data, size); }
+
+// What connect(2) reports for `client` and `name`, as the broker decides it:
+// the name first (ECONNREFUSED), then the SELinux decision (EACCES).
+int ConnectStatus(const Registry& registry, const std::string& name, const SecurityContext& client) {
+  const auto found = registry.Resolve(name);
+  if (found.status != 0) return found.status;
+  return names::Authorize(client, found.owner);
+}
+
+void BindTakesTheNameForEveryCaller() {
+  Registry registry;
+  Check(registry.Bind("lock", 1, kAppA) == 0, "bind: a free name is bound");
+  Check(registry.NameOf(1) == std::optional<std::string>("lock"), "bind: the endpoint holds the name it bound");
+  Check(registry.Bind("lock", 2, kAppB) == -EADDRINUSE,
+        "bind: another app gets EADDRINUSE for a taken name, as in one Android namespace");
+  Check(registry.Bind("lock", 3, kAppA) == -EADDRINUSE,
+        "bind: the same app's second socket gets EADDRINUSE too");
+  Check(registry.Bind("lock", 4, names::ContextOf(names::Caller::kSystemServer, 1000, std::nullopt)) ==
+            -EADDRINUSE,
+        "bind: system_server gets EADDRINUSE for a name an app holds");
+  Check(registry.Bind("lock", 5, kUnauthenticated) == -EADDRINUSE,
+        "bind: an unauthenticated caller gets EADDRINUSE for a name an app holds");
+  Check(registry.NameOf(2) == std::nullopt && registry.NameOf(5) == std::nullopt,
+        "bind: a refused bind leaves the caller's endpoint unnamed");
+  Check(registry.NameOf(1) == std::optional<std::string>("lock"),
+        "bind: a refused bind leaves the first binding in place");
+  Check(registry.Bind("other", 1, kAppA) == -EINVAL, "bind: a socket that has a name cannot bind another (EINVAL)");
+  Check(registry.Size() == 1, "bind: only the first bind holds a name");
+}
+
+void NamesAreBytes() {
+  Registry registry;
+  Check(registry.Bind(Bytes("a\0b", 3), 1, kAppA) == 0, "names: a name may hold NUL bytes");
+  Check(registry.Bind(Bytes("a\0c", 3), 2, kAppA) == 0, "names: the bytes after an inner NUL tell names apart");
+  Check(registry.Bind("a", 3, kAppA) == 0, "names: a name is not cut at its first NUL");
+  Check(registry.Bind(Bytes("a\0", 2), 4, kAppA) == 0, "names: a trailing NUL makes another name");
+  Check(registry.Bind(std::string(), 5, kAppA) == 0, "names: the empty name (sun_path holds the NUL only) is a name");
+  Check(registry.Bind(std::string(names::kMaxNameBytes, 'x'), 6, kAppA) == 0,
+        "names: 107 bytes, all of sun_path after the NUL, fit");
+  Check(registry.Bind(std::string(names::kMaxNameBytes + 1, 'y'), 7, kAppA) == -EINVAL,
+        "names: a name longer than sun_path is EINVAL");
+  Check(registry.NameOf(1) == Bytes("a\0b", 3) && registry.NameOf(2) == Bytes("a\0c", 3) &&
+            registry.NameOf(3) == std::string("a") && registry.NameOf(4) == Bytes("a\0", 2) &&
+            registry.NameOf(5) == std::string(),
+        "names: each socket holds its own binary name");
+  for (int endpoint = 1; endpoint <= 5; ++endpoint) registry.Listen(endpoint);
+  Check(registry.Resolve(Bytes("a\0b", 3)).endpoint == 1 && registry.Resolve(Bytes("a\0c", 3)).endpoint == 2 &&
+            registry.Resolve("a").endpoint == 3 && registry.Resolve(Bytes("a\0", 2)).endpoint == 4 &&
+            registry.Resolve(std::string()).endpoint == 5,
+        "names: each listening binary name resolves to its own socket");
+}
+
+void ConnectFindsOnlyListeners() {
+  Registry registry;
+  Check(registry.Resolve("absent").status == -ECONNREFUSED, "connect: a name nobody bound is ECONNREFUSED");
+  Check(registry.Bind("service", 1, kAppA) == 0, "connect: the server binds");
+  Check(registry.Resolve("service").status == -ECONNREFUSED,
+        "connect: a bound name whose socket does not listen is ECONNREFUSED");
+  Check(!registry.Listen(2), "listen: a socket with no abstract name is not marked");
+  Check(registry.Listen(1), "listen: the bound socket listens");
+  const auto found = registry.Resolve("service");
+  Check(found.status == 0 && found.endpoint == 1, "connect: a listening name resolves to its socket");
+  Check(ConnectStatus(registry, "absent", kAppB) == -ECONNREFUSED,
+        "connect: an unbound name is ECONNREFUSED before any policy check");
+}
+
+void ConnectFollowsBothSelinuxLayers() {
+  Registry registry;
+  registry.Bind("a", 1, kAppA);
+  registry.Listen(1);
+  Check(ConnectStatus(registry, "a", kAppA) == 0, "policy: the same app (same domain and level) connects");
+  Check(ConnectStatus(registry, "a", kAppB) == -EACCES,
+        "policy: another target-34 app is EACCES (levelFrom=all: MLS levels differ)");
+  Check(registry.Resolve("a").endpoint == 1, "policy: a denied connect leaves the binding as it was");
+  Check(ConnectStatus(registry, "a", kAppA) == 0, "policy: the owner still connects after a denial");
+
+  registry.Bind("legacy", 2, App(10070, 26));
+  registry.Listen(2);
+  Check(ConnectStatus(registry, "legacy", App(10071, 27)) == 0,
+        "policy: two apps targeting 26-27 share untrusted_app_27 at the user level, allowed");
+  Check(ConnectStatus(registry, "legacy", App(10072, 25)) == -EACCES,
+        "policy: a target-25 app to a target-26 app is EACCES (domains differ)");
+  Check(ConnectStatus(registry, "legacy", names::ContextOf(names::Caller::kSystemServer, 1000, std::nullopt)) ==
+            -EACCES,
+        "policy: system_server to an app is EACCES (no type-enforcement allow)");
+  Check(ConnectStatus(registry, "legacy", names::ContextOf(names::Caller::kShell, 2000, std::nullopt)) == -EACCES,
+        "policy: shell to an app is EACCES");
+
+  registry.Bind("gms", 3, App(10080, 30, AppClass::kGmsCore));
+  registry.Listen(3);
+  Check(ConnectStatus(registry, "gms", App(10081, 30, AppClass::kGmsCore)) == 0,
+        "policy: gmscore_app to gmscore_app at the user level, allowed");
+  Check(ConnectStatus(registry, "gms", App(10082, 30, AppClass::kPrivileged)) == -EACCES,
+        "policy: priv_app to gmscore_app is EACCES");
+}
+
+void UnauthenticatedCallersStayApart() {
+  Registry registry;
+  registry.Bind("tool", 1, kUnauthenticated);
+  registry.Listen(1);
+  registry.Bind("app", 2, kAppA);
+  registry.Listen(2);
+  Check(ConnectStatus(registry, "tool", kUnauthenticated) == 0,
+        "unauthenticated: callers without an identity reach each other (Gesher choice)");
+  Check(ConnectStatus(registry, "tool", kAppA) == -EACCES, "unauthenticated: an app cannot reach them");
+  Check(ConnectStatus(registry, "app", kUnauthenticated) == -EACCES, "unauthenticated: they cannot reach an app");
+}
+
+// Invalid authenticated metadata must not become authority to use tooling IPC.
+// Exercise the registry's actual resolve/authorize sequence in both directions.
+void InvalidApplicationsCannotConnect() {
+  const SecurityContext invalid[] = {
+      names::ContextOf(names::Caller::kApplication, 10061, std::nullopt),
+      names::ContextOf(names::Caller::kApplication, 10062, std::nullopt),
+      names::ContextOf(names::Caller::kApplication, 10061, LaunchPolicy{static_cast<AppClass>(0), 34}),
+      names::ContextOf(names::Caller::kApplication, 1000, LaunchPolicy{AppClass::kOrdinary, 34}),
+  };
+  const SecurityContext peers[] = {kUnauthenticated, kAppA, kAppB,
+      names::ContextOf(names::Caller::kSystemServer, 1000, std::nullopt)};
+  for (const auto& app : invalid) {
+    Registry registry;
+    Check(registry.Bind("invalid", 1, app) == 0 && registry.Listen(1),
+          "invalid identity: binding still reserves one global name");
+    Check(registry.Bind("invalid", 2, kAppA) == -EADDRINUSE,
+          "invalid identity: a reserved name keeps global collisions");
+    for (const auto& peer : peers) {
+      Check(ConnectStatus(registry, "invalid", peer) == -EACCES,
+            "invalid identity: every peer is denied a connection to its listener");
+      Check(names::Authorize(app, peer) == -EACCES,
+            "invalid identity: it is denied a connection to every peer");
+    }
+    for (const auto& other : invalid) {
+      Check(ConnectStatus(registry, "invalid", other) == -EACCES &&
+            names::Authorize(app, other) == -EACCES,
+            "invalid identity: even itself and other invalid applications are denied");
+    }
+  }
+  Check(names::Authorize(kUnauthenticated, kUnauthenticated) == 0,
+        "invalid identity: genuine unauthenticated tools still reach each other");
+}
+
+void ReleaseFreesTheName() {
+  Registry registry;
+  registry.Bind("lock", 1, kAppA);
+  registry.Listen(1);
+  Check(registry.Release(1), "release: the last reference to the bound socket frees its name");
+  Check(!registry.Release(1), "release: a second release finds nothing");
+  Check(!registry.Release(9), "release: a socket that never bound frees nothing");
+  Check(registry.Resolve("lock").status == -ECONNREFUSED, "release: a freed name is ECONNREFUSED");
+  Check(registry.Bind("lock", 2, kAppB) == 0, "release: another app may bind a freed name");
+  Check(registry.NameOf(1) == std::nullopt, "release: the released socket has no name");
+  Check(registry.Size() == 1, "release: only the new binding remains");
+}
+
+void CallerContexts() {
+  using names::Caller;
+  const auto app = names::ContextOf(Caller::kApplication, 10061, LaunchPolicy{AppClass::kOrdinary, 34});
+  const auto expected = policy::ForApplication(10061, LaunchPolicy{AppClass::kOrdinary, 34});
+  Check(expected && app.domain == expected->domain && app.level == expected->level,
+        "caller: an app's context comes from its UID and trusted launch policy");
+  Check(names::ContextOf(Caller::kApplication, 10061, std::nullopt).domain == policy::Domain::kInvalid,
+        "caller: an app enrolled without a launch policy is invalid, never a tooling caller");
+  Check(names::ContextOf(Caller::kApplication, 1000, LaunchPolicy{AppClass::kOrdinary, 34}).domain ==
+            policy::Domain::kInvalid,
+        "caller: an app UID outside 10000-19999 with an ordinary policy is invalid");
+  Check(names::ContextOf(Caller::kSystemServer, 1000, std::nullopt).domain == policy::Domain::kSystemServer,
+        "caller: the system server role is system_server");
+  Check(names::ContextOf(Caller::kServiceManager, 1000, std::nullopt).domain == policy::Domain::kServiceManager,
+        "caller: the service manager role is servicemanager");
+  Check(names::ContextOf(Caller::kShell, 2000, std::nullopt).domain == policy::Domain::kShell,
+        "caller: the launcher and operator roles are shell");
+  Check(names::ContextOf(Caller::kUnknown, 10061, LaunchPolicy{AppClass::kOrdinary, 34}).domain ==
+            policy::Domain::kUnauthenticated,
+        "caller: no authenticated identity is unauthenticated, whatever else is known");
+}
+
+}  // namespace
+
+int main() {
+  BindTakesTheNameForEveryCaller();
+  NamesAreBytes();
+  ConnectFindsOnlyListeners();
+  ConnectFollowsBothSelinuxLayers();
+  UnauthenticatedCallersStayApart();
+  InvalidApplicationsCannotConnect();
+  ReleaseFreesTheName();
+  CallerContexts();
+  std::printf("abstract names: %d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

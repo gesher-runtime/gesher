@@ -51,6 +51,7 @@ struct Enrollment {
   bool* channel_failed = nullptr;
   std::u16string_view package{};
   HANDLE native_network_job = nullptr;
+  uint32_t launch_policy = 0;  // android_connect::LaunchPolicy::Pack(); applications only
 };
 
 struct DeviceLifetime {
@@ -176,6 +177,7 @@ bool EnrollProcess(const Enrollment& enrollment, HANDLE process,
   request.pid = snapshot.pid;
   request.birth = snapshot.birth;
   request.installation = enrollment.installation;
+  request.launch_policy = enrollment.launch_policy;
   if (enrollment.package.size() >= request.package.size()) return false;
   for (size_t i = 0; i < enrollment.package.size(); ++i) {
     if (enrollment.package[i] > 127 || enrollment.package[i] == 0) return false;
@@ -1085,7 +1087,7 @@ bool PrepareProtectedOperator(int broker_pid, uint64_t birth) {
 int SpawnProtectedApp(const std::u16string& command_line, const std::vector<std::u16string>& set,
     const std::vector<std::u16string>& unset, const std::u16string& log_path,
     const AppContainerSpec& sandbox, uint32_t uid, const std::array<uint8_t, 16>& installation,
-    uint64_t start_sequence, uint64_t code_pin, bool unisolated_approved) {
+    uint64_t start_sequence, uint64_t code_pin, bool unisolated_approved, uint32_t launch_policy) {
   std::lock_guard<std::mutex> lock(g_bootstrap_lock);
   auto& authority = Authority();
   auto stopped = authority.stopped_through.find(installation);
@@ -1111,7 +1113,7 @@ int SpawnProtectedApp(const std::u16string& command_line, const std::vector<std:
                               role, uid, installation, &channel_failed, sandbox.display_name,
       authority.native_network && !unisolated_approved &&
       std::find(sandbox.capabilities.begin(), sandbox.capabilities.end(), u"gesherInternet") !=
-          sandbox.capabilities.end() ? job->second.get() : nullptr};
+          sandbox.capabilities.end() ? job->second.get() : nullptr, launch_policy};
   std::unique_ptr<PinnedChildInput> input;
   if (code_pin != 0) {
     input = std::make_unique<PinnedChildInput>();

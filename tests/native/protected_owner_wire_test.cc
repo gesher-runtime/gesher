@@ -25,7 +25,7 @@ bool Decode(const std::vector<std::byte>& bytes) {
   return wire::ReadSpawnIdentity(reader, &identity);
 }
 int main() {
-  Check(wire::kVersion == 6, "complete archive set and protected fork have explicit wire version");
+  Check(wire::kVersion == 7, "complete archive set, protected fork and launch policy have explicit wire version");
   auto absent = Prefix();
   Check(!Decode(absent), "old five-field spawn cannot omit owner");
   for (const auto owner :

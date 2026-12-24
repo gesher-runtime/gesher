@@ -87,6 +87,13 @@ target_compile_options(package_resources_broker_test PRIVATE -Wall -Wextra -Werr
 target_link_options(package_resources_broker_test PRIVATE -Wl,--gc-sections)
 set_target_properties(package_resources_broker_test PROPERTIES LINK_LIBRARIES "bcrypt;advapi32;kernel32;mincore")
 
+# The launch policy an application is enrolled with stays in the broker's
+# authenticated peer record (#733). Real Registry, this process's identity.
+add_executable(peer_launch_policy_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/peer_launch_policy_test.cc)
+target_compile_options(peer_launch_policy_test PRIVATE -Wall -Wextra -Werror)
+set_target_properties(peer_launch_policy_test PROPERTIES LINK_LIBRARIES "bcrypt;advapi32;kernel32;mincore")
+
 # The production relay retains its TCP endpoint and exchanges data over a real
 # named pipe. This transport fixture is separate from actual ART integration.
 add_executable(loopback_relay_test EXCLUDE_FROM_ALL
