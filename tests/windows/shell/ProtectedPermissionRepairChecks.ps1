@@ -244,6 +244,31 @@ function Get-BackupSddl([string] $Path) {
 function Get-SnapshotDescriptor($Snapshot) {
     return New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList ([Convert]::FromBase64String($Snapshot.Bytes)), 0
 }
+# The native descriptor of a path, read as the helper reads it. Get-Acl's Sddl
+# is not: it passes through CommonSecurityDescriptor, whose CommonAcl sorts a
+# canonical DACL's explicit entries by SecurityIdentifier (authority, then
+# subauthority count), so SY, BA, runtime (S-1-5-80, six subauthorities),
+# package (S-1-15-2) and desktop user (S-1-5-21, five) come back as SY, BA,
+# desktop user, runtime, package. The helper records the entries in their
+# native order.
+function Get-NativeSecurity([string] $Path) {
+    $observer = [PermissionRepairFixture]::Observe($Path)
+    try { return [PermissionRepairFixture]::Snapshot($observer) } finally { $observer.Dispose() }
+}
+# A directory backup: in $Root itself, and recording the owner, DACL and DACL
+# bytes that $Before (Get-NativeSecurity $Root before the repair) read. Each
+# condition fails on its own, with both values.
+function Assert-RootBackup([string] $Backup, [string] $Root, $Before, [string] $What) {
+    $parent = Split-Path -Parent $Backup
+    Assert-Repair ($parent -ceq $Root) "The $What backup $Backup is in $parent, not in $Root"
+    $text = [IO.File]::ReadAllText($Backup)
+    $expected = (Get-SnapshotDescriptor $Before).GetSddlForm(
+        [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
+    $recorded = Get-BackupSddl $Backup
+    Assert-Repair ($recorded -ceq $expected) "The $What backup $Backup records owner/DACL $recorded; the native descriptor before the repair was $expected"
+    $dacl = [regex]::Match($text, 'Original DACL base64: ([^\r\n]+)')
+    Assert-Repair ($dacl.Success -and $dacl.Groups[1].Value -ceq $Before.DaclBytes) "The $What backup $Backup records DACL bytes $($dacl.Groups[1].Value); the native DACL before the repair was $($Before.DaclBytes)"
+}
 $runtime = 'S-1-5-80-3431330174-1621160175-1968007349-1032732374-2992540973'
 $package = 'S-1-15-2-1244526261-198042309-1900378226-2254857800-999549565-4158126535-3692790379'
 $basic = '(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
@@ -427,8 +452,7 @@ try {
     [PermissionRepairFixture]::Directory($profileRoot, "O:SYG:SYD:P$basic(A;OICI;FA;;;$runtime)")
     $containerBefore = (Get-Acl -LiteralPath $ownerContainer).Sddl
     $profileBefore = (Get-Acl -LiteralPath $profileRoot).Sddl
-    $ownerBefore = [Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $ownerRoot).Sddl).GetSddlForm(
-        [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
+    $ownerBefore = Get-NativeSecurity $ownerRoot
     $ownerBackup = [GesherPermissionRepair]::RepairOwnerRootAtAnchor($ownerAnchor, $desktop, $runtime)
     $ownerAfter = Get-Acl -LiteralPath $ownerRoot
     $ownerAces = @($ownerAfter.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
@@ -437,7 +461,7 @@ try {
     Assert-Repair ($ownerAfter.AreAccessRulesProtected -and $ownerAfter.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') 'Desktop-owner directory boundary or owner changed'
     Assert-Repair ((Get-Acl -LiteralPath $ownerContainer).Sddl -ceq $containerBefore) 'Desktop-owner repair changed the container'
     Assert-Repair ((Get-Acl -LiteralPath $profileRoot).Sddl -ceq $profileBefore) 'Desktop-owner repair changed the profile root below it'
-    Assert-Repair ((Split-Path -Parent $ownerBackup) -ceq $ownerRoot -and [IO.File]::ReadAllText($ownerBackup).Contains($ownerBefore)) 'Desktop-owner backup missing or outside its directory'
+    Assert-RootBackup $ownerBackup $ownerRoot $ownerBefore 'desktop-owner'
     function Assert-OwnerRefused([string] $Anchor, [string] $Sid = $desktop, [int] $Exit = 11) {
         $root = Join-Path (Join-Path $Anchor 'Gesher Protected Android') $Sid
         $before = if (Test-Path -LiteralPath $root) { (Get-Acl -LiteralPath $root).Sddl } else { $null }
@@ -503,10 +527,6 @@ try {
             foreach ($leaf in $Profiles.Keys) { [PermissionRepairFixture]::Directory((Get-StatePath $anchor $desktop, $leaf), $Profiles[$leaf]) }
         }
         return $anchor
-    }
-    function Get-OwnerAccess([string] $Path) {
-        return [Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $Path).Sddl).GetSddlForm(
-            [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
     }
     function Get-StateState([string[]] $Paths) {
         return (@($Paths | ForEach-Object { $_ + '|' + (Get-Acl -LiteralPath $_).Sddl + '|' + @(Get-ChildItem -LiteralPath $_ -Force).Count }) -join "`n")
@@ -577,7 +597,7 @@ try {
         $chainJournalBefore = [PermissionRepairFixture]::Snapshot($chainJournalObserver)
         $chainRecoveryBefore = [PermissionRepairFixture]::Snapshot($chainRecoveryObserver)
         $chainBefore = @{}
-        foreach ($path in $chainRoot, $chainOwner, $chainProfile) { $chainBefore[$path] = Get-OwnerAccess $path }
+        foreach ($path in $chainRoot, $chainOwner, $chainProfile) { $chainBefore[$path] = Get-NativeSecurity $path }
         $healthyBefore = (Get-Acl -LiteralPath $chainHealthy).Sddl
         $otherBefore = (Get-Acl -LiteralPath $chainOther).Sddl
         $chainBackups = @(([GesherPermissionRepair]::RepairInstallationStateAtAnchor($chainAnchor, $desktop, 0)) -split '; ')
@@ -589,7 +609,8 @@ try {
             Assert-Repair ($aces.Count -eq 2 -and @($aces | Where-Object { $_.IdentityReference.Value -in @('S-1-5-18', 'S-1-5-32-544') }).Count -eq 2) "Explorer grant remains, or another grant changed, on $path"
             Assert-Repair ($acl.AreAccessRulesProtected -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') "Installation-state boundary or owner changed on $path"
             $backup = @($folderBackups | Where-Object { (Split-Path -Parent $_) -ceq $path })
-            Assert-Repair ($backup.Count -eq 1 -and [IO.File]::ReadAllText($backup[0]).Contains($chainBefore[$path])) "Installation-state backup missing or outside $path"
+            Assert-Repair ($backup.Count -eq 1) "Expected one installation-state backup in $path, got $($backup.Count) of $($folderBackups -join ', ')"
+            Assert-RootBackup $backup[0] $path $chainBefore[$path] 'installation-state'
             # A later repair must find an administrator's backup here, never one of the desktop user's.
             Assert-Repair ((Get-Acl -LiteralPath $backup[0]).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') "The backup in $path is not owned by Administrators"
         }
@@ -960,11 +981,11 @@ try {
             $privateBefore[$key] = [PermissionRepairFixture]::Snapshot($privateObservers[$key])
         }
         Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath $privateKept['apk']).Sddl).Count -eq 0) 'The application file fixture inherited the grant'
-        $privateRootBefore = Get-OwnerAccess $privateRoot
+        $privateRootBefore = Get-NativeSecurity $privateRoot
         $privateOtherBefore = Get-StateState @($privateOther)
         $privateBackups = @(([GesherPermissionRepair]::RepairPrivateRootAtAnchor($privateAnchor, $desktop, $runtime)) -split '; ')
-        Assert-Repair ($privateBackups.Count -eq 1 -and (Split-Path -Parent $privateBackups[0]) -ceq $privateRoot -and
-            [IO.File]::ReadAllText($privateBackups[0]).Contains($privateRootBefore)) "Expected one backup in the repaired profile root, got $($privateBackups -join ', ')"
+        Assert-Repair ($privateBackups.Count -eq 1) "Expected one backup in the repaired profile root, got $($privateBackups.Count): $($privateBackups -join ', ')"
+        Assert-RootBackup $privateBackups[0] $privateRoot $privateRootBefore 'profile-root'
         Assert-Repair ((Get-Acl -LiteralPath $privateBackups[0]).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'The profile-root backup is not owned by Administrators'
         $privateAcl = Get-Acl -LiteralPath $privateRoot
         $privateAces = @(([Security.AccessControl.RawSecurityDescriptor]::new($privateAcl.Sddl)).DiscretionaryAcl)
