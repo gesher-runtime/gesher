@@ -38,32 +38,12 @@ descriptor through descriptor transfer or addressing another process is unsuppor
 
 ### Abstract AF_UNIX names (#733)
 
-**Not ready for merge:** the unprotected managed path below now has a shared
-name registry and connection-policy consumer. The protected runtime still needs
-its shared namespace, authorization and socket-reference lifetime through the
-broker's local relay; its per-application files do not meet that contract.
-
-The trusted package manager now owns the shared-UID seinfo target-SDK snapshot
-for its lifetime. At boot it takes the admitted members' minimum, including
-members not yet launched; a UID first installed later uses its first admitted
-member's SDK. Adding, updating or partially removing members does not change
-that SDK until the environment restarts. Removing the last member retires the
-group; a newly admitted group starts with its first member's SDK even if its
-numeric app ID is reused. The snapshot keeps raw manifest integers: a value
-outside the transport's 16-bit range is refused at launch, without failing
-package-manager boot or an already committed installation. Ordinary, non-shared packages still use their
-current manifest SDK. This prevents a live shared UID's subsequent processes
-from selecting a different `untrusted_app*` domain solely because its installed
-membership changed. The unprotected broker uses that authenticated policy; the
-protected relay integration remains unfinished. Verified-addon privilege and process-name selectors remain separate
-inputs, as in Android's `SharedUserSetting` and `seapp_contexts`.
-
 A Linux abstract name (`sun_path[0] == '\0'`, [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html)),
 which `LocalServerSocket(String)` and `LocalSocketAddress(String)` use, lives in
 one namespace per Gesher environment, as on Android, where every app shares the
-kernel's one table. The environment's broker (binderd) holds it
-(`compat/binder/abstract_names.h`), keyed by the name's bytes, embedded NULs
-included:
+kernel's one table. The environment's broker holds it, keyed by the name's
+bytes, embedded NULs included (`compat/binder/abstract_names.h`), in both
+runtimes:
 
 - `bind` of a name that is already bound gives `EADDRINUSE`, whoever asks.
 - `connect` to a name nobody bound, or whose socket does not listen, gives
@@ -79,27 +59,70 @@ included:
   choice for callers that are not apps). An authenticated app whose trusted
   policy or UID cannot be validated is denied every connection; it never enters
   that tooling class.
-- The name is freed when the broker's capability collector finds the last
-  reference to the bound socket gone, in any process: fork, exec and
-  `SCM_RIGHTS` keep it, the death of the binding process alone does not free it.
+- The name belongs to the bound socket, not to the process that bound it: it is
+  freed when no process holds that socket any more. Fork, exec and `SCM_RIGHTS`
+  (where the runtime can send the socket) keep it; the death of the binding
+  process alone does not free it.
 
-The broker binds the native Winsock transport to a hidden name of its own
+`getsockname`, `getpeername` and `accept` report the abstract form with its
+exact length. Autobind (`bind` with only `sun_family`) is not provided. Only
+`SOCK_STREAM` exists, as for pathnames: Windows AF_UNIX has no datagram or
+seqpacket sockets.
+
+**Unprotected runtime.** binderd's managed AF_UNIX stream sockets carry the
+name (`ManagedBind`, `ResolveAbstractTarget`). The broker binds the native
+Winsock transport to a hidden name of its own
 (`%LOCALAPPDATA%\Gesher\u\<device>-<digits>`), in its own security context,
 and connects to it for an authorized caller; the guest library never sends or
 receives that path. The directory grants no AppContainer access, so a sandboxed
 application cannot reach the file directly; without the AppContainer sandbox,
-other processes of the same Windows user could.
-`getsockname`, `getpeername` and `accept` report the abstract form with its
-exact length.
+other processes of the same Windows user could. The capability collector frees
+the name at the bound socket's last reference.
 
-This is the path of the unprotected runtime's managed AF_UNIX stream sockets.
-The protected runtime and a process with no broker still use the earlier
-per-application socket files (`compat/posix/src/abstract_unix.cc`: a hidden
-`gu-<hash>` file in the application's `TEMP`) until the broker's local relay
-carries abstract names there too; between applications those names are not
-shared. Autobind (`bind` with only `sun_family`) is not provided. Only
-`SOCK_STREAM` exists, as for pathnames: Windows AF_UNIX has no datagram or
-seqpacket sockets.
+**Protected runtime.** Its processes have no managed AF_UNIX sockets: an
+application's AF_UNIX socket is its own native Winsock socket. The protected
+broker holds the environment's table for those (`compat/binder/abstract_native.h`,
+`binder_wire.h` `kAbstractUnix`). For `bind` it duplicates the socket from the
+exact authenticated process, takes the name, and binds the socket natively to a
+transport file of its own in `%TEMP%\gesher-abstract` of the broker's account:
+a directory that account owns, open to it and SYSTEM only, with no inherited
+access, so no application can open or connect to the file, and no path comes
+from the guest. For `connect` it resolves the name, applies the connect policy
+above and only then connects the client's socket to that file itself. The
+application listens, accepts, sends and receives on its own socket natively. The
+broker keeps its duplicate of a bound socket; once that duplicate is the
+socket's last handle in any process, the name is free, and the duplicate and the
+file go (at the next `bind` or `connect` of that name, or within a second). A
+process that received such a socket through fork, exec or `SCM_RIGHTS` asks the
+broker for the abstract name behind the socket's native name in
+`getsockname`/`getpeername`.
+
+**Processes no broker serves** (a process run alone, outside any environment,
+such as standalone `dalvikvm` or `gesher-exec` without a device session) are not
+in an environment and none of them is authenticated. They share one namespace
+for each data root: a hidden `gu-<hash>` socket file in `TEMP`, keyed by the data
+root and the name, with no application identity
+(`compat/posix/src/abstract_unix.cc`), held by a lock file of the binding
+process. Every such process may connect to every such name, as the broker's
+unauthenticated callers do. A process a broker serves never uses these files: if
+the broker cannot take its socket, `bind` and `connect` of an abstract name fail
+with `EOPNOTSUPP` rather than reach a namespace the rest of the environment does
+not see (`abstract_names.h` `Route`).
+
+The trusted package manager owns the shared-UID seinfo target-SDK snapshot
+for its lifetime. At boot it takes the admitted members' minimum, including
+members not yet launched; a UID first installed later uses its first admitted
+member's SDK. Adding, updating or partially removing members does not change
+that SDK until the environment restarts. Removing the last member retires the
+group; a newly admitted group starts with its first member's SDK even if its
+numeric app ID is reused. The snapshot keeps raw manifest integers: a value
+outside the transport's 16-bit range is refused at launch, without failing
+package-manager boot or an already committed installation. Ordinary, non-shared packages still use their
+current manifest SDK. This prevents a live shared UID's subsequent processes
+from selecting a different `untrusted_app*` domain solely because its installed
+membership changed. Both brokers use that authenticated policy. Verified-addon
+privilege and process-name selectors remain separate inputs, as in Android's
+`SharedUserSetting` and `seapp_contexts`.
 
 ### Android HttpEngine
 
