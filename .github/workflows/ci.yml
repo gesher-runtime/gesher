@@ -373,6 +373,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX test compilation failed' }
           & .\abstract-unix-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX namespace checks failed' }
+      - name: Abstract AF_UNIX names in the protected broker's table, over real Winsock AF_UNIX sockets (#733)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\abstract_native_windows_test.cc /Fe:abstract-native-test.exe ws2_32.lib bcrypt.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) { throw 'Protected abstract AF_UNIX test compilation failed' }
+          & .\abstract-native-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Protected abstract AF_UNIX namespace checks failed' }
       - name: Abstract AF_UNIX connect policy, sepolicy domain and MLS matrix (#733)
         if: ${{ !cancelled() }}
         shell: pwsh
