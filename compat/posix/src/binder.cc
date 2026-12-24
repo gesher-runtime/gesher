@@ -1013,11 +1013,6 @@ static HANDLE ConnectRecordRequest(uint32_t op, bool info_only) {
   return connected;
 }
 
-static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
-  if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
-  return ConnectRecordRequest(op, info_only);
-}
-
 bool binder_endpoint::OpenCapturePolicy(HANDLE* server, const char** stage, DWORD* error) {
   // Diagnostics only: the failed step and its Windows error (binderd's status
   // for "broker-refused" and "broker-commit"); nothing about the pipe's peer.
@@ -1075,7 +1070,8 @@ HANDLE binder_endpoint::OpenAudioCapture(bool info_only) {
 }
 
 HANDLE binder_endpoint::OpenCamera(bool info_only) {
-  return OpenRecordDevice(wire::kCamera, info_only);
+  if (!Current().IsGuest()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(wire::kCamera, info_only);
 }
 
 bool binder_endpoint::UsesBrokeredNfcSessions() {
