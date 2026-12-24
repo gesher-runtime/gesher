@@ -579,7 +579,11 @@ binderd without `--abstract-transport`. The device starts, and an application's
 `bind` and `connect` of an abstract name fail with `EOPNOTSUPP`. A directory
 that failed a check is never given to binderd. **Repair permissions…** is
 never needed or offered for these stages, and the repair helper reports that
-the record does not show its grant (exit code `10`).
+the record does not show its grant (exit code `10`). The helper never takes an
+`abstract-…` directory for a desktop user's `<SID>` directory, and uninstalling
+the protected runtime removes every `abstract-…` directory (the `<SID>`
+directories beside them stay); a removal that fails is reported on the
+`uninstall-service` error output and does not stop the uninstall.
 
 Every start writes one line about it to `abstract-transport.log` in the
 device's `logs` directory, which full diagnostics export collects. It has the

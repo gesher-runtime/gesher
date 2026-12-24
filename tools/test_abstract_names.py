@@ -10,7 +10,8 @@ reference before the policy) and which namespace a process's name goes to
 (Route: never a second one in an environment); and where the protected broker's
 transports live (abstract_transport.h: the environment's abstract-<hash>
 directory in the protected parent, whose transports fit sun_path where the data
-root's tmp\\server would not), and how the protected session prepares it
+root's tmp\\server would not, and whose name IsDirectoryName tells apart from
+the desktop users' <SID> directories), and how the protected session prepares it
 (PrepareDirectory: a directory it cannot use is removed and made again, or
 binderd starts without one; startup goes on). The same source is built on Windows by
 ci.yml windows-host-contracts with cl /std:c++17 /W4 /WX.

@@ -371,6 +371,18 @@ void TransportDirectoryFitsSunPath() {
   Check(transport::Directory(parent, L"..\\..\\..\\..\\x").empty(), "transport: a hash is no path");
   Check(transport::Directory(parent + L"\\", hash) == transport::Directory(parent, hash),
         "transport: a trailing separator of the parent is dropped");
+  // The parent's entries that uninstall removes, a repair skips and a test
+  // tells apart from the desktop users' <SID> directories.
+  Check(transport::IsDirectoryName(L"abstract-0123456789abcdef"), "transport: a directory's own name is one");
+  const std::wstring built = transport::Directory(parent, hash);
+  Check(transport::IsDirectoryName(std::wstring_view(built).substr(built.rfind(L'\\') + 1)),
+        "transport: Directory builds a name IsDirectoryName takes");
+  static_assert(transport::IsDirectoryName(L"abstract-fedcba9876543210"), "a constant expression");
+  for (const wchar_t* other : {L"S-1-5-21-3623811015-3361044348-30300820-1001", L"abstract-", L"abstract-0123456789abcde",
+                               L"abstract-0123456789abcdef0", L"abstract-0123456789ABCDEF", L"Abstract-0123456789abcdef",
+                               L"abstract-0123456789abcdeg", L"xabstract-0123456789abcde", L"abstract-..\\0123456789ab"}) {
+    Check(!transport::IsDirectoryName(other), "transport: only abstract-<16 lowercase hex digits> is a directory's name");
+  }
   Check(transport::PathProblem("") != nullptr, "transport: no directory is refused");
   Check(transport::PathProblem("C:\\ProgramData\\Gesher Protected Android\\abstract-\xe9") != nullptr,
         "transport: a directory that is not printable ASCII is refused");

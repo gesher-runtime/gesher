@@ -16,6 +16,7 @@ $ordinary = Join-Path $env:LOCALAPPDATA 'Programs\Gesher'
 $ordinaryExisted = Test-Path -LiteralPath $ordinary
 $privateRoot = Join-Path $env:ProgramData 'Gesher Protected Android'
 $privateRootExisted = Test-Path -LiteralPath $privateRoot
+$abstractLeftovers = @()
 $fixtureRoot = Join-Path $env:ProgramFiles ('gesher-identity-' + [guid]::NewGuid())
 $launchStdout = Join-Path $fixtureRoot 'protected-launch.stdout.log'
 $launchStderr = Join-Path $fixtureRoot 'protected-launch.stderr.log'
@@ -379,6 +380,46 @@ function Assert-DesktopDenied([string]$Path) {
     }
 }
 
+# A desktop user's directory in the protected container: an S-1-5-21 or
+# S-1-12-1 account SID, as the broker and the repair helper name it.
+$desktopSidPattern = '\AS-1-(?:5-21|12-1)-(?:[0-9]+-){3}[0-9]+\z'
+
+# The broker's abstract AF_UNIX transport directory for the protected root of
+# a desktop SID (compat/binder/abstract_transport.h Directory): abstract- and
+# the first 16 hexadecimal digits of the SHA-256 of the root's UTF-16 path, as
+# the session builds it from the known ProgramData folder.
+function Get-AbstractTransportDirectory([string]$DesktopSid) {
+    $container = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Gesher Protected Android'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha.ComputeHash([Text.Encoding]::Unicode.GetBytes((Join-Path $container $DesktopSid)))
+    } finally { $sha.Dispose() }
+    $hex = -join ($digest[0..7] | ForEach-Object { $_.ToString('x2') })
+    Join-Path $privateRoot ('abstract-' + $hex)
+}
+
+# A plain directory owned by SYSTEM or Administrators with a protected DACL
+# that the desktop user cannot open, as the session makes it.
+function Assert-AbstractTransportDirectory([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Protected startup did not make its abstract transport directory: $Path"
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-18', 'S-1-5-32-544' -or
+        -not $acl.AreAccessRulesProtected) {
+        throw 'The abstract transport directory is not SYSTEM/Administrators-owned with a protected DACL.'
+    }
+    Assert-DesktopDenied $Path
+}
+
+# What uninstall left of the broker's abstract transport directories in the
+# protected container (uninstall-service removes them; the <SID> roots stay).
+function Get-AbstractTransportLeftovers {
+    if (-not (Test-Path -LiteralPath $privateRoot)) { return @() }
+    @(Get-ChildItem -LiteralPath $privateRoot -Force | Where-Object { $_.Name -cmatch '\Aabstract-[0-9a-f]{16}\z' })
+}
+
 function Stop-Authority {
     Stop-Service -Name $service
     $controller = Get-Service -Name $service
@@ -485,6 +526,12 @@ function Test-RetainedStateReinstall($Snapshot) {
     Invoke-Setup $uninstall
     Wait-RetainedUninstalledState
     Assert-ActualJournals $Snapshot
+    if (@(Get-AbstractTransportLeftovers).Count -ne 0) {
+        throw 'Actual uninstall left an abstract transport directory in the protected container.'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $privateRoot $identity.User.Value) -PathType Container)) {
+        throw 'Actual uninstall removed the retained desktop-private Android root with the transport directory.'
+    }
     $unknown = Join-Path $folder ('unknown-retained-entry-' + [guid]::NewGuid().ToString('N'))
     try {
         [GesherIdentityProbe]::WritePrivateFile($unknown, [byte[]]@(71,83,72))
@@ -756,10 +803,19 @@ try {
                 }
                 if ($launch.ExitCode -ne 0) { throw "Protected original APK native startup failed with Win32 status $($launch.ExitCode)." }
             } finally { $launch.Dispose() }
-            $roots = @(Get-ChildItem -LiteralPath $privateRoot -Directory)
-            if ($roots.Count -ne 1 -or $roots[0].FullName -ine $freshAndroidRoot) {
+            # The container holds the desktop users' <SID> roots and, beside
+            # them, the broker's abstract AF_UNIX transport directory of each
+            # environment (#733, compat/binder/abstract_transport.h): exactly
+            # this environment's abstract-<hash> and nothing else.
+            $transportDirectory = Get-AbstractTransportDirectory $desktopSid
+            $entries = @(Get-ChildItem -LiteralPath $privateRoot -Force)
+            $roots = @($entries | Where-Object { $_.PSIsContainer -and $_.Name -cmatch $desktopSidPattern })
+            $others = @($entries | Where-Object { $_.FullName -ine $transportDirectory -and $_.FullName -ine $freshAndroidRoot })
+            if ($roots.Count -ne 1 -or $roots[0].FullName -ine $freshAndroidRoot -or $others.Count -ne 0) {
                 throw 'Protected startup did not use the seeded desktop-private Android root.'
             }
+            Assert-AbstractTransportDirectory $transportDirectory
+            Write-Output 'PASS: protected startup made exactly its own SYSTEM-owned, protected abstract transport directory beside the seeded desktop-private root'
             $androidRoot = $roots[0].FullName
             $package = 'com.cardwake.otgroot'
             $installationOwner = Read-ProtectedInstallationOwner $freshData $package $runtimeSid
@@ -941,6 +997,7 @@ try {
     try {
         if (Test-Path -LiteralPath $uninstall -PathType Leaf) {
             Invoke-Setup $uninstall
+            $abstractLeftovers = @(Get-AbstractTransportLeftovers)
         }
         if (Test-Path -LiteralPath $fixtureRoot) { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }
         if (-not $privateRootExisted -and (Test-Path -LiteralPath $privateRoot)) {
@@ -962,6 +1019,9 @@ if (Get-Service -Name $runtimeService -ErrorAction SilentlyContinue) {
 }
 if (Test-Path -LiteralPath $exe) {
     throw 'Uninstall left the optional service or broker image behind.'
+}
+if (@($abstractLeftovers).Count -ne 0) {
+    throw 'Uninstall left an abstract transport directory in the protected container.'
 }
 if ((Test-Path -LiteralPath $ordinary) -ne $ordinaryExisted) {
     throw 'The optional installer changed the ordinary installation.'

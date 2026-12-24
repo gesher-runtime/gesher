@@ -107,7 +107,10 @@ window rendering and APK identity checks without modifying a physical card.
 
 To remove the companion, select **Gesher Raw USB Broker** in Windows Installed
 apps. Its elevated uninstaller verifies the protected binary, then asks it to
-stop and unregister the service before removing the installed files. To update
+stop and unregister the service before removing the installed files. Once both
+services have stopped it also removes the broker's abstract AF_UNIX transport
+directories (`%ProgramData%\Gesher Protected Android\abstract-<16 hex digits>`);
+each desktop user's protected data beside them is kept. To update
 the companion, uninstall the previous version before running the new setup.
 
 ## Protected Binder startup

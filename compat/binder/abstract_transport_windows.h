@@ -366,4 +366,82 @@ inline DWORD Remove(const std::wstring& path, bool* link, const char** stage = n
   return remove_internal::RemoveTree(directory.value, kRemoveDepth, &budget, link, stage);
 }
 
+// Bound of the protected parent's entries that RemoveAll lists: the desktop
+// users' <SID> directories and the environments' transport directories.
+inline constexpr size_t kParentEntries = 4096;
+
+// Removes every transport directory (IsDirectoryName) in the protected
+// parent at `parent`, as uninstall-service does once both services have
+// stopped: nothing else in the parent (the desktop users' <SID> directories,
+// which uninstall retains) is opened. The parent is pinned without following
+// a link and must be a plain directory owned by SYSTEM or Administrators, as
+// the session creates it; each transport directory is opened by its one name
+// in the pinned parent and removed as Remove removes one (a link in it stops
+// that one with *link set, and the others are still removed). 0 if none is
+// left, including when there is no parent; otherwise the first failure, with
+// `stage` naming its step. `removed`, if given, counts the directories
+// removed.
+inline DWORD RemoveAll(const std::wstring& parent, size_t* removed, bool* link, const char** stage = nullptr) {
+  using namespace remove_internal;
+  *link = false;
+  if (removed) *removed = 0;
+  Stopped(stage, nullptr);
+  const File pinned(CreateFileW(parent.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (!pinned.valid()) {
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+    return Stopped(stage, "open the parent"), error;
+  }
+  bool is_directory = false, parent_link = false;
+  DWORD status = Kind(pinned.value, &is_directory, &parent_link);
+  if (status != ERROR_SUCCESS || !is_directory) {
+    *link = parent_link;
+    return Stopped(stage, parent_link ? "the parent is a link" : "the parent is not a directory"),
+           status != ERROR_SUCCESS ? status : ERROR_DIRECTORY;
+  }
+  PSID owner = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  status = GetSecurityInfo(pinned.value, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr,
+                           nullptr, &descriptor);
+  const bool trusted = status == ERROR_SUCCESS && Trusted(owner, nullptr);
+  if (descriptor) LocalFree(descriptor);
+  if (status != ERROR_SUCCESS) return Stopped(stage, "read the parent's owner"), status;
+  if (!trusted) return Stopped(stage, "the parent's owner"), ERROR_ACCESS_DENIED;
+  std::vector<std::wstring> names;
+  status = Entries(pinned.value, kParentEntries, &names);
+  if (status != ERROR_SUCCESS) return Stopped(stage, "list the parent"), status;
+  DWORD first = ERROR_SUCCESS;
+  for (const auto& name : names) {
+    if (!IsDirectoryName(name)) continue;
+    const char* failed = nullptr;
+    bool found_link = false;
+    File directory;
+    status = OpenChild(pinned.value, name, &directory, kListAccess);
+    if (status == ERROR_FILE_NOT_FOUND) continue;  // gone since it was listed
+    if (status != ERROR_SUCCESS) {
+      failed = "open a transport directory";
+    } else if ((status = Kind(directory.value, &is_directory, &found_link)) != ERROR_SUCCESS) {
+      failed = found_link ? "link" : "kind";
+    } else if (!is_directory) {
+      status = Delete(directory.value);
+      if (status != ERROR_SUCCESS) failed = "delete a file";
+    } else {
+      size_t budget = kRemoveEntries;
+      status = RemoveTree(directory.value, kRemoveDepth, &budget, &found_link, &failed);
+    }
+    if (status == ERROR_SUCCESS) {
+      if (removed) ++*removed;
+      continue;
+    }
+    if (found_link) *link = true;
+    if (first == ERROR_SUCCESS) {
+      first = status;
+      Stopped(stage, failed);
+    }
+  }
+  return first;
+}
+
 }  // namespace gesher::abstract_transport

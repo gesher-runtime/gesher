@@ -66,6 +66,19 @@ inline std::wstring Directory(std::wstring_view parent, std::wstring_view enviro
   return directory;
 }
 
+// Whether `name`, one entry of the protected parent, is a transport
+// directory's name as Directory builds it: abstract-<16 lowercase hex
+// digits>. The parent's other entries are the desktop users' <SID>
+// directories, which never match; whoever lists the parent (uninstall's
+// cleanup, a repair, a test) tells the two apart by this alone.
+constexpr bool IsDirectoryName(std::wstring_view name) {
+  if (name.size() != kStem.size() + kHashDigits || name.substr(0, kStem.size()) != kStem) return false;
+  for (const wchar_t c : name.substr(kStem.size())) {
+    if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+  }
+  return true;
+}
+
 // Why a transport directory cannot serve, or null. The broker binds by
 // narrow (ANSI) name, so only printable ASCII is taken, and every transport
 // must fit sun_path.
