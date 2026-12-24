@@ -606,7 +606,7 @@ try {
     Assert-ProtectedOwner $uninstall
     foreach ($relative in 'dalvikvm.exe', 'binderd.exe', 'servicemanager.exe',
         'framework\x86_64\boot.art', 'system\framework\framework-res.apk',
-        'libgesher_webview_bridge.so') {
+        'libgesher_webview_bridge.so', 'libgesher_install_pipe.so') {
         Assert-ProtectedOwner (Join-Path $folder "runtime\$relative")
     }
     if (Test-Path -LiteralPath (Join-Path $folder 'runtime\data')) {

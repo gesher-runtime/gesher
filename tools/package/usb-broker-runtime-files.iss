@@ -54,6 +54,7 @@
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "profman.exe", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "libgesher_webview_bridge.so", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "libgesher_account_crypto.so", "")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "libgesher_install_pipe.so", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "libEGL.dll", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "libGLESv2.dll", "")
 

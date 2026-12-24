@@ -191,6 +191,13 @@ class RuntimeManifestTests(unittest.TestCase):
         destinations = [ordinary_destination(entry) for entry in shared]
         self.assertEqual(len(destinations), len(set(path.lower() for path in destinations)))
 
+    def test_protected_runtime_includes_system_server_native_libraries(self):
+        bundled = {entry.relative.name for entry in runtime_inputs()
+                   if entry.origin == "BuildDir" and entry.subdirectory == ""}
+        for name in ("libgesher_webview_bridge.so", "libgesher_account_crypto.so",
+                     "libgesher_install_pipe.so"):
+            self.assertIn(name, bundled)
+
 
 class CompiledRuntimePackageTests(unittest.TestCase):
     @classmethod

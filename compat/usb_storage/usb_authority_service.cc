@@ -244,7 +244,7 @@ DWORD ValidateRuntime(const std::wstring& directory) {
       L"gesher-app.jar", L"framework\\x86_64\\boot.art", L"framework\\x86_64\\boot.oat",
       L"framework\\x86_64\\boot.vdex", L"system\\framework\\framework-res.apk",
       L"system\\build.prop", L"i18n\\etc\\icu\\icudt76l.dat", L"tzdata\\etc\\tz\\tzdata",
-      L"libgesher_webview_bridge.so"};
+      L"libgesher_webview_bridge.so", L"libgesher_install_pipe.so"};
   for (const wchar_t* name : required) {
     const DWORD attributes = GetFileAttributesW((runtime + L"\\" + name).c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) return GetLastError();
