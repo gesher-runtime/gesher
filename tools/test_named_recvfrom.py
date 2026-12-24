@@ -43,6 +43,11 @@ def main() -> int:
     # The abstract name a description bound or connected to (#733).
     report_begin = source.find('void ReportAbstractName(')
     report = source[report_begin:source.index('\n}\n', report_begin) + 3] if report_begin >= 0 else ''
+    # The protected runtime asks its broker for the abstract name behind a
+    # transport's native name (#733).
+    protected_begin = source.find('void ReportProtectedAbstractName(')
+    if protected_begin >= 0:
+        report += source[protected_begin:source.index('\n}\n', protected_begin) + 3]
 
     def function(begin: str) -> str:
         start = source.index(begin)

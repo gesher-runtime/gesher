@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "socket_internal.h"
@@ -108,6 +110,30 @@ bool IsHiddenUnixName(const ws::Address& a) {
   return a.family == ws::Family::kUnix && a.data_len && a.data[0] == '@';
 }
 }
+// The protected runtime's broker (binder_endpoint.h AbstractUnix), scripted:
+// which abstract name it reports behind a socket's native name.
+using HANDLE = void*;
+namespace protected_broker {
+bool enabled = false;
+int calls = 0, answer = 0;
+uint32_t kind = 0;
+std::string name;
+}
+namespace gesher {
+bool ProtectedAbstractUnix() { return protected_broker::enabled; }
+namespace binder_wire { enum : uint32_t { kAbstractBind = 1, kAbstractConnect, kAbstractName, kAbstractPeerName }; }
+namespace abstract_unix { inline constexpr size_t kMaxNameBytes = 107; }
+namespace binder_endpoint {
+int AbstractUnix(uint32_t kind, HANDLE, std::string_view name, std::string* reported) {
+  ++protected_broker::calls;
+  protected_broker::kind = kind;
+  if (!name.empty() || reported == nullptr) std::abort();
+  if (protected_broker::answer == 0) *reported = protected_broker::name;
+  return protected_broker::answer;
+}
+}
+}
+namespace abstract_unix = gesher::abstract_unix;
 bool Lookup(int, SocketFd* state) {
   if (!fixture::valid_fd) return errno = EBADF, false;
   state->socket = 1;
@@ -443,6 +469,47 @@ int main() {
     Check("a disconnect clears the abstract peer",
           Connect(unspec_request, 0, 0, 0) && description->abstract_peer.family == ws::Family::kUnspec &&
           ReportsPath());
+  }
+
+  // The protected runtime (#733): a socket this process got through fork,
+  // exec or SCM_RIGHTS knows only its transport's native name; the broker
+  // answers with the abstract name behind it, once.
+  {
+    const std::string answer("x\0y", 3);
+    protected_broker::enabled = true;
+    protected_broker::calls = 0;
+    protected_broker::answer = 0;
+    protected_broker::name = answer;
+    Hidden();
+    Check("protected: getsockname asks the broker for the abstract name behind the native name",
+          Local() == 0 && protected_broker::calls == 1 && protected_broker::kind == 3 &&
+          size == sizeof(sa_family_t) + sizeof(abstract_bytes) &&
+          std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0);
+    InitName(); size = sizeof(name);
+    Check("protected: the description keeps the broker's answer",
+          Local() == 0 && protected_broker::calls == 1 &&
+          std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0);
+    Hidden();
+    Check("protected: getpeername asks for the peer's abstract name",
+          Peer() == 0 && protected_broker::calls == 2 && protected_broker::kind == 4 &&
+          std::memcmp(name.sun_path, abstract_bytes, sizeof(abstract_bytes)) == 0 &&
+          description->abstract_peer.data_len == sizeof(abstract_bytes));
+    Hidden();
+    protected_broker::answer = ENOENT;
+    Check("protected: a pathname the broker does not know keeps the name Winsock reports",
+          Local() == 0 && protected_broker::calls == 3 && std::strcmp(name.sun_path, hidden) == 0 &&
+          description->abstract_local.family == ws::Family::kUnspec);
+    Hidden();
+    description->abstract_local = abstract;
+    Check("protected: a socket that knows its abstract name does not ask",
+          Local() == 0 && protected_broker::calls == 3);
+    Hidden();
+    peer.data_len = 0;
+    Check("protected: an unnamed socket does not ask", Local() == 0 && protected_broker::calls == 3);
+    protected_broker::enabled = false;
+    Hidden();
+    Check("unprotected: getsockname never asks the protected broker",
+          Local() == 0 && protected_broker::calls == 3 && std::strcmp(name.sun_path, hidden) == 0);
   }
 
   // An accepted connection is named as its listener is (#733).

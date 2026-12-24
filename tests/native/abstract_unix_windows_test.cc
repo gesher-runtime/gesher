@@ -1,4 +1,5 @@
-// Windows host test of Gesher's abstract AF_UNIX namespace (abstract_unix.cc,
+// Windows host test of the abstract AF_UNIX namespace of processes no broker
+// serves (abstract_unix.cc, abstract_names.h kStandalone,
 // issue #733) over real Winsock AF_UNIX sockets: bind/listen/connect/accept
 // on an abstract name, the name's public form, embedded NULs, EADDRINUSE,
 // ECONNREFUSED, rebinding after close with nothing left behind, a killed
@@ -122,7 +123,7 @@ std::string Unhex(std::wstring_view text) {
 }
 
 abstract_unix::Scope TestScope(const std::wstring& directory) {
-  return abstract_unix::ScopeFor(directory, "com.example.abstract", L"C:\\GesherTest\\data");
+  return abstract_unix::ScopeFor(directory, L"C:\\GesherTest\\data");
 }
 
 // Child: bind and listen on the name, report it, then wait to be killed.
@@ -215,8 +216,12 @@ void TestNames(const abstract_unix::Scope& scope, const std::wstring& directory)
   Check("a name maps to the same file every time", !first.file.empty() && first.file == Locate(scope, embedded).file);
   Check("bytes after an embedded NUL are part of the name", first.file != Locate(scope, std::string("a\0c", 3)).file);
   Check("a name and its prefix before a NUL differ", first.file != Locate(scope, "a").file);
-  const auto other_scope = abstract_unix::ScopeFor(directory, "com.example.other", L"C:\\GesherTest\\data");
-  Check("another application's same name is another file", first.file != Locate(other_scope, embedded).file);
+  const auto other_scope = abstract_unix::ScopeFor(directory, L"C:\\GesherTest\\other-data");
+  Check("a standalone run on another data root has another file for the same name",
+        first.file != Locate(other_scope, embedded).file);
+  const auto same_scope = abstract_unix::ScopeFor(directory, L"C:\\GesherTest\\data");
+  Check("standalone processes on one data root share the name's file, with no application identity",
+        first.file == Locate(same_scope, embedded).file);
   Check("the hidden path fits sun_path", first.address.size() < sizeof(SOCKADDR_UN::sun_path));
   Check("the hidden file is in the scope's directory", first.file.compare(0, directory.size(), directory) == 0);
 

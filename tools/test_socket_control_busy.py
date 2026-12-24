@@ -51,6 +51,7 @@ def main() -> int:
         "@IS_ABSTRACT_NAME@": function(socket, "bool IsAbstractName("),
         "@MANAGES_UNIX_BIND@": function(socket, "bool ManagesUnixBind("),
         "@BIND_NATIVE@": function(socket, "int BindNative("),
+        "@ABSTRACT_ROUTE@": function(socket, "abstract_names::Namespace AbstractRoute("),
         "@BIND@": function(socket, "int bind("),
         "@LISTEN@": function(socket, "int listen("),
         "@SHUTDOWN@": function(socket, "int shutdown("),
