@@ -200,6 +200,17 @@ enum Op : uint32_t {
   // caller. kAttachCapturePolicy (34) stays for a system server that creates
   // its pipe itself.
   kOpenCapturePolicy = 41,
+  // The protected runtime's abstract AF_UNIX namespace (#733): the broker's
+  // one name table for the environment (abstract_names.h), for a native
+  // AF_UNIX stream socket of the caller, which the broker duplicates from
+  // that exact authenticated process and binds or connects itself, to a
+  // transport name only the broker can reach. Never a guest-supplied path.
+  // -> {version, kind (u32: AbstractUnixKind),
+  //     socket (u64), length (u32), name bytes (the bytes after sun_path's
+  //     NUL; the name kinds send none)}
+  // <- {status (i32: 0 or -errno)[, length (u32), name bytes: the name kinds]};
+  //    the caller acknowledges {4, 1}.
+  kAbstractUnix = 42,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,
@@ -292,6 +303,14 @@ enum Op : uint32_t {
   //     public length (u32), public sockaddr payload}; <- {status (s32)}
   // kSocketControlBusy means its gate was busy before any native attempt.
   kSocketBind = 26,
+};
+
+// kAbstractUnix's kinds.
+enum AbstractUnixKind : uint32_t {
+  kAbstractBind = 1,
+  kAbstractConnect = 2,
+  kAbstractName = 3,      // the socket's own abstract name (getsockname)
+  kAbstractPeerName = 4,  // its peer's (getpeername)
 };
 
 // The descriptor broker's protocol version (kHelloRights), apart from kVersion:

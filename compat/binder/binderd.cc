@@ -76,6 +76,7 @@
 #include "raw_dns.h"
 #include "loopback_relay.h"
 #include "abstract_names.h"
+#include "abstract_native.h"
 #include "../posix/include/gesher/capture_policy.h"
 #include "capture_policy_channel.h"
 #include <gesher/directory_reopen.h>
@@ -6083,6 +6084,85 @@ void ServeDropWorker(HANDLE pipe, In in) {
   settle();
 }
 
+// --- the protected runtime's abstract AF_UNIX names (#733) ------------------
+//
+// The environment's one abstract namespace for the protected runtime's
+// native AF_UNIX sockets (abstract_native.h). The managed path above
+// (g_abstract_names) never runs in the protected broker, whose processes have
+// no managed AF_UNIX sockets, so this table is the protected environment's
+// only one. Null until RunProtected sets it, and in the unprotected broker.
+std::unique_ptr<gesher::abstract_native::Table> g_abstract_native;
+
+// The caller's `socket`, duplicated from its exact process. Null if the
+// value names no handle there.
+HANDLE DuplicateCallerSocket(const peer::Registry::Lease& caller, uint64_t socket) {
+  HANDLE copy = nullptr;
+  if (!socket || socket > INTPTR_MAX ||
+      !DuplicateHandle(caller->process.get(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(socket)),
+                       GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return nullptr;
+  return copy;
+}
+
+// The collector of names whose last reference is gone, between the binds
+// and connects that look for such names themselves.
+[[maybe_unused]] void AbstractNativeReaper() {
+  for (;;) {
+    Sleep(1000);
+    g_abstract_native->Reap();
+  }
+}
+
+// wire::kAbstractUnix.
+void ServeAbstractUnix(HANDLE pipe, In in) {
+  const auto caller = AuthenticateBroker(pipe);
+  uint32_t version = 0, kind = 0, length = 0;
+  uint64_t socket = 0;
+  if (!caller || !LiveBroker(caller) || !in.Get(&version) || version != wire::kVersion || !in.Get(&kind) ||
+      !in.Get(&socket) || !in.Get(&length) || length > abstract_names::kMaxNameBytes) return;
+  std::string name(length, '\0');
+  if (!in.Read(name.data(), name.size()) || in.p != in.end) return;
+  if (kind < wire::kAbstractBind || kind > wire::kAbstractPeerName) return;
+  const bool naming = kind == wire::kAbstractName || kind == wire::kAbstractPeerName;
+  if (naming && length != 0) return;
+  int32_t status = -EOPNOTSUPP;
+  std::string reported;
+  if (g_abstract_native && g_abstract_native->Available()) {
+    HANDLE copy = DuplicateCallerSocket(caller, socket);
+    if (!copy) {
+      status = -EBADF;
+    } else if (kind == wire::kAbstractBind) {
+      // The owner's context is frozen at bind, from the authenticated caller.
+      status = g_abstract_native->Bind(copy, name, AbstractNameCaller(pipe));  // takes `copy`
+    } else {
+      if (kind == wire::kAbstractConnect) {
+        status = g_abstract_native->Connect(copy, name, AbstractNameCaller(pipe));
+      } else {
+        status = g_abstract_native->Name(copy, kind == wire::kAbstractPeerName, &reported);
+      }
+      gesher::abstract_native::CloseCopy(copy);
+    }
+  }
+  WireReply reply;
+  reply.Put<int32_t>(status);
+  if (status == 0 && naming) {
+    reply.Put<uint32_t>(static_cast<uint32_t>(reported.size()));
+    reply.Write(reported.data(), reported.size());
+  }
+  // As ServeCreateLocalPair: keep the lane until the caller has its reply.
+  if (!WriteMessage(pipe, reply)) return;
+  const ULONGLONG deadline = GetTickCount64() + 5000;
+  while (LiveBroker(caller) && GetTickCount64() < deadline) {
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) return;
+    if (available >= 2 * sizeof(uint32_t)) {
+      uint32_t captured[2]{};
+      ReadExact(pipe, captured, sizeof(captured));
+      return;
+    }
+    Sleep(1);
+  }
+}
+
 void ServeCreateLocalPair(HANDLE pipe, In in, const ProtectedIdentity& protected_peer = {}) {
   const auto caller = NetworkIdentity(pipe, protected_peer);
   uint32_t version = 0, kind = 0; uint64_t first = 0, second = 0;
@@ -6305,6 +6385,8 @@ void Serve(HANDLE pipe) {
         ServeNetwork(pipe, in, op == wire::kLoopbackNamespace, protected_peer);
       } else if (op == wire::kCreateLocalPair) {
         ServeCreateLocalPair(pipe, in, protected_peer);
+      } else if (op == wire::kAbstractUnix) {
+        ServeAbstractUnix(pipe, in);
 #ifdef GESHER_RECORD_LOCK_BROKER
       } else if (op == wire::kReopenDirectory) {
         ServeReopenDirectory(pipe, in);
@@ -6415,6 +6497,17 @@ int RunProtected(int argc, char** argv) {
   // The registration thread and accepted connections live until the protected
   // broker exits. Losing either authenticated control closes the entire broker
   // with no ordinary device discovery or UID/handle fallback.
+  // The environment's abstract AF_UNIX namespace (#733): its transports and
+  // the collector of names whose last reference is gone.
+  {
+    char temporary[MAX_PATH + 1];
+    const DWORD length = GetTempPathA(sizeof(temporary), temporary);
+    g_abstract_native = std::make_unique<gesher::abstract_native::Table>(
+        length != 0 && length < sizeof(temporary) && Winsock().sockname != nullptr
+            ? gesher::abstract_native::PrivateDirectoryPrefix(std::string(temporary, length)) : std::string());
+    if (!g_abstract_native->Available()) Log("abstract AF_UNIX names unavailable: no private transport directory");
+    else std::thread(AbstractNativeReaper).detach();
+  }
   static gesher::binder::ProtectedPeers peers;
   std::thread([registration = std::move(registration)] {
     const DWORD error = registration->Serve(peers);
