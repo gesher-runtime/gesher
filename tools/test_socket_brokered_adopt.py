@@ -54,19 +54,19 @@ def source_contracts(fd: str, socket: str, system: str, locks: str) -> None:
     if not re.search(r"class ClosingDescriptor \{.*?DescriptorGuard guard_;", locks, re.S):
         raise ValueError("ClosingDescriptor no longer holds the descriptor transaction")
     adopt = function(socket, "int AdoptBrokeredSocket(")
-    ordered(adopt, "AdoptBrokeredSocket", GUARD.strip(), "status_mutex", "CurrentNativeSocket(",
+    ordered(adopt, "AdoptBrokeredSocket", GUARD.strip(), "status(description.status_mutex);", "CurrentNativeSocket(",
             "ws::Refresh(current", "ReplaceNativeSocket(")
     # The mode and timeout setters write the handle the fd holds under the
     # status_mutex the adopt holds, so the latest setting reaches the new one.
     for name, needle in (("FIONBIO", "if (request == FIONBIO) {"), ("F_SETFL", "case F_SETFL:")):
         start = system.index(needle)
         body = system[start:system.index("return 0;" if name == "F_SETFL" else "\n    }\n", start)]
-        ordered(body, name, "status_mutex", "LookupSocket(fd, &current)", "SetLogicalNonblocking(current.socket")
+        ordered(body, name, "std::lock_guard<std::mutex> lock(state.description->status_mutex);", "LookupSocket(fd, &current)", "SetLogicalNonblocking(current.socket")
     for name, signature, call in (("setsockopt", "int setsockopt(", "ws::SetOption(current.socket"),
                                   ("getsockopt", "int getsockopt(", "ws::GetOption(current.socket")):
         body = function(socket, signature)
         start = body.index("name == SO_RCVTIMEO || name == SO_SNDTIMEO)) {\n    if (")
-        ordered(body[start:], name + " timeouts", "status_mutex", "LookupSocket(fd, &current)", call)
+        ordered(body[start:], name + " timeouts", "std::lock_guard<std::mutex> status(state.description->status_mutex);", "LookupSocket(fd, &current)", call)
 
 
 def build(cxx: str, sanitize: bool, text: str, folder: Path, name: str) -> Path:
