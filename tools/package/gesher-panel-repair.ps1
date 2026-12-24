@@ -9,7 +9,8 @@
 # permission from the directory the record names (for the broker's
 # installation-state directories, from each directory of the desktop user's
 # installation-state chain that carries it, and its inherited copy from the
-# files directly in those directories), or changes nothing. It never
+# files directly in those directories; for the desktop user's profile roots,
+# from each one that carries it), or changes nothing. It never
 # resets permissions recursively and the runtime's own check stays unchanged.
 # Dot-sourced by gesher-control-panel.ps1 (its dialogs) and by the action
 # worker for the elevated run (Invoke-PanelPermissionRepair).

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 param([string] $DesktopSid,
-    [ValidateSet('ProtectedParent','DesktopOwnerRoot','InstallationStateRoot','InstallationStateOwner','InstallationStateProfile')]
+    [ValidateSet('ProtectedParent','DesktopOwnerRoot','DesktopPrivateRoot','InstallationStateRoot','InstallationStateOwner','InstallationStateProfile')]
     [string] $Target = 'ProtectedParent',
     [switch] $FromStartupRecord)
 # Explicit administrator recovery for the single Explorer "Continue" grant.
@@ -9,8 +9,9 @@ param([string] $DesktopSid,
 # only the directory the broker's last startup record names for that grant
 # (for the broker's installation-state directories, that directory and the
 # rest of the desktop user's installation-state chain, with the inherited
-# copies of the grant on the files directly in them), and reports the
-# outcome as one of the exit codes defined below.
+# copies of the grant on the files directly in them; for a desktop profile
+# root, each of the desktop user's profile roots that carries it), and
+# reports the outcome as one of the exit codes defined below.
 function Initialize-GesherPermissionRepair {
     if ('GesherPermissionRepair' -as [type]) { return }
     Add-Type -TypeDefinition @'
@@ -37,7 +38,7 @@ public static class GesherPermissionRepair {
     public sealed class Missing : InvalidOperationException {
         public Missing(string message, Exception inner) : base(message, inner) { }
     }
-    const uint ReadAttributes = 0x80, ReadControl = 0x20000, WriteDac = 0x40000, Synchronize = 0x100000, MaximumAllowed = 0x02000000;
+    const uint ListDirectory = 0x1, ReadAttributes = 0x80, ReadControl = 0x20000, WriteDac = 0x40000, Synchronize = 0x100000, MaximumAllowed = 0x02000000;
     const uint DirectoryFlags = 0x02000000 | 0x00200000, ShareReadWrite = 3;
     const uint OwnerInformation = 1, DaclInformation = 4;
     const int FullControl = 0x1f01ff, Traverse = 0x1000a0;
@@ -98,7 +99,12 @@ public static class GesherPermissionRepair {
         return path;
     }
     static SafeFileHandle Pin(string path, bool writable) {
-        var handle = CreateFile(Win32Path(path), writable ? MaximumAllowed : ReadAttributes | ReadControl,
+        return PinAccess(path, writable ? MaximumAllowed : ReadAttributes | ReadControl);
+    }
+    // Overloads would make the name ambiguous to the Windows fixtures, which
+    // find Pin by name through reflection.
+    static SafeFileHandle PinAccess(string path, uint access) {
+        var handle = CreateFile(Win32Path(path), access,
             ShareReadWrite, IntPtr.Zero, 3, DirectoryFlags, IntPtr.Zero);
         if (handle.IsInvalid) { handle.Dispose(); throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot pin " + path); }
         try {
@@ -111,7 +117,10 @@ public static class GesherPermissionRepair {
     // ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND while pinning the directory
     // to repair (or, for the desktop user's directory, the container above it).
     static SafeFileHandle PinTarget(string path, bool writable) {
-        try { return Pin(path, writable); }
+        return PinTargetAccess(path, writable ? MaximumAllowed : ReadAttributes | ReadControl);
+    }
+    static SafeFileHandle PinTargetAccess(string path, uint access) {
+        try { return PinAccess(path, access); }
         catch (Win32Exception e) {
             if (e.NativeErrorCode == 2 || e.NativeErrorCode == 3)
                 throw new Missing("The directory to repair does not exist; no repair performed: " + path, e);
@@ -452,6 +461,29 @@ public static class GesherPermissionRepair {
             throw Refuse("The file " + path + " has entries besides the ones it inherited for SYSTEM, Administrators and the desktop user; no repair performed");
         return result;
     }
+    // A file directly in a desktop profile root (InspectEntry without
+    // repairFiles). Gesher keeps no file there, and Explorer's Continue on the
+    // profile root gave each file there that inherits its permissions an
+    // inherited copy of the grant, so a file that names the desktop user at
+    // all, that the desktop user owns, or that is owned by or gives access to
+    // anyone but trusted trustees (TrustedFileTrustee, OWNER RIGHTS not as
+    // the owner) is refused; it is never changed.
+    static void CheckKeptFile(RawSecurityDescriptor original, string desktop, string path) {
+        if (original.Owner == null || original.Owner.Value == "S-1-3-4" || !TrustedFileTrustee(original.Owner.Value))
+            throw Refuse("The file " + path + " is not owned by SYSTEM, Administrators or a service; no repair performed");
+        if (original.DiscretionaryAcl == null) throw Refuse("A file without access control: " + path + "; no repair performed");
+        if (NamesDesktop(original, desktop))
+            throw Refuse("The file " + path + " has an entry for the desktop user, and Gesher keeps no file there; no repair performed");
+        foreach (GenericAce item in original.DiscretionaryAcl) {
+            var qualified = item as QualifiedAce;
+            if (qualified == null) throw Refuse("Unsupported ACE on " + path + "; no repair performed");
+            if (qualified.AceQualifier == AceQualifier.AccessAllowed) {
+                if (!TrustedFileTrustee(qualified.SecurityIdentifier.Value))
+                    throw Refuse("Unrecognized trustee " + qualified.SecurityIdentifier.Value + " on " + path + "; no repair performed");
+            } else if (qualified.AceQualifier != AceQualifier.AccessDenied)
+                throw Refuse("Unsupported ACE on " + path + "; no repair performed");
+        }
+    }
     sealed class FileRepair {
         public SafeFileHandle Handle; public string Path; public int Folder;
         public RawSecurityDescriptor Original; public RawAcl Repaired;
@@ -506,8 +538,11 @@ public static class GesherPermissionRepair {
     // desktop user, while the grant was there, could have created one the
     // desktop user owns); what is below it is not checked. Returns the file
     // to repair, held with READ_CONTROL, or null when the entry is left as it
-    // is.
-    static FileRepair InspectEntry(SafeFileHandle root, string path, string leaf, string desktop) {
+    // is. Without repairFiles (a desktop profile root, where Gesher keeps no
+    // files) no file is repaired: a file there that the desktop user owns,
+    // that names the desktop user at all or that gives access to anyone but
+    // trusted trustees is refused, and any other file is left as it is.
+    static FileRepair InspectEntry(SafeFileHandle root, string path, string leaf, string desktop, bool repairFiles) {
         string child = Path.Combine(path, leaf);
         SafeFileHandle handle;
         try { handle = OpenRelative(root, leaf, ReadControl | ReadAttributes | Synchronize, 7, 1, 0x20 | 0x00200000, IntPtr.Zero, "Open " + child); }
@@ -530,6 +565,7 @@ public static class GesherPermissionRepair {
                 return null;
             }
             if (info.Links != 1) throw new Refused("A file with another hard link: " + child + "; no repair performed", true);
+            if (!repairFiles) { CheckKeptFile(original, desktop, child); return null; }
             var repaired = ValidatedFileAcl(original, desktop, child);
             if (repaired == null) return null;
             kept = true;
@@ -540,10 +576,11 @@ public static class GesherPermissionRepair {
     // the held directory root (path) except the chain's own directories
     // (chain), with InspectEntry. Files to repair are added to files, held
     // with WRITE_DAC.
-    static void InspectEntries(SafeFileHandle root, string path, int folder, Dictionary<string, bool> chain, string desktop, List<FileRepair> files) {
+    static void InspectEntries(SafeFileHandle root, string path, int folder, Dictionary<string, bool> chain, string desktop,
+            List<FileRepair> files, bool repairFiles) {
         foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {
             if (chain.ContainsKey(entry.Name)) continue;
-            var file = InspectEntry(root, path, entry.Name, desktop);
+            var file = InspectEntry(root, path, entry.Name, desktop, repairFiles);
             if (file == null) continue;
             try {
                 // The same file object, now with WRITE_DAC: no second lookup by name.
@@ -568,7 +605,7 @@ public static class GesherPermissionRepair {
     // entries than that check allows, is returned, and the repair is reported
     // unfinished. An entry that disappeared meanwhile is skipped. limit is
     // the number of entries checked before plus the backups written here since.
-    static List<string> Unrepaired(SafeFileHandle root, string path, Dictionary<string, bool> chain, string desktop, int limit) {
+    static List<string> Unrepaired(SafeFileHandle root, string path, Dictionary<string, bool> chain, string desktop, int limit, bool repairFiles) {
         var found = new List<string>();
         List<Entry> entries;
         try { entries = ListEntries(root, path, limit); }
@@ -577,7 +614,7 @@ public static class GesherPermissionRepair {
             if (chain.ContainsKey(entry.Name)) continue;
             string child = Path.Combine(path, entry.Name);
             try {
-                var file = InspectEntry(root, path, entry.Name, desktop);
+                var file = InspectEntry(root, path, entry.Name, desktop, repairFiles);
                 if (file != null) { file.Handle.Dispose(); found.Add(child); }
             } catch (Refused) { found.Add(child); }
             catch (Win32Exception e) {
@@ -586,6 +623,23 @@ public static class GesherPermissionRepair {
             }
         }
         return found;
+    }
+    // The names of the desktop-<profile hash> directories (at most 64) in
+    // the held desktop user's directory (path), in ordinal order. Listed
+    // through the held directory: neither a path length limit nor a change
+    // of what the path names applies. At most as many entries as a directory
+    // to repair may hold, besides the profile directories; more are refused
+    // before anything changes. No other name is ever opened.
+    static List<string> ProfileNames(SafeFileHandle owner, string path) {
+        var names = new List<string>();
+        foreach (Entry child in ListEntries(owner, path, MaximumEntries + MaximumProfiles)) {
+            string name = child.Name;
+            if ((child.Attributes & 0x10) == 0 || !ProfileName.IsMatch(name)) continue;
+            if (names.Count == MaximumProfiles) throw Refuse("Too many profile directories; no repair performed");
+            names.Add(name);
+        }
+        names.Sort(StringComparer.Ordinal);
+        return names;
     }
     // The broker's installation-state chain for one desktop user, below its
     // installation directory: installation-state (startup stage
@@ -638,22 +692,11 @@ public static class GesherPermissionRepair {
             catch (Missing) { if (level >= 1) throw; }
             if (ownerHandle != null) {
                 pins.Add(ownerHandle); pinned.Add(owner); paths.Add(owner); handles.Add(ownerHandle); levels.Add(1);
-                var names = new List<string>();
-                // Listed through the held directory: neither a path length limit
-                // nor a change of what the path names applies. At most as many
-                // entries as a directory to repair may hold, besides the profile
-                // directories; more are refused before anything changes.
-                foreach (Entry child in ListEntries(ownerHandle, owner, MaximumEntries + MaximumProfiles)) {
-                    string name = child.Name;
-                    if ((child.Attributes & 0x10) == 0 || !ProfileName.IsMatch(name)) continue;
-                    if (names.Count == MaximumProfiles) throw Refuse("Too many profile directories; no repair performed");
-                    names.Add(name);
-                }
+                var names = ProfileNames(ownerHandle, owner);
                 // The record names a profile directory and there is none: no
                 // grant to remove (the directory it names no longer exists).
                 if (level == 2 && names.Count == 0)
                     throw new Missing("No desktop profile directory exists; no repair performed: " + owner, null);
-                names.Sort(StringComparer.Ordinal);
                 foreach (string name in names) {
                     string profile = Path.Combine(owner, name);
                     var handle = PinTarget(profile, true); pins.Add(handle); pinned.Add(profile);
@@ -683,7 +726,7 @@ public static class GesherPermissionRepair {
                 chains[i] = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                 for (int j=0; j<paths.Count; j++)
                     if (levels[j] == levels[i] + 1) chains[i][Path.GetFileName(paths[j])] = true;
-                InspectEntries(handles[i], paths[i], i, chains[i], desktop, files);
+                InspectEntries(handles[i], paths[i], i, chains[i], desktop, files, true);
             }
             // No component above or in the chain became a link while it was
             // pinned and listed.
@@ -718,20 +761,169 @@ public static class GesherPermissionRepair {
             try {
                 for (int i=0; i<handles.Count; i++) {
                     if (repaired[i] == null) continue;
-                    unrepaired.AddRange(Unrepaired(handles[i], paths[i], chains[i], desktop, MaximumEntries + written[i]));
+                    unrepaired.AddRange(Unrepaired(handles[i], paths[i], chains[i], desktop, MaximumEntries + written[i], true));
                 }
             } catch (Exception e) { throw Unfinished(e, backups); }
-            if (unrepaired.Count > 0) {
-                int shown = Math.Min(unrepaired.Count, 8);
-                throw Unfinished(new InvalidOperationException("Entries were added or changed during the repair that the check before it would refuse or change: " +
-                    String.Join("; ", unrepaired.GetRange(0, shown).ToArray()) +
-                    (unrepaired.Count > shown ? " and " + (unrepaired.Count - shown) + " more" : "") + "."), backups);
-            }
+            if (unrepaired.Count > 0) throw LateEntries(unrepaired, backups);
             return String.Join("; ", backups.ToArray());
         } finally {
             for (int f=files.Count-1; f>=0; f--) files[f].Handle.Dispose();
             for (int i=pins.Count-1; i>=0; i--) pins[i].Dispose();
         }
+    }
+    // A desktop profile root (startup stage data.desktop-private-root.validate):
+    // Gesher Protected Android\<desktop SID>\desktop-<profile hash>. The broker
+    // creates it with a protected DACL of SYSTEM and Administrators full
+    // control, then gives the protected runtime and the device's system server
+    // (an AppContainer package) inheritable full control there, and validates
+    // it accepting only those, other AppContainer packages and OWNER RIGHTS
+    // limited to read control (PrivateDirectory with the runtime user and
+    // packages). Returns the DACL without exactly one Explorer grant; every
+    // other entry is kept as it is. The owner (SYSTEM or, as the broker
+    // accepts it, Administrators) is left as it is.
+    static RawAcl ValidatedPrivateRootAcl(RawSecurityDescriptor original, string desktop, string runtime) {
+        if (original.Owner == null || (original.Owner.Value != "S-1-5-18" && original.Owner.Value != "S-1-5-32-544") ||
+            original.DiscretionaryAcl == null || (original.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0)
+            throw Refuse("Expected a SYSTEM- or Administrators-owned protected DACL; no repair performed");
+        const AceFlags inheritable = AceFlags.ObjectInherit | AceFlags.ContainerInherit;
+        bool system = false, administrators = false; int removed = 0;
+        var result = new RawAcl(original.DiscretionaryAcl.Revision, original.DiscretionaryAcl.Count);
+        foreach (GenericAce item in original.DiscretionaryAcl) {
+            var ace = item as CommonAce;
+            if (ace == null || ace.IsCallback || ace.AceQualifier != AceQualifier.AccessAllowed)
+                throw Refuse("Unsupported ACE; no repair performed");
+            string sid = ace.SecurityIdentifier.Value;
+            if (sid == desktop) {
+                if (ace.AceFlags != inheritable || ace.AccessMask != FullControl || ++removed != 1)
+                    throw Refuse("Desktop grant differs from Explorer Continue; no repair performed");
+                continue;
+            }
+            if (sid == "S-1-5-18" || sid == "S-1-5-32-544") {
+                if (ace.AccessMask != FullControl || ace.AceFlags != inheritable)
+                    throw Refuse("Unexpected administrator/system grant; no repair performed");
+                if (sid == "S-1-5-18") system = true; else administrators = true;
+            } else if (sid == runtime || PackageSid(sid)) {
+                // Whatever access the broker gave them, but its own entries:
+                // never inherited, never inherit-only.
+                if (ace.AceFlags != inheritable && ace.AceFlags != AceFlags.None)
+                    throw Refuse("Unexpected runtime/package grant; no repair performed");
+            } else if (sid == "S-1-3-4") {
+                if (ace.AccessMask != ReadControl || (ace.AceFlags != inheritable && ace.AceFlags != AceFlags.None))
+                    throw Refuse("Unexpected OWNER RIGHTS grant; no repair performed");
+            } else throw Refuse("Unrecognized trustee " + sid + "; no repair performed");
+            result.InsertAce(result.Count, item.Copy());
+        }
+        if (!system || !administrators || removed != 1)
+            throw Refuse("Expected exactly one Explorer grant and full SYSTEM/Administrators grants; no repair performed");
+        return result;
+    }
+    // The desktop user's profile roots (startup stage
+    // data.desktop-private-root.validate): each desktop-<profile hash>
+    // directory (at most 64) in Gesher Protected Android\<desktop SID> that
+    // names the desktop user loses its Explorer grant, in one run; at least
+    // one must carry it. Continue there also gave every entry directly in it
+    // that inherits its permissions an inherited copy of the grant, and their
+    // own entries in turn. Gesher creates every directory it keeps there
+    // (data, stage, logs, tmp, retired-app-state and the portable profile's
+    // imported and previous data) with a protected DACL, where Windows stops
+    // that propagation, so the application data below them never got it, and
+    // keeps no file there. So every entry directly in a profile root to repair
+    // is checked before the first change and none is changed: a directory
+    // that inherited the grant or that the desktop user owns, a file that
+    // names the desktop user or grants anyone but trusted trustees, a link or
+    // a file with a second hard link is refused (InspectEntry without
+    // repairFiles), since removing the root's entry would not undo Continue
+    // below it. Nothing below the profile roots is opened or changed. After
+    // the last change the entries are checked again (Unrepaired).
+    public static string RepairPrivateRoot(string programData, string desktopSid) {
+        using (var identity = WindowsIdentity.GetCurrent()) {
+            var principal = new WindowsPrincipal(identity);
+            if (!principal.IsInRole(WindowsBuiltInRole.Administrator)) throw new InvalidOperationException("Run Windows PowerShell as administrator");
+        }
+        string runtime = ((SecurityIdentifier)new NTAccount("NT SERVICE", "GesherProtectedRuntime").Translate(typeof(SecurityIdentifier))).Value;
+        return RepairPrivateRootAtAnchor(programData, desktopSid, runtime);
+    }
+    // Same production path used by isolated Windows fixtures: only the anchor
+    // (the ProgramData directory) and the exact runtime SID differ.
+    public static string RepairPrivateRootAtAnchor(string anchor, string desktopSid, string runtime) {
+        string desktop = DesktopUser(desktopSid);
+        anchor = Path.GetFullPath(anchor).TrimEnd('\\');
+        string drive = Path.GetPathRoot(anchor);
+        if (String.IsNullOrEmpty(drive) || drive.Length != 3 || drive[1] != ':' || GetDriveType(drive) != 3)
+            throw new Refused("Only a fixed local drive is supported", true);
+        string container = Path.Combine(anchor, Container);
+        string owner = Path.Combine(container, desktop);
+        var pins = new List<SafeFileHandle>(); var pinned = new List<string>();
+        try {
+            string current = drive;
+            pins.Add(Pin(current, false)); pinned.Add(current);
+            foreach (string part in anchor.Substring(drive.Length).Split(new char[]{'\\'}, StringSplitOptions.RemoveEmptyEntries)) {
+                current = Path.Combine(current, part); pins.Add(Pin(current, false)); pinned.Add(current);
+            }
+            pins.Add(PinTarget(container, false)); pinned.Add(container);
+            // Listed through the handle (ProfileNames), which needs
+            // FILE_LIST_DIRECTORY: a READ_ATTRIBUTES | READ_CONTROL pin is
+            // refused the listing (ERROR_ACCESS_DENIED). The broker creates
+            // this directory SYSTEM-owned with a protected DACL giving
+            // Administrators full control, so an elevated administrator gets
+            // it from the DACL; no privilege is enabled. It is not repaired
+            // here, so it is never pinned with MAXIMUM_ALLOWED.
+            var ownerHandle = PinTargetAccess(owner, ListDirectory | ReadAttributes | ReadControl); pins.Add(ownerHandle); pinned.Add(owner);
+            var names = ProfileNames(ownerHandle, owner);
+            // No profile root: no grant to remove (the directory the record
+            // names no longer exists).
+            if (names.Count == 0) throw new Missing("No desktop profile directory exists; no repair performed: " + owner, null);
+            var paths = new List<string>(); var handles = new List<SafeFileHandle>();
+            foreach (string name in names) {
+                string profile = Path.Combine(owner, name);
+                var handle = PinTarget(profile, true); pins.Add(handle); pinned.Add(profile);
+                paths.Add(profile); handles.Add(handle);
+            }
+            var originals = new RawSecurityDescriptor[handles.Count];
+            var repaired = new RawAcl[handles.Count];
+            bool named = false;
+            for (int i=0; i<handles.Count; i++) {
+                originals[i] = Read(handles[i]);
+                if (NamesDesktop(originals[i], desktop)) { repaired[i] = ValidatedPrivateRootAcl(originals[i], desktop, runtime); named = true; }
+            }
+            if (!named) throw Refuse("No desktop profile directory carries the Explorer grant; no repair performed");
+            // What is directly in each profile root to repair is checked too,
+            // still before the first change; nothing there is changed.
+            var none = new Dictionary<string, bool>();
+            var kept = new List<FileRepair>();
+            for (int i=0; i<handles.Count; i++)
+                if (repaired[i] != null) InspectEntries(handles[i], paths[i], i, none, desktop, kept, false);
+            if (kept.Count != 0) throw new InvalidOperationException("A file in a desktop profile root was selected for repair");
+            for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);
+            var backups = new List<string>();
+            var written = new int[handles.Count];
+            for (int i=0; i<handles.Count; i++) {
+                if (repaired[i] == null) continue;
+                try { backups.Add(RemoveGrant(handles[i], paths[i], desktop, originals[i], repaired[i])); written[i]++; }
+                catch (Exception e) {
+                    if (backups.Count == 0) throw;
+                    throw Unfinished(e, backups);
+                }
+            }
+            // Until a profile root was repaired, the desktop user could still
+            // add or replace entries in it after they were checked.
+            var unrepaired = new List<string>();
+            try {
+                for (int i=0; i<handles.Count; i++) {
+                    if (repaired[i] == null) continue;
+                    unrepaired.AddRange(Unrepaired(handles[i], paths[i], none, desktop, MaximumEntries + written[i], false));
+                }
+            } catch (Exception e) { throw Unfinished(e, backups); }
+            if (unrepaired.Count > 0) throw LateEntries(unrepaired, backups);
+            return String.Join("; ", backups.ToArray());
+        } finally { for (int i=pins.Count-1; i>=0; i--) pins[i].Dispose(); }
+    }
+    // Entries found by the check after the last change: an unfinished repair.
+    static InvalidOperationException LateEntries(List<string> unrepaired, List<string> backups) {
+        int shown = Math.Min(unrepaired.Count, 8);
+        return Unfinished(new InvalidOperationException("Entries were added or changed during the repair that the check before it would refuse or change: " +
+            String.Join("; ", unrepaired.GetRange(0, shown).ToArray()) +
+            (unrepaired.Count > shown ? " and " + (unrepaired.Count - shown) + " more" : "") + "."), backups);
     }
     // An earlier file or directory was already repaired: an unfinished repair
     // (exit code Failed), never a refusal.
@@ -774,7 +966,7 @@ function Get-GesherBrokerProgramFiles {
 # RepairInstallationState above).
 $script:GesherInstallationStateLevels = @{ InstallationStateRoot = 0; InstallationStateOwner = 1; InstallationStateProfile = 2 }
 function Repair-GesherProtectedRootPermissions([string] $DesktopSid,
-    [ValidateSet('ProtectedParent','DesktopOwnerRoot','InstallationStateRoot','InstallationStateOwner','InstallationStateProfile')]
+    [ValidateSet('ProtectedParent','DesktopOwnerRoot','DesktopPrivateRoot','InstallationStateRoot','InstallationStateOwner','InstallationStateProfile')]
     [string] $Target = 'ProtectedParent') {
     Initialize-GesherPermissionRepair
     if ($script:GesherInstallationStateLevels.ContainsKey($Target)) {
@@ -784,6 +976,7 @@ function Repair-GesherProtectedRootPermissions([string] $DesktopSid,
     }
     $anchor = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
     if ([string]::IsNullOrWhiteSpace($anchor)) { throw 'Windows ProgramData location is unavailable' }
+    if ($Target -eq 'DesktopPrivateRoot') { return [GesherPermissionRepair]::RepairPrivateRoot($anchor, $DesktopSid) }
     [GesherPermissionRepair]::Repair($anchor, $DesktopSid, $Target -eq 'DesktopOwnerRoot')
 }
 # Exit codes of -FromStartupRecord. The Control Center shows each one; a
@@ -805,6 +998,7 @@ function Get-GesherStartupRepairTarget([AllowNull()][string] $Record) {
     switch -CaseSensitive ($match.Groups['stage'].Value) {
         'data.protected-parent.validate' { return 'ProtectedParent' }
         'data.desktop-owner-root.validate' { return 'DesktopOwnerRoot' }
+        'data.desktop-private-root.validate' { return 'DesktopPrivateRoot' }
         'data.installation-state-root' { return 'InstallationStateRoot' }
         'data.installation-state-owner' { return 'InstallationStateOwner' }
         'data.installation-state-profile' { return 'InstallationStateProfile' }
@@ -858,11 +1052,14 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
         if ($script:GesherInstallationStateLevels.ContainsKey($recordTarget)) {
             Write-Output "Removed only the matching Explorer grants (and their inherited copies on the files directly in them) from the desktop user's installation-state directories ($recordTarget). DACL backups: $backup"
+        } elseif ($recordTarget -eq 'DesktopPrivateRoot') {
+            Write-Output "Removed only the matching Explorer grants from the desktop user's profile roots ($recordTarget). DACL backups: $backup"
         } else { Write-Output "Removed the matching Explorer grant ($recordTarget) only. DACL backup: $backup" }
         exit $script:GesherRepairExit.Repaired
     }
     $backup = Repair-GesherProtectedRootPermissions $DesktopSid $Target
     $what = if ($Target -eq 'DesktopOwnerRoot') { "the desktop user's directory in the protected container" }
+        elseif ($Target -eq 'DesktopPrivateRoot') { "the desktop user's profile roots that carried it" }
         elseif ($script:GesherInstallationStateLevels.ContainsKey($Target)) { "the desktop user's installation-state directories that carried it" }
         else { 'the protected container' }
     Write-Output "Removed the matching Explorer grant from $what only. DACL backup: $backup"

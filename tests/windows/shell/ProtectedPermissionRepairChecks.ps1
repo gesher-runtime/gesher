@@ -28,10 +28,11 @@ public static class PermissionRepairFixture {
             .Invoke(null, new object[]{root, path, desktop, original});
     }
     // The helper's check after the last change, for one held directory
-    // (none of its entries is a chain directory).
-    public static string[] Unrepaired(Type repairType, SafeFileHandle root, string path, string desktop, int limit) {
+    // (none of its entries is a chain directory): with repairFiles, of an
+    // installation-state directory, and without it, of a desktop profile root.
+    public static string[] Unrepaired(Type repairType, SafeFileHandle root, string path, string desktop, int limit, bool repairFiles) {
         var found = (List<string>)repairType.GetMethod("Unrepaired", BindingFlags.NonPublic | BindingFlags.Static)
-            .Invoke(null, new object[]{root, path, new Dictionary<string, bool>(), desktop, limit});
+            .Invoke(null, new object[]{root, path, new Dictionary<string, bool>(), desktop, limit, repairFiles});
         return found.ToArray();
     }
     // The extended-length form of a full drive path, as the helper opens it,
@@ -243,6 +244,31 @@ function Get-BackupSddl([string] $Path) {
 function Get-SnapshotDescriptor($Snapshot) {
     return New-Object Security.AccessControl.RawSecurityDescriptor -ArgumentList ([Convert]::FromBase64String($Snapshot.Bytes)), 0
 }
+# The native descriptor of a path, read as the helper reads it. Get-Acl's Sddl
+# is not: it passes through CommonSecurityDescriptor, whose CommonAcl sorts a
+# canonical DACL's explicit entries by SecurityIdentifier (authority, then
+# subauthority count), so SY, BA, runtime (S-1-5-80, six subauthorities),
+# package (S-1-15-2) and desktop user (S-1-5-21, five) come back as SY, BA,
+# desktop user, runtime, package. The helper records the entries in their
+# native order.
+function Get-NativeSecurity([string] $Path) {
+    $observer = [PermissionRepairFixture]::Observe($Path)
+    try { return [PermissionRepairFixture]::Snapshot($observer) } finally { $observer.Dispose() }
+}
+# A directory backup: in $Root itself, and recording the owner, DACL and DACL
+# bytes that $Before (Get-NativeSecurity $Root before the repair) read. Each
+# condition fails on its own, with both values.
+function Assert-RootBackup([string] $Backup, [string] $Root, $Before, [string] $What) {
+    $parent = Split-Path -Parent $Backup
+    Assert-Repair ($parent -ceq $Root) "The $What backup $Backup is in $parent, not in $Root"
+    $text = [IO.File]::ReadAllText($Backup)
+    $expected = (Get-SnapshotDescriptor $Before).GetSddlForm(
+        [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
+    $recorded = Get-BackupSddl $Backup
+    Assert-Repair ($recorded -ceq $expected) "The $What backup $Backup records owner/DACL $recorded; the native descriptor before the repair was $expected"
+    $dacl = [regex]::Match($text, 'Original DACL base64: ([^\r\n]+)')
+    Assert-Repair ($dacl.Success -and $dacl.Groups[1].Value -ceq $Before.DaclBytes) "The $What backup $Backup records DACL bytes $($dacl.Groups[1].Value); the native DACL before the repair was $($Before.DaclBytes)"
+}
 $runtime = 'S-1-5-80-3431330174-1621160175-1968007349-1032732374-2992540973'
 $package = 'S-1-15-2-1244526261-198042309-1900378226-2254857800-999549565-4158126535-3692790379'
 $basic = '(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
@@ -426,8 +452,7 @@ try {
     [PermissionRepairFixture]::Directory($profileRoot, "O:SYG:SYD:P$basic(A;OICI;FA;;;$runtime)")
     $containerBefore = (Get-Acl -LiteralPath $ownerContainer).Sddl
     $profileBefore = (Get-Acl -LiteralPath $profileRoot).Sddl
-    $ownerBefore = [Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $ownerRoot).Sddl).GetSddlForm(
-        [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
+    $ownerBefore = Get-NativeSecurity $ownerRoot
     $ownerBackup = [GesherPermissionRepair]::RepairOwnerRootAtAnchor($ownerAnchor, $desktop, $runtime)
     $ownerAfter = Get-Acl -LiteralPath $ownerRoot
     $ownerAces = @($ownerAfter.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
@@ -436,7 +461,7 @@ try {
     Assert-Repair ($ownerAfter.AreAccessRulesProtected -and $ownerAfter.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') 'Desktop-owner directory boundary or owner changed'
     Assert-Repair ((Get-Acl -LiteralPath $ownerContainer).Sddl -ceq $containerBefore) 'Desktop-owner repair changed the container'
     Assert-Repair ((Get-Acl -LiteralPath $profileRoot).Sddl -ceq $profileBefore) 'Desktop-owner repair changed the profile root below it'
-    Assert-Repair ((Split-Path -Parent $ownerBackup) -ceq $ownerRoot -and [IO.File]::ReadAllText($ownerBackup).Contains($ownerBefore)) 'Desktop-owner backup missing or outside its directory'
+    Assert-RootBackup $ownerBackup $ownerRoot $ownerBefore 'desktop-owner'
     function Assert-OwnerRefused([string] $Anchor, [string] $Sid = $desktop, [int] $Exit = 11) {
         $root = Join-Path (Join-Path $Anchor 'Gesher Protected Android') $Sid
         $before = if (Test-Path -LiteralPath $root) { (Get-Acl -LiteralPath $root).Sddl } else { $null }
@@ -502,10 +527,6 @@ try {
             foreach ($leaf in $Profiles.Keys) { [PermissionRepairFixture]::Directory((Get-StatePath $anchor $desktop, $leaf), $Profiles[$leaf]) }
         }
         return $anchor
-    }
-    function Get-OwnerAccess([string] $Path) {
-        return [Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $Path).Sddl).GetSddlForm(
-            [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
     }
     function Get-StateState([string[]] $Paths) {
         return (@($Paths | ForEach-Object { $_ + '|' + (Get-Acl -LiteralPath $_).Sddl + '|' + @(Get-ChildItem -LiteralPath $_ -Force).Count }) -join "`n")
@@ -576,7 +597,7 @@ try {
         $chainJournalBefore = [PermissionRepairFixture]::Snapshot($chainJournalObserver)
         $chainRecoveryBefore = [PermissionRepairFixture]::Snapshot($chainRecoveryObserver)
         $chainBefore = @{}
-        foreach ($path in $chainRoot, $chainOwner, $chainProfile) { $chainBefore[$path] = Get-OwnerAccess $path }
+        foreach ($path in $chainRoot, $chainOwner, $chainProfile) { $chainBefore[$path] = Get-NativeSecurity $path }
         $healthyBefore = (Get-Acl -LiteralPath $chainHealthy).Sddl
         $otherBefore = (Get-Acl -LiteralPath $chainOther).Sddl
         $chainBackups = @(([GesherPermissionRepair]::RepairInstallationStateAtAnchor($chainAnchor, $desktop, 0)) -split '; ')
@@ -588,7 +609,8 @@ try {
             Assert-Repair ($aces.Count -eq 2 -and @($aces | Where-Object { $_.IdentityReference.Value -in @('S-1-5-18', 'S-1-5-32-544') }).Count -eq 2) "Explorer grant remains, or another grant changed, on $path"
             Assert-Repair ($acl.AreAccessRulesProtected -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') "Installation-state boundary or owner changed on $path"
             $backup = @($folderBackups | Where-Object { (Split-Path -Parent $_) -ceq $path })
-            Assert-Repair ($backup.Count -eq 1 -and [IO.File]::ReadAllText($backup[0]).Contains($chainBefore[$path])) "Installation-state backup missing or outside $path"
+            Assert-Repair ($backup.Count -eq 1) "Expected one installation-state backup in $path, got $($backup.Count) of $($folderBackups -join ', ')"
+            Assert-RootBackup $backup[0] $path $chainBefore[$path] 'installation-state'
             # A later repair must find an administrator's backup here, never one of the desktop user's.
             Assert-Repair ((Get-Acl -LiteralPath $backup[0]).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') "The backup in $path is not owned by Administrators"
         }
@@ -819,7 +841,7 @@ try {
     [PermissionRepairFixture]::Directory((Join-Path $verifyRoot 'data-conflict-recovery'), 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
     function Get-Unrepaired([int] $Limit = 4096) {
         $held = [PermissionRepairFixture]::Pin([GesherPermissionRepair], $verifyRoot, $true)
-        try { return @([PermissionRepairFixture]::Unrepaired([GesherPermissionRepair], $held, $verifyRoot, $desktop, $Limit)) }
+        try { return @([PermissionRepairFixture]::Unrepaired([GesherPermissionRepair], $held, $verifyRoot, $desktop, $Limit, $true)) }
         finally { $held.Dispose() }
     }
     $own = @(Get-Unrepaired)
@@ -886,6 +908,214 @@ try {
     } finally { (Get-Item -LiteralPath $stateLink -Force).Delete() }
     Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath (Get-StatePath $linkTarget)).Sddl).Count -eq 1) 'A linked installation-state chain was repaired through its link'
     Write-Output 'Installation-state repair: the chain''s exact grants and their inherited copies on files removed in one run; healthy and unrelated directories, protected files, owners, profile names, refusals and links passed.'
+    # The desktop user's profile roots (Gesher Protected Android\<SID>\desktop-<hash>,
+    # startup stage data.desktop-private-root.validate, issue #868). The broker
+    # creates each with SYSTEM and Administrators, gives the runtime and the
+    # device's system server inheritable full control there, and keeps only
+    # protected directories in it (data, stage, logs, tmp, retired-app-state),
+    # where the inherited copies Continue propagates stop. One run removes the
+    # Explorer grant from every profile root that carries it, keeps every other
+    # entry, and changes nothing directly in or below them. These sit in the
+    # short directory too: a backup in a profile root would pass MAX_PATH below TEMP.
+    $privateHealthy = "O:SYG:SYD:P$basic(A;OICI;FA;;;$runtime)(A;OICI;FA;;;$package)"
+    $privateGranted = "$privateHealthy$explorer"
+    function Get-PrivatePath([string] $Anchor, [string[]] $Leaves = @()) {
+        $path = Join-Path (Join-Path $Anchor 'Gesher Protected Android') $desktop
+        foreach ($leaf in $Leaves) { $path = Join-Path $path $leaf }
+        return $path
+    }
+    $script:PrivateAnchors = 0
+    function New-PrivateRoots([string] $Name, [hashtable] $Profiles = @{}, [switch] $NoOwner) {
+        $script:PrivateAnchors++
+        $anchor = Join-Path $stateBase ('p{0:x2}' -f $script:PrivateAnchors)
+        $script:StateNames[$anchor] = $Name
+        [void][IO.Directory]::CreateDirectory($anchor)
+        [PermissionRepairFixture]::Directory((Join-Path $anchor 'Gesher Protected Android'), "O:SYG:SYD:P$basic$runtimeAce")
+        if (-not $NoOwner) {
+            # As the broker leaves the desktop user's directory: SYSTEM-owned, protected,
+            # SYSTEM and Administrators full control, the runtime's traverse grant (no
+            # listing for anyone else). The helper lists it with FILE_LIST_DIRECTORY,
+            # which only that Administrators entry grants it.
+            [PermissionRepairFixture]::Directory((Get-PrivatePath $anchor), "O:SYG:SYD:P$basic(A;;0x1000a0;;;$runtime)")
+            foreach ($leaf in $Profiles.Keys) { [PermissionRepairFixture]::Directory((Get-PrivatePath $anchor $leaf), $Profiles[$leaf]) }
+        }
+        return $anchor
+    }
+    function Assert-PrivateRefused([string] $Anchor, [int] $Exit, [string[]] $Paths, [string] $Reason = $null) {
+        $before = Get-StateState $Paths
+        $code = $null
+        $message = $null
+        try { [void][GesherPermissionRepair]::RepairPrivateRootAtAnchor($Anchor, $desktop, $runtime) }
+        catch { $code = Get-GesherRepairFailureExit $_.Exception; $message = $_.Exception.GetBaseException().Message }
+        $case = $script:StateNames[$Anchor]
+        Assert-Repair ($code -eq $Exit) "Unsafe profile-root fixture $case was not refused as $Exit (got $($code): $message); before: $before"
+        if ($Reason) { Assert-Repair ($message -like "*$Reason*") "Profile-root fixture $case was refused for another reason: $message" }
+        Assert-Repair ((Get-StateState $Paths) -ceq $before) "A refused profile-root repair ($case) changed security or created files"
+    }
+    $privateAnchor = New-PrivateRoots 'private-roots' @{ $profileA = $privateGranted; $profileB = $privateHealthy }
+    $privateRoot = Get-PrivatePath $privateAnchor $profileA
+    $privateOther = Get-PrivatePath $privateAnchor $profileB
+    $privateKept = @{}
+    foreach ($leaf in 'data', 'stage', 'tmp') {
+        $privateKept[$leaf] = Join-Path $privateRoot $leaf
+        [PermissionRepairFixture]::Directory($privateKept[$leaf], $privateHealthy)
+    }
+    # Continue on logs itself: its own explicit grant is left for its own startup stage.
+    $privateKept['logs'] = Join-Path $privateRoot 'logs'
+    [PermissionRepairFixture]::Directory($privateKept['logs'], "$privateHealthy$explorer")
+    $privateKept['retired-app-state'] = Join-Path $privateRoot 'retired-app-state'
+    [PermissionRepairFixture]::Directory($privateKept['retired-app-state'], "O:SYG:SYD:P$basic")
+    # Application data below data inherits data's permissions, never the profile root's.
+    $privateKept['app'] = Join-Path $privateKept['data'] 'app'
+    [void][IO.Directory]::CreateDirectory($privateKept['app'])
+    $privateKept['apk'] = Join-Path $privateKept['app'] 'base.apk'
+    [IO.File]::WriteAllText($privateKept['apk'], 'APK')
+    # A backup an earlier repair left (owned by Administrators, protected).
+    $privateKept['note'] = Join-Path $privateRoot '.gesher-root-dacl-0123.txt'
+    New-StateFile $privateKept['note'] 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)' 'B'
+    $privateObservers = @{}
+    $privateBefore = @{}
+    try {
+        foreach ($key in $privateKept.Keys) {
+            $privateObservers[$key] = [PermissionRepairFixture]::Observe($privateKept[$key])
+            $privateBefore[$key] = [PermissionRepairFixture]::Snapshot($privateObservers[$key])
+        }
+        Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath $privateKept['apk']).Sddl).Count -eq 0) 'The application file fixture inherited the grant'
+        $privateRootBefore = Get-NativeSecurity $privateRoot
+        $privateOtherBefore = Get-StateState @($privateOther)
+        $privateBackups = @(([GesherPermissionRepair]::RepairPrivateRootAtAnchor($privateAnchor, $desktop, $runtime)) -split '; ')
+        Assert-Repair ($privateBackups.Count -eq 1) "Expected one backup in the repaired profile root, got $($privateBackups.Count): $($privateBackups -join ', ')"
+        Assert-RootBackup $privateBackups[0] $privateRoot $privateRootBefore 'profile-root'
+        Assert-Repair ((Get-Acl -LiteralPath $privateBackups[0]).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'The profile-root backup is not owned by Administrators'
+        $privateAcl = Get-Acl -LiteralPath $privateRoot
+        $privateAces = @(([Security.AccessControl.RawSecurityDescriptor]::new($privateAcl.Sddl)).DiscretionaryAcl)
+        Assert-Repair ($privateAces.Count -eq 4 -and @($privateAces | Where-Object { $_ -is [Security.AccessControl.CommonAce] -and
+            $_.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and $_.AccessMask -eq 0x1f01ff -and
+            # AceFlags is a byte enum: -bor on it throws in Windows PowerShell 5.1.
+            [int]$_.AceFlags -eq ([int][Security.AccessControl.AceFlags]::ObjectInherit + [int][Security.AccessControl.AceFlags]::ContainerInherit) -and
+            $_.SecurityIdentifier.Value -in @('S-1-5-18', 'S-1-5-32-544', $runtime, $package) }).Count -eq 4) "The Explorer grant remains, or another entry changed, on the profile root: $($privateAcl.Sddl)"
+        Assert-Repair ($privateAcl.AreAccessRulesProtected -and $privateAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') 'The profile root''s boundary or owner changed'
+        Assert-Repair ((Get-StateState @($privateOther)) -ceq $privateOtherBefore) 'A profile root without the grant was changed'
+        foreach ($key in $privateKept.Keys) {
+            Assert-RawUnchanged $privateBefore[$key] ([PermissionRepairFixture]::Snapshot($privateObservers[$key])) "Profile-root entry $key"
+        }
+        Assert-Repair ([IO.File]::ReadAllText($privateKept['apk']) -ceq 'APK') 'Application data changed'
+    } finally { foreach ($observer in $privateObservers.Values) { $observer.Dispose() } }
+    # A second run finds no profile root with the grant and changes nothing.
+    Assert-PrivateRefused $privateAnchor 11 @($privateRoot, $privateOther, $privateKept['data'], $privateKept['logs']) 'No desktop profile directory carries'
+    # An Administrators owner is accepted, as the broker accepts it, and stays the owner;
+    # OWNER RIGHTS limited to read control and an entry without inheritance are kept.
+    $privateAdmin = New-PrivateRoots 'private-admin-owner' @{ $profileA = "O:BAG:SYD:P$basic(A;OICI;FA;;;$runtime)(A;;0x1200a9;;;$package)(A;OICI;RC;;;OW)$explorer" }
+    Assert-Repair (@(([GesherPermissionRepair]::RepairPrivateRootAtAnchor($privateAdmin, $desktop, $runtime)) -split '; ').Count -eq 1) 'An Administrators-owned profile root was not repaired'
+    $privateAdminAcl = Get-Acl -LiteralPath (Get-PrivatePath $privateAdmin $profileA)
+    Assert-Repair ($privateAdminAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and @(Get-DesktopEntries $privateAdminAcl.Sddl).Count -eq 0 -and
+        @(([Security.AccessControl.RawSecurityDescriptor]::new($privateAdminAcl.Sddl)).DiscretionaryAcl).Count -eq 5) "An Administrators-owned profile root kept the grant, lost an entry or changed owner: $($privateAdminAcl.Sddl)"
+    # Not applicable: no profile root, no desktop user's directory, or only names that are not profile names.
+    $privateNone = New-PrivateRoots 'private-no-profile'
+    Assert-PrivateRefused $privateNone 10 @((Get-PrivatePath $privateNone))
+    $privateNoOwner = New-PrivateRoots 'private-no-owner' -NoOwner
+    Assert-PrivateRefused $privateNoOwner 10 @((Join-Path $privateNoOwner 'Gesher Protected Android'))
+    Assert-Repair (-not (Test-Path -LiteralPath (Get-PrivatePath $privateNoOwner))) 'The profile-root repair created a directory'
+    $privateIgnored = New-PrivateRoots 'private-ignored-names' @{ ('desktop-' + ('A' * 64)) = $privateGranted; ('desktop-' + ('0' * 63)) = $privateGranted }
+    Assert-PrivateRefused $privateIgnored 10 @((Get-PrivatePath $privateIgnored), (Get-PrivatePath $privateIgnored ('desktop-' + ('A' * 64))), (Get-PrivatePath $privateIgnored ('desktop-' + ('0' * 63))))
+    # Refusals of a profile root: every profile root is validated before the first change,
+    # so a refused one beside one to repair leaves both as they are.
+    $privateRefusals = @(
+        @{ Name = 'private-unknown-trustee'; Sddl = "$privateGranted(A;;FR;;;BU)" },
+        @{ Name = 'private-capability'; Sddl = "$privateGranted(A;OICI;FA;;;S-1-15-3-1)" },
+        @{ Name = 'private-other-user'; Sddl = "$privateGranted(A;OICI;FA;;;S-1-5-21-1-2-3-1001)" },
+        @{ Name = 'private-unexpected-rights'; Sddl = "$privateHealthy(A;OICI;FR;;;$desktop)" },
+        @{ Name = 'private-unexpected-flags'; Sddl = "$privateHealthy(A;;FA;;;$desktop)" },
+        @{ Name = 'private-two-grants'; Sddl = "$privateGranted(A;;FR;;;$desktop)" },
+        @{ Name = 'private-deny'; Sddl = "$privateGranted(D;;FA;;;S-1-5-21-1-2-3-1001)" },
+        @{ Name = 'private-inherit-only-runtime'; Sddl = "O:SYG:SYD:P$basic(A;OICIIO;FA;;;$runtime)$explorer" },
+        @{ Name = 'private-broad-owner-rights'; Sddl = "$privateGranted(A;;FA;;;OW)" },
+        @{ Name = 'private-no-administrators'; Sddl = "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$runtime)$explorer" },
+        @{ Name = 'private-wrong-owner'; Sddl = "O:${desktop}G:SYD:P$basic(A;OICI;FA;;;$runtime)$explorer" })
+    foreach ($case in $privateRefusals) {
+        $refusedAnchor = New-PrivateRoots $case.Name @{ $profileA = $privateGranted; $profileB = $case.Sddl }
+        Assert-PrivateRefused $refusedAnchor 11 @((Get-PrivatePath $refusedAnchor $profileA), (Get-PrivatePath $refusedAnchor $profileB))
+    }
+    # Inheritance turned back on, as File Explorer's "Enable inheritance" does
+    # (see state-unprotected): refused for its unprotected DACL.
+    $privateUnprotected = New-PrivateRoots 'private-unprotected' @{ $profileA = $privateGranted }
+    $setAcl = [Security.AccessControl.DirectorySecurity]::new()
+    $setAcl.SetAccessRuleProtection($false, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544', $runtime, $desktop) {
+        $setAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    }
+    Set-Acl -LiteralPath (Get-PrivatePath $privateUnprotected $profileA) -AclObject $setAcl
+    $setAcl = Get-Acl -LiteralPath (Get-PrivatePath $privateUnprotected $profileA)
+    Assert-Repair (-not $setAcl.AreAccessRulesProtected -and @(Get-DesktopEntries $setAcl.Sddl).Count -eq 1) "Fixture private-unprotected is not an unprotected profile root with the grant: $($setAcl.Sddl)"
+    Assert-PrivateRefused $privateUnprotected 11 @((Get-PrivatePath $privateUnprotected $profileA)) 'owned protected DACL'
+    # Refusals for what is directly in a profile root to repair: Continue's
+    # inherited copies below it would not be undone, so nothing changes.
+    $privateEntryRefusals = @(
+        # A directory without a protected DACL (not one Gesher creates there) inherited the grant.
+        @{ Name = 'private-inherited-directory'; Leaf = 'data'; Directory = $true; Sddl = $null },
+        @{ Name = 'private-user-directory'; Leaf = 'cache'; Directory = $true; Sddl = "O:${desktop}G:SYD:P$basic" },
+        @{ Name = 'private-inherited-file'; Leaf = 'note'; Directory = $false;
+            Sddl = "O:SYG:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;$runtime)(A;ID;FA;;;$package)(A;ID;FA;;;$desktop)" },
+        @{ Name = 'private-explicit-file'; Leaf = 'note'; Directory = $false; Sddl = "O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;$desktop)" },
+        @{ Name = 'private-user-file'; Leaf = 'note'; Directory = $false; Sddl = "O:${desktop}G:SYD:P(A;;FA;;;SY)" },
+        @{ Name = 'private-other-file'; Leaf = 'note'; Directory = $false; Sddl = 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FR;;;BU)' })
+    foreach ($case in $privateEntryRefusals) {
+        $entryAnchor = New-PrivateRoots $case.Name @{ $profileA = $privateGranted }
+        $entry = Get-PrivatePath $entryAnchor $profileA, $case.Leaf
+        if ($case.Directory -and $null -eq $case.Sddl) {
+            [void][IO.Directory]::CreateDirectory($entry)
+            Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath $entry).Sddl | Where-Object {
+                ([int]$_.AceFlags -band [int][Security.AccessControl.AceFlags]::Inherited) -ne 0 }).Count -eq 1) "Fixture $($case.Name) did not inherit the grant"
+        } elseif ($case.Directory) { [PermissionRepairFixture]::Directory($entry, $case.Sddl) }
+        else { New-StateFile $entry $case.Sddl 'N' }
+        Assert-PrivateRefused $entryAnchor 11 @((Get-PrivatePath $entryAnchor $profileA), $entry)
+    }
+    # Links: in a profile root (a junction, a file with a second hard link), a profile root and the desktop user's directory.
+    $privateJunction = New-PrivateRoots 'private-child-junction' @{ $profileA = $privateGranted }
+    $privateJunctionTarget = Join-Path $stateBase 'pj'
+    [void][IO.Directory]::CreateDirectory($privateJunctionTarget)
+    $privateChildJunction = Get-PrivatePath $privateJunction $profileA, 'data'
+    $null = New-Item -ItemType Junction -Path $privateChildJunction -Target $privateJunctionTarget
+    try { Assert-PrivateRefused $privateJunction 12 @((Get-PrivatePath $privateJunction $profileA), $privateJunctionTarget) }
+    finally { (Get-Item -LiteralPath $privateChildJunction -Force).Delete() }
+    $privateHardLinked = New-PrivateRoots 'private-hard-link' @{ $profileA = $privateGranted }
+    $privateHardFile = Get-PrivatePath $privateHardLinked $profileA, 'note'
+    New-StateFile $privateHardFile 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)' 'N'
+    $null = New-Item -ItemType HardLink -Path (Join-Path $stateBase 'ph') -Target $privateHardFile
+    Assert-PrivateRefused $privateHardLinked 12 @((Get-PrivatePath $privateHardLinked $profileA), $privateHardFile)
+    $privateLinkTarget = New-PrivateRoots 'private-link-target' @{ $profileA = $privateGranted }
+    $privateLinkedProfile = New-PrivateRoots 'private-linked-profile'
+    $privateProfileLink = Get-PrivatePath $privateLinkedProfile $profileA
+    $null = New-Item -ItemType Junction -Path $privateProfileLink -Target (Get-PrivatePath $privateLinkTarget $profileA)
+    try { Assert-PrivateRefused $privateLinkedProfile 12 @((Get-PrivatePath $privateLinkTarget $profileA)) }
+    finally { (Get-Item -LiteralPath $privateProfileLink -Force).Delete() }
+    $privateLinkedOwner = New-PrivateRoots 'private-linked-owner' -NoOwner
+    $privateOwnerLink = Get-PrivatePath $privateLinkedOwner
+    $null = New-Item -ItemType Junction -Path $privateOwnerLink -Target (Get-PrivatePath $privateLinkTarget)
+    try { Assert-PrivateRefused $privateLinkedOwner 12 @((Get-PrivatePath $privateLinkTarget $profileA)) }
+    finally { (Get-Item -LiteralPath $privateOwnerLink -Force).Delete() }
+    Assert-Repair (@(Get-DesktopEntries (Get-Acl -LiteralPath (Get-PrivatePath $privateLinkTarget $profileA)).Sddl).Count -eq 1) 'A linked profile root was repaired through its link'
+    # The check after the last change, without repairFiles: Gesher's own
+    # entries are kept; an entry the desktop user added or replaced meanwhile is found.
+    $privateVerify = New-PrivateRoots 'private-verify' @{ $profileA = $privateHealthy }
+    $privateVerifyRoot = Get-PrivatePath $privateVerify $profileA
+    [PermissionRepairFixture]::Directory((Join-Path $privateVerifyRoot 'data'), $privateHealthy)
+    New-StateFile (Join-Path $privateVerifyRoot '.gesher-root-dacl-0123.txt') 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)'
+    function Get-PrivateUnrepaired {
+        $held = [PermissionRepairFixture]::Pin([GesherPermissionRepair], $privateVerifyRoot, $true)
+        try { return @([PermissionRepairFixture]::Unrepaired([GesherPermissionRepair], $held, $privateVerifyRoot, $desktop, 4096, $false)) }
+        finally { $held.Dispose() }
+    }
+    $privateOwn = @(Get-PrivateUnrepaired)
+    Assert-Repair ($privateOwn.Count -eq 0) "The check after the profile-root repair found one of Gesher's own entries: $($privateOwn -join ', ')"
+    $privateLateFile = Join-Path $privateVerifyRoot 'late-file'
+    New-StateFile $privateLateFile "O:SYG:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;$desktop)"
+    $privateLateDirectory = Join-Path $privateVerifyRoot 'late-directory'
+    [PermissionRepairFixture]::Directory($privateLateDirectory, "O:${desktop}G:SYD:P$basic")
+    $privateLate = @(Get-PrivateUnrepaired)
+    Assert-Repair ($privateLate.Count -eq 2 -and $privateLate -ccontains $privateLateFile -and $privateLate -ccontains $privateLateDirectory) "The check after the profile-root repair did not find each late entry: $($privateLate -join ', ')"
+    Write-Output 'Profile-root repair: the exact grants removed in one run; the runtime and package entries, the protected directories in them, application data, other profile roots, refusals and links passed.'
     Write-Output 'Protected permission repair: exact grant removed; backup, data, descendant ACLs, trust boundaries and reparse refusal passed.'
 } finally {
     if ($null -ne $childObserver) { $childObserver.Dispose() }
