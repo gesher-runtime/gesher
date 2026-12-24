@@ -23,6 +23,8 @@ function New-StartupRecord([string] $Stage, [string] $Win32 = '5', [string] $Rea
 }
 Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.protected-parent.validate')) -ceq 'ProtectedParent') 'Container grant not recognized'
 Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-owner-root.validate')) -ceq 'DesktopOwnerRoot') 'Desktop-owner grant not recognized'
+# The desktop user's profile root (issue #868).
+Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-private-root.validate')) -ceq 'DesktopPrivateRoot') 'Profile-root grant not recognized'
 Assert-Repair ((Get-GesherStartupRepairTarget ((New-StartupRecord 'data.protected-parent.validate').TrimEnd())) -ceq 'ProtectedParent') 'A record without its line end was not recognized'
 Assert-Repair ((Get-GesherStartupRepairTarget (New-StartupRecord 'data.desktop-owner-root.validate' -Middle ' broker_exit=0xc0000135 runtime_acl_phase=query-dacl runtime_acl_path=a b')) -ceq 'DesktopOwnerRoot') 'Optional fields hid the reason'
 # The broker's installation-state directories (issue #944): each stage names its level of the chain.
@@ -40,8 +42,12 @@ foreach ($case in @(
         @{ Name = 'another error'; Record = (New-StartupRecord 'data.protected-parent.validate' -Win32 '87') },
         @{ Name = 'error 50'; Record = (New-StartupRecord 'data.protected-parent.validate' -Win32 '50') },
         @{ Name = 'the grant stage'; Record = (New-StartupRecord 'data.protected-parent.grant') },
-        @{ Name = 'the private root'; Record = (New-StartupRecord 'data.desktop-private-root.validate') },
+        @{ Name = 'the private root grant stage'; Record = (New-StartupRecord 'data.desktop-private-root.grant') },
+        @{ Name = 'the private root with a package'; Record = (New-StartupRecord 'data.desktop-private-root.validate' -Reason 'ace_package') },
+        @{ Name = 'the private root with another error'; Record = (New-StartupRecord 'data.desktop-private-root.validate' -Win32 '2') },
+        # Continue there reached the application data below them: never repaired.
         @{ Name = 'a protected directory'; Record = (New-StartupRecord 'data.protected-directories.validate') },
+        @{ Name = 'a protected directory being adopted'; Record = (New-StartupRecord 'data.protected-directories.adopt') },
         @{ Name = 'an installation-state folder with another reason'; Record = (New-StartupRecord 'data.installation-state-owner' -Reason 'ace_other_account') },
         @{ Name = 'an installation-state folder with a package'; Record = (New-StartupRecord 'data.installation-state-root' -Reason 'ace_package') },
         @{ Name = 'an installation-state link'; Record = (New-StartupRecord 'data.installation-state-profile' -Reason 'reparse_point') },
@@ -83,10 +89,11 @@ $firstChange = $helperSource.IndexOf('backups.Add(RemoveAce(file.Handle')
 Assert-Repair ($helperSource.Contains('} else if (runtime != null && (sid == runtime || PackageSid(sid))) {') -and
     $helperSource.Contains('repaired[i] = ValidatedAcl(originals[i], desktop, null, true);') -and
     $helperSource.Contains('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -and
-    ([regex]::Matches($helperSource, [regex]::Escape('if (backups.Count == 0) throw;'))).Count -eq 2 -and
+    # Twice for the installation-state chain (files, then directories), once for the profile roots.
+    ([regex]::Matches($helperSource, [regex]::Escape('if (backups.Count == 0) throw;'))).Count -eq 3 -and
     $helperSource.IndexOf('if (!named) throw Refuse(') -ge 0 -and $firstChange -ge 0 -and
-    $helperSource.IndexOf('if (!named) throw Refuse(') -lt $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files);') -and
-    $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files);') -lt $firstChange -and
+    $helperSource.IndexOf('if (!named) throw Refuse(') -lt $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files, true);') -and
+    $helperSource.IndexOf('InspectEntries(handles[i], paths[i], i, chains[i], desktop, files, true);') -lt $firstChange -and
     $helperSource.IndexOf('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -lt $firstChange -and
     $firstChange -lt $helperSource.IndexOf('backups.Add(RemoveGrant(handles[i]')) 'The installation-state chain is no longer validated whole, files included, with no runtime grant, before any change'
 # After the last change, the entries of each directory repaired are checked again (the desktop
@@ -94,12 +101,12 @@ Assert-Repair ($helperSource.Contains('} else if (runtime != null && (sid == run
 # unfinished repair. At most 4096 entries are checked before (and at most 4096 + 64 listed in
 # the desktop user's directory for its profile directories), listed through the held handle.
 $lastChange = $helperSource.IndexOf('backups.Add(RemoveGrant(handles[i]')
-$recheck = $helperSource.IndexOf('unrepaired.AddRange(Unrepaired(handles[i], paths[i], chains[i], desktop, MaximumEntries + written[i]));')
+$recheck = $helperSource.IndexOf('unrepaired.AddRange(Unrepaired(handles[i], paths[i], chains[i], desktop, MaximumEntries + written[i], true));')
 Assert-Repair ($recheck -gt $lastChange -and $lastChange -ge 0 -and
-    $helperSource.IndexOf('if (unrepaired.Count > 0) {', $recheck) -gt $recheck -and
+    $helperSource.IndexOf('if (unrepaired.Count > 0) throw LateEntries(unrepaired, backups);', $recheck) -gt $recheck -and
     $helperSource.Contains('foreach (Entry entry in ListEntries(root, path, MaximumEntries)) {') -and
     $helperSource.Contains('const int MaximumProfiles = 64, MaximumEntries = 4096;') -and
-    $helperSource.Contains('foreach (Entry child in ListEntries(ownerHandle, owner, MaximumEntries + MaximumProfiles)) {') -and
+    $helperSource.Contains('foreach (Entry child in ListEntries(owner, path, MaximumEntries + MaximumProfiles)) {') -and
     -not $helperSource.Contains('Int32.MaxValue') -and
     $helperSource.Contains('GetFileInformationByHandleEx(directory, first ? 11 : 10, buffer, (uint)buffer.Length)') -and
     -not $helperSource.Contains('Directory.EnumerateFileSystemEntries(') -and -not $helperSource.Contains('Directory.GetDirectories(')) 'The installation-state entries are no longer listed through the held directory and checked again after the repair'
@@ -128,6 +135,36 @@ Assert-Repair ($helperSource.Contains('if (level == 2 && names.Count == 0)') -an
 Assert-Repair ($helperSource.Contains('new Guid("6D809377-6AF0-444b-8957-A3773F02200E")') -and $helperSource.Contains("GetValue('ProgramW6432Dir')") -and
     -not $helperSource.Contains('$env:ProgramW6432')) 'Program Files is no longer the broker''s FOLDERID_ProgramFilesX64'
 Assert-Repair ($helperSource.Contains('@"\Adesktop-[0-9a-f]{64}\z"') -and $helperSource.Contains('const string Broker = "Gesher Raw USB Broker", InstallationState = "installation-state";')) 'The installation-state chain names other directories'
+# The desktop user's profile roots (issue #868): the broker accepts the runtime, AppContainer
+# packages and OWNER RIGHTS limited to read control there, which are kept as they are; every
+# profile root that names the desktop user, and every entry directly in each one to repair, is
+# validated before the first change. Nothing directly in a profile root is ever changed (Gesher
+# keeps only protected directories there, where Continue's inherited copies stop): a file that
+# names the desktop user, a directory that inherited the grant or one the desktop user owns is
+# refused, and the entries are checked again after the last change.
+$privateRoot = $helperSource.IndexOf('public static string RepairPrivateRootAtAnchor(')
+$privateEnd = $helperSource.IndexOf('static InvalidOperationException LateEntries(', $privateRoot)
+Assert-Repair ($privateRoot -ge 0 -and $privateEnd -gt $privateRoot) 'The profile-root repair is missing'
+$privateSource = $helperSource.Substring($privateRoot, $privateEnd - $privateRoot)
+$privateFirstChange = $privateSource.IndexOf('backups.Add(RemoveGrant(handles[i]')
+Assert-Repair ($privateFirstChange -ge 0 -and
+    $privateSource.IndexOf('repaired[i] = ValidatedPrivateRootAcl(originals[i], desktop, runtime); named = true;') -ge 0 -and
+    $privateSource.IndexOf('if (!named) throw Refuse(') -lt $privateSource.IndexOf('InspectEntries(handles[i], paths[i], i, none, desktop, kept, false);') -and
+    $privateSource.IndexOf('InspectEntries(handles[i], paths[i], i, none, desktop, kept, false);') -lt $privateFirstChange -and
+    $privateSource.IndexOf('for (int i=0; i<pins.Count; i++) StillReal(pins[i], pinned[i]);') -lt $privateFirstChange -and
+    $privateSource.IndexOf('unrepaired.AddRange(Unrepaired(handles[i], paths[i], none, desktop, MaximumEntries + written[i], false));') -gt $privateFirstChange -and
+    $privateSource.Contains('if (unrepaired.Count > 0) throw LateEntries(unrepaired, backups);') -and
+    $privateSource.Contains('if (backups.Count == 0) throw;') -and
+    $privateSource.Contains('var names = ProfileNames(ownerHandle, owner);') -and
+    $privateSource.Contains('if (names.Count == 0) throw new Missing(') -and
+    -not $privateSource.Contains('RemoveAce(') -and -not [regex]::IsMatch($privateSource, '(?:InspectEntries|Unrepaired)\([^;]*, true\)')) 'The profile roots are no longer validated whole, with what is directly in them, before any change, or something in them is changed'
+Assert-Repair ($helperSource.Contains('} else if (sid == runtime || PackageSid(sid)) {') -and
+    $helperSource.Contains('if (ace.AceFlags != inheritable && ace.AceFlags != AceFlags.None)') -and
+    $helperSource.Contains('if (ace.AceFlags != inheritable || ace.AccessMask != FullControl || ++removed != 1)') -and
+    $helperSource.Contains('if (!repairFiles) { CheckKeptFile(original, desktop, child); return null; }') -and
+    $helperSource.IndexOf('if (!repairFiles) { CheckKeptFile(original, desktop, child); return null; }') -lt $helperSource.IndexOf('var repaired = ValidatedFileAcl(original, desktop, child);') -and
+    $helperSource.Contains('if (NamesDesktop(original, desktop))') -and
+    $helperSource.Contains('if (original.Owner == null || original.Owner.Value == "S-1-3-4" || !TrustedFileTrustee(original.Owner.Value))')) 'A profile root or a file in it is no longer validated as the broker creates them'
 $partial = [InvalidOperationException]::new('Write root DACL. Already repaired, with backups: a', [ComponentModel.Win32Exception]::new(5))
 Assert-Repair ((Get-WrappedExit $partial) -eq 1) 'A partly repaired chain was not reported as an unfinished repair'
 Assert-Repair ($helperSource.Contains('if (ownerRoot) pins.Add(PinTarget(container, false));') -and $helperSource.Contains('var root = PinTarget(path, true); pins.Add(root);') -and
@@ -148,6 +185,11 @@ if ($onWindows) {
         # The owner-root name is the SID itself: a malformed one must never become a path.
         try { [void][GesherPermissionRepair]::RepairOwnerRootAtAnchor([IO.Path]::GetTempPath(), $sid, 'S-1-5-18') } catch { $refused = $true }
         Assert-Repair $refused "An owner-root repair accepted the SID $sid"
+        $refused = $false
+        $refused = $false
+        # So is the profile roots' directory.
+        try { [void][GesherPermissionRepair]::RepairPrivateRootAtAnchor([IO.Path]::GetTempPath(), $sid, 'S-1-5-18') } catch { $refused = $true }
+        Assert-Repair $refused "A profile-root repair accepted the SID $sid"
         $refused = $false
         # The installation-state owner directory is named by the SID too.
         try { [void][GesherPermissionRepair]::RepairInstallationStateAtAnchor([IO.Path]::GetTempPath(), $sid, 1) } catch { $refused = $true }

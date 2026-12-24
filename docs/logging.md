@@ -315,8 +315,12 @@ folder in `<Program Files>\Gesher Raw USB Broker`, that folder's
 `<desktop SID>` folder and that folder's `desktop-<profile hash>` folders) is
 reported at `data.installation-state-root`, `data.installation-state-owner` or
 `data.installation-state-profile`, with `win32=5` and
-`private_directory_reason=ace_desktop_user`. Startup reports only the first
-folder it refuses.
+`private_directory_reason=ace_desktop_user`. On the desktop user's profile
+root (`Gesher Protected Android\<desktop SID>\desktop-<profile hash>`) it is
+reported at `data.desktop-private-root.validate`, and on the folders below
+that root (`data`, `stage`, `logs`, `tmp` and Android's data roots in
+`data`) at `data.protected-directories.validate`. Startup reports only the
+first folder it refuses.
 
 #### From the Control Center
 
@@ -335,9 +339,13 @@ continues only when that record ends with
 `private_directory_reason=ace_desktop_user` for `win32=5` at
 `data.protected-parent.validate` (the container),
 `data.desktop-owner-root.validate` (the desktop user's own
-`Gesher Protected Android\<desktop SID>` directory) or one of the
-installation-state stages above. It then removes that one grant from that
-directory under the rules below, or changes nothing. For an installation-state
+`Gesher Protected Android\<desktop SID>` directory),
+`data.desktop-private-root.validate` (that directory's `desktop-<profile hash>`
+profile roots) or one of the installation-state stages above. It then removes
+that one grant from that directory under the rules below, or changes nothing.
+For `data.desktop-private-root.validate` it removes the grant, in one run,
+from each of the desktop user's profile roots that carries it (at least one
+must); see **Profile roots** below. For an installation-state
 stage it checks the whole installation-state chain of the desktop user it was
 given (`installation-state`, its `<desktop SID>` folder and that folder's
 `desktop-<profile hash>` folders) and removes the grant, in the same run, from
@@ -384,25 +392,58 @@ code. Nothing runs automatically and nothing is reset recursively. If another
 directory outside that chain carries the grant too, the next start reports it
 and the dialog offers the repair again.
 
-The repair does not cover `data.desktop-private-root.validate` (the desktop
-user's `Gesher Protected Android\<desktop SID>\desktop-<profile hash>` folder)
-or `data.protected-directories.validate` (the `data`, `stage`, `logs` and `tmp`
-folders below it and Android's data roots in `data`). Those folders give the
-protected runtime and the device's AppContainers their own full access, and
-the application data below them inherits their permissions, so **Continue** on
-them also changed the permissions of the application files below them, which
-removing the folder's one entry would not undo. For them the helper reports
-that the record does not show this grant (exit code `10`) and changes nothing;
-export diagnostics.
+**Profile roots.** The broker creates the desktop user's profile root with a
+protected DACL of SYSTEM and Administrators, gives the protected runtime and
+the device's system server (an AppContainer package) inheritable full control
+there, and validates it accepting only those, other AppContainer packages and
+OWNER RIGHTS limited to read control. Everything it keeps in that root is a
+folder it creates with its own protected DACL (`data`, `stage`, `logs`,
+`tmp`, `retired-app-state` and a portable profile's imported or previous
+data), and it keeps no file there. **Continue** on the profile root also gave
+an inherited copy of the grant to every entry directly in it that inherits its
+permissions, and on to their own entries, but Windows stops that propagation at
+a protected folder, so Gesher's folders and the application data below them
+did not get it. The helper accepts a profile root owned by SYSTEM or
+Administrators (left as it is) with a protected DACL holding SYSTEM and
+Administrators full control (inheritable), entries for the protected runtime
+or AppContainer packages that are neither inherited nor inherit-only (whatever
+access they give), OWNER RIGHTS limited to read control, and exactly the
+Explorer grant; it removes that grant and keeps every other entry as it is.
+Every profile root that names the desktop user, and every entry directly in
+each one to repair (at most 4096), is checked before the first change, and
+nothing directly in or below a profile root is changed: a folder there that
+inherited the grant (one without a protected DACL, which Gesher does not
+create there) or that the desktop user owns, or a file there that has any
+entry for the desktop user, that is not owned by SYSTEM, Administrators or a
+service, or that gives access to anyone other than SYSTEM, Administrators,
+OWNER RIGHTS, a service or an AppContainer package, is refused (exit code
+`11`), because removing the root's entry would not undo **Continue** below it;
+a link, or a file with a second hard link, is refused as a link (exit code
+`12`). A protected folder there that carries an explicit grant of its own
+(**Continue** chosen on that folder too) is left as it is: the next start
+reports it at `data.protected-directories.validate`. After the last change the
+helper checks the entries directly in each repaired profile root again and
+reports an unfinished repair (exit code `1`) naming any that the check before
+the first change would refuse.
+
+The repair does not cover `data.protected-directories.validate` (the `data`,
+`stage`, `logs` and `tmp` folders below a profile root and Android's data
+roots in `data`). The application data below those folders inherits their
+permissions, so **Continue** on one of them also gave the desktop user access
+to the application files below it, at any depth; removing the folder's one
+entry would not undo that, and the helper does not rewrite the permissions of
+application data. The record does not say which of those folders it refused
+either. For that stage the helper reports that the record does not show this
+grant (exit code `10`) and changes nothing; export diagnostics.
 
 | Helper exit code (`-FromStartupRecord`) | Meaning |
 | --- | --- |
-| `0` | The grant was removed and verified (for the installation-state chain, from each folder that carried it and, as its inherited copy, from the files directly in those folders); a backup was written in each folder repaired, and one for each file repaired in its folder |
-| `10` | The last startup record does not show this grant, or the directory it names no longer exists (for `data.installation-state-profile`, there is no profile folder); nothing changed |
+| `0` | The grant was removed and verified (for the installation-state chain, from each folder that carried it and, as its inherited copy, from the files directly in those folders; for the profile roots, from each profile root that carried it); a backup was written in each folder repaired, and one for each file repaired in its folder |
+| `10` | The last startup record does not show this grant, or the directory it names no longer exists (for `data.installation-state-profile` or `data.desktop-private-root.validate`, there is no profile folder); nothing changed |
 | `11` | Different or unexpected permissions or ownership; refused, nothing changed |
-| `12` | A link (for the installation-state chain, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
+| `12` | A link (for the installation-state chain and the profile roots, also a file with a second hard link) or a location other than a fixed local drive; refused, nothing changed |
 | `13` | The startup record could not be read; nothing changed |
-| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it, or, for the installation-state chain, an entry added or changed during it would now be refused or changed by the check before the first change); export diagnostics |
+| other | The repair did not complete (a backup may already have been written, for example when the permissions changed during it, or, for the installation-state chain and the profile roots, an entry added or changed during it would now be refused or changed by the check before the first change); export diagnostics |
 
 #### From an administrator PowerShell
 
@@ -419,7 +460,9 @@ administrator account, keep the affected desktop user's SID; do not substitute
 the administrator's SID. The SID is a local (`S-1-5-21-…`) or Microsoft Entra ID
 (`S-1-12-1-…`) account. For a failure at `data.desktop-owner-root.validate`, add
 `-Target DesktopOwnerRoot` to repair that user's
-`Gesher Protected Android\<desktop SID>` directory instead of the container.
+`Gesher Protected Android\<desktop SID>` directory instead of the container;
+for a failure at `data.desktop-private-root.validate`, add
+`-Target DesktopPrivateRoot` to repair that user's profile roots, as above.
 For a failure at `data.installation-state-root`, `data.installation-state-owner`
 or `data.installation-state-profile`, add `-Target InstallationStateRoot`,
 `-Target InstallationStateOwner` or `-Target InstallationStateProfile`: the
@@ -454,7 +497,13 @@ Explorer grant, with its own create-new backup in that folder and a readback
 on the same file, under the rules above; it opens nothing below those
 entries. Paths are opened in their extended-length (`\\?\`) form, so a path
 longer than `MAX_PATH` (a long SID and profile folder name) does not look
-missing in Windows PowerShell 5.1. Owner, SACL and all other
+missing in Windows PowerShell 5.1. For `DesktopPrivateRoot`, it pins the local ProgramData path, the
+container, the desktop user's directory named by the validated SID and every
+folder in it named `desktop-` followed by 64 lower-case hexadecimal digits (at
+most 64, listed as for the installation-state chain; it opens no other name),
+accepts the profile roots under the rules in **Profile roots** above, and
+opens the entries directly in each profile root to repair only to check them,
+relative to the held folder and without following links. Owner, SACL and all other
 ACEs remain unchanged; for the ProgramData targets, application files and
 descendant DACLs remain unchanged too. The protected
 inheritance boundary is preserved; Windows may normalize the DACL's
@@ -462,7 +511,8 @@ inheritance boundary is preserved; Windows may normalize the DACL's
 this is an explicit repair, never an automatic bypass.
 
 The command prints the backup location (for the installation-state chain, one
-per repaired folder and file) and only reports that repair.
+per repaired folder and file; for the profile roots, one per repaired profile
+root) and only reports that repair.
 It does not certify the integrity of data previously exposed through altered
 permissions, repair other directories, or promise that Android will start. If
 another startup failure remains, export diagnostics again. Unknown trustees or
