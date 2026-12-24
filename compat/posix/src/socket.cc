@@ -402,18 +402,29 @@ std::string_view AbstractNameBytes(const ws::Address& address) {
 // Another process that holds the socket (fork, exec, SCM_RIGHTS) has its own
 // handle: one it received before the broker's reply keeps that process's
 // old context (docs/network.md); one it receives afterwards reads it anew.
+//
+// One descriptor transaction (record_locks::DescriptorGuard, as dup, dup2
+// and close take it) covers reading the fds' current handle, making the new
+// one and the swap: no dup publishes an fd with the handle it replaced, and
+// no last close closes that handle while the new one is made from it. The
+// description's status_mutex, which F_SETFL, FIONBIO and the
+// SO_RCVTIMEO/SO_SNDTIMEO options take around their native call, is held
+// too (DescriptorGuard, then status_mutex, as fcntl takes them), so the new
+// handle has the blocking mode and timeouts last set and none set later is
+// lost on the old handle. The handle is read from the table, not from
+// `state`: a concurrent bind or connect may have replaced the one this call
+// began with.
 int AdoptBrokeredSocket(SocketFd& state) {
   ws::SocketDescription& description = *state.description;
-  {
-    // ReplaceNativeSocket keeps the old handle without allocating.
-    std::lock_guard<std::mutex> lock(description.superseded_mutex);
-    description.superseded_sockets.reserve(description.superseded_sockets.size() + 1);
-  }
+  gesher::record_locks::DescriptorGuard descriptor_guard;
+  std::lock_guard<std::mutex> status(description.status_mutex);
+  ws::Socket current;
+  // Every fd of the socket was closed meanwhile.
+  if (!gesher::CurrentNativeSocket(state.description, &current)) return errno = EBADF, -1;
   const ws::Socket fresh =
-      ws::Refresh(state.socket, ws::NativeNonblocking(description) || description.nonblocking.load());
+      ws::Refresh(current, ws::NativeNonblocking(description) || description.nonblocking.load());
   if (fresh == ws::kInvalidSocket) return -1;
-  if (!gesher::ReplaceNativeSocket(state.description, state.socket, fresh)) {
-    // Every fd of the socket was closed meanwhile.
+  if (!gesher::ReplaceNativeSocket(state.description, fresh)) {
     ws::Close(fresh);
     return errno = EBADF, -1;
   }
@@ -1859,7 +1870,13 @@ int setsockopt(int fd, int level, int name, const void* value, socklen_t len) {
     if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) return errno = EDOM, -1;
     long long ms = static_cast<long long>(tv.tv_sec) * 1000 + (tv.tv_usec + 999) / 1000;
     if (ms > 0x7FFFFFFF) ms = 0x7FFFFFFF;  // 0 means no timeout, on both sides
-    return ws::SetOption(state.socket,
+    // Winsock keeps the timeouts with the handle: set them on the one the fd
+    // holds now, under the status_mutex that AdoptBrokeredSocket holds while
+    // it copies them to a new handle.
+    std::lock_guard<std::mutex> status(state.description->status_mutex);
+    SocketFd current;
+    if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
+    return ws::SetOption(current.socket,
                          name == SO_RCVTIMEO ? ws::Option::kRcvTimeo : ws::Option::kSndTimeo,
                          static_cast<int>(ms));
   }
@@ -2050,10 +2067,16 @@ int getsockopt(int fd, int level, int name, void* value, socklen_t* len) {
   }
   if (level == SOL_SOCKET && (name == SO_RCVTIMEO || name == SO_SNDTIMEO)) {
     if (*len < sizeof(timeval)) return errno = EINVAL, -1;
-    if (ws::GetOption(state.socket,
-                      name == SO_RCVTIMEO ? ws::Option::kRcvTimeo : ws::Option::kSndTimeo,
-                      &v) < 0) {
-      return -1;
+    {
+      // The handle the fd holds now (setsockopt above).
+      std::lock_guard<std::mutex> status(state.description->status_mutex);
+      SocketFd current;
+      if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
+      if (ws::GetOption(current.socket,
+                        name == SO_RCVTIMEO ? ws::Option::kRcvTimeo : ws::Option::kSndTimeo,
+                        &v) < 0) {
+        return -1;
+      }
     }
     timeval tv = {};
     tv.tv_sec = v / 1000;

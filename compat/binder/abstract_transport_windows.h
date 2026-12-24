@@ -36,6 +36,7 @@
 #include <winternl.h>
 
 #include <cstddef>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -269,8 +270,17 @@ inline DWORD Kind(HANDLE file, bool* directory, bool* link) {
   return *link ? ERROR_REPARSE_POINT_ENCOUNTERED : ERROR_SUCCESS;
 }
 
-// Whether two handles name one object: its volume and file index.
+// Whether two handles name one object: its volume and 128-bit file id
+// (FILE_ID_INFO; ReFS ids do not fit the 64-bit file index), or, where the
+// file system or Windows does not answer FileIdInfo, its volume and 64-bit
+// file index.
 inline bool Same(HANDLE first, HANDLE second) {
+  FILE_ID_INFO a_id{}, b_id{};
+  if (GetFileInformationByHandleEx(first, FileIdInfo, &a_id, sizeof(a_id)) &&
+      GetFileInformationByHandleEx(second, FileIdInfo, &b_id, sizeof(b_id))) {
+    return a_id.VolumeSerialNumber == b_id.VolumeSerialNumber &&
+           std::memcmp(&a_id.FileId, &b_id.FileId, sizeof(a_id.FileId)) == 0;
+  }
   BY_HANDLE_FILE_INFORMATION a{}, b{};
   return GetFileInformationByHandle(first, &a) && GetFileInformationByHandle(second, &b) &&
          a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&

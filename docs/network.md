@@ -120,9 +120,14 @@ application's handle would still report the socket unbound (`listen`,
 socket as it is now, in the socket's blocking mode and with the send and receive
 timeouts the old handle had (`compat/binder/abstract_handle.h`), and puts it in
 place of the old one in every descriptor of the socket in that process
-(`AdoptBrokeredSocket`). The old handle stays open, unused, until the socket's
-last descriptor closes, so a call already running on it never meets a closed
-or reused handle. **Limitation:** another process that holds the same socket
+(`AdoptBrokeredSocket`). It does so in one descriptor transaction, the one
+`dup`, `dup2` and `close` take, and under the lock `F_SETFL`, `FIONBIO` and
+`SO_RCVTIMEO`/`SO_SNDTIMEO` take, so no descriptor published meanwhile keeps
+the old handle and the latest mode and timeouts reach the new one; a `bind` and
+a `connect` that overlap each replace whichever handle the descriptors hold.
+The old handles stay open, unused, until the socket's last descriptor closes,
+and are then closed once each, so a call already running on one never meets a
+closed or reused handle. **Limitation:** another process that holds the same socket
 (fork, exec or `SCM_RIGHTS`) has its own handle, which gesher-base uses as soon
 as it receives the socket. One it received after the `bind` or `connect` sees
 the socket as it is; one it received before keeps that process's earlier view,

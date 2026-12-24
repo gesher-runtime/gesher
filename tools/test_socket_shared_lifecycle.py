@@ -46,6 +46,7 @@ def main() -> int:
     replacements = {
         "@CAPABILITY_OWNER@": internal[capability_start:capability_end] + "\n" + state[owner_start:owner_end],
         "@QUARANTINE@": native[queue_start:queue_end],
+        "@SUPERSEDED@": function(native, "void CloseSupersededSockets("),
         "@CLOSE@": function(native, "int Close(Socket s,"),
         "@LEASE@": state[lease_start:lease_end],
         "@CONNECT_ERROR@": function(state, "int SharedConnectError("),
