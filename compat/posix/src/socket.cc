@@ -388,9 +388,45 @@ std::string_view AbstractNameBytes(const ws::Address& address) {
   return {reinterpret_cast<const char*>(address.data) + 1, address.data_len - 1};
 }
 
+// The protected broker bound or connected this process's socket through its
+// own duplicate (binderd ServeAbstractUnix). Winsock keeps a context for each
+// socket handle in each process, and this process's handle keeps the one it
+// had: unbound (listen, accept and getsockname fail with WSAEINVAL) or
+// unconnected (getpeername and shutdown fail with WSAENOTCONN), though the
+// socket itself is bound or connected. A handle that WSADuplicateSocket makes
+// reads the socket's context as it is now (ws::Refresh, abstract_handle.h);
+// it takes the old handle's place in every fd of the description, in this
+// process, with the native blocking mode the description keeps. The old
+// handle stays open with the description until its native close (ws::Close),
+// so a call already under way on it never meets a closed or reused handle.
+// Another process that holds the socket (fork, exec, SCM_RIGHTS) has its own
+// handle: one it received before the broker's reply keeps that process's
+// old context (docs/network.md); one it receives afterwards reads it anew.
+int AdoptBrokeredSocket(SocketFd& state) {
+  ws::SocketDescription& description = *state.description;
+  {
+    // ReplaceNativeSocket keeps the old handle without allocating.
+    std::lock_guard<std::mutex> lock(description.superseded_mutex);
+    description.superseded_sockets.reserve(description.superseded_sockets.size() + 1);
+  }
+  const ws::Socket fresh =
+      ws::Refresh(state.socket, ws::NativeNonblocking(description) || description.nonblocking.load());
+  if (fresh == ws::kInvalidSocket) return -1;
+  if (!gesher::ReplaceNativeSocket(state.description, state.socket, fresh)) {
+    // Every fd of the socket was closed meanwhile.
+    ws::Close(fresh);
+    return errno = EBADF, -1;
+  }
+  state.socket = fresh;
+  return 0;
+}
+
 // bind in the protected runtime: the broker binds this process's native
-// socket in the environment's table (binderd ServeAbstractUnix), and the
-// description keeps the public name for getsockname.
+// socket in the environment's table (binderd ServeAbstractUnix), the
+// description keeps the public name for getsockname, and the fds take a
+// handle that knows the socket is bound (AdoptBrokeredSocket). Should that
+// handle not be made (EMFILE, ENOBUFS), the socket is bound all the same and
+// holds the name, and bind reports the error.
 int BindProtectedAbstract(SocketFd& state, const ws::Address& public_name) {
   if (public_name.data_len > abstract_unix::kMaxNameBytes + 1) return errno = EINVAL, -1;
   if (ws::HasDatagramRelay(state.description) || ws::HasLoopbackRelay(state.description))
@@ -398,9 +434,11 @@ int BindProtectedAbstract(SocketFd& state, const ws::Address& public_name) {
   const int error = gesher::binder_endpoint::AbstractUnix(gesher::binder_wire::kAbstractBind,
       reinterpret_cast<HANDLE>(state.socket), AbstractNameBytes(public_name));
   if (error != 0) return errno = error, -1;
-  std::lock_guard<std::mutex> lock(state.description->error_mutex);
-  state.description->abstract_local = public_name;
-  return 0;
+  {
+    std::lock_guard<std::mutex> lock(state.description->error_mutex);
+    state.description->abstract_local = public_name;
+  }
+  return AdoptBrokeredSocket(state);
 }
 
 // bind to an abstract name in a process no broker serves: reserve its hidden
@@ -435,7 +473,8 @@ namespace gesher {
 // it in the environment's table, applies Android's connect policy and
 // connects this process's native socket to the name's transport itself
 // (binderd ServeAbstractUnix). Linux's AF_UNIX connect completes at once,
-// whether the socket blocks or not.
+// whether the socket blocks or not. The fds then take a handle that knows the
+// socket is connected (AdoptBrokeredSocket), for getpeername and shutdown.
 static int ConnectProtectedAbstract(int fd, SocketFd& state, const ws::Address& address) {
   if (address.data_len > abstract_unix::kMaxNameBytes + 1) return errno = EINVAL, -1;
   {
@@ -457,7 +496,7 @@ static int ConnectProtectedAbstract(int fd, SocketFd& state, const ws::Address& 
     if (error == 0) state.description->state.store(ws::ConnectState::kConnected);
   }
   if (error != 0) return errno = error, -1;
-  return 0;
+  return AdoptBrokeredSocket(state);
 }
 
 // connect to `address`, as the application gave it (a name, abstract or not).

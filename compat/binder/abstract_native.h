@@ -29,8 +29,11 @@
 //            only then connects the client's socket to the transport itself.
 //
 // The application listens, accepts, sends and receives on its own socket
-// natively. A name belongs to the bound socket, not to the process that bound
-// it: the table keeps the broker's duplicate, and the name is free once no
+// natively, through a handle it makes after the broker's reply
+// (abstract_handle.h CurrentHandle): the handle it had keeps the Winsock
+// context it had before the broker's bind or connect. A name belongs to the
+// bound socket, not to the process that bound it: the table keeps the
+// broker's duplicate, and the name is free once no
 // other process holds the socket (LastHandle), whether it was closed,
 // carried through fork or exec, sent with SCM_RIGHTS or left by a process
 // that died; then the duplicate is closed and the file deleted. An unknown
@@ -40,6 +43,7 @@
 // unchanged (cl /std:c++17 /W4 /WX, and llvm-mingw -Werror).
 
 #include <winsock2.h>
+#include <mswsock.h>
 #include <windows.h>
 #include <bcrypt.h>
 
@@ -54,6 +58,7 @@
 #include <string>
 #include <vector>
 
+#include "abstract_handle.h"
 #include "abstract_names.h"
 #include "abstract_transport.h"
 #include "abstract_transport_windows.h"
@@ -104,49 +109,6 @@ inline int WsaErrno(int error) {
 
 inline SOCKET AsSocket(HANDLE socket) { return reinterpret_cast<SOCKET>(socket); }
 
-// Winsock's functions that are named like Linux ones, looked up in
-// ws2_32.dll as binderd's own Winsock() and gesher-base's winsock.cc do
-// (docs/decisions/0009-socket-fds.md): binderd links gesher-base, which
-// defines bind, connect, getsockname, getpeername and getsockopt for its own
-// fds, and the import library member that provides __imp_bind also defines
-// bind, so importing them here would not link. A function that cannot be
-// found fails its call with WSASYSCALLFAILURE.
-struct Winsock {
-  int (WSAAPI* bind)(SOCKET, const sockaddr*, int) = nullptr;
-  int (WSAAPI* connect)(SOCKET, const sockaddr*, int) = nullptr;
-  int (WSAAPI* getsockname)(SOCKET, sockaddr*, int*) = nullptr;
-  int (WSAAPI* getpeername)(SOCKET, sockaddr*, int*) = nullptr;
-  int (WSAAPI* getsockopt)(SOCKET, int, int, char*, int*) = nullptr;
-};
-
-namespace detail {
-
-template <typename Function>
-void Find(HMODULE module, const char* name, Function* function) {
-  *function = module ? reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module, name))) : nullptr;
-}
-
-inline int Unavailable() {
-  WSASetLastError(WSASYSCALLFAILURE);
-  return SOCKET_ERROR;
-}
-
-}  // namespace detail
-
-inline const Winsock& Ws() {
-  static const Winsock api = [] {
-    Winsock found;
-    const HMODULE module = LoadLibraryW(L"ws2_32.dll");
-    detail::Find(module, "bind", &found.bind);
-    detail::Find(module, "connect", &found.connect);
-    detail::Find(module, "getsockname", &found.getsockname);
-    detail::Find(module, "getpeername", &found.getpeername);
-    detail::Find(module, "getsockopt", &found.getsockopt);
-    return found;
-  }();
-  return api;
-}
-
 inline int NativeBind(SOCKET socket, const sockaddr* address, int length) {
   return Ws().bind ? Ws().bind(socket, address, length) : detail::Unavailable();
 }
@@ -156,9 +118,6 @@ inline int NativeConnect(SOCKET socket, const sockaddr* address, int length) {
 inline int NativeName(SOCKET socket, bool peer, sockaddr* address, int* length) {
   const auto query = peer ? Ws().getpeername : Ws().getsockname;
   return query ? query(socket, address, length) : detail::Unavailable();
-}
-inline int NativeOption(SOCKET socket, int level, int option, char* value, int* length) {
-  return Ws().getsockopt ? Ws().getsockopt(socket, level, option, value, length) : detail::Unavailable();
 }
 
 namespace detail {
@@ -461,6 +420,11 @@ class Table {
         error = result;
       }
     }
+    // Winsock writes a connected socket's context, which the application's
+    // new handle reads (abstract_handle.h), when its own connect completes;
+    // a non-blocking one completed in the poll above, so it is written here.
+    // A socket that does not take it is connected all the same.
+    if (error == 0) NativeSetOption(AsSocket(socket), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, nullptr, 0);
     // The name was resolved: a transport that went away since refuses.
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == WSAENETUNREACH) {
       error = WSAECONNREFUSED;

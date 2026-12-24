@@ -30,6 +30,7 @@
 #include "socket_internal.h"
 #include "socket_shared.h"
 #include "socket_user_copy.h"
+#include "../../binder/abstract_handle.h"
 #include "../../binder/loopback_relay.h"
 #include "../../binder/native_name_resolution.h"
 #include "../../binder/raw_dns_wire.h"
@@ -1018,6 +1019,17 @@ int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool 
     description->native_closing = true;
   }
   std::unique_lock<std::mutex> native_call(description->native_call_mutex);
+  // The handles the socket had before the protected broker bound or connected
+  // it go first: Winsock's close of the socket's last handle in this process
+  // then sees the current one (socket.cc AdoptBrokeredSocket).
+  std::vector<Socket> superseded;
+  {
+    std::lock_guard<std::mutex> lock(description->superseded_mutex);
+    superseded.swap(description->superseded_sockets);
+  }
+  for (const Socket old : superseded) {
+    if (closesocket(static_cast<SOCKET>(old)) != 0) CloseHandle(reinterpret_cast<HANDLE>(old));
+  }
   // SO_LINGER may wait. Never make a finite poll wait for this native call
   // while trying to refresh its completion metadata.
   const int physical_result = already_closed || closesocket(static_cast<SOCKET>(s)) == 0 ? 0 : Fail();
@@ -1078,6 +1090,12 @@ Socket Duplicate(Socket s) {
   }
   SOCKET result = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
                              kSocketFlags);
+  if (result == INVALID_SOCKET) return Fail(), kInvalidSocket;
+  return static_cast<Socket>(result);
+}
+
+Socket Refresh(Socket s, bool nonblocking) {
+  const SOCKET result = gesher::abstract_native::CurrentHandle(static_cast<SOCKET>(s), kSocketFlags, nonblocking);
   if (result == INVALID_SOCKET) return Fail(), kInvalidSocket;
   return static_cast<Socket>(result);
 }

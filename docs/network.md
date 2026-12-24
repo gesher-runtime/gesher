@@ -110,7 +110,29 @@ abstract name fail with `EOPNOTSUPP`. No application can open or connect to a
 transport file, and no path comes from the guest. For `connect` it resolves the
 name, applies the connect policy above and only then connects the client's
 socket to that file itself, with the broker's own token. The application
-listens, accepts, sends and receives on its own socket natively. A socket that
+listens, accepts, sends and receives on its own socket natively. Winsock keeps
+a context for each socket handle in each process, which another handle's
+`bind` or `connect` does not update: after the broker's reply, the
+application's handle would still report the socket unbound (`listen`,
+`accept`, `getsockname`: `EINVAL`) or unconnected (`getpeername`, `shutdown`:
+`ENOTCONN`). gesher-base therefore makes a new handle of the socket with
+`WSADuplicateSocket` for its own process, whose context Winsock reads from the
+socket as it is now, in the socket's blocking mode and with the send and receive
+timeouts the old handle had (`compat/binder/abstract_handle.h`), and puts it in
+place of the old one in every descriptor of the socket in that process
+(`AdoptBrokeredSocket`). The old handle stays open, unused, until the socket's
+last descriptor closes, so a call already running on it never meets a closed
+or reused handle. **Limitation:** another process that holds the same socket
+(fork, exec or `SCM_RIGHTS`) has its own handle, which gesher-base uses as soon
+as it receives the socket. One it received after the `bind` or `connect` sees
+the socket as it is; one it received before keeps that process's earlier view,
+so there `listen` or `accept` of a socket another process bound fails with
+`EINVAL` (and `getpeername` or `shutdown` of one another process connected
+with `ENOTCONN`; bytes still flow), where Linux, whose processes share one
+socket, would succeed. A socket bound before it is passed on (the usual
+order) is not affected. If the new handle cannot be made (`EMFILE`,
+`ENOBUFS`), `bind` or `connect` reports that error, though the socket is bound
+or connected and keeps the name until it closes. A socket that
 has a native name already (a path, or an accepted socket's listener name)
 cannot bind an abstract one (`EINVAL`, as on Linux). A UID holds at most 64
 names and the environment 1024; a `bind` past either gets `ENOMEM`, Linux's

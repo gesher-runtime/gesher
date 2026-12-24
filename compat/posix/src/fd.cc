@@ -334,6 +334,27 @@ bool LookupSocket(int fd, SocketFd* state) {
   return true;
 }
 
+bool ReplaceNativeSocket(const std::shared_ptr<ws::SocketDescription>& description, ws::Socket previous,
+                         ws::Socket fresh) {
+  if (!description || previous == fresh) return false;
+  std::lock_guard<std::mutex> lock(table_mutex);
+  bool replaced = false;
+  for (auto& entry : table) {
+    if (entry.second.description == description && entry.second.socket == previous) {
+      entry.second.socket = fresh;
+      replaced = true;
+    }
+  }
+  // Kept in the same transaction: a close that removes the last fd from now
+  // on closes `fresh` and finds `previous` here; one that removed it before
+  // closed `previous` itself, and nothing was replaced.
+  if (replaced) {
+    std::lock_guard<std::mutex> superseded(description->superseded_mutex);
+    description->superseded_sockets.push_back(previous);
+  }
+  return replaced;
+}
+
 bool HasNativeListener(const ws::Address& target, const std::shared_ptr<ws::SocketDescription>& exclude) {
   std::vector<SocketFd> sockets;
   {

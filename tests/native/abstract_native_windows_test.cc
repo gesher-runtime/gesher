@@ -9,7 +9,11 @@
 // table holds every caller's names (EADDRINUSE for each), a name refuses
 // connections until it listens (ECONNREFUSED before EACCES, Linux's order),
 // a denied caller gets EACCES and leaves the binding as it is, the
-// application listens/accepts/sends natively, getsockname/getpeername's
+// application listens/accepts/sends/shuts down natively through the new
+// handle gesher-base takes after the broker's reply (abstract_handle.h
+// CurrentHandle: its own handle keeps the Winsock context it had before the
+// broker's bind or connect), which keeps the socket's blocking mode and
+// receive timeout and names the socket and its peer, getsockname/getpeername's
 // abstract name is recovered from the native name, and a name lives as long
 // as its socket in any process: a second handle (fork, exec, SCM_RIGHTS)
 // keeps it, closing the last one or the death of the process holding it
@@ -115,21 +119,51 @@ const policy::SecurityContext kAppB = App(kUidB, 34);
 const policy::SecurityContext kLegacyA = App(kUidLegacyA, 25);
 const policy::SecurityContext kLegacyB = App(kUidLegacyB, 25);
 
+// An application's socket, as gesher-base keeps one: after the broker's
+// bind or connect it takes a new handle (Adopt) and keeps the one it had
+// open until it closes the socket, then closes that one first (winsock.cc
+// Close, socket.cc AdoptBrokeredSocket).
 struct Socket {
   SOCKET value = INVALID_SOCKET;
+  SOCKET superseded = INVALID_SOCKET;
+  bool nonblocking = false;
   Socket() = default;
   explicit Socket(SOCKET socket) : value(socket) {}
   Socket(const Socket&) = delete;
   Socket& operator=(const Socket&) = delete;
   ~Socket() { Close(); }
   void Close() {
+    if (superseded != INVALID_SOCKET) closesocket(superseded);
     if (value != INVALID_SOCKET) closesocket(value);
-    value = INVALID_SOCKET;
+    value = superseded = INVALID_SOCKET;
   }
   bool valid() const { return value != INVALID_SOCKET; }
 };
 
 SOCKET NewUnix() { return socket(AF_UNIX, SOCK_STREAM, 0); }
+
+bool SetNonblocking(Socket& socket, bool on) {
+  u_long mode = on ? 1 : 0;
+  socket.nonblocking = on;
+  return ioctlsocket(socket.value, FIONBIO, &mode) == 0;
+}
+
+// What gesher-base does once the broker bound or connected the socket: a
+// handle whose Winsock context is the socket's as it is now
+// (abstract_handle.h CurrentHandle, with gesher-base's socket flags and the
+// socket's blocking mode) takes the old one's place.
+bool Adopt(Socket& socket) {
+  const SOCKET current = native::CurrentHandle(socket.value, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+                                               socket.nonblocking);
+  if (current == INVALID_SOCKET) {
+    Detail("CurrentHandle: WSA error " + std::to_string(WSAGetLastError()));
+    return false;
+  }
+  if (socket.superseded != INVALID_SOCKET) closesocket(socket.superseded);
+  socket.superseded = socket.value;
+  socket.value = current;
+  return true;
+}
 
 // The broker's own duplicate of a socket, as binderd makes it from the
 // application's process (here this one).
@@ -140,11 +174,26 @@ HANDLE Copy(SOCKET socket) {
   return copy;
 }
 
-int Connect(native::Table& table, SOCKET socket, const std::string& name, const policy::SecurityContext& client) {
+// The broker's connect alone: the application's handle is left as it was.
+int ConnectRaw(native::Table& table, SOCKET socket, const std::string& name, const policy::SecurityContext& client) {
   HANDLE copy = Copy(socket);
   const int result = table.Connect(copy, name, client);
   native::CloseCopy(copy);
   return result;
+}
+
+// kAbstractUnix's bind and connect as gesher-base makes them: the broker's
+// call through its own duplicate, then, on success, the application's new
+// handle (Adopt). A handle that cannot be made fails the call (1).
+int Bind(native::Table& table, Socket& socket, const std::string& name, const policy::SecurityContext& owner,
+         uint32_t uid, native::Full* full = nullptr) {
+  const int result = table.Bind(Copy(socket.value), name, owner, uid, full);
+  return result == 0 && !Adopt(socket) ? 1 : result;
+}
+
+int Connect(native::Table& table, Socket& socket, const std::string& name, const policy::SecurityContext& client) {
+  const int result = ConnectRaw(table, socket.value, name, client);
+  return result == 0 && !Adopt(socket) ? 1 : result;
 }
 
 std::string Name(native::Table& table, SOCKET socket, bool peer) {
@@ -155,10 +204,12 @@ std::string Name(native::Table& table, SOCKET socket, bool peer) {
   return result == 0 ? name : std::string("<") + std::to_string(result) + ">";
 }
 
-std::string NativeName(SOCKET socket) {
+std::string NativeName(SOCKET socket, bool peer = false) {
   SOCKADDR_UN address{};
   int size = sizeof(address);
-  if (!Native(getsockname(socket, reinterpret_cast<sockaddr*>(&address), &size) == 0, "getsockname")) return {};
+  const auto query = peer ? getpeername : getsockname;
+  if (!Native(query(socket, reinterpret_cast<sockaddr*>(&address), &size) == 0, peer ? "getpeername" : "getsockname"))
+    return {};
   return std::string(address.sun_path, strnlen(address.sun_path, sizeof(address.sun_path)));
 }
 
@@ -305,30 +356,30 @@ void TestDirectory(const std::string& prefix, const std::string& directory, cons
 
 void TestBindConnect(native::Table& table) {
   Socket unbound(NewUnix());
-  Check("connect to a name nobody bound is ECONNREFUSED", Connect(table, unbound.value, "srv", kAppA) == -ECONNREFUSED);
+  Check("connect to a name nobody bound is ECONNREFUSED", Connect(table, unbound, "srv", kAppA) == -ECONNREFUSED);
 
   Socket server(NewUnix());
-  Check("bind an abstract name", table.Bind(Copy(server.value), "srv", kAppA, kUidA) == 0);
+  Check("bind an abstract name", Bind(table, server, "srv", kAppA, kUidA) == 0);
   const bool named = NativeName(server.value).size() > 2;
   if (!named) Detail("the broker's duplicate reports \"" + DuplicateNativeName(server.value) + "\"");
   Check("the bound socket's native name is a private transport file", named);
   Socket rival(NewUnix());
   Check("another application's bind of the name is EADDRINUSE: one table",
-        table.Bind(Copy(rival.value), "srv", kAppB, kUidB) == -EADDRINUSE);
+        Bind(table, rival, "srv", kAppB, kUidB) == -EADDRINUSE);
   Check("the same application's second socket gets EADDRINUSE too",
-        table.Bind(Copy(rival.value), "srv", kAppA, kUidA) == -EADDRINUSE);
-  Check("binding a bound socket again is EINVAL", table.Bind(Copy(server.value), "srv2", kAppA, kUidA) == -EINVAL);
+        Bind(table, rival, "srv", kAppA, kUidA) == -EADDRINUSE);
+  Check("binding a bound socket again is EINVAL", Bind(table, server, "srv2", kAppA, kUidA) == -EINVAL);
   Check("a name that does not listen refuses an allowed caller",
-        Connect(table, unbound.value, "srv", kAppA) == -ECONNREFUSED);
+        Connect(table, unbound, "srv", kAppA) == -ECONNREFUSED);
   Check("a name that does not listen refuses a denied caller before the policy (Linux's order)",
-        Connect(table, unbound.value, "srv", kAppB) == -ECONNREFUSED);
+        Connect(table, unbound, "srv", kAppB) == -ECONNREFUSED);
 
   Check("the application listens natively", Native(listen(server.value, 8) == 0, "listen"));
   Socket denied(NewUnix());
   Check("another application targeting SDK 34 gets EACCES",
-        Is(Connect(table, denied.value, "srv", kAppB), -EACCES, "Connect"));
+        Is(Connect(table, denied, "srv", kAppB), -EACCES, "Connect"));
   Socket client(NewUnix());
-  Check("the binding application's process connects", Is(Connect(table, client.value, "srv", kAppA), 0, "Connect"));
+  Check("the binding application's process connects", Is(Connect(table, client, "srv", kAppA), 0, "Connect"));
   Socket accepted(accept(server.value, nullptr, nullptr));
   Check("the application accepts natively", Native(accepted.valid(), "accept"));
   Check("bytes cross from the client", accepted.valid() && Exchange(client.value, accepted.value, "ping"));
@@ -336,43 +387,95 @@ void TestBindConnect(native::Table& table) {
   Check("the listener's abstract name comes from its native name", Is(Name(table, server.value, false), "srv", "Name"));
   Check("the accepted socket's own name is the listener's", Is(Name(table, accepted.value, false), "srv", "Name"));
   Check("the client's peer name is the abstract name", Is(Name(table, client.value, true), "srv", "Name"));
+  const std::string listener_file = NativeName(server.value);
+  Check("the client's own handle names its peer natively: the listener's transport",
+        !listener_file.empty() && Is(NativeName(client.value, true), listener_file, "getpeername"));
   Check("an unbound socket has no abstract name",
         Is(Name(table, denied.value, false), "<" + std::to_string(-ENOENT) + ">", "Name"));
   Check("a denied socket is left as it was: it connects once allowed",
-        Is(Connect(table, denied.value, "srv", kAppA), 0, "Connect"));
+        Is(Connect(table, denied, "srv", kAppA), 0, "Connect"));
   Check("a connected socket connects again with EISCONN",
-        Is(Connect(table, client.value, "srv", kAppA), -EISCONN, "Connect"));
+        Is(Connect(table, client, "srv", kAppA), -EISCONN, "Connect"));
   Socket second(accept(server.value, nullptr, nullptr));
   Check("the second connection is accepted", Native(second.valid(), "accept"));
+  char end[1];
+  Check("the client shuts its sending side down natively, and the server reads the end",
+        Native(shutdown(client.value, SD_SEND) == 0, "shutdown") && accepted.valid() &&
+            Is(recv(accepted.value, end, 1, 0), 0, "recv"));
 
   const std::string embedded("a\0b", 3);
   Socket first_nul(NewUnix()), prefix_only(NewUnix());
-  Check("a name with an embedded NUL binds", table.Bind(Copy(first_nul.value), embedded, kAppA, kUidA) == 0);
-  Check("its bytes before the NUL are another name", table.Bind(Copy(prefix_only.value), "a", kAppA, kUidA) == 0);
+  Check("a name with an embedded NUL binds", Bind(table, first_nul, embedded, kAppA, kUidA) == 0);
+  Check("its bytes before the NUL are another name", Bind(table, prefix_only, "a", kAppA, kUidA) == 0);
   Check("the embedded NUL survives the native name",
         Native(listen(first_nul.value, 1) == 0, "listen") && Is(Name(table, first_nul.value, false), embedded, "Name"));
   const std::string longest(107, 'x');
   Socket longest_socket(NewUnix());
-  Check("a 107-byte name binds", table.Bind(Copy(longest_socket.value), longest, kAppA, kUidA) == 0);
+  Check("a 107-byte name binds", Bind(table, longest_socket, longest, kAppA, kUidA) == 0);
   Socket too_long(NewUnix());
-  Check("a 108-byte name is EINVAL", table.Bind(Copy(too_long.value), std::string(108, 'x'), kAppA, kUidA) == -EINVAL);
+  Check("a 108-byte name is EINVAL", Bind(table, too_long, std::string(108, 'x'), kAppA, kUidA) == -EINVAL);
 
   Socket legacy(NewUnix());
   Check("a legacy app (SDK 25) binds",
-        Is(table.Bind(Copy(legacy.value), "legacy", kLegacyA, kUidLegacyA), 0, "Bind") &&
+        Is(Bind(table, legacy, "legacy", kLegacyA, kUidLegacyA), 0, "Bind") &&
             Native(listen(legacy.value, 1) == 0, "listen"));
   Socket legacy_client(NewUnix());
   Check("another legacy app (SDK 25) connects: same domain and level",
-        Is(Connect(table, legacy_client.value, "legacy", kLegacyB), 0, "Connect"));
+        Is(Connect(table, legacy_client, "legacy", kLegacyB), 0, "Connect"));
   Socket modern_client(NewUnix());
   Check("an SDK 34 app cannot connect to it: another domain",
-        Is(Connect(table, modern_client.value, "legacy", kAppA), -EACCES, "Connect"));
+        Is(Connect(table, modern_client, "legacy", kAppA), -EACCES, "Connect"));
+}
+
+// The application's new handle keeps what the old one had: the blocking
+// mode gesher-base keeps (a non-blocking accept, recv and connect stay
+// non-blocking) and the receive timeout, which Winsock keeps per handle.
+// The broker's connect of a non-blocking client completes before it
+// answers, and the client's new handle knows its peer.
+void TestHandleState(native::Table& table) {
+  Socket server(NewUnix());
+  Check("a non-blocking socket binds",
+        SetNonblocking(server, true) && Is(Bind(table, server, "nonblocking", kAppA, kUidA), 0, "Bind"));
+  Check("its new handle listens", Native(listen(server.value, 4) == 0, "listen"));
+  Socket nothing(accept(server.value, nullptr, nullptr));
+  const int pending = nothing.valid() ? 0 : WSAGetLastError();
+  Check("and stays non-blocking: accept with nothing waiting is WSAEWOULDBLOCK",
+        Is(pending, WSAEWOULDBLOCK, "accept's error"));
+  Socket client(NewUnix());
+  Check("a non-blocking client connects at once",
+        SetNonblocking(client, true) && Is(Connect(table, client, "nonblocking", kAppA), 0, "Connect"));
+  const std::string listener_file = NativeName(server.value);
+  Check("its new handle names its peer natively",
+        !listener_file.empty() && Is(NativeName(client.value, true), listener_file, "getpeername"));
+  char byte[1];
+  const int empty = recv(client.value, byte, 1, 0) == SOCKET_ERROR ? WSAGetLastError() : 0;
+  Check("and stays non-blocking: recv with nothing to read is WSAEWOULDBLOCK", Is(empty, WSAEWOULDBLOCK, "recv's error"));
+  WSAPOLLFD ready{server.value, POLLRDNORM, 0};
+  Socket accepted;
+  if (WSAPoll(&ready, 1, 2000) == 1) accepted.value = accept(server.value, nullptr, nullptr);
+  Check("the connection is accepted", Native(accepted.valid(), "accept"));
+  WSAPOLLFD readable{accepted.value, POLLRDNORM, 0};
+  Check("bytes cross, and the client shuts its sending side down",
+        accepted.valid() && Native(send(client.value, "x", 1, 0) == 1, "send") &&
+            Native(shutdown(client.value, SD_SEND) == 0, "shutdown") && WSAPoll(&readable, 1, 2000) == 1 &&
+            Native(recv(accepted.value, byte, 1, 0) == 1, "recv") && byte[0] == 'x');
+
+  Socket timed(NewUnix());
+  const DWORD timeout = 1234;
+  DWORD read_back = 0;
+  int size = sizeof(read_back);
+  Check("a socket with a receive timeout binds",
+        setsockopt(timed.value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0 &&
+            Is(Bind(table, timed, "timed", kAppA, kUidA), 0, "Bind"));
+  Check("its new handle has the timeout",
+        Native(getsockopt(timed.value, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&read_back), &size) == 0,
+               "getsockopt") && Is(static_cast<int>(read_back), static_cast<int>(timeout), "SO_RCVTIMEO"));
 }
 
 void TestLifetime(native::Table& table) {
   Socket server(NewUnix());
   Check("bind and listen for the lifetime cases",
-        Is(table.Bind(Copy(server.value), "life", kAppA, kUidA), 0, "Bind") &&
+        Is(Bind(table, server, "life", kAppA, kUidA), 0, "Bind") &&
             Native(listen(server.value, 4) == 0, "listen"));
   const std::string file = NativeName(server.value);
   // A second handle of the socket, as fork, exec or SCM_RIGHTS leaves in a
@@ -382,28 +485,28 @@ void TestLifetime(native::Table& table) {
   table.Reap();
   Socket rival(NewUnix());
   Check("a carried socket keeps its name after the binder closes its handle",
-        table.Bind(Copy(rival.value), "life", kAppB, kUidB) == -EADDRINUSE);
+        Bind(table, rival, "life", kAppB, kUidB) == -EADDRINUSE);
   Socket client(NewUnix());
-  Check("the carried listener still takes connections", Is(Connect(table, client.value, "life", kAppA), 0, "Connect"));
+  Check("the carried listener still takes connections", Is(Connect(table, client, "life", kAppA), 0, "Connect"));
   Socket accepted(accept(carried.value, nullptr, nullptr));
   Check("and its holder accepts them",
         Native(accepted.valid(), "accept") && Exchange(client.value, accepted.value, "life"));
   carried.Close();
   Socket late(NewUnix());
   Check("after the last handle closes, connect is ECONNREFUSED at once",
-        Connect(table, late.value, "life", kAppA) == -ECONNREFUSED);
+        Connect(table, late, "life", kAppA) == -ECONNREFUSED);
   Check("and the name's transport file is gone", GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES);
-  Check("the name is free for any caller", table.Bind(Copy(rival.value), "life", kAppB, kUidB) == 0);
+  Check("the name is free for any caller", Bind(table, rival, "life", kAppB, kUidB) == 0);
 
   const size_t before = table.Size();
   {
     Socket closed(NewUnix());
-    Check("bind a name and close it", table.Bind(Copy(closed.value), "reaped", kAppA, kUidA) == 0);
+    Check("bind a name and close it", Bind(table, closed, "reaped", kAppA, kUidA) == 0);
   }
   table.Reap();
   Check("the collector frees a closed socket's name", table.Size() == before);
   Socket again(NewUnix());
-  Check("and the name binds again", table.Bind(Copy(again.value), "reaped", kAppB, kUidB) == 0);
+  Check("and the name binds again", Bind(table, again, "reaped", kAppB, kUidB) == 0);
 }
 
 // The child: an application process whose socket the broker (the parent)
@@ -416,7 +519,14 @@ int Child() {
   std::printf("%llu\n", static_cast<unsigned long long>(socket_.value));
   std::fflush(stdout);
   char line[32] = {};
+  // The broker (the parent) has bound the socket: gesher-base takes a new
+  // handle on its reply, as here, before the application listens.
   if (!std::fgets(line, sizeof(line), stdin) || std::strcmp(line, "listen\n") != 0) return 4;
+  if (!Adopt(socket_)) {
+    std::printf("%s\n", g_detail.c_str());
+    std::fflush(stdout);
+    return 8;
+  }
   if (listen(socket_.value, 4) != 0) {
     // The parent prints this line in place of "listening".
     std::printf("listen: WSA error %d\n", WSAGetLastError());
@@ -487,7 +597,7 @@ void TestOtherProcess(native::Table& table) {
   Check("it listens natively once bound", listening);
   Socket client(NewUnix());
   Check("a connect reaches the other process's listener",
-        Is(Connect(table, client.value, "process", kAppA), 0, "Connect"));
+        Is(Connect(table, client, "process", kAppA), 0, "Connect"));
   char echo[4] = {};
   Check("the other process accepts and echoes",
         send(client.value, "abcd", 4, 0) == 4 && recv(client.value, echo, 4, MSG_WAITALL) == 4 &&
@@ -496,7 +606,7 @@ void TestOtherProcess(native::Table& table) {
         Name(table, client.value, true) == "process");
   Socket rival(NewUnix());
   Check("the name is held while that process lives",
-        table.Bind(Copy(rival.value), "process", kAppB, kUidB) == -EADDRINUSE);
+        Bind(table, rival, "process", kAppB, kUidB) == -EADDRINUSE);
   WriteLine(in_write, "exit\n");
   DWORD code = 1;
   Check("the other process exits",
@@ -504,8 +614,8 @@ void TestOtherProcess(native::Table& table) {
             code == 0);
   Socket late(NewUnix());
   Check("the death of the process holding the socket frees the name",
-        Connect(table, late.value, "process", kAppA) == -ECONNREFUSED &&
-            table.Bind(Copy(rival.value), "process", kAppB, kUidB) == 0);
+        Connect(table, late, "process", kAppA) == -ECONNREFUSED &&
+            Bind(table, rival, "process", kAppB, kUidB) == 0);
   CloseHandle(child.hProcess);
   CloseHandle(child.hThread);
   CloseHandle(out_read);
@@ -554,9 +664,9 @@ void TestForeignHandles(native::Table& table) {
   Check("an AF_INET socket is a socket of the driver", inet.valid() && native::AfdSocket(inet_copy));
   native::CloseCopy(inet_copy);
   Check("but not an AF_UNIX stream socket: EOPNOTSUPP",
-        table.Bind(Copy(inet.value), "foreign", kAppA, kUidA) == -EOPNOTSUPP);
+        Bind(table, inet, "foreign", kAppA, kUidA) == -EOPNOTSUPP);
   Socket free_name(NewUnix());
-  Check("no refused handle took the name", table.Bind(Copy(free_name.value), "foreign", kAppA, kUidA) == 0);
+  Check("no refused handle took the name", Bind(table, free_name, "foreign", kAppA, kUidA) == 0);
 }
 
 // A socket that has a native name already (a path, or an accepted socket's
@@ -571,17 +681,17 @@ void TestNamedSockets(native::Table& table, const std::string& scratch) {
   Check("bind a socket to a path natively",
         bind(bound.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
   Check("a socket bound to a path cannot bind an abstract name: EINVAL",
-        table.Bind(Copy(bound.value), "pathname", kAppA, kUidA) == -EINVAL);
+        Bind(table, bound, "pathname", kAppA, kUidA) == -EINVAL);
   Check("listen on the path", listen(bound.value, 2) == 0);
   Socket client(NewUnix());
   Check("connect to the path natively",
         connect(client.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
   Socket accepted(accept(bound.value, nullptr, nullptr));
   Check("an accepted socket (its listener's name) cannot bind an abstract name: EINVAL",
-        accepted.valid() && table.Bind(Copy(accepted.value), "pathname", kAppA, kUidA) == -EINVAL);
+        accepted.valid() && Bind(table, accepted, "pathname", kAppA, kUidA) == -EINVAL);
   Socket fresh(NewUnix());
   Check("the name those binds asked for is still free",
-        table.Bind(Copy(fresh.value), "pathname", kAppA, kUidA) == 0);
+        Bind(table, fresh, "pathname", kAppA, kUidA) == 0);
   bound.Close();
   DeleteFileA(path.c_str());
 }
@@ -644,7 +754,7 @@ void ProbeHandles(native::Table& table) {
   if (!listening) return;
 
   Socket client(NewUnix());
-  Note("probe: the broker's connect: " + std::to_string(Connect(table, client.value, "probe", kAppA)));
+  Note("probe: the broker's connect: " + std::to_string(ConnectRaw(table, client.value, "probe", kAppA)));
   // A connection waits once the listener polls readable: no accept below blocks.
   WSAPOLLFD ready{server.value, POLLRDNORM, 0};
   const int polled = WSAPoll(&ready, 1, 2000);
@@ -698,30 +808,30 @@ void TestLimits(native::Table& table) {
   native::Full full = native::Full::kNone;
   bool bound = true;
   for (int i = 0; i < 3; ++i) {
-    bound = bound && table.Bind(Copy(a[i].value), "a" + std::to_string(i), kAppA, kUidA) == 0;
+    bound = bound && Bind(table, a[i], "a" + std::to_string(i), kAppA, kUidA) == 0;
   }
   Check("a UID binds up to its limit", bound && table.Count(kUidA) == 3);
   Check("one more is ENOMEM, for the UID",
-        table.Bind(Copy(a[3].value), "a3", kAppA, kUidA, &full) == -ENOMEM && full == native::Full::kUid);
+        Bind(table, a[3], "a3", kAppA, kUidA, &full) == -ENOMEM && full == native::Full::kUid);
   Check("another UID still binds",
-        table.Bind(Copy(b[0].value), "b0", kAppB, kUidB) == 0 &&
-            table.Bind(Copy(b[1].value), "b1", kAppB, kUidB) == 0);
+        Bind(table, b[0], "b0", kAppB, kUidB) == 0 &&
+            Bind(table, b[1], "b1", kAppB, kUidB) == 0);
   Check("a third UID meets the environment's limit: ENOMEM",
-        table.Bind(Copy(other[0].value), "c0", kLegacyB, kUidLegacyB, &full) == -ENOMEM &&
+        Bind(table, other[0], "c0", kLegacyB, kUidLegacyB, &full) == -ENOMEM &&
             full == native::Full::kEnvironment && table.Size() == 5);
   a[0].Close();
   Check("a UID at its limit gets a closed socket's name back at once",
-        table.Bind(Copy(a[3].value), "a3", kAppA, kUidA, &full) == 0 && full == native::Full::kNone &&
+        Bind(table, a[3], "a3", kAppA, kUidA, &full) == 0 && full == native::Full::kNone &&
             table.Count(kUidA) == 3);
   b[0].Close();
   Check("the environment's closed names wait for the collector",
-        table.Bind(Copy(other[0].value), "c0", kLegacyB, kUidLegacyB) == -ENOMEM);
+        Bind(table, other[0], "c0", kLegacyB, kUidLegacyB) == -ENOMEM);
   table.Reap();
   Check("after its pass they bind again",
-        table.Bind(Copy(other[0].value), "c0", kLegacyB, kUidLegacyB) == 0 && table.Count(kUidB) == 1 &&
+        Bind(table, other[0], "c0", kLegacyB, kUidLegacyB) == 0 && table.Count(kUidB) == 1 &&
             table.Size() == 5);
   Check("a refused bind took no name",
-        table.Bind(Copy(other[1].value), "c1", kLegacyB, kUidLegacyB) == -ENOMEM &&
+        Bind(table, other[1], "c1", kLegacyB, kUidLegacyB) == -ENOMEM &&
             table.Count(kUidLegacyB) == 1);
 }
 
@@ -945,6 +1055,7 @@ int wmain(int argc, wchar_t** argv) {
   {
     native::Table table(prefix);
     TestBindConnect(table);
+    TestHandleState(table);
     TestLifetime(table);
     TestOtherProcess(table);
     TestForeignHandles(table);
