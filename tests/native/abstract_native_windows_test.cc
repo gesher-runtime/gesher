@@ -26,6 +26,12 @@
 // abstract one (EINVAL); and a UID and the environment hold a bounded number
 // of names (ENOMEM).
 //
+// A directory the session refuses is removed with what is in it (transports,
+// files, folders, read-only ones too), never through a junction or a hard
+// link, which stop the removal and are left as they are with what they lead
+// to; then it is made again, or, at a link, binderd goes without one
+// (abstract_transport.h PrepareDirectory).
+//
 //   cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX
 //      tests\native\abstract_native_windows_test.cc /Fe:abstract-native-test.exe
 //      ws2_32.lib bcrypt.lib advapi32.lib
@@ -34,6 +40,7 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <winioctl.h>
 
 #include <cstdio>
 #include <cstring>
@@ -547,6 +554,145 @@ void TestLimits(native::Table& table) {
             table.Count(kUidLegacyB) == 1);
 }
 
+std::wstring Wide(const std::string& text) { return std::wstring(text.begin(), text.end()); }
+
+bool Exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+bool WriteTestFile(const std::string& path, DWORD attributes = FILE_ATTRIBUTE_NORMAL) {
+  const HANDLE file = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, attributes, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  CloseHandle(file);
+  return true;
+}
+
+// A transport file as the broker leaves one: an AF_UNIX socket's name.
+bool MakeTransport(const std::string& path) {
+  Socket socket_(NewUnix());
+  SOCKADDR_UN address{};
+  address.sun_family = AF_UNIX;
+  if (!socket_.valid() || path.size() >= sizeof(address.sun_path)) return false;
+  std::memcpy(address.sun_path, path.c_str(), path.size());
+  return bind(socket_.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0 && Exists(path);
+}
+
+// A directory junction at `link` to `target`, as an unprivileged account
+// can make one (a mount point needs no privilege).
+bool MakeJunction(const std::string& link, const std::string& target) {
+  if (!CreateDirectoryA(link.c_str(), nullptr)) return false;
+  const HANDLE directory = CreateFileA(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (directory == INVALID_HANDLE_VALUE) return false;
+  const std::wstring substitute = L"\\??\\" + Wide(target), print = Wide(target);
+  const size_t names = (substitute.size() + 1 + print.size() + 1) * sizeof(wchar_t);
+  std::vector<BYTE> buffer(8 + 8 + names);
+  auto put16 = [&](size_t at, size_t value) {
+    const WORD word = static_cast<WORD>(value);
+    std::memcpy(buffer.data() + at, &word, sizeof(word));
+  };
+  const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+  std::memcpy(buffer.data(), &tag, sizeof(tag));
+  put16(4, 8 + names);                                          // ReparseDataLength
+  put16(8, 0);                                                  // SubstituteNameOffset
+  put16(10, substitute.size() * sizeof(wchar_t));               // SubstituteNameLength
+  put16(12, (substitute.size() + 1) * sizeof(wchar_t));         // PrintNameOffset
+  put16(14, print.size() * sizeof(wchar_t));                    // PrintNameLength
+  std::memcpy(buffer.data() + 16, substitute.c_str(), substitute.size() * sizeof(wchar_t));
+  std::memcpy(buffer.data() + 16 + (substitute.size() + 1) * sizeof(wchar_t), print.c_str(),
+              print.size() * sizeof(wchar_t));
+  DWORD returned = 0;
+  const BOOL set = DeviceIoControl(directory, FSCTL_SET_REPARSE_POINT, buffer.data(),
+                                   static_cast<DWORD>(buffer.size()), nullptr, 0, &returned, nullptr);
+  CloseHandle(directory);
+  return set != FALSE;
+}
+
+// abstract_transport_windows.h Remove: what the session does to a transport
+// directory it refused. Everything in it goes, links excepted.
+void TestRemove(const std::string& scratch) {
+  bool link = true;
+  const std::string plain = scratch + "\\remove-plain";
+  const bool built = MakeDirectory(plain, "") && WriteTestFile(plain + "\\00001234-0123456789abcdef") &&
+                     WriteTestFile(plain + "\\read-only", FILE_ATTRIBUTE_READONLY) &&
+                     MakeDirectory(plain + "\\New folder", "") && WriteTestFile(plain + "\\New folder\\note.txt") &&
+                     MakeDirectory(plain + "\\New folder\\deeper", "") && MakeTransport(plain + "\\t");
+  Check("a refused directory with transports, files and folders is built", built);
+  Check("it is removed with everything in it",
+        transport::Remove(Wide(plain), &link) == ERROR_SUCCESS && !link && !Exists(plain));
+  Check("a directory that is not there is nothing to remove",
+        transport::Remove(Wide(scratch + "\\remove-missing"), &link) == ERROR_SUCCESS && !link);
+  const std::string file = scratch + "\\remove-file";
+  Check("a file in the directory's place is removed",
+        WriteTestFile(file) && transport::Remove(Wide(file), &link) == ERROR_SUCCESS && !link && !Exists(file));
+
+  const std::string target = scratch + "\\remove-target";
+  const std::string kept = target + "\\keep.txt";
+  Check("a target outside the directory is built", MakeDirectory(target, "") && WriteTestFile(kept));
+  const std::string junction_in = scratch + "\\remove-junction-in";
+  Check("a junction in the directory stops the removal, and its target is kept",
+        MakeDirectory(junction_in, "") && MakeJunction(junction_in + "\\j", target) &&
+            transport::Remove(Wide(junction_in), &link) != ERROR_SUCCESS && link && Exists(kept) &&
+            Exists(junction_in + "\\j"));
+  const std::string junction_at = scratch + "\\remove-junction-at";
+  Check("a junction at the directory's path stops the removal, and its target is kept",
+        MakeJunction(junction_at, target) && transport::Remove(Wide(junction_at), &link) != ERROR_SUCCESS && link &&
+            Exists(kept) && Exists(junction_at));
+  const std::string hard = scratch + "\\remove-hard-link";
+  Check("a hard link to a file outside stops the removal, and the file is kept",
+        MakeDirectory(hard, "") && CreateHardLinkA((hard + "\\h").c_str(), kept.c_str(), nullptr) &&
+            transport::Remove(Wide(hard), &link) != ERROR_SUCCESS && link && Exists(kept));
+  RemoveDirectoryA((junction_in + "\\j").c_str());
+  RemoveDirectoryA(junction_in.c_str());
+  RemoveDirectoryA(junction_at.c_str());
+}
+
+// abstract_transport.h PrepareDirectory with this file's directories, as the
+// session prepares its own: made with the protected root's descriptor (owned
+// by this account here), then checked as binderd checks it.
+void TestPrepare(const std::string& scratch) {
+  std::vector<uint8_t> self_bytes = SelfSid();
+  const PSID self = self_bytes.data();
+  const std::string me = SidText(self);
+  const std::string path = scratch + "\\abstract-fedcba9876543210";
+  int makes = 0;
+  const auto make = [&](bool, const char** stage) -> unsigned long {
+    ++makes;
+    *stage = "data.abstract-transport.validate";
+    if (!MakeDirectory(path, BrokerDirectorySddl(me)) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
+    *stage = "data.abstract-transport.verify";
+    return transport::Problem(Wide(path), self) ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+  };
+  const auto remove = [&](bool* link) -> unsigned long { return transport::Remove(Wide(path), link); };
+
+  // Explorer's Continue: one more entry, for another trustee, and a file the
+  // desktop user left in it.
+  Check("a directory with Explorer's extra entry is built",
+        MakeDirectory(path, BrokerDirectorySddl(me) + "(A;OICI;FA;;;BU)") && WriteTestFile(path + "\\desktop.ini") &&
+            transport::Problem(Wide(path), self) != nullptr);
+  auto result = transport::PrepareDirectory(make, remove);
+  Check("it is removed and made again, and then serves",
+        result.available && result.recreated && makes == 2 &&
+            std::string(result.refused_stage) == "data.abstract-transport.verify" &&
+            transport::Problem(Wide(path), self) == nullptr && !Exists(path + "\\desktop.ini"));
+  const char* reason = nullptr;
+  Check("binderd takes the directory made again", !native::TransportPrefix(path, &reason).empty() && !reason);
+  makes = 0;
+  result = transport::PrepareDirectory(make, remove);
+  Check("a directory that serves is used as it is", result.available && !result.recreated && makes == 1);
+
+  // A junction in the directory's place: unavailable, nothing followed.
+  bool link = false;
+  Check("the directory is removed for the next case", transport::Remove(Wide(path), &link) == ERROR_SUCCESS);
+  const std::string target = scratch + "\\prepare-target";
+  Check("a junction to another directory takes its place",
+        MakeDirectory(target, "") && WriteTestFile(target + "\\keep.txt") && MakeJunction(path, target));
+  makes = 0;
+  result = transport::PrepareDirectory(make, remove);
+  Check("a link makes the names unavailable, and its target is kept as it was",
+        !result.available && !result.recreated && makes == 1 &&
+            std::string(result.unavailable_stage) == transport::kLinkStage && Exists(target + "\\keep.txt"));
+  RemoveDirectoryA(path.c_str());
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -592,6 +738,8 @@ int wmain(int argc, wchar_t** argv) {
     native::Table limited(prefix, native::Limits{3, 5});
     TestLimits(limited);
   }
+  TestRemove(scratch);
+  TestPrepare(scratch);
   WIN32_FIND_DATAA found;
   HANDLE search = FindFirstFileA((directory + "\\*-*").c_str(), &found);
   const bool empty = search == INVALID_HANDLE_VALUE;

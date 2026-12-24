@@ -10,7 +10,9 @@ reference before the policy) and which namespace a process's name goes to
 (Route: never a second one in an environment); and where the protected broker's
 transports live (abstract_transport.h: the environment's abstract-<hash>
 directory in the protected parent, whose transports fit sun_path where the data
-root's tmp\\server would not). The same source is built on Windows by
+root's tmp\\server would not), and how the protected session prepares it
+(PrepareDirectory: a directory it cannot use is removed and made again, or
+binderd starts without one; startup goes on). The same source is built on Windows by
 ci.yml windows-host-contracts with cl /std:c++17 /W4 /WX.
 
 Host execution checks the registry only; the broker's sockets, its capability

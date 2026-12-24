@@ -91,10 +91,15 @@ takes the name, and binds the socket natively to a transport file of its own,
 hash of the environment's data root (`compat/binder/abstract_transport.h`). The
 protected session creates it before it starts binderd, as it creates every
 protected root (owned by SYSTEM; a protected DACL of SYSTEM and Administrators,
-then the broker's account with inheritance; anything else already there stops
-startup at `data.abstract-transport.validate`), and passes it to binderd as
-`--abstract-transport <directory>`. It is never a guest's `TEMP`: the data
-root's `tmp\server` is the system_server AppContainer's own, and with the
+then the broker's account with inheritance), checks it as binderd will (a
+protected DACL included), and passes it to binderd as
+`--abstract-transport <directory>`. The directory only holds transports, so it
+never stops the device: one that fails a check (for example after Explorer's
+**Continue** added the desktop user to it) is removed with what is in it and
+made again; if a link is there or that fails too, binderd starts without
+`--abstract-transport` and abstract names are unavailable (see
+[logging.md](logging.md#the-abstract-af_unix-transport-directory)). It is
+never a guest's `TEMP`: the data root's `tmp\server` is the system_server AppContainer's own, and with the
 desktop user's SID and the profile hash in its path a transport there would not
 fit `sun_path` (108 bytes). binderd uses the directory only if it is a plain
 directory owned by SYSTEM, Administrators or its account, with a protected DACL

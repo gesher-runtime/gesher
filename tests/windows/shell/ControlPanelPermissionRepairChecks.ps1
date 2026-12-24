@@ -42,6 +42,8 @@ foreach ($case in @(
         @{ Name = 'the grant stage'; Record = (New-StartupRecord 'data.protected-parent.grant') },
         @{ Name = 'the private root'; Record = (New-StartupRecord 'data.desktop-private-root.validate') },
         @{ Name = 'a protected directory'; Record = (New-StartupRecord 'data.protected-directories.validate') },
+        # Not fatal: the session removes and makes it again, or starts without it.
+        @{ Name = 'the abstract transport directory'; Record = (New-StartupRecord 'data.abstract-transport.validate') },
         @{ Name = 'an installation-state folder with another reason'; Record = (New-StartupRecord 'data.installation-state-owner' -Reason 'ace_other_account') },
         @{ Name = 'an installation-state folder with a package'; Record = (New-StartupRecord 'data.installation-state-root' -Reason 'ace_package') },
         @{ Name = 'an installation-state link'; Record = (New-StartupRecord 'data.installation-state-profile' -Reason 'reparse_point') },

@@ -78,4 +78,78 @@ inline const char* PathProblem(std::string_view directory) {
   return nullptr;
 }
 
+// --- the protected session's preparation of the directory -----------------
+//
+// The directory only ever holds transport files, which live as long as their
+// broker, so a directory the session cannot use never stops the device:
+//
+//   1. make it (create or validate it as a protected root, grant the broker,
+//      then check it exactly as binderd will, abstract_transport_windows.h
+//      Problem);
+//   2. if that fails, remove it and everything in it, never following a link
+//      (Remove); a link in or at its place, or a removal that fails, makes the
+//      names unavailable;
+//   3. make it once more; if that fails too, the names are unavailable.
+//
+// Unavailable means binderd starts without --abstract-transport, and binds
+// and connects of abstract names fail with EOPNOTSUPP, as they do whenever
+// binderd has no transport directory. A directory that failed a check is
+// never passed to binderd.
+
+// The stages of the session's startup record for steps 2 and 3 (step 1's are
+// the session's own: data.abstract-transport.validate, .grant and .verify).
+inline constexpr const char* kResetStage = "data.abstract-transport.reset";
+inline constexpr const char* kLinkStage = "data.abstract-transport.link";
+
+// What the preparation did. Stages are fixed literals; statuses are Win32
+// errors, 0 for none.
+struct Preparation {
+  // Pass the directory to binderd. Only true after a make that succeeded.
+  bool available = false;
+  // The first make failed, and the directory was removed and made again.
+  bool recreated = false;
+  // The first make's failure: its stage and status (null and 0 if none).
+  const char* refused_stage = nullptr;
+  unsigned long refused_status = 0;
+  // Why the names are unavailable: the step that failed after the refusal
+  // (kLinkStage, kResetStage or the second make's stage) and its status.
+  const char* unavailable_stage = nullptr;
+  unsigned long unavailable_status = 0;
+};
+
+// make(bool again, const char** stage): 0 once the directory is made and
+// checked, or the failing step's nonzero status, with *stage that step's
+// literal; `again` is false for the first make and true after a removal.
+// remove(bool* link): 0 once nothing is left at the directory's path, or a
+// nonzero status, with *link true if it stopped at a link.
+template <typename MakeStep, typename RemoveStep>
+Preparation PrepareDirectory(MakeStep&& make, RemoveStep&& remove) {
+  Preparation result;
+  const char* stage = nullptr;
+  unsigned long status = make(false, &stage);
+  if (status == 0) {
+    result.available = true;
+    return result;
+  }
+  result.refused_stage = stage;
+  result.refused_status = status;
+  bool link = false;
+  status = remove(&link);
+  if (status != 0) {
+    result.unavailable_stage = link ? kLinkStage : kResetStage;
+    result.unavailable_status = status;
+    return result;
+  }
+  stage = nullptr;
+  status = make(true, &stage);
+  if (status != 0) {
+    result.unavailable_stage = stage;
+    result.unavailable_status = status;
+    return result;
+  }
+  result.available = true;
+  result.recreated = true;
+  return result;
+}
+
 }  // namespace gesher::abstract_transport

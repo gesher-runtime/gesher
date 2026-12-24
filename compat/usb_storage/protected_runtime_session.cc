@@ -28,7 +28,7 @@
 #include "authority_peer.h"
 #include "binder_authority_control.h"
 #include "../binder/android_connect_policy.h"
-#include "../binder/abstract_transport.h"
+#include "../binder/abstract_transport_windows.h"
 #include "file_seal_authority.h"
 #include "binder_listener_factory.h"
 #include "block_session.h"
@@ -240,7 +240,9 @@ DWORD AdoptRuntimeDirectory(const std::wstring& path, PSID runtime_user) {
 // last-startup record is outside the guest runtime/data and is never an input.
 // Do not accept a caller-selected filename, export resources, or change the
 // actual startup result if writing diagnostics fails.
-enum class LifecycleLog { kStartup, kInstallation };
+// kAbstractTransport: the note on the broker's abstract AF_UNIX transport
+// directory, in the environment's logs directory (abstract-transport.log).
+enum class LifecycleLog { kStartup, kInstallation, kAbstractTransport };
 void RecordStartup(const std::wstring& directory, const char* stage, DWORD status,
                    const ProtectedIdentityCleanup& cleanup = {}, const char* launch_stage = "none",
                    const StartupExits& exits = {},
@@ -258,7 +260,8 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
     const LocalMemory security(raw);
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), raw, FALSE};
     const auto path = ExtendedLengthPath(directory +
-        (log == LifecycleLog::kInstallation ? L"\\protected-installation.log" : L"\\protected-startup.log"));
+        (log == LifecycleLog::kInstallation ? L"\\protected-installation.log" :
+         log == LifecycleLog::kAbstractTransport ? L"\\abstract-transport.log" : L"\\protected-startup.log"));
     const Handle file(CreateFileW(path.c_str(),
         FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ,
         &attributes, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -650,8 +653,13 @@ class Session {
   Entry* Root(Entry& entry);
 
   std::wstring directory_, runtime_, root_, data_, stage_, base_environment_, binder_data_, desktop_sid_, owner_state_;
-  // The broker's abstract AF_UNIX transport directory (abstract_transport.h).
+  // The broker's abstract AF_UNIX transport directory (abstract_transport.h),
+  // empty when it is unavailable, and how it was prepared (fixed literals).
   std::wstring abstract_transport_;
+  const char* abstract_transport_stage_ = "data.abstract-transport.ready";
+  DWORD abstract_transport_status_ = ERROR_SUCCESS;
+  const char* abstract_transport_reason_ = nullptr;
+  std::string abstract_transport_note_;
   std::wstring system_view_;
   std::shared_ptr<void> system_view_pins_;
   std::unique_ptr<PortableProfile> portable_;
@@ -1000,19 +1008,49 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   // this environment's own in the protected parent, never a guest's TEMP
   // (root_\tmp\server is the system_server AppContainer's, and with the
   // desktop SID and profile hash in it a transport would not fit sun_path).
-  // A protected root like the others, the broker's account its only grantee.
+  // A protected root like the others, the broker's account its only grantee,
+  // checked as binderd checks it (a protected DACL included). It only holds
+  // transports, which live as long as their broker, so it never stops the
+  // device: a directory that fails is removed and made again, and if that
+  // fails too (or a link is there) binderd starts without it and abstract
+  // names fail with EOPNOTSUPP (abstract_transport.h PrepareDirectory). A
+  // directory that failed a check is never passed to binderd.
   startup_stage_ = "data.abstract-transport.name";
   std::wstring environment_hash;
   status = HashText(root_, &environment_hash);
   if (status != ERROR_SUCCESS) return status;
   abstract_transport_ = abstract_transport::Directory(parent, environment_hash);
   if (abstract_transport_.empty()) return ERROR_INVALID_NAME;
-  startup_stage_ = "data.abstract-transport.validate";
-  status = ValidatePrivateDirectory(abstract_transport_, identity_->sid(), false, desktop_user);
-  if (status != ERROR_SUCCESS) return status;
-  startup_stage_ = "data.abstract-transport.grant";
-  status = container::Grant(abstract_transport_, identity_->sid(), FILE_ALL_ACCESS, true);
-  if (status != ERROR_SUCCESS) return status;
+  const char* refused_reason = nullptr;
+  const auto transport = abstract_transport::PrepareDirectory(
+      [&](bool again, const char** stage) -> unsigned long {
+        startup_stage_ = *stage = "data.abstract-transport.validate";
+        DWORD made = ValidatePrivateDirectory(abstract_transport_, identity_->sid(), false, desktop_user);
+        if (made != ERROR_SUCCESS) {
+          if (!again) refused_reason = private_directory_reason();  // Static literal.
+          return made;
+        }
+        startup_stage_ = *stage = "data.abstract-transport.grant";
+        made = container::Grant(abstract_transport_, identity_->sid(), FILE_ALL_ACCESS, true);
+        if (made != ERROR_SUCCESS) return made;
+        startup_stage_ = *stage = "data.abstract-transport.verify";
+        return abstract_transport::Problem(abstract_transport_, identity_->sid()) ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+      },
+      [&](bool* link) -> unsigned long {
+        startup_stage_ = abstract_transport::kResetStage;
+        return abstract_transport::Remove(abstract_transport_, link);
+      });
+  if (!transport.available) abstract_transport_.clear();
+  // Fixed literals and numbers only; recorded once the logs directory is ready.
+  abstract_transport_stage_ = transport.refused_stage ? transport.refused_stage : "data.abstract-transport.ready";
+  abstract_transport_status_ = transport.refused_status;
+  abstract_transport_reason_ = refused_reason;
+  abstract_transport_note_ = transport.available ? (transport.recreated ? " abstract_transport=recreated" :
+      " abstract_transport=ready") : " abstract_transport=unavailable";
+  if (transport.unavailable_stage) {
+    abstract_transport_note_ += std::string(" unavailable_stage=") + transport.unavailable_stage +
+        " unavailable_win32=" + std::to_string(transport.unavailable_status);
+  }
   std::wstring profile_name;
   startup_stage_ = "data.server-profile-name";
   status = ProtectedProfileName(desktop_sid_, {}, {}, &profile_name);
@@ -1050,6 +1088,11 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     status = container::Grant(path, identity_->sid(), FILE_ALL_ACCESS, true);
     if (status != ERROR_SUCCESS) return status;
   }
+  // How the transport directory was prepared, in logs\abstract-transport.log:
+  // its first refusal's stage, status and reason (or .ready), then
+  // ready/recreated/unavailable and, if unavailable, the step that failed.
+  RecordStartup(root_ + L"\\logs", abstract_transport_stage_, abstract_transport_status_, {}, "none", {},
+                abstract_transport_note_, nullptr, LifecycleLog::kAbstractTransport, abstract_transport_reason_);
   startup_stage_ = "data.server-acls";
   for (const auto& path : {root_, data_, stage_, root_ + L"\\logs", root_ + L"\\tmp",
                           data_ + L"\\media", data_ + L"\\media\\0",
@@ -3009,8 +3052,10 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   SID_AND_ATTRIBUTES caps[] = {{runtime_capability_.value, SE_GROUP_ENABLED}};
   const SECURITY_CAPABILITIES capabilities{service_profile_->sid.value, caps, 1, 0};
   const std::wstring broker_image = runtime_ + L"\\binderd.exe";
+  // Without a usable transport directory binderd gets none, and abstract
+  // AF_UNIX names are unavailable (EOPNOTSUPP); see PrepareData.
   const std::wstring broker_arguments = L"--gesher-protected-binder " + registration + L" " + listeners + L" " + binder_data_ + L" --desktop-media-authority " + media_locator +
-      L" --abstract-transport " + Quote(abstract_transport_);
+      (abstract_transport_.empty() ? std::wstring() : L" --abstract-transport " + Quote(abstract_transport_));
   const AuthorityLaunchSpec broker_spec{broker_image.c_str(), runtime_.c_str(), broker_arguments,
       broker_environment, {}, identity_->sid(), identity_->session(), &cleanup_.profile_error, broker_job_.get()};
   startup_stage_ = "runtime.create-binder-broker";

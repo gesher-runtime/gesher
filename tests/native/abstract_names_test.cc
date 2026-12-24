@@ -13,6 +13,10 @@
 //   unix(7):              "Abstract sockets automatically disappear when all
 //                          open references to the socket are closed."
 //
+// And how the protected session prepares the broker's transport directory
+// (abstract_transport.h PrepareDirectory): a directory it cannot use is
+// removed and made again, or the names are unavailable; startup goes on.
+//
 // Portable: no Windows headers. Built on Linux by tools/test_abstract_names.py
 // and on Windows by ci.yml windows-host-contracts (cl /std:c++17 /W4 /WX).
 
@@ -26,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -371,6 +376,98 @@ void TransportDirectoryFitsSunPath() {
         "transport: a directory that is not printable ASCII is refused");
 }
 
+// How the protected session prepares the directory (abstract_transport.h
+// PrepareDirectory) when it cannot use it: remove it, make it again, and
+// otherwise start binderd without it. Never stop startup, and never pass a
+// directory that failed a check. Win32 statuses, as the session's steps
+// return them.
+struct FakeDirectory {
+  // Each make's result in turn (0 succeeds), with the stage it stops at.
+  std::vector<unsigned long> makes;
+  const char* failing_stage = "data.abstract-transport.verify";
+  unsigned long removal = 0;
+  bool removal_link = false;
+  int made = 0, removed = 0;
+  bool again_seen = false;
+  gesher::abstract_transport::Preparation Run() {
+    return gesher::abstract_transport::PrepareDirectory(
+        [this](bool again, const char** stage) -> unsigned long {
+          if (again != (made > 0)) again_seen = true;  // `again` must say whether it was removed
+          const unsigned long status = made < static_cast<int>(makes.size()) ? makes[static_cast<size_t>(made)] : 0;
+          ++made;
+          *stage = status ? failing_stage : "data.abstract-transport.verify";
+          return status;
+        },
+        [this](bool* link) -> unsigned long {
+          ++removed;
+          *link = removal_link;
+          return removal;
+        });
+  }
+};
+
+void TransportDirectoryNeverStopsStartup() {
+  namespace transport = gesher::abstract_transport;
+  {
+    FakeDirectory directory;
+    directory.makes = {0};
+    const auto result = directory.Run();
+    Check(result.available && !result.recreated && !result.refused_stage && !result.unavailable_stage &&
+              directory.made == 1 && directory.removed == 0,
+          "transport preparation: a directory that serves is used as it is, never removed");
+  }
+  {
+    // Explorer's Continue left an entry for the desktop user (win32=5,
+    // ace_desktop_user): removed and made again.
+    FakeDirectory directory;
+    directory.makes = {5, 0};
+    directory.failing_stage = "data.abstract-transport.validate";
+    const auto result = directory.Run();
+    Check(result.available && result.recreated && result.refused_status == 5 &&
+              std::string_view(result.refused_stage) == "data.abstract-transport.validate" &&
+              !result.unavailable_stage && directory.made == 2 && directory.removed == 1 && !directory.again_seen,
+          "transport preparation: a refused directory is removed and made again");
+  }
+  {
+    // A junction or symbolic link at the path or in it: nothing is made again.
+    FakeDirectory directory;
+    directory.makes = {5, 0};
+    directory.removal = 4395;  // ERROR_REPARSE_POINT_ENCOUNTERED
+    directory.removal_link = true;
+    const auto result = directory.Run();
+    Check(!result.available && !result.recreated && directory.made == 1 && directory.removed == 1 &&
+              std::string_view(result.unavailable_stage) == transport::kLinkStage &&
+              result.unavailable_status == 4395 && result.refused_status == 5,
+          "transport preparation: a link makes the names unavailable, never followed or made again");
+  }
+  {
+    FakeDirectory directory;
+    directory.makes = {5, 0};
+    directory.removal = 32;  // ERROR_SHARING_VIOLATION
+    const auto result = directory.Run();
+    Check(!result.available && directory.made == 1 &&
+              std::string_view(result.unavailable_stage) == transport::kResetStage && result.unavailable_status == 32,
+          "transport preparation: a removal that fails makes the names unavailable");
+  }
+  {
+    FakeDirectory directory;
+    directory.makes = {5, 1314};  // the second make fails too (ERROR_PRIVILEGE_NOT_HELD)
+    directory.failing_stage = "data.abstract-transport.grant";
+    const auto result = directory.Run();
+    Check(!result.available && !result.recreated && directory.made == 2 && directory.removed == 1 &&
+              std::string_view(result.unavailable_stage) == "data.abstract-transport.grant" &&
+              result.unavailable_status == 1314,
+          "transport preparation: a directory that fails again is not used, and startup goes on");
+  }
+  {
+    FakeDirectory directory;
+    directory.makes = {5, 5, 0};
+    const auto result = directory.Run();
+    Check(!result.available && directory.made == 2 && directory.removed == 1,
+          "transport preparation: one removal and one more make, no loop");
+  }
+}
+
 int main() {
   BindTakesTheNameForEveryCaller();
   NamesAreBytes();
@@ -383,6 +480,7 @@ int main() {
   NativeResolutionFollowsLinuxOrder();
   RouteKeepsOneNamespacePerEnvironment();
   TransportDirectoryFitsSunPath();
+  TransportDirectoryNeverStopsStartup();
   std::printf("abstract names: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

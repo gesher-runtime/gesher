@@ -9,11 +9,15 @@
 // it creates every protected root (protected_private_directory.h
 // PrivateDirectory: owned by SYSTEM, a protected DACL of SYSTEM and
 // Administrators, then the broker's account granted with inheritance), and
-// refuses one owned by anyone but SYSTEM or Administrators or granting anyone
-// else. binderd checks the same before it binds anything there (Problem).
+// then checks it exactly as binderd will (Problem). A directory that fails
+// (another owner, another trustee, an inherited DACL: Explorer's Continue,
+// say) is removed with what is in it and made again (Remove); a link there,
+// or a second failure, and binderd starts without one (abstract_transport.h
+// PrepareDirectory). binderd checks it again before it binds anything there.
 // No AppContainer, package or other account is granted the directory or, by
 // inheritance, a transport in it: no application can open or connect to a
-// transport file, and none ever held a handle to the directory. The broker connects a client's socket to a
+// transport file, and none ever held a handle to the directory. The broker
+// connects a client's socket to a
 // transport itself, with its own token (abstract_native.h Table::Connect);
 // the application listens and accepts on its own socket, which needs no
 // access to the file.
@@ -22,16 +26,20 @@
 // whose owner is SYSTEM, Administrators or the broker's account and whose DACL
 // is protected and grants those three only (and OWNER RIGHTS no more than
 // READ_CONTROL, as PrivateDirectory accepts); anything else is refused, not
-// repaired, since only an administrator could have put it in the protected
-// parent.
+// repaired: repairing it is the session's (Remove), before binderd starts.
 //
 // Header-only, Win32: binderd and a Windows host test include it unchanged
 // (cl /std:c++17 /W4 /WX, and llvm-mingw -Werror).
 
 #include <windows.h>
 #include <aclapi.h>
+#include <winternl.h>
 
+#include <cstddef>
 #include <string>
+#include <vector>
+
+#include "abstract_transport.h"
 
 namespace gesher::abstract_transport {
 
@@ -97,6 +105,215 @@ inline const char* Problem(const std::wstring& path, PSID broker) {
   }
   CloseHandle(directory);
   return problem;
+}
+
+// --- removing a directory the session refused (abstract_transport.h) ------
+
+// IO_REPARSE_TAG_AF_UNIX: an AF_UNIX socket file, which every transport is.
+inline constexpr DWORD kAfUnixReparseTag = 0x80000023;
+// Bounds of a removal: nested directories, and entries in all.
+inline constexpr unsigned kRemoveDepth = 8;
+inline constexpr size_t kRemoveEntries = 4096;
+
+namespace remove_internal {
+
+// NtCreateFile's options (winternl.h names some of them, not all SDKs alike).
+inline constexpr ULONG kOpen = 0x00000001;              // FILE_OPEN
+inline constexpr ULONG kSynchronousIo = 0x00000020;     // FILE_SYNCHRONOUS_IO_NONALERT
+inline constexpr ULONG kOpenReparsePoint = 0x00200000;  // FILE_OPEN_REPARSE_POINT
+inline constexpr ULONG kCaseInsensitive = 0x00000040;   // OBJ_CASE_INSENSITIVE
+// FILE_INFO_BY_HANDLE_CLASS FileDispositionInfoEx and its flags (Windows 10
+// 1607 and later), declared here since older SDK settings leave them out.
+inline constexpr int kDispositionInfoEx = 21;
+inline constexpr ULONG kDispositionDelete = 0x00000001;
+inline constexpr ULONG kDispositionPosix = 0x00000002;
+inline constexpr ULONG kDispositionIgnoreReadOnly = 0x00000010;
+
+struct File {
+  HANDLE value = INVALID_HANDLE_VALUE;
+  File() = default;
+  explicit File(HANDLE raw) : value(raw) {}
+  File(const File&) = delete;
+  File& operator=(const File&) = delete;
+  ~File() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+  bool valid() const { return value && value != INVALID_HANDLE_VALUE; }
+};
+
+inline DWORD NtError(NTSTATUS status) {
+  using Convert = ULONG(WINAPI*)(NTSTATUS);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto convert = ntdll ? reinterpret_cast<Convert>(reinterpret_cast<void*>(
+      GetProcAddress(ntdll, "RtlNtStatusToDosError"))) : nullptr;
+  const DWORD error = convert ? convert(status) : ERROR_GEN_FAILURE;
+  return error ? error : ERROR_GEN_FAILURE;
+}
+
+// Opens `name`, one component, relative to the pinned `parent`, never
+// through a link (the link itself is opened; Kind refuses it).
+inline DWORD OpenChild(HANDLE parent, const std::wstring& name, File* result) {
+  using Create = NTSTATUS(WINAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+                                   PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto create = ntdll ? reinterpret_cast<Create>(reinterpret_cast<void*>(
+      GetProcAddress(ntdll, "NtCreateFile"))) : nullptr;
+  if (!create) return ERROR_PROC_NOT_FOUND;
+  if (name.empty() || name.size() > 255 || name.find_first_of(L"\\/:") != std::wstring::npos ||
+      name.find(L'\0') != std::wstring::npos || name == L"." || name == L"..") return ERROR_INVALID_NAME;
+  UNICODE_STRING text{};
+  text.Length = text.MaximumLength = static_cast<USHORT>(name.size() * sizeof(wchar_t));
+  text.Buffer = const_cast<wchar_t*>(name.c_str());
+  OBJECT_ATTRIBUTES attributes{};
+  attributes.Length = sizeof(attributes);
+  attributes.RootDirectory = parent;
+  attributes.ObjectName = &text;
+  attributes.Attributes = kCaseInsensitive;
+  IO_STATUS_BLOCK io{};
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  const NTSTATUS status = create(&handle, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attributes, &io, nullptr, 0,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, kOpen, kOpenReparsePoint | kSynchronousIo, nullptr, 0);
+  if (status < 0) return NtError(status);
+  result->value = handle;
+  return ERROR_SUCCESS;
+}
+
+// The entries directly in the pinned `directory`, at most `budget` of them.
+inline DWORD Entries(HANDLE directory, size_t budget, std::vector<std::wstring>* names) {
+  alignas(FILE_ID_BOTH_DIR_INFO) BYTE buffer[16384];
+  bool restart = true;
+  for (;;) {
+    if (!GetFileInformationByHandleEx(directory, restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo,
+                                      buffer, sizeof(buffer))) {
+      const DWORD error = GetLastError();
+      return error == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : error;
+    }
+    restart = false;
+    size_t offset = 0;
+    for (;;) {
+      if (offset > sizeof(buffer) - offsetof(FILE_ID_BOTH_DIR_INFO, FileName)) return ERROR_INVALID_DATA;
+      const auto* item = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer + offset);
+      if (item->FileNameLength % sizeof(wchar_t) ||
+          item->FileNameLength > sizeof(buffer) - offset - offsetof(FILE_ID_BOTH_DIR_INFO, FileName)) {
+        return ERROR_INVALID_DATA;
+      }
+      std::wstring name(item->FileName, item->FileNameLength / sizeof(wchar_t));
+      if (name != L"." && name != L"..") {
+        if (names->size() >= budget) return ERROR_NOT_ENOUGH_QUOTA;
+        names->push_back(std::move(name));
+      }
+      if (!item->NextEntryOffset) break;
+      if (item->NextEntryOffset > sizeof(buffer) - offset) return ERROR_INVALID_DATA;
+      offset += item->NextEntryOffset;
+    }
+  }
+}
+
+// Deletes the object `file` names, at once where the volume allows it (POSIX
+// semantics: the name is gone before the handle closes).
+inline DWORD Delete(HANDLE file) {
+  struct { ULONG Flags; } extended{kDispositionDelete | kDispositionPosix | kDispositionIgnoreReadOnly};
+  if (SetFileInformationByHandle(file, static_cast<FILE_INFO_BY_HANDLE_CLASS>(kDispositionInfoEx),
+                                 &extended, sizeof(extended))) return ERROR_SUCCESS;
+  const DWORD error = GetLastError();
+  if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION) {
+    return error;
+  }
+  FILE_DISPOSITION_INFO plain{};
+  plain.DeleteFile = TRUE;
+  if (SetFileInformationByHandle(file, FileDispositionInfo, &plain, sizeof(plain))) return ERROR_SUCCESS;
+  const DWORD refused = GetLastError();
+  if (refused != ERROR_ACCESS_DENIED) return refused;
+  // Read-only, where Windows (before 10 1809) cannot ignore it: clear the
+  // attribute on the same object (no name is resolved), then delete it.
+  const File writable(ReOpenFile(file, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
+  FILE_BASIC_INFO basic{};
+  if (!writable.valid() || !GetFileInformationByHandleEx(writable.value, FileBasicInfo, &basic, sizeof(basic)) ||
+      !(basic.FileAttributes & FILE_ATTRIBUTE_READONLY)) return refused;
+  basic.FileAttributes &= ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY);
+  if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+  basic.CreationTime.QuadPart = basic.LastAccessTime.QuadPart = 0;  // 0: unchanged
+  basic.LastWriteTime.QuadPart = basic.ChangeTime.QuadPart = 0;
+  if (!SetFileInformationByHandle(writable.value, FileBasicInfo, &basic, sizeof(basic))) return refused;
+  return SetFileInformationByHandle(file, FileDispositionInfo, &plain, sizeof(plain)) ? ERROR_SUCCESS : GetLastError();
+}
+
+// What the pinned `file` is: a directory, a transport (a plain or AF_UNIX
+// file with one name), or a link (any other reparse point, or a second
+// hard link) that the removal refuses.
+inline DWORD Kind(HANDLE file, bool* directory, bool* link) {
+  *directory = false;
+  *link = false;
+  FILE_ATTRIBUTE_TAG_INFO tag{};
+  BY_HANDLE_FILE_INFORMATION information{};
+  if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) ||
+      !GetFileInformationByHandle(file, &information)) return GetLastError();
+  *directory = (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  if (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+    *link = *directory || tag.ReparseTag != kAfUnixReparseTag;
+  }
+  if (!*directory && information.nNumberOfLinks != 1) *link = true;
+  return *link ? ERROR_REPARSE_POINT_ENCOUNTERED : ERROR_SUCCESS;
+}
+
+// Removes everything in the pinned `directory`, then the directory.
+inline DWORD RemoveTree(HANDLE directory, unsigned depth, size_t* budget, bool* link) {
+  std::vector<std::wstring> names;
+  DWORD status = Entries(directory, *budget, &names);
+  if (status != ERROR_SUCCESS) return status;
+  *budget -= names.size();
+  for (const auto& name : names) {
+    File child;
+    status = OpenChild(directory, name, &child);
+    if (status == ERROR_FILE_NOT_FOUND) continue;  // gone since it was listed
+    if (status != ERROR_SUCCESS) return status;
+    bool is_directory = false;
+    status = Kind(child.value, &is_directory, link);
+    if (status != ERROR_SUCCESS) return status;
+    if (!is_directory) {
+      status = Delete(child.value);
+    } else if (depth == 0) {
+      return ERROR_NOT_ENOUGH_QUOTA;
+    } else {
+      // The same directory again, from the pinned handle (no name is
+      // resolved), now able to list it.
+      const File listing(ReOpenFile(child.value, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
+      if (!listing.valid()) return GetLastError();
+      status = RemoveTree(listing.value, depth - 1, budget, link);
+    }
+    if (status != ERROR_SUCCESS) return status;
+  }
+  return Delete(directory);
+}
+
+}  // namespace remove_internal
+
+// Removes the transport directory at `path` and everything in it, for a
+// directory the session refused (abstract_transport.h PrepareDirectory).
+// The directory is pinned, and every entry is opened relative to its pinned
+// parent without following a link. Transports (AF_UNIX socket files), plain
+// files and plain directories are removed; a reparse point of any other kind
+// or a file with a second hard link, at the path or in it, stops the removal
+// with *link set (the rest is left as it is), as do more than kRemoveDepth
+// levels or kRemoveEntries entries (ERROR_NOT_ENOUGH_QUOTA). 0 if nothing is
+// left at `path`, including when nothing was there.
+inline DWORD Remove(const std::wstring& path, bool* link) {
+  *link = false;
+  remove_internal::File directory(CreateFileW(path.c_str(), DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES |
+      SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (!directory.valid()) {
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+  }
+  bool is_directory = false;
+  DWORD status = remove_internal::Kind(directory.value, &is_directory, link);
+  if (status != ERROR_SUCCESS) return status;
+  // A file in the directory's place, with one name, is removed as well.
+  if (!is_directory) return remove_internal::Delete(directory.value);
+  size_t budget = kRemoveEntries;
+  return remove_internal::RemoveTree(directory.value, kRemoveDepth, &budget, link);
 }
 
 }  // namespace gesher::abstract_transport
