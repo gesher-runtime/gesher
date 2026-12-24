@@ -367,10 +367,12 @@ void AbstractNamespace(const std::string& launch_temp, const std::string& forged
         after.data_root == frozen.data_root,
         "abstract namespace identity ignores a later change of the environment");
 
+  // A standalone process's names live in its launch TEMP, keyed by its launch
+  // data root (abstract_unix.h ScopeFor); no application identity takes part.
   const abstract_unix::Scope launch_scope =
-      abstract_unix::ScopeFor(launch_temp_wide, "com.test.app", gesher::ExternalStorageDataRoot());
+      abstract_unix::ScopeFor(launch_temp_wide, gesher::ExternalStorageDataRoot());
   const abstract_unix::Scope forged_scope =
-      abstract_unix::ScopeFor(std::wstring(forged_temp.begin(), forged_temp.end()), "com.victim",
+      abstract_unix::ScopeFor(std::wstring(forged_temp.begin(), forged_temp.end()),
                               std::wstring(forged_data.begin(), forged_data.end()));
   auto HiddenFile = [](const abstract_unix::Scope& scope, const char* name, size_t length) {
     abstract_unix::Target target;
@@ -393,9 +395,9 @@ void AbstractNamespace(const std::string& launch_temp, const std::string& forged
     Check(server >= 0, "abstract: server socket");
     Check(bind(server, reinterpret_cast<sockaddr*>(&address), length) == 0, "abstract: bind in the launch namespace");
     Check(Exists(HiddenFile(launch_scope, entry.name, entry.length)),
-          "abstract: the name lives in the launch TEMP under the launch package");
+          "abstract: the name lives in the launch TEMP under the launch data root");
     Check(!Exists(HiddenFile(forged_scope, entry.name, entry.length)),
-          "abstract: nothing is published in the forged TEMP or under the forged package");
+          "abstract: nothing is published in the forged TEMP or under the forged data root");
     Check(listen(server, 1) == 0, "abstract: listen");
     int client = socket(AF_UNIX, SOCK_STREAM, 0);
     Check(client >= 0 && connect(client, reinterpret_cast<sockaddr*>(&address), length) == 0,

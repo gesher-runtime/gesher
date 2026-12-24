@@ -104,6 +104,63 @@ inline int WsaErrno(int error) {
 
 inline SOCKET AsSocket(HANDLE socket) { return reinterpret_cast<SOCKET>(socket); }
 
+// Winsock's functions that are named like Linux ones, looked up in
+// ws2_32.dll as binderd's own Winsock() and gesher-base's winsock.cc do
+// (docs/decisions/0009-socket-fds.md): binderd links gesher-base, which
+// defines bind, connect, getsockname, getpeername and getsockopt for its own
+// fds, and the import library member that provides __imp_bind also defines
+// bind, so importing them here would not link. A function that cannot be
+// found fails its call with WSASYSCALLFAILURE.
+struct Winsock {
+  int (WSAAPI* bind)(SOCKET, const sockaddr*, int) = nullptr;
+  int (WSAAPI* connect)(SOCKET, const sockaddr*, int) = nullptr;
+  int (WSAAPI* getsockname)(SOCKET, sockaddr*, int*) = nullptr;
+  int (WSAAPI* getpeername)(SOCKET, sockaddr*, int*) = nullptr;
+  int (WSAAPI* getsockopt)(SOCKET, int, int, char*, int*) = nullptr;
+};
+
+namespace detail {
+
+template <typename Function>
+void Find(HMODULE module, const char* name, Function* function) {
+  *function = module ? reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module, name))) : nullptr;
+}
+
+inline int Unavailable() {
+  WSASetLastError(WSASYSCALLFAILURE);
+  return SOCKET_ERROR;
+}
+
+}  // namespace detail
+
+inline const Winsock& Ws() {
+  static const Winsock api = [] {
+    Winsock found;
+    const HMODULE module = LoadLibraryW(L"ws2_32.dll");
+    detail::Find(module, "bind", &found.bind);
+    detail::Find(module, "connect", &found.connect);
+    detail::Find(module, "getsockname", &found.getsockname);
+    detail::Find(module, "getpeername", &found.getpeername);
+    detail::Find(module, "getsockopt", &found.getsockopt);
+    return found;
+  }();
+  return api;
+}
+
+inline int NativeBind(SOCKET socket, const sockaddr* address, int length) {
+  return Ws().bind ? Ws().bind(socket, address, length) : detail::Unavailable();
+}
+inline int NativeConnect(SOCKET socket, const sockaddr* address, int length) {
+  return Ws().connect ? Ws().connect(socket, address, length) : detail::Unavailable();
+}
+inline int NativeName(SOCKET socket, bool peer, sockaddr* address, int* length) {
+  const auto query = peer ? Ws().getpeername : Ws().getsockname;
+  return query ? query(socket, address, length) : detail::Unavailable();
+}
+inline int NativeOption(SOCKET socket, int level, int option, char* value, int* length) {
+  return Ws().getsockopt ? Ws().getsockopt(socket, level, option, value, length) : detail::Unavailable();
+}
+
 namespace detail {
 
 using QueryObject = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
@@ -162,7 +219,7 @@ inline void CloseForeign(HANDLE handle) {
 inline bool UnixStream(HANDLE socket) {
   WSAPROTOCOL_INFOW info{};
   int size = sizeof(info);
-  return getsockopt(AsSocket(socket), SOL_SOCKET, SO_PROTOCOL_INFOW, reinterpret_cast<char*>(&info), &size) == 0 &&
+  return NativeOption(AsSocket(socket), SOL_SOCKET, SO_PROTOCOL_INFOW, reinterpret_cast<char*>(&info), &size) == 0 &&
          info.iAddressFamily == AF_UNIX && info.iSocketType == SOCK_STREAM;
 }
 
@@ -170,7 +227,7 @@ inline bool UnixStream(HANDLE socket) {
 inline bool Listening(HANDLE socket) {
   BOOL listening = FALSE;
   int size = sizeof(listening);
-  return getsockopt(AsSocket(socket), SOL_SOCKET, SO_ACCEPTCONN, reinterpret_cast<char*>(&listening), &size) == 0 &&
+  return NativeOption(AsSocket(socket), SOL_SOCKET, SO_ACCEPTCONN, reinterpret_cast<char*>(&listening), &size) == 0 &&
          listening != FALSE;
 }
 
@@ -253,7 +310,7 @@ inline std::string TransportPrefix(const std::string& directory, const char** re
 inline bool Named(HANDLE socket) {
   SOCKADDR_STORAGE storage{};
   int size = sizeof(storage);
-  if (getsockname(AsSocket(socket), reinterpret_cast<sockaddr*>(&storage), &size) != 0) return false;
+  if (NativeName(AsSocket(socket), false, reinterpret_cast<sockaddr*>(&storage), &size) != 0) return false;
   const auto* bytes = reinterpret_cast<const char*>(&storage) + sizeof(ADDRESS_FAMILY);
   return size > static_cast<int>(sizeof(ADDRESS_FAMILY)) && bytes[0] != '\0';
 }
@@ -333,7 +390,7 @@ class Table {
     if (const int reserved = names_.Bind(name, id, owner); reserved != 0) return reserved;
     SOCKADDR_STORAGE storage{};
     const int length = Address(path, &storage);
-    if (bind(AsSocket(socket), reinterpret_cast<const sockaddr*>(&storage), length) != 0) {
+    if (NativeBind(AsSocket(socket), reinterpret_cast<const sockaddr*>(&storage), length) != 0) {
       const int error = WsaErrno(WSAGetLastError());
       names_.Release(id);
       return error;
@@ -379,7 +436,7 @@ class Table {
     }
     SOCKADDR_STORAGE storage{};
     const int length = Address(path, &storage);
-    int error = connect(AsSocket(socket), reinterpret_cast<const sockaddr*>(&storage), length) == 0
+    int error = NativeConnect(AsSocket(socket), reinterpret_cast<const sockaddr*>(&storage), length) == 0
                     ? 0 : WSAGetLastError();
     if (error == WSAEWOULDBLOCK || error == WSAEINPROGRESS) {
       // A non-blocking socket: Linux's AF_UNIX connect completes at once.
@@ -388,7 +445,7 @@ class Table {
       int result = 0, size = sizeof(result);
       if (ready <= 0) {
         error = WSAEWOULDBLOCK;
-      } else if (getsockopt(AsSocket(socket), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&result), &size) != 0) {
+      } else if (NativeOption(AsSocket(socket), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&result), &size) != 0) {
         error = WSAGetLastError();
       } else {
         error = result;
@@ -414,7 +471,7 @@ class Table {
     SOCKADDR_STORAGE storage{};
     int size = sizeof(storage);
     auto* address = reinterpret_cast<sockaddr*>(&storage);
-    if ((peer ? getpeername : getsockname)(AsSocket(socket), address, &size) != 0) {
+    if (NativeName(AsSocket(socket), peer, address, &size) != 0) {
       return WsaErrno(WSAGetLastError());
     }
     const auto* bytes = reinterpret_cast<const char*>(&storage) + sizeof(ADDRESS_FAMILY);
