@@ -1120,6 +1120,46 @@
       "en": "The protected runtime was not installed: it needs the Microsoft Edge WebView2 Runtime installed for all users. Install WebView2 for all users as administrator, then try again.",
       "he": "רכיב ההפעלה המוגן לא הותקן: הוא דורש ש־Microsoft Edge WebView2 Runtime יהיה מותקן לכל המשתמשים. יש להתקין את WebView2 לכל המשתמשים כמנהל, ואז לנסות שוב."
     },
+    "cp_protected_runtime_update_heading": {
+      "en": "The protected runtime on this PC is older than this Gesher",
+      "he": "רכיב ההפעלה המוגן במחשב זה ישן יותר מגרסת גשר זו"
+    },
+    "cp_protected_runtime_update_note": {
+      "en": "Updating portable Gesher does not update the protected runtime installed on this PC, so some apps and actions may fail until it is updated. Updating stops the device and closes open Android apps, and needs administrator approval.",
+      "he": "עדכון של גשר הנייד אינו מעדכן את רכיב ההפעלה המוגן שמותקן במחשב זה, ולכן חלק מהאפליקציות והפעולות עלולות להיכשל עד שיעודכן. העדכון עוצר את המערכת וסוגר אפליקציות אנדרואיד פתוחות, ודורש אישור מנהל."
+    },
+    "cp_protected_runtime_update_button": {
+      "en": "Update protected runtime",
+      "he": "עדכון רכיב ההפעלה המוגן"
+    },
+    "cp_protected_runtime_update_confirm": {
+      "en": "Updating the protected runtime stops the device and closes open Android apps. Update now?",
+      "he": "עדכון רכיב ההפעלה המוגן עוצר את המערכת וסוגר אפליקציות אנדרואיד פתוחות. לעדכן עכשיו?"
+    },
+    "cp_protected_runtime_update_running": {
+      "en": "Updating the protected runtime…",
+      "he": "מעדכן את רכיב ההפעלה המוגן…"
+    },
+    "cp_protected_runtime_update_done": {
+      "en": "The protected runtime is updated. Start the device now?",
+      "he": "רכיב ההפעלה המוגן עודכן. להפעיל את המערכת עכשיו?"
+    },
+    "cp_protected_runtime_update_finished": {
+      "en": "The protected runtime is updated.",
+      "he": "רכיב ההפעלה המוגן עודכן."
+    },
+    "cp_protected_runtime_update_cancelled": {
+      "en": "Administrator approval was not given. The protected runtime was not updated.",
+      "he": "לא ניתן אישור מנהל. רכיב ההפעלה המוגן לא עודכן."
+    },
+    "cp_protected_runtime_update_failed": {
+      "en": "The protected runtime was not updated (code {0}). Export diagnostics and ask for help.",
+      "he": "רכיב ההפעלה המוגן לא עודכן (קוד {0}). יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_protected_runtime_update_webview2": {
+      "en": "The protected runtime was not updated: it needs the Microsoft Edge WebView2 Runtime installed for all users. Install WebView2 for all users as administrator, then try again.",
+      "he": "רכיב ההפעלה המוגן לא עודכן: הוא דורש ש־Microsoft Edge WebView2 Runtime יהיה מותקן לכל המשתמשים. יש להתקין את WebView2 לכל המשתמשים כמנהל, ואז לנסות שוב."
+    },
     "cp_start_permission_help": {
       "en": "Windows denied access while starting the device. If Gesher's protected data folder was opened in File Explorer and Continue was chosen, Windows added a permission for your account that the protected system refuses. Repair permissions checks Gesher's startup record and removes only that permission. Do not change folder permissions manually or delete data.",
       "he": "Windows מנע גישה בזמן הפעלת המערכת. אם תיקיית הנתונים המוגנת של גשר נפתחה בסייר הקבצים ונבחר \"המשך\", Windows הוסיף לחשבון שלך הרשאה שהמערכת המוגנת דוחה. \"תיקון הרשאות\" בודק את רשומת ההפעלה של גשר ומסיר רק את ההרשאה הזו. אין לשנות הרשאות תיקיות ידנית או למחוק נתונים."

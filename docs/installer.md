@@ -57,7 +57,20 @@ shown with its code, or as the missing all-users WebView2 Runtime when the log
 gives that reason; after success the status refreshes and the Control Center
 offers to start the device. A standard installation shows no button: its Setup
 installs the runtime itself and fails if it could not, so running Setup again
-repairs it (`gesher-panel-protected-runtime.ps1`,
+repairs it. Updating the portable package does not update an installed protected
+runtime either, and operations added in newer versions can fail against an older
+one. So when the runtime is installed and its version is older than the portable
+package's (the runtime's `DisplayVersion` in its Inno Setup uninstall key
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D1A18A54-DB1F-44C8-BD7E-1402AF2E9531}_is1`,
+64-bit view, against `gesher-version.ini` beside the runtime files, both read
+without elevation and only on a full dashboard refresh, never by the live status
+refresh), the home screen shows an "Update protected runtime" card instead. Its
+button runs the same `protected-runtime-setup.exe` command the same way, with
+the update's texts. The runtime's Setup stops the installed runtime before
+replacing it, which stops a running device and its apps, so with the device
+running the Control Center asks first; after success it offers to start the
+device. An unreadable or unparsable version on either side, an equal version or
+a newer installed runtime shows no card (`gesher-panel-protected-runtime.ps1`,
 `tests/windows/shell/ControlPanelProtectedRuntimeChecks.ps1`). A copied
 profile preserves Android data and keys, but Windows document/drive selections
 and app-isolation exceptions require fresh consent on the destination PC.
