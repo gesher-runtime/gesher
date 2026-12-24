@@ -1073,8 +1073,17 @@ HANDLE binder_endpoint::OpenAudioCapture(bool info_only) {
   return OpenRecordDevice(wire::kAudioCapture, info_only);
 }
 
+bool binder_endpoint::UsesBrokeredCamera() {
+  // A developer device's guests carry a Startup record (IsGuest); installed
+  // private applications have the authority's sealed bootstrap instead, which
+  // IsGuest() does not see. Both must use the desktop camera broker instead of
+  // opening Media Foundation inside their AppContainer.
+  return Current().IsGuest() || IsInstalledApplication();
+}
+
 HANDLE binder_endpoint::OpenCamera(bool info_only) {
-  return OpenRecordDevice(wire::kCamera, info_only);
+  if (!UsesBrokeredCamera()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(wire::kCamera, info_only);
 }
 
 bool binder_endpoint::UsesBrokeredNfcSessions() {

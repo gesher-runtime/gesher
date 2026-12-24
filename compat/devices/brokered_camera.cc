@@ -328,7 +328,7 @@ HRESULT OpenSuccess(CaptureBackend backend) {
 }
 
 constexpr ULONGLONG kAuthorizationProbeMs = 50;
-constexpr DWORD kCommandPollMs = 5;
+constexpr DWORD kCommandPollMs = 1;
 
 // `device`'s sizes a guest can read as NV12, at most kMaxModes, each with its rates.
 std::vector<ListedSize> ListedSizes(const Device& device) {
@@ -418,14 +418,16 @@ bool AwaitCommand(HANDLE pipe, uint8_t* command, const std::function<bool()>& ke
   for (;;) {
     const auto now = GetTickCount64();
     if (deadline && now >= deadline) return false;
+    bool checked = false;
     if (now >= next_check) {
       if (!keep_capturing()) return false;
       next_check = now + kAuthorizationProbeMs;
+      checked = true;
     }
     DWORD ready = 0;
     if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &ready, nullptr)) return false;
     if (ready) {
-      return keep_capturing() &&
+      return (checked || keep_capturing()) &&
              Transfer(pipe, *command, false, now + kExchangeMs);
     }
     WaitForPipeProgress(kCommandPollMs);
@@ -434,7 +436,9 @@ bool AwaitCommand(HANDLE pipe, uint8_t* command, const std::function<bool()>& ke
 
 bool DeliverFrame(HANDLE pipe, uint8_t* frame, DWORD bytes, ULONGLONG deadline,
                   const std::function<bool()>& keep_capturing) {
-  ULONGLONG next_check = 0;
+  // The caller verified admitted() right after capture->Read(); re-check every
+  // kAuthorizationProbeMs while draining a large frame.
+  ULONGLONG next_check = GetTickCount64() + kAuthorizationProbeMs;
   while (bytes) {
     const ULONGLONG now = GetTickCount64();
     if (now >= deadline) return false;

@@ -214,20 +214,30 @@ void FreeDevices(IMFActivate** devices, UINT32 count) {
 // A source reader over a media source, with video processing (NV12 out); on
 // failure the source is shut down and released.
 HRESULT NewReaderFor(IMFMediaSource** source, IMFSourceReader** reader,
-                     IMFSourceReaderCallback* callback = nullptr) {
+                     IMFSourceReaderCallback* callback = nullptr,
+                     const char** failed_stage = nullptr) {
   const Api& api = GetApi();
   *reader = nullptr;
   IMFAttributes* attributes = nullptr;
+  const char* stage = "reader_attrs";
   HRESULT hr = api.MFCreateAttributes(&attributes, callback == nullptr ? 1 : 2);
-  if (SUCCEEDED(hr)) hr = attributes->SetUINT32(kReaderVideoProcessing, TRUE);
+  if (SUCCEEDED(hr)) {
+    stage = "reader_video_proc";
+    hr = attributes->SetUINT32(kReaderVideoProcessing, TRUE);
+  }
 #ifdef GESHER_CAMERA_BROKER_HOST
   if (SUCCEEDED(hr) && callback != nullptr) {
+    stage = "reader_callback";
     hr = attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, callback);
   }
 #endif
-  if (SUCCEEDED(hr)) hr = api.MFCreateSourceReaderFromMediaSource(*source, attributes, reader);
+  if (SUCCEEDED(hr)) {
+    stage = "source_reader";
+    hr = api.MFCreateSourceReaderFromMediaSource(*source, attributes, reader);
+  }
   SafeRelease(attributes);
   if (FAILED(hr)) {
+    if (failed_stage != nullptr) *failed_stage = stage;
     (*source)->Shutdown();
     SafeRelease(*source);
   }
@@ -236,12 +246,16 @@ HRESULT NewReaderFor(IMFMediaSource** source, IMFSourceReader** reader,
 
 // A source reader over a device's media source.
 HRESULT NewReader(IMFActivate* device, IMFMediaSource** source, IMFSourceReader** reader,
-                  IMFSourceReaderCallback* callback = nullptr) {
+                  IMFSourceReaderCallback* callback = nullptr,
+                  const char** failed_stage = nullptr) {
   *source = nullptr;
   *reader = nullptr;
   HRESULT hr = device->ActivateObject(__uuidof(IMFMediaSource), reinterpret_cast<void**>(source));
-  if (FAILED(hr)) return hr;
-  return NewReaderFor(source, reader, callback);
+  if (FAILED(hr)) {
+    if (failed_stage != nullptr) *failed_stage = "activate";
+    return hr;
+  }
+  return NewReaderFor(source, reader, callback, failed_stage);
 }
 
 // One frame size the device offers and the fastest frame rate it offers at that
@@ -872,8 +886,8 @@ std::vector<Device> FindDevices(std::string* status, bool include_test, bool* re
       }
       IMFMediaSource* source = nullptr;
       IMFSourceReader* reader = nullptr;
-      HRESULT probe = NewReader(devices[i], &source, &reader);
       const char* stage = "reader";
+      HRESULT probe = NewReader(devices[i], &source, &reader, nullptr, &stage);
       if (SUCCEEDED(probe)) {
         stage = "native type";
         SetModes(&d, reader, &probe);
