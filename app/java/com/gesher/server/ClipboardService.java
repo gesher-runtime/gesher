@@ -31,7 +31,9 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Android clipboard policy with Windows clipboard transport. Read access follows
+ * Android clipboard policy with Windows clipboard transport: in this process on the
+ * desktop device, through the desktop-user host on the installed device
+ * ({@link BrokeredClipboard}), through the Windows host for a cohost. Read access follows
  * AOSP ClipboardService: package ownership, configured IME/background permission
  * or actual input focus, effective AppOps mode, then device lock. Writes do not
  * require focus. A task's resumed state is not evidence of Windows input focus.
@@ -148,6 +150,8 @@ public final class ClipboardService extends IClipboard.Default
         mAppOps = pm.appOps();
         mHost = host != null ? host : pm.isCohost()
                 ? new CohostClipboard(() -> mListeners.getRegisteredCallbackCount() != 0)
+                : WindowsHost.brokeredClipboard()
+                ? new BrokeredClipboard(() -> mListeners.getRegisteredCallbackCount() != 0)
                 : new WindowsClipboard();
         mCohost = mHost instanceof CohostClipboard broker ? broker : null;
         mPackageChanges = pm.onPackageChange(pkg -> packageLifetimeChanged(pkg.packageName));

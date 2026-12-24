@@ -57,3 +57,18 @@ The service owns and releases its native subscription, package subscriptions,
 callback registrations and current imported-image cache file. Content-provider
 URIs remain provider URIs; their path is never interpreted as a local image
 file. Direct image transfer accepts BMP data, matching the native DIB bridge.
+
+## The installed device's clipboard host
+
+On the installed device the private system server's AppContainer reaches
+Windows' clipboard only through the desktop-user media host
+(`compat/windows/brokered_clipboard_wire.h`, docs/services.md).
+`tools/test_clipboard_broker.py` runs the protocol's framing, CohostClipboard's
+snapshot layout and the host's dispatch against a test backend on the build
+host. `broker_windows_test.cc` (in `clipboard-access.yml`) runs the host's real
+Windows backend and the system server's client over a private pipe: an app's
+write and its receipt, a Windows copy read back, an unchanged read, clear, an
+invalid request ending the connection, the clip kept after the host ends, and
+an idle host ending with its system server. binderd's relay, the authority's
+launch of `gesher-media-host.exe` and the AppContainer system server need the
+installed device.

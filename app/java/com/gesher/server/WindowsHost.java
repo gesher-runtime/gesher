@@ -234,6 +234,28 @@ public final class WindowsHost {
         return available() ? nativeClipboardSequence() : 0;
     }
 
+    /**
+     * Whether this is the installed device's private system server, whose AppContainer may
+     * not read the desktop user's clipboard in the background or open the foreground
+     * window's process: its clipboard then goes through binderd to the desktop-user media
+     * host ({@link #brokeredClipboardExchange}).
+     */
+    static boolean brokeredClipboard() {
+        if (!available()) return false;
+        try { return nativeBrokeredClipboard(); }
+        catch (UnsatisfiedLinkError unavailable) { return false; }
+    }
+
+    /**
+     * One request of compat/windows/brokered_clipboard_wire.h and its reply's payload;
+     * null when the host refused it or could not be reached.
+     */
+    static byte[] brokeredClipboardExchange(int op, byte[] payload) {
+        if (!available()) return null;
+        try { return nativeBrokeredClipboardExchange(op, payload); }
+        catch (UnsatisfiedLinkError unavailable) { return null; }
+    }
+
     // --- alarms -------------------------------------------------------------------------
 
     /**
@@ -678,6 +700,8 @@ public final class WindowsHost {
     private static native boolean nativeRetainClipboardPublisher();
     private static native void nativeReleaseClipboardPublisher();
     private static native int nativeClipboardSequence();
+    private static native boolean nativeBrokeredClipboard();
+    private static native byte[] nativeBrokeredClipboardExchange(int op, byte[] payload);
     private static native long[] nativeForegroundProcess();
     private static native int nativeSessionLockState();
     private static native boolean nativeLockWorkstation();

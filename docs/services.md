@@ -224,7 +224,7 @@ built in framework.yml).
 | `content` | `ContentService`, `SyncManager` | (none: observers and `notifyChange` in the system server, hwsvc2; apps' sync adapters) |
 | `vibrator_manager` | `VibratorManagerService` | (none: a device without a vibrator; hwsvc2) |
 | `usb` | `UsbService` | (none: AOSP's UsbService with no host, device or port manager, as on an emulator; issue #303) |
-| `clipboard` | `ClipboardService` | CF_UNICODETEXT and CF_HTML, `AddClipboardFormatListener` |
+| `clipboard` | `ClipboardService`, `BrokeredClipboard` (installed device) | CF_UNICODETEXT and CF_HTML, `AddClipboardFormatListener`; on the installed device through the desktop-user `gesher-media-host` (`compat/windows/brokered_clipboard*`) |
 | `notification` | `NotificationManagerService`, `NotificationIcons`, `NotificationStore` | toasts of `Gesher.App.<package>` (WinRT `ToastNotificationManager`), `HKCU\Software\Classes\AppUserModelId\<id>` with `CustomActivator`; Gesher's toast activator (COM, `devsvc_activator.c`; the installer's LocalServer32 runs `gesher-app toast-activated`) |
 | `power` | `PowerManagerService` | `PowerCreateRequest`/`PowerSetRequest` (wake locks), battery saver, PBT_APMSUSPEND/RESUME (screen off/on) |
 | `batteryproperties`, `batterystats`, sticky ACTION_BATTERY_CHANGED | `BatteryService`, `StickyBroadcasts` | `GetSystemPowerStatus` |
@@ -260,7 +260,31 @@ Behaviour, in short (details in the classes' comments and ADR 0038):
   JobParameters), enqueued work, stop after
   10 min, at most 4 at once; `GESHER_JOBS_TIME_SCALE=N` (tests) divides
   periods, flex and backoff.
-- Clipboard: both ways with Windows, text and HTML.
+- Clipboard: both ways with Windows, text and HTML (and images as BMP/DIB):
+  copying in Windows and pasting in an app works, and so does the reverse.
+  Android's read rules stay: only the app whose window has Windows' input
+  focus, the default input method, or a holder of
+  `READ_CLIPBOARD_IN_BACKGROUND` reads the clip, AppOps allowing, and nothing
+  while the Windows session is locked (tests/clipboard/README.md). On the
+  installed device the system server runs in an AppContainer under the
+  runtime's own identity, which Windows does not let read the desktop
+  user's clipboard in the background or open the foreground window's
+  process. There `BrokeredClipboard` asks the desktop-user media host
+  (`gesher-media-host.exe`, Kind `kClipboard`) through binderd
+  (`compat/windows/brokered_clipboard_wire.h`): the host makes only the
+  Windows calls (clipboard sequence, text and HTML, writes and clears, the
+  session's lock state, the foreground window's process id and when it was
+  sampled) and every Android decision stays in `ClipboardService`. The
+  foreground process counts only when this server started it before that
+  sample (`Zygote.startTime`, confirmed running by the authority).
+  Primary-clip listeners there are fed by polling the sequence every 250 ms
+  while any is registered, as for a cohost. Images copied in Windows are not
+  read through the host (an app's image still reaches Windows). Host
+  checks: `tools/test_clipboard_broker.py`; the host on Windows'
+  clipboard: `tests/clipboard/broker_windows_test.cc`
+  (`clipboard-access.yml`). The installed device's end-to-end path
+  (binderd, the authority's launch, the AppContainer system server) still
+  needs installed qualification.
 - Notifications: toasts (title, text or big text, sub text, app icon or a
   bitmap large icon, progress, action buttons; importance none/min/low/
   default/high; ONLY_ALERT_ONCE updates are quiet), cancel and cancelAll

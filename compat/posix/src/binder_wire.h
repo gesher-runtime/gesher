@@ -200,6 +200,11 @@ enum Op : uint32_t {
   // caller. kAttachCapturePolicy (34) stays for a system server that creates
   // its pipe itself.
   kOpenCapturePolicy = 41,
+  // The private system server only: its Windows clipboard through the
+  // desktop-user media host (compat/windows/brokered_clipboard_wire.h). The
+  // payload is {version, 1}; the connection then carries that protocol until
+  // either end closes it.
+  kClipboard = 42,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,

@@ -310,7 +310,9 @@ In the order the apps hit them; each with the run that showed it fixed.
   cancel listeners and `startActivities` keeps only the top activity.
 - **No network state**: ConnectivityManager always says "no network", though
   the app's own sockets work (Windows' network).
-- **Clipboard** is the device's own, not Windows'.
+- **Clipboard**: no longer a gap. The device's clipboard is Windows' both
+  ways (ADR 0038; docs/services.md, which also describes the installed
+  device's path through the desktop-user media host).
 - Stand-in calls the apps make that answer only a default (from the job's
   INFO line): `IActivityClientController.navigateUpTo`,
   `setRequestedOrientation`, `IAlarmManager.remove`,

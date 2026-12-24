@@ -67,6 +67,8 @@ int wmain(int argc, wchar_t** argv) {
   // NFC: the app session (info 0) and the system server's reader count (info 1).
   for (unsigned info : {0u, 1u})
     for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], 8, info, answer);
-  std::puts("production media helper refused denied, malformed and disconnected policy for camera/capture/render/nfc");
+  // The private system server's clipboard (info 1 only): nothing before the live check.
+  for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], 9, 1, answer);
+  std::puts("production media helper refused denied, malformed and disconnected policy for camera/capture/render/nfc/clipboard");
   return 0;
 }

@@ -324,8 +324,10 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
   InputPane.TryShow through IInputPaneInterop::GetForWindow (looked up in
   combase.dll); TryHide when it hides it.
 - **Clipboard**: Ctrl+C/X/V go to TextView as KeyEvents and use Android's
-  clipboard service (`DeviceServices.ClipboardService`, in the services
-  domain); it is not Windows' clipboard yet.
+  clipboard service (`ClipboardService`, in the services domain), which is
+  Windows' clipboard both ways: text copied in Windows pastes in the app,
+  and the app's copy pastes in Windows (docs/services.md, ADR 0038; on the
+  installed device through the desktop-user media host).
 
 - **A watch on the window's thread** (`compat/input/thread_watch.cc`,
   started for each window the input method attaches to): it posts the
@@ -371,8 +373,7 @@ failed the password field (and the device run's conversion) and its app
 did not end on WM_CLOSE: the Microsoft IME hang above. The test job now has
 `timeout-minutes: 60` (ci.yml), so a hang fails fast.
 
-**Next** (if anything is left): the Windows clipboard (Ctrl+C/V use
-Android's clipboard service), TSF-only features (reconversion), IME insets
+**Next** (if anything is left): TSF-only features (reconversion), IME insets
 for the touch keyboard. The thread watch can stay: it costs one posted
 message a second and writes only when the thread hangs.
 
