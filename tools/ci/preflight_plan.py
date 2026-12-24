@@ -50,6 +50,7 @@ STEP_GROUPS = {
     'Verified App Links verifier and domain state contracts (docs/app-links.md)': 'java',
     'Text-to-speech engine contracts (docs/tts.md)': 'java',
     'Speech recognition service contracts (docs/speech-recognition.md)': 'java',
+    'Package manager launch policy for the abstract socket connect decision (#733)': 'java',
     'Biometric and device-credential auth service contracts (ADR 0091)': 'java',
     'Windows Hello key backend contracts (ADR 0102)': 'java',
     'Settings context bootstrap and deferred construction contracts': 'java',

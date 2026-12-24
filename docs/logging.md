@@ -439,7 +439,9 @@ to the application files below it, at any depth; removing the folder's one
 entry would not undo that, and the helper does not rewrite the permissions of
 application data. The record does not say which of those folders it refused
 either. For that stage the helper reports that the record does not show this
-grant (exit code `10`) and changes nothing; export diagnostics.
+grant (exit code `10`) and changes nothing; export diagnostics. The
+`data.abstract-transport.*` stages do not stop the device and need no repair
+([below](#the-abstract-af_unix-transport-directory)).
 
 | Helper exit code (`-FromStartupRecord`) | Meaning |
 | --- | --- |
@@ -548,6 +550,56 @@ These diagnostics describe the operation that failed. They do not establish
 who changed a directory, repair an ACL, change a validation decision or resolve
 the underlying startup failure. The reason remains available in the filtered
 export. A full export is not needed to share this fixed code.
+
+### The abstract AF_UNIX transport directory
+
+The protected broker binds applications' abstract AF_UNIX names to transport
+files in `%ProgramData%\Gesher Protected Android\abstract-<16 hex digits>`
+([network.md](network.md)). The protected session prepares that directory
+after the desktop user's private root, in these startup stages:
+
+| Stage | Step |
+| --- | --- |
+| `data.abstract-transport.name` | Name the directory from the hash of the environment's data root (a failure here stops startup) |
+| `data.abstract-transport.validate` | Create it, or check it, as a protected root: SYSTEM or Administrators owner; SYSTEM, Administrators and the broker's account only |
+| `data.abstract-transport.grant` | Grant the broker's account, inherited by its transports |
+| `data.abstract-transport.verify` | Check it exactly as binderd will: a plain directory, a trusted owner, a protected DACL that grants SYSTEM, Administrators and the broker only |
+| `data.abstract-transport.reset` | After a failure at one of the three steps above: remove the directory and everything in it, then make it again (the three steps once more) |
+| `data.abstract-transport.link` | The removal found a junction, symbolic link or other reparse point (other than a transport, an AF_UNIX socket file) or a hard link at the directory's path or in it, and stopped there |
+
+None of these stages, except `.name`, stops the device. The directory holds
+only transports, which live as long as their broker. So when it fails a check
+(for example, opening it in Explorer and choosing **Continue** adds an entry
+for the desktop user, which fails `validate` with `win32=5` and
+`private_directory_reason=ace_desktop_user`), the session removes it and makes
+it again. Each entry is opened relative to its already open folder and never
+through a link, so a link is never followed. If a link is there, the removal
+fails, or the directory fails again after it is made again, the session starts
+binderd without `--abstract-transport`. The device starts, and an application's
+`bind` and `connect` of an abstract name fail with `EOPNOTSUPP`. A directory
+that failed a check is never given to binderd. **Repair permissions…** is
+never needed or offered for these stages, and the repair helper reports that
+the record does not show its grant (exit code `10`). The helper never takes an
+`abstract-…` directory for a desktop user's `<SID>` directory, and uninstalling
+the protected runtime removes every `abstract-…` directory (the `<SID>`
+directories beside them stay); a removal that fails is reported on the
+`uninstall-service` error output and does not stop the uninstall.
+
+Every start writes one line about it to `abstract-transport.log` in the
+device's `logs` directory, which full diagnostics export collects. It has the
+same fields as a startup record:
+
+- `stage=data.abstract-transport.ready win32=0 … abstract_transport=ready`: the
+  directory served as it was.
+- `stage=<the step that refused it> win32=<its error> … abstract_transport=recreated`,
+  with `private_directory_reason=<code>` when `validate` refused it: it was
+  removed and made again, and serves.
+- `stage=<the step that refused it> win32=<its error> … abstract_transport=unavailable unavailable_stage=<step> unavailable_win32=<error>`:
+  abstract names are unavailable until a later start can make the directory.
+  `unavailable_stage` is `data.abstract-transport.link`,
+  `data.abstract-transport.reset` or the step that failed after the removal.
+  An administrator can remove the link or the directory; the next start makes
+  it again.
 
 ### Two copies of the data: `data.private-migration.target-conflict`
 

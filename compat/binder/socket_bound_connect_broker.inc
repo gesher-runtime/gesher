@@ -39,7 +39,8 @@ bool BoundNameSnapshot(const std::shared_ptr<socket_shared::View>& view, std::ve
   const uint64_t size = socket_shared::Read(&state->local_name_size);
   if (size < 2 || size > sizeof(state->local_name) + 1) return false;
   name->assign(state->local_name, state->local_name + size - 1);
-  return !name->empty() && name->back() == 0;
+  // A pathname ends with its NUL; an abstract name (#733) starts with one.
+  return !name->empty() && (name->front() == 0 || name->back() == 0);
 }
 bool BoundCandidate(const std::shared_ptr<ManagedListener>& listener, const std::string& peer) {
   for (const auto& [id, attempt] : g_bound_connects)
@@ -130,7 +131,10 @@ bool FinishBoundConnect(const std::shared_ptr<BoundConnect>& attempt,
   }
   if (accepted) {
     PublishUnixName(accepted->view, true, attempt->local_name.data(), attempt->local_name.size());
-    accepted->peer.assign(reinterpret_cast<const char*>(attempt->local_name.data()), attempt->local_name.size() - 1);
+    // accept reports a pathname without its NUL and an abstract name whole.
+    const bool abstract = attempt->local_name.front() == 0;
+    accepted->peer.assign(reinterpret_cast<const char*>(attempt->local_name.data()),
+                          attempt->local_name.size() - (abstract ? 0 : 1));
     socket_shared::ChangeBits(&accepted->view->Data()->io_flags, 0, socket_shared::kByteOnlyConnected);
     accepted->byte_pending = false;
   }

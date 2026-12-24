@@ -39,8 +39,11 @@ class BinderAuthorityControl {
   BinderAuthorityControl(const BinderAuthorityControl&) = delete;
   BinderAuthorityControl& operator=(const BinderAuthorityControl&) = delete;
 
+  // launch_policy is the package manager's packed android_connect::LaunchPolicy
+  // for an application process, zero for system roles.
   DWORD Register(uint64_t id, uint32_t uid, binder::PeerRole role, const AuthorityLaunch& process,
-                 std::wstring_view installation = {}, std::wstring_view package = {});
+                 std::wstring_view installation = {}, std::wstring_view package = {},
+                 uint32_t launch_policy = 0);
   DWORD Revoke(uint64_t id);
   DWORD RevokeInstallation(std::wstring_view installation);
   DWORD RestoreInstallation(std::wstring_view installation);
@@ -59,7 +62,7 @@ class BinderAuthorityControl {
   DWORD Exchange(binder::bootstrap_wire::Operation op, uint64_t id,
                  uint32_t uid, binder::PeerRole role, HANDLE remote_handle,
                  const binder::bootstrap_wire::Installation& installation = {},
-                 const binder::bootstrap_wire::Package& package = {});
+                 const binder::bootstrap_wire::Package& package = {}, uint32_t launch_policy = 0);
   DWORD FailClosed(DWORD status);
 
   // This retained handle can retire the exact broker on an ambiguous exchange.

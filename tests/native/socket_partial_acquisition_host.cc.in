@@ -206,6 +206,7 @@ std::shared_ptr<loopback_relay::Client> Relay(const std::shared_ptr<SocketDescri
 bool HasLoopbackRelay(const std::shared_ptr<SocketDescription>& description) { return Relay(description) != nullptr; }
 bool HasDatagramRelay(const std::shared_ptr<SocketDescription>& description) { return Datagram(description) != nullptr; }
 @QUARANTINE@
+@SUPERSEDED@
 @CLOSE@
 @BIND@
 @INITIALIZE@

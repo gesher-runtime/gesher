@@ -121,15 +121,18 @@ final class AppSandbox {
     /**
      * Prepares the package's container and starts {@code commandLine} in it. Grants are
      * idempotent: an ACE already there is not written (or propagated) again.
+     * {@code launchPolicy} is the process's {@link AndroidLaunchPolicy}, enrolled with it.
      */
     static int spawn(String commandLine, List<String> env, File logFile,
             PackageManagerService pm, ApkPackage pkg,
-            String packageName, boolean internet, long startSeq, Zygote.StandaloneInput input) {
+            String packageName, boolean internet, long startSeq, Zygote.StandaloneInput input,
+            int launchPolicy) {
         pm.preparePackageResources(pkg);
         if (SystemServer.isProtectedDevice() && input == null && approvedForLaunch(pm, pkg)) {
             ExternalStorageAccess.syncPackage(pm, pkg);
             SystemServer.log("sandbox: explicit operator opt-out for " + packageName);
-            return Zygote.spawnUnisolatedApprovedApp(commandLine, env, logFile.getPath(), pkg, startSeq);
+            return Zygote.spawnUnisolatedApprovedApp(commandLine, env, logFile.getPath(), pkg, startSeq,
+                    launchPolicy);
         }
         String container = installationContainer(pkg);
         int error = Zygote.nativeEnsureAppContainer(container, packageName);
@@ -206,7 +209,7 @@ final class AppSandbox {
                 + " with " + caps);
         if (SystemServer.isProtectedDevice()) {
             return Zygote.spawnProtectedApp(commandLine, env, logFile.getPath(), container,
-                    caps, pkg, startSeq, input);
+                    caps, pkg, startSeq, input, launchPolicy);
         }
         return Zygote.spawnInAppContainer(commandLine, env, logFile.getPath(), container,
                 packageName, caps);

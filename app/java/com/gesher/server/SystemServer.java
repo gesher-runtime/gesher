@@ -626,7 +626,7 @@ public final class SystemServer {
             if (AppSandbox.enabled()) {
                 return AppSandbox.spawn(command, env, logFile, pm, pkg, packageName,
                         ConnectivityService.requests(pkg, ConnectivityService.INTERNET), startSeq,
-                        pinnedInputs.get(pkg));
+                        pinnedInputs.get(pkg), pm.androidLaunchPolicy(pkg, processName));
             }
             ExternalStorageAccess.syncPackage(pm, pkg);
             return Zygote.spawn(command, env, logFile.getPath(), false);

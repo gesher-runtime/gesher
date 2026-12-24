@@ -64,7 +64,7 @@ int main() {
       case 4: request.start_time = 133800000000000000ULL; break;
       case 5: request.start_sequence = 7; break;
       case 6: request.lifetime_milliseconds = 1000; break;
-      case 7: request.reserved = 1; break;
+      case 7: request.launch_policy = 1; break;
       case 8: request.standard_handles[0] = 4; break;
       case 9: request.standard_handles[1] = 8; break;
       default: request.standard_handles[2] = 12; break;

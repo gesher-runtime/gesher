@@ -517,6 +517,7 @@ uint32_t ProtectedSpawn(const ProtectedSpawnSpec& spec, ProtectedChild* child) t
   request.operation = wire::Operation::kSpawn;
   request.uid = spec.uid;
   request.target_sdk = spec.target_sdk;
+  request.launch_policy = spec.launch_policy;
   request.start_sequence = spec.start_sequence;
   wire::Reply reply{};
   const DWORD status = Call(request, payload, &reply);

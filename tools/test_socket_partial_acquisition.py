@@ -49,6 +49,7 @@ def main() -> int:
         "@DELIVERED@": function(source["unix_rights.cc"], "bool DuplicateDelivered("),
         "@BINDER@": function(source["binder.cc"], "bool ReceiveFds("),
         "@QUARANTINE@": between(source["winsock.cc"], "std::mutex g_failed_close_mutex;", "\n}  // namespace"),
+        "@SUPERSEDED@": function(source["winsock.cc"], "void CloseSupersededSockets("),
         "@CLOSE@": function(source["winsock.cc"], "int Close(Socket s,"),
     }
     fixture = (ROOT / "tests/native/socket_partial_acquisition_host.cc.in").read_text()

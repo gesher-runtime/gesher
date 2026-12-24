@@ -441,15 +441,18 @@ int ioctl(int fd, unsigned long request, ...) {
     int result;
     if (gesher::sock::InterfaceIoctl(request, argp, &result)) return result;
     if (request == FIONBIO) {
+      // The fd's handle is read under status_mutex: the protected broker's
+      // bind or connect replaces it under the same mutex (socket.cc
+      // AdoptBrokeredSocket), so the mode lands on the handle the fd keeps.
+      std::lock_guard<std::mutex> lock(state.description->status_mutex);
       gesher::SocketFd current;
       if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
-      std::lock_guard<std::mutex> lock(state.description->status_mutex);
       const bool on = *argp != 0;
       if (gesher::ws::HasDatagramRelay(state.description)) {
         bool mode = on;
         return gesher::ws::RetainedNonblocking(true, &mode, state.description);
       }
-      return gesher::ws::SetLogicalNonblocking(state.socket, *state.description, on);
+      return gesher::ws::SetLogicalNonblocking(current.socket, *state.description, on);
     }
     return errno = ENOTTY, -1;
   }
@@ -549,16 +552,16 @@ int fcntl(int fd, int cmd, ...) {
         }
         case F_SETFL:
           {
+            std::lock_guard<std::mutex> lock(state.description->status_mutex);
             gesher::SocketFd current;
             if (!gesher::LookupSocket(fd, &current) || current.description != state.description) return errno = EBADF, -1;
-            std::lock_guard<std::mutex> lock(state.description->status_mutex);
             const bool on = (arg & O_NONBLOCK) != 0;
             if (gesher::ws::HasDatagramRelay(state.description)) {
               bool mode = on;
               return gesher::ws::RetainedNonblocking(true, &mode, state.description);
             }
             if (on != state.description->nonblocking.load()) {
-              if (gesher::ws::SetLogicalNonblocking(state.socket, *state.description, on) < 0) return -1;
+              if (gesher::ws::SetLogicalNonblocking(current.socket, *state.description, on) < 0) return -1;
             }
           }
           return 0;

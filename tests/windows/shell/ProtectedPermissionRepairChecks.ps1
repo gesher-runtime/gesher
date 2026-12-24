@@ -495,6 +495,21 @@ try {
     try {
         Assert-OwnerRefused $linkedOwnerAnchor $desktop 12
     } finally { (Get-Item -LiteralPath $linkedOwner -Force).Delete() }
+    # The broker's abstract AF_UNIX transport directory sits in the container
+    # beside the <SID> directories (#733, abstract_transport.h). It is never a
+    # desktop user's directory: its name is refused as a SID before anything is
+    # opened, and a grant on it is the session's to fix (it removes and makes
+    # the directory again), never the repair's.
+    $transportAnchor = New-OwnerRoot 'owner-abstract-transport' "O:SYG:SYD:P$basic$explorer(A;;0x1000a0;;;$runtime)"
+    $transportDirectory = Join-Path (Join-Path $transportAnchor 'Gesher Protected Android') 'abstract-0123456789abcdef'
+    [PermissionRepairFixture]::Directory($transportDirectory, "O:SYG:SYD:P$basic$explorer(A;OICI;FA;;;$runtime)")
+    $transportBefore = (Get-Acl -LiteralPath $transportDirectory).Sddl
+    Assert-OwnerRefused $transportAnchor 'abstract-0123456789abcdef' 1
+    $transportCode = $null
+    try { [void][GesherPermissionRepair]::RepairPrivateRootAtAnchor($transportAnchor, 'abstract-0123456789abcdef', $runtime) }
+    catch { $transportCode = Get-GesherRepairFailureExit $_.Exception }
+    Assert-Repair ($transportCode -eq 1) "The abstract transport directory was accepted as a desktop user's directory (got $transportCode)"
+    Assert-Repair ((Get-Acl -LiteralPath $transportDirectory).Sddl -ceq $transportBefore) 'A desktop-owner repair changed the abstract transport directory'
     Write-Output 'Desktop-owner directory repair: exact grant removed below an unchanged container; refusals and links passed.'
     # The broker's installation-state chain below Program Files (startup stages
     # data.installation-state-root, -owner and -profile, issue #944). The broker

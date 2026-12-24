@@ -334,6 +334,61 @@ bool LookupSocket(int fd, SocketFd* state) {
   return true;
 }
 
+bool CurrentNativeSocket(const std::shared_ptr<ws::SocketDescription>& description, ws::Socket* socket) {
+  if (!description) return false;
+  std::lock_guard<std::mutex> lock(table_mutex);
+  for (const auto& entry : table) {
+    if (entry.second.description == description) {
+      *socket = entry.second.socket;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ReplaceNativeSocket(const std::shared_ptr<ws::SocketDescription>& description, ws::Socket fresh) {
+  if (!description) return false;
+  for (;;) {
+    // Room for every handle this description's fds hold, made outside the
+    // table mutex: the swap below keeps them without allocating.
+    size_t holders = 0;
+    {
+      std::lock_guard<std::mutex> lock(table_mutex);
+      for (const auto& entry : table) {
+        if (entry.second.description == description) ++holders;
+      }
+    }
+    if (holders == 0) return false;
+    {
+      std::lock_guard<std::mutex> superseded(description->superseded_mutex);
+      description->superseded_sockets.reserve(description->superseded_sockets.size() + holders);
+    }
+    std::lock_guard<std::mutex> lock(table_mutex);
+    std::lock_guard<std::mutex> superseded(description->superseded_mutex);
+    auto& kept = description->superseded_sockets;
+    size_t found = 0, room = kept.capacity() - kept.size();
+    for (const auto& entry : table) {
+      if (entry.second.description == description) ++found;
+    }
+    if (found == 0) return false;
+    // An fd published since the count: count again.
+    if (found > room) continue;
+    // Matched by the description alone: whichever handle an fd holds (one an
+    // earlier or concurrent bind or connect put there), it is the same socket.
+    // Kept in the same transaction: a close that removes the last fd from now
+    // on closes `fresh` and finds the earlier handles here; one that removed
+    // it before closed them itself, and nothing was replaced.
+    for (auto& entry : table) {
+      if (entry.second.description != description) continue;
+      const ws::Socket previous = entry.second.socket;
+      entry.second.socket = fresh;
+      if (previous == fresh || previous == ws::kInvalidSocket) continue;
+      if (std::find(kept.begin(), kept.end(), previous) == kept.end()) kept.push_back(previous);
+    }
+    return true;
+  }
+}
+
 bool HasNativeListener(const ws::Address& target, const std::shared_ptr<ws::SocketDescription>& exclude) {
   std::vector<SocketFd> sockets;
   {

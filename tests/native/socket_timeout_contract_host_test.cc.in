@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <memory>
+#include <mutex>
 #include <sys/socket.h>
 #include <sys/time.h>
 
@@ -19,14 +21,24 @@ static void check(const char* what, bool ok) {
 namespace timeout_transport {
 struct timeval { int32_t tv_sec, tv_usec; };
 static_assert(sizeof(timeval) == 8);
-struct SocketFd { int socket; };
+// The description's status_mutex, under which the host branches read the
+// fd's current native handle (socket.cc AdoptBrokeredSocket).
+struct Description { std::mutex status_mutex; };
+struct SocketFd { int socket; std::shared_ptr<Description> description; };
 static bool Lookup(int fd, SocketFd* state) {
+  static const auto description = std::make_shared<Description>();
   int type;
   socklen_t length = sizeof(type);
   if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) != 0) return false;
   state->socket = fd;
+  state->description = description;
   return true;
 }
+}
+namespace gesher {
+static bool LookupSocket(int fd, timeout_transport::SocketFd* state) { return timeout_transport::Lookup(fd, state); }
+}
+namespace timeout_transport {
 namespace ws {
 enum class Option { kRcvTimeo, kSndTimeo };
 static int last_milliseconds;

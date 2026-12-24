@@ -12,7 +12,8 @@
 
 namespace gesher::usb_storage::runtime_wire {
 inline constexpr uint32_t kMagic = 0x47525054;
-inline constexpr uint32_t kVersion = 6;
+// Version 7 gave Request::launch_policy its meaning (formerly reserved, zero).
+inline constexpr uint32_t kVersion = 7;
 inline constexpr uint32_t kMaximumPayload = 64 * 1024;
 template <class Character>
 inline bool ValidInstallationOwner(std::basic_string_view<Character> owner) {
@@ -58,7 +59,9 @@ struct Request {
   uint64_t start_time = 0;
   uint64_t start_sequence = 0;
   uint32_t lifetime_milliseconds = 0;
-  uint32_t reserved = 0;
+  // kSpawn only: the package manager's android_connect::LaunchPolicy::Pack()
+  // for the application; zero everywhere else.
+  uint32_t launch_policy = 0;
   uint64_t standard_handles[3]{};
 };
 struct Reply {

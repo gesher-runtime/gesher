@@ -16,7 +16,8 @@ constexpr wchar_t kPipePrefix[] = LR"(\\.\pipe\gesher-binder-authority-)";
 constexpr size_t kLocatorHexDigits = 32;
 constexpr wchar_t kAuthorityService[] = L"GesherUsbAuthority";
 constexpr uint32_t kMagic = 0x31425047;  // GPB1
-constexpr uint32_t kVersion = 4;
+// Version 5 gave Request::launch_policy its meaning (formerly reserved, zero).
+constexpr uint32_t kVersion = 5;
 constexpr uint32_t kPipeClientAccess = 0x0012018b;
 
 enum class Operation : uint32_t {
@@ -99,7 +100,9 @@ struct Request {
   uint64_t registration_id;
   uint64_t process_handle;
   PeerRole peer_role;
-  uint32_t reserved;
+  // kRegister of an application: android_connect::LaunchPolicy::Pack() from the
+  // package manager; zero otherwise (and zero means none).
+  uint32_t launch_policy;
   Installation installation{};
   Package package{};
 };

@@ -8,13 +8,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sqlite3.h>
+#include <stddef.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <windows.h>
 #include <winioctl.h>
 
 #include <string>
+#include <string_view>
 #include <gesher/storage_policy.h>
+#include "../../compat/posix/src/abstract_unix.h"
 
 namespace {
 
@@ -326,10 +331,112 @@ void FifoPolicyLifecycle(const std::string& data) {
   Check(unlink(own) == 0, "FIFO: remove own application FIFO");
 }
 
+socklen_t AbstractAddress(sockaddr_un* address, const char* name, size_t length) {
+  *address = {};
+  address->sun_family = AF_UNIX;
+  memcpy(address->sun_path + 1, name, length);  // sun_path[0] stays NUL
+  return static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + length);
+}
+
+bool SameAbstractName(const sockaddr_un& actual, socklen_t actual_length, const sockaddr_un& expected,
+                      socklen_t expected_length) {
+  return actual_length == expected_length && actual.sun_family == AF_UNIX &&
+         memcmp(actual.sun_path, expected.sun_path, expected_length - offsetof(sockaddr_un, sun_path)) == 0;
+}
+
+// Abstract AF_UNIX names (#733) live in the TEMP directory and under the
+// application identity the process was launched with. Both are frozen with the
+// storage identity: a guest that changes its environment afterwards still
+// binds, connects and accepts in its own namespace, and an accepted
+// connection is named by its listener's abstract name, never the hidden file.
+void AbstractNamespace(const std::string& launch_temp, const std::string& forged_temp,
+                       const std::string& forged_data) {
+  namespace abstract_unix = gesher::abstract_unix;
+  const std::wstring launch_temp_wide(launch_temp.begin(), launch_temp.end());
+  const gesher::AbstractNamespaceIdentity frozen = gesher::ExternalStorageAbstractNamespaceIdentity();
+  Check(frozen.package == "com.test.app" && frozen.temp_directory == launch_temp_wide &&
+        frozen.data_root == gesher::ExternalStorageDataRoot(),
+        "abstract namespace identity is the launch package, TEMP and data directory");
+
+  // What a guest can do with the environment after launch.
+  setenv("GESHER_APP_PACKAGE", "com.victim", 1);
+  setenv("ANDROID_DATA", forged_data.c_str(), 1);
+  SetEnvironmentVariableA("TEMP", forged_temp.c_str());
+  const gesher::AbstractNamespaceIdentity after = gesher::ExternalStorageAbstractNamespaceIdentity();
+  Check(after.package == frozen.package && after.temp_directory == frozen.temp_directory &&
+        after.data_root == frozen.data_root,
+        "abstract namespace identity ignores a later change of the environment");
+
+  // A standalone process's names live in its launch TEMP, keyed by its launch
+  // data root (abstract_unix.h ScopeFor); no application identity takes part.
+  const abstract_unix::Scope launch_scope =
+      abstract_unix::ScopeFor(launch_temp_wide, gesher::ExternalStorageDataRoot());
+  const abstract_unix::Scope forged_scope =
+      abstract_unix::ScopeFor(std::wstring(forged_temp.begin(), forged_temp.end()),
+                              std::wstring(forged_data.begin(), forged_data.end()));
+  auto HiddenFile = [](const abstract_unix::Scope& scope, const char* name, size_t length) {
+    abstract_unix::Target target;
+    DWORD error = 0;
+    const bool located =
+        abstract_unix::Locate(scope, std::string_view(name, length), &target, &error) == abstract_unix::Status::kOk;
+    Check(located, "abstract name has a hidden socket file in the scope");
+    return target.file;
+  };
+  auto Exists = [](const std::wstring& file) {
+    return !file.empty() && GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES;
+  };
+
+  // An embedded NUL is part of the name, and so of the name an accepted socket reports.
+  const struct { const char* name; size_t length; } names[] = {{"isolated", 8}, {"a\0b", 3}};
+  for (const auto& entry : names) {
+    sockaddr_un address;
+    const socklen_t length = AbstractAddress(&address, entry.name, entry.length);
+    int server = socket(AF_UNIX, SOCK_STREAM, 0);
+    Check(server >= 0, "abstract: server socket");
+    Check(bind(server, reinterpret_cast<sockaddr*>(&address), length) == 0, "abstract: bind in the launch namespace");
+    Check(Exists(HiddenFile(launch_scope, entry.name, entry.length)),
+          "abstract: the name lives in the launch TEMP under the launch data root");
+    Check(!Exists(HiddenFile(forged_scope, entry.name, entry.length)),
+          "abstract: nothing is published in the forged TEMP or under the forged data root");
+    Check(listen(server, 1) == 0, "abstract: listen");
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    Check(client >= 0 && connect(client, reinterpret_cast<sockaddr*>(&address), length) == 0,
+          "abstract: connect finds the launch namespace's name");
+    int accepted = accept(server, nullptr, nullptr);
+    Check(accepted >= 0, "abstract: accept");
+
+    sockaddr_un reported{};
+    socklen_t reported_length = sizeof(reported);
+    Check(accepted >= 0 && getsockname(accepted, reinterpret_cast<sockaddr*>(&reported), &reported_length) == 0 &&
+          SameAbstractName(reported, reported_length, address, length),
+          "abstract: an accepted socket's name is its listener's abstract name, whole");
+    reported = {};
+    reported_length = sizeof(reported);
+    Check(getsockname(server, reinterpret_cast<sockaddr*>(&reported), &reported_length) == 0 &&
+          SameAbstractName(reported, reported_length, address, length),
+          "abstract: the listener's own name is the abstract name");
+    reported = {};
+    reported_length = sizeof(reported);
+    Check(getpeername(client, reinterpret_cast<sockaddr*>(&reported), &reported_length) == 0 &&
+          SameAbstractName(reported, reported_length, address, length),
+          "abstract: the connected client's peer is the abstract name, whole");
+    if (accepted >= 0) close(accepted);
+    close(client);
+    close(server);
+  }
+}
+
 }  // namespace
 
 int main() {
   std::string root = MakeTempDir();
+  std::string temp = root + "\\temp";
+  std::string forged_temp = root + "\\forged-temp";
+  std::string forged_data = root + "\\forged-data";
+  CreateDirectoryA(temp.c_str(), nullptr);
+  CreateDirectoryA(forged_temp.c_str(), nullptr);
+  CreateDirectoryA(forged_data.c_str(), nullptr);
+  SetEnvironmentVariableA("TEMP", temp.c_str());
   std::string data = root + "\\data";
   CreateDirectoryA(data.c_str(), nullptr);
   CreateDirectoryA((data + "\\system").c_str(), nullptr);
@@ -476,6 +583,13 @@ int main() {
   errno = 0;
   Check(open("/sdcard/Download/doc.txt", O_RDONLY) < 0 && errno == EACCES,
         "incomplete snapshot retains scoped access");
+
+  // 7. Abstract AF_UNIX names follow the frozen launch identity (last: it
+  // changes the environment, as a guest could).
+  AbstractNamespace(temp, forged_temp, forged_data);
+  setenv("GESHER_APP_PACKAGE", "com.test.app", 1);
+  setenv("ANDROID_DATA", data.c_str(), 1);
+  SetEnvironmentVariableA("TEMP", temp.c_str());
 
   RemoveTree(root);
 

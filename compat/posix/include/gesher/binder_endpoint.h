@@ -8,6 +8,8 @@
 #include <mutex>
 #include <functional>
 #include <vector>
+#include <string>
+#include <string_view>
 
 #include "binder_bootstrap.h"
 #include "windows_process_identity.h"
@@ -166,6 +168,12 @@ bool UsesProtectedIpc();
 bool UsesProtectedRecordLocks();
 // Returns zero or a POSIX error number.
 int CreateLocalPair(HANDLE first, HANDLE second, uint32_t kind);
+// The protected runtime's abstract AF_UNIX namespace (binder_wire.h
+// kAbstractUnix) for this process's native AF_UNIX stream `socket`: `kind`
+// is a wire::AbstractUnixKind; `name` the bytes after sun_path's NUL, empty
+// for the name kinds, whose answer goes to `reported`. Returns zero or a
+// POSIX error number; EOPNOTSUPP when the broker cannot be asked.
+int AbstractUnix(uint32_t kind, HANDLE socket, std::string_view name, std::string* reported = nullptr);
 
 bool EnrollChild(HANDLE process);
 audio_state::Activity* OpenAudioPlaybackActivity();

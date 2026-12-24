@@ -206,9 +206,17 @@ DWORD ProtectedBootstrap::Reply(uint64_t id, DWORD status) {
 
 namespace {
 
+// Zero is "no policy". Anything else must be a well-formed policy registering an application.
+bool ValidLaunchPolicy(const wire::Request& request) {
+  if (request.launch_policy == 0) return true;
+  return request.operation == wire::Operation::kRegister && request.uid >= 10000 &&
+      request.peer_role == PeerRole::kClient &&
+      android_connect::LaunchPolicy::Unpack(request.launch_policy).has_value();
+}
+
 bool ValidRegistration(const wire::Request& request) {
   if (request.magic != wire::kMagic || request.version != wire::kVersion ||
-      request.reserved != 0 || !wire::ValidPackage(request.package,
+      !ValidLaunchPolicy(request) || !wire::ValidPackage(request.package,
           request.operation == wire::Operation::kRegister && request.uid >= 10000)) return false;
   if (request.operation != wire::Operation::kRegister && request.package[0]) return false;
   if (request.operation == wire::Operation::kRevokeInstallation ||
@@ -257,7 +265,8 @@ struct Registrations {
     // Allocate bookkeeping before granting the peer admission.
     auto slot = entries.emplace(request.registration_id, ProtectedPeers::Peer{}).first;
     const DWORD status = peers.Register(transferred.get(), request.uid, request.peer_role,
-                                        &slot->second, request.installation, std::string(request.package.data()));
+                                        &slot->second, request.installation, std::string(request.package.data()),
+                                        android_connect::LaunchPolicy::Unpack(request.launch_policy));
     if (status != ERROR_SUCCESS) entries.erase(slot);
     return status;
   }
@@ -417,7 +426,7 @@ DWORD ProtectedBootstrap::Handshake() {
   if (ready.magic != wire::kMagic || ready.version != wire::kVersion ||
       ready.operation != wire::Operation::kReady || ready.uid != 0 ||
       ready.registration_id != 0 || ready.process_handle != 0 ||
-      ready.peer_role != PeerRole::kClient || ready.reserved != 0 ||
+      ready.peer_role != PeerRole::kClient || ready.launch_policy != 0 ||
       wire::HasInstallation(ready.installation) || ready.package != wire::Package{}) return ERROR_INVALID_DATA;
   return Reply(0, ERROR_SUCCESS);
 }
