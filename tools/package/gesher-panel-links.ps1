@@ -317,7 +317,14 @@ function ConvertTo-PanelViewUrl([string] $text) {
     $uri = $null
     if (-not [Uri]::TryCreate($text, [UriKind]::Absolute, [ref]$uri)) { return $null }
     if (($uri.Scheme -cne 'http' -and $uri.Scheme -cne 'https') -or -not $uri.Host -or $uri.UserInfo) { return $null }
-    $hostName = if ($uri.HostNameType -eq [UriHostNameType]::IPv6) { '[' + $uri.IdnHost + ']' } else { $uri.IdnHost }
+    # Windows PowerShell 5.1's Uri writes an IPv6 host in full; IPAddress gives the same
+    # compressed form as PowerShell 7. A host it cannot read is refused.
+    $hostName = $uri.IdnHost
+    if ($uri.HostNameType -eq [UriHostNameType]::IPv6) {
+        $address = $null
+        if (-not [Net.IPAddress]::TryParse($uri.IdnHost.Trim('[', ']'), [ref]$address)) { return $null }
+        $hostName = '[' + $address.ToString() + ']'
+    }
     $port = if ($uri.IsDefaultPort) { '' } else { ':' + $uri.Port }
     $url = $uri.Scheme + '://' + $hostName + $port + $uri.PathAndQuery + $uri.Fragment
     # One plain command-line argument: printable ASCII, no space, quote or backslash.
