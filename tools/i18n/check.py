@@ -16,6 +16,13 @@ sources = [ROOT / 'app/java/com/gesher/app/Launcher.java',
 for source in sources:
     for key in re.findall(r'\btext\("([a-z_]+)"', source.read_text(encoding='utf-8')):
         assert key in messages, (source, key)
+# Consent texts the Bluetooth services name by key (the dialog shows them in the host's language).
+for source in (ROOT / 'app/java/com/gesher/server/BluetoothManagerService.java',
+               ROOT / 'app/java/com/gesher/server/BluetoothRequests.java'):
+    keys = re.findall(r'"(bluetooth_[a-z_]+)"', source.read_text(encoding='utf-8'))
+    assert keys, source
+    for key in keys:
+        assert key in messages, (source, key)
 for source in (ROOT / 'tools/package').glob('*.ps1'):
     for key in re.findall(r"Get-GesherText '([a-z_]+)'", source.read_text(encoding='utf-8-sig')):
         assert key in messages, (source, key)
