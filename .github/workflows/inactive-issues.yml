@@ -1,0 +1,63 @@
+name: inactive-issues
+
+# Closes open issues with no activity for 30 days as not planned, as the
+# repository's GitHub App, after a comment asking reporters to open a new issue
+# if the problem still happens on the latest release. Pull requests are never
+# touched. See .github/scripts/inactive-issues.md.
+on:
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: List the issues that would be closed without changing them
+        type: boolean
+        default: true
+
+# The App token does every write; the workflow token only checks out the
+# default-branch script.
+permissions:
+  contents: read
+
+# One sweep at a time; a queued sweep waits for the active one.
+concurrency:
+  group: inactive-issues
+  cancel-in-progress: false
+
+jobs:
+  close:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # Schedule payloads carry no repository object; derive the name from the
+      # always-present GITHUB_REPOSITORY so the App token stays scoped to this repo.
+      - name: Resolve this repository's name
+        id: repo
+        shell: bash
+        run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+      - name: Create repository bot token
+        id: gesher-bot
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.GESHER_BOT_APP_ID }}
+          private-key: ${{ secrets.GESHER_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+          permission-issues: write
+      - name: Close inactive issues
+        uses: actions/github-script@v7
+        env:
+          GESHER_BOT_SLUG: ${{ steps.gesher-bot.outputs.app-slug }}
+          # Scheduled runs act; a manual run acts only when dry_run is unticked.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        with:
+          github-token: ${{ steps.gesher-bot.outputs.token }}
+          script: |
+            const inactive = require('./.github/scripts/inactive-issues.js');
+            await inactive.run({github, context, core, dryRun: process.env.DRY_RUN !== 'false',
+              appSlug: process.env.GESHER_BOT_SLUG});

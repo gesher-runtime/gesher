@@ -299,6 +299,47 @@ class QueueWorkflows(unittest.TestCase):
                 self.assertEqual(subprocess.check_output(['node', '-e', js], text=True).strip(),
                                  json.dumps(expected))
 
+    def test_inactive_issues_close_as_the_app_with_read_only_workflow_token(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/inactive-issues.yml').read_text(encoding='utf-8'))
+        events = doc[True]
+        self.assertEqual(set(events), {'schedule', 'workflow_dispatch'})
+        self.assertEqual(len(events['schedule']), 1)
+        minute, hour, *rest = events['schedule'][0]['cron'].split()
+        self.assertTrue(minute.isdigit() and minute not in {'0', '30'} and hour.isdigit())
+        self.assertEqual(rest, ['*', '*', '*'])
+        self.assertEqual(events['workflow_dispatch']['inputs'],
+                         {'dry_run': {'description': 'List the issues that would be closed without changing them',
+                                      'type': 'boolean', 'default': True}})
+        self.assertEqual(doc['permissions'], {'contents': 'read'})
+        self.assertEqual(doc['concurrency'], {'group': 'inactive-issues', 'cancel-in-progress': False})
+        self.assertEqual(set(doc['jobs']), {'close'})
+        job = doc['jobs']['close']
+        self.assertNotIn('permissions', job)
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertLessEqual(job['timeout-minutes'], 30)
+        checkout, name, token, close = job['steps']
+        self.assertEqual(checkout['uses'], 'actions/checkout@v4')
+        self.assertEqual(checkout['with'], {'ref': '${{ github.event.repository.default_branch }}',
+                                            'persist-credentials': False, 'sparse-checkout': '.github/scripts'})
+        self.assertEqual(name['run'], 'echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"')
+        # The same App identity and secret as the other bot workflows, issues only.
+        self.assertEqual(token['uses'],
+                         'actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349')
+        self.assertNotIn('if', token)
+        self.assertEqual(token['with'], {'app-id': '${{ vars.GESHER_BOT_APP_ID }}',
+                                         'private-key': '${{ secrets.GESHER_BOT_PRIVATE_KEY }}',
+                                         'owner': '${{ github.repository_owner }}',
+                                         'repositories': '${{ steps.repo.outputs.name }}',
+                                         'permission-issues': 'write'})
+        self.assertEqual(close['uses'], 'actions/github-script@v7')
+        self.assertEqual(close['with']['github-token'], '${{ steps.gesher-bot.outputs.token }}')
+        self.assertEqual(close['env'], {
+            'GESHER_BOT_SLUG': '${{ steps.gesher-bot.outputs.app-slug }}',
+            'DRY_RUN': "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"})
+        self.assertIn("require('./.github/scripts/inactive-issues.js')", close['with']['script'])
+        self.assertIn("dryRun: process.env.DRY_RUN !== 'false'", close['with']['script'])
+        self.assertNotIn('${{', close['with']['script'])
+
     def test_non_pr_required_checks_reject_every_skip(self):
         for workflow, gate in [('ci', 'ci-required'), ('arm64-windows', 'arm64-required')]:
             doc = yaml.safe_load((ROOT / f'.github/workflows/{workflow}.yml').read_text(encoding='utf-8'))

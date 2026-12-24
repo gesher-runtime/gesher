@@ -96,6 +96,8 @@ jobs:
         run: node --test .github/scripts/label-automerge.test.js .github/scripts/app-required-checks.test.js .github/scripts/app-automerge-check.test.js .github/scripts/cla.test.js
       - name: Removal of comments that ask readers to run a downloaded script
         run: node --test .github/scripts/moderation.test.js
+      - name: Closing of issues with no activity for 30 days
+        run: node --test .github/scripts/inactive-issues.test.js
       - name: Owner-only runner routing and source ancestry contracts
         run: node --test .github/actions/runner-route/route.test.cjs
       - name: Workflow coverage and failure propagation
