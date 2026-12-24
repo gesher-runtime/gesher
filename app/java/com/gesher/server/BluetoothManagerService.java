@@ -84,8 +84,11 @@ public final class BluetoothManagerService extends Binder {
 
         boolean granted(String packageName, String permission);
 
-        /** Asks the user (Gesher's consent dialog) whether {@code packageName} may do it. */
-        boolean confirm(String packageName, String what);
+        /**
+         * Asks the user (Gesher's consent dialog) whether {@code packageName} may do what the
+         * UI message {@code key} (tools/i18n/messages.json) says, in the host's language.
+         */
+        boolean confirm(String packageName, String key, Object... args);
     }
 
     /** Callers' identity and grants from the system server's services. */
@@ -116,8 +119,9 @@ public final class BluetoothManagerService extends Binder {
         }
 
         @Override
-        public boolean confirm(String packageName, String what) {
-            return PermissionRequests.confirm(packageName, what);
+        public boolean confirm(String packageName, String key, Object... args) {
+            return PermissionRequests.confirm(packageName,
+                    com.gesher.app.locale.UiText.text(key, args));
         }
     }
 
@@ -269,7 +273,7 @@ public final class BluetoothManagerService extends Binder {
         require(pkg, CONNECT, ADMIN);
         WindowsBluetooth.Adapter adapter = WindowsBluetooth.adapter(0);
         if (!adapter.present || adapter.on == on) return true;  // nothing to switch
-        boolean allowed = mPolicy.confirm(pkg, on ? "Turn Windows Bluetooth on" : "Turn Windows Bluetooth off");
+        boolean allowed = mPolicy.confirm(pkg, on ? "bluetooth_turn_on" : "bluetooth_turn_off");
         if (!allowed) SystemServer.log("bluetooth: the user did not let " + pkg + " switch the radio");
         return allowed;
     }
@@ -289,7 +293,7 @@ public final class BluetoothManagerService extends Binder {
         String pkg = caller();
         if (pkg == null) return true;
         require(pkg, CONNECT, ADMIN);
-        return mPolicy.confirm(pkg, "Unpair Bluetooth device " + address + " from Windows");
+        return mPolicy.confirm(pkg, "bluetooth_unpair", address);
     }
 
     // --- bonds ---------------------------------------------------------------------------

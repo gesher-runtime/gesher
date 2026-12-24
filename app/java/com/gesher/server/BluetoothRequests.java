@@ -36,8 +36,8 @@ final class BluetoothRequests {
     private static final Backend WINDOWS = new Backend() {
         @Override public WindowsBluetooth.Adapter adapter() { return WindowsBluetooth.adapter(0); }
         @Override public boolean confirm(String packageName, boolean enable) {
-            return PermissionRequests.confirm(packageName,
-                    enable ? "Turn Windows Bluetooth on" : "Turn Windows Bluetooth off");
+            return PermissionRequests.confirm(packageName, com.gesher.app.locale.UiText.text(
+                    enable ? "bluetooth_turn_on" : "bluetooth_turn_off"));
         }
         @Override public boolean setEnabled(boolean enable) {
             IBinder service = ServiceManager.getService(BluetoothManagerService.NAME);

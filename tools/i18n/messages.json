@@ -41,6 +41,9 @@
       "en": "Remove Android application {0} (version {1})?\r\nIts app data will be deleted. This approval applies to this removal only.",
       "he": "להסיר את יישום \u202aAndroid {0}\u202c (גרסה \u202a{1}\u202c)?\r\nגם נתוני היישום יימחקו. האישור חל על הסרה זו בלבד."
     },
+    "bluetooth_turn_on": {"en": "Turn Windows Bluetooth on", "he": "הפעלת Bluetooth ב־Windows"},
+    "bluetooth_turn_off": {"en": "Turn Windows Bluetooth off", "he": "כיבוי Bluetooth ב־Windows"},
+    "bluetooth_unpair": {"en": "Unpair Bluetooth device {0} from Windows", "he": "ביטול הצימוד של התקן Bluetooth \u202a{0}\u202c מ־Windows"},
     "starting": {
       "en": "Starting…",
       "he": "מפעיל…"

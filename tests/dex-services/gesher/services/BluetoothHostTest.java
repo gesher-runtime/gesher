@@ -198,8 +198,8 @@ public final class BluetoothHostTest {
         @Override public boolean granted(String packageName, String permission) {
             return granted.contains(permission);
         }
-        @Override public boolean confirm(String packageName, String what) {
-            asked.add(what);
+        @Override public boolean confirm(String packageName, String key, Object... args) {
+            asked.add(args.length == 0 ? key : key + " " + Arrays.asList(args));
             return consent;
         }
     }
@@ -248,7 +248,7 @@ public final class BluetoothHostTest {
         Caller declines = new Caller(31, "android.permission.BLUETOOTH_CONNECT");
         declines.consent = false;
         check(!transact(new BluetoothManagerService(sent::add, declines), removeBond, HEADSET)
-                && declines.asked.size() == 1 && declines.asked.get(0).startsWith("Unpair"),
+                && declines.asked.equals(List.of("bluetooth_unpair [" + HEADSET + "]")),
                 "unpairing asks the user; declined, nothing happens");
         // API 31+: BLUETOOTH_CONNECT and BLUETOOTH_SCAN.
         BluetoothManagerService modern = new BluetoothManagerService(sent::add,
@@ -265,7 +265,7 @@ public final class BluetoothHostTest {
         Caller refused = new Caller(30, "android.permission.BLUETOOTH_ADMIN");
         refused.consent = false;
         check(!transact(new BluetoothManagerService(sent::add, refused), setEnabled, false)
-                && refused.asked.equals(List.of("Turn Windows Bluetooth off"))
+                && refused.asked.equals(List.of("bluetooth_turn_off"))
                 && WindowsBluetooth.adapter(0).on, "the user declines: the radio stays on");
         Caller scanner = new Caller(31, "android.permission.BLUETOOTH_SCAN");
         BluetoothManagerService discovery = new BluetoothManagerService(sent::add, scanner);
