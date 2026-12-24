@@ -115,6 +115,13 @@ class Registry {
     return true;
   }
 
+  // The socket bound to `name`, listening or not.
+  std::optional<Endpoint> Bound(const std::string& name) const {
+    const auto binding = bindings_.find(name);
+    if (binding == bindings_.end()) return std::nullopt;
+    return binding->second.endpoint;
+  }
+
   std::optional<std::string> NameOf(const Endpoint& endpoint) const {
     const auto name = names_.find(endpoint);
     if (name == names_.end()) return std::nullopt;
@@ -132,5 +139,59 @@ class Registry {
   std::map<std::string, Binding> bindings_;  // by name
   std::map<Endpoint, std::string> names_;    // by bound socket
 };
+
+// connect(2) to a name whose bound socket is a native socket the broker
+// holds a reference to (the protected broker, ServeAbstractUnix): the
+// broker learns that the socket listens, or that the application closed its
+// last reference to it, only when it asks. Linux's order is kept: no such
+// name, or no listener, is -ECONNREFUSED before the connect policy is
+// asked. `released(endpoint)` is true once no process but the broker holds
+// the bound socket: the name is freed here and `released` in the result
+// tells the caller to retire the socket's transport. `listening(endpoint)`
+// is whether the bound socket listens now.
+template <typename Endpoint>
+struct NativeResolution {
+  int status;  // 0, -ECONNREFUSED or -EACCES
+  Endpoint endpoint;
+  bool released;
+};
+
+template <typename Endpoint, typename Released, typename Listening>
+NativeResolution<Endpoint> ResolveNative(Registry<Endpoint>& registry, const std::string& name,
+                                         const android_connect::SecurityContext& client,
+                                         Released released, Listening listening) {
+  const auto bound = registry.Bound(name);
+  if (!bound) return {-ECONNREFUSED, Endpoint{}, false};
+  if (released(*bound)) {
+    registry.Release(*bound);
+    return {-ECONNREFUSED, *bound, true};
+  }
+  if (listening(*bound)) registry.Listen(*bound);
+  const auto found = registry.Resolve(name);
+  if (found.status != 0) return {found.status, *bound, false};
+  return {Authorize(client, found.owner), found.endpoint, false};
+}
+
+// Which namespace a process's abstract bind or connect goes to. One
+// environment has one broker, and its table is the only namespace there:
+//
+//   kManagedBroker    the unprotected broker's managed AF_UNIX socket (binderd
+//                     ManagedBind / ManagedConnectSocket)
+//   kProtectedBroker  the protected runtime's broker, for the process's native
+//                     AF_UNIX socket (binderd ServeAbstractUnix)
+//   kUnavailable      a broker serves the process but cannot take this socket:
+//                     the call fails (EOPNOTSUPP) rather than use a namespace
+//                     other processes of the environment do not see
+//   kStandalone       no broker at all (a process run alone, outside any
+//                     environment): one namespace for the processes that run
+//                     so on the data root, all of them unauthenticated
+//                     (compat/posix/src/abstract_unix.h)
+enum class Namespace : uint8_t { kManagedBroker, kProtectedBroker, kUnavailable, kStandalone };
+
+constexpr Namespace Route(bool managed_socket, bool protected_endpoint, bool any_broker) {
+  if (managed_socket) return Namespace::kManagedBroker;
+  if (protected_endpoint) return Namespace::kProtectedBroker;
+  return any_broker ? Namespace::kUnavailable : Namespace::kStandalone;
+}
 
 }  // namespace gesher::abstract_names
