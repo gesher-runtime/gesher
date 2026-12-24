@@ -27,6 +27,7 @@ function Set-Busy([bool] $busy, [string] $msg = '') {
     $script:IsBusy = $busy
     $btnToggleDevice.IsEnabled = -not $busy
     if ($script:ProtectedRuntimeView -and $script:ProtectedRuntimeView.Button) { $script:ProtectedRuntimeView.Button.IsEnabled = -not $busy }
+    if ($script:ProtectedRuntimeView -and $script:ProtectedRuntimeView.UpdateButton) { $script:ProtectedRuntimeView.UpdateButton.IsEnabled = -not $busy }
     $servicesCards.IsEnabled = -not $busy
     $applicationsSection.IsEnabled = -not $busy
     $window.AllowDrop = -not $busy
