@@ -16,6 +16,16 @@
 // frees it, with its transport file gone. The cross-process case binds a
 // socket that another process created and listens on, as the broker does.
 //
+// The transport directory is taken only as the protected session makes it
+// (abstract_transport_windows.h: a plain directory owned by SYSTEM,
+// Administrators or the broker, a protected DACL of those three), never one
+// that inherits access, grants anyone else or an AppContainer, or does not
+// leave a transport sun_path's 107 bytes. Only sockets of the Windows socket
+// driver reach Winsock (a pipe, file, event or process handle: ENOTSOCK); a
+// socket with a native name (a path, an accepted socket's) cannot bind an
+// abstract one (EINVAL); and a UID and the environment hold a bounded number
+// of names (ENOMEM).
+//
 //   cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX
 //      tests\native\abstract_native_windows_test.cc /Fe:abstract-native-test.exe
 //      ws2_32.lib bcrypt.lib advapi32.lib
@@ -23,17 +33,20 @@
 #include <afunix.h>
 #include <windows.h>
 #include <aclapi.h>
+#include <sddl.h>
 
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <string>
+#include <vector>
 
 #include "../../compat/binder/abstract_native.h"
 
 namespace {
 
 namespace native = gesher::abstract_native;
+namespace transport = gesher::abstract_transport;
 namespace names = gesher::abstract_names;
 namespace policy = gesher::android_connect;
 
@@ -51,10 +64,11 @@ policy::SecurityContext App(uint32_t uid, uint16_t target_sdk) {
   return names::ContextOf(names::Caller::kApplication, uid, policy::LaunchPolicy{policy::AppClass::kOrdinary, target_sdk});
 }
 
-const policy::SecurityContext kAppA = App(10061, 34);
-const policy::SecurityContext kAppB = App(10062, 34);
-const policy::SecurityContext kLegacyA = App(10063, 25);
-const policy::SecurityContext kLegacyB = App(10064, 25);
+constexpr uint32_t kUidA = 10061, kUidB = 10062, kUidLegacyA = 10063, kUidLegacyB = 10064;
+const policy::SecurityContext kAppA = App(kUidA, 34);
+const policy::SecurityContext kAppB = App(kUidB, 34);
+const policy::SecurityContext kLegacyA = App(kUidLegacyA, 25);
+const policy::SecurityContext kLegacyB = App(kUidLegacyB, 25);
 
 struct Socket {
   SOCKET value = INVALID_SOCKET;
@@ -110,23 +124,121 @@ bool Exchange(SOCKET from, SOCKET to, const char* bytes) {
          std::memcmp(received, bytes, static_cast<size_t>(length)) == 0;
 }
 
-void TestDirectory(const std::string& prefix) {
-  Check("the transport directory exists and fits sun_path", !prefix.empty() && prefix.size() + 16 < 108);
-  const std::string directory = prefix.substr(0, prefix.rfind('\\'));
-  PACL acl = nullptr;
+// This process's account, as the broker's (TokenUser).
+std::vector<uint8_t> SelfSid() {
+  std::vector<uint8_t> user(512);
+  HANDLE token = nullptr;
+  DWORD size = 0;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
+  const BOOL ok = GetTokenInformation(token, TokenUser, user.data(), static_cast<DWORD>(user.size()), &size);
+  CloseHandle(token);
+  if (!ok) return {};
+  const PSID sid = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
+  std::vector<uint8_t> copy(GetLengthSid(sid));
+  CopySid(static_cast<DWORD>(copy.size()), copy.data(), sid);
+  return copy;
+}
+
+std::string SidText(PSID sid) {
+  char* text = nullptr;
+  if (!ConvertSidToStringSidA(sid, &text)) return {};
+  std::string result(text);
+  LocalFree(text);
+  return result;
+}
+
+// Creates `path` with the security descriptor `sddl` ("" for the default,
+// inherited from its parent).
+bool MakeDirectory(const std::string& path, const std::string& sddl) {
+  if (sddl.empty()) return CreateDirectoryA(path.c_str(), nullptr) != FALSE;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
-  const DWORD error = GetNamedSecurityInfoA(directory.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-                                            nullptr, &acl, nullptr, &descriptor);
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
+    return false;
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
+  const bool made = CreateDirectoryA(path.c_str(), &attributes) != FALSE;
+  LocalFree(descriptor);
+  return made;
+}
+
+// SecurityProblem of the descriptor `sddl`, for this process as the broker.
+const char* SecurityProblemOf(const std::string& sddl, PSID broker) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr))
+    return "<descriptor>";
+  PSID owner = nullptr;
+  PACL dacl = nullptr;
+  BOOL present = FALSE, defaulted = FALSE;
   SECURITY_DESCRIPTOR_CONTROL control = 0;
   DWORD revision = 0;
-  Check("the transport directory's access is its own, not inherited",
-        error == ERROR_SUCCESS && GetSecurityDescriptorControl(descriptor, &control, &revision) &&
-            (control & SE_DACL_PROTECTED) != 0);
-  Check("only the broker's account and SYSTEM are granted the transport directory",
-        error == ERROR_SUCCESS && acl != nullptr && acl->AceCount == 2);
-  if (descriptor) LocalFree(descriptor);
-  Check("preparing the directory again keeps it",
-        native::PrivateDirectoryPrefix(directory.substr(0, directory.rfind('\\'))) == prefix);
+  GetSecurityDescriptorOwner(descriptor, &owner, &defaulted);
+  GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted);
+  GetSecurityDescriptorControl(descriptor, &control, &revision);
+  const char* problem = transport::SecurityProblem(owner, present ? dacl : nullptr, control, broker);
+  LocalFree(descriptor);
+  return problem;
+}
+
+// The broker's own directory: owned by its account (the session's is
+// SYSTEM's), a protected DACL of the account and SYSTEM, inherited by the
+// transports.
+std::string BrokerDirectorySddl(const std::string& self) {
+  return "O:" + self + "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + self + ")";
+}
+
+void TestDirectory(const std::string& prefix, const std::string& directory, const std::string& scratch) {
+  Check("the transport directory serves and fits sun_path",
+        !prefix.empty() && transport::Fits(directory.size()) && prefix.size() + native::kLeafDigits < 108);
+  const char* reason = nullptr;
+  Check("preparing the prefix again keeps it", native::TransportPrefix(directory, &reason) == prefix && !reason);
+
+  std::vector<uint8_t> self_bytes = SelfSid();
+  const PSID self = self_bytes.data();
+  const std::string me = SidText(self);
+  Check("the test knows its account", !self_bytes.empty() && !me.empty());
+
+  // A directory that is there already is used only as the session makes it.
+  const std::string inherited = scratch + "\\abstract-inherited";
+  Check("a directory that inherits its parent's access is refused",
+        MakeDirectory(inherited, "") && native::TransportPrefix(inherited, &reason).empty() && reason != nullptr);
+  const std::string open = scratch + "\\abstract-users";
+  Check("a directory that grants another group is refused",
+        MakeDirectory(open, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + me + ")(A;OICI;FRFX;;;BU)") &&
+            native::TransportPrefix(open, &reason).empty() && reason != nullptr);
+  const std::string package = scratch + "\\abstract-package";
+  Check("a directory an AppContainer may open is refused",
+        MakeDirectory(package, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + me + ")(A;OICI;FA;;;AC)") &&
+            native::TransportPrefix(package, &reason).empty() && reason != nullptr);
+  const std::string file = scratch + "\\abstract-file";
+  const HANDLE created = CreateFileA(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+  if (created != INVALID_HANDLE_VALUE) CloseHandle(created);
+  Check("a file in the directory's place is refused",
+        created != INVALID_HANDLE_VALUE && native::TransportPrefix(file, &reason).empty() && reason != nullptr);
+  Check("a missing directory is refused",
+        native::TransportPrefix(scratch + "\\abstract-missing", &reason).empty() && reason != nullptr);
+  const std::string too_long = scratch + "\\" + std::string(transport::kMaxDirectoryBytes, 'x');
+  Check("a directory too long for sun_path is refused before it is opened",
+        too_long.size() > transport::kMaxDirectoryBytes && native::TransportPrefix(too_long, &reason).empty() &&
+            reason != nullptr);
+
+  // Owners: SYSTEM (the session's), Administrators, or the broker; nobody else.
+  const std::string dacl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + me + ")";
+  Check("a SYSTEM-owned directory serves", SecurityProblemOf("O:SY" + dacl, self) == nullptr);
+  Check("an Administrators-owned directory serves", SecurityProblemOf("O:BA" + dacl, self) == nullptr);
+  Check("the broker's own directory serves", SecurityProblemOf("O:" + me + dacl, self) == nullptr);
+  Check("a directory owned by Users is refused", SecurityProblemOf("O:BU" + dacl, self) != nullptr);
+  Check("a directory owned by an AppContainer is refused",
+        SecurityProblemOf("O:S-1-15-2-1-2-3-4-5-6-7" + dacl, self) != nullptr);
+  Check("a directory owned by another account is refused",
+        SecurityProblemOf("O:S-1-5-21-1-2-3-1001" + dacl, self) != nullptr);
+  Check("an inherited DACL is refused",
+        SecurityProblemOf("O:SYD:(A;OICI;FA;;;SY)(A;OICI;FA;;;" + me + ")", self) != nullptr);
+  Check("a DACL without the broker is refused", SecurityProblemOf("O:SYD:P(A;OICI;FA;;;SY)", self) != nullptr);
+  Check("a deny entry is refused",
+        SecurityProblemOf("O:SY" + dacl + "(D;;FA;;;S-1-5-21-1-2-3-1001)", self) != nullptr);
+  Check("OWNER RIGHTS limited to READ_CONTROL is accepted, as for every protected root",
+        SecurityProblemOf("O:SY" + dacl + "(A;;RC;;;OW)", self) == nullptr);
+  Check("OWNER RIGHTS with more is refused", SecurityProblemOf("O:SY" + dacl + "(A;;FA;;;OW)", self) != nullptr);
+  Check("no DACL at all is refused", SecurityProblemOf("O:SYD:NO_ACCESS_CONTROL", self) != nullptr);
 }
 
 void TestBindConnect(native::Table& table) {
@@ -134,14 +246,14 @@ void TestBindConnect(native::Table& table) {
   Check("connect to a name nobody bound is ECONNREFUSED", Connect(table, unbound.value, "srv", kAppA) == -ECONNREFUSED);
 
   Socket server(NewUnix());
-  Check("bind an abstract name", table.Bind(Copy(server.value), "srv", kAppA) == 0);
+  Check("bind an abstract name", table.Bind(Copy(server.value), "srv", kAppA, kUidA) == 0);
   Check("the bound socket's native name is a private transport file", NativeName(server.value).size() > 2);
   Socket rival(NewUnix());
   Check("another application's bind of the name is EADDRINUSE: one table",
-        table.Bind(Copy(rival.value), "srv", kAppB) == -EADDRINUSE);
+        table.Bind(Copy(rival.value), "srv", kAppB, kUidB) == -EADDRINUSE);
   Check("the same application's second socket gets EADDRINUSE too",
-        table.Bind(Copy(rival.value), "srv", kAppA) == -EADDRINUSE);
-  Check("binding a bound socket again is EINVAL", table.Bind(Copy(server.value), "srv2", kAppA) == -EINVAL);
+        table.Bind(Copy(rival.value), "srv", kAppA, kUidA) == -EADDRINUSE);
+  Check("binding a bound socket again is EINVAL", table.Bind(Copy(server.value), "srv2", kAppA, kUidA) == -EINVAL);
   Check("a name that does not listen refuses an allowed caller",
         Connect(table, unbound.value, "srv", kAppA) == -ECONNREFUSED);
   Check("a name that does not listen refuses a denied caller before the policy (Linux's order)",
@@ -168,18 +280,18 @@ void TestBindConnect(native::Table& table) {
 
   const std::string embedded("a\0b", 3);
   Socket first_nul(NewUnix()), prefix_only(NewUnix());
-  Check("a name with an embedded NUL binds", table.Bind(Copy(first_nul.value), embedded, kAppA) == 0);
-  Check("its bytes before the NUL are another name", table.Bind(Copy(prefix_only.value), "a", kAppA) == 0);
+  Check("a name with an embedded NUL binds", table.Bind(Copy(first_nul.value), embedded, kAppA, kUidA) == 0);
+  Check("its bytes before the NUL are another name", table.Bind(Copy(prefix_only.value), "a", kAppA, kUidA) == 0);
   Check("the embedded NUL survives the native name",
         listen(first_nul.value, 1) == 0 && Name(table, first_nul.value, false) == embedded);
   const std::string longest(107, 'x');
   Socket longest_socket(NewUnix());
-  Check("a 107-byte name binds", table.Bind(Copy(longest_socket.value), longest, kAppA) == 0);
+  Check("a 107-byte name binds", table.Bind(Copy(longest_socket.value), longest, kAppA, kUidA) == 0);
   Socket too_long(NewUnix());
-  Check("a 108-byte name is EINVAL", table.Bind(Copy(too_long.value), std::string(108, 'x'), kAppA) == -EINVAL);
+  Check("a 108-byte name is EINVAL", table.Bind(Copy(too_long.value), std::string(108, 'x'), kAppA, kUidA) == -EINVAL);
 
   Socket legacy(NewUnix());
-  Check("a legacy app (SDK 25) binds", table.Bind(Copy(legacy.value), "legacy", kLegacyA) == 0 &&
+  Check("a legacy app (SDK 25) binds", table.Bind(Copy(legacy.value), "legacy", kLegacyA, kUidLegacyA) == 0 &&
                                            listen(legacy.value, 1) == 0);
   Socket legacy_client(NewUnix());
   Check("another legacy app (SDK 25) connects: same domain and level",
@@ -192,7 +304,7 @@ void TestBindConnect(native::Table& table) {
 void TestLifetime(native::Table& table) {
   Socket server(NewUnix());
   Check("bind and listen for the lifetime cases",
-        table.Bind(Copy(server.value), "life", kAppA) == 0 && listen(server.value, 4) == 0);
+        table.Bind(Copy(server.value), "life", kAppA, kUidA) == 0 && listen(server.value, 4) == 0);
   const std::string file = NativeName(server.value);
   // A second handle of the socket, as fork, exec or SCM_RIGHTS leaves in a
   // process: closing the first does not free the name.
@@ -201,7 +313,7 @@ void TestLifetime(native::Table& table) {
   table.Reap();
   Socket rival(NewUnix());
   Check("a carried socket keeps its name after the binder closes its handle",
-        table.Bind(Copy(rival.value), "life", kAppB) == -EADDRINUSE);
+        table.Bind(Copy(rival.value), "life", kAppB, kUidB) == -EADDRINUSE);
   Socket client(NewUnix());
   Check("the carried listener still takes connections", Connect(table, client.value, "life", kAppA) == 0);
   Socket accepted(accept(carried.value, nullptr, nullptr));
@@ -211,17 +323,17 @@ void TestLifetime(native::Table& table) {
   Check("after the last handle closes, connect is ECONNREFUSED at once",
         Connect(table, late.value, "life", kAppA) == -ECONNREFUSED);
   Check("and the name's transport file is gone", GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES);
-  Check("the name is free for any caller", table.Bind(Copy(rival.value), "life", kAppB) == 0);
+  Check("the name is free for any caller", table.Bind(Copy(rival.value), "life", kAppB, kUidB) == 0);
 
   const size_t before = table.Size();
   {
     Socket closed(NewUnix());
-    Check("bind a name and close it", table.Bind(Copy(closed.value), "reaped", kAppA) == 0);
+    Check("bind a name and close it", table.Bind(Copy(closed.value), "reaped", kAppA, kUidA) == 0);
   }
   table.Reap();
   Check("the collector frees a closed socket's name", table.Size() == before);
   Socket again(NewUnix());
-  Check("and the name binds again", table.Bind(Copy(again.value), "reaped", kAppB) == 0);
+  Check("and the name binds again", table.Bind(Copy(again.value), "reaped", kAppB, kUidB) == 0);
 }
 
 // The child: an application process whose socket the broker (the parent)
@@ -294,7 +406,7 @@ void TestOtherProcess(native::Table& table) {
       DuplicateHandle(child.hProcess, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(std::stoull(line))),
                       GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS);
   Check("duplicate the other process's socket, as the broker does", duplicated);
-  Check("bind the other process's socket to a name", duplicated && table.Bind(copy, "process", kAppA) == 0);
+  Check("bind the other process's socket to a name", duplicated && table.Bind(copy, "process", kAppA, kUidA) == 0);
   Check("it listens natively once bound",
         WriteLine(in_write, "listen\n") && ReadLine(out_read, &line) && line == "listening");
   Socket client(NewUnix());
@@ -307,7 +419,7 @@ void TestOtherProcess(native::Table& table) {
         Name(table, client.value, true) == "process");
   Socket rival(NewUnix());
   Check("the name is held while that process lives",
-        table.Bind(Copy(rival.value), "process", kAppB) == -EADDRINUSE);
+        table.Bind(Copy(rival.value), "process", kAppB, kUidB) == -EADDRINUSE);
   WriteLine(in_write, "exit\n");
   DWORD code = 1;
   Check("the other process exits",
@@ -316,11 +428,123 @@ void TestOtherProcess(native::Table& table) {
   Socket late(NewUnix());
   Check("the death of the process holding the socket frees the name",
         Connect(table, late.value, "process", kAppA) == -ECONNREFUSED &&
-            table.Bind(Copy(rival.value), "process", kAppB) == 0);
+            table.Bind(Copy(rival.value), "process", kAppB, kUidB) == 0);
   CloseHandle(child.hProcess);
   CloseHandle(child.hThread);
   CloseHandle(out_read);
   CloseHandle(in_write);
+}
+
+// Handles that are no socket of the Windows socket driver never reach
+// Winsock: ENOTSOCK, and a refused bind closes the broker's duplicate.
+void TestForeignHandles(native::Table& table) {
+  Socket unix_socket(NewUnix());
+  HANDLE copy = Copy(unix_socket.value);
+  Check("an AF_UNIX socket is a socket of the Windows socket driver", native::AfdSocket(copy));
+  native::CloseCopy(copy);
+
+  HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  Check("an event is not a socket", !native::AfdSocket(event));
+  Check("binding an event is ENOTSOCK", table.Bind(event, "foreign", kAppA, kUidA) == -ENOTSOCK);
+  DWORD flags = 0;
+  Check("and the refused handle is closed", !GetHandleInformation(event, &flags));
+
+  HANDLE read_end = nullptr, write_end = nullptr;
+  Check("make a pipe", CreatePipe(&read_end, &write_end, nullptr, 0) != FALSE);
+  Check("a pipe is not a socket, though it is a pipe-like stream", !native::AfdSocket(write_end));
+  Check("binding a pipe is ENOTSOCK", table.Bind(read_end, "foreign", kAppA, kUidA) == -ENOTSOCK);
+  Check("connecting a pipe is ENOTSOCK", table.Connect(write_end, "srv", kAppA) == -ENOTSOCK);
+  std::string name;
+  Check("naming a pipe is ENOTSOCK", table.Name(write_end, false, &name) == -ENOTSOCK);
+  CloseHandle(write_end);
+
+  HANDLE process = nullptr;
+  DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &process, 0, FALSE,
+                  DUPLICATE_SAME_ACCESS);
+  Check("binding a process handle is ENOTSOCK", table.Bind(process, "foreign", kAppA, kUidA) == -ENOTSOCK);
+
+  char temporary[MAX_PATH + 1];
+  const DWORD length = GetTempPathA(sizeof(temporary), temporary);
+  const std::string path = std::string(temporary, length) + "gesher-ant-file-" + std::to_string(GetCurrentProcessId());
+  HANDLE file = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  Check("a file is not a socket", file != INVALID_HANDLE_VALUE && !native::AfdSocket(file));
+  Check("connecting a file is ENOTSOCK", table.Connect(file, "srv", kAppA) == -ENOTSOCK);
+  CloseHandle(file);
+
+  Socket inet(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  HANDLE inet_copy = Copy(inet.value);
+  Check("an AF_INET socket is a socket of the driver", inet.valid() && native::AfdSocket(inet_copy));
+  native::CloseCopy(inet_copy);
+  Check("but not an AF_UNIX stream socket: EOPNOTSUPP",
+        table.Bind(Copy(inet.value), "foreign", kAppA, kUidA) == -EOPNOTSUPP);
+  Socket free_name(NewUnix());
+  Check("no refused handle took the name", table.Bind(Copy(free_name.value), "foreign", kAppA, kUidA) == 0);
+}
+
+// A socket that has a native name already (a path, or an accepted socket's
+// listener name) cannot bind an abstract one: EINVAL, as Linux's unix_bind
+// for a socket with an address.
+void TestNamedSockets(native::Table& table, const std::string& scratch) {
+  const std::string path = scratch + "\\path.sock";
+  SOCKADDR_UN address{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  Socket bound(NewUnix());
+  Check("bind a socket to a path natively",
+        bind(bound.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+  Check("a socket bound to a path cannot bind an abstract name: EINVAL",
+        table.Bind(Copy(bound.value), "pathname", kAppA, kUidA) == -EINVAL);
+  Check("listen on the path", listen(bound.value, 2) == 0);
+  Socket client(NewUnix());
+  Check("connect to the path natively",
+        connect(client.value, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+  Socket accepted(accept(bound.value, nullptr, nullptr));
+  Check("an accepted socket (its listener's name) cannot bind an abstract name: EINVAL",
+        accepted.valid() && table.Bind(Copy(accepted.value), "pathname", kAppA, kUidA) == -EINVAL);
+  Socket fresh(NewUnix());
+  Check("the name those binds asked for is still free",
+        table.Bind(Copy(fresh.value), "pathname", kAppA, kUidA) == 0);
+  bound.Close();
+  DeleteFileA(path.c_str());
+}
+
+// Names per UID and per environment (here 3 and 5): ENOMEM, as Linux's bind
+// when it cannot take another address; a UID at its limit gets its closed
+// names back at once, the environment within the collector's next pass.
+void TestLimits(native::Table& table) {
+  Socket a[4], b[2], other[2];
+  for (Socket& socket_ : a) socket_.value = NewUnix();
+  for (Socket& socket_ : b) socket_.value = NewUnix();
+  for (Socket& socket_ : other) socket_.value = NewUnix();
+  native::Full full = native::Full::kNone;
+  bool bound = true;
+  for (int i = 0; i < 3; ++i) {
+    bound = bound && table.Bind(Copy(a[i].value), "a" + std::to_string(i), kAppA, kUidA) == 0;
+  }
+  Check("a UID binds up to its limit", bound && table.Count(kUidA) == 3);
+  Check("one more is ENOMEM, for the UID",
+        table.Bind(Copy(a[3].value), "a3", kAppA, kUidA, &full) == -ENOMEM && full == native::Full::kUid);
+  Check("another UID still binds",
+        table.Bind(Copy(b[0].value), "b0", kAppB, kUidB) == 0 &&
+            table.Bind(Copy(b[1].value), "b1", kAppB, kUidB) == 0);
+  Check("a third UID meets the environment's limit: ENOMEM",
+        table.Bind(Copy(other[0].value), "c0", kLegacyB, kUidLegacyB, &full) == -ENOMEM &&
+            full == native::Full::kEnvironment && table.Size() == 5);
+  a[0].Close();
+  Check("a UID at its limit gets a closed socket's name back at once",
+        table.Bind(Copy(a[3].value), "a3", kAppA, kUidA, &full) == 0 && full == native::Full::kNone &&
+            table.Count(kUidA) == 3);
+  b[0].Close();
+  Check("the environment's closed names wait for the collector",
+        table.Bind(Copy(other[0].value), "c0", kLegacyB, kUidLegacyB) == -ENOMEM);
+  table.Reap();
+  Check("after its pass they bind again",
+        table.Bind(Copy(other[0].value), "c0", kLegacyB, kUidLegacyB) == 0 && table.Count(kUidB) == 1 &&
+            table.Size() == 5);
+  Check("a refused bind took no name",
+        table.Bind(Copy(other[1].value), "c1", kLegacyB, kUidLegacyB) == -ENOMEM &&
+            table.Count(kUidLegacyB) == 1);
 }
 
 }  // namespace
@@ -332,26 +556,43 @@ int wmain(int argc, wchar_t** argv) {
     std::printf("FAIL  WSAStartup\n");
     return 1;
   }
+  // As the protected session prepares it, but owned by this account, which
+  // cannot make SYSTEM an owner: a scratch parent, then the environment's
+  // abstract-<hash> directory in it.
   char temporary[MAX_PATH + 1];
   const DWORD length = GetTempPathA(sizeof(temporary), temporary);
-  const std::string parent = std::string(temporary, length) + "gesher-ant";
-  CreateDirectoryA(parent.c_str(), nullptr);
-  const std::string prefix = native::PrivateDirectoryPrefix(parent);
-  TestDirectory(prefix);
+  const std::string scratch =
+      std::string(temporary, length) + "gesher-ant-" + std::to_string(GetCurrentProcessId());
+  CreateDirectoryA(scratch.c_str(), nullptr);
+  const std::wstring wide_scratch(scratch.begin(), scratch.end());
+  const std::wstring wide_directory = transport::Directory(wide_scratch, L"0123456789abcdef");
+  std::string directory;
+  for (const wchar_t c : wide_directory) directory.push_back(static_cast<char>(c));
+  std::vector<uint8_t> self = SelfSid();
+  MakeDirectory(directory, BrokerDirectorySddl(SidText(self.data())));
+  const char* reason = nullptr;
+  const std::string prefix = native::TransportPrefix(directory, &reason);
+  if (reason) std::printf("transport directory refused: %s\n", reason);
+  TestDirectory(prefix, directory, scratch);
   {
     native::Table unavailable{std::string()};
     Socket socket_(NewUnix());
     Check("without a transport directory, bind is EOPNOTSUPP",
-          unavailable.Bind(Copy(socket_.value), "x", kAppA) == -EOPNOTSUPP);
+          unavailable.Bind(Copy(socket_.value), "x", kAppA, kUidA) == -EOPNOTSUPP);
   }
   {
     native::Table table(prefix);
     TestBindConnect(table);
     TestLifetime(table);
     TestOtherProcess(table);
+    TestForeignHandles(table);
+    TestNamedSockets(table, scratch);
+  }
+  {
+    native::Table limited(prefix, native::Limits{3, 5});
+    TestLimits(limited);
   }
   WIN32_FIND_DATAA found;
-  const std::string directory = prefix.substr(0, prefix.rfind('\\'));
   HANDLE search = FindFirstFileA((directory + "\\*-*").c_str(), &found);
   const bool empty = search == INVALID_HANDLE_VALUE;
   if (search != INVALID_HANDLE_VALUE) FindClose(search);

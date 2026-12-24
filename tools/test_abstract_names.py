@@ -7,7 +7,10 @@ one namespace per Gesher environment, bind collisions for every caller
 connect policy, and release of a name; the protected broker's resolution of a
 name held as a native socket (ResolveNative: no listener and a released last
 reference before the policy) and which namespace a process's name goes to
-(Route: never a second one in an environment). The same source is built on Windows by
+(Route: never a second one in an environment); and where the protected broker's
+transports live (abstract_transport.h: the environment's abstract-<hash>
+directory in the protected parent, whose transports fit sun_path where the data
+root's tmp\\server would not). The same source is built on Windows by
 ci.yml windows-host-contracts with cl /std:c++17 /W4 /WX.
 
 Host execution checks the registry only; the broker's sockets, its capability

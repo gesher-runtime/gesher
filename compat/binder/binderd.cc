@@ -6093,14 +6093,42 @@ void ServeDropWorker(HANDLE pipe, In in) {
 // only one. Null until RunProtected sets it, and in the unprotected broker.
 std::unique_ptr<gesher::abstract_native::Table> g_abstract_native;
 
-// The caller's `socket`, duplicated from its exact process. Null if the
-// value names no handle there.
-HANDLE DuplicateCallerSocket(const peer::Registry::Lease& caller, uint64_t socket) {
-  HANDLE copy = nullptr;
+// The caller's `socket`, duplicated from its exact process into `*copy`: 0,
+// -EBADF if the value names no handle there, or -ENOTSOCK if the handle is
+// not a socket of the Windows socket driver (a pipe, a file, an event or a
+// process handle never reaches Winsock; abstract_native.h AfdSocket).
+int DuplicateCallerSocket(const peer::Registry::Lease& caller, uint64_t socket, HANDLE* copy) {
+  *copy = nullptr;
+  HANDLE duplicate = nullptr;
   if (!socket || socket > INTPTR_MAX ||
       !DuplicateHandle(caller->process.get(), reinterpret_cast<HANDLE>(static_cast<uintptr_t>(socket)),
-                       GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return nullptr;
-  return copy;
+                       GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -EBADF;
+  if (!gesher::abstract_native::AfdSocket(duplicate)) {
+    gesher::abstract_native::CloseForeign(duplicate);
+    return -ENOTSOCK;
+  }
+  *copy = duplicate;
+  return 0;
+}
+
+// Names a refused bind, at most once a minute for each limit, as the
+// loopback lanes' ReportFull does.
+void ReportAbstractFull(gesher::abstract_native::Full full, uint32_t uid) {
+  using gesher::abstract_native::Full;
+  if (full == Full::kNone) return;
+  static std::atomic<ULONGLONG> last[2]{};
+  auto& previous = last[full == Full::kUid ? 0 : 1];
+  const ULONGLONG now = GetTickCount64();
+  ULONGLONG seen = previous.load();
+  if (seen != 0 && now - seen < 60000) return;
+  if (!previous.compare_exchange_strong(seen, now)) return;
+  if (full == Full::kUid) {
+    Log("abstract AF_UNIX bind refused: UID %u holds %zu names already", uid,
+        gesher::abstract_native::kNamesPerUid);
+  } else {
+    Log("abstract AF_UNIX bind refused: the environment holds %zu names already",
+        gesher::abstract_native::kNamesPerEnvironment);
+  }
 }
 
 // The collector of names whose last reference is gone, between the binds
@@ -6127,12 +6155,15 @@ void ServeAbstractUnix(HANDLE pipe, In in) {
   int32_t status = -EOPNOTSUPP;
   std::string reported;
   if (g_abstract_native && g_abstract_native->Available()) {
-    HANDLE copy = DuplicateCallerSocket(caller, socket);
-    if (!copy) {
-      status = -EBADF;
+    HANDLE copy = nullptr;
+    const int duplicated = DuplicateCallerSocket(caller, socket, &copy);
+    if (duplicated != 0) {
+      status = duplicated;
     } else if (kind == wire::kAbstractBind) {
       // The owner's context is frozen at bind, from the authenticated caller.
-      status = g_abstract_native->Bind(copy, name, AbstractNameCaller(pipe));  // takes `copy`
+      gesher::abstract_native::Full full = gesher::abstract_native::Full::kNone;
+      status = g_abstract_native->Bind(copy, name, AbstractNameCaller(pipe), caller->uid, &full);  // takes `copy`
+      ReportAbstractFull(full, caller->uid);
     } else {
       if (kind == wire::kAbstractConnect) {
         status = g_abstract_native->Connect(copy, name, AbstractNameCaller(pipe));
@@ -6478,7 +6509,14 @@ std::wstring ProtectedLocator(std::string_view value) {
 }
 
 int RunProtected(int argc, char** argv) {
-  if (argc != 5 && argc != 7) return 1;
+  // --gesher-protected-binder <registration> <listeners> <data>
+  //   [--desktop-media-authority <locator> [--abstract-transport <directory>]]
+  if (argc != 5 && argc != 7 && argc != 9) return 1;
+  std::string abstract_directory;
+  if (argc == 9) {
+    if (std::string_view(argv[7]) != "--abstract-transport") return 1;
+    abstract_directory = argv[8];
+  }
   using gesher::binder::ProtectedBootstrap;
   std::unique_ptr<ProtectedBootstrap> registration, listeners;
   DWORD status = ProtectedBootstrap::Connect(ProtectedLocator(argv[2]), &registration);
@@ -6486,7 +6524,7 @@ int RunProtected(int argc, char** argv) {
     status = ProtectedBootstrap::ConnectListeners(ProtectedLocator(argv[3]),
         ProtectedLocator(argv[4]), &listeners);
   }
-  if (status == ERROR_SUCCESS && argc == 7) {
+  if (status == ERROR_SUCCESS && argc >= 7) {
     if (std::string_view(argv[5]) != "--desktop-media-authority") return 1;
     status = ProtectedBootstrap::ConnectDesktopMedia(ProtectedLocator(argv[6]), &g_desktop_media);
   }
@@ -6498,15 +6536,22 @@ int RunProtected(int argc, char** argv) {
   // broker exits. Losing either authenticated control closes the entire broker
   // with no ordinary device discovery or UID/handle fallback.
   // The environment's abstract AF_UNIX namespace (#733): its transports and
-  // the collector of names whose last reference is gone.
+  // the collector of names whose last reference is gone. The protected
+  // session prepares the transport directory and names it
+  // (--abstract-transport); never TEMP, which the system_server's
+  // AppContainer shares and whose path is too long for sun_path. Without a
+  // usable one the names are unavailable (EOPNOTSUPP), with the reason here.
   {
-    char temporary[MAX_PATH + 1];
-    const DWORD length = GetTempPathA(sizeof(temporary), temporary);
-    g_abstract_native = std::make_unique<gesher::abstract_native::Table>(
-        length != 0 && length < sizeof(temporary) && Winsock().sockname != nullptr
-            ? gesher::abstract_native::PrivateDirectoryPrefix(std::string(temporary, length)) : std::string());
-    if (!g_abstract_native->Available()) Log("abstract AF_UNIX names unavailable: no private transport directory");
-    else std::thread(AbstractNativeReaper).detach();
+    const char* reason = abstract_directory.empty() ? "binderd was given no --abstract-transport" : nullptr;
+    std::string prefix;
+    if (!reason && Winsock().sockname == nullptr) reason = "Winsock is unavailable";
+    if (!reason) prefix = gesher::abstract_native::TransportPrefix(abstract_directory, &reason);
+    g_abstract_native = std::make_unique<gesher::abstract_native::Table>(prefix);
+    if (!g_abstract_native->Available()) {
+      Log("abstract AF_UNIX names unavailable: %s", reason ? reason : "no transport directory");
+    } else {
+      std::thread(AbstractNativeReaper).detach();
+    }
   }
   static gesher::binder::ProtectedPeers peers;
   std::thread([registration = std::move(registration)] {

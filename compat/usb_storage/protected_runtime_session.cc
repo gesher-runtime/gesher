@@ -28,6 +28,7 @@
 #include "authority_peer.h"
 #include "binder_authority_control.h"
 #include "../binder/android_connect_policy.h"
+#include "../binder/abstract_transport.h"
 #include "file_seal_authority.h"
 #include "binder_listener_factory.h"
 #include "block_session.h"
@@ -649,6 +650,8 @@ class Session {
   Entry* Root(Entry& entry);
 
   std::wstring directory_, runtime_, root_, data_, stage_, base_environment_, binder_data_, desktop_sid_, owner_state_;
+  // The broker's abstract AF_UNIX transport directory (abstract_transport.h).
+  std::wstring abstract_transport_;
   std::wstring system_view_;
   std::shared_ptr<void> system_view_pins_;
   std::unique_ptr<PortableProfile> portable_;
@@ -993,6 +996,23 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (status != ERROR_SUCCESS) return status;
   data_ = root_ + L"\\data";
   stage_ = root_ + L"\\stage";
+  // The broker's abstract AF_UNIX transports (#733): a short directory of
+  // this environment's own in the protected parent, never a guest's TEMP
+  // (root_\tmp\server is the system_server AppContainer's, and with the
+  // desktop SID and profile hash in it a transport would not fit sun_path).
+  // A protected root like the others, the broker's account its only grantee.
+  startup_stage_ = "data.abstract-transport.name";
+  std::wstring environment_hash;
+  status = HashText(root_, &environment_hash);
+  if (status != ERROR_SUCCESS) return status;
+  abstract_transport_ = abstract_transport::Directory(parent, environment_hash);
+  if (abstract_transport_.empty()) return ERROR_INVALID_NAME;
+  startup_stage_ = "data.abstract-transport.validate";
+  status = ValidatePrivateDirectory(abstract_transport_, identity_->sid(), false, desktop_user);
+  if (status != ERROR_SUCCESS) return status;
+  startup_stage_ = "data.abstract-transport.grant";
+  status = container::Grant(abstract_transport_, identity_->sid(), FILE_ALL_ACCESS, true);
+  if (status != ERROR_SUCCESS) return status;
   std::wstring profile_name;
   startup_stage_ = "data.server-profile-name";
   status = ProtectedProfileName(desktop_sid_, {}, {}, &profile_name);
@@ -2989,7 +3009,8 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   SID_AND_ATTRIBUTES caps[] = {{runtime_capability_.value, SE_GROUP_ENABLED}};
   const SECURITY_CAPABILITIES capabilities{service_profile_->sid.value, caps, 1, 0};
   const std::wstring broker_image = runtime_ + L"\\binderd.exe";
-  const std::wstring broker_arguments = L"--gesher-protected-binder " + registration + L" " + listeners + L" " + binder_data_ + L" --desktop-media-authority " + media_locator;
+  const std::wstring broker_arguments = L"--gesher-protected-binder " + registration + L" " + listeners + L" " + binder_data_ + L" --desktop-media-authority " + media_locator +
+      L" --abstract-transport " + Quote(abstract_transport_);
   const AuthorityLaunchSpec broker_spec{broker_image.c_str(), runtime_.c_str(), broker_arguments,
       broker_environment, {}, identity_->sid(), identity_->session(), &cleanup_.profile_error, broker_job_.get()};
   startup_stage_ = "runtime.create-binder-broker";

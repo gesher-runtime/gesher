@@ -17,6 +17,7 @@
 // and on Windows by ci.yml windows-host-contracts (cl /std:c++17 /W4 /WX).
 
 #include "../../compat/binder/abstract_names.h"
+#include "../../compat/binder/abstract_transport.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -318,6 +320,57 @@ void RouteKeepsOneNamespacePerEnvironment() {
         "route: only a process no broker serves uses the standalone namespace");
 }
 
+std::string Narrow(std::wstring_view text) {
+  std::string narrow;
+  for (const wchar_t c : text) narrow.push_back(static_cast<char>(c));
+  return narrow;
+}
+
+// The protected broker's transport directory (abstract_transport.h), built
+// as the protected session builds it: %ProgramData%\Gesher Protected Android,
+// then abstract-<16 digits of the SHA-256 of the environment's data root>.
+// The data root itself (<parent>\<desktop SID>\desktop-<profile hash>) is far
+// too long for a transport under it, which is why the transports are not in
+// its tmp\server (the system_server's TEMP).
+void TransportDirectoryFitsSunPath() {
+  namespace transport = gesher::abstract_transport;
+  const std::wstring parent = std::wstring(L"C:\\ProgramData") + L"\\Gesher Protected Android";
+  Check(parent == transport::kDefaultParent, "transport: the default protected parent");
+  // The longest SID a desktop user has (S-1-5-21, three domain words and a
+  // RID, each up to 4294967295) and the persistent device's profile hash.
+  const std::wstring longest_sid = L"S-1-5-21-4294967295-4294967295-4294967295-4294967295";
+  const std::wstring typical_sid = L"S-1-5-21-3623811015-3361044348-30300820-1001";
+  const std::wstring profile_hash(64, L'f');
+  const std::wstring hash = L"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  for (const auto& sid : {typical_sid, longest_sid}) {
+    const std::wstring root = parent + L"\\" + sid + L"\\desktop-" + profile_hash;
+    const std::wstring temporary = root + L"\\tmp\\server\\gesher-abstract";
+    Check(!transport::Fits(temporary.size()),
+          "transport: a transport in the data root's tmp\\server would not fit sun_path");
+    const std::wstring directory = transport::Directory(parent, hash);
+    Check(directory == parent + L"\\abstract-0123456789abcdef", "transport: the directory's name");
+    Check(transport::Fits(directory.size()) && transport::TransportBytes(directory.size()) == 91,
+          "transport: a transport in the environment's directory fits sun_path");
+    Check(transport::PathProblem(Narrow(directory)) == nullptr, "transport: the broker takes the directory");
+  }
+  Check(transport::kMaxDirectoryBytes == 81 && transport::Fits(81) && !transport::Fits(82),
+        "transport: 81 bytes of directory leave a transport its 107 bytes and NUL");
+  const std::wstring moved = transport::Directory(L"D:\\Machine Data\\ProgramData\\Gesher Protected Android", hash);
+  Check(transport::Fits(moved.size()), "transport: a moved %ProgramData% of up to 55 bytes still fits");
+  const std::wstring far = transport::Directory(
+      L"D:\\Machine Data\\Shared\\Windows\\ProgramData\\Gesher Protected Android", hash);
+  Check(!transport::Fits(far.size()) && transport::PathProblem(Narrow(far)) != nullptr,
+        "transport: a directory too long for sun_path is refused, not truncated");
+  Check(transport::Directory(parent, L"0123").empty(), "transport: a short hash names no directory");
+  Check(transport::Directory(parent, L"0123456789ABCDEF").empty(), "transport: only a lowercase digest");
+  Check(transport::Directory(parent, L"..\\..\\..\\..\\x").empty(), "transport: a hash is no path");
+  Check(transport::Directory(parent + L"\\", hash) == transport::Directory(parent, hash),
+        "transport: a trailing separator of the parent is dropped");
+  Check(transport::PathProblem("") != nullptr, "transport: no directory is refused");
+  Check(transport::PathProblem("C:\\ProgramData\\Gesher Protected Android\\abstract-\xe9") != nullptr,
+        "transport: a directory that is not printable ASCII is refused");
+}
+
 int main() {
   BindTakesTheNameForEveryCaller();
   NamesAreBytes();
@@ -329,6 +382,7 @@ int main() {
   CallerContexts();
   NativeResolutionFollowsLinuxOrder();
   RouteKeepsOneNamespacePerEnvironment();
+  TransportDirectoryFitsSunPath();
   std::printf("abstract names: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

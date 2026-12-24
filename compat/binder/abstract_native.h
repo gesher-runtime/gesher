@@ -11,13 +11,19 @@
 // bind and connect (binderd ManagedBind, ResolveAbstractTarget) cannot carry
 // a name there. Here the broker gets its own duplicate of the caller's socket
 // (binderd ServeAbstractUnix duplicates it from the exact authenticated
-// process) and:
+// process), makes sure it is a socket of the Windows socket driver before
+// Winsock sees it (AfdSocket: a pipe, file or any other handle is ENOTSOCK),
+// and:
 //
 //   bind     takes the name in the table (abstract_names.h: EADDRINUSE for
 //            every caller) and binds the socket natively to a transport file
-//            of its own, in a directory only the broker's account and SYSTEM
-//            can open (PrivateDirectoryPrefix). No application can open or
-//            connect to that file, and no path ever comes from the guest.
+//            of its own, in the environment's transport directory, which
+//            only SYSTEM, Administrators and the broker's account can open
+//            (abstract_transport.h, TransportPrefix). No application can open
+//            or connect to that file, and no path ever comes from the guest.
+//            A UID holds at most kNamesPerUid names and the environment
+//            kNamesPerEnvironment (ENOMEM, as Linux's bind when it cannot
+//            take another address).
 //   connect  resolves the name in Linux's order (no name or no listener:
 //            ECONNREFUSED), then asks Android's connect policy (EACCES), and
 //            only then connects the client's socket to the transport itself.
@@ -42,12 +48,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <map>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "abstract_names.h"
+#include "abstract_transport.h"
+#include "abstract_transport_windows.h"
 
 namespace gesher::abstract_native {
 
@@ -55,9 +64,14 @@ namespace names = gesher::abstract_names;
 namespace policy = gesher::android_connect;
 
 // sun_path, NUL included.
-inline constexpr size_t kPathBytes = 108;
+inline constexpr size_t kPathBytes = abstract_transport::kPathBytes;
 // Random hexadecimal digits of a transport file's leaf.
-inline constexpr size_t kLeafDigits = 16;
+inline constexpr size_t kLeafDigits = abstract_transport::kLeafDigits;
+// Names one UID may hold at once, as kLocalEndpointLimit bounds an
+// installation's local loopback lanes (loopback_relay.h), and names the
+// environment may hold.
+inline constexpr size_t kNamesPerUid = 64;
+inline constexpr size_t kNamesPerEnvironment = 1024;
 // How long a connect waits for a non-blocking socket's native connect.
 inline constexpr DWORD kConnectWaitMs = 5000;
 
@@ -90,6 +104,59 @@ inline int WsaErrno(int error) {
 
 inline SOCKET AsSocket(HANDLE socket) { return reinterpret_cast<SOCKET>(socket); }
 
+namespace detail {
+
+using QueryObject = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+
+inline QueryObject NtQueryObjectFunction() {
+  static const auto query = reinterpret_cast<QueryObject>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject")));
+  return query;
+}
+
+// Whether the object's type name (class 2) or object name (class 1) is
+// `expected`, or, with `below`, a name under it ("<expected>\\..."). Both
+// begin with a UNICODE_STRING.
+inline bool ObjectText(HANDLE handle, int information, const wchar_t* expected, bool below = false) {
+  const auto query = NtQueryObjectFunction();
+  struct Text {
+    USHORT length, maximum;
+    wchar_t* buffer;
+  };
+  alignas(8) unsigned char storage[512] = {};
+  ULONG returned = 0;
+  if (!query || query(handle, information, storage, sizeof(storage), &returned) < 0) return false;
+  const auto& text = *reinterpret_cast<const Text*>(storage);
+  const size_t bytes = std::wcslen(expected) * sizeof(wchar_t);
+  const auto begin = reinterpret_cast<uintptr_t>(storage), at = reinterpret_cast<uintptr_t>(text.buffer);
+  const size_t length = text.length;
+  if (length % sizeof(wchar_t) != 0 || at < begin + sizeof(Text) || at + length > begin + sizeof(storage) ||
+      length < bytes || std::memcmp(text.buffer, expected, bytes) != 0) return false;
+  return length == bytes || (below && text.buffer[bytes / sizeof(wchar_t)] == L'\\');
+}
+
+}  // namespace detail
+
+// Whether `handle` is a socket of the Windows socket driver (an AFD file
+// handle), checked before Winsock touches a handle that came from an
+// application: the object is a File whose kind is a pipe-like stream (as
+// every socket reports), not a named or anonymous pipe, on \Device\Afd
+// (or an endpoint under it).
+// Any other handle (a pipe, a file, an event, a process) is refused.
+inline bool AfdSocket(HANDLE handle) {
+  if (!handle || handle == INVALID_HANDLE_VALUE) return false;
+  // The type first: it never waits on the object.
+  if (!detail::ObjectText(handle, 2 /* ObjectTypeInformation */, L"File")) return false;
+  if (GetFileType(handle) != FILE_TYPE_PIPE) return false;
+  if (GetNamedPipeInfo(handle, nullptr, nullptr, nullptr, nullptr)) return false;
+  return detail::ObjectText(handle, 1 /* ObjectNameInformation */, L"\\Device\\Afd", true);
+}
+
+// Closes a handle that `AfdSocket` refused, without Winsock.
+inline void CloseForeign(HANDLE handle) {
+  if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+}
+
 // A native AF_UNIX stream socket: the only kind Windows has, and the only
 // kind a name is bound to or connected from here.
 inline bool UnixStream(HANDLE socket) {
@@ -115,20 +182,11 @@ inline bool LastHandle(HANDLE copy) {
     ULONG handle_count, pointer_count;
     ULONG reserved[10];
   } information{};
-  using Query = LONG(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
-  static const auto query = reinterpret_cast<Query>(reinterpret_cast<void*>(
-      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject")));
+  const auto query = detail::NtQueryObjectFunction();
   ULONG length = 0;
   return query != nullptr &&
          query(copy, 0 /* ObjectBasicInformation */, &information, sizeof(information), &length) >= 0 &&
          information.handle_count == 1;
-}
-
-inline bool SameObject(HANDLE left, HANDLE right) {
-  using Compare = BOOL(WINAPI*)(HANDLE, HANDLE);
-  static const auto compare = reinterpret_cast<Compare>(reinterpret_cast<void*>(
-      GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles")));
-  return left && right && compare && compare(left, right);
 }
 
 // Closes the broker's duplicate of a socket.
@@ -136,68 +194,41 @@ inline void CloseCopy(HANDLE socket) {
   if (socket && closesocket(AsSocket(socket)) != 0) CloseHandle(socket);
 }
 
-// The transport directory `parent`\gesher-abstract and this broker's leaf
-// prefix in it ("<pid, 8 hex digits>-"). The directory is the account's own,
-// open to it and SYSTEM only, with no inherited access, so no AppContainer
-// and no other account reaches its files; a directory someone else owns, or
-// a reparse point, is refused. Files a broker that is gone left behind are
-// removed. Empty if there is no such place or a transport name would not
-// fit sun_path.
-inline std::string PrivateDirectoryPrefix(std::string parent) {
+// This broker's transport prefix in `directory`, the environment's transport
+// directory that the protected session prepared for it
+// (abstract_transport_windows.h Prepare, passed as binderd's
+// --abstract-transport): "<directory>\<pid, 8 hex digits>-". The directory
+// must be one Problem accepts for this process's account, and every transport
+// in it must fit sun_path; files a broker that is gone left behind are
+// removed. Empty, with `*reason`, if it cannot serve: the table is then
+// unavailable (EOPNOTSUPP), never moved anywhere else.
+inline std::string TransportPrefix(const std::string& directory, const char** reason) {
+  const char* ignored = nullptr;
+  if (!reason) reason = &ignored;
+  *reason = abstract_transport::PathProblem(directory);
+  if (*reason) return {};
   HANDLE token = nullptr;
-  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
   std::vector<uint8_t> user(256);
   DWORD size = 0;
-  BOOL have_user = GetTokenInformation(token, TokenUser, user.data(), static_cast<DWORD>(user.size()), &size);
-  if (!have_user && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-    user.resize(size);
+  BOOL have_user = FALSE;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
     have_user = GetTokenInformation(token, TokenUser, user.data(), static_cast<DWORD>(user.size()), &size);
+    if (!have_user && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+      user.resize(size);
+      have_user = GetTokenInformation(token, TokenUser, user.data(), static_cast<DWORD>(user.size()), &size);
+    }
+    CloseHandle(token);
   }
-  CloseHandle(token);
-  if (!have_user) return {};
+  if (!have_user) {
+    *reason = "the broker's account cannot be read";
+    return {};
+  }
   PSID self = reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid;
-  alignas(8) BYTE system[SECURITY_MAX_SID_SIZE];
-  DWORD system_size = sizeof(system);
-  if (!CreateWellKnownSid(WinLocalSystemSid, nullptr, system, &system_size)) return {};
-  const DWORD acl_size = static_cast<DWORD>(sizeof(ACL) + 2 * sizeof(ACCESS_ALLOWED_ACE)) +
-                         GetLengthSid(self) + GetLengthSid(system);
-  std::vector<uint8_t> acl_bytes(acl_size);
-  auto* acl = reinterpret_cast<PACL>(acl_bytes.data());
-  constexpr DWORD inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-  SECURITY_DESCRIPTOR descriptor;
-  if (!InitializeAcl(acl, acl_size, ACL_REVISION) ||
-      !AddAccessAllowedAceEx(acl, ACL_REVISION, inherit, FILE_ALL_ACCESS, self) ||
-      !AddAccessAllowedAceEx(acl, ACL_REVISION, inherit, FILE_ALL_ACCESS, system) ||
-      !InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
-      !SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE) ||
-      !SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) return {};
-  while (!parent.empty() && (parent.back() == '\\' || parent.back() == '/')) parent.pop_back();
-  if (parent.empty()) return {};
-  const std::string directory = parent + "\\gesher-abstract";
-  for (unsigned char c : directory) {
-    if (c < 0x20 || c >= 0x7f) return {};
-  }
-  SECURITY_ATTRIBUTES attributes{sizeof(attributes), &descriptor, FALSE};
-  if (!CreateDirectoryA(directory.c_str(), &attributes)) {
-    if (GetLastError() != ERROR_ALREADY_EXISTS) return {};
-    const DWORD existing = GetFileAttributesA(directory.c_str());
-    if (existing == INVALID_FILE_ATTRIBUTES || !(existing & FILE_ATTRIBUTE_DIRECTORY) ||
-        (existing & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
-    DWORD needed = 0;
-    GetFileSecurityA(directory.c_str(), OWNER_SECURITY_INFORMATION, nullptr, 0, &needed);
-    if (needed == 0) return {};
-    std::vector<uint8_t> owner_bytes(needed);
-    PSID owner = nullptr;
-    BOOL defaulted = FALSE;
-    if (!GetFileSecurityA(directory.c_str(), OWNER_SECURITY_INFORMATION, owner_bytes.data(), needed, &needed) ||
-        !GetSecurityDescriptorOwner(owner_bytes.data(), &owner, &defaulted) || !owner || !EqualSid(owner, self) ||
-        !SetFileSecurityA(directory.c_str(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                          &descriptor)) return {};
-  }
+  *reason = abstract_transport::Problem(std::wstring(directory.begin(), directory.end()), self);
+  if (*reason) return {};
   char leaf[16];
   std::snprintf(leaf, sizeof(leaf), "%08lx-", static_cast<unsigned long>(GetCurrentProcessId()));
   const std::string prefix = directory + "\\" + leaf;
-  if (prefix.size() + kLeafDigits >= kPathBytes) return {};
   WIN32_FIND_DATAA found;
   HANDLE search = FindFirstFileA((directory + "\\*-*").c_str(), &found);
   if (search != INVALID_HANDLE_VALUE) {
@@ -216,11 +247,35 @@ inline std::string PrivateDirectoryPrefix(std::string parent) {
   return prefix;
 }
 
+// Whether the socket has a native name already: an abstract name's
+// transport, a filesystem path, or, for an accepted socket, its listener's.
+// Linux's bind refuses each with EINVAL (unix_bind: the socket has an address).
+inline bool Named(HANDLE socket) {
+  SOCKADDR_STORAGE storage{};
+  int size = sizeof(storage);
+  if (getsockname(AsSocket(socket), reinterpret_cast<sockaddr*>(&storage), &size) != 0) return false;
+  const auto* bytes = reinterpret_cast<const char*>(&storage) + sizeof(ADDRESS_FAMILY);
+  return size > static_cast<int>(sizeof(ADDRESS_FAMILY)) && bytes[0] != '\0';
+}
+
+// How many names a table takes (kNamesPerUid, kNamesPerEnvironment); a host
+// test uses smaller ones.
+struct Limits {
+  size_t per_uid = kNamesPerUid;
+  size_t per_environment = kNamesPerEnvironment;
+};
+
+// Which limit refused a bind (Table::Bind's `full`), for the broker's log.
+enum class Full : uint8_t { kNone, kUid, kEnvironment };
+
 // The names bound in one environment, with their native transports. Every
 // call is serialized by the table's own lock; a native connect runs outside it.
+// A bind or connect asks the kernel about the one name it needs (and a bind
+// at its UID's limit about that UID's names); the collector (Reap, once a
+// second in binderd) looks at every name.
 class Table {
  public:
-  explicit Table(std::string prefix) : prefix_(std::move(prefix)) {}
+  explicit Table(std::string prefix, Limits limits = {}) : limits_(limits), prefix_(std::move(prefix)) {}
   Table(const Table&) = delete;
   Table& operator=(const Table&) = delete;
   ~Table() {
@@ -232,22 +287,45 @@ class Table {
 
   // bind(2) of `socket`, the broker's own duplicate of the caller's socket,
   // to `name` (the bytes after sun_path's NUL). `owner` is the binding
-  // process's context, frozen here. The table keeps `socket` on success and
-  // closes it otherwise. 0, or -EADDRINUSE, -EINVAL (the socket is bound
-  // already), -EOPNOTSUPP (no transport directory, or not an AF_UNIX stream
-  // socket), or the native bind's error.
-  int Bind(HANDLE socket, const std::string& name, const policy::SecurityContext& owner) {
+  // process's context, frozen here, and `uid` its Android UID. The table
+  // keeps `socket` on success and closes it otherwise. 0, or -ENOTSOCK (not a
+  // socket of the Windows socket driver), -EOPNOTSUPP (no transport
+  // directory, or not an AF_UNIX stream socket), -EINVAL (the socket has a
+  // name already, abstract or a path), -ENOMEM (the UID or the environment
+  // holds as many names as it may: `full` says which), -EADDRINUSE, or the
+  // native bind's error.
+  int Bind(HANDLE socket, const std::string& name, const policy::SecurityContext& owner, uint32_t uid,
+           Full* full = nullptr) {
+    if (full) *full = Full::kNone;
+    if (!socket) return -EOPNOTSUPP;
+    if (!AfdSocket(socket)) {
+      CloseForeign(socket);
+      return -ENOTSOCK;
+    }
     struct Owned {
       HANDLE value;
       ~Owned() { CloseCopy(value); }
     } owned{socket};
-    if (!Available() || !socket) return -EOPNOTSUPP;
-    if (!UnixStream(socket)) return -EOPNOTSUPP;
+    if (!Available() || !UnixStream(socket)) return -EOPNOTSUPP;
+    if (Named(socket)) return -EINVAL;  // Linux: already bound
+    if (name.size() > names::kMaxNameBytes) return -EINVAL;
     std::lock_guard<std::mutex> lock(mutex_);
     // A name whose last reference is gone already is free for this bind.
-    ReapLocked();
-    for (const auto& entry : entries_) {
-      if (SameObject(entry.second.socket, socket)) return -EINVAL;  // Linux: already bound
+    if (const auto bound = names_.Bound(name)) {
+      const auto entry = entries_.find(*bound);
+      if (entry != entries_.end() && LastHandle(entry->second.socket)) RetireLocked(entry);
+    }
+    if (CountLocked(uid) >= limits_.per_uid) {
+      ReapUidLocked(uid);
+      if (CountLocked(uid) >= limits_.per_uid) {
+        if (full) *full = Full::kUid;
+        return -ENOMEM;
+      }
+    }
+    // The collector frees the environment's closed names within a second.
+    if (entries_.size() >= limits_.per_environment) {
+      if (full) *full = Full::kEnvironment;
+      return -ENOMEM;
     }
     const std::string path = NewPath();
     if (path.empty()) return -ENOMEM;
@@ -260,20 +338,24 @@ class Table {
       names_.Release(id);
       return error;
     }
-    entries_.emplace(id, Entry{socket, path});
+    entries_.emplace(id, Entry{socket, path, uid});
+    by_path_.emplace(path, id);
+    ++per_uid_[uid];
     owned.value = nullptr;
     return 0;
   }
 
   // connect(2) of `socket` (borrowed: the broker's duplicate of the
   // caller's socket) to `name`, for a caller in context `client`:
-  // -ECONNREFUSED (nobody bound the name, it does not listen, or its last
-  // reference is gone), then -EACCES (Android's connect policy, against the
-  // context of the process that bound it; the binding is untouched), else
-  // the native connect's result.
+  // -ENOTSOCK (not a socket of the Windows socket driver), -ECONNREFUSED
+  // (nobody bound the name, it does not listen, or its last reference is
+  // gone), then -EACCES (Android's connect policy, against the context of the
+  // process that bound it; the binding is untouched), else the native
+  // connect's result.
   int Connect(HANDLE socket, const std::string& name, const policy::SecurityContext& client) {
-    if (!Available() || !socket) return -EOPNOTSUPP;
-    if (!UnixStream(socket)) return -EOPNOTSUPP;
+    if (!socket) return -EOPNOTSUPP;
+    if (!AfdSocket(socket)) return -ENOTSOCK;
+    if (!Available() || !UnixStream(socket)) return -EOPNOTSUPP;
     std::string path;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -325,7 +407,9 @@ class Table {
   // exec or SCM_RIGHTS, or accepted it from such a listener, which knows only
   // the native name; the broker reads it from the socket itself.
   int Name(HANDLE socket, bool peer, std::string* name) {
-    if (!Available() || !socket) return -EOPNOTSUPP;
+    if (!socket) return -EOPNOTSUPP;
+    if (!AfdSocket(socket)) return -ENOTSOCK;
+    if (!Available()) return -EOPNOTSUPP;
     if (!UnixStream(socket)) return -ENOENT;
     SOCKADDR_STORAGE storage{};
     int size = sizeof(storage);
@@ -339,22 +423,24 @@ class Table {
     const std::string path(bytes, strnlen(bytes, available < kPathBytes ? available : kPathBytes));
     if (path.empty()) return -ENOENT;
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& entry : entries_) {
-      if (entry.second.path != path) continue;
-      const auto found = names_.NameOf(entry.first);
-      if (!found) return -ENOENT;
-      *name = *found;
-      return 0;
-    }
-    return -ENOENT;
+    const auto entry = by_path_.find(path);
+    if (entry == by_path_.end()) return -ENOENT;
+    const auto found = names_.NameOf(entry->second);
+    if (!found) return -ENOENT;
+    *name = *found;
+    return 0;
   }
 
   // Frees every name whose bound socket no process but the broker holds any
   // more (unix(7): "Abstract sockets automatically disappear when all open
-  // references to the socket are closed").
+  // references to the socket are closed"). One kernel query per name: the
+  // collector's, not a bind's.
   void Reap() {
     std::lock_guard<std::mutex> lock(mutex_);
-    ReapLocked();
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      const auto current = it++;
+      if (LastHandle(current->second.socket)) RetireLocked(current);
+    }
   }
 
   size_t Size() {
@@ -362,10 +448,17 @@ class Table {
     return entries_.size();
   }
 
+  // Names `uid` holds.
+  size_t Count(uint32_t uid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return CountLocked(uid);
+  }
+
  private:
   struct Entry {
     HANDLE socket;     // the broker's duplicate of the bound socket
     std::string path;  // its transport file
+    uint32_t uid;      // the binding process's Android UID
   };
 
   static int Address(const std::string& path, SOCKADDR_STORAGE* storage) {
@@ -389,26 +482,38 @@ class Table {
     return path;
   }
 
+  size_t CountLocked(uint32_t uid) const {
+    const auto found = per_uid_.find(uid);
+    return found == per_uid_.end() ? 0 : found->second;
+  }
+
   // The duplicate is the bound socket's last handle: closing it closes the
   // socket, and its file goes.
   void RetireLocked(std::map<uint64_t, Entry>::iterator entry) {
     CloseCopy(entry->second.socket);
     DeleteFileA(entry->second.path.c_str());
     names_.Release(entry->first);
+    by_path_.erase(entry->second.path);
+    const auto count = per_uid_.find(entry->second.uid);
+    if (count != per_uid_.end() && --count->second == 0) per_uid_.erase(count);
     entries_.erase(entry);
   }
 
-  void ReapLocked() {
+  // At most limits_.per_uid kernel queries.
+  void ReapUidLocked(uint32_t uid) {
     for (auto it = entries_.begin(); it != entries_.end();) {
       const auto current = it++;
-      if (LastHandle(current->second.socket)) RetireLocked(current);
+      if (current->second.uid == uid && LastHandle(current->second.socket)) RetireLocked(current);
     }
   }
 
   std::mutex mutex_;
   names::Registry<uint64_t> names_;
   std::map<uint64_t, Entry> entries_;
+  std::map<std::string, uint64_t> by_path_;
+  std::map<uint32_t, size_t> per_uid_;
   uint64_t next_ = 1;
+  const Limits limits_;
   const std::string prefix_;
 };
 

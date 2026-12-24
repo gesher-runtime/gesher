@@ -83,18 +83,39 @@ the name at the bound socket's last reference.
 application's AF_UNIX socket is its own native Winsock socket. The protected
 broker holds the environment's table for those (`compat/binder/abstract_native.h`,
 `binder_wire.h` `kAbstractUnix`). For `bind` it duplicates the socket from the
-exact authenticated process, takes the name, and binds the socket natively to a
-transport file of its own in `%TEMP%\gesher-abstract` of the broker's account:
-a directory that account owns, open to it and SYSTEM only, with no inherited
-access, so no application can open or connect to the file, and no path comes
-from the guest. For `connect` it resolves the name, applies the connect policy
-above and only then connects the client's socket to that file itself. The
-application listens, accepts, sends and receives on its own socket natively. The
-broker keeps its duplicate of a bound socket; once that duplicate is the
-socket's last handle in any process, the name is free, and the duplicate and the
-file go (at the next `bind` or `connect` of that name, or within a second). A
-process that received such a socket through fork, exec or `SCM_RIGHTS` asks the
-broker for the abstract name behind the socket's native name in
+exact authenticated process, checks that it is a socket of the Windows socket
+driver before Winsock sees it (a pipe, file or any other handle gets `ENOTSOCK`),
+takes the name, and binds the socket natively to a transport file of its own,
+`<directory>\<broker pid>-<16 random hex digits>`. The directory is
+`%ProgramData%\Gesher Protected Android\abstract-<16 hex digits>`, named by a
+hash of the environment's data root (`compat/binder/abstract_transport.h`). The
+protected session creates it before it starts binderd, as it creates every
+protected root (owned by SYSTEM; a protected DACL of SYSTEM and Administrators,
+then the broker's account with inheritance; anything else already there stops
+startup at `data.abstract-transport.validate`), and passes it to binderd as
+`--abstract-transport <directory>`. It is never a guest's `TEMP`: the data
+root's `tmp\server` is the system_server AppContainer's own, and with the
+desktop user's SID and the profile hash in its path a transport there would not
+fit `sun_path` (108 bytes). binderd uses the directory only if it is a plain
+directory owned by SYSTEM, Administrators or its account, with a protected DACL
+that grants those three only, and if a transport in it fits `sun_path` (up to
+81 bytes of directory: a relocated `%ProgramData%` of at most 55); otherwise it
+logs `abstract AF_UNIX names unavailable: <reason>` and `bind`/`connect` of an
+abstract name fail with `EOPNOTSUPP`. No application can open or connect to a
+transport file, and no path comes from the guest. For `connect` it resolves the
+name, applies the connect policy above and only then connects the client's
+socket to that file itself, with the broker's own token. The application
+listens, accepts, sends and receives on its own socket natively. A socket that
+has a native name already (a path, or an accepted socket's listener name)
+cannot bind an abstract one (`EINVAL`, as on Linux). A UID holds at most 64
+names and the environment 1024; a `bind` past either gets `ENOMEM`, Linux's
+`bind` error when it cannot take another address, and the broker logs which
+limit (at most once a minute). The broker keeps its duplicate of a bound socket;
+once that duplicate is the socket's last handle in any process, the name is
+free, and the duplicate and the file go (at the next `bind` or `connect` of that
+name, at a `bind` of a UID at its limit, or within a second). A process that
+received such a socket through fork, exec or `SCM_RIGHTS` asks the broker for
+the abstract name behind the socket's native name in
 `getsockname`/`getpeername`.
 
 **Processes no broker serves** (a process run alone, outside any environment,
