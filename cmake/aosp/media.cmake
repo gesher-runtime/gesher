@@ -77,7 +77,9 @@ target_include_directories(gesher-media-host PRIVATE
 target_compile_definitions(gesher-media-host PRIVATE GESHER_CAMERA_BROKER_HOST=1)
 target_compile_options(gesher-media-host PRIVATE -Wall -Wextra -Werror -municode)
 target_link_options(gesher-media-host PRIVATE -municode)
-target_link_libraries(gesher-media-host PRIVATE gesher_media_audio mfuuid bcrypt advapi32 ole32 uuid winscard)
+target_link_libraries(gesher-media-host PRIVATE gesher_media_audio mfuuid bcrypt advapi32 ole32 uuid winscard
+  # Kind kClipboard: the private system server's Windows clipboard.
+  gesher_clipboard_broker)
 
 # The private system server's capture-policy channel: binderd's pipe offered to
 # one process (compat/binder/capture_policy_channel.h), with an AppContainer part.

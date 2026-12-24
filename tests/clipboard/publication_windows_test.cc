@@ -512,7 +512,8 @@ bool PublishKind(int kind, uint32_t* sequence, bool empty_text = false) {
   const auto image = Dib();
   return kind == 2
       ? gesher::windows::WriteRichClipboard(empty_text ? u"" : Text(), Markup(), image.data(), image.size(), sequence)
-      : gesher::windows::PublishClipboard(empty_text ? u"" : Text(), true, kind == 1 ? Markup() : u"", nullptr, 0, sequence);
+      : gesher::windows::PublishClipboard(empty_text ? u"" : Text(), true, kind == 1 ? Markup() : u"", nullptr, 0,
+                                          gesher::windows::ClipSensitivity::kNormal, sequence);
 }
 void OwnCase(int kind, bool empty_text = false) {
   ++case_number;
@@ -535,6 +536,54 @@ void OwnCase(int kind, bool empty_text = false) {
   gesher::windows::ReleaseClipboardPublisher();
   Check(!gesher::windows::State().current, "last service release actually retires its native STA");
   Check(Same(own, Read()), "shutdown flush preserves complete native data after object retirement");
+}
+// Windows' documented formats for a clip kept out of clipboard history and
+// cloud clipboard, registered here by name independently of the product.
+const wchar_t* const kSensitiveNames[] = {L"ExcludeClipboardContentFromMonitorProcessing",
+                                          L"CanIncludeInClipboardHistory", L"CanUploadToCloudClipboard"};
+bool SensitiveFormats(bool expected) {
+  for (const wchar_t* name : kSensitiveNames) {
+    const UINT format = RegisterClipboardFormatW(name);
+    if (!format || (IsClipboardFormatAvailable(format) != 0) != expected) return false;
+    if (!expected || name == kSensitiveNames[0]) continue;
+    // CanIncludeInClipboardHistory and CanUploadToCloudClipboard: a DWORD 0.
+    const auto value = Raw(format);
+    DWORD flag = 1;
+    if (value.size() < sizeof(flag)) return false;
+    std::memcpy(&flag, value.data(), sizeof(flag));
+    if (flag != 0) return false;
+  }
+  return true;
+}
+void SensitiveCase() {
+  ++case_number;
+  Check(gesher::windows::RetainClipboardPublisher(), "sensitive clips have a live publisher");
+  uint32_t sequence = 0;
+  Check(PublishKind(1, &sequence) && sequence != 0 && SensitiveFormats(false),
+        "an ordinary clip carries none of the history and cloud exclusion formats");
+  Check(gesher::windows::PublishClipboard(Text(), true, Markup(), nullptr, 0,
+                                          gesher::windows::ClipSensitivity::kSensitive, &sequence) &&
+        sequence != 0 && sequence == GetClipboardSequenceNumber(), "a sensitive clip has a verified receipt");
+  Check(SensitiveFormats(true), "a sensitive clip carries every exclusion format, the DWORDs zero");
+  std::u16string text, html;
+  Check(gesher::windows::ReadClipboardText(&text) && text == Text() &&
+        gesher::windows::ReadClipboardHtml(&html) && html == Markup(), "a sensitive clip still pastes its text and HTML");
+  Check(PublishKind(0, &sequence) && sequence != 0 && SensitiveFormats(false),
+        "the next ordinary clip drops the exclusion formats");
+  const auto image = Dib();
+  Check(gesher::windows::WriteRichClipboard(Text(), Markup(), image.data(), image.size(), &sequence, true, true) &&
+        sequence != 0 && SensitiveFormats(true) && gesher::windows::HasClipboardImage(),
+        "a sensitive rich clip carries the exclusion formats beside its image");
+  Check(gesher::windows::PublishClipboard(u"", false, u"", nullptr, 0,
+                                          gesher::windows::ClipSensitivity::kSensitive, &sequence) &&
+        sequence != 0 && CountClipboardFormats() == 0, "a sensitive clip with no data is a clear, not bare markers");
+  Check(gesher::windows::PublishClipboard(Text(), true, u"", nullptr, 0,
+                                          gesher::windows::ClipSensitivity::kSensitive, &sequence) &&
+        sequence != 0 && SensitiveFormats(true), "a sensitive plain-text clip");
+  gesher::windows::ReleaseClipboardPublisher();
+  Check(!gesher::windows::State().current, "the sensitive case retires its native STA");
+  Check(SensitiveFormats(true) && gesher::windows::ReadClipboardText(&text) && text == Text(),
+        "the flushed sensitive clip keeps its exclusion formats after its publisher ends");
 }
 void Replacement(const ForeignCase& test) {
   ++case_number;
@@ -714,7 +763,8 @@ void ErrorAndResources() {
   Check(!PublishKind(0, &sequence) && sequence == 0, "explicit OLE failure does not invent native success");
   Check(Same(prior, Read()), "failed publication preserves the actual previous Windows data");
   const uint8_t bad[] = {1,2,3};
-  Check(!gesher::windows::PublishClipboard(Text(), true, Markup(), bad, sizeof(bad), &sequence)
+  Check(!gesher::windows::PublishClipboard(Text(), true, Markup(), bad, sizeof(bad),
+                                           gesher::windows::ClipSensitivity::kNormal, &sequence)
       && sequence == 0, "truncated image input fails honestly without partial publication");
   Check(Same(prior, Read()), "invalid image cannot silently replace rich data with text alone");
   gesher::windows::ReleaseClipboardPublisher();
@@ -950,6 +1000,7 @@ int wmain(int argc, wchar_t** argv) {
   Check(SUCCEEDED(init), "real caller OLE apartment initializes");
   if (FAILED(init)) return 1;
   OwnCase(0); OwnCase(1); OwnCase(2); OwnCase(0, true);
+  SensitiveCase();
   const ForeignCase cases[] = {
       {"normal-different-text", false, true, false, 1},
       {"borrowed-replay-different-text", true, true, true, 1},

@@ -31,7 +31,9 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Android clipboard policy with Windows clipboard transport. Read access follows
+ * Android clipboard policy with Windows clipboard transport: in this process on the
+ * desktop device, through the desktop-user host on the installed device
+ * ({@link BrokeredClipboard}), through the Windows host for a cohost. Read access follows
  * AOSP ClipboardService: package ownership, configured IME/background permission
  * or actual input focus, effective AppOps mode, then device lock. Writes do not
  * require focus. A task's resumed state is not evidence of Windows input focus.
@@ -54,11 +56,30 @@ public final class ClipboardService extends IClipboard.Default
             Sample current = sample(0);
             return current == null ? 0 : current.sequence();
         }
-        int write(String text, String html, byte[] image);
+        /**
+         * A sensitive clip ({@link ClipDescription#EXTRA_IS_SENSITIVE}) carries Windows'
+         * formats that keep it out of clipboard history and cloud clipboard sync.
+         */
+        int write(String text, String html, byte[] image, boolean sensitive);
         int clear();
         void addListener(WindowsHost.Listener listener);
         void removeListener(WindowsHost.Listener listener);
 
+        /**
+         * What one read access asks of Windows: the foreground process and the session's
+         * lock state. A host that pays a round trip per query answers both from one sample.
+         */
+        default ReadView readView() {
+            return new ReadView() {
+                @Override public long[] foregroundProcess() { return Host.this.foregroundProcess(); }
+                @Override public int sessionLockState() { return Host.this.sessionLockState(); }
+            };
+        }
+    }
+
+    interface ReadView {
+        long[] foregroundProcess();
+        int sessionLockState();
     }
 
     private static final class WindowsClipboard implements Host {
@@ -77,8 +98,8 @@ public final class ClipboardService extends IClipboard.Default
             }
             return null;
         }
-        public int write(String text, String html, byte[] image) {
-            return WindowsHost.setClipboardSequence(text, html, image);
+        public int write(String text, String html, byte[] image, boolean sensitive) {
+            return WindowsHost.setClipboardSequence(text, html, image, sensitive);
         }
         public int clear() { return WindowsHost.clearClipboardSequence(); }
         public synchronized void addListener(WindowsHost.Listener listener) {
@@ -148,6 +169,8 @@ public final class ClipboardService extends IClipboard.Default
         mAppOps = pm.appOps();
         mHost = host != null ? host : pm.isCohost()
                 ? new CohostClipboard(() -> mListeners.getRegisteredCallbackCount() != 0)
+                : WindowsHost.brokeredClipboard()
+                ? new BrokeredClipboard(() -> mListeners.getRegisteredCallbackCount() != 0)
                 : new WindowsClipboard();
         mCohost = mHost instanceof CohostClipboard broker ? broker : null;
         mPackageChanges = pm.onPackageChange(pkg -> packageLifetimeChanged(pkg.packageName));
@@ -231,13 +254,17 @@ public final class ClipboardService extends IClipboard.Default
     }
 
     private boolean access(ListenerInfo identity, int op, boolean note) {
+        return access(identity, op, note, mHost.readView());
+    }
+
+    private boolean access(ListenerInfo identity, int op, boolean note, ReadView view) {
         checkPackage(identity.uid, identity.packageName);  // AOSP ownership check precedes privileges.
         if (!current(identity)) return false;
         // The Windows host checks and notes AppOps for actual cohost transfers.
         if (mCohost != null) return mCohost.authorized(op, identity.attributionTag);
         if (op == AppOpsManager.OP_READ_CLIPBOARD && !backgroundPermission(identity)
                 && !defaultIme(identity.packageName)
-                && !mAtm.ownsForegroundProcess(identity.uid, mHost.foregroundProcess())) return false;
+                && !mAtm.ownsForegroundProcess(identity.uid, view.foregroundProcess())) return false;
         // This is an internal system-server AppOps call for an already authenticated subject.
         // Do not run restricted-op inspection as the incoming application's Binder identity.
         long token = Binder.clearCallingIdentity();
@@ -252,8 +279,9 @@ public final class ClipboardService extends IClipboard.Default
     private boolean readAllowed(String packageName, String tag, boolean note) {
         // With one Android user and no VirtualDeviceManager, AOSP maps requested user/device
         // IDs to the caller's user/default clipboard, rather than creating phantom silos.
-        return access(caller(packageName, tag), AppOpsManager.OP_READ_CLIPBOARD, note)
-                && mHost.sessionLockState() == 0;
+        ReadView view = mHost.readView();
+        return access(caller(packageName, tag), AppOpsManager.OP_READ_CLIPBOARD, note, view)
+                && view.sessionLockState() == 0;
     }
 
     private void start() {
@@ -453,6 +481,12 @@ public final class ClipboardService extends IClipboard.Default
         return new String[] {text.toString(), anyHtml ? html.toString() : null};
     }
 
+    /** The app marked the clip sensitive (a password, a one-time code): AOSP's description extra. */
+    static boolean sensitive(ClipData clip) {
+        android.os.PersistableBundle extras = clip.getDescription().getExtras();
+        return extras != null && extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false);
+    }
+
     private java.io.InputStream openImage(File file) throws IOException {
         if (!SystemServer.isProtectedDevice() || mCallers.isSystem()) {
             return file.isFile() && file.length() > 0 && file.length() <= MAX_IMAGE_BYTES
@@ -545,11 +579,12 @@ public final class ClipboardService extends IClipboard.Default
         start();
         String[] windows = forWindows(saved);
         byte[] image = extractImage(saved);
+        boolean sensitive = sensitive(saved);
         synchronized (mClipboardLock) {
             if (mClosed || !current(identity)) return;
             requireClipOwnersLocked();
             int writtenSequence = mCohost != null ? mCohost.write(windows[0], windows[1], image, tag)
-                    : mHost.available() ? mHost.write(windows[0], windows[1], image) : 0;
+                    : mHost.available() ? mHost.write(windows[0], windows[1], image, sensitive) : 0;
             replaceLocked(saved, source, null, clipUris);
             if (writtenSequence != 0) {
                 mSequence = writtenSequence; mHaveSequence = true;
@@ -598,7 +633,8 @@ public final class ClipboardService extends IClipboard.Default
 
     @Override public ClipData getPrimaryClip(String packageName, String tag, int userId, int deviceId) {
         ListenerInfo reader = caller(packageName, tag);
-        if (!access(reader, AppOpsManager.OP_READ_CLIPBOARD, true) || mHost.sessionLockState() != 0) return null;
+        ReadView view = mHost.readView();
+        if (!access(reader, AppOpsManager.OP_READ_CLIPBOARD, true, view) || view.sessionLockState() != 0) return null;
         start();
         if (mCohost != null) {
             synchronized (mClipboardLock) {

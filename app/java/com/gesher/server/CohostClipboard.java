@@ -188,7 +188,8 @@ final class CohostClipboard implements ClipboardService.Host {
         return sequenceFrom(Zygote.nativeCohostClipboardExchange(CALLBACK, request(tag, 0).array())) == 1;
     }
 
-    @Override public synchronized int write(String text, String html, byte[] image) {
+    /** The cohost protocol does not carry ClipDescription.EXTRA_IS_SENSITIVE. */
+    @Override public synchronized int write(String text, String html, byte[] image, boolean sensitive) {
         return write(text, html, image, null);
     }
 

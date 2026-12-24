@@ -6,7 +6,12 @@
 // info flag tells the private system server how many readers count as NFC; its
 // last argument is the user's reader markings, which the authority read from
 // the desktop resources snapshot, never anything the app chose.
+// Kind kClipboard serves the private system server's Windows clipboard
+// (compat/windows/brokered_clipboard_wire.h): its AppContainer may neither read
+// the desktop user's clipboard in the background nor open the foreground
+// window's process. Android's clipboard policy stays in the system server.
 #include "desktop_media_wire.h"
+#include "../windows/brokered_clipboard.h"
 #include "../devices/brokered_camera.h"
 #include "../devices/nfc/brokered_nfc.h"
 #include "../media/audio/brokered_audio.h"
@@ -24,11 +29,14 @@ int wmain(int argc, wchar_t** argv) {
   };
   unsigned long kind = 0, info = 0, owner = 0;
   const unsigned long nfc = static_cast<unsigned long>(Kind::kNfc);
-  if (!number(argv[1], &kind) || ((kind < 1 || kind > 3) && kind != nfc) ||
+  const unsigned long clipboard = static_cast<unsigned long>(Kind::kClipboard);
+  if (!number(argv[1], &kind) || ((kind < 1 || kind > 3) && kind != nfc && kind != clipboard) ||
       !number(argv[2], &info) || info > 1 || !number(argv[3], &owner) ||
       std::wcslen(argv[4]) > (kind == nfc ? gesher::devices::nfc::kMaxMarkingsText : size_t{120}) ||
       // NFC: a session names the requesting process (owner), the reader count none.
-      (kind == nfc && (info == 0) != (owner != 0))) return ERROR_INVALID_PARAMETER;
+      (kind == nfc && (info == 0) != (owner != 0)) ||
+      // The clipboard: the system server's only, with nothing chosen by an app.
+      (kind == clipboard && (info != 1 || owner != 0 || *argv[4]))) return ERROR_INVALID_PARAMETER;
   HANDLE data = GetStdHandle(STD_INPUT_HANDLE), policy = GetStdHandle(STD_OUTPUT_HANDLE);
   if (GetFileType(data) != FILE_TYPE_PIPE || GetFileType(policy) != FILE_TYPE_PIPE) return ERROR_INVALID_HANDLE;
   DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
@@ -57,7 +65,9 @@ int wmain(int argc, wchar_t** argv) {
   };
   const auto live = [&] { return check(Check::kLive); };
   if (!live()) return ERROR_ACCESS_DENIED;
-  if (kind == nfc) {
+  if (kind == clipboard) {
+    gesher::windows::clipboard_broker::ServeBrokeredClipboard(data, live);
+  } else if (kind == nfc) {
     namespace nfc_broker = gesher::devices::nfc;
     const int length = WideCharToMultiByte(CP_UTF8, 0, argv[4], -1, nullptr, 0, nullptr, nullptr);
     if (length <= 0) return ERROR_INVALID_PARAMETER;

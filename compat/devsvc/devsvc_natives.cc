@@ -234,14 +234,15 @@ jboolean WindowsHost_setClipboard(JNIEnv* env, jclass, jstring text, jstring htm
   } catch (const std::bad_alloc&) { return JNI_FALSE; }
 }
 
-jint WindowsHost_setClipboardSequence(JNIEnv* env, jclass, jstring text, jstring html) {
+jint WindowsHost_setClipboardSequence(JNIEnv* env, jclass, jstring text, jstring html, jboolean sensitive) {
   try {
     const auto native_text = Str(env, text);
     if (env->ExceptionCheck()) return 0;
     const auto native_html = Str(env, html);
     if (env->ExceptionCheck()) return 0;
     uint32_t sequence = 0;
-    return dev::SetClipboard(native_text, native_html, &sequence, text != nullptr) ? static_cast<jint>(sequence) : 0;
+    return dev::SetClipboard(native_text, native_html, &sequence, text != nullptr, sensitive == JNI_TRUE)
+        ? static_cast<jint>(sequence) : 0;
   } catch (const std::bad_alloc&) { return 0; }
 }
 
@@ -580,7 +581,12 @@ extern "C" {
 jbyteArray JNICALL Java_com_gesher_server_WindowsHost_nativeClipboardImage(JNIEnv* env, jclass);
 jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeHasClipboardImage(JNIEnv*, jclass);
 jint JNICALL Java_com_gesher_server_WindowsHost_nativeSetClipboardRichSequence(JNIEnv*, jclass,
-    jstring, jstring, jbyteArray);
+    jstring, jstring, jbyteArray, jboolean);
+// brokered_clipboard_jni.cc: the installed device's clipboard through binderd.
+jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeBrokeredClipboard(JNIEnv*, jclass);
+jbyteArray JNICALL Java_com_gesher_server_WindowsHost_nativeBrokeredClipboardExchange(JNIEnv*, jclass,
+    jint, jbyteArray);
+jlong JNICALL Java_com_gesher_server_WindowsHost_nativeCloseIdleBrokeredClipboard(JNIEnv*, jclass, jlong);
 jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeSetClipboardRich(JNIEnv* env, jclass,
                                                                            jstring, jstring,
                                                                            jbyteArray);
@@ -614,14 +620,20 @@ const JNINativeMethod gWindowsHostMethods[] = {
      GESHER_JNI(WindowsHost_setClipboard)},
     {"nativeSetClipboardRich", "(" DEVSVC_STRING DEVSVC_STRING "[B)Z",
      GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeSetClipboardRich)},
-    {"nativeSetClipboardSequence", "(" DEVSVC_STRING DEVSVC_STRING ")I",
+    {"nativeSetClipboardSequence", "(" DEVSVC_STRING DEVSVC_STRING "Z)I",
      GESHER_JNI(WindowsHost_setClipboardSequence)},
-    {"nativeSetClipboardRichSequence", "(" DEVSVC_STRING DEVSVC_STRING "[B)I",
+    {"nativeSetClipboardRichSequence", "(" DEVSVC_STRING DEVSVC_STRING "[BZ)I",
      GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeSetClipboardRichSequence)},
     {"nativeClearClipboardSequence", "()I", GESHER_JNI(WindowsHost_clearClipboardSequence)},
     {"nativeRetainClipboardPublisher", "()Z", GESHER_JNI(WindowsHost_retainClipboardPublisher)},
     {"nativeReleaseClipboardPublisher", "()V", GESHER_JNI(WindowsHost_releaseClipboardPublisher)},
     {"nativeClipboardSequence", "()I", GESHER_JNI(WindowsHost_clipboardSequence)},
+    {"nativeBrokeredClipboard", "()Z",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeBrokeredClipboard)},
+    {"nativeBrokeredClipboardExchange", "(I[B)[B",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeBrokeredClipboardExchange)},
+    {"nativeCloseIdleBrokeredClipboard", "(J)J",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeCloseIdleBrokeredClipboard)},
     {"nativeForegroundProcess", "()[J", GESHER_JNI(WindowsHost_foregroundProcess)},
     {"nativeSessionLockState", "()I", GESHER_JNI(WindowsHost_sessionLockState)},
     {"nativeLockWorkstation", "()Z", GESHER_JNI(WindowsHost_lockWorkstation)},

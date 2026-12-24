@@ -202,6 +202,12 @@ HANDLE OpenNfc();
 // INVALID_HANDLE_VALUE and UsesBrokeredNfcReaders() false.
 bool UsesBrokeredNfcReaders();
 HANDLE OpenNfcReaderQuery();
+// The private system server's Windows clipboard: its AppContainer may not read
+// the desktop user's clipboard in the background, so binderd relays
+// brokered_clipboard_wire.h's protocol to the desktop-user media host over this
+// connection. Other processes get INVALID_HANDLE_VALUE and false.
+bool UsesBrokeredClipboard();
+HANDLE OpenClipboardBroker();
 HANDLE OpenDropWorker();
 // The host retains the exact PC-local endpoint. The returned byte/half-close
 // request pipe is authenticated and owned by the caller; no socket crosses it.

@@ -211,6 +211,11 @@ enum Op : uint32_t {
   // <- {status (i32: 0 or -errno)[, length (u32), name bytes: the name kinds]};
   //    the caller acknowledges {4, 1}.
   kAbstractUnix = 42,
+  // The private system server only: its Windows clipboard through the
+  // desktop-user media host (compat/windows/brokered_clipboard_wire.h). The
+  // payload is {version, 1}; the connection then carries that protocol until
+  // either end closes it.
+  kClipboard = 43,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,

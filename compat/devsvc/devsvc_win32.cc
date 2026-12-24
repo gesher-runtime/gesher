@@ -374,8 +374,9 @@ bool ClipboardHtml(std::u16string* html) {
 }
 
 bool SetClipboard(const std::u16string& text, const std::u16string& html,
-                  uint32_t* written_sequence, bool has_text) {
-  return windows::PublishClipboard(text, has_text, html, nullptr, 0, written_sequence);
+                  uint32_t* written_sequence, bool has_text, bool sensitive) {
+  return windows::PublishClipboard(text, has_text, html, nullptr, 0,
+      sensitive ? windows::ClipSensitivity::kSensitive : windows::ClipSensitivity::kNormal, written_sequence);
 }
 
 uint32_t ClipboardSequence() { return GetClipboardSequenceNumber(); }

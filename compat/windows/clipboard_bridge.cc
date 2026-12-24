@@ -316,8 +316,9 @@ bool ReadRichClipboard(RichClipboardData* out) {
 
 bool WriteRichClipboard(const std::u16string& text, const std::u16string& html,
                         const uint8_t* image_bytes, size_t image_size,
-                        uint32_t* written_sequence, bool has_text) {
-  return PublishClipboard(text, has_text, html, image_bytes, image_size, written_sequence);
+                        uint32_t* written_sequence, bool has_text, bool sensitive) {
+  return PublishClipboard(text, has_text, html, image_bytes, image_size,
+      sensitive ? ClipSensitivity::kSensitive : ClipSensitivity::kNormal, written_sequence);
 }
 
 }  // namespace windows
@@ -347,7 +348,7 @@ Java_com_gesher_server_WindowsHost_nativeHasClipboardImage(JNIEnv*, jclass) {
 }
 
 static bool SetClipboardRich(JNIEnv* env, jstring jtext, jstring jhtml, jbyteArray jimage,
-                             uint32_t* written_sequence) {
+                             bool sensitive, uint32_t* written_sequence) {
   if (written_sequence) *written_sequence = 0;
   try {
     std::u16string text, html;
@@ -372,21 +373,21 @@ static bool SetClipboardRich(JNIEnv* env, jstring jtext, jstring jhtml, jbyteArr
       if (env->ExceptionCheck()) return false;
     }
     return gesher::windows::WriteRichClipboard(text, html,
-        image.empty() ? nullptr : image.data(), image.size(), written_sequence, jtext != nullptr);
+        image.empty() ? nullptr : image.data(), image.size(), written_sequence, jtext != nullptr, sensitive);
   } catch (const std::bad_alloc&) { return false; }
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_gesher_server_WindowsHost_nativeSetClipboardRich(JNIEnv* env, jclass,
     jstring text, jstring html, jbyteArray image) {
-  return SetClipboardRich(env, text, html, image, nullptr) ? JNI_TRUE : JNI_FALSE;
+  return SetClipboardRich(env, text, html, image, false, nullptr) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL
 Java_com_gesher_server_WindowsHost_nativeSetClipboardRichSequence(JNIEnv* env, jclass,
-    jstring text, jstring html, jbyteArray image) {
+    jstring text, jstring html, jbyteArray image, jboolean sensitive) {
   uint32_t sequence = 0;
-  return SetClipboardRich(env, text, html, image, &sequence) ? static_cast<jint>(sequence) : 0;
+  return SetClipboardRich(env, text, html, image, sensitive == JNI_TRUE, &sequence) ? static_cast<jint>(sequence) : 0;
 }
 
 }  // extern "C"

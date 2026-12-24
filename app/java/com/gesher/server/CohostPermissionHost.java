@@ -296,8 +296,10 @@ final class CohostPermissionHost implements AutoCloseable {
                 }
                 if (!mAppOps.noteScopedClipboard(mOwner, AppOpsManager.OP_WRITE_CLIPBOARD,
                         isForeground(), tag)) return null;
+                // The cohost protocol does not carry ClipDescription.EXTRA_IS_SENSITIVE.
                 int sequence = contents == null ? WindowsHost.clearClipboardSequence()
-                        : WindowsHost.setClipboardSequence(contents.text(), contents.html(), contents.image());
+                        : WindowsHost.setClipboardSequence(contents.text(), contents.html(), contents.image(),
+                                false);
                 return CohostClipboard.receipt(sequence);
             }
             default: return null;

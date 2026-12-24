@@ -205,12 +205,14 @@ public final class WindowsHost {
     }
 
     /** Exact private publication and complete native buffers bind this one write's sequence.
-     * Zero means unavailable or raced completion; a later sequence always invalidates the receipt. */
-    static int setClipboardSequence(String text, String html, byte[] image) {
+     * Zero means unavailable or raced completion; a later sequence always invalidates the receipt.
+     * A sensitive clip also carries the formats that keep it out of Windows' clipboard history
+     * and cloud clipboard sync. */
+    static int setClipboardSequence(String text, String html, byte[] image, boolean sensitive) {
         if (!available()) return 0;
         try {
-            return image == null ? nativeSetClipboardSequence(text, html)
-                    : nativeSetClipboardRichSequence(text, html, image);
+            return image == null ? nativeSetClipboardSequence(text, html, sensitive)
+                    : nativeSetClipboardRichSequence(text, html, image, sensitive);
         } catch (UnsatisfiedLinkError unavailable) { return 0; }
     }
 
@@ -232,6 +234,40 @@ public final class WindowsHost {
 
     public static int clipboardSequence() {
         return available() ? nativeClipboardSequence() : 0;
+    }
+
+    /**
+     * Whether this is the installed device's private system server, whose AppContainer may
+     * not read the desktop user's clipboard in the background or open the foreground
+     * window's process: its clipboard then goes through binderd to the desktop-user media
+     * host ({@link #brokeredClipboardExchange}).
+     */
+    static boolean brokeredClipboard() {
+        if (!available()) return false;
+        try { return nativeBrokeredClipboard(); }
+        catch (UnsatisfiedLinkError unavailable) { return false; }
+    }
+
+    /**
+     * One request of compat/windows/brokered_clipboard_wire.h and its reply's payload;
+     * null when the host refused it or could not be reached.
+     */
+    static byte[] brokeredClipboardExchange(int op, byte[] payload) {
+        if (!available()) return null;
+        try { return nativeBrokeredClipboardExchange(op, payload); }
+        catch (UnsatisfiedLinkError unavailable) { return null; }
+    }
+
+    /**
+     * Closes the connection {@link #brokeredClipboardExchange} keeps once no request has used
+     * it for {@code idleMs}, so its host ends and binderd stops relaying it; the next request
+     * opens a new one. Answers 0 when no connection is left open, else the milliseconds until
+     * this one is idle.
+     */
+    static long closeIdleBrokeredClipboard(long idleMs) {
+        if (!available()) return 0;
+        try { return nativeCloseIdleBrokeredClipboard(idleMs); }
+        catch (UnsatisfiedLinkError unavailable) { return 0; }
     }
 
     // --- alarms -------------------------------------------------------------------------
@@ -672,12 +708,16 @@ public final class WindowsHost {
     private static native boolean nativeSetClipboard(String text, String html);
     private static native boolean nativeSetClipboardRich(String text, String html,
             byte[] imageBytes);
-    private static native int nativeSetClipboardSequence(String text, String html);
-    private static native int nativeSetClipboardRichSequence(String text, String html, byte[] image);
+    private static native int nativeSetClipboardSequence(String text, String html, boolean sensitive);
+    private static native int nativeSetClipboardRichSequence(String text, String html, byte[] image,
+            boolean sensitive);
     private static native int nativeClearClipboardSequence();
     private static native boolean nativeRetainClipboardPublisher();
     private static native void nativeReleaseClipboardPublisher();
     private static native int nativeClipboardSequence();
+    private static native boolean nativeBrokeredClipboard();
+    private static native byte[] nativeBrokeredClipboardExchange(int op, byte[] payload);
+    private static native long nativeCloseIdleBrokeredClipboard(long idleMs);
     private static native long[] nativeForegroundProcess();
     private static native int nativeSessionLockState();
     private static native boolean nativeLockWorkstation();

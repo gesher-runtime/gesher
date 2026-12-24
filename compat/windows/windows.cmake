@@ -27,6 +27,19 @@ if(TARGET framework_runtime)
   target_link_libraries(framework_runtime PUBLIC gesher_desktop_compat)
 endif()
 
+# The installed device's clipboard (brokered_clipboard_wire.h): the desktop-user
+# media host serves it, the private system server's WindowsHost natives ask it.
+add_library(gesher_clipboard_broker STATIC ${_win_compat}/brokered_clipboard.cc)
+target_include_directories(gesher_clipboard_broker PUBLIC ${_win_compat})
+target_compile_options(gesher_clipboard_broker PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_libraries(gesher_clipboard_broker PUBLIC gesher_desktop_compat user32 wtsapi32)
+if(TARGET framework_runtime)
+  target_link_libraries(framework_runtime PUBLIC gesher_clipboard_broker)
+  # WindowsHost's natives for it, registered in devsvc_natives.cc (System V).
+  target_sources(framework_runtime PRIVATE ${_win_compat}/brokered_clipboard_jni.cc)
+  set_property(SOURCE ${_win_compat}/brokered_clipboard_jni.cc APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
+endif()
+
 if(TARGET gesher_window)
   target_link_libraries(gesher_window PUBLIC gesher_desktop_compat)
 endif()
