@@ -135,7 +135,11 @@ struct File {
   explicit File(HANDLE raw) : value(raw) {}
   File(const File&) = delete;
   File& operator=(const File&) = delete;
-  ~File() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+  ~File() { Close(); }
+  void Close() {
+    if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+    value = INVALID_HANDLE_VALUE;
+  }
   bool valid() const { return value && value != INVALID_HANDLE_VALUE; }
 };
 
@@ -148,9 +152,14 @@ inline DWORD NtError(NTSTATUS status) {
   return error ? error : ERROR_GEN_FAILURE;
 }
 
+// What a removal opens each entry with first: enough to learn what it is
+// (Kind) and to delete it. A directory is opened again to be listed.
+inline constexpr ACCESS_MASK kEntryAccess = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+inline constexpr ACCESS_MASK kListAccess = kEntryAccess | FILE_LIST_DIRECTORY;
+
 // Opens `name`, one component, relative to the pinned `parent`, never
 // through a link (the link itself is opened; Kind refuses it).
-inline DWORD OpenChild(HANDLE parent, const std::wstring& name, File* result) {
+inline DWORD OpenChild(HANDLE parent, const std::wstring& name, File* result, ACCESS_MASK access = kEntryAccess) {
   using Create = NTSTATUS(WINAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
                                    PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
@@ -169,7 +178,7 @@ inline DWORD OpenChild(HANDLE parent, const std::wstring& name, File* result) {
   attributes.Attributes = kCaseInsensitive;
   IO_STATUS_BLOCK io{};
   HANDLE handle = INVALID_HANDLE_VALUE;
-  const NTSTATUS status = create(&handle, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attributes, &io, nullptr, 0,
+  const NTSTATUS status = create(&handle, access, &attributes, &io, nullptr, 0,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, kOpen, kOpenReparsePoint | kSynchronousIo, nullptr, 0);
   if (status < 0) return NtError(status);
   result->value = handle;
@@ -213,8 +222,13 @@ inline DWORD Delete(HANDLE file) {
   struct { ULONG Flags; } extended{kDispositionDelete | kDispositionPosix | kDispositionIgnoreReadOnly};
   if (SetFileInformationByHandle(file, static_cast<FILE_INFO_BY_HANDLE_CLASS>(kDispositionInfoEx),
                                  &extended, sizeof(extended))) return ERROR_SUCCESS;
+  // A volume or a Windows without these flags, or one that refuses them for
+  // this object (ACCESS_DENIED): the classic disposition below, whose name
+  // goes when the last handle closes; every handle of the entry is closed
+  // before its parent is deleted.
   const DWORD error = GetLastError();
-  if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION) {
+  if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION &&
+      error != ERROR_ACCESS_DENIED) {
     return error;
   }
   FILE_DISPOSITION_INFO plain{};
@@ -255,36 +269,55 @@ inline DWORD Kind(HANDLE file, bool* directory, bool* link) {
   return *link ? ERROR_REPARSE_POINT_ENCOUNTERED : ERROR_SUCCESS;
 }
 
-// Removes everything in the pinned `directory`, then the directory.
-inline DWORD RemoveTree(HANDLE directory, unsigned depth, size_t* budget, bool* link) {
+// Whether two handles name one object: its volume and file index.
+inline bool Same(HANDLE first, HANDLE second) {
+  BY_HANDLE_FILE_INFORMATION a{}, b{};
+  return GetFileInformationByHandle(first, &a) && GetFileInformationByHandle(second, &b) &&
+         a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
+         a.nFileIndexLow == b.nFileIndexLow;
+}
+
+// Where a removal stopped, for the session's log and the Windows test.
+inline void Stopped(const char** stage, const char* where) {
+  if (stage) *stage = where;
+}
+
+// Removes everything in the pinned `directory`, then the directory. Each
+// subdirectory is emptied and deleted, and its handles closed, before the
+// next entry: nothing of it is open when its parent is deleted.
+inline DWORD RemoveTree(HANDLE directory, unsigned depth, size_t* budget, bool* link, const char** stage) {
   std::vector<std::wstring> names;
   DWORD status = Entries(directory, *budget, &names);
-  if (status != ERROR_SUCCESS) return status;
+  if (status != ERROR_SUCCESS) return Stopped(stage, "list"), status;
   *budget -= names.size();
   for (const auto& name : names) {
     File child;
     status = OpenChild(directory, name, &child);
     if (status == ERROR_FILE_NOT_FOUND) continue;  // gone since it was listed
-    if (status != ERROR_SUCCESS) return status;
+    if (status != ERROR_SUCCESS) return Stopped(stage, "open"), status;
     bool is_directory = false;
     status = Kind(child.value, &is_directory, link);
-    if (status != ERROR_SUCCESS) return status;
+    if (status != ERROR_SUCCESS) return Stopped(stage, *link ? "link" : "kind"), status;
     if (!is_directory) {
       status = Delete(child.value);
-    } else if (depth == 0) {
-      return ERROR_NOT_ENOUGH_QUOTA;
-    } else {
-      // The same directory again, from the pinned handle (no name is
-      // resolved), now able to list it.
-      const File listing(ReOpenFile(child.value, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
-      if (!listing.valid()) return GetLastError();
-      status = RemoveTree(listing.value, depth - 1, budget, link);
+      if (status != ERROR_SUCCESS) return Stopped(stage, "delete a file"), status;
+      continue;
     }
+    if (depth == 0) return Stopped(stage, "depth"), ERROR_NOT_ENOUGH_QUOTA;
+    // The directory again, by its one name in the pinned parent (a link is
+    // never followed), now able to list it: the same object, still a plain
+    // directory, or the removal stops.
+    File listing;
+    status = OpenChild(directory, name, &listing, kListAccess);
+    if (status != ERROR_SUCCESS) return Stopped(stage, "open a directory to list"), status;
+    if (!Same(child.value, listing.value)) return Stopped(stage, "a directory replaced"), ERROR_FILE_INVALID;
+    child.Close();
+    status = RemoveTree(listing.value, depth - 1, budget, link, stage);
     if (status != ERROR_SUCCESS) return status;
   }
-  return Delete(directory);
+  status = Delete(directory);
+  if (status != ERROR_SUCCESS) Stopped(stage, "delete a directory");
+  return status;
 }
 
 }  // namespace remove_internal
@@ -297,23 +330,30 @@ inline DWORD RemoveTree(HANDLE directory, unsigned depth, size_t* budget, bool* 
 // or a file with a second hard link, at the path or in it, stops the removal
 // with *link set (the rest is left as it is), as do more than kRemoveDepth
 // levels or kRemoveEntries entries (ERROR_NOT_ENOUGH_QUOTA). 0 if nothing is
-// left at `path`, including when nothing was there.
-inline DWORD Remove(const std::wstring& path, bool* link) {
+// left at `path`, including when nothing was there; otherwise `stage`, if
+// given, names the step that stopped it.
+inline DWORD Remove(const std::wstring& path, bool* link, const char** stage = nullptr) {
   *link = false;
+  remove_internal::Stopped(stage, nullptr);
   remove_internal::File directory(CreateFileW(path.c_str(), DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES |
       SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (!directory.valid()) {
     const DWORD error = GetLastError();
-    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+    return remove_internal::Stopped(stage, "open the directory"), error;
   }
   bool is_directory = false;
   DWORD status = remove_internal::Kind(directory.value, &is_directory, link);
-  if (status != ERROR_SUCCESS) return status;
+  if (status != ERROR_SUCCESS) return remove_internal::Stopped(stage, *link ? "link" : "kind"), status;
   // A file in the directory's place, with one name, is removed as well.
-  if (!is_directory) return remove_internal::Delete(directory.value);
+  if (!is_directory) {
+    status = remove_internal::Delete(directory.value);
+    if (status != ERROR_SUCCESS) remove_internal::Stopped(stage, "delete a file");
+    return status;
+  }
   size_t budget = kRemoveEntries;
-  return remove_internal::RemoveTree(directory.value, kRemoveDepth, &budget, link);
+  return remove_internal::RemoveTree(directory.value, kRemoveDepth, &budget, link, stage);
 }
 
 }  // namespace gesher::abstract_transport

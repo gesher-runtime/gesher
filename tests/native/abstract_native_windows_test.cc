@@ -921,29 +921,35 @@ void TestRemove(const std::string& scratch) {
                      MakeDirectory(plain + "\\New folder", "") && WriteTestFile(plain + "\\New folder\\note.txt") &&
                      MakeDirectory(plain + "\\New folder\\deeper", "") && MakeTransport(plain + "\\t");
   Check("a refused directory with transports, files and folders is built", built);
-  const DWORD removed = transport::Remove(Wide(plain), &link);
+  const char* stage = nullptr;
+  const DWORD removed = transport::Remove(Wide(plain), &link, &stage);
   if (removed != ERROR_SUCCESS || link || Exists(plain)) {
-    Detail("Remove returned " + std::to_string(removed) + (link ? ", a link" : "") + ", left [" + Leftovers(plain) +
-           "]");
+    Detail("Remove returned " + std::to_string(removed) + (stage ? std::string(" at ") + stage : std::string()) +
+           (link ? ", a link" : "") + ", left [" + Leftovers(plain) + "]");
   }
   Check("it is removed with everything in it", removed == ERROR_SUCCESS && !link && !Exists(plain));
   Check("a directory that is not there is nothing to remove",
         transport::Remove(Wide(scratch + "\\remove-missing"), &link) == ERROR_SUCCESS && !link);
-  // Each kind of entry alone, for the log: which of them a removal stops at.
-  const auto alone = [&](const char* kind, const std::string& path, bool made) {
+  // Each kind of entry alone: a failure names the one a removal stops at.
+  const auto alone = [&](const char* what, const std::string& path, bool made) {
     bool alone_link = false;
-    const DWORD status = transport::Remove(Wide(path), &alone_link);
-    Note(std::string("removing a directory with ") + kind + (made ? "" : " (not built)") + ": " +
-         std::to_string(status) + (alone_link ? ", a link" : "") +
-         (Exists(path) ? ", left [" + Leftovers(path) + "]" : ""));
+    const char* alone_stage = nullptr;
+    const DWORD status = made ? transport::Remove(Wide(path), &alone_link, &alone_stage) : ERROR_INVALID_DATA;
+    const bool removed_alone = made && status == ERROR_SUCCESS && !alone_link && !Exists(path);
+    if (!removed_alone) {
+      Detail(std::string(made ? "" : "not built; ") + "Remove returned " + std::to_string(status) +
+             (alone_stage ? std::string(" at ") + alone_stage : std::string()) + (alone_link ? ", a link" : "") +
+             (Exists(path) ? ", left [" + Leftovers(path) + "]" : ""));
+    }
+    Check(what, removed_alone);
   };
   const std::string only_transport = scratch + "\\remove-only-transport";
-  alone("a transport", only_transport, MakeDirectory(only_transport, "") && MakeTransport(only_transport + "\\t"));
+  alone("a directory with a transport alone is removed", only_transport, MakeDirectory(only_transport, "") && MakeTransport(only_transport + "\\t"));
   const std::string only_read_only = scratch + "\\remove-only-read-only";
-  alone("a read-only file", only_read_only,
+  alone("a directory with a read-only file alone is removed", only_read_only,
         MakeDirectory(only_read_only, "") && WriteTestFile(only_read_only + "\\r", FILE_ATTRIBUTE_READONLY));
   const std::string only_folders = scratch + "\\remove-only-folders";
-  alone("nested folders", only_folders,
+  alone("a directory with nested folders alone is removed", only_folders,
         MakeDirectory(only_folders, "") && MakeDirectory(only_folders + "\\a", "") &&
             WriteTestFile(only_folders + "\\a\\f") && MakeDirectory(only_folders + "\\a\\b", ""));
   const std::string file = scratch + "\\remove-file";
