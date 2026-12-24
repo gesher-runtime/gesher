@@ -4,6 +4,7 @@
 #include "clipboard_publication.h"
 #include "../posix/include/gesher/binder_bootstrap.h"
 #include <wtsapi32.h>
+#include <algorithm>
 #include <new>
 #include <string>
 #include <utility>
@@ -148,6 +149,11 @@ void Serve(HANDLE pipe, const std::function<bool()>& live) {
   if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) return;
   WindowsBackend backend;
   ULONGLONG checked = GetTickCount64();
+  // The pipe is polled: right after a request every millisecond or two (a paste
+  // asks STATE, then READ), backing off to kIdlePauseMs while idle. The system
+  // server closes a connection it has not used for 30 s, which ends this host.
+  constexpr DWORD kIdlePauseMs = 32;
+  DWORD pause = 1;
   for (;;) {
     DWORD available = 0;
     if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) break;
@@ -157,9 +163,11 @@ void Serve(HANDLE pipe, const std::function<bool()>& live) {
         if (!live()) break;
         checked = GetTickCount64();
       }
-      Sleep(10);
+      Sleep(pause);
+      pause = (std::min)(pause * 2, kIdlePauseMs);
       continue;
     }
+    pause = 1;
     Header request;
     if (!Transfer(pipe, &request, sizeof(request), false, Deadline(0, 1500)) ||
         request.magic != kMagic || request.bytes > kMaxPayload) break;

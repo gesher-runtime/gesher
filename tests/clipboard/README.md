@@ -64,8 +64,15 @@ On the installed device the private system server's AppContainer reaches
 Windows' clipboard only through the desktop-user media host
 (`compat/windows/brokered_clipboard_wire.h`, docs/services.md).
 `tools/test_clipboard_broker.py` runs the protocol's framing, CohostClipboard's
-snapshot layout and the host's dispatch against a test backend on the build
-host. `broker_windows_test.cc` (in `clipboard-access.yml`) runs the host's real
+snapshot layout and frame limit and the host's dispatch against a test backend
+on the build host. It then runs the production `BrokeredClipboard.java` on a
+JVM (`BrokeredClipboardHost.java`, with stand-ins for its boundaries in
+`brokered-host/`): a foreground process counts only when this server started
+it before the host's sample (a reused process id or an unknown start time is
+refused), one STATE exchange answers a read access's foreground and lock
+queries, and the connection closes after its idle time with no listener,
+stays open while listeners are polled, reopens on the next request and
+closes with the service. `broker_windows_test.cc` (in `clipboard-access.yml`) runs the host's real
 Windows backend and the system server's client over a private pipe: an app's
 write and its receipt, a Windows copy read back, an unchanged read, clear, an
 invalid request ending the connection, the clip kept after the host ends, and

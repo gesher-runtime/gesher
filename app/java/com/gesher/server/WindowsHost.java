@@ -256,6 +256,18 @@ public final class WindowsHost {
         catch (UnsatisfiedLinkError unavailable) { return null; }
     }
 
+    /**
+     * Closes the connection {@link #brokeredClipboardExchange} keeps once no request has used
+     * it for {@code idleMs}, so its host ends and binderd stops relaying it; the next request
+     * opens a new one. Answers 0 when no connection is left open, else the milliseconds until
+     * this one is idle.
+     */
+    static long closeIdleBrokeredClipboard(long idleMs) {
+        if (!available()) return 0;
+        try { return nativeCloseIdleBrokeredClipboard(idleMs); }
+        catch (UnsatisfiedLinkError unavailable) { return 0; }
+    }
+
     // --- alarms -------------------------------------------------------------------------
 
     /**
@@ -702,6 +714,7 @@ public final class WindowsHost {
     private static native int nativeClipboardSequence();
     private static native boolean nativeBrokeredClipboard();
     private static native byte[] nativeBrokeredClipboardExchange(int op, byte[] payload);
+    private static native long nativeCloseIdleBrokeredClipboard(long idleMs);
     private static native long[] nativeForegroundProcess();
     private static native int nativeSessionLockState();
     private static native boolean nativeLockWorkstation();

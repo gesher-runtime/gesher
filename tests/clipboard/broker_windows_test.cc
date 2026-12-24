@@ -99,7 +99,11 @@ int main() {
     // Copy in Windows (another writer), then read it through the host.
     const std::wstring from_windows = L"copied in Windows \u05d0";
     bool opened = false;
-    for (int i = 0; i < 50 && !(opened = OpenClipboard(nullptr) != FALSE); ++i) Sleep(10);
+    for (int i = 0; i < 50; ++i) {
+      opened = OpenClipboard(nullptr) != FALSE;
+      if (opened) break;
+      Sleep(10);
+    }
     Check(opened && EmptyClipboard(), "external writer opens");
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (from_windows.size() + 1) * sizeof(wchar_t));
     Check(memory != nullptr, "external allocation");

@@ -585,6 +585,7 @@ jint JNICALL Java_com_gesher_server_WindowsHost_nativeSetClipboardRichSequence(J
 jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeBrokeredClipboard(JNIEnv*, jclass);
 jbyteArray JNICALL Java_com_gesher_server_WindowsHost_nativeBrokeredClipboardExchange(JNIEnv*, jclass,
     jint, jbyteArray);
+jlong JNICALL Java_com_gesher_server_WindowsHost_nativeCloseIdleBrokeredClipboard(JNIEnv*, jclass, jlong);
 jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeSetClipboardRich(JNIEnv* env, jclass,
                                                                            jstring, jstring,
                                                                            jbyteArray);
@@ -630,6 +631,8 @@ const JNINativeMethod gWindowsHostMethods[] = {
      GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeBrokeredClipboard)},
     {"nativeBrokeredClipboardExchange", "(I[B)[B",
      GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeBrokeredClipboardExchange)},
+    {"nativeCloseIdleBrokeredClipboard", "(J)J",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeCloseIdleBrokeredClipboard)},
     {"nativeForegroundProcess", "()[J", GESHER_JNI(WindowsHost_foregroundProcess)},
     {"nativeSessionLockState", "()I", GESHER_JNI(WindowsHost_sessionLockState)},
     {"nativeLockWorkstation", "()Z", GESHER_JNI(WindowsHost_lockWorkstation)},

@@ -133,6 +133,21 @@ void SnapshotRejections() {
   huge.image.resize(broker::kMaxImageBytes + 1);
   std::vector<uint8_t> frame;
   Check(!broker::EncodeSnapshot(huge, &frame) && frame.empty(), "oversized image not encoded");
+
+  // CohostClipboard's MAX_FRAME_BYTES exactly: 72 MiB after the four lengths.
+  static_assert(broker::kMaxPayload == 72u * 1024 * 1024 + 16, "CohostClipboard's frame limit");
+  broker::Snapshot largest;
+  largest.has_image = true;
+  largest.image.resize(broker::kMaxImageBytes);
+  largest.has_text = true;
+  largest.text.resize((broker::kMaxPayload - 16 - broker::kMaxImageBytes) / 2);
+  Check(broker::EncodeSnapshot(largest, &frame) && frame.size() == broker::kMaxPayload &&
+        broker::DecodeSnapshot(frame, &decoded) && decoded.text.size() == largest.text.size() &&
+        decoded.image.size() == broker::kMaxImageBytes, "the largest frame round trips");
+  largest.text.push_back(u'x');
+  Check(!broker::EncodeSnapshot(largest, &frame) && frame.empty(), "one unit over the frame limit not encoded");
+  frame.assign(broker::kMaxPayload + 1, 0);
+  Check(!broker::DecodeSnapshot(frame, &decoded), "frame over the limit rejected");
 }
 
 void HtmlFragments() {

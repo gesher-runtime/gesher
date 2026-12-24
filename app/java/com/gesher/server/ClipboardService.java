@@ -61,6 +61,21 @@ public final class ClipboardService extends IClipboard.Default
         void addListener(WindowsHost.Listener listener);
         void removeListener(WindowsHost.Listener listener);
 
+        /**
+         * What one read access asks of Windows: the foreground process and the session's
+         * lock state. A host that pays a round trip per query answers both from one sample.
+         */
+        default ReadView readView() {
+            return new ReadView() {
+                @Override public long[] foregroundProcess() { return Host.this.foregroundProcess(); }
+                @Override public int sessionLockState() { return Host.this.sessionLockState(); }
+            };
+        }
+    }
+
+    interface ReadView {
+        long[] foregroundProcess();
+        int sessionLockState();
     }
 
     private static final class WindowsClipboard implements Host {
@@ -235,13 +250,17 @@ public final class ClipboardService extends IClipboard.Default
     }
 
     private boolean access(ListenerInfo identity, int op, boolean note) {
+        return access(identity, op, note, mHost.readView());
+    }
+
+    private boolean access(ListenerInfo identity, int op, boolean note, ReadView view) {
         checkPackage(identity.uid, identity.packageName);  // AOSP ownership check precedes privileges.
         if (!current(identity)) return false;
         // The Windows host checks and notes AppOps for actual cohost transfers.
         if (mCohost != null) return mCohost.authorized(op, identity.attributionTag);
         if (op == AppOpsManager.OP_READ_CLIPBOARD && !backgroundPermission(identity)
                 && !defaultIme(identity.packageName)
-                && !mAtm.ownsForegroundProcess(identity.uid, mHost.foregroundProcess())) return false;
+                && !mAtm.ownsForegroundProcess(identity.uid, view.foregroundProcess())) return false;
         // This is an internal system-server AppOps call for an already authenticated subject.
         // Do not run restricted-op inspection as the incoming application's Binder identity.
         long token = Binder.clearCallingIdentity();
@@ -256,8 +275,9 @@ public final class ClipboardService extends IClipboard.Default
     private boolean readAllowed(String packageName, String tag, boolean note) {
         // With one Android user and no VirtualDeviceManager, AOSP maps requested user/device
         // IDs to the caller's user/default clipboard, rather than creating phantom silos.
-        return access(caller(packageName, tag), AppOpsManager.OP_READ_CLIPBOARD, note)
-                && mHost.sessionLockState() == 0;
+        ReadView view = mHost.readView();
+        return access(caller(packageName, tag), AppOpsManager.OP_READ_CLIPBOARD, note, view)
+                && view.sessionLockState() == 0;
     }
 
     private void start() {
@@ -602,7 +622,8 @@ public final class ClipboardService extends IClipboard.Default
 
     @Override public ClipData getPrimaryClip(String packageName, String tag, int userId, int deviceId) {
         ListenerInfo reader = caller(packageName, tag);
-        if (!access(reader, AppOpsManager.OP_READ_CLIPBOARD, true) || mHost.sessionLockState() != 0) return null;
+        ReadView view = mHost.readView();
+        if (!access(reader, AppOpsManager.OP_READ_CLIPBOARD, true, view) || view.sessionLockState() != 0) return null;
         start();
         if (mCohost != null) {
             synchronized (mClipboardLock) {

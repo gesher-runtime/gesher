@@ -278,9 +278,15 @@ Behaviour, in short (details in the classes' comments and ADR 0038):
   foreground process counts only when this server started it before that
   sample (`Zygote.startTime`, confirmed running by the authority).
   Primary-clip listeners there are fed by polling the sequence every 250 ms
-  while any is registered, as for a cohost. Images copied in Windows are not
+  while any is registered, as for a cohost. Each read access takes the
+  foreground process and the lock state from one host sample. The
+  connection opens on first use and closes after 30 s with no request while
+  no listener is registered, which ends the host; the next request opens it
+  again. While it is open the host and binderd poll it, backing off to 32 ms
+  and 16 ms between polls when idle. Images copied in Windows are not
   read through the host (an app's image still reaches Windows). Host
-  checks: `tools/test_clipboard_broker.py`; the host on Windows'
+  checks: `tools/test_clipboard_broker.py` (the protocol, and
+  `BrokeredClipboard` on a JVM); the host on Windows'
   clipboard: `tests/clipboard/broker_windows_test.cc`
   (`clipboard-access.yml`). The installed device's end-to-end path
   (binderd, the authority's launch, the AppContainer system server) still

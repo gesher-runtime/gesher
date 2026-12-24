@@ -123,6 +123,7 @@ public final class ClipboardFixture implements AutoCloseable {
         final CopyOnWriteArrayList<WindowsHost.Listener> listeners = new CopyOnWriteArrayList<>();
         Object boundary() throws Exception {
             Class<?> host = type("ClipboardService$Host");
+            Class<?> readView = type("ClipboardService$ReadView");
             Class<?> snapshotType = type("ClipboardService$Snapshot");
             var contents = snapshotType.getDeclaredConstructor(
                     int.class, String.class, String.class, byte[].class);
@@ -134,6 +135,16 @@ public final class ClipboardFixture implements AutoCloseable {
                     case "available": return true;
                     case "foregroundProcess": return foreground == null ? null : foreground.clone();
                     case "sessionLockState": return lockState;
+                    // Each read access's view asks this state as the host's own queries do.
+                    case "readView": return Proxy.newProxyInstance(host.getClassLoader(), new Class<?>[]{readView},
+                            (view, query, queryArgs) -> switch (query.getName()) {
+                                case "foregroundProcess" -> foreground == null ? null : foreground.clone();
+                                case "sessionLockState" -> lockState;
+                                case "toString" -> "isolated clipboard read view";
+                                case "hashCode" -> System.identityHashCode(view);
+                                case "equals" -> view == queryArgs[0];
+                                default -> throw new AssertionError(query.getName());
+                            });
                     case "sequence": return sequence;
                     case "sample":
                         int generation = sequence;

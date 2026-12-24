@@ -44,9 +44,12 @@ enum Op : uint32_t {
   kClear = 4,
 };
 inline constexpr int32_t kOk = 0, kFailed = 1, kInvalid = 2;
-// CohostClipboard's limit: the 64 MiB image plus room for text and HTML.
+// CohostClipboard's limit exactly (MAX_FRAME_BYTES, and cohost_permission_wire.h's
+// kMaxClipboardPayload): the 64 MiB image plus room for text and HTML, 72 MiB in
+// all, after the snapshot's four lengths.
 inline constexpr uint32_t kMaxImageBytes = 64u * 1024 * 1024;
-inline constexpr uint32_t kMaxPayload = 72u * 1024 * 1024;
+inline constexpr uint32_t kSnapshotHeaderBytes = 4 * sizeof(uint32_t);
+inline constexpr uint32_t kMaxPayload = 72u * 1024 * 1024 + kSnapshotHeaderBytes;
 inline constexpr size_t kHeaderBytes = 3 * sizeof(uint32_t);
 inline constexpr size_t kStateBytes = 3 * sizeof(int32_t) + sizeof(int64_t);
 

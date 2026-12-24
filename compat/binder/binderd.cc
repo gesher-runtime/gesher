@@ -2735,10 +2735,20 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   }
   peer::OwnedHandle helper(raw);
   writer.reset();
+  // The clipboard's connection lives long and is mostly idle: its polls back off
+  // toward 16 ms and return to 2 ms after each query, so a request's live check
+  // waits at most 16 ms. Other kinds keep polling every 2 ms.
+  const DWORD idle_pause = kind == media::Kind::kClipboard ? 16 : 2;
+  DWORD pause = 2;
   while (live() && WaitForSingleObject(helper.get(), 0) == WAIT_TIMEOUT) {
     DWORD bytes = 0;
     if (!PeekNamedPipe(policy.get(), nullptr, 0, nullptr, &bytes, nullptr)) break;
-    if (bytes < sizeof(media::Policy)) { Sleep(2); continue; }
+    if (bytes < sizeof(media::Policy)) {
+      Sleep(pause);
+      pause = (std::min)(pause * 2, idle_pause);
+      continue;
+    }
+    pause = 2;
     media::Policy query{};
     auto deadline = GetTickCount64() + 1500;
     if (!launch::Transfer(policy.get(), &query, sizeof(query), false, deadline) || query.magic != media::kMagic) break;

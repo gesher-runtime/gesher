@@ -13,7 +13,8 @@ enum class Kind : uint32_t {
   // NFC reader mode (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
   kNfc = 8,
   // The private system server's Windows clipboard (brokered_clipboard_wire.h):
-  // info 1, no owner and no label; one long connection per system server.
+  // info 1, no owner and no label; one connection at a time per system
+  // server, which it closes after 30 s unused with no clipboard listener.
   kClipboard = 9,
 };
 struct Request {

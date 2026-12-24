@@ -1,7 +1,8 @@
 /* Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 */
 // com.gesher.server.WindowsHost's natives for the installed device's clipboard
 // (brokered_clipboard_wire.h). One connection to binderd per system server,
-// opened on first use and again after it fails; requests are serialized.
+// opened on first use and again after it fails or was closed idle (its host and
+// binderd's relay poll the pipe while it is open); requests are serialized.
 #include "brokered_clipboard.h"
 #include "brokered_clipboard_wire.h"
 #include <gesher/binder_endpoint.h>
@@ -18,6 +19,8 @@ HANDLE g_pipe = INVALID_HANDLE_VALUE;  // guarded by g_lock
 // asks binderd to start a host process, and the poller asks four times a second.
 ULONGLONG g_retry_after = 0;  // guarded by g_lock
 constexpr ULONGLONG kRetryMs = 5000;
+// When the open connection last finished a request.
+ULONGLONG g_used = 0;  // guarded by g_lock
 
 void CloseLocked() {
   if (g_pipe != INVALID_HANDLE_VALUE) CloseHandle(g_pipe);
@@ -42,7 +45,9 @@ bool Request(uint32_t op, const std::vector<uint8_t>& payload, std::vector<uint8
       return false;
     }
     int32_t status = broker::kFailed;
-    if (broker::Exchange(g_pipe, op, payload, &status, reply)) {
+    const bool exchanged = broker::Exchange(g_pipe, op, payload, &status, reply);
+    g_used = GetTickCount64();
+    if (exchanged) {
       if (status == broker::kInvalid) CloseLocked();  // the host ends the connection
       return status == broker::kOk;
     }
@@ -88,6 +93,21 @@ Java_com_gesher_server_WindowsHost_nativeBrokeredClipboardExchange(JNIEnv* env, 
   } catch (const std::bad_alloc&) {
     return nullptr;
   }
+}
+
+// BrokeredClipboard's idle close: 0 when no connection is left open, else the
+// milliseconds until the open one has carried no request for idle_ms.
+JNIEXPORT jlong JNICALL
+Java_com_gesher_server_WindowsHost_nativeCloseIdleBrokeredClipboard(JNIEnv*, jclass, jlong idle_ms) {
+  std::lock_guard<std::mutex> guard(g_lock);
+  if (g_pipe == INVALID_HANDLE_VALUE) return 0;
+  const ULONGLONG idle = GetTickCount64() - g_used;
+  if (idle_ms <= 0 || idle >= static_cast<ULONGLONG>(idle_ms)) {
+    // The host sees its pipe break and ends; binderd's relay ends with it.
+    CloseLocked();
+    return 0;
+  }
+  return static_cast<jlong>(static_cast<ULONGLONG>(idle_ms) - idle);
 }
 
 }  // extern "C"
