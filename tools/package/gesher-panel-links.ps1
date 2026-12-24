@@ -622,6 +622,8 @@ function Show-OpenLinkDialog([string] $initialUrl = '', [System.Windows.Window] 
             # A failure here must not leave the dialog waiting forever or end the panel.
             Write-PanelLog "open link dialog: $($_.Exception.Message)"
             $state.Query = $null
+            $state.Open = $null
+            $state.Opening = $null
             & $clearApps
             & $showStatus ''
             & $showError (Get-GesherText 'cp_open_link_unavailable')
