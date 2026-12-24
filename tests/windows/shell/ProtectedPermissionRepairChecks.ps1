@@ -898,7 +898,6 @@ try {
     # short directory too: a backup in a profile root would pass MAX_PATH below TEMP.
     $privateHealthy = "O:SYG:SYD:P$basic(A;OICI;FA;;;$runtime)(A;OICI;FA;;;$package)"
     $privateGranted = "$privateHealthy$explorer"
-    $privateBoundary = "O:SYG:SYD:P$basic(A;OICI;FA;;;$runtime)(A;OICI;FA;;;$package)"
     function Get-PrivatePath([string] $Anchor, [string[]] $Leaves = @()) {
         $path = Join-Path (Join-Path $Anchor 'Gesher Protected Android') $desktop
         foreach ($leaf in $Leaves) { $path = Join-Path $path $leaf }
@@ -912,6 +911,10 @@ try {
         [void][IO.Directory]::CreateDirectory($anchor)
         [PermissionRepairFixture]::Directory((Join-Path $anchor 'Gesher Protected Android'), "O:SYG:SYD:P$basic$runtimeAce")
         if (-not $NoOwner) {
+            # As the broker leaves the desktop user's directory: SYSTEM-owned, protected,
+            # SYSTEM and Administrators full control, the runtime's traverse grant (no
+            # listing for anyone else). The helper lists it with FILE_LIST_DIRECTORY,
+            # which only that Administrators entry grants it.
             [PermissionRepairFixture]::Directory((Get-PrivatePath $anchor), "O:SYG:SYD:P$basic(A;;0x1000a0;;;$runtime)")
             foreach ($leaf in $Profiles.Keys) { [PermissionRepairFixture]::Directory((Get-PrivatePath $anchor $leaf), $Profiles[$leaf]) }
         }
@@ -934,11 +937,11 @@ try {
     $privateKept = @{}
     foreach ($leaf in 'data', 'stage', 'tmp') {
         $privateKept[$leaf] = Join-Path $privateRoot $leaf
-        [PermissionRepairFixture]::Directory($privateKept[$leaf], $privateBoundary)
+        [PermissionRepairFixture]::Directory($privateKept[$leaf], $privateHealthy)
     }
     # Continue on logs itself: its own explicit grant is left for its own startup stage.
     $privateKept['logs'] = Join-Path $privateRoot 'logs'
-    [PermissionRepairFixture]::Directory($privateKept['logs'], "$privateBoundary$explorer")
+    [PermissionRepairFixture]::Directory($privateKept['logs'], "$privateHealthy$explorer")
     $privateKept['retired-app-state'] = Join-Path $privateRoot 'retired-app-state'
     [PermissionRepairFixture]::Directory($privateKept['retired-app-state'], "O:SYG:SYD:P$basic")
     # Application data below data inherits data's permissions, never the profile root's.
@@ -1076,7 +1079,7 @@ try {
     # entries are kept; an entry the desktop user added or replaced meanwhile is found.
     $privateVerify = New-PrivateRoots 'private-verify' @{ $profileA = $privateHealthy }
     $privateVerifyRoot = Get-PrivatePath $privateVerify $profileA
-    [PermissionRepairFixture]::Directory((Join-Path $privateVerifyRoot 'data'), $privateBoundary)
+    [PermissionRepairFixture]::Directory((Join-Path $privateVerifyRoot 'data'), $privateHealthy)
     New-StateFile (Join-Path $privateVerifyRoot '.gesher-root-dacl-0123.txt') 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)'
     function Get-PrivateUnrepaired {
         $held = [PermissionRepairFixture]::Pin([GesherPermissionRepair], $privateVerifyRoot, $true)

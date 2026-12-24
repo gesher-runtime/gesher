@@ -399,7 +399,9 @@ there, and validates it accepting only those, other AppContainer packages and
 OWNER RIGHTS limited to read control. Everything it keeps in that root is a
 folder it creates with its own protected DACL (`data`, `stage`, `logs`,
 `tmp`, `retired-app-state` and a portable profile's imported or previous
-data), and it keeps no file there. **Continue** on the profile root also gave
+data), and it keeps no file of its own there (only a backup this helper wrote,
+`.gesher-root-dacl-*.txt`, stays in a repaired profile root, as in every folder
+it repairs). **Continue** on the profile root also gave
 an inherited copy of the grant to every entry directly in it that inherits its
 permissions, and on to their own entries, but Windows stops that propagation at
 a protected folder, so Gesher's folders and the application data below them
@@ -420,8 +422,11 @@ OWNER RIGHTS, a service or an AppContainer package, is refused (exit code
 `11`), because removing the root's entry would not undo **Continue** below it;
 a link, or a file with a second hard link, is refused as a link (exit code
 `12`). A protected folder there that carries an explicit grant of its own
-(**Continue** chosen on that folder too) is left as it is: the next start
-reports it at `data.protected-directories.validate`. After the last change the
+(**Continue** chosen on that folder too) is left as it is. For `data`,
+`stage`, `logs` and `tmp` the next start reports it at
+`data.protected-directories.validate`. That stage covers only those four, so
+the next start does not report such a grant on `retired-app-state` or on a
+portable profile's imported or previous data. After the last change the
 helper checks the entries directly in each repaired profile root again and
 reports an unfinished repair (exit code `1`) naming any that the check before
 the first change would refuse.

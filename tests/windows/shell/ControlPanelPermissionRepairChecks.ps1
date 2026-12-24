@@ -112,8 +112,14 @@ Assert-Repair ($recheck -gt $lastChange -and $lastChange -ge 0 -and
     -not $helperSource.Contains('Directory.EnumerateFileSystemEntries(') -and -not $helperSource.Contains('Directory.GetDirectories(')) 'The installation-state entries are no longer listed through the held directory and checked again after the repair'
 # Every full path given to a Win32 call is opened in its extended-length form (Windows
 # PowerShell 5.1 is not long-path aware); messages and backups keep the DOS path.
-Assert-Repair ($helperSource.Contains('var handle = CreateFile(Win32Path(path), writable') -and
+Assert-Repair ($helperSource.Contains('var handle = CreateFile(Win32Path(path), access,') -and
     ([regex]::Matches($helperSource, '(?<!Nt)CreateFile\(')).Count -eq 2) 'A path is opened without its extended-length form'
+# A directory listed through its handle is pinned with FILE_LIST_DIRECTORY (a
+# READ_ATTRIBUTES | READ_CONTROL pin is refused the listing), and the desktop user's
+# directory above the profile roots, which is only listed, is never pinned writable.
+Assert-Repair ($helperSource.Contains('const uint ListDirectory = 0x1,') -and
+    $helperSource.Contains('var ownerHandle = PinTargetAccess(owner, ListDirectory | ReadAttributes | ReadControl);') -and
+    -not $helperSource.Contains('var ownerHandle = PinTarget(owner, false);')) 'The desktop user''s directory is pinned without the access its listing needs'
 # A file directly in a directory to repair: only the inherited Explorer grant is removed; any
 # other entry for the desktop user, an owner other than SYSTEM or Administrators, an untrusted
 # trustee, a link or a second hard link is refused.
@@ -185,7 +191,6 @@ if ($onWindows) {
         # The owner-root name is the SID itself: a malformed one must never become a path.
         try { [void][GesherPermissionRepair]::RepairOwnerRootAtAnchor([IO.Path]::GetTempPath(), $sid, 'S-1-5-18') } catch { $refused = $true }
         Assert-Repair $refused "An owner-root repair accepted the SID $sid"
-        $refused = $false
         $refused = $false
         # So is the profile roots' directory.
         try { [void][GesherPermissionRepair]::RepairPrivateRootAtAnchor([IO.Path]::GetTempPath(), $sid, 'S-1-5-18') } catch { $refused = $true }

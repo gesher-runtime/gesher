@@ -38,7 +38,7 @@ public static class GesherPermissionRepair {
     public sealed class Missing : InvalidOperationException {
         public Missing(string message, Exception inner) : base(message, inner) { }
     }
-    const uint ReadAttributes = 0x80, ReadControl = 0x20000, WriteDac = 0x40000, Synchronize = 0x100000, MaximumAllowed = 0x02000000;
+    const uint ListDirectory = 0x1, ReadAttributes = 0x80, ReadControl = 0x20000, WriteDac = 0x40000, Synchronize = 0x100000, MaximumAllowed = 0x02000000;
     const uint DirectoryFlags = 0x02000000 | 0x00200000, ShareReadWrite = 3;
     const uint OwnerInformation = 1, DaclInformation = 4;
     const int FullControl = 0x1f01ff, Traverse = 0x1000a0;
@@ -99,7 +99,12 @@ public static class GesherPermissionRepair {
         return path;
     }
     static SafeFileHandle Pin(string path, bool writable) {
-        var handle = CreateFile(Win32Path(path), writable ? MaximumAllowed : ReadAttributes | ReadControl,
+        return PinAccess(path, writable ? MaximumAllowed : ReadAttributes | ReadControl);
+    }
+    // Overloads would make the name ambiguous to the Windows fixtures, which
+    // find Pin by name through reflection.
+    static SafeFileHandle PinAccess(string path, uint access) {
+        var handle = CreateFile(Win32Path(path), access,
             ShareReadWrite, IntPtr.Zero, 3, DirectoryFlags, IntPtr.Zero);
         if (handle.IsInvalid) { handle.Dispose(); throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot pin " + path); }
         try {
@@ -112,7 +117,10 @@ public static class GesherPermissionRepair {
     // ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND while pinning the directory
     // to repair (or, for the desktop user's directory, the container above it).
     static SafeFileHandle PinTarget(string path, bool writable) {
-        try { return Pin(path, writable); }
+        return PinTargetAccess(path, writable ? MaximumAllowed : ReadAttributes | ReadControl);
+    }
+    static SafeFileHandle PinTargetAccess(string path, uint access) {
+        try { return PinAccess(path, access); }
         catch (Win32Exception e) {
             if (e.NativeErrorCode == 2 || e.NativeErrorCode == 3)
                 throw new Missing("The directory to repair does not exist; no repair performed: " + path, e);
@@ -853,7 +861,14 @@ public static class GesherPermissionRepair {
                 current = Path.Combine(current, part); pins.Add(Pin(current, false)); pinned.Add(current);
             }
             pins.Add(PinTarget(container, false)); pinned.Add(container);
-            var ownerHandle = PinTarget(owner, false); pins.Add(ownerHandle); pinned.Add(owner);
+            // Listed through the handle (ProfileNames), which needs
+            // FILE_LIST_DIRECTORY: a READ_ATTRIBUTES | READ_CONTROL pin is
+            // refused the listing (ERROR_ACCESS_DENIED). The broker creates
+            // this directory SYSTEM-owned with a protected DACL giving
+            // Administrators full control, so an elevated administrator gets
+            // it from the DACL; no privilege is enabled. It is not repaired
+            // here, so it is never pinned with MAXIMUM_ALLOWED.
+            var ownerHandle = PinTargetAccess(owner, ListDirectory | ReadAttributes | ReadControl); pins.Add(ownerHandle); pinned.Add(owner);
             var names = ProfileNames(ownerHandle, owner);
             // No profile root: no grant to remove (the directory the record
             // names no longer exists).
