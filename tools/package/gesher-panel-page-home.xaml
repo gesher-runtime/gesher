@@ -48,6 +48,19 @@
                             Content="{DynamicResource Text_cp_protected_runtime_setup_button}" Margin="0,12,0,0"/>
                 </StackPanel>
             </Border>
+            <!-- Shown only while a portable Gesher's protected runtime is installed on this PC in an
+                 older version than this portable Gesher (gesher-panel-protected-runtime.ps1). -->
+            <Border Name="ProtectedRuntimeUpdateCard" Visibility="Collapsed" Background="{StaticResource SurfaceContainerLowBrush}"
+                    CornerRadius="24" Padding="16,14" Margin="14,0,14,14" AutomationProperties.LiveSetting="Polite">
+                <StackPanel>
+                    <TextBlock Text="{DynamicResource Text_cp_protected_runtime_update_heading}" FontSize="16" FontWeight="Bold"
+                               Foreground="{StaticResource OnSurfaceBrush}" TextWrapping="Wrap"/>
+                    <TextBlock Text="{DynamicResource Text_cp_protected_runtime_update_note}" FontSize="13"
+                               Foreground="{StaticResource DescriptionTextBrush}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                    <Button Name="BtnUpdateProtectedRuntime" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Left"
+                            Content="{DynamicResource Text_cp_protected_runtime_update_button}" Margin="0,12,0,0"/>
+                </StackPanel>
+            </Border>
             <ItemsControl Name="AndroidHomeApps" HorizontalAlignment="Stretch">
                 <ItemsControl.ItemsPanel>
                     <ItemsPanelTemplate>

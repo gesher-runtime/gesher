@@ -12,14 +12,37 @@
 # gesher-control-panel.ps1 (its card and dialogs) and by the action worker for
 # the elevated run (Invoke-PanelProtectedRuntimeSetup), after
 # gesher-panel-repair.ps1, whose window handle rule it shares.
+#
+# Update protected runtime: a portable update never updates the protected
+# runtime either, so a PC keeps the runtime it was first given while the
+# portable runtime files move on, and operations added since then fail. When
+# the installed runtime's version (its Setup's uninstall registration) is older
+# than this portable Gesher's version (gesher-version.ini), the home screen
+# shows a second card whose button runs the same Setup, the same way: the
+# runtime's Setup replaces an installed runtime in place, after stopping it.
+# An unknown version on either side never offers the update.
 
 $script:PanelProtectedRuntimeSetupName = 'protected-runtime-setup.exe'
-# The runtime Setup's exit codes, and ERROR_CANCELLED when the administrator
-# prompt was declined. Any other code is an installation that did not complete.
+# The texts of an installation and of an update. Done follows exit code 0 and
+# Cancelled ERROR_CANCELLED (1223), a declined administrator prompt; any other
+# code is a run that did not complete (Failed, or WebView2 when the log says so).
 $script:PanelProtectedRuntimeSetupTexts = @{
-    0 = 'cp_protected_runtime_setup_done'
-    1223 = 'cp_protected_runtime_setup_cancelled'
+    Install = @{ Running = 'cp_protected_runtime_setup_running'; Done = 'cp_protected_runtime_setup_done'
+        Cancelled = 'cp_protected_runtime_setup_cancelled'; Failed = 'cp_protected_runtime_setup_failed'
+        WebView2 = 'cp_protected_runtime_setup_webview2' }
+    Update = @{ Running = 'cp_protected_runtime_update_running'; Done = 'cp_protected_runtime_update_done'
+        Cancelled = 'cp_protected_runtime_update_cancelled'; Failed = 'cp_protected_runtime_update_failed'
+        WebView2 = 'cp_protected_runtime_update_webview2' }
 }
+# The runtime Setup's uninstall registration (gesher-usb-broker.iss AppId). Its
+# Setup installs in 64-bit mode (ArchitecturesInstallIn64BitMode), so Inno Setup
+# registers it in the 64-bit registry view, never under WOW6432Node, with the
+# AppVersion it was built with as DisplayVersion: the version of the Gesher
+# Setup and portable package built beside it (ci.yml).
+$script:PanelProtectedRuntimeUninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D1A18A54-DB1F-44C8-BD7E-1402AF2E9531}_is1'
+# The card the last Start-PanelProtectedRuntimeSetup ran (Install or Update),
+# for its result's texts.
+$script:ProtectedRuntimeSetupMode = $null
 # The runtime Setup's own reason when the all-users WebView2 Runtime is missing
 # (PrepareToInstall in gesher-usb-broker.iss), as it writes it to its log.
 $script:PanelProtectedRuntimeWebView2Reason = 'Install Microsoft Edge WebView2 Runtime for all users before installing the protected Android runtime.'
@@ -29,9 +52,59 @@ $script:PanelProtectedRuntimeWebView2Reason = 'Install Microsoft Edge WebView2 R
 # $script:ProtectedRuntimeMissing), this Control Center runs from a
 # portable runtime directory, and the runtime's Setup is beside its files.
 function Test-PanelProtectedRuntimeSetupOffered([string] $Here, [bool] $Missing) {
-    if (-not $Missing -or [string]::IsNullOrEmpty($Here)) { return $false }
+    if (-not $Missing) { return $false }
+    return Test-PanelProtectedRuntimeSetupBeside $Here
+}
+
+# A portable runtime directory with the runtime's Setup beside its files.
+function Test-PanelProtectedRuntimeSetupBeside([string] $Here) {
+    if ([string]::IsNullOrEmpty($Here)) { return $false }
     if (-not (Get-GesherPortableRoot $Here)) { return $false }
     return [IO.File]::Exists((Join-Path $Here $script:PanelProtectedRuntimeSetupName))
+}
+
+# The installed runtime's version from its uninstall registration, as
+# ConvertTo-GesherBuildVersion reads it (X.Y.Z or X.Y.Z.N), or $null when it is
+# not registered or cannot be read or parsed. Reading HKLM needs no elevation.
+function Get-PanelProtectedRuntimeInstalledVersion {
+    try {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        try {
+            $key = $base.OpenSubKey($script:PanelProtectedRuntimeUninstallKey, $false)
+            if (-not $key) { return $null }
+            try { $value = $key.GetValue('DisplayVersion', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+            finally { $key.Dispose() }
+        } finally { $base.Dispose() }
+        return ConvertTo-GesherBuildVersion $value
+    } catch { return $null }
+}
+
+# True only when both versions are known and the installed one is older. An
+# unknown or unparsable version, an equal one or a newer installed runtime (for
+# example from a newer standard installation) never offers the update.
+function Test-PanelProtectedRuntimeVersionOlder([object] $Installed, [object] $Bundled) {
+    $installedVersion = ConvertTo-GesherBuildVersion $Installed
+    $bundledVersion = ConvertTo-GesherBuildVersion $Bundled
+    if (-not $installedVersion -or -not $bundledVersion) { return $false }
+    return ([version]$installedVersion) -lt ([version]$bundledVersion)
+}
+
+# The update is offered only when all of these hold: the runtime is installed
+# (a missing one is offered the installation instead), this Control Center
+# runs from a portable runtime directory with the runtime's Setup beside its
+# files, and the installed runtime is older than this portable Gesher. The
+# registry and gesher-version.ini are read only once the cheap checks pass.
+function Test-PanelProtectedRuntimeUpdateOffered([string] $Here, [bool] $Missing) {
+    if ($Missing -or -not (Test-PanelProtectedRuntimeSetupBeside $Here)) { return $false }
+    return Test-PanelProtectedRuntimeVersionOlder (Get-PanelProtectedRuntimeInstalledVersion) (Get-GesherInstalledVersion $Here)
+}
+
+# Which card is offered now: Install, Update or neither ($null).
+function Get-PanelProtectedRuntimeSetupMode {
+    $missing = [bool]$script:ProtectedRuntimeMissing
+    if (Test-PanelProtectedRuntimeSetupOffered $here $missing) { return 'Install' }
+    if (Test-PanelProtectedRuntimeUpdateOffered $here $missing) { return 'Update' }
+    return $null
 }
 
 # Where the runtime Setup writes its log: the profile's logs folder, which a
@@ -111,44 +184,75 @@ function Test-PanelProtectedRuntimeSetupNeedsWebView2([string] $Log) {
     } catch { return $false }
 }
 
-function Get-PanelProtectedRuntimeSetupMessage([int] $Code, [bool] $NeedsWebView2 = $false) {
-    $key = $script:PanelProtectedRuntimeSetupTexts[$Code]
-    if ($key) { return Get-GesherText $key }
-    if ($NeedsWebView2) { return Get-GesherText 'cp_protected_runtime_setup_webview2' }
-    return Get-GesherText 'cp_protected_runtime_setup_failed' @($Code)
+function Get-PanelProtectedRuntimeSetupMessage([int] $Code, [bool] $NeedsWebView2 = $false, [string] $Mode = 'Install') {
+    $texts = $script:PanelProtectedRuntimeSetupTexts[$Mode]
+    if (-not $texts) { throw 'Unknown protected runtime Setup mode.' }
+    if ($Code -eq 0) { return Get-GesherText $texts.Done }
+    if ($Code -eq 1223) { return Get-GesherText $texts.Cancelled }
+    if ($NeedsWebView2) { return Get-GesherText $texts.WebView2 }
+    return Get-GesherText $texts.Failed @($Code)
 }
 
-# Shows the card while the button is offered (Refresh-Dashboard).
+# Shows the card that is offered, if any (Refresh-Dashboard): the installation
+# card, or else the update card.
 function Update-ProtectedRuntimeView {
     $view = $script:ProtectedRuntimeView
-    if (-not $view -or -not $view.Card) { return }
-    $visibility = if (Test-PanelProtectedRuntimeSetupOffered $here ([bool]$script:ProtectedRuntimeMissing)) { 'Visible' } else { 'Collapsed' }
-    if ([string]$view.Card.Visibility -cne $visibility) { $view.Card.Visibility = $visibility }
+    if (-not $view) { return }
+    $mode = Get-PanelProtectedRuntimeSetupMode
+    foreach ($entry in @(@{ Card = $view.Card; Mode = 'Install' }, @{ Card = $view.UpdateCard; Mode = 'Update' })) {
+        if (-not $entry.Card) { continue }
+        $visibility = if ($mode -ceq $entry.Mode) { 'Visible' } else { 'Collapsed' }
+        if ([string]$entry.Card.Visibility -cne $visibility) { $entry.Card.Visibility = $visibility }
+    }
 }
 
-# From the card's button, and only from it: the runtime Setup runs as a panel
-# action, which disables the button while it runs.
+# From the cards' buttons, and only from them: the runtime Setup runs as a
+# panel action, which disables the buttons while it runs. What runs follows
+# what is offered when the button is pressed, read again then; with nothing
+# offered any longer the cards are hidden. An update stops a running device
+# and its apps (the runtime's Setup stops the installed runtime before
+# replacing it), so with the device running it asks first.
 function Start-PanelProtectedRuntimeSetup {
-    if (-not (Test-PanelProtectedRuntimeSetupOffered $here ([bool]$script:ProtectedRuntimeMissing))) { return $false }
-    return (Start-PanelAction 'ProtectedRuntimeSetup' @{ Log = (Get-PanelProtectedRuntimeSetupLog $root); WindowHandle = (Get-PanelWindowHandle) } (Get-GesherText 'cp_protected_runtime_setup_running'))
+    $mode = Get-PanelProtectedRuntimeSetupMode
+    if (-not $mode) {
+        Update-ProtectedRuntimeView
+        return $false
+    }
+    if ($mode -ceq 'Update' -and $script:ViewState -and $script:ViewState.Device -eq $true) {
+        $confirmed = Show-ModernConfirmDialog -Title (Get-GesherText 'cp_protected_runtime_setup_title') `
+            -Message (Get-GesherText 'cp_protected_runtime_update_confirm') -ConfirmText (Get-GesherText 'cp_protected_runtime_update_button') `
+            -CancelText (Get-GesherText 'cp_permission_repair_later') -IsWarning
+        if (-not $confirmed) { return $false }
+    }
+    $script:ProtectedRuntimeSetupMode = $mode
+    $running = Get-GesherText $script:PanelProtectedRuntimeSetupTexts[$mode].Running
+    return (Start-PanelAction 'ProtectedRuntimeSetup' @{ Log = (Get-PanelProtectedRuntimeSetupLog $root); WindowHandle = (Get-PanelWindowHandle) } $running)
 }
 
-# After the runtime Setup: once installed, the offer to start the device (never
-# started without the user's answer). A declined administrator prompt is only
-# said in the status line; any other code is an error with its code.
+# After the runtime Setup: once installed or updated, the offer to start the
+# device (never started without the user's answer); after an update that left
+# the device running, only that it was updated. A declined administrator
+# prompt is only said in the status line; any other code is an error with its
+# code.
 function Show-PanelProtectedRuntimeSetupResult([int] $Code, [string] $Log) {
+    $mode = if ($script:ProtectedRuntimeSetupMode -ceq 'Update') { 'Update' } else { 'Install' }
+    $script:ProtectedRuntimeSetupMode = $null
     $title = Get-GesherText 'cp_protected_runtime_setup_title'
     if ($Code -eq 0) {
-        $start = Show-ModernConfirmDialog -Title $title -Message (Get-PanelProtectedRuntimeSetupMessage 0) `
+        if ($mode -ceq 'Update' -and $script:ViewState -and $script:ViewState.Device -eq $true) {
+            Show-ModernMessageDialog -Title $title -Message (Get-GesherText 'cp_protected_runtime_update_finished') -IsError $false
+            return $false
+        }
+        $start = Show-ModernConfirmDialog -Title $title -Message (Get-PanelProtectedRuntimeSetupMessage 0 $false $mode) `
             -ConfirmText (Get-GesherText 'cp_btn_start') -CancelText (Get-GesherText 'cp_permission_repair_later')
         if ($start) { return (Start-PanelAction 'Device' @{ Command = 'start' }) }
         return $false
     }
     if ($Code -eq 1223) {
-        $statusMessage.Text = Get-PanelProtectedRuntimeSetupMessage 1223
+        $statusMessage.Text = Get-PanelProtectedRuntimeSetupMessage 1223 $false $mode
         return $false
     }
     $needsWebView2 = $Log -and (Test-PanelProtectedRuntimeSetupNeedsWebView2 $Log)
-    Show-ModernMessageDialog -Title $title -Message (Get-PanelProtectedRuntimeSetupMessage $Code $needsWebView2) -IsError $true
+    Show-ModernMessageDialog -Title $title -Message (Get-PanelProtectedRuntimeSetupMessage $Code $needsWebView2 $mode) -IsError $true
     return $false
 }
