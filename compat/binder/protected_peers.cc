@@ -82,31 +82,37 @@ bool ProtectedPeer::live() const {
 
 DWORD ProtectedPeers::Register(HANDLE launched_process, uint32_t android_uid,
                                PeerRole role, Peer* result, const bootstrap_wire::Installation& installation,
-                               std::string package) {
+                               std::string package, std::optional<android_connect::LaunchPolicy> launch_policy) {
   if ((android_uid >= 10000) != bootstrap_wire::HasInstallation(installation))
     return ERROR_INVALID_PARAMETER;
   alignas(DWORD) std::byte system[SECURITY_MAX_SID_SIZE];
   DWORD size = sizeof(system);
   if (!CreateWellKnownSid(WinLocalSystemSid, nullptr, system, &size)) return GetLastError();
-  return RegisterOwned(launched_process, android_uid, role, system, result, installation, std::move(package));
+  return RegisterOwned(launched_process, android_uid, role, system, result, installation, std::move(package),
+                       launch_policy);
 }
 
 #ifdef GESHER_BINDER_PEER_FIXTURE
 DWORD ProtectedPeers::RegisterForFixture(HANDLE launched_process, uint32_t android_uid,
-                                         PeerRole role, PSID fixture_owner, Peer* result) {
+                                         PeerRole role, PSID fixture_owner, Peer* result,
+                                         std::optional<android_connect::LaunchPolicy> launch_policy) {
   bootstrap_wire::Installation installation{};
   if (android_uid >= 10000) installation.back() = 1;  // Isolated fixture enrollment only.
-  return RegisterOwned(launched_process, android_uid, role, fixture_owner, result, installation);
+  return RegisterOwned(launched_process, android_uid, role, fixture_owner, result, installation, {},
+                       launch_policy);
 }
 #endif
 
 DWORD ProtectedPeers::RegisterOwned(HANDLE launched_process, uint32_t android_uid,
                                    PeerRole role, PSID owner, Peer* result,
-                                   const bootstrap_wire::Installation& installation, std::string package) try {
+                                   const bootstrap_wire::Installation& installation, std::string package,
+                                   std::optional<android_connect::LaunchPolicy> launch_policy) try {
+  // Only an application has a launch policy; its context comes from it, not a role.
+  const bool application = role == PeerRole::kClient && android_uid >= 10000;
   if (!launched_process || launched_process == INVALID_HANDLE_VALUE || !result || *result ||
       !owner || !IsValidSid(owner) ||
       android_uid > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
-      !IsAllowedPeerRole(android_uid, role)) {
+      !IsAllowedPeerRole(android_uid, role) || (launch_policy && !application)) {
     return ERROR_INVALID_PARAMETER;
   }
   auto peer = std::shared_ptr<ProtectedPeer>(new ProtectedPeer);
@@ -125,6 +131,7 @@ DWORD ProtectedPeers::RegisterOwned(HANDLE launched_process, uint32_t android_ui
   peer->uid_ = android_uid;
   peer->role_ = role;
   peer->package_ = std::move(package);
+  peer->launch_policy_ = launch_policy;
   peer->installation_ = installation;
 
   std::lock_guard lock(mutex_);

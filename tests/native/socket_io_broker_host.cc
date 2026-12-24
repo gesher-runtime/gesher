@@ -387,11 +387,11 @@ int32_t SocketError(int value) {
 }
 #include "socket_pair_authentication_production.inc"
 #include "socket_unix_name_production.inc"
-int32_t ReadNamedEnd(HANDLE, uint64_t native, int* side, std::string* hidden, std::string* server) {
+int32_t ReadNamedEnd(HANDLE, uint64_t native, const std::string& client_hidden, int* side,
+                     std::string* server) {
   auto* handle = fixture::Get(reinterpret_cast<HANDLE>(native));
-  if (!fixture::named || !handle) return -EOPNOTSUPP;
+  if (!fixture::named || !handle || client_hidden != "hidden") return -EOPNOTSUPP;
   *side = handle->native->id == 7000 ? 0 : 1;
-  *hidden = "hidden";
   *server = *side == 0 ? "renamed" : "original";
   return 0;
 }

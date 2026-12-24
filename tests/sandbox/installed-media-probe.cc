@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 #include "services_zygote.h"
+#include "../../compat/binder/android_connect_policy.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -397,7 +398,8 @@ int Server(const fs::path& dir) {
     const int pid = launch::SpawnProtectedApp(Quote(exe) + u" --guest " + Quote(dir) + u" " + U16(operation),
         {u"GESHER_APP_PACKAGE=gesher.fixture.media", u"GESHER_UID=11007"}, {},
         U16(log.native()),
-        {profile, U16(kPackagePath), {u"gesherBinderClient"}}, 11007, installation, ++sequence, 0, false);
+        {profile, U16(kPackagePath), {u"gesherBinderClient"}}, 11007, installation, ++sequence, 0, false,
+        gesher::android_connect::LaunchPolicy{gesher::android_connect::AppClass::kOrdinary, 36}.Pack());
     if (mode == L"media" && pid > 0) {
       // Readiness includes guest startup and its concurrent file checks. It
       // must not share the shorter permission-observation deadline.

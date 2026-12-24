@@ -219,6 +219,7 @@ int Poll(PollEntry*, size_t, int wait, NativePollObserver, void*, Socket, bool*)
   return 0;
 }
 @QUARANTINE@
+@SUPERSEDED@
 @CLOSE@
 @LEASE@
 @CONNECT_ERROR@

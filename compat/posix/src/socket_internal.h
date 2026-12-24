@@ -25,6 +25,7 @@ struct NetlinkState;
 struct SocketTransferPin;
 }  // namespace gesher
 namespace gesher::loopback_relay { class Client; class DatagramClient; }
+namespace gesher::abstract_unix { class Binding; }
 
 namespace gesher::socket_shared {
 class View;
@@ -191,6 +192,21 @@ struct SocketDescription {
   // peer, 0 until first needed).
   SharedSocketFlag unix_named_stream{false};
   SharedSocketWord named_slots{0};
+  // An abstract AF_UNIX name (abstract_unix.h, #733) this description bound,
+  // held until the description closes, and the abstract names it bound and
+  // connected to, which getsockname and getpeername report in place of the
+  // hidden socket file Winsock knows (family kUnspec: none). error_mutex.
+  std::shared_ptr<abstract_unix::Binding> abstract_binding;
+  Address abstract_local, abstract_peer;
+  // Native handles this description's socket had before the protected
+  // broker bound or connected it (socket.cc AdoptBrokeredSocket): each fd now
+  // holds a new handle, and these stay open until the socket's native close
+  // (ws::Close closes them first), so a call already under way on one never
+  // meets a closed or reused handle. Each handle once, never the fds' current
+  // one. superseded_mutex, taken inside fd.cc's table mutex and alone in
+  // ws::Close.
+  std::mutex superseded_mutex;
+  std::vector<Socket> superseded_sockets;
   // SO_LINGER of an AF_UNIX pair end (any of the three): 0 off, else 1 +
   // seconds. Recorded only, as Linux does; never set on the loopback socket.
   std::atomic<int> unix_linger{0};
@@ -307,6 +323,14 @@ class SocketOperationLease {
   int error_ = 0;
 };
 Socket Duplicate(Socket s);  // a second socket for the same endpoint
+// A handle of `s` whose Winsock context is the socket's as it is now, after
+// another process (the protected broker) bound or connected it through a
+// duplicate (abstract_handle.h CurrentHandle), in the native blocking mode
+// `nonblocking`. `s` stays open. kInvalidSocket with errno on failure.
+Socket Refresh(Socket s, bool nonblocking);
+// Closes the description's superseded_sockets, each once and never `current`
+// (ws::Close, before it closes `current`).
+void CloseSupersededSockets(Socket current, SocketDescription& description);
 int SetNonBlocking(Socket s, bool on);
 int Bind(Socket s, const Address& address, const std::shared_ptr<SocketDescription>& description = {});
 int Connect(Socket s, const Address& address);  // EINPROGRESS when non-blocking
@@ -562,6 +586,12 @@ bool UnixRightsAvailable();
 // Broker-managed AF_UNIX endpoints (bind/listen/connect/pair registration).
 // The protected endpoint keeps its relay sockets and has no such broker.
 bool ManagedUnixAvailable();
+// The protected runtime's broker holds this process's abstract AF_UNIX
+// names (binder_wire.h kAbstractUnix), for its native sockets.
+bool ProtectedAbstractUnix();
+// A broker serves this process (either runtime): its environment's one
+// abstract namespace is the broker's (abstract_names.h Route).
+bool BrokeredEnvironment();
 // Compatibility probe for the process regression fixture only. Rights v11
 // refuses this retired split deposit with EOPNOTSUPP and zero token words.
 // Production sendmsg uses PrepareSocketSend/SendPreparedSocket so descriptors
@@ -654,6 +684,17 @@ int RegisterSocket(const SocketFd& state);
 int RegisterNetlinkSocket(bool nonblocking, int sock_type);
 // False if fd is not a socket.
 bool LookupSocket(int fd, SocketFd* state);
+// The native handle an fd of `description` holds now. False when no fd of
+// it is left. Under record_locks::DescriptorGuard the answer stays true
+// until the guard is released: every fd publication and removal takes it.
+bool CurrentNativeSocket(const std::shared_ptr<ws::SocketDescription>& description, ws::Socket* socket);
+// Puts `fresh` in every fd of `description` (dup'd fds share one native
+// socket), whichever handle each held, in one table transaction, and keeps
+// each distinct earlier handle in the description's superseded_sockets until
+// its native close. False, with nothing changed, only when no fd of the
+// description is left. The caller holds record_locks::DescriptorGuard, so no
+// dup can publish an fd with a handle it read before the swap.
+bool ReplaceNativeSocket(const std::shared_ptr<ws::SocketDescription>& description, ws::Socket fresh);
 bool HasNativeListener(const ws::Address& target, const std::shared_ptr<ws::SocketDescription>& exclude);
 // Another fd than `except` on the same socket description, or -1: an epoll
 // registration outlives the closed number while the socket stays open.

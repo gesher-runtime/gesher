@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "../binder/abstract_transport_windows.h"
 #include "../framework/app_container.h"
 #include "authority_launch.h"
 #include "binder_authority_control.h"
@@ -283,6 +284,40 @@ DWORD ValidateRegistration(SC_HANDLE service, const std::wstring& image) {
       (config->dwStartType != SERVICE_DEMAND_START && config->dwStartType != SERVICE_AUTO_START) ||
       !EqualsPath(config->lpServiceStartName, L"LocalSystem")) return ERROR_INVALID_DATA;
   return ERROR_SUCCESS;
+}
+
+// Removes the broker's abstract AF_UNIX transport directories
+// (%ProgramData%\Gesher Protected Android\abstract-<16 hex digits>,
+// abstract_transport.h) once both services have stopped, so no broker holds
+// a transport there. Uninstall retains the desktop users' <SID> directories
+// beside them; RemoveAll opens nothing else. A transport directory holds
+// only transports, which died with their broker, so one left behind is
+// harmless (protected, and a later session refuses, removes and makes again
+// any it cannot use): a failure is reported, never a reason to keep the
+// stopped services' files.
+void RemoveAbstractTransports() {
+  PWSTR raw = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, nullptr, &raw))) {
+    std::fputs("Gesher USB authority uninstall: the abstract transport directories were not removed (no ProgramData).\n",
+               stderr);
+    return;
+  }
+  const std::wstring parent = std::wstring(raw) + L"\\Gesher Protected Android";
+  CoTaskMemFree(raw);
+  if (parent.size() < 4 || parent[1] != L':' || parent[2] != L'\\') {
+    std::fputs("Gesher USB authority uninstall: the abstract transport directories were not removed "
+               "(ProgramData is not on a drive).\n", stderr);
+    return;
+  }
+  size_t removed = 0;
+  bool link = false;
+  const char* stage = nullptr;
+  const DWORD status = gesher::abstract_transport::RemoveAll(parent, &removed, &link, &stage);
+  if (status != ERROR_SUCCESS) {
+    std::fprintf(stderr, "Gesher USB authority uninstall: an abstract transport directory was not removed "
+                 "(stage=%s link=%d win32=%lu).\n", stage ? stage : "unknown", link ? 1 : 0,
+                 static_cast<unsigned long>(status));
+  }
 }
 
 DWORD Install(const std::wstring& image) {
@@ -734,6 +769,7 @@ int wmain(int argc, wchar_t** argv) {
   } else if (error == ERROR_SUCCESS) {
     error = Uninstall(image);
     if (error == ERROR_SUCCESS) error = gesher::usb_storage::UninstallRuntimeIdentityService(directory + L"\\" + kImage);
+    if (error == ERROR_SUCCESS) RemoveAbstractTransports();
   }
   if (error != ERROR_SUCCESS) {
     std::fprintf(stderr, "Gesher USB authority installer failed (Windows error %lu).\n",

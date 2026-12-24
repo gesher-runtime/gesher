@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "abstract_names.h"
 #include "binder_wire.h"
 #include "socket_lifetime_graph.h"
 
@@ -361,6 +362,9 @@ socket_shared::Identity g_socket_broker{{77, 88}};
 std::map<socket_shared::Identity, std::shared_ptr<ManagedListener>> g_socket_listeners;
 std::map<std::string, std::shared_ptr<ManagedListener>> g_listener_files;
 std::map<socket_shared::Identity, ManagedConnect> g_socket_connects;
+// The production collector frees an abstract listener's name (#733); these
+// pathname cases bind none.
+gesher::abstract_names::Registry<socket_shared::Identity> g_abstract_names;
 std::map<std::string, std::shared_ptr<NamedConnection>> g_named;
 std::map<uint32_t, std::shared_ptr<NamedConnection>> g_named_slots;
 std::map<socket_shared::Identity, std::shared_ptr<NamedConnection>> g_endpoint_connections;

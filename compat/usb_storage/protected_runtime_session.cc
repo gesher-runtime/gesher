@@ -27,6 +27,8 @@
 #include "authority_launch.h"
 #include "authority_peer.h"
 #include "binder_authority_control.h"
+#include "../binder/android_connect_policy.h"
+#include "../binder/abstract_transport_windows.h"
 #include "file_seal_authority.h"
 #include "binder_listener_factory.h"
 #include "block_session.h"
@@ -238,7 +240,9 @@ DWORD AdoptRuntimeDirectory(const std::wstring& path, PSID runtime_user) {
 // last-startup record is outside the guest runtime/data and is never an input.
 // Do not accept a caller-selected filename, export resources, or change the
 // actual startup result if writing diagnostics fails.
-enum class LifecycleLog { kStartup, kInstallation };
+// kAbstractTransport: the note on the broker's abstract AF_UNIX transport
+// directory, in the environment's logs directory (abstract-transport.log).
+enum class LifecycleLog { kStartup, kInstallation, kAbstractTransport };
 void RecordStartup(const std::wstring& directory, const char* stage, DWORD status,
                    const ProtectedIdentityCleanup& cleanup = {}, const char* launch_stage = "none",
                    const StartupExits& exits = {},
@@ -256,7 +260,8 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
     const LocalMemory security(raw);
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), raw, FALSE};
     const auto path = ExtendedLengthPath(directory +
-        (log == LifecycleLog::kInstallation ? L"\\protected-installation.log" : L"\\protected-startup.log"));
+        (log == LifecycleLog::kInstallation ? L"\\protected-installation.log" :
+         log == LifecycleLog::kAbstractTransport ? L"\\abstract-transport.log" : L"\\protected-startup.log"));
     const Handle file(CreateFileW(path.c_str(),
         FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ,
         &attributes, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -408,6 +413,8 @@ struct Entry {
   uint64_t root_app = 0;
   uint64_t start_time = 0;
   uint32_t uid = 0;
+  // The package manager's packed android_connect::LaunchPolicy; applications only.
+  uint32_t launch_policy = 0;
   bool system_server = false;
   bool operator_process = false;
   bool fork_child = false;
@@ -646,6 +653,13 @@ class Session {
   Entry* Root(Entry& entry);
 
   std::wstring directory_, runtime_, root_, data_, stage_, base_environment_, binder_data_, desktop_sid_, owner_state_;
+  // The broker's abstract AF_UNIX transport directory (abstract_transport.h),
+  // empty when it is unavailable, and how it was prepared (fixed literals).
+  std::wstring abstract_transport_;
+  const char* abstract_transport_stage_ = "data.abstract-transport.ready";
+  DWORD abstract_transport_status_ = ERROR_SUCCESS;
+  const char* abstract_transport_reason_ = nullptr;
+  std::string abstract_transport_note_;
   std::wstring system_view_;
   std::shared_ptr<void> system_view_pins_;
   std::unique_ptr<PortableProfile> portable_;
@@ -990,6 +1004,53 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
   if (status != ERROR_SUCCESS) return status;
   data_ = root_ + L"\\data";
   stage_ = root_ + L"\\stage";
+  // The broker's abstract AF_UNIX transports (#733): a short directory of
+  // this environment's own in the protected parent, never a guest's TEMP
+  // (root_\tmp\server is the system_server AppContainer's, and with the
+  // desktop SID and profile hash in it a transport would not fit sun_path).
+  // A protected root like the others, the broker's account its only grantee,
+  // checked as binderd checks it (a protected DACL included). It only holds
+  // transports, which live as long as their broker, so it never stops the
+  // device: a directory that fails is removed and made again, and if that
+  // fails too (or a link is there) binderd starts without it and abstract
+  // names fail with EOPNOTSUPP (abstract_transport.h PrepareDirectory). A
+  // directory that failed a check is never passed to binderd.
+  startup_stage_ = "data.abstract-transport.name";
+  std::wstring environment_hash;
+  status = HashText(root_, &environment_hash);
+  if (status != ERROR_SUCCESS) return status;
+  abstract_transport_ = abstract_transport::Directory(parent, environment_hash);
+  if (abstract_transport_.empty()) return ERROR_INVALID_NAME;
+  const char* refused_reason = nullptr;
+  const auto transport = abstract_transport::PrepareDirectory(
+      [&](bool again, const char** stage) -> unsigned long {
+        startup_stage_ = *stage = "data.abstract-transport.validate";
+        DWORD made = ValidatePrivateDirectory(abstract_transport_, identity_->sid(), false, desktop_user);
+        if (made != ERROR_SUCCESS) {
+          if (!again) refused_reason = private_directory_reason();  // Static literal.
+          return made;
+        }
+        startup_stage_ = *stage = "data.abstract-transport.grant";
+        made = container::Grant(abstract_transport_, identity_->sid(), FILE_ALL_ACCESS, true);
+        if (made != ERROR_SUCCESS) return made;
+        startup_stage_ = *stage = "data.abstract-transport.verify";
+        return abstract_transport::Problem(abstract_transport_, identity_->sid()) ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+      },
+      [&](bool* link) -> unsigned long {
+        startup_stage_ = abstract_transport::kResetStage;
+        return abstract_transport::Remove(abstract_transport_, link);
+      });
+  if (!transport.available) abstract_transport_.clear();
+  // Fixed literals and numbers only; recorded once the logs directory is ready.
+  abstract_transport_stage_ = transport.refused_stage ? transport.refused_stage : "data.abstract-transport.ready";
+  abstract_transport_status_ = transport.refused_status;
+  abstract_transport_reason_ = refused_reason;
+  abstract_transport_note_ = transport.available ? (transport.recreated ? " abstract_transport=recreated" :
+      " abstract_transport=ready") : " abstract_transport=unavailable";
+  if (transport.unavailable_stage) {
+    abstract_transport_note_ += std::string(" unavailable_stage=") + transport.unavailable_stage +
+        " unavailable_win32=" + std::to_string(transport.unavailable_status);
+  }
   std::wstring profile_name;
   startup_stage_ = "data.server-profile-name";
   status = ProtectedProfileName(desktop_sid_, {}, {}, &profile_name);
@@ -1027,6 +1088,11 @@ DWORD Session::PrepareData(HANDLE desktop, const std::wstring& executable) {
     status = container::Grant(path, identity_->sid(), FILE_ALL_ACCESS, true);
     if (status != ERROR_SUCCESS) return status;
   }
+  // How the transport directory was prepared, in logs\abstract-transport.log:
+  // its first refusal's stage, status and reason (or .ready), then
+  // ready/recreated/unavailable and, if unavailable, the step that failed.
+  RecordStartup(root_ + L"\\logs", abstract_transport_stage_, abstract_transport_status_, {}, "none", {},
+                abstract_transport_note_, nullptr, LifecycleLog::kAbstractTransport, abstract_transport_reason_);
   startup_stage_ = "data.server-acls";
   for (const auto& path : {root_, data_, stage_, root_ + L"\\logs", root_ + L"\\tmp",
                           data_ + L"\\media", data_ + L"\\media\\0",
@@ -1394,7 +1460,8 @@ DWORD Session::StartEntry(std::unique_ptr<Entry> entry, const std::wstring& bina
       entry->system_server ? binder::PeerRole::kSystemServer :
           entry->operator_process ? binder::PeerRole::kOperator : binder::PeerRole::kClient, *entry->launch,
       entry->uid >= 10000 ? std::wstring_view(entry->installation) : std::wstring_view{},
-      entry->uid >= 10000 ? std::wstring_view(entry->package) : std::wstring_view{});
+      entry->uid >= 10000 ? std::wstring_view(entry->package) : std::wstring_view{},
+      entry->uid >= 10000 ? entry->launch_policy : 0);
   if (status != ERROR_SUCCESS) return status;
   Entry* pointer = entry.get();
   processes_.emplace(entry->registration, std::move(entry));
@@ -2068,6 +2135,7 @@ DWORD Session::EnrollFork(Entry& parent, const wire::Request& request,
   child->root_app = parent.root_app; child->registration = next_id_++;
   child->package = parent.package; child->signer = parent.signer; child->digest = parent.digest;
   child->apk = parent.apk; child->installation = parent.installation;
+  child->launch_policy = parent.launch_policy;  // a fork runs the parent's code under its UID
   child->profile = parent.profile; child->app_environment = parent.app_environment; child->internet = parent.internet;
   child->block = root->block;
   child->working_directory = parent.working_directory;
@@ -2093,7 +2161,7 @@ DWORD Session::EnrollFork(Entry& parent, const wire::Request& request,
   status = AuthorityPeer::Create(raw, locator.c_str(), &security, &child->peer,
       child->unisolated ? AuthorityPeer::Kind::kTrustedLaunch : AuthorityPeer::Kind::kAppContainer);
   if (status == ERROR_SUCCESS) status = registration_->Register(child->registration, child->uid,
-      binder::PeerRole::kClient, *child->launch, child->installation, child->package);
+      binder::PeerRole::kClient, *child->launch, child->installation, child->package, child->launch_policy);
   if (status != ERROR_SUCCESS) return status;
   Entry* admitted = child.get();
   processes_.emplace(child->registration, std::move(child));
@@ -2304,6 +2372,10 @@ DWORD Session::Spawn(Entry& requester, const wire::Request& request,
   if (status == ERROR_SUCCESS) status = PrepareOwner(*entry, owner_journal);
   if (status != ERROR_SUCCESS) return status;
   entry->uid = request.uid;
+  if (request.launch_policy && !android_connect::LaunchPolicy::Unpack(request.launch_policy)) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  entry->launch_policy = request.launch_policy;
   for (const auto* policy : {L"GESHER_INET", L"GESHER_LAN", L"GESHER_HOST_LOOPBACK", L"GESHER_ISOLATION_APPROVED"}) {
     const auto zero = std::wstring(policy) + L"=0", one = std::wstring(policy) + L"=1";
     if (std::find(environment.begin(), environment.end(), zero) == environment.end() &&
@@ -2418,7 +2490,8 @@ DWORD Session::Initialize(Entry& entry, wire::Reply* reply) {
 DWORD Session::Dispatch(Entry& entry, const wire::Request& request,
     const std::vector<std::byte>& payload, wire::Reply* reply) {
   if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
-  if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+  if (request.magic != wire::kMagic || request.version != wire::kVersion ||
+      (request.launch_policy && request.operation != wire::Operation::kSpawn) ||
       request.payload_bytes != payload.size() || request.payload_bytes > wire::kMaximumPayload) return ERROR_INVALID_DATA;
   if (request.operation != wire::Operation::kSpawnCommand && request.operation != wire::Operation::kEnrollFork &&
       (request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2])) return ERROR_INVALID_DATA;
@@ -2591,7 +2664,7 @@ DWORD Session::ResolveProxy(Entry& entry, const wire::Request& request,
         WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT ||
         WaitForSingleObject(entry.launch->process(), 0) != WAIT_TIMEOUT ||
         revoked_installations_.count({entry.package, entry.installation})) return ERROR_ACCESS_DENIED;
-    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.launch_policy ||
         request.operation != wire::Operation::kResolveDesktopProxy || request.payload_bytes != payload.size() ||
         request.pid || request.uid || request.target_sdk || request.flags || request.start_time || request.start_sequence ||
         request.lifetime_milliseconds || request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2])
@@ -2628,7 +2701,7 @@ DWORD Session::ArchiveLegacyKeys(Entry& entry, const wire::Request& request,
   {
     std::lock_guard lock(mutex_);
     if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
-    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+    if (request.magic != wire::kMagic || request.version != wire::kVersion || request.launch_policy ||
         request.operation != wire::Operation::kArchiveLegacyKeys ||
         request.payload_bytes != payload.size() || request.payload_bytes > wire::kMaximumPayload ||
         request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2] ||
@@ -2667,7 +2740,7 @@ DWORD Session::ArchiveLegacyKeys(Entry& entry, const wire::Request& request,
 DWORD Session::ValidateUsbObservation(const Entry& entry, const wire::Request& request,
     const std::vector<std::byte>& payload, UsbQuery* query) try {
   if (WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
-  if (request.magic != wire::kMagic || request.version != wire::kVersion || request.reserved ||
+  if (request.magic != wire::kMagic || request.version != wire::kVersion || request.launch_policy ||
       request.payload_bytes != payload.size() || request.payload_bytes > wire::kMaximumPayload ||
       request.standard_handles[0] || request.standard_handles[1] || request.standard_handles[2] ||
       request.operation != wire::Operation::kUsbObservation || request.uid || request.target_sdk ||
@@ -2979,7 +3052,10 @@ DWORD Session::Run(const std::wstring& executable, std::unique_ptr<HostDisk> sel
   SID_AND_ATTRIBUTES caps[] = {{runtime_capability_.value, SE_GROUP_ENABLED}};
   const SECURITY_CAPABILITIES capabilities{service_profile_->sid.value, caps, 1, 0};
   const std::wstring broker_image = runtime_ + L"\\binderd.exe";
-  const std::wstring broker_arguments = L"--gesher-protected-binder " + registration + L" " + listeners + L" " + binder_data_ + L" --desktop-media-authority " + media_locator;
+  // Without a usable transport directory binderd gets none, and abstract
+  // AF_UNIX names are unavailable (EOPNOTSUPP); see PrepareData.
+  const std::wstring broker_arguments = L"--gesher-protected-binder " + registration + L" " + listeners + L" " + binder_data_ + L" --desktop-media-authority " + media_locator +
+      (abstract_transport_.empty() ? std::wstring() : L" --abstract-transport " + Quote(abstract_transport_));
   const AuthorityLaunchSpec broker_spec{broker_image.c_str(), runtime_.c_str(), broker_arguments,
       broker_environment, {}, identity_->sid(), identity_->session(), &cleanup_.profile_error, broker_job_.get()};
   startup_stage_ = "runtime.create-binder-broker";
@@ -3821,6 +3897,8 @@ DWORD Session::SpawnCommand(Entry& requester, const wire::Request& request,
   child->parent = requester.registration;
   child->root_app = requester.root_app;
   child->uid = request.flags || requester.uid == 0 ? 0 : root->uid;
+  // A command the app executes stays in the app's domain, as on Android.
+  child->launch_policy = child->uid ? root->launch_policy : 0;
   child->profile = root->profile;
   child->log_mutex = root->log_mutex;
   child->internet = root->internet;

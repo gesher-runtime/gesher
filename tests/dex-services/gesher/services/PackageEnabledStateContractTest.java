@@ -160,6 +160,13 @@ public final class PackageEnabledStateContractTest {
                 } catch (NoSuchFieldException beforeUriHandlers) { }
                 set(service, "mPackageRemoval", new ArrayList<Consumer<String>>());
                 set(service, "mPackageChanges", new CopyOnWriteArrayList<Consumer<ApkPackage>>());
+                // The constructor's launch-policy session, which add() and remove() update.
+                try {
+                    var session = Class.forName("com.gesher.server.AndroidLaunchPolicy$Session")
+                            .getDeclaredConstructor(java.util.Collection.class);
+                    session.setAccessible(true);
+                    set(service, "mLaunchPolicy", session.newInstance(packages.values()));
+                } catch (ClassNotFoundException | NoSuchFieldException beforeLaunchPolicy) { }
                 try {
                     set(service, "mPackageEventListeners", new CopyOnWriteArrayList<Consumer<Intent>>());
                 } catch (NoSuchFieldException oldImplementation) { }

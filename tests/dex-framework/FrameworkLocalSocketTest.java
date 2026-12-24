@@ -9,7 +9,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 
-/** Filesystem local streams and explicit errors for unavailable host features. */
+/** Filesystem and abstract local streams, and explicit errors for unavailable host features. */
 public final class FrameworkLocalSocketTest {
   interface Action { void run() throws Exception; }
 
@@ -34,6 +34,58 @@ public final class FrameworkLocalSocketTest {
       offset += count;
       length -= count;
     }
+  }
+
+  /**
+   * LocalServerSocket(String) and LocalSocketAddress(String) use the ABSTRACT
+   * namespace (#733): bind, connect, accept and bytes both ways, EADDRINUSE
+   * while bound, ECONNREFUSED before bind and after close, and a rebind.
+   */
+  static void abstractNamespace(Class<?> type, Class<?> address, Class<?> namespace, Class<?> serverType)
+      throws Exception {
+    String name = "gesher-test-abstract-" + System.nanoTime();
+    Object abstractAddress = address.getConstructor(String.class).newInstance(name);
+    check(address.getMethod("getNamespace").invoke(abstractAddress) == namespace.getField("ABSTRACT").get(null),
+        "LocalSocketAddress(String) is in the abstract namespace");
+    Method connect = type.getMethod("connect", address);
+    Method close = type.getMethod("close");
+    Method closeServer = serverType.getMethod("close");
+
+    Object early = type.getConstructor().newInstance();
+    try { ioFailure(() -> connect.invoke(early, abstractAddress)); }
+    finally { close.invoke(early); }
+
+    Object server = serverType.getConstructor(String.class).newInstance(name);
+    Object client = type.getConstructor().newInstance();
+    Object accepted = null;
+    try {
+      ioFailure(() -> closeServer.invoke(serverType.getConstructor(String.class).newInstance(name)));
+      connect.invoke(client, abstractAddress);
+      accepted = serverType.getMethod("accept").invoke(server);
+      OutputStream toServer = (OutputStream) type.getMethod("getOutputStream").invoke(client);
+      InputStream atServer = (InputStream) type.getMethod("getInputStream").invoke(accepted);
+      toServer.write(33);
+      check(atServer.read() == 33, "abstract stream client to server");
+      OutputStream toClient = (OutputStream) type.getMethod("getOutputStream").invoke(accepted);
+      InputStream atClient = (InputStream) type.getMethod("getInputStream").invoke(client);
+      toClient.write(44);
+      check(atClient.read() == 44, "abstract stream server to client");
+    } finally {
+      if (accepted != null) close.invoke(accepted);
+      close.invoke(client);
+      closeServer.invoke(server);
+    }
+
+    Object late = type.getConstructor().newInstance();
+    try { ioFailure(() -> connect.invoke(late, abstractAddress)); }
+    finally { close.invoke(late); }
+    closeServer.invoke(serverType.getConstructor(String.class).newInstance(name));
+
+    Object reserved = address.getConstructor(String.class, namespace)
+        .newInstance(name, namespace.getField("RESERVED").get(null));
+    Object unsupported = type.getConstructor().newInstance();
+    try { ioFailure(() -> connect.invoke(unsupported, reserved)); }
+    finally { close.invoke(unsupported); }
   }
 
   public static void main(String[] args) throws Exception {
@@ -109,10 +161,7 @@ public final class FrameworkLocalSocketTest {
       Object refused = type.getConstructor().newInstance();
       try { ioFailure(() -> type.getMethod("connect", address).invoke(refused, absent)); }
       finally { close.invoke(refused); }
-      Object abstractAddress = address.getConstructor(String.class).newInstance("gs-unsupported");
-      Object unsupported = type.getConstructor().newInstance();
-      try { ioFailure(() -> type.getMethod("connect", address).invoke(unsupported, abstractAddress)); }
-      finally { close.invoke(unsupported); }
+      abstractNamespace(type, address, namespace, serverType);
       System.out.println("FrameworkLocalSocketTest all passed");
     } finally {
       if (accepted != null) close.invoke(accepted);

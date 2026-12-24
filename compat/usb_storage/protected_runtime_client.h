@@ -81,6 +81,8 @@ struct ProtectedSpawnSpec {
   std::vector<std::pair<std::u16string, std::u16string>> archives;
   uint32_t uid = 0;
   uint32_t target_sdk = 0;
+  // The package manager's packed android_connect::LaunchPolicy (#733).
+  uint32_t launch_policy = 0;
   uint64_t start_sequence = 0;
   // Only documented display, proxy, INTERNET and window settings are accepted.
   // Runtime roots, identity, executable, classpath and native routes are derived

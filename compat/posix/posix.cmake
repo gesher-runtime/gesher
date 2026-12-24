@@ -63,6 +63,7 @@ add_library(gesher_posix STATIC
   ${CMAKE_CURRENT_LIST_DIR}/src/select.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/signal.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/sleep.cc
+  ${CMAKE_CURRENT_LIST_DIR}/src/abstract_unix.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/socket.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/socket_shared.cc
   ${CMAKE_CURRENT_LIST_DIR}/src/socket_state.cc

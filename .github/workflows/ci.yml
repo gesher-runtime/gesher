@@ -365,6 +365,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'APK information file test compilation failed' }
           & .\apk-info-file-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'APK information file parsing checks failed' }
+      - name: Abstract AF_UNIX names of processes no broker serves, over real Winsock AF_UNIX sockets (#733)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\abstract_unix_windows_test.cc compat\posix\src\abstract_unix.cc /Fe:abstract-unix-test.exe ws2_32.lib bcrypt.lib
+          if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX test compilation failed' }
+          & .\abstract-unix-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX namespace checks failed' }
+      - name: Abstract AF_UNIX names in the protected broker's table, over real Winsock AF_UNIX sockets (#733)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\abstract_native_windows_test.cc /Fe:abstract-native-test.exe ws2_32.lib bcrypt.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) { throw 'Protected abstract AF_UNIX test compilation failed' }
+          & .\abstract-native-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Protected abstract AF_UNIX namespace checks failed' }
+      - name: Abstract AF_UNIX connect policy, sepolicy domain and MLS matrix (#733)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX tests\native\android_connect_policy_test.cc /Fe:android-connect-policy-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX connect policy test compilation failed' }
+          & .\android-connect-policy-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX connect policy checks failed' }
+      - name: Abstract AF_UNIX names in the broker's one namespace (#733)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX tests\native\abstract_names_test.cc /Fe:abstract-names-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX name registry test compilation failed' }
+          & .\abstract-names-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX name registry checks failed' }
+      - name: Abstract AF_UNIX listener queue in the protected broker (#733)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX tests\native\local_listener_test.cc /Fe:local-listener-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX listener queue test compilation failed' }
+          & .\local-listener-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX listener queue checks failed' }
       - name: Camera frame rates through the protected camera broker (#785)
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -1036,10 +1076,14 @@ jobs:
           python3 tools/test_named_stream_slots.py --sanitize
           python3 tools/test_named_stream_io.py --sanitize
           python3 tools/test_named_recvfrom.py --sanitize
+          python3 tools/test_android_connect_policy.py --sanitize
+          python3 tools/test_abstract_names.py --sanitize
+          python3 tools/test_local_listener.py --sanitize
           python3 tools/test_unix_rights_delivery.py --sanitize
           python3 tools/test_socket_lifetime_graph.py --sanitize
           python3 tools/test_socket_shared_lifecycle.py --sanitize
           python3 tools/test_socket_partial_acquisition.py --sanitize
+          python3 tools/test_socket_brokered_adopt.py --sanitize
           python3 tools/test_socket_control_busy.py --sanitize
           python3 tools/test_socket_io_broker.py --sanitize
           python3 tools/test_socket_bound_connect.py --sanitize
@@ -1385,6 +1429,9 @@ jobs:
       - name: Speech recognition service contracts (docs/speech-recognition.md)
         if: matrix.group == 'java'
         run: python3 tools/test_speech_recognition_engine_contracts.py --java-home "$JAVA_HOME"
+      - name: Package manager launch policy for the abstract socket connect decision (#733)
+        if: matrix.group == 'java'
+        run: python3 tools/test_android_launch_policy_contracts.py --java-home "$JAVA_HOME"
       - name: Biometric and device-credential auth service contracts (ADR 0091)
         if: matrix.group == 'java'
         run: python3 tools/test_auth_service_contracts.py --java-home "$JAVA_HOME"
@@ -1718,7 +1765,7 @@ jobs:
             boottime_resume_windows_test thread_watch_clock_test dlopen_errors_test
           ninja -C out
           # Native fixtures are CI-only; none is installed by gesher.iss.
-          ninja -C out native_network_policy_test desktop_proxy_settings_test desktop_filesystem_host_test desktop_media_host_test capture_policy_channel_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test private_device_diagnostics_test private_device_admission_test protected_owner_revocation_test portable_data_cipher_test portable_data_archive_test private_system_view_acl_test binder_protected_admission_test raw_dns_transport_test binder_legacy_name_resolution_test package_resources_broker_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test private_device_launcher_test relay_epoll_edges_test native3_lock_diagnostics_test shortcut_read_test
+          ninja -C out native_network_policy_test desktop_proxy_settings_test desktop_filesystem_host_test desktop_media_host_test capture_policy_channel_test install_pipe_test account_chooser_test window_promotion_test permission_dialog_test device_admin_dialog_test compiler_admission_test private_data_migration_test private_device_diagnostics_test private_device_admission_test protected_owner_revocation_test portable_data_cipher_test portable_data_archive_test private_system_view_acl_test binder_protected_admission_test raw_dns_transport_test binder_legacy_name_resolution_test package_resources_broker_test peer_launch_policy_test loopback_relay_test loopback_datagram_test retained_socket_fork_test loopback_relay_frames_test relay_worker_exit_test canonical_file_name_test window_frame_test private_device_launcher_test relay_epoll_edges_test native3_lock_diagnostics_test shortcut_read_test
           "$GESHER_BUILD_LLVM/bin/llvm-readobj" --coff-imports out/raw_dns_probe.exe > out/raw_dns_probe.imports.txt
           cat out/raw_dns_probe.imports.txt
           if grep -Ei 'Name: (USER32|SHELL32|WS2_32|FWPUCLNT)\.dll' out/raw_dns_probe.imports.txt; then
@@ -2272,6 +2319,13 @@ jobs:
         shell: pwsh
         run: |
           & .\dist\package_resources_broker_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Enrolled application launch policy in the broker's peer record (#733)
+        if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          & .\dist\peer_launch_policy_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Protected Binder, USB ownership and Android locale execution

@@ -170,6 +170,13 @@ public final class PersistableUriGrantContractTest {
             set(pm, "mRemoving", new LinkedHashMap<String, ApkPackage>());
             set(pm, "mPackageRemoval", new ArrayList<>());
             set(pm, "mPackageChanges", new java.util.concurrent.CopyOnWriteArrayList<>());
+            // The constructor's launch-policy session, which publishPrepared() updates.
+            try {
+                Constructor<?> session = Class.forName("com.gesher.server.AndroidLaunchPolicy$Session")
+                        .getDeclaredConstructor(java.util.Collection.class);
+                session.setAccessible(true);
+                set(pm, "mLaunchPolicy", session.newInstance(records.values()));
+            } catch (ClassNotFoundException | NoSuchFieldException beforeLaunchPolicy) { }
             set(pm, "mPackageEventExecutor", (java.util.concurrent.Executor)packageEvents::addLast);
             Class<?> policy = Class.forName("com.gesher.server.PermissionPolicy");
             Constructor<?> policyConstructor = policy.getDeclaredConstructor(PackageManagerService.class);
