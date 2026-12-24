@@ -26,6 +26,8 @@ Binding& Current() {
   static Binding unbound;
   return unbound;
 }
+// Neither a guest nor an installed private application: the WASAPI boundary below.
+bool UsesBrokeredAudioCapture() { return false; }
 }
 
 namespace fixture {

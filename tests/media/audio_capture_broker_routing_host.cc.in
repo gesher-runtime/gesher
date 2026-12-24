@@ -1,0 +1,162 @@
+// Which microphone path a process takes: binder.cc's UsesBrokeredAudioCapture
+// and OpenAudioCapture, capture.cc's OpenSource and the engine's Info() probe,
+// all production, over stand-ins for the process identity, the record pipe and
+// the two capture backends. A developer device's guests and installed private
+// applications record through the broker; other processes open WASAPI.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+using HANDLE = void*;
+#define INVALID_HANDLE_VALUE (reinterpret_cast<HANDLE>(static_cast<intptr_t>(-1)))
+
+namespace fixture {
+bool guest = false, installed = false;
+std::vector<std::pair<uint32_t, bool>> requests;  // record-pipe requests: op, info_only
+int brokered_opens = 0, wasapi_opens = 0, brokered_probes = 0, wasapi_probes = 0;
+HANDLE connection = reinterpret_cast<HANDLE>(static_cast<intptr_t>(0x40));
+}
+
+#define EXPECT(condition)                                                              \
+  do {                                                                                 \
+    if (!(condition)) {                                                                \
+      std::fprintf(stderr, "%s:%d: expected %s\n", __FILE__, __LINE__, #condition);    \
+      std::exit(1);                                                                    \
+    }                                                                                  \
+  } while (false)
+
+namespace gesher {
+namespace wire {
+enum : uint32_t { kAudioCapture = 22 };
+}
+namespace binder_endpoint {
+struct Binding {
+  bool IsGuest() const { return fixture::guest; }
+};
+Binding& Current() {
+  static Binding binding;
+  return binding;
+}
+bool IsInstalledApplication() { return fixture::installed; }
+bool UsesBrokeredAudioCapture();
+HANDLE OpenAudioCapture(bool info_only);
+}  // namespace binder_endpoint
+
+static HANDLE ConnectRecordRequest(uint32_t op, bool info_only) {
+  fixture::requests.emplace_back(op, info_only);
+  return fixture::connection;
+}
+
+@BINDER@
+
+namespace media {
+struct CaptureSource {
+  virtual ~CaptureSource() = default;
+};
+struct InputInfo {
+  bool device = false;
+  std::string description, device_name;
+};
+std::unique_ptr<CaptureSource> OpenWasapiCapture(bool loopback, std::string*) {
+  EXPECT(!loopback);
+  ++fixture::wasapi_opens;
+  return std::make_unique<CaptureSource>();
+}
+bool HasWasapiCaptureEndpoint(std::string* name) {
+  ++fixture::wasapi_probes;
+  *name = "direct input";
+  return true;
+}
+// brokered_audio.cc's client: the authenticated connection OpenAudioCapture gives.
+std::unique_ptr<CaptureSource> OpenBrokeredCapture(std::string*) {
+  ++fixture::brokered_opens;
+  if (binder_endpoint::OpenAudioCapture(false) == INVALID_HANDLE_VALUE) return nullptr;
+  return std::make_unique<CaptureSource>();
+}
+bool HasBrokeredCaptureEndpoint(std::string* name) {
+  ++fixture::brokered_probes;
+  if (binder_endpoint::OpenAudioCapture(true) == INVALID_HANDLE_VALUE) return false;
+  *name = "brokered input";
+  return true;
+}
+
+@OPEN_SOURCE@
+
+class CaptureEngine {
+ public:
+  int Prepare(std::string*) { return 0; }
+  @INFO@
+
+ private:
+  std::mutex mu_;
+  CaptureSource* source_ = nullptr;
+  InputInfo info_;
+};
+}  // namespace media
+}  // namespace gesher
+
+namespace {
+using namespace gesher;
+
+void Reset(bool guest, bool installed) {
+  fixture::guest = guest;
+  fixture::installed = installed;
+  fixture::requests.clear();
+  fixture::brokered_opens = fixture::wasapi_opens = 0;
+  fixture::brokered_probes = fixture::wasapi_probes = 0;
+}
+
+void Check(const char* name, bool guest, bool installed, bool brokered) {
+  Reset(guest, installed);
+  EXPECT(binder_endpoint::UsesBrokeredAudioCapture() == brokered);
+
+  // The connection itself: only brokered processes ask binderd.
+  const HANDLE stream = binder_endpoint::OpenAudioCapture(false);
+  const HANDLE query = binder_endpoint::OpenAudioCapture(true);
+  if (brokered) {
+    EXPECT(stream == fixture::connection && query == fixture::connection);
+    EXPECT(fixture::requests.size() == 2);
+    EXPECT(fixture::requests[0].first == wire::kAudioCapture && !fixture::requests[0].second);
+    EXPECT(fixture::requests[1].first == wire::kAudioCapture && fixture::requests[1].second);
+  } else {
+    EXPECT(stream == INVALID_HANDLE_VALUE && query == INVALID_HANDLE_VALUE);
+    EXPECT(fixture::requests.empty());
+  }
+
+  // A recorder's start: one backend, the one the probe below also asks.
+  Reset(guest, installed);
+  std::string error;
+  EXPECT(media::OpenSource(&error) != nullptr);
+  EXPECT(fixture::brokered_opens == (brokered ? 1 : 0));
+  EXPECT(fixture::wasapi_opens == (brokered ? 0 : 1));
+  EXPECT(fixture::requests.size() == (brokered ? 1u : 0u));
+
+  Reset(guest, installed);
+  media::CaptureEngine engine;
+  const media::InputInfo info = engine.Info();
+  EXPECT(info.device);
+  EXPECT(info.device_name == (brokered ? "brokered input" : "direct input"));
+  EXPECT(fixture::brokered_probes == (brokered ? 1 : 0));
+  EXPECT(fixture::wasapi_probes == (brokered ? 0 : 1));
+  EXPECT(fixture::brokered_opens == 0 && fixture::wasapi_opens == 0);
+  if (brokered) EXPECT(fixture::requests.size() == 1 && fixture::requests[0].second);
+  std::printf("%s: %s\n", name, brokered ? "brokered" : "direct WASAPI");
+}
+}  // namespace
+
+int main() {
+#ifdef _WIN32
+  _putenv("GESHER_AUDIO_SOURCE=");
+#else
+  unsetenv("GESHER_AUDIO_SOURCE");
+#endif
+  Check("unbound host", false, false, false);
+  Check("developer-device guest", true, false, true);
+  Check("installed private application", false, true, true);
+  Check("installed developer-device guest", true, true, true);
+  return 0;
+}

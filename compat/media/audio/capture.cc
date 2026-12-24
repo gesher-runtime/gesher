@@ -217,8 +217,10 @@ std::unique_ptr<CaptureSource> OpenSource(std::string* error) {
     return nullptr;
 #endif
   }
-  return binder_endpoint::Current().IsGuest() ? OpenBrokeredCapture(error)
-                                             : OpenWasapiCapture(false, error);
+  // Guests and installed private applications lack the microphone
+  // capability; the desktop capture broker records for them.
+  return binder_endpoint::UsesBrokeredAudioCapture() ? OpenBrokeredCapture(error)
+                                                     : OpenWasapiCapture(false, error);
 }
 
 }  // namespace
@@ -280,7 +282,9 @@ class CaptureEngine {
       return result;
     }
     std::string name;
-    const bool available = binder_endpoint::Current().IsGuest()
+    // Asked where OpenSource records, so the answer describes what a start
+    // can open: the broker's endpoint for guests and installed applications.
+    const bool available = binder_endpoint::UsesBrokeredAudioCapture()
         ? HasBrokeredCaptureEndpoint(&name) : HasWasapiCaptureEndpoint(&name);
     if (available) {
       result.device = true;
