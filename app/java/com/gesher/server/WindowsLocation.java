@@ -49,6 +49,8 @@ public final class WindowsLocation {
 
     private static volatile int sAccess = Integer.MIN_VALUE;
     private static volatile int sAccessHr;
+    /** Where the last failed status check failed, as {@link #failedStep} gives it. */
+    private static volatile String sAccessStep = "";
     private static volatile int sStatus = -1;
     private static volatile long sAccessAt;
     private static boolean sRefreshing;
@@ -64,7 +66,12 @@ public final class WindowsLocation {
         public final int hr;
 
         WindowsException(String what, int hr) {
-            super(what + ": " + hresult(hr));
+            this(what, hr, "");
+        }
+
+        /** {@code detail}: where the call failed, as {@link #failedStep} gives it. */
+        WindowsException(String what, int hr, String detail) {
+            super(what + ": " + hresult(hr) + detail);
             this.hr = hr;
         }
     }
@@ -73,15 +80,32 @@ public final class WindowsLocation {
         return String.format("HRESULT 0x%08X", hr);
     }
 
+    /** A failure reply's step: the helper's name for the Windows call that failed. */
+    private static final java.util.regex.Pattern STEP =
+            java.util.regex.Pattern.compile("[a-z][a-z.-]{0,63}");
+    /** A failure reply's token context (desktop_location.h's TokenContext). */
+    private static final java.util.regex.Pattern TOKEN =
+            java.util.regex.Pattern.compile("thread=[a-z]{1,16} elevation=[a-z]{1,16}");
+
     // A successful desktop response has a fixed shape. A provider failure
-    // returns only its HRESULT. Transport errors are never permission grants.
+    // returns its HRESULT, alone or with the step it came from and the helper's
+    // token context. Transport errors are never permission grants.
     private static int result(String[] answer, int size) throws IOException {
         if (answer != null && answer.length > 0) {
             for (String value : answer) if (value == null) throw new IOException();
             int hr = Integer.parseInt(answer[0]);
-            if ((hr == 0 && answer.length == size) || (hr < 0 && answer.length == 1)) return hr;
+            if (hr == 0 && answer.length == size) return hr;
+            if (hr < 0 && (answer.length == 1 || (answer.length == 3
+                    && STEP.matcher(answer[1]).matches() && TOKEN.matcher(answer[2]).matches()))) {
+                return hr;
+            }
         }
         throw new IOException("Malformed desktop location reply");
+    }
+
+    /** " at {step}, {token context}" for a failure reply that names them, else "". */
+    private static String failedStep(String[] answer) {
+        return answer.length == 3 ? " at " + answer[1] + ", " + answer[2] : "";
     }
 
     /** Asks Windows now. This does not read a position. */
@@ -89,10 +113,12 @@ public final class WindowsLocation {
         int[] hr = new int[1];
         int access;
         int status = -1;
+        String step = "";
         try {
             if (ProtectedRuntime.enabled()) {
                 String[] answer = DesktopFiles.locationStatus();
                 hr[0] = result(answer, 2);
+                if (hr[0] < 0) step = failedStep(answer);
                 if (hr[0] == ACCESS_DENIED) {
                     access = DENIED;
                     status = STATUS_DISABLED;
@@ -116,13 +142,16 @@ public final class WindowsLocation {
         } catch (IOException | NumberFormatException e) {
             access = UNAVAILABLE;
             hr[0] = INVALID_DATA;
+            step = "";
         } catch (UnsatisfiedLinkError e) {
             access = UNAVAILABLE;
             hr[0] = 0x80004001;  // E_NOTIMPL
+            step = "";
         }
         synchronized (WindowsLocation.class) {
             sAccess = access;
             sAccessHr = hr[0];
+            sAccessStep = step;
             sStatus = status;
             sAccessAt = SystemClock.elapsedRealtime();
         }
@@ -169,7 +198,7 @@ public final class WindowsLocation {
             case ALLOWED: name = "allowed"; break;
             case DENIED: name = "denied"; break;
             case UNSPECIFIED: name = "unspecified"; break;
-            default: name = "unavailable (" + hresult(sAccessHr) + ")"; break;
+            default: name = "unavailable (" + hresult(sAccessHr) + sAccessStep + ")"; break;
         }
         return name + ", status " + statusName(sStatus);
     }
@@ -193,8 +222,9 @@ public final class WindowsLocation {
                 || (refreshAccess() == ALLOWED && sStatus == 0);
     }
 
-    private static int desktopFix(boolean high, long maxAgeMs, long timeoutMs, double[] v)
-            throws IOException {
+    // where[0]: a failure's step and token context, as failedStep gives them.
+    private static int desktopFix(boolean high, long maxAgeMs, long timeoutMs, double[] v,
+            String[] where) throws IOException {
         String[] answer = DesktopFiles.locationFix(high, maxAgeMs, timeoutMs);
         int hr = result(answer, 9);
         if (hr == ACCESS_DENIED) {
@@ -202,10 +232,14 @@ public final class WindowsLocation {
                 sAccess = DENIED;
                 sStatus = STATUS_DISABLED;
                 sAccessHr = hr;
+                sAccessStep = "";
                 sAccessAt = SystemClock.elapsedRealtime();
             }
         }
-        if (hr < 0) return hr;
+        if (hr < 0) {
+            where[0] = failedStep(answer);
+            return hr;
+        }
         for (int i = 0; i < 7; i++) v[i] = Double.parseDouble(answer[i + 1]);
         v[7] = Long.parseLong(answer[8]);
         v[8] = -1; // no claim about which sensor Windows used
@@ -226,17 +260,21 @@ public final class WindowsLocation {
     public static Location fix(String provider, boolean high, long maxAgeMs, long timeoutMs)
             throws WindowsException {
         double[] v = new double[9];
+        String[] where = {""};
         int hr;
         try {
             hr = ProtectedRuntime.enabled()
-                    ? desktopFix(high, maxAgeMs, timeoutMs, v)
+                    ? desktopFix(high, maxAgeMs, timeoutMs, v, where)
                     : nativeGetFix(high, maxAgeMs, timeoutMs, v);
         } catch (IOException | NumberFormatException e) {
             throw new WindowsException("Desktop location", INVALID_DATA);
         } catch (UnsatisfiedLinkError e) {
             throw new WindowsException("Windows location", 0x80004001);
         }
-        if (hr < 0) throw new WindowsException("Windows location", hr);
+        // "Windows location: HRESULT 0x800703F0 at geolocation.access-wait, thread=own
+        // elevation=limited": the helper's step and token, so that a log says which
+        // Windows call failed.
+        if (hr < 0) throw new WindowsException("Windows location", hr, where[0]);
         Location l = new Location(provider);
         l.setLatitude(v[0]);
         l.setLongitude(v[1]);

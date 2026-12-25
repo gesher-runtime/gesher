@@ -28,6 +28,9 @@
 #                                      URL protocols)
 #   gesher-app view com.example URL    (an app's URL protocol runs it) ACTION_VIEW of
 #                                      URL in the package: an OAuth redirect comes back
+#   gesher-app view-targets URL        (the Control Center runs it) the installed apps that
+#                                      `view` opens an http(s) URL in, by their own link
+#                                      filters (docs/app-links.md)
 #   gesher-app my.apk --proxy 127.0.0.1:8080  ... through that HTTP proxy (this launch)
 #   gesher-app proxy [PACKAGE] 127.0.0.1:8080  Gesher's own proxy for every app (or one
 #                                      package), over Windows' settings; `direct`: none,
@@ -91,7 +94,7 @@ $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyComma
 if ($Arguments.Count -gt 0 -and $Arguments -notcontains '--single-process' -and $Arguments -notcontains '--system-server') {
   $privateCommands = @('start','status','list','shutdown','install','uninstall','clear-data','backup','launch',
     'proxy','windows','special-access','device-admin','accounts','settings-closed','settings-shown',
-    'spell-checker','mobile-data','app-isolation','view','toast-activated','network-access','sync-shortcuts','open-by-default')
+    'spell-checker','mobile-data','app-isolation','view','toast-activated','network-access','sync-shortcuts','open-by-default','view-targets')
   if ($privateCommands -contains $Arguments[0] -or $Arguments[0] -match '\.(apk|apks|apkm|xapk)$') {
     $native = Join-Path $scriptRoot 'gesher-app.exe'
     if (-not (Test-Path -LiteralPath $native -PathType Leaf)) { throw 'The installed private Gesher launcher is required.' }
@@ -138,10 +141,10 @@ $root = Set-GesherProfileEnvironment $here
 # The optional addon installer records an explicit per-profile choice. An explicit
 # environment value (including 0) takes precedence for a single invocation.
 $enableMicrogForProfile = -not $env:GESHER_MICROG_SPOOF -and (Test-Path (Join-Path $root 'microg.enabled'))
-$commands = 'install', 'uninstall', 'view', 'list', 'status', 'start', 'shutdown', 'shutdown-standalone', 'launch', 'protected-launch', 'toast-activated', 'apk-icon', 'apk-info', 'proxy', 'windows', 'app-isolation', 'special-access', 'open-by-default', 'accounts', 'device-admin', 'settings-closed', 'settings-shown', 'sync-shortcuts', 'cameras', 'spell-checker', 'mobile-data'
+$commands = 'install', 'uninstall', 'view', 'list', 'status', 'start', 'shutdown', 'shutdown-standalone', 'launch', 'protected-launch', 'toast-activated', 'apk-icon', 'apk-info', 'proxy', 'windows', 'app-isolation', 'special-access', 'open-by-default', 'view-targets', 'accounts', 'device-admin', 'settings-closed', 'settings-shown', 'sync-shortcuts', 'cameras', 'spell-checker', 'mobile-data'
 if ($Arguments.Count -eq 0) {
   Write-Host ((Get-GesherText 'usage') + 'gesher-app APK [--window | --hidden-window | --headless [--keep-task]] [--activity CLASS] [--ez KEY true|false]... [--proxy host:port|direct|windows] [--detach | --wait | --single-process | --system-server]')
-  Write-Host '       gesher-app launch PACKAGE|APK [options] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | accounts [list | remove TYPE NAME] | list | status | start | shutdown | proxy [[PACKAGE] host:port|direct|windows] | windows PACKAGE separate|shared'
+  Write-Host '       gesher-app launch PACKAGE|APK [options] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | view-targets URL | accounts [list | remove TYPE NAME] | list | status | start | shutdown | proxy [[PACKAGE] host:port|direct|windows] | windows PACKAGE separate|shared'
   Write-Host '       gesher-app spell-checker list|use COMPONENT|automatic|enable|disable|language ID'
   Write-Host '       gesher-app cameras [rear CAMERA_ID | both CAMERA_ID | reset]'
   Write-Host '       gesher-app protected-launch APK'

@@ -38,7 +38,7 @@ function ConvertFrom-SpecialAccessOutput([string[]] $lines) {
 # possibly an administrator approval left unanswered) is ended: ExitCode -1 with TimedOut.
 # Runs in a background runspace for the dialog (Start-PanelSpecialAccess): never on the UI thread.
 function Invoke-PanelSpecialAccess([string[]] $arguments,
-        [ValidateSet('special-access', 'device-admin', 'settings-shown', 'settings-closed', 'open-by-default')] [string] $command = 'special-access') {
+        [ValidateSet('special-access', 'device-admin', 'settings-shown', 'settings-closed', 'open-by-default', 'view-targets', 'view')] [string] $command = 'special-access') {
     $appScript = Join-Path $here 'gesher-app.ps1'
     $system = [Environment]::GetFolderPath('System')
     $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $system 'WindowsPowerShell\v1.0\powershell.exe'))

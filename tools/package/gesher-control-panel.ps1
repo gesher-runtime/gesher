@@ -380,6 +380,9 @@ if ($isHe) {
             [System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
     }
 })
+($window.FindName('AndroidAppsOpenLink')).Add_Click({
+    if (-not $script:IsBusy) { Show-OpenLinkDialog }
+})
 ($window.FindName('AndroidAppsNetwork')).Add_Click({
     if (-not $script:IsBusy) {
         $btnProxyAll.RaiseEvent([System.Windows.RoutedEventArgs]::new(

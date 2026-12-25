@@ -18,7 +18,6 @@ import android.content.pm.IPackageManager;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
-import android.net.Uri;
 import android.os.ServiceManager;
 import android.os.SystemClock;
 
@@ -90,6 +89,10 @@ import java.util.Properties;
  *                       supported links"; with select or unselect, for one link (DOMAIN as
  *                       the rows encode it); exits 3 without starting a device that is not
  *                       running
+ *     view-targets URL  (run by the Control Center) the installed apps that "view PACKAGE URL"
+ *                       opens an http(s) URL in (ViewTargets: each package's own filters,
+ *                       without domain verification): "view-targets TAB count TAB N", then a
+ *                       "view-targets TAB app TAB PACKAGE" line each
  *     settings-closed TOKEN...
  *                       (run by the Control Center) the app details it showed for these
  *                       Settings requests closed: their apps get their results
@@ -419,6 +422,13 @@ public final class Launcher {
             case "view": {
                 if (rest.size() != 2) return usage();
                 return view(rest.get(0), rest.get(1));
+            }
+            case "view-targets": {
+                if (rest.size() != 1) return usage();
+                ensureDevice(true);
+                gesher();
+                return ViewTargets.run(IPackageManager.Stub.asInterface(
+                        ServiceManager.getService("package")), rest.get(0), System.out);
             }
             case "start": {
                 ensureDevice(true);
@@ -802,7 +812,7 @@ public final class Launcher {
                 + " [--window | --hidden-window | --headless [--keep-task]] [--detach | --wait]"
                 + " | proxy [[PACKAGE] host:port|socks5://host:port|direct|windows] | windows PACKAGE separate|shared"
                 + " | keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]|keys"
-                + " | special-access PACKAGE [OP allow|deny] | open-by-default PACKAGE [allow|deny | select DOMAIN | unselect DOMAIN] | accounts [list | remove TYPE NAME] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | list | status | start"
+                + " | special-access PACKAGE [OP allow|deny] | open-by-default PACKAGE [allow|deny | select DOMAIN | unselect DOMAIN] | accounts [list | remove TYPE NAME] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | view-targets URL | list | status | start"
                 + " | protected-launch APK | shutdown | apk-icon APK | apk-info APK OUT [SNAPSHOT_DIR]"
                 + " | app-isolation PACKAGE [isolated|unisolated]"
                 + " | spell-checker list|use COMPONENT|automatic|enable|disable|language ID"
@@ -1243,10 +1253,8 @@ public final class Launcher {
             reportFailure(text("not_installed_url", pkg, url));
             return 1;
         }
-        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                .addCategory(Intent.CATEGORY_BROWSABLE)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                .setPackage(pkg);
+        // The same intent view-targets asks about (ViewTargets), so a listed app opens it.
+        Intent intent = ViewTargets.intent(url, pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         IActivityTaskManager atm = ActivityTaskManager.getService();
         ActivityManager.RunningTaskInfo task = GesherAppProcess.taskOf(atm, pkg);
         android.os.Bundle options = null;

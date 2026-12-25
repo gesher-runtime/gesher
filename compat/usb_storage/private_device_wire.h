@@ -48,6 +48,7 @@ inline bool Valid(PrivateDeviceOperation op, size_t count) {
     case PrivateDeviceOperation::kIsolationStatus:
     case PrivateDeviceOperation::kDeviceAdminStatus:
     case PrivateDeviceOperation::kOpenByDefaultStatus:
+    case PrivateDeviceOperation::kViewTargets:
     case PrivateDeviceOperation::kExportLogs: return count == 1;
     case PrivateDeviceOperation::kPublicShell: return count <= 1;
     case PrivateDeviceOperation::kInstall: return count >= 1 && count <= 128;

@@ -878,6 +878,7 @@ jobs:
           tests/windows/shell/ControlPanelVisitReportChecks.ps1
           tests/windows/shell/ControlPanelServiceStoppedChecks.ps1
           tests/windows/shell/ControlPanelOpenByDefaultChecks.ps1
+          tests/windows/shell/ControlPanelOpenLinkChecks.ps1
           tests/windows/shell/ControlPanelAccountsChecks.ps1
           tests/windows/shell/UpdateChecks.ps1
           tests/windows/shell/UpdateSignatureChecks.ps1
@@ -1243,6 +1244,7 @@ jobs:
           python3 tools/test_audio_capture_unity.py --sanitize --negative-controls
           python3 tools/test_capture_stream_selection.py --sanitize
           python3 tools/test_audio_file_source.py --sanitize
+          python3 tools/test_audio_capture_broker_routing.py --sanitize --negative-controls
           python3 tools/test_camcorder_profile.py --sanitize
           python3 tools/test_audio_rate_history.py --sanitize
           python3 tools/test_surface_image_cache.py --sanitize

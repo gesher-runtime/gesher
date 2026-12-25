@@ -181,6 +181,13 @@ bool IsAudioPlaybackActive(int stream, int in_past_ms);
 int NewProtectedAudioSession();
 audio_state::DeviceState* OpenAudioDeviceControls(bool writable);
 HANDLE OpenAudioRender(const std::u16string& label);
+// Whether this process's microphone goes through the desktop audio capture
+// broker (binderd's kAudioCapture): a developer device's guests and installed
+// private applications. Neither AppContainer holds the microphone capability,
+// so WASAPI capture opened in the process itself is refused.
+bool UsesBrokeredAudioCapture();
+// Those processes only: an authenticated capture connection, or with
+// `info_only` the endpoint query (brokered_audio.h); else INVALID_HANDLE_VALUE.
 HANDLE OpenAudioCapture(bool info_only);
 // Exact private SystemServer publishes its live permission owner pipe.
 // The private system server's capture-policy channel: binderd creates the
