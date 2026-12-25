@@ -2430,6 +2430,7 @@ public final class AppOpsContractTest {
         set(service, "mPm", h.pm); set(service, "mAm", h.am); set(service, "mAppOps", h.ops);
         set(service, "mAppOpsToken", new Token()); set(service, "mWatchingAppOps", new java.util.concurrent.atomic.AtomicBoolean());
         set(service, "mLock", new Object()); set(service, "mModeLock", new Object());
+        set(service, "mFixBackoff", make(type("LocationFixBackoff"), new Class<?>[0]));
         java.util.concurrent.ScheduledThreadPoolExecutor executor = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "fixture-location"); t.setDaemon(true); return t;
         });
