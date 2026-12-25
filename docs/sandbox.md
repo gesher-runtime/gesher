@@ -355,7 +355,11 @@ or ART/WebView integration; those remain separate end-to-end gates.
   and PC-localhost consent select `gesherLan` and `gesherHostLoopback`. Native
   Windows capabilities in the optional cohost path above require authenticated
   WFP admission; the custom capabilities alone do not open that native route.
-  Devices continue through the system server's services.
+  Devices continue through the system server's services. App containers
+  hold no `webcam` or `microphone` capability (on the installed device only
+  the private system server's container does), so an app's recorders go
+  through binderd's audio capture broker, which checks the app's RECORD_AUDIO
+  with the system server ([media.md](media.md) "Recording").
 - **External storage** (when this experiment is enabled): policy publication
   updates the package's live storage ACEs, including downgrades and revocation.
   Shared grants inherit into newly created files. `Android/data` and
