@@ -111,7 +111,15 @@ Windows without them (no location service, no Media Foundation) gets clean
   within the request's duration), `getLastKnownLocation` (Windows' cached
   position the first time). Interval, minimum interval and distance, maximum
   updates and duration are honoured. Windows is polled at the shortest
-  interval asked for (at least 1 s), only while a request needs it.
+  interval asked for (at least 1 s), only while a request needs it. When
+  Windows fails the same way three times in a row (the same error, such as
+  HRESULT 0x800703F0 in issue #964), the poll stops asking it for a position for 2 s, then 4, 8,
+  16 and at most 30 s between asks (`LocationFixBackoff`); the log says so
+  once when this starts, and has one line per ask, none per skipped poll.
+  A position, a new or newly permitted request, or another answer from
+  Windows' access and status check starts over, so the first fix of a new
+  request is not delayed. Provider and location on/off changes are still
+  checked and reported on every poll.
 - Test providers: `addTestProvider` replaces a real provider of that name (or
   adds one), disabled until `setTestProviderEnabled`; `setTestProviderLocation`
   delivers mock locations (`isMock()`). Any app may add them (Android asks for
