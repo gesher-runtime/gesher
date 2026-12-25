@@ -28,14 +28,23 @@ process_identity::Sid Capability(const wchar_t* name) {
   LocalFree(capabilities);
   return result;
 }
+// The token's capabilities, or null when they cannot be read or are malformed.
+const TOKEN_GROUPS* Capabilities(HANDLE process, std::vector<BYTE>* bytes) {
+  if (!process_identity::ReadCapabilities(process, bytes)) return nullptr;
+  const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(bytes->data());
+  if (groups->GroupCount > 256 ||
+      bytes->size() < offsetof(TOKEN_GROUPS, Groups) + groups->GroupCount * sizeof(SID_AND_ATTRIBUTES)) return nullptr;
+  return groups;
+}
+bool Enabled(const SID_AND_ATTRIBUTES& group) {
+  return (group.Attributes & SE_GROUP_ENABLED) && !(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY);
+}
 }
 network_policy::Grants ReadGrants(HANDLE process) {
   network_policy::Grants grants;
   std::vector<BYTE> bytes;
-  if (!process_identity::ReadCapabilities(process, &bytes)) return grants;
-  const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(bytes.data());
-  if (groups->GroupCount > 256 ||
-      bytes.size() < offsetof(TOKEN_GROUPS, Groups) + groups->GroupCount * sizeof(SID_AND_ATTRIBUTES)) return grants;
+  const auto* groups = Capabilities(process, &bytes);
+  if (!groups) return grants;
   // Native Windows network capabilities are governed separately by WFP. Only
   // the logical Android grants authorize the retained broker endpoints.
   static const auto internet = Capability(network_policy::kInternetCapability);
@@ -44,7 +53,7 @@ network_policy::Grants ReadGrants(HANDLE process) {
   if (!internet.size || !local.size || !host.size) return grants;
   for (DWORD i = 0; i < groups->GroupCount; ++i) {
     const auto& group = groups->Groups[i];
-    if (!(group.Attributes & SE_GROUP_ENABLED) || (group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)) continue;
+    if (!Enabled(group)) continue;
     grants.internet |= internet.Matches(group.Sid);
     grants.private_network |= local.Matches(group.Sid);
     grants.host_loopback |= host.Matches(group.Sid);
@@ -52,5 +61,15 @@ network_policy::Grants ReadGrants(HANDLE process) {
   return grants;
 }
 bool HasInternetCapabilities(HANDLE process) { return ReadGrants(process).internet; }
+bool HasNativeInternetClient(HANDLE process) {
+  std::vector<BYTE> bytes;
+  const auto* groups = Capabilities(process, &bytes);
+  static const auto native = Capability(L"internetClient");
+  if (!groups || !native.size) return false;
+  for (DWORD i = 0; i < groups->GroupCount; ++i) {
+    if (Enabled(groups->Groups[i]) && native.Matches(groups->Groups[i].Sid)) return true;
+  }
+  return false;
+}
 
 }  // namespace gesher::network_broker

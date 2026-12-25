@@ -31,6 +31,7 @@
 #include "socket_shared.h"
 #include "record_lock_descriptors.h"
 #include "../../binder/brokered_network.h"
+#include "../../usb_storage/protected_runtime_client.h"
 #include "../../binder/abstract_names.h"
 #include "binder_wire.h"
 
@@ -477,6 +478,7 @@ int BindAbstract(int fd, SocketFd& state, const ws::Address& public_name) {
 static std::atomic<int> g_inet_allowed{-1};
 // The kernel token is immutable for this process (including native fork).
 // A guest environment flag cannot add an absent Android INTERNET capability.
+// -1 until read, then 0 or 1, or 2 for the protected SystemServer's token.
 static std::atomic<int> g_token_inet_allowed{-1};
 
 namespace gesher {
@@ -699,16 +701,28 @@ int gesher_inet_allowed(void) {
   if (kernel < 0) {
     HANDLE token = nullptr;
     DWORD container = 0, bytes = 0;
-    bool inspected = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE;
-    if (inspected) {
-      inspected = GetTokenInformation(token, TokenIsAppContainer, &container, sizeof(container), &bytes) != FALSE;
+    gesher::network_policy::InetToken self;
+    self.inspected = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE;
+    if (self.inspected) {
+      self.inspected = GetTokenInformation(token, TokenIsAppContainer, &container, sizeof(container), &bytes) != FALSE;
       CloseHandle(token);
     }
-    kernel = inspected && (!container || gesher::network_broker::HasInternetCapabilities(GetCurrentProcess())) ? 1 : 0;
+    self.app_container = container != 0;
+    if (self.inspected && self.app_container) {
+      self.android_internet = gesher::network_broker::HasInternetCapabilities(GetCurrentProcess());
+      self.native_internet_client = !self.android_internet &&
+          gesher::network_broker::HasNativeInternetClient(GetCurrentProcess());
+    }
+    // 2: the token admits the network only as the protected SystemServer's, a role
+    // the authority confirms after the token is read; asked again on each call (#964).
+    kernel = gesher::network_policy::InetAllowed(self) ? 1 : 0;
+    self.system_server = true;
+    if (!kernel && gesher::network_policy::InetAllowed(self)) kernel = 2;
     int expected = -1;
     g_token_inet_allowed.compare_exchange_strong(expected, kernel);
     kernel = g_token_inet_allowed.load();
   }
+  if (kernel == 2) return gesher::usb_storage::ProtectedRuntimeIsSystemServer() ? 1 : 0;
   return kernel;
 }
 

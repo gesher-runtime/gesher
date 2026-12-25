@@ -8,5 +8,7 @@
 namespace gesher::network_broker {
 // Checks the real process token, never a guest-provided permission bit.
 bool HasInternetCapabilities(void* process);
+// Windows' own internetClient capability, enabled in the process's token.
+bool HasNativeInternetClient(void* process);
 network_policy::Grants ReadGrants(void* process);
 }  // namespace gesher::network_broker
