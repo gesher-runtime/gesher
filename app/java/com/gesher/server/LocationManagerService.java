@@ -64,7 +64,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Requests: listeners and PendingIntents (KEY_LOCATION_CHANGED, KEY_PROVIDER_ENABLED,
  * KEY_FLUSH_COMPLETE), getCurrentLocation, getLastLocation; the interval, minimum update
  * interval and distance, maximum updates and duration of a LocationRequest are honoured.
- * Windows is polled at the shortest interval asked for (at least a second). No geocoder
+ * Windows is polled at the shortest interval asked for (at least a second), less often while it
+ * keeps failing the same way ({@link LocationFixBackoff}). No geocoder
  * (Geocoder.isPresent() is false), no GNSS status or measurements, no geofences.
  *
  * <p>AppOps (docs/appops.md "Location delivery"), as Android 16's LocationProviderManager:
@@ -127,6 +128,8 @@ public final class LocationManagerService extends ILocationManager.Default {
 
     private ScheduledFuture<?> mPoll;
     private long mPollInterval;
+    /** When the poll asks Windows while Windows keeps failing the same way (mLock). */
+    private final LocationFixBackoff mFixBackoff = new LocationFixBackoff();
     /** The enabled state each provider last reported to the registrations. */
     private final Map<String, Boolean> mReportedEnabled = new HashMap<>();
     /** isLocationEnabled's last reported answer (MODE_CHANGED, location_mode); null: none yet. */
@@ -604,6 +607,8 @@ public final class LocationManagerService extends ILocationManager.Default {
                 if (r.retired) return;
                 changed = r.permitted != permitted;
                 r.permitted = permitted;
+                // A newly permitted request is answered as soon as without the backoff.
+                if (changed && permitted) mFixBackoff.reset();
             }
             if (!permitted && r.current != null) failCurrent = true;
             else updateActive(r);
@@ -964,6 +969,8 @@ public final class LocationManagerService extends ILocationManager.Default {
                 }
                 mRegistrations.add(r);
                 scheduleExpirationLocked(r);
+                // A new request asks Windows at the next poll, failing or not.
+                mFixBackoff.reset();
             }
         }
         if (!published) unlink(r);
@@ -1208,12 +1215,17 @@ public final class LocationManagerService extends ILocationManager.Default {
         }
         if (providers.isEmpty()) return;
         Location fix = null;
-        if (windowsEnabled) {
+        if (windowsEnabled && mayAskWindows()) {
             try {
                 fix = WindowsLocation.fix(providers.get(0), high, mPollInterval,
                         Math.min(Math.max(mPollInterval, 5000), 30_000));
+                boolean resumed;
+                synchronized (mLock) {
+                    resumed = mFixBackoff.succeeded();
+                }
+                if (resumed) log("Windows gave a position again");
             } catch (WindowsLocation.WindowsException e) {
-                log("Windows gave no position: " + e.getMessage());
+                windowsFixFailed(e.getMessage());
             }
         }
         if (fix == null && isIpFallbackEnabled(providers.get(0))) {
@@ -1221,6 +1233,38 @@ public final class LocationManagerService extends ILocationManager.Default {
         }
         if (fix == null) return;
         for (String p : providers) report(p, fix, true);
+    }
+
+    /**
+     * Whether this poll asks Windows for a position: not while Windows keeps failing the
+     * same way (LocationFixBackoff). The provider and mode checks above run regardless.
+     */
+    private boolean mayAskWindows() {
+        String access = WindowsLocation.describe();
+        long now = SystemClock.elapsedRealtime();
+        synchronized (mLock) {
+            return mFixBackoff.mayAsk(now, access);
+        }
+    }
+
+    /** One log line per ask, none per skipped poll; the backoff's start says so once. */
+    private void windowsFixFailed(String failure) {
+        long now = SystemClock.elapsedRealtime();
+        long waitMs;
+        synchronized (mLock) {
+            waitMs = mFixBackoff.failed(now, failure);
+        }
+        if (waitMs == 0) {
+            log("Windows gave no position: " + failure);
+        } else if (waitMs == LocationFixBackoff.FIRST_WAIT_MS) {
+            log("Windows gave no position: " + failure + " (" + LocationFixBackoff.SAME_FAILURES
+                    + " times in a row); asking Windows again in " + waitMs / 1000
+                    + " s, then at most every " + LocationFixBackoff.MAX_WAIT_MS / 1000
+                    + " s while it fails the same way");
+        } else {
+            log("Windows gave no position: " + failure + "; asking again in "
+                    + waitMs / 1000 + " s");
+        }
     }
 
     // --- IP-based geolocation fallback ---------------------------------------------------

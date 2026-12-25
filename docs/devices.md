@@ -102,6 +102,14 @@ Windows without them (no location service, no Media Foundation) gets clean
   true heading and speed. It makes no claim about the sensor source.
   No coordinates are supplied on timeout, cancellation or denial. No separate
   lookup of a default position or IP fallback runs in this mode.
+- A failed status check or fix answers with its HRESULT, the helper's name for
+  the step that failed (for instance `location-api.status`,
+  `geolocation.access-wait` for Windows' answer to `RequestAccessAsync`,
+  `geolocation.position-wait` for `GetGeopositionAsync`'s) and the helper's
+  token: whether its thread impersonates and the process token's elevation
+  type. The SystemServer's log line carries them ("Windows location: HRESULT
+  0x800703F0 at geolocation.access-wait, thread=own elevation=limited"), so
+  that a diagnostics export shows which Windows call failed (issue #964).
 - Apps still need Android coarse or fine location permission and the relevant
   app operation. Coarse-only apps get locations snapped to a 2 km grid,
   without altitude, speed or bearing.
@@ -111,7 +119,15 @@ Windows without them (no location service, no Media Foundation) gets clean
   within the request's duration), `getLastKnownLocation` (Windows' cached
   position the first time). Interval, minimum interval and distance, maximum
   updates and duration are honoured. Windows is polled at the shortest
-  interval asked for (at least 1 s), only while a request needs it.
+  interval asked for (at least 1 s), only while a request needs it. When
+  Windows fails the same way three times in a row (the same error, such as
+  HRESULT 0x800703F0 in issue #964), the poll stops asking it for a position for 2 s, then 4, 8,
+  16 and at most 30 s between asks (`LocationFixBackoff`); the log says so
+  once when this starts, and has one line per ask, none per skipped poll.
+  A position, a new or newly permitted request, or another answer from
+  Windows' access and status check starts over, so the first fix of a new
+  request is not delayed. Provider and location on/off changes are still
+  checked and reported on every poll.
 - Test providers: `addTestProvider` replaces a real provider of that name (or
   adds one), disabled until `setTestProviderEnabled`; `setTestProviderLocation`
   delivers mock locations (`isMock()`). Any app may add them (Android asks for

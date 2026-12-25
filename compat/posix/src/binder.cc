@@ -1013,11 +1013,6 @@ static HANDLE ConnectRecordRequest(uint32_t op, bool info_only) {
   return connected;
 }
 
-static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
-  if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
-  return ConnectRecordRequest(op, info_only);
-}
-
 bool binder_endpoint::OpenCapturePolicy(HANDLE* server, const char** stage, DWORD* error) {
   // Diagnostics only: the failed step and its Windows error (binderd's status
   // for "broker-refused" and "broker-commit"); nothing about the pipe's peer.
@@ -1070,11 +1065,13 @@ bool binder_endpoint::OpenCapturePolicy(HANDLE* server, const char** stage, DWOR
 }
 
 HANDLE binder_endpoint::OpenAudioCapture(bool info_only) {
-  return OpenRecordDevice(wire::kAudioCapture, info_only);
+  if (!UsesBrokeredAudioCapture()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(wire::kAudioCapture, info_only);
 }
 
 HANDLE binder_endpoint::OpenCamera(bool info_only) {
-  return OpenRecordDevice(wire::kCamera, info_only);
+  if (!Current().IsGuest()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(wire::kCamera, info_only);
 }
 
 bool binder_endpoint::UsesBrokeredNfcSessions() {
@@ -1087,6 +1084,15 @@ bool binder_endpoint::UsesBrokeredNfcSessions() {
 HANDLE binder_endpoint::OpenNfc() {
   if (!UsesBrokeredNfcSessions()) return INVALID_HANDLE_VALUE;
   return ConnectRecordRequest(wire::kNfc, false);
+}
+
+bool binder_endpoint::UsesBrokeredAudioCapture() {
+  // As UsesBrokeredNfcSessions: guests carry a Startup record (IsGuest);
+  // installed private applications have the authority's sealed bootstrap,
+  // which IsGuest() does not see. Only the private system server's
+  // AppContainer holds the microphone capability, so both record through
+  // the broker, which asks the system server for RECORD_AUDIO.
+  return Current().IsGuest() || IsInstalledApplication();
 }
 
 bool binder_endpoint::UsesBrokeredNfcReaders() {

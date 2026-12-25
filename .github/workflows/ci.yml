@@ -389,6 +389,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX connect policy test compilation failed' }
           & .\android-connect-policy-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX connect policy checks failed' }
+      - name: Inet token policy, the protected SystemServer's internetClient (#964)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX tests\native\inet_token_policy_test.cc /Fe:inet-token-policy-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Inet token policy test compilation failed' }
+          & .\inet-token-policy-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Inet token policy checks failed' }
       - name: Abstract AF_UNIX names in the broker's one namespace (#733)
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -478,6 +486,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          python -m unittest discover -s tools/tests -p test_pinned_download.py
           python -m unittest discover -s tools/tests -p test_jdbc_fixture_download.py
           python tools/test_download_manager_contracts.py --java-home "$JAVA_HOME"
       - name: Build actual app identity restart implementation
@@ -1078,6 +1087,7 @@ jobs:
           python3 tools/test_named_stream_io.py --sanitize
           python3 tools/test_named_recvfrom.py --sanitize
           python3 tools/test_android_connect_policy.py --sanitize
+          python3 tools/test_inet_token_policy.py --sanitize
           python3 tools/test_abstract_names.py --sanitize
           python3 tools/test_local_listener.py --sanitize
           python3 tools/test_unix_rights_delivery.py --sanitize
@@ -1244,6 +1254,7 @@ jobs:
           python3 tools/test_audio_capture_unity.py --sanitize --negative-controls
           python3 tools/test_capture_stream_selection.py --sanitize
           python3 tools/test_audio_file_source.py --sanitize
+          python3 tools/test_audio_capture_broker_routing.py --sanitize --negative-controls
           python3 tools/test_camcorder_profile.py --sanitize
           python3 tools/test_audio_rate_history.py --sanitize
           python3 tools/test_surface_image_cache.py --sanitize
@@ -1377,6 +1388,7 @@ jobs:
       - name: DownloadManager provider, queue and transfer over real HTTP sockets
         if: matrix.group == 'java'
         run: |
+          python3 -m unittest discover -s tools/tests -p test_pinned_download.py
           python3 -m unittest discover -s tools/tests -p test_jdbc_fixture_download.py
           python3 tools/test_download_manager_contracts.py --java-home "$JAVA_HOME"
 

@@ -213,6 +213,8 @@ struct Windows final : Inspectable<geo::IGeolocatorStatics>,
   // status is accessStatus at each look, as Windows' prompt would be.
   std::vector<int> access{geo::kAccessAllowed};
   int accessStatus = geo::kCompleted, positionStatus = geo::kNotInitialized;
+  // Every request's error code once its status is Error.
+  HRESULT accessError = S_OK;
   // LocationStatus of a Geolocator made after a position was requested,
   // where set.
   int positionStatusAfterFix = -1;
@@ -231,7 +233,8 @@ struct Windows final : Inspectable<geo::IGeolocatorStatics>,
   HRESULT STDMETHODCALLTYPE RequestAccessAsync(winrt::IAsyncOperation<int>** out) override {
     const int answer = access[std::min<size_t>(accessRequests, access.size() - 1)];
     ++accessRequests;
-    const auto operation = new Operation<int>(geo::kStarted, S_OK, answer, &accessCanceled, &accessStatus);
+    const auto operation =
+        new Operation<int>(geo::kStarted, accessError, answer, &accessCanceled, &accessStatus);
     operation->read = &accessAnswers;
     *out = operation;
     return S_OK;
@@ -430,6 +433,7 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   const auto reset = [&] {
     windows.access = {geo::kAccessAllowed};
     windows.accessStatus = geo::kCompleted;
+    windows.accessError = S_OK;
     windows.accessRequests = windows.positionRequests = 0;
     windows.positionStatus = geo::kNotInitialized;
     windows.positionStatusAfterFix = -1;
@@ -796,38 +800,78 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
     clean();
     return result;
   };
+  // A failure's reply: its HRESULT, the step it came from and the helper's
+  // token (this thread's own, as the helper's always is).
+  const auto failedAt = [&](HRESULT hr, const wchar_t* step) {
+    return reply.size() == 3 && reply[0] == std::to_wstring(hr) && reply[1] == step &&
+           reply[2].starts_with(L"thread=own elevation=") && !reply[2].ends_with(L"=");
+  };
   need(query(false, {}, 0) == ERROR_SUCCESS && reply == loc::Values{L"0", L"4"} && !windows.accessRequests,
        "query-status-geolocation");
   created = REGDB_E_CLASSNOTREG;
   capability.consent = {geo::kCapabilityDeniedByUser};
-  need(query(false, {}, 0) == ERROR_SUCCESS && reply == loc::Values{std::to_wstring(E_ACCESSDENIED)},
+  need(query(false, {}, 0) == ERROR_SUCCESS && failedAt(E_ACCESSDENIED, L"geolocation.status"),
        "query-status-hresult-reply");
   missing = true;
-  need(query(false, {}, 0) == ERROR_SUCCESS && reply == loc::Values{std::to_wstring(REGDB_E_CLASSNOTREG)},
+  need(query(false, {}, 0) == ERROR_SUCCESS && failedAt(REGDB_E_CLASSNOTREG, L"location-api.create"),
        "query-no-location-at-all");
   missing = false;
   created = S_OK;
   reset();
+  legacy.state = REPORT_ACCESS_DENIED;
+  need(query(false, {}, 0) == ERROR_SUCCESS && failedAt(E_ACCESSDENIED, L"location-api.status"),
+       "query-ilocation-step");
+  legacy.state = REPORT_NOT_SUPPORTED;
   windows.accessStatus = geo::kStarted;
   need(query(true, {L"60000", L"100"}, 1) == ERROR_SUCCESS &&
-           reply == loc::Values{std::to_wstring(HRESULT_FROM_WIN32(ERROR_TIMEOUT))} && access.pending() &&
+           failedAt(HRESULT_FROM_WIN32(ERROR_TIMEOUT), L"geolocation.access-wait") && access.pending() &&
            windows.accessRequests == 1,
        "query-fix-pending-prompt");
   windows.accessStatus = geo::kCompleted;
   need(query(true, {L"60000", L"1000"}, 0) == ERROR_SUCCESS && reply.size() == 9 && reply[0] == L"0" &&
            windows.desired == 0 && windows.accessRequests == 2,
        "query-fix");
+  // Issue #964: a fix failed with ERROR_NO_TOKEN, about once a second, with
+  // nothing to say which Windows call gave it. Windows' asynchronous answer to
+  // the access request and to the position request each name their step.
+  reset();
+  const HRESULT noToken = HRESULT_FROM_WIN32(ERROR_NO_TOKEN);
+  windows.accessStatus = geo::kError;
+  windows.accessError = noToken;
+  need(query(true, {L"60000", L"1000"}, 0) == ERROR_SUCCESS && failedAt(noToken, L"geolocation.access-wait") &&
+           !access.pending() && !windows.positionRequests,
+       "query-fix-access-error-step");
+  reset();
+  windows.fixStatus = geo::kError;
+  windows.fixError = noToken;
+  need(query(true, {L"60000", L"1000"}, 0) == ERROR_SUCCESS && failedAt(noToken, L"geolocation.position-wait") &&
+           windows.positionRequests == 1,
+       "query-fix-position-error-step");
+  windows.fixStatus = geo::kCompleted;
+  windows.fixError = S_OK;
+  // An impersonating thread is named as one.
+  reset();
+  capability.consent = {geo::kCapabilityDeniedByUser};
+  if (ImpersonateSelf(SecurityImpersonation)) {
+    query(false, {}, 0);
+    RevertToSelf();
+    need(reply.size() == 3 && reply[2].starts_with(L"thread=impersonating elevation="),
+         "query-failure-impersonating-thread");
+  } else {
+    need(false, "impersonate-self");
+  }
   // A fix has the caller's time from when it starts, once ILocation is
   // created and its status read (or Geolocation opened), so that this setup
   // does not shorten a short fix...
-  const auto timedOut = loc::Values{std::to_wstring(HRESULT_FROM_WIN32(ERROR_TIMEOUT))};
+  const HRESULT timedOut = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
   reset();
   windows.accessStatus = geo::kStarted;
   slow = 400;
   {
     const auto started = GetTickCount64();
-    need(query(true, {L"60000", L"900"}, 0) == ERROR_SUCCESS && reply == timedOut &&
-             GetTickCount64() - started >= 1250 && GetTickCount64() - started < 1900 && access.pending(),
+    need(query(true, {L"60000", L"900"}, 0) == ERROR_SUCCESS &&
+             failedAt(timedOut, L"geolocation.access-wait") && GetTickCount64() - started >= 1250 &&
+             GetTickCount64() - started < 1900 && access.pending(),
          "query-fix-timeout-from-fix-start");
   }
   reset();
@@ -835,7 +879,7 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
   legacy.stale = true;
   {
     const auto started = GetTickCount64();
-    need(query(true, {L"60000", L"900"}, 0) == ERROR_SUCCESS && reply == timedOut &&
+    need(query(true, {L"60000", L"900"}, 0) == ERROR_SUCCESS && failedAt(timedOut, L"location-api.wait") &&
              GetTickCount64() - started >= 1250 && GetTickCount64() - started < 1900 && legacy.reads &&
              !instances,
          "query-ilocation-fix-timeout-from-fix-start");
@@ -873,7 +917,8 @@ inline void CheckGeolocation(void (*need)(bool, const char*)) {
     loc::Values answer;
     const auto started = GetTickCount64();
     need(loc::Query(false, {}, 0, [] { return true; }, &answer) == ERROR_SUCCESS &&
-             ((answer.size() == 1 && _wtoi(answer[0].c_str()) < 0) ||
+             ((answer.size() == 3 && _wtoi(answer[0].c_str()) < 0 && !answer[1].empty() &&
+               answer[2].starts_with(L"thread=")) ||
               (answer.size() == 2 && answer[0] == L"0" && (answer[1] == L"3" || answer[1] == L"4"))) &&
              GetTickCount64() - started < 2000 && !loc::HelperAccess().pending(),
          "real-status");
