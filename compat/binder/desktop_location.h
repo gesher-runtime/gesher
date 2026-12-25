@@ -52,6 +52,41 @@ inline bool Milliseconds(const std::wstring& text, DWORD maximum, DWORD* result)
   return true;
 }
 
+// The step a failure's reply names (Query): each step records its name as it
+// starts, so that the step that returned the HRESULT is the last one named.
+inline void Step(const char** step, const char* name) {
+  if (step) *step = name;
+}
+
+// For a failure's reply: whether this thread impersonates ("impersonating",
+// "own" when it runs on the process token, as the helper always does) and the
+// process token's elevation type (default, full, limited). Issue #964's fixes
+// failed with ERROR_NO_TOKEN, which is what Windows answers where a caller
+// asks for a thread token that the thread does not have.
+inline std::wstring TokenContext() {
+  std::wstring text = L"thread=";
+  HANDLE token = nullptr;
+  if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
+    CloseHandle(token);
+    text += L"impersonating";
+  } else {
+    text += GetLastError() == ERROR_NO_TOKEN ? L"own" : L"unknown";
+  }
+  text += L" elevation=";
+  token = nullptr;
+  TOKEN_ELEVATION_TYPE type{};
+  DWORD size = 0;
+  const bool read = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+                    GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &size);
+  if (token) CloseHandle(token);
+  text += !read                               ? L"unknown"
+          : type == TokenElevationTypeFull    ? L"full"
+          : type == TokenElevationTypeLimited ? L"limited"
+          : type == TokenElevationTypeDefault ? L"default"
+                                              : L"unknown";
+  return text;
+}
+
 // The callback wakes the STA. Fetch the actual report and re-check
 // access there to keep the report inside one COM apartment.
 class Wake final : public ILocationEvents {
@@ -158,16 +193,21 @@ inline HRESULT Status(ILocation* service, LOCATION_REPORT_STATUS* state) {
 }
 
 // `deadline` is the GetTickCount64 time by which the fix ends (Answer's).
+// `step` (optional) names the step a failure comes from.
 template <class Live>
-HRESULT Fix(ILocation* service, bool high, DWORD age, ULONGLONG deadline, Live live, Values* values) {
+HRESULT Fix(ILocation* service, bool high, DWORD age, ULONGLONG deadline, Live live, Values* values,
+            const char** step = nullptr) {
   LOCATION_REPORT_STATUS state{};
+  Step(step, "location-api.status");
   HRESULT hr = Status(service, &state);
   if (FAILED(hr)) return hr;
   if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
   const auto& type = __uuidof(ILatLongReport);
+  Step(step, "location-api.accuracy");
   hr = service->SetDesiredAccuracy(type,
                                    high ? LOCATION_DESIRED_ACCURACY_HIGH : LOCATION_DESIRED_ACCURACY_DEFAULT);
   if (FAILED(hr)) return hr;
+  Step(step, "location-api.register");
   ComPtr<Wake> signal;
   signal.Attach(new Wake);
   if (!signal->event) return HRESULT_FROM_WIN32(GetLastError());
@@ -180,9 +220,11 @@ HRESULT Fix(ILocation* service, bool high, DWORD age, ULONGLONG deadline, Live l
   // Windows may report RUNNING before GetReport has any data. Wait for
   // updates, periodically checking the authenticated client's lifetime.
   while (live()) {
+    Step(step, "location-api.status");
     if (FAILED(hr = Status(service, &state))) return hr;
     if (state == REPORT_RUNNING) {
       Values result;
+      Step(step, "location-api.report");
       hr = Read(service, age, &result);
       if (hr == S_OK) {
         if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
@@ -194,6 +236,7 @@ HRESULT Fix(ILocation* service, bool high, DWORD age, ULONGLONG deadline, Live l
       }
       if (hr != HRESULT_FROM_WIN32(ERROR_NO_DATA)) return hr;
     }
+    Step(step, "location-api.wait");
     const auto now = GetTickCount64();
     if (now >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     DWORD index = 0;
@@ -439,14 +482,20 @@ inline HRESULT GeoStatus(const Geolocation& geolocation, LOCATION_REPORT_STATUS*
 // AccessRequest: S_OK when allowed, E_ACCESSDENIED when denied,
 // kAccessUndecided without a decision, ERROR_TIMEOUT while Windows' prompt
 // is still unanswered (the request stays pending for the next fix).
+// `step` (optional) names the step a failure comes from: the call itself
+// (request-access), Windows' asynchronous answer (access-wait) or its result.
 template <class Live>
-HRESULT GeoAccess(const Geolocation& geolocation, AccessRequest& access, DWORD timeout, Live live) {
+HRESULT GeoAccess(const Geolocation& geolocation, AccessRequest& access, DWORD timeout, Live live,
+                  const char** step = nullptr) {
   ComPtr<AccessRequest::Operation> request;
+  Step(step, "geolocation.request-access");
   HRESULT hr = access.Get(geolocation.statics.Get(), &request);
   if (FAILED(hr)) return hr;
+  Step(step, "geolocation.access-wait");
   hr = Await(request.Get(), timeout, live, false);
   access.Settle();
   if (FAILED(hr)) return hr;
+  Step(step, "geolocation.access-result");
   int answer = geo::kAccessUnspecified;
   if (FAILED(hr = request->GetResults(&answer))) return hr;
   if (answer == geo::kAccessAllowed) return S_OK;
@@ -482,10 +531,11 @@ inline std::wstring Optional(HRESULT got, gesher::devices::winrt::IReference<dou
 // position comes from a Geolocator `open` makes after the answer, and the
 // re-check from another one made after the position, with AppCapability's
 // CheckAccess read again: only a refusal recorded then, or Disabled on that
-// new Geolocator or on the one that found the position, denies.
+// new Geolocator or on the one that found the position, denies. `step`
+// (optional) names the step a failure comes from.
 template <class Open, class Live>
 HRESULT GeoFix(const Geolocation& geolocation, Open open, AccessRequest& access, bool high, DWORD age,
-               ULONGLONG deadline, Live live, Values* values) {
+               ULONGLONG deadline, Live live, Values* values, const char** step = nullptr) {
   const auto left = [&]() -> DWORD {
     const auto now = GetTickCount64();
     return now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
@@ -493,29 +543,37 @@ HRESULT GeoFix(const Geolocation& geolocation, Open open, AccessRequest& access,
   // A refusal Windows has recorded ends the fix before Windows is asked.
   // Anything else is RequestAccessAsync's to answer: LocationStatus may read
   // Disabled before Windows has asked the desktop user.
+  Step(step, "geolocation.consent");
   if (Refused(Consent(geolocation))) return E_ACCESSDENIED;
   if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-  HRESULT hr = GeoAccess(geolocation, access, left(), live);
+  HRESULT hr = GeoAccess(geolocation, access, left(), live, step);
   if (FAILED(hr)) return hr;
   if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
   Geolocation allowed;
+  Step(step, "geolocation.open");
   if (FAILED(hr = open(&allowed))) return hr;
+  Step(step, "geolocation.position-request");
   const DWORD remaining = left();
   if (!remaining) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+  Step(step, "geolocation.accuracy");
   if (FAILED(hr = allowed.locator->put_DesiredAccuracy(high ? 1 : 0))) return hr;
   ComPtr<gesher::devices::winrt::IAsyncOperation<geo::IGeoposition*>> request;
+  Step(step, "geolocation.position-request");
   hr = allowed.locator->GetGeopositionAsyncWithAgeAndTimeout(
       geo::TimeSpan{static_cast<int64_t>(age) * 10000},
       geo::TimeSpan{static_cast<int64_t>(remaining) * 10000}, request.GetAddressOf());
   if (FAILED(hr)) return hr;
   if (!request) return E_POINTER;
+  Step(step, "geolocation.position-wait");
   if (FAILED(hr = Await(request.Get(), remaining + kPositionGrace, live))) return hr;
   ComPtr<geo::IGeoposition> position;
+  Step(step, "geolocation.position-result");
   if (FAILED(hr = request->GetResults(position.GetAddressOf()))) return hr;
   if (!position) return E_POINTER;
   ComPtr<geo::IGeocoordinate> point;
   if (FAILED(hr = position->get_Coordinate(point.GetAddressOf()))) return hr;
   if (!point) return E_POINTER;
+  Step(step, "geolocation.coordinate");
   double lat = NAN, lon = NAN, radius = NAN;
   geo::DateTime time{0};
   if (FAILED(hr = point->get_Latitude(&lat)) || FAILED(hr = point->get_Longitude(&lon)) ||
@@ -547,6 +605,7 @@ HRESULT GeoFix(const Geolocation& geolocation, Open open, AccessRequest& access,
                 altitude, vertical,     heading,      speed,
                 std::to_wstring(stamp - epoch)};
   // Windows may have withdrawn the permission while the position was found.
+  Step(step, "geolocation.recheck");
   if (!live()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
   Geolocation fresh;
   if (FAILED(hr = open(&fresh))) return hr;
@@ -586,29 +645,40 @@ static_assert(kFixBudget + kStartMargin + 3 * kLiveWait + kPositionGrace + kOpen
 // ILocation reason is the one reported. `access` is the helper's shared
 // RequestAccessAsync, which only a fix uses. A fix's waits end `timeout` ms
 // after it starts (once ILocation's status is read or Geolocation is
-// opened), and by `budget` (GetTickCount64) at the latest.
+// opened), and by `budget` (GetTickCount64) at the latest. `step` (optional)
+// names the step a failure comes from; where Geolocation does not open,
+// ILocation's step with its reason.
 template <class Open, class Live>
 HRESULT Answer(bool fix, bool high, DWORD age, ULONGLONG budget, DWORD timeout, ILocation* legacy,
-               HRESULT created, Open open, AccessRequest& access, Live live, Values* values) {
+               HRESULT created, Open open, AccessRequest& access, Live live, Values* values,
+               const char** step = nullptr) {
   const auto deadline = [&] { return std::min(budget, GetTickCount64() + timeout); };
   LOCATION_REPORT_STATUS state{};
+  const char* const legacyStep = legacy ? "location-api.status" : "location-api.create";
+  Step(step, legacyStep);
   const HRESULT hr = legacy ? Status(legacy, &state) : created;
   if (legacy && !Unsupported(hr)) {
     if (FAILED(hr)) return hr;
-    if (fix) return Fix(legacy, high, age, deadline(), live, values);
+    if (fix) return Fix(legacy, high, age, deadline(), live, values, step);
     *values = {L"0", std::to_wstring(state)};
     return S_OK;
   }
   Geolocation geolocation;
-  if (FAILED(open(&geolocation))) return hr;
-  if (fix) return GeoFix(geolocation, open, access, high, age, deadline(), live, values);
+  if (FAILED(open(&geolocation))) {
+    Step(step, legacyStep);
+    return hr;
+  }
+  if (fix) return GeoFix(geolocation, open, access, high, age, deadline(), live, values, step);
+  Step(step, "geolocation.status");
   const HRESULT answer = GeoStatus(geolocation, &state);
   if (SUCCEEDED(answer)) *values = {L"0", std::to_wstring(state)};
   return answer;
 }
 
 // The request's arguments checked, then Answer with ILocation from `create`
-// and Geolocation from `open`; a failure's HRESULT is the whole reply. A fix
+// and Geolocation from `open`. A failure's reply is its HRESULT, the step it
+// came from (Answer's names) and TokenContext, so that the SystemServer's log
+// says which Windows call failed and on which token. A fix
 // has its `timeout` ms from when it starts, so that creating ILocation or
 // activating Geolocation does not shorten a short fix, and its waits end
 // kFixBudget (28 s) after Query starts at the latest, which counts that setup
@@ -626,13 +696,16 @@ DWORD Query(bool fix, const Values& args, DWORD flags, Create create, Open open,
   ComPtr<ILocation> service;
   const HRESULT created = create(&service);
   Values result;
+  const char* step = nullptr;
   const HRESULT hr =
       Answer(fix, flags != 0, age, budget, timeout, SUCCEEDED(created) ? service.Get() : nullptr,
-             FAILED(created) ? created : E_POINTER, open, access, live, &result);
-  if (FAILED(hr))
-    *values = {std::to_wstring(hr)};
-  else
+             FAILED(created) ? created : E_POINTER, open, access, live, &result, &step);
+  if (FAILED(hr)) {
+    const std::string name = step ? step : "unknown";
+    *values = {std::to_wstring(hr), std::wstring(name.begin(), name.end()), TokenContext()};
+  } else {
     values->swap(result);
+  }
   return ERROR_SUCCESS;
 }
 
