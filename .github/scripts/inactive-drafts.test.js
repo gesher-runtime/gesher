@@ -28,8 +28,11 @@ function fakeCore() {
 }
 
 // A fake Octokit over a list of pull requests and their comments that records writes.
-function fakeGithub(pulls, {comments = {}, failClose = new Map(), changed = {}} = {}) {
+// changed overrides every read of a pull request; rereads[n][i] overrides only
+// the i-th read of pull request n (0 is the reread after the listing).
+function fakeGithub(pulls, {comments = {}, failClose = new Map(), changed = {}, rereads = {}} = {}) {
   const calls = [];
+  const reads = new Map();
   const byNumber = new Map(pulls.map((p) => [p.number, p]));
   const listed = [];
   const rest = {
@@ -37,7 +40,10 @@ function fakeGithub(pulls, {comments = {}, failClose = new Map(), changed = {}} 
       list: Symbol('pulls.list'),
       async get({pull_number}) {
         calls.push(['get', pull_number]);
-        return {data: {...byNumber.get(pull_number), ...(changed[pull_number] || {})}};
+        const index = reads.get(pull_number) || 0;
+        reads.set(pull_number, index + 1);
+        return {data: {...byNumber.get(pull_number), ...(changed[pull_number] || {}),
+          ...((rereads[pull_number] || [])[index] || {})}};
       },
       async update(args) {
         const left = failClose.get(args.pull_number) || 0;
@@ -138,10 +144,10 @@ test('a real run comments, then closes only inactive drafts, keeps branches, and
     sleep: async (ms) => sleeps.push(ms)});
   assert.deepEqual(result.closed, [10, 11]);
   assert.deepEqual(result.failed, []);
-  // Warning comment first, then the close; the ready #12 is never read or written.
+  // Warning comment first, then a reread and the close; the ready #12 is never read or written.
   assert.deepEqual(github.calls, [
-    ['get', 10], ['comment', 10, closeNotice()], closeArgs(10),
-    ['get', 11], ['comment', 11, closeNotice()], closeArgs(11),
+    ['get', 10], ['comment', 10, closeNotice()], ['get', 10], closeArgs(10),
+    ['get', 11], ['comment', 11, closeNotice()], ['get', 11], closeArgs(11),
   ]);
   // Pages are [12, 10], [11, 13], [14, 15], [16]: the active #13 ends the listing.
   assert.deepEqual(github.listed, [0, 1]);
@@ -192,7 +198,7 @@ for (const c of keepOpen.CASES) {
     for (const dryRun of [false, true]) {
       const github = keepOpen.addKeepOpenApi(fakeGithub([pr(80, '2026-09-20T00:00:00Z', {
         labels: [{name: 'keep-open'}], created_at: keepOpen.OPENED})]),
-      {events: {80: c.events}, failRole: c.failRole});
+      {events: {80: c.events}, failRole: c.failRole, roleData: c.roleData});
       const core = fakeCore();
       const result = await run({github, context, core, dryRun, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
       const writes = github.calls.filter(([kind]) => kind === 'comment' || kind === 'close');
@@ -209,6 +215,7 @@ for (const c of keepOpen.CASES) {
         assert.equal(core.warnings.length, 1);
         assert.match(core.warnings[0],
           /^Skipped draft #80: could not confirm who labeled it keep-open \(.+\); it is left open/);
+        if (c.reason) assert.ok(core.warnings[0].includes(`(${c.reason})`));
       }
       assert.equal(core.failed, null);
       if (c.noLookup) assert.ok(!github.calls.some(([kind]) => kind === 'permission'));
@@ -248,4 +255,42 @@ test('a close is retried once; a second failure is reported without text and the
   assert.deepEqual(result.failed, [70]);
   assert.deepEqual(core.warnings, ['Could not close draft #70: GitHub API returned 502.']);
   assert.equal(core.failed, 'Could not close 1 draft pull request(s): #70.');
+});
+
+test('a draft marked ready or closed between the notice and the close is not closed', async () => {
+  const github = fakeGithub([pr(100, '2026-10-01T00:00:00Z'), pr(101, '2026-10-02T00:00:00Z'),
+    pr(102, '2026-10-03T00:00:00Z')], {rereads: {
+    100: [{}, {draft: false}],
+    101: [{}, {state: 'closed'}],
+  }});
+  const core = fakeCore();
+  const result = await run({github, context, core, dryRun: false, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
+  assert.deepEqual(result.closed, [102]);
+  assert.deepEqual(result.failed, []);
+  assert.ok(!github.calls.some(([kind, args]) => kind === 'close' && args.pull_number !== 102),
+    'pulls.update is never called for #100 or #101');
+  assert.deepEqual(github.calls.filter(([, n]) => n === 100),
+    [['get', 100], ['comment', 100, closeNotice()], ['get', 100]]);
+  assert.ok(core.logs.includes('Kept #100: marked ready'));
+  assert.ok(core.logs.includes('Kept #101: no longer open'));
+  assert.ok(!core.logs.some((line) => /Closed draft #10[01]\b/.test(line)));
+  assert.equal(core.outputs.closed, '102');
+  assert.equal(core.failed, null);
+});
+
+test('the retry rereads too: a draft marked ready after a failed close is not closed', async () => {
+  const github = fakeGithub([pr(110, '2026-10-01T00:00:00Z')], {failClose: new Map([[110, 1]]),
+    rereads: {110: [{}, {}, {draft: false}]}});
+  const core = fakeCore();
+  let updates = 0;
+  const update = github.rest.pulls.update;
+  github.rest.pulls.update = (args) => { updates += 1; return update(args); };
+  const result = await run({github, context, core, dryRun: false, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
+  assert.deepEqual(result.closed, []);
+  assert.deepEqual(result.failed, []);
+  // Only the first, failed attempt reached pulls.update.
+  assert.equal(updates, 1);
+  assert.deepEqual(github.calls, [['get', 110], ['comment', 110, closeNotice()], ['get', 110], ['get', 110]]);
+  assert.ok(core.logs.includes('Kept #110: marked ready'));
+  assert.equal(core.failed, null);
 });

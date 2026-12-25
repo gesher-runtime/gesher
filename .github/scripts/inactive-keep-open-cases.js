@@ -52,6 +52,14 @@ const CASES = [
     expect: 'skipped'},
   {name: 'permission lookup finds no such user', events: [labeled('writer', '2026-09-10T00:00:00Z')], failRole: 404,
     expect: 'skipped'},
+  // The label name is matched without regard to case, as isExemptLabel does.
+  {name: 'labeled Keep-Open (other case) by a writer',
+    events: [labeled('writer', '2026-09-10T00:00:00Z', 'Keep-Open')], expect: 'kept'},
+  {name: 'permission lookup returns empty data', events: [labeled('writer', '2026-09-10T00:00:00Z')],
+    roleData: {}, expect: 'skipped', reason: 'permission of writer missing'},
+  {name: 'permission lookup returns no permission field', events: [labeled('writer', '2026-09-10T00:00:00Z')],
+    roleData: {user: {login: 'writer'}}, expect: 'skipped',
+    reason: 'permission of writer missing'},
   {name: 'no labeled event', events: [labeled('writer', '2026-09-10T00:00:00Z', 'bug')], expect: 'skipped'},
   {name: 'labeled event without an actor', events: [{event: 'labeled', label: {name: 'keep-open'}, actor: null,
     created_at: '2026-09-10T00:00:00Z'}], expect: 'skipped'},
@@ -60,12 +68,14 @@ const CASES = [
 
 // Adds issues.listEvents and repos.getCollaboratorPermissionLevel to a fake
 // Octokit. events maps an item number to its events (null: the read fails);
-// failRole is the status every permission lookup fails with, if any.
-function addKeepOpenApi(github, {events = {}, failRole = 0} = {}) {
+// failRole is the status every permission lookup fails with, if any;
+// roleData, if given, is what every permission lookup returns as its data.
+function addKeepOpenApi(github, {events = {}, failRole = 0, roleData} = {}) {
   github.rest.issues.listEvents = Symbol('issues.listEvents');
   github.rest.repos = {async getCollaboratorPermissionLevel({username}) {
     github.calls.push(['permission', username]);
     if (failRole) throw Object.assign(new Error('boom'), {status: failRole});
+    if (roleData !== undefined) return {data: roleData};
     if (/\[bot\]$/.test(username)) throw Object.assign(new Error('bots are not users'), {status: 404});
     return {data: {user: {login: username}, ...ROLES[username]}};
   }};

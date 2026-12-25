@@ -224,7 +224,7 @@ for (const c of keepOpen.CASES) {
     for (const dryRun of [false, true]) {
       const github = keepOpen.addKeepOpenApi(fakeGithub([issue(80, '2026-10-01T00:00:00Z', {
         labels: [{name: 'bug'}, {name: 'keep-open'}], created_at: keepOpen.OPENED})]),
-      {events: {80: c.events}, failRole: c.failRole});
+      {events: {80: c.events}, failRole: c.failRole, roleData: c.roleData});
       const core = fakeCore();
       const result = await run({github, context, core, dryRun, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
       const writes = github.calls.filter(([kind]) => kind === 'comment' || kind === 'close');
@@ -241,6 +241,7 @@ for (const c of keepOpen.CASES) {
       if (c.expect === 'skipped') {
         assert.equal(core.warnings.length, 1);
         assert.match(core.warnings[0], /^Skipped #80: could not confirm who labeled it keep-open \(.+\); it is left open/);
+        if (c.reason) assert.ok(core.warnings[0].includes(`(${c.reason})`));
       }
       assert.equal(core.failed, null);
       if (c.noLookup) assert.ok(!github.calls.some(([kind]) => kind === 'permission'));

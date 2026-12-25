@@ -43,7 +43,7 @@ events and takes the most recent `labeled` event for `keep-open`:
   item (comment, then close), and the log says whose label was ignored.
 
 If the events cannot be read, no `labeled` event is found, or the permission
-lookup fails, the bot does **not** comment on or close the item in that run: it
+lookup fails or returns no permission, the bot does **not** comment on or close the item in that run: it
 logs a warning, lists it as skipped in the run summary, and tries again on the
 next run. A skip does not fail the run.
 
@@ -114,6 +114,10 @@ for review is never touched, however old. The rules mirror issues:
 
 - Closing never deletes the head branch. There is no separate earlier warning,
   as for issues: the comment and the close come in the same run.
+- Right before closing, and again before the retry, the bot rereads the pull
+  request. If it is no longer open, or no longer a draft (marked ready after
+  the comment), it is left alone and logged as `Kept #N: no longer open` or
+  `Kept #N: marked ready`.
 - A failed close is retried once; the comment is not repeated on a later run
   unless something happened after it. Titles are never logged.
 

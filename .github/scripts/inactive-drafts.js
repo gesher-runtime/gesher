@@ -92,11 +92,23 @@ async function run({github, context, core, dryRun, appSlug = '', now = new Date(
       }
       // Closing never deletes the head branch. The notice moved updated_at, so
       // a draft left open here would not be listed again for 45 days: retry
-      // the close once in this run.
-      const close = () => github.rest.pulls.update({...repo, pull_number: number, state: 'closed'});
-      try { await close(); } catch (error) { await sleep(PAUSE_MS * 2); await close(); }
-      core.info(`Closed draft #${number} (last activity ${pr.updated_at}).`);
-      closed.push(number);
+      // the close once in this run. Each attempt rereads the pull request
+      // first, so one marked ready or closed meanwhile is left alone.
+      const close = async () => {
+        const {data: current} = await github.rest.pulls.get({...repo, pull_number: number});
+        if (current.state !== 'open' || current.draft !== true) {
+          core.info(`Kept #${number}: ${current.state !== 'open' ? 'no longer open' : 'marked ready'}`);
+          return false;
+        }
+        await github.rest.pulls.update({...repo, pull_number: number, state: 'closed'});
+        return true;
+      };
+      let done;
+      try { done = await close(); } catch (error) { await sleep(PAUSE_MS * 2); done = await close(); }
+      if (done) {
+        core.info(`Closed draft #${number} (last activity ${pr.updated_at}).`);
+        closed.push(number);
+      }
     } catch (error) {
       // Report only the status: a request error can echo the pull request's text.
       core.warning(`Could not close draft #${number}: ${error.status ? `GitHub API returned ${Number(error.status)}`
