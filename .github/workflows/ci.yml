@@ -486,6 +486,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          python -m unittest discover -s tools/tests -p test_pinned_download.py
           python -m unittest discover -s tools/tests -p test_jdbc_fixture_download.py
           python tools/test_download_manager_contracts.py --java-home "$JAVA_HOME"
       - name: Build actual app identity restart implementation
@@ -1387,6 +1388,7 @@ jobs:
       - name: DownloadManager provider, queue and transfer over real HTTP sockets
         if: matrix.group == 'java'
         run: |
+          python3 -m unittest discover -s tools/tests -p test_pinned_download.py
           python3 -m unittest discover -s tools/tests -p test_jdbc_fixture_download.py
           python3 tools/test_download_manager_contracts.py --java-home "$JAVA_HOME"
 
