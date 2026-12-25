@@ -237,7 +237,12 @@ their identifiers and visibility rules, which Gesher does not keep.
 
 ## Data and execution
 
-`WindowsWifi` uses the Native Wi-Fi API in the system `wlanapi.dll`. Interface
+`WindowsWifi` uses the Native Wi-Fi API in the system `wlanapi.dll`. On the
+installed (protected) device, `system_server` runs inside an AppContainer where
+Windows denies `WlanOpenHandle`, so `system_server` relays these calls through
+`binderd` to the desktop-user media host (`gesher-media-host.exe`, Kind `kWifi`).
+All permission, location, redaction and user-approval checks remain in
+`WifiService` and `WifiConnections`. Interface
 identity comes from the Windows interface GUID/index, SSIDs retain their original
 bytes, and scan security comes from the received RSN/WPA information elements.
 The implementation does not parse localized shell output or run `netsh`.

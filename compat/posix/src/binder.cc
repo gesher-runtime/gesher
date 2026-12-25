@@ -1122,6 +1122,15 @@ HANDLE binder_endpoint::OpenClipboardBroker() {
   return ConnectRecordRequest(wire::kClipboard, true);
 }
 
+bool binder_endpoint::UsesBrokeredWifi() {
+  return usb_storage::ProtectedRuntimeIsSystemServer() && ProtectedBinderEndpoint() != nullptr;
+}
+
+HANDLE binder_endpoint::OpenWifiBroker() {
+  if (!UsesBrokeredWifi()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(wire::kWifi, true);
+}
+
 HANDLE binder_endpoint::OpenDropWorker() {
   if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
   const std::wstring name = RecordPipeName();

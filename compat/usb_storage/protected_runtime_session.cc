@@ -3497,11 +3497,11 @@ DWORD Session::LaunchDesktopMedia(const binder::desktop_media_wire::Request& req
   if (!process || *process || request.info_only > 1 || request.label_chars > request.label.size() ||
       (request.kind != media::Kind::kCamera && request.kind != media::Kind::kCapture && request.kind != media::Kind::kRender &&
        request.kind != media::Kind::kFilesystem && request.kind != media::Kind::kNfc &&
-       request.kind != media::Kind::kClipboard) ||
+       request.kind != media::Kind::kClipboard && request.kind != media::Kind::kWifi) ||
       !request.data_handle || !request.policy_handle)
     return ERROR_INVALID_PARAMETER;
-  // The system server's clipboard connection: no owner, label or controls.
-  if (request.kind == media::Kind::kClipboard &&
+  // The system server's clipboard and Wi-Fi connections: no owner, label or controls.
+  if ((request.kind == media::Kind::kClipboard || request.kind == media::Kind::kWifi) &&
       (request.info_only != 1 || request.owner || request.label_chars || request.controls_handle))
     return ERROR_INVALID_PARAMETER;
   std::wstring label;

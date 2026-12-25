@@ -219,6 +219,12 @@ HANDLE OpenNfcReaderQuery();
 // connection. Other processes get INVALID_HANDLE_VALUE and false.
 bool UsesBrokeredClipboard();
 HANDLE OpenClipboardBroker();
+// The private system server's Windows WLAN operations: its AppContainer is
+// denied WlanOpenHandle even with wiFiControl, so binderd relays
+// brokered_wifi_wire.h's protocol to the desktop-user media host over this
+// connection. Other processes get INVALID_HANDLE_VALUE and false.
+bool UsesBrokeredWifi();
+HANDLE OpenWifiBroker();
 HANDLE OpenDropWorker();
 // The host retains the exact PC-local endpoint. The returned byte/half-close
 // request pipe is authenticated and owned by the caller; no socket crosses it.

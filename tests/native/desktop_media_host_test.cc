@@ -69,6 +69,8 @@ int wmain(int argc, wchar_t** argv) {
     for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], 8, info, answer);
   // The private system server's clipboard (info 1 only): nothing before the live check.
   for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], 9, 1, answer);
-  std::puts("production media helper refused denied, malformed and disconnected policy for camera/capture/render/nfc/clipboard");
+  // The private system server's Windows Wi-Fi (info 1 only): nothing before the live check.
+  for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], 10, 1, answer);
+  std::puts("production media helper refused denied, malformed and disconnected policy for camera/capture/render/nfc/clipboard/wifi");
   return 0;
 }
