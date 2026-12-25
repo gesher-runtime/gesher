@@ -297,6 +297,56 @@ class SignerTests(unittest.TestCase):
                 mr.verify_signer(self.fake_apksigner(stdout, code), self.apk, SIGNER)
 
 
+class ExistingPrTests(unittest.TestCase):
+    """Any same-repository PR for the release branch stops the run; a fork's does not."""
+
+    @staticmethod
+    def pr(number, state, cross=False):
+        return {'number': number, 'state': state, 'isCrossRepository': cross}
+
+    def decide(self, prs):
+        with tempfile.TemporaryDirectory() as temp:
+            answer, output = Path(temp, 'prs.json'), Path(temp, 'output')
+            answer.write_text(json.dumps(prs), encoding='utf-8')
+            with mock.patch.dict(os.environ, {'GITHUB_OUTPUT': str(output)}), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                code = mr.main(['--existing-prs', str(answer), '--branch', 'deps/microg-v0.3.20.252432'])
+            self.assertEqual(code, 0)
+            return output.read_text(encoding='utf-8'), printed.getvalue()
+
+    def test_a_same_repository_pr_in_any_state_skips(self):
+        for state in ('OPEN', 'MERGED', 'CLOSED'):
+            with self.subTest(state=state):
+                self.assertEqual(mr.existing_prs([self.pr(5, state)]), [f'#5 {state}'])
+                output, printed = self.decide([self.pr(5, state)])
+                self.assertEqual(output, 'skip=true\n')
+                self.assertIn(f'deps/microg-v0.3.20.252432 already has #5 {state}', printed)
+
+    def test_only_fork_prs_or_none_proceed(self):
+        for prs in ([], [self.pr(7, 'OPEN', cross=True), self.pr(8, 'CLOSED', cross=True)]):
+            with self.subTest(prs=prs):
+                self.assertEqual(mr.existing_prs(prs), [])
+                self.assertEqual(self.decide(prs), ('skip=false\n', ''))
+
+    def test_a_fork_pr_does_not_hide_the_repository_pr(self):
+        prs = [self.pr(7, 'OPEN', cross=True), self.pr(9, 'CLOSED')]
+        self.assertEqual(mr.existing_prs(prs), ['#9 CLOSED'])
+
+    def test_an_unexpected_answer_fails_instead_of_proceeding(self):
+        for prs in ({}, [{'number': 1, 'state': 'OPEN'}], [{'number': '1', 'state': 'OPEN', 'isCrossRepository': False}],
+                    [{'number': 1, 'state': 'OPEN', 'isCrossRepository': 'false'}]):
+            with self.subTest(prs=prs):
+                with self.assertRaises(mr.ReleaseError):
+                    mr.existing_prs(prs)
+        with tempfile.TemporaryDirectory() as temp:
+            answer, output = Path(temp, 'prs.json'), Path(temp, 'output')
+            answer.write_text('{}', encoding='utf-8')
+            with mock.patch.dict(os.environ, {'GITHUB_OUTPUT': str(output)}), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(mr.main(['--existing-prs', str(answer)]), 1)
+            self.assertFalse(output.exists())
+
+
 @unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is not installed')
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
@@ -341,6 +391,14 @@ class WorkflowTests(unittest.TestCase):
         # Untrusted release data reaches scripts only through validated outputs in env.
         for step in self.doc['jobs']['update']['steps']:
             self.assertNotIn('${{', step.get('run', ''))
+
+    def test_any_same_repository_pr_for_the_release_stops_the_run(self):
+        steps = {step.get('id'): step for step in self.doc['jobs']['update']['steps']}
+        run = steps['existing']['run']
+        self.assertIn('--state all', run)
+        self.assertIn('--json number,state,isCrossRepository', run)
+        self.assertIn('microg_release.py --existing-prs', run)
+        self.assertIn("steps.existing.outputs.skip == 'false'", steps['apply']['if'])
 
 
 if __name__ == '__main__':

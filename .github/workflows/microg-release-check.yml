@@ -4,8 +4,8 @@ name: microg-release-check
 # gesher-app-microg.ps1 -AutoDownload pin, open a pull request that moves them to
 # it (tools/ci/microg_release.py), as the repository's GitHub App, so the PR's
 # CI runs as for any other push. The PR is never labeled or approved here: it
-# goes through review like every other change. Nothing happens when a PR for
-# that release is already open or was merged.
+# goes through review like every other change. Nothing happens when this
+# repository already has a PR for that release, open, merged or closed.
 on:
   schedule:
     - cron: '17 5 * * 1'
@@ -61,7 +61,10 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Skip a release whose PR is open or merged
+      # Any PR this repository opened from the release branch, open, merged or
+      # closed, stops the run: a maintainer who closed one rejected that release.
+      # A fork's PR from a branch of the same name is ignored.
+      - name: Skip a release that already has its PR
         if: steps.release.outputs.newer == 'true'
         id: existing
         env:
@@ -69,14 +72,9 @@ jobs:
           BRANCH: deps/microg-${{ steps.release.outputs.latest }}
         run: |
           set -euo pipefail
-          prs=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state all \
-            --json number,state --jq '[.[] | select(.state == "OPEN" or .state == "MERGED")] | map("#\(.number) \(.state)") | join(", ")')
-          if [[ -n "$prs" ]]; then
-            echo "::notice::$BRANCH already has $prs; nothing to do"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
+          gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state all --limit 100 \
+            --json number,state,isCrossRepository > "$RUNNER_TEMP/microg-prs.json"
+          python3 tools/ci/microg_release.py --existing-prs "$RUNNER_TEMP/microg-prs.json" --branch "$BRANCH"
 
       - name: Move the pins and verify the release's APKs
         if: steps.release.outputs.newer == 'true' && steps.existing.outputs.skip == 'false'
@@ -96,6 +94,14 @@ jobs:
           python3 tools/i18n/generate.py --check
           git diff --stat
 
+      - name: Show the pull request a dry run would open
+        if: steps.apply.outputs.changed == 'true' && github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: |
+          echo "--- commit message ---"
+          cat "$RUNNER_TEMP/microg-commit.txt"
+          echo "--- pull request body ---"
+          cat "$RUNNER_TEMP/microg-pr-body.md"
+
       - name: Commit, push and open the pull request
         if: steps.apply.outputs.changed == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
         env:
@@ -112,8 +118,8 @@ jobs:
           git add --update
           git -c user.name="$bot" -c user.email="${bot_id}+${bot}@users.noreply.github.com" \
             commit --quiet --file "$RUNNER_TEMP/microg-commit.txt"
-          # A branch left by an earlier run without an open or merged PR is
-          # replaced from scratch, never pushed over.
+          # A branch left by an earlier run without any PR is replaced from
+          # scratch, never pushed over.
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --silent 2>/dev/null; then
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" --silent
           fi

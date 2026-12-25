@@ -130,7 +130,8 @@ and Companion APKs, records their SHA-256 in the pull request and checks with
 repository's bot then opens a pull request from `deps/microg-<tag>`. It is not
 labeled or approved: it is reviewed like any other change, and its CI downloads
 the same files again through the production addon gates. A release whose pull
-request is open or was merged is left alone. GsfProxy is not checked: it stays
+request is open, merged or closed is left alone (a fork's pull request from a
+branch of the same name does not count). GsfProxy is not checked: it stays
 at the exact-pinned v0.1.0. To run the check locally:
 
 ```sh

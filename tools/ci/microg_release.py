@@ -17,6 +17,11 @@ accept an APK by its verified official microG signer. --download therefore
 records each asset's SHA-256 for review and, with --apksigner, checks that the
 asset's single signer is GmsSignatureSpoofing.MICROG_CERT_SHA256.
 
+--existing-prs decides whether a release already has its pull request: any PR
+from this repository's deps/microg-<tag> branch, open, merged or closed, stops
+the run, so a PR a maintainer closed is not reopened every week. A fork's PR from
+a branch of the same name does not count.
+
 Local use:
   python3 tools/ci/microg_release.py --check
   python3 tools/ci/microg_release.py --apply v0.3.20.252432
@@ -350,6 +355,21 @@ def commit_message(pinned: Pinned, release: Release, assets: list[dict]) -> str:
     return '\n'.join(lines) + '\n'
 
 
+def existing_prs(prs: object) -> list[str]:
+    """This repository's PRs for a release branch, in any state, from `gh pr list --json
+    number,state,isCrossRepository`. A fork's PR from a branch of the same name is ignored."""
+    if not isinstance(prs, list):
+        raise ReleaseError('The pull request list is not a JSON array')
+    found = []
+    for pr in prs:
+        if not (isinstance(pr, dict) and isinstance(pr.get('number'), int)
+                and isinstance(pr.get('state'), str) and isinstance(pr.get('isCrossRepository'), bool)):
+            raise ReleaseError(f'Unexpected pull request entry: {pr!r}')
+        if not pr['isCrossRepository']:
+            found.append(f'#{pr["number"]} {pr["state"]}')
+    return found
+
+
 def github_output(values: dict) -> None:
     path = os.environ.get('GITHUB_OUTPUT')
     if path:
@@ -363,6 +383,9 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--check', action='store_true', help='print the latest release and whether it is newer')
     mode.add_argument('--apply', metavar='TAG', help='move the pins to this release (the latest one)')
+    mode.add_argument('--existing-prs', type=Path, metavar='JSON',
+                      help='skip when this `gh pr list` answer holds a same-repository PR in any state')
+    parser.add_argument('--branch', default='the release branch', help='with --existing-prs: named in the notice')
     parser.add_argument('--root', type=Path, default=ROOT, help=argparse.SUPPRESS)
     parser.add_argument('--release-json', help='a saved releases/latest answer instead of the API')
     parser.add_argument('--download', type=Path, metavar='DIR', help='with --apply: fetch and hash the APKs')
@@ -372,6 +395,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
+        if args.existing_prs:
+            found = existing_prs(json.loads(args.existing_prs.read_text(encoding='utf-8')))
+            if found:
+                print(f'::notice::{args.branch} already has {", ".join(found)}; nothing to do')
+            github_output({'skip': str(bool(found)).lower()})
+            return 0
         pinned = pinned_release(root)
         if args.check:
             release = load_release(args.release_json)
