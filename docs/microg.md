@@ -118,6 +118,27 @@ returns no `com.google` account and `getAuthToken` fails with
 `AuthenticatorException`. Sync settings apps stored for the Google account
 earlier versions reported (`user@gesher.local`) are removed at start.
 
+### How new microG releases arrive
+
+Setup and `-AutoDownload` fetch one pinned GmsCore release (`MicrogRelease` in
+`tools/package/gesher.iss`, `$microgRelease` in `gesher-app-microg.ps1`). Every
+Monday the `microg-release-check` workflow compares it with microG's latest
+GitHub release. When that release is newer, `tools/ci/microg_release.py` moves
+the tag, both asset URLs and the installer's update text, downloads the GmsCore
+and Companion APKs, records their SHA-256 in the pull request and checks with
+`apksigner` that each has the pinned microG signer as its only signer. The
+repository's bot then opens a pull request from `deps/microg-<tag>`. It is not
+labeled or approved: it is reviewed like any other change, and its CI downloads
+the same files again through the production addon gates. A release whose pull
+request is open, merged or closed is left alone (a fork's pull request from a
+branch of the same name does not count). GsfProxy is not checked: it stays
+at the exact-pinned v0.1.0. To run the check locally:
+
+```sh
+python3 tools/ci/microg_release.py --check
+python3 tools/ci/microg_release.py --apply <tag>   # the latest release only
+```
+
 ## APK verification and certificate compatibility
 
 Only `com.google.android.gms` and `com.android.vending` can receive Google's
