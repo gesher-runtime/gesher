@@ -308,6 +308,59 @@ void RecordStartup(const std::wstring& directory, const char* stage, DWORD statu
   }
 }
 
+// Where a slow installation restore spent its time (issue #964): the data
+// identity refresh, the desktop-user grants (revoked object by object for a
+// private package) and the rest of the restore.
+struct RestoreTiming {
+  ULONGLONG refresh_ms = 0, grants_ms = 0;
+  unsigned revoked_entries = 0;
+  const char* data_mode = "none";
+};
+constexpr ULONGLONG kSlowRestoreMs = 250;
+// The record NoteSlowRestore appends, or empty below the threshold. Fixed
+// fields and the package name (already checked by PackageName: ASCII letters,
+// digits, '_' and '.') only, so it survives filtered diagnostics export and
+// holds no path, account or SID. Elapsed times do not depend on the log's
+// timestamps, which the system server's stdout lines do not carry.
+std::string SlowRestoreRecord(const std::wstring& package, ULONGLONG total_ms, const RestoreTiming& timing) {
+  if (total_ms < kSlowRestoreMs || !PackageName(package)) return {};
+  std::string ascii; ascii.reserve(package.size());
+  for (wchar_t c : package) ascii.push_back(static_cast<char>(c));
+  char record[512]{};
+  const int length = std::snprintf(record, sizeof(record),
+      "protected authority: install-restore %s total_ms=%llu refresh_ms=%llu grants_ms=%llu revoked_entries=%u data_mode=%s\r\n",
+      ascii.c_str(), static_cast<unsigned long long>(total_ms), static_cast<unsigned long long>(timing.refresh_ms),
+      static_cast<unsigned long long>(timing.grants_ms), timing.revoked_entries, timing.data_mode);
+  if (length <= 0 || static_cast<size_t>(length) >= sizeof(record)) return {};
+  return std::string(record, static_cast<size_t>(length));
+}
+// Appends a slow restore's record to the system server's log (the file
+// MakeLogs opened for it), next to the system server's own startup timing.
+// Opened only for a slow restore; never created, never through a link, and a
+// failure changes nothing: diagnostics are optional.
+void NoteSlowRestore(const std::wstring& logs, const std::wstring& package, ULONGLONG total_ms,
+                     const RestoreTiming& timing) noexcept {
+  struct PreserveError {
+    DWORD value = GetLastError();
+    ~PreserveError() { SetLastError(value); }
+  } preserve_error;
+  try {
+    const std::string record = SlowRestoreRecord(package, total_ms, timing);
+    if (record.empty()) return;
+    const auto path = ExtendedLengthPath(logs + L"\\system_server.log");
+    const Handle file(CreateFileW(path.c_str(), FILE_APPEND_DATA | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE) return;
+    BY_HANDLE_FILE_INFORMATION information{};
+    if (GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.get(), &information) ||
+        information.nNumberOfLinks != 1 || (information.dwFileAttributes &
+        (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) return;
+    DWORD written = 0;
+    WriteFile(file.get(), record.data(), static_cast<DWORD>(record.size()), &written, nullptr);
+  } catch (...) {
+  }
+}
+
 DWORD PipeSecurity(HANDLE process, LocalMemory* descriptor) {
   HANDLE raw = nullptr;
   if (!OpenProcessToken(process, TOKEN_QUERY, &raw)) return GetLastError();
@@ -625,7 +678,7 @@ class Session {
   DWORD RetireOwner(const std::wstring& package, const std::wstring& owner);
   DWORD Isolation(Entry& entry, const wire::Request& request, const std::vector<std::byte>& payload);
   PrivatePackageTransition Transition(const std::wstring& package, const std::wstring& owner, bool desktop);
-  DWORD DesktopGrants(const std::wstring& package, bool enabled);
+  DWORD DesktopGrants(const std::wstring& package, bool enabled, unsigned* revoked_entries = nullptr);
   DWORD OpenControlPanel();
   DWORD DesktopInstallation(std::wstring* installed);
   DWORD DesktopLaunchEnvironment(std::wstring* environment);
@@ -1629,6 +1682,10 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
   const std::wstring package = Wide(raw_package), owner = Wide(raw_owner);
   if (!PackageName(package) || !ValidInstallationOwner(owner)) return ERROR_INVALID_PARAMETER;
   if (request.operation == wire::Operation::kRetireInstallation) return RetireOwner(package, owner);
+  // Elapsed times of a restore, for the system server's log when it is slow
+  // (SlowRestoreRecord). Every installation is restored at each device start.
+  const ULONGLONG began = GetTickCount64();
+  RestoreTiming timing;
   RecordStartup(directory_, "installation.begin", ERROR_SUCCESS, {}, "none", {}, {}, nullptr, LifecycleLog::kInstallation);
   Entry marker; marker.package = package; marker.installation = owner;
   Handle owner_pin; DWORD status = PinOwner(marker, &owner_pin);
@@ -1662,7 +1719,9 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
       // Refresh must validate and seal those new roots before Query checks
       // published IDs. Only a genuine pending journal may defer admission.
       bool deferred = false;
+      const ULONGLONG refresh_began = GetTickCount64();
       status = RefreshPrivatePackageTransition(transition, deferred);
+      timing.refresh_ms = GetTickCount64() - refresh_began;
       if (status != ERROR_SUCCESS) return failure(status, "installation.refresh-data-identities");
       if (deferred) {
         // An isolation transition that did not finish must not stop the whole
@@ -1672,12 +1731,17 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
         // that left it pending, or the next launch, finish or retry it.
         RecordStartup(directory_, "installation.restore-deferred-pending-transition", ERROR_SUCCESS, {}, "none",
             {}, {}, nullptr, LifecycleLog::kInstallation);
+        timing.data_mode = "deferred";
+        NoteSlowRestore(root_ + L"\\logs", package, GetTickCount64() - began, timing);
         return ERROR_SUCCESS;
       }
       PrivatePackageMode mode{};
       status = QueryPrivatePackageTransition(transition, &mode);
       if (status != ERROR_SUCCESS) return failure(status, "installation.query-data-mode");
-      if (status == ERROR_SUCCESS) status = DesktopGrants(package, mode == PrivatePackageMode::kDesktop);
+      timing.data_mode = mode == PrivatePackageMode::kDesktop ? "desktop" : "private";
+      const ULONGLONG grants_began = GetTickCount64();
+      if (status == ERROR_SUCCESS) status = DesktopGrants(package, mode == PrivatePackageMode::kDesktop, &timing.revoked_entries);
+      timing.grants_ms = GetTickCount64() - grants_began;
       if (status != ERROR_SUCCESS) return failure(status, "installation.restore-data-acls");
     }
     std::wstring owner_directory;
@@ -1694,6 +1758,8 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
     status = ProtectedRevocationMarker(revocation_path, false);
     if (status != ERROR_SUCCESS) return failure(status, "installation.clear-revoke-marker");
     RecordStartup(directory_, "installation.restored", ERROR_SUCCESS, {}, "none", {}, {}, nullptr, LifecycleLog::kInstallation);
+    if (request.operation == wire::Operation::kRestoreInstallation)
+      NoteSlowRestore(root_ + L"\\logs", package, GetTickCount64() - began, timing);
   }
   return ERROR_SUCCESS;
 }
@@ -1713,7 +1779,8 @@ PrivatePackageTransition Session::Transition(const std::wstring& package, const 
   return transition;
 }
 
-DWORD Session::DesktopGrants(const std::wstring& package, bool enabled) {
+DWORD Session::DesktopGrants(const std::wstring& package, bool enabled, unsigned* revoked_entries) {
+  if (revoked_entries) *revoked_entries = 0;
   PSID desktop = nullptr;
   if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &desktop)) return GetLastError();
   LocalMemory own_sid(desktop);
@@ -1726,8 +1793,10 @@ DWORD Session::DesktopGrants(const std::wstring& package, bool enabled) {
       if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
       return error;
     }
+    unsigned visited = 0;
     DWORD status = enabled ? container::Grant(path, desktop, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE, true) :
-        container::RevokeTree(path, desktop);
+        container::RevokeTree(path, desktop, &visited);
+    if (revoked_entries) *revoked_entries += visited;
     if (status != ERROR_SUCCESS) return status;
   }
   return ERROR_SUCCESS;

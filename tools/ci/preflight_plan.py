@@ -67,6 +67,7 @@ STEP_GROUPS = {
     'Physical keys, sensor flushes, directory walks and futex contracts': 'platform',
     'Validate user interface translations': 'platform',
     'App crash diagnosis and best-effort reporting contracts': 'platform',
+    'Protected startup timing diagnostics': 'platform',
 }
 
 # All executable source references were checked before mapping these entry points.
@@ -193,6 +194,7 @@ SCRIPT_GROUPS = {
     'tools/test_sensor_flush_contracts.py': {'platform'},
     'tools/test_settings_context_bootstrap.py': {'java'},
     'tools/test_socket_control_contract.py': {'native'},
+    'tools/test_startup_timing.py': {'platform'},
     'tools/test_stdio_scanning.py': {'native'},
     'tools/test_surface_frame_recycling.py': {'media'},
     'tools/test_surface_geometry_contracts.py': {'media'},

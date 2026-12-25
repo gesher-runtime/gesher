@@ -1518,6 +1518,10 @@ jobs:
         if: matrix.group == 'platform'
         run: python3 tools/test_app_crash_diagnostics.py
 
+      - name: Protected startup timing diagnostics
+        if: matrix.group == 'platform'
+        run: python3 tools/test_startup_timing.py --java-home "$JAVA_HOME"
+
   build-framework-assets:
     needs: [plan, source-identity]
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'build-framework-assets') }}

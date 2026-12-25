@@ -573,6 +573,22 @@ LSID=g.SAFE_MARKER
             'W/Auth: [AccountManager] account not found', 'I/GmsAuth( 1234): getToken() ok', 'I/Foo: <filtered>', 'W/Auth: <filtered>',
             '12-21 10:00:00.001  <filtered> I <filtered>', 'I/<filtered>') -join '|'
         if ($keptFiltered -cne $keptExpected) { throw "Unambiguous record filtering changed: $keptFiltered" }
+        # Startup timing (StartupTiming, and the protected authority's slow
+        # restore record) holds fixed words, numbers and a package name, so
+        # filtering keeps every line whole (issue #964).
+        $timingSource = Join-Path $scratch 'timing'
+        [void][IO.Directory]::CreateDirectory($timingSource)
+        $timingLog = @(
+            'system_server: startup timing: data-recovery elapsed_ms=12',
+            'system_server: startup timing: install-restore com.ideomobile.hapoalim elapsed_ms=2400',
+            'protected authority: install-restore com.ideomobile.hapoalim total_ms=2410 refresh_ms=812 grants_ms=1540 revoked_entries=5321 data_mode=private',
+            'system_server: startup timing: install-restore elapsed_ms=13950 packages=14 slow=3',
+            'system_server: startup timing: storage-sync elapsed_ms=80')
+        [IO.File]::WriteAllText((Join-Path $timingSource 'system_server.log'), ($timingLog -join "`r`n"))
+        $timingTarget = Join-Path $scratch 'timing-filtered'
+        if (-not (Write-FilteredDiagnostics $timingSource $timingTarget $true)) { throw 'Startup timing omitted its file' }
+        $timingFiltered = [IO.File]::ReadAllLines((Join-Path $timingTarget 'log-0001.txt')) -join '|'
+        if ($timingFiltered -cne ($timingLog -join '|')) { throw "Filtering changed startup timing: $timingFiltered" }
         # Exercise the protected collector boundary too; the ZIP and filtering
         # are production code. Actual UAC/native authentication runs in Windows.
         [IO.File]::WriteAllBytes($native, [byte[]]@())

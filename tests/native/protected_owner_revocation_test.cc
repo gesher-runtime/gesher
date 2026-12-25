@@ -113,8 +113,11 @@ int wmain(int argc, wchar_t **argv) {
   Check(container::RevokeTree(root + L"/current", foreign) == 0,
         "remove fixture unknown trustee");
   LocalFree(foreign);
-  Check(container::RevokeTree(root + L"/current", old) == 0,
+  unsigned visited = 0;
+  Check(container::RevokeTree(root + L"/current", old, &visited) == 0,
         "exact-tree legacy grant removal");
+  // current, child, child/private, inherited, inherited/private, inherited/fifo.
+  Check(visited == 6, "revocation reports every object it visited");
   Check(container::RequireNoGrantTree(root + L"/current", old) == 0,
         "all explicit descendant legacy grants actually absent");
   Check(!HasGrant(fifo, old), "FIFO inherited grant was revoked");
