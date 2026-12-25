@@ -200,6 +200,75 @@ struct Backend {
                                  std::u16string* out) = 0;
 };
 
+// The host runs as the desktop user and does not trust the system server: it
+// only touches profiles named with Gesher's prefix (WlanProfiles.PREFIX).
+inline bool OwnProfileName(const std::u16string& name) {
+  static constexpr char16_t kPrefix[] = u"Gesher-";
+  constexpr size_t kPrefixChars = sizeof(kPrefix) / sizeof(kPrefix[0]) - 1;
+  return name.size() > kPrefixChars && name.compare(0, kPrefixChars, kPrefix) == 0;
+}
+
+// True when xml is one WLANProfile element whose single direct <name> child is
+// exactly profile. Deliberately strict: no DOCTYPE, CDATA, namespace prefixes or
+// entity references in the name, so Windows cannot read a different name.
+inline bool ProfileXmlNamed(const std::u16string& xml, const std::u16string& profile) {
+  std::vector<std::u16string> open;
+  std::u16string name;
+  int names = 0, roots = 0;
+  bool in_name = false;
+  size_t i = 0;
+  const auto space = [](char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n'; };
+  while (i < xml.size()) {
+    if (xml[i] != u'<') {
+      if (in_name) {
+        if (xml[i] == u'&') return false;
+        name.push_back(xml[i]);
+      } else if (open.empty() && !space(xml[i])) {
+        return false;
+      }
+      ++i;
+      continue;
+    }
+    if (xml.compare(i, 2, u"<?") == 0 || xml.compare(i, 4, u"<!--") == 0) {
+      if (in_name) return false;
+      const bool comment = xml[i + 1] == u'!';
+      const size_t end = xml.find(comment ? u"-->" : u"?>", i + 2);
+      if (end == std::u16string::npos) return false;
+      i = end + (comment ? 3 : 2);
+      continue;
+    }
+    if (xml.compare(i, 2, u"<!") == 0) return false;
+    const bool closing = xml.compare(i, 2, u"</") == 0;
+    size_t cursor = i + (closing ? 2 : 1), start = cursor;
+    while (cursor < xml.size() && !space(xml[cursor]) && xml[cursor] != u'/' && xml[cursor] != u'>') ++cursor;
+    const std::u16string tag = xml.substr(start, cursor - start);
+    if (tag.empty() || tag.find(u':') != std::u16string::npos) return false;
+    char16_t quote = 0;
+    while (cursor < xml.size() && (quote || xml[cursor] != u'>')) {
+      if (quote ? xml[cursor] == quote : xml[cursor] == u'"' || xml[cursor] == u'\'')
+        quote = quote ? 0 : xml[cursor];
+      ++cursor;
+    }
+    if (cursor >= xml.size()) return false;
+    const bool empty = !closing && xml[cursor - 1] == u'/';
+    i = cursor + 1;
+    if (closing) {
+      if (open.empty() || open.back() != tag) return false;
+      open.pop_back();
+      in_name = false;
+      continue;
+    }
+    if (in_name) return false;
+    if (open.empty() && (++roots > 1 || tag != u"WLANProfile")) return false;
+    if (open.size() == 1 && tag == u"name") {
+      if (++names > 1 || empty) return false;
+      in_name = true;
+    }
+    if (!empty) open.push_back(tag);
+  }
+  return open.empty() && roots == 1 && names == 1 && name == profile;
+}
+
 inline int32_t Dispatch(Backend& backend, uint32_t op,
                         const std::vector<uint8_t>& request,
                         std::vector<uint8_t>* reply) {
@@ -251,6 +320,7 @@ inline int32_t Dispatch(Backend& backend, uint32_t op,
       if (!reader.GetBig32(&timeout_ms) || timeout_ms == 0 ||
           timeout_ms > kMaxTimeoutMs || !reader.Done())
         return kInvalid;
+      if (!OwnProfileName(profile) || !ProfileXmlNamed(xml, profile)) return kInvalid;
       int32_t result = backend.Connect(
           static_cast<int32_t>(raw_index), xml, profile, has_bssid != 0,
           has_bssid ? bssid.data() : nullptr, timeout_ms);
@@ -267,7 +337,7 @@ inline int32_t Dispatch(Backend& backend, uint32_t op,
           !reader.GetOptStr16(&has_restore, &restore, kMaxProfileChars) ||
           !reader.Done())
         return kInvalid;
-      if ((has_remove && remove.empty()) || (has_restore && restore.empty()))
+      if ((has_remove && !OwnProfileName(remove)) || (has_restore && restore.empty()))
         return kInvalid;
       bool ok = backend.Disconnect(static_cast<int32_t>(raw_index), has_remove,
                                    remove, has_restore, restore);
@@ -287,7 +357,8 @@ inline int32_t Dispatch(Backend& backend, uint32_t op,
           !reader.GetOptStr16(&has_xml, &xml, kMaxXmlChars) ||
           !reader.GetStr16(&profile, kMaxProfileChars) || !reader.Done())
         return kInvalid;
-      if (has_xml && xml.empty()) return kInvalid;
+      if (!OwnProfileName(profile) || (has_xml && !ProfileXmlNamed(xml, profile)))
+        return kInvalid;
       bool ok = backend.StoreProfile(static_cast<int32_t>(raw_index), has_xml,
                                      xml, profile);
       PutU8(reply, ok ? 1 : 0);
