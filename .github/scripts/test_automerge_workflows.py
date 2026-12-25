@@ -308,7 +308,8 @@ class QueueWorkflows(unittest.TestCase):
         self.assertTrue(minute.isdigit() and minute not in {'0', '30'} and hour.isdigit())
         self.assertEqual(rest, ['*', '*', '*'])
         self.assertEqual(events['workflow_dispatch']['inputs'],
-                         {'dry_run': {'description': 'List the issues that would be closed without changing them',
+                         {'dry_run': {'description': 'List the issues and draft pull requests that would be '
+                                                     'closed without changing them',
                                       'type': 'boolean', 'default': True}})
         self.assertEqual(doc['permissions'], {'contents': 'read'})
         self.assertEqual(doc['concurrency'], {'group': 'inactive-issues', 'cancel-in-progress': False})
@@ -317,12 +318,12 @@ class QueueWorkflows(unittest.TestCase):
         self.assertNotIn('permissions', job)
         self.assertEqual(job['runs-on'], 'ubuntu-24.04')
         self.assertLessEqual(job['timeout-minutes'], 30)
-        checkout, name, token, close = job['steps']
+        checkout, name, token, close, drafts = job['steps']
         self.assertEqual(checkout['uses'], 'actions/checkout@v4')
         self.assertEqual(checkout['with'], {'ref': '${{ github.event.repository.default_branch }}',
                                             'persist-credentials': False, 'sparse-checkout': '.github/scripts'})
         self.assertEqual(name['run'], 'echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"')
-        # The same App identity and secret as the other bot workflows, issues only.
+        # The same App identity and secret as the other bot workflows, issues and pull requests only.
         self.assertEqual(token['uses'],
                          'actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349')
         self.assertNotIn('if', token)
@@ -330,7 +331,8 @@ class QueueWorkflows(unittest.TestCase):
                                          'private-key': '${{ secrets.GESHER_BOT_PRIVATE_KEY }}',
                                          'owner': '${{ github.repository_owner }}',
                                          'repositories': '${{ steps.repo.outputs.name }}',
-                                         'permission-issues': 'write'})
+                                         'permission-issues': 'write',
+                                         'permission-pull-requests': 'write'})
         self.assertEqual(close['uses'], 'actions/github-script@v7')
         self.assertEqual(close['with']['github-token'], '${{ steps.gesher-bot.outputs.token }}')
         self.assertEqual(close['env'], {
@@ -339,6 +341,16 @@ class QueueWorkflows(unittest.TestCase):
         self.assertIn("require('./.github/scripts/inactive-issues.js')", close['with']['script'])
         self.assertIn("dryRun: process.env.DRY_RUN !== 'false'", close['with']['script'])
         self.assertNotIn('${{', close['with']['script'])
+        # Draft pull requests: the same App token, identity check and dry run, also after a failed issue close.
+        self.assertNotIn('if', close)
+        self.assertEqual(drafts['if'], "${{ !cancelled() && steps.gesher-bot.outcome == 'success' }}")
+        self.assertEqual(drafts['uses'], 'actions/github-script@v7')
+        self.assertEqual(drafts['with']['github-token'], '${{ steps.gesher-bot.outputs.token }}')
+        self.assertEqual(drafts['env'], close['env'])
+        self.assertIn("require('./.github/scripts/inactive-drafts.js')", drafts['with']['script'])
+        self.assertIn("dryRun: process.env.DRY_RUN !== 'false'", drafts['with']['script'])
+        self.assertIn('appSlug: process.env.GESHER_BOT_SLUG', drafts['with']['script'])
+        self.assertNotIn('${{', drafts['with']['script'])
 
     def test_non_pr_required_checks_reject_every_skip(self):
         for workflow, gate in [('ci', 'ci-required'), ('arm64-windows', 'arm64-required')]:

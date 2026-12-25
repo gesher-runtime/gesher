@@ -2,7 +2,8 @@
 
 // Closes open issues with no activity for INACTIVE_DAYS days as not planned,
 // after a short English comment that explains how to report the problem again.
-// Pull requests are never touched. See inactive-issues.md.
+// Pull requests are never touched here; inactive-drafts.js handles draft pull
+// requests. See inactive-issues.md.
 
 const APP_SLUG = 'gesher-runtime-automation';
 const INACTIVE_DAYS = 30;
@@ -49,9 +50,9 @@ function isInactive(issue, cutoff) {
 // nothing happened on the issue after it: a reopen, edit or label change moves
 // updated_at (GitHub clears closed_at when an issue is reopened).
 const REUSE_SLACK_MS = 60 * 1000;
-function needsNotice(issue, comments, botLogin) {
+function needsNotice(issue, comments, botLogin, marker = MARKER) {
   const last = comments[comments.length - 1];
-  if (!last || !String(last.body || '').includes(MARKER) || last.user?.login !== botLogin) return true;
+  if (!last || !String(last.body || '').includes(marker) || last.user?.login !== botLogin) return true;
   return !(Date.parse(issue.updated_at) - Date.parse(last.created_at) <= REUSE_SLACK_MS);
 }
 
