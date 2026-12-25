@@ -5,6 +5,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 from pathlib import Path
+import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -112,6 +114,61 @@ class PinnedDownload(unittest.TestCase):
                 self.assertEqual(self.server.requests.count(f'/final-{status}'), 1)
         self.sleep.assert_not_called()
 
+    def test_other_5xx_falls_through_to_the_next_mirror(self):
+        for status in (501, 505, 520, 522, 599):
+            with self.subTest(status=status):
+                odd = self.serve(f'/odd-{status}', reply(status), reply(200, b'never asked again'))
+                good = self.serve(f'/good-{status}', reply(200, PAYLOAD))
+                self.assertEqual(pinned_download.fetch([odd, good], timeout=5), PAYLOAD)
+                self.assertEqual(self.server.requests[-2:], [f'/odd-{status}', f'/good-{status}'])
+        self.sleep.assert_not_called()
+
+    def test_other_5xx_mirror_is_dropped_while_a_busy_one_is_retried(self):
+        busy = self.serve('/busy-first', reply(503), reply(200, PAYLOAD))
+        odd = self.serve('/odd-second', reply(501))
+        self.assertEqual(pinned_download.fetch([busy, odd], timeout=5), PAYLOAD)
+        self.assertEqual(self.server.requests, ['/busy-first', '/odd-second', '/busy-first'])
+        self.assertBackoff(1)
+
+    def test_other_5xx_on_the_last_mirror_is_final(self):
+        missing = self.serve('/gone', reply(404))
+        odd = self.serve('/odd-last', reply(505), reply(200, PAYLOAD))
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            pinned_download.fetch([missing, odd], timeout=5)
+        self.assertEqual(caught.exception.code, 505)
+        self.assertEqual(self.server.requests, ['/gone', '/odd-last'])
+        self.sleep.assert_not_called()
+
+    def test_wait_budget_cuts_retry_after_and_fails_with_label_and_last_error(self):
+        url = self.serve('/outage', reply(503, b'Backend.max_conn reached', headers={'Retry-After': '60'}))
+        with self.assertRaises(pinned_download.DownloadFailed) as caught:
+            pinned_download.fetch(url, timeout=5, label='outage.jar')
+        delays = self.delays()
+        self.assertEqual(delays, [60.0, pinned_download.WAIT_BUDGET - 60.0])
+        self.assertEqual(sum(delays), pinned_download.WAIT_BUDGET)
+        self.assertEqual(len(self.server.requests), 3)
+        message = str(caught.exception)
+        self.assertIn('outage.jar', message)
+        self.assertIn('HTTP Error 503', message)
+        self.assertIsInstance(caught.exception.__cause__, urllib.error.HTTPError)
+
+    def test_wait_budget_bounds_backoff_too(self):
+        url = self.serve('/slow-outage', reply(502))
+        with mock.patch.object(pinned_download, 'BACKOFF', (40, 40, 40, 40)), \
+                mock.patch.object(pinned_download, 'JITTER', 0):
+            with self.assertRaisesRegex(pinned_download.DownloadFailed, 'slow-outage.*HTTP Error 502'):
+                pinned_download.fetch(url, timeout=5)
+        self.assertEqual(self.delays(), [40, 40, 10])
+        self.assertEqual(len(self.server.requests), 4)
+
+    def test_default_backoff_stays_within_the_budget(self):
+        url = self.serve('/flaky', reply(500))
+        with mock.patch.object(pinned_download.random, 'uniform', side_effect=lambda low, high: high):
+            with self.assertRaises(urllib.error.HTTPError):
+                pinned_download.fetch(url, timeout=5)
+        self.assertEqual(self.delays(), [2.5, 5.0, 10.0, 20.0])
+        self.assertLess(sum(self.delays()), pinned_download.WAIT_BUDGET)
+
     def test_retry_after_seconds_is_respected_and_capped(self):
         url = self.serve('/later', reply(429, headers={'Retry-After': '7'}), reply(200, PAYLOAD))
         self.assertEqual(pinned_download.fetch(url, timeout=5), PAYLOAD)
@@ -149,6 +206,41 @@ class PinnedDownload(unittest.TestCase):
                 with mock.patch.object(urllib.request, 'urlopen', side_effect=transport):
                     self.assertEqual(pinned_download.fetch(url, timeout=5), PAYLOAD)
                 self.assertEqual(calls, [url, url])
+
+    def transport_failure(self, error, urls, answer=PAYLOAD):
+        calls = []
+
+        def transport(target, timeout):
+            calls.append(target)
+            if len(calls) == 1:
+                raise error
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = answer
+            return response
+
+        with mock.patch.object(urllib.request, 'urlopen', side_effect=transport):
+            return pinned_download.fetch(urls, timeout=5), calls
+
+    def test_permanent_connection_failures_are_not_retried(self):
+        certificate = urllib.error.URLError(ssl.SSLCertVerificationError(1, 'certificate verify failed'))
+        unknown = urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, 'Name or service not known'))
+        for error in (certificate, unknown):
+            with self.subTest(reason=type(error.reason).__name__):
+                with self.assertRaises(urllib.error.URLError) as caught:
+                    self.transport_failure(error, 'https://pinned.invalid/a')
+                self.assertIs(caught.exception, error)
+                self.sleep.assert_not_called()
+                result, calls = self.transport_failure(error, ['https://one.invalid/a', 'https://two.invalid/a'])
+                self.assertEqual(result, PAYLOAD)
+                self.assertEqual(calls, ['https://one.invalid/a', 'https://two.invalid/a'])
+                self.sleep.assert_not_called()
+
+    def test_temporary_name_resolution_failure_is_retried(self):
+        error = urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution'))
+        result, calls = self.transport_failure(error, 'https://pinned.invalid/a')
+        self.assertEqual(result, PAYLOAD)
+        self.assertEqual(calls, ['https://pinned.invalid/a'] * 2)
+        self.assertBackoff(1)
 
     def test_partial_body_is_discarded_before_retry(self):
         url = self.serve('/short', reply(200, PAYLOAD[:8], length=len(PAYLOAD)), reply(200, PAYLOAD))

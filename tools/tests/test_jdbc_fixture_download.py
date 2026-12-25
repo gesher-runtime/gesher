@@ -98,6 +98,11 @@ class JdbcFixtureDownload(unittest.TestCase):
             with self.subTest(status=status):
                 self.exercise([(status, b'unavailable'), (200, PAYLOAD)], calls=2)
 
+    def test_other_5xx_falls_through_to_verified_mirror(self):
+        for status in (501, 505, 520):
+            with self.subTest(status=status):
+                self.exercise([(status, b'unavailable'), (200, PAYLOAD)], calls=2)
+
     def test_network_failure_uses_verified_mirror(self):
         self.exercise([(200, PAYLOAD)], calls=2, network_error=True)
 
