@@ -99,6 +99,29 @@ std::u16string ReadOptStr(const std::vector<uint8_t>& reply, bool* present) {
   return value;
 }
 
+const std::u16string kTestXml =
+    u"<?xml version=\"1.0\"?>\n<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">"
+    u"<name>Gesher-test</name><SSIDConfig><SSID><name>Other</name></SSID></SSIDConfig>"
+    u"<MSM><security><sharedKey><keyMaterial>a&amp;b</keyMaterial></sharedKey></security></MSM></WLANProfile>";
+
+std::vector<uint8_t> ConnectRequest(const std::u16string& xml, const std::u16string& profile) {
+  std::vector<uint8_t> req;
+  wb::PutBig32(&req, 6);
+  wb::PutStr16(&req, xml, wb::kMaxXmlChars);
+  wb::PutStr16(&req, profile, wb::kMaxProfileChars);
+  wb::PutU8(&req, 0);
+  wb::PutBig32(&req, 1000);
+  return req;
+}
+
+std::vector<uint8_t> StoreRequest(bool has_xml, const std::u16string& xml, const std::u16string& profile) {
+  std::vector<uint8_t> req;
+  wb::PutBig32(&req, 6);
+  wb::PutOptStr16(&req, has_xml, xml, wb::kMaxXmlChars);
+  wb::PutStr16(&req, profile, wb::kMaxProfileChars);
+  return req;
+}
+
 uint32_t ReadU32(const std::vector<uint8_t>& reply) {
   wb::Reader reader(reply.data(), reply.size());
   uint32_t value = 0;
@@ -144,14 +167,14 @@ int main() {
   // kConnect (with and without BSSID)
   req.clear();
   wb::PutBig32(&req, 6);
-  Check(wb::PutStr16(&req, u"<WLANProfile/>", wb::kMaxXmlChars), "encode xml");
+  Check(wb::PutStr16(&req, kTestXml, wb::kMaxXmlChars), "encode xml");
   Check(wb::PutStr16(&req, u"Gesher-test", wb::kMaxProfileChars), "encode profile");
   wb::PutU8(&req, 1);
   for (uint8_t b : {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}) req.push_back(b);
   wb::PutBig32(&req, 30000);
   Check(wb::Dispatch(backend, wb::kConnect, req, &reply) == wb::kOk, "connect ok");
   Check(static_cast<int32_t>(ReadU32(reply)) == -1 && backend.last_if == 6 &&
-            backend.last_xml == u"<WLANProfile/>" && backend.last_profile == u"Gesher-test" &&
+            backend.last_xml == kTestXml && backend.last_profile == u"Gesher-test" &&
             backend.last_has_bssid && backend.last_bssid[0] == 0xaa &&
             backend.last_bssid[5] == 0xff && backend.last_timeout_ms == 30000,
         "connect fields");
@@ -192,7 +215,8 @@ int main() {
   // kStoreProfile (store and delete)
   req.clear();
   wb::PutBig32(&req, 6);
-  Check(wb::PutOptStr16(&req, true, u"<xml/>", wb::kMaxXmlChars), "encode xml");
+  Check(wb::PutOptStr16(&req, true, u"<WLANProfile><name>Gesher-s1</name></WLANProfile>",
+                        wb::kMaxXmlChars), "encode xml");
   Check(wb::PutStr16(&req, u"Gesher-s1", wb::kMaxProfileChars), "encode profile");
   Check(wb::Dispatch(backend, wb::kStoreProfile, req, &reply) == wb::kOk &&
             reply.size() == 1 && reply[0] == 1 && backend.last_has_xml,
@@ -204,6 +228,60 @@ int main() {
   Check(wb::Dispatch(backend, wb::kStoreProfile, req, &reply) == wb::kOk &&
             reply.size() == 1 && reply[0] == 1 && !backend.last_has_xml,
         "delete profile");
+
+  // The host only touches Gesher's own profiles, named as their XML says.
+  std::vector<uint8_t> refused = {0xfe};
+  backend.last_profile.clear();
+  const std::u16string user_xml = u"<WLANProfile><name>HomeNet</name></WLANProfile>";
+  reply = refused;
+  Check(wb::Dispatch(backend, wb::kConnect, ConnectRequest(user_xml, u"HomeNet"), &reply) == wb::kInvalid &&
+            reply.empty() && backend.last_profile.empty(), "connect refuses a non-Gesher profile");
+  Check(wb::Dispatch(backend, wb::kConnect, ConnectRequest(u"<WLANProfile><name>Gesher-</name></WLANProfile>", u"Gesher-"), &reply) == wb::kInvalid,
+        "connect refuses the bare prefix");
+  Check(wb::Dispatch(backend, wb::kStoreProfile, StoreRequest(true, user_xml, u"HomeNet"), &reply) == wb::kInvalid &&
+            backend.last_profile.empty(), "store refuses a non-Gesher profile");
+  Check(wb::Dispatch(backend, wb::kStoreProfile, StoreRequest(false, u"", u"HomeNet"), &reply) == wb::kInvalid &&
+            backend.last_profile.empty(), "delete refuses a non-Gesher profile");
+  req.clear();
+  wb::PutBig32(&req, 6);
+  wb::PutOptStr16(&req, true, u"HomeNet", wb::kMaxProfileChars);
+  wb::PutOptStr16(&req, true, u"HomeNet", wb::kMaxProfileChars);
+  backend.last_remove.clear();
+  Check(wb::Dispatch(backend, wb::kDisconnect, req, &reply) == wb::kInvalid && backend.last_remove.empty(),
+        "disconnect refuses removing a non-Gesher profile");
+  req.clear();
+  wb::PutBig32(&req, 6);
+  wb::PutOptStr16(&req, false, u"", wb::kMaxProfileChars);
+  wb::PutOptStr16(&req, true, u"HomeNet", wb::kMaxProfileChars);
+  Check(wb::Dispatch(backend, wb::kDisconnect, req, &reply) == wb::kOk && backend.last_restore == u"HomeNet",
+        "disconnect still restores the user's own profile");
+  const char16_t* const mismatched[] = {
+      u"<WLANProfile><name>HomeNet</name></WLANProfile>",
+      u"<WLANProfile><name>Gesher-test </name></WLANProfile>",
+      u"<WLANProfile/>",
+      u"<WLANProfile><SSIDConfig><name>Gesher-test</name></SSIDConfig></WLANProfile>",
+      u"<WLANProfile><name>Gesher-test</name><name>HomeNet</name></WLANProfile>",
+      u"<WLANProfile><name>HomeNet</name><name>Gesher-test</name></WLANProfile>",
+      u"<WLANProfile><name><![CDATA[Gesher-test]]></name></WLANProfile>",
+      u"<WLANProfile><name>Gesher&#45;test</name></WLANProfile>",
+      u"<!DOCTYPE p [<!ENTITY n \"HomeNet\">]><WLANProfile><name>Gesher-test</name></WLANProfile>",
+      u"<WLANProfile xmlns:w=\"x\"><w:name>HomeNet</w:name><name>Gesher-test</name></WLANProfile>",
+      u"<WLANProfile><name>Gesher-<!--x-->test</name></WLANProfile>",
+      u"<WLANProfile><name>Gesher-test</name></WLANProfile><WLANProfile><name>HomeNet</name></WLANProfile>",
+      u"<Other><name>Gesher-test</name></Other>",
+      u"<WLANProfile><name>Gesher-test</name>",
+      u"<WLANProfile><name>Gesher-test</WLANProfile></name>",
+      u"x<WLANProfile><name>Gesher-test</name></WLANProfile>",
+  };
+  for (const char16_t* xml : mismatched) {
+    backend.last_profile.clear();
+    Check(wb::Dispatch(backend, wb::kConnect, ConnectRequest(xml, u"Gesher-test"), &reply) == wb::kInvalid &&
+              backend.last_profile.empty(), "connect refuses XML not named as the profile");
+    Check(wb::Dispatch(backend, wb::kStoreProfile, StoreRequest(true, xml, u"Gesher-test"), &reply) == wb::kInvalid &&
+              backend.last_profile.empty(), "store refuses XML not named as the profile");
+  }
+  Check(wb::Dispatch(backend, wb::kConnect, ConnectRequest(kTestXml, u"Gesher-test"), &reply) == wb::kOk,
+        "connect accepts XML named as the profile");
 
   // kCurrentProfile
   req.clear();
