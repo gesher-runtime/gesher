@@ -3,6 +3,7 @@
 // isolated fixture boundary; production redeems through the SYSTEM authority.
 #include "../../compat/binder/desktop_filesystem_wire.h"
 #include "../../compat/binder/desktop_media_wire.h"
+#include "../../compat/binder/desktop_settings_uris.h"
 #include "../../compat/binder/launch_channel.h"
 #include "desktop_location_fixture.h"
 #include <atomic>
@@ -178,7 +179,23 @@ int wmain(int argc, wchar_t **argv) {
        query(fs::kLocationFix, {L"-1", L"10"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
        query(fs::kLocationFix, {L"1", L"1"}, 2, nullptr, &result) == ERROR_INVALID_PARAMETER,
        "reject-malformed-location");
+  {
+    using gesher::binder::desktop_settings::IsAllowedWindowsSettingsUri;
+    Need(IsAllowedWindowsSettingsUri(L"ms-settings:privacy-location") &&
+             IsAllowedWindowsSettingsUri(L"ms-settings:network-wifi") &&
+             IsAllowedWindowsSettingsUri(L"ms-settings:notifications") &&
+             IsAllowedWindowsSettingsUri(L"ms-settings:bluetooth") &&
+             IsAllowedWindowsSettingsUri(L"ms-settings:signinoptions") &&
+             !IsAllowedWindowsSettingsUri(L"ms-settings:privacy-location?extra") &&
+             !IsAllowedWindowsSettingsUri(L"ms-settings:network-wifi?extra") &&
+             !IsAllowedWindowsSettingsUri(L"ms-settings:NETWORK-WIFI") &&
+             !IsAllowedWindowsSettingsUri(L"ms-settings:other") &&
+             !IsAllowedWindowsSettingsUri(L""),
+         "settings-uri-allowlist");
+  }
   Need(query(fs::kOpenUrl, {L"ms-settings:privacy-location?extra"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
+       query(fs::kOpenUrl, {L"ms-settings:network-wifi?extra"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
+       query(fs::kOpenUrl, {L"ms-settings:NETWORK-WIFI"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER &&
        query(fs::kOpenUrl, {L"ms-settings:other"}, 0, nullptr, &result) == ERROR_INVALID_PARAMETER,
        "reject-arbitrary-settings");
   const auto a = root + L"\\original.bin", b = root + L"\\renamed.bin",
