@@ -168,7 +168,8 @@ int wmain(int argc, wchar_t **argv) {
   // (docs/devices.md).
   const auto asked = GetTickCount64();
   Need(query(fs::kLocationStatus, {}, 0, nullptr, &result) == 0 &&
-           ((result.size() == 1 && _wtoi(result[0].c_str()) < 0) ||
+           ((result.size() == 3 && _wtoi(result[0].c_str()) < 0 && !result[1].empty() &&
+             result[2].starts_with(L"thread=")) ||
             (result.size() == 2 && result[0] == L"0" && (result[1] == L"3" || result[1] == L"4"))) &&
            GetTickCount64() - asked < 5000,
        "desktop-location-status");

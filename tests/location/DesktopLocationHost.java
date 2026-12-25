@@ -79,10 +79,28 @@ public final class DesktopLocationHost {
         fails(0x8007000D, "0", "NaN", "45", "20", "NaN", "NaN", "NaN", "NaN", Long.toString(now));
         fails(0x8007000D, "0", "1", "2");
         fails(0x8007000D, "0", "10", "20", "-1", "NaN", "NaN", "NaN", "NaN", Long.toString(now));
+        // A failure names the helper's step and token (issue #964), in a strict shape.
+        fix = new String[]{"-2147023888", "geolocation.access-wait", "thread=own elevation=limited"};
+        try { position(); throw new AssertionError("Accepted a failure"); }
+        catch (WindowsLocation.WindowsException failure) {
+            check(failure.hr == 0x800703F0 && failure.getMessage().equals("Windows location: HRESULT 0x800703F0"
+                    + " at geolocation.access-wait, thread=own elevation=limited"));
+        }
+        fails(0x8007000D, "-2147023888", "geolocation.access-wait");
+        fails(0x8007000D, "-2147023888", "Bad step", "thread=own elevation=limited");
+        fails(0x8007000D, "-2147023888", "geolocation.access-wait", "thread=own\nelevation=limited");
+        fails(0x8007000D, "-2147023888", "geolocation.access-wait", "thread=own elevation=limited", "x");
+        fails(0x8007000D, "0", "geolocation.access-wait", "thread=own elevation=limited");
         for (String[] bad : new String[][]{null, {}, {"0", "99"}, {"1"}, {"0", "4", "extra"}, {"bad"}}) {
             status = bad;
             check(WindowsLocation.refreshAccess() == WindowsLocation.UNAVAILABLE && !WindowsLocation.enabled());
         }
+        status = new String[]{"-2147024846", "location-api.status", "thread=own elevation=default"};
+        check(WindowsLocation.refreshAccess() == WindowsLocation.UNAVAILABLE && WindowsLocation.describe().equals(
+                "unavailable (HRESULT 0x80070032 at location-api.status, thread=own elevation=default), status unknown"));
+        status = new String[]{"-2147024846"};
+        check(WindowsLocation.refreshAccess() == WindowsLocation.UNAVAILABLE
+                && WindowsLocation.describe().equals("unavailable (HRESULT 0x80070032), status unknown"));
         System.out.println("Desktop location client passed with controlled JNI replies, including revocation and settings.");
     }
 }

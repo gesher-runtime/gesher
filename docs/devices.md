@@ -102,6 +102,14 @@ Windows without them (no location service, no Media Foundation) gets clean
   true heading and speed. It makes no claim about the sensor source.
   No coordinates are supplied on timeout, cancellation or denial. No separate
   lookup of a default position or IP fallback runs in this mode.
+- A failed status check or fix answers with its HRESULT, the helper's name for
+  the step that failed (for instance `location-api.status`,
+  `geolocation.access-wait` for Windows' answer to `RequestAccessAsync`,
+  `geolocation.position-wait` for `GetGeopositionAsync`'s) and the helper's
+  token: whether its thread impersonates and the process token's elevation
+  type. The SystemServer's log line carries them ("Windows location: HRESULT
+  0x800703F0 at geolocation.access-wait, thread=own elevation=limited"), so
+  that a diagnostics export shows which Windows call failed (issue #964).
 - Apps still need Android coarse or fine location permission and the relevant
   app operation. Coarse-only apps get locations snapped to a 2 km grid,
   without altitude, speed or bearing.
