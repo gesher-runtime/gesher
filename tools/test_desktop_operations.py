@@ -25,6 +25,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = ROOT / 'app/java/com/gesher/server/DesktopFiles.java'
 WIRE = ROOT / 'compat/binder/desktop_filesystem_wire.h'
+SETTINGS_URIS_HEADER = ROOT / 'compat/binder/desktop_settings_uris.h'
+SETTINGS_INTENTS = ROOT / 'app/java/com/gesher/server/SettingsIntents.java'
+ATM_SERVICE = ROOT / 'app/java/com/gesher/server/ActivityTaskManagerService.java'
+WINDOWS_LOCATION = ROOT / 'app/java/com/gesher/server/WindowsLocation.java'
 
 
 def wire_operations(text: str) -> dict[str, int]:
@@ -54,6 +58,33 @@ def java_constants(text: str) -> dict[str, int]:
     return constants
 
 
+def settings_uri_set(text: str, pattern: str) -> set[str]:
+    return set(re.findall(pattern, text))
+
+
+def check_settings_uris(failures: list[str]) -> int:
+    source_uris: set[str] = set()
+    for path in (SETTINGS_INTENTS, ATM_SERVICE, WINDOWS_LOCATION):
+        source_uris |= settings_uri_set(path.read_text(encoding='utf-8'), r'"(ms-settings:[^"]*)"')
+    java_text = JAVA.read_text(encoding='utf-8')
+    java_block = re.search(r'WINDOWS_SETTINGS_PAGES\s*=\s*java\.util\.Set\.of\((.*?)\);', java_text, re.S)
+    java_uris = settings_uri_set(java_block.group(1), r'"(ms-settings:[^"]*)"') if java_block else set()
+    header_text = SETTINGS_URIS_HEADER.read_text(encoding='utf-8')
+    header_block = re.search(r'kAllowedWindowsSettingsUris\[\]\s*=\s*\{(.*?)\};', header_text, re.S)
+    header_uris = settings_uri_set(header_block.group(1), r'L"(ms-settings:[^"]*)"') if header_block else set()
+    if not source_uris:
+        failures.append('no ms-settings: URIs found in SettingsIntents/ATM/WindowsLocation')
+    if java_uris != source_uris:
+        missing = sorted(source_uris - java_uris)
+        extra = sorted(java_uris - source_uris)
+        failures.append(f'DesktopFiles.WINDOWS_SETTINGS_PAGES mismatch: missing={missing} extra={extra}')
+    if header_uris != source_uris:
+        missing = sorted(source_uris - header_uris)
+        extra = sorted(header_uris - source_uris)
+        failures.append(f'desktop_settings_uris.h mismatch: missing={missing} extra={extra}')
+    return len(source_uris)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -80,12 +111,19 @@ def main() -> int:
             elif used.setdefault(wire[operation], operation) != operation:
                 failures.append(f'line {line_number}: {operation} and {used[wire[operation]]} '
                                 f'share operation {wire[operation]}')
+    settings_count = 0
+    if args.java == JAVA and args.wire == WIRE:
+        settings_count = check_settings_uris(failures)
     for failure in failures:
         print(f'FAIL: {failure}', flush=True)
     if failures or not used:
         print(f'FAIL: desktop operations: {len(failures)} mismatch(es), {len(used)} operations match', flush=True)
         return 1
-    print(f'desktop operations: {len(used)} operations match desktop_filesystem_wire.h', flush=True)
+    if settings_count:
+        print(f'desktop operations: {len(used)} operations match desktop_filesystem_wire.h; '
+              f'{settings_count} ms-settings URIs match', flush=True)
+    else:
+        print(f'desktop operations: {len(used)} operations match desktop_filesystem_wire.h', flush=True)
     return 0
 
 

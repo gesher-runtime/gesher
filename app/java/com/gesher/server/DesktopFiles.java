@@ -94,12 +94,39 @@ public final class DesktopFiles {
         return nativeQuery(LOCATION_FIX, new String[]{Long.toString(Math.min(maxAgeMs, 86_400_000L)),
                 Long.toString(timeoutMs)}, high ? 1 : 0);
     }
+    private static final java.util.Set<String> WINDOWS_SETTINGS_PAGES = java.util.Set.of(
+            "ms-settings:about",
+            "ms-settings:batterysaver",
+            "ms-settings:batterysaver-usagedetails",
+            "ms-settings:bluetooth",
+            "ms-settings:datausage",
+            "ms-settings:dateandtime",
+            "ms-settings:display",
+            "ms-settings:easeofaccess",
+            "ms-settings:easeofaccess-closedcaptioning",
+            "ms-settings:network-airplanemode",
+            "ms-settings:network-status",
+            "ms-settings:network-vpn",
+            "ms-settings:network-wifi",
+            "ms-settings:nightlight",
+            "ms-settings:notifications",
+            "ms-settings:printers",
+            "ms-settings:privacy",
+            "ms-settings:privacy-location",
+            "ms-settings:project",
+            "ms-settings:quiethours",
+            "ms-settings:regionlanguage",
+            "ms-settings:signinoptions",
+            "ms-settings:sound",
+            "ms-settings:storagesense",
+            "ms-settings:typing",
+            "ms-settings:windowsupdate");
     static boolean openUrl(String url) throws IOException {
         if (url == null || url.length() > 32768 || url.indexOf('\0') >= 0 || url.indexOf('\r') >= 0 || url.indexOf('\n') >= 0)
             return false;
         int colon = url.indexOf(':');
         if (colon <= 0) return false;
-        if (!"ms-settings:privacy-location".equals(url)
+        if (!WINDOWS_SETTINGS_PAGES.contains(url)
                 && !java.util.Set.of("http", "https", "mailto", "tel", "sms", "geo")
                         .contains(url.substring(0, colon).toLowerCase(java.util.Locale.ROOT))) return false;
         return answer(nativeQuery(OPEN_URL, new String[]{url}, 0));

@@ -8,6 +8,7 @@
 #include "desktop_filesystem_wire.h"
 #include "desktop_location.h"
 #include "desktop_media_wire.h"
+#include "desktop_settings_uris.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -437,7 +438,7 @@ DWORD Query(uint32_t operation, const std::vector<std::wstring> &args,
           [](wchar_t c) { return c >= L'A' && c <= L'Z' ? c + 32 : c; });
       if (colon == args[0].npos ||
           args[0].find_first_of(L"\r\n") != args[0].npos ||
-          (args[0] != L"ms-settings:privacy-location" &&
+          (!gesher::binder::desktop_settings::IsAllowedWindowsSettingsUri(args[0]) &&
            scheme != L"http" && scheme != L"https" && scheme != L"mailto" &&
            scheme != L"tel" && scheme != L"sms" && scheme != L"geo"))
         return ERROR_INVALID_PARAMETER;

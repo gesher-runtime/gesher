@@ -9,7 +9,14 @@ import java.util.Arrays;
 public final class DesktopLocationHost {
     private static String[] status = {"0", "4"};
     private static String[] fix;
+    private static final java.util.Set<String> ALLOWED_SETTINGS = java.util.Set.of(
+            "ms-settings:privacy-location",
+            "ms-settings:network-wifi",
+            "ms-settings:notifications",
+            "ms-settings:bluetooth",
+            "ms-settings:signinoptions");
     private static int reads, opens;
+    private static String lastOpened;
     private static final String[] DENIED = {"-2147024891"};
 
     static String[] query(int op, String[] args, int flags) throws IOException {
@@ -21,8 +28,9 @@ public final class DesktopLocationHost {
             reads++;
             return fix;
         }
-        if (op == 10 && Arrays.equals(args, new String[]{"ms-settings:privacy-location"}) && flags == 0) {
+        if (op == 10 && args.length == 1 && ALLOWED_SETTINGS.contains(args[0]) && flags == 0) {
             opens++;
+            lastOpened = args[0];
             return new String[]{"1"};
         }
         throw new AssertionError("Unexpected desktop operation " + op);
@@ -64,9 +72,21 @@ public final class DesktopLocationHost {
         WindowsLocation.sPromptEnable = label -> true;
         WindowsLocation.maybePromptEnable("fixture", null);
         WindowsLocation.maybePromptEnable("fixture", null);
-        check(opens == 1);
+        check(opens == 1 && "ms-settings:privacy-location".equals(lastOpened));
+        for (String page : new String[]{
+                "ms-settings:network-wifi",
+                "ms-settings:notifications",
+                "ms-settings:bluetooth",
+                "ms-settings:signinoptions"}) {
+            int before = opens;
+            check(DesktopFiles.openUrl(page) && opens == before + 1 && page.equals(lastOpened));
+        }
+        int beforeDenied = opens;
         check(!DesktopFiles.openUrl("ms-settings:privacy-location?other"));
+        check(!DesktopFiles.openUrl("ms-settings:network-wifi?extra"));
+        check(!DesktopFiles.openUrl("ms-settings:NETWORK-WIFI"));
         check(!DesktopFiles.openUrl("ms-settings:other"));
+        check(opens == beforeDenied);
         status = new String[]{"0", "3"};
         check(WindowsLocation.refreshAccess() == WindowsLocation.ALLOWED);
         check(!WindowsLocation.mayUseCached(point));
