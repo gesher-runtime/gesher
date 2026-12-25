@@ -54,13 +54,45 @@ int wmain(int argc, wchar_t** argv) {
   // (nfc_refusal.h); 0 on any failure. An exchange that failed part-way leaves
   // the pipe out of step (a late answer would be read as the next question's),
   // so every later question is refused, as binderd drops a failed channel.
+  const auto wait_policy = [] {
+    struct Timer {
+      HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                             TIMER_MODIFY_STATE | SYNCHRONIZE);
+      ~Timer() { if (handle) CloseHandle(handle); }
+    };
+    thread_local Timer timer;
+    LARGE_INTEGER due{};
+    due.QuadPart = -10000;  // 1 ms
+    if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) ||
+        WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0) {
+      Sleep(1);
+    }
+  };
+  const auto transfer_policy = [&](void* data, DWORD size, bool write, ULONGLONG deadline) {
+    auto* cursor = static_cast<BYTE*>(data);
+    while (size != 0) {
+      if (GetTickCount64() >= deadline) return false;
+      DWORD moved = 0;
+      const BOOL ok = write ? WriteFile(policy, cursor, size, &moved, nullptr)
+                            : ReadFile(policy, cursor, size, &moved, nullptr);
+      if (ok && moved != 0) {
+        cursor += moved;
+        size -= moved;
+      } else if (!ok && GetLastError() != ERROR_NO_DATA) {
+        return false;
+      } else {
+        wait_policy();
+      }
+    }
+    return true;
+  };
   const auto answer = [&](Policy request) -> uint32_t {
     std::lock_guard guard(policy_mutex);
     if (policy_broken) return 0;
     uint32_t allowed = 0;
     const auto deadline = GetTickCount64() + 1500;
-    if (gesher::binder_bootstrap::Transfer(policy, &request, sizeof(request), true, deadline) &&
-        gesher::binder_bootstrap::Transfer(policy, &allowed, sizeof(allowed), false, deadline)) {
+    if (transfer_policy(&request, sizeof(request), true, deadline) &&
+        transfer_policy(&allowed, sizeof(allowed), false, deadline)) {
       return allowed;
     }
     policy_broken = true;

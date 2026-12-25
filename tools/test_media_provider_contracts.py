@@ -18,15 +18,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import http.client
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
-import urllib.error
+
+import pinned_download
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION = ('MediaStoreIndex', 'SharedStorageOwnership')
@@ -59,20 +58,9 @@ def fetch(cache: Path, name: str) -> Path:
                     'org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar')
         urls.append('https://repo1.maven.org/maven2/'
                     'org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar')
-    for index, candidate in enumerate(urls):
-        try:
-            with urllib.request.urlopen(candidate, timeout=120) as response:
-                data = response.read()
-            break
-        except urllib.error.HTTPError as error:
-            print(f'{name}: HTTP {error.code} from {candidate}', flush=True)
-            error.close()
-            if index + 1 == len(urls) or (error.code not in (404, 429) and not 500 <= error.code < 600):
-                raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
-            if index + 1 == len(urls):
-                raise
-    # Content failures never trigger a mirror request or publish unverified bytes.
+    data = pinned_download.fetch(urls, timeout=120, label=name)
+    # Transport failures are retried; content failures never trigger a retry,
+    # a mirror request or publication of unverified bytes.
     actual = hashlib.sha256(data).hexdigest()
     if actual != digest:
         raise RuntimeError(f'{name}: SHA-256 {actual} does not match the pinned {digest}')

@@ -16,8 +16,8 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
-import urllib.request
 
+import pinned_download
 from test_stdio_contracts import ROOT, adapter_source
 
 # build-mingw-w64.sh in llvm-mingw's immutable 20261006 release selects this
@@ -49,8 +49,7 @@ def parser_sources(folder: Path, supplied: Path | None) -> Path:
         if not supplied:
             url = ("https://raw.githubusercontent.com/mingw-w64/mingw-w64/" +
                    PARSER_REVISION + "/mingw-w64-crt/stdio/" + name)
-            with urllib.request.urlopen(url, timeout=60) as response:
-                path.write_bytes(response.read())
+            path.write_bytes(pinned_download.fetch(url, timeout=60, label=name))
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise ValueError("pinned MinGW parser source differs: " + name)
     return source

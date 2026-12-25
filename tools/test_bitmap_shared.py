@@ -18,7 +18,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-import urllib.request
+import pinned_download
 from test_codec_lifecycle_contracts import method
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +47,7 @@ def main() -> int:
         reference = {}
         for name, (relative, expected) in SOURCES.items():
             raw = (args.reference_dir / name).read_bytes() if args.reference_dir else base64.b64decode(
-                urllib.request.urlopen(PIN + relative + "?format=TEXT", timeout=45).read())
+                pinned_download.fetch(PIN + relative + "?format=TEXT", timeout=45, label=name))
             actual = hashlib.sha256(raw).hexdigest()
             if actual != expected: raise SystemExit("Pinned Android source mismatch: " + name + " " + actual)
             reference[name] = raw.decode()
