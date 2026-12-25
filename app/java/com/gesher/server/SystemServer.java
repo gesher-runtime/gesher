@@ -441,17 +441,33 @@ public final class SystemServer {
         // No application process can observe a half-cleared installation after
         // a private authority restart. Recovery precedes on-demand admission.
         if (ProtectedRuntime.enabled()) {
+            // Elapsed times of these phases (StartupTiming): they run on every start
+            // of a protected device, before it is ready.
+            long recoverStart = SystemClock.uptimeMillis();
             PrivateDataActions.recover(created.pm);
+            log(StartupTiming.phase("data-recovery", SystemClock.uptimeMillis() - recoverStart));
             // A clear may commit and remove its Java journal just before the
             // authority exits. Reconcile the durable native directory identities
             // after Java rollback/cleanup, while no application can be admitted.
+            long restoreStart = SystemClock.uptimeMillis();
+            int restored = 0, slow = 0;
             for (ApkPackage pkg : created.pm.packages()) {
-                if (pkg.uid() >= android.os.Process.FIRST_APPLICATION_UID &&
-                        !created.pm.isRemovalPending(pkg.packageName) &&
-                        !Installer.startupIncompleteRemovals().contains(pkg.packageName) &&
-                        !Zygote.changeProtectedInstallation(pkg, false))
+                if (pkg.uid() < android.os.Process.FIRST_APPLICATION_UID ||
+                        created.pm.isRemovalPending(pkg.packageName) ||
+                        Installer.startupIncompleteRemovals().contains(pkg.packageName)) continue;
+                long start = SystemClock.uptimeMillis();
+                boolean changed = Zygote.changeProtectedInstallation(pkg, false);
+                restored++;
+                String slowLine = StartupTiming.slowInstallation(pkg.packageName,
+                        SystemClock.uptimeMillis() - start);
+                if (slowLine != null) {
+                    slow++;
+                    log(slowLine);
+                }
+                if (!changed)
                     throw new IOException("Cannot recover private installation: " + pkg.packageName);
             }
+            log(StartupTiming.restoreTotal(SystemClock.uptimeMillis() - restoreStart, restored, slow));
         }
         if (persistent && protectedDevice && cohostControl == null) {
             cohostControl = new CohostOwnerService(created.pm, created.atm.permissionRequests(),
@@ -461,7 +477,9 @@ public final class SystemServer {
         // Host installation can precede the first application bind. Initialize the
         // server's writable region and real package-cache nonce before publishing APIs.
         created.am.invalidatePermissionCaches();
+        long storageStart = SystemClock.uptimeMillis();
         ExternalStorageAccess.syncAll(created.pm);
+        log(StartupTiming.phase("storage-sync", SystemClock.uptimeMillis() - storageStart));
         startAppProcessesOnDemand(created.atm, created.pm, pinnedInputs, vmCommandLine);
         Installer installer = persistent ? Installer.create(created.pm, created.atm) : null;
         if (!persistent) {

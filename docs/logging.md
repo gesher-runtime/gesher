@@ -168,6 +168,36 @@ They contain no file paths, user identities or saved URIs. Older builds reported
 all these operations under `data.desktop-token-user`; that older stage alone
 does not identify which one failed.
 
+### Startup timing
+
+`system_server.log` interleaves two kinds of line. Records written through
+liblog's stderr echo (`android.util.Log`, ART and other native logging) start
+with a timestamp. The system server's own `system_server:` lines
+(`SystemServer.log`, written straight to `System.out`) do not, in the portable
+and the protected runtime alike. So startup phases that can take seconds log
+their own elapsed milliseconds (`StartupTiming`), which do not depend on the
+lines around them:
+
+```
+system_server: startup timing: data-recovery elapsed_ms=12
+system_server: startup timing: install-restore com.example elapsed_ms=2400
+protected authority: install-restore com.example total_ms=2410 refresh_ms=812 grants_ms=1540 revoked_entries=5321 data_mode=private
+system_server: startup timing: install-restore elapsed_ms=13950 packages=14 slow=3
+system_server: startup timing: storage-sync elapsed_ms=80
+```
+
+On a protected device, `data-recovery` is `PrivateDataActions.recover` and
+`install-restore` is the restore of every installation with the protected
+authority, one per package, at each start. A restore that takes 250 ms or more
+is logged with its package, and the authority appends its own record for it:
+the whole restore (`total_ms`), the refresh of the private data identities
+(`refresh_ms`), the desktop user's grants on the package's data (`grants_ms`;
+for a private package these are revoked object by object, `revoked_entries`
+objects), and the package's data mode (`private`, `desktop`, `deferred` for a
+pending isolation transition, or `none`). `storage-sync` is
+`ExternalStorageAccess.syncAll`, in every mode. The lines hold only fixed
+words, numbers and a package name, so filtered export keeps them whole.
+
 ### Filtered export from the Control Center
 
 The **Export diagnostics…** button, protected-folder export offer and error-dialog

@@ -603,12 +603,16 @@ DWORD RevokeTreeExact(const std::wstring& path, PSID trustee, unsigned depth, un
 
 }  // namespace
 
-DWORD RevokeTree(const std::wstring& path, PSID trustee) {
+DWORD RevokeTree(const std::wstring& path, PSID trustee, unsigned* visited) {
+  if (visited) *visited = 0;
   if (!trustee || !IsValidSid(trustee)) return ERROR_INVALID_PARAMETER;
   std::lock_guard<std::mutex> lock(g_acl_lock);
-  unsigned remaining = 100000;
+  constexpr unsigned kLimit = 100000;
+  unsigned remaining = kLimit;
   std::wstring full; const DWORD status = AclTreePath(path, &full);
-  return status == ERROR_SUCCESS ? RevokeTreeExact(full, trustee, 64, &remaining, true) : status;
+  const DWORD result = status == ERROR_SUCCESS ? RevokeTreeExact(full, trustee, 64, &remaining, true) : status;
+  if (visited) *visited = kLimit - remaining;
+  return result;
 }
 
 DWORD RequireNoGrantTree(const std::wstring& path, PSID trustee) {
