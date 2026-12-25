@@ -575,7 +575,10 @@ LSID=g.SAFE_MARKER
         if ($keptFiltered -cne $keptExpected) { throw "Unambiguous record filtering changed: $keptFiltered" }
         # Startup timing (StartupTiming, and the protected authority's slow
         # restore record) holds fixed words, numbers and a package name, so
-        # filtering keeps every line whole (issue #964).
+        # filtering keeps every line whole (issue #964). The log is CRLF, as
+        # on Windows. The filter splits records at LF and keeps the CR in the
+        # record before writing its own line end, so compare record text,
+        # without line-end CRs.
         $timingSource = Join-Path $scratch 'timing'
         [void][IO.Directory]::CreateDirectory($timingSource)
         $timingLog = @(
@@ -587,7 +590,8 @@ LSID=g.SAFE_MARKER
         [IO.File]::WriteAllText((Join-Path $timingSource 'system_server.log'), ($timingLog -join "`r`n"))
         $timingTarget = Join-Path $scratch 'timing-filtered'
         if (-not (Write-FilteredDiagnostics $timingSource $timingTarget $true)) { throw 'Startup timing omitted its file' }
-        $timingFiltered = [IO.File]::ReadAllLines((Join-Path $timingTarget 'log-0001.txt')) -join '|'
+        $timingFiltered = @([IO.File]::ReadAllText((Join-Path $timingTarget 'log-0001.txt')).Split("`n") |
+            ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_ }) -join '|'
         if ($timingFiltered -cne ($timingLog -join '|')) { throw "Filtering changed startup timing: $timingFiltered" }
         # Exercise the protected collector boundary too; the ZIP and filtering
         # are production code. Actual UAC/native authentication runs in Windows.
