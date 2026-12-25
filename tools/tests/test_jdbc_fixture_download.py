@@ -3,12 +3,16 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
 from unittest import mock
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pinned_download  # noqa: E402
 
 NAME = 'sqlite-jdbc-3.46.1.3.jar'
 PAYLOAD = b'isolated transport fixture; never loaded as a JDBC driver\n'
@@ -45,7 +49,7 @@ class JdbcFixtureDownload(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
-    def exercise(self, replies, *, failure=None, calls=1, cached=False, network_error=False):
+    def exercise(self, replies, *, failure=None, calls=1, cached=False, network_error=False, sleeps=0):
         # Preserve the real pinned URLs; only the digest and HTTP responses are fixtures.
         real_urlopen = urllib.request.urlopen
         for module in MODULES:
@@ -65,7 +69,8 @@ class JdbcFixtureDownload(unittest.TestCase):
 
                 primary = module.INPUTS[NAME][0]
                 with mock.patch.dict(module.INPUTS, {NAME: (primary, DIGEST)}), \
-                        mock.patch.object(module.urllib.request, 'urlopen', side_effect=transport):
+                        mock.patch.object(urllib.request, 'urlopen', side_effect=transport), \
+                        mock.patch.object(pinned_download.time, 'sleep') as sleep:
                     if failure:
                         with self.assertRaises(failure):
                             module.fetch(cache, NAME)
@@ -75,6 +80,7 @@ class JdbcFixtureDownload(unittest.TestCase):
                         self.assertEqual(target.read_bytes(), PAYLOAD)
                         self.assertEqual(list(cache.iterdir()), [target])
                 self.assertEqual(len(requested), calls)
+                self.assertEqual(sleep.call_count, sleeps)
                 if requested:
                     self.assertEqual(requested[0], primary)
                 if len(requested) >= 2:
@@ -104,9 +110,17 @@ class JdbcFixtureDownload(unittest.TestCase):
     def test_central_rate_limit_and_missing_mirror_use_final_origin(self):
         self.exercise([(429, b'unavailable'), (404, b'not in mirror'), (200, PAYLOAD)], calls=3)
 
-    def test_all_transports_fail_without_cache_publication(self):
-        self.exercise([(429, b'unavailable'), (503, b'unavailable'), (404, b'missing')],
-                      calls=3, failure=urllib.error.HTTPError)
+    def test_all_transports_fail_after_bounded_retries_without_cache_publication(self):
+        # The missing mirror leaves the round; the two busy frontends are retried
+        # in four more rounds before the last error is raised.
+        rounds = len(pinned_download.BACKOFF)
+        self.exercise([(429, b'unavailable'), (503, b'unavailable'), (404, b'missing')]
+                      + [(503, b'unavailable')] * (2 * rounds),
+                      calls=3 + 2 * rounds, sleeps=rounds, failure=urllib.error.HTTPError)
+
+    def test_busy_frontends_are_retried_after_backoff(self):
+        self.exercise([(503, b'unavailable'), (503, b'unavailable'), (503, b'unavailable'),
+                       (200, PAYLOAD)], calls=4, sleeps=1)
 
     def test_permanent_failure_does_not_use_mirror(self):
         for status in (401, 403):
