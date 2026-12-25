@@ -491,7 +491,9 @@ filter with BROWSABLE, e.g. `net.thunderbird.android:/oauth2redirect` or
   `http:` BROWSABLE) find `com.gesher.browser`, a synthetic package with a full
   browser's filter (`com.gesher.server.BrowserPackageSupport`); starting it opens
   the URL with Windows' default browser (`WindowsHost.openUrl`), as any http(s)
-  VIEW nothing else handles.
+  VIEW nothing else handles. An http(s) link that an installed app declares
+  can still be opened in that app from the Control Center's **Open a link in an
+  app** (docs/app-links.md), which runs the same `view` command.
 - **Mail, phone, messaging and map links**: `com.gesher.urihandlers`
   (`com.gesher.server.WindowsUriHandlers`) has one activity per Windows protocol
   handler: `mailto:` (VIEW, SENDTO), `tel:` (VIEW, DIAL), `sms:`/`smsto:` (VIEW,

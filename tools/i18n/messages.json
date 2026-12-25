@@ -817,6 +817,54 @@
       "en": "Could not change \"{0}\".",
       "he": "לא ניתן היה לשנות את \"{0}\"."
     },
+    "cp_open_link_title": {
+      "en": "Open a link in an app",
+      "he": "פתיחת קישור באפליקציה"
+    },
+    "cp_open_link_intro": {
+      "en": "Paste a link that should open in an Android app, such as a confirmation link that arrived by email. Gesher lists the installed apps that declare they open it, even when the link would otherwise open in the PC's browser.",
+      "he": "יש להדביק קישור שצריך להיפתח באפליקציית אנדרואיד, למשל קישור אישור שהגיע בדוא\"ל. גשר יציג את האפליקציות המותקנות שמצהירות שהן פותחות אותו, גם כשהקישור נפתח בדרך כלל בדפדפן של המחשב."
+    },
+    "cp_open_link_find": {
+      "en": "Find apps",
+      "he": "חיפוש אפליקציות"
+    },
+    "cp_open_link_open": {
+      "en": "Open",
+      "he": "פתיחה"
+    },
+    "cp_open_link_invalid": {
+      "en": "Enter a full link that starts with http:// or https://, up to 2048 characters.",
+      "he": "יש להזין קישור מלא שמתחיל ב-http:// או ב-https://, עד 2048 תווים."
+    },
+    "cp_open_link_loading": {
+      "en": "Looking for installed apps that open this link...",
+      "he": "מחפש אפליקציות מותקנות שפותחות את הקישור..."
+    },
+    "cp_open_link_none": {
+      "en": "No installed app opens this link, so it can open only in the PC's browser.",
+      "he": "אף אפליקציה מותקנת לא פותחת את הקישור הזה, ולכן אפשר לפתוח אותו רק בדפדפן של המחשב."
+    },
+    "cp_open_link_choose": {
+      "en": "Choose the app to open the link in:",
+      "he": "יש לבחור את האפליקציה שתפתח את הקישור:"
+    },
+    "cp_open_link_unavailable": {
+      "en": "Gesher could not check which apps open this link. If the Gesher device is stopped, start it and try again.",
+      "he": "גשר לא הצליח לבדוק אילו אפליקציות פותחות את הקישור. אם סביבת גשר כבויה, יש להפעיל אותה ולנסות שוב."
+    },
+    "cp_open_link_opening": {
+      "en": "Opening the link in {0}...",
+      "he": "פותח את הקישור באפליקציה {0}..."
+    },
+    "cp_open_link_failed": {
+      "en": "Could not open the link in {0}.",
+      "he": "לא ניתן היה לפתוח את הקישור באפליקציה {0}."
+    },
+    "cp_open_link_note": {
+      "en": "The app receives the link as if you tapped it on a phone. Windows may ask for administrator approval first.",
+      "he": "האפליקציה מקבלת את הקישור כאילו הוא נלחץ בטלפון. ייתכן ש-Windows יבקש קודם אישור מנהל."
+    },
     "cp_access_title": {
       "en": "Special app access (on Android, you allow these in Settings):",
       "he": "הרשאות גישה מיוחדות (באנדרואיד מאשרים אותן בהגדרות):"
@@ -1783,6 +1831,8 @@
     "android_install_summary": {"en": "Choose an APK or Android package to install", "he": "בחירת קובץ APK או חבילת התקנה של Android"},
     "android_apps_more": {"en": "Advanced", "he": "אפשרויות נוספות"},
     "android_network_summary": {"en": "Network settings for installed apps", "he": "הגדרות רשת של אפליקציות מותקנות"},
+    "android_open_link": {"en": "Open a link in an app", "he": "פתיחת קישור באפליקציה"},
+    "android_open_link_summary": {"en": "Choose the app that opens a link, as on a phone", "he": "בחירת האפליקציה שתפתח קישור, כמו בטלפון"},
     "android_apps_count_suffix": {"en": "installed apps", "he": "אפליקציות מותקנות"},
     "android_settings_icon_desc": {"en": "Open device settings", "he": "פתיחת הגדרות המכשיר"},
     "android_battery": {"en": "Battery", "he": "סוללה"},

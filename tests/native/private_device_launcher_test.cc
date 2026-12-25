@@ -2143,6 +2143,21 @@ int wmain(int argc, wchar_t** argv) {
   Check(Route({L"open-by-default", L"org.example.app", L"select", L"example.com"}) == ERROR_ACCESS_DENIED &&
       captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
       "selecting an app's link still requires elevation");
+  constexpr auto targets = PrivateDeviceOperation::kViewTargets;
+  Check(static_cast<uint32_t>(targets) == 18 && private_device_wire::Valid(targets, 1) &&
+      !private_device_wire::Valid(targets, 0) && !private_device_wire::Valid(targets, 2) &&
+      !private_device_wire::Sensitive(targets), "the view-targets wire accepts exactly one link for operator case 18");
+  Check(Route({L"view-targets", L"https://links.example/a?b=1&c=%22"}) == ERROR_ACCESS_DENIED &&
+      captured.operation == targets &&
+      captured.arguments == std::vector<std::u16string>{u"https://links.example/a?b=1&c=%22"},
+      "listing the apps that open a link stays on the original authenticated connection");
+  const int before_targets = calls;
+  Check(Route({L"view-targets"}) == ERROR_INVALID_PARAMETER &&
+      Route({L"view-targets", L"https://links.example/", L"extra"}) == ERROR_INVALID_PARAMETER &&
+      calls == before_targets, "a view-targets query without exactly one link never reaches the service");
+  Check(Route({L"view", L"org.example.app", L"https://links.example/"}) == ERROR_ACCESS_DENIED &&
+      captured.operation == PrivateDeviceOperation::kCommand && private_device_wire::Sensitive(captured.operation),
+      "opening the link in an app still requires elevation");
   Check(Route({L"uninstall", L"org.example.app"}) == ERROR_ACCESS_DENIED &&
       captured.operation == PrivateDeviceOperation::kUninstall && private_device_wire::Sensitive(captured.operation),
       "uninstall still requires elevation");

@@ -878,6 +878,7 @@ jobs:
           tests/windows/shell/ControlPanelVisitReportChecks.ps1
           tests/windows/shell/ControlPanelServiceStoppedChecks.ps1
           tests/windows/shell/ControlPanelOpenByDefaultChecks.ps1
+          tests/windows/shell/ControlPanelOpenLinkChecks.ps1
           tests/windows/shell/ControlPanelAccountsChecks.ps1
           tests/windows/shell/UpdateChecks.ps1
           tests/windows/shell/UpdateSignatureChecks.ps1
