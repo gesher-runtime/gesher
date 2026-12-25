@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const inactive = require('./inactive-issues.js');
+const keepOpen = require('./inactive-keep-open-cases.js');
 
 const {APP_SLUG, MARKER, EXEMPT_LABEL, cutoffFor, isExempt, isInactive, needsNotice, closeNotice, run} = inactive;
 const NOW = new Date('2026-12-23T18:00:00Z');
@@ -62,6 +63,7 @@ function fakeGithub(issues, {comments = {}, failClose = new Set(), changed = {}}
 }
 
 const noSleep = async () => {};
+const OPENED_AT = '2026-09-01T00:00:00Z';
 
 test('the cutoff is exactly 30 days before now and is exclusive', () => {
   assert.equal(cutoffFor(NOW).toISOString(), CUTOFF.toISOString());
@@ -76,15 +78,23 @@ test('pull requests, closed issues and unreadable dates are never inactive issue
   assert.equal(isInactive(issue(1, undefined), CUTOFF), false);
 });
 
-test('an issue labeled keep-open is never inactive, whatever its age', () => {
+test('the age rule ignores labels: keep-open is judged by who applied it', () => {
   assert.equal(EXEMPT_LABEL, 'keep-open');
   const old = '2026-01-01T00:00:00Z';
-  assert.equal(isInactive(issue(1, old, {labels: [{name: 'keep-open'}]}), CUTOFF), false);
-  assert.equal(isInactive(issue(1, old, {labels: [{name: 'bug'}, {name: 'Keep-Open'}]}), CUTOFF), false);
-  assert.equal(isInactive(issue(1, old, {labels: ['keep-open']}), CUTOFF), false);
-  assert.equal(isInactive(issue(1, old, {labels: [{name: 'bug'}, {name: 'keep-open-later'}]}), CUTOFF), true);
-  assert.equal(isInactive(issue(1, old, {labels: []}), CUTOFF), true);
+  assert.equal(isInactive(issue(1, old, {labels: [{name: 'keep-open'}]}), CUTOFF), true);
+  assert.equal(isExempt(issue(1, old, {labels: [{name: 'keep-open'}]})), true);
+  assert.equal(isExempt(issue(1, old, {labels: [{name: 'bug'}, {name: 'Keep-Open'}]})), true);
+  assert.equal(isExempt(issue(1, old, {labels: ['keep-open']})), true);
+  assert.equal(isExempt(issue(1, old, {labels: [{name: 'bug'}, {name: 'keep-open-later'}]})), false);
+  assert.equal(isExempt(issue(1, old, {labels: []})), false);
   assert.equal(isExempt(issue(1, old)), false);
+});
+
+test('only admin, maintain and write roles protect; triage and read do not', () => {
+  for (const [login, role] of Object.entries(keepOpen.ROLES)) {
+    assert.equal(inactive.roleProtects(role), ['owner', 'maintainer', 'writer', 'custom-writer'].includes(login), login);
+  }
+  assert.equal(inactive.roleProtects({}), false);
 });
 
 test('the notice is in English, marked, and points to a new issue on the latest release', () => {
@@ -188,16 +198,63 @@ test('a failed close is reported without its text, and the sweep goes on', async
   assert.equal(core.failed, 'Could not close 1 issue(s): #60.');
 });
 
-test('a keep-open issue is skipped without stopping the listing, also when labeled after the listing', async () => {
-  const github = fakeGithub([
-    issue(70, '2026-09-01T00:00:00Z', {labels: [{name: 'keep-open'}]}),
-    issue(71, '2026-10-01T00:00:00Z'),
-    issue(72, '2026-10-02T00:00:00Z'),
-  ], {changed: {72: {labels: [{name: 'keep-open'}]}}});
-  const core = fakeCore();
-  const result = await run({github, context, core, dryRun: false, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
-  assert.deepEqual(result.closed, [71]);
-  assert.deepEqual(github.calls.filter(([kind]) => kind !== 'get'),
-    [['comment', 71, closeNotice(context.repo)], ['close', 71, 'closed', 'not_planned']]);
-  assert.ok(core.logs.includes('Kept #72: it changed after the listing (labeled keep-open).'));
+test('a keep-open issue from a writer is kept without stopping the listing, also when labeled after the listing',
+  async () => {
+    const github = keepOpen.addKeepOpenApi(fakeGithub([
+      issue(70, '2026-09-01T00:00:00Z', {labels: [{name: 'keep-open'}]}),
+      issue(71, '2026-10-01T00:00:00Z'),
+      issue(72, '2026-10-02T00:00:00Z'),
+    ], {changed: {72: {labels: [{name: 'keep-open'}]}}}), {events: {
+      70: [keepOpen.labeled('writer', '2026-08-01T00:00:00Z')],
+      72: [keepOpen.labeled('owner', '2026-12-23T17:00:00Z')],
+    }});
+    const core = fakeCore();
+    const result = await run({github, context, core, dryRun: false, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
+    assert.deepEqual(result.closed, [71]);
+    assert.deepEqual(github.calls.filter(([kind]) => kind === 'comment' || kind === 'close'),
+      [['comment', 71, closeNotice(context.repo)], ['close', 71, 'closed', 'not_planned']]);
+    assert.ok(core.logs.includes('Kept #70: labeled keep-open by writer (write).'));
+    assert.ok(core.logs.includes('Kept #72: labeled keep-open by owner (admin).'));
+    // Items without the label never read events or permissions.
+    assert.deepEqual(github.calls.filter(([kind]) => kind === 'events'), [['events', 70], ['events', 72]]);
+  });
+
+for (const c of keepOpen.CASES) {
+  test(`keep-open on an issue ${c.name}: ${c.expect}`, async () => {
+    for (const dryRun of [false, true]) {
+      const github = keepOpen.addKeepOpenApi(fakeGithub([issue(80, '2026-10-01T00:00:00Z', {
+        labels: [{name: 'bug'}, {name: 'keep-open'}], created_at: keepOpen.OPENED})]),
+      {events: {80: c.events}, failRole: c.failRole});
+      const core = fakeCore();
+      const result = await run({github, context, core, dryRun, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
+      const writes = github.calls.filter(([kind]) => kind === 'comment' || kind === 'close');
+      if (c.expect === 'closed') {
+        assert.deepEqual(result.closed, [80]);
+        assert.deepEqual(writes, dryRun ? [] : [['comment', 80, closeNotice(context.repo)],
+          ['close', 80, 'closed', 'not_planned']]);
+        assert.ok(core.logs.some((line) => line.startsWith('Ignored keep-open on #80: applied by ')));
+      } else {
+        assert.deepEqual(result.closed, []);
+        assert.deepEqual(writes, []);
+      }
+      assert.deepEqual(result.skipped, c.expect === 'skipped' ? [80] : []);
+      if (c.expect === 'skipped') {
+        assert.equal(core.warnings.length, 1);
+        assert.match(core.warnings[0], /^Skipped #80: could not confirm who labeled it keep-open \(.+\); it is left open/);
+      }
+      assert.equal(core.failed, null);
+      if (c.noLookup) assert.ok(!github.calls.some(([kind]) => kind === 'permission'));
+    }
+  });
+}
+
+test('one permission lookup per login within a run', async () => {
+  const github = keepOpen.addKeepOpenApi(fakeGithub([
+    issue(90, '2026-10-01T00:00:00Z', {labels: [{name: 'keep-open'}]}),
+    issue(91, '2026-10-02T00:00:00Z', {labels: [{name: 'keep-open'}]}),
+  ]), {events: {90: [keepOpen.labeled('writer', OPENED_AT)], 91: [keepOpen.labeled('writer', OPENED_AT)]}});
+  const result = await run({github, context, core: fakeCore(), dryRun: false, appSlug: APP_SLUG, now: NOW,
+    sleep: noSleep});
+  assert.deepEqual(result.closed, []);
+  assert.deepEqual(github.calls.filter(([kind]) => kind === 'permission'), [['permission', 'writer']]);
 });

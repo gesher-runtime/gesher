@@ -6,7 +6,7 @@
 // inactive-issues.js with the same keep-open exemption, notice handling and
 // dry run. See inactive-issues.md.
 
-const {APP_SLUG, PAUSE_MS, EXEMPT_LABEL, cutoffFor, isExempt, needsNotice} = require('./inactive-issues.js');
+const {APP_SLUG, PAUSE_MS, EXEMPT_LABEL, cutoffFor, needsNotice, checkKeepOpen} = require('./inactive-issues.js');
 
 const INACTIVE_DAYS = 45;
 // Marks the bot's notice on a draft, so a run that commented but failed to
@@ -29,9 +29,9 @@ function closeNotice() {
 // comment, an edit of the title or body, a label, assignee, reviewer or
 // milestone change, marking it draft or ready, and closing or reopening.
 // Reactions, CI runs, commit statuses and cross-references from other issues
-// do not move it.
+// do not move it. keep-open is checked separately, against who applied it.
 function isInactiveDraft(pr, cutoff) {
-  return pr.state === 'open' && pr.draft === true && !isExempt(pr) &&
+  return pr.state === 'open' && pr.draft === true &&
     Number.isFinite(Date.parse(pr.updated_at)) && Date.parse(pr.updated_at) < cutoff.getTime();
 }
 
@@ -63,6 +63,8 @@ async function run({github, context, core, dryRun, appSlug = '', now = new Date(
 
   const closed = [];
   const failed = [];
+  const skipped = [];
+  const roles = new Map();
   for (const [index, listed] of candidates.entries()) {
     // Titles and bodies are never logged: they are untrusted text.
     const number = listed.number;
@@ -71,10 +73,12 @@ async function run({github, context, core, dryRun, appSlug = '', now = new Date(
       // listing keeps the pull request open.
       const {data: pr} = await github.rest.pulls.get({...repo, pull_number: number});
       if (!isInactiveDraft(pr, cutoff)) {
-        const why = isExempt(pr) ? ` (labeled ${EXEMPT_LABEL})` : pr.draft !== true ? ' (no longer a draft)' : '';
-        core.info(`Kept #${number}: it changed after the listing${why}.`);
+        core.info(`Kept #${number}: it changed after the listing${pr.draft !== true ? ' (no longer a draft)' : ''}.`);
         continue;
       }
+      const keep = await checkKeepOpen({github, repo, core, item: pr, kind: 'draft ', roles});
+      if (keep === 'kept') continue;
+      if (keep === 'skipped') { skipped.push(number); continue; }
       if (dryRun) {
         core.info(`Would close draft #${number} (last activity ${pr.updated_at}).`);
         closed.push(number);
@@ -107,13 +111,15 @@ async function run({github, context, core, dryRun, appSlug = '', now = new Date(
     await core.summary.addHeading(`Inactive draft pull requests: ${verb.toLowerCase()} ${closed.length}`, 3)
       .addRaw(`${verb}: ${closed.length ? closed.map((n) => `#${n}`).join(', ') : 'none'}`, true)
       .addRaw(failed.length ? `Failed: ${failed.map((n) => `#${n}`).join(', ')}` : '', true)
+      .addRaw(skipped.length ? `Skipped (${EXEMPT_LABEL} unconfirmed): ${skipped.map((n) => `#${n}`).join(', ')}` : '',
+        true)
       .write();
   }
   core.setOutput('closed', closed.join(','));
   if (failed.length) {
     core.setFailed(`Could not close ${failed.length} draft pull request(s): ${failed.map((n) => `#${n}`).join(', ')}.`);
   }
-  return {cutoff, closed, failed};
+  return {cutoff, closed, failed, skipped};
 }
 
 module.exports = {INACTIVE_DAYS, MARKER, closeNotice, isInactiveDraft, findCandidates, run};

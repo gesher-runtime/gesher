@@ -152,7 +152,8 @@ advice does not itself authorize posting to GitHub, applying labels or merging.
 
 An open issue with no activity (comments, edits, label or assignee changes) for
 30 days is closed as not planned by the repository bot, with a comment, unless
-it is labeled `keep-open`. If the problem still happens with the latest
+a maintainer labeled it `keep-open` (the label protects only when someone with
+write access applied it). If the problem still happens with the latest
 release, open a new issue with your Gesher version and fresh diagnostics, or
 comment on the closed issue so a maintainer can reopen it. See
 [.github/scripts/inactive-issues.md](.github/scripts/inactive-issues.md).

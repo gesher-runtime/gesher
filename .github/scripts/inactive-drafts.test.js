@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const drafts = require('./inactive-drafts.js');
 const issues = require('./inactive-issues.js');
+const keepOpen = require('./inactive-keep-open-cases.js');
 
 const {INACTIVE_DAYS, MARKER, closeNotice, isInactiveDraft, run} = drafts;
 const {APP_SLUG, PAUSE_MS} = issues;
@@ -94,11 +95,11 @@ test('only open drafts are inactive: ready, closed and unreadable pull requests 
   assert.equal(isInactiveDraft(pr(1, undefined), CUTOFF), false);
 });
 
-test('a draft labeled keep-open is never inactive, whatever its age', () => {
+test('the age rule ignores labels: keep-open is judged by who applied it', () => {
   const old = '2026-01-01T00:00:00Z';
-  assert.equal(isInactiveDraft(pr(1, old, {labels: [{name: 'keep-open'}]}), CUTOFF), false);
-  assert.equal(isInactiveDraft(pr(1, old, {labels: [{name: 'Keep-Open'}]}), CUTOFF), false);
-  assert.equal(isInactiveDraft(pr(1, old, {labels: [{name: 'keep-open-later'}]}), CUTOFF), true);
+  assert.equal(isInactiveDraft(pr(1, old, {labels: [{name: 'keep-open'}]}), CUTOFF), true);
+  assert.equal(issues.isExempt(pr(1, old, {labels: [{name: 'Keep-Open'}]})), true);
+  assert.equal(issues.isExempt(pr(1, old, {labels: [{name: 'keep-open-later'}]})), false);
 });
 
 test('the notice is in English, marked, says the branch is kept, and differs from the issue notice', () => {
@@ -170,21 +171,50 @@ test('a real run refuses any identity other than the repository App', async () =
   }
 });
 
-test('a draft marked ready, labeled keep-open, or with activity after the listing is kept', async () => {
-  const github = fakeGithub([pr(40, '2026-10-01T00:00:00Z'), pr(41, '2026-10-02T00:00:00Z'),
+test('a draft marked ready, labeled keep-open by a writer, or with activity after the listing is kept', async () => {
+  const github = keepOpen.addKeepOpenApi(fakeGithub([pr(40, '2026-10-01T00:00:00Z'), pr(41, '2026-10-02T00:00:00Z'),
     pr(42, '2026-10-03T00:00:00Z'), pr(43, '2026-10-04T00:00:00Z')], {changed: {
     40: {draft: false, updated_at: '2026-12-23T17:00:00Z'},
     41: {labels: [{name: 'keep-open'}]},
     // A pushed commit or a review moved updated_at.
     42: {updated_at: '2026-12-23T17:30:00Z'},
-  }});
+  }}), {events: {41: [keepOpen.labeled('maintainer', '2026-12-23T17:00:00Z')]}});
   const core = fakeCore();
   const result = await run({github, context, core, dryRun: false, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
   assert.deepEqual(result.closed, [43]);
   assert.ok(core.logs.includes('Kept #40: it changed after the listing (no longer a draft).'));
-  assert.ok(core.logs.includes('Kept #41: it changed after the listing (labeled keep-open).'));
+  assert.ok(core.logs.includes('Kept draft #41: labeled keep-open by maintainer (maintain).'));
   assert.ok(core.logs.includes('Kept #42: it changed after the listing.'));
 });
+
+for (const c of keepOpen.CASES) {
+  test(`keep-open on a draft ${c.name}: ${c.expect}`, async () => {
+    for (const dryRun of [false, true]) {
+      const github = keepOpen.addKeepOpenApi(fakeGithub([pr(80, '2026-09-20T00:00:00Z', {
+        labels: [{name: 'keep-open'}], created_at: keepOpen.OPENED})]),
+      {events: {80: c.events}, failRole: c.failRole});
+      const core = fakeCore();
+      const result = await run({github, context, core, dryRun, appSlug: APP_SLUG, now: NOW, sleep: noSleep});
+      const writes = github.calls.filter(([kind]) => kind === 'comment' || kind === 'close');
+      if (c.expect === 'closed') {
+        assert.deepEqual(result.closed, [80]);
+        assert.deepEqual(writes, dryRun ? [] : [['comment', 80, closeNotice()], closeArgs(80)]);
+        assert.ok(core.logs.some((line) => line.startsWith('Ignored keep-open on draft #80: applied by ')));
+      } else {
+        assert.deepEqual(result.closed, []);
+        assert.deepEqual(writes, []);
+      }
+      assert.deepEqual(result.skipped, c.expect === 'skipped' ? [80] : []);
+      if (c.expect === 'skipped') {
+        assert.equal(core.warnings.length, 1);
+        assert.match(core.warnings[0],
+          /^Skipped draft #80: could not confirm who labeled it keep-open \(.+\); it is left open/);
+      }
+      assert.equal(core.failed, null);
+      if (c.noLookup) assert.ok(!github.calls.some(([kind]) => kind === 'permission'));
+    }
+  });
+}
 
 test('bot-only activity counts, as for issues: a bot comment moves updated_at and keeps the draft', async () => {
   // Nothing from a person since September, but a bot commented in December.

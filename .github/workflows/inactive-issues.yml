@@ -51,7 +51,9 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.repo.outputs.name }}
           permission-issues: write
-          # Closing a draft pull request needs Pull requests: write.
+          # Closing a draft pull request needs Pull requests: write. Checking who
+          # applied keep-open reads issue events (covered by these) and the
+          # labeler's role (Metadata: read, which every App token has).
           permission-pull-requests: write
       - name: Close inactive issues
         uses: actions/github-script@v7
