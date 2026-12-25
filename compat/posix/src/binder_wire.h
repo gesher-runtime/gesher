@@ -216,6 +216,11 @@ enum Op : uint32_t {
   // payload is {version, 1}; the connection then carries that protocol until
   // either end closes it.
   kClipboard = 43,
+  // The private system server only: its Windows WLAN operations through the
+  // desktop-user media host (compat/net/brokered_wifi_wire.h). The payload is
+  // {version, 1}; the connection then carries that protocol until either end
+  // closes it.
+  kWifi = 44,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.
   kRightsPeek = 12,

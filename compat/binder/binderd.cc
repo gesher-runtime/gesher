@@ -2745,7 +2745,8 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   // The clipboard's connection lives long and is mostly idle: its polls back off
   // toward 16 ms and return to 2 ms after each query, so a request's live check
   // waits at most 16 ms. Other kinds keep polling every 2 ms.
-  const DWORD idle_pause = kind == media::Kind::kClipboard ? 16 : 2;
+  const DWORD idle_pause =
+      (kind == media::Kind::kClipboard || kind == media::Kind::kWifi) ? 16 : 2;
   DWORD pause = 2;
   while (live() && WaitForSingleObject(helper.get(), 0) == WAIT_TIMEOUT) {
     DWORD bytes = 0;
@@ -3185,6 +3186,21 @@ void ServeClipboard(HANDLE pipe, In in) {
   if (!process || process->role != peer::Role::kSystemServer || !g_desktop_media) return;
   namespace media = gesher::binder::desktop_media_wire;
   ServeDesktopMedia(pipe, media::Kind::kClipboard, true, [&] { return LiveBroker(process); },
+      [](media::Check, const gesher::capture_policy::Attribution&) { return false; });
+}
+
+// The private system server's Windows WLAN operations. Its AppContainer is
+// denied WlanOpenHandle (ERROR_ACCESS_DENIED) even with wiFiControl, so the
+// closed desktop-user media host runs wlanapi.dll calls (brokered_wifi_wire.h)
+// and binderd hands it this connection. WifiService keeps every Android check.
+void ServeWifi(HANDLE pipe, In in) {
+  uint32_t version = 0, info = 0;
+  if (!in.Get(&version) || version != wire::kVersion ||
+      !in.Get(&info) || info != 1 || in.p != in.end) return;
+  const auto process = AuthenticateBroker(pipe);
+  if (!process || process->role != peer::Role::kSystemServer || !g_desktop_media) return;
+  namespace media = gesher::binder::desktop_media_wire;
+  ServeDesktopMedia(pipe, media::Kind::kWifi, true, [&] { return LiveBroker(process); },
       [](media::Check, const gesher::capture_policy::Attribution&) { return false; });
 }
 #endif
@@ -6403,6 +6419,8 @@ void Serve(HANDLE pipe) {
 #ifdef GESHER_PROTECTED_BINDER
       } else if (op == wire::kClipboard) {
         ServeClipboard(pipe, in);
+      } else if (op == wire::kWifi) {
+        ServeWifi(pipe, in);
 #endif
 #endif
       } else if (!g_record_only) {
@@ -6482,6 +6500,8 @@ void Serve(HANDLE pipe) {
 #ifdef GESHER_PROTECTED_BINDER
       } else if (op == wire::kClipboard) {
         ServeClipboard(pipe, in);
+      } else if (op == wire::kWifi) {
+        ServeWifi(pipe, in);
 #endif
 #endif
 #if defined(GESHER_PROTECTED_BINDER) && defined(GESHER_RECORD_LOCK_BROKER)

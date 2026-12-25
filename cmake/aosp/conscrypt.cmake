@@ -51,6 +51,7 @@ target_link_libraries(trust_store_user_test PRIVATE boringssl_crypto crypt32)
 add_library(gesher_net_natives OBJECT ${_net}/windows_networks.cc ${_net}/windows_nsd.cc
   ${_net}/windows_wifi.cc ${_net}/windows_cellular.cc ${_net}/cost_events_win.cc)
 target_include_directories(gesher_net_natives PRIVATE ${_net}/include)
+target_compile_definitions(gesher_net_natives PRIVATE GESHER_WIFI_BROKER_CLIENT=1)
 target_compile_options(gesher_net_natives PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(gesher_net_natives PUBLIC nativehelper iphlpapi ole32 oleaut32 ws2_32)
 target_link_libraries(dalvikvm PRIVATE gesher_net_natives)

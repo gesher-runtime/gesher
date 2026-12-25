@@ -9,7 +9,16 @@ through that service. Like other raw host backends, direct internal access is
 outside the [Android API permission boundary](microg.md); it is not an OS sandbox.
 `compat/net/windows_wifi.cc`, registered as the built-in
 `libgesher_wifi.so`, dynamically loads only Windows' system `wlanapi.dll`. A server
-without the optional Wi-Fi DLL can still start Gesher normally.
+without the optional Wi-Fi DLL can still start Gesher normally. On the installed
+(protected) device, Windows denies `WlanOpenHandle` (`ERROR_ACCESS_DENIED`) from
+the private system server's AppContainer even with the `wiFiControl` capability,
+so `binderd` admits only the system server (`wire::kWifi`) and relays
+`compat/net/brokered_wifi_wire.h` to the desktop-user media host
+(`gesher-media-host.exe`, Kind `kWifi`), which executes the same `wlanapi.dll`
+functions under the desktop user's identity. Short queries reuse a cached
+connection (closed after 30 s idle when not watching); `nativeWatch` and
+cancellable `nativeConnect` use dedicated connections. Profile XML buffers are
+wiped after use on both sides.
 
 The backend reads `WlanEnumInterfaces`, `WlanQueryInterface` and
 `WlanGetNetworkBssList`. A census (`nativeHardware`, on its own thread; its first

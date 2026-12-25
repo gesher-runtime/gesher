@@ -62,6 +62,16 @@ target_compile_definitions(binderd PRIVATE GESHER_AUDIO_RENDER_BROKER=1)
 # Run desktop capture/playback under the actual WTS user. The private broker
 # keeps Android authorization and gives this host only media/policy pipes and
 # a read-only volume mapping, never handles to private application processes.
+# Desktop-user WLAN broker host for the private system server (Kind kWifi).
+add_library(gesher_wifi_broker STATIC
+  ${CMAKE_SOURCE_DIR}/compat/net/windows_wifi.cc)
+target_include_directories(gesher_wifi_broker PUBLIC
+  ${CMAKE_SOURCE_DIR}/compat/net
+  ${CMAKE_SOURCE_DIR}/compat/posix/include)
+target_compile_definitions(gesher_wifi_broker PRIVATE GESHER_WIFI_BROKER_HOST=1)
+target_compile_options(gesher_wifi_broker PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_libraries(gesher_wifi_broker PUBLIC iphlpapi mincore)
+
 add_executable(gesher-media-host
   ${CMAKE_SOURCE_DIR}/compat/binder/desktop_media_host.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/brokered_camera.cc
@@ -73,13 +83,15 @@ add_executable(gesher-media-host
   ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/nfc/pcsc_win.cc)
 target_include_directories(gesher-media-host PRIVATE
-  ${CMAKE_SOURCE_DIR}/compat/devices ${_media}/audio)
+  ${CMAKE_SOURCE_DIR}/compat/devices ${_media}/audio ${CMAKE_SOURCE_DIR}/compat/net)
 target_compile_definitions(gesher-media-host PRIVATE GESHER_CAMERA_BROKER_HOST=1)
 target_compile_options(gesher-media-host PRIVATE -Wall -Wextra -Werror -municode)
 target_link_options(gesher-media-host PRIVATE -municode)
 target_link_libraries(gesher-media-host PRIVATE gesher_media_audio mfuuid bcrypt advapi32 ole32 uuid winscard
   # Kind kClipboard: the private system server's Windows clipboard.
-  gesher_clipboard_broker)
+  gesher_clipboard_broker
+  # Kind kWifi: the private system server's Windows WLAN operations.
+  gesher_wifi_broker)
 
 # The private system server's capture-policy channel: binderd's pipe offered to
 # one process (compat/binder/capture_policy_channel.h), with an AppContainer part.
@@ -95,6 +107,13 @@ target_compile_options(desktop_media_host_test PRIVATE -Wall -Wextra -Werror)
 target_link_options(desktop_media_host_test PRIVATE -municode)
 target_link_libraries(desktop_media_host_test PRIVATE bcrypt advapi32)
 add_dependencies(desktop_media_host_test gesher-media-host)
+
+add_executable(wifi_broker_windows_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/windows-wifi/broker_windows_test.cc)
+target_compile_options(wifi_broker_windows_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(wifi_broker_windows_test PRIVATE -municode)
+target_link_libraries(wifi_broker_windows_test PRIVATE bcrypt advapi32)
+add_dependencies(wifi_broker_windows_test gesher-media-host)
 
 # Manual only. Running this probe explicitly requests live camera capture.
 add_executable(physical_camera_probe EXCLUDE_FROM_ALL

@@ -16,6 +16,10 @@ enum class Kind : uint32_t {
   // info 1, no owner and no label; one connection at a time per system
   // server, which it closes after 30 s unused with no clipboard listener.
   kClipboard = 9,
+  // The private system server's Windows WLAN operations (brokered_wifi_wire.h):
+  // info 1, no owner and no label. Its AppContainer is denied WlanOpenHandle
+  // even with wiFiControl, so the desktop-user host runs wlanapi.dll calls.
+  kWifi = 10,
 };
 struct Request {
   uint32_t magic = kMagic, version = kVersion;
