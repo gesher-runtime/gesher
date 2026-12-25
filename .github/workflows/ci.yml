@@ -389,6 +389,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX connect policy test compilation failed' }
           & .\android-connect-policy-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Abstract AF_UNIX connect policy checks failed' }
+      - name: Inet token policy, the protected SystemServer's internetClient (#964)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX tests\native\inet_token_policy_test.cc /Fe:inet-token-policy-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Inet token policy test compilation failed' }
+          & .\inet-token-policy-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Inet token policy checks failed' }
       - name: Abstract AF_UNIX names in the broker's one namespace (#733)
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -1078,6 +1086,7 @@ jobs:
           python3 tools/test_named_stream_io.py --sanitize
           python3 tools/test_named_recvfrom.py --sanitize
           python3 tools/test_android_connect_policy.py --sanitize
+          python3 tools/test_inet_token_policy.py --sanitize
           python3 tools/test_abstract_names.py --sanitize
           python3 tools/test_local_listener.py --sanitize
           python3 tools/test_unix_rights_delivery.py --sanitize

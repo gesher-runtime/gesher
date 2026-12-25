@@ -549,7 +549,11 @@ EACCES, which libcore reports as "Permission denied (missing INTERNET
 permission?)"); numeric addresses, AF_UNIX and loopback socketpairs are not
 affected (`<gesher/inet.h>`). The system server sets `GESHER_INET=0` for app
 processes of packages without it; gesher-app applies it in its own process
-(single process and `--system-server`).
+(single process and `--system-server`). In an AppContainer the token decides
+as well: an app process needs the `gesherInternet` capability its INTERNET
+grant adds, and the protected system server, started with Windows'
+`internetClient` and no Android grant, is admitted by that capability, so its
+App Links verifier, asset links and downloads reach the network (#964).
 
 ## Proxy and broadcasts (web3 track, ADR 0058)
 
