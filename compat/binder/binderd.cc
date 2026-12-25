@@ -2744,18 +2744,34 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
   writer.reset();
   // The clipboard's connection lives long and is mostly idle: its polls back off
   // toward 16 ms and return to 2 ms after each query, so a request's live check
-  // waits at most 16 ms. Other kinds keep polling every 2 ms.
-  const DWORD idle_pause = kind == media::Kind::kClipboard ? 16 : 2;
-  DWORD pause = 2;
+  // waits at most 16 ms. Camera uses a 1 ms high-resolution timer to avoid
+  // adding Windows' default timer tick (~15.6 ms) to each frame's policy check.
+  struct PolicyWaitTimer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ~PolicyWaitTimer() { if (handle) CloseHandle(handle); }
+    void Wait(DWORD ms) const {
+      LARGE_INTEGER due{};
+      due.QuadPart = -static_cast<LONGLONG>(ms) * 10000;
+      if (!handle || !SetWaitableTimer(handle, &due, 0, nullptr, nullptr, FALSE) ||
+          WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0) {
+        Sleep(ms);
+      }
+    }
+  } wait_timer;
+  const DWORD base_pause = kind == media::Kind::kCamera ? 1 : 2;
+  const DWORD idle_pause = kind == media::Kind::kClipboard ? 16 : base_pause;
+  DWORD pause = base_pause;
   while (live() && WaitForSingleObject(helper.get(), 0) == WAIT_TIMEOUT) {
     DWORD bytes = 0;
     if (!PeekNamedPipe(policy.get(), nullptr, 0, nullptr, &bytes, nullptr)) break;
     if (bytes < sizeof(media::Policy)) {
-      Sleep(pause);
+      if (kind == media::Kind::kCamera) wait_timer.Wait(pause);
+      else Sleep(pause);
       pause = (std::min)(pause * 2, idle_pause);
       continue;
     }
-    pause = 2;
+    pause = base_pause;
     media::Policy query{};
     auto deadline = GetTickCount64() + 1500;
     if (!launch::Transfer(policy.get(), &query, sizeof(query), false, deadline) || query.magic != media::kMagic) break;

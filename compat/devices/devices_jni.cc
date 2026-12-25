@@ -111,7 +111,7 @@ namespace cam = gesher::devices::camera;
 // focus runs automatically and can be locked (camera_mf.h's Device::autofocus), else
 // empty.
 jobjectArray WindowsCamera_list(JNIEnv* env, jclass) {
-  const auto& devices = gesher::binder_endpoint::Current().IsGuest()
+  const auto& devices = gesher::binder_endpoint::UsesBrokeredCamera()
       ? cam::ListBrokered(nullptr) : cam::List(nullptr);
   jclass string = env->FindClass("java/lang/String");
   jobjectArray result = env->NewObjectArray(static_cast<jsize>(devices.size()), string, nullptr);
@@ -140,7 +140,7 @@ jobjectArray WindowsCamera_list(JNIEnv* env, jclass) {
 
 jstring WindowsCamera_status(JNIEnv* env, jclass) {
   std::string status;
-  if (gesher::binder_endpoint::Current().IsGuest()) cam::ListBrokered(&status);
+  if (gesher::binder_endpoint::UsesBrokeredCamera()) cam::ListBrokered(&status);
   else cam::List(&status);
   return env->NewStringUTF(status.c_str());
 }
@@ -163,7 +163,7 @@ jlong WindowsCamera_open(JNIEnv* env, jclass, jstring id, jint width, jint heigh
     }
   }
   HRESULT hr = S_OK;
-  std::unique_ptr<cam::Capture> capture = gesher::binder_endpoint::Current().IsGuest()
+  std::unique_ptr<cam::Capture> capture = gesher::binder_endpoint::UsesBrokeredCamera()
       ? cam::OpenBrokered(chars.c_str(), width, height, attribution, &hr)
       : cam::Open(chars.c_str(), width, height, &hr);
   if (capture) {

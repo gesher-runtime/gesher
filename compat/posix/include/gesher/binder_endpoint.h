@@ -196,6 +196,10 @@ HANDLE OpenAudioCapture(bool info_only);
 // the step and `error` its Windows error (binderd's status for "broker-refused"
 // and "broker-commit"), for the system server's log.
 bool OpenCapturePolicy(HANDLE* server, const char** stage = nullptr, DWORD* error = nullptr);
+// Whether this process's camera queries and sessions go through the broker: a
+// developer device's guests and installed private applications. Both run
+// where Media Foundation is not available directly to them.
+bool UsesBrokeredCamera();
 HANDLE OpenCamera(bool info_only);
 // Whether this process's NFC reader-mode sessions go through the broker: a
 // developer device's guests and installed private applications. Both run
