@@ -228,11 +228,28 @@ If the publish request's response was lost, the publisher reconciles against
 the exact release and asset identities. Inspect that release if GitHub is
 temporarily unable to confirm the outcome.
 
-When the protected CI definition changes before the publisher starts, the
-mismatched run is refused. Use a separate version tag on a commit with the
-current protected CI definition, and preserve any existing draft for inspection.
+Protected `main` may change `ci.yml` after the tag's CI run was created. The
+publisher accepts the tested CI definition when it equals the publisher's own
+snapshot. Otherwise it accepts it only when it is exactly the `ci.yml` of
+`main`'s tip when the tag's CI run was created (its first attempt; reruns keep
+that time). The publisher finds that tip in GitHub's own activity log of
+`refs/heads/main`, not in commit history, so a commit that `main` only contains
+through a merge was never its tip. Every update of `main` since then must be an
+ordinary forward update that continues from the one before it, and the log
+must reach the `main` commit the publisher itself runs from. A force push,
+deletion or gap refuses, including a gap at the newest end, where the log does
+not yet show the latest updates. Only the 500 newest updates are read. The tip
+must also be in the publisher's protected `main` history. Tags and releases do
+not affect this check. Any other definition, a missing or unexpected answer, or
+an unavailable read refuses the run before the installer is downloaded, and
+leaves every release untouched. Use a separate version tag on a newer `main`
+commit, and preserve any existing draft for inspection.
 Until a suitable release exists, a successful updater check reports that no
 release is available.
+
+A hardening of `ci.yml` on `main` therefore does not apply to tag CI runs that
+were created before it. Such a run's definition remains acceptable for as long
+as GitHub allows that run to be rerun. To exclude such a run, delete its tag.
 
 ## Failure handling and resource use
 

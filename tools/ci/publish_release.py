@@ -10,10 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlsplit
 
 from github_jobs import get_jobs
-from github_read import GitHubReadError, get_json
+from github_read import GitHubReadError, get_json, get_json_page
 from release_version import (API, DIGEST, MAX_INSTALLER_SIZE, REPOSITORY, REPOSITORY_ID,
                              installer_name, portable_name, release_catalog, release_version,
                              stable_version, timestamp, version_string)
@@ -35,6 +35,18 @@ OID = re.compile(r'[0-9a-f]{40}')
 NONCE = re.compile(r'[0-9a-f]{64}')
 LOG_PREFIX = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ')
 MARKER = '<!-- gesher-release-publisher-v1 '
+CI_NOT_MAIN_AT_TEST = 'Tested CI definition is not the protected main definition at test time'
+CI_MAIN_AT_TEST_UNREAD = 'Could not verify the protected main definition at test time'
+# GitHub's own record of every update of refs/heads/main, newest first.
+MAIN_ACTIVITY = f'{API}/activity?ref=refs/heads/main&per_page=100'
+MAIN_ACTIVITY_PAGES = 5
+# Updates that only move main forward. Any other kind (force_push,
+# branch_deletion, branch_creation) after the run's creation refuses.
+FORWARD = ('push', 'pr_merge', 'merge_queue_merge')
+ACTIVITY_TYPES = FORWARD + ('force_push', 'branch_creation', 'branch_deletion')
+ACTIVITY_CURSOR = re.compile(r'[A-Za-z0-9_-]{1,512}={0,2}')
+ZERO_OID = '0' * 40
+UTC_SECOND = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 
 
 class ReleaseError(RuntimeError):
@@ -62,6 +74,15 @@ def oid(value):
     return isinstance(value, str) and OID.fullmatch(value) is not None
 
 
+def utc_second(value):
+    """Parse GitHub's exact whole-second UTC form, rejecting every other spelling."""
+    require(isinstance(value, str) and UTC_SECOND.fullmatch(value), 'Invalid GitHub timestamp')
+    try:
+        return timestamp(value.removesuffix('Z') + '+00:00')
+    except ValueError:
+        raise ReleaseError('Invalid GitHub timestamp') from None
+
+
 def official(repository):
     return (repository.get('id') == REPOSITORY_ID
             and repository.get('full_name') == REPOSITORY)
@@ -80,6 +101,7 @@ def exactly_one(rows, name, message):
 
 class GitHub:
     get = staticmethod(get_json)
+    page = staticmethod(get_json_page)
     jobs = staticmethod(get_jobs)
 
     @staticmethod
@@ -118,6 +140,9 @@ class Source:
     run: int
     attempt: int
     suite: int
+    # When GitHub created the run (its first attempt). Reruns keep it and the
+    # workflow file the first attempt resolved.
+    created: str
 
     @property
     def version(self):
@@ -131,7 +156,8 @@ class Source:
                 and positive(run['check_suite_id']),
                 'The source is not a successful canonical CI push attempt')
         source = cls(run['head_branch'], run['head_sha'], run['id'],
-                     run['run_attempt'], run['check_suite_id'])
+                     run['run_attempt'], run['check_suite_id'], run['created_at'])
+        utc_second(source.created)
         release_version(source.tag)
         # REST may append the workflow ref. It must identify this exact tag.
         require(run['path'] in (CI_PATH, f'{CI_PATH}@{source.tag}', f'{CI_PATH}@refs/tags/{source.tag}'),
@@ -181,11 +207,97 @@ def confirm_main_ancestor(api, head):
             'The tested commit is outside current protected main history')
 
 
-def confirm_ci_workflow(api, source, trusted_ci_blob):
+def next_main_activity(next_url):
+    """Rebuild the next activity page from GitHub's cursor alone; never follow its URL."""
+    require(isinstance(next_url, str), CI_NOT_MAIN_AT_TEST)
+    url = urlsplit(next_url)
+    query = parse_qsl(url.query, keep_blank_values=True, strict_parsing=True)
+    keys = [key for key, _ in query]
+    values = dict(query)
+    require(url.scheme == 'https' and url.netloc == 'api.github.com' and url.path == f'/{API}/activity'
+            and not url.fragment and sorted(keys) == ['after', 'per_page', 'ref']
+            and values['ref'] == 'refs/heads/main' and values['per_page'] == '100'
+            and ACTIVITY_CURSOR.fullmatch(values['after']), CI_NOT_MAIN_AT_TEST)
+    return f"{MAIN_ACTIVITY}&after={quote(values['after'], safe='')}"
+
+
+def main_tip_at(api, created, head):
+    """Return the commit protected main pointed to at `created`, from GitHub's ref log.
+
+    Walks refs/heads/main's activity newest first to the newest update at or
+    before `created`; its `after` is main's tip then. Every update after it
+    must only move main forward, and each must start where the next older one
+    ended, so no update in between is missing, forced or a deletion. The walk
+    must also reach `head`, the publisher's own main commit, as the `after` of
+    one of its updates, the tip's included: continuity alone cannot show that
+    the log's newest updates are present, and an older tip would then pass.
+    Anything else, more than MAIN_ACTIVITY_PAGES pages, or a malformed answer
+    refuses.
+    """
+    endpoint = MAIN_ACTIVITY
+    newer = None
+    anchored = False
+    for _ in range(MAIN_ACTIVITY_PAGES):
+        entries, next_url = api.page(endpoint)
+        require(isinstance(entries, list) and entries, CI_NOT_MAIN_AT_TEST)
+        for entry in entries:
+            kind = entry['activity_type']
+            when = utc_second(entry['timestamp'])
+            require(entry['ref'] == 'refs/heads/main' and kind in ACTIVITY_TYPES
+                    and oid(entry['before']) and oid(entry['after']), CI_NOT_MAIN_AT_TEST)
+            if newer is not None:
+                require(newer['before'] == entry['after'] and newer['when'] >= when, CI_NOT_MAIN_AT_TEST)
+            anchored = anchored or entry['after'] == head
+            if when <= created:
+                require(kind != 'branch_deletion' and entry['after'] != ZERO_OID and anchored,
+                        CI_NOT_MAIN_AT_TEST)
+                return entry['after']
+            require(kind in FORWARD and entry['before'] != ZERO_OID, CI_NOT_MAIN_AT_TEST)
+            newer = {'before': entry['before'], 'when': when}
+        endpoint = next_main_activity(next_url)
+    raise ReleaseError(CI_NOT_MAIN_AT_TEST)
+
+
+def confirm_ci_workflow(api, source, trusted_ci_blob, publisher_head):
+    """Accept only the CI definition that protected main carried when the CI run was created.
+
+    The caller has already proved that the tested commit is in protected main
+    history, and Source has proved that the run used CI_PATH at the tag. A
+    definition equal to the publisher's own snapshot needs nothing more.
+
+    Main may change ci.yml after the tag's CI run was created. The tested
+    definition is then accepted only when it is byte for byte the ci.yml of
+    main's tip when the run was created (its first attempt; reruns keep that
+    time). That tip comes from GitHub's own log of refs/heads/main updates,
+    not from commit history, so a commit that main only reached through a
+    merge's second parent is never mistaken for main's state. The log must
+    reach the publisher's own main commit, so its newest updates are present,
+    and the tip must also be in the publisher's protected main history. A
+    failed read refuses with its own constant message. Neither tags nor
+    releases are consulted, so moving a tag or publishing a release by hand
+    cannot change what is accepted.
+    """
     definition = api.get(f'{API}/contents/{CI_PATH}?ref={source.head}')
-    require(definition['type'] == 'file' and definition['path'] == CI_PATH
-            and definition['sha'] == trusted_ci_blob,
-            'Tested CI definition differs from the protected publisher snapshot')
+    require(definition['type'] == 'file' and definition['path'] == CI_PATH and oid(definition['sha']),
+            'Tested CI definition is not the canonical workflow file')
+    if definition['sha'] == trusted_ci_blob:
+        return
+    try:
+        created = utc_second(source.created)
+        require(oid(publisher_head), CI_NOT_MAIN_AT_TEST)
+        tip = main_tip_at(api, created, publisher_head)
+        comparison = api.get(f'{API}/compare/{tip}...{publisher_head}')
+        require(comparison['status'] in ('ahead', 'identical')
+                and comparison['base_commit']['sha'] == tip
+                and comparison['merge_base_commit']['sha'] == tip, CI_NOT_MAIN_AT_TEST)
+        at_test = api.get(f'{API}/contents/{CI_PATH}?ref={tip}')
+        require(at_test['type'] == 'file' and at_test['path'] == CI_PATH
+                and oid(at_test['sha']) and at_test['sha'] == definition['sha'], CI_NOT_MAIN_AT_TEST)
+    except GitHubReadError:
+        # Fail closed with constant messages; no remote text is emitted.
+        raise ReleaseError(CI_MAIN_AT_TEST_UNREAD) from None
+    except (ReleaseError, KeyError, TypeError, ValueError, AttributeError):
+        raise ReleaseError(CI_NOT_MAIN_AT_TEST) from None
 
 
 def job_identity(job, run, attempt, head):
@@ -453,7 +565,7 @@ def publish(api, source, issuer, trusted_ci_blob, directory, download=download_a
     source.confirm_current(api)
     pointer = release_pointer(api, source)
     confirm_main_ancestor(api, source.head)
-    confirm_ci_workflow(api, source, trusted_ci_blob)
+    confirm_ci_workflow(api, source, trusted_ci_blob, issuer.head)
     package, artifact, digest = confirm_producer(api, source)
     download(artifact, digest, directory)
     assets = read_payload(directory, source)
