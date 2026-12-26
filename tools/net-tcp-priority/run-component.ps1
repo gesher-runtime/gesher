@@ -26,7 +26,7 @@ $trusted = @{
   'tools/native3-locks/artifact/download-verified-artifact.py'='cd5cc415e53102c664edac22b1604df639c8804b'
   'tools/ci/receipt-diagnostics.ps1'='b89f2f3f8a54a8b23937bae48ad900c85d4d49e9'
   'tools/ci/source_identity.py'='8bbf1174020adab86b02403070f88c5aa42d9755'
-  'tools/ci/github_read.py'='cb56b4e737c02357f2c83028c7e5587c52cc7033'
+  'tools/ci/github_read.py'='ed6e7c367c8920d092d9e01256555e5f77328086'
   'tools/ci/github_jobs.py'='bd97bd71bcf26bd5f8e1e3f992c591f83d721e09'
 }
 foreach ($entry in $trusted.GetEnumerator()) {

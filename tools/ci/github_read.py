@@ -20,7 +20,7 @@ _RATE_HEADERS = ('date', 'retry-after', 'x-ratelimit-remaining', 'x-ratelimit-re
                  'x-ratelimit-limit', 'x-ratelimit-used', 'x-ratelimit-resource')
 # Kept only for get_json_page; it never decides a retry.
 _LINK_HEADER = 'link'
-_LINK_PART = re.compile(r'<(https://api\.github\.com/[!#-;=?-\[\]_a-z~]+)>; rel="([a-z]+)"')
+_LINK_PART = re.compile(r'<(https://api\.github\.com/[!#$%&\'()*+,./0-9:;=?@A-Z\[\]_a-z~-]+)>; rel="([a-z]+)"')
 _HTTP_STATUS = re.compile(r'\(HTTP ([1-5][0-9]{2})\)')
 _GH_HTTP_STATUS = re.compile(r'^gh: HTTP ([1-5][0-9]{2})\r?$', re.MULTILINE)
 _STREAM_CANCEL = re.compile(
