@@ -144,6 +144,7 @@ public final class BluetoothHostTest {
         permissions();
         stopWithoutScanPermission();
         servicePolicy();
+        systemServerView(service);
         App app = new App(34, "android.permission.BLUETOOTH_CONNECT",
                 "android.permission.BLUETOOTH_SCAN", "android.permission.ACCESS_FINE_LOCATION");
         BluetoothAdapter adapter = new BluetoothManager(app).getAdapter();
@@ -256,6 +257,8 @@ public final class BluetoothHostTest {
         rejected(modern, setEnabled, false, "android.permission.BLUETOOTH_CONNECT", "radio off (API 32)");
         rejected(modern, startDiscovery, null, "android.permission.BLUETOOTH_SCAN", "discovery (API 32)");
         rejected(modern, fetchUuids, HEADSET, "android.permission.BLUETOOTH_CONNECT", "SDP (API 32)");
+        final int bonded = android.os.IBinder.FIRST_CALL_TRANSACTION + 8;
+        rejected(modern, bonded, null, "android.permission.BLUETOOTH_CONNECT", "paired devices (API 32)");
         // API 33+ apps may not switch the radio at all, whatever they hold.
         Caller tiramisu = new Caller(34, "android.permission.BLUETOOTH_CONNECT");
         check(!transact(new BluetoothManagerService(sent::add, tiramisu), setEnabled, false),
@@ -272,6 +275,35 @@ public final class BluetoothHostTest {
         check(transact(discovery, startDiscovery, null), "BLUETOOTH_SCAN starts a discovery");
         check(transact(discovery, startDiscovery + 1, null), "and cancels it");
         step("service policy: BLUETOOTH cannot switch the radio, API 31+ needs CONNECT/SCAN, API 33+ refused, consent asked");
+    }
+
+    /**
+     * What the installed device's apps take from the system server instead of Windows
+     * (WindowsBluetooth.radioFromSystemServer): the radio's presence and state, and the
+     * paired devices as the watch last saw them.
+     */
+    private static void systemServerView(BluetoothManagerService service) throws Exception {
+        check(!WindowsBluetooth.radioFromSystemServer(), "the test radio is read in this process");
+        service.poll();
+        int[] radio = BluetoothManagerService.Client.state();
+        check(radio.length == 3 && radio[0] == BluetoothAdapter.STATE_ON && radio[2] == 1,
+                "STATE answers the radio on and present: " + Arrays.toString(radio));
+        List<WindowsBluetooth.Device> paired = BluetoothManagerService.Client.bonded();
+        Set<Long> expected = new HashSet<>();
+        for (WindowsBluetooth.Device d : WindowsBluetooth.bonded()) expected.add(d.address);
+        Set<Long> answered = new HashSet<>();
+        if (paired != null) {
+            for (WindowsBluetooth.Device d : paired) answered.add(d.address);
+        }
+        check(paired != null && !expected.isEmpty() && answered.equals(expected),
+                "BONDED answers the watch's paired devices: " + answered);
+        WindowsBluetooth.Device headset = null;
+        for (WindowsBluetooth.Device d : paired) {
+            if (WindowsBluetooth.address(d.address).equals(HEADSET)) headset = d;
+        }
+        check(headset != null && !headset.uuids.isEmpty() && !headset.name.isEmpty(),
+                "with their names and service classes");
+        step("system server view: radio on and present, " + paired.size() + " paired device(s)");
     }
 
     private static void permissions() throws Exception {

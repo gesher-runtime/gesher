@@ -1129,11 +1129,11 @@ std::string HresultText(HRESULT hr) {
 std::mutex g_switch_lock;
 RadioSwitchReport g_last_switch;  // guarded by g_switch_lock
 
-void ReportSwitch(const radio_broker::Switch& s, bool brokered) {
+void ReportSwitch(const radio_broker::Switch& s, RadioSwitchReport::Asker asker) {
   std::lock_guard<std::mutex> lock(g_switch_lock);
   g_last_switch.access = s.access;
   g_last_switch.result = s.result;
-  g_last_switch.brokered = brokered;
+  g_last_switch.asker = asker;
 }
 
 // --- the LE scan -------------------------------------------------------------------------------
@@ -2225,15 +2225,21 @@ class Windows final : public Backend {
       radio_broker::Switch s;
       HRESULT failure = S_OK;
       if (!radio_broker::RequestSwitch(on, &s, &failure)) {
-        ReportSwitch(radio_broker::Switch{}, true);
+        // E_UNEXPECTED: the host answered, but not with a valid switch; a
+        // timeout: it did not answer in time; else the connection could not be
+        // opened or broke.
+        RadioSwitchReport::Asker asker = RadioSwitchReport::Asker::kHostNotReached;
+        if (failure == E_UNEXPECTED) asker = RadioSwitchReport::Asker::kHostInvalidAnswer;
+        if (failure == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) asker = RadioSwitchReport::Asker::kHostTimedOut;
+        ReportSwitch(radio_broker::Switch{}, asker);
         return failure;
       }
-      ReportSwitch(s, true);
+      ReportSwitch(s, RadioSwitchReport::Asker::kHost);
       return static_cast<HRESULT>(radio_broker::SwitchOutcome(s));
     }
 #endif
     radio_broker::Switch s = SwitchLocalRadio(on);
-    ReportSwitch(s, false);
+    ReportSwitch(s, RadioSwitchReport::Asker::kThisProcess);
     return static_cast<HRESULT>(radio_broker::SwitchOutcome(s));
   }
 
@@ -2789,6 +2795,14 @@ radio_broker::Switch SwitchLocalRadio(bool on) {
 RadioSwitchReport LastRadioSwitch() {
   std::lock_guard<std::mutex> lock(g_switch_lock);
   return g_last_switch;
+}
+
+bool RadioFromSystemServer() {
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+  return &Get() == &WindowsBackend() && radio_broker::FromSystemServer();
+#else
+  return false;
+#endif
 }
 
 WatchStatus Watching() {

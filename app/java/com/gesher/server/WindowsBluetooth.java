@@ -156,6 +156,29 @@ public final class WindowsBluetooth {
         sAdapter = null;
     }
 
+    private static volatile int sFromSystemServer = -1;  // -1: not asked yet
+
+    /**
+     * Whether this process takes the radio's presence and state, its paired devices and its
+     * switch from the system server ({@link BluetoothManagerService.Client}) instead of asking
+     * Windows itself: the installed device's app processes, whose AppContainer has no
+     * bluetooth capability (only the system server's has, and it reads and switches the radio
+     * through the desktop-user media host). False in the system server, on the developer
+     * device, in portable runs, with the test radio and without natives.
+     */
+    public static boolean radioFromSystemServer() {
+        int answer = sFromSystemServer;
+        if (answer < 0) {
+            try {
+                answer = nativeRadioFromSystemServer() ? 1 : 0;
+            } catch (UnsatisfiedLinkError e) {
+                answer = 0;
+            }
+            sFromSystemServer = answer;
+        }
+        return answer == 1;
+    }
+
     public static int setEnabled(boolean on) {
         try {
             return nativeSetEnabled(on);
@@ -292,6 +315,7 @@ public final class WindowsBluetooth {
 
     static native String nativeAdapter();
     static native int nativeSetEnabled(boolean on);
+    static native boolean nativeRadioFromSystemServer();
     static native String[] nativeBonded(int[] hr);
     static native String[] nativeInquiry(int seconds, int[] hr);
     static native void nativeInquiryCancel();

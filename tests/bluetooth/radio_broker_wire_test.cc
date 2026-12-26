@@ -154,6 +154,22 @@ int main() {
   bad.hr = kTimeout;
   radio.state = bad;
   Check(rb::Dispatch(radio, rb::kGetState, {}, &reply) == rb::kFailed, "a present radio carries no failure");
+  bad.hr = 1;  // S_FALSE
+  radio.state = bad;
+  Check(rb::Dispatch(radio, rb::kGetState, {}, &reply) == rb::kFailed, "a present radio carries S_OK only");
+  // No adapter is a failure, with its HRESULT: never S_OK or a success code.
+  bad = absent;
+  bad.hr = 0;
+  radio.state = bad;
+  Check(rb::Dispatch(radio, rb::kGetState, {}, &reply) == rb::kFailed && reply.empty(),
+        "an absent radio without a failure is not sent");
+  bad.hr = 1;
+  radio.state = bad;
+  Check(rb::Dispatch(radio, rb::kGetState, {}, &reply) == rb::kFailed, "an absent radio with S_FALSE is not sent");
+  bad = absent;
+  bad.radio_state = rb::kRadioStateOn;
+  radio.state = bad;
+  Check(rb::Dispatch(radio, rb::kGetState, {}, &reply) == rb::kFailed, "an absent radio has no RadioState");
 
   // The system server takes only a well-formed state.
   Check(!rb::DecodeState({}, &state), "empty state reply refused");
@@ -170,6 +186,16 @@ int main() {
   Check(!rb::DecodeState(StateBytes(1, 1, rb::kPathNone, 0, 0), &state), "present without a path refused");
   Check(!rb::DecodeState(StateBytes(0, 1, rb::kPathNone, 0, 0x8007048Fu), &state), "absent and on refused");
   Check(!rb::DecodeState(StateBytes(0, 0, rb::kPathRadios, 0, 0x8007048Fu), &state), "absent with a path refused");
+  Check(!rb::DecodeState(StateBytes(0, 0, rb::kPathNone, 0, 0), &state), "absent with S_OK refused");
+  Check(!rb::DecodeState(StateBytes(0, 0, rb::kPathNone, 0, 1), &state), "absent with S_FALSE refused");
+  Check(!rb::DecodeState(StateBytes(0, 0, rb::kPathNone, 1, 0x8007048Fu), &state),
+        "absent with RadioState 1 refused");
+  Check(!rb::DecodeState(StateBytes(0, 0, rb::kPathNone, 2, 0x8007048Fu), &state),
+        "absent with RadioState 2 refused");
+  Check(rb::DecodeState(StateBytes(0, 0, rb::kPathNone, 0, 0x8007048Fu), &state) && !state.present &&
+            !state.on && state.radio_state == 0 && state.hr == kNotConnected,
+        "absent with RadioState 0 and a failure taken");
+  Check(!rb::DecodeState(StateBytes(1, 1, rb::kPathRadios, 1, 1), &state), "present with S_FALSE refused");
   Check(!rb::DecodeState(StateBytes(1, 1, rb::kPathClassic, 1, 0), &state), "BluetoothApis with a RadioState refused");
   Check(!rb::DecodeState(StateBytes(1, 1, 7, 1, 0), &state), "unknown path refused");
   state = Radios(2);
@@ -249,6 +275,52 @@ int main() {
   Check(!rb::DecodeSwitch(long_switch, &answer), "trailing switch byte refused");
   Check(!rb::DecodeSwitch(StateBytes(1, 1, rb::kPathRadios, 1, 0), &answer), "a state is not a switch");
   Check(!rb::DecodeState(SwitchBytes(1, 1, 0), &state), "a switch is not a state");
+
+  // The reader never reads past its buffer: each case is a vector of exactly
+  // that size, so a read beyond it is also caught by AddressSanitizer
+  // (tools/test_bluetooth_radio_broker.py --sanitize).
+  {
+    const std::vector<uint8_t> none;
+    rb::Reader r(none.data(), none.size());
+    uint8_t u8 = 7;
+    int32_t i32 = 7;
+    Check(r.Done() && !r.GetU8(&u8) && u8 == 7 && !r.GetBig32(&i32) && i32 == 7,
+          "an empty reader gives nothing");
+  }
+  {
+    const std::vector<uint8_t> three = {0x01, 0x02, 0x03};
+    rb::Reader r(three.data(), three.size());
+    int32_t i32 = 7;
+    uint8_t a = 0, b = 0, c = 0, d = 9;
+    Check(!r.GetBig32(&i32) && i32 == 7, "3 bytes are not a 32-bit value");
+    Check(r.GetU8(&a) && r.GetU8(&b) && r.GetU8(&c) && a == 1 && b == 2 && c == 3 && r.Done(),
+          "a refused read consumes nothing");
+    Check(!r.GetU8(&d) && d == 9, "no byte after the end");
+  }
+  {
+    const std::vector<uint8_t> four = {0x80, 0x07, 0x04, 0x8F};
+    rb::Reader r(four.data(), four.size());
+    int32_t i32 = 0;
+    uint8_t u8 = 9;
+    Check(r.GetBig32(&i32) && i32 == kNotConnected && r.Done(), "4 bytes are one big-endian value");
+    Check(!r.GetU8(&u8) && !r.GetBig32(&i32) && u8 == 9, "nothing after it");
+  }
+  {
+    const std::vector<uint8_t> four = {0x00, 0x01, 0x02, 0x03};
+    rb::Reader r(four.data(), four.size());
+    uint8_t u8 = 9;
+    int32_t i32 = 7;
+    Check(r.GetU8(&u8) && u8 == 0 && !r.GetBig32(&i32) && i32 == 7 && !r.Done(),
+          "3 bytes left are not a 32-bit value");
+  }
+  {
+    const std::vector<uint8_t> five = {0xAA, 0x00, 0x00, 0x01, 0x00};
+    rb::Reader r(five.data(), five.size());
+    uint8_t u8 = 0;
+    int32_t i32 = 0;
+    Check(r.GetU8(&u8) && u8 == 0xAA && r.GetBig32(&i32) && i32 == 256 && r.Done(),
+          "a byte, then 4 bytes");
+  }
 
   // Frame limits.
   Check(rb::kStateReplyBytes <= rb::kMaxReplyPayload && rb::kSwitchReplyBytes <= rb::kMaxReplyPayload,

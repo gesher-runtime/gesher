@@ -1140,6 +1140,10 @@ HANDLE binder_endpoint::OpenBluetoothRadioBroker() {
   return ConnectRecordRequest(wire::kBluetoothRadio, true);
 }
 
+bool binder_endpoint::ReadsBluetoothRadioFromSystemServer() {
+  return ProtectedBinderEndpoint() != nullptr && !usb_storage::ProtectedRuntimeIsSystemServer();
+}
+
 HANDLE binder_endpoint::OpenDropWorker() {
   if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
   const std::wstring name = RecordPipeName();

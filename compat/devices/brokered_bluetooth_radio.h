@@ -28,11 +28,19 @@ void ServeBrokeredBluetoothRadio(HANDLE pipe, const std::function<bool()>& live)
 
 // Private system server (built with GESHER_BLUETOOTH_RADIO_BROKER_CLIENT):
 // whether this process asks the host, and the two requests. False with
-// *failure (an HRESULT) when the host could not be asked or its answer was
-// malformed; the connection is then closed and opened again on the next call.
+// *failure when the host could not be asked: ERROR_PIPE_NOT_CONNECTED (no
+// connection) or ERROR_BROKEN_PIPE (it broke) as HRESULTs, ERROR_TIMEOUT's
+// when it did not answer in time, E_UNEXPECTED for an answer that is not a
+// valid one. Apart from the host's kFailed, the connection is then closed and
+// opened again on the next call.
 bool Brokered();
 bool QueryState(State* out, HRESULT* failure);
 bool RequestSwitch(bool on, Switch* out, HRESULT* failure);
+// Whether this process is one of the installed device's other processes (its
+// apps): their AppContainer has no bluetooth capability, so the radio's state
+// and switch come from the system server's gesher.bluetooth instead
+// (bluetooth.h's RadioFromSystemServer).
+bool FromSystemServer();
 
 }  // namespace radio_broker
 }  // namespace gesher::devices::bluetooth

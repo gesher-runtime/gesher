@@ -1095,6 +1095,7 @@ jobs:
           python3 tools/test_windows_wifi_native.py --java-home "$JAVA_HOME" --negative-control listing-failure-as-empty
           python3 tools/test_wifi_broker.py
           python3 tools/test_bluetooth_radio_broker.py
+          python3 tools/test_bluetooth_radio_broker.py --sanitize
 
       - name: Windows cellular telephony services and native Mobile Broadband contracts
         run: |

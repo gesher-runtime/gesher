@@ -10,6 +10,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.util.Log;
+import com.gesher.server.BluetoothManagerService;
 import com.gesher.server.WindowsBluetooth;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -125,15 +126,36 @@ public final class BluetoothHost {
 
     // --- the radio ---------------------------------------------------------------------------
 
+    /**
+     * The adapter as this process reads it from Windows: its name and LE features. On the
+     * installed device its presence and state are the system server's instead (see on()).
+     */
     static WindowsBluetooth.Adapter adapter() {
         return WindowsBluetooth.adapter(1000);
     }
 
+    /**
+     * Whether there is an adapter. The installed device's apps run in an AppContainer
+     * without the bluetooth capability and take it from the system server, as on().
+     */
     public static boolean present() {
+        if (WindowsBluetooth.radioFromSystemServer()) {
+            return BluetoothManagerService.Client.state()[2] != 0;
+        }
         return adapter().present;
     }
 
+    /**
+     * Whether the radio is on. The installed device's apps take it from the system server
+     * (its watch's last look, which the service's own broadcasts follow), so that
+     * isEnabled() agrees with ACTION_STATE_CHANGED: their AppContainer cannot read the
+     * radio, which then reads off.
+     */
     public static boolean on() {
+        if (WindowsBluetooth.radioFromSystemServer()) {
+            int[] state = BluetoothManagerService.Client.state();
+            return state[2] != 0 && state[0] == BluetoothAdapter.STATE_ON;
+        }
         WindowsBluetooth.Adapter a = adapter();
         return a.present && a.on;
     }
@@ -162,7 +184,7 @@ public final class BluetoothHost {
         synchronized (sKnown) {
             if (now - sBondedAt < 2000) return new ArrayList<>(sBonded);
         }
-        List<WindowsBluetooth.Device> list = on() ? WindowsBluetooth.bonded() : new ArrayList<>();
+        List<WindowsBluetooth.Device> list = on() ? pairedDevices() : new ArrayList<>();
         synchronized (sKnown) {
             for (Known k : sKnown.values()) {
                 k.bonded = false;
@@ -182,6 +204,21 @@ public final class BluetoothHost {
             trimKnownLocked();
         }
         return new ArrayList<>(list);
+    }
+
+    /**
+     * Windows' paired devices: on the installed device the system server's (its watch's last
+     * look), since the app's AppContainer may not open them; elsewhere this process's own.
+     */
+    private static List<WindowsBluetooth.Device> pairedDevices() {
+        if (!WindowsBluetooth.radioFromSystemServer()) return WindowsBluetooth.bonded();
+        try {
+            List<WindowsBluetooth.Device> list = BluetoothManagerService.Client.bonded();
+            return list != null ? list : new ArrayList<>();
+        } catch (SecurityException e) {
+            // No BLUETOOTH_CONNECT: what is known of a device then comes from scans alone.
+            return new ArrayList<>();
+        }
     }
 
     private static Known knownLocked(String address) {

@@ -61,7 +61,7 @@ struct State {
   bool on = false;
   uint8_t path = kPathNone;
   int32_t radio_state = 0;  // RadioState when path is kPathRadios, else 0
-  int32_t hr = 0;           // why there is no adapter, or S_OK
+  int32_t hr = 0;           // with no adapter the failure that says why (< 0), else S_OK
 };
 
 // One switch: RequestAccessAsync's and SetStateAsync's RadioAccessStatus
@@ -77,8 +77,10 @@ struct Switch {
 // contradictory answer is never taken for the radio's state.
 inline bool ValidState(const State& s) {
   if (s.path > kPathClassic) return false;
-  if (!s.present) return !s.on && s.path == kPathNone && s.radio_state == 0;
-  if (s.hr < 0 || s.path == kPathNone) return false;
+  // No adapter: nothing on, no path or RadioState, and a failure HRESULT.
+  if (!s.present) return s.hr < 0 && !s.on && s.path == kPathNone && s.radio_state == 0;
+  // An adapter: S_OK and where its state came from.
+  if (s.hr != 0 || s.path == kPathNone) return false;
   if (s.path == kPathClassic) return s.radio_state == 0;
   return s.radio_state >= 0 && s.radio_state <= kRadioStateMax &&
          s.on == (s.radio_state == kRadioStateOn);

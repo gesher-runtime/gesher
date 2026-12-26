@@ -17,9 +17,11 @@
 
 namespace gesher::devices::bluetooth::radio_broker {
 
-namespace {
-
 using gesher::binder_bootstrap::Transfer;
+
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_HOST
+
+namespace {
 
 // PrivatePipe uses a 4096-byte buffer in PIPE_NOWAIT mode; the frames here are
 // a few bytes, but stay in the same chunked form as the other brokers.
@@ -33,12 +35,6 @@ bool WriteChunked(HANDLE pipe, const void* data, size_t size, ULONGLONG deadline
   }
   return true;
 }
-
-}  // namespace
-
-#ifdef GESHER_BLUETOOTH_RADIO_BROKER_HOST
-
-namespace {
 
 // The desktop user's radio, read and switched with bluetooth_win.cc's own calls.
 class WindowsRadio final : public Backend {
@@ -111,29 +107,64 @@ bool PipeAlive(HANDLE pipe) {
   return PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) != FALSE;
 }
 
-bool SendAndReceive(HANDLE pipe, uint32_t op, const std::vector<uint8_t>& request,
-                    int32_t* status, std::vector<uint8_t>* reply, DWORD timeout_ms) {
-  Header header{kMagic, op, static_cast<uint32_t>(request.size())};
-  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-  if (!WriteChunked(pipe, &header, sizeof(header), deadline)) return false;
-  if (!request.empty() && !WriteChunked(pipe, request.data(), request.size(), deadline)) return false;
-  Header answer{};
-  if (!Transfer(pipe, &answer, sizeof(answer), false, deadline)) return false;
-  if (answer.magic != kMagic || answer.bytes > kMaxReplyPayload) return false;
-  reply->assign(answer.bytes, 0);
-  if (answer.bytes && !Transfer(pipe, reply->data(), answer.bytes, false, deadline)) return false;
-  *status = static_cast<int32_t>(answer.op_or_status);
+// How one exchange over the connection ended.
+enum class Exchange {
+  kAnswered,   // a well-formed header and payload came back
+  kBroken,     // a write or read failed before the deadline: the pipe is dead
+  kTimedOut,   // the deadline passed: the host may still be working
+  kMalformed,  // the host answered something that is not this protocol
+};
+
+// WriteFile on a PIPE_NOWAIT byte pipe returns TRUE with nothing written while
+// the buffer is full, and fails (ERROR_NO_DATA) once the other end is closing,
+// so here every failed write means a dead connection.
+bool WriteAll(HANDLE pipe, const void* data, size_t size, ULONGLONG deadline) {
+  const auto* cursor = static_cast<const uint8_t*>(data);
+  while (size != 0) {
+    if (GetTickCount64() >= deadline) return false;
+    const DWORD chunk = static_cast<DWORD>(size < 2048 ? size : 2048);
+    DWORD moved = 0;
+    if (!WriteFile(pipe, cursor, chunk, &moved, nullptr)) return false;
+    if (moved == 0) {
+      Sleep(1);
+      continue;
+    }
+    cursor += moved;
+    size -= moved;
+  }
   return true;
 }
 
+Exchange SendAndReceive(HANDLE pipe, uint32_t op, const std::vector<uint8_t>& request,
+                        int32_t* status, std::vector<uint8_t>* reply, DWORD timeout_ms) {
+  Header header{kMagic, op, static_cast<uint32_t>(request.size())};
+  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+  // Transfer gives up at once on a pipe error, and only at the deadline otherwise.
+  const auto failed = [deadline] {
+    return GetTickCount64() >= deadline ? Exchange::kTimedOut : Exchange::kBroken;
+  };
+  if (!WriteAll(pipe, &header, sizeof(header), deadline)) return failed();
+  if (!request.empty() && !WriteAll(pipe, request.data(), request.size(), deadline)) return failed();
+  Header answer{};
+  if (!Transfer(pipe, &answer, sizeof(answer), false, deadline)) return failed();
+  if (answer.magic != kMagic || answer.bytes > kMaxReplyPayload) return Exchange::kMalformed;
+  reply->assign(answer.bytes, 0);
+  if (answer.bytes && !Transfer(pipe, reply->data(), answer.bytes, false, deadline)) return failed();
+  *status = static_cast<int32_t>(answer.op_or_status);
+  return Exchange::kAnswered;
+}
+
 // One request over the kept connection, opened (again) when it is not alive.
-// A query is sent again once on a fresh connection when the kept one broke
-// (the host ends after 30 s without a request); a switch is never repeated.
+// A query is sent again once, on a new connection, only when a kept connection
+// turned out dead (the host ends after 30 s without a request and binderd then
+// closes it); never after a timeout, a malformed answer or a failure on a
+// connection just opened. A switch is never repeated.
 bool Call(uint32_t op, const std::vector<uint8_t>& request, std::vector<uint8_t>* reply,
           DWORD timeout_ms, bool retry, HRESULT* failure) {
   std::lock_guard lock(g_lock);
-  for (int attempt = 0; attempt < (retry ? 2 : 1); ++attempt) {
-    if (!PipeAlive(g_pipe)) {
+  for (int attempt = 0;; ++attempt) {
+    const bool kept = PipeAlive(g_pipe);
+    if (!kept) {
       ClosePipe();
       g_pipe = gesher::binder_endpoint::OpenBluetoothRadioBroker();
       if (g_pipe == INVALID_HANDLE_VALUE) {
@@ -144,22 +175,38 @@ bool Call(uint32_t op, const std::vector<uint8_t>& request, std::vector<uint8_t>
       SetNamedPipeHandleState(g_pipe, &mode, nullptr, nullptr);
     }
     int32_t status = kFailed;
-    if (SendAndReceive(g_pipe, op, request, &status, reply, timeout_ms)) {
+    const Exchange exchange = SendAndReceive(g_pipe, op, request, &status, reply, timeout_ms);
+    if (exchange == Exchange::kAnswered) {
       if (status == kOk) return true;
       // kInvalid: the host has closed the connection; kFailed: it kept it.
       if (status != kFailed) ClosePipe();
       *failure = E_UNEXPECTED;
       return false;
     }
+    // A late answer must never be read as the next request's.
     ClosePipe();
+    switch (exchange) {
+      case Exchange::kTimedOut:
+        *failure = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        return false;
+      case Exchange::kMalformed:
+        *failure = E_UNEXPECTED;
+        return false;
+      default:
+        break;
+    }
+    if (!retry || !kept || attempt != 0) {
+      *failure = HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
+      return false;
+    }
   }
-  *failure = HRESULT_FROM_WIN32(ERROR_BROKEN_PIPE);
-  return false;
 }
 
 }  // namespace
 
 bool Brokered() { return gesher::binder_endpoint::UsesBrokeredBluetoothRadio(); }
+
+bool FromSystemServer() { return gesher::binder_endpoint::ReadsBluetoothRadioFromSystemServer(); }
 
 bool QueryState(State* out, HRESULT* failure) {
   std::vector<uint8_t> reply;

@@ -225,14 +225,23 @@ WatchStatus Watching();  // bluetooth_win.cc
 
 // What the Windows backend's last SetEnabled got, for the log: the
 // RadioAccessStatus of Radio.RequestAccessAsync and of SetStateAsync (-1: not
-// reached), and whether the desktop-user media host made the calls (the
-// installed device's system server).
+// reached), and who asked Windows: this process, or for the installed device's
+// system server the desktop-user media host (or nobody, when the host could not
+// be reached, did not answer in time or gave no valid answer).
 struct RadioSwitchReport {
+  enum class Asker { kThisProcess, kHost, kHostNotReached, kHostTimedOut, kHostInvalidAnswer };
   int access = -1;
   int result = -1;
-  bool brokered = false;
+  Asker asker = Asker::kThisProcess;
 };
 RadioSwitchReport LastRadioSwitch();  // bluetooth_win.cc
+
+// Whether this process takes the radio's presence and state, its paired devices
+// and its switch from the system server (gesher.bluetooth) instead of asking
+// Windows itself: the installed device's app processes, whose AppContainer has
+// no bluetooth capability. False everywhere else (the developer device, portable
+// runs, the system server, the test radio).
+bool RadioFromSystemServer();  // bluetooth_win.cc
 
 // The test radio when GESHER_BLUETOOTH_TEST=1, else Windows'.
 Backend& Get();
