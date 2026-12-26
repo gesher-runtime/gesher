@@ -238,9 +238,11 @@ RadioSwitchReport LastRadioSwitch();  // bluetooth_win.cc
 
 // Whether this process takes the radio's presence and state, its paired devices
 // and its switch from the system server (gesher.bluetooth) instead of asking
-// Windows itself: the installed device's app processes, whose AppContainer has
-// no bluetooth capability. False everywhere else (the developer device, portable
-// runs, the system server, the test radio).
+// Windows itself: the installed device's app processes. An isolated app's
+// AppContainer has no bluetooth capability; an app run unisolated
+// (GESHER_ISOLATION_APPROVED) has no AppContainer but takes them from there too,
+// as every app on that device does. False everywhere else (the developer device,
+// portable runs, the system server, the test radio).
 bool RadioFromSystemServer();  // bluetooth_win.cc
 
 // The test radio when GESHER_BLUETOOTH_TEST=1, else Windows'.

@@ -161,10 +161,13 @@ public final class WindowsBluetooth {
     /**
      * Whether this process takes the radio's presence and state, its paired devices and its
      * switch from the system server ({@link BluetoothManagerService.Client}) instead of asking
-     * Windows itself: the installed device's app processes, whose AppContainer has no
-     * bluetooth capability (only the system server's has, and it reads and switches the radio
-     * through the desktop-user media host). False in the system server, on the developer
-     * device, in portable runs, with the test radio and without natives.
+     * Windows itself: the installed device's app processes. An isolated app's AppContainer
+     * has no bluetooth capability (only the system server's has, and it reads and switches
+     * the radio through the desktop-user media host); an app run unisolated
+     * ({@code GESHER_ISOLATION_APPROVED}) runs as the desktop user without an AppContainer,
+     * and takes them from there too, so that every app sees the radio as the system's
+     * broadcasts report it. False in the system server, on the developer device, in
+     * portable runs, with the test radio and without natives.
      */
     public static boolean radioFromSystemServer() {
         int answer = sFromSystemServer;

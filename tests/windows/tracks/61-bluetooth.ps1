@@ -46,7 +46,7 @@ try {
 foreach ($c in @(
   @('system features: FEATURE_BLUETOOTH and FEATURE_BLUETOOTH_LE from the radio', 'BluetoothHostTest: features: bluetooth true, bluetooth_le true'),
   @('permissions: BLUETOOTH_CONNECT/BLUETOOTH_SCAN on API 31+, legacy BLUETOOTH below', 'BluetoothHostTest: permissions:'),
-  @('gesher.bluetooth checks Binder callers (radio, discovery, SDP, pairing) and asks the user', 'BluetoothHostTest: service policy:'),
+  @('gesher.bluetooth checks Binder callers (radio, discovery, SDP, pairing, paired devices) and asks the user', 'BluetoothHostTest: service policy:'),
   @('adapter state, name, hidden address and the bonded headset (class, service classes, isConnected)', 'BluetoothHostTest: adapter:'),
   @('A2DP and headset profile proxies list the connected headset', 'BluetoothHostTest: profiles:'),
   @('LE scan: filters, advertisement merged with its scan response, legacy startLeScan', 'BluetoothHostTest: LE scan:'),
@@ -56,7 +56,9 @@ foreach ($c in @(
   @('RFCOMM: service UUID and channel sockets, available(), listener accept', 'BluetoothHostTest: RFCOMM:'),
   @('RFCOMM: isEncrypted only for a secure socket, close() cancels a blocked connect', 'encrypted secure link, close() cancels a connect'),
   @('system broadcasts: radio off/on, ACL and A2DP state, discovery, ACTION_UUID', 'BluetoothHostTest: broadcasts:'),
-  @('pairing through Windows: createBond BONDING>BONDED, removeBond BONDED>NONE, a failed pairing', 'BluetoothHostTest: pairing:')
+  @('pairing through Windows: createBond BONDING>BONDED, removeBond BONDED>NONE, a failed pairing', 'BluetoothHostTest: pairing:'),
+  @('gesher.bluetooth BONDED: the paired devices before the first look of the watch, and with the state of each OFF/ON broadcast', 'BluetoothHostTest: baseline:'),
+  @('installed-device apps: presence, state and paired devices from gesher.bluetooth (off and on, CONNECT refused), no switch without it', 'BluetoothHostTest: app side:')
 )) {
   Check "bluetooth (test radio): $($c[0])" {
     $global:LASTEXITCODE = $btCode

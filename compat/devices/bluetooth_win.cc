@@ -2191,7 +2191,11 @@ class Windows final : public Backend {
       radio_broker::State s;
       HRESULT failure = S_OK;
       if (radio_broker::QueryState(&s, &failure)) {
-        a.on = s.on;
+        // The host's answer decides presence too: "no adapter" there is no
+        // adapter here, whatever this process's own enumeration returned.
+        a.present = s.present;
+        a.on = s.present && s.on;
+        if (!s.present) a.hr = s.hr;
         a.via += "; gesher-media-host: " +
                  (s.present ? RadioSource(s) : "no adapter, " + HresultText(s.hr));
         return a;

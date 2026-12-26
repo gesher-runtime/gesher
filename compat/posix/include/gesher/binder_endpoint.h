@@ -231,10 +231,13 @@ HANDLE OpenWifiBroker();
 // over this connection. Other processes get INVALID_HANDLE_VALUE and false.
 bool UsesBrokeredBluetoothRadio();
 HANDLE OpenBluetoothRadioBroker();
-// The installed device's other processes (its apps): their AppContainer has no
-// bluetooth capability, so they take the radio's state, paired devices and
-// switch from the private system server's gesher.bluetooth service. False for
-// the system server, the developer device and portable runs.
+// The installed device's other processes (its apps) take the radio's state,
+// paired devices and switch from the private system server's gesher.bluetooth
+// service. An isolated app's AppContainer has no bluetooth capability; an app
+// run unisolated (GESHER_ISOLATION_APPROVED) runs as the desktop user without
+// one and could ask Windows, but takes them from there too, so that every app
+// sees the radio as the system's broadcasts report it. False for the system
+// server, the developer device and portable runs.
 bool ReadsBluetoothRadioFromSystemServer();
 HANDLE OpenDropWorker();
 // The host retains the exact PC-local endpoint. The returned byte/half-close

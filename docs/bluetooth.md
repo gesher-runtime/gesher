@@ -56,23 +56,33 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   host could not be reached, did not answer in time or gave no valid answer. In the
   system server the adapter's other properties, its paired devices and classic inquiry
   (discovery) are still its own calls.
-- **Apps on the installed device**: their AppContainer has no `bluetooth` capability at
-  all, so they do not ask Windows for the radio either. `WindowsBluetooth.
+- **Apps on the installed device**: an isolated app's AppContainer has no `bluetooth`
+  capability at all, so apps do not ask Windows for the radio either. An app run
+  unisolated (`GESHER_ISOLATION_APPROVED`) runs as the desktop user without an
+  AppContainer and could ask Windows, but takes the radio from the system server too, so
+  that every app on the device sees it as the system's broadcasts report it. `WindowsBluetooth.
   radioFromSystemServer()` (natively `binder_endpoint::ReadsBluetoothRadioFromSystemServer`:
   a protected endpoint that is not the system server) makes `BluetoothHost` take the
   adapter's presence and the radio's state from `gesher.bluetooth` (`STATE`: the watch's
   last look, the same one its `ACTION_STATE_CHANGED` broadcasts follow, so
   `isEnabled()` agrees with them) and the paired devices too (`BONDED`: the watch's
   list, BLUETOOTH_CONNECT or BLUETOOTH below API 31, as the module's
-  `getBondedDevices`). `enable()`/`disable()` and `ACTION_REQUEST_ENABLE` already go
+  `getBondedDevices`). The watch publishes a state together with its paired devices,
+  before it broadcasts the change, and `BONDED` before the watch's first look lists
+  Windows' paired devices itself, so an app that reads the radio on never gets an empty
+  list only because the watch has not looked yet. The app's process keeps the service's
+  binder, and `STATE`'s answer for 100 ms: there is no hook in the app's broadcast
+  delivery to drop it on `ACTION_STATE_CHANGED`, so a receiver reads the new state unless
+  the process read it less than 100 ms before; the app's own `enable()`/`disable()` drops
+  it at once. `enable()`/`disable()` and `ACTION_REQUEST_ENABLE` already go
   through the system server (its consent and the host), and an app never switches the
   radio itself there. A change made in Windows Settings reaches apps when the watch next
   looks (within its 10 s poll unless Windows signals it). The developer device, portable
   runs and the test radio are unchanged: there apps read Windows themselves. The
   adapter's name and LE features, LE scans (`BluetoothLeScanner`), GATT
   (`BluetoothGatt`) and RFCOMM sockets run in the app's own process on every device,
-  and on the installed device, without the `bluetooth` capability, Windows may refuse
-  them; they are not brokered.
+  and on the installed device, in an isolated app's AppContainer without the `bluetooth`
+  capability, Windows may refuse them; they are not brokered.
 - **Permissions**: BLUETOOTH_CONNECT / BLUETOOTH_SCAN for apps targeting API 31+,
   BLUETOOTH / BLUETOOTH_ADMIN below, else SecurityException. Scan results need
   ACCESS_FINE_LOCATION (API 29+, either location permission below) unless BLUETOOTH_SCAN
@@ -255,7 +265,11 @@ application class.
   AppContainer system server and a real radio) still needs a PC with a radio.
 - Built and run by ci.yml's tests: BluetoothHostTest (61-bluetooth.ps1), which also
   checks `gesher.bluetooth`'s `STATE` and `BONDED` answers that the installed device's
-  apps use.
+  apps use (`BONDED` before the watch's first look, and as each OFF/ON broadcast is
+  sent), and runs the installed device's app-side path with
+  `WindowsBluetooth.radioFromSystemServer()` set by reflection: state, presence and paired
+  devices from the service through the radio off and on, none without BLUETOOTH_CONNECT
+  at the service, and no switch of the app's own without the service.
 - Verified once on a PC with a real radio and paired Soundcore Liberty 4 Pro earbuds:
   `bluetooth_probe.exe --hw "<name>"` finds the adapter and the paired device and its
   services (read-only), and `--query-state` opens RFCOMM to the vendor service, sends

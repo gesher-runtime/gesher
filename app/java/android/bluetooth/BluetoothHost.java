@@ -135,8 +135,8 @@ public final class BluetoothHost {
     }
 
     /**
-     * Whether there is an adapter. The installed device's apps run in an AppContainer
-     * without the bluetooth capability and take it from the system server, as on().
+     * Whether there is an adapter. The installed device's apps take it from the system
+     * server, as on().
      */
     public static boolean present() {
         if (WindowsBluetooth.radioFromSystemServer()) {
@@ -148,8 +148,8 @@ public final class BluetoothHost {
     /**
      * Whether the radio is on. The installed device's apps take it from the system server
      * (its watch's last look, which the service's own broadcasts follow), so that
-     * isEnabled() agrees with ACTION_STATE_CHANGED: their AppContainer cannot read the
-     * radio, which then reads off.
+     * isEnabled() agrees with ACTION_STATE_CHANGED: an isolated app's AppContainer cannot
+     * read the radio, which there reads off, and an unisolated app reads it there too.
      */
     public static boolean on() {
         if (WindowsBluetooth.radioFromSystemServer()) {
@@ -208,7 +208,8 @@ public final class BluetoothHost {
 
     /**
      * Windows' paired devices: on the installed device the system server's (its watch's last
-     * look), since the app's AppContainer may not open them; elsewhere this process's own.
+     * look), since an isolated app's AppContainer may not open them; elsewhere this
+     * process's own.
      */
     private static List<WindowsBluetooth.Device> pairedDevices() {
         if (!WindowsBluetooth.radioFromSystemServer()) return WindowsBluetooth.bonded();
