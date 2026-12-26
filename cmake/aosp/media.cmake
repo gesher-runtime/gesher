@@ -40,6 +40,7 @@ target_link_libraries(gesher-exec PRIVATE gesher_media_drm)
 
 set(GESHER_MEDIA_AUDIO_SOURCES
   ${_media}/audio/engine.cc
+  ${_media}/audio/brokered_audio.cc
   ${_media}/audio/shared_state.cc
   ${_media}/audio/sink_file.cc
   ${_media}/audio/sink_wasapi.cc
@@ -54,6 +55,110 @@ add_library(gesher_media_audio OBJECT ${GESHER_MEDIA_AUDIO_SOURCES}
   ${_media}/audio/record_op.cc)
 target_link_libraries(gesher_media_audio PUBLIC log ole32 uuid)
 target_compile_options(gesher_media_audio PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+target_link_libraries(binderd PRIVATE gesher_media_audio)
+target_include_directories(binderd PRIVATE ${_media}/audio)
+target_compile_definitions(binderd PRIVATE GESHER_AUDIO_RENDER_BROKER=1)
+
+# Run desktop capture/playback under the actual WTS user. The private broker
+# keeps Android authorization and gives this host only media/policy pipes and
+# a read-only volume mapping, never handles to private application processes.
+# Desktop-user WLAN broker host for the private system server (Kind kWifi).
+add_library(gesher_wifi_broker STATIC
+  ${CMAKE_SOURCE_DIR}/compat/net/windows_wifi.cc)
+target_include_directories(gesher_wifi_broker PUBLIC
+  ${CMAKE_SOURCE_DIR}/compat/net
+  ${CMAKE_SOURCE_DIR}/compat/posix/include)
+target_compile_definitions(gesher_wifi_broker PRIVATE GESHER_WIFI_BROKER_HOST=1)
+target_compile_options(gesher_wifi_broker PRIVATE -Wall -Wextra -Werror -fexceptions)
+target_link_libraries(gesher_wifi_broker PUBLIC iphlpapi mincore)
+
+# Desktop-user Bluetooth radio host for the private system server (Kind
+# kBluetoothRadio): the radio's state and switch with the Windows backend's own
+# calls (bluetooth_win.cc's ReadLocalRadio and SwitchLocalRadio). The backend's
+# other files come along for its helpers; Windows' Bluetooth DLLs and combase
+# are still found at run time, never imported. The flags are the bluetooth
+# track's (framework_runtime's warning set).
+add_library(gesher_bluetooth_radio_broker STATIC
+  ${CMAKE_SOURCE_DIR}/compat/devices/brokered_bluetooth_radio.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth_win.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc)
+target_include_directories(gesher_bluetooth_radio_broker PUBLIC
+  ${CMAKE_SOURCE_DIR}/compat/devices
+  ${CMAKE_SOURCE_DIR}/compat/posix/include)
+target_compile_definitions(gesher_bluetooth_radio_broker PRIVATE GESHER_BLUETOOTH_RADIO_BROKER_HOST=1)
+target_compile_options(gesher_bluetooth_radio_broker PRIVATE -Wall -Wextra -Werror
+  -Wno-unused-parameter -Wno-non-virtual-dtor)
+target_link_libraries(gesher_bluetooth_radio_broker PUBLIC ws2_32 ole32 uuid)
+
+add_executable(gesher-media-host
+  ${CMAKE_SOURCE_DIR}/compat/binder/desktop_media_host.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/brokered_camera.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/camera_mf.cc
+  # NFC reader mode (docs/decisions/0099-nfc-reader-mode-over-pcsc.md): the
+  # desktop user's PC/SC reader, for the session binderd relays.
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/brokered_nfc.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_session.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/pcsc_win.cc)
+target_include_directories(gesher-media-host PRIVATE
+  ${CMAKE_SOURCE_DIR}/compat/devices ${_media}/audio ${CMAKE_SOURCE_DIR}/compat/net)
+target_compile_definitions(gesher-media-host PRIVATE GESHER_CAMERA_BROKER_HOST=1)
+target_compile_options(gesher-media-host PRIVATE -Wall -Wextra -Werror -municode)
+target_link_options(gesher-media-host PRIVATE -municode)
+target_link_libraries(gesher-media-host PRIVATE gesher_media_audio mfuuid bcrypt advapi32 ole32 uuid winscard
+  # Kind kClipboard: the private system server's Windows clipboard.
+  gesher_clipboard_broker
+  # Kind kWifi: the private system server's Windows WLAN operations.
+  gesher_wifi_broker
+  # Kind kBluetoothRadio: the private system server's Bluetooth radio state and switch.
+  gesher_bluetooth_radio_broker)
+
+# The private system server's capture-policy channel: binderd's pipe offered to
+# one process (compat/binder/capture_policy_channel.h), with an AppContainer part.
+add_executable(capture_policy_channel_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/capture_policy_channel_test.cc)
+target_compile_options(capture_policy_channel_test PRIVATE -Wall -Wextra -Werror -municode)
+target_link_options(capture_policy_channel_test PRIVATE -municode)
+target_link_libraries(capture_policy_channel_test PRIVATE advapi32)
+
+add_executable(desktop_media_host_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/desktop_media_host_test.cc)
+target_compile_options(desktop_media_host_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(desktop_media_host_test PRIVATE -municode)
+target_link_libraries(desktop_media_host_test PRIVATE bcrypt advapi32)
+add_dependencies(desktop_media_host_test gesher-media-host)
+
+add_executable(wifi_broker_windows_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/windows-wifi/broker_windows_test.cc)
+target_compile_options(wifi_broker_windows_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(wifi_broker_windows_test PRIVATE -municode)
+target_link_libraries(wifi_broker_windows_test PRIVATE bcrypt advapi32)
+add_dependencies(wifi_broker_windows_test gesher-media-host)
+
+add_executable(bluetooth_radio_broker_windows_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/bluetooth/radio_broker_windows_test.cc)
+target_compile_options(bluetooth_radio_broker_windows_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(bluetooth_radio_broker_windows_test PRIVATE -municode)
+target_link_libraries(bluetooth_radio_broker_windows_test PRIVATE bcrypt advapi32)
+add_dependencies(bluetooth_radio_broker_windows_test gesher-media-host)
+
+# Manual only. Running this probe explicitly requests live camera capture.
+add_executable(physical_camera_probe EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/physical_camera_probe.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/camera_mf.cc)
+target_compile_definitions(physical_camera_probe PRIVATE GESHER_CAMERA_BROKER_HOST=1)
+target_compile_options(physical_camera_probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(physical_camera_probe PRIVATE mfuuid ole32 uuid)
+
+add_executable(desktop_filesystem_host_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/desktop_filesystem_host_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc)
+target_compile_options(desktop_filesystem_host_test PRIVATE -Wall -Wextra -Werror)
+target_link_options(desktop_filesystem_host_test PRIVATE -municode)
+target_link_libraries(desktop_filesystem_host_test PRIVATE bcrypt advapi32 ole32)
+add_dependencies(desktop_filesystem_host_test gesher-filesystem-host)
 
 add_library(gesher_media OBJECT
   ${_media}/jni/jni_util.cc

@@ -47,6 +47,7 @@ import java.util.function.Consumer;
  */
 public final class PackageManagerService extends IPackageManager.Default {
     private volatile Map<String, ApkPackage> mPackages = new LinkedHashMap<>();
+    private final AndroidLaunchPolicy.Session mLaunchPolicy;
     // Candidate metadata only. Enabled state, removal, query flags and fresh Android
     // result objects remain the responsibility of each resolution under this monitor.
     private ProviderAuthorityIndex mProviderAuthorityIndex;
@@ -55,9 +56,14 @@ public final class PackageManagerService extends IPackageManager.Default {
     private volatile VisibilitySnapshot mVisibilitySnapshot; // metadata, never decisions
     private PackageEnabledStore mEnabledStore; // guarded by this; snapshot reads are immutable
     private final boolean mTransientEnabled;
-    private final PermissionPolicy mPermissions = new PermissionPolicy(this);
-    /** Windows' mailto/tel/sms/geo handlers (WindowsUriHandlers), present only when registered. */
-    private final WindowsUriHandlers mUriHandlers = new WindowsUriHandlers(WindowsHost::hasUrlHandler);
+    private final boolean mCohost;
+    private final PermissionPolicy mPermissions;
+    /**
+     * Windows' mailto/tel/sms/geo handlers and calendar app (WindowsUriHandlers), present only
+     * when registered.
+     */
+    private final WindowsUriHandlers mUriHandlers =
+            new WindowsUriHandlers(WindowsHost::hasUrlHandler, WindowsHost::hasFileTypeHandler);
     private final Executor mPackageEventExecutor = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "gesher-package-events");
         thread.setDaemon(true);
@@ -103,30 +109,47 @@ public final class PackageManagerService extends IPackageManager.Default {
         if (original == null || mPackages.get(original.packageName) != original
                 || mRemoving.containsKey(original.packageName)) throw new SecurityException("Package removal already pending or changed");
         Map<String, ApkPackage> next = new LinkedHashMap<>(mRemoving);
-        next.put(original.packageName, original); mRemoving = next;
-        mVisibilitySnapshot = null;
+        next.put(original.packageName, original);
+        revokePackageResourceIndex(original.packageName);
+        try { mRemoving = next; mVisibilitySnapshot = null; }
+        finally { publishPackageResourceIndexes(); }
     }
     void endPackageRemoval(ApkPackage original) {
         boolean restored;
         synchronized (this) {
             if (mRemoving.get(original.packageName) != original) return;
             Map<String, ApkPackage> next = new LinkedHashMap<>(mRemoving);
-            next.remove(original.packageName); mRemoving = next;
-            mVisibilitySnapshot = null;
-            restored = mPermissions.finishPackageRemoval(original);
+            next.remove(original.packageName);
+            try {
+                mRemoving = next; mVisibilitySnapshot = null;
+                restored = mPermissions.finishPackageRemoval(original);
+            } finally { publishPackageResourceIndexes(); }
         }
         if (restored) mPermissions.packageRemovalRestored(original);
     }
-    /** Installer holds its monitor and has restored every unresolved precommit journal. */
-    void recoveredPackageRemovals() {
+    /**
+     * Installer holds its monitor and has restored every unresolved precommit journal.
+     * The packages in {@code incomplete} still have an unfinished removal journal: they
+     * stay (or become) removal-pending until their uninstall finishes the removal.
+     */
+    void recoveredPackageRemovals(Set<String> incomplete) {
         List<ApkPackage> restored = new ArrayList<>();
         synchronized (this) {
             List<ApkPackage> previous = new ArrayList<>(mRemoving.values());
-            mRemoving = new LinkedHashMap<>();
-            mVisibilitySnapshot = null;
-            for (ApkPackage original : previous) {
-                if (mPermissions.finishPackageRemoval(original)) restored.add(original);
+            Map<String, ApkPackage> kept = new LinkedHashMap<>();
+            for (String name : incomplete) {
+                ApkPackage blocked = mPackages.get(name);
+                if (blocked == null) continue;
+                if (!mRemoving.containsKey(name)) revokePackageResourceIndex(name);
+                kept.put(name, blocked);
             }
+            try {
+                mRemoving = kept; mVisibilitySnapshot = null;
+                for (ApkPackage original : previous) {
+                    if (kept.get(original.packageName) == original) continue;
+                    if (mPermissions.finishPackageRemoval(original)) restored.add(original);
+                }
+            } finally { publishPackageResourceIndexes(); }
         }
         for (ApkPackage original : restored) mPermissions.packageRemovalRestored(original);
     }
@@ -256,7 +279,13 @@ public final class PackageManagerService extends IPackageManager.Default {
     }
 
     PackageManagerService(Collection<ApkPackage> packages, boolean persistentEnabled) {
+        this(packages, persistentEnabled, false);
+    }
+
+    PackageManagerService(Collection<ApkPackage> packages, boolean persistentEnabled, boolean cohost) {
         mTransientEnabled = !persistentEnabled;
+        mCohost = cohost;
+        mPermissions = new PermissionPolicy(this, cohost);
         Map<String, ApkPackage> map = new LinkedHashMap<>();
         for (ApkPackage p : packages) {
             if (ContactsProviderSupport.hasBuiltInConflict(p)) {
@@ -266,14 +295,27 @@ public final class PackageManagerService extends IPackageManager.Default {
             }
             if (map.put(p.packageName, p) != null) throw new IllegalArgumentException("Duplicate installed package");
         }
-        try (PackageUids.Admission identity = PackageUids.prepare(map.values(), List.of())) {
-            identity.commit();
+        // An installed package whose uninstall is incomplete starts as it was left: its
+        // removal pending, so no component, data or resource of it is published.
+        Map<String, ApkPackage> removing = new LinkedHashMap<>();
+        for (ApkPackage p : map.values()) if (p.removalIncomplete()) removing.put(p.packageName, p);
+        if (!removing.isEmpty()) mRemoving = removing;
+        if (cohost) {
             publishPackages(map);
             enabledStore();
-            identity.accept();
+        } else {
+            try (PackageUids.Admission identity = PackageUids.prepare(map.values(), List.of())) {
+                identity.commit();
+                publishPackages(map);
+                enabledStore();
+                identity.accept();
+            }
         }
+        mLaunchPolicy = new AndroidLaunchPolicy.Session(mPackages.values());
         mPermissions.initializePackages();
     }
+
+    boolean isCohost() { return mCohost; }
 
     private synchronized PackageEnabledStore enabledStore() {
         if (mEnabledStore == null) {
@@ -327,6 +369,7 @@ public final class PackageManagerService extends IPackageManager.Default {
         Map<String, ApkPackage> map = new LinkedHashMap<>(mPackages);
         map.put(p.packageName, p);
         Runnable permissions = mPermissions.publishPackage(p, () -> {
+            mLaunchPolicy.admitted(p);
             publishPackages(map);
             PackageManager.invalidatePackageInfoCache();
         }, publicationLock);
@@ -356,6 +399,7 @@ public final class PackageManagerService extends IPackageManager.Default {
         map.remove(packageName);
         publishPackages(map);
         if (p != null) {
+            mLaunchPolicy.retired(map.values(), p);
             p.clearComponentStates();
             PackageManager.invalidatePackageInfoCache();
             ExternalStorageAccess.removePackage(this, packageName);
@@ -441,18 +485,25 @@ public final class PackageManagerService extends IPackageManager.Default {
         return mPackages.values();
     }
 
+    synchronized int androidLaunchPolicy(ApkPackage pkg, String processName) {
+        return mLaunchPolicy.of(mPackages.values(), pkg, processName);
+    }
+
     /** The map is replaced as a whole; package metadata is admitted before publication. */
     Map<String, ApkPackage> packageSnapshot() { return mPackages; }
 
     /** Called under this monitor, or before the constructor publishes this service. */
     private void publishPackages(Map<String, ApkPackage> packages) {
-        mPackages = packages;
-        // Retire references to removed/replaced code even if no provider or
-        // permission query follows.
-        mProviderAuthorityIndex = null;
-        mIntentPackageIndex = null;
-        mVisibilitySnapshot = null;
-        mPermissions.invalidatePackageIndex();
+        revokeChangedPackageResources(packages);
+        try {
+            mPackages = packages;
+            // Retire references to removed/replaced code even if no provider or
+            // permission query follows.
+            mProviderAuthorityIndex = null;
+            mIntentPackageIndex = null;
+            mVisibilitySnapshot = null;
+            mPermissions.invalidatePackageIndex();
+        } finally { publishPackageResourceIndexes(); }
     }
 
     /** Candidates only; callers keep the publication monitor through actual matching. */
@@ -776,8 +827,8 @@ public final class PackageManagerService extends IPackageManager.Default {
             result.addAll(BrowserPackageSupport.queryIntentActivities(intent, resolvedType,
                     flags));
         }
-        // Windows' mailto/tel/sms/geo handlers (WindowsUriHandlers), likewise after the
-        // installed apps, and only while Windows has a handler registered for the scheme.
+        // Windows' mailto/tel/sms/geo handlers and calendar app (WindowsUriHandlers), likewise
+        // after the installed apps, and only while Windows has a handler registered for them.
         if (intent != null && userId == 0 && get(WindowsUriHandlers.PACKAGE) == null) {
             result.addAll(mUriHandlers.queryIntentActivities(intent, resolvedType, flags));
         }
@@ -1251,7 +1302,9 @@ public final class PackageManagerService extends IPackageManager.Default {
      * RTT or Passpoint feature is claimed. Sensors follow the ones SensorManager lists
      * ({@link #addSensorFeatures}). Telephony (docs/telephony.md) is there only when
      * Windows reports a cellular (WWAN) modem at boot: telephony, subscription, radio
-     * access and data, plus GSM for a 3GPP modem; never calling or messaging. Bluetooth
+     * access and data, plus GSM for a 3GPP modem; never calling or messaging. FEATURE_NFC
+     * is there when a reader the user marked as the PC's NFC reader is present
+     * ({@link #addNfcFeatures}). Bluetooth
      * (docs/bluetooth.md) is there when the host has a radio: FEATURE_BLUETOOTH with an
      * adapter, FEATURE_BLUETOOTH_LE when Windows reports LE support (apps such as
      * companion apps check it before anything else). Cameras follow the real devices
@@ -1264,6 +1317,9 @@ public final class PackageManagerService extends IPackageManager.Default {
      * WindowsLocation#hasGnssReceiver}). Google Play filters
      * on these (a RECORD_AUDIO or location permission implies the feature unless the app
      * marks it not required), so an absent one hides an app the device can run.
+     * FEATURE_SECURE_LOCK_SCREEN follows Windows Hello ({@link #addSecureLockScreenFeature}).
+     * FEATURE_FINGERPRINT follows the Windows Biometric Framework's reader
+     * ({@link #addFingerprintFeature}).
      * The rest (docs/system-features.md lists every SDK feature and why it is or is not
      * here) follow what Windows has when the system server starts: FEATURE_WEBVIEW with a
      * WebView2 Runtime behind android.webkit.WebView ({@link #addWebViewFeature}),
@@ -1293,6 +1349,11 @@ public final class PackageManagerService extends IPackageManager.Default {
             // No runtime natives (a host JVM loading the class): no radio to report.
         }
         try {
+            addNfcFeatures(FEATURES, WindowsNfc.readerCount());
+        } catch (LinkageError e) {
+            // No runtime natives (a host JVM loading the class): no reader to report.
+        }
+        try {
             // The selected-image camera counts while the Control Center's setting is on at
             // the device's start (CameraImageSource): an app may take a "photo" with it.
             addCameraFeatures(FEATURES, CameraImageSource.withPicker(WindowsCamera.devices(),
@@ -1311,6 +1372,20 @@ public final class PackageManagerService extends IPackageManager.Default {
             // No runtime natives (a host JVM loading the class): no sensors to report.
         }
         addLocationFeatures(FEATURES, WindowsLocation.hasGnssReceiver());
+        try {
+            addSecureLockScreenFeature(FEATURES, DeviceCredential.system().supported());
+        } catch (LinkageError e) {
+            // No runtime natives (a host JVM loading the class): no verifier to report.
+        }
+        try {
+            // A fingerprint reader the Windows Biometric Framework uses (ADR 0100), enrolled
+            // or not: AuthService's Class 2 sensor. The same reader auth and fingerprint use.
+            WindowsFingerprint reader = WindowsFingerprint.system();
+            addFingerprintFeature(FEATURES, reader == null
+                    ? WindowsFingerprintBackend.NO_HARDWARE : reader.availability());
+        } catch (LinkageError e) {
+            // No runtime natives (a host JVM loading the class): no reader to report.
+        }
         try {
             addPrintingFeature(FEATURES, PrintManagerService.supported());
         } catch (LinkageError e) {
@@ -1341,6 +1416,30 @@ public final class PackageManagerService extends IPackageManager.Default {
         addWifiFeature(FEATURES, com.gesher.net.WindowsWifi.hardware());
         // ro.opengles.version, set before app processes start (they may read it).
         glEsVersion();
+    }
+
+    /**
+     * FEATURE_FINGERPRINT when Windows has a fingerprint reader the Windows Biometric
+     * Framework can use (ADR 0100). As on Android, it names the hardware, so it is there
+     * before the user enrolls a finger; it is not there when the reader cannot be queried.
+     */
+    static void addFingerprintFeature(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features, int availability) {
+        if (availability == WindowsFingerprintBackend.AVAILABLE
+                || availability == WindowsFingerprintBackend.NOT_ENROLLED) {
+            addFeature(features, PackageManager.FEATURE_FINGERPRINT);
+        }
+    }
+
+    /**
+     * FEATURE_SECURE_LOCK_SCREEN when Windows has a credential verifier Gesher can use
+     * (Windows Hello on build 22000 or later, set up by the user or not), decided once
+     * when the system server starts ({@link DeviceCredential#supported}, ADR 0091).
+     */
+    static void addSecureLockScreenFeature(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features,
+            boolean supported) {
+        if (supported) addFeature(features, PackageManager.FEATURE_SECURE_LOCK_SCREEN);
     }
 
     /**
@@ -1700,6 +1799,24 @@ public final class PackageManagerService extends IPackageManager.Default {
         android.content.pm.FeatureInfo f = new android.content.pm.FeatureInfo();
         f.name = name;
         features.put(name, f);
+    }
+
+    /**
+     * FEATURE_NFC while a reader the user marked as the PC's contactless reader is present
+     * when the system server starts: a "+NAME" line in the {@code nfc-readers} file in the
+     * desktop Gesher directory (docs/devices.md, "NFC reader mode"). The marking is the
+     * user's explicit approval; no reader name or other signal counts a reader by itself
+     * (docs/decisions/0099-nfc-reader-mode-over-pcsc.md, CONTRIBUTING.md). The
+     * private system server learns the count from the desktop-user host ({@link
+     * WindowsNfc#readerCount}). None when it cannot be known ({@code readers} -1). Reader
+     * mode is the only NFC operation: no card emulation (FEATURE_NFC_HOST_CARD_EMULATION)
+     * or Beam.
+     */
+    public static void addNfcFeatures(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features,
+            int readers) {
+        if (readers <= 0) return;
+        addFeature(features, PackageManager.FEATURE_NFC);
     }
 
     /** The Bluetooth features of {@code adapter} (none without a radio). */
@@ -2268,10 +2385,52 @@ public final class PackageManagerService extends IPackageManager.Default {
     private volatile CallerIdentity mInstallSourceCallers;
     private volatile ActivityTaskManagerService mInstallSourceAtm;
     private volatile Installer mInstallSourceStorage;
+    private volatile PackageResourceAccess mResourceAccess;
 
     void attachInstallSourceCallers(ActivityTaskManagerService atm) {
         mInstallSourceAtm = atm;
         mInstallSourceCallers = new CallerIdentity(this, atm);
+        synchronized (this) {
+            if (mResourceAccess == null && SystemServer.isProtectedDevice()) {
+                try { mResourceAccess = new PackageResourceAccess(this); }
+                catch (Exception failure) {
+                    throw new IllegalStateException("Cannot initialize private package resource policy", failure);
+                }
+            }
+        }
+    }
+
+    private static RuntimeException resourceFailure(Exception failure) {
+        return failure instanceof RuntimeException runtime ? runtime
+                : new IllegalStateException("Cannot publish package resource access", failure);
+    }
+    private void revokeChangedPackageResources(Map<String, ApkPackage> next) {
+        if (mResourceAccess == null) return;
+        try { mResourceAccess.revokeChanged(next); }
+        catch (Exception failure) { throw resourceFailure(failure); }
+    }
+    private void revokePackageResourceIndex(String packageName) {
+        if (mResourceAccess == null) return;
+        try { mResourceAccess.revoke(packageName); }
+        catch (Exception failure) { throw resourceFailure(failure); }
+    }
+    private void publishPackageResourceIndexes() {
+        if (mResourceAccess == null) return;
+        try { mResourceAccess.publishCurrent(); }
+        catch (Exception failure) { throw resourceFailure(failure); }
+    }
+    synchronized void preparePackageResources(ApkPackage pkg) {
+        if (mResourceAccess == null) return;
+        try { mResourceAccess.prepare(pkg); }
+        catch (Exception failure) { throw resourceFailure(failure); }
+    }
+    /** The widget service holds PM through validating and committing this binding. */
+    synchronized boolean validateWidgetBinding(String host, String owner, ApkPackage source, String receiver) {
+        ApkPackage reader = get(host);
+        return reader != null && source != null && get(source.packageName) == source
+                && java.util.Objects.equals(owner, reader.enabledStateOwner())
+                && !isRemovalPending(host) && !isRemovalPending(source.packageName)
+                && source.componentEnabled(receiver, ApkPackage.ComponentKind.RECEIVER);
     }
 
     synchronized void attachInstallSourceStorage(Installer installer) {

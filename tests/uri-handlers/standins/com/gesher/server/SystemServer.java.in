@@ -2,5 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.gesher.server;
 final class SystemServer {
-    static void log(String ignored) { }
+    /** What the production classes logged, for contracts that check a log line. */
+    static final java.util.List<String> LOGGED = new java.util.ArrayList<>();
+    static void log(String message) { LOGGED.add(message); }
 }

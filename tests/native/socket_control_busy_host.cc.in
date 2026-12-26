@@ -1,0 +1,485 @@
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <pthread.h>
+#include <thread>
+#include <vector>
+#include "binder_wire.h"
+#include "../../binder/abstract_names.h"
+#include "socket_internal.h"
+#include "socket_shared_wire.h"
+
+// Observe release of the actual serialized Request allocation on cancellation,
+// independently of its vector destructor. Other allocations are not counted.
+namespace allocation {
+std::atomic<const void*> watched{nullptr};
+std::atomic<bool> released{false};
+}
+__attribute__((noinline)) void* operator new(size_t size) {
+  void* result = std::malloc(size ? size : 1);
+  if (!result) std::abort();
+  return result;
+}
+__attribute__((noinline)) void operator delete(void* pointer) noexcept {
+  if (pointer && allocation::watched.load() == pointer) {
+    allocation::released = true;
+    allocation::watched = nullptr;
+  }
+  std::free(pointer);
+}
+void operator delete(void* pointer, size_t) noexcept { ::operator delete(pointer); }
+void* operator new[](size_t size) { return ::operator new(size); }
+void operator delete[](void* pointer) noexcept { ::operator delete(pointer); }
+void operator delete[](void* pointer, size_t) noexcept { ::operator delete(pointer); }
+
+using HANDLE = void*;
+using DWORD = uint32_t;
+using BOOL = int;
+using socklen_t = unsigned;
+struct sockaddr {};
+constexpr int SHUT_RD = 0, SHUT_WR = 1, SHUT_RDWR = 2;
+constexpr DWORD ERROR_SUCCESS = 0;
+const HANDLE INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(~uintptr_t{0});
+namespace gesher::socket_shared {
+class View {
+ public:
+  State data{};
+  State* Data() { return &data; }
+  uint64_t Flags() const { return data.flags; }
+};
+class Gate {
+ public:
+  explicit Gate(const std::shared_ptr<View>&) {}
+  DWORD Error() const { return ERROR_SUCCESS; }
+};
+}
+namespace fixture {
+std::atomic<unsigned> checks{0}, failures{0};
+void Check(bool condition, const char* what) {
+  ++checks;
+  if (!condition) { ++failures; std::fprintf(stderr, "FAIL socket control: %s\n", what); }
+}
+template<class T> void Put(std::vector<uint8_t>& bytes, T value) {
+  const auto* begin = reinterpret_cast<const uint8_t*>(&value);
+  bytes.insert(bytes.end(), begin, begin + sizeof(value));
+}
+template<class T> T Get(const uint8_t* bytes) { T value; std::memcpy(&value, bytes, sizeof(value)); return value; }
+struct Step { std::vector<uint8_t> body; bool lost = false; unsigned missing = 0; };
+std::vector<Step> steps;
+std::vector<std::vector<uint8_t>> requests;
+std::vector<uint8_t> incoming, response;
+size_t read_at = 0, chunk = SIZE_MAX;
+bool lost = false, replace_on_wait = false, cancel_case = false;
+std::atomic<bool> holding_wait{false}, entered_wait{false};
+std::atomic<unsigned> live_pins{0};
+unsigned captures = 0, waits = 0, connects = 0, pipe_closes = 0;
+gesher::SocketFd table;
+std::weak_ptr<gesher::ws::SocketDescription> original_description;
+gesher::ws::Address address;
+constexpr uintptr_t kSocket = 100, kSection = 101, kGate = 102, kReplacement = 900;
+constexpr uintptr_t kPipe = 0x7654;
+Step Status(int32_t status) { Step step; Put<int32_t>(step.body, status); return step; }
+bool TransportUnlocked();
+}
+
+BOOL CloseHandle(HANDLE pipe) {
+  fixture::Check(reinterpret_cast<uintptr_t>(pipe) == fixture::kPipe, "transport closes only its own pipe");
+  ++fixture::pipe_closes;
+  return 1;
+}
+BOOL WriteFile(HANDLE, const void* bytes, DWORD length, DWORD* written, void*) {
+  using namespace fixture;
+  const size_t count = std::min<size_t>(length, chunk);
+  const auto* begin = static_cast<const uint8_t*>(bytes);
+  if (incoming.empty()) {
+    allocation::watched = bytes;
+    allocation::released = false;
+  }
+  incoming.insert(incoming.end(), begin, begin + count);
+  *written = static_cast<DWORD>(count);
+  if (incoming.size() < 4 || incoming.size() < 4 + Get<uint32_t>(incoming.data())) return 1;
+  const size_t index = requests.size();
+  requests.push_back(incoming);
+  incoming.clear();
+  Step step = index < steps.size() ? steps[index] : Status(gesher::binder_wire::kSocketControlBusy);
+  lost = step.lost;
+  response.clear();
+  Put<uint32_t>(response, static_cast<uint32_t>(step.body.size()));
+  response.insert(response.end(), step.body.begin(), step.body.end());
+  if (step.missing > response.size()) std::abort();
+  response.resize(response.size() - step.missing);
+  read_at = 0;
+  return 1;
+}
+BOOL ReadFile(HANDLE, void* output, DWORD length, DWORD* got, void*) {
+  using namespace fixture;
+  if (lost || read_at == response.size()) { *got = 0; return 0; }
+  const size_t count = std::min({size_t(length), chunk, response.size() - read_at});
+  std::memcpy(output, response.data() + read_at, count);
+  read_at += count;
+  *got = static_cast<DWORD>(count);
+  return 1;
+}
+void Sleep(DWORD delay) {
+  using namespace fixture;
+  Check(delay > 0 && delay <= 10, "busy serialization uses a bounded cancellation slice");
+  Check(TransportUnlocked(), "busy wait releases the process transport mutex");
+  Check(live_pins == 1 && captures == 1, "one exact endpoint capability survives every busy wait");
+  ++waits;
+  if (replace_on_wait) {
+    table.socket = kReplacement;
+    table.description = std::make_shared<gesher::ws::SocketDescription>();
+    table.description->shared = std::make_shared<gesher::socket_shared::View>();
+    table.description->shared->Data()->native_family = gesher::socket_shared::kNativeUnix;
+    table.description->shared->Data()->native_type = gesher::socket_shared::kNativeStream;
+    std::memcpy(address.data, "other", 6);
+    address.data_len = 6;
+    replace_on_wait = false;
+  }
+  entered_wait = true;
+  while (holding_wait.load()) std::this_thread::yield();
+}
+
+namespace gesher {
+int ErrnoFromWin32(DWORD) { return EIO; }
+namespace wire = binder_wire;
+std::mutex g_mutex;
+HANDLE g_pipe = reinterpret_cast<HANDLE>(fixture::kPipe);
+HANDLE Connect() { ++fixture::connects; return reinterpret_cast<HANDLE>(fixture::kPipe); }
+struct SocketTransferPin {
+  uintptr_t socket = ws::kInvalidSocket, shared = 0;
+  uint64_t metadata = 0;
+  SocketTransferPin() { ++fixture::live_pins; }
+  ~SocketTransferPin() {
+    if (fixture::cancel_case) fixture::Check(allocation::released,
+        "cancellation frees serialized request storage before typed pin retirement");
+    --fixture::live_pins;
+  }
+};
+int PinSocketTransfer(const SocketFd& state, std::shared_ptr<SocketTransferPin>* output) {
+  ++fixture::captures;
+  auto pin = std::make_shared<SocketTransferPin>();
+  pin->socket = state.socket;
+  pin->shared = fixture::kSection;
+  pin->metadata = fixture::kGate;
+  *output = std::move(pin);
+  return 0;
+}
+bool UnixRightsAvailable() { return true; }
+// Which broker serves the process, for an abstract name's route (#733).
+namespace route {
+bool managed = true, protected_endpoint = false, brokered = true;
+}
+bool ManagedUnixAvailable() { return route::managed; }
+bool ProtectedAbstractUnix() { return route::protected_endpoint; }
+bool BrokeredEnvironment() { return route::brokered; }
+int NetlinkBind(NetlinkState&, const void*, uint32_t) { return errno = EOPNOTSUPP, -1; }
+@PIPE@
+@CALL@
+@BAD_REPLY@
+@PUT_PIN@
+// glibc's C cleanup macro exposes setjmp to GCC. Cancellation exits through
+// pthread cleanup; no clobbered stack local is subsequently resumed.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wclobbered"
+#endif
+@CONTROL@
+@MANAGED_BIND@
+@MANAGED_LISTEN@
+@MANAGED_SHUTDOWN@
+@MANAGED_CONNECT@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+}
+
+namespace ws = gesher::ws;
+using gesher::SocketFd;
+bool Lookup(int, SocketFd* out) { *out = fixture::table; return true; }
+bool ToAddress(const sockaddr*, socklen_t, ws::Address* out) { *out = fixture::address; return true; }
+bool MapUnixPath(ws::Address*, bool, bool) { return true; }
+bool BeginControl(int, const SocketFd&) { std::abort(); }
+int EndControl(const SocketFd&, int result) { return result; }
+namespace gesher::ws {
+int Bind(Socket, const Address&, const std::shared_ptr<SocketDescription>&) { std::abort(); }
+int Listen(Socket, int, const std::shared_ptr<SocketDescription>&) { std::abort(); }
+int Shutdown(Socket, bool, bool, const std::shared_ptr<SocketDescription>&) { std::abort(); }
+int UnixSeqpacketShutdown(Socket, SocketDescription&, bool, bool) { std::abort(); }
+// These managed sockets never carry a loopback datagram relay.
+bool HasDatagramRelay(const std::shared_ptr<SocketDescription>&) { return false; }
+int DatagramBind(const Address&, const std::shared_ptr<SocketDescription>&) { std::abort(); }
+int RetainedListen(int, const std::shared_ptr<SocketDescription>&) { std::abort(); }
+}
+@OUTER_CLEANUP@
+@IS_ABSTRACT_NAME@
+@MANAGES_UNIX_BIND@
+@BIND_NATIVE@
+namespace abstract_names = gesher::abstract_names;
+@ABSTRACT_ROUTE@
+// The standalone processes' abstract name files (abstract_unix.h). A process
+// a broker serves must never take this path: the broker holds the
+// environment's one abstract namespace.
+unsigned g_per_application_binds = 0;
+int BindAbstract(int, SocketFd&, const ws::Address&) {
+  ++g_per_application_binds;
+  return errno = ENOSYS, -1;
+}
+// The protected broker's bind (binderd ServeAbstractUnix), scripted.
+unsigned g_protected_binds = 0;
+int BindProtectedAbstract(SocketFd&, const ws::Address&) {
+  ++g_protected_binds;
+  return 0;
+}
+@BIND@
+@LISTEN@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wclobbered"
+#endif
+@SHUTDOWN@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+namespace fixture {
+bool TransportUnlocked() {
+  bool unlocked = false;
+  std::thread observer([&] {
+    unlocked = gesher::g_mutex.try_lock();
+    if (unlocked) gesher::g_mutex.unlock();
+  });
+  observer.join();
+  return unlocked;
+}
+void Reset() {
+  Check(live_pins == 0, "previous call released every captured endpoint pin");
+  table.socket = kSocket;
+  table.description = std::make_shared<ws::SocketDescription>();
+  table.description->shared = std::make_shared<gesher::socket_shared::View>();
+  table.description->shared->Data()->native_family = gesher::socket_shared::kNativeUnix;
+  table.description->shared->Data()->native_type = gesher::socket_shared::kNativeStream;
+  table.description->shared->Data()->role = static_cast<uint64_t>(gesher::socket_shared::Role::kBound);
+  table.description->shared->Data()->phase = static_cast<uint64_t>(gesher::socket_shared::Phase::kUnmanaged);
+  table.description->shared->Data()->io_flags = gesher::socket_shared::kByteOnlyConnected;
+  original_description = table.description;
+  address = {};
+  address.family = ws::Family::kUnix;
+  std::memcpy(address.data, "original", 9);
+  address.data_len = 9;
+  steps.clear(); requests.clear(); incoming.clear(); response.clear();
+  read_at = 0; chunk = SIZE_MAX; lost = replace_on_wait = cancel_case = false;
+  holding_wait = entered_wait = false;
+  captures = waits = connects = pipe_closes = 0;
+  gesher::g_pipe = reinterpret_cast<HANDLE>(kPipe);
+  allocation::watched = nullptr; allocation::released = false;
+}
+int Invoke(int operation) {
+  return operation == 2 ? shutdown(55, SHUT_WR) : operation == 1 ? bind(55, nullptr, 0) : listen(55, 7);
+}
+void StableRetry(int operation) {
+  Reset();
+  steps = {Status(gesher::wire::kSocketControlBusy), Status(gesher::wire::kSocketControlBusy), Status(0)};
+  replace_on_wait = true;
+  chunk = 3;
+  Check(Invoke(operation) == 0, "public bind/listen/shutdown serialize past confirmed pre-operation gate contention");
+  Check(requests.size() == 3 && waits == 2 && captures == 1 && live_pins == 0,
+        "busy retry captures once and releases its pin after the one successful operation");
+  Check(requests[0] == requests[1] && requests[1] == requests[2],
+        "all retries retain the exact request even when the descriptor/address changes");
+  Check(Get<uint64_t>(requests[2].data() + 8) == kSocket && table.socket == kReplacement,
+        "descriptor replacement cannot redirect the retried native endpoint");
+  Check(original_description.expired(), "normal return releases the caller's original metadata snapshot");
+}
+void NoReplay(int operation, Step response_step, int expected, bool busy_first) {
+  Reset();
+  if (busy_first) steps.push_back(Status(gesher::wire::kSocketControlBusy));
+  steps.push_back(std::move(response_step));
+  steps.push_back(Status(0));
+  Check(Invoke(operation) == -1 && errno == expected,
+        "native, malformed and lost-reply errors preserve their result instead of replaying");
+  Check(requests.size() == (busy_first ? 2u : 1u) && waits == (busy_first ? 1u : 0u) &&
+        captures == 1 && live_pins == 0, "an error ends the pinned control attempt immediately");
+  Check(TransportUnlocked(), "error return releases the transport mutex");
+}
+// The name the broker publishes for a bound socket, at the end of the bind
+// request: a pathname with its NUL, or an abstract name (#733) as given, a
+// NUL then the name's bytes, embedded NULs included.
+void PublishedNames() {
+  auto PublishedTail = [](const ws::Address& public_name, const char* bytes, uint32_t length) {
+    Reset();
+    steps = {Status(0)};
+    Check(gesher::ManagedSocketBind(table, address, public_name) == 0 && requests.size() == 1,
+          "managed bind sends one request for the public name");
+    if (requests.size() != 1) return false;
+    const std::vector<uint8_t>& request = requests[0];
+    return request.size() > length + 4 &&
+           Get<uint32_t>(request.data() + request.size() - length - 4) == length &&
+           std::memcmp(request.data() + request.size() - length, bytes, length) == 0;
+  };
+  Reset();
+  Check(PublishedTail(address, "original", 9), "a pathname is published with its NUL");
+  const char abstract_bytes[] = {'\0', 'x', '\0', 'y'};
+  ws::Address abstract{ws::Family::kUnix};
+  std::memcpy(abstract.data, abstract_bytes, sizeof(abstract_bytes));
+  abstract.data_len = sizeof(abstract_bytes);
+  Check(PublishedTail(abstract, abstract_bytes, sizeof(abstract_bytes)),
+        "an abstract name is published whole, without a NUL added");
+  abstract.data_len = 1;
+  Check(PublishedTail(abstract, abstract_bytes, 1), "the empty abstract name is the NUL alone");
+}
+// An abstract name bound on a managed stream socket (#733): the broker binds
+// it in the environment's one namespace. The request carries no native path
+// (length 0) and the public name whole: its NUL, then bytes that may hold NULs.
+ws::Address AbstractAddress(const char* bytes, size_t length) {
+  ws::Address abstract{ws::Family::kUnix};
+  std::memcpy(abstract.data, bytes, length);
+  abstract.data_len = length;
+  return abstract;
+}
+void AbstractBindThroughBroker() {
+  const char name[] = {'\0', 'x', '\0', 'y'};
+  Reset();
+  address = AbstractAddress(name, sizeof(name));
+  g_per_application_binds = 0;
+  steps = {Status(0)};
+  Check(bind(55, nullptr, 0) == 0, "abstract bind: a managed stream socket binds through the broker");
+  Check(g_per_application_binds == 0, "abstract bind: no per-application name file is reserved");
+  Check(requests.size() == 1, "abstract bind: one broker request");
+  const std::vector<uint8_t> request = requests.empty() ? std::vector<uint8_t>(40) : requests[0];
+  Check(request.size() == 40 + sizeof(name) && Get<uint32_t>(request.data() + 4) == gesher::wire::kSocketBind &&
+            Get<uint32_t>(request.data() + 32) == 0 &&
+            Get<uint32_t>(request.data() + 36) == sizeof(name) &&
+            std::memcmp(request.data() + 40, name, sizeof(name)) == 0,
+        "abstract bind: kSocketBind with no native path and the whole public name");
+  Reset();
+  address = AbstractAddress(name, sizeof(name));
+  steps = {Status(-EADDRINUSE)};
+  Check(bind(55, nullptr, 0) == -1 && errno == EADDRINUSE && g_per_application_binds == 0,
+        "abstract bind: the broker's EADDRINUSE reaches the application");
+}
+// Which namespace an abstract bind goes to (abstract_names.h Route): the
+// environment's one table in either broker, never a file namespace of the
+// process's own while a broker serves it.
+void AbstractBindRoutes() {
+  const char name[] = {'\0', 'r'};
+  const auto bind_once = [&](bool managed, bool protected_endpoint, bool brokered) {
+    Reset();
+    address = AbstractAddress(name, sizeof(name));
+    gesher::route::managed = managed;
+    gesher::route::protected_endpoint = protected_endpoint;
+    gesher::route::brokered = brokered;
+    g_per_application_binds = g_protected_binds = 0;
+    steps = {};
+    errno = 0;
+    const int result = bind(55, nullptr, 0);
+    const int error = errno;
+    gesher::route::managed = true;
+    gesher::route::protected_endpoint = false;
+    gesher::route::brokered = true;
+    errno = error;
+    return result;
+  };
+  Check(bind_once(false, true, true) == 0 && g_protected_binds == 1 && g_per_application_binds == 0 &&
+            requests.empty(),
+        "abstract route: the protected runtime binds in its broker's table");
+  Check(bind_once(false, false, true) == -1 && errno == EOPNOTSUPP && g_protected_binds == 0 &&
+            g_per_application_binds == 0 && requests.empty(),
+        "abstract route: a broker that cannot take the socket fails the bind, with no file namespace");
+  Check(bind_once(false, false, false) == -1 && errno == ENOSYS && g_per_application_binds == 1 &&
+            g_protected_binds == 0,
+        "abstract route: only a process no broker serves uses the standalone files");
+}
+
+// connect to an abstract name: the broker resolves it in the one namespace and
+// decides the policy; the name goes whole, up to 108 bytes with its NUL.
+void AbstractConnectThroughBroker() {
+  auto Connect = [](const ws::Address& target, int32_t status, bool* managed) {
+    Reset();
+    Step step = Status(status);
+    Put<uint32_t>(step.body, 1);
+    steps = {step};
+    std::shared_ptr<gesher::SocketTransferPin> pin;
+    gesher::PinSocketTransfer(table, &pin);
+    return gesher::ManagedSocketConnect(pin, target, managed);
+  };
+  const char name[] = {'\0', 'p', '\0', 'q', 'r'};
+  bool managed = false;
+  Check(Connect(AbstractAddress(name, sizeof(name)), -EACCES, &managed) == -1 && errno == EACCES && managed,
+        "abstract connect: the broker's EACCES is the answer, with no native fallback");
+  Check(requests.size() == 1 && Get<uint32_t>(requests[0].data() + 4) == gesher::wire::kSocketConnect &&
+            Get<uint32_t>(requests[0].data() + 32) == sizeof(name) &&
+            std::memcmp(requests[0].data() + 36, name, sizeof(name)) == 0,
+        "abstract connect: kSocketConnect carries the whole abstract name");
+  char longest[108] = {};
+  std::memset(longest + 1, 'z', sizeof(longest) - 1);
+  Check(Connect(AbstractAddress(longest, sizeof(longest)), -ECONNREFUSED, &managed) == -1 &&
+            errno == ECONNREFUSED && requests.size() == 1 && Get<uint32_t>(requests[0].data() + 32) == 108,
+        "abstract connect: a 107-byte name goes whole (108 bytes with its NUL)");
+  Check(Connect(AbstractAddress(name, 1), 0, &managed) == 0 && requests.size() == 1 &&
+            Get<uint32_t>(requests[0].data() + 32) == 1,
+        "abstract connect: the empty abstract name is the NUL alone");
+}
+void Canceled(int operation) {
+  Reset();
+  replace_on_wait = cancel_case = true;
+  holding_wait = true;
+  pthread_t thread;
+  auto run = [](void* raw) -> void* {
+    Invoke(*static_cast<int*>(raw));
+    return nullptr;
+  };
+  Check(pthread_create(&thread, nullptr, run, &operation) == 0, "cancellation fixture starts its waiting caller");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!entered_wait && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  Check(entered_wait && live_pins == 1, "cancellation occurs while exactly one pinned busy operation waits");
+  Check(pthread_cancel(thread) == 0, "waiting caller accepts deferred cancellation");
+  holding_wait = false;
+  void* result = nullptr;
+  Check(pthread_join(thread, &result) == 0 && result == PTHREAD_CANCELED,
+        "busy wait observes deferred cancellation outside transport locks");
+  Check(requests.size() == 1 && live_pins == 0 && allocation::released,
+        "cancellation releases the original pin and serialized bytes without another RPC");
+  Check(original_description.expired(), "cancellation releases the public entry's old metadata snapshot");
+  Check(TransportUnlocked(), "cancellation leaves the transport usable by other endpoints");
+  cancel_case = false;
+}
+}
+
+int main() {
+  fixture::PublishedNames();
+  fixture::AbstractBindThroughBroker();
+  fixture::AbstractBindRoutes();
+  fixture::AbstractConnectThroughBroker();
+  for (int operation : {0, 1, 2}) {
+    fixture::StableRetry(operation);
+    for (bool busy_first : {false, true}) {
+      for (int error : {EAGAIN, EBUSY, EIO, EINTR, EINVAL})
+        fixture::NoReplay(operation, fixture::Status(-error), error, busy_first);
+      for (int32_t status : {int32_t{2}, INT32_MIN})
+        fixture::NoReplay(operation, fixture::Status(status), EIO, busy_first);
+      auto malformed = fixture::Status(gesher::wire::kSocketControlBusy);
+      malformed.body.push_back(0);
+      fixture::NoReplay(operation, malformed, EIO, busy_first);
+      malformed.body.resize(2);
+      fixture::NoReplay(operation, malformed, EIO, busy_first);
+      auto lost = fixture::Status(0);
+      lost.lost = true;
+      fixture::NoReplay(operation, lost, EIO, busy_first);
+      lost.lost = false; lost.missing = 2;
+      fixture::NoReplay(operation, lost, EIO, busy_first);
+    }
+    fixture::Canceled(operation);
+  }
+  std::printf("socket bind/listen/shutdown admission: %u checks, %u failures\n",
+              fixture::checks.load(), fixture::failures.load());
+  return fixture::failures ? 1 : 0;
+}

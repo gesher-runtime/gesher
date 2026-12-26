@@ -31,6 +31,14 @@ public class UiMessagesTest {
             equal(true, hebrew.contains("\u202a" + version + "\u202c)?\r\n"));
             equal(false, (english + hebrew).chars().anyMatch(c -> c >= 0x2066 && c <= 0x2069));
         }
+        // Bluetooth consent dialogs (#951): the request follows the host language.
+        equal("Turn Windows Bluetooth on", UiMessages.text("bluetooth_turn_on", "en-US"));
+        equal("הפעלת Bluetooth ב־Windows", UiMessages.text("bluetooth_turn_on", "he-IL"));
+        equal("כיבוי Bluetooth ב־Windows", UiMessages.text("bluetooth_turn_off", "he-IL"));
+        equal("Unpair Bluetooth device 00:02:5B:00:A5:A5 from Windows",
+                UiMessages.text("bluetooth_unpair", "en", "00:02:5B:00:A5:A5"));
+        equal("ביטול הצימוד של התקן Bluetooth \u202a00:02:5B:00:A5:A5\u202c מ־Windows",
+                UiMessages.text("bluetooth_unpair", "he", "00:02:5B:00:A5:A5"));
         String enNoAbi = UiMessages.text("install_no_matching_abis", "en", "app.apk", "armeabi-v7a");
         equal(true, enNoAbi.contains("app.apk"));
         equal(true, enNoAbi.contains("armeabi-v7a"));

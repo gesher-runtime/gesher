@@ -1610,7 +1610,7 @@ public final class AppOpsContractTest {
                     catch (java.util.concurrent.ExecutionException failure) { throw (Exception)failure.getCause(); }
                 });
                 check(h.pm.get(NAME) == h.owner, "A failed durability boundary has not removed the installed package");
-                if (legacy) call(h.pm, "recoveredPackageRemovals", new Class<?>[0]);
+                if (legacy) call(h.pm, "recoveredPackageRemovals", new Class<?>[]{java.util.Set.class}, java.util.Set.of());
                 else call(h.pm, "endPackageRemoval", new Class<?>[]{ApkPackage.class}, h.owner);
                 drain(h); drain(h); awaitCount(watcher.calls, legacy ? 2 : 1);
                 check(h.pm.permissions().checkPermission(sibling.packageName, Manifest.permission.READ_CONTACTS)
@@ -1842,6 +1842,26 @@ public final class AppOpsContractTest {
         return service;
     }
 
+    private static void protectedCameraAttribution(Harness h) throws Exception {
+        Token restriction = new Token();
+        h.ops.setUserRestriction(OP_CAMERA, true, restriction, 0,
+                new android.os.PackageTagsList.Builder().add(NAME, "one").build());
+        Class<?>[] signature = {ApkPackage.class, String.class, java.util.function.IntSupplier.class};
+        java.util.function.IntSupplier active = () -> UID_STATE_TOP;
+        Object admitted = call(h.service, "startCameraDelivery", signature, h.owner, "one", active);
+        check(admitted != null && (boolean)call(admitted, "check", new Class<?>[0]),
+                "Protected camera session keeps the admitted tag for repeated policy checks");
+        check(call(h.service, "startCameraDelivery", signature, h.owner, "unlisted", active) == null,
+                "Undeclared camera tag cannot claim the tag exemption");
+        h.ops.setUserRestriction(OP_CAMERA, true, restriction, 0, null);
+        check(!(boolean)call(admitted, "check", new Class<?>[0]),
+                "Replacing the restriction ends the tagged camera delivery");
+        var attributed = h.ops.getOpsForPackage(UID, NAME, new int[]{OP_CAMERA}).get(0).getOps().get(0)
+                .getAttributedOpEntries();
+        check(attributed.containsKey("one") && attributed.containsKey(null) && !attributed.containsKey("unlisted"),
+                "Protected camera records the declared attribution and normalizes undeclared tags");
+        restriction.die();
+    }
     private static Object cameraFixtureDevice(String id) throws Exception {
         Class<?> deviceClass = Class.forName("com.gesher.server.WindowsCamera$Device");
         Constructor<?> constructor = deviceClass.getDeclaredConstructor(String.class, String.class,
@@ -2410,6 +2430,7 @@ public final class AppOpsContractTest {
         set(service, "mPm", h.pm); set(service, "mAm", h.am); set(service, "mAppOps", h.ops);
         set(service, "mAppOpsToken", new Token()); set(service, "mWatchingAppOps", new java.util.concurrent.atomic.AtomicBoolean());
         set(service, "mLock", new Object()); set(service, "mModeLock", new Object());
+        set(service, "mFixBackoff", make(type("LocationFixBackoff"), new Class<?>[0]));
         java.util.concurrent.ScheduledThreadPoolExecutor executor = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "fixture-location"); t.setDaemon(true); return t;
         });
@@ -2561,6 +2582,7 @@ public final class AppOpsContractTest {
     private static int runWithServiceContext(boolean parcel) throws Exception {
         binder = parcel; checks = 0;
         Harness h = new Harness(); fixedModeRefreshCost(h); modes(h); lifetimes(h); watchers(h); foreground(h); restrictions(h); delivery(h); persistence(h);
+        protectedCameraAttribution(h);
         permissionCheckerEdges();
         foregroundServiceExit();
         asyncWatchers(h);

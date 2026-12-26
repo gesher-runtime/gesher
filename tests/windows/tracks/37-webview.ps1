@@ -116,6 +116,22 @@ public static class GesherWebViewWin32 {
 
 $webviewFailedBefore = $failed
 
+# The reusable workflow's standalone probe job is intentionally skipped by the
+# full suite. Run the real packaged-worker gate here too, from its isolated
+# webview supplier directory; missing compiler output or assets is a failure.
+Check 'webview2: authenticated worker context recovery on the real runtime' {
+  $fixture = Join-Path $Dir 'auth-context-fixture'
+  foreach ($required in 'webview_auth_context_test.exe', 'webview-auth-extension/manifest.json', 'webview-auth-extension/worker.js') {
+    if (-not (Test-Path -LiteralPath (Join-Path $fixture $required) -PathType Leaf)) {
+      "Required authentication context fixture input is missing: $required"
+      $global:LASTEXITCODE = 1
+      return
+    }
+  }
+  RunTimed (Join-Path $fixture 'webview_auth_context_test.exe') @() 60
+} @('install-status=00000000 exact-extension=1',
+    'PASS WebView auth context: real enabled-worker fault, idempotent negative control and scoped Runtime reset')
+
 # Real COM marshal/unmarshal and retained-body lifetime; document script
 # ordering, cancellation and failures on the real STA. Neither creates a browser.
 foreach ($comTest in 'webview_owned_stream_test', 'webview_document_script_test') {
@@ -134,6 +150,45 @@ foreach ($comTest in 'webview_owned_stream_test', 'webview_document_script_test'
     $script:failed++
   } else {
     Write-Host "PASS  $comTest COM gate"
+  }
+}
+
+# The production Host against real WebView2 process failures: Page.crash must
+# give the renderer's kProcessFailed, Browser.crash the browser's, with explicit
+# recreation and the hidden cookie service host replaced afterwards. Isolated
+# user-data folder. Run once, not through Check: its retry must not hide a
+# failure. A missing executable, a timeout, a nonzero exit or a missing
+# milestone fails.
+$processFailureExe = "$Dir/webview_process_failure_test.exe"
+if (-not (Test-Path -LiteralPath $processFailureExe -PathType Leaf)) {
+  Write-Host 'FAIL  webview2: webview_process_failure_test.exe is missing'
+  $script:failed++
+} else {
+  $processFailureLog = Join-Path $env:RUNNER_TEMP 'webview-process-failure.log'
+  $processFailure = Start-Process $processFailureExe `
+    -ArgumentList ('"{0}"' -f (Join-Path $env:RUNNER_TEMP 'webview-process-failure')) `
+    -NoNewWindow -PassThru -RedirectStandardOutput $processFailureLog -RedirectStandardError "$processFailureLog.err"
+  $processFailureDone = $processFailure.WaitForExit(300000)
+  if (-not $processFailureDone) { $processFailure.Kill($true); $processFailure.WaitForExit() }
+  $processFailureOut = (Get-Content -Raw $processFailureLog -ErrorAction SilentlyContinue) + (Get-Content -Raw "$processFailureLog.err" -ErrorAction SilentlyContinue)
+  $processFailureMissing = @(
+    'Page.crash produced the actual renderer kProcessFailed (kind 1)',
+    'Browser.crash produced the actual browser kProcessFailed (kind 0)',
+    'a global cookie read succeeded while the failed visible host was alive',
+    'the replacement hidden service host works with no visible host',
+    'every host destroyed and the WebView thread joined (ShutdownIdle 1)') |
+    Where-Object { -not "$processFailureOut".Contains($_) }
+  if (-not $processFailureDone) {
+    Write-Host 'FAIL  webview2: webview_process_failure_test.exe timed out'
+    Write-Host $processFailureOut
+    $script:failed++
+  } elseif ($processFailure.ExitCode -ne 0 -or $processFailureMissing) {
+    Write-Host "FAIL  webview2: webview_process_failure_test.exe exit $($processFailure.ExitCode); missing: $($processFailureMissing -join ', ')"
+    Write-Host $processFailureOut
+    $script:failed++
+  } else {
+    "$processFailureOut" -split "`n" | Where-Object { $_ -match '^(PASS|INFO)' } | ForEach-Object { Write-Host $_.TrimEnd() }
+    Write-Host 'PASS  webview2: real renderer and browser process failures'
   }
 }
 
@@ -183,6 +238,7 @@ function WebAppCheck([string] $Name, [string[]] $Arguments, [string[]] $Expect, 
   $psi.Environment['GESHER_TRACE_FAULTS'] = '1'
   $psi.Environment['GESHER_WINDOW_DEBUG'] = '1'
   $psi.Environment['GESHER_WEBVIEW_DEBUG'] = '1'
+  $psi.Environment['GESHER_TRACE_WEBVIEW_NAVIGATION'] = '1'
   $psi.UseShellExecute = $false
   $p = [Diagnostics.Process]::Start($psi)
   $problems = @()
@@ -213,6 +269,20 @@ function WebAppCheck([string] $Name, [string[]] $Arguments, [string[]] $Expect, 
       if ($windows.Count -ne 2) { $problems += "$($windows.Count) WebView2 windows" }
       elseif ($windows -notcontains "$asset visible" -or $windows -notcontains "$remote visible") {
         $problems += "phase 1: windows '$($windows -join '; ')', views asset $asset remote $remote"
+      }
+    }
+    # Phase 2: an actual opaque clickable cover must still hide the WebViews.
+    $m = & $waitFor 'WebActivity phase 2: opaque overlay visible' 120
+    if (-not $m.Success) {
+      $problems += 'no opaque overlay phase'
+    } else {
+      $covered = [GesherWebViewWin32]::CaptureFull($hwnd)
+      if ($null -eq $covered) {
+        $problems += 'opaque overlay capture failed'
+      } else {
+        $white = [GesherWebViewWin32]::Count($covered, 0, $covered[1], 0xffffff)
+        Write-Host "INFO  webapp.apk opaque overlay: white $($white[0]) of $($white[1]) pixels"
+        if ($white[0] -lt 0.95 * $white[1]) { $problems += 'opaque overlay did not cover the WebViews' }
       }
     }
     # Phase 3: the header grew (the asset WebView moved down), the remote one is hidden.
@@ -342,4 +412,5 @@ try {
   Remove-Item Env:GESHER_SHORTCUTS -ErrorAction SilentlyContinue
 }
 . "$PSScriptRoot/../webview/Features.ps1"
+. "$PSScriptRoot/../webview/ProcessFailure.ps1"
 if ($failed -eq $webviewFailedBefore) { Write-Host 'INFO  webview: every check passed' }

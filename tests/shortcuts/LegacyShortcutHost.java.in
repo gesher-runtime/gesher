@@ -1,0 +1,250 @@
+/* Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 */
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+
+/**
+ * Issue 902: an upgraded profile's Start menu shortcuts that an earlier Gesher made, whose
+ * records stayed in the sealed device data. The methods marked below are AppShell's own,
+ * unchanged (tools/test_legacy_shortcuts.py); the Start menu is an in-memory folder of
+ * shortcuts as Shell.readShortcut reads them, and the public shell cache is real files.
+ */
+final class Device {
+    static String dataDir() { throw new AssertionError("the public shell cache is in use"); }
+    static Properties read(File file) throws IOException {
+        if (!file.isFile()) return null;
+        Properties result = new Properties();
+        try (InputStream input = new FileInputStream(file)) { result.load(input); }
+        return result;
+    }
+    static void write(File file, Properties value) throws IOException {
+        Files.createDirectories(file.toPath().getParent());
+        try (OutputStream out = new FileOutputStream(file)) { value.store(out, "fixture"); }
+    }
+}
+final class Zygote { static String windowsPath(String value) { return "C:\\Cache" + value.substring(value.lastIndexOf(File.separatorChar)).replace('/', '\\'); } }
+final class UiText { static String language() { return "en"; } }
+final class UiMessages {
+    static String[] supportedLanguages() { return new String[]{"en"}; }
+    static String text(String key, String language) { return "Gesher Apps"; }
+}
+final class Shell {
+    static final int ALREADY_EXISTS = 10;
+    static final String PROGRAMS = "C:\\Users\\u\\Start Menu\\Programs";
+    /** Lower-case path: {target, arguments, AppUserModelID, icon}; null for a file that is no shortcut. */
+    static final Map<String, String[]> files = new TreeMap<>();
+    static final List<String> names = new ArrayList<>();
+    static int reads, created, removed;
+    static void put(String path, String[] shortcut) {
+        files.put(path.toLowerCase(Locale.ROOT), shortcut);
+        names.removeIf(path::equalsIgnoreCase); names.add(path);
+    }
+    static String[] get(String path) { return files.get(path.toLowerCase(Locale.ROOT)); }
+    static boolean exists(String path) {
+        return files.containsKey(path.toLowerCase(Locale.ROOT)) || path.equals(AppShellHost.EXECUTABLE)
+                || path.equalsIgnoreCase(PROGRAMS + "\\Gesher Apps");
+    }
+    static String programsFolder() { return PROGRAMS; }
+    static boolean makeDirectories(String path) { return true; }
+    static boolean removeFile(String path) {
+        ++removed; files.remove(path.toLowerCase(Locale.ROOT)); names.removeIf(path::equalsIgnoreCase); return true;
+    }
+    static boolean removeEmptyDirectory(String path) { return true; }
+    static int createShortcut(String link, String target, String arguments, String workDir, String icon,
+            String description, String appUserModelId) {
+        ++created; put(link, new String[]{target, arguments, appUserModelId, icon}); return 0;
+    }
+    static String[] readShortcut(String link) {
+        ++reads;
+        String[] shortcut = get(link);
+        return shortcut == null ? null : shortcut.clone();
+    }
+    static int registerUrlProtocol(String... values) { return 0; }
+    static int unregisterUrlProtocol(String... values) { return 0; }
+}
+final class AppShellHost {
+    static final String EXECUTABLE = "C:\\Users\\u\\AppData\\Local\\Programs\\Gesher\\gesher-launch.exe";
+}
+final class AppShell {
+    static final String FOLDER = "Gesher Apps", ENV_SHORTCUTS = "GESHER_SHORTCUTS";
+    static final String RECORD = "shortcut.properties", ICON = "icon.ico";
+    static final String PROTOCOLS = "url-protocols.properties", NO_LAUNCHER = "no-launcher-activity";
+    static final Set<String> SYSTEM_SCHEMES = Set.of("http", "https");
+    static final List<String> logs = new ArrayList<>();
+    static void log(String value) { logs.add(value); }
+    static String text(String key, Object... args) { return key; }
+    static String installDir() { return AppShellHost.EXECUTABLE.substring(0, AppShellHost.EXECUTABLE.lastIndexOf('\\')); }
+    static void removeDesktopLink(Properties shortcut) { }
+    static boolean createDesktopLink(String pkg) { throw new AssertionError("no desktop shortcut was asked for"); }
+    static Properties urlProtocolsOf(String pkg) { return null; }
+    private static File publicShellCache;
+    static void usePublicShellCache(File root) { publicShellCache = root; }
+@PRODUCTION_METHODS@
+}
+public final class LegacyShortcutHost {
+    static final String FOLDER = Shell.PROGRAMS + "\\Gesher Apps";
+    static final String DATA_ICON = "C:\\Users\\u\\AppData\\Local\\Gesher\\data\\data\\%s\\gesher-shell\\icon.ico";
+    private static int checks;
+    static void check(boolean value, String message) {
+        if (!value) throw new AssertionError(message + "\n  folder: " + Shell.names + "\n  log: " + AppShell.logs);
+        ++checks;
+    }
+    /** The Start menu folder holds exactly these shortcuts. */
+    static boolean folder(String... paths) { return new HashSet<>(Shell.names).equals(Set.of(paths)) && Shell.names.size() == paths.length; }
+    static String link(String name) { return FOLDER + "\\" + name + ".lnk"; }
+    /** A shortcut as Gesher 0.2-0.4.3 made an app's: gesher-launch.exe launch <package>, its AppUserModelID. */
+    static String[] gesherShortcut(String pkg, String target) {
+        return new String[]{target, "launch " + pkg, AppShell.appUserModelId(pkg), String.format(DATA_ICON, pkg)};
+    }
+    static void reset(File cache) throws IOException {
+        Shell.files.clear(); Shell.names.clear(); Shell.reads = Shell.created = Shell.removed = 0;
+        AppShell.logs.clear();
+        if (cache.exists()) try (var walk = Files.walk(cache.toPath())) {
+            walk.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
+        }
+        AppShell.usePublicShellCache(cache);
+    }
+    static Properties receipt(String pkg, String label, boolean launcher) {
+        Properties metadata = new Properties();
+        metadata.setProperty("format", "Gesher public shell v1");
+        metadata.setProperty("package", pkg);
+        metadata.setProperty("owner", "6a1f3c2e-5b7d-4e8a-9c0f-1d2e3f4a5b6c");
+        metadata.setProperty("label", label);
+        metadata.setProperty("launcher", Boolean.toString(launcher));
+        metadata.setProperty("version_code", "7");
+        metadata.setProperty("version_name", "7.0");
+        metadata.setProperty("schemes", "");
+        metadata.setProperty("icon", Base64.getEncoder().encodeToString(new byte[]{0, 0, 1, 0, 1, 0}));
+        return metadata;
+    }
+    static String recorded(String pkg) {
+        Properties record = AppShell.shortcutOf(pkg);
+        return record == null ? null : record.getProperty("link");
+    }
+    static boolean current(String path, String pkg) {
+        String[] shortcut = Shell.get(path);
+        return shortcut != null && AppShellHost.EXECUTABLE.equals(shortcut[0]) && ("launch " + pkg).equals(shortcut[1])
+                && AppShell.appUserModelId(pkg).equals(shortcut[2]) && shortcut[3].startsWith("C:\\Cache");
+    }
+
+    public static void main(String[] args) throws Exception {
+        File cache = new File(args[0]);
+        String mode = args[1];
+        String notes = "com.example.notes", other = "com.example.other";
+        String plain = link("Notes"), qualified = link("Notes (" + notes + ")");
+        if (!mode.equals("enabled")) {
+            // Portable Gesher and GESHER_SHORTCUTS=0: no Start menu shortcut is read, made or removed.
+            reset(cache);
+            Shell.put(plain, gesherShortcut(notes, AppShellHost.EXECUTABLE));
+            String[] before = Shell.get(plain).clone();
+            AppShell.registerPublic(receipt(notes, "Notes", true), false);
+            check(Shell.reads == 0 && Shell.created == 0 && Shell.removed == 0 && Arrays.equals(before, Shell.get(plain))
+                    && folder(plain), mode + ": the earlier shortcut is left alone");
+            reset(cache);
+            Shell.put(plain, gesherShortcut(notes, AppShellHost.EXECUTABLE));
+            AppShell.registerPublic(receipt(notes, "Notes", false), false);
+            check(Shell.reads == 0 && Shell.removed == 0 && folder(plain),
+                    mode + ": without a launcher activity, the earlier shortcut is left alone");
+            System.out.println("PASS  legacy Start menu shortcuts (" + mode + "): " + checks + " checks, none touched");
+            return;
+        }
+
+        // 0.3.x upgrade: Notes.lnk is the package's, its record sealed; the first publication
+        // updates it in place (this cache's icon) instead of making Notes (com.example.notes).lnk.
+        reset(cache);
+        Shell.put(plain, gesherShortcut(notes, AppShellHost.EXECUTABLE));
+        AppShell.registerPublic(receipt(notes, "Notes", true), false);
+        check(folder(plain) && current(plain, notes) && plain.equals(recorded(notes)),
+                "a 0.3.x shortcut is updated in place and recorded, with no second shortcut");
+        check(Shell.removed == 0, "adopting removes nothing");
+        // Its next publication: recorded, so it is not read again.
+        Shell.reads = 0;
+        AppShell.registerPublic(receipt(notes, "Notes", true), false);
+        check(Shell.reads == 0 && folder(plain) && plain.equals(recorded(notes)),
+                "a recorded shortcut is updated without reading it");
+
+        // The target's case and separators as the shell link keeps them.
+        reset(cache);
+        Shell.put(plain, gesherShortcut(notes, AppShellHost.EXECUTABLE.toUpperCase(Locale.ROOT).replace("\\GESHER-LAUNCH", "/gesher-launch")));
+        AppShell.registerPublic(receipt(notes, "Notes", true), false);
+        check(folder(plain) && current(plain, notes), "the launcher's path is compared as Windows compares it");
+
+        // 0.4.0-0.4.3 left a pair: the plain shortcut unrecorded, Notes (com.example.notes).lnk
+        // recorded. The plain name is kept, the qualified one removed.
+        reset(cache);
+        Shell.put(plain, gesherShortcut(notes, AppShellHost.EXECUTABLE));
+        AppShell.registerPublic(receipt(notes, "Notes", true), false);  // the record
+        Properties record = AppShell.shortcutOf(notes);
+        Shell.createShortcut(qualified, AppShellHost.EXECUTABLE, "launch " + notes, "", "C:\\Cache\\icon.ico", "", AppShell.appUserModelId(notes));
+        record.setProperty("link", qualified);
+        record.setProperty("desktop_link", "C:\\Users\\u\\Desktop\\Notes.lnk");
+        Device.write(new File(new File(cache, notes), "shortcut.properties"), record);
+        Shell.removed = 0;
+        AppShell.registerPublic(receipt(notes, "Notes", true), false);
+        check(folder(plain) && current(plain, notes) && plain.equals(recorded(notes)),
+                "a 0.4.0-0.4.3 pair becomes the plain shortcut, recorded");
+        check(Shell.removed == 1 && "C:\\Users\\u\\Desktop\\Notes.lnk".equals(AppShell.shortcutOf(notes).getProperty("desktop_link")),
+                "only the recorded qualified shortcut is removed; the desktop record is kept");
+
+        // A label changed since: the recorded shortcut under the earlier label is replaced too.
+        reset(cache);
+        Shell.put(plain, gesherShortcut(notes, AppShellHost.EXECUTABLE));
+        Shell.createShortcut(link("Old notes"), AppShellHost.EXECUTABLE, "launch " + notes, "", "C:\\Cache\\icon.ico", "", AppShell.appUserModelId(notes));
+        Properties renamed = new Properties();
+        renamed.setProperty("package", notes); renamed.setProperty("link", link("Old notes"));
+        Device.write(new File(new File(cache, notes), "shortcut.properties"), renamed);
+        AppShell.registerPublic(receipt(notes, "Notes", true), false);
+        check(folder(plain) && plain.equals(recorded(notes)), "a renamed app's earlier shortcut is the plain one");
+
+        // Shortcuts that are not verifiably this package's Gesher shortcut are never touched:
+        // the package gets Notes (com.example.notes).lnk beside each, as before.
+        Map<String, String[]> foreign = new LinkedHashMap<>();
+        foreign.put("the user's own shortcut", new String[]{"C:\\Windows\\notepad.exe", "", "", ""});
+        foreign.put("another package's Gesher shortcut", gesherShortcut(other, AppShellHost.EXECUTABLE));
+        foreign.put("a copy without the AppUserModelID", new String[]{AppShellHost.EXECUTABLE, "launch " + notes, "", ""});
+        foreign.put("another AppUserModelID", new String[]{AppShellHost.EXECUTABLE, "launch " + notes, "Contoso.Notes", ""});
+        foreign.put("another launcher", gesherShortcut(notes, "D:\\Other\\Gesher\\gesher-launch.exe"));
+        foreign.put("another program with the package's ID", gesherShortcut(notes, "C:\\Users\\u\\AppData\\Local\\Programs\\Gesher\\gesher-app.exe"));
+        foreign.put("more arguments", new String[]{AppShellHost.EXECUTABLE, "launch " + notes + " --wait", AppShell.appUserModelId(notes), ""});
+        foreign.put("a package of another case", gesherShortcut("com.example.Notes", AppShellHost.EXECUTABLE));
+        foreign.put("a file that is no shortcut, or a reparse point", null);
+        for (Map.Entry<String, String[]> entry : foreign.entrySet()) {
+            reset(cache);
+            Shell.put(plain, entry.getValue());
+            String[] before = entry.getValue() == null ? null : entry.getValue().clone();
+            AppShell.registerPublic(receipt(notes, "Notes", true), false);
+            check(Arrays.equals(before, Shell.get(plain)) && folder(plain, qualified)
+                    && current(qualified, notes) && qualified.equals(recorded(notes)) && Shell.removed == 0,
+                    entry.getKey() + " is left alone");
+            // Its recorded qualified shortcut stays where it is on the next publication.
+            AppShell.registerPublic(receipt(notes, "Notes", true), false);
+            check(Arrays.equals(before, Shell.get(plain)) && folder(plain, qualified)
+                    && qualified.equals(recorded(notes)) && Shell.removed == 0,
+                    entry.getKey() + " is left alone again");
+        }
+
+        // Two packages with one label, both from 0.3.x: each keeps its own shortcut.
+        reset(cache);
+        Shell.put(plain, gesherShortcut(other, AppShellHost.EXECUTABLE));
+        Shell.put(qualified, gesherShortcut(notes, AppShellHost.EXECUTABLE));
+        AppShell.registerPublic(receipt(notes, "Notes", true), false);
+        AppShell.registerPublic(receipt(other, "Notes", true), false);
+        check(folder(plain, qualified) && current(plain, other) && current(qualified, notes)
+                && plain.equals(recorded(other)) && qualified.equals(recorded(notes)) && Shell.removed == 0,
+                "two packages of one label keep their shortcuts");
+
+        // No launcher activity any more: the earlier shortcut goes, as its record's would;
+        // another's of that name stays.
+        reset(cache);
+        Shell.put(plain, gesherShortcut(notes, AppShellHost.EXECUTABLE));
+        AppShell.registerPublic(receipt(notes, "Notes", false), false);
+        check(Shell.names.isEmpty() && recorded(notes) == null, "an earlier shortcut of a package without a launcher activity is removed");
+        for (Map.Entry<String, String[]> entry : foreign.entrySet()) {
+            reset(cache);
+            Shell.put(plain, entry.getValue());
+            AppShell.registerPublic(receipt(notes, "Notes", false), false);
+            check(folder(plain) && Shell.removed == 0, entry.getKey() + " stays without a launcher activity");
+        }
+        System.out.println("PASS  legacy Start menu shortcuts: " + checks + " checks");
+    }
+}

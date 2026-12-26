@@ -16,9 +16,23 @@
 #include <memory>
 #include <new>
 #include <vector>
+#ifdef GESHER_WIFI_BROKER_HOST
+#include "brokered_wifi.h"
+#include "brokered_wifi_wire.h"
+#include <algorithm>
+#include <functional>
+#include <gesher/binder_bootstrap.h>
+#else
 #include <gesher/builtin_library.h>
 #include <jni.h>
 #include <nativehelper/jni_macros.h>
+#ifdef GESHER_WIFI_BROKER_CLIENT
+#include "brokered_wifi_wire.h"
+#include <gesher/binder_bootstrap.h>
+#include <gesher/binder_endpoint.h>
+#include <mutex>
+#endif
+#endif
 
 namespace {
 struct Api {
@@ -671,6 +685,435 @@ std::wstring CurrentProfile(Api& api, ULONG if_index) {
   return connection.strProfileName;
 }
 
+#ifdef GESHER_WIFI_BROKER_HOST
+bool HostPipeAlive(HANDLE pipe) {
+  DWORD available = 0;
+  return PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) != FALSE;
+}
+
+class BrokerWatcher {
+ public:
+  explicit BrokerWatcher(Api& api) : api_(api) {}
+  ~BrokerWatcher() { Stop(); }
+
+  bool Wait(uint32_t poll_ms, const std::function<bool()>& live, HANDLE pipe, uint32_t* bits) {
+    *bits = 0;
+    if (!started_) {
+      if (!api_.ready() || wlan_broken.load()) return false;
+      state_.reset(new (std::nothrow) WatchState());
+      if (!state_ || !state_->event) return false;
+      DWORD version = 0;
+      if (api_.open(2, nullptr, &version, &handle_) != ERROR_SUCCESS) {
+        handle_ = nullptr;
+        return false;
+      }
+      if (api_.notify(handle_, WLAN_NOTIFICATION_SOURCE_ACM | WLAN_NOTIFICATION_SOURCE_MSM,
+                      FALSE, OnWatch, state_.get(), nullptr, nullptr) != ERROR_SUCCESS) {
+        Stop();
+        return false;
+      }
+      started_ = true;
+      *bits = kWatchState | kWatchScan | kWatchConnection | kWatchInterfaces;
+      return true;
+    }
+    const ULONGLONG deadline = GetTickCount64() + poll_ms;
+    for (;;) {
+      uint32_t pending = state_->pending.exchange(0);
+      if (pending != 0) {
+        *bits = pending;
+        return true;
+      }
+      if (!live() || !HostPipeAlive(pipe)) {
+        Stop();
+        return false;
+      }
+      const ULONGLONG now = GetTickCount64();
+      if (now >= deadline) {
+        if (!WatchAlive(api_, handle_)) {
+          Stop();
+          return false;
+        }
+        *bits = state_->pending.exchange(0);
+        return true;
+      }
+      const ULONGLONG remaining = deadline - now;
+      const DWORD slice = static_cast<DWORD>(remaining < 250 ? remaining : 250);
+      WaitForSingleObject(state_->event, slice);
+    }
+  }
+
+ private:
+  void Stop() {
+    if (!handle_) {
+      state_.reset();
+      started_ = false;
+      return;
+    }
+    if (started_) {
+      api_.notify(handle_, WLAN_NOTIFICATION_SOURCE_NONE, FALSE, nullptr, nullptr, nullptr, nullptr);
+      started_ = false;
+    }
+    if (api_.close(handle_, nullptr) != ERROR_SUCCESS) {
+      wlan_broken = true;
+      state_.release();
+    } else {
+      state_.reset();
+    }
+    handle_ = nullptr;
+  }
+
+  Api& api_;
+  HANDLE handle_ = nullptr;
+  std::unique_ptr<WatchState> state_;
+  bool started_ = false;
+};
+
+struct HostCheck {
+  const std::function<bool()>* live;
+  HANDLE pipe;
+};
+
+bool HostEligible(void* context) {
+  auto* check = static_cast<HostCheck*>(context);
+  return (*check->live)() && HostPipeAlive(check->pipe);
+}
+
+std::wstring ToWide(const std::u16string& text) {
+  return std::wstring(reinterpret_cast<const wchar_t*>(text.data()), text.size());
+}
+
+std::u16string FromWide(const std::wstring& text) {
+  return std::u16string(reinterpret_cast<const char16_t*>(text.data()), text.size());
+}
+
+class WindowsWifiBackend final : public gesher::net::wifi_broker::Backend {
+ public:
+  WindowsWifiBackend(HANDLE pipe, const std::function<bool()>& live)
+      : pipe_(pipe), live_(live), watcher_(Wlan()) {}
+
+  bool watching() const { return watching_; }
+
+  std::string Hardware() override { return ::Hardware(Wlan()); }
+
+  std::string Snapshot(bool scan) override {
+    HostCheck check{&live_, pipe_};
+    return ::Snapshot(Wlan(), scan, HostEligible, &check);
+  }
+
+  bool WatchWait(uint32_t poll_ms, uint32_t* bits) override {
+    watching_ = true;
+    return watcher_.Wait(poll_ms, live_, pipe_, bits);
+  }
+
+  int32_t Connect(int32_t if_index, const std::u16string& xml,
+                  const std::u16string& profile, bool has_bssid,
+                  const uint8_t* bssid, uint32_t timeout_ms) override {
+    std::wstring wide_xml = ToWide(xml);
+    std::wstring wide_profile = ToWide(profile);
+    HostCheck check{&live_, pipe_};
+    int result = ::Connect(Wlan(), static_cast<ULONG>(if_index), wide_xml.c_str(),
+                           wide_profile.c_str(), has_bssid ? bssid : nullptr,
+                           HostEligible, &check, static_cast<DWORD>(timeout_ms));
+    SecureZeroMemory(wide_xml.data(), wide_xml.size() * sizeof(WCHAR));
+    return result;
+  }
+
+  bool Disconnect(int32_t if_index, bool has_remove,
+                  const std::u16string& remove, bool has_restore,
+                  const std::u16string& restore) override {
+    std::wstring wide_remove = has_remove ? ToWide(remove) : std::wstring();
+    std::wstring wide_restore = has_restore ? ToWide(restore) : std::wstring();
+    return ::Disconnect(Wlan(), static_cast<ULONG>(if_index),
+                        has_remove ? wide_remove.c_str() : nullptr,
+                        has_restore ? wide_restore.c_str() : nullptr);
+  }
+
+  bool StoreProfile(int32_t if_index, bool has_xml,
+                    const std::u16string& xml,
+                    const std::u16string& profile) override {
+    std::wstring wide_xml = has_xml ? ToWide(xml) : std::wstring();
+    std::wstring wide_profile = ToWide(profile);
+    bool ok = ::StoreProfile(Wlan(), static_cast<ULONG>(if_index),
+                             has_xml ? wide_xml.c_str() : nullptr,
+                             wide_profile.c_str());
+    if (!wide_xml.empty()) SecureZeroMemory(wide_xml.data(), wide_xml.size() * sizeof(WCHAR));
+    return ok;
+  }
+
+  std::u16string CurrentProfile(int32_t if_index) override {
+    return FromWide(::CurrentProfile(Wlan(), static_cast<ULONG>(if_index)));
+  }
+
+  bool InterfaceProfiles(const std::u16string& prefix,
+                         std::u16string* out) override {
+    std::wstring wide_prefix = ToWide(prefix);
+    std::wstring wide_lines;
+    if (!::InterfaceProfiles(Wlan(), wide_prefix.c_str(), &wide_lines)) return false;
+    *out = FromWide(wide_lines);
+    return true;
+  }
+
+ private:
+  HANDLE pipe_;
+  const std::function<bool()>& live_;
+  BrokerWatcher watcher_;
+  bool watching_ = false;
+};
+
+}  // namespace
+
+namespace gesher::net::wifi_broker {
+
+void ServeBrokeredWifi(HANDLE pipe, const std::function<bool()>& live) {
+  namespace wb = gesher::net::wifi_broker;
+  using gesher::binder_bootstrap::Transfer;
+  // PrivatePipe uses a 4096-byte buffer in PIPE_NOWAIT mode, where a single
+  // WriteFile larger than the buffer never makes progress; chunk writes.
+  const auto write_chunked = [&](const void* data, size_t size, ULONGLONG deadline) {
+    const auto* cursor = static_cast<const uint8_t*>(data);
+    while (size != 0) {
+      const DWORD chunk = static_cast<DWORD>(size < 2048 ? size : 2048);
+      if (!Transfer(pipe, const_cast<uint8_t*>(cursor), chunk, true, deadline)) return false;
+      cursor += chunk;
+      size -= chunk;
+    }
+    return true;
+  };
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) return;
+  // Silence unused-function warnings for JNI-only helpers in host builds.
+  (void)&Watch;
+  try {
+    WindowsWifiBackend backend(pipe, live);
+    constexpr DWORD kIdlePauseMs = 32;
+    constexpr ULONGLONG kIdleExitMs = 30000;
+    DWORD pause = 1;
+    ULONGLONG checked = GetTickCount64();
+    ULONGLONG last_request = checked;
+    for (;;) {
+      DWORD available = 0;
+      if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) break;
+      if (available < wb::kHeaderBytes) {
+        const ULONGLONG now = GetTickCount64();
+        if (!backend.watching() && now - last_request >= kIdleExitMs) break;
+        if (now - checked >= 1000) {
+          if (!live()) break;
+          checked = now;
+        }
+        Sleep(pause);
+        pause = (std::min)(pause * 2, kIdlePauseMs);
+        continue;
+      }
+      pause = 1;
+      wb::Header request{};
+      if (!Transfer(pipe, &request, sizeof(request), false, GetTickCount64() + 5000) ||
+          request.magic != wb::kMagic || request.bytes > wb::kMaxRequestPayload) break;
+      std::vector<uint8_t> payload(request.bytes);
+      struct PayloadGuard {
+        std::vector<uint8_t>* v;
+        ~PayloadGuard() { wb::Wipe(v); }
+      } payload_guard{&payload};
+      if (request.bytes &&
+          !Transfer(pipe, payload.data(), request.bytes, false, GetTickCount64() + 5000)) break;
+      if (!live()) break;
+      checked = last_request = GetTickCount64();
+      std::vector<uint8_t> reply;
+      const int32_t status = wb::Dispatch(backend, request.op_or_status, payload, &reply);
+      wb::Header answer{wb::kMagic, static_cast<uint32_t>(status),
+                        static_cast<uint32_t>(reply.size())};
+      const ULONGLONG write_deadline = GetTickCount64() + 10000 + reply.size() / 16384;
+      if (!write_chunked(&answer, sizeof(answer), write_deadline) ||
+          (!reply.empty() && !write_chunked(reply.data(), reply.size(), write_deadline))) break;
+      if (status == wb::kInvalid) break;
+    }
+  } catch (const std::bad_alloc&) {
+  }
+}
+
+}  // namespace gesher::net::wifi_broker
+
+#else  // !GESHER_WIFI_BROKER_HOST
+
+#ifdef GESHER_WIFI_BROKER_CLIENT
+namespace {
+
+namespace wb = gesher::net::wifi_broker;
+std::mutex g_broker_lock;
+HANDLE g_broker_pipe = INVALID_HANDLE_VALUE;
+
+void ClosePipe(HANDLE* pipe) {
+  if (*pipe != INVALID_HANDLE_VALUE) {
+    CloseHandle(*pipe);
+    *pipe = INVALID_HANDLE_VALUE;
+  }
+}
+
+bool BrokerPipeAlive(HANDLE pipe) {
+  if (pipe == INVALID_HANDLE_VALUE) return false;
+  DWORD available = 0;
+  return PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) != FALSE;
+}
+
+bool WritePipeChunked(HANDLE pipe, const void* data, size_t size, ULONGLONG deadline) {
+  const auto* cursor = static_cast<const uint8_t*>(data);
+  while (size != 0) {
+    const DWORD chunk = static_cast<DWORD>(size < 2048 ? size : 2048);
+    if (!gesher::binder_bootstrap::Transfer(pipe, const_cast<uint8_t*>(cursor), chunk, true, deadline))
+      return false;
+    cursor += chunk;
+    size -= chunk;
+  }
+  return true;
+}
+
+bool BrokerSendAndReceive(HANDLE pipe, uint32_t op, const std::vector<uint8_t>& request,
+                          int32_t* status, std::vector<uint8_t>* reply, DWORD timeout_ms) {
+  using gesher::binder_bootstrap::Transfer;
+  wb::Header header{wb::kMagic, op, static_cast<uint32_t>(request.size())};
+  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+  if (!WritePipeChunked(pipe, &header, sizeof(header), deadline)) return false;
+  if (!request.empty() &&
+      !WritePipeChunked(pipe, request.data(), request.size(), deadline)) return false;
+  wb::Header answer{};
+  if (!Transfer(pipe, &answer, sizeof(answer), false, deadline)) return false;
+  if (answer.magic != wb::kMagic || answer.bytes > wb::kMaxReplyPayload) return false;
+  reply->assign(answer.bytes, 0);
+  if (answer.bytes &&
+      !Transfer(pipe, reply->data(), answer.bytes, false, deadline)) return false;
+  *status = static_cast<int32_t>(answer.op_or_status);
+  return true;
+}
+
+bool BrokerCall(uint32_t op, const std::vector<uint8_t>& request,
+                int32_t* status, std::vector<uint8_t>* reply,
+                DWORD timeout_ms, bool retry_on_broken) {
+  std::lock_guard lock(g_broker_lock);
+  for (int attempt = 0; attempt < (retry_on_broken ? 2 : 1); ++attempt) {
+    if (!BrokerPipeAlive(g_broker_pipe)) {
+      ClosePipe(&g_broker_pipe);
+      g_broker_pipe = gesher::binder_endpoint::OpenWifiBroker();
+      if (g_broker_pipe == INVALID_HANDLE_VALUE) return false;
+      DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+      SetNamedPipeHandleState(g_broker_pipe, &mode, nullptr, nullptr);
+    }
+    if (BrokerSendAndReceive(g_broker_pipe, op, request, status, reply, timeout_ms)) {
+      if (*status == wb::kInvalid) ClosePipe(&g_broker_pipe);
+      return true;
+    }
+    ClosePipe(&g_broker_pipe);
+  }
+  return false;
+}
+
+std::u16string JStringToU16(JNIEnv* env, jstring text, jsize max_chars) {
+  if (!text) return {};
+  jsize length = env->GetStringLength(text);
+  if (length <= 0 || length > max_chars) return {};
+  std::u16string value(static_cast<size_t>(length), u'\0');
+  env->GetStringRegion(text, 0, length, reinterpret_cast<jchar*>(value.data()));
+  if (env->ExceptionCheck() || value.find(u'\0') != std::u16string::npos) {
+    wb::Wipe(&value);
+    return {};
+  }
+  return value;
+}
+
+jstring OptStr16ReplyToJava(JNIEnv* env, const std::vector<uint8_t>& reply) {
+  wb::Reader reader(reply.data(), reply.size());
+  bool present = false;
+  std::u16string text;
+  if (!reader.GetOptStr16(&present, &text, (wb::kMaxReplyPayload - 4) / 2) ||
+      !reader.Done() || !present) return nullptr;
+  return env->NewString(reinterpret_cast<const jchar*>(text.data()),
+                        static_cast<jsize>(text.size()));
+}
+
+bool BrokerReadExact(HANDLE pipe, void* data, DWORD size, ULONGLONG deadline) {
+  return gesher::binder_bootstrap::Transfer(pipe, data, size, false, deadline);
+}
+
+int BrokerConnect(int32_t if_index, const std::u16string& xml, const std::u16string& profile,
+                  bool has_bssid, const uint8_t* bssid, uint32_t timeout_ms,
+                  bool (*active)(void*), void* active_ctx) {
+  using gesher::binder_bootstrap::Transfer;
+  if (!active(active_ctx)) return kCancelled;
+  std::vector<uint8_t> request;
+  struct RequestGuard {
+    std::vector<uint8_t>* v;
+    ~RequestGuard() { wb::Wipe(v); }
+  } guard{&request};
+  wb::PutBig32(&request, static_cast<uint32_t>(if_index));
+  if (!wb::PutStr16(&request, xml, wb::kMaxXmlChars) ||
+      !wb::PutStr16(&request, profile, wb::kMaxProfileChars)) return kFailUnknown;
+  wb::PutU8(&request, has_bssid ? 1 : 0);
+  if (has_bssid) request.insert(request.end(), bssid, bssid + 6);
+  wb::PutBig32(&request, timeout_ms);
+  HANDLE pipe = gesher::binder_endpoint::OpenWifiBroker();
+  if (pipe == INVALID_HANDLE_VALUE) return kFailUnknown;
+  struct PipeGuard {
+    HANDLE h;
+    ~PipeGuard() { CloseHandle(h); }
+  } pipe_guard{pipe};
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+  wb::Header header{wb::kMagic, wb::kConnect, static_cast<uint32_t>(request.size())};
+  const ULONGLONG write_deadline = GetTickCount64() + 5000;
+  if (!WritePipeChunked(pipe, &header, sizeof(header), write_deadline) ||
+      !WritePipeChunked(pipe, request.data(), request.size(), write_deadline)) {
+    return kFailUnknown;
+  }
+  wb::Wipe(&request);
+  const ULONGLONG deadline = GetTickCount64() + timeout_ms + 5000;
+  for (;;) {
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) return kFailUnknown;
+    if (available >= wb::kHeaderBytes) break;
+    if (!active(active_ctx)) return kCancelled;
+    const ULONGLONG now = GetTickCount64();
+    if (now >= deadline) return kFailNoResponse;
+    const ULONGLONG remaining = deadline - now;
+    Sleep(static_cast<DWORD>(remaining < 250 ? remaining : 250));
+  }
+  wb::Header answer{};
+  uint32_t raw_result = 0;
+  if (!BrokerReadExact(pipe, &answer, sizeof(answer), deadline) ||
+      answer.magic != wb::kMagic || answer.op_or_status != wb::kOk ||
+      answer.bytes != sizeof(uint32_t)) return kFailUnknown;
+  uint8_t bytes[4]{};
+  if (!BrokerReadExact(pipe, bytes, sizeof(bytes), deadline)) return kFailUnknown;
+  wb::Reader reader(bytes, sizeof(bytes));
+  if (!reader.GetBig32(&raw_result)) return kFailUnknown;
+  return static_cast<int>(static_cast<int32_t>(raw_result));
+}
+
+int BrokerWatch(bool (*deliver)(void*, uint32_t), void* context, uint32_t poll_ms) {
+  HANDLE pipe = gesher::binder_endpoint::OpenWifiBroker();
+  if (pipe == INVALID_HANDLE_VALUE) return -1;
+  struct PipeGuard {
+    HANDLE h;
+    ~PipeGuard() { CloseHandle(h); }
+  } pipe_guard{pipe};
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+  std::vector<uint8_t> request;
+  wb::PutBig32(&request, poll_ms);
+  for (;;) {
+    int32_t status = wb::kFailed;
+    std::vector<uint8_t> reply;
+    if (!BrokerSendAndReceive(pipe, wb::kWatchWait, request, &status, &reply, poll_ms + 10000) ||
+        status != wb::kOk || reply.size() != sizeof(uint32_t)) {
+      return -1;
+    }
+    uint32_t bits = 0;
+    wb::Reader reader(reply.data(), reply.size());
+    if (!reader.GetBig32(&bits)) return -1;
+    if (!deliver(context, bits)) return 0;
+  }
+}
+
+}  // namespace
+#endif  // GESHER_WIFI_BROKER_CLIENT
+
 struct Eligibility {
   JNIEnv* env;
   jobject supplier;
@@ -690,6 +1133,20 @@ jstring WindowsWifi_nativeQuery(JNIEnv* env, jclass, jboolean scan, jobject elig
   env->DeleteLocalRef(type);
   if (!method) return nullptr;
   Eligibility gate{env, eligible, method};
+#ifdef GESHER_WIFI_BROKER_CLIENT
+  if (gesher::binder_endpoint::UsesBrokeredWifi()) {
+    if (scan == JNI_TRUE && !Eligible(&gate)) return nullptr;
+    std::vector<uint8_t> request = {static_cast<uint8_t>(scan == JNI_TRUE ? 1 : 0)};
+    int32_t status = wb::kFailed;
+    std::vector<uint8_t> reply;
+    const DWORD timeout_ms = scan == JNI_TRUE ? 15000 : 10000;
+    if (!BrokerCall(wb::kSnapshot, request, &status, &reply, timeout_ms, scan != JNI_TRUE) ||
+        status != wb::kOk || reply.empty() || env->ExceptionCheck()) return nullptr;
+    if (memchr(reply.data(), '\0', reply.size()) != nullptr) return nullptr;
+    std::string text(reply.begin(), reply.end());
+    return env->NewStringUTF(text.c_str());
+  }
+#endif
   std::string text = Snapshot(Wlan(), scan == JNI_TRUE, Eligible, &gate);
   if (env->ExceptionCheck()) return nullptr;
   return text.empty() ? nullptr : env->NewStringUTF(text.c_str());
@@ -707,6 +1164,34 @@ bool Wide(JNIEnv* env, jstring text, std::wstring* out, jsize maximum) {
 }
 jint WindowsWifi_nativeConnect(JNIEnv* env, jclass, jint if_index, jstring xml, jstring profile,
                                jbyteArray bssid, jobject active, jint timeout_ms) {
+#ifdef GESHER_WIFI_BROKER_CLIENT
+  if (gesher::binder_endpoint::UsesBrokeredWifi()) {
+    if (if_index <= 0 || timeout_ms <= 0 || static_cast<uint32_t>(timeout_ms) > wb::kMaxTimeoutMs ||
+        !active) return kFailUnknown;
+    std::u16string u16_xml = JStringToU16(env, xml, wb::kMaxXmlChars);
+    struct XmlGuard {
+      std::u16string* s;
+      ~XmlGuard() { wb::Wipe(s); }
+    } guard{&u16_xml};
+    std::u16string u16_profile = JStringToU16(env, profile, wb::kMaxProfileChars);
+    if (u16_xml.empty() || u16_profile.empty()) return kFailUnknown;
+    unsigned char mac[6]{};
+    bool pinned = bssid != nullptr;
+    if (pinned) {
+      if (env->GetArrayLength(bssid) != 6) return kFailUnknown;
+      env->GetByteArrayRegion(bssid, 0, 6, reinterpret_cast<jbyte*>(mac));
+    }
+    jclass type = env->GetObjectClass(active);
+    if (!type) return kFailUnknown;
+    jmethodID method = env->GetMethodID(type, "getAsBoolean", "()Z");
+    env->DeleteLocalRef(type);
+    if (!method) return kFailUnknown;
+    Eligibility gate{env, active, method};
+    int result = BrokerConnect(if_index, u16_xml, u16_profile, pinned, pinned ? mac : nullptr,
+                               static_cast<uint32_t>(timeout_ms), Eligible, &gate);
+    return env->ExceptionCheck() ? kFailUnknown : result;
+  }
+#endif
   std::wstring wide_xml, wide_profile;
   if (if_index <= 0 || timeout_ms <= 0 || !active || !Wide(env, xml, &wide_xml, 64 * 1024)
       || !Wide(env, profile, &wide_profile, WLAN_MAX_NAME_LENGTH - 1)) return kFailUnknown;
@@ -730,6 +1215,30 @@ jint WindowsWifi_nativeConnect(JNIEnv* env, jclass, jint if_index, jstring xml, 
   return result;
 }
 jboolean WindowsWifi_nativeDisconnect(JNIEnv* env, jclass, jint if_index, jstring remove, jstring restore) {
+#ifdef GESHER_WIFI_BROKER_CLIENT
+  if (gesher::binder_endpoint::UsesBrokeredWifi()) {
+    if (if_index <= 0) return JNI_FALSE;
+    std::u16string u16_remove, u16_restore;
+    if (remove) {
+      u16_remove = JStringToU16(env, remove, wb::kMaxProfileChars);
+      if (u16_remove.empty()) return JNI_FALSE;
+    }
+    if (restore) {
+      u16_restore = JStringToU16(env, restore, wb::kMaxProfileChars);
+      if (u16_restore.empty()) return JNI_FALSE;
+    }
+    std::vector<uint8_t> request;
+    wb::PutBig32(&request, static_cast<uint32_t>(if_index));
+    if (!wb::PutOptStr16(&request, remove != nullptr, u16_remove, wb::kMaxProfileChars) ||
+        !wb::PutOptStr16(&request, restore != nullptr, u16_restore, wb::kMaxProfileChars))
+      return JNI_FALSE;
+    int32_t status = wb::kFailed;
+    std::vector<uint8_t> reply;
+    if (!BrokerCall(wb::kDisconnect, request, &status, &reply, 15000, false) ||
+        status != wb::kOk || reply.size() != 1) return JNI_FALSE;
+    return reply[0] == 1 ? JNI_TRUE : JNI_FALSE;
+  }
+#endif
   std::wstring wide_remove, wide_restore;
   if (if_index <= 0) return JNI_FALSE;
   if (remove && !Wide(env, remove, &wide_remove, WLAN_MAX_NAME_LENGTH - 1)) return JNI_FALSE;
@@ -738,6 +1247,34 @@ jboolean WindowsWifi_nativeDisconnect(JNIEnv* env, jclass, jint if_index, jstrin
       ? JNI_TRUE : JNI_FALSE;
 }
 jboolean WindowsWifi_nativeStoreProfile(JNIEnv* env, jclass, jint if_index, jstring xml, jstring profile) {
+#ifdef GESHER_WIFI_BROKER_CLIENT
+  if (gesher::binder_endpoint::UsesBrokeredWifi()) {
+    if (if_index <= 0) return JNI_FALSE;
+    std::u16string u16_xml, u16_profile = JStringToU16(env, profile, wb::kMaxProfileChars);
+    struct XmlGuard {
+      std::u16string* s;
+      ~XmlGuard() { wb::Wipe(s); }
+    } xml_guard{&u16_xml};
+    if (u16_profile.empty()) return JNI_FALSE;
+    if (xml) {
+      u16_xml = JStringToU16(env, xml, wb::kMaxXmlChars);
+      if (u16_xml.empty()) return JNI_FALSE;
+    }
+    std::vector<uint8_t> request;
+    struct RequestGuard {
+      std::vector<uint8_t>* v;
+      ~RequestGuard() { wb::Wipe(v); }
+    } req_guard{&request};
+    wb::PutBig32(&request, static_cast<uint32_t>(if_index));
+    if (!wb::PutOptStr16(&request, xml != nullptr, u16_xml, wb::kMaxXmlChars) ||
+        !wb::PutStr16(&request, u16_profile, wb::kMaxProfileChars)) return JNI_FALSE;
+    int32_t status = wb::kFailed;
+    std::vector<uint8_t> reply;
+    bool ok = BrokerCall(wb::kStoreProfile, request, &status, &reply, 15000, false) &&
+              status == wb::kOk && reply.size() == 1 && reply[0] == 1;
+    return ok ? JNI_TRUE : JNI_FALSE;
+  }
+#endif
   std::wstring wide_xml, wide_profile;
   if (if_index <= 0 || !Wide(env, profile, &wide_profile, WLAN_MAX_NAME_LENGTH - 1)) return JNI_FALSE;
   if (xml && !Wide(env, xml, &wide_xml, 64 * 1024)) return JNI_FALSE;
@@ -747,11 +1284,35 @@ jboolean WindowsWifi_nativeStoreProfile(JNIEnv* env, jclass, jint if_index, jstr
 }
 jstring WindowsWifi_nativeCurrentProfile(JNIEnv* env, jclass, jint if_index) {
   if (if_index <= 0) return nullptr;
+#ifdef GESHER_WIFI_BROKER_CLIENT
+  if (gesher::binder_endpoint::UsesBrokeredWifi()) {
+    std::vector<uint8_t> request;
+    wb::PutBig32(&request, static_cast<uint32_t>(if_index));
+    int32_t status = wb::kFailed;
+    std::vector<uint8_t> reply;
+    if (!BrokerCall(wb::kCurrentProfile, request, &status, &reply, 10000, true) ||
+        status != wb::kOk) return nullptr;
+    return OptStr16ReplyToJava(env, reply);
+  }
+#endif
   std::wstring name = CurrentProfile(Wlan(), static_cast<ULONG>(if_index));
   if (name.empty()) return nullptr;
   return env->NewString(reinterpret_cast<const jchar*>(name.c_str()), static_cast<jsize>(name.size()));
 }
 jstring WindowsWifi_nativeInterfaceProfiles(JNIEnv* env, jclass, jstring prefix) {
+#ifdef GESHER_WIFI_BROKER_CLIENT
+  if (gesher::binder_endpoint::UsesBrokeredWifi()) {
+    std::u16string u16_prefix = JStringToU16(env, prefix, wb::kMaxPrefixChars);
+    if (u16_prefix.empty()) return nullptr;
+    std::vector<uint8_t> request;
+    if (!wb::PutStr16(&request, u16_prefix, wb::kMaxPrefixChars)) return nullptr;
+    int32_t status = wb::kFailed;
+    std::vector<uint8_t> reply;
+    if (!BrokerCall(wb::kInterfaceProfiles, request, &status, &reply, 10000, true) ||
+        status != wb::kOk) return nullptr;
+    return OptStr16ReplyToJava(env, reply);
+  }
+#endif
   std::wstring wide_prefix, lines;
   if (!Wide(env, prefix, &wide_prefix, 64)) return nullptr;
   // null: the interfaces could not be enumerated.
@@ -759,6 +1320,17 @@ jstring WindowsWifi_nativeInterfaceProfiles(JNIEnv* env, jclass, jstring prefix)
   return env->NewString(reinterpret_cast<const jchar*>(lines.c_str()), static_cast<jsize>(lines.size()));
 }
 jstring WindowsWifi_nativeHardware(JNIEnv* env, jclass) {
+#ifdef GESHER_WIFI_BROKER_CLIENT
+  if (gesher::binder_endpoint::UsesBrokeredWifi()) {
+    int32_t status = wb::kFailed;
+    std::vector<uint8_t> reply;
+    if (!BrokerCall(wb::kHardware, {}, &status, &reply, 10000, true) ||
+        status != wb::kOk || reply.empty()) return nullptr;
+    if (memchr(reply.data(), '\0', reply.size()) != nullptr) return nullptr;
+    std::string text(reply.begin(), reply.end());
+    return env->NewStringUTF(text.c_str());
+  }
+#endif
   std::string text = Hardware(Wlan());
   return text.empty() ? nullptr : env->NewStringUTF(text.c_str());
 }
@@ -781,6 +1353,13 @@ jint WindowsWifi_nativeWatch(JNIEnv* env, jclass, jobject predicate, jint poll_m
   env->DeleteLocalRef(type);
   if (!method) return -1;
   WatchSink sink{env, predicate, method};
+#ifdef GESHER_WIFI_BROKER_CLIENT
+  if (gesher::binder_endpoint::UsesBrokeredWifi()) {
+    if (static_cast<uint32_t>(poll_ms) > wb::kMaxPollMs) return -1;
+    int result = BrokerWatch(DeliverWatch, &sink, static_cast<uint32_t>(poll_ms));
+    return env->ExceptionCheck() ? -1 : result;
+  }
+#endif
   int result = Watch(Wlan(), DeliverWatch, &sink, static_cast<DWORD>(poll_ms));
   return env->ExceptionCheck() ? -1 : result;
 }
@@ -809,3 +1388,4 @@ const bool registered = [] {
   return true;
 }();
 } // namespace
+#endif  // GESHER_WIFI_BROKER_HOST

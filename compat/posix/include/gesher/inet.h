@@ -6,6 +6,10 @@
 // "Permission denied (missing INTERNET permission?)"). Gesher's app processes
 // get the same: GESHER_INET=0 in the environment (the system server sets it
 // for packages that do not request INTERNET), or gesher_set_inet_allowed(0).
+// In an AppContainer the process's own token decides too: an application needs
+// the logical gesherInternet capability, and the protected SystemServer, which
+// the authority starts with Windows' internetClient instead, needs that
+// (compat/binder/network_grants.h, #964).
 // Loopback socketpairs and AF_UNIX sockets are not affected.
 #pragma once
 #include <stddef.h>

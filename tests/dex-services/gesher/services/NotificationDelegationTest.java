@@ -1,14 +1,18 @@
 /* Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 */
 package gesher.services;
 
+import android.app.AppOpsManager;
 import android.app.IApplicationThread;
 import android.app.INotificationManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.PropertyInvalidatedCache;
+import android.content.AttributionSource;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.IIntentSender;
 import android.content.pm.ParceledListSlice;
 import android.content.pm.PermissionInfo;
 import android.content.res.AssetManager;
@@ -23,6 +27,7 @@ import com.android.internal.pm.pkg.component.ParsedUsesPermissionImpl;
 import com.gesher.server.ApkPackage;
 import com.gesher.server.ActivityManagerService;
 import com.gesher.server.ActivityTaskManagerService;
+import com.gesher.server.AppOpsService;
 import com.gesher.server.CallerIdentity;
 import com.gesher.server.GmsSignatureSpoofing;
 import com.gesher.server.NotificationManagerService;
@@ -49,6 +54,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 import java.util.function.ToIntBiFunction;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -60,7 +66,10 @@ public final class NotificationDelegationTest {
     private static final String PREFIX = "fixture.notificationdelegation.";
     private static final String OWNER = PREFIX + "owner", DELEGATE = PREFIX + "delegate";
     private static final String OTHER = PREFIX + "other", SHARED = PREFIX + "shared";
+    /** Requests USE_FULL_SCREEN_INTENT (fullScreenIntent). */
+    private static final String FULL = PREFIX + "fullscreen";
     private static final String POST = "android.permission.POST_NOTIFICATIONS";
+    private static final String FULL_SCREEN = "android.permission.USE_FULL_SCREEN_INTENT";
     private static final Unsafe UNSAFE;
     private static int checks;
     private static boolean parcel;
@@ -116,7 +125,8 @@ public final class NotificationDelegationTest {
         private final IBinder token = token();
         @Override public IBinder asBinder() { return token; }
     }
-    private static ApkPackage code(String name, int uid, int version, String signedApk) throws Exception {
+    private static ApkPackage code(String name, int uid, int version, String signedApk,
+            String... permissions) throws Exception {
         File root = new File(System.getenv("ANDROID_DATA"), "code/" + name + "/" + version);
         Files.createDirectories(root.toPath()); File apk = new File(root, "base.apk");
         if (signedApk != null) Files.copy(new File(signedApk).toPath(), apk.toPath());
@@ -127,6 +137,9 @@ public final class NotificationDelegationTest {
         PackageImpl parsed = (PackageImpl)PackageImpl.forTesting(name, apk.getPath());
         parsed.setEnabled(true); parsed.setTargetSdkVersion(36);
         parsed.addUsesPermission(new ParsedUsesPermissionImpl(POST, 0, java.util.Collections.emptySet()));
+        for (String permission : permissions) {
+            parsed.addUsesPermission(new ParsedUsesPermissionImpl(permission, 0, java.util.Collections.emptySet()));
+        }
         parsed.hideAsFinal();
         ApkPackage code = (ApkPackage)UNSAFE.allocateInstance(ApkPackage.class);
         set(code, "packageName", name); set(code, "parsed", parsed); set(code, "mUid", uid);
@@ -151,6 +164,12 @@ public final class NotificationDelegationTest {
             packages.put(DELEGATE, code(DELEGATE, protectedMode ? 13202 : 10000, 1, null));
             packages.put(OTHER, code(OTHER, protectedMode ? 13203 : 10000, 1, null));
             packages.put(SHARED, code(SHARED, packages.get(OWNER).uid(), 1, null));
+            ApkPackage full = code(FULL, protectedMode ? 13204 : 10000, 1, null, FULL_SCREEN);
+            // AppOps keeps a mode only for a verified signing identity (AppOpsModeStore.owner).
+            set(full, "mSigningIdentityChecked", true);
+            set(full, "mVerifiedSignatures", new android.content.pm.Signature[]{
+                    new android.content.pm.Signature(new byte[]{21})});
+            packages.put(FULL, full);
             if (parcel) {
                 pm = new PackageManagerService(packages.values());
                 packageExecutor = null;
@@ -166,6 +185,11 @@ public final class NotificationDelegationTest {
                 // Match the production observer collection; real clipboard scopes
                 // subscribe here and actual publication callbacks notify it.
                 set(pm, "mPackageChanges", new java.util.concurrent.CopyOnWriteArrayList<>());
+                // The constructor's launch-policy session, which add() and remove() update.
+                try {
+                    set(pm, "mLaunchPolicy", make(type("AndroidLaunchPolicy$Session"),
+                            new Class<?>[]{java.util.Collection.class}, packages.values()));
+                } catch (ClassNotFoundException | NoSuchFieldException beforeLaunchPolicy) { }
                 // Run the actual deferred callbacks on a serial worker, preserving
                 // their wait for add() to release the publication/package monitors.
                 // Retain each result so failures cannot disappear on a worker thread.
@@ -197,6 +221,10 @@ public final class NotificationDelegationTest {
                 PermissionInfo post = new PermissionInfo(); post.name = POST; post.packageName = "android";
                 post.protectionLevel = PermissionInfo.PROTECTION_DANGEROUS;
                 ((Map<String, PermissionInfo>)get(catalog, "mFramework")).put(POST, post);
+                PermissionInfo fullScreen = new PermissionInfo(); fullScreen.name = FULL_SCREEN;
+                fullScreen.packageName = "android";
+                fullScreen.protectionLevel = PermissionInfo.PROTECTION_NORMAL | PermissionInfo.PROTECTION_FLAG_APPOP;
+                ((Map<String, PermissionInfo>)get(catalog, "mFramework")).put(FULL_SCREEN, fullScreen);
                 set(catalog, "mLoaded", true);
             }
             restart();
@@ -299,6 +327,108 @@ public final class NotificationDelegationTest {
                     throw new AssertionError("Host package publication worker did not terminate");
                 }
             }
+        }
+    }
+
+    private static PendingIntent pending() {
+        return new PendingIntent(new IIntentSender.Default() {
+            private final IBinder token = token();
+            @Override public IBinder asBinder() { return token; }
+        });
+    }
+    private static AttributionSource source(String name, int uid) {
+        return new AttributionSource.Builder(uid).setPackageName(name).build();
+    }
+    /**
+     * A call carrying an AttributionSource. Over a Parcel the framework unparcels it only in
+     * a Binder transaction, and checks its UID against the caller (enforceCallingUid).
+     */
+    private static void attributed(Work work) throws Exception {
+        if (!parcel) { work.run(); return; }
+        Binder.setIsDirectlyHandlingTransactionOverride(true);
+        try { work.run(); } finally { Binder.setIsDirectlyHandlingTransactionOverride(false); }
+    }
+    private static boolean canUseFullScreenIntent(Harness h, String name) throws Exception {
+        boolean[] answer = {false};
+        h.as(name, () -> attributed(
+                () -> answer[0] = h.wire.canUseFullScreenIntent(source(name, h.packages.get(name).uid()))));
+        return answer[0];
+    }
+    /** Posts as the app itself and answers the notification the service keeps. */
+    private static Notification postFullScreen(Harness h, String name, int id, PendingIntent fullScreen,
+            PendingIntent content, int flags) throws Exception {
+        Notification value = h.notification();
+        value.fullScreenIntent = fullScreen; value.contentIntent = content; value.flags |= flags;
+        h.as(name, () -> h.wire.enqueueNotificationWithTag(name, name, null, id, value, 0));
+        for (StatusBarNotification posted : h.active(name)) if (posted.getId() == id) return posted.getNotification();
+        throw new AssertionError("Notification " + id + " of " + name + " was not posted");
+    }
+    /** The Control Center's switch, written as the host (SpecialAccess.set). */
+    private static void fullScreenMode(Harness h, int mode) throws Exception {
+        h.identity(android.os.Process.myPid(), android.os.Process.SYSTEM_UID, () -> check(
+                h.pm.appOps().setModeIfCurrent(AppOpsManager.OP_USE_FULL_SCREEN_INTENT, h.pm.get(FULL), mode),
+                "The full-screen intent mode was not written"));
+    }
+
+    /**
+     * Full-screen intents (#662): canUseFullScreenIntent and the post follow
+     * USE_FULL_SCREEN_INTENT (normal|appop) as AOSP's service does. A requesting app starts
+     * allowed (install-time grant, MODE_DEFAULT). With Settings' MODE_ERRORED a post loses
+     * the intent, its click falls back to it, and FLAG_FSI_REQUESTED_BUT_DENIED says why.
+     */
+    private static void fullScreenIntent(Harness h) throws Exception {
+        // Mode writes need the ledger attached to caller identities, as in the server.
+        AppOpsService ops = h.pm.appOps();
+        Object previousCallers = get(ops, "mCallers"), previousStates = get(ops, "mStateSource");
+        invoke(AppOpsService.class, ops, "attach", new Class<?>[]{CallerIdentity.class, Supplier.class},
+                get(h.am, "mCallers"), (Supplier<Object>)java.util.Collections::emptyMap);
+        try {
+            PendingIntent screen = pending(), content = pending();
+            int denied = Notification.FLAG_FSI_REQUESTED_BUT_DENIED;
+            check(canUseFullScreenIntent(h, FULL), "A requesting app may use full-screen intents by default");
+            Notification kept = postFullScreen(h, FULL, 110, screen, null, denied);
+            check(screen.equals(kept.fullScreenIntent) && kept.contentIntent == null,
+                    "An allowed full-screen intent is kept as posted");
+            check((kept.flags & denied) == 0, "An app cannot set the denial flag itself");
+
+            // Only the app may ask, for its own UID (AOSP checkCallerIsSameApp).
+            int uid = h.packages.get(FULL).uid();
+            h.as(OTHER, () -> rejects(SecurityException.class, () -> attributed(
+                    () -> h.wire.canUseFullScreenIntent(source(FULL, uid))), "Another app read the decision"));
+            h.as(FULL, () -> rejects(SecurityException.class, () -> attributed(
+                    () -> h.wire.canUseFullScreenIntent(source(FULL, uid + 1))), "Another UID was answered"));
+
+            fullScreenMode(h, AppOpsManager.MODE_ERRORED);
+            check(!canUseFullScreenIntent(h, FULL), "canUseFullScreenIntent reads the switch off");
+            Notification demoted = postFullScreen(h, FULL, 111, screen, null, 0);
+            check(demoted.fullScreenIntent == null, "A denied full-screen intent is dropped");
+            check(screen.equals(demoted.contentIntent), "Its click falls back to the full-screen intent");
+            check((demoted.flags & denied) != 0, "An app that requested the permission is told it was denied");
+            Notification withContent = postFullScreen(h, FULL, 112, screen, content, 0);
+            check(withContent.fullScreenIntent == null && content.equals(withContent.contentIntent),
+                    "The app's content intent stays when the full-screen intent is dropped");
+
+            fullScreenMode(h, AppOpsManager.MODE_ALLOWED);
+            check(canUseFullScreenIntent(h, FULL), "canUseFullScreenIntent reads the switch on");
+            Notification restored = postFullScreen(h, FULL, 113, screen, null, 0);
+            check(screen.equals(restored.fullScreenIntent) && (restored.flags & denied) == 0,
+                    "Allowed again, the intent is kept");
+
+            // An app that does not request it: with its own UID (protected mode) it may not.
+            // Legacy apps share UID 10000, whose normal grants are shared as in a shared UID.
+            boolean otherAllowed = canUseFullScreenIntent(h, OTHER);
+            check(!h.protectedMode || !otherAllowed, "An app without USE_FULL_SCREEN_INTENT may use one");
+            Notification unrequested = postFullScreen(h, OTHER, 114, screen, null, 0);
+            check((unrequested.fullScreenIntent != null) == otherAllowed, "The post follows the same answer");
+            check((unrequested.flags & denied) == 0, "Only an app that requested the permission is flagged");
+
+            fullScreenMode(h, AppOpsManager.MODE_DEFAULT);
+            for (int id = 110; id <= 113; id++) h.cancel(FULL, FULL, id);
+            h.cancel(OTHER, OTHER, 114);
+        } finally {
+            // The other sections run with the ledger as the harness built it.
+            set(ops, "mCallers", previousCallers);
+            set(ops, "mStateSource", previousStates);
         }
     }
 
@@ -635,6 +765,7 @@ public final class NotificationDelegationTest {
         parcel = useParcel; storage = useStorage; checks = 0;
         PropertyInvalidatedCache.setTestMode(true);
         try (Harness h = new Harness()) {
+            fullScreenIntent(h);
             ownership(h); channelOwnership(h); posting(h); pendingCancellations(h); retained(h); lifecycle(h, signedApk);
         }
         return checks;

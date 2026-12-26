@@ -13,15 +13,17 @@ import java.util.Map;
 /**
  * Android Settings screens, which Gesher has no Settings APK to show.
  *
- * <p>Apps open them with an implicit {@code android.settings.*} intent. On a phone the
- * Settings app always handles them, so many apps call {@code startActivity} without
+ * <p>Apps open them with an implicit {@code android.settings.*} intent (the screen-lock
+ * setup also with DevicePolicyManager's {@code android.app.action.SET_NEW_PASSWORD}). On a
+ * phone the Settings app always handles them, so many apps call {@code startActivity} without
  * resolving first and treat {@code ActivityNotFoundException} as "the app is missing"
  * (File Manager+'s app list: "Application not found" for every app). Gesher answers the
  * screens it has a counterpart for:
  * <ul>
  * <li>A screen about one installed app ({@code package:} data, or the app package extra):
  *     Gesher's Control Center, on that app's details (uninstall, and the special access
- *     switches the app requests: {@link SpecialAccess}).
+ *     switches the app requests: {@link SpecialAccess}); "Open by default" on that app's
+ *     Open by default screen ({@link OpenByDefault}).
  * <li>A device screen Windows has: the matching {@code ms-settings:} page.
  * <li>The app list, accounts and sync, Settings' main page: the Control Center.
  * </ul>
@@ -32,30 +34,43 @@ final class SettingsIntents {
     private SettingsIntents() {
     }
 
-    /** What an intent opens: a fixed ms-settings URI, or the Control Center (on a package). */
+    /** The Control Center screen for APP_OPEN_BY_DEFAULT_SETTINGS (AOSP AppLaunchSettings). */
+    static final String SCREEN_OPEN_BY_DEFAULT = "open-by-default";
+
+    /**
+     * What an intent opens: a fixed ms-settings URI, or the Control Center (on a package,
+     * optionally on one of its screens: {@link #SCREEN_OPEN_BY_DEFAULT}).
+     */
     static final class Target {
         final String windowsUri;
         final boolean controlCenter;
         final String packageName;
+        /** The app's screen in the Control Center; null for its App info. */
+        final String screen;
 
-        private Target(String windowsUri, boolean controlCenter, String packageName) {
+        private Target(String windowsUri, boolean controlCenter, String packageName, String screen) {
             this.windowsUri = windowsUri;
             this.controlCenter = controlCenter;
             this.packageName = packageName;
+            this.screen = screen;
         }
 
         static Target windows(String uri) {
-            return new Target(uri, false, null);
+            return new Target(uri, false, null, null);
         }
 
         static Target controlCenter(String packageName) {
-            return new Target(null, true, packageName);
+            return new Target(null, true, packageName, null);
+        }
+
+        static Target controlCenter(String packageName, String screen) {
+            return new Target(null, true, packageName, packageName == null ? null : screen);
         }
 
         @Override
         public String toString() {
             return controlCenter ? "control-center:" + (packageName == null ? "" : packageName)
-                    : windowsUri;
+                    + (screen == null ? "" : "/" + screen) : windowsUri;
         }
     }
 
@@ -95,6 +110,14 @@ final class SettingsIntents {
             "android.settings.APP_LOCALE_SETTINGS",
     };
 
+    /**
+     * Windows' sign-in options, which answer Android's screen-lock and biometric setup
+     * (SECURITY_SETTINGS, BIOMETRIC_ENROLL, FINGERPRINT_ENROLL, and DevicePolicyManager's
+     * ACTION_SET_NEW_PASSWORD). Opening it offers a declined Windows Hello root setup again
+     * (ADR 0102 section 1, maintainer decision 5).
+     */
+    static final String LOCK_SCREEN_SETUP = "ms-settings:signinoptions";
+
     /** Device screens Windows Settings has a page for. */
     private static final Map<String, String> WINDOWS = new HashMap<>();
 
@@ -127,9 +150,11 @@ final class SettingsIntents {
                 {"android.intent.action.POWER_USAGE_SUMMARY", "ms-settings:batterysaver-usagedetails"},
                 {"android.settings.DEVICE_INFO_SETTINGS", "ms-settings:about"},
                 {"android.settings.PRIVACY_SETTINGS", "ms-settings:privacy"},
-                {"android.settings.SECURITY_SETTINGS", "ms-settings:signinoptions"},
-                {"android.settings.BIOMETRIC_ENROLL", "ms-settings:signinoptions"},
-                {"android.settings.FINGERPRINT_ENROLL", "ms-settings:signinoptions"},
+                {"android.settings.SECURITY_SETTINGS", LOCK_SCREEN_SETUP},
+                {"android.settings.BIOMETRIC_ENROLL", LOCK_SCREEN_SETUP},
+                {"android.settings.FINGERPRINT_ENROLL", LOCK_SCREEN_SETUP},
+                // DevicePolicyManager.ACTION_SET_NEW_PASSWORD: Settings' screen-lock setup.
+                {"android.app.action.SET_NEW_PASSWORD", LOCK_SCREEN_SETUP},
                 {"android.settings.ZEN_MODE_SETTINGS", "ms-settings:quiethours"},
                 {"android.settings.ZEN_MODE_PRIORITY_SETTINGS", "ms-settings:quiethours"},
                 {"android.settings.NOTIFICATION_SETTINGS", "ms-settings:notifications"},
@@ -205,7 +230,10 @@ final class SettingsIntents {
         if (contains(APP_SCREENS, action)) {
             String pkg = packageOf(intent);
             if (pkg != null && validPackageName(pkg) && installed.test(pkg)) {
-                return Target.controlCenter(pkg);
+                // Open by default is a screen of its own in Settings (AppLaunchSettings),
+                // not App info: the Control Center shows it directly.
+                return Target.controlCenter(pkg, "android.settings.APP_OPEN_BY_DEFAULT_SETTINGS".equals(action)
+                        ? SCREEN_OPEN_BY_DEFAULT : null);
             }
             // An app screen for a package Gesher does not have: Settings would show its
             // "not found" (or, without data, the list) - the Control Center's list.

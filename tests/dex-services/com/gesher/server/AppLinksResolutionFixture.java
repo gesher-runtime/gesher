@@ -43,6 +43,7 @@ import sun.misc.Unsafe;
 public final class AppLinksResolutionFixture {
     private static final String VERIFIED = "fixture.links.verified", UNVERIFIED = "fixture.links.unverified",
             BROWSER = "fixture.links.browser", EAGER_BROWSER = "fixture.links.eager.browser",
+            CONFIRM = "fixture.links.confirm", HIDDEN = "fixture.links.hidden",
             HOST = "links.example", OTHER_HOST = "other.example",
             WINDOWS = BrowserPackageSupport.PACKAGE;
     private static int checks;
@@ -75,6 +76,11 @@ public final class AppLinksResolutionFixture {
 
     private static ApkPackage apk(String name, int uid, byte signer, long version, ParsedIntentInfoImpl... filters)
             throws Exception {
+        return apk(name, uid, signer, version, true, filters);
+    }
+
+    private static ApkPackage apk(String name, int uid, byte signer, long version, boolean exported,
+            ParsedIntentInfoImpl... filters) throws Exception {
         PackageImpl parsed = (PackageImpl) PackageImpl.forTesting(name, "/fixture/" + name + "/base.apk");
         parsed.setEnabled(true);
         parsed.setTargetSdkVersion(36);
@@ -84,7 +90,7 @@ public final class AppLinksResolutionFixture {
         activity.setPackageName(name);
         activity.setProcessName(name);
         activity.setEnabled(true);
-        activity.setExported(true);
+        activity.setExported(exported);
         for (ParsedIntentInfoImpl filter : filters) activity.addIntent(filter);
         parsed.addActivity(activity);
         parsed.hideAsFinal();
@@ -189,6 +195,7 @@ public final class AppLinksResolutionFixture {
         check(queried(pm, browsable, PackageManager.MATCH_DEFAULT_ONLY).equals(List.of(BrowserPackageSupport.PACKAGE)),
                 "a BROWSABLE default link is a domain verification intent");
         check(queried(pm, browsable, 0).contains(UNVERIFIED), "a BROWSABLE link without MATCH_DEFAULT_ONLY is not");
+        viewTargets(pm, installed, false);
 
         Map<String, Integer> verdicts = new LinkedHashMap<>();
         verdicts.put(HOST, DomainVerifications.STATE_SUCCESS);
@@ -209,6 +216,7 @@ public final class AppLinksResolutionFixture {
         check(queried(pm, link(HOST), PackageManager.MATCH_DEFAULT_ONLY).equals(List.of(VERIFIED)),
                 "only the verified handler is offered");
         check(WINDOWS.equals(resolved(pm, link(OTHER_HOST))), "another host still opens in the browser");
+        viewTargets(pm, installed, true);
         // A browser APK cannot take unapproved links from the Windows default browser by
         // declaring android:priority (AOSP caps unprivileged filter priority at 0).
         ParsedIntentInfoImpl eagerFilter = web(false);
@@ -291,6 +299,46 @@ public final class AppLinksResolutionFixture {
         }
         check(!Files.readString(file.toPath()).contains(VERIFIED + " "), "uninstall removed the durable record");
         return checks;
+    }
+
+    /**
+     * The Control Center's "Open a link in an app" (com.gesher.app.ViewTargets, issue #958):
+     * the apps whose own filters open a link, by the package-restricted intent `view` starts,
+     * whether or not the host verified them; a path-restricted filter only for its paths;
+     * never an activity the app does not export, nor the Windows stand-ins.
+     */
+    private static void viewTargets(PackageManagerService pm, Map<String, ApkPackage> installed, boolean verified)
+            throws Exception {
+        ParsedIntentInfoImpl confirmFilter = web(false, HOST);
+        confirmFilter.getIntentFilter().addDataPath("/confirm", android.os.PatternMatcher.PATTERN_PREFIX);
+        Map<String, ApkPackage> more = new LinkedHashMap<>(installed);
+        more.put(CONFIRM, apk(CONFIRM, 12105, (byte) 5, 1, confirmFilter));
+        more.put(HIDDEN, apk(HIDDEN, 12106, (byte) 6, 1, false, web(false, HOST)));
+        publish(pm, more);
+        try {
+            List<String> names = new ArrayList<>(more.keySet());
+            names.add(WINDOWS);
+            names.add(WindowsUriHandlers.PACKAGE);
+            String state = verified ? " (host verified for " + VERIFIED + ")" : " (nothing approved)";
+            List<String> page = com.gesher.app.ViewTargets.find(pm, names, "https://" + HOST + "/path?q=1");
+            check(page.equals(List.of(BROWSER, UNVERIFIED, VERIFIED)),
+                    "every app whose filters open the link is offered" + state + ": " + page);
+            List<String> confirm = com.gesher.app.ViewTargets.find(pm, names, "https://" + HOST + "/confirm/abc?t=1");
+            check(confirm.equals(List.of(BROWSER, CONFIRM, UNVERIFIED, VERIFIED)),
+                    "a path-restricted filter opens its own paths" + state + ": " + confirm);
+            check(com.gesher.app.ViewTargets.find(pm, names, "https://" + OTHER_HOST + "/").equals(List.of(BROWSER, UNVERIFIED)),
+                    "another host lists only the apps declaring it" + state);
+            check(com.gesher.app.ViewTargets.find(pm, names, "https://nobody.example/").equals(List.of(BROWSER)),
+                    "a host no app declares lists only browser apps" + state);
+            check(com.gesher.app.ViewTargets.find(pm, List.of(HIDDEN, WINDOWS), "https://" + HOST + "/").isEmpty(),
+                    "an unexported activity and the Windows browser are never offered" + state);
+            // What `view PACKAGE URL` starts resolves to the listed app, not the browser.
+            check(UNVERIFIED.equals(resolved(pm, com.gesher.app.ViewTargets.intent("https://" + HOST + "/path", UNVERIFIED))),
+                    "the listed app's view intent resolves to it" + state);
+        } finally {
+            // The test goes on changing this very map as the installed packages.
+            field(PackageManagerService.class, pm, "mPackages", installed);
+        }
     }
 
     private static IDomainVerificationManager service(PackageManagerService pm, boolean binder) throws Exception {

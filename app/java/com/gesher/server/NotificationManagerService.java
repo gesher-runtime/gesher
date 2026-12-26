@@ -4,12 +4,15 @@
  */
 package com.gesher.server;
 
+import android.Manifest;
+import android.app.AppOpsManager;
 import android.app.INotificationManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationChannelGroup;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.AttributionSource;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -66,6 +69,13 @@ import java.util.Properties;
  * a popup with sound; high, a popup of high priority. Clicking the toast (while the device
  * runs) sends its content intent (FLAG_AUTO_CANCEL cancels it), clicking a button its
  * action's intent.
+ *
+ * <p>Full-screen intents: Windows has no Android lock screen, so Gesher handles a
+ * notification with one the way Android does while the user is using the device. It
+ * shows by its channel's importance (a high-priority popup for a high channel), and the
+ * intent itself is not launched. Whether the app may use one follows
+ * USE_FULL_SCREEN_INTENT, as on Android: canUseFullScreenIntent answers it, and a post
+ * without it loses the intent ({@link #applyFullScreenIntentPermission}).
  *
  * <p>Notification listeners, basics: the NotificationListenerServices of installed packages
  * (BIND_NOTIFICATION_LISTENER_SERVICE; explicit special access in protected mode) are bound while notifications
@@ -452,6 +462,7 @@ public final class NotificationManagerService extends INotificationManager.Defau
         // Foreground-service state lives in ActiveServices; denied posting must not
         // expose its content through toasts, listeners or active-notification queries.
         if (!mayPost(pkg)) { permissionChanged(pkg); return; }
+        applyFullScreenIntentPermission(captured, notification);
         final String channelKey = channelKey(pkg, notification.getChannelId());
         final NotificationChannel capturedChannel;
         final NotificationChannel channel;
@@ -716,8 +727,49 @@ public final class NotificationManagerService extends INotificationManager.Defau
         boolean high = importance >= NotificationManager.IMPORTANCE_HIGH;
         String xml = toastXml(r, large != null ? large : icon, quiet || update);
         String windowsTag = windowsToastTag(toastTag(r.sbn.getTag(), r.sbn.getId()));
+        boolean androidStyle = WindowsHost.androidHeadsUpEnabled();
+        // The real Windows toast still owns history, replacement and activation.
+        // Suppress just its temporary banner when the Android heads-up renderer
+        // is selected. Quiet / ONLY_ALERT_ONCE updates still refresh an existing
+        // heads-up's content/actions, without creating or extending an alert.
         int hr = WindowsHost.showToast(appId, windowsTag,
-                TOAST_GROUP, xml, suppressPopup, high);
+                TOAST_GROUP, xml, suppressPopup || androidStyle, high);
+        if (hr == 0 && androidStyle) {
+            Bundle extras = n.extras != null ? n.extras : new Bundle();
+            CharSequence title = extras.getCharSequence(Notification.EXTRA_TITLE);
+            CharSequence text = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
+            if (text == null) text = extras.getCharSequence(Notification.EXTRA_TEXT);
+            if (title == null && n.tickerText != null) title = n.tickerText;
+            String key = r.sbn.getKey();
+            java.util.ArrayList<String> labels = new java.util.ArrayList<>();
+            java.util.ArrayList<String> arguments = new java.util.ArrayList<>();
+            if (n.actions != null) {
+                for (int i = 0; i < n.actions.length && labels.size() < 2; i++) {
+                    Notification.Action action = n.actions[i];
+                    if (action == null || action.title == null) continue;
+                    labels.add(action.title.toString());
+                    arguments.add("a|" + i + "|" + key);
+                }
+            }
+            ApkPackage owner = pm() == null ? null : pm().get(pkg);
+            String appLabel = owner == null ? pkg : NotificationIcons.app(owner).label;
+            File displayIcon = large != null ? large : icon;
+            int popup = WindowsHost.showAndroidHeadsUp(
+                    appId, windowsTag, TOAST_GROUP, appLabel,
+                    title == null ? "" : title.toString(),
+                    text == null ? "" : text.toString(),
+                    displayIcon == null ? "" : WindowsHost.fullPath(displayIcon.getPath()),
+                    "n|" + key, labels.toArray(new String[0]),
+                    arguments.toArray(new String[0]), high, suppressPopup);
+            if (popup != 0 && !suppressPopup) {
+                // If drawing the custom banner fails, restore the native banner
+                // for the same notification identity, never lose the alert.
+                hr = WindowsHost.showToast(appId, windowsTag,
+                        TOAST_GROUP, xml, false, high);
+            }
+        } else if (!androidStyle) {
+            WindowsHost.dismissAndroidHeadsUp(appId, windowsTag, TOAST_GROUP);
+        }
         if (hr != 0) {
             // Fall back to Shell_NotifyIcon balloon notification bridge with app icon and title
             CharSequence title = n.extras != null ? n.extras.getCharSequence(Notification.EXTRA_TITLE) : null;
@@ -1362,6 +1414,60 @@ public final class NotificationManagerService extends INotificationManager.Defau
         ApkPackage installed = packageFor(pkg);
         if (installed == null || installed.uid() != uid) return false;
         return areNotificationsEnabled(pkg);
+    }
+
+    /**
+     * NotificationManager.canUseFullScreenIntent: AOSP's preflight of
+     * USE_FULL_SCREEN_INTENT ({@link #fullScreenIntentAllowed}). Only the app itself may
+     * ask (AOSP checkCallerIsSameApp).
+     */
+    @Override
+    public boolean canUseFullScreenIntent(AttributionSource source) {
+        Objects.requireNonNull(source, "attributionSource");
+        ApkPackage owner = notificationCaller(source.getPackageName());
+        if (owner == null || owner.uid() != source.getUid()) {
+            throw new SecurityException("Caller does not own " + source.getPackageName());
+        }
+        return fullScreenIntentAllowed(owner);
+    }
+
+    /**
+     * AOSP checkUseFullScreenIntentPermission: an app targeting below Android 10 may
+     * always; otherwise USE_FULL_SCREEN_INTENT (normal|appop) decides as PermissionChecker
+     * reads an app-op permission. MODE_IGNORED and MODE_ERRORED deny, MODE_DEFAULT falls
+     * back to the install-time grant of the requested permission, any other mode allows.
+     * The Control Center's "Full-screen notifications" switch writes the mode
+     * ({@link SpecialAccess}).
+     */
+    private boolean fullScreenIntentAllowed(ApkPackage pkg) {
+        if (pkg.parsed.getTargetSdkVersion() < android.os.Build.VERSION_CODES.Q) return true;
+        PackageManagerService pm = pm();
+        if (pm == null) return false;
+        int mode = pm.appOps().checkRawMode(AppOpsManager.OP_USE_FULL_SCREEN_INTENT, pkg.uid(),
+                pkg.packageName);
+        return switch (mode) {
+            case AppOpsManager.MODE_IGNORED, AppOpsManager.MODE_ERRORED -> false;
+            case AppOpsManager.MODE_DEFAULT -> pm.permissions().checkPermission(pkg.packageName,
+                    Manifest.permission.USE_FULL_SCREEN_INTENT) == PackageManager.PERMISSION_GRANTED;
+            default -> true;
+        };
+    }
+
+    /**
+     * AOSP fixNotification and makeStickyHun: the app cannot set the denial flag itself.
+     * A full-screen intent the app may not use is dropped. The notification then shows
+     * as a heads-up instead, and its click falls back to that intent when it has no
+     * content intent. FLAG_FSI_REQUESTED_BUT_DENIED tells an app that requested the
+     * permission why.
+     */
+    private void applyFullScreenIntentPermission(ApkPackage owner, Notification notification) {
+        notification.flags &= ~Notification.FLAG_FSI_REQUESTED_BUT_DENIED;
+        if (notification.fullScreenIntent == null || owner == null || fullScreenIntentAllowed(owner)) return;
+        if (owner.parsed.getRequestedPermissions().contains(Manifest.permission.USE_FULL_SCREEN_INTENT)) {
+            notification.flags |= Notification.FLAG_FSI_REQUESTED_BUT_DENIED;
+        }
+        if (notification.contentIntent == null) notification.contentIntent = notification.fullScreenIntent;
+        notification.fullScreenIntent = null;
     }
 
     private static AtomicFile channelFile(String pkg) {

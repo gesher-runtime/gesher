@@ -74,12 +74,29 @@ bool FullPath(const std::wstring& path, std::wstring* absolute) {
   absolute->assign(full, length);
   return true;
 }
+// |absolute| (a FullPath result) as CreateFileW must be given it: in \\?\ form
+// from MAX_PATH - 12 characters on, as a protected app's log under the
+// protected root can be (issue #906), and unchanged below that. GetFullPathNameW
+// has already normalized it, so only the prefix is added; device (\\.\) and
+// \\?\ paths stay as they are.
+std::wstring NativePath(const std::wstring& absolute) {
+  constexpr size_t kShortLimit = 260 - 12;  // MAX_PATH - 12, as pc_storage_paths.h lengthens.
+  if (absolute.size() < kShortLimit || absolute.starts_with(L"\\\\?\\") ||
+      absolute.starts_with(L"\\\\.\\")) {
+    return absolute;
+  }
+  if (absolute.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + absolute.substr(2);
+  if (absolute.size() >= 3 && absolute[1] == L':' && absolute[2] == L'\\') return L"\\\\?\\" + absolute;
+  return absolute;
+}
 // Only the named mutex is retained between operations. A cached data handle
 // would keep an ordinary DeleteFileW pending until every idle writer closed
 // its copy, preventing recreation of the configured path.
 struct Destination {
   Handle mutex;
   std::wstring path;
+  // The name OpenFile opens: NativePath(|path|).
+  std::wstring native;
   bool Open(const std::wstring& absolute, std::string* error) {
     uint64_t hash = 14695981039346656037ULL;
     for (wchar_t c : absolute) {
@@ -88,12 +105,35 @@ struct Destination {
     }
     wchar_t name[64];
     std::swprintf(name, 64, L"Local\\gesher-log-%016llx", static_cast<unsigned long long>(hash));
-    mutex.value = CreateMutexW(nullptr, FALSE, name);
+    // Protected guests receive one authority-created unnamed mutex per package.
+    // A default-DACL named mutex cannot be safely reopened by another DLL or
+    // sibling process, and a desktop-controlled name cannot establish trust.
+#ifdef _WIN32
+    using Enabled = bool (*)();
+    auto enabled = reinterpret_cast<Enabled>(GetProcAddress(GetModuleHandleW(nullptr),
+        "gesher_protected_runtime_enabled"));
+    if (enabled && enabled()) {
+      using Acquire = uint32_t (*)(uint64_t*);
+      auto acquire = reinterpret_cast<Acquire>(GetProcAddress(GetModuleHandleW(nullptr),
+          "gesher_protected_log_mutex"));
+      uint64_t handle = 0;
+      const DWORD status = acquire ? acquire(&handle) : ERROR_ACCESS_DENIED;
+      if (status == ERROR_SUCCESS && handle && handle <= UINTPTR_MAX) {
+        mutex.value = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle));
+      } else {
+        SetLastError(status != ERROR_SUCCESS ? status : ERROR_INVALID_HANDLE);
+      }
+    } else
+#endif
+    {
+      mutex.value = CreateMutexW(nullptr, FALSE, name);
+    }
     if (!mutex.value) {
       if (error) *error = "cannot open the log mutex (Windows error " + std::to_string(GetLastError()) + ")";
       return false;
     }
     path = absolute;
+    native = NativePath(absolute);
     return true;
   }
 };
@@ -160,7 +200,7 @@ std::shared_ptr<Destination> CurrentDestination(std::string* error) {
 // rotation/replacement can then proceed between operations, including when
 // other processes are idle. No cache lock is held across a mutex wait.
 bool OpenFile(const Destination& destination, Handle* file, std::string* error) {
-  file->value = CreateFileW(destination.path.c_str(), GENERIC_READ | GENERIC_WRITE,
+  file->value = CreateFileW(destination.native.c_str(), GENERIC_READ | GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file->value == INVALID_HANDLE_VALUE) {

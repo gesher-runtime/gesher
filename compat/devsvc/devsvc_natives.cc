@@ -4,19 +4,26 @@
 // is devsvc_win32.cc and devsvc_toast.c.
 
 #include <jni.h>
+#include <log/log.h>
 #include <nativehelper/JNIHelp.h>
 
 #include <errno.h>
 #include <fcntl.h>
+#include <chrono>
+#include <cstdint>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <string>
 #include <gesher/revocable_file.h>
 #include <gesher/egl_angle.h>
 #include <cstdio>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "devsvc_win32.h"
 #include "home_region_win.h"
+#include "calendar_event_win.h"
 #include "url_handlers_win.h"
 #include "../windows/clipboard_publication.h"
 #include <new>
@@ -24,9 +31,6 @@
 extern "C" void __stdcall Sleep(unsigned long dwMilliseconds);
 
 namespace android {
-
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
 
 namespace {
 
@@ -112,7 +116,9 @@ jint Gesher_FileDispatcherImpl_lock0(JNIEnv* env, jclass, jobject fdo, jboolean 
     if (ret == 0) {
       return 0;  // sun.nio.ch.FileDispatcher.LOCKED
     }
-    if (errno != EAGAIN && errno != EACCES) {
+    // Gesher's record-lock engine uses EAGAIN for a conflicting owner.
+    // EACCES is an authentication/metadata access failure, not contention.
+    if (errno != EAGAIN) {
       break;
     }
     if (block == JNI_TRUE) {
@@ -121,13 +127,17 @@ jint Gesher_FileDispatcherImpl_lock0(JNIEnv* env, jclass, jobject fdo, jboolean 
   }
 
   if (ret != 0) {
-    if (errno == EAGAIN || errno == EACCES) {
+    const int error = errno;
+    if (error == EAGAIN && block != JNI_TRUE) {
       return -1;  // sun.nio.ch.FileDispatcher.NO_LOCK
     }
-    if (errno == EINTR) {
+    if (error == EINTR) {
       return 2;  // sun.nio.ch.FileDispatcher.INTERRUPTED
     }
-    ThrowIoException(env, "Lock failed");
+    // FileChannel.lock assumes a non-interrupted return acquired the lock;
+    // NO_LOCK is meaningful only to FileChannel.tryLock.
+    const std::string message = "Lock failed (errno " + std::to_string(error) + ")";
+    ThrowIoException(env, message.c_str());
     return -1;
   }
   return 0;
@@ -152,7 +162,9 @@ void Gesher_FileDispatcherImpl_release0(JNIEnv* env, jclass, jobject fdo, jlong 
   fl.l_type = F_UNLCK;
 
   if (fcntl(fd, F_SETLK, &fl) < 0) {
-    ThrowIoException(env, "Release failed");
+    const int error = errno;
+    const std::string message = "Release failed (errno " + std::to_string(error) + ")";
+    ThrowIoException(env, message.c_str());
   }
 }
 
@@ -222,14 +234,15 @@ jboolean WindowsHost_setClipboard(JNIEnv* env, jclass, jstring text, jstring htm
   } catch (const std::bad_alloc&) { return JNI_FALSE; }
 }
 
-jint WindowsHost_setClipboardSequence(JNIEnv* env, jclass, jstring text, jstring html) {
+jint WindowsHost_setClipboardSequence(JNIEnv* env, jclass, jstring text, jstring html, jboolean sensitive) {
   try {
     const auto native_text = Str(env, text);
     if (env->ExceptionCheck()) return 0;
     const auto native_html = Str(env, html);
     if (env->ExceptionCheck()) return 0;
     uint32_t sequence = 0;
-    return dev::SetClipboard(native_text, native_html, &sequence, text != nullptr) ? static_cast<jint>(sequence) : 0;
+    return dev::SetClipboard(native_text, native_html, &sequence, text != nullptr, sensitive == JNI_TRUE)
+        ? static_cast<jint>(sequence) : 0;
   } catch (const std::bad_alloc&) { return 0; }
 }
 
@@ -253,7 +266,31 @@ jint WindowsHost_clipboardSequence(JNIEnv*, jclass) {
 jlongArray WindowsHost_foregroundProcess(JNIEnv* env, jclass) {
   uint32_t pid = 0;
   uint64_t created = 0;
-  if (!dev::ForegroundProcess(&pid, &created)) return nullptr;
+  const char* stage = nullptr;
+  unsigned long error = 0;
+  if (!dev::ForegroundProcess(&pid, &created, &stage, &error)) {
+    // Why the foreground owner is unknown (clipboard reads, BiometricPrompt and
+    // NFC depend on it): once per step a minute, no window or process names.
+    static std::mutex lock;
+    static std::map<std::string, uint64_t> logged;
+    const uint64_t now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) + 1;
+    bool log = false;
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      uint64_t& last = logged[stage != nullptr ? stage : "unknown"];
+      if (last == 0 || now - last >= 60000) {
+        last = now;
+        log = true;
+      }
+    }
+    if (log) {
+      ALOGW("devsvc: the foreground process is unknown at %s: %lu",
+            stage != nullptr ? stage : "unknown", error);
+    }
+    return nullptr;
+  }
   jlongArray result = env->NewLongArray(2);
   if (result != nullptr) {
     jlong values[] = {static_cast<jlong>(pid), static_cast<jlong>(created)};
@@ -390,6 +427,21 @@ jboolean WindowsHost_hasUrlHandler(JNIEnv* env, jclass, jstring scheme) {
   ::dev::UrlHandler handler =
       ::dev::QueryUrlHandler(reinterpret_cast<const wchar_t*>(s.c_str()), &hr);
   return handler == ::dev::UrlHandler::kRegistered ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean WindowsHost_hasFileTypeHandler(JNIEnv* env, jclass, jstring extension) {
+  std::u16string s = Str(env, extension);
+  if (env->ExceptionCheck() || s.empty()) return JNI_FALSE;
+  ::dev::FileTypeHandler handler =
+      ::dev::QueryFileTypeHandler(reinterpret_cast<const wchar_t*>(s.c_str()), nullptr);
+  return handler == ::dev::FileTypeHandler::kRegistered ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean WindowsHost_openCalendarEvent(JNIEnv* env, jclass, jstring ics) {
+  std::u16string s = Str(env, ics);
+  if (env->ExceptionCheck() || s.empty()) return JNI_FALSE;
+  std::wstring text(s.begin(), s.end());
+  return ::dev::OpenCalendarEvent(text) == ::dev::CalendarEventOpen::kOpened ? JNI_TRUE : JNI_FALSE;
 }
 
 jstring WindowsHost_pickFolder(JNIEnv* env, jclass, jstring title) {
@@ -529,10 +581,23 @@ extern "C" {
 jbyteArray JNICALL Java_com_gesher_server_WindowsHost_nativeClipboardImage(JNIEnv* env, jclass);
 jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeHasClipboardImage(JNIEnv*, jclass);
 jint JNICALL Java_com_gesher_server_WindowsHost_nativeSetClipboardRichSequence(JNIEnv*, jclass,
-    jstring, jstring, jbyteArray);
+    jstring, jstring, jbyteArray, jboolean);
+// brokered_clipboard_jni.cc: the installed device's clipboard through binderd.
+jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeBrokeredClipboard(JNIEnv*, jclass);
+jbyteArray JNICALL Java_com_gesher_server_WindowsHost_nativeBrokeredClipboardExchange(JNIEnv*, jclass,
+    jint, jbyteArray);
+jlong JNICALL Java_com_gesher_server_WindowsHost_nativeCloseIdleBrokeredClipboard(JNIEnv*, jclass, jlong);
 jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeSetClipboardRich(JNIEnv* env, jclass,
                                                                            jstring, jstring,
                                                                            jbyteArray);
+jboolean JNICALL Java_com_gesher_server_WindowsHost_nativeAndroidHeadsUpEnabled(JNIEnv*, jclass);
+jint JNICALL Java_com_gesher_server_WindowsHost_nativeShowAndroidHeadsUp(
+    JNIEnv*, jclass, jstring, jstring, jstring, jstring, jstring, jstring, jstring, jstring,
+    jobjectArray, jobjectArray, jboolean, jboolean);
+void JNICALL Java_com_gesher_server_WindowsHost_nativeDismissAndroidHeadsUp(
+    JNIEnv*, jclass, jstring, jstring, jstring);
+void JNICALL Java_com_gesher_server_WindowsHost_nativeClearAndroidHeadsUps(
+    JNIEnv*, jclass, jstring);
 jint JNICALL Java_com_gesher_server_WindowsHost_nativeShowNotificationBridge(
     JNIEnv* env, jclass, jstring, jstring, jstring, jstring, jstring, jstring, jint);
 jint JNICALL Java_com_gesher_server_WindowsHost_nativeCancelNotificationBridge(
@@ -555,14 +620,20 @@ const JNINativeMethod gWindowsHostMethods[] = {
      GESHER_JNI(WindowsHost_setClipboard)},
     {"nativeSetClipboardRich", "(" DEVSVC_STRING DEVSVC_STRING "[B)Z",
      GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeSetClipboardRich)},
-    {"nativeSetClipboardSequence", "(" DEVSVC_STRING DEVSVC_STRING ")I",
+    {"nativeSetClipboardSequence", "(" DEVSVC_STRING DEVSVC_STRING "Z)I",
      GESHER_JNI(WindowsHost_setClipboardSequence)},
-    {"nativeSetClipboardRichSequence", "(" DEVSVC_STRING DEVSVC_STRING "[B)I",
+    {"nativeSetClipboardRichSequence", "(" DEVSVC_STRING DEVSVC_STRING "[BZ)I",
      GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeSetClipboardRichSequence)},
     {"nativeClearClipboardSequence", "()I", GESHER_JNI(WindowsHost_clearClipboardSequence)},
     {"nativeRetainClipboardPublisher", "()Z", GESHER_JNI(WindowsHost_retainClipboardPublisher)},
     {"nativeReleaseClipboardPublisher", "()V", GESHER_JNI(WindowsHost_releaseClipboardPublisher)},
     {"nativeClipboardSequence", "()I", GESHER_JNI(WindowsHost_clipboardSequence)},
+    {"nativeBrokeredClipboard", "()Z",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeBrokeredClipboard)},
+    {"nativeBrokeredClipboardExchange", "(I[B)[B",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeBrokeredClipboardExchange)},
+    {"nativeCloseIdleBrokeredClipboard", "(J)J",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeCloseIdleBrokeredClipboard)},
     {"nativeForegroundProcess", "()[J", GESHER_JNI(WindowsHost_foregroundProcess)},
     {"nativeSessionLockState", "()I", GESHER_JNI(WindowsHost_sessionLockState)},
     {"nativeLockWorkstation", "()Z", GESHER_JNI(WindowsHost_lockWorkstation)},
@@ -587,6 +658,17 @@ const JNINativeMethod gWindowsHostMethods[] = {
     {"nativeRemoveToastIfLaunch", "(" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING ")I",
      GESHER_JNI(WindowsHost_removeToastIfLaunch)},
     {"nativeClearToasts", "(" DEVSVC_STRING ")I", GESHER_JNI(WindowsHost_clearToasts)},
+    {"nativeAndroidHeadsUpEnabled", "()Z",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeAndroidHeadsUpEnabled)},
+    {"nativeShowAndroidHeadsUp",
+     "(" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING
+         DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING
+         "[" DEVSVC_STRING "[" DEVSVC_STRING "ZZ)I",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeShowAndroidHeadsUp)},
+    {"nativeDismissAndroidHeadsUp", "(" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING ")V",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeDismissAndroidHeadsUp)},
+    {"nativeClearAndroidHeadsUps", "(" DEVSVC_STRING ")V",
+     GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeClearAndroidHeadsUps)},
     {"nativeShowNotificationBridge",
      "(" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING "I)I",
      GESHER_JNI_SYSV(Java_com_gesher_server_WindowsHost_nativeShowNotificationBridge)},
@@ -599,6 +681,8 @@ const JNINativeMethod gWindowsHostMethods[] = {
     {"nativeOpenUrl", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_openUrl)},
     {"nativeHomeRegion", "()" DEVSVC_STRING, GESHER_JNI(WindowsHost_homeRegion)},
     {"nativeHasUrlHandler", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_hasUrlHandler)},
+    {"nativeHasFileTypeHandler", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_hasFileTypeHandler)},
+    {"nativeOpenCalendarEvent", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_openCalendarEvent)},
     {"nativeConfirmDial", "(" DEVSVC_STRING DEVSVC_STRING
         "ILjava/util/function/BooleanSupplier;)Z", GESHER_JNI(WindowsHost_confirmDial)},
     {"nativePickFolder", "(" DEVSVC_STRING ")" DEVSVC_STRING, GESHER_JNI(WindowsHost_pickFolder)},

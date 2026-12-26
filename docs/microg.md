@@ -4,8 +4,11 @@ Gesher can load the unmodified official microG Services, Companion and Services
 Framework Proxy APKs as optional system addons. The integration includes real
 authenticator delegation, protected account storage, runtime permissions and
 checks on application Binder callers. It remains an experimental, single-user
-Windows runtime. Android API checks do not provide an operating-system sandbox
-for arbitrary APK or native code.
+Windows runtime. Installed device commands use per-package Windows AppContainers
+and the separate service-owned private runtime described in [sandbox.md](sandbox.md).
+An explicitly unisolated application has the desktop user's full access;
+standalone desktop-identity execution does not provide protection from same-user
+Windows malware. Installed-runtime qualification limits are recorded there.
 
 Single-process stand-in services keep account changes in memory for that
 process. They neither open nor migrate the device's protected or legacy account
@@ -61,7 +64,7 @@ The helper verifies the expected manifest package, signed APK contents and
 official signer offline before replacing any supplied slot. It stages files as
 `system/priv-app/<package>/base.apk` under the selected profile and writes
 `microg.enabled`. Startup verifies the fixed slots again before parsing/loading
-their application code; an unexpected or modified APK stops startup. As the
+their application code. In standalone mode an unexpected or modified APK stops startup. As the
 package manager does for a system package, startup then keeps each addon's native
 libraries for its best ABI in `system/priv-app/<package>/lib/<isa>` (its
 `nativeLibraryDir`, with `primaryCpuAbi`), so other processes that load its code,
@@ -73,7 +76,18 @@ does not use that directory: the addon then runs without its native libraries
 (Dynamite modules fail to load) until a later startup prepares them. `-Remove`
 deletes these extracted libraries too.
 
-The normal launcher uses `%LOCALAPPDATA%/Gesher` and enables
+The installed protected runtime reads the marker and the three fixed slots
+as the desktop user on each persistent boot. The service copies only bounded,
+regular, single-link APKs into private staging. The system server verifies the
+copies in fresh private package code directories before activating them.
+It prepares their native libraries there, leaving the system image read-only.
+An invalid staged addon is rejected and logged. Without a verified, selected
+GmsCore the private server leaves the integration off. It ignores desktop
+environment overrides and does not import permission grants from the staging
+directory. While running, Control Center reads the server's actual addon state.
+While stopped it shows the configuration for the next boot.
+
+The standalone launcher uses `%LOCALAPPDATA%/Gesher` and enables
 `GESHER_MICROG_SPOOF=1` when that profile's marker exists. An explicit environment
 value, including `0`, takes precedence. The helper's `-ProfileRoot` and
 `-RuntimeDir` support an isolated test harness; the harness must launch the same
@@ -103,6 +117,27 @@ client libraries see `SERVICE_MISSING`, `AccountManager.getAccountsByType`
 returns no `com.google` account and `getAuthToken` fails with
 `AuthenticatorException`. Sync settings apps stored for the Google account
 earlier versions reported (`user@gesher.local`) are removed at start.
+
+### How new microG releases arrive
+
+Setup and `-AutoDownload` fetch one pinned GmsCore release (`MicrogRelease` in
+`tools/package/gesher.iss`, `$microgRelease` in `gesher-app-microg.ps1`). Every
+Monday the `microg-release-check` workflow compares it with microG's latest
+GitHub release. When that release is newer, `tools/ci/microg_release.py` moves
+the tag, both asset URLs and the installer's update text, downloads the GmsCore
+and Companion APKs, records their SHA-256 in the pull request and checks with
+`apksigner` that each has the pinned microG signer as its only signer. The
+repository's bot then opens a pull request from `deps/microg-<tag>`. It is not
+labeled or approved: it is reviewed like any other change, and its CI downloads
+the same files again through the production addon gates. A release whose pull
+request is open, merged or closed is left alone (a fork's pull request from a
+branch of the same name does not count). GsfProxy is not checked: it stays
+at the exact-pinned v0.1.0. To run the check locally:
+
+```sh
+python3 tools/ci/microg_release.py --check
+python3 tools/ci/microg_release.py --apply <tag>   # the latest release only
+```
 
 ## APK verification and certificate compatibility
 
@@ -152,14 +187,19 @@ This removes a conditional duplicate present since the November 5 microG
 integration: the first certificate-compatibility check used to reopen an APK
 whose parsed object had already fully verified it. It is separate from the
 November 19 addition of full verification to ordinary UID boot admission, which
-remains mandatory. `tools/test_microg_identity.py` exercises actual official
-Companion and exact-pinned GSF APKs, tampered contents, a new generation at the
-same path and a valid v1 signature with a changed ZIP comment that must fail the
+remains mandatory. `tools/test_microg_identity.py` exercises a pinned official
+Companion test fixture (the v0.3.17 release's APK, not the bundled release) and
+the exact-pinned GSF APK, tampered contents, a new generation at the same path
+and a valid v1 signature with a changed ZIP comment that must fail the
 whole-file pin. It also counts digest input through production verification:
-after Companion's full verification, the additional policy check hashes its
-753-byte certificate instead of reopening the 4,210,169-byte APK. The test uses
-constructed Android manifest objects on the host; `MicrogTest` retains ART
-parser coverage. These are operation counts, not Windows startup timings.
+after the fixture Companion's full verification, the additional policy check
+hashes its 753-byte certificate instead of reopening that 4,210,169-byte v0.3.17
+APK. The test uses constructed Android manifest objects on the host;
+`MicrogTest` retains ART parser coverage. These are operation counts, not
+Windows startup timings.
+With `--release-apk`, the same runner checks that the GmsCore and Companion files
+Setup downloads (the URLs in `gesher.iss`) pass the production addon gates under
+the pinned microG signer; CI downloads them from microG's release for that check.
 
 ## Permissions and application identity
 
@@ -290,7 +330,13 @@ callers fail closed. Job callbacks and persisted records check installed UID/cod
 identity, including when a pending service connection finally delivers job
 parameters after an APK update.
 
-Content observers require URI read access at registration and delivery;
+Content observers use the provider's access gate at registration and delivery:
+the provider owner, an exported provider's read/write/path permission, or any
+active URI grant from that provider (including write-only access). Observation
+does not grant read or write access to additional content. Each delivery rechecks
+the current package identity and provider/grant access, including revocation
+between callbacks. Apps targeting below API 26 may observe an authority before
+its provider exists; a present provider's refusal is still enforced.
 `notifyChange` validates caller attribution and write access for the entire URI
 batch before dispatch. Network-sync notifications retain the original notifier's
 identity and account visibility when deferred, rather than inheriting the
@@ -317,7 +363,12 @@ enumeration unless the authenticator changed that default. As on Android,
 `getAccountsByTypeForPackage` called by the type's authenticator also returns
 accounts that are `USER_MANAGED_NOT_VISIBLE` to the client, but never explicit
 denials. microG's account provider (`com.google.android.gms.auth.accounts`)
-uses this call to list the accounts it may offer a calling app.
+uses this call to list the accounts it may offer a calling app. Called for
+another package by any other application, it answers as Android does rather
+than refusing: no accounts for a type the caller does not manage or for an
+unknown package, and without a type the caller's own accounts. The provider
+makes this call for the app that queried it, so a refusal there would reach
+that app (Gmail) as its own failure.
 
 Token requests bind the real declared authenticator service and retain the
 authenticated requesting application's identity. Normal token access requires
@@ -494,6 +545,12 @@ Caller flags and claimed package names cannot supply silent-install authority.
 Stale installer sessions release their quota, and callback registrations use
 Binder identity and death cleanup.
 
+Staging permits 8 GiB per APK/file and 32 GiB per session, with at most four
+sessions per owner, 16 sessions overall and 16 active writers. Thus staged data
+can reach 128 GiB for one owner or 512 GiB across owners. These are upper bounds,
+not disk-space reservations; full-volume I/O still fails normally. Streams use
+64 KiB buffers, and the separate 64 MiB dex-metadata limit remains unchanged.
+
 The Android FileBridge protocol uses a small server-only Windows named-pipe JNI
 library. Its actual pipe handles survive Binder transfer. A process-local socket
 descriptor did not. Cancellation uses repeated nonblocking CancelIoEx calls while
@@ -611,10 +668,56 @@ ordinary account enumeration.
 
 Selection persists user-managed visibility for the original caller's code identity
 and returns only Android's account-name/type result. It grants no credential scope
-or authenticated status. Add requires an explicit user action and account-type
-choice, uses the installed authenticator's validated activity/session, and returns
-to account selection without granting visibility automatically. Missing native UI,
-invalid responses and unsupported requests cancel instead of synthesizing an account.
+or authenticated status. Adding an account uses the installed authenticator's
+validated activity/session and returns to account selection without granting
+visibility automatically. Missing native UI, invalid responses and unsupported
+requests cancel instead of synthesizing an account.
+
+The steps follow Android's `ChooseTypeAndAccountActivity` and
+`ChooseAccountTypeActivity`. The relevant account types are the installed
+authenticators' types that the request's `allowableAccountTypes` allows (all of them
+without that filter); `addAccountRequiredFeatures` is passed to the authenticator's
+`addAccount` and does not filter types. With an account to choose, the list is
+shown with Add, and Add leads to the type choice. With no account to choose, the
+list is skipped and the type choice starts at once. The type choice is read when it
+starts: with exactly one relevant type it is skipped and that type's authenticator
+is asked to add an account (an app asking for a Google account with microG as the
+only authenticator goes straight to its sign-in, issue #887); with several the user
+picks one; with none the request ends. A cancelled or failed add, or a cancelled
+type choice, ends the request, as does an add after which there is still no account
+to choose. Unlike Android, which returns the account just added, the list is shown
+again with it, so that choosing it, and the visibility that grants, stays an explicit
+user action.
+
+The account-type choice names each type by its authenticator's label, read from the
+authenticator's own resources in the device's locales, as Settings lists account
+types. The type itself is read without a locale, so it never changes with the
+device's language. Each row shows the type first, isolated left to right, then an em dash and
+the label (`com.google — Google` for microG). A type the request's
+`allowableAccountTypes` does not allow is not offered, and its authenticator's label
+(read with every installed authenticator's metadata) is not used. The type alone is
+shown when several authenticator services claim it, or when its authenticator's
+label is missing, unreadable, empty once cleaned or the same as the type.
+
+The authenticator writes both its label and its type, so the label is reduced to
+visible text that cannot reorder the row: it drops format characters (direction
+overrides, embeddings, isolates and marks; zero-width spaces, joiners and
+non-joiners), controls, surrogates, private-use and unassigned code points, the
+invisible Hangul and Braille fillers, and default-ignorable marks such as the
+combining grapheme joiner and variation selectors. Because zero-width joiners and
+variation selectors are dropped, a joined emoji sequence may show as its separate
+emoji. Every space or line break becomes one space, with none at either end, and at
+most 40 code points remain, the last an ellipsis when it was cut, never splitting a
+surrogate pair. The chooser's list does not wrap or scroll sideways, so a label that is
+still too wide (fullwidth letters or emoji, for example) is cut at the row's end;
+the type comes first so that it stays visible: at the left edge in a left-to-right
+interface, and at the right edge, where reading starts, in a right-to-left one. In
+every row (account rows too, where the type follows the account's name in
+parentheses, also isolated left to right) each character of a type other than an
+ASCII letter, digit, `.`, `_` or `-` is shown as its `\uXXXX` escape, and a shown
+type longer than 256 characters is cut after a whole character with an ellipsis;
+the type that is added or returned is never changed. Account names are shown as
+they are.
 
 An activity starting another package can pass its captured window mode to that
 package's fresh process. Its application thread, PID and package must match its
@@ -668,10 +771,9 @@ the caller's final receiver after garbage collection.
   publication was not observed in MCS within 40 seconds; a retry on that same
   unchanged connection succeeded. Its cause remains unresolved, so the measured
   passes do not establish reliable long-term delivery.
-- Gesher does not place APK processes in a Windows OS sandbox. APK/native code
-  runs with the Windows user's host privileges and can access host resources or
-  execute outside these Android service checks. Durable Android UIDs and DPAPI
-  protect the implemented API/storage paths; they do not isolate hostile code
-  running as that same Windows user. Use trusted APKs and test accounts for this
-  integration. Personal credentials are not an established supported deployment.
-  Per-app AppContainer isolation is in development ([sandbox.md](sandbox.md)).
+- Installed device launches use per-package AppContainers and service-owned data
+  ([sandbox.md](sandbox.md)). Explicitly unisolated apps have desktop-user
+  privileges; standalone desktop-identity execution does not protect private
+  data from same-user Windows malware. This microG integration remains
+  experimental: its account/network and installed-runtime qualification limits
+  above still apply. Use trusted APKs and test accounts while evaluating it.

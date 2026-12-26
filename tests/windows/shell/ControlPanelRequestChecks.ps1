@@ -1,6 +1,7 @@
 ﻿param([string] $PanelPath = (Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 if ($env:OS -eq 'Windows_NT') { Add-Type -AssemblyName WindowsBase, PresentationFramework }
 else {
     # Only the enum used by the production request dispatcher; this is not WPF validation.
@@ -10,12 +11,13 @@ else {
 # data/system/control-panel-request and opens the Control Center. Execute the production
 # request functions without a WPF window; the window and the dialog are stand-ins here.
 $tokens = $null; $parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    [IO.Path]::GetFullPath($PanelPath), [ref]$tokens, [ref]$parseErrors)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput(
+    (Get-ControlCenterSource $PanelPath), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in 'Read-PanelRequest', 'Get-AppInstallTimes', 'Invoke-PanelRequest', 'ConvertFrom-PanelRequest',
         'Receive-PanelResultTokens', 'Set-PanelShowing', 'Add-PanelShowingTokens', 'Write-PanelLog',
-        'ConvertFrom-QueuedPanelRequest', 'Import-LegacyPanelRequest', 'Receive-PanelRequest') {
+        'ConvertFrom-QueuedPanelRequest', 'Import-LegacyPanelRequest', 'Receive-PanelRequest',
+        'Show-PanelWindowInFront') {
     $functions = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -41,7 +43,7 @@ function Assert-Request([bool] $value, [string] $message) {
 if ($env:OS -eq 'Windows_NT') {
 # One panel: run the production startup lines (single-panel decision) in child processes,
 # as a second start does, with the first panel's mutex held here.
-$text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($PanelPath))
+$text = Get-ControlCenterSource $PanelPath
 $start = $text.IndexOf('$script:PanelReopen = ')
 $end = $text.IndexOf("`n}", $text.IndexOf('if (-not $script:PanelInstanceCreated -and -not $script:PanelReopen)'))
 if ($start -lt 0 -or $end -lt 0) { throw 'The single-panel startup block was not found' }
@@ -125,7 +127,8 @@ try {
     $script:ShowingAppInfo = $false
     $script:PanelShowEvent = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::AutoReset)
     $script:Shown = [System.Collections.Generic.List[string]]::new()
-    $window = [PSCustomObject]@{ WindowState = [System.Windows.WindowState]::Minimized; Topmost = $false; Activations = 0 }
+    $window = [PSCustomObject]@{ WindowState = [System.Windows.WindowState]::Minimized; Activations = 0; TopmostSets = [System.Collections.Generic.List[bool]]::new() }
+    $window | Add-Member -MemberType ScriptProperty -Name Topmost -Value { $false } -SecondValue { param($value) $this.TopmostSets.Add([bool]$value) }
     $window | Add-Member -MemberType ScriptMethod -Name Activate -Value { $this.Activations++; $true }
     function Show-AppInfoDialog([string] $pkg) {
         $script:Shown.Add($pkg)
@@ -141,6 +144,7 @@ try {
     Invoke-PanelRequest
     Assert-Request ($script:Shown.Count -eq 1 -and $script:Shown[0] -eq 'com.example.app') 'The app details were not shown'
     Assert-Request ($window.WindowState -eq [System.Windows.WindowState]::Normal -and $window.Activations -eq 1) 'The panel was not brought to the front'
+    Assert-Request (($window.TopmostSets -join ',') -eq 'True,False') 'A request did not raise the restored panel above the others'
     Assert-Request (-not $script:ShowingAppInfo) 'The dialog guard was left set'
 
     foreach ($bad in '', '../../evil', 'com.example.app extra', 'single', '1com.example') {
@@ -159,6 +163,7 @@ try {
     $null = $script:PanelShowEvent.Set()
     Invoke-PanelRequest
     Assert-Request ($window.Activations -eq 7 -and $script:Shown.Count -eq 1) 'A second start did not raise a busy panel'
+    Assert-Request ($window.TopmostSets.Count -eq 14) 'A raise skipped the Topmost toggle'
     Remove-Item -LiteralPath $script:PanelRequestFile -ErrorAction SilentlyContinue
     $script:IsBusy = $false
 
@@ -258,6 +263,40 @@ try {
     Invoke-PanelRequest
     Assert-Request ($window.Activations -eq $activations + 1) 'The main-panel request was lost'
     Assert-Request (@(Get-ChildItem -LiteralPath $script:PanelRequestsDir).Count -eq 0) 'Claimed queue or temporary files were left behind'
+
+    # APP_OPEN_BY_DEFAULT_SETTINGS (ControlCenter.publishRequest's third line): the app's
+    # Open by default screen instead of its App info, answering the visit's token as it closes.
+    $script:ShownLinks = [System.Collections.Generic.List[string]]::new()
+    function Show-OpenByDefaultDialog([string] $pkg) {
+        Assert-Request ($script:ShowingPackage -ceq $pkg -and $script:ShowingAppInfo) 'Open by default is not the visit of its request'
+        $script:ShownLinks.Add("$pkg " + ($script:ShowingTokens -join ','))
+    }
+    $linksToken = '44444444444444444444444444444444'
+    $shownDetails = $script:Shown.Count
+    $path = Write-QueuedRequest 'com.example.links' $linksToken
+    [IO.File]::WriteAllText($path, "com.example.links`n$linksToken`nopen-by-default`n")
+    $before = $script:Reported.Count
+    Invoke-PanelRequest
+    Assert-Request ($script:ShownLinks.Count -eq 1 -and $script:ShownLinks[0] -ceq "com.example.links $linksToken" -and
+        $script:Shown.Count -eq $shownDetails) 'An Open by default request did not show its screen'
+    Assert-Request ($script:Reported.Count -eq $before + 1 -and $script:Reported[-1] -eq $linksToken) 'Open by default did not answer its visit'
+    $path = Write-QueuedRequest 'com.example.links' ''
+    [IO.File]::WriteAllText($path, "com.example.links`n`nopen-by-default`n")
+    Invoke-PanelRequest
+    Assert-Request ($script:ShownLinks.Count -eq 2 -and $script:ShownLinks[1] -ceq 'com.example.links ' -and
+        $script:Reported.Count -eq $before + 1) 'A tokenless Open by default request was lost or invented a result'
+    foreach ($record in "com.example.links`n`nopen-by-default-x`n", "`n`nopen-by-default`n",
+            "com.example.links`n$linksToken`nopen-by-default`nextra`n", "com.example.links`n`nOpen-By-Default`n") {
+        $path = Write-QueuedRequest 'com.example.links' ''
+        [IO.File]::WriteAllText($path, $record)
+        $parsed = ConvertFrom-QueuedPanelRequest $record
+        Assert-Request ($null -eq $parsed) "A malformed screen record was accepted: $($record -replace "`n", '|')"
+        Invoke-PanelRequest
+        Assert-Request ($script:ShownLinks.Count -eq 2 -and $script:Shown.Count -eq $shownDetails) 'A malformed screen record reached a dialog'
+    }
+    $plain = ConvertFrom-QueuedPanelRequest "com.example.links`n$linksToken`n"
+    Assert-Request ($plain.Package -ceq 'com.example.links' -and $null -eq $plain.Screen) 'A two-line record named a screen'
+    Assert-Request (@(Get-ChildItem -LiteralPath $script:PanelRequestsDir).Count -eq 0) 'Claimed screen requests were left behind'
 
     # Two panel processes around Reopen may inspect the same record. Only one owns it.
     $script:InjectBeforeClaim = Write-QueuedRequest 'com.example.a' $raceA

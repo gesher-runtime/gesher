@@ -118,6 +118,12 @@ public final class ApkPackage {
     // transaction may attach a stable UID after validating the complete candidate.
     private boolean mUidPending;
     private boolean mSystemAddon;
+    // Set only by the installer's startup scan: this committed installation's uninstall
+    // stopped before its native stop was acknowledged. The package manager publishes it
+    // removal-pending (unavailable) until its own uninstall finishes the removal.
+    private boolean mRemovalIncomplete;
+    // The SHA-256 of a bundled addon's APK, recorded as the system server stages it.
+    private volatile String mStagedAddonSha256;
     private boolean mSigningIdentityChecked;
     private Signature[] mVerifiedSignatures;
     // A parsed APK's verified signing identity is immutable. A replacement APK gets
@@ -218,6 +224,10 @@ public final class ApkPackage {
     }
 
     private ApkPackage(String apkPath, ParsedPackage parsed) throws IOException {
+        this(apkPath, parsed, apkPath);
+    }
+
+    private ApkPackage(String apkPath, ParsedPackage parsed, String inspectedCode) throws IOException {
         this.apkPath = apkPath;
         this.parsed = parsed;
         this.packageName = parsed.getPackageName();
@@ -229,7 +239,7 @@ public final class ApkPackage {
         parsed.setUid(-1);
         // Resolve the newly parsed APK, including before an install replaces the old one.
         sharedLibraries = SharedLibraryRegistry.resolve(parsed);
-        mHasCode = parsed.isDeclaredHavingCode() && hasDex(apkPath);
+        mHasCode = parsed.isDeclaredHavingCode() && hasDex(inspectedCode);
         java.util.Map<String, Integer> requiredUriPermissions = new java.util.HashMap<>();
         for (ParsedActivity a : parsed.getActivities()) {
             int requiredUriPermission = a.getRequireContentUriPermissionFromCaller();
@@ -279,6 +289,19 @@ public final class ApkPackage {
     /** Parses one APK; unrelated files beside an external APK are never part of it. */
     public static ApkPackage parse(String apkPath) throws Exception {
         return parse(apkPath, new File(apkPath));
+    }
+
+    /** Verify the same read lease the contained launcher will hand to the APK VM. */
+    static ApkPackage parseStandaloneInput(Zygote.StandaloneInput source) throws Exception {
+        var scratch = Device.createSystemTempDirectory("gesher-apk-admission-");
+        var snapshot = scratch.resolve("base.apk");
+        try {
+            source.copyForVerification(snapshot);
+            return parse(source.path, snapshot.toFile(), snapshot.toString(), true);
+        } finally {
+            Files.deleteIfExists(snapshot);
+            Files.deleteIfExists(scratch);
+        }
     }
 
     /**
@@ -359,7 +382,7 @@ public final class ApkPackage {
         return codeApkLite(file).getSplitName();
     }
 
-    private static ApkLite codeApkLite(File file) throws IOException {
+    static ApkLite codeApkLite(File file) throws IOException {
         if (file == null || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Not a regular installed APK: " + file);
         }
@@ -372,18 +395,33 @@ public final class ApkPackage {
         return result.getResult();
     }
 
-    private static ApkPackage parse(String apkPath, File parseRoot) throws Exception {
-        ParsedPackage pkg;
+    static ParsedPackage parseManifest(File parseRoot) throws Exception {
         try (PackageParser2 parser = new PackageParser2(null /* separateProcesses */,
                 null /* displayMetrics: the defaults */, null /* cacher */,
                 new ParserCallback())) {
-            pkg = parser.parsePackage(parseRoot, 0 /* flags */, false /* useCaches */);
+            return parser.parsePackage(parseRoot, 0 /* flags */, false /* useCaches */);
         }
-        SigningDetails signing = signingDetails(apkPath);
+    }
+
+    private static ApkPackage parse(String apkPath, File parseRoot) throws Exception {
+        return parse(apkPath, parseRoot, apkPath, false);
+    }
+
+    private static ApkPackage parse(String apkPath, File parseRoot, String inspectedCode,
+            boolean pinnedStandalone) throws Exception {
+        ParsedPackage pkg = parseManifest(parseRoot);
+        if (pinnedStandalone) {
+            // PackageParser2 uses the snapshot only for inspection. Keep both
+            // framework-visible code paths on the originally requested APK.
+            pkg.setPath(apkPath).setBaseApkPath(apkPath);
+        }
+        SigningDetails signing = signingDetails(inspectedCode);
         if (signing != null) {
             pkg.setSigningDetails(signing);
         }
-        ApkPackage appPkg = new ApkPackage(apkPath, pkg);
+        ApkPackage appPkg = pinnedStandalone ? new ApkPackage(apkPath, pkg, inspectedCode)
+                : new ApkPackage(apkPath, pkg);
+        if (pinnedStandalone) appPkg.rememberVerifiedIdentity(inspectedCode);
         if (pkg.getSigningDetails() == null || pkg.getSigningDetails() == SigningDetails.UNKNOWN) {
             Signature[] verified = appPkg.verifiedSignatures();
             if (verified != null) {
@@ -575,6 +613,31 @@ public final class ApkPackage {
         mSystemAddon = enabled;
     }
     public boolean isSystemAddon() { return mSystemAddon; }
+    void setRemovalIncomplete() { mRemovalIncomplete = true; }
+    boolean removalIncomplete() { return mRemovalIncomplete; }
+
+    /**
+     * Marks a bundled addon the system server staged at this device start, with the
+     * SHA-256 of the APK it verified (MicrogAddons.loadStaged and loadPrivate). Such an
+     * addon is staged again, and parsed anew, at every start, so its parse time (and in
+     * the private runtime its code directory) names no installation generation. The
+     * digest is recorded once, before publication; no later decision reads the APK.
+     */
+    void markStagedAddon(String sha256) {
+        if (sha256 == null || !sha256.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Invalid staged addon digest");
+        }
+        if (mStagedAddonSha256 != null) throw new IllegalStateException("Addon already staged");
+        mStagedAddonSha256 = sha256;
+    }
+    boolean isStagedAddon() { return mStagedAddonSha256 != null; }
+
+    /** The staged addon APK's SHA-256, recorded when the system server verified it. */
+    String stagedAddonSha256() {
+        String sha256 = mStagedAddonSha256;
+        if (sha256 == null) throw new IllegalStateException("Not a staged addon");
+        return sha256;
+    }
 
     /** Current APK signers after full content verification, never the spoofed identity. */
     public synchronized Signature[] verifiedSignatures() {
@@ -591,6 +654,16 @@ public final class ApkPackage {
             }
         }
         return mVerifiedSignatures == null ? null : mVerifiedSignatures.clone();
+    }
+
+    private void rememberVerifiedIdentity(String inspectedCode) {
+        mSigningIdentityChecked = true;
+        VerifiedIdentity identity = verifyIdentity(inspectedCode);
+        if (identity != null) {
+            mVerifiedSignatures = identity.signatures;
+            mVerifiedLineage = identity.lineage;
+            mVerifiedSignatureSchemeVersion = identity.signatureSchemeVersion;
+        }
     }
 
     /** Matches a SHA-256 certificate digest against the verified APK identity. */

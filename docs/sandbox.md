@@ -1,23 +1,276 @@
 # App isolation (AppContainer)
 
-**Today Android apps in Gesher are not isolated from Windows.** Each app process
-runs with the Windows user's full token. Android's permissions govern what an
-app does through Android's APIs; they do not stop its code, native code above
-all, from reading and changing the user's files, using the network or starting
-programs. Treat an `.apk` like a downloaded `.exe`: install only apps you trust.
-The README, the installed README and the installer say so.
+The installed launcher uses the machine protected runtime for ordinary device
+commands. Each application runs in its own Windows AppContainer, under a separate
+service identity; its private data is under `%ProgramData%/Gesher Protected Android`
+with service/package ACLs. That root leaves little of `MAX_PATH` for
+applications' names, so the protected service opens the names it builds there
+in `\\?\` form via `gesher::ExtendedLengthPath` (issue #906). The interactive
+Windows user has no direct access to isolated packages' private data. Android permission checks and authenticated
+Binder admission remain in force. See [the keystore threat model](keystore.md).
 
-This document is the implementation map for isolating every package in a
-Windows AppContainer of its own ([ADR 0090](decisions/0090-appcontainer-app-isolation.md),
-issue #314), and the record of what each milestone established.
+The native Binder broker uses the private service identity in Windows session
+zero, with Windows' noninteractive service-logon window station and a separate
+authority-owned job. Application and system-server windows use the selected
+interactive session. The broker's Windows initialization therefore needs no
+exit-session grant on the user's `WinSta0`; desktop operations use the WTS
+helpers described below. Both jobs are stopped before the private profile is
+unloaded.
 
-## Trying it
+Setup installs the protected machine runtime through Windows elevation. It
+requires an all-users WebView2 Runtime. First import of an existing desktop
+profile requires elevation too: the service preserves a private recovery copy,
+rewraps known DPAPI records and retires readable originals before app admission.
+An outstanding reader, redirected path or ambiguous recovery blocks startup.
+The launcher reports a failure if the protected service cannot start.
 
-M1 is a developer experiment for a test layout. The installed launcher
-starts the ordinary runtime, even if its parent process set `GESHER_SANDBOX`.
-The fixture scripts set `GESHER_SANDBOX=appcontainer` on their own test device
-so the system server starts its app processes in their packages' AppContainers.
-See the M1 results below for the launch dependencies the experiment exposes.
+First initialization also records when no desktop data exists, and binds that
+decision to the private data directory's Windows file identity before admitting
+applications. Desktop-only metadata created later is not imported over an
+established private device. An interrupted empty initialization accepts only its
+still-empty protected directory; an ambiguous existing data tree blocks startup.
+
+Standalone APK and DEX execution use the contained supervisor and desktop-user
+data, rather than the private installed device. They do not provide the separate
+identity protection against same-user Windows malware. Portable distribution
+includes the protected-runtime installer; ordinary device commands require that
+machine component even when the desktop files are portable.
+
+This is the implementation map for [ADR 0090](decisions/0090-appcontainer-app-isolation.md)
+and issues #314 and #783. The historical milestone results below are evidence for
+the specific builds named there. They do not qualify the new installed default.
+Exact-head CI and installed Windows/ART end-to-end qualification remain required.
+
+## Installed device commands
+
+```powershell
+gesher-app start
+gesher-app my-app.apk
+gesher-app list
+gesher-app clear-data com.example.app
+gesher-app backup com.example.app C:\Backups\example.zip
+```
+
+Clear-data, backup, uninstall and changes to security settings require Windows
+elevation. They run under a stopped-installation fence. Clearing data rotates the
+private directories and refreshes native storage identities before relaunch;
+backup exports only the selected package to the explicitly selected destination.
+Interrupted maintenance is recovered before application admission.
+
+When the machine-wide authority service (`GesherUsbAuthority`) is not running, a
+command that needs the device (`start`, a launch, `list`, an install) first
+starts it through `gesher-usb-authority.exe start-service`, which asks Windows
+for administrator approval. `gesher-app status` and `desktop-state`, the state
+queries the Control Center runs on its own every few seconds while its window is
+shown, never start the service and never retry elevated, so they never ask for
+approval: with the service stopped they fail with `ERROR_SERVICE_NOT_ACTIVE`
+(1062) and say on stderr that the service is not running. The Control Center
+shows that as a stopped device (with Start, which starts the service, and the
+staged Google Play services choice); any other failed status still reads as an
+unavailable device.
+
+Listing accounts still requires Windows elevation. The elevated launcher sends
+only a successful account list back to the requesting launcher over a one-use
+local pipe. Its DACL retains the requesting Windows user's access and permits
+an enabled Builtin Administrators SID only `FILE_WRITE_DATA | SYNCHRONIZE` plus
+`FILE_READ_ATTRIBUTES`, which `CreateFileW` adds to every open, to permit the
+reply connection when UAC uses another administrator's account.
+This adds no access for unrelated ordinary users, AppContainer packages or
+capabilities. A filtered administrator's deny-only group cannot grant access.
+The administrator ACE grants neither reading nor creating another pipe instance:
+[`FILE_GENERIC_WRITE` would also grant `FILE_CREATE_PIPE_INSTANCE`](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights),
+so the writer requests only its specific write/wait rights. The reader still
+checks the exact launched process ID through its retained process handle and
+the exit status. The writer still checks the reader's process ID, creation time
+and session and forbids pipe-server impersonation; remote clients remain rejected.
+When another administrator cannot open the reader process through its DACL, the
+writer temporarily enables its already-assigned `SeDebugPrivilege` on a disposable
+clone of its effective token, solely for a `PROCESS_QUERY_LIMITED_INFORMATION |
+SYNCHRONIZE` handle to that same-session pipe server (whose PID must match the key).
+It restores the exact original thread token, or absence of impersonation, before
+checking creation time/liveness or writing data. It never changes the primary
+process token or the reader's DACL, never substitutes an unrestricted primary
+token for a restricted thread token, and fails closed if the privilege is absent.
+A failure to restore the security context terminates the writer. This avoids
+adding temporary administrator grants to the reader process's DACL. It changes
+only the temporary return channel, not the authority's authorization.
+Account removal does not use this channel. The Control Center's internal
+`accounts list-encoded` command emits `accounts-empty` for a confirmed empty
+list. Missing output is an error. Plain `accounts list` keeps its existing format.
+
+The native routing fixture checks the production pipe's actual Windows DACL,
+`AccessCheck` and pipe opens with restricted token clones. Making the current
+user SID deny-only isolates the enabled administrator grant; disabling both
+SIDs models an unrelated ordinary user, and the standard `RESTRICTED` SID as a
+restricting SID exercises the restricted-token access-check pass. AppContainer
+denial follows from the DACL holding exactly those two ACEs, with no package or
+capability ACE. These are models, not another logged-in account or a real
+AppContainer. The fixture's real child processes exercise the
+production reply protocol against a reader process DACL that grants only its own
+user and SYSTEM, including an administrator-only writer model, missing privilege,
+failed privilege/impersonation operations, exact token restoration, failures and
+output bounds. Neither fixture runs UAC or supplies another account's
+credentials; an installed Windows
+test with actual UAC consent remains necessary to qualify that complete flow.
+
+Installed APKs are public read-only code on Android, including resources opened
+through an `ApplicationInfo` supplied by another application. Gesher preserves
+that operation through file capabilities for authenticated current applications;
+package visibility continues to govern metadata discovery. The protected policy
+indexes only current base and split APKs, with their installation owners, file
+identities and code generations. Updates and removals invalidate old source paths
+before publication. The broker opens the indexed archive without
+following reparse points, rechecks the current policy before delivery, and transfers
+a read-only handle that permits Windows deletion. An already delivered resource
+handle can finish reading during an update; it cannot prevent provider replacement
+or uninstall. Sensitive `app.metadata` sidecars, app data, compiler output and native
+libraries are outside this path. This follows Android 16's
+[supplied-ApplicationInfo resource loading](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r4/core/java/android/app/ApplicationPackageManager.java#2178),
+[public APK and private metadata modes](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r4/services/core/java/com/android/server/pm/PackageInstallerSession.java#2156)
+and [APK read/map policy](https://android.googlesource.com/platform/system/sepolicy/+/android-16.0.0_r4/private/app.te#460).
+Widget state records both installations' owner UUIDs. Older state without that
+provenance requires the user to bind widgets again; a reused package UID cannot
+recover another installation's consent.
+
+### Desktop resources
+
+Camera, audio, document selection and external URL handlers run under the actual
+Windows desktop user through closed WTS helpers. Document operations retain the
+original selected files and directories, including writable and persistent
+DocumentsProvider URIs. The authority redeems actual disk handles; helpers never
+receive private application-process or token handles. Desktop locale, region,
+certificate and proxy settings are published from that user's identity.
+When a delegated file cannot be reopened by the private broker, the authority
+inspects its seal metadata and returns only the seal bits. Transferred data
+rights are a subset of the original handle's rights, reduced further when seals
+prohibit writing. Failed inspection refuses transfer.
+
+Pipe descriptors transferred through Binder, Unix sockets or process startup
+carry the original pipe, shared open-file description and synchronization mutex
+as explicit handles. A `Local` mutex name alone resolves differently in separate
+AppContainers. Import validates the actual mutex and limits its rights to waiting
+and releasing; it never recreates a gate from the name. Unix-socket delivery
+keeps broker-owned staging until the receiver captures its own handles and
+acknowledges, or disconnects, so cancellation cannot strand staging handles or
+close handles the receiver has already adopted.
+
+PC storage remains an explicit setting. Its mapped paths pass through the
+package's storage policy and a WTS rooted filesystem broker; system, credential
+and Gesher-private paths remain blocked. Reparse points and hard-linked PC
+entries are refused where their destination cannot be safely bounded. These
+unsupported cases report failure instead of selecting or modifying another file.
+
+### Network access
+
+Android `INTERNET` is required for Internet access. LAN and access to services
+running on the PC require separate installation-bound grants:
+
+```powershell
+gesher-app network-access com.example.app status
+gesher-app network-access com.example.app lan-allow
+gesher-app network-access com.example.app lan-deny
+gesher-app network-access com.example.app localhost-allow
+gesher-app network-access com.example.app localhost-deny
+```
+
+Changing a grant closes running instances and retires their existing network
+authority. Reinstalling requires new approval; signer-authorized upgrades retain
+the network grants of the installation. POSIX networking uses
+authenticated retained TCP/UDP sockets and bounded DNS workers. Native Windows
+networking, including WebView2, is constrained by service-installed per-package
+Windows Filtering Platform rules before native network capabilities are granted.
+On-link routes and PC addresses are refreshed from Windows notifications; a
+failed refresh terminates the installation job. These filters supplement the
+Windows firewall and the user's content filter. Desktop proxy settings and
+Windows certificate stores are published from the actual desktop identity into
+the private runtime; trust-store staging is confined to a writable state child
+of the otherwise immutable system view.
+
+#### Desktop proxy and local content filters
+
+A content filter on the PC listens on loopback: either as a proxy server or PAC
+script in the user's Windows proxy settings, or transparently, with a kernel-mode
+WFP callout that redirects other programs' connections to its local listener.
+Both would fall under the PC-localhost rule. With INTERNET and without the
+PC-localhost grant, `NativeNetworkPolicy` therefore adds two kinds of outbound
+TCP permits (weight 16, above the PC-localhost and PC-address rules at 14/15, at
+the connect layers only, for that package only):
+
+- **Configured endpoints:** each loopback TCP endpoint of the desktop user's
+  proxy server list and PAC script URL (`localhost`, `127.0.0.0/8`, `::1`; at
+  most 16), exact address and port. `DesktopResources` reads the settings while
+  impersonating the actual desktop user (never the service or private account),
+  every 60 seconds and on the system server's refresh, and publishes the
+  endpoints to the session's running policies, which replace their rules in one
+  WFP transaction (a failed refresh terminates the installation job). A removed
+  setting removes its permit.
+- **Redirected connections:** a TCP connection to `127.0.0.0/8` or `::1` that
+  carries `FWP_CONDITION_FLAG_IS_CONNECTION_REDIRECTED`, which Windows sets only
+  after a kernel-mode callout redirected the connection at the
+  [ALE connect-redirect layer](https://learn.microsoft.com/en-us/windows/win32/fwp/using-bind-or-connect-redirection).
+  An app cannot set it on its own connection. The permit covers any loopback
+  TCP port that such a redirector chooses, and redirectors are not only content
+  filters: VPN and zero-trust clients and antivirus web shields redirect
+  connections the same way. Whether to narrow it to known ports is not decided
+  yet (#915). Redirected UDP stays blocked.
+
+What the permits admit is the local filter or proxy itself, not only the app's
+Internet traffic: the filter then forwards the app's connections according to
+its own policy, which may include LAN addresses, the PC's own addresses and
+other loopback services that Gesher's rules would otherwise block for an app
+without the LAN or PC-localhost grant. An app can also connect directly to a
+configured proxy port, as any proxy client must. A proxy or PAC script that
+some other program of the desktop user writes into the user's settings (HKCU)
+is therefore admitted the same way; the endpoints are limited to loopback, and
+nothing else on the PC becomes reachable except through what that listener
+forwards. Other loopback ports, other PC addresses and inbound connections stay
+blocked by Gesher's rules. With the PC-localhost grant every loopback
+destination is already permitted and these permits are not added. POSIX (ART)
+sockets go through the private broker, which runs outside the AppContainer: a
+transparent filter's redirection already applies to them, while an Android
+client that uses a configured proxy on loopback still needs the PC-localhost
+grant (the broker admits only the grant).
+
+Only loopback proxies are admitted. When the desktop user's proxy or PAC
+script is on the LAN, or names the PC by its own name or address (directly,
+or by a name that resolves there), an isolated app without the LAN (or
+PC-localhost) grant does not get it in its WebView's switches: its WebView
+uses the private runtime account's own settings, as before (usually direct;
+docs/webview.md, "Proxy settings and local content filters in the protected
+runtime", which gives the exact rule: a name is judged by every address
+Windows' resolver gives for it within a short time, and by the name alone when
+it cannot be resolved).
+
+### App isolation settings
+
+The Control Center's **Isolation** menu and the desktop commands below apply to
+one installed app. Running without isolation asks for confirmation in a
+Windows dialog. The app and its child processes then have the full access of
+the Windows account. A change closes running instances so the next launch
+uses the selected mode. Apps start isolated unless the user authorizes an
+exception for the current installation. An updated or reinstalled app needs
+a new authorization. The bundled microG addons are staged again at every
+device start; their authorization names the exact staged APK and the addon's
+installation, so it remains across restarts. A different microG APK starts
+isolated, and that launch ends the authorization: staging the earlier APK
+again does not restore it.
+
+```powershell
+gesher-app app-isolation com.example.app
+gesher-app app-isolation com.example.app unisolated
+gesher-app app-isolation com.example.app isolated
+```
+
+The setting applies to installed desktop apps. Standalone APK and DEX
+launches and the USB companion use their own isolation paths.
+
+Headless launches can exercise ART and the storage broker. Testing desktop
+input or paste requires an interactive Windows session. Testing camera frames
+or microphone samples requires an available Windows capture device and the
+corresponding Android grant. In the absence of a capture device, applications
+see the runtime's unavailable-device path.
+
+### Historical M1 fixtures
 
 - `tests/windows/tracks/53-sandbox.ps1` (CI): binderd in sandbox mode and the
   production launch path with real AppContainer tokens
@@ -34,7 +287,42 @@ directories, Windows owner cleanup, and readability of successive atomically
 replaced policy files. This tests Windows ACLs and the native grant functions;
 it does not establish a complete Android app launch in M1.
 
-## Design
+## Optional native Windows networking in a developer cohost
+
+The closed developer cohost can explicitly enable native Windows network clients
+with `GESHER_COHOST_NATIVE_NETWORK=1` before the device starts. The setting is
+captured only by the authenticated native system-server bootstrap; changing a
+later launcher's environment does not change an existing device. This is a
+developer/operator option, not an Android permission or a default for ordinary
+single-process, standalone or private-service launches. The default remains off,
+so Java-only cohosts do not acquire a WFP/elevation prerequisite.
+
+When enabled, an INTERNET app receives native Windows network capabilities only
+in a suspended child whose exact retained process, AppContainer SID, Windows user
+and installation job are authenticated by binderd. Binderd commits the same WFP
+policy used by the private service before acknowledging admission and before the
+launcher resumes that child. Actual custom token capabilities still select
+INTERNET, LAN and PC-localhost consent. The setting cannot grant any of them.
+The cohost must have Windows permission to manage WFP and loopback exemptions;
+a failure rejects native admission with no unrestricted fallback. This option
+must not be used to run arbitrary untrusted applications as an elevated user.
+
+Native own-endpoint publication uses that broker's policy instance. Its receive
+exception requires the same live installation and active retained job. A stopped
+job cannot authorize another generation. Trusted stop/uninstall retires its exact
+policy and exemption after independently confirming that every retained job is
+empty, even when the current enablement setting is off. A later authenticated
+application admission also retires stopped state left by a natural exit, including
+an admission with no native capability. The admitted child and its inherited native token remain tied to that job. The
+installed private service retains its existing authority and launch path.
+
+The isolated `binder_protected_admission_test --cohost-native-network-only`
+fixture exercises actual Windows AppContainer sockets, the authenticated pending
+child/job handshake, native policy denial and owned-endpoint delivery, and return
+to a default/no-native generation. It does not qualify Chromium's network process
+or ART/WebView integration; those remain separate end-to-end gates.
+
+## M1 design
 
 | Process | Token |
 |---|---|
@@ -63,9 +351,15 @@ it does not establish a complete Android app launch in M1.
   | `TEMP`/`TMP` | the container's own folder (`GetAppContainerFolderPath`) | (owner) |
 
 - **Capabilities**: `gesherRuntimeFiles` and `gesherBinderClient` always;
-  INTERNET adds `internetClient` and `privateNetworkClientServer` (Android's
-  INTERNET covers the local network too). Nothing else yet: devices stay with
-  the system server's services.
+  INTERNET selects the custom `gesherInternet` broker capability. Explicit LAN
+  and PC-localhost consent select `gesherLan` and `gesherHostLoopback`. Native
+  Windows capabilities in the optional cohost path above require authenticated
+  WFP admission; the custom capabilities alone do not open that native route.
+  Devices continue through the system server's services. App containers
+  hold no `webcam` or `microphone` capability (on the installed device only
+  the private system server's container does), so an app's recorders go
+  through binderd's audio capture broker, which checks the app's RECORD_AUDIO
+  with the system server ([media.md](media.md) "Recording").
 - **External storage** (when this experiment is enabled): policy publication
   updates the package's live storage ACEs, including downgrades and revocation.
   Shared grants inherit into newly created files. `Android/data` and
@@ -95,10 +389,10 @@ it does not establish a complete Android app launch in M1.
 |---|---|---|
 | M0 | ADR: threat model, trust split | done: ADR 0090 |
 | M1 | Proof of concept: launch path, grants, binderd admission, a real launch; collect what is denied | done, results below |
-| M2 | Runtime fixes for containers: descriptors, named objects, properties, record locks; caller UID from the container SID | next |
-| M3 | Permission → capability mapping, devices through the broker, network switches, loopback exemption policy | |
-| M4 | dex2oat, profman and `gesher-exec` in containers; LPAC where no device is needed | |
-| M5 | On by default, per-app opt-out, docs/microg.md's warning updated | |
+| M2 | Runtime fixes for containers: descriptors, named objects, properties, record locks; caller UID from the container SID | implemented; installed qualification pending |
+| M3 | Permission → capability mapping, devices through the broker, network switches, loopback exemption policy | implemented; installed qualification pending |
+| M4 | dex2oat, profman and `gesher-exec` in containers; LPAC where no device is needed | compiler admission implemented; installed qualification pending |
+| M5 | On by default, per-app opt-out, docs/microg.md's warning updated | installed launcher implemented; qualification pending |
 
 ## M1 results (2026-11-23)
 
@@ -181,3 +475,40 @@ IME and drag and drop under UIPI, Conscrypt and the user's root store
 - Clipboard, TSF and drag and drop under UIPI (Low integrity).
 - Reading `CurrentUser\Root` from a container, for content filters.
 - The cost of propagating ACEs over large data directories.
+
+## Importing saved document grants
+
+Older `com.gesher.documents` URIs beginning with `/` were relative to the
+desktop runtime's original Windows drive. A first private import containing
+such persisted document/tree grants stops instead of guessing that drive from
+the current installation. Run `gesher-app start --legacy-documents-drive D`,
+using the actual original drive letter. This requires Windows elevation and
+applies only before the first import; it cannot remap an existing private realm.
+
+Empty grant files, unrelated providers and explicit `/mnt/<drive>` document IDs
+do not require this option. The authority stores the selected drive in immutable
+per-profile state and supplies `GESHER_DOCUMENTS_DRIVE` to the runtime. New
+selections use explicit drive IDs. Moving the launcher later does not rewrite
+saved URI strings or change their drive.
+
+## Desktop presentation controls
+
+The desktop CLI also passes three explicit presentation controls when starting a
+private realm: `GESHER_DISPLAY` (`WIDTHxHEIGHT[@DPI]`, dimensions 1–16384 and
+density 1–4096), and the opt-in `GESHER_SURFACE_TRACE_INVALIDATION` and
+`GESHER_WINDOW_DEBUG` diagnostics. They apply to the newly started realm and its
+applications; stop that profile's device before changing them. The authority
+validates a closed display field and two booleans, rather than accepting an
+arbitrary caller environment. These controls grant no additional access to
+private files or Windows resources.
+
+## Native loopback ownership
+
+The explicit per-app PC localhost grant is bidirectional: while enabled, PC
+processes may communicate with that app's owned loopback endpoints. With the
+grant off, kernel rules admit only the same private package and its trusted
+broker. Endpoint deny rules survive an authority crash; endpoint permits do not.
+Rules match the actual Windows account as well as the package SID, using
+[`ALE_USER_ID` and the documented endpoint conditions](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-condition-identifiers-).
+Exact numeric filter weights enforce the intended order within Gesher's
+sublayer according to [WFP filter arbitration](https://learn.microsoft.com/en-us/windows/win32/fwp/filter-arbitration).

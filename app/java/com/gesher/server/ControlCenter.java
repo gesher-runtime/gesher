@@ -43,14 +43,36 @@ final class ControlCenter {
     interface Opener {
         /** The cancellation hook is retained for server-local launch fixtures. */
         boolean open(String packageName, String token, java.util.function.Consumer<String> replaced);
+
+        /**
+         * On one of the app's screens (SettingsIntents.SCREEN_*; null: its details). A
+         * fixture that does not show screens opens the app's details.
+         */
+        default boolean open(String packageName, String screen, String token,
+                java.util.function.Consumer<String> replaced) {
+            return open(packageName, token, replaced);
+        }
     }
 
+    /** The app screens a request may name besides its details (SettingsIntents). */
+    static final java.util.Set<String> SCREENS = java.util.Set.of("open-by-default");
+
     private static final java.util.function.Predicate<String> HOST_OPEN =
-            pkg -> openOnHost(pkg, null, null);
+            pkg -> openOnHost(pkg, null, null, null);
     /** Replaced by tests: opens the Control Center on a package (null: its main view). */
     static volatile java.util.function.Predicate<String> sOpen = HOST_OPEN;
     /** Replaced by tests: opens it on a package for a request awaiting its result token. */
-    static volatile Opener sOpenForResult = ControlCenter::openOnHost;
+    static volatile Opener sOpenForResult = new Opener() {
+        @Override public boolean open(String packageName, String token,
+                java.util.function.Consumer<String> replaced) {
+            return openOnHost(packageName, null, token, replaced);
+        }
+
+        @Override public boolean open(String packageName, String screen, String token,
+                java.util.function.Consumer<String> replaced) {
+            return openOnHost(packageName, screen, token, replaced);
+        }
+    };
 
     static boolean open(String packageName) {
         return open(packageName, null, null);
@@ -59,14 +81,26 @@ final class ControlCenter {
     /** With a token (SettingsResults), the Control Center reports when the details close. */
     static boolean open(String packageName, String token,
             java.util.function.Consumer<String> replaced) {
+        return open(packageName, null, token, replaced);
+    }
+
+    /**
+     * On one of the app's screens ({@link #SCREENS}; null: its details). With a token
+     * (SettingsResults), the Control Center reports when the screen closes.
+     */
+    static boolean open(String packageName, String screen, String token,
+            java.util.function.Consumer<String> replaced) {
         try {
+            if (screen != null && (packageName == null || !SCREENS.contains(screen))) return false;
             if (token == null) {
                 java.util.function.Predicate<String> open = sOpen;
-                return open == HOST_OPEN ? openOnHost(packageName, null, replaced)
-                        : open.test(packageName);
+                if (open == HOST_OPEN) return openOnHost(packageName, screen, null, replaced);
+                return open.test(packageName);
             }
             if (packageName == null || !validToken(token)) return false;
-            return sOpenForResult.open(packageName, token, replaced);
+            // Fixtures (Proxy openers) implement only the details form.
+            return screen == null ? sOpenForResult.open(packageName, token, replaced)
+                    : sOpenForResult.open(packageName, screen, token, replaced);
         } catch (RuntimeException | LinkageError e) {
             SystemServer.log("Control Center: " + e);
             return false;
@@ -78,8 +112,16 @@ final class ControlCenter {
         return token != null && token.matches("[0-9a-f]{32}");
     }
 
-    private static synchronized boolean openOnHost(String packageName, String token,
+    private static synchronized boolean openOnHost(String packageName, String screen, String token,
             java.util.function.Consumer<String> replaced) {
+        if (SystemServer.isProtectedDevice()) {
+            File published;
+            try { published = publishRequest(new File(Device.dataDir(), REQUESTS), packageName, token, screen); }
+            catch (IOException failure) { SystemServer.log("Control Center request: " + failure); return false; }
+            boolean opened = false;
+            try { opened = Zygote.nativeOpenControlPanel(); return opened; }
+            finally { if (!opened) published.delete(); }
+        }
         File request = new File(Device.dataDir(), REQUEST);
         String exe = Zygote.exePath();
         if (exe == null || exe.lastIndexOf('\\') < 0) return false;
@@ -100,7 +142,7 @@ final class ControlCenter {
         }
         final File published;
         try {
-            published = publishRequest(new File(Device.dataDir(), REQUESTS), packageName, token);
+            published = publishRequest(new File(Device.dataDir(), REQUESTS), packageName, token, screen);
         } catch (IOException e) {
             SystemServer.log("Control Center: no request file: " + e);
             return false;
@@ -115,13 +157,22 @@ final class ControlCenter {
         }
     }
 
+    static File publishRequest(File requests, String packageName, String token) throws IOException {
+        return publishRequest(requests, packageName, token, null);
+    }
+
     /**
      * Atomically publishes the complete request. No later request replaces a queued or
      * already claimed visit, even for another package. The filename gives FIFO ordering
      * and a unique ownership identity; the token travels inside the same atomic record.
+     * A screen ({@link #SCREENS}) is a third line; a request for the app's details has two,
+     * as before.
      */
-    static synchronized File publishRequest(File requests, String packageName, String token)
-            throws IOException {
+    static synchronized File publishRequest(File requests, String packageName, String token,
+            String screen) throws IOException {
+        if (screen != null && (packageName == null || !SCREENS.contains(screen))) {
+            throw new IOException("invalid screen");
+        }
         if (packageName != null && (!packageName.matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
                 || packageName.length() > 255)) throw new IOException("invalid package");
         if (token != null && (packageName == null || !validToken(token))) {
@@ -136,7 +187,7 @@ final class ControlCenter {
         String identity = token != null ? token : "host-" + UUID.randomUUID().toString().replace("-", "");
         File record = new File(requests, String.format(Locale.ROOT, "%019d-%s.request", order, identity));
         writeAtomically(record, (packageName == null ? "" : packageName) + "\n"
-                + (token == null ? "" : token));
+                + (token == null ? "" : token) + (screen == null ? "" : "\n" + screen));
         return record;
     }
 

@@ -120,21 +120,42 @@ public final class ClipboardFixture implements AutoCloseable {
         volatile byte[] image;
         volatile int writes, clears;
         volatile boolean changeAfterWrite, rejectWrite;
+        volatile boolean sensitive;  // the last write's EXTRA_IS_SENSITIVE marker
         final CopyOnWriteArrayList<WindowsHost.Listener> listeners = new CopyOnWriteArrayList<>();
         Object boundary() throws Exception {
             Class<?> host = type("ClipboardService$Host");
+            Class<?> readView = type("ClipboardService$ReadView");
+            Class<?> snapshotType = type("ClipboardService$Snapshot");
+            var contents = snapshotType.getDeclaredConstructor(
+                    int.class, String.class, String.class, byte[].class);
+            contents.setAccessible(true);
+            var sample = type("ClipboardService$Sample").getDeclaredConstructor(int.class, snapshotType);
+            sample.setAccessible(true);
             return Proxy.newProxyInstance(host.getClassLoader(), new Class<?>[]{host}, (proxy, method, args) -> {
                 switch (method.getName()) {
                     case "available": return true;
                     case "foregroundProcess": return foreground == null ? null : foreground.clone();
                     case "sessionLockState": return lockState;
+                    // Each read access's view asks this state as the host's own queries do.
+                    case "readView": return Proxy.newProxyInstance(host.getClassLoader(), new Class<?>[]{readView},
+                            (view, query, queryArgs) -> switch (query.getName()) {
+                                case "foregroundProcess" -> foreground == null ? null : foreground.clone();
+                                case "sessionLockState" -> lockState;
+                                case "toString" -> "isolated clipboard read view";
+                                case "hashCode" -> System.identityHashCode(view);
+                                case "equals" -> view == queryArgs[0];
+                                default -> throw new AssertionError(query.getName());
+                            });
                     case "sequence": return sequence;
-                    case "text": return text;
-                    case "html": return html;
-                    case "image": return image;
+                    case "sample":
+                        int generation = sequence;
+                        if (generation == 0 || generation == (int)args[0]) return null;
+                        Object result = contents.newInstance(generation, text, html, image);
+                        return generation == sequence ? sample.newInstance(generation, result) : null;
                     case "write":
                         if (rejectWrite) { writes++; return 0; }
                         text = (String)args[0]; html = (String)args[1]; image = (byte[])args[2]; sequence++; writes++;
+                        sensitive = (boolean)args[3];
                         int written = sequence;
                         if (changeAfterWrite) { text = "external-after-write"; html = null; image = null; sequence++; }
                         return written;

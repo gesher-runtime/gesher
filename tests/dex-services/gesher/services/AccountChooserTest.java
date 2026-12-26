@@ -188,11 +188,76 @@ public final class AccountChooserTest {
         require(candidates(session(one)).isEmpty(),"Replacement client inherited chooser access"); set(caller,"code",clientCode);
         require(launches.get()==0,"A selection or cancellation launched Add");
         AtomicInteger addDialogs=new AtomicInteger();
+        AtomicReference<String[]> typeRows=new AtomicReference<>();
         require(run(session(new Intent()),a->{
             int n=addDialogs.incrementAndGet();
             if(n==1){require((Boolean)a[2],"Registered type cannot be added");return -2;}
-            require(!(Boolean)a[2],"Type picker offered recursive Add");return -1;
+            require(!(Boolean)a[2],"Type picker offered recursive Add");typeRows.set((String[])a[1]);return -1;
         },new AtomicInteger(),launches)==null && addDialogs.get()==2 && launches.get()==0,"Add did not require a separate explicit type choice");
+        // The type step names each authenticator by its label, with the type (issue #887:
+        // a bare "com.google"), from the authenticator APK's own resources. The fixture
+        // registers three usable authenticators (private, custom, account), all labelled
+        // @string/app_name; each row is the type isolated left to right, then that label.
+        @SuppressWarnings("unchecked") List<String> offered=(List<String>)method(sessionType,"types").invoke(session(new Intent()));
+        List<String> expectedRows=new ArrayList<>();
+        for(String t:offered) expectedRows.add("\u2066"+t+"\u2069 \u2014 Gesher Device Services");
+        require(offered.size()==3 && offered.contains(TYPE) && offered.contains("com.gesher.devsvc.private") && offered.contains("com.gesher.devsvc.custom")
+                && Arrays.asList(typeRows.get()).equals(expectedRows),
+                "Type picker did not show each authenticator's label: "+Arrays.toString(typeRows.get()));
+        // One relevant type (issue #887): the type step is skipped, as AOSP's
+        // ChooseAccountTypeActivity returns its only type, and that type's authenticator is
+        // asked to add an account. A type the request allows but no authenticator offers is
+        // not relevant (ChooseTypeAndAccountActivity.getReleventAccountTypes), so this filter
+        // leaves one. This fixture has no ActivityManager to bind the authenticator, so the
+        // add fails and the request ends; tests/account-chooser-flow checks the added type.
+        AtomicInteger onlyDialogs=new AtomicInteger();
+        Intent onlyType=new Intent().putExtra("allowableAccountTypes",new String[]{TYPE,"com.gesher.devsvc.missing"});
+        require(((List<?>)method(sessionType,"types").invoke(session(onlyType))).equals(Arrays.asList(TYPE)),
+                "An allowed type without an authenticator was offered");
+        require(run(session(onlyType),a->{
+            require(onlyDialogs.incrementAndGet()==1,"One relevant type showed the type step: "+Arrays.toString((String[])a[1]));
+            require((Boolean)a[2] && ((String[])a[1]).length>0,"The account list was not shown with Add");
+            return -2;
+        },new AtomicInteger(),launches)==null && onlyDialogs.get()==1 && launches.get()==0,
+                "Add with one relevant type did not skip the type step");
+        // No account to choose (ChooseTypeAndAccountActivity.onCreate): the list is skipped.
+        // One relevant type goes straight to its authenticator, with no dialog at all.
+        ArrayList<Account> noAccounts=new ArrayList<>();
+        AtomicInteger emptyDialogs=new AtomicInteger();
+        require(run(session(new Intent(onlyType).putParcelableArrayListExtra("allowableAccounts",noAccounts)),
+                a->{emptyDialogs.incrementAndGet();return -1;},new AtomicInteger(),launches)==null
+                && emptyDialogs.get()==0 && launches.get()==0,"No account and one type showed a dialog");
+        // No account and no relevant type: nothing to show or add.
+        require(run(session(new Intent().putParcelableArrayListExtra("allowableAccounts",noAccounts)
+                .putExtra("allowableAccountTypes",new String[]{"com.gesher.devsvc.missing"})),
+                a->{emptyDialogs.incrementAndGet();return -1;},new AtomicInteger(),launches)==null
+                && emptyDialogs.get()==0,"No account and no type showed a dialog");
+        // No account and several types: the type step is the first dialog, without Add.
+        AtomicReference<String[]> firstRows=new AtomicReference<>();
+        require(run(session(new Intent().putParcelableArrayListExtra("allowableAccounts",noAccounts)),a->{
+            require(emptyDialogs.incrementAndGet()==1 && !(Boolean)a[2],"No account: the type step was not the only dialog");
+            firstRows.set((String[])a[1]); return -1;
+        },new AtomicInteger(),launches)==null && Arrays.asList(firstRows.get()).equals(expectedRows),
+                "No account and several types did not open the type step: "+Arrays.toString(firstRows.get()));
+        Method typeLabels=method(sessionType,"typeLabels",List.class);
+        require(Arrays.asList((String)null).equals(typeLabels.invoke(session(new Intent().putExtra("allowableAccountTypes",new String[]{"other.type"})),
+                Arrays.asList(TYPE))),"A type the request does not allow was described by its authenticator");
+        require(Arrays.asList("Gesher Device Services",null).equals(typeLabels.invoke(session(new Intent()),Arrays.asList(TYPE,"unknown.type"))),
+                "A type without an authenticator was not shown as itself");
+        Method typeRow=method(chooserType,"typeRow",String.class,String.class);
+        require("\u2066unknown.type\u2069".equals(typeRow.invoke(null,null,"unknown.type")),"An unlabelled type was not shown as itself, isolated");
+        require("\u2066odd\\u0020type\\u202E\u2069".equals(typeRow.invoke(null,null,"odd type\u202E")),"An account type's display was not escaped");
+        Method labelText=method(service,"typeLabelText",CharSequence.class);
+        require("Google".equals(labelText.invoke(null," Google\n")) && labelText.invoke(null," \t ")==null
+                && labelText.invoke(null,(Object)null)==null,"Authenticator label not reduced to one trimmed line");
+        require("ab".equals(labelText.invoke(null,"a\u0000b")),"Control character kept in an authenticator label");
+        require("Goodevil".equals(labelText.invoke(null,"Good\u202Eevil\u2066\u2069\u200B\u200E\uFEFF\u061C")),
+                "Direction or zero-width character kept in an authenticator label");
+        require("a b c d".equals(labelText.invoke(null,"a\u2028b\u2029c\u00A0\u3000 d")),"Line or space characters not collapsed");
+        require("Google".equals(labelText.invoke(null,"\u3164\u2800\u00A0".repeat(500)+"Google")),"Invisible padding kept in an authenticator label");
+        String capped=(String)labelText.invoke(null,"x".repeat(38)+"\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00");
+        require(capped.equals("x".repeat(38)+"\uD83D\uDE00\u2026") && capped.codePointCount(0,capped.length())==40,
+                "Authenticator label not bounded by whole code points: "+capped);
 
         // Exercise the actual platform-component route with an attached synthetic activity.
         Object tasks=make(atm,new Class<?>[]{pm},packages);

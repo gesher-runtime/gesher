@@ -1,0 +1,299 @@
+// Copyright (C) 2026 The Gesher Authors
+// SPDX-License-Identifier: Apache-2.0
+// binderd's Android data capacity query and its reply (#844), inserted
+// verbatim. Windows file and volume APIs, broker admission, pipe I/O and the
+// private diagnostic log are explicit observed boundaries, not a Windows run.
+#include <cerrno>
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+@ROOTED_STORAGE_WIRE@
+
+using DWORD = uint32_t;
+using HANDLE = void*;
+static HANDLE const INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(intptr_t(-1));
+constexpr DWORD FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, FILE_SHARE_DELETE = 4;
+constexpr DWORD OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+constexpr DWORD ERROR_PATH_NOT_FOUND = 3, ERROR_ACCESS_DENIED = 5, ERROR_NOT_READY = 21;
+constexpr DWORD ERROR_IO_DEVICE = 1117;
+struct ULARGE_INTEGER { uint64_t QuadPart; };
+
+static int failures, assertions;
+static void check(const char* name, bool ok) {
+  std::printf("%-88s %s\n", name, ok ? "ok" : "FAIL");
+  ++assertions;
+  if (!ok) ++failures;
+}
+
+// --- Windows boundaries -------------------------------------------------------
+static DWORD last_error, open_error, held_error, disk_error;
+static bool wrong_open_contract;
+static int opens, closes, disk_queries, held_queries;
+static std::wstring environment;
+static std::vector<std::string> calls;  // The order of the boundaries below.
+static const gesher::rooted_storage_wire::Filesystem held_volume{11, 22, 13}, path_volume{31, 42, 33};
+static HANDLE const kDirectory = reinterpret_cast<HANDLE>(intptr_t(0x44));
+
+static DWORD GetLastError() { return last_error; }
+static wchar_t* _wgetenv(const wchar_t* name) {
+  if (std::wcscmp(name, L"GESHER_ANDROID_DATA_HOST_PATH") != 0) std::abort();
+  return environment.empty() ? nullptr : environment.data();
+}
+static HANDLE CreateFileW(const wchar_t* path, DWORD access, DWORD sharing, void*, DWORD disposition,
+                          DWORD flags, HANDLE) {
+  ++opens;
+  calls.push_back("open");
+  wrong_open_contract |= environment != path || access != 0 ||
+      sharing != (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) ||
+      disposition != OPEN_EXISTING || flags != FILE_FLAG_BACKUP_SEMANTICS;
+  if (open_error) { last_error = open_error; return INVALID_HANDLE_VALUE; }
+  return kDirectory;
+}
+static bool CloseHandle(HANDLE handle) {
+  if (handle != kDirectory) std::abort();
+  ++closes;
+  calls.push_back("close");
+  last_error = ERROR_ACCESS_DENIED;  // Cleanup must not replace a query's error.
+  return true;
+}
+static bool GetDiskFreeSpaceExW(const wchar_t* path, ULARGE_INTEGER* available, ULARGE_INTEGER* total,
+                                ULARGE_INTEGER* free) {
+  ++disk_queries;
+  calls.push_back("path");
+  wrong_open_contract |= environment != path;
+  if (disk_error) { last_error = disk_error; return false; }
+  available->QuadPart = path_volume.available_bytes;
+  total->QuadPart = path_volume.total_bytes;
+  free->QuadPart = path_volume.free_bytes;
+  return true;
+}
+namespace gesher {
+static int QueryFilesystemCapacity(HANDLE file, rooted_storage_wire::Filesystem* capacity, DWORD* error) {
+  ++held_queries;
+  calls.push_back("held");
+  if (file != kDirectory) std::abort();
+  if (held_error) { *error = held_error; return EIO; }
+  *capacity = held_volume;
+  return 0;
+}
+}  // namespace gesher
+
+// --- Private diagnostic log ----------------------------------------------------
+static std::vector<std::pair<std::string, DWORD>> records;
+static void RecordPrivateResourceFailure(const char* phase, DWORD status) { records.emplace_back(phase, status); }
+
+// --- Broker admission and pipe I/O ---------------------------------------------
+namespace wire { constexpr uint32_t kVersion = 7; }
+namespace peer {
+enum class Role { kApplication, kSystemServer, kServiceManager, kOperator };
+struct Peer {
+  Role role;
+  struct { struct { struct { size_t size; } container; } principal; } generation;
+};
+using Lease = std::shared_ptr<Peer>;
+}  // namespace peer
+struct In {
+  const uint8_t* p;
+  const uint8_t* end;
+  template <typename T>
+  bool Get(T* out) {
+    if (static_cast<size_t>(end - p) < sizeof(T)) return false;
+    std::memcpy(out, p, sizeof(T));
+    p += sizeof(T);
+    return true;
+  }
+};
+struct WireReply {
+  std::vector<uint8_t> bytes;
+  template <typename T>
+  void Put(T value) {
+    const auto* data = reinterpret_cast<const uint8_t*>(&value);
+    bytes.insert(bytes.end(), data, data + sizeof(T));
+  }
+};
+static HANDLE const kPipe = reinterpret_cast<HANDLE>(intptr_t(0x99));
+static peer::Lease authenticated;
+static bool live, authenticated_called;
+static std::vector<std::vector<uint8_t>> replies;
+static peer::Lease AuthenticateBroker(HANDLE pipe) {
+  if (pipe != kPipe) std::abort();
+  authenticated_called = true;
+  return authenticated;
+}
+static bool LiveBroker(const peer::Lease& lease) { return lease && live; }
+static bool WriteMessage(HANDLE pipe, const WireReply& reply) {
+  if (pipe != kPipe) std::abort();
+  replies.push_back(reply.bytes);
+  return true;
+}
+static void WaitRecordClient(HANDLE, bool) {}
+static void FinishRecordReply(HANDLE pipe, int error) {
+  WireReply reply;
+  reply.Put<int32_t>(-error);
+  if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
+}
+
+@CAPACITY_IMPLEMENTATION@
+
+static void reset() {
+  last_error = open_error = held_error = disk_error = 0;
+  wrong_open_contract = false;
+  opens = closes = disk_queries = held_queries = 0;
+  calls.clear();
+  g_android_data_capacity_records.clear();  // A new binderd.
+  environment = L"C:\\Users\\someone\\AppData\\Local\\Gesher\\profiles\\default\\data";
+  records.clear();
+  replies.clear();
+  authenticated = std::make_shared<peer::Peer>();
+  authenticated->role = peer::Role::kApplication;
+  authenticated->generation.principal.container.size = 12;
+  live = true;
+  authenticated_called = false;
+}
+static bool same(const gesher::rooted_storage_wire::Filesystem& a, const gesher::rooted_storage_wire::Filesystem& b) {
+  return a.available_bytes == b.available_bytes && a.total_bytes == b.total_bytes && a.free_bytes == b.free_bytes;
+}
+static bool recorded(std::vector<std::pair<std::string, DWORD>> expected) { return records == expected; }
+
+static void capacity() {
+  gesher::rooted_storage_wire::Filesystem out{};
+  reset();
+  check("the data directory's held handle answers", AndroidDataCapacity(environment.c_str(), &out) == 0 &&
+        same(out, held_volume));
+  check("a held answer needs no path query and records nothing", disk_queries == 0 && records.empty());
+  check("the directory opens with no access and shares everything", !wrong_open_contract && opens == 1 && closes == 1);
+
+  reset(); out = {};
+  open_error = ERROR_ACCESS_DENIED;
+  check("an unopenable directory still answers by path", AndroidDataCapacity(environment.c_str(), &out) == 0 &&
+        same(out, path_volume));
+  check("a path answer records nothing", records.empty() && opens == 1 && held_queries == 0 && closes == 0);
+
+  reset(); out = {};
+  held_error = ERROR_IO_DEVICE;
+  check("a failed handle query still answers by path", AndroidDataCapacity(environment.c_str(), &out) == 0 &&
+        same(out, path_volume));
+  check("the held directory is closed before the path query",
+        calls == std::vector<std::string>{"open", "held", "close", "path"} && records.empty());
+
+  reset(); out = {};
+  held_error = ERROR_IO_DEVICE;
+  disk_error = ERROR_NOT_READY;
+  check("both failures report EIO", AndroidDataCapacity(environment.c_str(), &out) == EIO && same(out, {}));
+  check("both Win32 errors are recorded, not cleanup's",
+        recorded({{"android-data-capacity-handle", ERROR_IO_DEVICE}, {"android-data-capacity-path", ERROR_NOT_READY}}));
+
+  reset();
+  open_error = ERROR_ACCESS_DENIED;
+  disk_error = ERROR_PATH_NOT_FOUND;
+  check("an open failure and a path failure report EIO", AndroidDataCapacity(environment.c_str(), &out) == EIO);
+  check("the open's own Win32 error is recorded",
+        recorded({{"android-data-capacity-handle", ERROR_ACCESS_DENIED}, {"android-data-capacity-path", ERROR_PATH_NOT_FOUND}}));
+
+  reset();
+  held_error = ERROR_IO_DEVICE;
+  disk_error = ERROR_NOT_READY;
+  for (int start = 0; start < 70; ++start) AndroidDataCapacity(environment.c_str(), &out);
+  check("repeated failures are recorded once, not on every app start",
+        disk_queries == 70 &&
+        recorded({{"android-data-capacity-handle", ERROR_IO_DEVICE}, {"android-data-capacity-path", ERROR_NOT_READY}}));
+  disk_error = ERROR_PATH_NOT_FOUND;
+  check("a new Win32 error is still reported EIO", AndroidDataCapacity(environment.c_str(), &out) == EIO);
+  AndroidDataCapacity(environment.c_str(), &out);
+  check("a new Win32 error is recorded once, alone",
+        recorded({{"android-data-capacity-handle", ERROR_IO_DEVICE}, {"android-data-capacity-path", ERROR_NOT_READY},
+                  {"android-data-capacity-path", ERROR_PATH_NOT_FOUND}}));
+
+  reset();
+  environment.clear();
+  check("an unset data directory reports ENOENT", AndroidDataCapacity(nullptr, &out) == ENOENT);
+  check("an unset data directory opens nothing", opens == 0 && disk_queries == 0);
+}
+
+static std::vector<uint8_t> serve(std::vector<uint32_t> words) {
+  std::vector<uint8_t> message(words.size() * sizeof(uint32_t) + 1);
+  if (!words.empty()) std::memcpy(message.data(), words.data(), words.size() * sizeof(uint32_t));
+  message.pop_back();
+  ServeAndroidDataCapacity(kPipe, In{message.data(), message.data() + message.size()});
+  return replies.size() == 1 ? replies[0] : std::vector<uint8_t>{};
+}
+static std::vector<uint8_t> status(int32_t value) {
+  std::vector<uint8_t> bytes(sizeof(value));
+  std::memcpy(bytes.data(), &value, sizeof(value));
+  return bytes;
+}
+static void reply() {
+  reset();
+  auto answer = serve({wire::kVersion});
+  std::vector<uint8_t> expected = status(0);
+  for (uint64_t value : {held_volume.available_bytes, held_volume.total_bytes, held_volume.free_bytes}) {
+    const auto* data = reinterpret_cast<const uint8_t*>(&value);
+    expected.insert(expected.end(), data, data + sizeof(value));
+  }
+  check("an admitted app gets its status and three capacities", replies.size() == 1 && answer == expected);
+
+  reset();
+  held_error = ERROR_IO_DEVICE;
+  disk_error = ERROR_NOT_READY;
+  check("a failed query answers -EIO with no capacities", serve({wire::kVersion}) == status(-EIO));
+
+  for (auto words : {std::vector<uint32_t>{}, std::vector<uint32_t>{wire::kVersion + 1},
+                     std::vector<uint32_t>{wire::kVersion, 0}}) {
+    reset();
+    check("a malformed request answers EINVAL before admission",
+          serve(words) == status(-EINVAL) && !authenticated_called && opens == 0);
+  }
+
+  reset();
+  authenticated.reset();
+  check("an unauthenticated peer answers EACCES, not a closed pipe", serve({wire::kVersion}) == status(-EACCES));
+  check("an unauthenticated peer queries nothing", opens == 0 && disk_queries == 0);
+
+  // #924: an app the operator runs unisolated has no AppContainer.
+  reset();
+  authenticated->generation.principal.container.size = 0;
+  check("an uncontained (unisolated) app gets its status and three capacities",
+        serve({wire::kVersion}) == expected && recorded({}));
+
+  reset();
+  authenticated->role = peer::Role::kOperator;
+  check("another role answers EACCES", serve({wire::kVersion}) == status(-EACCES));
+  check("another role is recorded and queries nothing",
+        recorded({{"android-data-capacity-peer", ERROR_ACCESS_DENIED}}) && opens == 0 && disk_queries == 0);
+  replies.clear();
+  check("a refused peer that asks again is answered but not recorded again",
+        serve({wire::kVersion}) == status(-EACCES) && recorded({{"android-data-capacity-peer", ERROR_ACCESS_DENIED}}));
+
+  reset();
+  authenticated->role = peer::Role::kServiceManager;
+  check("the service manager answers EACCES", serve({wire::kVersion}) == status(-EACCES));
+
+  reset();
+  authenticated->role = peer::Role::kSystemServer;
+  check("system_server is admitted", serve({wire::kVersion}).size() == sizeof(int32_t) + 3 * sizeof(uint64_t));
+
+  reset();
+  live = false;
+  serve({wire::kVersion});
+  check("an exited peer gets no reply", replies.empty());
+}
+
+int main(int argc, char** argv) {
+  if (argc != 2) return 2;
+  if (std::strcmp(argv[1], "capacity") == 0) capacity();
+  else if (std::strcmp(argv[1], "reply") == 0) reply();
+  else return 2;
+  std::printf("android data capacity: %d assertions, %d failures\n", assertions, failures);
+  return failures ? 1 : 0;
+}

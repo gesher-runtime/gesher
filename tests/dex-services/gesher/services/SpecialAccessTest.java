@@ -40,6 +40,9 @@ public final class SpecialAccessTest {
     private static final int APP_UID = 12901, PLAIN_UID = 12902, APP_PID = 889010;
     private static final String INSTALLER = "fixture.access.installer";
     private static final int INSTALLER_UID = 12903;
+    /** Requests USE_FULL_SCREEN_INTENT: one targeting Android 16, one targeting Android 9. */
+    private static final String FULL = "fixture.access.fullscreen", FULL_LEGACY = "fixture.access.fullscreen28";
+    private static final int FULL_UID = 12904, FULL_LEGACY_UID = 12905;
     private static final String OVERLAY = AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW;
 
     private static void check(boolean value, String message) {
@@ -125,6 +128,7 @@ public final class SpecialAccessTest {
             {Manifest.permission.PACKAGE_USAGE_STATS, "appop|privileged|development"},
             {Manifest.permission.MANAGE_MEDIA, "appop|preinstalled"},
             {Manifest.permission.INSTALL_PACKAGES, "privileged"},
+            {Manifest.permission.USE_FULL_SCREEN_INTENT, "normal|appop"},
     };
 
     @SuppressWarnings("unchecked")
@@ -153,12 +157,23 @@ public final class SpecialAccessTest {
         parsed.hideAsFinal();
         set(app, "parsed", parsed);
         ApkPackage plain = pkg(PLAIN, PLAIN_UID, (byte)18);
+        ApkPackage fullScreen = pkg(FULL, FULL_UID, (byte)19, Manifest.permission.USE_FULL_SCREEN_INTENT);
+        ApkPackage fullScreenLegacy = pkg(FULL_LEGACY, FULL_LEGACY_UID, (byte)20);
+        var legacyParsed = (com.android.internal.pm.parsing.pkg.PackageImpl)
+                com.android.internal.pm.parsing.pkg.PackageImpl.forTesting(FULL_LEGACY, fullScreenLegacy.apkPath);
+        legacyParsed.setEnabled(true);
+        legacyParsed.setTargetSdkVersion(android.os.Build.VERSION_CODES.P);
+        legacyParsed.addUsesPermission(new com.android.internal.pm.pkg.component.ParsedUsesPermissionImpl(
+                Manifest.permission.USE_FULL_SCREEN_INTENT, 0, java.util.Set.of()));
+        legacyParsed.hideAsFinal();
+        set(fullScreenLegacy, "parsed", legacyParsed);
         // An installer signed like the platform holds INSTALL_PACKAGES (signature|privileged).
         ApkPackage platform = pkg("android", android.os.Process.SYSTEM_UID, (byte)42);
         ApkPackage installer = pkg(INSTALLER, INSTALLER_UID, (byte)42,
                 Manifest.permission.REQUEST_INSTALL_PACKAGES, Manifest.permission.INSTALL_PACKAGES);
         PackageManagerService pm = (PackageManagerService)make(PackageManagerService.class,
-                new Class<?>[]{Collection.class, boolean.class}, List.of(app, plain, platform, installer), false);
+                new Class<?>[]{Collection.class, boolean.class},
+                List.of(app, plain, platform, installer, fullScreen, fullScreenLegacy), false);
         set(pm, "mPackageEventSender", (java.util.function.Consumer<Intent>)event -> { });
         Object atm = make(type("ActivityTaskManagerService"), new Class<?>[]{PackageManagerService.class}, pm);
         Method attachInstallSourceCallers = PackageManagerService.class.getDeclaredMethod(
@@ -173,9 +188,11 @@ public final class SpecialAccessTest {
             Map<String, PermissionInfo> definitions = (Map<String, PermissionInfo>)get(catalog, "mFramework");
             for (String[] definition : DEFINITIONS) {
                 PermissionInfo info = new PermissionInfo(); info.name = definition[0]; info.packageName = "android";
-                info.protectionLevel = PermissionInfo.PROTECTION_SIGNATURE;
+                info.protectionLevel = definition[1].startsWith("normal")
+                        ? PermissionInfo.PROTECTION_NORMAL : PermissionInfo.PROTECTION_SIGNATURE;
                 for (String flag : definition[1].split("\\|")) {
                     info.protectionLevel |= switch (flag) {
+                        case "normal" -> 0;
                         case "appop" -> PermissionInfo.PROTECTION_FLAG_APPOP;
                         case "preinstalled" -> PermissionInfo.PROTECTION_FLAG_PREINSTALLED;
                         case "pre23" -> PermissionInfo.PROTECTION_FLAG_PRE23;
@@ -333,7 +350,8 @@ public final class SpecialAccessTest {
                     () -> ops.setMode(AppOpsManager.OP_SYSTEM_ALERT_WINDOW, APP_UID, APP, AppOpsManager.MODE_ALLOWED)));
             as(APP_UID, APP_PID, () -> rejects(SecurityException.class, () -> setAccess(pm, APP, OVERLAY, true)));
             Object created = make(type("Services$Created"), new Class<?>[]{PackageManagerService.class, atm.getClass(),
-                    am.getClass(), type("ClipboardService"), Map.class}, pm, atm, am, null, new java.util.HashMap<>());
+                    am.getClass(), type("ClipboardService"), type("UsbService"), Map.class},
+                    pm, atm, am, null, null, new java.util.HashMap<>());
             field(type("Services"), "sLast").set(null, created);
             Class<?> deviceType = type("GesherService$Device");
             Object device = Proxy.newProxyInstance(deviceType.getClassLoader(), new Class<?>[]{deviceType}, (proxy, method, args) -> {
@@ -466,6 +484,62 @@ public final class SpecialAccessTest {
             check((Integer)launcher.invoke(null, older, List.of(APP), out) == 4 && printed.size() == 0,
                     "An older device exits 4 with no row");
 
+            // Open by default (OpenByDefault; its domain state has host contracts in
+            // tools/test_app_links_contracts.py): the same host-only transaction, the client
+            // and the launcher's rows and exit codes.
+            List<String> linkCalls = new java.util.ArrayList<>();
+            Object linksDevice = Proxy.newProxyInstance(deviceType.getClassLoader(), new Class<?>[]{deviceType}, (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "openByDefault":
+                        linkCalls.add(args[0] + " " + args[1] + " " + args[2]);
+                        if (!APP.equals(args[0])) throw new IllegalArgumentException("Unknown package: " + args[0]);
+                        if ("taken.example".equals(args[2])) throw new IllegalStateException("taken.example is verified by another app");
+                        return new String[]{"links\t" + ("deny".equals(args[1]) ? "disallowed" : "allowed"),
+                                "link\texample.com\t" + ("select".equals(args[1]) ? "selected" : "none")};
+                    case "touch": return null;
+                    default: throw new AssertionError("Unexpected device call " + method.getName());
+                }
+            });
+            IBinder linksService = (IBinder)make(type("GesherService"), new Class<?>[]{deviceType}, linksDevice);
+            int linksCode = (Integer)field(type("GesherService"), "OPEN_BY_DEFAULT").get(null);
+            as(APP_UID, APP_PID, () -> rejects(SecurityException.class, () -> {
+                Parcel linkData = Parcel.obtain(), linkReply = Parcel.obtain();
+                try {
+                    linkData.writeInterfaceToken(descriptor); linkData.writeString(APP);
+                    linkData.writeString("select"); linkData.writeString("example.com");
+                    linksService.transact(linksCode, linkData, linkReply, 0);
+                    linkReply.readException();
+                } finally { linkData.recycle(); linkReply.recycle(); }
+            }));
+            check(linkCalls.isEmpty(), "An attached app cannot choose another app's links");
+            Object linksClient = clientConstructor.newInstance(linksService);
+            Method links = Class.forName("com.gesher.app.Launcher").getDeclaredMethod("openByDefault",
+                    type("GesherService$Client"), List.class, java.io.PrintStream.class);
+            links.setAccessible(true);
+            printed.reset();
+            check((Integer)links.invoke(null, linksClient, List.of(APP), out) == 0
+                    && printed.toString("UTF-8").replace("\r", "").equals(
+                            "open-by-default\tlinks\tallowed\nopen-by-default\tlink\texample.com\tnone\n"),
+                    "open-by-default prints the screen's rows: " + printed.toString("UTF-8"));
+            printed.reset();
+            check((Integer)links.invoke(null, linksClient, List.of(APP, "select", "example.com"), out) == 0
+                    && printed.toString("UTF-8").contains("open-by-default\tlink\texample.com\tselected"),
+                    "open-by-default select prints the new state");
+            printed.reset();
+            check((Integer)links.invoke(null, linksClient, List.of(APP, "deny"), out) == 0
+                    && printed.toString("UTF-8").startsWith("open-by-default\tlinks\tdisallowed"),
+                    "open-by-default deny prints the new state");
+            printed.reset();
+            check((Integer)links.invoke(null, linksClient, List.of(APP, "select", "taken.example"), out) == 1
+                    && printed.size() == 0, "A refused selection exits 1 with no row");
+            check((Integer)links.invoke(null, linksClient, List.of("fixture.absent"), out) == 1
+                    && printed.size() == 0, "An unknown package exits 1");
+            check(linkCalls.equals(List.of(APP + " status null", APP + " select example.com", APP + " deny null",
+                    APP + " select taken.example", "fixture.absent status null")),
+                    "Each command reaches the device once, as given: " + linkCalls);
+            check((Integer)links.invoke(null, older, List.of(APP), out) == 4 && printed.size() == 0,
+                    "An older device's open-by-default exits 4 with no row");
+
             // A stale package generation is refused before anything is written (package mode).
             ApkPackage replaced = pkg(APP, APP_UID, (byte)17, requested);
             int overlay = ops.checkRawMode(AppOpsManager.OP_SYSTEM_ALERT_WINDOW, APP_UID, APP);
@@ -486,6 +560,37 @@ public final class SpecialAccessTest {
             asSystem(() -> check(pm.canRequestPackageInstalls(INSTALLER, 0) && ops.checkRawMode(AppOpsManager.OP_REQUEST_INSTALL_PACKAGES,
                     INSTALLER_UID, INSTALLER) == AppOpsManager.opToDefaultMode(AppOpsManager.OP_REQUEST_INSTALL_PACKAGES),
                     "The refused change wrote nothing and the installer may still install"));
+
+            // Full-screen notifications (USE_FULL_SCREEN_INTENT, normal|appop): granted at
+            // install, so a requesting app starts allowed with nothing written (MODE_DEFAULT).
+            // The switch writes Settings' modes as a package mode, never a UID mode (legacy
+            // apps share UID 10000), and leaves the permission itself granted.
+            String fullScreenOp = AppOpsManager.OPSTR_USE_FULL_SCREEN_INTENT;
+            int fullScreenCode = AppOpsManager.OP_USE_FULL_SCREEN_INTENT;
+            check(rows(pm, FULL).equals(List.of(fullScreenOp + "\tallowed")),
+                    "A requesting app starts allowed: " + rows(pm, FULL));
+            check(ops.checkRawMode(fullScreenCode, FULL_UID, FULL) == AppOpsManager.MODE_DEFAULT,
+                    "The default is not written");
+            check(pm.permissions().checkPermission(FULL, Manifest.permission.USE_FULL_SCREEN_INTENT)
+                    == PackageManager.PERMISSION_GRANTED, "The normal permission is granted at install");
+            check(setAccess(pm, FULL, fullScreenOp, false).equals(fullScreenOp + "\tdenied"),
+                    "Full-screen notifications can be turned off");
+            check(ops.checkRawMode(fullScreenCode, FULL_UID, FULL) == AppOpsManager.MODE_ERRORED,
+                    "Off is Settings' MODE_ERRORED");
+            check(!uidMode(ops, fullScreenCode), "The switch writes a package mode, not a UID mode");
+            check(pm.permissions().checkPermission(FULL, Manifest.permission.USE_FULL_SCREEN_INTENT)
+                    == PackageManager.PERMISSION_GRANTED, "Off leaves the permission granted: the mode decides");
+            check(rows(pm, FULL).equals(List.of(fullScreenOp + "\tdenied")), "The Control Center reads it off");
+            check(setAccess(pm, FULL, fullScreenOp, true).equals(fullScreenOp + "\tallowed"),
+                    "Full-screen notifications can be turned on again");
+            check(ops.checkRawMode(fullScreenCode, FULL_UID, FULL) == AppOpsManager.MODE_ALLOWED, "On is MODE_ALLOWED");
+            check(!String.join(",", rows(pm, APP)).contains(fullScreenOp), "An app that does not request it has no switch");
+            rejects(IllegalArgumentException.class, () -> setAccess(pm, APP, fullScreenOp, true));
+            // Below Android 10 the check always allows, so a switch could not change it.
+            check(rows(pm, FULL_LEGACY).isEmpty(), "An app targeting Android 9 has no switch");
+            rejects(IllegalArgumentException.class, () -> setAccess(pm, FULL_LEGACY, fullScreenOp, false));
+            check(ops.checkRawMode(fullScreenCode, FULL_LEGACY_UID, FULL_LEGACY) == AppOpsManager.MODE_DEFAULT,
+                    "The refused change wrote nothing");
 
             // Storage stats follow the Usage access op (AOSP checkStatsPermission), not the manifest.
             File statsData = new File(directory, "data");
@@ -804,6 +909,15 @@ public final class SpecialAccessTest {
     private static Object call(Object target, String name) throws Exception {
         Method method = target.getClass().getDeclaredMethod(name); method.setAccessible(true);
         return method.invoke(target);
+    }
+
+    /** Whether the AppOps ledger holds a UID mode for the op (Settings' setUidMode). */
+    private static boolean uidMode(AppOpsService ops, int op) throws Exception {
+        Object state = call(get(ops, "mStore"), "state");
+        for (Object key : ((Map<?, ?>)call(state, "uids")).keySet()) {
+            if ((Integer)call(key, "op") == op) return true;
+        }
+        return false;
     }
 
     public static void main(String[] args) throws Exception {

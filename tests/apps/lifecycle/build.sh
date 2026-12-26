@@ -14,6 +14,7 @@
 # the dex is added to the APK and the APK is zip-aligned. SIGN_TEST_APK=1 also signs
 # the fixture with a disposable real certificate for verified-identity contracts.
 # Other callers retain the existing unsigned fixture output.
+# lifecycle itself also needs clang and ld.lld for its isolated ELF cache probe.
 #
 # aapt2 and zipalign come from Google's build-tools r36.1 (BUILD_TOOLS_DIR to use an
 # unpacked copy), d8 from Google's Maven repository (R8_JAR to use a local copy).
@@ -110,6 +111,17 @@ javac -source 17 -target 17 "${system[@]}" -encoding UTF-8 -nowarn -Xlint:-optio
 (cd "$work" && find classes -name '*.class' > dex.txt &&
   java -cp "$(native "$r8")" com.android.tools.r8.D8 --release --min-api 36 \
     --output dex @dex.txt)
+
+# This isolated fixture loads an ordinary ELF under the installed app token.
+# No Android headers or libraries: it only returns JNI_VERSION_1_6.
+if [[ $name == lifecycle ]]; then
+  mkdir -p "$work/native/lib/x86_64"
+  "${CLANG:-clang}" --target=x86_64-linux-android26 -fuse-ld=lld \
+    -shared -fPIC -nostdlib -Wall -Wextra -Werror \
+    -Wl,-soname,libart_cache_probe.so -Wl,--hash-style=both \
+    "$app/jni/art_cache_probe.c" -o "$work/native/lib/x86_64/libart_cache_probe.so"
+  (cd "$work/native" && jar -u -M -f "$(native "$work/unaligned.apk")" lib)
+fi
 
 # The dex into the APK, then 4-byte alignment.
 (cd "$work/dex" && jar -u -M -f "$(native "$work/unaligned.apk")" classes.dex)

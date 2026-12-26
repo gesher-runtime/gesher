@@ -251,6 +251,12 @@ public final class LocationRegistrationContractTest {
             set(service, "mReportedEnabled", new HashMap<>());
             try { set(service, "mModeLock", new Object()); }
             catch (NoSuchFieldException baseline) { }
+            // The Windows fix backoff (LocationFixBackoffHost tests it); absent in the baseline.
+            try {
+                Constructor<?> backoff = Class.forName("com.gesher.server.LocationFixBackoff").getDeclaredConstructor();
+                backoff.setAccessible(true);
+                set(service, "mFixBackoff", backoff.newInstance());
+            } catch (NoSuchFieldException baseline) { }
             Class<?> type = Class.forName("com.gesher.server.LocationManagerService$TestProvider");
             Constructor<?> constructor = type.getDeclaredConstructor(String.class, ProviderProperties.class);
             constructor.setAccessible(true);

@@ -271,11 +271,36 @@ public final class MicrogIdentityHost {
         catch (SecurityException expected) { denied = true; }
         check(denied && !unsigned.isSystemAddon(), "An installed package with no verified signer fails closed");
     }
+    /** A release's published asset, as Setup and gesher-app-microg.ps1 download it, passes the
+     * production gates for its slot under the pinned official microG signer. */
+    private static void releaseAsset(String expected, Path apk) throws Exception {
+        check(GmsSignatureSpoofing.verifyAddonApk(expected, apk.toString()),
+                "Release asset fails the production addon gate for " + expected + ": " + apk);
+        ApkPackage pkg = metadata(apk);
+        Signature[] verified = pkg.verifiedSignatures();
+        check(expected.equals(pkg.packageName) && verified != null && verified.length == 1
+                && GmsSignatureSpoofing.isOfficialMicrogCertificate(verified[0].toByteArray()),
+                "Release asset is not signed by the pinned microG certificate "
+                        + GmsSignatureSpoofing.MICROG_CERT_SHA256 + ": " + apk);
+        check(pkg.hasVerifiedMicrogSigner() && addon(expected, pkg),
+                "Release asset lacks the verified microG identity admission requires: " + apk);
+    }
     public static void main(String[] args) throws Exception {
         System.load(args[0]);
         Provider provider = new Provider("GesherMicrogCountSHA256", "1.0", "Delegating real APK digest counter") { };
         provider.put("MessageDigest.SHA-256", CountingDigest.class.getName()); Security.insertProviderAt(provider, 1);
         try {
+            if (args.length > 1 && args[1].equals("--release")) {
+                // PACKAGE=PATH pairs of the release Setup downloads.
+                check(args.length > 2, "No release assets to verify");
+                for (int i = 2; i < args.length; i++) {
+                    int split = args[i].indexOf('=');
+                    check(split > 0, "Release asset is not PACKAGE=PATH: " + args[i]);
+                    releaseAsset(args[i].substring(0, split), Path.of(args[i].substring(split + 1)));
+                }
+                System.out.println("microG release assets passed: " + checks + " checks");
+                return;
+            }
             Path companion = Path.of(args[1]), gsf = Path.of(args[2]), fixtures = Path.of(args[3]), work = Path.of(args[4]);
             changedManifest(companion, gsf, work);
             changedVerifiedContent(companion, work);

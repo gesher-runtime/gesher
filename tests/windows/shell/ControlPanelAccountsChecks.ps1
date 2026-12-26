@@ -1,13 +1,14 @@
 # Windows host regression coverage for the production panel's account transport.
 # The temporary CLI endpoint is an isolated fixture, not Android/ART evidence.
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
     & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File $PSCommandPath
     exit $LASTEXITCODE
 }
 $panel = Join-Path $PSScriptRoot '../../../tools/package/gesher-control-panel.ps1'
 $tokens = $null; $parseErrors = $null
-$ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $panel), [ref]$tokens, [ref]$parseErrors)
+$ast = [Management.Automation.Language.Parser]::ParseInput((Get-ControlCenterSource (Resolve-Path $panel)), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in @('ConvertFrom-AccountsOutput', 'Invoke-PanelAccounts', 'Start-PanelAccounts')) {
     $definition = $ast.Find({ param($node)
@@ -43,6 +44,15 @@ exit 0
         $decoded = @(ConvertFrom-AccountsOutput $result.Lines)
         Assert-True ($decoded.Count -eq 1 -and $decoded[0].Type -ceq $type -and $decoded[0].Name -ceq $name) 'Account identity changed'
     }
+    Assert-True (@(ConvertFrom-AccountsOutput @('accounts-empty', '')).Count -eq 0) 'Explicit empty reply'
+    foreach ($missing in @('', 'unexpected', 'account64')) {
+        $rejected = $false
+        try { $null = ConvertFrom-AccountsOutput @($missing) } catch { $rejected = $true }
+        Assert-True $rejected 'Missing account reply must not look like an empty device'
+    }
+    $rejected = $false
+    try { $null = ConvertFrom-AccountsOutput @('accounts-empty', "account64`tYQ==`tYg==") } catch { $rejected = $true }
+    Assert-True $rejected 'Conflicting account reply accepted'
     foreach ($bad in @("account64`t!!!`tYWJj", "account64`t/w==`tYWJj",
             "account64`tYWJj`t", "account64`tYWJj`tYWJj`textra")) {
         $rejected = $false

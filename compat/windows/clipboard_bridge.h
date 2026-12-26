@@ -41,9 +41,11 @@ bool ReadRichClipboard(RichClipboardData* out);
 // - text -> CF_UNICODETEXT
 // - html -> RegisterClipboardFormat("HTML Format")
 // - image_bytes -> CF_DIB / CF_DIBV5
+// A sensitive clip also carries the formats that keep it out of Windows'
+// clipboard history and cloud sync (clipboard_publication.h's ClipSensitivity).
 bool WriteRichClipboard(const std::u16string& text, const std::u16string& html,
                         const uint8_t* image_bytes, size_t image_size, uint32_t* written_sequence = nullptr,
-                        bool has_text = true);
+                        bool has_text = true, bool sensitive = false);
 
 // Checks if the Windows clipboard currently has an image in CF_DIB or CF_DIBV5.
 bool HasClipboardImage();

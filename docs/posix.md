@@ -10,6 +10,7 @@ Phase 1 items closed by the posix track (branch `wip/posix`). Design:
 | Area | Where | What |
 |---|---|---|
 | Other drives | `compat/posix/src/path.cc` | `/mnt/<drive>/...` is `<DRIVE>:\...`; `getcwd`, `realpath`, `readlink` give it back for a drive other than the current one, so no Linux path has a colon |
+| Protected code cache | `include/gesher/code_cache_alias.h`, `src/storage_policy.cc`, `src/path.cc`, `src/procfs.cc` | in a protected app's process, `/mnt/gesher/code_cache/...` is the same name under that app's own code cache (`getCodeCacheDir()`), so `/proc/self/maps` can name the ART stand-in there without whitespace ([ADR 0098](decisions/0098-art-symbol-layer.md)); `realpath` gives the long name back; other processes see no such name |
 | Path calls | `src/fsops.cc`, `src/links.cc`, `src/path.cc`, `src/stat.cc`, `src/dirent.cc`, `src/ftw.cc` | `access`/`faccessat`, `rename`/`renameat`/`renameat2` (atomic replace, POSIX semantics), `remove`, `unlink`/`unlinkat`/`rmdir` (POSIX delete, read-only files too), `chdir`/`fchdir`, `chmod`/`fchmod`/`fchmodat` (owner write bit = read-only attribute), `creat`, `open`'s mode and `O_NOFOLLOW`, `fopen`/`freopen` (over `open`, binary, `x`/`e`), `symlink`/`readlink`/`link` and their `*at` forms, `lstat` and `fstatat(AT_SYMLINK_NOFOLLOW)` of symbolic links, `mkdtemp`/`mkstemp`/`mkostemp`/`mkstemps`, `nftw`/`ftw`, `fdopendir`/`dirfd`/`readdir_r`/`telldir`/`seekdir`; UTF-8 names and paths past `MAX_PATH` everywhere |
 | Reserved characters | `include/gesher/reserved_names.h`, `src/path.cc`, `src/dirent.cc`, `src/links.cc`, `src/inotify.cc` | a name with `< > : " \| ? *` or a control character (Firebase's `frc_...:android:..._settings.xml`, Play Store's `<package>:<process>` directories) is stored with each such character as U+F000 + c, as Cygwin does, and read back as given; the Windows root of a path (`C:` before a separator, `\\?\`, UNC) keeps its own ([ADR 0083](decisions/0083-reserved-file-name-characters.md)) |
 | /proc | `src/procfs.cc` | `/proc/self` (and `/proc/<own pid>`): `cmdline comm environ status stat statm maps mounts`, `fd/<n>` links, `map_files/<start>-<end>` links, `task/<tid>/{comm,stat,status}`, `exe`, `cwd`; `/proc/meminfo cpuinfo uptime mounts`. An fd open on a name stays a /proc file or directory (`fstat`, `fstatfs`, `readlink` of `/proc/self/fd/<n>`, `getdents64`, the `*at` calls) |
@@ -262,14 +263,21 @@ closed three of this layer's leftovers:
   a 64-bit device has its linker; `/proc/self/maps` and `/proc/self/fd` name
   that file `/system/bin/linker64`, as `realpath` does; changes through that
   name fail with `EROFS`.
-  For other mapped files, a Windows directory containing whitespace is shown
-  through its existing 8.3 alias when Windows provides one without whitespace;
-  the library's original basename stays intact. This lets native symbol
-  resolvers that read the pathname with `%s` find the real file even under a
-  Windows profile containing a space (issue #649). `map_files` uses the same
-  pathname, which opens the same backing file. If directory aliases are
-  unavailable, the long name remains; whitespace-sensitive resolvers may still
-  fail on those volumes.
+  In a protected app's process, a mapped file in that app's own code cache
+  whose long name has whitespace (the protected data root always does) is
+  named under `/mnt/gesher/code_cache`, a second name for the code cache
+  (`getCodeCacheDir()`) that the path layer resolves for that app only
+  (`gesher/code_cache_alias.h`, ADR 0098): the ART stand-in is
+  `/mnt/gesher/code_cache/gesher-art/x86_64-<hash>/libart.so`. It opens the
+  same file with the same checks, `realpath` returns the long name, and it
+  creates nothing on disk. For other mapped files whose name has whitespace,
+  the directory is shown through its 8.3 alias when Windows provides one
+  without whitespace; the library's original basename stays intact. This lets
+  native symbol resolvers that read the pathname with `%s` find the real file
+  even under a Windows profile containing a space (issue #649). `map_files`
+  uses the same pathname, which opens the same backing file. If directory
+  aliases are unavailable, the long name remains; whitespace-sensitive
+  resolvers may still fail on those volumes.
 - An fd open on a `/proc` (or `/sys`) name is a snapshot in an anonymous file
   that carries the name's Linux path (the extended attribute
   `GESHER.PROCFS`): `fstat` reports what `stat` of the name does (size 0,

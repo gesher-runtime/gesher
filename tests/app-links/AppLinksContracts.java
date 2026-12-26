@@ -34,7 +34,8 @@ import javax.net.ssl.TrustManagerFactory;
 
 /**
  * Production App Links verifier and domain verification state (AppLinkVerifier,
- * DomainVerifications, PasskeyJson) on a host JVM. Statement lists come from a local HTTPS
+ * DomainVerifications, PasskeyJson) and the Control Center's Open by default (OpenByDefault)
+ * on a host JVM. Statement lists come from a local HTTPS
  * server whose certificate only this test trusts: the test's connector maps each verified
  * host to a path on 127.0.0.1. Packages, the clock of retries and verification results of
  * the state tests are explicit fixtures; production trusts neither this server nor its key.
@@ -773,9 +774,107 @@ public final class AppLinksContracts {
         check(!none.exists(), "transient state wrote nothing");
     }
 
+    // ---- Open by default (the Control Center's AppLaunchSettings) -------------------
+
+    /** Expects {@code operation} to be refused with {@code type}, changing nothing. */
+    private static void refused(DomainVerifications dv, String pkg, String operation, String domain,
+            Class<? extends RuntimeException> type, String name) {
+        List<String> before = OpenByDefault.rows(dv, PKG);
+        try {
+            OpenByDefault.apply(dv, pkg, operation, domain);
+            throw new AssertionError(name + ": not refused");
+        } catch (RuntimeException expected) {
+            equal(type, expected.getClass(), name);
+        }
+        equal(before, OpenByDefault.rows(dv, PKG), name + " changes nothing");
+    }
+
+    private static void openByDefault(File work) throws Exception {
+        File file = new File(work, "open-by-default/system/domain-verification");
+        FakePackages packages = new FakePackages();
+        Script script = new Script();
+        String idn = "\u05e9.example";
+        String idnArgument = "%d7%a9.example";
+        packages.install(PKG, 1, Set.of("example.com", "plain.example.net", "*.example.org", idn, "taken.example"),
+                Set.of("example.com"), A);
+        packages.install(OTHER, 1, Set.of("plain.example.net", "taken.example"), Set.of("taken.example"), B);
+        script.results.put("example.com", DomainVerifications.STATE_SUCCESS);
+        script.results.put("taken.example", DomainVerifications.STATE_SUCCESS);
+        DomainVerifications dv = new DomainVerifications(packages, script, file, new Tasks());
+        dv.start();
+        dv.verify(PKG);
+        dv.verify(OTHER);
+
+        // The screen's rows: the switch, then every declared web link with its state and the
+        // other app approved for it (verified before selected, as getOwnersForDomain).
+        equal(List.of("links\tallowed", "link\t*.example.org\tnone", "link\texample.com\tverified",
+                "link\tplain.example.net\tnone", "link\ttaken.example\tnone\t" + OTHER + "\tverified",
+                "link\t" + idnArgument + "\tnone"), OpenByDefault.rows(dv, PKG), "the app's links as the screen shows them");
+        equal(List.of("links\tallowed", "link\tplain.example.net\tnone", "link\ttaken.example\tverified"),
+                OpenByDefault.rows(dv, OTHER), "another app's links");
+
+        // Selecting a link: what getDomainVerificationUserState answers and link resolution use.
+        equal("link\tplain.example.net\tselected", OpenByDefault.apply(dv, OTHER, "select", "plain.example.net").get(1),
+                "another app selects a link");
+        check(OpenByDefault.rows(dv, PKG).contains("link\tplain.example.net\tnone\t" + OTHER + "\tselected"),
+                "the screen names the app that opens the link now");
+        List<String> rows = OpenByDefault.apply(dv, PKG, "select", "plain.example.net");
+        check(rows.contains("link\tplain.example.net\tselected"), "the user selects the link for this app: " + rows);
+        equal(DomainVerifications.APPROVAL_SELECTION, dv.approval(PKG, "plain.example.net"), "the selected app resolves the link");
+        equal(DomainVerifications.APPROVAL_NONE, dv.approval(OTHER, "plain.example.net"), "the other app's selection moved");
+        equal(DomainVerifications.DOMAIN_STATE_SELECTED, dv.snapshot(PKG).user().get("plain.example.net"),
+                "DomainVerificationUserState reports the selection");
+        check(OpenByDefault.rows(dv, OTHER).contains("link\tplain.example.net\tnone\t" + PKG + "\tselected"),
+                "the other app's screen names this app");
+        rows = OpenByDefault.apply(dv, PKG, "select", idnArgument);
+        check(rows.contains("link\t" + idnArgument + "\tselected"), "an internationalized link is selected by its argument");
+        equal(DomainVerifications.APPROVAL_SELECTION, dv.approval(PKG, idn), "the internationalized link resolves here");
+        refused(dv, PKG, "select", "taken.example", IllegalStateException.class, "a link another app verified");
+        equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "taken.example"), "the verified app keeps its link");
+        rows = OpenByDefault.apply(dv, PKG, "unselect", "plain.example.net");
+        check(rows.contains("link\tplain.example.net\tnone"), "the user removes the selection");
+        equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "plain.example.net"), "an unselected link opens elsewhere");
+
+        // Open supported links off withdraws every approval, verified ones too; on restores them.
+        equal("links\tdisallowed", OpenByDefault.apply(dv, PKG, "deny", null).get(0), "the user turns links off");
+        check(!dv.snapshot(PKG).linkHandlingAllowed(), "DomainVerificationUserState reports links off");
+        equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, "example.com"), "a verified link no longer opens here");
+        equal(DomainVerifications.APPROVAL_NONE, dv.approval(PKG, idn), "a selected link no longer opens here");
+
+        // The choices are the device's durable state.
+        DomainVerifications restarted = new DomainVerifications(packages, script, file, new Tasks());
+        restarted.start();
+        equal(OpenByDefault.rows(dv, PKG), OpenByDefault.rows(restarted, PKG), "the choices survive a restart");
+        equal("links\tallowed", OpenByDefault.apply(restarted, PKG, "allow", null).get(0), "the user turns links on");
+        equal(DomainVerifications.APPROVAL_VERIFIED, restarted.approval(PKG, "example.com"), "verified links open here again");
+        equal(DomainVerifications.APPROVAL_SELECTION, restarted.approval(PKG, idn), "the selection was kept while off");
+
+        // Anything else is refused before it changes the state.
+        dv = restarted;
+        refused(dv, PKG, "select", "undeclared.example", IllegalArgumentException.class, "an undeclared link");
+        refused(dv, PKG, "select", "a b.example", IllegalArgumentException.class, "an argument that is not encoded");
+        refused(dv, PKG, "select", "%zz.example", IllegalArgumentException.class, "a broken escape");
+        refused(dv, PKG, "select", "%ff.example", IllegalArgumentException.class, "an escape that is not UTF-8");
+        refused(dv, PKG, "select", null, IllegalArgumentException.class, "a selection without a link");
+        refused(dv, PKG, "allow", "example.com", IllegalArgumentException.class, "a switch with a link");
+        refused(dv, PKG, "grant", null, IllegalArgumentException.class, "an unknown operation");
+        refused(dv, PKG, null, null, IllegalArgumentException.class, "no operation");
+        refused(dv, "com.example.absent", "status", null, IllegalArgumentException.class, "an absent package");
+        refused(dv, "com.example.absent", "deny", null, IllegalArgumentException.class, "an absent package's switch");
+
+        // Arguments are safe on a command line and come back unchanged.
+        for (String name : List.of("example.com", "*.example.org", idn, "under_score.example", "per%cent.example",
+                "\"quote\".example", "a b")) {
+            String argument = OpenByDefault.encode(name);
+            check(argument.matches("[A-Za-z0-9.*%-]+"), "encoded as a plain argument: " + argument);
+            equal(name, OpenByDefault.decode(argument), "decoded back: " + argument);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         verifier(new File(args[0]), args[1].toCharArray());
         state(new File(args[2]));
+        openByDefault(new File(args[2]));
         System.out.println("AppLinksContracts all passed: " + checks + " checks");
     }
 }

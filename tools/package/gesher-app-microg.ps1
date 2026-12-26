@@ -30,6 +30,9 @@ if (-not $ProfileRoot) {
 $ProfileRoot = [IO.Path]::GetFullPath($ProfileRoot)
 $portableRoot = Get-GesherPortableRoot $RuntimeDir
 $downloadRoot = if ($portableRoot) { Join-Path $ProfileRoot 'downloads' } else { $env:TEMP }
+# The microG release -AutoDownload fetches (gesher.iss MicrogRelease and its URLs;
+# keep them together).
+$microgRelease = 'v0.3.19.252432'
 $marker = Join-Path $ProfileRoot 'microg.enabled'
 $packages = 'com.google.android.gms', 'com.android.vending', 'com.google.android.gsf'
 function Initialize-MicrogDefaults([string] $ProfileRoot) {
@@ -59,12 +62,12 @@ function Install-AuroraStore {
             $StoreApk
         } else {
             New-Item -ItemType Directory -Path $downloadRoot -Force | Out-Null
-            $tmp = Join-Path $downloadRoot "AuroraStore-4.8.4.apk"
+            $tmp = Join-Path $downloadRoot "AuroraStore-4.8.5.apk"
             if (-not (Test-Path $tmp)) {
                 Write-Host "Downloading Aurora Store..."
                 $partial = "$tmp.partial"
                 try {
-                    Invoke-WebRequest -Uri "https://auroraoss.com/downloads/AuroraStore/Release/AuroraStore-4.8.4.apk" -OutFile $partial -UseBasicParsing
+                    Invoke-WebRequest -Uri "https://auroraoss.com/downloads/AuroraStore/Release/AuroraStore-4.8.5.apk" -OutFile $partial -UseBasicParsing
                     Move-Item -LiteralPath $partial -Destination $tmp -Force
                 } finally {
                     if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
@@ -149,15 +152,69 @@ if ($Remove) {
     Write-Host (Get-GesherText 'microg_removed')
     return
 }
+# Publishes a download only once it is complete: a stopped or failed download
+# leaves no file that a later run would take as already downloaded.
+function Save-MicrogDownload([string] $Uri, [string] $Target) {
+    $partial = "$Target.partial"
+    try {
+        Invoke-WebRequest -Uri $Uri -OutFile $partial -UseBasicParsing
+        Move-Item -LiteralPath $partial -Destination $Target -Force
+    } finally {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
+    }
+}
 if ($AutoDownload) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $downloadDir = Join-Path $downloadRoot "gesher-microg-downloads"
+    # One folder per release: an APK cached by an earlier release's download is
+    # never staged (and recorded) as this one.
+    $downloadCache = Join-Path $downloadRoot "gesher-microg-downloads"
+    $downloadDir = Join-Path $downloadCache $microgRelease
     New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
+    # Earlier releases' downloads (and the unversioned files of releases before
+    # this layout) are never used again. Only the known download names, never
+    # recursively and never through a reparse point (a linked cache folder, or one
+    # in it, may point at someone else's files); a release folder goes once empty.
+    $downloadNames = 'com.google.android.gms.apk', 'com.android.vending.apk', 'com.google.android.gsf.apk' |
+        ForEach-Object { $_; "$_.partial" }
+    function Test-MicrogReparsePoint([string] $Path) {
+        return [bool]((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    }
+    # An APK passed explicitly (even a file in a cleaned folder) is used, never cleaned.
+    $passedApks = @($GmsCoreApk, $CompanionApk, $GsfProxyApk) | Where-Object { $_ } | ForEach-Object {
+        [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($_))
+    }
+    function Test-MicrogPassedApk([string] $Path) {
+        $full = [IO.Path]::GetFullPath($Path)
+        foreach ($passed in $passedApks) {
+            if ([string]::Equals($full, $passed, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        return $false
+    }
+    function Remove-MicrogDownloads([string] $Directory) {
+        foreach ($name in $downloadNames) {
+            $file = Join-Path $Directory $name
+            if ((Test-Path -LiteralPath $file -PathType Leaf) -and -not (Test-MicrogReparsePoint $file) -and
+                    -not (Test-MicrogPassedApk $file)) {
+                Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if (-not (Test-MicrogReparsePoint $downloadCache)) {
+        Remove-MicrogDownloads $downloadCache
+        Get-ChildItem -LiteralPath $downloadCache -Directory -Force | Where-Object {
+            $_.Name -match '^v[0-9.]+$' -and $_.Name -ne $microgRelease -and
+                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        } | ForEach-Object {
+            Remove-MicrogDownloads $_.FullName
+            # Never recursive: a folder that still holds anything else stays.
+            try { [IO.Directory]::Delete($_.FullName, $false) } catch { }
+        }
+    }
     if (-not $GmsCoreApk) {
         $gmsTarget = Join-Path $downloadDir 'com.google.android.gms.apk'
         if (-not (Test-Path $gmsTarget)) {
             Write-Host "Downloading official microG Services (GmsCore)..."
-            Invoke-WebRequest -Uri "https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.google.android.gms-252432034.apk" -OutFile $gmsTarget -UseBasicParsing
+            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/$microgRelease/com.google.android.gms-252432038.apk" $gmsTarget
         }
         $GmsCoreApk = $gmsTarget
     }
@@ -165,7 +222,7 @@ if ($AutoDownload) {
         $vendingTarget = Join-Path $downloadDir 'com.android.vending.apk'
         if (-not (Test-Path $vendingTarget)) {
             Write-Host "Downloading official microG Companion..."
-            Invoke-WebRequest -Uri "https://github.com/microg/GmsCore/releases/download/v0.3.17.252432/com.android.vending-84022634.apk" -OutFile $vendingTarget -UseBasicParsing
+            Save-MicrogDownload "https://github.com/microg/GmsCore/releases/download/$microgRelease/com.android.vending-85222538.apk" $vendingTarget
         }
         $CompanionApk = $vendingTarget
     }
@@ -173,7 +230,7 @@ if ($AutoDownload) {
         $gsfTarget = Join-Path $downloadDir 'com.google.android.gsf.apk'
         if (-not (Test-Path $gsfTarget)) {
             Write-Host "Downloading official GsfProxy..."
-            Invoke-WebRequest -Uri "https://github.com/microg/GsfProxy/releases/download/v0.1.0/GsfProxy.apk" -OutFile $gsfTarget -UseBasicParsing
+            Save-MicrogDownload "https://github.com/microg/GsfProxy/releases/download/v0.1.0/GsfProxy.apk" $gsfTarget
         }
         $GsfProxyApk = $gsfTarget
     }
@@ -271,7 +328,7 @@ try {
     $passed = @('GmsCoreApk', 'CompanionApk', 'GsfProxyApk' |
         Where-Object { $PSBoundParameters.ContainsKey($_) }).Count
     $stagedRelease = if ($Release) { $Release }
-        elseif ($AutoDownload -and -not $passed) { 'v0.3.17.252432' }
+        elseif ($AutoDownload -and -not $passed) { $microgRelease }
     if ($stagedRelease) {
         Set-Content -LiteralPath $releaseFile -Value $stagedRelease -Encoding ASCII
     } elseif (Test-Path -LiteralPath $releaseFile) {

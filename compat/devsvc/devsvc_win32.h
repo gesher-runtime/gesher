@@ -49,12 +49,16 @@ bool ClipboardHtml(std::u16string* html);
 // Replaces the clipboard's contents with `text` (CF_UNICODETEXT) and, when not
 // empty, `html` as CF_HTML on the shared owned OLE STA. Text presence is
 // explicit: absent text plus absent HTML clears; present empty text remains text.
+// A sensitive clip (ClipDescription.EXTRA_IS_SENSITIVE) carries Windows' formats
+// that keep it out of clipboard history and cloud sync (clipboard_publication.h).
 bool SetClipboard(const std::u16string& text, const std::u16string& html,
-                  uint32_t* written_sequence = nullptr, bool has_text = true);
+                  uint32_t* written_sequence = nullptr, bool has_text = true, bool sensitive = false);
 // GetClipboardSequenceNumber.
 uint32_t ClipboardSequence();
 // Stable foreground process identity (native creation FILETIME), false if unknown.
-bool ForegroundProcess(uint32_t* pid, uint64_t* created);
+// On failure `stage` names the step and `error` its Windows error, for diagnostics.
+bool ForegroundProcess(uint32_t* pid, uint64_t* created, const char** stage = nullptr,
+                       unsigned long* error = nullptr);
 // The server's Windows session: 0 unlocked, 1 locked, -1 unknown. Windows 10+.
 int SessionLockState();
 // True only after Windows reports this session locked, never just request submission.

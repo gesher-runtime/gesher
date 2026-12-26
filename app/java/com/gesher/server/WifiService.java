@@ -170,8 +170,10 @@ public final class WifiService extends IWindowsWifi.Stub {
     boolean current(Owner owner) {
         if (owner.system()) return true;
         ActivityTaskManagerService.ProcessRecord process = owner.process();
+        // Application.onCreate already runs before finishAttachApplication: Android
+        // admits its Wi-Fi calls, with the same UID, package and generation checks.
         return process != null && mAtm.callerProcess(owner.pid()) == process
-                && process.ready && process.thread != null && process.uid == owner.uid()
+                && mAtm.applicationRunning(process) && process.thread != null && process.uid == owner.uid()
                 && !process.dead && !process.exiting
                 && !process.pidSuperseded && process.packageCode == owner.code()
                 && owner.code().uid() == owner.uid() && mPm.get(owner.name()) == owner.code()

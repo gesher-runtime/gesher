@@ -1191,12 +1191,15 @@ bool MapSegments(Library* lib, const uint8_t* data, size_t size, int fd, uint64_
   if (options.use_reserved) {
     if (lib->map_size > options.reserved_size) {
       if (!options.reserved_hint) {
-        // bionic's text, including its first number (reserved_size - load_size, negative).
+        // bionic's text. Its first number is how many bytes are missing
+        // (load_size - reserved_size, positive), as ElfReader::ReserveAddressSpace
+        // prints it from Android 10 on; Android 9 and earlier printed the
+        // negative reserved_size - load_size.
         char message[256];
         // The name is the file's path, as bionic's ElfReader names it.
         std::snprintf(message, sizeof(message),
                       "reserved address space %zd smaller than %zd bytes needed for \"%s\"",
-                      static_cast<ssize_t>(options.reserved_size - lib->map_size),
+                      static_cast<ssize_t>(lib->map_size - options.reserved_size),
                       static_cast<ssize_t>(lib->map_size), lib->path.c_str());
         Fail(error, message);
         return false;

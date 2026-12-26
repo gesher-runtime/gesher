@@ -237,7 +237,12 @@ their identifiers and visibility rules, which Gesher does not keep.
 
 ## Data and execution
 
-`WindowsWifi` uses the Native Wi-Fi API in the system `wlanapi.dll`. Interface
+`WindowsWifi` uses the Native Wi-Fi API in the system `wlanapi.dll`. On the
+installed (protected) device, `system_server` runs inside an AppContainer where
+Windows denies `WlanOpenHandle`, so `system_server` relays these calls through
+`binderd` to the desktop-user media host (`gesher-media-host.exe`, Kind `kWifi`).
+All permission, location, redaction and user-approval checks remain in
+`WifiService` and `WifiConnections`. Interface
 identity comes from the Windows interface GUID/index, SSIDs retain their original
 bytes, and scan security comes from the received RSN/WPA information elements.
 The implementation does not parse localized shell output or run `netsh`.
@@ -271,7 +276,11 @@ remains `-1`, and `getConfiguredNetworks()` is empty.
 standalone applications sharing the system services' process. A package name
 alone does not grant system identity. The service rechecks installation,
 enabled state, lifetime, grants and AppOps when disclosing observations and
-before a pending native scan starts.
+before a pending native scan starts. As on Android, an application process is
+served from `bindApplication` on, so `Application.onCreate` (and the content
+providers installed before it) may call `WifiManager`; a process that was not
+yet bound, was rejected, exits, or whose package was replaced, disabled or is
+being removed is refused.
 
 - State, connection, DHCP and result queries require `ACCESS_WIFI_STATE`.
 - Scan admission requires `CHANGE_WIFI_STATE` and its allowed AppOp.

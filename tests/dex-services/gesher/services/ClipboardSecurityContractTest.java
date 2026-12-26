@@ -6,6 +6,7 @@ import android.app.AppOpsManager;
 import android.app.ContentProviderHolder;
 import android.content.AttributionSource;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ContentProvider;
 import android.content.Context;
 import android.content.ContextWrapper;
@@ -14,6 +15,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.os.PersistableBundle;
 import android.provider.OpenableColumns;
 import android.os.Binder;
 import com.gesher.server.ApkPackage;
@@ -95,6 +97,31 @@ public final class ClipboardSecurityContractTest {
             Binder.restoreCallingIdentity(((long)UID << 32) | (PID + 99));
             rejects(SecurityException.class, () -> h.api.getPrimaryClip(OWNER, null, 0, 0));
         } finally { Binder.restoreCallingIdentity(identity); }
+    }
+    private static ClipData marked(String text, boolean sensitive) {
+        ClipData clip = ClipData.newPlainText("marked", text);
+        PersistableBundle extras = new PersistableBundle();
+        extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, sensitive);
+        clip.getDescription().setExtras(extras);
+        return clip;
+    }
+    private static void sensitiveClips(ClipboardFixture h) throws Exception {
+        h.write("ordinary");
+        check(!h.nativeState.sensitive && "ordinary".equals(h.nativeState.text),
+                "A clip without EXTRA_IS_SENSITIVE is an ordinary Windows clip");
+        h.asOwner(() -> h.api.setPrimaryClip(marked("one-time code 271828", true), OWNER, "clipboard", 0, 0));
+        check(h.nativeState.sensitive && "one-time code 271828".equals(h.nativeState.text),
+                "A clip marked EXTRA_IS_SENSITIVE is written to Windows as sensitive");
+        h.asOwner(() -> {
+            ClipData read = h.api.getPrimaryClip(OWNER, "clipboard", 0, 0);
+            check(read != null && "one-time code 271828".contentEquals(read.getItemAt(0).getText()),
+                    "A sensitive clip is still pasted");
+        });
+        h.asOwner(() -> h.api.setPrimaryClip(marked("not secret", false), OWNER, "clipboard", 0, 0));
+        check(!h.nativeState.sensitive && "not secret".equals(h.nativeState.text),
+                "EXTRA_IS_SENSITIVE false is an ordinary Windows clip");
+        h.write("ordinary again");
+        check(!h.nativeState.sensitive, "The next ordinary clip is not sensitive");
     }
     private static void imeAndPermissions(ClipboardFixture h) throws Exception {
         h.nativeState.foreground = null;
@@ -419,6 +446,27 @@ public final class ClipboardSecurityContractTest {
         check(((Collection<?>)get(h.pm, "mPackageChanges")).size() == 1,
                 "Closed clipboard releases its package-change subscription, leaving AppOps");
     }
+    private static void scopedAttribution(ClipboardFixture h) throws Exception {
+        // Only the lease admission/liveness is synthetic. The actual scoped
+        // AppOps policy, normalization and recorded history run unchanged.
+        Class<?> sourceType = type("Zygote$StandaloneInput");
+        Object source = UNSAFE.allocateInstance(sourceType);
+        set(source, "pin", 1L);
+        Class<?> ownerType = type("PermissionPolicy$ScopedOwner");
+        Object scoped = make(ownerType, new Class<?>[]{type("PermissionPolicy"), sourceType,
+                ApkPackage.class, ApkPackage.class, java.util.function.BooleanSupplier.class},
+                h.pm.permissions(), source, h.owner, h.owner, (java.util.function.BooleanSupplier)() -> true);
+        Class<?>[] signature = {ownerType, int.class, boolean.class, String.class};
+        check((boolean)call(h.ops, "noteScopedClipboard", signature,
+                scoped, OP_WRITE_CLIPBOARD, true, "clipboard"), "Scoped note accepts the declared attribution");
+        check((boolean)call(h.ops, "noteScopedClipboard", signature,
+                scoped, OP_WRITE_CLIPBOARD, true, "undeclared"), "Undeclared tag falls back to no attribution");
+        var entries = h.ops.getOpsForPackage(h.owner.uid(), OWNER, new int[]{OP_WRITE_CLIPBOARD})
+                .get(0).getOps().get(0).getAttributedOpEntries();
+        check(entries.containsKey("clipboard") && entries.containsKey(null) && !entries.containsKey("undeclared"),
+                "Scoped AppOps history uses the retained manifest and discards unrecognized tags");
+    }
+
     public static int run(boolean binder) throws Exception {
         checks = 0;
         try (ClipboardFixture h = new ClipboardFixture(binder)) {
@@ -426,6 +474,8 @@ public final class ClipboardSecurityContractTest {
             h.asOwner(() -> check("wrapped sequence".contentEquals(h.api.getPrimaryClip(OWNER, null, 0, 0).getItemAt(0).getText()),
                     "All nonzero unsigned Windows sequence values are valid"));
             h.nativeState.sequence = 1;
+            scopedAttribution(h);
+            sensitiveClips(h);
             focusAndIdentity(h); imeAndPermissions(h); appOps(h); sourceAndStorage(h);
             nativeImageGrants(h, binder); clipboardUriGrants(h); retireDelegatedUriPublisher(h);
             callbackPolicyAndRetirement(h);

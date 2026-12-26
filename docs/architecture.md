@@ -237,8 +237,12 @@ All desktop scripts remain in `tools/package` and are installed by `gesher.iss`.
 
 | File | Responsibility |
 | --- | --- |
-| `gesher-control-panel.ps1` | View coordination, refresh, action admission/completion, update confirmation and close policy. |
-| `gesher-panel-view.ps1`, `gesher-panel-{dashboard,confirm,message}.xaml` | Window construction, literal localized resources, layout, styles and templates; no operations or event ownership. |
+| `gesher-control-panel.ps1` | Composition: bootstrap, shared state, window creation, event wiring and close policy. It dot-sources the `gesher-panel-<module>.ps1` modules below where their code runs. |
+| `gesher-panel-<module>.ps1` | One Control Center responsibility each: `private-desktop`, `logs`, `preferences`, `proxy`, `runtime`, `metadata`, `apps`, `refresh`, `access`, `requests`, `dialogs`, `updates`, `camera`, `storage`, `accounts`, `background-actions`, `install`, `app-actions`, `support`, `navigation`, `status`, `recents`, `device-settings`. They share the panel's script scope. |
+| `gesher-panel-view.ps1`, `gesher-panel-{dashboard,appinfo,confirm,message}.xaml` | Window construction, literal localized resources and layout; no operations or event ownership. The loader merges `gesher-panel-theme.xaml` into every window and replaces each `<page:Include Page="name"/>` of a view with `gesher-panel-page-<name>.xaml` before parsing, so a window keeps one element tree and one name scope. |
+| `gesher-panel-theme.xaml` | The shared brushes (named by Material role), styles and control templates of every Control Center window. |
+| `gesher-panel-page-<name>.xaml` | One Control Center screen each (home, settings, device, apps, allapps, notifications, battery, storage, bluetooth, google, store, camera, updates, about, recents). |
+| `gesher-android-{host,appinfo,appdata}.ps1`, `gesher-app-context-menu.ps1` | The Android shell's host status readers, App Info page and its data, and the app context menu. |
 | `gesher-panel-actions.ps1` | APK error propagation and background execution, including ConsoleHost/native handle ownership. |
 | `gesher-panel-native.ps1` | Native desktop and metadata monitoring helpers. |
 | `gesher-app.ps1` | Application/device command entry point and runtime/profile orchestration. |
@@ -254,7 +258,86 @@ The panel dot-sources the action module at the former definition site, supplying
 `PowerShell`, `Handle`, `Disposed` record; its result contains `Errors`. The panel
 owns admission, polling, disposal and feedback. Workers receive data, never WPF
 controls, retaining helper ordering, exit codes and temporary-file cleanup.
-A committing install is not stopped on close.
+The worker also carries a `Cancel` event. The owner assigns each helper host to
+a job of its own before the host runs (it is created suspended until then), and
+setting `Cancel` ends every process in that job. The private device service
+watches its caller, so it ends the device start or operator it was running for
+that caller, as it does when the user closes `gesher-launch`'s progress window.
+If Windows refuses the job, the operation still runs and a stop ends only its
+host. Work the service, Android's system server or an elevated helper had
+already begun may still complete.
+
+After a stop the owner reconciles desktop entries, under a time limit, and only
+while `gesher-app status` reports a running device; it reads the state again
+before each `list` or `sync-shortcuts`, which would start a stopped device.
+After a stopped install it removes the public shell's sync receipt, so the next
+`gesher-app start` (the Control Center's Start) or app launch synchronizes every
+package (see below); on a
+running device it also runs `sync-shortcuts` now and once more a few seconds
+later. After a stopped uninstall on a running device it reads the device's list
+for a few seconds and removes that package's desktop entry once the package is
+gone; the entry stays while the package is still listed. Errors in a stopped
+operation or its reconciliation are not shown: the refreshed dashboard shows
+the resulting state. A stopped microG change leaves the device stopped; its
+staged files replace the active ones only after every download and verification
+succeeded.
+
+The Control Center lists only the apps published in `<profile>\public-shell`.
+Its bootstrap publishes every installed package and then writes
+`.packages-synced-v1`; until that receipt exists, `gesher-app start` and every
+successful app launch run it again (any request starts a stopped device, so an
+upgraded device is often first started from an app's shortcut; issue 902). A
+launch publishes its own app's records before it returns, since `gesher-launch`
+reads them, and leaves the rest to a hidden `gesher-app public-shell-catch-up`
+process of its own: the launch's exit still means that the activity started
+(or, with `--wait`, that the app ended). That process inherits no handle or
+console, leaves the launch's job where Windows allows it (`gesher-launch`'s job
+does not; it ends the job only when the launch is cancelled before it returns),
+never prompts for a portable password and never elevates. It gives itself NUL
+standard handles (inherited by its helpers), works in the folder of
+`gesher-app.exe` rather than the launch's current directory, and drops the
+launch's `GESHER_LAUNCH_ERROR_FILE`. A launch from the elevated half of a split
+token ("Run as administrator") starts none, and such a process does nothing; an
+administrator without a split token (UAC off, the built-in Administrator) runs
+it from every launch. It skips the packages the launch just published, and it
+avoids starting a stopped device: right before the list, and before each package's receipt
+once it holds that package's publish lock (see below), it asks for the device's
+state, and it ends without an error once the device is no longer running (the
+user may have stopped it since the launch). An attempt that ended incomplete
+because a package's own receipt or registration failed is recorded in
+`.packages-sync-attempt` and holds later launches' attempts off for four hours,
+so a package that can never be published does not cost every launch a full
+synchronization. An attempt that could not reach the device (stopped, busy, a
+restarting service, locked portable data), whose device answered a package's
+request as busy, aborted, not ready or not active, that found the device no
+longer running when it read the state again before recording, or that was
+interrupted removes or leaves no record, so the next launch retries; `start`
+always retries, and a completed bootstrap removes the record. `.bootstrap.lock`
+(held for a whole bootstrap) and `.publish.lock` (held while an install,
+launch, `sync-shortcuts` or bootstrap asks the device for one package's receipt
+and runs `public-shell-helper` for it, and while an uninstall runs the helper's
+`remove`) are opened without sharing and deleted with their handle; taking one
+creates the cache folder, and a missing profile folder above it, as the helper
+did before. A catch-up that finds the bootstrap lock held leaves the work to
+its holder; `start` waits up to two minutes for it, reads the completion record
+again, and completes what it left (after a longer wait it reports a desktop
+integration failure, and the next `start` retries). Each registration waits up
+to 30 seconds for another, retrying every 20 milliseconds, so two processes
+never register the same package at once (each would find no record and name the
+second Start menu shortcut `Label (package)`). A loop that registers several
+packages (a bootstrap, or an install or `sync-shortcuts` of several) leaves the
+publish lock free for 150 milliseconds between two of them, so a single
+registration waiting for it (an install's or a launch's own) gets it at the
+next package rather than missing every short gap for its whole wait. A lock
+file that its last holder is still deleting refuses opens for a moment and is
+retried for up to two seconds. The Control Center's reconciliation after a
+stopped uninstall runs `public-shell-helper remove` directly, without these
+locks.
+
+Closing the window while an operation runs asks whether to stop it (Enter keeps
+waiting). If the user confirms, no new operation starts and the window closes
+once the worker and its reconciliation have finished, which can take up to
+about a minute. If not, the operation and the window both continue.
 
 Update orchestration stays with confirmation/rendering in the panel; transport
 and installer helpers already live in `gesher-update.ps1`. Further splitting

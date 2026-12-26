@@ -164,6 +164,57 @@ new VirtualKeyboard.InputManager())`) so that `KeyCharacterMap.load`,
 InputManagerGlobal for its strategy and throws a NullPointerException
 without an input service) work in apps.
 
+## Arrow keys as a touch joystick
+
+Many Android games move the player only with an on-screen joystick: they never
+read the DPAD keys the arrow keys send (#798). For such an app the user can
+make the arrow keys a finger on the touchscreen instead:
+
+```
+gesher-app keys PACKAGE touch [ANCHOR_X ANCHOR_Y RADIUS]   # percent; default 20 75 12
+gesher-app keys PACKAGE keys                               # DPAD keys again (the default)
+```
+
+The choice is saved per package as `arrows.<package>` in
+`<data>/system/app-keys.properties` (`com.gesher.app.input.ArrowTouchSetting`)
+and applies to the windows the app opens next (all of them from its next
+start).
+`WindowSession.attachInput` gives it to the activity windows'
+(`TYPE_BASE_APPLICATION`) input connections (`WindowInput.setArrowTouch`,
+`gesher_input_set_arrow_touch`); dialogs and popups keep arrow keys, which
+move their focus.
+
+`compat/input/arrow_joystick.h` (`ArrowJoystick`, run by `Translator`):
+
+- The first arrow pressed puts a finger down at the anchor (a fraction of the
+  client area: 20% from the left, 75% from the top by default) and drags it a
+  radius (12% of the client area's shorter side) in the arrow's direction;
+  two arrows make a diagonal of the same length, opposite arrows cancel out.
+  Releasing the last arrow lifts it. Auto-repeat does not move it.
+- While that finger is down, the left mouse button is a second finger (the
+  game's buttons can be clicked while moving), down to the button's release.
+- Ctrl, Alt or Windows with an arrow stays a DPAD key (shortcuts, text
+  editing), as do all arrows while the window has no size, and an arrow
+  pressed while a mouse button, a pen or a pinch holds the input; such an
+  arrow is a DPAD key to its release. The keypad's arrows (Num Lock off) are
+  arrows too.
+- Other mouse buttons, the wheel and a mouse cancel stay the mouse's; a
+  hovering mouse gets HOVER_EXIT before a finger comes down.
+- Losing focus lifts both fingers; the arrows' later releases send nothing,
+  nor does the rest of the left button's press. A canceled touch gesture
+  takes them too: the arrows still held put the finger down again at their
+  next change or auto-repeat, which also follows a resized window. With
+  every pointer in use, a finger that cannot come down is not down.
+- The contacts go through the touch path as the window's own do (reserved
+  Windows pointer ids `0x7fff0001` and `0x7fff0002`, which window contacts
+  never use), so they share Android pointer ids and one gesture with real
+  fingers on a touchscreen.
+
+Tests: `tools/test_arrow_joystick_contracts.py` (the joystick on the host, in
+ci.yml) and `input_probe`'s `TestArrowJoystick` (through `Translator`, on
+Windows). Not yet: a switch in the window menu or the Control Center, and
+keys other than the arrows (WASD, a second stick).
+
 ## Text input (ime track)
 
 Goal: text input like a native Windows app's: any keyboard layout, IMEs
@@ -225,6 +276,44 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
   (ISC_SHOWUICOMPOSITIONWINDOW cleared, GCS_RESULTSTR/COMPSTR/CURSORPOS/
   COMPATTR), WM_IME_CHAR, WM_UNICHAR, IMR_QUERYCHARPOSITION. Without an
   editor (or in a password field) the window has no input context.
+- **Legacy input-language hotkey in installed protected apps**: the
+  private service-account profile need not have the desktop user's
+  Alt+Shift assignment. The desktop resources helper publishes only whether
+  that user has assigned Left Alt+Shift to switching input languages, or
+  left it at Windows' default, which is Left Alt+Shift (refreshed with
+  the other desktop preferences, normally once a minute).
+  The focused Gesher HWND observes its own key messages before TSF filtering.
+  On a complete, otherwise unmodified shortcut (at the first release of
+  either key; with Alt still held, each further Shift tap is a shortcut of its
+  own, so Alt held and Shift tapped twice switches twice, as in Windows), it
+  first waits for Windows' own change, which can arrive just after the key-up
+  (until the next key press, or 150 ms). If Windows has neither changed the
+  thread layout nor queued its normal change request by then, it asks
+  Windows to select the next loaded input language via
+  WM_INPUTLANGCHANGEREQUEST. An unavailable or older desktop publication,
+  focus loss, other keys, right Alt/AltGr, or an ambiguous list (more than
+  one layout for a language) prevents this fallback. Native language change
+  messages and ordinary Android input keep their existing path. No global
+  hook, injected key, registry write or change to isolation. Win+Space
+  remains Windows' own selector.
+  - Windows regression: with two distinct input languages (e.g. English
+    and Hebrew) and Left Alt+Shift assigned in the desktop settings, bring
+    an installed, isolated Android app to the foreground. Switch both
+    ways using Alt+Shift, first in a text editor and then outside one;
+    check the Windows language indicator and type in the editor after each
+    switch. Repeat with the reversed press/release order and with Win+Space.
+    Alt+Shift+Tab, AltGr and ordinary shortcuts must not cause extra
+    switches. With the legacy assignment disabled, Alt+Shift must not
+    switch languages. The host contract test covers the chord and loaded
+    layout selection, not Windows' input service or foreground behavior.
+    `tests/windows/tracks/35-language-hotkey.ps1` (windowing shard) drives a
+    real Gesher window with SendInput: imeapp.apk in a single process with a
+    desktop publication written from the real `--desktop-locale` output,
+    en-US and he-IL loaded, and the Toggle setting assigned, unassigned, or
+    unassigned for Windows while the publication says assigned (the
+    fallback alone). It checks each switch, Alt held with Shift tapped twice
+    (two switches, as in Windows), Alt+Shift+Tab, AltGr+Shift and an unready
+    publication. It is not the installed protected runtime's private account.
 - **The caret**: CursorAnchorInfo's insertion marker through its matrix,
   less the window's origin on the display, is the window's caret
   (`WindowInput.setCaret`): the system caret (CreateCaret, hidden),
@@ -235,8 +324,10 @@ and InputMethodManager real enough for apps. ADR 0039 has the decisions.
   InputPane.TryShow through IInputPaneInterop::GetForWindow (looked up in
   combase.dll); TryHide when it hides it.
 - **Clipboard**: Ctrl+C/X/V go to TextView as KeyEvents and use Android's
-  clipboard service (`DeviceServices.ClipboardService`, in the services
-  domain); it is not Windows' clipboard yet.
+  clipboard service (`ClipboardService`, in the services domain), which is
+  Windows' clipboard both ways: text copied in Windows pastes in the app,
+  and the app's copy pastes in Windows (docs/services.md, ADR 0038; on the
+  installed device through the desktop-user media host).
 
 - **A watch on the window's thread** (`compat/input/thread_watch.cc`,
   started for each window the input method attaches to): it posts the
@@ -282,8 +373,7 @@ failed the password field (and the device run's conversion) and its app
 did not end on WM_CLOSE: the Microsoft IME hang above. The test job now has
 `timeout-minutes: 60` (ci.yml), so a hang fails fast.
 
-**Next** (if anything is left): the Windows clipboard (Ctrl+C/V use
-Android's clipboard service), TSF-only features (reconversion), IME insets
+**Next** (if anything is left): TSF-only features (reconversion), IME insets
 for the touch keyboard. The thread watch can stay: it costs one posted
 message a second and writes only when the thread hangs.
 

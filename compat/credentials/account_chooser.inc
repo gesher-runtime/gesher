@@ -9,7 +9,8 @@ enum {
   ACCOUNT_CHOOSER_ADD = 1002,
   ACCOUNT_CHOOSER_BRAND = 1003,
   ACCOUNT_CHOOSER_PROMPT = 1004,
-  ACCOUNT_CHOOSER_TIMER = 1
+  ACCOUNT_CHOOSER_TIMER = 1,
+  ACCOUNT_CHOOSER_WIDTH = 320 /* dialog units */
 };
 
 typedef struct {
@@ -20,6 +21,7 @@ typedef struct {
   enum GesherUiLanguage language;
   BOOL can_add;
   BOOL ended;
+  BOOL created;
   HFONT heading_font;
   HFONT brand_font;
   GesherHostTheme theme;
@@ -116,9 +118,16 @@ static HWND AccountChooserControl(HWND dialog, DWORD extra, const WCHAR* klass,
   return control;
 }
 
+/* A right-to-left layout keeps each control's size and moves it to the other side. */
+static int AccountChooserX(BOOL rtl_layout, int x, int width) {
+  return rtl_layout ? ACCOUNT_CHOOSER_WIDTH - x - width : x;
+}
+
 static BOOL AccountChooserCreateControls(HWND dialog, AccountChooserState* state) {
   GesherHostThemeInit(&state->theme, dialog);
   BOOL rtl = GesherUiRtl(state->language);
+  BOOL rtl_layout = rtl || GesherDesktopRtl();
+  if (rtl_layout) GesherSetNonclientRtl(dialog, TRUE);
   DWORD reading = rtl ? WS_EX_RTLREADING : 0;
   DWORD alignment = rtl ? SS_RIGHT : SS_LEFT;
   HWND brand = AccountChooserControl(dialog, reading, L"STATIC",
@@ -132,18 +141,19 @@ static BOOL AccountChooserCreateControls(HWND dialog, AccountChooserState* state
   // A package identifier remains LTR even when the host UI uses Hebrew.
   HWND package = AccountChooserControl(dialog, WS_EX_LTRREADING, L"STATIC",
       state->package_name, SS_LEFT | SS_ENDELLIPSIS, -1, 16, 58, 288, 18);
-  HWND list = AccountChooserControl(dialog, reading, L"LISTBOX", L"",
+  HWND list = AccountChooserControl(dialog, reading | (rtl ? WS_EX_RIGHT : 0), L"LISTBOX", L"",
       WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
       ACCOUNT_CHOOSER_LIST, 16, 82, 288, 126);
   HWND select = AccountChooserControl(dialog, 0, L"BUTTON",
       GesherUiText(state->language, "chooser_select"),
-      WS_TABSTOP | BS_OWNERDRAW, IDOK, 140, 218, 80, 22);
+      WS_TABSTOP | BS_OWNERDRAW, IDOK, AccountChooserX(rtl_layout, 140, 80), 218, 80, 22);
   HWND cancel = AccountChooserControl(dialog, 0, L"BUTTON",
       GesherUiText(state->language, "chooser_cancel"),
-      WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 228, 218, 76, 22);
+      WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, AccountChooserX(rtl_layout, 228, 76), 218, 76, 22);
   HWND add = state->can_add ? AccountChooserControl(dialog, 0, L"BUTTON",
       GesherUiText(state->language, "chooser_add"),
-      WS_TABSTOP | BS_OWNERDRAW, ACCOUNT_CHOOSER_ADD, 16, 218, 114, 22) : NULL;
+      WS_TABSTOP | BS_OWNERDRAW, ACCOUNT_CHOOSER_ADD, AccountChooserX(rtl_layout, 16, 114),
+      218, 114, 22) : NULL;
   if (!brand || !prompt || !package || !list || !select || !cancel
       || (state->can_add && !add)) {
     return FALSE;
@@ -164,6 +174,7 @@ static INT_PTR CALLBACK AccountChooserDialog(HWND dialog, UINT message, WPARAM w
       AccountChooserFinish(dialog, state, -1);
       return FALSE;
     }
+    state->created = TRUE;
     if (!AccountChooserCreateControls(dialog, state)) {
       AccountChooserFinish(dialog, state, -1);
       return FALSE;
@@ -184,6 +195,12 @@ static INT_PTR CALLBACK AccountChooserDialog(HWND dialog, UINT message, WPARAM w
     if (SetTimer(dialog, ACCOUNT_CHOOSER_TIMER, 250, NULL) == 0) {
       AccountChooserFinish(dialog, state, -1);
       return FALSE;
+    }
+    /* The system server runs in the background, and Windows may refuse it the
+     * foreground: a dialog it cannot raise flashes on the taskbar instead. */
+    if (!SetForegroundWindow(dialog)) {
+      FLASHWINFO flash = {sizeof(flash), dialog, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+      FlashWindowEx(&flash);
     }
     SetFocus(cancel);
     return FALSE;
@@ -241,7 +258,8 @@ static INT_PTR CALLBACK AccountChooserDialog(HWND dialog, UINT message, WPARAM w
 }
 
 static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
-        jboolean can_add, jobject is_active, jstring prompt, BOOL intent_choice, jbooleanArray enabled) {
+        jboolean can_add, jobject is_active, jstring prompt, BOOL intent_choice, jbooleanArray enabled,
+        DWORD owner_pid) {
   if (!RequireServer(env)) return -1;
   if (package_name == NULL || labels == NULL || is_active == NULL) {
     Fail(env, "java/lang/IllegalArgumentException", "Missing account chooser input");
@@ -304,7 +322,7 @@ static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
   DLGTEMPLATE* dialog = (DLGTEMPLATE*)buffer.words;
   dialog->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT;
   dialog->dwExtendedStyle = GesherUiRtl(state.language) ? WS_EX_RTLREADING : 0;
-  dialog->cx = 320;
+  dialog->cx = ACCOUNT_CHOOSER_WIDTH;
   dialog->cy = 248;
   WORD* at = (WORD*)(dialog + 1);
   *at++ = 0; /* No menu. */
@@ -320,9 +338,17 @@ static jint ChoiceDialog(JNIEnv* env, jstring package_name, jobjectArray labels,
   for (SIZE_T i = 0; i < title_chars; ++i) *at++ = title[i];
   *at++ = 9;
   for (SIZE_T i = 0; i < sizeof(font) / sizeof(font[0]); ++i) *at++ = font[i];
+  /* Owned by the requesting app's window (compat/windows/dialog_owner.h): an app
+   * whose thread waits for the answer (the camera source question) otherwise
+   * looks frozen while the dialog sits behind it. */
+  HWND owner = GesherDialogOwner(owner_pid);
   /* A DialogBox failure can also return zero. Only an explicit dialog action
    * sets state.result, so a window-creation failure cannot select row zero. */
-  DialogBoxIndirectParamW(GetModuleHandleW(NULL), dialog, NULL, AccountChooserDialog, (LPARAM)&state);
+  DialogBoxIndirectParamW(GetModuleHandleW(NULL), dialog, owner, AccountChooserDialog,
+      (LPARAM)&state);
+  /* A shown dialog that ended without the user's action (its owner window was
+   * destroyed with it) is a cancel, not a missing dialog. */
+  if (state.created && !state.ended) state.result = -1;
   jint result = state.result;
   AccountChooserFree(&state);
   return result;
@@ -333,7 +359,7 @@ JNIEXPORT jint GESHER_NATIVE
 Java_com_gesher_server_AccountChooser_nativeChoose(JNIEnv* env, jclass cls,
         jstring package_name, jobjectArray labels, jboolean can_add, jobject is_active) {
   (void)cls;
-  return ChoiceDialog(env, package_name, labels, can_add, is_active, NULL, FALSE, NULL);
+  return ChoiceDialog(env, package_name, labels, can_add, is_active, NULL, FALSE, NULL, 0);
 }
 
 JNIEXPORT jboolean GESHER_NATIVE
@@ -349,11 +375,13 @@ Java_com_gesher_server_IntentChooser_nativeAvailable(JNIEnv* env, jclass cls) {
 
 JNIEXPORT jint GESHER_NATIVE
 Java_com_gesher_server_IntentChooser_nativeChoose(JNIEnv* env, jclass cls,
-        jstring requester, jstring title, jobjectArray labels, jbooleanArray enabled, jobject is_active) {
+        jstring requester, jstring title, jobjectArray labels, jbooleanArray enabled,
+        jint owner_pid, jobject is_active) {
   (void)cls;
   if (title == NULL || enabled == NULL) {
     Fail(env, "java/lang/IllegalArgumentException", "Missing intent chooser title");
     return -3;
   }
-  return ChoiceDialog(env, requester, labels, JNI_FALSE, is_active, title, TRUE, enabled);
+  return ChoiceDialog(env, requester, labels, JNI_FALSE, is_active, title, TRUE, enabled,
+      owner_pid > 0 ? (DWORD)owner_pid : 0);
 }

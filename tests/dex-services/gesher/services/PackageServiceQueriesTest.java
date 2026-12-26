@@ -270,6 +270,39 @@ public final class PackageServiceQueriesTest {
         require(service.hasSystemFeature(PackageManager.FEATURE_WEBVIEW, 0) == (webView != null),
                 "WebView feature disagrees with the WebView2 Runtime (" + webView + ")");
 
+        // The feature follows verifier capability, independently of current enrollment.
+        try {
+            Class<?> credential = Class.forName("com.gesher.server.DeviceCredential");
+            java.lang.reflect.Method system = credential.getDeclaredMethod("system");
+            java.lang.reflect.Method supported = credential.getDeclaredMethod("supported");
+            system.setAccessible(true);
+            supported.setAccessible(true);
+            boolean secureLockScreen = (Boolean) supported.invoke(system.invoke(null));
+            require(service.hasSystemFeature(PackageManager.FEATURE_SECURE_LOCK_SCREEN, 0)
+                            == secureLockScreen,
+                    "Secure lock screen feature disagrees with credential-verifier capability");
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Cannot query credential-verifier capability", e);
+        }
+        // FEATURE_FINGERPRINT follows the system server's fingerprint reader (ADR 0100):
+        // a reader the Windows Biometric Framework lists, enrolled or not; none without
+        // natives or in the protected runtime. CI runners have no reader.
+        try {
+            Class<?> reader = Class.forName("com.gesher.server.WindowsFingerprint");
+            java.lang.reflect.Method system = reader.getDeclaredMethod("system");
+            java.lang.reflect.Method availability = reader.getDeclaredMethod("availability");
+            system.setAccessible(true);
+            availability.setAccessible(true);
+            Object fingerprint = system.invoke(null);
+            int state = fingerprint == null ? 1 /* NO_HARDWARE */
+                    : (Integer) availability.invoke(fingerprint);
+            require(service.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT, 0)
+                            == (state == 0 /* AVAILABLE */ || state == 2 /* NOT_ENROLLED */),
+                    "Fingerprint feature disagrees with the fingerprint reader (" + state + ")");
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Cannot query the fingerprint reader", e);
+        }
+
         int[] hardware;
         try {
             hardware = com.gesher.server.WindowsHost.hardwareSummary();
@@ -316,11 +349,21 @@ public final class PackageServiceQueriesTest {
                 PackageManager.FEATURE_CAMERA_EXTERNAL,
                 PackageManager.FEATURE_CAMERA_FLASH,
                 PackageManager.FEATURE_USB_HOST,
-                PackageManager.FEATURE_NFC,
-                PackageManager.FEATURE_SECURE_LOCK_SCREEN,
+                PackageManager.FEATURE_NFC_HOST_CARD_EMULATION,
                 PackageManager.FEATURE_VERIFIED_BOOT}) {
             require(!service.hasSystemFeature(absent, 0), "Unimplemented feature claimed: " + absent);
         }
+        // NFC: android.hardware.nfc only while a reader the user marked as the PC's NFC
+        // reader is present; CI runners have none
+        // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
+        int nfcReaders;
+        try {
+            nfcReaders = com.gesher.server.WindowsNfc.readerCount();
+        } catch (LinkageError e) {
+            nfcReaders = -1;
+        }
+        require(service.hasSystemFeature(PackageManager.FEATURE_NFC, 0) == (nfcReaders > 0),
+                "NFC feature disagrees with the readers counted as NFC (" + nfcReaders + ")");
         // Cameras: FEATURE_CAMERA for one configured as rear, FEATURE_CAMERA_FRONT for the
         // others (a PC's camera faces the user, CONTRIBUTING.md); none without natives.
         // While the Control Center's image setting is on, the selected-image camera

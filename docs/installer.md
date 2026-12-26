@@ -25,10 +25,55 @@ packages from the same verified runtime suppliers. The release publisher checks
 the exact versioned filenames and both checksums before uploading the assets.
 
 Extract the complete `GesherPortable` folder and open `Gesher.exe`. `App` contains
-the runtime, while `Data` contains the Android profile, installed apps, settings
-and logs. A `portable.marker` file declares the mode; an unrelated folder named
+the runtime, while `Data/portable-data.gsh` contains an authenticated encrypted
+snapshot of installed apps, their data, accounts and software keystore records.
+Public presentation metadata is kept separately in `Data/public-shell`.
+A `portable.marker` file declares the mode; an unrelated folder named
 `Data` does not. `GESHER_PROFILE` remains an explicit profile override. Stop the
-Gesher device and close its apps before copying the folder or removing a drive.
+Gesher device with `gesher-app shutdown` and wait for success before copying the
+folder or removing a drive. First password setup also requires Windows
+administrator consent, since it can encrypt/export an existing private profile.
+Opening a stopped profile or a copy asks for its password. Gesher cannot
+recover a forgotten password. A failed save keeps the prior snapshot and the
+latest private working data on this PC; reconnect/fix the drive and retry before
+moving the folder.
+
+Apps run through the installed protected Windows runtime, using a private local
+working profile and AppContainer isolation. The portable drive receives the
+encrypted snapshot. The protected runtime and all-users WebView2 are host
+prerequisites and require Windows administrator consent when installed.
+Extracting or updating the portable package never installs the protected
+runtime. While a portable Control Center's device status reports that the
+runtime's service does not exist (`ERROR_SERVICE_DOES_NOT_EXIST`, 1060) and
+`protected-runtime-setup.exe` is beside its runtime files, its home screen shows
+an "Install protected runtime" card. Only a press of that button runs
+`protected-runtime-setup.exe` elevated (the `runas` verb, so Windows asks for
+administrator approval), with the arguments the standard Setup gives it
+(`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=...`; the log is the profile's
+`logs\protected-runtime-setup.log`, which a diagnostics export collects). The
+Control Center stays responsive and its actions are disabled while Setup runs.
+A declined prompt is only reported in the status line; another exit code is
+shown with its code, or as the missing all-users WebView2 Runtime when the log
+gives that reason; after success the status refreshes and the Control Center
+offers to start the device. A standard installation shows no button: its Setup
+installs the runtime itself and fails if it could not, so running Setup again
+repairs it. Updating the portable package does not update an installed protected
+runtime either, and operations added in newer versions can fail against an older
+one. So when the runtime is installed and its version is older than the portable
+package's (the runtime's `DisplayVersion` in its Inno Setup uninstall key
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D1A18A54-DB1F-44C8-BD7E-1402AF2E9531}_is1`,
+64-bit view, against `gesher-version.ini` beside the runtime files, both read
+without elevation and only on a full dashboard refresh, never by the live status
+refresh), the home screen shows an "Update protected runtime" card instead. Its
+button runs the same `protected-runtime-setup.exe` command the same way, with
+the update's texts. The runtime's Setup stops the installed runtime before
+replacing it, which stops a running device and its apps, so with the device
+running the Control Center asks first; after success it offers to start the
+device. An unreadable or unparsable version on either side, an equal version or
+a newer installed runtime shows no card (`gesher-panel-protected-runtime.ps1`,
+`tests/windows/shell/ControlPanelProtectedRuntimeChecks.ps1`). A copied
+profile preserves Android data and keys, but Windows document/drive selections
+and app-isolation exceptions require fresh consent on the destination PC.
 
 Setup also offers a portable mode (`/PORTABLE /DIR=<runtime-directory>`), with a
 flat runtime layout. Updating an extracted ZIP targets its existing `App`
@@ -48,8 +93,8 @@ dynamic-shortcut data and internal intents remain in the profile. External-brows
 sign-in callbacks that need a custom host URL protocol are not newly registered
 by portable mode. Notifications can still create per-user Windows AppUserModelID
 metadata; this mode does not promise that Windows or apps leave no host records.
-WebView2 and other host prerequisites must already be available. Android apps
-retain the Windows user's access, as described in the bundled security notice.
+Host prerequisites must be available. Apps are isolated by default; an explicit
+per-app isolation exception requires the existing elevated Windows confirmation.
 
 CI separately tests the actual packaged Windows/ART runtime: Hello, APK
 installation and launch, copying a populated profile while the original remains,
@@ -75,8 +120,49 @@ offers the update, checked (a silent run keeps `/TASKS`, `/MERGETASKS` and the
 previous choice, and goes on without the optional downloads if they fail).
 `gesher-app-microg.ps1` records the release right after staging: the `-Release`
 Setup passes with its own downloads, or the one `-AutoDownload` fetches when no
-APK is passed; staging other APKs or `-Remove` clears it. The update replaces only the verified APK slots, keeping
-microG's data and accounts.
+APK is passed; staging other APKs or `-Remove` clears it. `-AutoDownload` keeps
+its downloads in one folder per release (`gesher-microg-downloads\<release>` in
+`%TEMP%`, or in a portable profile's `downloads`) and deletes earlier releases'
+downloaded APKs, so an APK cached for an earlier release is never staged, or
+recorded, as the current one. It deletes only its own download names, never
+recursively, and never through a linked (reparse-point) cache or release folder.
+The update replaces only the verified APK slots, keeping
+microG's data and accounts. A microG the user ran unisolated starts isolated
+again after the update, since its authorization names the earlier APK, and needs
+a new approval (see [sandbox.md](sandbox.md)).
+
+## Aurora Store on update
+
+Setup offers the Aurora Store installation unchecked, as before, unless the
+profile it installs into already records Aurora Store as installed (issue 892).
+It reads the record the Control Center's Store page and app list read: the
+public shell's `<profile>\public-shell\com.aurora.store\metadata.properties`,
+where `<profile>` is `GESHER_PROFILE` when set, otherwise
+`%LOCALAPPDATA%\Gesher` (the profile `gesher-app-microg.ps1 -InstallStore`
+installs into; Setup runs unelevated as the same user). The device writes that
+record once an install is committed (also one committed by Aurora Store itself
+or another store) and deletes it with the package. The device's own package
+list is protected data that Setup does not read, and Setup does not start
+Gesher to ask it. Only a complete record hides the task: one with both
+`format=Gesher public shell v1` and `package=com.aurora.store` lines.
+Anything else keeps the offer: no record (an upgrade from Gesher 0.3 or
+earlier, or a device that has not published its apps since an upgrade, issue
+902), a record Setup cannot read, or other content. Setup's log says which way
+it decided (`Aurora Store is installed (...)` or `Aurora Store is not recorded
+as installed (...)`).
+
+A hidden task is not processed at all: `/TASKS="aurora"` (or `/MERGETASKS`) in
+a silent run installs nothing when Aurora Store is recorded as installed, as
+`/TASKS="microg"` installs nothing when microG is already staged. A fresh
+install, with no profile yet, has no record, so it offers the task. A record
+that a removal failed to delete (desktop cleanup never fails a removal) would
+hide the task, as it keeps Aurora Store listed in the Control Center. Aurora
+Store can still be reinstalled from its APK (`gesher-app install`).
+
+The package job's installer test checks both sides from Setup's log: a fresh
+install offers the task, and an update over a profile with a complete record
+does not. `tools/test_control_center_ui.py` holds Setup's record path and
+lines to the ones the device writes and the Control Center reads.
 
 ## Optional downloads that fail
 
@@ -227,11 +313,14 @@ Nothing is installed without the user's consent (issue 519,
 
 1. A small progress window (the splash's painting: the file's name, "Reading…")
    while `gesher-app.ps1 apk-info "<file>" "<report>" "<snapshot directory>"`
-   copies the installation inputs to a private directory and reads the copy
-   without installing it or starting the device: its package, versionCode,
-   versionName, label and icon,
-   the installed versionCode and versionName when the package is installed, and
-   whether its recorded desktop shortcut is there. A file that cannot be read
+   copies the installation inputs to a private directory and reads the copy's
+   package, versionCode, versionName, label and icon without installing it.
+   This desktop process uses `public-shell/desktop/apk-info-data` under the
+   profile for ART and system properties, so the migrated device data can
+   stay sealed. The native launcher queries the private device for the installed
+   version before deciding whether to show the prompt. If the report identifies
+   an existing desktop shortcut, the prompt omits the option to create one.
+   A file that cannot be read
    (not an app, an encrypted `.apkm`) ends here with the error dialog.
 2. The same versionCode is installed: no dialog; gesher-launch runs
    `launch <package>`, as the app's Start menu shortcut does, with its splash.
@@ -299,7 +388,7 @@ menu shortcut, as a launcher lists it
 | Shortcut | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Gesher Apps\<label>.lnk` (FOLDERID_Programs; `<label> (<package>).lnk` if another app has that label) |
 | Command | `<app>\gesher-launch.exe launch <package>`, in `<app>` (an older Gesher without it: `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<app>\gesher-app.ps1" launch <package>`) |
 | Name | the app's label in the default locale (`android:label`, else the package name) |
-| Icon | `%LOCALAPPDATA%\Gesher\data\data\<package>\gesher-shell\icon.ico` |
+| Icon | `%LOCALAPPDATA%\Gesher\public-shell\<package>\icon.ico` (Gesher 0.3 and earlier: `%LOCALAPPDATA%\Gesher\data\data\<package>\gesher-shell\icon.ico`) |
 | AppUserModelID | `Gesher.App.<package>` (`System.AppUserModel.ID` in the link) |
 
 - **When**: `gesher-app install APK` (also Install in the
@@ -314,15 +403,37 @@ menu shortcut, as a launcher lists it
   through `PackageInstaller` removes them (ADR 0028's amendment). A failure never
   fails the install, the removal or the launch. `GESHER_SHORTCUTS=0` turns
   shortcuts off; runs from a build folder without `gesher-app.cmd` make none.
+- **Upgrading from Gesher 0.3 or earlier** (issue 902): those versions recorded
+  which shortcut was the app's in the device's data, which the desktop user's
+  public shell (`public-shell\<package>\shortcut.properties`) cannot read since
+  0.4. When an app's publication finds no record naming `<label>.lnk` but that
+  shortcut is this Gesher's shortcut of the package (it runs this install's
+  `gesher-launch.exe` with exactly `launch <package>` and carries
+  `Gesher.App.<package>`, read with `IShellLinkW` and its property store), it
+  updates that shortcut in place (target, this install's icon, AppUserModelID)
+  and records it, rather than making `<label> (<package>).lnk` beside it. A pair
+  that 0.4.0-0.4.3 left (the plain shortcut unrecorded, `<label>
+  (<package>).lnk` recorded) becomes the plain shortcut: the recorded one is
+  removed, as any replaced shortcut is. A package that no longer has a launcher
+  activity has that earlier shortcut removed, as its record's would be. A
+  shortcut of that name that is anything else (the user's own, another
+  program's or another package's, one without the AppUserModelID, one that runs
+  another program or another install, a link to another file) is never read as
+  the app's and is left as it is. Only `<label>.lnk` under the app's current
+  label is recognized: an earlier shortcut under a label the app no longer has
+  stays until the user removes it. Nothing is read or changed in portable Gesher
+  or with `GESHER_SHORTCUTS=0`.
 - **Desktop shortcut**: only when the user asks for one, with the check box of
   the [confirmation](#opening-an-apk-from-explorer) (`gesher-app install APK
   --desktop-shortcut`): the same link (target, arguments, icon, description,
   AppUserModelID) as `<Desktop>\<label>.lnk` (FOLDERID_Desktop; `<label>
   (<package>).lnk` when another file has that name), recorded as `desktop_link`
-  in `shortcut.properties`. Later launches, `sync-shortcuts` and updates keep the
+  with the identity and digest of the created shortcut in `shortcut.properties`.
+  Later launches, `sync-shortcuts` and updates keep the
   record but never make the link again: a desktop shortcut the user deleted stays
   deleted. Uninstalling the package (`gesher-app uninstall`, a `PackageInstaller`
-  removal, the Control Center) removes the recorded link, and only that path.
+  removal, the Control Center) removes the recorded link if its identity and
+  digest still match. A user replacement or edited shortcut stays in place.
   Never in portable Gesher or with `GESHER_SHORTCUTS=0` (the output says why); a
   failure to make it does not fail the install and is printed.
 - **Window icon without a shortcut**: the app's windows take the shortcut's
@@ -380,7 +491,9 @@ filter with BROWSABLE, e.g. `net.thunderbird.android:/oauth2redirect` or
   `http:` BROWSABLE) find `com.gesher.browser`, a synthetic package with a full
   browser's filter (`com.gesher.server.BrowserPackageSupport`); starting it opens
   the URL with Windows' default browser (`WindowsHost.openUrl`), as any http(s)
-  VIEW nothing else handles.
+  VIEW nothing else handles. An http(s) link that an installed app declares
+  can still be opened in that app from the Control Center's **Open a link in an
+  app** (docs/app-links.md), which runs the same `view` command.
 - **Mail, phone, messaging and map links**: `com.gesher.urihandlers`
   (`com.gesher.server.WindowsUriHandlers`) has one activity per Windows protocol
   handler: `mailto:` (VIEW, SENDTO), `tel:` (VIEW, DIAL), `sms:`/`smsto:` (VIEW,
@@ -408,6 +521,39 @@ filter with BROWSABLE, e.g. `net.thunderbird.android:/oauth2redirect` or
   handler), `mms:`, and `ACTION_SEND` of `message/rfc822` (attachments). These
   schemes are among those Gesher never registers for an Android app (below), so
   the handler is never Gesher itself.
+- **Add to calendar**: `com.gesher.urihandlers` also has
+  `WindowsCalendarActivity` ("Windows calendar app"), with AOSP Calendar's
+  `EditEventActivity` filter: `ACTION_INSERT` and `ACTION_EDIT` of
+  `vnd.android.cursor.item/event` or `vnd.android.cursor.dir/event`. It exists only
+  while the current user has a default app for `.ics` files (`AssocQueryStringW` on
+  the extension). A data-only request for `content://com.android.calendar/events`
+  matches with the type CalendarContract defines for that URI, since there is no
+  calendar provider to answer `getType`; a request naming an existing event
+  (`.../events/<id>`) has no handler. Starting it writes the event
+  (`com.gesher.server.CalendarEventIcs`: title, description, location, begin/end in
+  UTC or all-day dates, a valid RFC 5545 `RRULE`, attendees, availability and access
+  level, read as AOSP Calendar reads them; a repeating timed event is written in the
+  user's time zone, `DTSTART;TZID=` with a `VTIMEZONE` from Java's zone rules, so
+  that its rule repeats on the user's days and hours as AOSP expands it; the
+  `VTIMEZONE` gives a yearly transition as an `RRULE` in the form Microsoft's
+  iCalendar profile allows, `BYDAY` with one ordinal (1-4 or -1, the last) or a
+  positive `BYMONTHDAY`, and otherwise
+  one transition at a time, as for Israel's spring change, through the event's
+  `UNTIL` or `COUNT` and at most 20 years ahead, 30 for the yearly changes written
+  one at a time once the zone's listed changes have ended; past that horizon, in
+  zones with such changes (Israel, Gaza and Hebron, Egypt, Chile and parts of
+  Greenland), a calendar app may show a repetition an hour off near a clock change)
+  to a new
+  `.ics` file in the `calendar-events` folder of the desktop user's Gesher profile
+  (`GESHER_PROFILE`, such as the portable package's `Data`, otherwise
+  `%LOCALAPPDATA%\Gesher`) and opens it with `ShellExecuteExW`. The calendar app
+  reads the file at a time Gesher cannot observe, so it is kept for a day: each new
+  event first removes the event files there written more than a day before, and a
+  file no app opened is removed at once. The files of the last events therefore stay
+  until the next "Add to calendar" a day or more later, or until the profile is
+  removed (uninstalling removes `%LOCALAPPDATA%\Gesher`). The app gets no result
+  data, as from AOSP Calendar: the user saves or discards the event in the Windows
+  app.
 - **The way back**: `gesher-app install` (and launches that install or update)
   registers each custom scheme of the package's BROWSABLE VIEW filters as a URL
   protocol, per user:

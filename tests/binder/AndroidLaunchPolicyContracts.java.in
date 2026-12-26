@@ -1,0 +1,195 @@
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Locale;
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * Host contracts for AndroidLaunchPolicy (#733): the seapp_contexts inputs the
+ * package manager sends with an app's enrollment. The production class is
+ * compiled unchanged apart from its package and imports; ApkPackage is a
+ * stand-in exposing only what the policy reads (uid, verified system-addon
+ * status and the parsed manifest's target SDK).
+ */
+public final class AndroidLaunchPolicyContracts {
+    static final class Parsed {
+        private final int targetSdk;
+        Parsed(int targetSdk) { this.targetSdk = targetSdk; }
+        int getTargetSdkVersion() { return targetSdk; }
+    }
+
+    static final class ApkPackage {
+        final String packageName;
+        final Parsed parsed;
+        private final int uid;
+        private final boolean systemAddon;
+        private String sharedUser;
+        ApkPackage(String packageName, int uid, int targetSdk, boolean systemAddon) {
+            this.packageName = packageName;
+            this.uid = uid;
+            this.parsed = new Parsed(targetSdk);
+            this.systemAddon = systemAddon;
+        }
+        int uid() { return uid; }
+        boolean isSystemAddon() { return systemAddon; }
+        String sharedUserId() { return sharedUser; }
+        ApkPackage shared(String name) { sharedUser = name; return this; }
+    }
+
+    // PRODUCTION_POLICY
+
+    private static int checks;
+    private static int failures;
+
+    private static void check(boolean condition, String what) {
+        checks++;
+        if (!condition) {
+            failures++;
+            System.out.println("FAIL  " + what);
+        }
+    }
+
+    private static int packed(int appClass, int targetSdk) { return appClass << 16 | targetSdk; }
+
+    private static boolean rejects(Runnable action) {
+        try {
+            action.run();
+            return false;
+        } catch (IllegalArgumentException expected) {
+            return true;
+        }
+    }
+
+    public static void main(String[] args) {
+        ApkPackage app34 = new ApkPackage("example.modern", 10100, 34, false);
+        ApkPackage legacy = new ApkPackage("example.legacy", 10101, 23, false);
+        ApkPackage sharedNew = new ApkPackage("example.shared.a", 10102, 34, false);
+        ApkPackage sharedOld = new ApkPackage("example.shared.b", 10102, 25, false);
+        ApkPackage vending = new ApkPackage("com.android.vending", 10103, 34, true);
+        ApkPackage gms = new ApkPackage("com.google.android.gms", 10104, 35, true);
+        ApkPackage gsf = new ApkPackage("com.google.android.gsf", 10104, 30, true);
+        ApkPackage sharedPlain = new ApkPackage("example.joined", 10105, 34, false);
+        ApkPackage sharedAddon = new ApkPackage("example.joined.addon", 10105, 33, true);
+        ApkPackage spoof = new ApkPackage("com.google.android.gms", 10106, 34, false);
+        List<ApkPackage> installed = new ArrayList<>(List.of(app34, legacy, sharedNew, sharedOld,
+                vending, gms, gsf, sharedPlain, sharedAddon, spoof));
+
+        check(AndroidLaunchPolicy.of(installed, app34, "example.modern") == packed(1, 34),
+                "an ordinary app carries its own target SDK");
+        check(AndroidLaunchPolicy.of(installed, legacy, "example.legacy:remote") == packed(1, 23),
+                "a legacy app's second process carries the same policy");
+        // SharedUserSetting.fixSeInfoLocked: the lowest target SDK of the shared UID.
+        check(AndroidLaunchPolicy.of(installed, sharedNew, "example.shared.a") == packed(1, 25),
+                "a sharedUserId member takes the group's lowest target SDK");
+        check(AndroidLaunchPolicy.of(installed, sharedOld, "example.shared.b") == packed(1, 25),
+                "both sharedUserId members get one policy");
+        check(AndroidLaunchPolicy.of(List.of(sharedNew), sharedOld, "example.shared.b") == packed(1, 25),
+                "the launched package counts even when it is not in the snapshot");
+        // isPrivApp= and name= take precedence over the target SDK.
+        check(AndroidLaunchPolicy.of(installed, vending, "com.android.vending") == packed(2, 34),
+                "a verified system addon is privileged");
+        check(AndroidLaunchPolicy.of(installed, vending, "com.android.vending:background") == packed(2, 34),
+                "a privileged non-GMS process name stays priv_app");
+        check(AndroidLaunchPolicy.of(installed, gms, "com.google.android.gms") == packed(3, 30),
+                "GMS is gmscore_app with its shared UID's lowest target SDK");
+        check(AndroidLaunchPolicy.of(installed, gms, "com.google.android.gms.persistent") == packed(3, 30),
+                "the gms.* prefix selects gmscore_app");
+        check(AndroidLaunchPolicy.of(installed, gms, "com.google.android.gms:snet") == packed(3, 30),
+                "the gms:* prefix selects gmscore_app");
+        check(AndroidLaunchPolicy.of(installed, gsf, "com.google.android.gsf") == packed(3, 30),
+                "GSF is gmscore_app");
+        check(AndroidLaunchPolicy.of(installed, gms, "COM.GOOGLE.ANDROID.GMS") == packed(3, 30),
+                "libselinux compares names without case");
+        check(AndroidLaunchPolicy.of(installed, gms, "com.google.android.gmsx") == packed(2, 30),
+                "a name that only starts with the GMS package is priv_app");
+        // The shared user's private flags are the OR of its members' flags.
+        check(AndroidLaunchPolicy.of(installed, sharedPlain, "example.joined") == packed(2, 33),
+                "a shared UID with one system addon is privileged for every member");
+        check(AndroidLaunchPolicy.of(installed, spoof, "com.google.android.gms") == packed(1, 34),
+                "the GMS name alone, without a verified system addon, is an ordinary app");
+
+        check(AndroidLaunchPolicy.pack(1, 10000) == packed(1, 10000), "CUR_DEVELOPMENT fits the wire");
+        // Target SDK 0 is the manifest default of old applications; Android keeps it in seinfo
+        // (SELinuxMMAC) and seapp_contexts maps it to untrusted_app_25.
+        check(AndroidLaunchPolicy.pack(1, 0) == packed(1, 0) && packed(1, 0) != 0,
+                "target SDK 0 is a valid policy, distinct from the zero no-policy word");
+        check(rejects(() -> AndroidLaunchPolicy.pack(1, -1)), "a negative target SDK is refused");
+        check(rejects(() -> AndroidLaunchPolicy.pack(1, 0x10000)), "a target SDK beyond 16 bits is refused");
+        check(rejects(() -> AndroidLaunchPolicy.pack(0, 0)), "class 0 with SDK 0 is refused");
+        check(rejects(() -> AndroidLaunchPolicy.pack(4, 34)), "a class Gesher never produces is refused");
+        ApkPackage unset = new ApkPackage("example.unset", 10107, 0, false);
+        check(AndroidLaunchPolicy.of(List.of(unset), unset, "example.unset") == packed(1, 0),
+                "an application without a target SDK keeps its legacy policy");
+        ApkPackage zeroMember = new ApkPackage("example.shared.zero", 10108, 0, false);
+        ApkPackage modernMember = new ApkPackage("example.shared.modern", 10108, 34, false);
+        List<ApkPackage> zeroGroup = List.of(zeroMember, modernMember);
+        check(AndroidLaunchPolicy.of(zeroGroup, modernMember, "example.shared.modern") == packed(1, 0)
+                        && AndroidLaunchPolicy.of(zeroGroup, zeroMember, "example.shared.zero") == packed(1, 0),
+                "a sharedUserId member with target SDK 0 gives every member one legacy policy");
+        ApkPackage negative = new ApkPackage("example.negative", 10109, -1, false);
+        check(rejects(() -> AndroidLaunchPolicy.of(List.of(negative), negative, "example.negative")),
+                "a negative manifest target SDK is refused, not guessed");
+
+        sharedNew.shared("example.group");
+        sharedOld.shared("example.group");
+        AndroidLaunchPolicy.Session boot = new AndroidLaunchPolicy.Session(List.of(sharedNew, sharedOld));
+        check(boot.of(List.of(sharedNew), sharedNew, sharedNew.packageName) == packed(1, 25),
+                "removing the legacy member before either app launches keeps the boot SDK");
+        ApkPackage added = new ApkPackage("example.shared.added", 10102, 23, false).shared("example.group");
+        boot.admitted(added);
+        check(boot.of(List.of(sharedNew, added), added, added.packageName) == packed(1, 25),
+                "a newly installed legacy member joins the boot domain");
+        check(boot.of(List.of(sharedNew, added), sharedNew, sharedNew.packageName) == packed(1, 25),
+                "new processes of a live shared UID retain the same domain after install");
+        AndroidLaunchPolicy.Session reboot = new AndroidLaunchPolicy.Session(List.of(sharedNew, added));
+        check(reboot.of(List.of(sharedNew, added), sharedNew, sharedNew.packageName) == packed(1, 23),
+                "a new package-manager boot recomputes the shared UID minimum");
+        AndroidLaunchPolicy.Session emptyBoot = new AndroidLaunchPolicy.Session(List.of());
+        boolean missingAdmission = false;
+        try { emptyBoot.of(List.of(sharedNew), sharedNew, sharedNew.packageName); }
+        catch (IllegalStateException expected) { missingAdmission = true; }
+        check(missingAdmission, "a shared UID absent from trusted boot and admission state is refused");
+        emptyBoot.admitted(sharedNew);
+        emptyBoot.admitted(sharedOld);
+        check(emptyBoot.of(List.of(sharedNew, sharedOld), sharedOld, sharedOld.packageName) == packed(1, 34),
+                "a post-boot shared UID uses its first admitted member even before first launch");
+        emptyBoot.retired(List.of(sharedOld), sharedNew);
+        check(emptyBoot.of(List.of(sharedOld), sharedOld, sharedOld.packageName) == packed(1, 34),
+                "partial removal preserves the active shared group's first-admission SDK");
+        emptyBoot.retired(List.of(), sharedOld);
+        ApkPackage freshGroup = new ApkPackage("example.fresh.group", 10102, 35, false).shared("example.group");
+        emptyBoot.admitted(freshGroup);
+        check(emptyBoot.of(List.of(freshGroup), freshGroup, freshGroup.packageName) == packed(1, 35),
+                "a fresh group reusing the retired numeric UID gets its first member's SDK");
+        ApkPackage upgraded = new ApkPackage("example.modern", 10100, 35, false);
+        boot.admitted(upgraded);
+        check(boot.of(List.of(upgraded), upgraded, upgraded.packageName) == packed(1, 35),
+                "ordinary non-shared application updates do not freeze the old target SDK");
+        check(boot.of(List.of(app34), app34, app34.packageName) == packed(1, 34),
+                "an unrelated UID is unaffected by shared UID installs and removals");
+        zeroMember.shared("example.zero.group");
+        modernMember.shared("example.zero.group");
+        AndroidLaunchPolicy.Session zeroBoot = new AndroidLaunchPolicy.Session(zeroGroup);
+        check(zeroBoot.of(List.of(modernMember), modernMember, modernMember.packageName) == packed(1, 0),
+                "the boot shared-UID SDK zero remains a real policy after its legacy member is removed");
+        AndroidLaunchPolicy.Session nextZeroBoot = new AndroidLaunchPolicy.Session(List.of(modernMember));
+        check(nextZeroBoot.of(List.of(modernMember), modernMember, modernMember.packageName) == packed(1, 34),
+                "a fresh boot may raise the shared UID SDK after removal");
+        ApkPackage largeSdk = new ApkPackage("example.future", 10112, 65536, false).shared("example.future.group");
+        AndroidLaunchPolicy.Session futureBoot = new AndroidLaunchPolicy.Session(List.of(largeSdk, sharedOld));
+        check(futureBoot.of(List.of(largeSdk, sharedOld), sharedOld, sharedOld.packageName) == packed(1, 25),
+                "an unrelated SDK outside the wire range cannot fail package-manager boot");
+        check(rejects(() -> futureBoot.of(List.of(largeSdk), largeSdk, largeSdk.packageName)),
+                "an unrepresentable policy is refused only when that group launches");
+        emptyBoot.admitted(largeSdk);
+        check(rejects(() -> emptyBoot.of(List.of(largeSdk), largeSdk, largeSdk.packageName)),
+                "a committed package admission caches raw SDK and defers wire refusal to launch");
+        ApkPackage futureUpdate = new ApkPackage(sharedOld.packageName, 10102, 65536, false).shared("example.group");
+        futureBoot.admitted(futureUpdate);
+        check(futureBoot.of(List.of(futureUpdate), futureUpdate, futureUpdate.packageName) == packed(1, 25),
+                "a live group's representable snapshot does not pack its updated member SDK first");
+        System.out.println("AndroidLaunchPolicy contracts: " + checks + " checks, " + failures + " failures");
+        if (failures != 0) System.exit(1);
+    }
+}

@@ -138,12 +138,92 @@ links of unverified domains open in the default browser.
   it costs only that package its state, never the other packages' verification
   or the user's choices.
 
+## Open by default
+
+Android's Settings screen for an app's links (`AppLaunchSettings`) is the
+Control Center's **Open by default** screen (issue #887). An app reaches it with
+`Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS` and its `package:` URI (or the
+`APP_PACKAGE` extra): the Control Center comes to the front on that app's Open
+by default instead of its App info (`SettingsIntents`; the request record's
+third line, docs/services.md "Settings screens"), the calling activity is
+covered while it is shown and resumes, with any result it asked for, when it
+closes. The user also reaches it from App info ("Open by default"). It shows
+and changes the same state that `DomainVerificationManager` answers apps and
+that link resolution uses (`OpenByDefault` over `DomainVerifications`):
+
+- **Open supported links**: the link-handling preference
+  (`setDomainVerificationLinkHandlingAllowed`). Off, none of the app's links
+  opens in it, verified ones included, and its links cannot be changed (as in
+  Settings); `getDomainVerificationUserState().isLinkHandlingAllowed()` answers
+  false.
+- **Verified links** open in the app automatically and are shown fixed on: they
+  are the verifier's, not the user's, to change.
+- **Supported links**: every other web domain the app declares, each selected
+  or not (`setDomainVerificationUserSelection`; `DOMAIN_STATE_SELECTED`).
+  Selecting a link that another app has selected moves it here, as Settings'
+  "Add link" does; a link another app has verified names that app and cannot be
+  selected (`ERROR_UNABLE_TO_APPROVE`), as in Settings. A link that another app
+  opens now is shown with "Opens in" and that app's name.
+
+The desktop screen shows every supported link with its own check box, where
+Android lists the selected links and adds others through an "Add link" dialog;
+the choices and their effects are the same. Internationalized domains are shown
+as declared. The Control Center reads and writes the state with
+`gesher-app open-by-default PACKAGE [allow|deny | select DOMAIN | unselect DOMAIN]`
+(a `gesher` service transaction that only the host shell may call; DOMAIN as
+its rows encode it), in the background, and each control shows what the
+device answers. Choices are logged in the system server's log and kept in
+`data/system/domain-verification` like the rest of the state.
+
+## Open a link in an app
+
+A link that an app declares but has not verified, and that the user has not
+selected for it, opens in the PC's browser, as on Android. On a phone the user
+can still open such a link in the app, for example by choosing the app when it
+asks. A confirmation link that a payment app sends by email (issue #958) is the
+usual case: its site asks for it to be opened on the phone, and the PC's
+browser cannot help.
+
+The Control Center's **Settings > Apps > Open a link in an app** does this on
+the PC. The user pastes the link and selects **Find apps**. The Control Center
+lists the installed apps whose own filters open the link, and the chosen app
+gets it:
+
+- **Which links.** Only absolute `http` and `https` links with a host, at most
+  2048 characters. The pasted text is trimmed and passed on in its encoded
+  form: an internationalized host as punycode, spaces and quotes escaped. A
+  link with a user name and password, another scheme, or no scheme at all is
+  refused with a message, before the device is asked. Custom schemes already
+  reach their app from Windows (the URL protocols, docs/installer.md).
+- **Which apps.** `gesher-app view-targets URL` (`com.gesher.app.ViewTargets`)
+  asks the package manager, for each installed package, about the intent that
+  `view` starts: `ACTION_VIEW` of the link with `BROWSABLE`, restricted to that
+  package, as a default-only query (`MATCH_DEFAULT_ONLY`, as an activity
+  start). A package-restricted intent is not a domain verification intent, so
+  the package's own filters decide, by scheme, host and path, whatever the
+  verification state. Only exported activities count. A browser APK opens
+  every link and is listed too. The Windows browser and URI handler stand-ins
+  are not listed, since the PC's browser is where the link already opens. The
+  answer is one `view-targets TAB count TAB N` row, then a `view-targets TAB
+  app TAB PACKAGE` row for each package. The Control Center shows the apps by
+  their labels.
+- **No app.** When no installed app opens the link, the dialog says so. It
+  offers no forced open.
+- **Opening.** With one app listed, it is chosen at once. With several, the
+  user chooses. **Open** runs `gesher-app view PACKAGE URL`, the command an
+  app's URL protocol runs. The dialog closes once the activity has started, and
+  otherwise says that the link could not be opened. On a protected device,
+  `view` is an elevated command, so Windows may ask for administrator approval
+  first. Listing the apps is not elevated: on a protected device it is the
+  read-only operator command 18.
+
+Choosing an app here opens one link once. It does not change the app's Open by
+default state.
+
 ## Not implemented yet
 
-- A Control Center screen for "Open by default" (`APP_OPEN_BY_DEFAULT_SETTINGS`
-  opens the app's Control Center page) and a default-browser setting: users
-  cannot yet select domains, turn link handling off or choose a browser APK as
-  their default; privileged callers can change the first two through the API.
+- A default-browser setting: users cannot choose a browser APK as their
+  default.
 - Dynamic App Links (`setUriRelativeFilterGroups`, Android 15+ relative filters
   from `assetlinks.json`), `FLAG_ACTIVITY_REQUIRE_NON_BROWSER`/`_REQUIRE_DEFAULT`
   and `include` statements.
@@ -164,4 +244,21 @@ Binder service with Android's `IntentFilter`, `ResolveInfo` and
 a link through `sendIntentSender` and the host launch, and checks that browser
 APKs declaring a higher filter priority do not take an unapproved link from the
 Windows browser. Statement-list verdicts in the framework tests are
-fixtures.
+fixtures. The host contracts also run the Control Center's Open by default
+(`OpenByDefault`) against the production state: the rows the screen shows,
+selections moving between apps, a link another app verified refused, "Open
+supported links" off withdrawing every approval, persistence and argument
+encoding. `SpecialAccessTest` covers its `gesher` transaction and launcher rows,
+`SettingsIntentsTest` the routing of `APP_OPEN_BY_DEFAULT_SETTINGS`,
+`ControlCenterHost` the request record, and the Windows checks
+`ControlPanelRequestChecks.ps1` and `ControlPanelOpenByDefaultChecks.ps1` the
+Control Center's request handling, parsing, argument checks and WPF screen.
+`AppLinksResolutionFixture` also runs `ViewTargets` against production
+`PackageManagerService` resolution, before and after a host is verified: every
+app whose filters open a link is listed, a path-restricted filter only for its
+paths, an unexported activity and the Windows stand-ins never, and the listed
+app's `view` intent resolves to it. `private_device_launcher_test` covers the
+read-only `view-targets` route, and `ControlPanelOpenLinkChecks.ps1` covers
+the Control Center's link checks, its parsing of the rows, the launcher's
+process boundary (the link reaches `gesher-app` unchanged) and the WPF
+dialog.

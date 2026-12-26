@@ -19,7 +19,7 @@ Check 'services: a browser for apps that look for one (com.gesher.browser: VIEW 
   'BrowserIntentTest: starting VIEW http(s) for com.gesher.browser (package, component, implicit) delegates the URL to Windows',
   'BrowserIntentTest all passed')
 
-# Windows' mailto/tel/sms/geo protocol handlers as Android activities (WindowsUriHandlers):
+# Windows' mailto/tel/sms/geo protocol handlers and .ics app as Android activities (WindowsUriHandlers):
 # each resolves and opens exactly when this machine's Windows has a handler registered for
 # the scheme (AssocQueryStringW), and is ActivityNotFoundException otherwise. The opener is
 # replaced: nothing opens. The per-scheme lines show the runner's own associations.
@@ -30,6 +30,7 @@ Check 'services: mailto/tel/sms/geo resolve and open only through a registered W
   'UriHandlerIntentTest: tel Windows handler',
   'UriHandlerIntentTest: sms Windows handler',
   'UriHandlerIntentTest: geo Windows handler',
+  'UriHandlerIntentTest: calendar Windows .ics app',
   'UriHandlerIntentTest: CALL, mms and SEND message/rfc822 have no Windows handler activity',
   'UriHandlerIntentTest all passed')
 
@@ -50,6 +51,7 @@ Check 'services: Settings screens reach the Control Center or Windows Settings; 
   & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcpBrowser" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
     -Xint '-Xusejit:false' -cp (NoDrive "$Dir/services-tests.dex") gesher.services.SettingsIntentsTest (NoDrive "$Dir/components.apk")
 } @('SettingsIntentsTest: Settings screens reach the Control Center or Windows Settings',
+  'SettingsIntentsTest: the screen-lock setup opens Windows'' sign-in options and offers the root setup again',
   'SettingsIntentsTest: component enabled states are kept and applied',
   'SettingsIntentsTest: storage stats measure the app''s files',
   'SettingsIntentsTest all passed:')

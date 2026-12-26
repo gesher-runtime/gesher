@@ -18,28 +18,36 @@ import android.os.Process;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
  * The Windows protocol handlers of {@code mailto:}, {@code tel:}, {@code sms:} and
- * {@code geo:} as the activities of one host package, {@code com.gesher.urihandlers}, in the
- * way {@link BrowserPackageSupport} presents the Windows default browser.
+ * {@code geo:}, and the Windows calendar app, as the activities of one host package,
+ * {@code com.gesher.urihandlers}, in the way {@link BrowserPackageSupport} presents the
+ * Windows default browser.
  *
- * <p>An activity exists only while Windows has a handler registered for its scheme
- * ({@code AssocQueryStringW} with {@code ASSOCF_IS_PROTOCOL}, the current user's default).
- * Without one, {@code resolveActivity} is null and {@code startActivity} throws
- * {@code ActivityNotFoundException}, as on an Android device without a mail, dialer,
- * messaging or maps app. The filters are those of AOSP's own apps for the same intents:
- * Messaging's LaunchConversationActivity (VIEW and SENDTO of sms/smsto), Dialer (VIEW and
- * DIAL of tel), a mail composer (VIEW and SENDTO of mailto) and a maps viewer (VIEW of geo).
+ * <p>An activity exists only while Windows has a handler registered for it, the current
+ * user's default: for its scheme ({@code AssocQueryStringW} with {@code ASSOCF_IS_PROTOCOL}),
+ * or for the calendar, for {@code .ics} files. Without one, {@code resolveActivity} is null
+ * and {@code startActivity} throws {@code ActivityNotFoundException}, as on an Android device
+ * without a mail, dialer, messaging, maps or calendar app. The filters are those of AOSP's own
+ * apps for the same intents: Messaging's LaunchConversationActivity (VIEW and SENDTO of
+ * sms/smsto), Dialer (VIEW and DIAL of tel), a mail composer (VIEW and SENDTO of mailto),
+ * a maps viewer (VIEW of geo) and Calendar's EditEventActivity (INSERT and EDIT of
+ * {@code vnd.android.cursor.item/event} and {@code vnd.android.cursor.dir/event}).
  * Nothing of an app runs in this package: ActivityTaskManagerService hands
- * {@link #windowsUri(Intent)} to Windows' handler (WindowsHost.openUrl, ShellExecuteExW).
+ * {@link #windowsUri(Intent)} to Windows' handler (WindowsHost.openUrl, ShellExecuteExW),
+ * or for the calendar the event as an iCalendar file ({@link CalendarEventIcs},
+ * WindowsHost.openCalendarEvent).
  * ACTION_DIAL first shows Gesher's cancellable number confirmation; Windows' handler
  * may place the call as soon as it receives tel:, so its own confirmation is not assumed.
  *
  * <p>Not handled: ACTION_CALL (it places a call without the user's confirmation, which a
- * Windows handler does not promise), ACTION_DIAL without a number, mms/mmsto, and
- * ACTION_SEND of message/rfc822 (attachments need a MAPI client; none is offered here).
+ * Windows handler does not promise), ACTION_DIAL without a number, mms/mmsto,
+ * ACTION_SEND of message/rfc822 (attachments need a MAPI client; none is offered here), and
+ * editing an existing event ({@code content://com.android.calendar/events/<id>}): this PC
+ * has no Android calendar provider whose event a Windows app could edit.
  */
 public final class WindowsUriHandlers {
     public static final String PACKAGE = "com.gesher.urihandlers";
@@ -48,48 +56,62 @@ public final class WindowsUriHandlers {
     public static final int VERSION_CODE = 1;
     public static final String VERSION_NAME = "1.0";
 
-    /** One activity per Windows scheme. */
+    /** What Windows is asked about to know whether a handler exists. */
+    sealed interface WindowsAssociation permits UriScheme, FileType {}
+
+    /** A URI scheme; the handler receives a URI of this scheme. */
+    record UriScheme(String scheme) implements WindowsAssociation {}
+
+    /** A file type by its extension (".ics"); the handler opens a file of this type. */
+    record FileType(String extension) implements WindowsAssociation {}
+
+    /** The MIME types of CalendarContract events (CalendarProvider2.getType). */
+    static final String EVENT_ITEM_TYPE = "vnd.android.cursor.item/event";
+    static final String EVENT_DIR_TYPE = "vnd.android.cursor.dir/event";
+    /** CalendarContract.AUTHORITY. */
+    private static final String CALENDAR_AUTHORITY = "com.android.calendar";
+
+    /** One activity per Windows handler. */
     enum Handler {
-        MAIL("WindowsMailActivity", "Windows mail app", "mailto",
-                new String[] { Intent.ACTION_VIEW, Intent.ACTION_SENDTO }, "mailto"),
-        DIALER("WindowsDialerActivity", "Windows phone app", "tel",
-                new String[] { Intent.ACTION_VIEW, Intent.ACTION_DIAL }, "tel"),
-        MESSAGING("WindowsMessagingActivity", "Windows messaging app", "sms",
-                new String[] { Intent.ACTION_VIEW, Intent.ACTION_SENDTO }, "sms", "smsto"),
-        MAPS("WindowsMapsActivity", "Windows maps app", "geo",
-                new String[] { Intent.ACTION_VIEW }, "geo");
+        MAIL("WindowsMailActivity", "Windows mail app", new UriScheme("mailto"),
+                uriFilter(new String[] { Intent.ACTION_VIEW, Intent.ACTION_SENDTO }, "mailto")),
+        DIALER("WindowsDialerActivity", "Windows phone app", new UriScheme("tel"),
+                uriFilter(new String[] { Intent.ACTION_VIEW, Intent.ACTION_DIAL }, "tel")),
+        MESSAGING("WindowsMessagingActivity", "Windows messaging app", new UriScheme("sms"),
+                uriFilter(new String[] { Intent.ACTION_VIEW, Intent.ACTION_SENDTO }, "sms", "smsto")),
+        MAPS("WindowsMapsActivity", "Windows maps app", new UriScheme("geo"),
+                uriFilter(new String[] { Intent.ACTION_VIEW }, "geo")),
+        CALENDAR("WindowsCalendarActivity", "Windows calendar app", new FileType(".ics"),
+                calendarFilter());
 
         final String className;
         final String label;
-        /** The scheme Windows is asked about and receives. */
-        final String windowsScheme;
-        final String[] actions;
-        final String[] schemes;
+        final WindowsAssociation association;
+        /** A template: {@link #filter()} hands out copies, since IntentFilter is mutable. */
+        private final IntentFilter filter;
 
-        Handler(String simpleName, String label, String windowsScheme, String[] actions,
-                String... schemes) {
+        Handler(String simpleName, String label, WindowsAssociation association, IntentFilter filter) {
             this.className = PACKAGE + "." + simpleName;
             this.label = label;
-            this.windowsScheme = windowsScheme;
-            this.actions = actions;
-            this.schemes = schemes;
+            this.association = association;
+            this.filter = filter;
         }
 
         IntentFilter filter() {
-            IntentFilter filter = new IntentFilter();
-            for (String action : actions) filter.addAction(action);
-            filter.addCategory(Intent.CATEGORY_DEFAULT);
-            filter.addCategory(Intent.CATEGORY_BROWSABLE);
-            for (String scheme : schemes) filter.addDataScheme(scheme);
-            return filter;
+            return new IntentFilter(filter);
+        }
+
+        /** The scheme Windows' handler receives, for the handlers that receive a URI. */
+        String windowsScheme() {
+            return association instanceof UriScheme uri ? uri.scheme() : null;
         }
 
         static Handler forScheme(String scheme) {
             if (scheme == null) return null;
             String lower = scheme.toLowerCase(Locale.ROOT);
             for (Handler handler : values()) {
-                for (String s : handler.schemes) {
-                    if (s.equals(lower)) return handler;
+                if (handler.association instanceof UriScheme && handler.filter.hasDataScheme(lower)) {
+                    return handler;
                 }
             }
             return null;
@@ -103,15 +125,53 @@ public final class WindowsUriHandlers {
         }
     }
 
-    /** Windows: whether a handler is registered for a URI scheme (lower case). */
-    private final Predicate<String> mHasWindowsHandler;
+    /** AOSP's mail, dialer, messaging and maps apps: the actions on their schemes, browsable. */
+    private static IntentFilter uriFilter(String[] actions, String... schemes) {
+        IntentFilter filter = new IntentFilter();
+        for (String action : actions) filter.addAction(action);
+        filter.addCategory(Intent.CATEGORY_DEFAULT);
+        filter.addCategory(Intent.CATEGORY_BROWSABLE);
+        for (String scheme : schemes) filter.addDataScheme(scheme);
+        return filter;
+    }
 
     /**
-     * @param hasWindowsHandler Windows' answer for a scheme; null when this runtime has no
-     *     Windows natives, which is a device without any of these handlers
+     * AOSP Calendar's EditEventActivity alias (packages/apps/Calendar AndroidManifest.xml):
+     * EDIT and INSERT, CATEGORY_DEFAULT, of either event type. Its two filters differ only in
+     * the type, which one filter with both types matches alike.
      */
-    public WindowsUriHandlers(Predicate<String> hasWindowsHandler) {
-        mHasWindowsHandler = hasWindowsHandler;
+    private static IntentFilter calendarFilter() {
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_EDIT);
+        filter.addAction(Intent.ACTION_INSERT);
+        filter.addCategory(Intent.CATEGORY_DEFAULT);
+        try {
+            filter.addDataType(EVENT_ITEM_TYPE);
+            filter.addDataType(EVENT_DIR_TYPE);
+        } catch (IntentFilter.MalformedMimeTypeException impossible) {
+            throw new AssertionError(impossible);
+        }
+        return filter;
+    }
+
+    /** Windows: whether a handler is registered for a URI scheme (lower case). */
+    private final Predicate<String> mHasSchemeHandler;
+    /** Windows: whether a default app is registered for a file extension (".ics"). */
+    private final Predicate<String> mHasFileTypeHandler;
+
+    /**
+     * @param hasSchemeHandler Windows' answer for a scheme; null when this runtime has no
+     *     Windows natives, which is a device without any of these handlers
+     * @param hasFileTypeHandler Windows' answer for a file extension, likewise
+     */
+    public WindowsUriHandlers(Predicate<String> hasSchemeHandler, Predicate<String> hasFileTypeHandler) {
+        mHasSchemeHandler = hasSchemeHandler;
+        mHasFileTypeHandler = hasFileTypeHandler;
+    }
+
+    /** The scheme handlers only: no file type has a handler. */
+    public WindowsUriHandlers(Predicate<String> hasSchemeHandler) {
+        this(hasSchemeHandler, null);
     }
 
     public static boolean isHandlerPackage(String packageName) {
@@ -124,10 +184,18 @@ public final class WindowsUriHandlers {
     }
 
     private boolean available(Handler handler) {
-        Predicate<String> windows = mHasWindowsHandler;
+        Predicate<String> windows;
+        String name;
+        if (handler.association instanceof UriScheme uri) {
+            windows = mHasSchemeHandler;
+            name = uri.scheme();
+        } else {
+            windows = mHasFileTypeHandler;
+            name = ((FileType) handler.association).extension();
+        }
         if (windows == null) return false;
         try {
-            return windows.test(handler.windowsScheme);
+            return windows.test(name);
         } catch (RuntimeException failed) {
             // A failed query is not a registered handler.
             return false;
@@ -218,18 +286,15 @@ public final class WindowsUriHandlers {
         if (intent == null) return result;
         if (intent.getPackage() != null && !PACKAGE.equals(intent.getPackage())) return result;
         ComponentName component = intent.getComponent();
-        Handler handler;
         if (component != null) {
             // An explicit component is one handler, and the request must be one that handler
             // hands to Windows: windowsUri() derives the launched URI from the data scheme,
             // so a component whose filter the request does not match would launch another
             // handler's URI. Categories are not part of an explicit request.
             if (!PACKAGE.equals(component.getPackageName())) return result;
-            handler = Handler.forClass(component.getClassName());
-            if (handler == null || !available(handler)) return result;
-            String type = resolvedType != null ? resolvedType : intent.getType();
-            if (handler.filter().match(intent.getAction(), type, intent.getScheme(),
-                    intent.getData(), null, "gesher") < 0) {
+            Handler handler = Handler.forClass(component.getClassName());
+            if (handler == null || !available(handler)
+                    || match(handler, intent, resolvedType, null) < 0) {
                 return result;
             }
             ResolveInfo ri = new ResolveInfo();
@@ -237,21 +302,80 @@ public final class WindowsUriHandlers {
             result.add(ri);
             return result;
         }
-        handler = Handler.forScheme(intent.getScheme());
+        Handler handler = handlerFor(intent);
         if (handler == null) return result;
-        IntentFilter filter = handler.filter();
-        String type = resolvedType != null ? resolvedType : intent.getType();
-        int match = filter.match(intent.getAction(), type, intent.getScheme(), intent.getData(),
-                intent.getCategories(), "gesher");
+        int match = match(handler, intent, resolvedType, intent.getCategories());
         if (match < 0 || !available(handler)) return result;
         ResolveInfo ri = new ResolveInfo();
         ri.activityInfo = createActivityInfo(handler);
-        if ((flags & PackageManager.GET_RESOLVED_FILTER) != 0) ri.filter = filter;
+        if ((flags & PackageManager.GET_RESOLVED_FILTER) != 0) ri.filter = handler.filter();
         ri.match = match;
         ri.isDefault = true;
         ri.nonLocalizedLabel = handler.label;
         result.add(ri);
         return result;
+    }
+
+    /** The one handler whose filter can match an implicit {@code intent}, or null. */
+    private static Handler handlerFor(Intent intent) {
+        Handler byScheme = Handler.forScheme(intent.getScheme());
+        if (byScheme != null) return byScheme;
+        return isCalendarRequest(intent) ? Handler.CALENDAR : null;
+    }
+
+    /** IntentFilter.match of {@code handler}'s filter, with the request's type for it. */
+    private static int match(Handler handler, Intent intent, String resolvedType, Set<String> categories) {
+        String type = resolvedType != null ? resolvedType : intent.getType();
+        if (handler == Handler.CALENDAR) {
+            if (namesExistingEvent(intent.getData())) return IntentFilter.NO_MATCH_DATA;
+            if (type == null) type = eventsDirectoryType(intent.getData());
+        }
+        return handler.filter().match(intent.getAction(), type, intent.getScheme(),
+                intent.getData(), categories, "gesher");
+    }
+
+    /**
+     * Whether {@code intent} has the shape of a new-event request, before the filter decides:
+     * INSERT or EDIT with an event type, or with CalendarContract.Events.CONTENT_URI.
+     */
+    public static boolean isCalendarRequest(Intent intent) {
+        if (intent == null) return false;
+        String action = intent.getAction();
+        if (!Intent.ACTION_INSERT.equals(action) && !Intent.ACTION_EDIT.equals(action)) return false;
+        String type = intent.getType();
+        if (type != null) return EVENT_ITEM_TYPE.equals(type) || EVENT_DIR_TYPE.equals(type);
+        return eventsDirectoryType(intent.getData()) != null;
+    }
+
+    /**
+     * The type of {@code content://com.android.calendar/events}, which an app's data-only
+     * request leaves to ContentResolver.getType: that answer is CalendarProvider2's, and this
+     * PC has no calendar provider to give it. CalendarContract defines the type
+     * (CalendarProvider2.getType, EVENTS: "vnd.android.cursor.dir/event"), so the
+     * calendar handler's filter is matched with it; nothing else sees a provider or a type.
+     */
+    private static String eventsDirectoryType(Uri data) {
+        if (data == null || !"content".equals(data.getScheme())
+                || !CALENDAR_AUTHORITY.equals(data.getAuthority())) return null;
+        List<String> path = data.getPathSegments();
+        return path.size() == 1 && "events".equals(path.get(0)) && data.getQuery() == null
+                ? EVENT_DIR_TYPE : null;
+    }
+
+    /**
+     * AOSP Calendar edits the existing event whose id is the data's last path segment
+     * (EditEventActivity.getEventInfoFromIntent: Long.parseLong(data.getLastPathSegment())).
+     * There is no such event on this PC, so such a request has no handler.
+     */
+    private static boolean namesExistingEvent(Uri data) {
+        String last = data != null ? data.getLastPathSegment() : null;
+        if (last == null) return false;
+        try {
+            Long.parseLong(last);
+            return true;
+        } catch (NumberFormatException newEvent) {
+            return false;
+        }
     }
 
     /**
@@ -295,7 +419,7 @@ public final class WindowsUriHandlers {
                 String ssp = data.getEncodedSchemeSpecificPart();
                 if (ssp == null || ssp.isEmpty()) return null;
                 String fragment = data.getEncodedFragment();
-                return handler.windowsScheme + ":" + ssp + (fragment != null ? "#" + fragment : "");
+                return handler.windowsScheme() + ":" + ssp + (fragment != null ? "#" + fragment : "");
         }
     }
 

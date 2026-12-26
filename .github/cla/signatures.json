@@ -29,6 +29,26 @@
       "login": "Y-PLONI",
       "pr": 640,
       "signed_at": "2026-11-29T18:53:26.445Z"
+    },
+    {
+      "login": "shishkoM",
+      "pr": 781,
+      "signed_at": "2026-12-13T10:11:26.379Z"
+    },
+    {
+      "login": "eitan770123",
+      "pr": 790,
+      "signed_at": "2026-12-13T23:06:26.004Z"
+    },
+    {
+      "login": "Samlinb",
+      "pr": 891,
+      "signed_at": "2026-12-17T14:29:15.790Z"
+    },
+    {
+      "login": "idan313",
+      "pr": 898,
+      "signed_at": "2026-12-19T19:39:32.754Z"
     }
   ]
 }

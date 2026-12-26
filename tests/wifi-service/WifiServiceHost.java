@@ -429,6 +429,55 @@ public final class WifiServiceHost {
             h.radio.duringRead = null;
         }
     }
+    /** Application.onCreate runs after bindApplication, before finishAttachApplication. */
+    private static void bindingApplication() throws Exception {
+        try (Harness h = new Harness(36, false)) {
+            h.owner.process.ready = false;
+            h.owner.call(() -> rejects(() -> h.wifi.getConnectionInfo(h.owner.name(), null),
+                    "Attached process before bindApplication"));
+            h.owner.process.bindingSent = true;
+            h.owner.call(() -> {
+                check(h.wifi.getWifiState(h.owner.name()) == WifiManager.WIFI_STATE_ENABLED,
+                        "Application.onCreate reads the radio state");
+                WifiInfo connection = h.wifi.getConnectionInfo(h.owner.name(), "wifi");
+                check("\"Fixture AP\"".equals(connection.getSSID()),
+                        "Application.onCreate gets the connection with its location grant");
+                check("02:00:00:00:00:00".equals(connection.getMacAddress()),
+                        "Binding does not lift the local MAC redaction");
+            });
+            h.revoke(h.owner, FINE);
+            h.owner.call(() -> check(WifiManager.UNKNOWN_SSID.equals(
+                    h.wifi.getConnectionInfo(h.owner.name(), null).getSSID()),
+                    "Application.onCreate without location gets a redacted WifiInfo"));
+            h.grant(h.owner, FINE);
+            as(h.peer.code.uid(), h.owner.pid, () -> rejects(() -> h.wifi.getConnectionInfo(h.owner.name(), null),
+                    "Foreign UID on a binding process's PID"));
+            h.owner.call(() -> rejects(() -> h.wifi.getConnectionInfo(h.peer.name(), null),
+                    "Binding process cannot act for another package"));
+            ApkPackage bound = h.owner.code;
+            h.replace(bound, pkg(h.owner.name(), bound.uid(), 36, (byte)8, ORDINARY));
+            h.owner.call(() -> rejects(() -> h.wifi.getConnectionInfo(h.owner.name(), null),
+                    "Binding of a replaced package"));
+            h.replace(bound, bound);
+            h.owner.process.enabledProcessLifetime = () -> false;
+            h.owner.call(() -> rejects(() -> h.wifi.getConnectionInfo(h.owner.name(), null),
+                    "Binding of a disabled process generation"));
+            h.owner.process.enabledProcessLifetime = null;
+            h.owner.process.pidSuperseded = true;
+            h.owner.call(() -> rejects(() -> h.wifi.getConnectionInfo(h.owner.name(), null),
+                    "Binding whose PID a later attachment claimed"));
+            h.owner.process.pidSuperseded = false;
+            h.owner.process.exiting = true;
+            h.owner.call(() -> rejects(() -> h.wifi.getConnectionInfo(h.owner.name(), null),
+                    "Rejected or exiting binding"));
+            h.owner.process.exiting = false;
+            h.owner.call(() -> check("\"Fixture AP\"".equals(h.wifi.getConnectionInfo(h.owner.name(), "wifi").getSSID()),
+                    "Restored binding is admitted again"));
+            h.pm.beginPackageRemoval(h.owner.code);
+            h.owner.call(() -> rejects(() -> h.wifi.getConnectionInfo(h.owner.name(), null),
+                    "Binding of a package being removed"));
+        }
+    }
     private static void scanPolicy() throws Exception {
         for (int target : new int[]{28, 29, 36}) try (Harness h = new Harness(target, false)) {
             h.revoke(h.owner, FINE);
@@ -1640,7 +1689,7 @@ public final class WifiServiceHost {
         android.app.PropertyInvalidatedCache.setTestMode(true);
         android.app.PropertyInvalidatedCache.disableForTestMode();
         field(Class.forName("com.gesher.app.locale.SystemLocale"), "sIs24Hour").set(null, Boolean.TRUE);
-        identityAndData(); scanPolicy(); queuedAuthority(); rejectedAdmission(); standalone(); privilegedPolicies(); networkObservations();
+        identityAndData(); bindingApplication(); scanPolicy(); queuedAuthority(); rejectedAdmission(); standalone(); privilegedPolicies(); networkObservations();
         capabilitiesAndEvents(); specifierRequests(); suggestions(); suggestionProfiles();
         radioOffProfiles(); interfaceChangeProfiles(); profileThreadStall();
         absentInterfaceProfiles(); disallowThenRemove(); disallowAfterAdapterChange();

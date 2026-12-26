@@ -87,6 +87,18 @@ app-writable profile directory. The manifest public key gives it the stable ID
 runtime folder once per process. Only that worker's verified session and default
 execution context receive a unique per-owner native binding. A readiness and
 target-registration handshake precedes release of queued application loads.
+The worker acknowledges readiness only after all four network metadata listeners
+are installed. If its extension API bindings are not initialized yet, hello is
+retried within the existing handshake deadline; a partially initialized worker
+cannot release queued loads as though authentication were available.
+Each newly authenticated worker session first enables Runtime context
+notifications. If the existing 100 ms discovery turn still observes no context,
+it resets that session's Runtime domain once: an already enabled domain does not
+repeat its existing contexts, while an unnecessary disable can stall a fresh
+Runtime 131 worker. Both steps share the original 10 s handshake deadline.
+The reset is confined to that worker session; the packaged origin and
+default-context checks still establish the binding, and page sessions retain
+their own console subscriptions.
 
 Owners sharing one browser profile have separate channels, epochs, bindings and
 pending responses. Stop and Destroy invalidate view generations; each actual
@@ -107,6 +119,10 @@ or fall back to a second application consent prompt.
 
 Host tests exercise the production worker and Java coordinator, including
 identical URLs, multiple owners, asynchronous registration and stale replies.
+The isolated native `webview_auth_context_test` uses the real packaged worker and
+WebView2 to seed an already enabled domain, confirm that re-enabling loses the
+context notification, and verify recovery through the scoped reset. It does not
+replace the Windows/ART authentication and download checks.
 The Windows/ART fixture additionally covers real credential retries, cancellation,
 POST bodies, redirects, retained live DOM state, Stop and Destroy. Passing host
 tests does not by itself establish installed WebView2 extension/session behavior.
@@ -191,15 +207,40 @@ this result does not establish arbitrary accessibility or screen-reader UX.
   Each placement also collects the views drawn above the WebView's branch:
   in every ancestor, the siblings after it (or with a higher Z), descended to
   views with a background or without children, visible and overlapping the
-  visible rectangle. Their shapes are cut out of the container's window
-  region (`SetWindowRgn`), so the app's pixels show and the app's window gets
-  the mouse there: each view's outline (`ViewOutlineProvider`: a round button
-  is an oval, a card a round rect, a path a polygon from `Path.approximate`),
-  else its visible rectangle. The WebView's own outline, and its ancestors',
-  when they `clipToOutline` is kept as the region's base (rounded corners).
+  visible rectangle. A passive transparent view is not cut out: exactly a
+  `View`, `FrameLayout` or `Space` (no subclass) whose background is none or
+  exactly a `ColorDrawable` (no subclass or other drawable, even one that
+  reports itself transparent) that is untinted, of alpha 0 and with no color
+  filter, with no background tint, foreground, listener (`mListenerInfo`),
+  overlay (`mOverlay`), touch delegate, animation, scroll bars, nonzero Z,
+  tooltip text (a tooltip makes the view consume touches) or pointer icon,
+  and not clickable, long- or context-clickable, focusable or focused (if
+  those two framework fields cannot be read, no view is passive). It draws
+  nothing and takes no input, so the WebView's pixels stay visible there and
+  its mouse, touch and pen input goes to WebView2, as Android passes such a
+  view's touches on to the views below it (so an empty full-window
+  placeholder does not blank or block the page). This holds only when every
+  container between the view and the WebView's ancestor is itself passive
+  (none for that ancestor's own children): inside any other container, such
+  as a custom `ViewGroup` or a `ConstraintLayout` with no background, a
+  passive view is cut out, as that container can still take the touch
+  (`onInterceptTouchEvent`, `onTouchEvent`) or draw over the area. A passive
+  `FrameLayout` is descended into, so its drawn children are still cut out;
+  past the depth limit (16) it is cut out whole. The other views' shapes are
+  cut out of the container's window region (`SetWindowRgn`), so the app's
+  pixels show and the app's window gets the mouse there: each view's outline
+  (`ViewOutlineProvider`: a round button is an oval, a card a round rect, a
+  path a polygon from `Path.approximate`), else its visible rectangle. The
+  WebView's own outline, and its ancestors', when they `clipToOutline` is
+  kept as the region's base (rounded corners).
   Scale and rotation of those views are not applied. The log says
   `gesher-webview: N view(s) over the WebView cut out of its window: oval
-  300,300-360,360; ...` when they change (ADR 0050).
+  300,300-360,360; ...` when they change (ADR 0050). When a cut-out view
+  covers the WebView's whole visible rectangle, the line ends with
+  `| full-cover candidate: ` and the first such view's class name,
+  background and foreground drawable classes (with the background's alpha
+  for a `ColorDrawable`), alpha, Z, `willNotDraw`, clickable, focusable and
+  child count, to find the view behind a WebView that is hidden entirely.
 - **Input and focus.** Mouse, touch, pen and keys over the WebView go to
   WebView2's own window; the app's window and its InputChannel never see
   them. WebView2 getting focus (a click) makes the WebView the focused view
@@ -215,6 +256,17 @@ this result does not establish arbitrary accessibility or screen-reader UX.
 Controllers are created one at a time: a second
 `CreateCoreWebView2Controller` while one is pending fails with
 `ERROR_INVALID_STATE` (0x8007139f), so creations queue on the WebView thread.
+The queue also waits for the current host's authentication worker and network
+observer setup to finish, or for its startup to fail or be cancelled. Extension
+registration alone does not release this startup barrier. Existing setup
+deadlines remain unchanged. Continuations leave the SDK callback and do not
+advance from an STA message pumped inside a nested COM call. This applies to
+all SDK event/completion handlers and the synchronous host-object bridge,
+including CDP readiness callbacks.
+The posted continuation only marks pending work. The outer owner message loop
+starts the next controller after `DispatchMessage` returns, so a pump in the
+SDK's own tail after `Invoke` returns cannot start it either. No delay or
+controller retry substitutes for this dispatch boundary.
 
 ## Threads
 
@@ -274,6 +326,37 @@ current target SDKs is no). The app sees the `file:///` URLs everywhere
 (`getUrl`, `onPageStarted/Finished`, `WebResourceRequest`, console sources).
 Pages see the https origin: same-origin requests between assets work without
 `setAllowFileAccessFromFileURLs`; `location.protocol` is `https:`.
+
+Android exempts a file: page from CORS when the app calls
+`setAllowUniversalAccessFromFileURLs(true)` (Cordova does with
+`AndroidInsecureFileModeEnabled`): its requests carry `Origin: null` and are
+never checked. On WebView2 the file origin is a real https origin, so Chromium
+checks them, and a server that allows only `null` or nothing at all fails them
+(issue #784). With the setting on, Gesher enables the DevTools protocol's
+Fetch domain for that WebView (`FileOriginCors`): XHR and fetch requests pause
+at the request stage and their responses at the response stage, those the app
+supplies through `shouldInterceptRequest` included. Fetch filters reject the
+resource type `Preflight`; WebView2 reports preflights, and `fetch()`, as XHR.
+Each pause is answered on the WebView thread as soon as it comes. While the
+main frame shows a file page (a remote page that frames one gets nothing; a
+file frame nested in a remote frame of a file page is not told apart), a
+preflight from the file origin (OPTIONS with `Access-Control-Request-Method`)
+is answered as allowed (the method and headers asked for, credentials, cached
+600 s), and a cross-origin XHR or fetch response to it gets
+`Access-Control-Allow-Origin: https://gesher-file.example`,
+`Access-Control-Allow-Credentials: true` and every other header exposed; when
+the protocol refuses that answer, the request continues unchanged. Every other
+pause continues unchanged, and pauses that come while the WebView closes are
+continued by the host. The request itself still goes through WebView2 with its
+cookies and cache.
+
+Not covered: the server sees `Origin: https://gesher-file.example`, not
+`null`, so a server that checks the origin itself still refuses; a
+cross-origin redirect makes the next request's origin `null`, which gets no
+relief; http URLs from the file page are mixed content (`setMixedContentMode`
+is not applied); other requests that need CORS (EventSource, fonts, module
+scripts, `crossorigin` images, scripts and styles), workers and cross-origin
+frames. The WebView2 probe checks the mechanism (step 5).
 
 For a page-initiated `intent:` navigation, Gesher lets the application's
 `shouldOverrideUrlLoading` handle the original URI first. When it declines,
@@ -495,6 +578,58 @@ same (`Check: not WebView2Installed`, `DownloadTemporaryFile` of the
 bootstrapper, `/silent /install`, per user without elevation). Without a
 runtime, WebViews stay empty and gesher-app logs why; apps do not crash.
 
+**A failed WebView2 process.** `ProcessFailed` reaches the app as
+`WebViewClient.onRenderProcessGone` (`didCrash()` true). The log line names the
+failure kind and, in brackets, what the runtime says about it, each field only
+when the runtime gives it (`ProcessFailedDetail` in `webview_host.cc`):
+
+- `reason`, `exit`, `process` (`ICoreWebView2ProcessFailedEventArgs2`): the
+  `COREWEBVIEW2_PROCESS_FAILED_REASON` as a number, the exit code (an NTSTATUS,
+  such as `0xc0000005` for an access violation or `0xc0000022` when the sandbox
+  denied something) and the process's description;
+- `module_file` and `module`
+  (`ICoreWebView2ProcessFailedEventArgs3::FailureSourceModulePath`): the file
+  name and the full path of the module (DLL or EXE) the crash happened in, when
+  the runtime can tell; it tells a crash in WebView2's own code from one in a DLL
+  that something else injected into the process;
+- `crash_reports` (`ICoreWebView2Environment11::FailureReportFolderPath`): the
+  folder where WebView2's Crashpad writes this environment's crash reports
+  (minidumps), normally `EBWebView\Crashpad\reports` under the user data
+  folder; only for a browser exit (kind 0), a renderer exit (kind 1) or a
+  failure whose reason is a crash (3), not for every utility, GPU or
+  unresponsive event.
+
+The fields come in this order, the paths last, and the bracket comes last on the
+line, for example `WebView2's process failed (kind 0); the app did not handle it
+[reason=3 exit=0xc0000005 process=... module_file=example.dll
+module=C:\...\example.dll crash_reports=C:\...\EBWebView\Crashpad\reports]`
+(`WebViewProcessFailure`'s message, which the crash report carries, ends the
+same way). The filtered diagnostics export
+([logging.md](logging.md#filtered-export-from-the-control-center)) cuts a line
+from its first path to its end, so it keeps the kind, whether the app handled
+it, `reason`, `exit`, `process` and `module_file`, and drops `module` and
+`crash_reports`; the full export keeps the paths. The fields only add to the
+log line: how a failure is handled does not depend on them.
+`tests/native/webview_document_script_test.cc` checks them with fake event args
+and environments at each interface level.
+
+After a browser process exit the native side drops the dead shared
+environment, and the hidden host that answers `CookieManager`/`WebStorage`
+calls without a live WebView is replaced on its next use, so an app that
+handles the failure (returns true) and creates a new WebView gets a working
+one. When the app does not handle a browser exit (kind 0)
+or a renderer exit (kind 1), Android ends the app's process; Gesher raises
+`WebViewProcessFailure` through the main Looper, so the process ends through
+its ordinary uncaught-failure path (exit 1). A WebView on another Looper throws
+it on the main thread, ahead of its queued messages (a throw on its own thread
+would end only that thread: Gesher's default uncaught-exception handler logs,
+unlike Android's). Other kinds (an unresponsive renderer, a frame's, utility or
+GPU process) are only logged. Gesher does not reload the page, recreate the
+WebView or replay a request. The desktop crash notice may offer to start the
+whole app again, only after the user explicitly agrees and only as a new launch,
+for installed apps through the device's authority (maintainer decision,
+[app-crash-notices.md](app-crash-notices.md)).
+
 The user data folder is the app's `app_webview` directory (as Android's
 WebView), under the package's data directory, so each app has its own
 cookies, cache and storage. A process that calls
@@ -537,7 +672,137 @@ The mapping is `WebViewDataDirectory.java`, tested by
 Chromium's occlusion tracking is off
 (`--disable-features=CalculateNativeWinOcclusion`), so a WebView keeps
 drawing in a window that is covered or off the desktop;
-`$GESHER_WEBVIEW_ARGS` adds browser arguments.
+`$GESHER_WEBVIEW_ARGS` adds browser arguments. It reaches only apps that run
+in the ordinary (unprotected) runtime: the protected runtime builds each app's
+environment from its own fixed list and an allowlist of the settings its
+clients may pass (`Session::Environment` and `Session::AllowedEnvironment` in
+`compat/usb_storage/protected_runtime_session.cc`), and
+`GESHER_WEBVIEW_ARGS` is in neither, so a protected app, isolated or not, never
+sees it, and setting it cannot change how WebView2 starts there.
+
+### Proxy settings and local content filters in the protected runtime
+
+An isolated protected app's WebView2 runs under the private runtime account,
+whose own Internet Options are not the user's. Without an app's
+`ProxyController` override, its environment therefore gets the desktop user's
+Windows proxy settings as Chromium switches, and nothing else:
+`DesktopProxyArguments` in `webview_host.cc` reads `proxy.properties` from the
+desktop resources the authority publishes from the actual desktop user
+(`DesktopResources`, also Android's default proxy through `WindowsProxy`), and
+`ChromiumArguments` (`compat/net/desktop_proxy_settings.h`) turns them into one
+mode: a PAC script's URL (`--proxy-pac-url`), else a proxy server with its
+bypass list (`--proxy-server`, `--proxy-bypass-list`, WinHTTP's own strings,
+which Chromium parses as it parses Windows' settings), else
+`--proxy-auto-detect` when automatic detection is on, else `--no-proxy-server`.
+Windows itself tries detection, then the script, then the server, each falling
+back to the next; Chromium's switches select one mode, so the script and a
+configured server come before detection (as `WindowsProxy` does), which matches
+the desktop on networks without WPAD. Each value is one double-quoted argument
+that Windows' command-line parser (`CommandLineToArgvW`, which Chromium uses)
+must give back whole, so a value containing a quote, a backslash (which would
+escape the closing quote and let the next value add switches of its own) or a
+control character is not used as a switch: such settings add no switches at
+all, WebView2 then uses the runtime account's own settings, and the log says the
+settings could not be used. `desktop_proxy_settings_test` checks the switches
+with the real parser. The log names the mode, never the values. Unisolated apps
+(the desktop user's own identity) and the ordinary runtime get no switches:
+WebView2 reads that user's settings itself.
+
+The switches are fixed when the app's WebView environment is created (the first
+WebView of the process; a refresh of the publication in progress is waited for
+up to 2 seconds). A later change of the desktop user's proxy settings reaches
+the app's WebView after the app restarts, while the WFP permits below follow
+the change at once.
+
+A proxy server or PAC script on this PC (a local content filter) is on
+loopback, which an app reaches only with the PC-localhost grant. Without that
+grant the protected runtime still admits, from the app's AppContainer, exactly
+the loopback TCP endpoints the desktop user's settings name, and connections a
+transparent filter's kernel-mode WFP redirector sent to loopback
+(docs/sandbox.md, "Desktop proxy and local content filters"): any loopback TCP
+port that a kernel-mode redirector chose, whether a content filter's, a VPN or
+zero-trust client's or an antivirus web shield's. The filter or proxy then
+forwards the app's traffic according to its own policy, which can include LAN,
+PC-address and loopback destinations that Gesher would otherwise block for the
+app. A PAC script's own address is admitted; the proxies the script returns for
+a URL, and WPAD's, are not known in advance and are not admitted, so a PAC
+script that answers with a server on this PC needs that server in the settings'
+proxy server too, or the app's PC-localhost grant.
+
+Only loopback proxies are admitted by those permits. A proxy elsewhere is
+given to an isolated app's WebView only when the app's own network rules reach
+it; otherwise the app's WebView gets no proxy switches at all and uses the
+private runtime account's own Windows settings, as it did before the desktop
+settings were given to WebView2: usually that means connecting directly, or
+through what WPAD finds where the network offers it (automatic detection is
+Windows' default for an account). The log says "a proxy or PAC script this
+app's network access does not reach".
+`ChromiumArguments` with the app's `Reach` (`DesktopProxyArguments` reads the
+grants from the process's AppContainer token: `gesherInternet`, `gesherLan`,
+`gesherHostLoopback`) judges the host of the PAC script's URL in PAC mode, or
+of every server of the proxy list in server mode (`direct://` names none), by
+the same rules as `NativeNetworkPolicy`:
+
+- nothing without INTERNET;
+- the loopback endpoints the permits admit (`localhost`, `127.0.0.0/8`, `::1`;
+  all of a host's endpoints, within the 16 admitted): INTERNET suffices; other
+  loopback (another scheme's or a 17th endpoint, `*.localhost`) needs the
+  PC-localhost grant;
+- the PC's own addresses, and its own names (NetBIOS, DNS host and fully
+  qualified names, and the host name with `.local`; not resolved): the
+  PC-localhost grant (the LAN grant does not reach them);
+- the LAN: the private ranges NativeNetworkPolicy always blocks (`0/8`,
+  `10/8`, `100.64/10`, `169.254/16`, `172.16/12`, `192.168/16`, `224/3`,
+  `fc00::/7`, `fe80::/10`, `ff00::/8`, IPv4-mapped addresses as IPv4), the
+  PC's on-link subnets, and, when a name cannot be resolved (below), names
+  that only the LAN resolves (a single-label name, `.local`, `.home.arpa`):
+  the LAN grant;
+- any other address, or a name that cannot be resolved: INTERNET suffices;
+- a host Gesher cannot judge without resolving it the way Chromium might (a
+  numeric IPv4 form other than a dotted quad such as `127.1`, a name with
+  escapes or non-ASCII characters, an IPv6 literal it cannot parse, a PAC URL
+  that is not `http` or `https`, `::`, or an address, literal or resolved,
+  when the PC's address table cannot be read): only with every grant.
+
+Any other name (`proxy.corp.example`, `proxy.lan`, `desktop-pc.lan`, `wpad`)
+is resolved, in the app's own AppContainer, with Windows' resolver
+(`GetAddrInfoExW`, both address families, every name space: DNS, LLMNR,
+NetBIOS and mDNS, as Chromium's system resolver looks a proxy's name up;
+`compat/net/system_resolver.h`), and every address it gives is judged as an
+address literal would be (an address on loopback as the same address written in
+the settings: admitted only for an endpoint the settings name with that address
+and port). The name is reached only if every one of its addresses is: Chromium
+may connect to any of them, in both families and in the resolver's order, so
+the switch is given only when no choice can be blocked; a name with a public
+and a LAN address needs the LAN grant. A name is resolved once per judgment,
+and only when the answer can matter (with INTERNET, without both the LAN and
+PC-localhost grants). All the names of the settings share 1.5 seconds; a lookup
+that fails, gives no address or does not finish in the time left (it is then
+cancelled) leaves the name to the rules above, by the name alone. The answer is
+the one at the time the WebView environment is created: a proxy whose name
+later resolves elsewhere (or a change of the PC's on-link subnets) is judged
+again when the app restarts, while the WFP rules follow such changes at once.
+Chromium itself treats only `localhost` and `*.localhost` as loopback without
+resolving (`net::IsLocalHostname`); names such as `localhost.localdomain` or
+`localhost6` are resolved like any other name.
+
+The grants are read from the token of the process the WebView starts in.
+Changing an app's grants closes its running instances (docs/sandbox.md, "Network
+access"), so the next launch's WebView is judged with the new grants. The mode
+is chosen first, as above: an unreachable PAC script gives no
+switches even when a reachable server is also configured. Automatic detection
+and no proxy are given unchanged (WPAD's answer is not known in advance), and
+an app's own `ProxyController` override still comes first. Unisolated apps are
+not judged (their WebView reaches what the desktop user does).
+
+Certificates: WebView2 verifies TLS with Windows' certificate stores as the
+private runtime account. That account's `CurrentUser\Root` is its own, so a
+filter's root certificate installed in `LocalMachine\Root` (where content
+filters usually install it) is trusted, and one installed only in the desktop
+user's `CurrentUser\Root` is not. Gesher does not relax TLS verification for
+it; installing the certificate in `LocalMachine\Root` makes such a filter's
+pages load. (Android's own TLS, Conscrypt, reads both stores from the desktop
+resources.)
 
 ## Tests
 
@@ -548,6 +813,33 @@ drawing in a window that is covered or off the desktop;
   WIC; `PrintWindow(PW_RENDERFULLCONTENT)` of the window showing the WebView
   at its bounds over the window's own red; a page served from
   `https://gesher-file.example/` by a deferred `WebResourceRequested`.
+- **Process failures** (`tests/native/webview_process_failure_test.cc`, built
+  by `probes/webview` as `webview_process_failure_test.exe`; run by
+  webview.yml's probe job and `37-webview.ps1`, on the installed runtime, with
+  an isolated user-data folder and no mocks): the production `Host` loads local
+  HTML and runs JavaScript, then DevTools `Page.crash` must give its renderer
+  `kProcessFailed` (exactly one, kind 1, no kind 0) and `Browser.crash` its
+  browser `kProcessFailed` (kind 0 must be seen; other kinds may accompany it).
+  The failed Host stays alive for a bounded 4 second observation window with its
+  messages pumped: no ready, page, source, content, DOM or title event may
+  follow the failure (Gesher replays nothing); this window is a negative
+  observation, not a delay that hides a failing operation. In the browser phase
+  one global cookie read then runs while the failed visible Host is still alive
+  and must succeed, which covers the live-host selection that skips a WebView
+  whose browser process exited and replaces the dead hidden service host. The
+  test then destroys and recreates hosts itself, as an app that handled the
+  failure does; a new host after the browser's death must be ready and run
+  JavaScript with no `ShutdownIdle` in between, and the replacement hidden
+  service host must still work with no visible host. The process events are the
+  assertions (the crash commands may not complete; their completion is printed
+  also when the event is missing); a missing runtime, an unsupported command or a
+  missing event fails. The APK cases (`ProcessFailureActivity`,
+  `tests/windows/webview/ProcessFailure.ps1`) cover the app's callback, the typed
+  whole-app failure (renderer: kind 1; a browser crash may report the renderer
+  first, so that case accepts kind 0 or 1 and only the native probe asserts kind
+  0), and a new WebView plus cookie operations through the hidden service after it
+  was destroyed. They do not by themselves prove that nothing is replayed: the
+  view is destroyed inside the callback.
 - **webapp.apk** (`tests/apps/webapp`, built by webview.yml from the
   framework job's artifacts; `tests/windows/tracks/37-webview.ps1`), in a
   single process and on the Gesher device: see the script's header and
@@ -942,3 +1234,21 @@ authorized changed-source validation. A final source must include the latest
 verified integration.
 The separate Windows4/native evidence does not establish Web3 or release
 completion. No roadmap item or release gate is closed by this merge.
+
+Worker startup sends `Runtime.runIfWaitingForDebugger` on the exact registered
+extension-worker session before `Runtime.enable`, without waiting for enable's
+reply. A newly discovered worker may still be waiting for debugger startup;
+resuming it does not establish the authenticated binding or answer an app's
+credential prompt. The same context-origin, session, binding, epoch and consent
+checks and the original ten-second handshake deadline still apply.
+Protocol contract: https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#method-runIfWaitingForDebugger.
+
+The native WebView thread establishes Gesher's existing per-monitor-v2 process
+DPI policy before creating its parking window or the first controller. Android
+may create its first Win32 Activity window later; that class initialization
+must not change the process DPI default underneath live WebView2 windows.
+A manifest or earlier caller's established DPI policy remains authoritative.
+Windows rejects incompatible in-process window parenting with
+[`ERROR_INVALID_STATE`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setparent).
+The real Windows two-controller context fixture covers the late initialization
+order; installed Windowing still requires the complete Java handshake and UI.

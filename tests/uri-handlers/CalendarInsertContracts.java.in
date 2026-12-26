@@ -1,0 +1,1080 @@
+/*
+ * Copyright (C) 2026 The Gesher Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.gesher.server;
+
+import android.content.ComponentName;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
+import android.provider.CalendarContract;
+import android.provider.CalendarContract.Events;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.DayOfWeek;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.Month;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.TemporalAdjusters;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneOffsetTransitionRule;
+import java.time.zone.ZoneRules;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.Predicate;
+
+/**
+ * Host contracts of "Add to calendar" (ACTION_INSERT/ACTION_EDIT of a new CalendarContract
+ * event) through the unchanged production WindowsUriHandlers, CalendarEventIcs and
+ * RecurrenceRuleSyntax, on AOSP's own Intent, IntentFilter and Uri (android-all 16).
+ * The only test double is Windows' answer for a file type, defined here.
+ *
+ * <p>Golden iCalendar files are in the directory given as the first argument.
+ */
+public final class CalendarInsertContracts {
+    private static int sChecks;
+    private static Path sGolden;
+
+    static final String CALENDAR = WindowsUriHandlers.PACKAGE + ".WindowsCalendarActivity";
+    static final String ITEM = "vnd.android.cursor.item/event";
+    static final String DIR = "vnd.android.cursor.dir/event";
+    static final Instant NOW = Instant.parse("2027-03-09T10:12:45.678Z");
+    static final ZoneId JERUSALEM = ZoneId.of("Asia/Jerusalem");
+    static final String UID = "3f8e2c1a-0b5d-4e6f-9a7b-1c2d3e4f5a6b";
+
+    private static void check(boolean condition, String what) {
+        if (!condition) throw new AssertionError(what);
+        sChecks++;
+    }
+
+    private static void equal(Object expected, Object actual, String what) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError(what + ": expected <" + expected + "> but was <" + actual + ">");
+        }
+        sChecks++;
+    }
+
+    /** Windows' answer for file types: these extensions have a default app; records questions. */
+    private static final class TestFileTypes implements Predicate<String> {
+        final List<String> registered = new ArrayList<>();
+        final List<String> asked = new ArrayList<>();
+        TestFileTypes(String... extensions) { registered.addAll(List.of(extensions)); }
+        @Override public boolean test(String extension) {
+            asked.add(extension);
+            return registered.contains(extension);
+        }
+    }
+
+    private static String resolved(WindowsUriHandlers handlers, Intent intent) {
+        List<ResolveInfo> all = handlers.queryIntentActivities(intent, null, PackageManager.MATCH_DEFAULT_ONLY);
+        check(all.size() <= 1, "at most one handler activity per request");
+        return all.isEmpty() ? null : all.get(0).activityInfo.name;
+    }
+
+    /** The two forms apps use: a type and no data, or Events.CONTENT_URI and no type. */
+    static Intent typeOnly(String action) {
+        return new Intent(action).setType(ITEM);
+    }
+
+    static Intent dataOnly(String action) {
+        return new Intent(action, Events.CONTENT_URI);
+    }
+
+    static void resolutionFollowsWindows() {
+        TestFileTypes ics = new TestFileTypes();
+        List<String> schemesAsked = new ArrayList<>();
+        WindowsUriHandlers handlers = new WindowsUriHandlers(scheme -> {
+            schemesAsked.add(scheme);
+            return false;
+        }, ics);
+
+        equal(null, resolved(handlers, typeOnly(Intent.ACTION_INSERT)), "type-only without a Windows .ics app");
+        equal(null, resolved(handlers, dataOnly(Intent.ACTION_INSERT)), "data-only without a Windows .ics app");
+        check(!handlers.exists(), "no handler: no package");
+        equal(null, handlers.activityInfo(CALENDAR, 0), "no handler: getActivityInfo");
+        check(ics.asked.contains(".ics"), "Windows is asked about the .ics file type");
+        check(!schemesAsked.contains("ics") && !schemesAsked.contains(".ics") && !schemesAsked.contains("content"),
+                "the calendar is never asked about as a URI scheme: " + schemesAsked);
+
+        ics.registered.add(".ics");
+        equal(CALENDAR, resolved(handlers, typeOnly(Intent.ACTION_INSERT)), "INSERT, type item/event, no data");
+        equal(CALENDAR, resolved(handlers, new Intent(Intent.ACTION_INSERT).setType(DIR)), "INSERT, type dir/event, no data");
+        equal(CALENDAR, resolved(handlers, dataOnly(Intent.ACTION_INSERT)), "INSERT of Events.CONTENT_URI, no type");
+        equal(CALENDAR, resolved(handlers, new Intent(Intent.ACTION_INSERT).setDataAndType(Events.CONTENT_URI, DIR)),
+                "INSERT of Events.CONTENT_URI with its type");
+        equal(CALENDAR, resolved(handlers, typeOnly(Intent.ACTION_EDIT)), "EDIT of a new event (no event id)");
+        equal(CALENDAR, resolved(handlers, dataOnly(Intent.ACTION_EDIT)), "EDIT of Events.CONTENT_URI");
+        equal(CALENDAR, resolved(handlers, new Intent(Intent.ACTION_INSERT, Uri.parse("content://com.android.calendar/events"))),
+                "Events.CONTENT_URI spelled by the app");
+        check(handlers.exists(), "a Windows .ics app: the package exists");
+
+        PackageInfo pi = handlers.packageInfo(PackageManager.GET_ACTIVITIES);
+        check(pi != null && pi.activities.length == 1 && CALENDAR.equals(pi.activities[0].name),
+                "getPackageInfo lists the calendar activity only");
+        ActivityInfo info = handlers.activityInfo(CALENDAR, 0);
+        check(info != null && info.exported && "Windows calendar app".equals(info.nonLocalizedLabel),
+                "the activity's label has the siblings' form");
+        List<ResolveInfo> listed = handlers.queryIntentActivities(typeOnly(Intent.ACTION_INSERT), null,
+                PackageManager.MATCH_DEFAULT_ONLY | PackageManager.GET_RESOLVED_FILTER);
+        equal("Windows calendar app", listed.get(0).nonLocalizedLabel, "the chooser label");
+        IntentFilter filter = listed.get(0).filter;
+        check(filter.hasAction(Intent.ACTION_INSERT) && filter.hasAction(Intent.ACTION_EDIT)
+                && filter.hasCategory(Intent.CATEGORY_DEFAULT) && !filter.hasCategory(Intent.CATEGORY_BROWSABLE)
+                && filter.hasDataType(ITEM) && filter.hasDataType(DIR) && filter.countDataSchemes() == 0,
+                "the filter of AOSP Calendar's EditEventActivity");
+        equal(1, handlers.filters().size(), "one filter for package visibility");
+
+        ics.registered.clear();
+        equal(null, resolved(handlers, typeOnly(Intent.ACTION_INSERT)), "after the .ics association is removed");
+    }
+
+    static void onlyNewEventRequests() {
+        WindowsUriHandlers handlers = new WindowsUriHandlers(scheme -> true, new TestFileTypes(".ics"));
+        // Calendar would edit event 42 of its provider; no PC app has that event.
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_EDIT, existingEvent(42))), "EDIT of an existing event");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, existingEvent(42))), "INSERT naming an existing event");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_EDIT).setDataAndType(existingEvent(42), ITEM)),
+                "EDIT of an existing event with its type");
+        // Unrelated content:// requests do not reach the calendar.
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_VIEW, Events.CONTENT_URI)), "VIEW of events");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_VIEW).setType(ITEM)), "VIEW of type item/event");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, CalendarContract.Calendars.CONTENT_URI)),
+                "INSERT of calendars");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, CalendarContract.Reminders.CONTENT_URI)),
+                "INSERT of reminders");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, Uri.parse("content://com.android.contacts/contacts"))),
+                "INSERT of contacts");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, Uri.parse("content://com.example.events/events"))),
+                "INSERT of another provider's events, no type");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT).setType("image/png")), "INSERT of an image type");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT, Uri.parse("https://example.com/events"))),
+                "INSERT of an https URI");
+        equal(null, resolved(handlers, new Intent(Intent.ACTION_INSERT).setDataAndType(Uri.parse("https://example.com/e"), ITEM)),
+                "an event type over https (the filter has no scheme: content and file only)");
+        check(!WindowsUriHandlers.isCalendarRequest(new Intent(Intent.ACTION_VIEW, Events.CONTENT_URI)),
+                "VIEW is not a calendar request");
+        check(WindowsUriHandlers.isCalendarRequest(dataOnly(Intent.ACTION_INSERT)), "data-only INSERT is one");
+        equal(null, WindowsUriHandlers.windowsUri(dataOnly(Intent.ACTION_INSERT)), "no URI is handed to Windows");
+
+        // An explicit component is still matched against its filter.
+        Intent explicitMail = new Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:a@example.com"))
+                .setComponent(new ComponentName(WindowsUriHandlers.PACKAGE, CALENDAR));
+        equal(null, resolved(handlers, explicitMail), "the calendar component with a mailto request");
+        Intent explicitInsert = dataOnly(Intent.ACTION_INSERT)
+                .setComponent(new ComponentName(WindowsUriHandlers.PACKAGE, CALENDAR));
+        equal(CALENDAR, resolved(handlers, explicitInsert), "the calendar component with a data-only insert");
+        Intent namedPackage = typeOnly(Intent.ACTION_INSERT).setPackage("com.google.android.calendar");
+        equal(null, resolved(handlers, namedPackage), "a request for another calendar package");
+    }
+
+    static Uri existingEvent(long id) {
+        return android.content.ContentUris.withAppendedId(Events.CONTENT_URI, id);
+    }
+
+    // --- iCalendar --------------------------------------------------------------------------
+
+    private static String ics(Intent intent) {
+        return CalendarEventIcs.fromIntent(intent, NOW, JERUSALEM, UID);
+    }
+
+    /**
+     * The golden files are kept as plain text with LF line ends, so that any checkout (a
+     * Windows one with core.autocrlf too) and any editor keep them as they are. Their lines
+     * are compared with CRLF line ends; that the written object itself ends every line in
+     * CRLF is checked on its own, by checkRfc5545Lines.
+     */
+    private static void golden(String name, String actual) throws IOException {
+        String file = Files.readString(sGolden.resolve(name), StandardCharsets.UTF_8);
+        String expected = file.replace("\r\n", "\n").replace("\n", "\r\n");
+        check(!expected.replace("\r\n", "").contains("\r"), "golden " + name + ": a bare CR");
+        equal(expected, actual, "golden " + name);
+        checkRfc5545Lines(name, actual);
+    }
+
+    /** Every line ends in CRLF, is at most 75 octets and is whole UTF-8. */
+    private static void checkRfc5545Lines(String name, String ics) {
+        check(ics.endsWith("\r\n"), name + ": ends with CRLF");
+        String[] lines = ics.split("\r\n", -1);
+        for (int i = 0; i < lines.length - 1; i++) check(!lines[i].isEmpty(), name + ": an empty line");
+        for (String line : lines) {
+            check(line.indexOf('\n') < 0 && line.indexOf('\r') < 0, name + ": a bare line break");
+            byte[] octets = line.getBytes(StandardCharsets.UTF_8);
+            check(octets.length <= 75, name + ": " + octets.length + " octets: " + line);
+            check(new String(octets, StandardCharsets.UTF_8).equals(line), name + ": whole characters per line");
+        }
+    }
+
+    private static long millis(String instant) {
+        return Instant.parse(instant).toEpochMilli();
+    }
+
+    static void timedEvent() throws IOException {
+        Intent intent = dataOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-04-01T06:30:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-04-01T08:00:00Z"))
+                .putExtra(Events.TITLE, "Dentist; Dr. Levi, room 3")
+                .putExtra(Events.DESCRIPTION, "Bring: card\\ID\r\nand the form\nline three")
+                .putExtra(Events.EVENT_LOCATION, "Herzl St 1, Haifa")
+                .putExtra(Events.RRULE, "FREQ=WEEKLY;COUNT=4;BYDAY=TH")
+                .putExtra(Events.AVAILABILITY, Events.AVAILABILITY_FREE)
+                .putExtra(Events.ACCESS_LEVEL, Events.ACCESS_PRIVATE)
+                .putExtra(Intent.EXTRA_EMAIL, "dana@example.com, noa@example.org;not-an-address  dana@example.com");
+        golden("timed.ics", ics(intent));
+    }
+
+    static void hebrewFolding() throws IOException {
+        Intent intent = typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-09-12T15:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-09-12T16:30:00Z"))
+                .putExtra(Events.TITLE, "תור לקופת חולים: בדיקת דם, מרפאת הדר; להגיע בצום של 12 שעות")
+                .putExtra(Events.DESCRIPTION, "שלום! 📅 זוהי תזכורת לתור שלך. נא להביא תעודת זהות וטופס 17.\n"
+                        + "Hebrew and English mixed: ביטול עד 24 שעות לפני התור, אחרת יחויב דמי אי-הגעה.")
+                .putExtra(Events.EVENT_LOCATION, "רחוב הרצל 15, תל אביב-יפו")
+                .putExtra(Events.AVAILABILITY, Events.AVAILABILITY_TENTATIVE)
+                .putExtra(Events.ACCESS_LEVEL, Events.ACCESS_PUBLIC);
+        String actual = ics(intent);
+        golden("hebrew.ics", actual);
+        // Unfolding (RFC 5545 section 3.1) gives back the text the app sent.
+        String unfolded = actual.replace("\r\n ", "");
+        check(unfolded.contains("SUMMARY:תור לקופת חולים: בדיקת דם\\, מרפאת הדר\\; להגיע בצום של 12 שעות\r\n"),
+                "the Hebrew title survives folding");
+        check(unfolded.contains("📅"), "a character outside the BMP survives folding");
+    }
+
+    static void allDayEvents() throws IOException {
+        Intent oneDay = typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-03-11T00:00:00Z"))
+                .putExtra(Events.TITLE, "Yom Ha'atzmaut")
+                .putExtra(Events.RRULE, "FREQ=YEARLY;UNTIL=20300310");
+        golden("all-day.ics", ics(oneDay));
+
+        String threeDays = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-03-12T10:00:00Z")));
+        check(threeDays.contains("DTSTART;VALUE=DATE:20270310\r\nDTEND;VALUE=DATE:20270313\r\n"),
+                "an end within a day includes that day (exclusive next-day end)");
+        String noEnd = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z")));
+        check(noEnd.contains("DTSTART;VALUE=DATE:20270310\r\nDTEND;VALUE=DATE:20270311\r\n"),
+                "no end: one day");
+        String sameInstant = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-03-10T00:00:00Z")));
+        check(sameInstant.contains("DTEND;VALUE=DATE:20270311\r\n"), "an all-day event lasts at least one day");
+        String timedRule = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-10T00:00:00Z"))
+                .putExtra(Events.RRULE, "FREQ=YEARLY;UNTIL=20300310T000000Z"));
+        check(!timedRule.contains("RRULE"), "an all-day event's UNTIL must be a DATE");
+    }
+
+    static void utcAndDefaults() throws IOException {
+        // No times: Calendar's default, the next half hour of the user's clock, for an hour.
+        golden("defaults.ics", ics(typeOnly(Intent.ACTION_INSERT)));
+        equal(millis("2027-03-09T10:30:00Z"), CalendarEventIcs.defaultBegin(NOW, ZoneId.of("UTC")),
+                "before hh:30: hh:30");
+        equal(millis("2027-03-09T11:00:00Z"), CalendarEventIcs.defaultBegin(Instant.parse("2027-03-09T10:30:00Z"),
+                ZoneId.of("UTC")), "at hh:30: the next hour");
+        // India is UTC+5:30: the user's half hour is a full UTC hour.
+        equal(millis("2027-03-09T10:30:00Z"), CalendarEventIcs.defaultBegin(NOW, ZoneId.of("Asia/Kolkata")),
+                "the default follows the user's clock");
+        // An end before the begin is Calendar's one-hour default.
+        String backwards = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-06-01T21:15:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-06-01T20:00:00Z")));
+        check(backwards.contains("DTSTART:20270601T211500Z\r\nDTEND:20270601T221500Z\r\n"), "end before begin");
+        // A single event is written in UTC whatever the user's zone (Israel summer time is UTC+3).
+        String summer = CalendarEventIcs.fromIntent(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-07-01T05:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-07-01T06:00:00Z")),
+                NOW, JERUSALEM, UID);
+        check(summer.contains("DTSTART:20270701T050000Z\r\nDTEND:20270701T060000Z\r\n"), "UTC date-times");
+    }
+
+    static void wrongTypesAreIgnored() throws IOException {
+        // Calendar reads each extra with its typed getter: another type is no value.
+        Intent intent = typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, 1_800_000_000)      // an int, not a long
+                .putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, "true")                 // not a boolean
+                .putExtra(Events.TITLE, (CharSequence) new StringBuilder("not a String"))
+                .putExtra(Events.AVAILABILITY, (long) Events.AVAILABILITY_FREE)        // not an int
+                .putExtra(Events.ACCESS_LEVEL, Events.ACCESS_DEFAULT)
+                .putExtra(Intent.EXTRA_EMAIL, new String[] { "dana@example.com" });    // Calendar reads a String
+        golden("wrong-types.ics", ics(intent));
+        String unknownValues = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(Events.AVAILABILITY, 7).putExtra(Events.ACCESS_LEVEL, -1));
+        check(!unknownValues.contains("TRANSP") && !unknownValues.contains("CLASS"), "values CalendarContract does not define");
+    }
+
+    static void recurrenceRules() {
+        String[] valid = {
+            "FREQ=DAILY", "FREQ=WEEKLY;BYDAY=MO,WE,FR", "FREQ=MONTHLY;BYDAY=-1FR", "FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=10",
+            "FREQ=WEEKLY;UNTIL=20271231T220000Z", "freq=daily;count=5", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+            "FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO", "FREQ=HOURLY;INTERVAL=3;BYHOUR=9,12,15", "FREQ=WEEKLY;WKST=SU;BYDAY=SU",
+        };
+        for (String rule : valid) check(RecurrenceRuleSyntax.isValid(rule, false), "valid: " + rule);
+        String[] invalid = {
+            "", "FREQ=FORTNIGHTLY", "RRULE:FREQ=DAILY", "COUNT=3", "FREQ=DAILY;COUNT=3;UNTIL=20271231T000000Z",
+            "FREQ=DAILY;FREQ=WEEKLY", "FREQ=DAILY;", "FREQ=WEEKLY;BYDAY=1MO", "FREQ=WEEKLY;BYMONTHDAY=3",
+            "FREQ=MONTHLY;BYYEARDAY=100", "FREQ=MONTHLY;BYWEEKNO=2", "FREQ=DAILY;BYSETPOS=1", "FREQ=DAILY;COUNT=0",
+            "FREQ=DAILY;INTERVAL=-1", "FREQ=DAILY;BYHOUR=24", "FREQ=MONTHLY;BYMONTHDAY=32", "FREQ=YEARLY;BYMONTH=13",
+            "FREQ=DAILY;UNTIL=20271231", "FREQ=DAILY;UNTIL=20270230T000000Z", "FREQ=DAILY;UNTIL=20271231T250000Z",
+            "FREQ=DAILY;X-NAME=1", "FREQ=DAILY\r\nSUMMARY:injected", "FREQ=DAILY;BYDAY=MO,", "FREQ=MONTHLY;BYDAY=54MO",
+        };
+        for (String rule : invalid) check(!RecurrenceRuleSyntax.isValid(rule, false), "invalid: " + rule.replace("\r\n", "\\r\\n"));
+        check(RecurrenceRuleSyntax.isValid("FREQ=DAILY;UNTIL=20271231", true), "an all-day UNTIL is a DATE");
+        check(!RecurrenceRuleSyntax.isValid("FREQ=DAILY;UNTIL=20271231T000000Z", true), "not a date-time");
+        for (String timeOfDay : new String[] { "BYHOUR=9", "BYMINUTE=30", "BYSECOND=0", "byhour=9" }) {
+            check(!RecurrenceRuleSyntax.isValid("FREQ=DAILY;" + timeOfDay, true), "all-day: no " + timeOfDay);
+            check(RecurrenceRuleSyntax.isValid("FREQ=DAILY;" + timeOfDay, false), "timed: " + timeOfDay);
+        }
+    }
+
+    static void invalidRuleIsDropped() throws IOException {
+        Intent intent = typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-05-02T09:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("2027-05-02T09:45:00Z"))
+                .putExtra(Events.TITLE, "Standup")
+                .putExtra(Events.RRULE, "FREQ=DAILY;COUNT=10;UNTIL=20270601T000000Z");
+        golden("invalid-rrule.ics", ics(intent));
+        String injected = ics(typeOnly(Intent.ACTION_INSERT).putExtra(Events.RRULE, "FREQ=DAILY\r\nSUMMARY:x"));
+        check(!injected.contains("RRULE") && !injected.contains("SUMMARY"), "a rule cannot add properties");
+    }
+
+    // --- A repeating timed event in the user's zone -----------------------------------------
+
+    static final ZoneId TOKYO = ZoneId.of("Asia/Tokyo");
+
+    /** The lines of an iCalendar object, unfolded (RFC 5545 section 3.1). */
+    private static List<String> unfolded(String ics) {
+        return List.of(ics.replace("\r\n ", "").split("\r\n"));
+    }
+
+    /** The lines of the VEVENT, after the VTIMEZONE. */
+    private static List<String> eventLines(List<String> lines) {
+        return lines.subList(lines.indexOf("BEGIN:VEVENT"), lines.size());
+    }
+
+    private static String value(List<String> lines, String prefix) {
+        for (String line : lines) if (line.startsWith(prefix)) return line.substring(prefix.length());
+        return null;
+    }
+
+    private static Intent weekly(long begin, long end, String rule) {
+        return typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, begin)
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end)
+                .putExtra(Events.TITLE, "Weekly")
+                .putExtra(Events.RRULE, rule);
+    }
+
+    static void recurringInUsersZone() throws IOException {
+        // Monday 15 March 2027, 08:00 in Tokyo (UTC+9) is Sunday 23:00 UTC: in UTC, BYDAY=MO
+        // would repeat on Tuesdays at 08:00 Tokyo time. Written in Tokyo time, it repeats on
+        // Mondays at 08:00, as AOSP expands it in the event's (the user's) zone.
+        Intent tokyo = weekly(millis("2027-03-14T23:00:00Z"), millis("2027-03-15T00:00:00Z"),
+                "FREQ=WEEKLY;BYDAY=MO;UNTIL=20270628T000000Z");
+        String ics = CalendarEventIcs.fromIntent(tokyo, NOW, TOKYO, UID);
+        golden("recurring-tokyo.ics", ics);
+        // For the human test (HUMAN_TEST.md section 5.4): Thursdays at 10:00 in Israel across
+        // five spring changes, and ten days at 17:00 in London's summer time.
+        String israel = CalendarEventIcs.fromIntent(weekly(millis("2027-03-18T08:00:00Z"),
+                millis("2027-03-18T09:00:00Z"), "FREQ=WEEKLY;UNTIL=20310410T000000Z"), NOW, JERUSALEM, UID);
+        golden("recurring-jerusalem-marches.ics", israel);
+        checkTimeZone(israel, JERUSALEM, Instant.parse("2027-03-18T08:00:00Z"), Instant.parse("2031-04-10T01:00:00Z"));
+        String london = CalendarEventIcs.fromIntent(weekly(millis("2027-07-15T16:00:00Z"),
+                millis("2027-07-15T17:00:00Z"), "FREQ=DAILY;COUNT=10"), NOW, ZoneId.of("Europe/London"), UID);
+        golden("recurring-london-summer.ics", london);
+        List<String> lines = unfolded(ics);
+        equal("20270315T080000", value(lines, "DTSTART;TZID=Asia/Tokyo:"), "DTSTART in Tokyo time");
+        equal("20270315T090000", value(lines, "DTEND;TZID=Asia/Tokyo:"), "DTEND in Tokyo time");
+        equal("FREQ=WEEKLY;BYDAY=MO;UNTIL=20270628T000000Z", value(lines, "RRULE:"),
+                "the app's rule, with its UTC UNTIL (section 3.3.10: a TZID start has a UTC UNTIL)");
+        check(ics.indexOf("BEGIN:VTIMEZONE") < ics.indexOf("BEGIN:VEVENT"), "the VTIMEZONE comes first");
+        checkTimeZone(ics, TOKYO, Instant.ofEpochMilli(millis("2027-03-14T23:00:00Z")),
+                Instant.ofEpochMilli(millis("2027-06-28T01:00:00Z")));
+        // Tokyo has kept +09:00 since 1951: that offset alone, from 1601, as for a fixed offset.
+        check(ics.contains("BEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0900\r\n"
+                + "TZOFFSETTO:+0900\r\nEND:STANDARD\r\n"), "one offset through the span: that offset");
+
+        // The same rule in a zone west of UTC, with daylight saving: an evening in New York.
+        String newYork = CalendarEventIcs.fromIntent(weekly(millis("2027-03-12T01:30:00Z"),
+                millis("2027-03-12T02:30:00Z"), "FREQ=WEEKLY;BYDAY=TH"), NOW, ZoneId.of("America/New_York"), UID);
+        equal("20270311T203000", value(unfolded(newYork), "DTSTART;TZID=America/New_York:"),
+                "Thursday 20:30 in New York, Friday in UTC");
+
+        // A single event stays in UTC; so does a rule in a zone that is UTC at all times.
+        String single = CalendarEventIcs.fromIntent(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-03-14T23:00:00Z")), NOW, TOKYO, UID);
+        check(!single.contains("TZID") && single.contains("DTSTART:20270314T230000Z\r\n"), "no rule: UTC");
+        String utc = CalendarEventIcs.fromIntent(weekly(millis("2027-03-14T23:00:00Z"), millis("2027-03-15T00:00:00Z"),
+                "FREQ=WEEKLY;BYDAY=SU"), NOW, ZoneId.of("UTC"), UID);
+        check(!utc.contains("TZID") && utc.contains("DTSTART:20270314T230000Z\r\n")
+                && utc.contains("RRULE:FREQ=WEEKLY;BYDAY=SU\r\n"), "UTC: the rule with UTC times");
+        // A fixed offset whose name has a colon: a quoted TZID parameter (RFC 5545 param-value).
+        String offset = CalendarEventIcs.fromIntent(weekly(millis("2027-03-14T23:00:00Z"),
+                millis("2027-03-15T00:00:00Z"), "FREQ=DAILY"), NOW, ZoneOffset.of("+05:30"), UID);
+        check(offset.contains("DTSTART;TZID=\"+05:30\":20270315T043000\r\n") && offset.contains("TZID:+05:30\r\n")
+                && offset.contains("TZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\n"), "a fixed offset zone");
+        checkTimeZone(offset, ZoneOffset.of("+05:30"), Instant.ofEpochMilli(millis("2027-03-14T23:00:00Z")),
+                horizon(Instant.parse("2027-03-14T23:00:00Z")));
+        // Africa/Abidjan has been at UTC since 1912 (before, -00:16:08): UTC through the span,
+        // so the rule is kept with UTC times and no time zone, without the old offset's seconds.
+        String abidjan = CalendarEventIcs.fromIntent(weekly(millis("2027-03-14T23:00:00Z"),
+                millis("2027-03-15T00:00:00Z"), "FREQ=WEEKLY;BYDAY=SU"), NOW, ZoneId.of("Africa/Abidjan"), UID);
+        check(!abidjan.contains("TZID") && !abidjan.contains("-0016") && abidjan.contains("DTSTART:20270314T230000Z\r\n")
+                && abidjan.contains("RRULE:FREQ=WEEKLY;BYDAY=SU\r\n"), "a zone at UTC throughout the span");
+        // The RRULE does not change the all-day form (dates, no zone).
+        check(!ics(typeOnly(Intent.ACTION_INSERT).putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(Events.RRULE, "FREQ=YEARLY")).contains("TZID"), "all-day: no zone");
+
+        // 01:30 on 7 November 2027 happens twice in New York; RFC 5545 reads it as the first
+        // (EDT). An event in the second one (EST) has no local form: its rule is left out and
+        // the one event is written in UTC, with a log line.
+        SystemServer.LOGGED.clear();
+        String repeatedHour = CalendarEventIcs.fromIntent(weekly(millis("2027-11-07T06:30:00Z"),
+                millis("2027-11-07T07:00:00Z"), "FREQ=WEEKLY;BYDAY=SU"), NOW, ZoneId.of("America/New_York"), UID);
+        check(!repeatedHour.contains("RRULE") && !repeatedHour.contains("TZID")
+                && repeatedHour.contains("DTSTART:20271107T063000Z\r\n"), "the repeated hour's second pass");
+        check(SystemServer.LOGGED.size() == 1 && SystemServer.LOGGED.get(0).contains("RRULE left out")
+                && SystemServer.LOGGED.get(0).contains("repeated"), "logged: " + SystemServer.LOGGED);
+        String firstPass = CalendarEventIcs.fromIntent(weekly(millis("2027-11-07T05:30:00Z"),
+                millis("2027-11-07T05:50:00Z"), "FREQ=WEEKLY;BYDAY=SU"), NOW, ZoneId.of("America/New_York"), UID);
+        check(firstPass.contains("DTSTART;TZID=America/New_York:20271107T013000\r\n"), "the first pass has one");
+        // An end at 01:00 EST (06:00 UTC) would be read as 01:00 EDT, before the start: the
+        // event's length is written instead (DURATION, exact), and the rule is kept.
+        SystemServer.LOGGED.clear();
+        List<String> endInSecondPass = unfolded(CalendarEventIcs.fromIntent(weekly(millis("2027-11-07T05:30:00Z"),
+                millis("2027-11-07T06:00:00Z"), "FREQ=WEEKLY;BYDAY=SU"), NOW, ZoneId.of("America/New_York"), UID));
+        equal("20271107T013000", value(endInSecondPass, "DTSTART;TZID=America/New_York:"), "an end in the second pass: DTSTART");
+        equal("PT30M", value(endInSecondPass, "DURATION:"), "an end in the second pass: its DURATION");
+        equal(null, value(endInSecondPass, "DTEND"), "no DTEND beside DURATION (RFC 5545 section 3.6.1)");
+        equal("FREQ=WEEKLY;BYDAY=SU", value(eventLines(endInSecondPass), "RRULE:"), "an end in the second pass keeps the rule");
+        equal(List.of(), SystemServer.LOGGED, "nothing left out, nothing logged");
+        // Lengths as dur-time: hours, minutes and seconds, each part only as RFC 5545 allows
+        // (dur-hour, then dur-minute, then dur-second), whole seconds as DTSTART has them.
+        String[][] lengths = { { "2027-11-07T05:30:00Z", "2027-11-07T06:00:30Z", "PT30M30S" },
+            { "2027-11-06T05:15:00Z", "2027-11-07T06:00:00Z", "PT24H45M" },
+            { "2027-11-07T05:00:00Z", "2027-11-07T06:00:00.999Z", "PT1H" },
+            { "2027-11-07T05:00:00Z", "2027-11-07T06:00:07Z", "PT1H0M7S" },
+            { "2027-11-07T05:59:59Z", "2027-11-07T06:00:00Z", "PT1S" } };
+        for (String[] length : lengths) {
+            equal(length[2], value(unfolded(CalendarEventIcs.fromIntent(weekly(millis(length[0]),
+                    millis(length[1]), "FREQ=DAILY"), NOW, ZoneId.of("America/New_York"), UID)), "DURATION:"),
+                    "the length from " + length[0] + " to " + length[1]);
+        }
+    }
+
+    /**
+     * Every VTIMEZONE written for a repeating event describes java.time's offsets: from the
+     * observance in effect at the start, its onsets (expanded from each observance's DTSTART
+     * and yearly RRULE) are the zone's transitions through the event's span (HORIZON_YEARS
+     * for a rule without an end, YEARLY_HORIZON_YEARS when the zone's listed transitions end
+     * by its start), with their offsets, in every zone java.time knows. Zones whose yearly rules
+     * all have an RRULE form are also right through 2100.
+     */
+    static void timeZonesMatchJavaTime() {
+        String[] begins = { "2027-03-14T23:00:00Z", "2027-10-30T22:15:00Z", "2001-06-01T12:00:00Z",
+            "1970-01-02T00:00:00Z", "2026-03-27T00:30:00Z", "2030-10-27T00:30:00Z", "2045-03-26T01:30:00Z" };
+        int written = 0;
+        int largest = 0;
+        String largestZone = null;
+        for (String id : new java.util.TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            for (String begin : begins) {
+                ZoneId zone = ZoneId.of(id);
+                Instant start = Instant.parse(begin);
+                String ics = CalendarEventIcs.fromIntent(weekly(start.toEpochMilli(),
+                        start.toEpochMilli() + 3_600_000, "FREQ=DAILY"), NOW, zone, UID);
+                check(ics.contains("RRULE:FREQ=DAILY\r\n"), id + " " + begin + ": the rule is kept");
+                if (!ics.contains("BEGIN:VTIMEZONE")) {
+                    // At UTC through the span: the rule with UTC times.
+                    check(zone.getRules().getOffset(start).getTotalSeconds() == 0
+                            && (zone.getRules().nextTransition(start) == null
+                                    || zone.getRules().nextTransition(start).getInstant().isAfter(horizon(start))),
+                            id + " " + begin + ": no zone only at UTC");
+                    written++;
+                    continue;
+                }
+                checkTimeZone(ics, zone, start, yearlyHorizon(zone, start));
+                checkRfc5545Lines(id, ics);
+                String timeZone = ics.substring(ics.indexOf("BEGIN:VTIMEZONE"), ics.indexOf("END:VTIMEZONE"));
+                if (timeZone.length() > largest) {
+                    largest = timeZone.length();
+                    largestZone = id + " " + begin;
+                }
+                written++;
+            }
+        }
+        equal(ZoneId.getAvailableZoneIds().size() * begins.length, written, "every event keeps its rule");
+        // Short series in summer time, in the north's and in the south's: a zone whose
+        // offset does not change in the span still gets a STANDARD observance (checkTimeZone).
+        String[][] summers = { { "2027-07-15T08:00:00Z", "FREQ=DAILY;COUNT=10" },
+            { "2027-07-15T08:00:00Z", "FREQ=WEEKLY;UNTIL=20270901T000000Z" },
+            { "2027-01-15T08:00:00Z", "FREQ=DAILY;COUNT=10" },
+            { "2027-01-15T08:00:00Z", "FREQ=WEEKLY;UNTIL=20270301T000000Z" } };
+        for (String id : new java.util.TreeSet<>(ZoneId.getAvailableZoneIds())) {
+            for (String[] summer : summers) {
+                ZoneId zone = ZoneId.of(id);
+                Instant start = Instant.parse(summer[0]);
+                String ics = CalendarEventIcs.fromIntent(weekly(start.toEpochMilli(),
+                        start.toEpochMilli() + 3_600_000, summer[1]), NOW, zone, UID);
+                check(ics.contains("RRULE:" + summer[1] + "\r\n"), id + " " + summer[0] + ": the rule is kept");
+                if (!ics.contains("BEGIN:VTIMEZONE")) continue; // at UTC through the span, checked above
+                Instant last = CalendarEventIcs.lastTime(new CalendarEventIcs.Event(start.toEpochMilli(),
+                        start.toEpochMilli() + 3_600_000, false, "t", null, null, summer[1], null, null, List.of(), zone),
+                        summer[1]);
+                checkTimeZone(ics, zone, start, last);
+                checkRfc5545Lines(id, ics);
+            }
+        }
+        List<String> london = unfolded(CalendarEventIcs.fromIntent(weekly(millis("2027-07-15T16:00:00Z"),
+                millis("2027-07-15T17:00:00Z"), "FREQ=DAILY;COUNT=10"), NOW, ZoneId.of("Europe/London"), UID));
+        equal(List.of("BEGIN:VTIMEZONE", "TZID:Europe/London", "BEGIN:STANDARD", "DTSTART:16010101T000000",
+                "TZOFFSETFROM:+0100", "TZOFFSETTO:+0100", "END:STANDARD", "END:VTIMEZONE"),
+                london.subList(london.indexOf("BEGIN:VTIMEZONE"), london.indexOf("END:VTIMEZONE") + 1),
+                "London's summer time through the span: one STANDARD observance at +0100");
+        // Spans whose only changes go from one summer time to another (Ojinaga's from MDT to
+        // CDT, Beulah's likewise): the first observance is the STANDARD one (checkTimeZone).
+        String[][] summerToSummer = { { "America/Ojinaga", "2022-05-10T12:00:00Z" },
+            { "America/North_Dakota/Beulah", "2010-06-10T12:00:00Z" } };
+        for (String[] span : summerToSummer) {
+            ZoneId zone = ZoneId.of(span[0]);
+            Instant start = Instant.parse(span[1]);
+            String ics = CalendarEventIcs.fromIntent(weekly(start.toEpochMilli(), start.toEpochMilli() + 3_600_000,
+                    "FREQ=DAILY;COUNT=40"), NOW, zone, UID);
+            List<String> lines = unfolded(ics);
+            equal("BEGIN:STANDARD", lines.get(lines.indexOf("BEGIN:VTIMEZONE") + 2), span[0] + ": the first observance");
+            checkTimeZone(ics, zone, start, CalendarEventIcs.lastTime(new CalendarEventIcs.Event(start.toEpochMilli(),
+                    start.toEpochMilli() + 3_600_000, false, "t", null, null, "FREQ=DAILY;COUNT=40", null, null,
+                    List.of(), zone), "FREQ=DAILY;COUNT=40"));
+            checkRfc5545Lines(span[0], ics);
+        }
+        // The largest VTIMEZONE (Gaza's and Hebron's yearly Ramadan transitions) leaves most of
+        // the 32768 characters an event file holds (calendar_event_win.h) to the app's text.
+        check(largest < 8192, "the largest VTIMEZONE: " + largest + " characters, " + largestZone);
+        System.out.println("calendar insert contracts: the largest VTIMEZONE has " + largest + " characters ("
+                + largestZone + ")");
+
+        String[] allByRule = { "Europe/London", "America/New_York", "Australia/Sydney", "Australia/Lord_Howe",
+            "Pacific/Chatham", "America/St_Johns", "America/Havana", "Asia/Beirut", "Pacific/Easter",
+            "Atlantic/Azores", "Antarctica/Troll", "Europe/Dublin", "Pacific/Auckland" };
+        for (String id : allByRule) {
+            Instant start = Instant.parse("2027-03-14T23:00:00Z");
+            String ics = CalendarEventIcs.fromIntent(weekly(start.toEpochMilli(), start.toEpochMilli() + 3_600_000,
+                    "FREQ=DAILY"), NOW, ZoneId.of(id), UID);
+            checkTimeZone(ics, ZoneId.of(id), start, Instant.parse("2100-12-31T00:00:00Z"));
+        }
+    }
+
+    /**
+     * Open-ended weekly series starting each quarter from 2026 through 2100, in the zones whose
+     * listed transitions go on after 2026 (Gaza's and Hebron's Ramadan ones among them) and in
+     * those whose yearly changes have no RRULE form (Santiago, Jerusalem, Cairo): the
+     * VTIMEZONE stays under 8192 characters, so beside the largest an app's description of
+     * 24000 characters still fits in the 32768 characters an event file holds
+     * (kMaxCalendarEventChars, calendar_event_win.h).
+     */
+    static void timeZoneSizes() {
+        Instant from = Instant.parse("2026-01-01T00:00:00Z");
+        java.util.Set<String> zones = new java.util.TreeSet<>(List.of("America/Santiago", "Asia/Jerusalem", "Africa/Cairo"));
+        for (String id : ZoneId.getAvailableZoneIds()) {
+            List<ZoneOffsetTransition> listed = ZoneId.of(id).getRules().getTransitions();
+            if (!listed.isEmpty() && listed.get(listed.size() - 1).getInstant().isAfter(from)) zones.add(id);
+        }
+        check(zones.contains("Asia/Gaza") && zones.contains("Asia/Hebron"), "the size sweep's zones: " + zones);
+        int largest = 0;
+        ZoneId largestZone = null;
+        Instant largestStart = null;
+        for (String id : zones) {
+            ZoneId zone = ZoneId.of(id);
+            for (int year = 2026; year <= 2100; year++) {
+                for (int month = 1; month <= 12; month += 3) {
+                    Instant start = LocalDateTime.of(year, month, 1, 12, 0).toInstant(ZoneOffset.UTC);
+                    String ics = CalendarEventIcs.fromIntent(weekly(start.toEpochMilli(), start.toEpochMilli() + 3_600_000,
+                            "FREQ=WEEKLY"), NOW, zone, UID);
+                    int size = ics.indexOf("END:VTIMEZONE") - ics.indexOf("BEGIN:VTIMEZONE");
+                    check(size < 8192, id + " from " + start + ": a VTIMEZONE of " + size + " characters");
+                    if (size > largest) {
+                        largest = size;
+                        largestZone = zone;
+                        largestStart = start;
+                    }
+                }
+            }
+        }
+        String described = CalendarEventIcs.fromIntent(weekly(largestStart.toEpochMilli(),
+                largestStart.toEpochMilli() + 3_600_000, "FREQ=WEEKLY").putExtra(Events.DESCRIPTION, "d".repeat(24000)),
+                NOW, largestZone, UID);
+        check(described.length() <= 32768, largestZone + " from " + largestStart + " with a long description: "
+                + described.length() + " characters");
+        System.out.println("calendar insert contracts: series from 2026 through 2100, the largest VTIMEZONE has "
+                + largest + " characters (" + largestZone + " " + largestStart + ")");
+    }
+
+    /** The last instant whose offset the VTIMEZONE must give for {@code rule}. */
+    private static Instant lastTime(String begin, String end, String rule) {
+        return CalendarEventIcs.lastTime(new CalendarEventIcs.Event(millis(begin), millis(end), false, "t", null,
+                null, rule, null, null, List.of(), JERUSALEM), rule);
+    }
+
+    /** The same for yearly transitions without an RRULE form. */
+    private static Instant yearlyLastTime(String begin, String end, String rule) {
+        return CalendarEventIcs.lastTime(new CalendarEventIcs.Event(millis(begin), millis(end), false, "t", null,
+                null, rule, null, null, List.of(), JERUSALEM), rule, CalendarEventIcs.YEARLY_HORIZON_YEARS);
+    }
+
+    /**
+     * A repeating event's VTIMEZONE covers its span: through UNTIL, or through a bound of
+     * its COUNT, plus its length; HORIZON_YEARS when the rule does not end sooner.
+     */
+    static void timeZoneSpans() {
+        String begin = "2027-04-01T06:30:00Z";
+        String end = "2027-04-01T08:00:00Z";
+        Instant horizon = Instant.parse("2047-04-01T06:30:00Z");
+        equal(horizon, lastTime(begin, end, "FREQ=WEEKLY"), "no end: the horizon");
+        equal(Instant.parse("2029-04-01T01:30:00Z"), lastTime(begin, end, "FREQ=WEEKLY;UNTIL=20290401T000000Z"),
+                "UNTIL, then the event's length");
+        equal(Instant.parse("2029-04-01T01:29:59Z"), lastTime(begin, end, "FREQ=WEEKLY;UNTIL=20290331T235960Z"),
+                "a leap second in UNTIL");
+        equal(Instant.parse(end), lastTime(begin, end, "FREQ=WEEKLY;UNTIL=20200101T000000Z"),
+                "UNTIL before DTSTART: DTSTART is still a repetition");
+        equal(horizon, lastTime(begin, end, "FREQ=WEEKLY;UNTIL=20990101T000000Z"), "UNTIL after the horizon");
+        equal(Instant.parse("2027-11-11T08:00:00Z"), lastTime(begin, end, "FREQ=WEEKLY;COUNT=4;BYDAY=TH"),
+                "COUNT x 8 weeks (WEEKLY's BYDAY has a day in every week)");
+        equal(Instant.parse("2033-12-01T08:00:00Z"), lastTime(begin, end, "FREQ=MONTHLY;COUNT=10;INTERVAL=1"),
+                "COUNT x INTERVAL x 8 months");
+        equal(Instant.parse("2027-04-25T08:00:00Z"), lastTime(begin, end, "FREQ=DAILY;COUNT=3;WKST=SU"),
+                "COUNT x 8 days");
+        equal(horizon, lastTime(begin, end, "FREQ=MONTHLY;COUNT=3;BYMONTHDAY=31"),
+                "a BYxxx part that can leave periods empty: the horizon");
+        equal(horizon, lastTime(begin, end, "FREQ=YEARLY;COUNT=10"), "COUNT past the horizon");
+        equal(horizon, lastTime(begin, end, "FREQ=SECONDLY;COUNT=2147483647;INTERVAL=2147483647"),
+                "a COUNT bound past any date");
+        equal(Instant.ofEpochMilli(CalendarEventIcs.LAST_MILLIS),
+                lastTime("9990-01-01T00:00:00Z", "9990-01-01T01:00:00Z", "FREQ=DAILY"), "at most the year 9999");
+        // Yearly transitions without an RRULE form: YEARLY_HORIZON_YEARS when the rule does not end sooner.
+        Instant yearlyHorizon = Instant.parse("2057-04-01T06:30:00Z");
+        equal(yearlyHorizon, yearlyLastTime(begin, end, "FREQ=WEEKLY"), "no end: the yearly horizon");
+        equal(Instant.parse("2040-01-01T01:30:00Z"), yearlyLastTime(begin, end, "FREQ=WEEKLY;UNTIL=20400101T000000Z"),
+                "UNTIL past the horizon, before the yearly one");
+        equal(Instant.parse("2027-11-11T08:00:00Z"), yearlyLastTime(begin, end, "FREQ=WEEKLY;COUNT=4;BYDAY=TH"),
+                "a COUNT bound, as for the horizon");
+
+        // Israel's March transition has no RRULE form: one observance each year, through UNTIL.
+        String until = CalendarEventIcs.fromIntent(weekly(millis(begin), millis(end),
+                "FREQ=WEEKLY;UNTIL=20290401T000000Z"), NOW, JERUSALEM, UID);
+        List<String> starts = new ArrayList<>();
+        List<String> lines = unfolded(until);
+        for (int i = 0; i < lines.size(); i++) {
+            if (lines.get(i).equals("BEGIN:DAYLIGHT")) starts.add(lines.get(i + 1));
+        }
+        equal(List.of("DTSTART:20270326T020000", "DTSTART:20280324T020000", "DTSTART:20290323T020000"), starts,
+                "Israel's summer time, each year through UNTIL");
+        checkTimeZone(until, JERUSALEM, Instant.parse(begin), Instant.parse("2029-04-01T01:30:00Z"));
+        // Without an end, through YEARLY_HORIZON_YEARS: the spring of 2027 through that of 2057.
+        String open = CalendarEventIcs.fromIntent(weekly(millis(begin), millis(end), "FREQ=WEEKLY"), NOW, JERUSALEM, UID);
+        starts.clear();
+        lines = unfolded(open);
+        for (int i = 0; i < lines.size(); i++) {
+            if (lines.get(i).equals("BEGIN:DAYLIGHT")) starts.add(lines.get(i + 1));
+        }
+        equal(31, starts.size(), "Israel's summer time without an end: " + starts);
+        equal("DTSTART:20570323T020000", starts.get(starts.size() - 1), "the last spring change written");
+        checkTimeZone(open, JERUSALEM, Instant.parse(begin), yearlyHorizon);
+
+        // An event file holds at most 32768 characters (kMaxCalendarEventChars,
+        // calendar_event_win.h). Hebron's yearly transitions, each listed by java.time
+        // through 2087, used to fill most of them; within the horizon an app's description
+        // of 24000 characters still fits beside its largest VTIMEZONE.
+        String hebron = CalendarEventIcs.fromIntent(weekly(millis("2030-10-27T00:30:00Z"),
+                millis("2030-10-27T01:30:00Z"), "FREQ=WEEKLY").putExtra(Events.DESCRIPTION, "d".repeat(24000)),
+                NOW, ZoneId.of("Asia/Hebron"), UID);
+        check(hebron.length() <= 32768, "Hebron with a long description: " + hebron.length() + " characters");
+        // Santiago's two yearly changes have no RRULE form: an observance for each, every year
+        // through YEARLY_HORIZON_YEARS. The same description still fits beside them.
+        Instant santiagoStart = Instant.parse("2027-03-14T23:00:00Z");
+        String santiago = CalendarEventIcs.fromIntent(weekly(santiagoStart.toEpochMilli(),
+                santiagoStart.toEpochMilli() + 3_600_000, "FREQ=WEEKLY").putExtra(Events.DESCRIPTION, "d".repeat(24000)),
+                NOW, ZoneId.of("America/Santiago"), UID);
+        check(santiago.length() <= 32768, "Santiago with a long description: " + santiago.length() + " characters");
+        checkTimeZone(santiago, ZoneId.of("America/Santiago"), santiagoStart, yearlyHorizon(santiagoStart));
+        // Hebron's listed transitions go on past the horizon (through 2087): its yearly rules,
+        // after them, are not written either.
+        for (String line : unfolded(hebron)) {
+            check(!line.startsWith("DTSTART:") || line.compareTo("DTSTART:2051") < 0, "Hebron, no onset after the horizon: " + line);
+        }
+        checkTimeZone(hebron, ZoneId.of("Asia/Hebron"), Instant.parse("2030-10-27T00:30:00Z"),
+                horizon(Instant.parse("2030-10-27T00:30:00Z")));
+    }
+
+    // --- Yearly rules as ICU's provider gives them on Android -------------------------------
+
+    private static final Map<String, ZoneRules> SYNTHETIC = new java.util.LinkedHashMap<>();
+
+    /**
+     * Time zones whose yearly rules are counted from the end of the month (a negative
+     * day-of-month: "the last Sunday on or before the month's last day"), as ICU's
+     * ZoneRulesProvider gives them to java.time on ART, where the JDK's own data says "the
+     * Sunday on or after the 25th"; at times in UTC that move the local day across a week's
+     * or a month's end, at 24:00, and in February. Each has one listed transition, in 1900,
+     * then its yearly rules. Registered once, as test-only zone IDs.
+     */
+    private static void registerSyntheticZones() {
+        ZoneOffset p1 = ZoneOffset.ofHours(1), p2 = ZoneOffset.ofHours(2), p3 = ZoneOffset.ofHours(3);
+        ZoneOffset m3 = ZoneOffset.ofHours(-3), m2 = ZoneOffset.ofHours(-2);
+        ZoneOffset p13 = ZoneOffset.ofHours(13), p14 = ZoneOffset.ofHours(14);
+        var wall = ZoneOffsetTransitionRule.TimeDefinition.WALL;
+        var utc = ZoneOffsetTransitionRule.TimeDefinition.UTC;
+        LocalTime one = LocalTime.of(1, 0), two = LocalTime.of(2, 0);
+        // The European Union's last Sunday of March and October at 01:00 UTC.
+        synthetic("GesherTest/LastSundayUtc",
+                rule(Month.MARCH, -1, DayOfWeek.SUNDAY, one, false, utc, p1, p1, p2),
+                rule(Month.OCTOBER, -1, DayOfWeek.SUNDAY, one, false, utc, p1, p2, p1));
+        // Israel: the Friday on or after 23 March, and October's last Sunday counted from its end.
+        synthetic("GesherTest/Israel",
+                rule(Month.MARCH, 23, DayOfWeek.FRIDAY, two, false, wall, p2, p2, p3),
+                rule(Month.OCTOBER, -1, DayOfWeek.SUNDAY, two, false, wall, p2, p3, p2));
+        // Gaza: March's last Saturday, and the Saturday on or before 30 October (-2).
+        synthetic("GesherTest/Gaza",
+                rule(Month.MARCH, -1, DayOfWeek.SATURDAY, two, false, wall, p2, p2, p3),
+                rule(Month.OCTOBER, -2, DayOfWeek.SATURDAY, one, false, wall, p2, p3, p2));
+        // 24:00 of the last Saturday: the Sunday after it, 26 March to 1 April, has no form.
+        synthetic("GesherTest/EndOfLastSaturday",
+                rule(Month.MARCH, -1, DayOfWeek.SATURDAY, LocalTime.MIDNIGHT, true, wall, p2, p2, p3),
+                rule(Month.OCTOBER, -1, DayOfWeek.SATURDAY, LocalTime.MIDNIGHT, true, wall, p2, p3, p2));
+        // 24:00 of the Saturday on or after 24 March, or on or before 30 October: the last Sunday.
+        synthetic("GesherTest/EndOfDayLastSunday",
+                rule(Month.MARCH, 24, DayOfWeek.SATURDAY, LocalTime.MIDNIGHT, true, wall, p2, p2, p3),
+                rule(Month.OCTOBER, -2, DayOfWeek.SATURDAY, LocalTime.MIDNIGHT, true, wall, p2, p3, p2));
+        // West of UTC, a UTC time on the evening before: the first Saturday of March (the
+        // Sunday on or after 2 March at 02:00 UTC), and the Saturday before October's last Sunday.
+        synthetic("GesherTest/WestOfUtc",
+                rule(Month.MARCH, 2, DayOfWeek.SUNDAY, two, false, utc, m3, m3, m2),
+                rule(Month.OCTOBER, -1, DayOfWeek.SUNDAY, one, false, utc, m3, m2, m3));
+        // East of UTC, a UTC time on the next morning: the second Sunday of April (the Saturday
+        // on or after 7 April at 13:00 UTC), and the Monday after September's last Sunday.
+        synthetic("GesherTest/EastOfUtc",
+                rule(Month.APRIL, 7, DayOfWeek.SATURDAY, LocalTime.of(13, 0), false, utc, p13, p14, p13),
+                rule(Month.SEPTEMBER, -1, DayOfWeek.SUNDAY, LocalTime.of(14, 0), false, utc, p13, p13, p14));
+        // February's last Sunday, in leap years too, and November's first.
+        synthetic("GesherTest/February",
+                rule(Month.FEBRUARY, -1, DayOfWeek.SUNDAY, LocalTime.MIDNIGHT, false, wall, m3, m2, m3),
+                rule(Month.NOVEMBER, 1, DayOfWeek.SUNDAY, LocalTime.MIDNIGHT, false, wall, m3, m3, m2));
+        // The Sunday on or after 22 February: February's fourth Sunday, also in leap years.
+        synthetic("GesherTest/FebruaryFourth",
+                rule(Month.FEBRUARY, 22, DayOfWeek.SUNDAY, LocalTime.MIDNIGHT, false, wall, m3, m2, m3),
+                rule(Month.NOVEMBER, 1, DayOfWeek.SUNDAY, LocalTime.MIDNIGHT, false, wall, m3, m3, m2));
+        // February's last day (a day counted from the month's end, 28 or 29), and March's
+        // second-to-last Sunday (the Sunday on or before 24 March): Microsoft has neither form.
+        synthetic("GesherTest/FromTheEnd",
+                rule(Month.FEBRUARY, -1, null, LocalTime.MIDNIGHT, false, wall, m3, m3, m2),
+                rule(Month.MARCH, -8, DayOfWeek.SUNDAY, LocalTime.MIDNIGHT, false, wall, m3, m2, m3));
+        java.time.zone.ZoneRulesProvider.registerProvider(new java.time.zone.ZoneRulesProvider() {
+            @Override protected java.util.Set<String> provideZoneIds() { return SYNTHETIC.keySet(); }
+            @Override protected ZoneRules provideRules(String id, boolean forCaching) { return SYNTHETIC.get(id); }
+            @Override protected java.util.NavigableMap<String, ZoneRules> provideVersions(String id) {
+                return new TreeMap<>(Map.of("1", SYNTHETIC.get(id)));
+            }
+        });
+    }
+
+    private static ZoneOffsetTransitionRule rule(Month month, int day, DayOfWeek weekday, LocalTime time,
+            boolean endOfDay, ZoneOffsetTransitionRule.TimeDefinition definition, ZoneOffset standard,
+            ZoneOffset before, ZoneOffset after) {
+        return ZoneOffsetTransitionRule.of(month, day, weekday, time, endOfDay, definition, standard, before, after);
+    }
+
+    /** Rules in the order of their months; the listed transition of 1900 reaches the first's offset. */
+    private static void synthetic(String id, ZoneOffsetTransitionRule first, ZoneOffsetTransitionRule second) {
+        ZoneOffset start = first.getOffsetBefore();
+        ZoneOffset meanTime = ZoneOffset.ofTotalSeconds(start.getTotalSeconds() + 7 * 60);
+        SYNTHETIC.put(id, ZoneRules.of(first.getStandardOffset(), meanTime, List.of(),
+                List.of(ZoneOffsetTransition.of(LocalDateTime.of(1900, 1, 1, 0, 0), meanTime, start)),
+                List.of(first, second)));
+    }
+
+    static void rulesCountedFromTheEndOfTheMonth() {
+        registerSyntheticZones();
+        // The yearly RRULEs each zone gets; a rule with no single BYDAY or BYMONTHDAY form has none.
+        Map<String, List<String>> forms = Map.of(
+                "GesherTest/LastSundayUtc", List.of("BYMONTH=3;BYDAY=-1SU", "BYMONTH=10;BYDAY=-1SU"),
+                "GesherTest/Israel", List.of("BYMONTH=10;BYDAY=-1SU"),
+                "GesherTest/Gaza", List.of("BYMONTH=3;BYDAY=-1SA"),
+                "GesherTest/EndOfLastSaturday", List.of(),
+                "GesherTest/EndOfDayLastSunday", List.of("BYMONTH=3;BYDAY=-1SU", "BYMONTH=10;BYDAY=-1SU"),
+                "GesherTest/WestOfUtc", List.of("BYMONTH=3;BYDAY=1SA"),
+                "GesherTest/EastOfUtc", List.of("BYMONTH=4;BYDAY=2SU"),
+                "GesherTest/February", List.of("BYMONTH=2;BYDAY=-1SU", "BYMONTH=11;BYDAY=1SU"),
+                "GesherTest/FebruaryFourth", List.of("BYMONTH=2;BYDAY=4SU", "BYMONTH=11;BYDAY=1SU"),
+                "GesherTest/FromTheEnd", List.of());
+        String[] begins = { "2027-03-14T23:00:00Z", "2027-10-30T22:15:00Z", "2001-06-01T12:00:00Z",
+            "2028-02-20T12:00:00Z", "2030-02-20T12:00:00Z", "2027-09-26T13:30:00Z" };
+        for (String id : SYNTHETIC.keySet()) {
+            ZoneId zone = ZoneId.of(id);
+            for (String begin : begins) {
+                Instant start = Instant.parse(begin);
+                String ics = CalendarEventIcs.fromIntent(weekly(start.toEpochMilli(), start.toEpochMilli() + 3_600_000,
+                        "FREQ=WEEKLY"), NOW, zone, UID);
+                check(ics.contains("RRULE:FREQ=WEEKLY\r\n"), id + " " + begin + ": the rule is kept");
+                List<String> yearly = new ArrayList<>();
+                for (String line : unfolded(ics)) {
+                    if (line.startsWith("RRULE:FREQ=YEARLY;")) yearly.add(line.substring("RRULE:FREQ=YEARLY;".length()));
+                }
+                yearly.sort(java.util.Comparator.comparingInt(f -> Integer.parseInt(f.substring(8, f.indexOf(';')))));
+                equal(forms.get(id), yearly, id + " " + begin + ": its yearly RRULEs");
+                checkTimeZone(ics, zone, start, horizon(start));
+                if (forms.get(id).size() == 2) checkTimeZone(ics, zone, start, Instant.parse("2100-12-31T00:00:00Z"));
+            }
+        }
+    }
+
+    private static final DateTimeFormatter LOCAL = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss");
+
+    /** An observance of a VTIMEZONE: its onsets through {@code lastYear}, by instant, with its offset. */
+    private static void onsets(Map<String, String> observance, int lastYear, TreeMap<Instant, ZoneOffset> out) {
+        LocalDateTime start = LocalDateTime.parse(observance.get("DTSTART"), LOCAL);
+        ZoneOffset from = utcOffset(observance.get("TZOFFSETFROM"));
+        ZoneOffset to = utcOffset(observance.get("TZOFFSETTO"));
+        List<LocalDateTime> times = new ArrayList<>();
+        times.add(start);
+        String rule = observance.get("RRULE");
+        if (rule != null) {
+            Map<String, String> parts = new HashMap<>();
+            for (String part : rule.split(";")) parts.put(part.substring(0, part.indexOf('=')), part.substring(part.indexOf('=') + 1));
+            check(parts.get("FREQ").equals("YEARLY") && parts.containsKey("BYMONTH"), "a yearly rule: " + rule);
+            for (int year = start.getYear(); year <= lastYear; year++) {
+                LocalDate date = yearlyDate(parts, year);
+                if (year == start.getYear()) {
+                    equal(start.toLocalDate(), date, "an observance's DTSTART is its rule's first onset: " + rule);
+                } else if (date != null) {
+                    times.add(date.atTime(start.toLocalTime()));
+                }
+            }
+        }
+        for (LocalDateTime time : times) {
+            check(out.put(time.toInstant(from), to) == null, "one onset per instant: " + time);
+        }
+    }
+
+    /**
+     * FREQ=YEARLY;BYMONTH=m with BYMONTHDAY=d or BYDAY=nWD, never both, one ordinal and one
+     * weekday: the form [MS-OXCICAL] 2.1.3.1.1.19.2.2 requires of a time zone's RRULE.
+     */
+    private static LocalDate yearlyDate(Map<String, String> parts, int year) {
+        check(parts.keySet().stream().allMatch(name -> List.of("FREQ", "BYMONTH", "BYDAY", "BYMONTHDAY").contains(name)),
+                "only FREQ, BYMONTH and BYDAY or BYMONTHDAY: " + parts);
+        int month = Integer.parseInt(parts.get("BYMONTH"));
+        String byDay = parts.get("BYDAY");
+        String byMonthDay = parts.get("BYMONTHDAY");
+        check((byDay == null) != (byMonthDay == null), "BYDAY or BYMONTHDAY, not both: " + parts);
+        int length = LocalDate.of(year, month, 1).lengthOfMonth();
+        if (byMonthDay != null) {
+            // Microsoft's time zone structures hold a day of the month, not one from its end.
+            check(byMonthDay.matches("[1-9]|[12][0-9]|3[01]"), "one positive BYMONTHDAY: " + parts);
+            int d = Integer.parseInt(byMonthDay);
+            return LocalDate.of(year, month, d > 0 ? d : length + 1 + d);
+        }
+        // The n-th weekday, 1-4, or the last (-1): what Microsoft's time zone structures hold.
+        check(byDay.matches("([1-4]|-1)(SU|MO|TU|WE|TH|FR|SA)"), "one BYDAY, an ordinal 1-4 or -1 and a weekday: " + parts);
+        String weekday = byDay.substring(byDay.length() - 2);
+        DayOfWeek dow = null;
+        for (DayOfWeek candidate : DayOfWeek.values()) if (candidate.name().startsWith(weekday)) dow = candidate;
+        int n = Integer.parseInt(byDay.substring(0, byDay.length() - 2));
+        LocalDate date = n > 0
+                ? LocalDate.of(year, month, 1).with(TemporalAdjusters.dayOfWeekInMonth(n, dow))
+                : LocalDate.of(year, month, length).with(TemporalAdjusters.lastInMonth(dow)).plusWeeks(n + 1);
+        check(date.getMonthValue() == month, "the day is in its month: " + parts);
+        return date;
+    }
+
+    private static ZoneOffset utcOffset(String value) {
+        check(value.matches("[+-][0-9]{4}([0-9]{2})?") && !value.equals("-0000"), "a UTC-OFFSET: " + value);
+        int sign = value.charAt(0) == '-' ? -1 : 1;
+        int seconds = Integer.parseInt(value.substring(1, 3)) * 3600 + Integer.parseInt(value.substring(3, 5)) * 60
+                + (value.length() == 7 ? Integer.parseInt(value.substring(5, 7)) : 0);
+        return ZoneOffset.ofTotalSeconds(sign * seconds);
+    }
+
+    /** The span a rule without an end gets: HORIZON_YEARS from its start. */
+    private static Instant horizon(Instant begin) {
+        return begin.atOffset(ZoneOffset.UTC).plusYears(CalendarEventIcs.HORIZON_YEARS).toInstant();
+    }
+
+    /**
+     * The span whose offsets a rule without an end gets right: YEARLY_HORIZON_YEARS from its
+     * start when the transitions java.time lists end by its start (the yearly ones are then
+     * written through it), otherwise the horizon.
+     */
+    private static Instant yearlyHorizon(ZoneId zone, Instant begin) {
+        List<ZoneOffsetTransition> listed = zone.getRules().getTransitions();
+        if (!listed.isEmpty() && listed.get(listed.size() - 1).getInstant().isAfter(begin)) return horizon(begin);
+        return yearlyHorizon(begin);
+    }
+
+    private static Instant yearlyHorizon(Instant begin) {
+        return begin.atOffset(ZoneOffset.UTC).plusYears(CalendarEventIcs.YEARLY_HORIZON_YEARS).toInstant();
+    }
+
+    /**
+     * The VTIMEZONE's observances give java.time's offset at {@code begin} and its
+     * transitions after it through {@code through}, and its RRULEs have Microsoft's form.
+     */
+    private static void checkTimeZone(String ics, ZoneId zone, Instant begin, Instant through) {
+        List<String> lines = unfolded(ics);
+        int from = lines.indexOf("BEGIN:VTIMEZONE");
+        int to = lines.indexOf("END:VTIMEZONE");
+        check(from > 0 && to > from, zone + ": one VTIMEZONE");
+        equal("TZID:" + zone.getId(), lines.get(from + 1), zone + ": its TZID");
+        TreeMap<Instant, ZoneOffset> onsets = new TreeMap<>();
+        Map<String, String> observance = null;
+        int lastYear = Math.max(2100, through.atOffset(ZoneOffset.UTC).getYear() + 1);
+        int standard = 0;
+        for (String line : lines.subList(from + 2, to)) {
+            if (line.equals("BEGIN:STANDARD")) standard++;
+            if (line.equals("BEGIN:STANDARD") || line.equals("BEGIN:DAYLIGHT")) {
+                observance = new HashMap<>();
+            } else if (line.equals("END:STANDARD") || line.equals("END:DAYLIGHT")) {
+                onsets(observance, lastYear, onsets);
+                observance = null;
+            } else {
+                int colon = line.indexOf(':');
+                observance.put(line.substring(0, colon), line.substring(colon + 1));
+            }
+        }
+        // [MS-OXCICAL] section 2.1.3.1.1.19: every VTIMEZONE has a STANDARD observance.
+        check(standard > 0, zone + " from " + begin + ": a STANDARD observance");
+        ZoneRules rules = zone.getRules();
+        Map.Entry<Instant, ZoneOffset> atBegin = onsets.floorEntry(begin);
+        check(atBegin != null, zone + ": an observance is in effect at " + begin);
+        equal(rules.getOffset(begin), atBegin.getValue(), zone + ": the offset at " + begin);
+        TreeMap<Instant, ZoneOffset> expected = new TreeMap<>();
+        for (ZoneOffsetTransition t = rules.nextTransition(begin); t != null && !t.getInstant().isAfter(through);
+                t = rules.nextTransition(t.getInstant())) {
+            expected.put(t.getInstant(), t.getOffsetAfter());
+        }
+        equal(expected, new TreeMap<>(onsets.tailMap(begin, false).headMap(through, true)),
+                zone + " from " + begin + " through " + through);
+    }
+
+    static void timesOutsideTheYears0001To9999() {
+        SystemServer.LOGGED.clear();
+        // An end the event file cannot hold: AOSP would show it; Gesher opens nothing, and the
+        // start is not reported as opened (ActivityTaskManagerService opens only a file).
+        equal(null, ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-04-01T06:30:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, Long.MAX_VALUE)), "an end at Long.MAX_VALUE");
+        check(SystemServer.LOGGED.size() == 1 && SystemServer.LOGGED.get(0).startsWith("calendar event refused: the end"),
+                "logged: " + SystemServer.LOGGED);
+        // A begin near Long.MAX_VALUE: Calendar's one-hour default end would overflow.
+        equal(null, ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, Long.MAX_VALUE - 1000)), "a begin near Long.MAX_VALUE");
+        check(SystemServer.LOGGED.get(1).startsWith("calendar event refused: the begin"), "logged: " + SystemServer.LOGGED);
+        equal(null, ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("9999-12-31T00:00:00Z"))), "the last day of 9999");
+        equal(null, ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("9999-12-30T23:00:00Z"))),
+                "an end (an hour later) on the last day of 9999");
+        // The last representable times are written with four-digit years, also all day.
+        String last = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("9999-12-30T22:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("9999-12-30T23:59:59.999Z")));
+        check(last.contains("DTSTART:99991230T220000Z\r\nDTEND:99991230T235959Z\r\n"), "the last hour");
+        String lastDay = ics(typeOnly(Intent.ACTION_INSERT).putExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, true)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("9999-12-30T00:00:00Z"))
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, millis("9999-12-30T12:00:00Z")));
+        check(lastDay.contains("DTSTART;VALUE=DATE:99991230\r\nDTEND;VALUE=DATE:99991231\r\n"), "the last all-day event");
+        String lastRepeating = CalendarEventIcs.fromIntent(weekly(millis("9999-12-30T22:00:00Z"),
+                millis("9999-12-30T23:00:00Z"), "FREQ=DAILY"), NOW, ZoneId.of("Pacific/Kiritimati"), UID);
+        check(lastRepeating.contains("DTSTART;TZID=Pacific/Kiritimati:99991231T120000\r\n"), "the last local time");
+        for (String ics : List.of(last, lastDay, lastRepeating)) {
+            for (String line : unfolded(ics)) check(!line.matches(".*([0-9]{9}|\\+[0-9]{8})T.*"), "four-digit years: " + line);
+        }
+    }
+
+    static void droppedRulesAreLogged() {
+        SystemServer.LOGGED.clear();
+        String dateUntil = ics(typeOnly(Intent.ACTION_INSERT)
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, millis("2027-05-02T09:00:00Z"))
+                .putExtra(Events.RRULE, "FREQ=DAILY;UNTIL=20270601"));
+        check(!dateUntil.contains("RRULE"), "a DATE UNTIL on a timed event is left out");
+        equal(List.of("calendar event: RRULE left out, not an RFC 5545 rule for a timed event: "
+                + "UNTIL is not a UTC date-time, as a timed event needs"), SystemServer.LOGGED, "its log line");
+        SystemServer.LOGGED.clear();
+        ics(typeOnly(Intent.ACTION_INSERT).putExtra(Events.RRULE, "FREQ=DAILY\r\nSUMMARY:x"));
+        check(SystemServer.LOGGED.size() == 1 && !SystemServer.LOGGED.get(0).contains("SUMMARY")
+                && !SystemServer.LOGGED.get(0).contains("\n"), "the log line names no text of the app's: " + SystemServer.LOGGED);
+        equal("UNTIL is not a DATE, as an all-day event needs",
+                RecurrenceRuleSyntax.problem("FREQ=DAILY;UNTIL=20271231T000000Z", true), "all-day UNTIL");
+        equal("both UNTIL and COUNT", RecurrenceRuleSyntax.problem("FREQ=DAILY;COUNT=3;UNTIL=20271231T000000Z", false),
+                "UNTIL and COUNT");
+        equal("a rule part FREQ=WEEKLY does not allow", RecurrenceRuleSyntax.problem("FREQ=WEEKLY;BYMONTHDAY=3", false),
+                "a part the frequency does not allow");
+        equal("a rule part RFC 5545 does not define", RecurrenceRuleSyntax.problem("FREQ=DAILY;X-NAME=1", false),
+                "an x-name");
+        equal(null, RecurrenceRuleSyntax.problem("FREQ=WEEKLY;BYDAY=MO", false), "a valid rule has no problem");
+        SystemServer.LOGGED.clear();
+        ics(typeOnly(Intent.ACTION_INSERT).putExtra(Events.RRULE, "FREQ=WEEKLY;BYDAY=MO"));
+        equal(List.of(), SystemServer.LOGGED, "a kept rule is not logged");
+    }
+
+    static void textAndFolding() {
+        equal("a\\\\b\\;c\\,d\\ne\\nf\\ng\tH", CalendarEventIcs.text("a\\b;c,d\ne\r\nf\rg\tH\u0007"), "TEXT escaping");
+        // An unpaired surrogate is not a character: UTF-8 cannot carry it, so it is left out
+        // (Windows' strict UTF-8 conversion would otherwise refuse the whole event).
+        equal("ab\uD83D\uDCC5c", CalendarEventIcs.text("a\uD800b\uD83D\uDCC5c\uDC00"), "unpaired surrogates");
+        String ascii = "DESCRIPTION:" + "x".repeat(200);
+        String folded = CalendarEventIcs.fold(ascii);
+        equal(ascii, folded.replace("\r\n ", ""), "folding is undone by unfolding");
+        check(folded.startsWith("DESCRIPTION:" + "x".repeat(63) + "\r\n " + "x".repeat(74) + "\r\n "),
+                "75 octets on the first line, then a space and 74");
+        // Hebrew letters are 2 octets: the one that would end at octet 77 moves to the next line whole.
+        String hebrew = "SUMMARY:" + "a".repeat(65) + "שלום";
+        String foldedHebrew = CalendarEventIcs.fold(hebrew);
+        equal("SUMMARY:" + "a".repeat(65) + "ש" + "\r\n " + "לום", foldedHebrew, "a UTF-8 sequence is not split");
+        String surrogate = "X:" + "a".repeat(71) + "📅";
+        equal("X:" + "a".repeat(71) + "\r\n 📅", CalendarEventIcs.fold(surrogate), "a surrogate pair stays together");
+    }
+
+    public static void main(String[] args) throws IOException {
+        sGolden = Path.of(args[0]);
+        resolutionFollowsWindows();
+        onlyNewEventRequests();
+        timedEvent();
+        hebrewFolding();
+        allDayEvents();
+        utcAndDefaults();
+        wrongTypesAreIgnored();
+        recurrenceRules();
+        invalidRuleIsDropped();
+        recurringInUsersZone();
+        timeZonesMatchJavaTime();
+        timeZoneSizes();
+        timeZoneSpans();
+        rulesCountedFromTheEndOfTheMonth();
+        timesOutsideTheYears0001To9999();
+        droppedRulesAreLogged();
+        textAndFolding();
+        System.out.println("calendar insert contracts: " + sChecks + " checks passed");
+    }
+}

@@ -11,25 +11,29 @@ import android.content.res.Resources;
 import android.os.Binder;
 import android.os.RemoteException;
 
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * {@link AuthService.Host} in the system server (ADR 0091): permissions and app ops from
  * the package and activity managers, the foreground from Windows' foreground process (as
  * the clipboard's), the device credential from {@code trust} (as AOSP's PreAuthInfo), and
- * BiometricService's handler as one daemon thread.
+ * BiometricService's handler as one daemon thread. For the user-auth key transactions
+ * (ADR 0102) it runs their delayed work on that thread and answers package ownership from
+ * the package manager.
  */
-final class AuthServiceHost implements AuthService.Host {
+final class AuthServiceHost implements AuthService.Host, UserAuthReleases.Host {
     private final ActivityManagerService mAm;
     private final ActivityTaskManagerService mAtm;
     private final PackageManagerService mPm;
     private final ITrustManager mTrust;
-    private final ExecutorService mThread = Executors.newSingleThreadExecutor(r -> {
-        Thread thread = new Thread(r, "auth");
-        thread.setDaemon(true);
-        return thread;
-    });
+    private final ScheduledExecutorService mThread =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "auth");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     AuthServiceHost(ActivityManagerService am, ActivityTaskManagerService atm,
             PackageManagerService pm, ITrustManager trust) {
@@ -86,6 +90,21 @@ final class AuthServiceHost implements AuthService.Host {
             case "config_biometric_prompt_ui_package":
                 return res.getString(
                         com.android.internal.R.string.config_biometric_prompt_ui_package);
+            // BiometricManager.Strings for the fingerprint reader (ADR 0100).
+            case "fingerprint_app_setting_name":
+                return res.getString(com.android.internal.R.string.fingerprint_app_setting_name);
+            case "fingerprint_or_screen_lock_app_setting_name":
+                return res.getString(
+                        com.android.internal.R.string.fingerprint_or_screen_lock_app_setting_name);
+            case "fingerprint_dialog_default_subtitle":
+                return res.getString(
+                        com.android.internal.R.string.fingerprint_dialog_default_subtitle);
+            case "fingerprint_or_screen_lock_dialog_default_subtitle":
+                return res.getString(com.android.internal.R.string
+                        .fingerprint_or_screen_lock_dialog_default_subtitle);
+            // The legacy FingerprintManager prompt's button (FingerprintService).
+            case "cancel":
+                return res.getString(com.android.internal.R.string.cancel);
             default:
                 throw new IllegalArgumentException("auth string " + name);
         }
@@ -94,5 +113,26 @@ final class AuthServiceHost implements AuthService.Host {
     @Override
     public void post(Runnable work) {
         mThread.execute(work);
+    }
+
+    @Override
+    public void schedule(Runnable work, long delayMs) {
+        mThread.schedule(work, Math.max(0, delayMs), TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public boolean ownsPackage(int uid, String packageName) {
+        String[] packages = mPm.getPackagesForUid(uid);
+        if (packages == null || packageName == null) return false;
+        for (String name : packages) {
+            if (packageName.equals(name)) return true;
+        }
+        return false;
+    }
+
+    /** No sensor binds keys yet: the reader is reported STRONG from ADR 0102's step 5. */
+    @Override
+    public long authenticatorId() {
+        return 0;
     }
 }

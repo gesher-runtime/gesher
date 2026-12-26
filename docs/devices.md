@@ -10,10 +10,11 @@ Bluetooth, also in compat/devices, has its own page: [bluetooth.md](bluetooth.md
 | Piece | Where |
 |---|---|
 | Location service (`location`) | `app/java/com/gesher/server/LocationManagerService.java` (registered in `Services.create`) |
-| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/devices/location_win.cc` (Windows.Devices.Geolocation.Geolocator through its ABI), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
+| Windows' location service | `app/java/com/gesher/server/WindowsLocation.java`, `compat/binder/desktop_location.h` (protected desktop helper: ILocation, else WinRT Geolocator), `compat/devices/location_win.cc` (direct WinRT Geolocator), `compat/devices/geolocation_abi.h` (the Geolocation interfaces both use, and the helper's AppCapability check), `compat/devices/winrt.cc` (combase's WinRT functions looked up at run time) |
 | framework-location (`LocationManager`, `ILocationManager`...) | not in framework.jar (on a device it is its own boot jar): `app/build.sh` puts the classes the framework build compiled from `frameworks/base/location/java` into gesher-app.jar, replacing app/compat-java's placeholders |
 | Sensors | `compat/devices/sensors_jni.cc` (SystemSensorManager and BaseEventQueue natives, replacing device_standins.cc's), `compat/devices/sensors.cc` (Windows.Devices.Sensors; the stationary accelerometer; GESHER_SENSOR_TEST's sensors; one sampling thread) |
 | Cameras | `compat/devices/camera_mf.cc` (Media Foundation capture devices, NV12 through an IMFSourceReader; GESHER_CAMERA_TEST's camera), `camera_metadata_jni.cc` (CameraMetadataNative over system/media's libcamera_metadata), `camera_frames.cc` (ImageReader, SurfaceUtils, frames into surfaces) |
+| NFC reader mode | `compat/devices/nfc/` (PC/SC reader logic `nfc_reader.cc`, winscard backend `pcsc_win.cc`, sessions `nfc_session.cc`, the broker wire `brokered_nfc.cc`, natives `nfc_jni.cc`), `app/java/android/nfc/` (`NfcAdapter`, `NfcHost`, `Tag`, `tech/IsoDep`), `app/java/com/gesher/server/WindowsNfc.java`, `ProtectedNfcPolicy.java` (see "NFC reader mode" below) |
 | Registration | `compat/devices/devices_jni.cc` (`register_gesher_devices`, a row in `compat/framework/android_runtime.cc` after the device stand-ins); `compat/devices/devices.cmake` (included from CMakeLists.txt) |
 
 All natives are in dalvikvm.exe (libandroid_runtime's builtin library): the
@@ -32,24 +33,101 @@ Windows without them (no location service, no Media Foundation) gets clean
   location service uses for high-accuracy fixes). Google Play filters apps that
   require `location.gps` on it. `isLocationEnabled()` is Windows' setting for desktop
   apps ("Let desktop apps access your location"), or a test provider being on.
-  (Unless microG's signature spoofing is on, the network provider's IP-address
-  fallback, a position from ip-api.com, also counts as location being on.) `Settings.Secure`
+  The protected runtime uses Windows alone for real positions. The older direct
+  runtime also counts the network provider's IP fallback unless microG suppresses it. `Settings.Secure`
   `location_mode` (`LOCATION_MODE_ON` / `LOCATION_MODE_OFF`) answers the same state,
   as Android's location service keeps it, since apps read it instead
   (react-native-wifi-reborn before a Wi-Fi scan). Writes to it are ignored, as
   `setLocationEnabledForUser` is: Windows' setting turns location on and off.
   (`location_providers_allowed` no longer exists from Android S on.)
-- Permissions: the app's manifest must ask for ACCESS_FINE_LOCATION or
-  ACCESS_COARSE_LOCATION (Gesher grants what an app requests; there is no
-  runtime prompt yet), else a SecurityException as on Android; coarse-only apps
-  get locations snapped to a 2 km grid, without altitude, speed or bearing.
+- In a protected runtime the private SystemServer asks the existing desktop
+  helper, launched as the authenticated Windows session user. Only that server
+  can use the two location operations. The helper uses
+  [ILocation status](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/ne-locationapi-location_report_status)
+  without reading coordinates or showing a permission prompt. The prompt on
+  denial offers the exact Windows location privacy page.
+- Where ILocation has no latitude/longitude report (`REPORT_NOT_SUPPORTED`, as
+  on Windows 11 build 26300, issue #901) or its class is missing, the helper
+  asks Windows.Devices.Geolocation instead, which Microsoft recommends in place of the
+  [Location API](https://learn.microsoft.com/en-us/windows/win32/locationapi/windows-location-api-portal)
+  ("might be altered or unavailable in later OS versions").
+  An ILocation denial or any other ILocation answer stands. The status check
+  never prompts, reads no coordinates and does not wait (the SystemServer runs
+  it at start, every 10 s and before reusing a cached position): the desktop
+  user's consent from
+  [`AppCapability.CheckAccess`](https://learn.microsoft.com/en-us/uwp/api/windows.security.authorization.appcapabilityaccess.appcapability.checkaccess)
+  for `location` (DeniedByUser or DeniedBySystem: denied; UserPromptRequired:
+  running, so that an app's request can reach the fix that lets Windows ask),
+  then a new Geolocator's `LocationStatus` (Disabled: denied; NotAvailable: no
+  location service; Initializing; otherwise running). With NotDeclaredByApp,
+  or where Windows has no `AppCapability` for the helper, `LocationStatus`
+  decides alone. It is reported as the same `REPORT_RUNNING`/
+  `REPORT_INITIALIZING` the SystemServer already reads. Without Geolocation
+  either, ILocation's reason is reported.
+- Only a fix in the Geolocation fallback, which an Android app's own location
+  request starts, calls `Geolocator.RequestAccessAsync`. Where Windows asks
+  before a desktop app first uses the location, that is when it shows
+  [its own one-time prompt](https://learn.microsoft.com/en-us/windows/win32/nativewifi/wi-fi-access-location-changes)
+  (Gesher shows none of its own). While the prompt is unanswered the fix waits
+  within its own time budget and then fails with a time-out, supplying no
+  coordinates; the helper does not cancel the request (the prompt stays up)
+  and keeps it as its one request, which later fixes wait on instead of asking
+  again. Once Windows has answered, the next fix asks afresh, so a denial given
+  meanwhile stands. Allowed lets the fix go on; Denied (or a refusal
+  `CheckAccess` already records) is a denial; Unspecified, no decision from
+  Windows, is reported as `ERROR_NOT_READY`, not as a denial. The request
+  lives only as long as the helper: if the helper exits while Windows' prompt
+  is unanswered (after 5 minutes without a request, or when the runtime retires
+  it after an interrupted exchange), the next fix's helper starts a new
+  request. What that does to a prompt Windows is still showing (a second
+  prompt, the same one, or none) is unverified.
+- A fix requests the desired accuracy and waits for a bounded time for a
+  [location report](https://learn.microsoft.com/en-us/windows/win32/api/locationapi/nf-locationapi-ilocation-getreport)
+  (in the Geolocation fallback, `GetGeopositionAsync` with the caller's maximum
+  age and the time left, canceled at the deadline or when the caller is gone).
+  The caller's time counts from when the fix itself starts, once the helper
+  has set up the location API, and the fix's waits end within 28 s of the
+  helper starting on the request, which leaves room within the SystemServer's
+  35 s wait for the helper's start, its checks that the caller is still there
+  and the permission check before the reply.
+  Only a running provider with a current report can supply a fix. The helper
+  checks permission again before returning the result (in the Geolocation
+  fallback, the prompt-free status check: a consent withdrawn meanwhile is a
+  denial). In the Geolocation fallback the position and that check use
+  Geolocators made after Windows' access answer, as Microsoft's sample does:
+  one made before the desktop user allowed the location might still read
+  Disabled. The check makes another one after the position, and Disabled on
+  it or on the one that found the position is a denial. It preserves the
+  report's UTC time and radius, and any supplied altitude, vertical accuracy,
+  true heading and speed. It makes no claim about the sensor source.
+  No coordinates are supplied on timeout, cancellation or denial. No separate
+  lookup of a default position or IP fallback runs in this mode.
+- A failed status check or fix answers with its HRESULT, the helper's name for
+  the step that failed (for instance `location-api.status`,
+  `geolocation.access-wait` for Windows' answer to `RequestAccessAsync`,
+  `geolocation.position-wait` for `GetGeopositionAsync`'s) and the helper's
+  token: whether its thread impersonates and the process token's elevation
+  type. The SystemServer's log line carries them ("Windows location: HRESULT
+  0x800703F0 at geolocation.access-wait, thread=own elevation=limited"), so
+  that a diagnostics export shows which Windows call failed (issue #964).
+- Apps still need Android coarse or fine location permission and the relevant
+  app operation. Coarse-only apps get locations snapped to a 2 km grid,
+  without altitude, speed or bearing.
 - Requests: listeners and PendingIntents (`KEY_LOCATION_CHANGED`,
   `KEY_LOCATIONS`, `KEY_PROVIDER_ENABLED`, `KEY_FLUSH_COMPLETE`),
   `getCurrentLocation` (a last location under 30 s old, else the next one
   within the request's duration), `getLastKnownLocation` (Windows' cached
   position the first time). Interval, minimum interval and distance, maximum
   updates and duration are honoured. Windows is polled at the shortest
-  interval asked for (at least 1 s), only while a request needs it.
+  interval asked for (at least 1 s), only while a request needs it. When
+  Windows fails the same way three times in a row (the same error, such as
+  HRESULT 0x800703F0 in issue #964), the poll stops asking it for a position for 2 s, then 4, 8,
+  16 and at most 30 s between asks (`LocationFixBackoff`); the log says so
+  once when this starts, and has one line per ask, none per skipped poll.
+  A position, a new or newly permitted request, or another answer from
+  Windows' access and status check starts over, so the first fix of a new
+  request is not delayed. Provider and location on/off changes are still
+  checked and reported on every poll.
 - Test providers: `addTestProvider` replaces a real provider of that name (or
   adds one), disabled until `setTestProviderEnabled`; `setTestProviderLocation`
   delivers mock locations (`isMock()`). Any app may add them (Android asks for
@@ -58,7 +136,8 @@ Windows without them (no location service, no Media Foundation) gets clean
   (with `EXTRA_LOCATION_ENABLED`) when location as a whole turns on or off; observers of
   `location_mode` are notified too. Windows has no notification for its setting:
   a change is seen when a request polls Windows, a test provider changes, or
-  `location_mode` is read (Windows is asked again at most every 10 s).
+  `location_mode` is read (background refresh after 10 s). The protected
+  runtime also checks Windows before disclosing a cached real position.
 - Not there: a geocoder (`Geocoder.isPresent()` is false and its calls throw
   IOException; final: Windows.Services.Maps' MapLocationFinder answers
   InvalidCredentials without a Bing Maps key, checked on the runners by
@@ -168,6 +247,20 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
 
 ## Cameras
 
+For a manual check on a Windows PC with a real camera, build the optional
+`physical_camera_probe` target and run `physical_camera_probe.exe --check-live-camera`.
+It opens the first usable physical camera, requests five NV12 frames and exits
+without saving or displaying them. It rejects the test-camera setting. This
+exercises the broker's Media Foundation discovery and revocable capture code
+in the test process. An installed app still needs separate permission, broker
+and preview checks.
+
+During protected discovery a device missing from the usable list now has a
+diagnostic by index (missing identifier, reader error, first native type
+error or no supported sizes). When every probe failed transiently within
+1.5 seconds, the broker waits 150 ms and enumerates once more before the
+app caches its camera list. A permission denial rules out this retry.
+
 - NDK Camera2 (`compat/devices/camera_ndk.cc`) provides `ACameraManager_*`
   enumeration and `ACameraDevice` open/close over the same Camera2 service.
   Camera characteristics, capture requests and sessions are not implemented,
@@ -207,6 +300,18 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   device's sizes, LENS_FACING_FRONT unless configured as the rear camera
   (`GESHER_CAMERA_REAR_ID`; the test camera: BACK), one partial
   result, the available request/result/characteristics keys.
+- Explicit shared front/rear selection: `gesher-app cameras` lists the available
+  cameras; `gesher-app cameras both CAMERA_ID` lets the user choose one physical
+  Windows camera for apps requesting either facing. Gesher lists front and rear
+  aliases of that same capture source. This is an opt-in desktop adaptation,
+  not an additional physical camera: sizes, frame rates, autofocus, permissions
+  and camera privacy remain those of the real device. It does not promise
+  simultaneous capture through both aliases. `gesher-app cameras rear CAMERA_ID`
+  selects rear mounting only; `gesher-app cameras reset` clears the choice.
+  The selected Windows device's encoded identifier is stored with a `both:`
+  prefix in the existing `camera-rear` setting and passed through
+  `GESHER_CAMERA_REAR_ID`. Restart the running Gesher device after changing it.
+  A disconnected selection does not promote a different camera.
 - Rates and session capabilities (#56 C01): each size's minimum frame duration
   (and a JPEG's stall duration) is the fastest rate any of the device's native
   media types offers at that size (`MF_MT_FRAME_RATE` over YUY2, NV12, MJPG...;
@@ -403,10 +508,21 @@ photograph a document such as a cheque. The Control Center's Camera card has
   shows the file (its EXIF orientation applied), and has nothing to focus: an
   autofocus PC camera used for an image answers `autoFocus` at once and its
   Camera2 AF state stays INACTIVE, as a fixed-focus camera.
-- The question is asked once per client: from an app's open of the camera until
-  it closes it, a new size, a picture (`takePicture` reopens the device) or a
-  restarted preview keep the answer, and a cancelled question fails the client's
-  opens (`ERROR_CANCELLED`): Camera2's frames do not ask again, while a legacy
+- The PC-camera answer is kept from an app's open of the camera until it closes
+  it. For a selected image in the legacy Camera API, each explicit `startPreview`
+  selects a new image, even if the previous preview is still running: scanners
+  can start the second side of a cheque or retry without releasing the Camera.
+  The old preview stops before the picker opens, so its image is not scanned as
+  the next side while the user is choosing. Selected-image callbacks check the
+  preview and callback generations on Camera's event Looper before dispatch:
+  stale callbacks are discarded, and app-supplied buffers not yet delivered are
+  returned to the buffer pool. Buffers already owned by the app are not reclaimed.
+  Cancelling leaves the preview stopped
+  rather than replaying the old image. Individual preview frames and
+  `takePicture`'s internal picture-size reopen keep the current image and do not
+  ask again. Camera2 keeps the image until the client closes its camera.
+  A cancelled question fails the client's opens (`ERROR_CANCELLED`): Camera2's
+  frames do not ask again, while a legacy
   `startPreview` that failed after a cancel asks again when the app retries it.
   Legacy `Camera.open()` and
   `getParameters()` do not ask (apps probe a camera that way); `startPreview` asks,
@@ -437,6 +553,183 @@ photograph a document such as a cheque. The Control Center's Camera card has
   `tests/windows/shell/CameraImagePickerChecks.ps1` the Control Center's file
   handling. The Windows question and file picker and an app's live use of the
   frames are not exercised in CI.
+- `tools/test_legacy_camera_image_picker.py` runs the complete production legacy
+  camera session, preview threads and selected-image source with host adapters
+  for framework/graphics, permission checks, surface delivery and JPEG encoding.
+  It checks distinct images on consecutive explicit starts (with and without
+  `stopPreview`), stale callback rejection, manual-buffer ownership, still-capture
+  reuse, cancellation/retry, and stopping while the picker waits. On Windows,
+  also check a two-sided scan with both the dedicated image camera and an image
+  selected through a physical camera's source question;
+  confirm the second side and a retry each allow selecting a different file.
+
+## NFC reader mode
+
+Design: [ADR 0099](decisions/0099-nfc-reader-mode-over-pcsc.md). Android apps that read
+contactless cards (ISO-DEP and Calypso transit cards) use the PC's contactless PC/SC
+reader: a USB reader, or a laptop's NFC interface that Windows exposes as a smart-card
+reader.
+
+**Which reader.** A reader counts as the PC's NFC reader only when the user marked it as
+the PC's contactless reader. The marking is the user's explicit approval (maintainer
+decision, CONTRIBUTING.md): no reader name, attribute or card makes a reader NFC by itself,
+since names mislead in both directions (a laptop's contactless interface may be called "...
+Contacted SmartCard 0") and PC/SC reports no reliable contactless attribute. Only a
+genuinely contactless reader (a USB contactless reader, a laptop's NFC interface) may be
+marked; a contact-only smart-card reader must not be, and an unmarked reader is not counted,
+whatever card lies on it. The marking is the `nfc-readers` file in the desktop Gesher
+directory (`%LOCALAPPDATA%\Gesher\nfc-readers`), one entry per line, the exact PC/SC reader
+name after `+` (the PC's NFC reader) or `-` (not NFC):
+
+```
++Broadcom Corp Contacted SmartCard 0
+```
+
+`nfc_reader_probe` lists the readers and whether each name looks contactless (a hint for
+the user, never a classification), without connecting to any card. It does not read the
+`nfc-readers` file: `--reader-is-nfc NAME` treats one reader as marked, to try a marking
+before writing it. The marking takes effect at the next start of the device
+(`gesher-app shutdown`), when system features are computed; with no reader marked, the
+system server asks nothing about readers at start. gesher-app passes the file as
+`GESHER_NFC_READERS`, and the protected runtime reads it into its desktop resources snapshot.
+
+**Marking a reader in the Control Center** (`tools/package/gesher-panel-nfc.ps1`; ADR 0099,
+"Marking a reader in the Control Center"). The user may edit the file by hand, or let the
+Control Center write it; it writes only after the user chooses, for one named reader:
+
+- *The offer.* Once per Control Center start, shortly after its window appears and only
+  while the window is active with nothing else open over it (App info, another dialog, a
+  file picker; until then it tries again every two seconds), a reader that Windows lists,
+  that the file does not
+  mention (neither `+` nor `-`) and that looks contactless is offered in a dialog. It looks
+  contactless when its name has a word `nfc_reader_probe`'s hint looks for ("Contactless",
+  "PICC", "NFC", "CL", not "SAM") or the card already on it has a PC/SC Part 3 ATR; the
+  dialog says that this is only a guess. It tells the user to choose "Use as NFC reader" only
+  for a contactless reader (a USB contactless reader, the laptop's NFC area) and never for a
+  contact reader into which a chip or ID card is inserted. "Use as NFC reader" writes
+  `+NAME`, "Not NFC" writes `-NAME` (the reader is not offered again), and "Not now", the
+  default button (Enter or Escape), writes nothing: the reader may be offered at the next
+  start. No reader, a stopped Smart Card service, a reader the file already mentions, or a
+  file that cannot be read reliably (below): no dialog. A marking saved from the offer is
+  shown at once in Settings > Device if it is open.
+- *Settings > Device > NFC reader* lists the readers Windows shows, each with the marking that
+  counts for it ("The PC's NFC reader", "Not NFC", "Not marked: not used for NFC", with "looks
+  contactless" for an unmarked reader the hint names), and a Change button that opens the same
+  dialog with the current marking. With no reader it says that Windows lists none. When the
+  file cannot be read reliably (larger than 4096 bytes, each character past U+FFFF such as an
+  emoji counting 6 bytes as the Java route hands it to `ParseReaderMarkings` in JNI's
+  modified UTF-8; not valid UTF-8; a control character other than a line end such as a tab or
+  a CR alone; a link or folder in its place; or a file that could not be opened), parts of
+  Gesher may read different markings from it, so the section says so, shows each reader as "Unknown", turns the Change buttons off, and
+  nothing is offered or written until the file is fixed or deleted.
+- *Observation* is read-only: `SCardListReaders` and `SCardGetStatusChange` without waiting,
+  for the names and the ATR of a card already present; no card is connected or sent
+  anything. If the list cannot be read, the section says so (with the smart-card error, or
+  that a Control Center component did not load or failed).
+- *Writing* replaces only that reader's `+`/`-` entries with one line (in place of the first,
+  else at the end; entries before and after the first on its line stay before and after the
+  new line, so no entry changes its order) and keeps every other line, comment, entry, line
+  end and a byte order mark; the new line, and a last line that gains a line after it, end as
+  the file does (CRLF when it has one, else LF), so no CR or LF is left alone. It refuses, and
+  writes nothing, rather than cut anything: a reader name an entry cannot carry exactly in
+  both runtimes (`|`, control characters, trailing spaces or tabs, or a character past U+FFFF
+  such as an emoji, which the unprotected runtime's JNI path spells differently from PC/SC), a
+  file that cannot be read reliably (above), a result past 16 entries or 4096 bytes (counted
+  as above), or a change that would alter another reader's marking (removing a reader's extra
+  entries moves later entries into the 16 that count). The file is written beside and moved
+  into place, then read back; the Control Center says that the reader is marked only when it
+  reads back so, and otherwise that the marking was not saved and why. The marking takes
+  effect at the device's next start.
+
+**What apps see.** With a marked reader present when the system server starts,
+`android.hardware.nfc` is reported and `NfcAdapter.getDefaultAdapter` returns an adapter;
+otherwise it is null, Android's answer for a device without NFC. `isEnabled()` is true
+while a marked reader is present (an AppContainer app cannot ask the Smart Card service
+and knows only that the adapter exists). `enableReaderMode` (with `FLAG_READER_NFC_A` or
+`_NFC_B`) and `enableForegroundDispatch` need `android.permission.NFC` and poll only while
+the activity that enabled them is resumed. Cards whose PC/SC answer is a PC/SC Part 3
+ISO/IEC 14443-4 ATR or a Calypso ATR become `Tag`s with `android.nfc.tech.IsoDep` only:
+the answer does not say whether the card used Type A or Type B, so no `NfcA`/`NfcB` is
+claimed. The id is what the reader reports (UID or PUPI), empty when it reports none.
+Storage cards (MIFARE, FeliCa, ISO 15693), contact cards and unknown answers are never
+connected or delivered. `IsoDep.transceive` returns the card's whole answer: over T=0
+Gesher fetches it with GET RESPONSE (61xx) and repeats a command with the length 6Cxx
+names. Class FF APDUs (executed by the reader, not the card) and APDUs longer than 261
+bytes are refused with an IOException; a card that left is a TagLostException.
+`IsoDep.setTimeout` is recorded for `getTimeout` (0 until set); the reader's own timing
+applies, as PC/SC gives no portable bound for one exchange. Card emulation, Beam, NDEF
+tags and the other technologies are not available.
+
+**Connections.** Gesher connects to a card exclusively and resets it when the tag is
+released (reader mode stops, the activity pauses, or a newer card replaces it). Windows'
+own clients connect to every card that arrives (the Smart Card Device Enumeration service,
+whose device node plays the device-arrival sound, and Certificate Propagation probe it and
+may reset it when done), so for 1.5 s after a card arrives a refused exclusive connection
+is retried every 100 ms rather than settled for shared. When another client still holds a
+shared connection to the card after that (a vendor's security service that keeps every
+card), it connects shared instead: each APDU, with the GET RESPONSE exchanges that carry
+its answer, runs in one PC/SC transaction, and the card is released without a reset.
+Between two of an app's APDUs another client may still send its own commands.
+
+**Where PC/SC is called.** The unprotected runtime's app process (the desktop user's own)
+calls winscard itself. An app in an AppContainer never does: `WindowsNfc` opens an NFC
+connection to binderd (`binder_endpoint::OpenNfc`), which authenticates the process and
+asks the system server (`ProtectedNfcPolicy`: the current installation, `android.permission.NFC`,
+the top resumed activity in the foreground Windows process) before the session starts and
+while it lasts. The PC/SC work runs in the closed desktop-user media host
+(`desktop_media_host.cc`, kind 8), with the markings the authority read from the desktop
+resources snapshot. binderd itself links no Smart Card code. A refusal ends the session
+and releases the card. Only reader-mode operations cross the pipe: no reader name,
+`SCardControl`, class FF APDU or PC/SC handle.
+
+The private system server runs under the protected runtime's service identity, which the
+Smart Card service refuses (`SCardEstablishContext`: `ERROR_ACCESS_DENIED`). For
+`android.hardware.nfc` it therefore asks the same desktop-user host, through binderd
+(`binder_endpoint::OpenNfcReaderQuery`, the system-server role only), how many readers the
+user's markings count as NFC: only that number (at most 64) comes back, and no card is
+connected. Its log says `nfc: the desktop host counts N NFC reader(s)`, or
+`nfc: the desktop host did not count NFC readers: 0x...` when the host did not answer
+(no feature then). An application process never asks the Smart Card service itself.
+The `nfc-readers` file must be UTF-8 (or ASCII); a file the runtime cannot read (UTF-16,
+for example) marks no reader.
+
+The protected binderd keeps no readable log, so a refused session reaches the app's own
+log as a reason code, `nfc: reader mode not started: 0x80040A0n (reason)`
+(`compat/devices/nfc/nfc_refusal.h`): 01 the process did not authenticate, 02 not an
+isolated application, 03 a second session or 16 open, 04 no desktop media host, 05 the
+system server attached no capture policy channel, 06 that channel failed and was
+dropped, 07 the system server's policy refused (`ProtectedNfcPolicy` logs the failed
+condition in `system_server.logcat` under the tag `Nfc`), 08 the process is gone, 09 the
+app's window is not Windows' foreground window.
+
+The foreground is split between two checks: the system server's policy requires the top
+resumed activity, and the desktop host requires that the foreground window belongs to the
+exact process binderd authenticated for the session (binderd passes its id and holds a
+handle to it, so the id cannot be reused while the session lasts); a window the app's
+window owns (its root owner is the app's) counts as the app's. The protected system
+server's AppContainer cannot make the second check itself: it may not open another
+container's process. The start needs the foreground; while the session lasts, the broker
+(`brokered_nfc.h`) ignores a moment without it shorter than 1 s (activation moving), and
+while the app holds a card it was given in the foreground it may finish with that card
+for 15 s after the foreground was last seen, so a read the user started is not cut in the
+middle; a new card is never delivered without the foreground. When the session ends while
+a command waits, the host answers that command with the reason (09, 08, or
+E_ACCESSDENIED for the system server's policy), which `IsoDep.transceive` reports as a
+TagLostException and the app's log shows as `nfc: transceive failed: 0x80040A09 (...)` and
+`Reader mode interrupted: 0x80040a09`, followed by `nfc: Windows' foreground window is
+process N's (class "...", root owner's process M), this process is P`: which window had
+the foreground, by process id and class name only.
+
+**Tests.** `nfc_reader_test` (reader logic over a backend defined in the test),
+`nfc_broker_test` (sessions and the broker wire over a real Windows pipe),
+`desktop_media_host_test` (the production host refuses the NFC kind without the policy),
+`NfcReaderModeContractTest` (the Android contracts over a Java backend defined in the
+test), `PackageServiceQueriesTest` (the feature follows the readers) and
+`tests/windows/shell/NfcReaderMarkingChecks.ps1` (the Control Center's reading, editing and
+writing of the `nfc-readers` file and its offer, against a temporary file, with the reader
+list and dialogs as stand-ins). No fake backend is linked into Gesher or selectable at run
+time. `nfc_reader_probe` (manual, read-only by default) exercises the production backend
+on a real PC.
 
 ## Speech recognition
 
@@ -538,6 +831,13 @@ workflow require separate qualification.
   checked.
 - Real sensors' value conversion (checked against the SDK's definitions only).
 - A real position from Windows in CI (by hand only).
+- The protected helper's Geolocation fallback on a real Windows whose
+  ILocation reports `REPORT_NOT_SUPPORTED` (build 26300, issue #901): checked
+  with controlled Geolocation and AppCapability objects
+  (`tests/native/desktop_location_fixture.h`) and on the runners only through
+  the real helper's status reply. Which `AppCapability` answer and
+  `LocationStatus` an unpackaged desktop helper reads before the user has
+  answered Windows' prompt, and the prompt itself, by hand only.
 
 ### Next steps (beyond the brief)
 1. Preview into SurfaceView/TextureView once the graphics stack gives them a

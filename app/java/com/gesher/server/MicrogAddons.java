@@ -8,6 +8,9 @@ import com.gesher.app.NativeLibs;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 
 /** Fixed addon slots; all checks precede manifest parsing and app code loading. */
 public final class MicrogAddons {
@@ -17,15 +20,59 @@ public final class MicrogAddons {
 
     private MicrogAddons() { }
 
+    // After Installer.loadInstalled has retired unreferenced generations, use
+    // a fresh private code directory. Never parse a desktop path or write into
+    // the immutable system view. The broker still pins the full APK manifest.
+    static ApkPackage loadPrivate(Path input, String name) throws Exception {
+        if (!PACKAGES.contains(name)) throw new IllegalArgumentException("Invalid addon slot");
+        Path source = input.resolve(name + ".apk");
+        if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) return null;
+        Path code = Installer.createAddonCode(name);
+        Path base = code.resolve("base.apk");
+        try {
+            Files.move(source, base);
+            ApkPackage staged = load(base.toFile(), name);
+            // The authority's verified digest of this exact staged APK names the
+            // addon's generation for the desktop isolation approval (SandboxOptOut).
+            String sha256 = null;
+            for (ApkEnrollmentVerifier.Archive archive : ProtectedRuntime.verify(staged).archives()) {
+                if ("base.apk".equals(archive.fileName())) sha256 = archive.sha256();
+            }
+            if (sha256 == null) throw new SecurityException("Staged microG addon has no verified base.apk");
+            staged.markStagedAddon(sha256);
+            return staged;
+        } catch (Exception failure) {
+            PackageRemovalStorage.deleteNoFollow(code);
+            throw failure;
+        }
+    }
+
     static ApkPackage load(File apk, String expectedPackage) throws Exception {
+        return load(apk, expectedPackage, false);
+    }
+
+    /**
+     * The system server's staging of the bundled addon {@code apk} at this device start:
+     * as {@link #load}, and its verified APK's SHA-256 is recorded once, before the
+     * package is published. A digest that cannot be read fails the addon's load.
+     */
+    static ApkPackage loadStaged(File apk, String expectedPackage) throws Exception {
+        return load(apk, expectedPackage, true);
+    }
+
+    private static ApkPackage load(File apk, String expectedPackage, boolean staged) throws Exception {
         if (!GmsSignatureSpoofing.verifyAddonApk(expectedPackage, apk.getPath())) {
             throw new SecurityException("Untrusted microG addon for " + expectedPackage);
         }
         if (apk.canWrite() && !apk.setReadOnly()) {
             throw new IOException("Cannot make the verified microG addon read-only: " + apk);
         }
+        // Only the system server's staging needs it (SandboxOptOut); an app process
+        // loading its own addon code (stagedAddon) does not read the APK again.
+        String sha256 = staged ? com.gesher.app.ApkCode.sha256(apk) : null;
         ApkPackage parsed = ApkPackage.parse(apk.getPath());
         parsed.setSystemAddon(true);
+        if (sha256 != null) parsed.markStagedAddon(sha256);
         return parsed;
     }
 

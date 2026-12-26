@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Gesher Authors
 // SPDX-License-Identifier: Apache-2.0
 #include "url_handlers_win.h"
+#include "../windows/dialog_owner.h"
 
 #include <windows.h>
 #include <shlwapi.h>
@@ -24,13 +25,32 @@ bool ValidScheme(const wchar_t* scheme) {
   return n > 0;
 }
 
+// A file extension: "." and 1-16 letters or digits (".ics"). Nothing else is a file type
+// this query asks about: no path, no wildcard, no ProgID.
+bool ValidExtension(const wchar_t* extension) {
+  if (extension == nullptr || extension[0] != L'.') return false;
+  size_t n = 0;
+  for (const wchar_t* p = extension + 1; *p != L'\0'; ++p, ++n) {
+    wchar_t c = *p;
+    bool alnum = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9');
+    if (!alnum || n >= 16) return false;
+  }
+  return n > 0;
+}
+
 // S_FALSE with a non-empty size: the string exists (pszOut null asks for its size).
-bool HasString(ASSOCSTR what, const wchar_t* scheme, long* hr_out) {
+bool HasString(ASSOCF flags, ASSOCSTR what, const wchar_t* key, long* hr_out) {
   DWORD size = 0;
-  HRESULT hr = AssocQueryStringW(ASSOCF_IS_PROTOCOL | ASSOCF_INIT_IGNOREUNKNOWN, what, scheme,
-                                 L"open", nullptr, &size);
+  HRESULT hr = AssocQueryStringW(flags | ASSOCF_INIT_IGNOREUNKNOWN, what, key, L"open", nullptr, &size);
   if (hr_out != nullptr) *hr_out = hr;
   return (hr == S_OK || hr == S_FALSE) && size > 1;
+}
+
+// The "open" verb of the association resolves to a command line or, for packaged apps,
+// a DelegateExecute handler: what ShellExecuteExW would run.
+bool HasOpenVerb(ASSOCF flags, const wchar_t* key, long* hr_out) {
+  return HasString(flags, ASSOCSTR_COMMAND, key, hr_out) ||
+         HasString(flags, ASSOCSTR_DELEGATEEXECUTE, key, hr_out);
 }
 
 struct DialDialog {
@@ -58,18 +78,6 @@ void CALLBACK DialLifetimeTimer(HWND, UINT, UINT_PTR, DWORD) {
   }
 }
 
-struct DialOwner { DWORD pid; HWND window; };
-BOOL CALLBACK FindDialOwner(HWND window, LPARAM parameter) {
-  auto* owner = reinterpret_cast<DialOwner*>(parameter);
-  DWORD pid = 0;
-  GetWindowThreadProcessId(window, &pid);
-  if (pid == owner->pid && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr) {
-    owner->window = window;
-    return FALSE;
-  }
-  return TRUE;
-}
-
 }  // namespace
 
 UrlHandler QueryUrlHandler(const wchar_t* scheme, long* last_error) {
@@ -77,9 +85,17 @@ UrlHandler QueryUrlHandler(const wchar_t* scheme, long* last_error) {
     if (last_error != nullptr) *last_error = E_INVALIDARG;
     return UrlHandler::kInvalidScheme;
   }
-  if (HasString(ASSOCSTR_COMMAND, scheme, last_error)) return UrlHandler::kRegistered;
-  if (HasString(ASSOCSTR_DELEGATEEXECUTE, scheme, last_error)) return UrlHandler::kRegistered;
-  return UrlHandler::kNotRegistered;
+  return HasOpenVerb(ASSOCF_IS_PROTOCOL, scheme, last_error) ? UrlHandler::kRegistered
+                                                             : UrlHandler::kNotRegistered;
+}
+
+FileTypeHandler QueryFileTypeHandler(const wchar_t* extension, long* last_error) {
+  if (!ValidExtension(extension)) {
+    if (last_error != nullptr) *last_error = E_INVALIDARG;
+    return FileTypeHandler::kInvalidExtension;
+  }
+  return HasOpenVerb(ASSOCF_NONE, extension, last_error) ? FileTypeHandler::kRegistered
+                                                         : FileTypeHandler::kNotRegistered;
 }
 
 bool ConfirmDial(const wchar_t* package_name, const wchar_t* number, unsigned long owner_pid,
@@ -90,14 +106,13 @@ bool ConfirmDial(const wchar_t* package_name, const wchar_t* number, unsigned lo
   message += L"\n\nRequested by: ";
   message += package_name;
   message += L"\n\nThe Windows app may place the call immediately.\nSelect OK to continue, or Cancel.";
-  DialOwner owner{owner_pid, nullptr};
-  if (owner_pid) EnumWindows(FindDialOwner, reinterpret_cast<LPARAM>(&owner));
+  HWND owner = GesherDialogOwner(owner_pid);
   if (!active(context)) return false;
   DialDialog dialog{active, context};
   UINT_PTR timer = SetTimer(nullptr, 0, 100, DialLifetimeTimer);
   if (!timer) return false;
   current_dial = &dialog;
-  int choice = MessageBoxW(owner.window, message.c_str(), kDialTitle,
+  int choice = MessageBoxW(owner, message.c_str(), kDialTitle,
                           MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONQUESTION | MB_SETFOREGROUND);
   current_dial = nullptr;
   KillTimer(nullptr, timer);

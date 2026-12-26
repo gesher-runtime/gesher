@@ -1,7 +1,8 @@
 // LocalSocketImpl over Gesher's descriptor-based AF_UNIX stream backend.
 // libcutils' Windows local-socket helpers and libbase's ancillary helpers are
 // not built with working backends. Use the POSIX operations directly, reject
-// unsupported namespaces/SCM_RIGHTS, and preserve actual peer-credential errors.
+// the reserved namespace and SCM_RIGHTS, and preserve actual peer-credential
+// errors.
 #include <errno.h>
 #include <jni.h>
 #include <stddef.h>
@@ -20,29 +21,55 @@ jfieldID outboundDescriptors;
 jclass credentialsClass;
 jmethodID credentialsConstructor;
 
+// android.net.LocalSocketAddress.Namespace values.
+constexpr jint kAbstractNamespace = 0;
+constexpr jint kReservedNamespace = 1;
+constexpr jint kFilesystemNamespace = 2;
+
+// ABSTRACT is Linux's abstract namespace, laid out as libcutils'
+// socket_make_sockaddr_un does: a NUL, then the name, not NUL-terminated.
+// gesher-base keeps it per application (compat/posix/src/abstract_unix.h).
+bool AbstractAddress(const char* name, sockaddr_un* address, socklen_t* length) {
+    const size_t size = strlen(name);
+    if (size + 1 > sizeof(address->sun_path)) return false;
+    *address = {};
+    address->sun_family = AF_UNIX;
+    memcpy(address->sun_path + 1, name, size);
+    *length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + size);
+    return true;
+}
+
+// FILESYSTEM is a pathname, backed by Winsock AF_UNIX.
+bool FilesystemAddress(const char* name, sockaddr_un* address, socklen_t* length) {
+    const size_t size = strlen(name);
+    if (size >= sizeof(address->sun_path)) return false;
+    *address = {};
+    address->sun_family = AF_UNIX;
+    memcpy(address->sun_path, name, size + 1);
+    *length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + size + 1);
+    return true;
+}
+
 bool Address(JNIEnv* env, jstring name, jint space, sockaddr_un* address, socklen_t* length) {
     if (name == nullptr) {
         jniThrowNullPointerException(env, "name");
         return false;
     }
-    // FILESYSTEM=2 is backed by Winsock AF_UNIX. Abstract/reserved Android
-    // namespaces do not have their lifetime/authority semantics on this host.
-    if (space != 2) {
-        jniThrowIOException(env, (space == 0 || space == 1) ? EOPNOTSUPP : EINVAL);
+    // RESERVED is init's /dev/socket, which has no Gesher equivalent.
+    if (space != kAbstractNamespace && space != kFilesystemNamespace) {
+        jniThrowIOException(env, space == kReservedNamespace ? EOPNOTSUPP : EINVAL);
         return false;
     }
     ScopedUtfChars chars(env, name);
     if (chars.c_str() == nullptr) return false;
-    size_t size = strlen(chars.c_str());
-    if (size == 0 || size >= sizeof(address->sun_path)) {
-        jniThrowIOException(env, size == 0 ? EINVAL : ENAMETOOLONG);
+    if (space == kFilesystemNamespace && chars.c_str()[0] == '\0') {
+        jniThrowIOException(env, EINVAL);
         return false;
     }
-    *address = {};
-    address->sun_family = AF_UNIX;
-    memcpy(address->sun_path, chars.c_str(), size + 1);
-    *length = offsetof(sockaddr_un, sun_path) + size + 1;
-    return true;
+    const bool built = space == kAbstractNamespace ? AbstractAddress(chars.c_str(), address, length)
+                                                   : FilesystemAddress(chars.c_str(), address, length);
+    if (!built) jniThrowIOException(env, ENAMETOOLONG);
+    return built;
 }
 
 void JNICALL Connect(JNIEnv* env, jobject, jobject descriptor, jstring name, jint space) {
@@ -62,7 +89,8 @@ void JNICALL Bind(JNIEnv* env, jobject, jobject descriptor, jstring name, jint s
     int fd = jniGetFDFromFileDescriptor(env, descriptor);
     if (env->ExceptionCheck()) return;
     // Match AOSP's filesystem namespace: remove a stale endpoint before bind.
-    unlink(address.sun_path);
+    // An abstract name has no file to remove.
+    if (space == kFilesystemNamespace) unlink(address.sun_path);
     if (bind(fd, reinterpret_cast<sockaddr*>(&address), length) < 0)
         jniThrowIOException(env, errno);
 }

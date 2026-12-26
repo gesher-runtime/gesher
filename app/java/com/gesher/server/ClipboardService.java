@@ -31,7 +31,9 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Android clipboard policy with Windows clipboard transport. Read access follows
+ * Android clipboard policy with Windows clipboard transport: in this process on the
+ * desktop device, through the desktop-user host on the installed device
+ * ({@link BrokeredClipboard}), through the Windows host for a cohost. Read access follows
  * AOSP ClipboardService: package ownership, configured IME/background permission
  * or actual input focus, effective AppOps mode, then device lock. Writes do not
  * require focus. A task's resumed state is not evidence of Windows input focus.
@@ -39,21 +41,45 @@ import java.util.Set;
 public final class ClipboardService extends IClipboard.Default
         implements WindowsHost.Listener, AutoCloseable {
     private static final String WINDOWS_LABEL = "Windows";
-    private static final int MAX_IMAGE_BYTES = 64 * 1024 * 1024;
+    static final int MAX_IMAGE_BYTES = 64 * 1024 * 1024;
+
+    record Snapshot(int sequence, String text, String html, byte[] image) { }
+    record Sample(int sequence, Snapshot contents) { }
 
     /** Instance-owned native boundary. Only isolated fixtures inject an implementation. */
     interface Host {
         boolean available();
-        long[] foregroundProcess();
+        default long[] foregroundProcess() { return null; }
         int sessionLockState();
-        int sequence();
-        String text();
-        String html();
-        byte[] image();
-        int write(String text, String html, byte[] image);
+        Sample sample(int previousSequence);
+        default int sequence() {
+            Sample current = sample(0);
+            return current == null ? 0 : current.sequence();
+        }
+        /**
+         * A sensitive clip ({@link ClipDescription#EXTRA_IS_SENSITIVE}) carries Windows'
+         * formats that keep it out of clipboard history and cloud clipboard sync.
+         */
+        int write(String text, String html, byte[] image, boolean sensitive);
         int clear();
         void addListener(WindowsHost.Listener listener);
         void removeListener(WindowsHost.Listener listener);
+
+        /**
+         * What one read access asks of Windows: the foreground process and the session's
+         * lock state. A host that pays a round trip per query answers both from one sample.
+         */
+        default ReadView readView() {
+            return new ReadView() {
+                @Override public long[] foregroundProcess() { return Host.this.foregroundProcess(); }
+                @Override public int sessionLockState() { return Host.this.sessionLockState(); }
+            };
+        }
+    }
+
+    interface ReadView {
+        long[] foregroundProcess();
+        int sessionLockState();
     }
 
     private static final class WindowsClipboard implements Host {
@@ -62,11 +88,18 @@ public final class ClipboardService extends IClipboard.Default
         public long[] foregroundProcess() { return WindowsHost.foregroundProcess(); }
         public int sessionLockState() { return WindowsHost.sessionLockState(); }
         public int sequence() { return WindowsHost.clipboardSequence(); }
-        public String text() { return WindowsHost.clipboardText(); }
-        public String html() { return WindowsHost.clipboardHtml(); }
-        public byte[] image() { return WindowsHost.clipboardImage(); }
-        public int write(String text, String html, byte[] image) {
-            return WindowsHost.setClipboardSequence(text, html, image);
+        public Sample sample(int previousSequence) {
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                int sequence = WindowsHost.clipboardSequence();
+                if (sequence == 0 || sequence == previousSequence) return null;
+                Snapshot clip = new Snapshot(sequence, WindowsHost.clipboardText(),
+                        WindowsHost.clipboardHtml(), WindowsHost.clipboardImage());
+                if (WindowsHost.clipboardSequence() == sequence) return new Sample(sequence, clip);
+            }
+            return null;
+        }
+        public int write(String text, String html, byte[] image, boolean sensitive) {
+            return WindowsHost.setClipboardSequence(text, html, image, sensitive);
         }
         public int clear() { return WindowsHost.clearClipboardSequence(); }
         public synchronized void addListener(WindowsHost.Listener listener) {
@@ -109,6 +142,7 @@ public final class ClipboardService extends IClipboard.Default
     private final CallerIdentity mCallers;
     private final AppOpsService mAppOps;
     private final Host mHost;
+    private final CohostClipboard mCohost;
     private final AutoCloseable mPackageChanges;
     private final AutoCloseable mPackageRemovals;
     private final Object mLifecycleLock = new Object();
@@ -122,9 +156,10 @@ public final class ClipboardService extends IClipboard.Default
     private volatile ClipUris mClipUris;
     private int mSequence;
     private boolean mHaveSequence;
+    private int mDeferredNotificationSequence;
 
     public ClipboardService(ActivityTaskManagerService atm, PackageManagerService pm) {
-        this(atm, pm, new WindowsClipboard());
+        this(atm, pm, null);
     }
 
     ClipboardService(ActivityTaskManagerService atm, PackageManagerService pm, Host host) {
@@ -132,7 +167,12 @@ public final class ClipboardService extends IClipboard.Default
         mPm = Objects.requireNonNull(pm);
         mCallers = new CallerIdentity(pm, atm);
         mAppOps = pm.appOps();
-        mHost = Objects.requireNonNull(host);
+        mHost = host != null ? host : pm.isCohost()
+                ? new CohostClipboard(() -> mListeners.getRegisteredCallbackCount() != 0)
+                : WindowsHost.brokeredClipboard()
+                ? new BrokeredClipboard(() -> mListeners.getRegisteredCallbackCount() != 0)
+                : new WindowsClipboard();
+        mCohost = mHost instanceof CohostClipboard broker ? broker : null;
         mPackageChanges = pm.onPackageChange(pkg -> packageLifetimeChanged(pkg.packageName));
         mPackageRemovals = pm.onPackageRemoval(this::packageLifetimeChanged);
     }
@@ -207,18 +247,24 @@ public final class ClipboardService extends IClipboard.Default
                 Manifest.permission.READ_CLIPBOARD_IN_BACKGROUND) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private boolean defaultIme(String packageName) {
+    static boolean defaultIme(String packageName) {
         String configured = SettingsProvider.secureString(Settings.Secure.DEFAULT_INPUT_METHOD);
         ComponentName ime = configured == null ? null : ComponentName.unflattenFromString(configured);
         return ime != null && packageName.equals(ime.getPackageName());
     }
 
     private boolean access(ListenerInfo identity, int op, boolean note) {
+        return access(identity, op, note, mHost.readView());
+    }
+
+    private boolean access(ListenerInfo identity, int op, boolean note, ReadView view) {
         checkPackage(identity.uid, identity.packageName);  // AOSP ownership check precedes privileges.
         if (!current(identity)) return false;
+        // The Windows host checks and notes AppOps for actual cohost transfers.
+        if (mCohost != null) return mCohost.authorized(op, identity.attributionTag);
         if (op == AppOpsManager.OP_READ_CLIPBOARD && !backgroundPermission(identity)
                 && !defaultIme(identity.packageName)
-                && !mAtm.ownsForegroundProcess(identity.uid, mHost.foregroundProcess())) return false;
+                && !mAtm.ownsForegroundProcess(identity.uid, view.foregroundProcess())) return false;
         // This is an internal system-server AppOps call for an already authenticated subject.
         // Do not run restricted-op inspection as the incoming application's Binder identity.
         long token = Binder.clearCallingIdentity();
@@ -233,18 +279,25 @@ public final class ClipboardService extends IClipboard.Default
     private boolean readAllowed(String packageName, String tag, boolean note) {
         // With one Android user and no VirtualDeviceManager, AOSP maps requested user/device
         // IDs to the caller's user/default clipboard, rather than creating phantom silos.
-        return access(caller(packageName, tag), AppOpsManager.OP_READ_CLIPBOARD, note)
-                && mHost.sessionLockState() == 0;
+        ReadView view = mHost.readView();
+        return access(caller(packageName, tag), AppOpsManager.OP_READ_CLIPBOARD, note, view)
+                && view.sessionLockState() == 0;
     }
 
     private void start() {
         synchronized (mLifecycleLock) {
             if (mClosed) throw new IllegalStateException("Clipboard service is closed");
             if (mStarted) return;
+            if (mCohost != null) {
+                synchronized (mClipboardLock) {
+                    Sample initial = mCohost.sample(0);
+                    if (initial != null) mDeferredNotificationSequence = initial.sequence();
+                }
+            }
             if (mHost.available()) mHost.addListener(this);
             mStarted = true;
         }
-        syncFromWindows(false);
+        if (mCohost == null) syncFromWindows(false);
     }
 
     @Override public void onWindowsEvents(int events) {
@@ -256,42 +309,50 @@ public final class ClipboardService extends IClipboard.Default
         boolean changed = false;
         synchronized (mClipboardLock) {
             if (mClosed || !mHost.available()) return;
-            for (int attempt = 0; attempt < 2; attempt++) {
-                int sequence = mHost.sequence();
-                if (sequence == 0 || (mHaveSequence && sequence == mSequence)) return;
-                String text = mHost.text(), html = mHost.html();
-                byte[] image = mHost.image();
-                if (mHost.sequence() != sequence) continue;
-                ClipData clip = null;
-                Uri imageUri = null;
-                ClipUris uris = null;
-                if (image != null && image.length > 0 && image.length <= MAX_IMAGE_BYTES) {
-                    List<String> mimeTypes = new ArrayList<>(3);
-                    mimeTypes.add("image/bmp");
-                    if (html != null) {
-                        mimeTypes.add(ClipDescription.MIMETYPE_TEXT_HTML);
-                        if (text == null) {
-                            text = android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_LEGACY).toString();
-                        }
-                    }
-                    if (text != null) mimeTypes.add(ClipDescription.MIMETYPE_TEXT_PLAIN);
-                    imageUri = images().add(image);
-                    clip = new ClipData(new ClipDescription(WINDOWS_LABEL, mimeTypes.toArray(new String[0])),
-                            new ClipData.Item(text, html, null, imageUri));
-                    uris = new ClipUris(null, List.of(imageUri));
-                }
-                if (clip == null) {
-                    if (text != null && html != null) clip = ClipData.newHtmlText(WINDOWS_LABEL, text, html);
-                    else if (text != null) clip = ClipData.newPlainText(WINDOWS_LABEL, text);
-                    else if (html != null) clip = ClipData.newHtmlText(WINDOWS_LABEL,
-                            android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_LEGACY).toString(), html);
-                }
-                mSequence = sequence; mHaveSequence = true;
-                changed = replaceLocked(clip, null, imageUri, uris);
-                break;
+            Sample nativeSample = mHost.sample(mCohost != null ? mDeferredNotificationSequence
+                    : mHaveSequence ? mSequence : 0);
+            if (nativeSample == null) return;
+            Snapshot nativeClip = nativeSample.contents();
+            if (nativeClip != null) {
+                changed = importLocked(nativeClip) && nativeSample.sequence() != mDeferredNotificationSequence;
+                mDeferredNotificationSequence = 0;
+            } else if (notify && nativeSample.sequence() != mDeferredNotificationSequence) {
+                changed = true;
+                mDeferredNotificationSequence = nativeSample.sequence();
             }
         }
         if (changed && notify) notifyListeners();
+    }
+
+    private boolean importLocked(Snapshot nativeClip) {
+        String text = nativeClip.text(), html = nativeClip.html();
+        byte[] image = nativeClip.image();
+        ClipData clip = null;
+        Uri imageUri = null;
+        ClipUris uris = null;
+        if (image != null && image.length > 0 && image.length <= MAX_IMAGE_BYTES) {
+            List<String> mimeTypes = new ArrayList<>(3);
+            mimeTypes.add("image/bmp");
+            if (html != null) {
+                mimeTypes.add(ClipDescription.MIMETYPE_TEXT_HTML);
+                if (text == null) {
+                    text = android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_LEGACY).toString();
+                }
+            }
+            if (text != null) mimeTypes.add(ClipDescription.MIMETYPE_TEXT_PLAIN);
+            imageUri = images().add(image);
+            clip = new ClipData(new ClipDescription(WINDOWS_LABEL, mimeTypes.toArray(new String[0])),
+                    new ClipData.Item(text, html, null, imageUri));
+            uris = new ClipUris(null, List.of(imageUri));
+        }
+        if (clip == null) {
+            if (text != null && html != null) clip = ClipData.newHtmlText(WINDOWS_LABEL, text, html);
+            else if (text != null) clip = ClipData.newPlainText(WINDOWS_LABEL, text);
+            else if (html != null) clip = ClipData.newHtmlText(WINDOWS_LABEL,
+                    android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_LEGACY).toString(), html);
+        }
+        mSequence = nativeClip.sequence(); mHaveSequence = true;
+        return replaceLocked(clip, null, imageUri, uris);
     }
 
     /**
@@ -376,7 +437,9 @@ public final class ClipboardService extends IClipboard.Default
                     // AOSP rechecks the saved UID/package/tag and notes a read for callbacks.
                     // Device lock gates getters, not the clipboard-change notification.
                     if (registered(callback) && current(callback.identity)
-                            && access(callback.identity, AppOpsManager.OP_READ_CLIPBOARD, true)
+                            && (mCohost != null
+                                ? mCohost.noteCallback(callback.identity.attributionTag)
+                                : access(callback.identity, AppOpsManager.OP_READ_CLIPBOARD, true))
                             && registered(callback) && current(callback.identity)) {
                         callback.listener.dispatchPrimaryClipChanged();
                     }
@@ -418,19 +481,45 @@ public final class ClipboardService extends IClipboard.Default
         return new String[] {text.toString(), anyHtml ? html.toString() : null};
     }
 
-    private static byte[] extractImage(ClipData clip) {
+    /** The app marked the clip sensitive (a password, a one-time code): AOSP's description extra. */
+    static boolean sensitive(ClipData clip) {
+        android.os.PersistableBundle extras = clip.getDescription().getExtras();
+        return extras != null && extras.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false);
+    }
+
+    private java.io.InputStream openImage(File file) throws IOException {
+        if (!SystemServer.isProtectedDevice() || mCallers.isSystem()) {
+            return file.isFile() && file.length() > 0 && file.length() <= MAX_IMAGE_BYTES
+                    ? new java.io.FileInputStream(file) : null;
+        }
+        int pid = mCallers.callerPid();
+        long birth = mAtm.authenticatedStartTime(pid, mCallers.callerUid());
+        if (birth <= 0) return null;
+        int fd = Zygote.nativeOpenProtectedChildFile(pid, birth, Zygote.windowsPath(file.getPath()));
+        if (fd < 0) return null;
+        android.os.ParcelFileDescriptor descriptor = android.os.ParcelFileDescriptor.adoptFd(fd);
+        long size = descriptor.getStatSize();
+        if (size <= 0 || size > MAX_IMAGE_BYTES) {
+            descriptor.close();
+            return null;
+        }
+        return new android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor);
+    }
+
+    private byte[] extractImage(ClipData clip) {
         for (int i = 0; i < clip.getItemCount(); i++) {
             android.net.Uri uri = clip.getItemAt(i).getUri();
             // A content URI is a provider capability, never a server-local filesystem path.
             if (uri == null || !"file".equals(uri.getScheme())
                     || (uri.getAuthority() != null && !uri.getAuthority().isEmpty()) || uri.getPath() == null) continue;
             File file = new File(uri.getPath());
-            if (!file.isAbsolute() || !file.isFile() || file.length() <= 0 || file.length() > MAX_IMAGE_BYTES) continue;
+            if (!file.isAbsolute()) continue;
             String name = file.getName().toLowerCase(java.util.Locale.ROOT);
             // The native bridge accepts BMP/DIB bytes; encoded PNG/JPEG/etc. are not DIB data.
             if (!name.endsWith(".bmp")) continue;
-            try (java.io.InputStream input = new java.io.FileInputStream(file);
+            try (java.io.InputStream input = openImage(file);
                     java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+                if (input == null) continue;
                 byte[] buffer = new byte[8192];
                 int count;
                 while ((count = input.read(buffer)) != -1) {
@@ -490,12 +579,17 @@ public final class ClipboardService extends IClipboard.Default
         start();
         String[] windows = forWindows(saved);
         byte[] image = extractImage(saved);
+        boolean sensitive = sensitive(saved);
         synchronized (mClipboardLock) {
             if (mClosed || !current(identity)) return;
             requireClipOwnersLocked();
-            int writtenSequence = mHost.available() ? mHost.write(windows[0], windows[1], image) : 0;
+            int writtenSequence = mCohost != null ? mCohost.write(windows[0], windows[1], image, tag)
+                    : mHost.available() ? mHost.write(windows[0], windows[1], image, sensitive) : 0;
             replaceLocked(saved, source, null, clipUris);
-            if (writtenSequence != 0) { mSequence = writtenSequence; mHaveSequence = true; }
+            if (writtenSequence != 0) {
+                mSequence = writtenSequence; mHaveSequence = true;
+                mDeferredNotificationSequence = mCohost != null ? writtenSequence : 0;
+            }
             else if (mHost.available()) {
                 // No receipt can bind the saved typed clip to native data. The next
                 // read/event must import the actual native generation, even if an
@@ -520,9 +614,13 @@ public final class ClipboardService extends IClipboard.Default
         synchronized (mClipboardLock) {
             if (mClosed || !current(identity)) return;
             requireClipOwnersLocked();
-            int writtenSequence = mHost.available() ? mHost.clear() : 0;
+            int writtenSequence = mCohost != null ? mCohost.clear(tag)
+                    : mHost.available() ? mHost.clear() : 0;
             changed = replaceLocked(null, null, null, null);
-            if (writtenSequence != 0) { mSequence = writtenSequence; mHaveSequence = true; }
+            if (writtenSequence != 0) {
+                mSequence = writtenSequence; mHaveSequence = true;
+                mDeferredNotificationSequence = mCohost != null ? writtenSequence : 0;
+            }
             else if (mHost.available()) {
                 // No receipt can bind the saved typed clip to native data. The next
                 // read/event must import the actual native generation, even if an
@@ -535,8 +633,19 @@ public final class ClipboardService extends IClipboard.Default
 
     @Override public ClipData getPrimaryClip(String packageName, String tag, int userId, int deviceId) {
         ListenerInfo reader = caller(packageName, tag);
-        if (!access(reader, AppOpsManager.OP_READ_CLIPBOARD, true) || mHost.sessionLockState() != 0) return null;
-        start(); syncFromWindows(true);
+        ReadView view = mHost.readView();
+        if (!access(reader, AppOpsManager.OP_READ_CLIPBOARD, true, view) || view.sessionLockState() != 0) return null;
+        start();
+        if (mCohost != null) {
+            synchronized (mClipboardLock) {
+                if (mClosed || !current(reader)) return null;
+                Sample response = mCohost.read(mHaveSequence ? mSequence : 0, tag);
+                if (response == null) return null;
+                if (response.contents() != null) importLocked(response.contents());
+            }
+        } else {
+            syncFromWindows(true);
+        }
         synchronized (mClipboardLock) {
             if (mClip == null || mClosed || !current(reader)) return null;
             ClipUris uris = mClipUris;
@@ -572,31 +681,73 @@ public final class ClipboardService extends IClipboard.Default
         return null;
     }
 
+    private record MetadataView(ClipDescription description, boolean hasText, String source) { }
+
+    private MetadataView cohostMetadata(String tag) {
+        start();
+        synchronized (mClipboardLock) {
+            if (mClosed) return null;
+            CohostClipboard.Metadata metadata = mCohost.metadata(mHaveSequence ? mSequence : 0, tag);
+            if (metadata == null) return null;
+            if (mHaveSequence && metadata.sequence() == mSequence) {
+                return mClip == null ? null : new MetadataView(new ClipDescription(mClip.getDescription()),
+                        hasClipTextLocked(), mSource);
+            }
+            if (!metadata.present()) return null;
+            ClipDescription description;
+            if ((metadata.formats() & CohostClipboard.IMAGE_PRESENT) != 0) {
+                description = new ClipDescription(WINDOWS_LABEL, new String[] {"image/bmp", "image/*"});
+            } else if ((metadata.formats() & CohostClipboard.HTML_PRESENT) != 0) {
+                description = ClipData.newHtmlText(WINDOWS_LABEL, "", "").getDescription();
+            } else {
+                description = new ClipDescription(WINDOWS_LABEL,
+                        new String[] {ClipDescription.MIMETYPE_TEXT_PLAIN});
+            }
+            description.setTimestamp(metadata.timestamp());
+            return new MetadataView(description, metadata.hasText(), null);
+        }
+    }
+
     @Override public ClipDescription getPrimaryClipDescription(String packageName, String tag, int userId, int deviceId) {
         if (!readAllowed(packageName, tag, false)) return null;
+        if (mCohost != null) {
+            MetadataView metadata = cohostMetadata(tag);
+            return metadata == null ? null : metadata.description();
+        }
         start(); syncFromWindows(true);
         synchronized (mClipboardLock) { return mClip == null ? null : new ClipDescription(mClip.getDescription()); }
     }
 
     @Override public boolean hasPrimaryClip(String packageName, String tag, int userId, int deviceId) {
         if (!readAllowed(packageName, tag, false)) return false;
+        if (mCohost != null) return cohostMetadata(tag) != null;
         start(); syncFromWindows(true);
         synchronized (mClipboardLock) { return mClip != null; }
     }
 
     @Override public boolean hasClipboardText(String packageName, String tag, int userId, int deviceId) {
         if (!readAllowed(packageName, tag, false)) return false;
-        start(); syncFromWindows(true);
-        synchronized (mClipboardLock) {
-            if (mClip == null || mClip.getItemCount() == 0) return false;
-            CharSequence text = mClip.getItemAt(0).getText();
-            return text != null && text.length() > 0;
+        if (mCohost != null) {
+            MetadataView metadata = cohostMetadata(tag);
+            return metadata != null && metadata.hasText();
         }
+        start(); syncFromWindows(true);
+        synchronized (mClipboardLock) { return hasClipTextLocked(); }
+    }
+
+    private boolean hasClipTextLocked() {
+        if (mClip == null || mClip.getItemCount() == 0) return false;
+        CharSequence text = mClip.getItemAt(0).getText();
+        return text != null && text.length() > 0;
     }
 
     @Override public String getPrimaryClipSource(String packageName, String tag, int userId, int deviceId) {
         enforceClipSourcePermission();
         if (!readAllowed(packageName, tag, false)) return null;
+        if (mCohost != null) {
+            MetadataView metadata = cohostMetadata(tag);
+            return metadata == null ? null : metadata.source();
+        }
         start(); syncFromWindows(true);
         synchronized (mClipboardLock) { return mClip == null ? null : mSource; }
     }

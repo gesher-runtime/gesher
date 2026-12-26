@@ -8,6 +8,46 @@
     }
   },
   "messages": {
+    "portable_setup_title": {
+      "en": "Encrypt portable data",
+      "he": "הצפנת נתונים ניידים"
+    },
+    "portable_unlock_title": {
+      "en": "Unlock portable data",
+      "he": "פתיחת הנתונים הניידים"
+    },
+    "portable_setup_note": {
+      "en": "Choose a password to open these apps and their data on another PC. Keep it safe: Gesher cannot recover it.",
+      "he": "בחר סיסמה לפתיחת האפליקציות והנתונים שלהן גם במחשב אחר. שמור אותה: גשר אינו יכול לשחזר אותה."
+    },
+    "portable_unlock_note": {
+      "en": "Enter the password for these apps and their data. In a copied profile, grant Windows file access and isolation exceptions again.",
+      "he": "הזן את הסיסמה לאפליקציות ולנתונים שלהן. בפרופיל מועתק יש לאשר מחדש גישה לקובצי Windows וחריגות בידוד."
+    },
+    "portable_password": {
+      "en": "Password",
+      "he": "סיסמה"
+    },
+    "portable_confirm_password": {
+      "en": "Confirm password",
+      "he": "אימות הסיסמה"
+    },
+    "portable_password_mismatch": {
+      "en": "The passwords do not match.",
+      "he": "הסיסמאות אינן זהות."
+    },
+    "portable_password_empty": {
+      "en": "Enter a password.",
+      "he": "יש להזין סיסמה."
+    },
+    "portable_password_invalid": {
+      "en": "The password is too long or contains invalid text.",
+      "he": "הסיסמה ארוכה מדי או מכילה טקסט לא תקין."
+    },
+    "portable_unlock_failed": {
+      "en": "The data could not be authenticated. Check the password and the portable data file.",
+      "he": "לא ניתן לאמת את הנתונים. בדוק את הסיסמה ואת קובץ הנתונים הניידים."
+    },
     "device_admin_app_explanation": {
       "en": "Information supplied by the app:",
       "he": "מידע שנמסר על ידי האפליקציה:"
@@ -44,6 +84,10 @@
       "en": "Gesher — choose an app",
       "he": "גשר — בחירת יישום"
     },
+    "intent_chooser_windows_share": {
+      "en": "Windows Share (Windows apps and devices)",
+      "he": "שיתוף ב־Windows (יישומים ומכשירים של Windows)"
+    },
     "chooser_title": {
       "en": "Gesher accounts",
       "he": "גשר — בחירת חשבון"
@@ -71,6 +115,18 @@
     "removal_request": {
       "en": "Remove Android application {0} (version {1})?\r\nIts app data will be deleted. This approval applies to this removal only.",
       "he": "להסיר את יישום ‪Android {0}‬ (גרסה ‪{1}‬)?\r\nגם נתוני היישום יימחקו. האישור חל על הסרה זו בלבד."
+    },
+    "bluetooth_turn_on": {
+      "en": "Turn Windows Bluetooth on",
+      "he": "הפעלת Bluetooth ב־Windows"
+    },
+    "bluetooth_turn_off": {
+      "en": "Turn Windows Bluetooth off",
+      "he": "כיבוי Bluetooth ב־Windows"
+    },
+    "bluetooth_unpair": {
+      "en": "Unpair Bluetooth device {0} from Windows",
+      "he": "ביטול הצימוד של התקן Bluetooth ‪{0}‬ מ־Windows"
     },
     "starting": {
       "en": "Starting…",
@@ -112,9 +168,65 @@
       "en": "Allow",
       "he": "לאפשר"
     },
+    "sandbox_override_title": {
+      "en": "Disable isolation for this app?",
+      "he": "לבטל את הבידוד עבור היישום?"
+    },
+    "sandbox_override_warning": {
+      "en": "The next time you open this app, it and its child processes will have the full access of your Windows account. They can read or change your files and use credentials, devices, and other apps that you can access. Android permissions will not restrict this Windows access. Only continue if you trust this app. Any running instances will close.",
+      "he": "בפתיחה הבאה, ליישום ולתהליכי הבת שלו תהיה גישה מלאה כמו לחשבון Windows שלך. הם יוכלו לקרוא או לשנות את הקבצים שלך ולהשתמש בפרטי גישה, בהתקנים וביישומים אחרים הנגישים לך. הרשאות Android לא יגבילו את הגישה הזאת ב־Windows. יש להמשיך רק אם היישום מהימן. אם היישום פתוח, הוא ייסגר."
+    },
+    "sandbox_override_accept": {
+      "en": "Disable isolation",
+      "he": "לבטל את הבידוד"
+    },
+    "cp_btn_app_isolation": {
+      "en": "Isolation",
+      "he": "בידוד"
+    },
+    "cp_app_isolation_restore": {
+      "en": "Restore isolation and close app",
+      "he": "להחזיר את הבידוד ולסגור את היישום"
+    },
+    "cp_app_isolation_unisolated": {
+      "en": "Disable isolation…",
+      "he": "לבטל את הבידוד…"
+    },
     "permission_deny": {
       "en": "Don't allow",
       "he": "לא לאפשר"
+    },
+    "review_permission_title": {
+      "en": "Gesher permission review",
+      "he": "גשר — סקירת הרשאות"
+    },
+    "review_permission_heading": {
+      "en": "Review app permissions",
+      "he": "סקירת הרשאות היישום"
+    },
+    "review_permission_requested": {
+      "en": "This app was built for an older version of Android. Choose which permissions it may use:",
+      "he": "יישום זה נבנה עבור גרסה ישנה יותר של Android. בחר באילו הרשאות הוא יוכל להשתמש:"
+    },
+    "review_permission_adjustable": {
+      "en": "{0} (adjustable permissions)",
+      "he": "{0} (הרשאות הניתנות לשינוי)"
+    },
+    "review_permission_managed_allowed": {
+      "en": "Allowed by system policy",
+      "he": "מאושר לפי מדיניות המערכת"
+    },
+    "review_permission_managed_denied": {
+      "en": "Blocked by system policy",
+      "he": "חסום לפי מדיניות המערכת"
+    },
+    "review_permission_confirm": {
+      "en": "Continue",
+      "he": "המשך"
+    },
+    "review_permission_cancel": {
+      "en": "Cancel",
+      "he": "ביטול"
     },
     "background_permission_title": {
       "en": "Gesher background permission request",
@@ -300,9 +412,53 @@
       "en": "The application ⁨{0}⁩ closed after a class, method or native library could not be linked.\n\nThis may require a compatibility fix. Include the log when reporting the problem:\n⁨{1}⁩\n\nEvent: ⁨{2}⁩",
       "he": "האפליקציה ⁨{0}⁩ נסגרה לאחר שלא ניתן היה לקשר מחלקה, מתודה או ספרייה מקומית.\n\nייתכן שנדרש תיקון תאימות. צרף את הלוג לדיווח על התקלה:\n⁨{1}⁩\n\nמזהה אירוע: ⁨{2}⁩"
     },
+    "app_crash_webview": {
+      "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nDetails are in the log:\n⁨{1}⁩\n\nEvent: ⁨{2}⁩",
+      "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nפרטים מופיעים בלוג:\n⁨{1}⁩\n\nמזהה אירוע: ⁨{2}⁩"
+    },
+    "app_crash_webview_restart": {
+      "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nDetails are in the log:\n⁨{1}⁩\n\nEvent: ⁨{2}⁩\n\nYou can start the application again. It starts from the beginning: anything that was not saved before it closed is lost and will not be restored.",
+      "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nפרטים מופיעים בלוג:\n⁨{1}⁩\n\nמזהה אירוע: ⁨{2}⁩\n\nאפשר להפעיל את האפליקציה מחדש. היא תתחיל מההתחלה: כל מה שלא נשמר לפני שנסגרה אבד ולא ישוחזר."
+    },
+    "app_crash_webview_device": {
+      "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nFor details, export the Gesher logs from the Control Center.",
+      "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nלפרטים נוספים אפשר לייצא את יומני גשר מלוח הבקרה."
+    },
+    "app_crash_webview_device_restart": {
+      "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nFor details, export the Gesher logs from the Control Center.\n\nYou can start the application again. It starts from the beginning: anything that was not saved before it closed is lost and will not be restored.",
+      "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nלפרטים נוספים אפשר לייצא את יומני גשר מלוח הבקרה.\n\nאפשר להפעיל את האפליקציה מחדש. היא תתחיל מההתחלה: כל מה שלא נשמר לפני שנסגרה אבד ולא ישוחזר."
+    },
+    "app_crash_restart_button": {
+      "en": "Restart app",
+      "he": "הפעלה מחדש"
+    },
+    "app_crash_close_button": {
+      "en": "Close",
+      "he": "סגירה"
+    },
+    "app_crash_restart_timeout": {
+      "en": "The application ⁨{0}⁩ did not finish closing, so it was not restarted. Open it again from the Start menu when it has closed.",
+      "he": "האפליקציה ⁨{0}⁩ לא סיימה להיסגר ולכן לא הופעלה מחדש. אפשר לפתוח אותה שוב מתפריט התחל לאחר שתיסגר."
+    },
     "launch_failed": {
       "en": "The Android application could not be opened.\n\n{0}",
       "he": "לא ניתן לפתוח את יישום ה־Android.\n\n{0}"
+    },
+    "protected_launch_missing": {
+      "en": "The app is not installed on the protected device. Check the installed apps in the Control Center.",
+      "he": "האפליקציה אינה מותקנת במכשיר המוגן. ניתן לבדוק את רשימת האפליקציות בלוח הבקרה."
+    },
+    "protected_launch_not_ready": {
+      "en": "The app did not finish starting. Export the Gesher logs from the Control Center for details.",
+      "he": "האפליקציה לא סיימה להיפתח. לפרטים נוספים אפשר לייצא את יומני גשר מלוח הבקרה."
+    },
+    "protected_launch_failed": {
+      "en": "Gesher could not start the app in the protected device (status {0}).\nExport the Gesher logs from the Control Center for details.",
+      "he": "גשר לא הצליח להפעיל את היישום במכשיר המוגן (קוד {0}).\nלפרטים נוספים, ייצא את יומני גשר דרך לוח הבקרה."
+    },
+    "protected_launch_runtime_missing": {
+      "en": "The protected Android runtime is not installed on this PC (status {0}).\nRun protected-runtime-setup.exe from the folder that contains gesher-app.exe and approve the administrator prompt.",
+      "he": "רכיב ההפעלה המוגן של גשר אינו מותקן במחשב זה (קוד {0}).\nיש להפעיל את protected-runtime-setup.exe מהתיקייה שבה נמצא gesher-app.exe ולאשר את בקשת הרשאות מנהל."
     },
     "install_update_incompatible": {
       "en": "The application ⁨{0}⁩ is already installed, but signed with a different signing key than this file.\n\nTo install this file, first remove the installed application (in the Gesher Control Center, or: gesher-app uninstall {0}). Its app data will be deleted.",
@@ -350,7 +506,7 @@
     },
     "unchanged": {
       "en": "{0} is installed and unchanged ({1})",
-      "he": "היישום {0} כבר מותקן ללא שינויים ({1})"
+      "he": "היישום {0} כבר מותקן ללא שינויים ‎({1})‎"
     },
     "installed": {
       "en": "installed {0} (version {1}) in {2}",
@@ -498,15 +654,15 @@
     },
     "setup_microg": {
       "en": "Install Google Play services support (microG)",
-      "he": "התקנת תמיכה בשירותי Google Play (microG)"
+      "he": "התקנת תמיכה בשירותי Google Play ‎(microG)‎"
     },
     "setup_microg_update": {
-      "en": "Update Google Play services support (microG) to version 0.3.17",
-      "he": "עדכון התמיכה בשירותי Google Play (microG) לגרסה 0.3.17"
+      "en": "Update Google Play services support (microG) to version 0.3.19",
+      "he": "עדכון התמיכה בשירותי Google Play (microG) לגרסה 0.3.19"
     },
     "setup_aurora": {
       "en": "Install App Store (Aurora Store)",
-      "he": "התקנת חנות אפליקציות (Aurora Store)"
+      "he": "התקנת חנות אפליקציות ‎(Aurora Store)‎"
     },
     "setup_control_panel": {
       "en": "Gesher Control Center",
@@ -590,7 +746,7 @@
     },
     "cp_microg_title": {
       "en": "Google Play Services (microG)",
-      "he": "שירותי Google Play (microG)"
+      "he": "שירותי Google Play ‎(microG)‎"
     },
     "cp_microg_desc": {
       "en": "Enables Google account login, Push notifications (FCM), and Maps/Location.",
@@ -599,6 +755,10 @@
     "cp_microg_enabled": {
       "en": "Google Play services are enabled",
       "he": "שירותי Google Play מופעלים ופעילים"
+    },
+    "cp_microg_staged": {
+      "en": "Google Play services configured for next startup",
+      "he": "שירותי Google Play הוגדרו להפעלה הבאה"
     },
     "cp_microg_disabled": {
       "en": "Google Play services are not enabled",
@@ -622,7 +782,7 @@
     },
     "cp_store_title": {
       "en": "App Store (Aurora Store)",
-      "he": "חנות אפליקציות (Aurora Store)"
+      "he": "חנות אפליקציות ‎(Aurora Store)‎"
     },
     "cp_store_desc": {
       "en": "Download and install Android applications directly without downloading APK files.",
@@ -760,6 +920,14 @@
       "en": "{0}: one window for the app, from its next start",
       "he": "{0}: חלון אחד לאפליקציה, מההפעלה הבאה שלה"
     },
+    "keys_touch_saved": {
+      "en": "{0}: arrow keys as a touch joystick (anchor {1}%, {2}%, radius {3}%), from the app's next start",
+      "he": "{0}: החיצים כג'ויסטיק מגע (עוגן {1}%, {2}%, טווח {3}%), מההפעלה הבאה של האפליקציה"
+    },
+    "keys_dpad_saved": {
+      "en": "{0}: arrow keys as DPAD keys, from the app's next start",
+      "he": "{0}: החיצים כמקשי כיוון, מההפעלה הבאה של האפליקציה"
+    },
     "window_close_task": {
       "en": "Close this task",
       "he": "סגירת המשימה הזו"
@@ -804,6 +972,106 @@
       "en": "Here you can allow or deny this application's special access. You can launch or uninstall it from the app list in the Gesher Control Center.",
       "he": "כאן אפשר לאשר או לשלול את הגישה המיוחדת של היישום הזה. אפשר להפעיל או להסיר אותו מרשימת היישומים בלוח הבקרה של גשר."
     },
+    "cp_links_title": {
+      "en": "Open by default",
+      "he": "פתיחה כברירת מחדל"
+    },
+    "cp_links_intro": {
+      "en": "Choose how to open web links for this app",
+      "he": "כאן בוחרים איך לפתוח ביישום הזה קישורים לדפי אינטרנט"
+    },
+    "cp_links_footer": {
+      "en": "An app can verify links to automatically open in the app.",
+      "he": "יישומים יכולים לאמת קישורים כך שייפתחו בהם באופן אוטומטי."
+    },
+    "cp_links_open_supported": {
+      "en": "Open supported links",
+      "he": "פתיחת קישורים נתמכים"
+    },
+    "cp_links_category": {
+      "en": "Links to open in this app",
+      "he": "קישורים שייפתחו ביישום הזה"
+    },
+    "cp_links_verified": {
+      "en": "Verified links ({0})",
+      "he": "קישורים מאומתים ‎({0})‎"
+    },
+    "cp_links_verified_note": {
+      "en": "These links are verified and automatically open in this app.",
+      "he": "הקישורים האלה מאומתים ונפתחים באופן אוטומטי ביישום הזה."
+    },
+    "cp_links_supported": {
+      "en": "Supported links ({0})",
+      "he": "קישורים נתמכים ‎({0})‎"
+    },
+    "cp_links_opens_in": {
+      "en": "Opens in {0}",
+      "he": "נפתח ביישום {0}"
+    },
+    "cp_links_none": {
+      "en": "This app declares no supported links.",
+      "he": "היישום הזה לא מצהיר על קישורים נתמכים."
+    },
+    "cp_links_loading": {
+      "en": "Reading the app's links from the Gesher device...",
+      "he": "קורא את הקישורים של היישום מסביבת גשר..."
+    },
+    "cp_links_unavailable": {
+      "en": "Gesher could not read this application's links. If the Gesher device is stopped, start it and open this screen again.",
+      "he": "גשר לא הצליח לקרוא את הקישורים של היישום הזה. אם סביבת גשר כבויה, יש להפעיל אותה ולפתוח שוב את המסך הזה."
+    },
+    "cp_links_failed": {
+      "en": "Could not change \"{0}\".",
+      "he": "לא ניתן היה לשנות את \"{0}\"."
+    },
+    "cp_open_link_title": {
+      "en": "Open a link in an app",
+      "he": "פתיחת קישור באפליקציה"
+    },
+    "cp_open_link_intro": {
+      "en": "Paste a link that should open in an Android app, such as a confirmation link that arrived by email. Gesher lists the installed apps that declare they open it, even when the link would otherwise open in the PC's browser.",
+      "he": "יש להדביק קישור שצריך להיפתח באפליקציית אנדרואיד, למשל קישור אישור שהגיע בדוא\"ל. גשר יציג את האפליקציות המותקנות שמצהירות שהן פותחות אותו, גם כשהקישור נפתח בדרך כלל בדפדפן של המחשב."
+    },
+    "cp_open_link_find": {
+      "en": "Find apps",
+      "he": "חיפוש אפליקציות"
+    },
+    "cp_open_link_open": {
+      "en": "Open",
+      "he": "פתיחה"
+    },
+    "cp_open_link_invalid": {
+      "en": "Enter a full link that starts with http:// or https://, up to 2048 characters.",
+      "he": "יש להזין קישור מלא שמתחיל ב-http:// או ב-https://, עד 2048 תווים."
+    },
+    "cp_open_link_loading": {
+      "en": "Looking for installed apps that open this link...",
+      "he": "מחפש אפליקציות מותקנות שפותחות את הקישור..."
+    },
+    "cp_open_link_none": {
+      "en": "No installed app opens this link, so it can open only in the PC's browser.",
+      "he": "אף אפליקציה מותקנת לא פותחת את הקישור הזה, ולכן אפשר לפתוח אותו רק בדפדפן של המחשב."
+    },
+    "cp_open_link_choose": {
+      "en": "Choose the app to open the link in:",
+      "he": "יש לבחור את האפליקציה שתפתח את הקישור:"
+    },
+    "cp_open_link_unavailable": {
+      "en": "Gesher could not check which apps open this link. If the Gesher device is stopped, start it and try again.",
+      "he": "גשר לא הצליח לבדוק אילו אפליקציות פותחות את הקישור. אם סביבת גשר כבויה, יש להפעיל אותה ולנסות שוב."
+    },
+    "cp_open_link_opening": {
+      "en": "Opening the link in {0}...",
+      "he": "פותח את הקישור באפליקציה {0}..."
+    },
+    "cp_open_link_failed": {
+      "en": "Could not open the link in {0}.",
+      "he": "לא ניתן היה לפתוח את הקישור באפליקציה {0}."
+    },
+    "cp_open_link_note": {
+      "en": "The app receives the link as if you tapped it on a phone. Windows may ask for administrator approval first.",
+      "he": "האפליקציה מקבלת את הקישור כאילו הוא נלחץ בטלפון. ייתכן ש-Windows יבקש קודם אישור מנהל."
+    },
     "cp_access_title": {
       "en": "Special app access (on Android, you allow these in Settings):",
       "he": "הרשאות גישה מיוחדות (באנדרואיד מאשרים אותן בהגדרות):"
@@ -819,6 +1087,10 @@
     "cp_access_all_files": {
       "en": "All files access",
       "he": "גישה לכל הקבצים"
+    },
+    "cp_access_full_screen": {
+      "en": "Full-screen notifications",
+      "he": "התראות במסך מלא"
     },
     "cp_access_overlay": {
       "en": "Display over other apps",
@@ -864,9 +1136,253 @@
       "en": "The operation failed (exit code {0}).",
       "he": "הפעולה נכשלה (קוד יציאה {0})."
     },
+    "cp_start_drive_help": {
+      "en": "Windows could not resolve a drive. After an upgrade, saved document permissions may require the drive letter from which Gesher originally ran. Do not guess the drive or delete data. Recovery instructions: https://github.com/gesher-runtime/gesher/blob/main/docs/sandbox.md#importing-saved-document-grants . If the original drive is unknown, export filtered diagnostics and ask for help.",
+      "he": "Windows לא הצליח לזהות כונן. לאחר שדרוג, הרשאות מסמכים שמורות עשויות לדרוש את אות הכונן שממנו גשר הופעל במקור. אין לנחש את הכונן או למחוק נתונים. הוראות שחזור: https://github.com/gesher-runtime/gesher/blob/main/docs/sandbox.md#importing-saved-document-grants . אם הכונן המקורי אינו ידוע, יש לייצא לוגים מסוננים ולבקש עזרה."
+    },
+    "cp_protected_runtime_missing": {
+      "en": "The protected Android runtime is not installed on this PC (Windows reports that its service does not exist). Run protected-runtime-setup.exe from the folder that contains gesher-app.exe and approve the administrator prompt, then try again. The standard Gesher Setup installs it automatically.",
+      "he": "רכיב ההפעלה המוגן של גשר אינו מותקן במחשב זה (Windows מדווח שהשירות שלו אינו קיים). יש להפעיל את protected-runtime-setup.exe מהתיקייה שבה נמצא gesher-app.exe ולאשר את בקשת הרשאות מנהל, ואז לנסות שוב. התקנה רגילה של גשר מתקינה אותו באופן אוטומטי."
+    },
+    "cp_protected_runtime_setup_title": {
+      "en": "Protected runtime",
+      "he": "רכיב ההפעלה המוגן"
+    },
+    "cp_protected_runtime_setup_heading": {
+      "en": "The protected runtime is not installed on this PC",
+      "he": "רכיב ההפעלה המוגן אינו מותקן במחשב זה"
+    },
+    "cp_protected_runtime_setup_note": {
+      "en": "Android apps run through Gesher's protected runtime, which is installed once on each PC. Extracting or updating portable Gesher does not install it, so apps cannot open until it is installed. Installing it needs administrator approval.",
+      "he": "אפליקציות אנדרואיד פועלות דרך רכיב ההפעלה המוגן של גשר, שמותקן פעם אחת בכל מחשב. חילוץ או עדכון של גשר הנייד אינם מתקינים אותו, ולכן לא ניתן לפתוח אפליקציות עד שיותקן. ההתקנה דורשת אישור מנהל."
+    },
+    "cp_protected_runtime_setup_button": {
+      "en": "Install protected runtime",
+      "he": "התקנת רכיב ההפעלה המוגן"
+    },
+    "cp_protected_runtime_setup_running": {
+      "en": "Installing the protected runtime…",
+      "he": "מתקין את רכיב ההפעלה המוגן…"
+    },
+    "cp_protected_runtime_setup_done": {
+      "en": "The protected runtime is installed. Start the device now?",
+      "he": "רכיב ההפעלה המוגן הותקן. להפעיל את המערכת עכשיו?"
+    },
+    "cp_protected_runtime_setup_cancelled": {
+      "en": "Administrator approval was not given. The protected runtime was not installed.",
+      "he": "לא ניתן אישור מנהל. רכיב ההפעלה המוגן לא הותקן."
+    },
+    "cp_protected_runtime_setup_failed": {
+      "en": "The protected runtime was not installed (code {0}). Export diagnostics and ask for help.",
+      "he": "רכיב ההפעלה המוגן לא הותקן (קוד {0}). יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_protected_runtime_setup_webview2": {
+      "en": "The protected runtime was not installed: it needs the Microsoft Edge WebView2 Runtime installed for all users. Install WebView2 for all users as administrator, then try again.",
+      "he": "רכיב ההפעלה המוגן לא הותקן: הוא דורש ש־Microsoft Edge WebView2 Runtime יהיה מותקן לכל המשתמשים. יש להתקין את WebView2 לכל המשתמשים כמנהל, ואז לנסות שוב."
+    },
+    "cp_protected_runtime_update_heading": {
+      "en": "The protected runtime on this PC is older than this Gesher",
+      "he": "רכיב ההפעלה המוגן במחשב זה ישן יותר מגרסת גשר זו"
+    },
+    "cp_protected_runtime_update_note": {
+      "en": "Updating portable Gesher does not update the protected runtime installed on this PC, so some apps and actions may fail until it is updated. Updating stops the device and closes open Android apps, and needs administrator approval.",
+      "he": "עדכון של גשר הנייד אינו מעדכן את רכיב ההפעלה המוגן שמותקן במחשב זה, ולכן חלק מהאפליקציות והפעולות עלולות להיכשל עד שיעודכן. העדכון עוצר את המערכת וסוגר אפליקציות אנדרואיד פתוחות, ודורש אישור מנהל."
+    },
+    "cp_protected_runtime_update_button": {
+      "en": "Update protected runtime",
+      "he": "עדכון רכיב ההפעלה המוגן"
+    },
+    "cp_protected_runtime_update_confirm": {
+      "en": "Updating the protected runtime stops the device and closes open Android apps. Update now?",
+      "he": "עדכון רכיב ההפעלה המוגן עוצר את המערכת וסוגר אפליקציות אנדרואיד פתוחות. לעדכן עכשיו?"
+    },
+    "cp_protected_runtime_update_running": {
+      "en": "Updating the protected runtime…",
+      "he": "מעדכן את רכיב ההפעלה המוגן…"
+    },
+    "cp_protected_runtime_update_done": {
+      "en": "The protected runtime is updated. Start the device now?",
+      "he": "רכיב ההפעלה המוגן עודכן. להפעיל את המערכת עכשיו?"
+    },
+    "cp_protected_runtime_update_finished": {
+      "en": "The protected runtime is updated.",
+      "he": "רכיב ההפעלה המוגן עודכן."
+    },
+    "cp_protected_runtime_update_cancelled": {
+      "en": "Administrator approval was not given. The protected runtime was not updated.",
+      "he": "לא ניתן אישור מנהל. רכיב ההפעלה המוגן לא עודכן."
+    },
+    "cp_protected_runtime_update_failed": {
+      "en": "The protected runtime was not updated (code {0}). Export diagnostics and ask for help.",
+      "he": "רכיב ההפעלה המוגן לא עודכן (קוד {0}). יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_protected_runtime_update_webview2": {
+      "en": "The protected runtime was not updated: it needs the Microsoft Edge WebView2 Runtime installed for all users. Install WebView2 for all users as administrator, then try again.",
+      "he": "רכיב ההפעלה המוגן לא עודכן: הוא דורש ש־Microsoft Edge WebView2 Runtime יהיה מותקן לכל המשתמשים. יש להתקין את WebView2 לכל המשתמשים כמנהל, ואז לנסות שוב."
+    },
+    "cp_start_permission_help": {
+      "en": "Windows denied access while starting the device. If Gesher's protected data folder was opened in File Explorer and Continue was chosen, Windows added a permission for your account that the protected system refuses. Repair permissions checks Gesher's startup record and removes only that permission. Do not change folder permissions manually or delete data.",
+      "he": "Windows מנע גישה בזמן הפעלת המערכת. אם תיקיית הנתונים המוגנת של גשר נפתחה בסייר הקבצים ונבחר \"המשך\", Windows הוסיף לחשבון שלך הרשאה שהמערכת המוגנת דוחה. \"תיקון הרשאות\" בודק את רשומת ההפעלה של גשר ומסיר רק את ההרשאה הזו. אין לשנות הרשאות תיקיות ידנית או למחוק נתונים."
+    },
+    "cp_btn_repair_permissions": {
+      "en": "Repair permissions…",
+      "he": "תיקון הרשאות…"
+    },
+    "cp_permission_repair_title": {
+      "en": "Repair permissions",
+      "he": "תיקון הרשאות"
+    },
+    "cp_permission_repair_confirm": {
+      "en": "When Gesher's protected data folder is opened in File Explorer and Continue is chosen, Windows adds a permission for your account to it. The protected system refuses to start while that permission is there.",
+      "he": "כשתיקיית הנתונים המוגנת של גשר נפתחת בסייר הקבצים ונבחר \"המשך\", Windows מוסיף לה הרשאה לחשבון שלך. המערכת המוגנת לא תופעל כל עוד ההרשאה הזו קיימת."
+    },
+    "cp_permission_repair_confirm_detail": {
+      "en": "Gesher first checks its startup record. The permission Windows added for your account is removed only if the record shows it. Your apps and data are kept, nothing else is changed, and a backup of the previous permissions of each folder or file changed is saved. Windows will ask for administrator approval.",
+      "he": "גשר בודק תחילה את רשומת ההפעלה שלו. ההרשאה ש־Windows הוסיף לחשבון שלך תוסר רק אם הרשומה מראה אותה. האפליקציות והנתונים נשמרים, שום דבר אחר אינו משתנה, וגיבוי של ההרשאות הקודמות של כל תיקייה או קובץ שמשתנה נשמר. Windows יבקש אישור מנהל."
+    },
+    "cp_permission_repair_confirm_button": {
+      "en": "Repair",
+      "he": "תיקון"
+    },
+    "cp_permission_repair_running": {
+      "en": "Repairing permissions…",
+      "he": "מתקן הרשאות…"
+    },
+    "cp_permission_repair_done": {
+      "en": "The permission Windows added for your account was removed. Your apps and data were not changed. Start the device now?",
+      "he": "ההרשאה ש־Windows הוסיף לחשבון שלך הוסרה. האפליקציות והנתונים לא השתנו. להפעיל את המערכת עכשיו?"
+    },
+    "cp_permission_repair_later": {
+      "en": "Not now",
+      "he": "לא עכשיו"
+    },
+    "cp_permission_repair_cancelled": {
+      "en": "Administrator approval was not given. Nothing was changed.",
+      "he": "לא ניתן אישור מנהל. דבר לא שונה."
+    },
+    "cp_permission_repair_not_applicable": {
+      "en": "Gesher's startup record does not show the permission Windows adds in File Explorer, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "רשומת ההפעלה של גשר אינה מראה את ההרשאה ש־Windows מוסיף בסייר הקבצים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_permission_repair_refused": {
+      "en": "The permissions of the folder or of something in it (a file or a sub-folder) differ from what Windows adds in File Explorer, or the folder holds too many items, so nothing was changed. Export diagnostics and ask for help; do not change folder permissions manually.",
+      "he": "ההרשאות של התיקייה או של משהו בתוכה (קובץ או תיקיית משנה) שונות ממה ש־Windows מוסיף בסייר הקבצים, או שיש בתיקייה יותר מדי פריטים, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה; אין לשנות הרשאות תיקיות ידנית."
+    },
+    "cp_permission_repair_refused_location": {
+      "en": "A protected Gesher folder, or a file in it, is a link, or the folder is not on a fixed local drive, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "נמצא קישור במקום תיקייה מוגנת של גשר או קובץ בתוכה, או שהתיקייה אינה בכונן מקומי קבוע, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_permission_repair_record_unavailable": {
+      "en": "Gesher's startup record could not be read, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "לא ניתן לקרוא את רשומת ההפעלה של גשר, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_permission_repair_failed": {
+      "en": "The permission repair did not complete (code {0}). Export diagnostics and ask for help; do not change folder permissions manually.",
+      "he": "תיקון ההרשאות לא הושלם (קוד {0}). יש לייצא לוגים ולבקש עזרה; אין לשנות הרשאות תיקיות ידנית."
+    },
+    "cp_permission_repair_unavailable": {
+      "en": "Repair permissions is not available for this Windows account.",
+      "he": "תיקון הרשאות אינו זמין עבור חשבון Windows זה."
+    },
+    "cp_start_data_conflict_help": {
+      "en": "If Gesher found two copies of its data, it stopped without changing either one: the protected system's data folder, which already has apps and data, and older data from before the protected system. Choose data first checks Gesher's startup record, then lets you choose which copy to keep; the other is moved to a backup folder, never deleted. Do not move or delete data folders manually.",
+      "he": "אם גשר מצא שני עותקים של הנתונים שלו, ההפעלה נעצרה בלי לשנות אף אחד מהם: תיקיית הנתונים של המערכת המוגנת, שכבר יש בה אפליקציות ונתונים, ונתונים ישנים יותר מלפני המערכת המוגנת. \"בחירת נתונים\" בודקת תחילה את רשומת ההפעלה של גשר, ואז מאפשרת לבחור איזה עותק לשמור; העותק השני מועבר לתיקיית גיבוי ולעולם אינו נמחק. אין להעביר או למחוק תיקיות נתונים ידנית."
+    },
+    "cp_btn_choose_data": {
+      "en": "Choose data…",
+      "he": "בחירת נתונים…"
+    },
+    "cp_data_conflict_title": {
+      "en": "Choose data",
+      "he": "בחירת נתונים"
+    },
+    "cp_data_conflict_choose": {
+      "en": "Which data should Gesher use? If Gesher found its current data (the protected system's) and older data from before the protected system, it cannot tell which one to use. It checks its startup record first, and changes nothing if the record does not show this.",
+      "he": "באילו נתונים גשר ישתמש? אם גשר מצא את הנתונים הנוכחיים שלו (של המערכת המוגנת) ונתונים ישנים יותר מלפני המערכת המוגנת, הוא אינו יכול לדעת באיזה מהם להשתמש. גשר בודק תחילה את רשומת ההפעלה שלו, ואינו משנה דבר אם הרשומה אינה מראה זאת."
+    },
+    "cp_data_conflict_choose_detail": {
+      "en": "Keep current data: the apps and data of the protected system stay as they are, and the older data is moved to a backup folder in your own Gesher folder, where you can open it.\nImport older data: the protected system's current apps and data are moved to a backup folder whose contents only an administrator can list, and the older data is imported as on a first start.\nNothing is deleted either way. Windows will ask for administrator approval.",
+      "he": "שמירת הנתונים הנוכחיים: האפליקציות והנתונים של המערכת המוגנת נשארים כפי שהם, והנתונים הישנים מועברים לתיקיית גיבוי בתוך תיקיית גשר שלך, שבה אפשר לפתוח אותם.\nייבוא הנתונים הישנים: האפליקציות והנתונים הנוכחיים של המערכת המוגנת מועברים לתיקיית גיבוי שרק מנהל יכול להציג את תוכנה, והנתונים הישנים מיובאים כמו בהפעלה ראשונה.\nבשני המקרים דבר אינו נמחק. Windows יבקש אישור מנהל."
+    },
+    "cp_data_conflict_keep": {
+      "en": "Keep current data",
+      "he": "שמירת הנתונים הנוכחיים"
+    },
+    "cp_data_conflict_import": {
+      "en": "Import older data",
+      "he": "ייבוא הנתונים הישנים"
+    },
+    "cp_data_conflict_running": {
+      "en": "Moving the data that is not used to a backup folder…",
+      "he": "מעביר את הנתונים שלא ייעשה בהם שימוש לתיקיית גיבוי…"
+    },
+    "cp_data_conflict_done": {
+      "en": "Done. The protected system's previous apps and data were moved to a backup folder whose contents only an administrator can list; nothing was deleted. Start the device now?",
+      "he": "הפעולה הושלמה. האפליקציות והנתונים הקודמים של המערכת המוגנת הועברו לתיקיית גיבוי שרק מנהל יכול להציג את תוכנה; דבר לא נמחק. להפעיל את המערכת עכשיו?"
+    },
+    "cp_data_conflict_done_keep": {
+      "en": "Done. The older data was moved to the data-conflict-backup folder in your own Gesher folder (%LOCALAPPDATA%\\Gesher), where you can open it; nothing was deleted. Start the device now?",
+      "he": "הפעולה הושלמה. הנתונים הישנים הועברו לתיקייה data-conflict-backup בתוך תיקיית גשר שלך (%LOCALAPPDATA%\\Gesher), שבה אפשר לפתוח אותם; דבר לא נמחק. להפעיל את המערכת עכשיו?"
+    },
+    "cp_data_conflict_cancelled": {
+      "en": "Administrator approval was not given. Nothing was changed.",
+      "he": "לא ניתן אישור מנהל. דבר לא שונה."
+    },
+    "cp_data_conflict_not_applicable": {
+      "en": "Gesher's startup record does not show two copies of its data, one of them is no longer there, or Gesher has already migrated the data of this account, so nothing was changed. Start the device again; if it still fails, export diagnostics and ask for help.",
+      "he": "רשומת ההפעלה של גשר אינה מראה שני עותקים של הנתונים, אחד מהם כבר אינו קיים, או שגשר כבר העביר את הנתונים של חשבון זה, ולכן דבר לא שונה. יש להפעיל את המערכת שוב; אם היא עדיין נכשלת, יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_data_conflict_refused": {
+      "en": "The data folders are not as Gesher expects (for example, their owner differs, or the older data is outside your Windows profile), so nothing was changed. Export diagnostics and ask for help; do not move or delete data folders manually.",
+      "he": "תיקיות הנתונים אינן כפי שגשר מצפה (למשל, הבעלים שלהן שונה, או שהנתונים הישנים נמצאים מחוץ לפרופיל Windows שלך), ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה; אין להעביר או למחוק תיקיות נתונים ידנית."
+    },
+    "cp_data_conflict_refused_location": {
+      "en": "A data folder is a link, is not on a fixed local drive, or is on a different drive than its backup folder, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "תיקיית נתונים היא קישור, אינה בכונן מקומי קבוע, או נמצאת בכונן אחר מתיקיית הגיבוי שלה, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_data_conflict_record_unavailable": {
+      "en": "Gesher's startup record could not be read, so nothing was changed. Export diagnostics and ask for help.",
+      "he": "לא ניתן לקרוא את רשומת ההפעלה של גשר, ולכן דבר לא שונה. יש לייצא לוגים ולבקש עזרה."
+    },
+    "cp_data_conflict_in_use": {
+      "en": "The folder to move is open in another program (for example File Explorer, or an app of the older Gesher), so nothing was moved. Close it, start the device again, then choose.",
+      "he": "התיקייה שיש להעביר פתוחה בתוכנה אחרת (למשל סייר הקבצים, או אפליקציה של גשר הישן), ולכן דבר לא הועבר. יש לסגור אותה, להפעיל את המערכת שוב, ואז לבחור."
+    },
+    "cp_data_conflict_failed": {
+      "en": "Choosing the data did not complete (code {0}). Export diagnostics and ask for help; do not move or delete data folders manually.",
+      "he": "בחירת הנתונים לא הושלמה (קוד {0}). יש לייצא לוגים ולבקש עזרה; אין להעביר או למחוק תיקיות נתונים ידנית."
+    },
+    "cp_data_conflict_unavailable": {
+      "en": "Choosing data is not available for this Windows account.",
+      "he": "בחירת נתונים אינה זמינה עבור חשבון Windows זה."
+    },
     "cp_action_finish": {
       "en": "Wait for the current operation to finish before closing.",
       "he": "יש להמתין לסיום הפעולה הנוכחית לפני הסגירה."
+    },
+    "cp_action_stop_title": {
+      "en": "Stop the current operation?",
+      "he": "לעצור את הפעולה הנוכחית?"
+    },
+    "cp_action_stop_message": {
+      "en": "Gesher is still working on this operation. You can stop it and close the Control Center. Part of it may already be done, or may still complete.",
+      "he": "גשר עדיין מבצע את הפעולה. אפשר לעצור אותה ולסגור את לוח הבקרה. ייתכן שחלק ממנה כבר בוצע, או שיושלם בכל זאת."
+    },
+    "cp_action_stop": {
+      "en": "Stop and close",
+      "he": "עצור וסגור"
+    },
+    "cp_action_keep": {
+      "en": "Keep waiting",
+      "he": "המשך להמתין"
+    },
+    "cp_action_stopping": {
+      "en": "Stopping the operation…",
+      "he": "עוצר את הפעולה…"
+    },
+    "cp_action_stopped": {
+      "en": "The operation was stopped. What was already done is shown here.",
+      "he": "הפעולה נעצרה. מה שכבר בוצע מוצג כאן."
     },
     "cp_dialog_ok": {
       "en": "OK",
@@ -895,6 +1411,30 @@
     "cp_sponsor_open_failed": {
       "en": "Could not open the sponsorship page: ⁨{0}⁩",
       "he": "לא ניתן לפתוח את עמוד התמיכה: ⁨{0}⁩"
+    },
+    "cp_btn_export_logs": {
+      "en": "Export diagnostics…",
+      "he": "ייצוא לוגים…"
+    },
+    "cp_logs_choose_mode": {
+      "en": "Filter personal details before export?\n\nYes (recommended): filter known personal details and omit binary files. Review the archive before sharing: application text may contain other personal information.\n\nNo: export full diagnostics, which may contain personal information. Share privately only.\n\nCancel: do not export.",
+      "he": "לסנן פרטים אישיים לפני הייצוא?\n\nכן (מומלץ): סינון פרטים אישיים מזוהים והשמטת קבצים בינריים. יש לבדוק את הארכיון לפני שיתוף: טקסט של אפליקציות עשוי להכיל פרטים אישיים נוספים.\n\nלא: ייצוא אבחון מלא, שעשוי להכיל פרטים אישיים. יש לשתף באופן פרטי בלבד.\n\nביטול: ללא ייצוא."
+    },
+    "cp_logs_current": {
+      "en": "Open the current runtime logs location",
+      "he": "פתח את מיקום הלוגים של המערכת הנוכחית"
+    },
+    "cp_logs_export_offer": {
+      "en": "Current logs location:\n{0}\n\nThis folder is unavailable or protected. Export diagnostics to a ZIP file? Windows may request administrator approval.",
+      "he": "מיקום הלוגים הנוכחי:\n{0}\n\nהתיקייה אינה זמינה או מוגנת. לייצא לוגים לקובץ ZIP? ייתכן ש־Windows יבקש אישור מנהל."
+    },
+    "cp_logs_unresolved_export_offer": {
+      "en": "The current logs location could not be resolved. Export the available diagnostics to a ZIP file? The archive may be incomplete. Windows may request administrator approval.",
+      "he": "לא ניתן לאתר את מיקום הלוגים הנוכחי. לייצא את האבחון הזמין לקובץ ZIP? הארכיון עשוי להיות חלקי. ייתכן ש־Windows יבקש אישור מנהל."
+    },
+    "cp_logs_partial": {
+      "en": "The archive was saved, but some logs could not be included. See collection.txt inside the ZIP for details.",
+      "he": "הארכיון נשמר, אך לא ניתן היה לכלול חלק מהלוגים. הפרטים נמצאים בקובץ collection.txt בתוך ה־ZIP."
     },
     "cp_btn_open_logs": {
       "en": "Open logs location",
@@ -986,7 +1526,7 @@
     },
     "remove_task": {
       "en": "removing task {0} ({1})",
-      "he": "מסיר את המשימה {0} ({1})"
+      "he": "מסיר את המשימה {0} ‎({1})‎"
     },
     "proxy_launch": {
       "en": "proxy of {0}: {1}{2}",
@@ -1010,7 +1550,7 @@
     },
     "toast_not_registered": {
       "en": "toast activator: not registered ({0})",
-      "he": "מפעיל ההתראות אינו רשום ({0})"
+      "he": "מפעיל ההתראות אינו רשום ‎({0})‎"
     },
     "toast_serving": {
       "en": "toast activator: serving {0} for one activation",
@@ -1039,6 +1579,10 @@
     "activities_count": {
       "en": ", {0} activities",
       "he": ", {0} פעילויות"
+    },
+    "package_removal_incomplete": {
+      "en": "⁨{0}⁩ is blocked: its uninstall did not finish. It cannot run until the uninstall is completed (in the Gesher Control Center, or: gesher-app uninstall {0}).",
+      "he": "היישום ⁨{0}⁩ חסום: הסרת ההתקנה שלו לא הושלמה. לא ניתן להפעיל אותו עד להשלמת ההסרה (בלוח הבקרה של גשר, או: gesher-app uninstall {0})."
     },
     "package_count_one": {
       "en": "{0} installed package",
@@ -1224,6 +1768,114 @@
       "en": "Could not save the camera setting: {0}",
       "he": "שמירת הגדרת המצלמה נכשלה: {0}"
     },
+    "cp_nfc_title": {
+      "en": "NFC reader",
+      "he": "קורא NFC"
+    },
+    "cp_nfc_section_note": {
+      "en": "Android apps see NFC on this PC only through a contactless smart-card reader you mark here. Changes take effect the next time the device starts.",
+      "he": "יישומי Android רואים NFC במחשב זה רק דרך קורא כרטיסים ללא מגע שסימנת כאן. שינויים חלים בהפעלה הבאה של המכשיר."
+    },
+    "cp_nfc_no_readers": {
+      "en": "Windows lists no smart-card readers.",
+      "he": "Windows אינו מציג קוראי כרטיסים חכמים."
+    },
+    "cp_nfc_list_failed": {
+      "en": "The smart-card readers could not be listed ({0}).",
+      "he": "לא ניתן להציג את קוראי הכרטיסים החכמים ({0})."
+    },
+    "cp_nfc_list_unavailable": {
+      "en": "The smart-card readers cannot be listed: a Control Center component did not load or failed.",
+      "he": "לא ניתן להציג את קוראי הכרטיסים החכמים: רכיב של לוח הבקרה לא נטען או נכשל."
+    },
+    "cp_nfc_file_unreadable": {
+      "en": "The nfc-readers file in the Gesher folder cannot be read reliably: it is larger than 4096 bytes (a character such as an emoji counts as 6 bytes), is not valid UTF-8 text, contains a control character such as a tab, is a link or a folder, or could not be opened. Parts of Gesher may read it differently, so which readers count as NFC is unknown. Fix or delete the file to mark a reader here.",
+      "he": "לא ניתן לקרוא באופן אמין את הקובץ nfc-readers בתיקיית גשר: הוא גדול מ-4096 בתים (תו כמו אמוג'י נספר כ-6 בתים), אינו טקסט UTF-8 תקין, מכיל תו בקרה כמו טאב, הוא קישור או תיקייה, או שלא ניתן היה לפתוח אותו. חלקים שונים של גשר עשויים לקרוא אותו בצורה שונה, ולכן לא ידוע אילו קוראים נחשבים NFC. תקן או מחק את הקובץ כדי לסמן כאן קורא."
+    },
+    "cp_nfc_state_nfc": {
+      "en": "The PC's NFC reader",
+      "he": "קורא ה-NFC של המחשב"
+    },
+    "cp_nfc_state_not_nfc": {
+      "en": "Not NFC",
+      "he": "לא NFC"
+    },
+    "cp_nfc_state_unmarked": {
+      "en": "Not marked: not used for NFC",
+      "he": "לא מסומן: אינו משמש ל-NFC"
+    },
+    "cp_nfc_state_unknown": {
+      "en": "Unknown: the nfc-readers file cannot be read reliably",
+      "he": "לא ידוע: לא ניתן לקרוא באופן אמין את הקובץ nfc-readers"
+    },
+    "cp_nfc_state_looks_contactless": {
+      "en": "{0} (looks contactless)",
+      "he": "{0} (נראה כקורא ללא מגע)"
+    },
+    "cp_nfc_btn_change": {
+      "en": "Change",
+      "he": "שינוי"
+    },
+    "cp_nfc_offer_hint": {
+      "en": "Windows lists a smart-card reader that looks contactless, judging by its name or the card on it. This is only a guess: you decide.",
+      "he": "Windows מציג קורא כרטיסים חכמים שנראה כקורא ללא מגע, לפי שמו או לפי הכרטיס שעליו. זו רק הערכה: ההחלטה שלך."
+    },
+    "cp_nfc_question": {
+      "en": "Android apps that read contactless cards, such as a transit card, can use the PC's contactless reader as the phone's NFC. Use this reader as the PC's NFC reader?",
+      "he": "יישומי Android שקוראים כרטיסים ללא מגע, כמו כרטיס תחבורה ציבורית, יכולים להשתמש בקורא ללא מגע של המחשב כ-NFC של הטלפון. להשתמש בקורא זה כקורא ה-NFC של המחשב?"
+    },
+    "cp_nfc_detail": {
+      "en": "Choose \"Use as NFC reader\" only for a contactless reader: a USB contactless reader, or the laptop's NFC area that a card is held against. Do not choose it for a contact reader, into which a chip card or ID card is inserted. \"Not NFC\" keeps this reader out of NFC and it is not offered again. Your choice is saved in the nfc-readers file in the Gesher folder and takes effect the next time the device starts.",
+      "he": "בחר \"שימוש כקורא NFC\" רק עבור קורא ללא מגע: קורא USB ללא מגע, או אזור ה-NFC של המחשב הנייד שאליו מצמידים כרטיס. אל תבחר בו עבור קורא מגע, שמכניסים אליו כרטיס עם שבב או תעודה מזהה. \"לא NFC\" משאיר קורא זה מחוץ ל-NFC והוא לא יוצע שוב. הבחירה נשמרת בקובץ nfc-readers בתיקיית גשר וחלה בהפעלה הבאה של המכשיר."
+    },
+    "cp_nfc_current": {
+      "en": "Now: {0}",
+      "he": "כעת: {0}"
+    },
+    "cp_nfc_use": {
+      "en": "Use as NFC reader",
+      "he": "שימוש כקורא NFC"
+    },
+    "cp_nfc_not_nfc": {
+      "en": "Not NFC",
+      "he": "לא NFC"
+    },
+    "cp_nfc_not_now": {
+      "en": "Not now",
+      "he": "לא עכשיו"
+    },
+    "cp_nfc_saved_nfc": {
+      "en": "{0} is marked as the PC's NFC reader. It takes effect the next time the device starts.",
+      "he": "‪{0}‬ סומן כקורא ה-NFC של המחשב. הסימון חל בהפעלה הבאה של המכשיר."
+    },
+    "cp_nfc_saved_not_nfc": {
+      "en": "{0} is marked as not NFC. It takes effect the next time the device starts.",
+      "he": "‪{0}‬ סומן כלא NFC. הסימון חל בהפעלה הבאה של המכשיר."
+    },
+    "cp_nfc_failed": {
+      "en": "The NFC reader marking was not saved: {0}",
+      "he": "סימון קורא ה-NFC לא נשמר: {0}"
+    },
+    "cp_nfc_error_name": {
+      "en": "this reader's name cannot be written exactly in the nfc-readers file: it contains a '|', a control character or a character such as an emoji, or it ends with a space or a tab.",
+      "he": "לא ניתן לכתוב את שם הקורא במדויק בקובץ nfc-readers: הוא מכיל '|', תו בקרה או תו כמו אמוג'י, או שהוא מסתיים ברווח או בטאב."
+    },
+    "cp_nfc_error_unreadable": {
+      "en": "the nfc-readers file in the Gesher folder cannot be read reliably, and parts of Gesher may read it differently. It must be valid UTF-8 text of at most 4096 bytes (a character such as an emoji counts as 6 bytes), without control characters such as tabs, and not a link. Fix or delete the file first.",
+      "he": "לא ניתן לקרוא באופן אמין את הקובץ nfc-readers בתיקיית גשר, וחלקים שונים של גשר עשויים לקרוא אותו בצורה שונה. עליו להיות טקסט UTF-8 תקין של 4096 בתים לכל היותר (תו כמו אמוג'י נספר כ-6 בתים), ללא תווי בקרה כמו טאב, ולא קישור. תקן או מחק את הקובץ תחילה."
+    },
+    "cp_nfc_error_full": {
+      "en": "the nfc-readers file would pass its limit of 16 entries or 4096 bytes (a character such as an emoji counts as 6 bytes). Remove entries you no longer need first.",
+      "he": "הקובץ nfc-readers יחרוג ממגבלת 16 רשומות או 4096 בתים (תו כמו אמוג'י נספר כ-6 בתים). הסר תחילה רשומות שאינן נחוצות."
+    },
+    "cp_nfc_error_others": {
+      "en": "it would also change another reader's marking, because only the first 16 entries in the nfc-readers file count. Remove entries you no longer need first.",
+      "he": "השינוי ישנה גם את הסימון של קורא אחר, כי רק 16 הרשומות הראשונות בקובץ nfc-readers נחשבות. הסר תחילה רשומות שאינן נחוצות."
+    },
+    "cp_nfc_error_verify": {
+      "en": "the nfc-readers file did not read back with the change.",
+      "he": "הקובץ nfc-readers לא נקרא בחזרה עם השינוי."
+    },
     "cp_pc_storage_title": {
       "en": "PC Storage",
       "he": "אחסון במחשב"
@@ -1234,7 +1886,7 @@
     },
     "cp_pc_storage_enable": {
       "en": "Allow Android apps to access PC non-system storage (/storage/PC-USER)",
-      "he": "אפשר ליישומי Android לגשת לאחסון שאינו מערכת במחשב (/storage/PC-USER)"
+      "he": "אפשר ליישומי Android לגשת לאחסון שאינו מערכת במחשב ‎(/storage/PC-USER)‎"
     },
     "cp_pc_storage_enable_hint": {
       "en": "Off by default. When on, Android apps with storage access can use your Windows user folder (such as Documents, Pictures, Music, and Downloads) and the drives selected below. Apps with access to all files can also change files there that Windows programs run or trust, such as scripts, shortcuts and downloaded programs. Turn this on only if you trust those apps with your Windows files.",
@@ -1242,7 +1894,7 @@
     },
     "cp_pc_storage_drives": {
       "en": "Pre-selected drives (/storage/PC-<DRIVE>)",
-      "he": "כוננים שנבחרו מראש (/storage/PC-<DRIVE>)"
+      "he": "כוננים שנבחרו מראש ‎(/storage/PC-<DRIVE>)‎"
     },
     "cp_pc_storage_blocked_note": {
       "en": "Note: Windows system and sensitive paths (Windows, Program Files, AppData, etc.) are always blocked.",
@@ -1363,6 +2015,446 @@
     "cp_remove_account_failed": {
       "en": "Could not remove account {0}.",
       "he": "לא ניתן להסיר את החשבון {0}."
+    },
+    "android_home": {
+      "en": "Home",
+      "he": "מסך הבית"
+    },
+    "android_settings": {
+      "en": "Settings",
+      "he": "הגדרות"
+    },
+    "android_all_apps": {
+      "en": "Apps",
+      "he": "אפליקציות"
+    },
+    "android_install": {
+      "en": "Install app",
+      "he": "התקנת אפליקציה"
+    },
+    "android_device": {
+      "en": "Device",
+      "he": "מכשיר"
+    },
+    "android_google": {
+      "en": "Google services",
+      "he": "שירותי Google"
+    },
+    "android_store": {
+      "en": "App store",
+      "he": "חנות אפליקציות"
+    },
+    "android_camera": {
+      "en": "Camera and media",
+      "he": "מצלמה ומדיה"
+    },
+    "android_updates": {
+      "en": "System update",
+      "he": "עדכון מערכת"
+    },
+    "android_about": {
+      "en": "About Gesher",
+      "he": "מידע על גשר"
+    },
+    "android_search": {
+      "en": "Search settings",
+      "he": "חיפוש בהגדרות"
+    },
+    "android_apps_summary": {
+      "en": "Installed apps, app settings and permissions",
+      "he": "אפליקציות מותקנות, הגדרות והרשאות"
+    },
+    "android_device_summary": {
+      "en": "Android runtime, device status and NFC reader",
+      "he": "סביבת Android, מצב המכשיר וקורא NFC"
+    },
+    "android_google_summary": {
+      "en": "microG, sign-in and accounts",
+      "he": "microG, התחברות וניהול חשבונות"
+    },
+    "android_store_summary": {
+      "en": "Aurora Store and app downloads",
+      "he": "Aurora Store והורדת אפליקציות"
+    },
+    "android_camera_summary": {
+      "en": "Camera and media preferences",
+      "he": "העדפות מצלמה ומדיה"
+    },
+    "android_updates_summary": {
+      "en": "Updates and automatic checks",
+      "he": "עדכונים ובדיקות אוטומטיות"
+    },
+    "android_about_summary": {
+      "en": "Version, logs and support",
+      "he": "גרסה, יומנים ותמיכה"
+    },
+    "android_installed": {
+      "en": "Installed apps",
+      "he": "אפליקציות מותקנות"
+    },
+    "android_launch": {
+      "en": "Open",
+      "he": "פתיחה"
+    },
+    "android_no_apps": {
+      "en": "No other apps installed",
+      "he": "אין אפליקציות נוספות מותקנות"
+    },
+    "android_install_title": {
+      "en": "Install this Android package?",
+      "he": "להתקין את חבילת האנדרואיד?"
+    },
+    "android_install_desc": {
+      "en": "Selected file",
+      "he": "הקובץ שנבחר"
+    },
+    "android_install_action": {
+      "en": "Install",
+      "he": "התקנה"
+    },
+    "android_cancel": {
+      "en": "Cancel",
+      "he": "ביטול"
+    },
+    "android_back": {
+      "en": "Back",
+      "he": "חזרה"
+    },
+    "android_home_subtitle": {
+      "en": "Your Android apps on Windows",
+      "he": "האפליקציות שלך ב־Windows"
+    },
+    "android_settings_general": {
+      "en": "General",
+      "he": "כללי"
+    },
+    "android_settings_system": {
+      "en": "System",
+      "he": "מערכת"
+    },
+    "android_search_no_matches": {
+      "en": "No matching settings",
+      "he": "לא נמצאו הגדרות מתאימות"
+    },
+    "android_app_info": {
+      "en": "App info",
+      "he": "פרטי אפליקציה"
+    },
+    "android_preview_notice": {
+      "en": "Gesher preview",
+      "he": "תצוגת גשר"
+    },
+    "android_ready": {
+      "en": "Ready",
+      "he": "מוכן"
+    },
+    "android_app_shortcuts": {
+      "en": "Apps",
+      "he": "אפליקציות"
+    },
+    "android_search_apps": {
+      "en": "Search apps",
+      "he": "חיפוש אפליקציות"
+    },
+    "android_apps_manage": {
+      "en": "App management",
+      "he": "ניהול אפליקציות"
+    },
+    "android_see_all_apps": {
+      "en": "See all apps",
+      "he": "הצגת כל האפליקציות"
+    },
+    "android_install_summary": {
+      "en": "Choose an APK or Android package to install",
+      "he": "בחירת קובץ APK או חבילת התקנה של Android"
+    },
+    "android_apps_more": {
+      "en": "Advanced",
+      "he": "אפשרויות נוספות"
+    },
+    "android_network_summary": {
+      "en": "Network settings for installed apps",
+      "he": "הגדרות רשת של אפליקציות מותקנות"
+    },
+    "android_open_link": {
+      "en": "Open a link in an app",
+      "he": "פתיחת קישור באפליקציה"
+    },
+    "android_open_link_summary": {
+      "en": "Choose the app that opens a link, as on a phone",
+      "he": "בחירת האפליקציה שתפתח קישור, כמו בטלפון"
+    },
+    "android_apps_count_suffix": {
+      "en": "installed apps",
+      "he": "אפליקציות מותקנות"
+    },
+    "android_settings_icon_desc": {
+      "en": "Open device settings",
+      "he": "פתיחת הגדרות המכשיר"
+    },
+    "android_battery": {
+      "en": "Battery",
+      "he": "סוללה"
+    },
+    "android_battery_summary": {
+      "en": "Power status and battery percentage",
+      "he": "מצב טעינה והצגת אחוזי סוללה"
+    },
+    "android_battery_unknown": {
+      "en": "Battery unavailable",
+      "he": "אין נתוני סוללה זמינים"
+    },
+    "android_battery_charging": {
+      "en": "Charging",
+      "he": "בטעינה"
+    },
+    "android_battery_discharging": {
+      "en": "On battery",
+      "he": "פועל על סוללה"
+    },
+    "android_battery_no_battery": {
+      "en": "No battery detected",
+      "he": "לא זוהתה סוללה במחשב"
+    },
+    "android_battery_settings": {
+      "en": "Battery options",
+      "he": "אפשרויות סוללה"
+    },
+    "android_battery_percentage": {
+      "en": "Show battery percentage",
+      "he": "הצג אחוזי סוללה בשורת המצב"
+    },
+    "android_battery_percentage_desc": {
+      "en": "Show a number beside the real battery icon",
+      "he": "הצגת מספר לצד סמל הסוללה האמיתי"
+    },
+    "android_battery_host_note": {
+      "en": "Read from the Windows computer. Does not change Android app battery settings.",
+      "he": "הנתונים נקראים מ־Windows ואינם משנים את הגדרות צריכת הסוללה של אפליקציות Android."
+    },
+    "android_bluetooth": {
+      "en": "Bluetooth",
+      "he": "Bluetooth"
+    },
+    "android_bluetooth_summary": {
+      "en": "Connect and manage Windows Bluetooth devices",
+      "he": "חיבור וניהול התקני Bluetooth של Windows"
+    },
+    "android_bluetooth_host": {
+      "en": "Windows manages device pairing",
+      "he": "Windows מנהלת את צימוד ההתקנים"
+    },
+    "android_bluetooth_no_radio": {
+      "en": "Bluetooth adapter not detected",
+      "he": "לא זוהה מתאם Bluetooth"
+    },
+    "android_bluetooth_pair": {
+      "en": "Open Bluetooth device settings",
+      "he": "פתח הגדרות התקני Bluetooth"
+    },
+    "android_bluetooth_refresh": {
+      "en": "Refresh Bluetooth status",
+      "he": "רענון מצב Bluetooth"
+    },
+    "android_bluetooth_note": {
+      "en": "Pair devices in Windows. Access from an Android app depends on Gesher support.",
+      "he": "הצימוד נעשה ב־Windows. הגישה להתקן מתוך אפליקציה תלויה בתמיכה של גשר."
+    },
+    "android_app_storage": {
+      "en": "Storage and cache",
+      "he": "אחסון ומטמון"
+    },
+    "android_app_data": {
+      "en": "App data",
+      "he": "נתוני האפליקציה"
+    },
+    "android_app_cache": {
+      "en": "Cache",
+      "he": "מטמון"
+    },
+    "android_clear_cache": {
+      "en": "Clear cache",
+      "he": "נקה מטמון"
+    },
+    "android_cache_confirm": {
+      "en": "Remove temporary cache files for this app?",
+      "he": "למחוק קובצי מטמון זמניים של האפליקציה?"
+    },
+    "android_cache_cleared": {
+      "en": "Cache was cleared",
+      "he": "המטמון נוקה"
+    },
+    "android_cache_failed": {
+      "en": "Could not clear all cache files",
+      "he": "לא ניתן למחוק את כל קובצי המטמון"
+    },
+    "android_app_permissions": {
+      "en": "Permissions and special access",
+      "he": "הרשאות וגישה מיוחדת"
+    },
+    "android_app_settings": {
+      "en": "App info",
+      "he": "פרטי האפליקציה"
+    },
+    "android_app_package": {
+      "en": "Package",
+      "he": "חבילה"
+    },
+    "android_app_open": {
+      "en": "Open",
+      "he": "פתיחה"
+    },
+    "android_app_uninstall": {
+      "en": "Uninstall",
+      "he": "הסרה"
+    },
+    "android_app_network": {
+      "en": "Network / proxy",
+      "he": "רשת / Proxy"
+    },
+    "android_app_inspect": {
+      "en": "View permissions",
+      "he": "הצגת הרשאות"
+    },
+    "android_app_details_note": {
+      "en": "Isolation and permissions are managed by Gesher.",
+      "he": "הגדרות הבידוד וההרשאות מנוהלות על ידי גשר."
+    },
+    "android_app_no_cache": {
+      "en": "No cache folder exists",
+      "he": "לא נמצאה תיקיית מטמון"
+    },
+    "android_app_cache_loading": {
+      "en": "Calculating storage…",
+      "he": "מחשב נפח אחסון…"
+    },
+    "android_app_storage_partial": {
+      "en": "Approximate size (scan limit reached)",
+      "he": "גודל משוער (מגבלת סריקה)"
+    },
+    "android_app_close": {
+      "en": "Close",
+      "he": "סגירה"
+    },
+    "android_bluetooth_available": {
+      "en": "Windows Bluetooth adapter available",
+      "he": "מתאם Bluetooth של Windows זמין"
+    },
+    "android_bluetooth_unsupported": {
+      "en": "Bluetooth availability unknown",
+      "he": "לא ניתן לקבוע את מצב ה־Bluetooth"
+    },
+    "android_wifi_unknown": {
+      "en": "Wi-Fi signal unavailable",
+      "he": "נתוני עוצמת Wi-Fi אינם זמינים"
+    },
+    "android_app_info_open_error": {
+      "en": "Could not open app settings. Gesher will remain open. Details have been saved to the log.",
+      "he": "לא ניתן לפתוח את הגדרות האפליקציה. גשר יישאר פתוח. פרטי התקלה נשמרו ביומן."
+    },
+    "android_recents": {
+      "en": "Recent apps",
+      "he": "יישומים פתוחים"
+    },
+    "android_recent_window": {
+      "en": "Open Gesher window",
+      "he": "חלון גשר פתוח"
+    },
+    "android_recent_empty": {
+      "en": "No accessible Gesher windows found",
+      "he": "לא נמצאו חלונות גשר שניתן להציג"
+    },
+    "android_close_window": {
+      "en": "Close app window",
+      "he": "סגירת חלון האפליקציה"
+    },
+    "android_notifications": {
+      "en": "Notifications",
+      "he": "התראות"
+    },
+    "android_notifications_summary": {
+      "en": "Notification display and settings",
+      "he": "תצוגת התראות והגדרות"
+    },
+    "android_notifications_explainer": {
+      "en": "Choose how installed Android applications show their alerts on your Windows desktop.",
+      "he": "בחירת צורת ההצגה של התראות מאפליקציות Android בשולחן העבודה."
+    },
+    "android_notifications_popup_style": {
+      "en": "Popup appearance",
+      "he": "מראה ההתראות הקופצות"
+    },
+    "android_notifications_windows": {
+      "en": "Windows (default)",
+      "he": "Windows (ברירת מחדל)"
+    },
+    "android_notifications_android": {
+      "en": "Android-style heads-up cards",
+      "he": "כרטיסיות קופצות בסגנון Android"
+    },
+    "android_notifications_note": {
+      "en": "The original notifications remain in Windows Notification Center. Application permissions, priority, sounds, actions and cancellation remain unchanged. This display option requires a Gesher runtime build containing the native heads-up renderer.",
+      "he": "ההתראות ממשיכות להישמר במרכז ההתראות של Windows. הרשאות, עדיפות, צלילים, פעולות וביטול נשארים ללא שינוי. אפשרות זו דורשת גרסת Gesher הכוללת את רכיב ההתראות החדש."
+    },
+    "android_storage_summary": {
+      "en": "Shared storage from PC drives",
+      "he": "גישה לאחסון מכונני המחשב"
+    },
+    "android_battery_plugged": {
+      "en": "Plugged in",
+      "he": "מחובר לחשמל"
+    },
+    "android_recent_action_failed": {
+      "en": "Could not complete the action. Use the Windows taskbar to access the window.",
+      "he": "לא ניתן היה לבצע את הפעולה. אפשר לעבור לחלון דרך שורת המשימות של Windows."
+    },
+    "android_pref_error": {
+      "en": "Could not save the preference.",
+      "he": "לא ניתן לשמור את ההעדפה."
+    },
+    "android_window_options": {
+      "en": "Windows",
+      "he": "חלונות"
+    },
+    "android_open_notifications": {
+      "en": "Open notification settings",
+      "he": "פתיחת הגדרות ההתראות"
+    },
+    "android_protected_notifications": {
+      "en": "Windows manages desktop notifications. App permissions in Gesher are separate.",
+      "he": "תצוגת ההתראות במחשב מנוהלת בהגדרות Windows. הרשאות האפליקציות בגשר נשארות נפרדות."
+    },
+    "fingerprint_window_title": {
+      "en": "Gesher — fingerprint",
+      "he": "גשר — טביעת אצבע"
+    },
+    "fingerprint_touch": {
+      "en": "Touch the fingerprint sensor",
+      "he": "גע בחיישן טביעת האצבע"
+    },
+    "fingerprint_not_recognized": {
+      "en": "Not recognized. Try again.",
+      "he": "לא זוהה. נסה שוב."
+    },
+    "fingerprint_bad_capture": {
+      "en": "Lift your finger and touch the sensor again.",
+      "he": "הרם את האצבע וגע שוב בחיישן."
+    },
+    "fingerprint_verified": {
+      "en": "Verified",
+      "he": "אומת"
+    },
+    "fingerprint_lockout": {
+      "en": "Too many attempts. Try again later.",
+      "he": "יותר מדי ניסיונות. נסה שוב מאוחר יותר."
+    },
+    "fingerprint_use_credential": {
+      "en": "Use PIN",
+      "he": "שימוש ב-PIN"
+    },
+    "fingerprint_cancel": {
+      "en": "Cancel",
+      "he": "ביטול"
     }
   }
 }

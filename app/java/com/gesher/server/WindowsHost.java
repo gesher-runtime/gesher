@@ -90,11 +90,21 @@ public final class WindowsHost {
                 ? "from a hidden window 0x" + Long.toHexString(window)
                 : "not available (no window)"));
         Thread t = new Thread(() -> {
+            boolean retryDesktopSettings = false;
             while (true) {
                 // This server-owned dispatcher has no housekeeping deadline.
                 // The native condition variable wakes on actual window/activation events.
-                int events = nativeWaitEvents(-1);
+                int events = nativeWaitEvents(retryDesktopSettings ? 1000 : -1);
+                if (retryDesktopSettings) events |= EVENT_SETTING_CHANGED;
                 if (events == 0) continue;
+                if ((events & EVENT_SETTING_CHANGED) != 0 && DesktopFiles.enabled() && inSystemServer()) {
+                    int refreshed = DesktopFiles.refreshDesktopSnapshot();
+                    retryDesktopSettings = refreshed != 0;
+                    if (retryDesktopSettings) {
+                        SystemServer.log("devsvc: desktop settings publication failed: " + refreshed);
+                        events &= ~EVENT_SETTING_CHANGED;
+                    }
+                }
                 for (Listener l : sListeners) {
                     try {
                         l.onWindowsEvents(events);
@@ -195,12 +205,14 @@ public final class WindowsHost {
     }
 
     /** Exact private publication and complete native buffers bind this one write's sequence.
-     * Zero means unavailable or raced completion; a later sequence always invalidates the receipt. */
-    static int setClipboardSequence(String text, String html, byte[] image) {
+     * Zero means unavailable or raced completion; a later sequence always invalidates the receipt.
+     * A sensitive clip also carries the formats that keep it out of Windows' clipboard history
+     * and cloud clipboard sync. */
+    static int setClipboardSequence(String text, String html, byte[] image, boolean sensitive) {
         if (!available()) return 0;
         try {
-            return image == null ? nativeSetClipboardSequence(text, html)
-                    : nativeSetClipboardRichSequence(text, html, image);
+            return image == null ? nativeSetClipboardSequence(text, html, sensitive)
+                    : nativeSetClipboardRichSequence(text, html, image, sensitive);
         } catch (UnsatisfiedLinkError unavailable) { return 0; }
     }
 
@@ -222,6 +234,40 @@ public final class WindowsHost {
 
     public static int clipboardSequence() {
         return available() ? nativeClipboardSequence() : 0;
+    }
+
+    /**
+     * Whether this is the installed device's private system server, whose AppContainer may
+     * not read the desktop user's clipboard in the background or open the foreground
+     * window's process: its clipboard then goes through binderd to the desktop-user media
+     * host ({@link #brokeredClipboardExchange}).
+     */
+    static boolean brokeredClipboard() {
+        if (!available()) return false;
+        try { return nativeBrokeredClipboard(); }
+        catch (UnsatisfiedLinkError unavailable) { return false; }
+    }
+
+    /**
+     * One request of compat/windows/brokered_clipboard_wire.h and its reply's payload;
+     * null when the host refused it or could not be reached.
+     */
+    static byte[] brokeredClipboardExchange(int op, byte[] payload) {
+        if (!available()) return null;
+        try { return nativeBrokeredClipboardExchange(op, payload); }
+        catch (UnsatisfiedLinkError unavailable) { return null; }
+    }
+
+    /**
+     * Closes the connection {@link #brokeredClipboardExchange} keeps once no request has used
+     * it for {@code idleMs}, so its host ends and binderd stops relaying it; the next request
+     * opens a new one. Answers 0 when no connection is left open, else the milliseconds until
+     * this one is idle.
+     */
+    static long closeIdleBrokeredClipboard(long idleMs) {
+        if (!available()) return 0;
+        try { return nativeCloseIdleBrokeredClipboard(idleMs); }
+        catch (UnsatisfiedLinkError unavailable) { return 0; }
     }
 
     // --- alarms -------------------------------------------------------------------------
@@ -351,6 +397,32 @@ public final class WindowsHost {
 
     // --- toasts ---------------------------------------------------------------------------
 
+    /** Optional visual preference. The Windows notification center remains authoritative. */
+    public static boolean androidHeadsUpEnabled() {
+        if (!available()) return false;
+        try { return nativeAndroidHeadsUpEnabled(); }
+        catch (UnsatisfiedLinkError unavailable) { return false; }
+    }
+
+    public static int showAndroidHeadsUp(String appId, String tag, String group,
+            String appLabel, String title, String text, String iconPath,
+            String launchArguments, String[] labels, String[] arguments, boolean high,
+            boolean updateOnly) {
+        if (!available()) return 0x80004001;
+        try {
+            return nativeShowAndroidHeadsUp(appId, tag, group, appLabel, title, text, iconPath,
+                    launchArguments, labels, arguments, high, updateOnly);
+        } catch (UnsatisfiedLinkError unavailable) {
+            return 0x80004001;  // Tell the caller to use the ordinary Windows banner.
+        }
+    }
+
+    public static void dismissAndroidHeadsUp(String appId, String tag, String group) {
+        if (!available()) return;
+        try { nativeDismissAndroidHeadsUp(appId, tag, group); }
+        catch (UnsatisfiedLinkError unavailable) { /* No optional renderer to dismiss. */ }
+    }
+
     /** Shows a toast; returns its HRESULT (0: shown). */
     public static int showToast(String appId, String tag, String group, String xml,
             boolean suppressPopup, boolean high) {
@@ -359,7 +431,9 @@ public final class WindowsHost {
     }
 
     public static int removeToast(String appId, String tag, String group) {
-        return available() ? nativeRemoveToast(appId, tag, group) : 0x80004001;
+        if (!available()) return 0x80004001;
+        dismissAndroidHeadsUp(appId, tag, group);
+        return nativeRemoveToast(appId, tag, group);
     }
 
     public static int removeToastIfLaunch(String appId, String tag, String group, String launch) {
@@ -367,7 +441,10 @@ public final class WindowsHost {
     }
 
     public static int clearToasts(String appId) {
-        return available() ? nativeClearToasts(appId) : 0x80004001;
+        if (!available()) return 0x80004001;
+        try { nativeClearAndroidHeadsUps(appId); }
+        catch (UnsatisfiedLinkError unavailable) { /* Still remove the Windows notifications. */ }
+        return nativeClearToasts(appId);
     }
 
     /**
@@ -385,6 +462,7 @@ public final class WindowsHost {
     }
 
     public static int cancelNotificationBridge(String appId, String tag, String group, int id) {
+        dismissAndroidHeadsUp(appId, tag, group);
         if (!available()) return 0x80004001;
         try {
             return nativeCancelNotificationBridge(appId, tag, group, id);
@@ -446,6 +524,10 @@ public final class WindowsHost {
 
     /** Launches the default Windows handler/browser for the given URL. */
     public static boolean openUrl(String url) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.openUrl(url); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return false; }
+        }
         if (!available() || url == null) return false;
         try {
             return nativeOpenUrl(url);
@@ -473,9 +555,50 @@ public final class WindowsHost {
      * default, AssocQueryStringW with ASSOCF_IS_PROTOCOL). False without the natives.
      */
     public static boolean hasUrlHandler(String scheme) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.hasUrlHandler(scheme); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return false; }
+        }
         if (!available() || scheme == null) return false;
         try {
             return nativeHasUrlHandler(scheme);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether the current user has a default app for a file extension such as ".ics"
+     * (AssocQueryStringW on the extension, the "open" verb). False without the natives.
+     */
+    public static boolean hasFileTypeHandler(String extension) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.hasFileTypeHandler(extension); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return false; }
+        }
+        if (!available() || extension == null) return false;
+        try {
+            return nativeHasFileTypeHandler(extension);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
+    /**
+     * Opens an iCalendar object ({@link CalendarEventIcs}) with the user's default .ics app:
+     * saved in calendar-events of the desktop user's Gesher profile (GESHER_PROFILE, else
+     * %LOCALAPPDATA%\Gesher), kept for a day, and opened with
+     * ShellExecuteExW (compat/devsvc/calendar_event_win.h). True when Windows started an app
+     * with it; that is not a saved event, which the user decides in that app.
+     */
+    public static boolean openCalendarEvent(String ics) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.openCalendarEvent(ics); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return false; }
+        }
+        if (!available() || ics == null) return false;
+        try {
+            return nativeOpenCalendarEvent(ics);
         } catch (UnsatisfiedLinkError e) {
             return false;
         }
@@ -516,6 +639,8 @@ public final class WindowsHost {
     static String[] pickDocuments(int mode, String title, String suggestedName,
             String initialDirectory, String filter, String extension, boolean multiple,
             boolean localOnly, int ownerPid, java.util.function.BooleanSupplier active) throws java.io.IOException {
+        if (DesktopFiles.enabled()) return DesktopFiles.pick(mode, title, suggestedName, initialDirectory,
+                filter, extension, multiple, localOnly, ownerPid, active);
         if (!available()) throw new java.io.IOException("Windows document picker unavailable");
         try {
             return nativePickDocuments(mode, title, suggestedName, initialDirectory, filter,
@@ -531,6 +656,7 @@ public final class WindowsHost {
 
     /** Query the resolved Windows handle and volume, never infer locality from a path prefix. */
     static boolean isLocalDocument(String windowsPath) throws java.io.IOException {
+        if (DesktopFiles.enabled()) return DesktopFiles.local(windowsPath);
         if (!available()) throw new java.io.IOException("Windows document locality check unavailable");
         try { return nativeIsLocalDocument(windowsPath); }
         catch (UnsatisfiedLinkError unavailable) {
@@ -547,6 +673,10 @@ public final class WindowsHost {
      */
     static float[] frameCameraImage(String title, String windowsPath, int frameWidth,
             int frameHeight, int ownerPid, java.util.function.BooleanSupplier active) {
+        if (DesktopFiles.enabled()) {
+            try { return DesktopFiles.nativeFrame(title, windowsPath, frameWidth, frameHeight, ownerPid, active); }
+            catch (java.io.IOException | UnsatisfiedLinkError unavailable) { return null; }
+        }
         if (!available()) return null;
         try {
             return nativeFrameCameraImage(title, windowsPath, frameWidth, frameHeight,
@@ -578,12 +708,16 @@ public final class WindowsHost {
     private static native boolean nativeSetClipboard(String text, String html);
     private static native boolean nativeSetClipboardRich(String text, String html,
             byte[] imageBytes);
-    private static native int nativeSetClipboardSequence(String text, String html);
-    private static native int nativeSetClipboardRichSequence(String text, String html, byte[] image);
+    private static native int nativeSetClipboardSequence(String text, String html, boolean sensitive);
+    private static native int nativeSetClipboardRichSequence(String text, String html, byte[] image,
+            boolean sensitive);
     private static native int nativeClearClipboardSequence();
     private static native boolean nativeRetainClipboardPublisher();
     private static native void nativeReleaseClipboardPublisher();
     private static native int nativeClipboardSequence();
+    private static native boolean nativeBrokeredClipboard();
+    private static native byte[] nativeBrokeredClipboardExchange(int op, byte[] payload);
+    private static native long nativeCloseIdleBrokeredClipboard(long idleMs);
     private static native long[] nativeForegroundProcess();
     private static native int nativeSessionLockState();
     private static native boolean nativeLockWorkstation();
@@ -600,6 +734,13 @@ public final class WindowsHost {
     private static native int nativeGlEsVersion();
     private static native String nativeTimeZoneKeyName();
     private static native String nativeComputerName();
+    private static native boolean nativeAndroidHeadsUpEnabled();
+    private static native int nativeShowAndroidHeadsUp(String appId, String tag,
+            String group, String appLabel, String title, String text, String iconPath,
+            String launchArguments, String[] labels, String[] arguments, boolean high,
+            boolean updateOnly);
+    private static native void nativeDismissAndroidHeadsUp(String appId, String tag, String group);
+    private static native void nativeClearAndroidHeadsUps(String appId);
     private static native int nativeShowToast(String appId, String tag, String group,
             String xml, boolean suppressPopup, boolean high);
     private static native int nativeRemoveToast(String appId, String tag, String group);
@@ -616,6 +757,8 @@ public final class WindowsHost {
     private static native boolean nativeOpenUrl(String url);
     private static native String nativeHomeRegion();
     private static native boolean nativeHasUrlHandler(String scheme);
+    private static native boolean nativeHasFileTypeHandler(String extension);
+    private static native boolean nativeOpenCalendarEvent(String ics);
     private static native boolean nativeConfirmDial(String packageName, String number,
             int ownerPid, java.util.function.BooleanSupplier active);
     private static native String nativePickFolder(String title);

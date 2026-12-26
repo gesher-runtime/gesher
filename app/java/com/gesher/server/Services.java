@@ -67,17 +67,19 @@ public final class Services {
         final ActivityTaskManagerService atm;
         final ActivityManagerService am;
         final ClipboardService clipboard;
+        final UsbService usb;
         AccountManagerService accounts;
         AppWidgetService widgets;
         final Map<String, IBinder> services;
 
         Created(PackageManagerService pm, ActivityTaskManagerService atm,
-                ActivityManagerService am, ClipboardService clipboard,
+                ActivityManagerService am, ClipboardService clipboard, UsbService usb,
                 Map<String, IBinder> services) {
             this.pm = pm;
             this.atm = atm;
             this.am = am;
             this.clipboard = clipboard;
+            this.usb = usb;
             this.services = services;
         }
     }
@@ -96,6 +98,18 @@ public final class Services {
 
     /** Trusted standalone startup: admit the actual APK before selecting the VM identity. */
     public static InProcessApplication createInProcess(ApkPackage pkg) {
+        if (Zygote.nativeHasCohostPermissionScope()) {
+            int uid = android.os.Process.myUid();
+            if (uid < android.os.Process.FIRST_APPLICATION_UID
+                    || !Zygote.nativeCohostOwnsApk(Zygote.windowsPath(pkg.apkPath))) {
+                throw new SecurityException("The contained APK does not match the host admission");
+            }
+            pkg.assignUid(uid);
+            android.permission.PermissionManager.disablePermissionCache();
+            android.permission.PermissionManager.disablePackageNamePermissionCache();
+            return new InProcessApplication(pkg,
+                    new PackageManagerService(java.util.List.of(pkg), false, true));
+        }
         return new InProcessApplication(pkg,
                 new PackageManagerService(java.util.List.of(pkg), false));
     }
@@ -105,14 +119,38 @@ public final class Services {
     }
 
     static Created create(PackageManagerService pm, boolean persistentAccounts) {
+        return create(pm, persistentAccounts, new PermissionRequests(pm));
+    }
+
+    static Created create(PackageManagerService pm, boolean persistentAccounts,
+            PermissionRequests permissionRequests) {
         Map<String, IBinder> services = new LinkedHashMap<>();
-        ActivityTaskManagerService atm = new ActivityTaskManagerService(pm);
+        ActivityTaskManagerService atm = new ActivityTaskManagerService(pm, permissionRequests);
         pm.attachInstallSourceCallers(atm);
         NotificationManagerService notifications = new NotificationManagerService();
         ActivityManagerService am = new ActivityManagerService(atm, pm, notifications);
         ClipboardService clipboard = new ClipboardService(atm, pm);
-        Created created = new Created(pm, atm, am, clipboard, services);
+        UsbService usb = new UsbService(am.callers(), pm, am);
+        Created created = new Created(pm, atm, am, clipboard, usb, services);
         sLast = created;
+        if (SystemServer.isProtectedDevice()) {
+            ProtectedCameraPolicy camera = new ProtectedCameraPolicy(pm);
+            ProtectedNfcPolicy nfc = new ProtectedNfcPolicy(pm, atm);
+            if (!Zygote.nativeAttachCapturePermissionPolicy((uid, kind, high, low, session, tag) -> {
+                if (kind == Zygote.CapturePolicy.MICROPHONE) {
+                    return pm.checkUidPermission(android.Manifest.permission.RECORD_AUDIO, uid)
+                            == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                }
+                if (ProtectedNfcPolicy.handles(kind)) return nfc.allowed(uid, kind, high, low, session);
+                if (kind == Zygote.CapturePolicy.CAMERA_RESET) nfc.reset();
+                return camera.installed(uid, kind, high, low, session, tag, am);
+            })) {
+                SystemServer.log("The protected capture permission channel is unavailable");
+                // Also in logcat: without it camera, microphone and NFC sessions are refused.
+                android.util.Log.w("CapturePolicy",
+                        "The protected capture permission channel is unavailable");
+            }
+        }
         services.put("uri_grants", StandIn.of(android.app.IUriGrantsManager.class,
                 new UriGrantsManagerService(pm, atm, am)).asBinder());
         services.put("package", StandIn.of(IPackageManager.class, pm).asBinder());
@@ -269,10 +307,9 @@ public final class Services {
         // classes framework.jar does not have (as IAudioService above).
         services.put(android.os.BatteryStats.SERVICE_NAME,
                 new com.gesher.server.stub.IBatteryStatsStub(new BatteryService.Stats()));
-        // usb: AOSP's UsbService without managers, as on an emulator (UsbService). Phone
-        // apps use UsbManager unchecked; without it getSystemService answered null.
+        // Keep UsbManager available even when the Windows USB host is unavailable.
         services.put(Context.USB_SERVICE, StandIn.of(android.hardware.usb.IUsbManager.class,
-                new UsbService(am.callers())).asBinder());
+                usb).asBinder());
         // A device without a vibrator (hwsvc2, ADR 0051).
         services.put(Context.VIBRATOR_MANAGER_SERVICE, StandIn.of(
                 android.os.IVibratorManagerService.class, new VibratorManagerService()).asBinder());
@@ -380,17 +417,44 @@ public final class Services {
                 android.credentials.ICredentialManager.class,
                 new CredentialManagerService(new CredentialManagerHost(am, pm),
                         WindowsWebAuthn.create(), new AssetLinks.Https())).asBinder());
+        // The device credential (ADR 0091): Windows Hello, where Gesher can confirm it.
+        // trust, the window manager's isKeyguardSecure, auth, the confirm-credential
+        // activity and FEATURE_SECURE_LOCK_SCREEN all read this one decision.
+        DeviceCredential credential = DeviceCredential.system();
         StandIn<android.app.trust.ITrustManager> trust = StandIn.of(
-                android.app.trust.ITrustManager.class, new DeviceServices.TrustService());
+                android.app.trust.ITrustManager.class, new DeviceServices.TrustService(credential,
+                        (permission, pid, uid) -> am.checkPermission(permission, pid, uid)
+                                == android.content.pm.PackageManager.PERMISSION_GRANTED));
         services.put(Context.TRUST_SERVICE, trust.asBinder());
-        // auth: BiometricManager and BiometricPrompt (ADR 0091). AOSP registers it on every
-        // device; no biometric sensor, the device credential as trust reports it. A
-        // credential is confirmed by Windows Hello (WindowsHello, null without its natives);
-        // while trust reports no secure device, no prompt reaches it.
+        // auth: BiometricManager and BiometricPrompt. AOSP registers it on every device. The
+        // one biometric sensor is the PC's fingerprint reader, Class 2, through the Windows
+        // Biometric Framework (WindowsFingerprint, ADR 0100; null without its natives or in
+        // the protected runtime); the device credential is as trust reports it, confirmed
+        // by Windows Hello. The activity manager answers ACTION_CONFIRM_DEVICE_CREDENTIAL
+        // with the same credential confirmation.
+        AuthServiceHost authHost = new AuthServiceHost(am, atm, pm, trust.asInterface());
+        WindowsFingerprint fingerprintReader = WindowsFingerprint.system();
+        // The keystore's user-authentication keys (ADR 0102): auth's extension transactions
+        // over the Windows Hello root, which exists only in the desktop runtime. The timeout
+        // validities each package's keys showed outlive a restart and go with the package.
+        HelloKeyRoot helloKeyRoot = HelloKeyRoot.system(credential);
+        UserAuthReleases releases = new UserAuthReleases(authHost, helloKeyRoot,
+                helloKeyRoot == null ? null
+                        : new java.io.File(Device.dataDir(), "system/keystore-auth-validity"));
+        pm.onPackageRemoval(releases::packageRemoved);
+        AuthService auth = new AuthService(authHost, credential, fingerprintReader, releases);
         services.put(Context.AUTH_SERVICE, StandIn.of(
-                android.hardware.biometrics.IAuthService.class,
-                new AuthService(new AuthServiceHost(am, atm, pm, trust.asInterface()),
-                        WindowsHello.create())).asBinder());
+                android.hardware.biometrics.IAuthService.class, auth).asBinder());
+        atm.setAuthService(auth);
+        // fingerprint: FingerprintManager, which androidx's FingerprintManagerCompat and
+        // older apps still call, over the same reader and the same system prompt as a
+        // BiometricPrompt's. As AOSP's SystemServer, only with FEATURE_FINGERPRINT.
+        if (PackageManagerService.FEATURES.containsKey(
+                android.content.pm.PackageManager.FEATURE_FINGERPRINT)) {
+            services.put(Context.FINGERPRINT_SERVICE, StandIn.of(
+                    android.hardware.fingerprint.IFingerprintService.class,
+                    new FingerprintService(authHost, fingerprintReader, auth)).asBinder());
+        }
         services.put(Context.SHORTCUT_SERVICE, StandIn.of(
                 android.content.pm.IShortcutService.class,
                 new DeviceServices.ShortcutService(pm, am.callers())).asBinder());

@@ -224,7 +224,7 @@ built in framework.yml).
 | `content` | `ContentService`, `SyncManager` | (none: observers and `notifyChange` in the system server, hwsvc2; apps' sync adapters) |
 | `vibrator_manager` | `VibratorManagerService` | (none: a device without a vibrator; hwsvc2) |
 | `usb` | `UsbService` | (none: AOSP's UsbService with no host, device or port manager, as on an emulator; issue #303) |
-| `clipboard` | `ClipboardService` | CF_UNICODETEXT and CF_HTML, `AddClipboardFormatListener` |
+| `clipboard` | `ClipboardService`, `BrokeredClipboard` (installed device) | CF_UNICODETEXT and CF_HTML, `AddClipboardFormatListener`; on the installed device through the desktop-user `gesher-media-host` (`compat/windows/brokered_clipboard*`) |
 | `notification` | `NotificationManagerService`, `NotificationIcons`, `NotificationStore` | toasts of `Gesher.App.<package>` (WinRT `ToastNotificationManager`), `HKCU\Software\Classes\AppUserModelId\<id>` with `CustomActivator`; Gesher's toast activator (COM, `devsvc_activator.c`; the installer's LocalServer32 runs `gesher-app toast-activated`) |
 | `power` | `PowerManagerService` | `PowerCreateRequest`/`PowerSetRequest` (wake locks), battery saver, PBT_APMSUSPEND/RESUME (screen off/on) |
 | `batteryproperties`, `batterystats`, sticky ACTION_BATTERY_CHANGED | `BatteryService`, `StickyBroadcasts` | `GetSystemPowerStatus` |
@@ -260,7 +260,48 @@ Behaviour, in short (details in the classes' comments and ADR 0038):
   JobParameters), enqueued work, stop after
   10 min, at most 4 at once; `GESHER_JOBS_TIME_SCALE=N` (tests) divides
   periods, flex and backoff.
-- Clipboard: both ways with Windows, text and HTML.
+- Clipboard: both ways with Windows, text and HTML (and images as BMP/DIB):
+  copying in Windows and pasting in an app works, and so does the reverse.
+  Android's read rules stay: only the app whose window has Windows' input
+  focus, the default input method, or a holder of
+  `READ_CLIPBOARD_IN_BACKGROUND` reads the clip, AppOps allowing, and nothing
+  while the Windows session is locked (tests/clipboard/README.md). A clip
+  the app marks sensitive (`ClipDescription.EXTRA_IS_SENSITIVE` in its
+  description's extras, as for a password or a one-time code) stays out of
+  Windows' clipboard history (Win+V) and cloud clipboard sync: it goes on
+  the clipboard with Windows' documented formats
+  `ExcludeClipboardContentFromMonitorProcessing`, and
+  `CanIncludeInClipboardHistory` and `CanUploadToCloudClipboard` as a DWORD
+  0 (`compat/windows/clipboard_publication.cc`); a sensitive clip whose
+  formats cannot be registered is not written. It is still pasted as usual.
+  This holds on the desktop device and on the installed device (the write's
+  `kWriteSensitive` flag); a cohost's clip does not carry the marker. On the
+  installed device the system server runs in an AppContainer under the
+  runtime's own identity, which Windows does not let read the desktop
+  user's clipboard in the background or open the foreground window's
+  process. There `BrokeredClipboard` asks the desktop-user media host
+  (`gesher-media-host.exe`, Kind `kClipboard`) through binderd
+  (`compat/windows/brokered_clipboard_wire.h`): the host makes only the
+  Windows calls (clipboard sequence, text and HTML, writes and clears, the
+  session's lock state, the foreground window's process id and when it was
+  sampled, and whether a written clip is sensitive) and every Android
+  decision stays in `ClipboardService`. The
+  foreground process counts only when this server started it before that
+  sample (`Zygote.startTime`, confirmed running by the authority).
+  Primary-clip listeners there are fed by polling the sequence every 250 ms
+  while any is registered, as for a cohost. Each read access takes the
+  foreground process and the lock state from one host sample. The
+  connection opens on first use and closes after 30 s with no request while
+  no listener is registered, which ends the host; the next request opens it
+  again. While it is open the host and binderd poll it, backing off to 32 ms
+  and 16 ms between polls when idle. Images copied in Windows are not
+  read through the host (an app's image still reaches Windows). Host
+  checks: `tools/test_clipboard_broker.py` (the protocol, and
+  `BrokeredClipboard` on a JVM); the host on Windows'
+  clipboard: `tests/clipboard/broker_windows_test.cc`
+  (`clipboard-access.yml`). The installed device's end-to-end path
+  (binderd, the authority's launch, the AppContainer system server) still
+  needs installed qualification.
 - Notifications: toasts (title, text or big text, sub text, app icon or a
   bitmap large icon, progress, action buttons; importance none/min/low/
   default/high; ONLY_ALERT_ONCE updates are quiet), cancel and cancelAll
@@ -268,7 +309,12 @@ Behaviour, in short (details in the classes' comments and ADR 0038):
   device stopped (Gesher's toast activator starts it; the intents are kept in
   `system/notifications`); uninstalling a package removes its toasts and app id; NotificationListenerServices of installed packages are bound while
   notifications are posted (onListenerConnected, onNotificationPosted,
-  onNotificationRemoved, getActiveNotifications).
+  onNotificationRemoved, getActiveNotifications). Full-screen intents follow
+  USE_FULL_SCREEN_INTENT as in AOSP: `canUseFullScreenIntent` answers it, and a
+  post without it drops the intent (the click falls back to it; requesting apps
+  get FLAG_FSI_REQUESTED_BUT_DENIED). Windows has no Android lock screen, so an
+  allowed one shows as Android shows it while the device is in use (by its
+  channel's importance) and is not launched.
 - Wake locks: one power request of the system server naming the holders
   (`powercfg /requests`); released with the lock or its process.
 - Battery: present/level/plugged/status; a PC without a battery is on AC,
@@ -494,10 +540,17 @@ intents nothing resolves (`SettingsIntents`):
   the app as `package:` data or the APP_PACKAGE extra): Gesher's Control Center on that
   app's details (`ControlCenter`: immutable records in `data/system/control-panel-requests`, opened through
   `data/system/gesher-control-panel.lnk`). A Control Center already open shows it.
+  Open by default (`APP_OPEN_BY_DEFAULT_SETTINGS`) opens the app's Open by default
+  screen instead (the record's third line, `open-by-default`; docs/app-links.md).
 - **List screens** (apps, sync, accounts, Settings itself): the Control Center.
 - **Device screens**: a fixed Windows Settings page (Wi-Fi `ms-settings:network-wifi`,
   Bluetooth, location, date, language, display, sound, storage, battery...); the app and
   channel notification screens open `ms-settings:notifications` as before.
+  The screen-lock and biometric setup (`SECURITY_SETTINGS`, `BIOMETRIC_ENROLL`,
+  `FINGERPRINT_ENROLL`, and `DevicePolicyManager.ACTION_SET_NEW_PASSWORD`) open Windows'
+  sign-in options, `ms-settings:signinoptions`; opening them also offers again a Windows
+  Hello root setup the user canceled, at the app's next generation of a key that requires
+  authentication (ADR 0102 section 1, maintainer decision 5).
 - Anything else, an app that is not installed, and explicit components stay unresolved
   (`ActivityNotFoundException`). A `startActivityForResult` gets RESULT_CANCELED at once,
   except on an app's details (below).
@@ -511,7 +564,12 @@ or MODE_IGNORED for usage access) through `AppOpsService`: persisted with the
 package's signing identity, app-op watchers notified, and read by the app's own check
 (`Settings.canDrawOverlays`, `Settings.System.canWrite`,
 `PackageManager.canRequestPackageInstalls` and usage stats). Every switch starts off (each op's default; the appop
-permissions themselves are never granted). Battery optimization
+permissions themselves are never granted). Full-screen notifications
+(`OP_USE_FULL_SCREEN_INTENT`, read by `NotificationManager.canUseFullScreenIntent`) is the
+exception: USE_FULL_SCREEN_INTENT is normal|appop, granted at install, so a requesting app
+starts allowed (MODE_DEFAULT) and the switch turns it off with MODE_ERRORED. Settings writes
+this one by UID; Gesher writes the package mode, because legacy apps share UID 10000. An app
+targeting below Android 10 is always allowed and has no switch. Battery optimization
 (`settings:ignore_battery_optimizations`, for an app requesting
 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) is a Settings choice that is not an app-op (ADR 0098).
 The Control Center reads and writes them with
@@ -522,13 +580,32 @@ the op and eligibility, and the dialog reads and changes switches in the backgro
 A per-app Settings visit pauses the originating activity while the Control Center covers it.
 A `startActivityForResult` answers on close. Install unknown apps returns `RESULT_OK` when the
 last change in that visit turned the switch on. Other outcomes return `RESULT_CANCELED`.
-A request that has not been displayed expires after 15 minutes. Each queued record carries
+A request that the Control Center has not reported as displayed expires 15 minutes after it
+was made, and the requesting app's screen stays paused until then. Each queued record carries
 its package and result token together, and an atomic rename assigns it to one consumer.
-Newer requests never replace another package's queued visit. The queue and work per UI
-tick are each bounded to 32. A visible visit waits for the same Control Center process
-to report its close and cancels if that process exits unexpectedly. The updated panel
-can import older single-file requests; a new server requires the updated panel from the
-same installation.
+Newer requests never replace another package's queued visit. The queue and work per UI tick
+are each bounded to 32. A visible visit waits for the same Control Center process to report
+its close; if that process exits first, for any reason, the visit is answered
+`RESULT_CANCELED`. On the protected runtime each of these reports
+(`gesher-app settings-shown` and `settings-closed`) can ask Windows for administrator
+approval. Each
+report is delivered or dropped on its own, so a dropped shown report does not drop the
+close report that follows it. A report is dropped after one attempt, with one line in the
+Control Center log, when the user declines the approval, Windows cannot elevate, the
+approval is left unanswered for 2 minutes, or the run fails with any status other than the
+device being busy, aborted, not ready or not running. Those statuses come only after an
+approval was already asked for, so each retry asks again (twice when the authority service
+must be started first): such a report is retried once, after 5 seconds, and dropped if it
+fails again. A delivery whose background worker could not start or returned no result is
+retried after 1, 2, 4 and 8 seconds, then dropped the same way. On the legacy runtime no
+report asks for approval, and any failure other than a declined or impossible elevation is
+retried after 1, 2, 4 and 8 seconds, then dropped. A visit without its shown report is
+answered by its close report, or, if that is dropped too, expires 15 minutes after the
+request. A visit whose shown report was delivered but whose close report was dropped keeps
+the app's screen paused until that Control Center process exits, and is then answered
+`RESULT_CANCELED`, even if a setting such as Install unknown apps was turned on during the
+visit. The updated panel can import older single-file requests; a new server requires the
+updated panel from the same installation.
 
 `canRequestPackageInstalls` authenticates the current attached installation, including
 ordinary standalone app callers; an admitted shared-identity peer can query its UID's
@@ -538,7 +615,7 @@ validated. The installer app launches the returned confirmation intent. If its s
 requires a decision, the intent opens Install unknown apps and the server checks the
 source on close. The user confirms the specific APK on Windows, then the server checks
 authorization again before publishing package code. Trusted install sources keep their
-existing Windows confirmation. Exact alarms and full-screen intents have no switch.
+existing Windows confirmation. Exact alarms have no switch.
 
 `ACTION_INSTALL_PACKAGE` and `ACTION_VIEW` of an APK `content://` URI (issue #695) resolve
 first to the package installer (`android/com.gesher.server.InstallStart`, as AOSP's
@@ -552,7 +629,7 @@ providers head their attribution chains with the platform's identity, as the cal
 contacts providers do), so its permissions, grants and per-app rows apply; an app's provider, which sees only the server's identity, is read only when it
 belongs to the requester's UID or the requester holds a URI grant for that URI. Otherwise
 `startActivity` throws `SecurityException`, or a server-hosted provider's refusal ends the
-request with `RESULT_FIRST_USER`. The server copies the content (at most 1 GiB, five
+request with `RESULT_FIRST_USER`. The server copies the content (at most 8 GiB, five
 minutes; a provider call that never returns keeps counting against the requester's session
 quota) into a session the requester owns, so the requester is the install's initiator and
 installer of record, then opens Install unknown apps if needed and the Windows

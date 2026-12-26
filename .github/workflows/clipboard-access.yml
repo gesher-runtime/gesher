@@ -7,6 +7,9 @@ on:
       - 'compat/windows/windows.cmake'
       - 'cmake/aosp/devsvc.cmake'
       - 'app/java/com/gesher/server/ClipboardService.java'
+      - 'app/java/com/gesher/server/BrokeredClipboard.java'
+      - 'compat/windows/brokered_clipboard*'
+      - 'compat/binder/desktop_media_*'
       - 'app/java/com/gesher/server/WindowsHost.java'
       - 'app/java/com/gesher/server/ActivityTaskManagerService.java'
       - 'app/java/com/gesher/server/InProcessApplication.java'
@@ -20,6 +23,7 @@ on:
       - 'tests/clipboard/**'
       - 'tests/windows/clipboard/Publication.ps1'
       - 'tools/test_clipboard_native.py'
+      - 'tools/test_clipboard_broker.py'
       - '.github/workflows/clipboard-access.yml'
   workflow_dispatch:
 permissions:
@@ -30,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 tools/test_clipboard_native.py
+      - run: python3 tools/test_clipboard_broker.py
   windows-access:
     strategy:
       fail-fast: false
@@ -49,7 +54,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native Windows clipboard access gate failed' }
       - name: Build actual standalone restart implementation
         shell: cmd
-        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 compat\framework\services_zygote.cc compat\framework\app_container.cc tests\clipboard\standalone_restart_windows_test.cc /Fe:standalone-restart.exe user32.lib advapi32.lib ole32.lib
+        run: cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 compat\framework\services_zygote.cc compat\usb_storage\protected_runtime_client.cc compat\binder\protected_data_client.cc compat\framework\app_container.cc compat\posix\src\binder_endpoint.cc tests\native\zygote_capture_boundary.cc tests\clipboard\standalone_restart_windows_test.cc /Fe:standalone-restart.exe user32.lib advapi32.lib ole32.lib shell32.lib uuid.lib
       - name: Check UID re-entry, inherited I/O, exact exit and parent-death cleanup
         shell: pwsh
         run: |
@@ -61,3 +66,11 @@ jobs:
       - name: Verify actual publication, image projection and retirement on Windows
         shell: pwsh
         run: tests/windows/clipboard/Publication.ps1
+      - name: Build the installed device's desktop-user clipboard host and its client
+        shell: cmd
+        run: cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 tests\clipboard\broker_windows_test.cc compat\windows\brokered_clipboard.cc compat\windows\clipboard_publication.cc /Fe:clipboard-broker.exe ole32.lib uuid.lib user32.lib gdi32.lib wtsapi32.lib
+      - name: Check the host's writes, reads, clear, invalid requests and flush on Windows' clipboard
+        shell: pwsh
+        run: |
+          & .\clipboard-broker.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Brokered clipboard host gate failed' }

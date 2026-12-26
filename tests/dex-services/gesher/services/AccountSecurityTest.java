@@ -48,6 +48,10 @@ public final class AccountSecurityTest {
         throw new AssertionError("Cross-account operation was accepted");
     }
 
+    private static void empty(Object accounts, String reason) {
+        require(accounts instanceof Account[] && ((Account[]) accounts).length == 0, reason);
+    }
+
     private static Method method(Class<?> type, String name, Class<?>... arguments) throws Exception {
         Method result = type.getDeclaredMethod(name, arguments);
         result.setAccessible(true); return result;
@@ -268,8 +272,9 @@ public final class AccountSecurityTest {
         Class<?> atmType = Class.forName("com.gesher.server.ActivityTaskManagerService");
         Object atm = construct(atmType, new Class<?>[] {pm}, packageManager);
         Object created = construct(Class.forName("com.gesher.server.Services$Created"),
-                new Class<?>[] {pm, atmType, am, Class.forName("com.gesher.server.ClipboardService"), Map.class},
-                packageManager, atm, null, null, new java.util.HashMap<>());
+                new Class<?>[] {pm, atmType, am, Class.forName("com.gesher.server.ClipboardService"),
+                        Class.forName("com.gesher.server.UsbService"), Map.class},
+                packageManager, atm, null, null, null, new java.util.HashMap<>());
         java.lang.reflect.Field sLast = servicesType.getDeclaredField("sLast");
         sLast.setAccessible(true);
         Object previousCreated = sLast.get(null);
@@ -355,8 +360,16 @@ public final class AccountSecurityTest {
     }
 
     private static void remoteDenied(String[] args) throws Exception {
-        IAccountManager manager = IAccountManager.Stub.asInterface(ServiceManager.getService("account"));
+        require(android.os.Process.myUid() >= android.os.Process.FIRST_APPLICATION_UID
+                        && android.os.Binder.getCallingUid() == android.os.Process.myUid(),
+                "Remote denial requires the enrolled ordinary application UID");
+        android.os.IBinder accountBinder = ServiceManager.getService("account");
+        require(accountBinder != null && accountBinder.getClass().getName().equals("android.os.BinderProxy"),
+                "Actual remote account service required");
+        IAccountManager manager = IAccountManager.Stub.asInterface(accountBinder);
         require(manager != null, "A real system server is required");
+        System.out.println("AccountSecurityTest: remote caller uid=" + android.os.Process.myUid()
+                + " pid=" + android.os.Process.myPid());
         Account account = new Account(args.length > 1 ? args[1] : "retained-account@example.test",
                 args.length > 2 ? args[2] : "com.gesher.devsvc.account");
         denied(() -> manager.getPassword(account));
@@ -437,11 +450,28 @@ public final class AccountSecurityTest {
         Account[] self = (Account[]) query.invoke(manager, type, ownerName, owner);
         require(self.length == 3 && java.util.Arrays.asList(self).contains(hidden),
                 "Normal authenticator self enumeration changed");
-        denied(() -> query.invoke(manager, type, ownerName, client));
-        denied(() -> query.invoke(manager, null, clientName, owner));
-        denied(() -> query.invoke(manager, "unregistered.other", clientName, owner));
+        // As Android's getAccountsByTypeForPackage, a caller that is not the type's
+        // authenticator is answered with nothing rather than refused (microG's account
+        // provider passes such a refusal on to the app that asked), and without a type
+        // every caller gets only its own accounts, as getAccountsAsUser would give it.
+        empty(query.invoke(manager, type, ownerName, client),
+                "A client read the authenticator's view of its accounts");
+        Method own = method(service, "filterAccounts", String.class, caller);
+        require(java.util.Arrays.equals((Account[]) query.invoke(manager, null, clientName, owner),
+                        (Account[]) own.invoke(manager, null, owner)),
+                "An untyped query for another package did not answer the caller's own accounts");
+        Account[] clientOwn = (Account[]) query.invoke(manager, null, ownerName, client);
+        require(java.util.Arrays.equals(clientOwn, (Account[]) own.invoke(manager, null, client))
+                        && !java.util.Arrays.asList(clientOwn).contains(hidden)
+                        && !java.util.Arrays.asList(clientOwn).contains(unset),
+                "An untyped query for the authenticator's package leaked its accounts to a client");
+        empty(query.invoke(manager, "unregistered.other", clientName, owner),
+                "An unmanaged account type was enumerated for another package");
+        empty(query.invoke(manager, "unregistered.other", ownerName, client),
+                "A client enumerated an unmanaged account type for another package");
         denied(() -> query.invoke(manager, type, clientName, staleOwner));
-        denied(() -> query.invoke(manager, type, "missing.client", owner));
+        empty(query.invoke(manager, type, "missing.client", owner),
+                "An unknown client package was answered with accounts");
         require(!(Boolean) method(service, "tokenAuthorized", caller, entry, String.class)
                 .invoke(manager, client, visibleEntry, "fixture-scope"),
                 "Owner's enumeration granted a client token right");
@@ -464,11 +494,13 @@ public final class AccountSecurityTest {
         Method enabled = authenticatorService.getClass().getMethod("setEnabled", boolean.class);
         enabled.invoke(authenticatorService, false);
         require(registered.invoke(manager, type) == null, "Disabled fixture remained registered");
-        denied(() -> query.invoke(manager, type, clientName, owner));
+        empty(query.invoke(manager, type, clientName, owner),
+                "A disabled authenticator still enumerated a client's accounts");
         enabled.invoke(authenticatorService, true);
         rawOwner.getClass().getMethod("setEnabled", boolean.class).invoke(rawOwner, false);
-        denied(() -> query.invoke(manager, type, clientName, owner));
-        System.out.println("AccountSecurityTest: typed authenticator delegation preserves client visibility, owner/code/type isolation and credential denial; disabled or stale owners cannot delegate");
+        empty(query.invoke(manager, type, clientName, owner),
+                "A disabled owner package still enumerated a client's accounts");
+        System.out.println("AccountSecurityTest: typed authenticator delegation preserves client visibility, owner/code/type isolation and credential denial; disabled owners, other callers and unknown clients get no accounts; stale owners cannot delegate");
     }
 
     private static void cryptoDenied() throws Exception {
@@ -794,6 +826,7 @@ public final class AccountSecurityTest {
 
     public static void main(String[] args) throws Exception {
         System.loadLibrary("android_runtime");
+        args = FixtureProtectedOperator.prepare(args);
         if (args.length > 0 && args[0].equals("grant-probe")) {
             android.content.pm.IPackageManager packages = android.content.pm.IPackageManager.Stub.asInterface(
                     ServiceManager.getService("package"));

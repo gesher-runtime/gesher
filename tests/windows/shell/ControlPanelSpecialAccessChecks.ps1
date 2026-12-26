@@ -8,6 +8,7 @@ param(
     [string] $UiMessagesPath = (Join-Path $PSScriptRoot '../../../tools/package/ui-messages.json')
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 Set-StrictMode -Version 2
 $script:Checks = 0
 function Assert-Access([bool] $value, [string] $message) {
@@ -16,15 +17,16 @@ function Assert-Access([bool] $value, [string] $message) {
 }
 
 $tokens = $null; $parseErrors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    [IO.Path]::GetFullPath($PanelPath), [ref]$tokens, [ref]$parseErrors)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput(
+    (Get-ControlCenterSource $PanelPath), [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in 'ConvertFrom-SpecialAccessOutput', 'Invoke-PanelSpecialAccess', 'Start-PanelSpecialAccess',
         'Test-PanelSpecialAccessDone', 'Receive-PanelSpecialAccess', 'Clear-PanelSpecialAccessWorkers',
         'Test-PanelPackageName', 'Test-PanelSpecialAccessOp', 'Read-AppSpecialAccessResult',
         'Read-SetSpecialAccessResult', 'Get-AppSpecialAccess', 'Set-AppSpecialAccess', 'ConvertFrom-PanelRequest',
         'Receive-PanelResultTokens', 'Write-PanelLog', 'Get-PanelVisitIdentity',
-        'Send-PanelSettingsShown', 'Send-PanelSettingsClosed', 'Update-PanelVisitReports', 'Complete-PanelVisitReportsOnExit') {
+        'Send-PanelSettingsShown', 'Send-PanelSettingsClosed', 'Update-PanelVisitReports', 'Set-PanelVisitRetry',
+        'Complete-PanelVisitReportsOnExit') {
     $functions = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -32,7 +34,9 @@ foreach ($name in 'ConvertFrom-SpecialAccessOutput', 'Invoke-PanelSpecialAccess'
     if ($functions.Count -ne 1) { throw "Expected one production function: $name" }
     . ([scriptblock]::Create($functions[0].Extent.Text))
 }
-foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeoutMs', '$script:OrphanSpecialAccessWorkers', '$script:PanelVisitReports') {
+foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeoutMs', '$script:OrphanSpecialAccessWorkers', '$script:PanelVisitReports',
+        '$script:PanelVisitElevationRefused', '$script:PanelVisitTransientStatus', '$script:PanelVisitApprovalRetrySeconds',
+        '$script:PanelVisitReportAttempts') {
     $assignments = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq $variable
@@ -45,7 +49,7 @@ foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeo
 # app-ops, then the Settings choices that are not app-ops (settings:).
 $expected = 'android:system_alert_window', 'android:request_install_packages',
     'android:write_settings', 'android:get_usage_stats', 'android:manage_external_storage',
-    'settings:ignore_battery_optimizations'
+    'android:use_full_screen_intent', 'settings:ignore_battery_optimizations'
 Assert-Access ((@($script:SpecialAccessLabels.Keys) -join ',') -eq ($expected -join ',')) 'The panel knows exactly the device''s switches, in Settings'' order'
 $catalog = Get-Content -LiteralPath $UiMessagesPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $source = [IO.File]::ReadAllText([IO.Path]::GetFullPath(
@@ -164,6 +168,24 @@ exit 4
     Assert-Access (@($result.Lines) -contains 'args:special-access|com.example.app|android:get_usage_stats|allow') 'The switch and choice reach the launcher'
     $state = Set-AppSpecialAccess 'com.example.app' 'android:get_usage_stats' $true
     Assert-Access ($null -eq $state) 'A nonzero launcher exit is a failure through the real process boundary'
+    # UAC returns an exit code without the elevated child's stdout. A success
+    # must query the real state once, even when the grant is still active.
+    [IO.File]::WriteAllText((Join-Path $here 'gesher-app.ps1'), @'
+param([Parameter(ValueFromRemainingArguments)] [string[]] $Arguments = @())
+[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'admin.log'), ($Arguments -join '|') + [Environment]::NewLine)
+switch ($Arguments -join '|') {
+    'device-admin|com.example.app|revoke' { exit 0 }
+    'device-admin|com.example.app' { Write-Output "device-admin`tactive"; exit 0 }
+    default { exit 1 }
+}
+'@)
+    $worker = Start-PanelSpecialAccess @('com.example.app', 'revoke') 'device-admin'
+    $result = Receive-PanelSpecialAccess $worker
+    Assert-Access ($result.ExitCode -eq 0 -and $result.Lines -ccontains "device-admin`tactive") 'The worker rechecks status after a silent elevated revoke'
+    $result = Invoke-PanelSpecialAccess @('com.example.denied', 'revoke') 'device-admin'
+    Assert-Access ($result.ExitCode -eq 1) 'A failed revocation keeps its exit status'
+    $adminCalls = [IO.File]::ReadAllLines((Join-Path $here 'admin.log'))
+    Assert-Access (($adminCalls -join ',') -ceq 'device-admin|com.example.app|revoke,device-admin|com.example.app,device-admin|com.example.denied|revoke') 'Only successful silent revocation triggers one read, never a repeated mutation'
     [IO.File]::WriteAllText((Join-Path $here 'gesher-app.ps1'), @'
 param([Parameter(ValueFromRemainingArguments)] [string[]] $Arguments = @())
 Start-Sleep -Milliseconds 1500
@@ -202,7 +224,8 @@ Start-Sleep -Seconds 60
 "@)
     $watch.Restart()
     $result = Invoke-PanelSpecialAccess @('com.example.app')
-    Assert-Access ($result.ExitCode -eq -1 -and $watch.ElapsedMilliseconds -lt 20000) 'A launcher that does not answer is given up'
+    Assert-Access ($result.ExitCode -eq -1 -and $result.TimedOut -eq $true -and $watch.ElapsedMilliseconds -lt 20000) 'A launcher that does not answer is given up, marked as timed out'
+    Assert-Access ($null -eq (Read-AppSpecialAccessResult $result) -and $null -eq (Read-SetSpecialAccessResult $result 'android:write_settings')) 'A timed-out query or change is still a failure to its readers'
     $childId = [int]([IO.File]::ReadAllText($childFile))
     Start-Sleep -Milliseconds 500
     $alive = Get-Process -Id $childId -ErrorAction SilentlyContinue

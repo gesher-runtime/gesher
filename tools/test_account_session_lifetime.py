@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Compile the whole production account service and test Answer lifetimes/deadlines.
+"""Compile the whole production account service and test Answer lifetimes/deadlines,
+and the account chooser's authenticator labels and steps.
 
 The fixture supplies synthetic authenticator metadata and existing host JNI
 identity/allocation boundaries; no production Java method is replaced.
@@ -46,7 +47,8 @@ def main():
                         str(ROOT/'tests/account-session/AccountHostRemovalHost.java'),
                         str(ROOT/'tests/account-session/AccountHostAuthenticatorHost.java'),
                         str(ROOT/'tests/account-session/AccountExplicitRemovalRaceHost.java'),
-                        str(ROOT/'tests/account-session/AccountRetirementLockHost.java')],check=True)
+                        str(ROOT/'tests/account-session/AccountRetirementLockHost.java'),
+                        str(ROOT/'tests/account-session/AccountTypeLabelHost.java')],check=True)
         cleaner=work/'cleaner/sun/misc'; cleaner.mkdir(parents=True)
         for entry in (args.core_classes/'sun/misc').glob('Cleaner*.class'):
             shutil.copy2(entry,cleaner/entry.name)
@@ -54,7 +56,7 @@ def main():
         for fixture, arguments in (('AccountSessionLifetimeHost', ()),
                 ('AccountSessionTimeoutHost', ()), ('AccountRetirementHost', ()),
                 ('AccountHostRemovalHost', ()),
-                ('AccountHostAuthenticatorHost', ()),
+                ('AccountHostAuthenticatorHost', ()), ('AccountTypeLabelHost', ()),
                 ('AccountExplicitRemovalRaceHost', (str(work/'cleaner'),)),
                 ('AccountRetirementLockHost', ('false',)), ('AccountRetirementLockHost', ('true',))):
             if fixture == 'AccountRetirementLockHost': env['GESHER_MICROG_SPOOF']='1'
@@ -63,6 +65,22 @@ def main():
                             '--patch-module','jdk.unsupported='+str(work/'cleaner'),
                             '-cp',str(classes)+os.pathsep+cp,fixture,str(native),*arguments],
                            check=True,env=env,timeout=45)
+        # The chooser's steps: the production AccountChooser alone, with a recording session
+        # and log in place of the service (tests/account-chooser-flow), on its own classpath.
+        chooser_relative='app/java/com/gesher/server/AccountChooser.java'
+        chooser=ROOT/chooser_relative
+        if args.source_ref:
+            chooser=work/'AccountChooser.java'
+            chooser.write_bytes(subprocess.run(['git','show',args.source_ref+':'+chooser_relative],cwd=ROOT,
+                                               check=True,capture_output=True).stdout)
+        flow=work/'flow'; flow.mkdir()
+        flow_cp=os.pathsep.join(str(p.resolve()) for p in (args.framework_classes,args.core_classes))
+        subprocess.run([str(args.java_home/'bin/javac'),'-J-XX:-UsePerfData','-encoding','UTF-8',
+                        '-cp',flow_cp,'-d',str(flow),str(chooser),
+                        *sorted(str(p) for p in (ROOT/'tests/account-chooser-flow/com/gesher/server').glob('*.java'))],
+                       check=True)
+        subprocess.run([str(args.java_home/'bin/java'),'-XX:-UsePerfData','-cp',str(flow)+os.pathsep+flow_cp,
+                        'com.gesher.server.AccountChooserFlowHost'],check=True,timeout=45)
 
 if __name__=='__main__':
     main()

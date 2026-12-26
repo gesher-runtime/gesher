@@ -7,12 +7,109 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 namespace Gesher {
   public static class Win32ShellGroup {
     [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
     public static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
+  }
+
+
+  // Each card represents a real, currently visible window of this installation's
+  // dalvikvm.exe. The actions recheck both PID and image path before touching a
+  // handle, so an old card cannot close an unrelated Windows application.
+  public sealed class PanelTask {
+    public long Handle { get; set; }
+    public int ProcessId { get; set; }
+    public string Title { get; set; }
+  }
+
+  public static class PanelAndroidTasks {
+    delegate bool EnumWindowProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowProc callback, IntPtr param);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int processId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
+    [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    // A private runtime may run as another account. For visible top-level windows
+    // ask only for the public image name, never process memory or elevated access.
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern IntPtr OpenProcess(uint desiredAccess, bool inherit, int pid);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool QueryFullProcessImageName(IntPtr proc, int flags, StringBuilder fileName, ref int size);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+    static bool MatchesExecutable(int pid, string expectedExecutable) {
+      if (pid <= 0 || String.IsNullOrWhiteSpace(expectedExecutable)) return false;
+      IntPtr h = IntPtr.Zero;
+      try {
+        h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) return false;
+        int size = 1024;
+        StringBuilder filename = new StringBuilder(size);
+        if (!QueryFullProcessImageName(h, 0, filename, ref size)) return false;
+        return String.Equals(Path.GetFullPath(filename.ToString()),
+                             Path.GetFullPath(expectedExecutable), StringComparison.OrdinalIgnoreCase);
+      } catch { return false; }
+      finally { if (h != IntPtr.Zero) CloseHandle(h); }
+    }
+
+    static bool StillOwned(PanelTask task, string executable) {
+      if (task == null || task.Handle == 0 || task.ProcessId <= 0) return false;
+      IntPtr hwnd = new IntPtr(task.Handle);
+      if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || GetWindow(hwnd, 4) != IntPtr.Zero) return false;
+      int pid;
+      GetWindowThreadProcessId(hwnd, out pid);
+      return pid == task.ProcessId && MatchesExecutable(pid, executable);
+    }
+
+    public static PanelTask[] ListWindows(string executable) {
+      List<PanelTask> windows = new List<PanelTask>();
+      Dictionary<int, bool> allowed = new Dictionary<int, bool>();
+      if (String.IsNullOrWhiteSpace(executable) || !File.Exists(executable)) return windows.ToArray();
+      EnumWindows(delegate(IntPtr hwnd, IntPtr unused) {
+        if (!IsWindowVisible(hwnd) || GetWindow(hwnd, 4) != IntPtr.Zero) return true; // GW_OWNER
+        int count = GetWindowTextLength(hwnd);
+        if (count < 1) return true;
+        int pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (pid <= 0) return true;
+        bool valid;
+        if (!allowed.TryGetValue(pid, out valid)) {
+          valid = MatchesExecutable(pid, executable);
+          allowed[pid] = valid;
+        }
+        if (!valid) return true;
+        StringBuilder title = new StringBuilder(Math.Min(count + 1, 512));
+        GetWindowText(hwnd, title, title.Capacity);
+        if (title.Length == 0) return true;
+        windows.Add(new PanelTask { Handle = hwnd.ToInt64(), ProcessId = pid, Title = title.ToString() });
+        return true;
+      }, IntPtr.Zero);
+      return windows.ToArray();
+    }
+
+    public static bool ActivateWindow(PanelTask task, string executable) {
+      if (!StillOwned(task, executable)) return false;
+      IntPtr hwnd = new IntPtr(task.Handle);
+      if (IsIconic(hwnd)) ShowWindow(hwnd, 9); // SW_RESTORE
+      return SetForegroundWindow(hwnd);
+    }
+
+    public static bool CloseWindow(PanelTask task, string executable) {
+      if (!StillOwned(task, executable)) return false;
+      // Request a normal window close; never kill a process or force-stop a task.
+      return PostMessage(new IntPtr(task.Handle), 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+    }
   }
 
   // Native/.NET notification callbacks only mark state and post a managed delegate.
@@ -201,6 +298,117 @@ namespace Gesher {
       lock (gate) { if (disposed) return; disposed = true; Changed = null; }
       CloseWatchers();
       CloseProcess();
+    }
+  }
+
+  // The PC's smart-card readers for the Control Center's NFC reader section and offer
+  // (gesher-panel-nfc.ps1; docs/devices.md, "NFC reader mode"). Read-only: the readers'
+  // names and, for a card already in a reader, the ATR the Smart Card service reports in
+  // the reader's state (SCardGetStatusChange without waiting). Nothing connects to a
+  // card, powers it or sends it anything.
+  public sealed class PanelSmartCardReader {
+    public string Name { get; set; }
+    public byte[] Atr { get; set; }
+  }
+
+  public sealed class PanelSmartCardObservation {
+    // 0, or the PC/SC error that kept the readers from being listed.
+    public int Status { get; set; }
+    public PanelSmartCardReader[] Readers { get; set; }
+  }
+
+  public static class PanelSmartCardReaders {
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct ReaderState {
+      public IntPtr Reader;
+      public IntPtr UserData;
+      public uint CurrentState;
+      public uint EventState;
+      public uint AtrLength;
+      [MarshalAs(UnmanagedType.ByValArray, SizeConst=36)] public byte[] Atr;
+    }
+    [DllImport("winscard.dll")]
+    static extern int SCardEstablishContext(uint scope, IntPtr reserved1, IntPtr reserved2, out IntPtr context);
+    [DllImport("winscard.dll")]
+    static extern int SCardReleaseContext(IntPtr context);
+    [DllImport("winscard.dll", EntryPoint="SCardListReadersW", CharSet=CharSet.Unicode)]
+    static extern int SCardListReaders(IntPtr context, string groups, [Out] char[] readers, ref uint length);
+    [DllImport("winscard.dll", EntryPoint="SCardGetStatusChangeW", CharSet=CharSet.Unicode)]
+    static extern int SCardGetStatusChange(IntPtr context, uint timeout, [In, Out] ReaderState[] states, uint count);
+
+    const uint ScopeUser = 0;      // SCARD_SCOPE_USER
+    const uint StatePresent = 0x20;  // SCARD_STATE_PRESENT
+    const int InsufficientBuffer = unchecked((int)0x80100008);  // SCARD_E_INSUFFICIENT_BUFFER
+
+    // Windows stops the Smart Card service while the PC has no reader, so a
+    // service that is not running means no reader, as in compat/devices/nfc.
+    static bool NoReaders(int status) {
+      return status == unchecked((int)0x8010002E) ||  // SCARD_E_NO_READERS_AVAILABLE
+             status == unchecked((int)0x8010001D) ||  // SCARD_E_NO_SERVICE
+             status == unchecked((int)0x8010001E);    // SCARD_E_SERVICE_STOPPED
+    }
+
+    public static PanelSmartCardObservation Observe() {
+      PanelSmartCardObservation result = new PanelSmartCardObservation();
+      result.Readers = new PanelSmartCardReader[0];
+      IntPtr context;
+      int status = SCardEstablishContext(ScopeUser, IntPtr.Zero, IntPtr.Zero, out context);
+      if (status != 0) { result.Status = NoReaders(status) ? 0 : status; return result; }
+      try {
+        uint length = 0;
+        char[] buffer = null;
+        // A reader added between the two calls makes the list longer than the buffer:
+        // the length is asked once more.
+        for (int attempt = 0; attempt < 2; attempt++) {
+          length = 0;
+          buffer = null;
+          status = SCardListReaders(context, null, null, ref length);
+          if (status != 0 || length == 0) break;
+          buffer = new char[length];
+          status = SCardListReaders(context, null, buffer, ref length);
+          if (status != InsufficientBuffer) break;
+        }
+        if (status != 0) { result.Status = NoReaders(status) ? 0 : status; return result; }
+        if (buffer == null) return result;
+        List<string> names = new List<string>();
+        int end = (int)Math.Min(length, (uint)buffer.Length);
+        int start = 0;
+        for (int i = 0; i < end; i++) {
+          if (buffer[i] != '\0') continue;
+          if (i > start) names.Add(new string(buffer, start, i - start));
+          start = i + 1;
+        }
+        ReaderState[] states = new ReaderState[names.Count];
+        try {
+          for (int i = 0; i < states.Length; i++) {
+            states[i].Atr = new byte[36];
+            states[i].Reader = Marshal.StringToHGlobalUni(names[i]);
+          }
+          // SCARD_STATE_UNAWARE: the current state comes back at once.
+          int read = states.Length == 0 ? 0 : SCardGetStatusChange(context, 0, states, (uint)states.Length);
+          PanelSmartCardReader[] readers = new PanelSmartCardReader[states.Length];
+          for (int i = 0; i < states.Length; i++) {
+            PanelSmartCardReader reader = new PanelSmartCardReader();
+            reader.Name = names[i];
+            reader.Atr = new byte[0];
+            // Without the state, the names alone still list the readers.
+            if (read == 0 && (states[i].EventState & StatePresent) != 0 &&
+                states[i].Atr != null && states[i].AtrLength <= (uint)states[i].Atr.Length) {
+              reader.Atr = new byte[states[i].AtrLength];
+              Array.Copy(states[i].Atr, reader.Atr, (int)states[i].AtrLength);
+            }
+            readers[i] = reader;
+          }
+          result.Readers = readers;
+        } finally {
+          for (int i = 0; i < states.Length; i++) {
+            if (states[i].Reader != IntPtr.Zero) Marshal.FreeHGlobal(states[i].Reader);
+          }
+        }
+      } finally {
+        SCardReleaseContext(context);
+      }
+      return result;
     }
   }
 }

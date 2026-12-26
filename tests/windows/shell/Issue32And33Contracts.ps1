@@ -6,6 +6,7 @@ param(
     [string] $UiMessagesPath = (Join-Path $PSScriptRoot '../../../tools/package/ui-messages.json')
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ControlCenterSource.ps1')
 Set-StrictMode -Version 2
 $script:DialogChecks = 0
 function Assert-Dialog([bool] $condition, [string] $message) {
@@ -14,7 +15,7 @@ function Assert-Dialog([bool] $condition, [string] $message) {
 }
 
 $tokens = $null; $parseErrors = $null
-$panelAst = [Management.Automation.Language.Parser]::ParseFile($PanelPath, [ref]$tokens, [ref]$parseErrors)
+$panelAst = [Management.Automation.Language.Parser]::ParseInput((Get-ControlCenterSource $PanelPath), [ref]$tokens, [ref]$parseErrors)
 Assert-Dialog ($parseErrors.Count -eq 0) 'Control panel parses without errors'
 $uiAst = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path (Split-Path -Parent $PanelPath) 'gesher-ui.ps1'), [ref]$tokens, [ref]$parseErrors)
@@ -24,6 +25,9 @@ $textFunction = $uiAst.Find({ param($node)
 }, $false)
 . ([scriptblock]::Create($textFunction.Extent.Text))
 $script:GesherUiCatalog = Get-Content -LiteralPath $UiMessagesPath -Raw -Encoding UTF8 | ConvertFrom-Json
+# Production signatures name WPF types (Show-AppInfoDialog's owner window); the
+# panel loads WPF before defining them, and so does this check.
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $script:DialogFunctions = @{}
 foreach ($name in 'Show-UninstallConfirmDialog', 'Confirm-PanelUpdateInstallation', 'Show-ModernConfirmDialog', 'Show-ModernMessageDialog', 'Show-AppInfoDialog') {
     $definition = $panelAst.Find({ param($node)
@@ -127,7 +131,7 @@ $actionBody = [scriptblock]::Create(($statements[$actionStart..($statements.Coun
     ForEach-Object { $_.Extent.Text }) -join [Environment]::NewLine)
 foreach ($CloseOnly in $true, $false) {
     foreach ($modalResult in $true, $false) {
-        $CancelIsDefault = $false
+        $CancelIsDefault = $false; $AlternativeText = $null
         $btnConfirm = [pscustomobject]@{ Visibility = 'Visible'; IsEnabled = $true; IsDefault = $true; Handler = $null }
         $btnConfirm | Add-Member ScriptMethod Add_Click { param($handler) $this.Handler = $handler }
         $btnCancel = [pscustomobject]@{ IsDefault = $false; FocusCount = 0 }
@@ -153,7 +157,8 @@ Write-Host "PASS: $($script:DialogChecks - $beforeActionChecks) production dialo
 
 # Run the actual XAML preparation and post-load text assignments. Only WPF
 # construction is modeled, using controls named by the production XAML itself.
-function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
+function Start-PanelDiagnostics([string] $Action) { $script:DiagnosticsAction = $Action }
+function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText, [bool] $DataConflict = $false) {
     $definition = $panelAst.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $FunctionName
     }, $false)
@@ -174,6 +179,10 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
     $SubTitle = if ($OptionalText) { $literalMessage } else { $null }
     $ConfirmText = $literalMessage; $CancelText = $literalMessage
     $IsDanger = $true; $IsWarning = $false; $IsError = $OptionalText
+    # A start refused access offers Repair permissions beside diagnostics; a start
+    # that found two copies of the data offers Choose data in the same place.
+    $OfferPermissionRepair = $OptionalText -and -not $DataConflict
+    $OfferDataConflict = $OptionalText -and $DataConflict
     $flowDirection = if ($script:GesherUiLanguage -eq 'he') { 'RightToLeft' } else { 'LeftToRight' }
     . ([scriptblock]::Create(($statements[0..($loadAt - 1)] | ForEach-Object { $_.Extent.Text }) -join [Environment]::NewLine))
     $viewName = if ($FunctionName -eq 'Show-ModernConfirmDialog') { 'confirm' } else { 'message' }
@@ -184,11 +193,23 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
             Text = $element.GetAttribute('Text')
             Content = $element.GetAttribute('Content')
             Visibility = $element.GetAttribute('Visibility')
+            MaxHeight = [double]::PositiveInfinity
+            Handler = $null
         }
+        $controls[$element.GetAttribute('Name')] | Add-Member -MemberType ScriptMethod -Name Add_Click -Value { param($handler) $this.Handler = $handler }
     }
-    $dialog = [pscustomobject]@{ Title = $dialogXaml.DocumentElement.GetAttribute('Title'); Controls = $controls; Resources = @{} }
+    # The dialog fits the work area (#781): model the window sizes the XAML declares.
+    $declaredWidth = $dialogXaml.DocumentElement.GetAttribute('Width')
+    $dialog = [pscustomobject]@{
+        Title = $dialogXaml.DocumentElement.GetAttribute('Title'); Controls = $controls; Resources = @{}
+        Width = $(if ($declaredWidth) { [double]$declaredWidth } else { [double]::NaN })
+        MaxHeight = [double]::PositiveInfinity
+    }
     $dialog | Add-Member -MemberType ScriptMethod -Name FindName -Value { param($name) $this.Controls[$name] }
     . ([scriptblock]::Create(($statements[($loadAt + 1)..($ownerAt - 1)] | ForEach-Object { $_.Extent.Text }) -join [Environment]::NewLine))
+    $workArea = [System.Windows.SystemParameters]::WorkArea
+    Assert-Dialog (-not ($dialog.Width -gt $workArea.Width)) 'Dialog fits the work area width'
+    if ($viewName -eq 'confirm') { Assert-Dialog ($dialog.MaxHeight -le $workArea.Height) 'Confirmation fits the work area height' }
     Assert-Dialog ($dialog.Title -ceq $Title) 'Dialog title retains literal braces, XML characters and all whitespace'
     Assert-Dialog ($dialog.FindName('DialogMessage').Text -ceq $Message) 'Dialog message retains CRLF, LF, tab and literal markup'
     if ($FunctionName -eq 'Show-ModernConfirmDialog') {
@@ -204,6 +225,25 @@ function Test-PreparedDialogText([string] $FunctionName, [bool] $OptionalText) {
         }
     } else {
         Assert-Dialog ($dialog.FindName('BtnOk').Content -ceq (Get-GesherText 'cp_dialog_ok')) 'Message action retains the actual localized label'
+        $diagnostics = $dialog.FindName('BtnDiagnostics')
+        if ($OptionalText) {
+            Assert-Dialog ($diagnostics.Visibility -eq 'Visible' -and $null -ne $diagnostics.Handler) 'Error dialog offers diagnostics'
+            $script:DiagnosticsAction = $null
+            & $diagnostics.Handler
+            Assert-Dialog ($script:DiagnosticsAction -ceq 'Export') 'Error action invokes full diagnostics export'
+        } else {
+            Assert-Dialog ($diagnostics.Visibility -eq 'Collapsed' -and $null -eq $diagnostics.Handler) 'Information dialog does not offer error diagnostics'
+        }
+        $repair = $dialog.FindName('BtnRepair')
+        if ($OfferPermissionRepair) {
+            Assert-Dialog ($repair.Visibility -eq 'Visible' -and $repair.Content -ceq (Get-GesherText 'cp_btn_repair_permissions') -and
+                $null -ne $repair.Handler -and -not $choice.Repair) 'A refused start offers Repair permissions with its localized label'
+        } elseif ($OfferDataConflict) {
+            Assert-Dialog ($repair.Visibility -eq 'Visible' -and $repair.Content -ceq (Get-GesherText 'cp_btn_choose_data') -and
+                $null -ne $repair.Handler -and -not $choice.Repair) 'A start with two copies of the data offers Choose data with its localized label'
+        } else {
+            Assert-Dialog ($repair.Visibility -eq 'Collapsed' -and $null -eq $repair.Handler) 'Other messages do not offer Repair permissions'
+        }
     }
 }
 $beforeTextChecks = $script:DialogChecks
@@ -212,6 +252,7 @@ foreach ($language in 'en', 'he') {
     foreach ($optional in $true, $false) {
         Test-PreparedDialogText 'Show-ModernConfirmDialog' $optional
         Test-PreparedDialogText 'Show-ModernMessageDialog' $optional
+        if ($optional) { Test-PreparedDialogText 'Show-ModernMessageDialog' $true $true }
     }
 }
 Write-Host "PASS: $($script:DialogChecks - $beforeTextChecks) production dialog text preparation checks"

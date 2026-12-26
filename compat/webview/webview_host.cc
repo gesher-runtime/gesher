@@ -1,8 +1,24 @@
 // Gesher: the WebView2 host behind android.webkit.WebView (webview_host.h,
 // docs/webview.md).
 
+// Winsock's headers must come before <windows.h>, which webview_host.h's
+// headers include (without WIN32_LEAN_AND_MEAN in the probe's build,
+// <windows.h> would bring the old winsock.h first). winsock2.h includes
+// <windows.h> itself, so GDI, which webview2_sdk.h needs and the main build's
+// NOGDI leaves out, is let in here as webview2_sdk.h lets it in.
+#ifdef NOGDI
+#undef NOGDI
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+
 #include "webview_host.h"
 #include "owned_stream.h"
+#include "../net/desktop_proxy_settings.h"
+#include "../net/desktop_resources_snapshot.h"
+#include "../net/system_resolver.h"
 
 #include <shobjidl.h>
 #include <bcrypt.h>
@@ -15,6 +31,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -22,6 +39,36 @@
 namespace gesher::webview {
 
 namespace {
+
+void ScheduleControllerAdvance(bool completed);
+void DrainControllerAdvance();
+bool g_controller_advance_pending = false;
+bool g_controller_completed_pending = false;
+unsigned g_controller_callback_depth = 0;
+bool g_controller_advance_deferred = false;
+bool g_controller_completion_deferred = false;
+struct ControllerCallbackScope {
+  ControllerCallbackScope() { ++g_controller_callback_depth; }
+  ~ControllerCallbackScope() {
+    if (--g_controller_callback_depth == 0 && g_controller_advance_deferred) {
+      const bool completed = g_controller_completion_deferred;
+      g_controller_advance_deferred = g_controller_completion_deferred = false;
+      ScheduleControllerAdvance(completed);
+    }
+  }
+};
+
+// A CDP/script/resource completion can pump STA messages just like a
+// controller callback. Apply the lease to every SDK handler in this host.
+template <typename I, typename F>
+Com<I> HostCallback(REFIID iid, F&& fn) {
+  return Callback<I>(iid, [fn = std::forward<F>(fn)](auto... args) mutable -> HRESULT {
+    ControllerCallbackScope callback;
+    return fn(args...);
+  });
+}
+#undef GESHER_CALLBACK
+#define GESHER_CALLBACK(I, ...) ::gesher::webview::HostCallback<I>(IID_##I, __VA_ARGS__)
 
 constexpr UINT kRunTask = WM_APP + 1;
 constexpr UINT kShutdownTask = WM_APP + 2;
@@ -72,6 +119,7 @@ bool g_cleanup_queued = false;
 bool g_shutdown_ok = false;
 bool g_thread_ready = false;
 bool g_owner_cleanup_ok = false;  // only the WebView STA writes this
+bool g_retired_service_cleanup_ok = true;  // failures survive a later service replacement
 ATOM g_task_class = 0, g_container_class = 0, g_parking_class = 0;
 bool (*g_thread_exit)() = nullptr;
 
@@ -187,6 +235,12 @@ bool DestroyThreadWindows() {
 }
 
 DWORD WINAPI ThreadMain(void* ready) {
+  // Window's class initialization establishes this same process DPI policy.
+  // A WebView can precede the Activity's first window: establish it before
+  // our parking window and WebView2 snapshot the old default. Changing the
+  // process default afterwards makes the next controller fail INVALID_STATE.
+  // If a manifest/earlier caller already set it, Windows keeps that policy.
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   HWND tasks = nullptr;
   if (SUCCEEDED(apartment)) {
@@ -226,6 +280,9 @@ DWORD WINAPI ThreadMain(void* ready) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
+      // COM can pump posted tasks after our callback returns but before the
+      // SDK's dispatch frame unwinds. Only this outer loop starts controllers.
+      DrainControllerAdvance();
     }
   }
   bool ok = DestroyThreadWindows() && g_owner_cleanup_ok;
@@ -323,6 +380,81 @@ std::wstring Hex(HRESULT hr) {
   return buf;
 }
 
+// ProcessFailed's detail, for the log (docs/webview.md, "A failed WebView2
+// process"): what the runtime says about the failure, each field only when its
+// interface is there and gives it, space-separated, in this order, e.g.
+//   reason=3 exit=0xc0000005 process=... module_file=foo.dll module=C:\...\foo.dll
+//   crash_reports=C:\...\reports
+// ICoreWebView2ProcessFailedEventArgs2: the reason (COREWEBVIEW2_PROCESS_FAILED_REASON:
+// crashed, terminated, launch failed, out of memory...), the exit code (an NTSTATUS
+// such as 0xc0000022 when the sandbox denied it) and which process it was.
+// ICoreWebView2ProcessFailedEventArgs3: the module the crash happened in, when the
+// runtime knows it: its file name alone (module_file) and its full path (module).
+// ICoreWebView2Environment11 (of `env`, the failed WebView's environment): the
+// folder Crashpad writes this environment's crash reports to, only for a browser
+// or renderer exit or a crash, not for every utility, GPU or unresponsive event.
+// The path fields come last: the filtered diagnostics export
+// (tools/package/gesher-diagnostics-filter.ps1) cuts a line from its first path
+// to its end, so what comes before them, module_file included, stays there.
+// Only reads: nothing here changes how a failure is handled.
+std::wstring ProcessFailedDetail(ICoreWebView2ProcessFailedEventArgs* args,
+                                 ICoreWebView2Environment* env) {
+  std::wstring detail;
+  auto add = [&detail](const wchar_t* key, const std::wstring& value) {
+    if (!detail.empty()) detail += L' ';
+    detail += key;
+    detail += L'=';
+    detail += value;
+  };
+  if (args == nullptr) return detail;
+  COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+  if (FAILED(args->get_ProcessFailedKind(&kind)))
+    kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+  bool crashed = false;
+  Com<ICoreWebView2ProcessFailedEventArgs2> failed;
+  if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2,
+                                     reinterpret_cast<void**>(failed.Put()))) &&
+      failed) {
+    COREWEBVIEW2_PROCESS_FAILED_REASON reason = COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+    int exit_code = 0;
+    CoString description;
+    if (SUCCEEDED(failed->get_Reason(&reason))) {
+      add(L"reason", std::to_wstring(static_cast<int>(reason)));
+      crashed = reason == COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED;
+    }
+    if (SUCCEEDED(failed->get_ExitCode(&exit_code)))
+      add(L"exit", Hex(static_cast<HRESULT>(exit_code)));
+    if (SUCCEEDED(failed->get_ProcessDescription(description.Put())) && !description.str().empty())
+      add(L"process", description.str());
+  }
+  Com<ICoreWebView2ProcessFailedEventArgs3> failed3;
+  if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs3,
+                                     reinterpret_cast<void**>(failed3.Put()))) &&
+      failed3) {
+    CoString module;
+    if (SUCCEEDED(failed3->get_FailureSourceModulePath(module.Put())) && !module.str().empty()) {
+      const std::wstring path = module.str();
+      const size_t slash = path.find_last_of(L"\\/");
+      const std::wstring file = slash == std::wstring::npos ? path : path.substr(slash + 1);
+      if (!file.empty()) add(L"module_file", file);
+      add(L"module", path);
+    }
+  }
+  const bool browser_or_renderer =
+      kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ||
+      kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+  Com<ICoreWebView2Environment11> env11;
+  if ((browser_or_renderer || crashed) && env != nullptr &&
+      SUCCEEDED(env->QueryInterface(IID_ICoreWebView2Environment11,
+                                    reinterpret_cast<void**>(env11.Put()))) &&
+      env11) {
+    CoString reports;
+    if (SUCCEEDED(env11->get_FailureReportFolderPath(reports.Put())) && !reports.str().empty())
+      add(L"crash_reports", reports.str());
+  }
+  return detail;
+}
+
 // --- The environment -------------------------------------------------------
 
 std::mutex g_config_mutex;
@@ -418,6 +550,185 @@ class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions,
   std::wstring target_ = L"86.0.616.0";
 };
 
+// What this process's app may reach (net::desktop_proxy::Reach): the logical
+// grants on its AppContainer token (the capabilities gesherInternet, gesherLan
+// and gesherHostLoopback, which NativeNetworkPolicy's WFP rules follow, as the
+// broker reads them in brokered_network.cc), the PC's names, its addresses
+// and on-link prefixes when an address needs them, and the system resolver
+// for a proxy's name (system_resolver.h). A process outside
+// an AppContainer (an unisolated app) is not restricted by Gesher's rules. A
+// token that cannot be read grants nothing: a judged proxy then gets no
+// switches, as before the desktop settings were given.
+bool TokenCapability(const TOKEN_GROUPS& groups, const wchar_t* name) {
+  using Derive = BOOL(WINAPI*)(LPCWSTR, PSID**, DWORD*, PSID**, DWORD*);
+  const HMODULE module = GetModuleHandleW(L"kernelbase.dll");
+  const auto derive = module ? reinterpret_cast<Derive>(reinterpret_cast<void*>(
+      GetProcAddress(module, "DeriveCapabilitySidsFromName"))) : nullptr;
+  PSID* group_sids = nullptr;
+  PSID* capability_sids = nullptr;
+  DWORD group_count = 0, capability_count = 0;
+  if (!derive || !derive(name, &group_sids, &group_count, &capability_sids, &capability_count)) return false;
+  bool found = false;
+  for (DWORD i = 0; i < groups.GroupCount && capability_sids && capability_count; ++i) {
+    const auto& group = groups.Groups[i];
+    if ((group.Attributes & SE_GROUP_ENABLED) && !(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) &&
+        EqualSid(group.Sid, capability_sids[0]))
+      found = true;
+  }
+  for (DWORD i = 0; group_sids && i < group_count; ++i) LocalFree(group_sids[i]);
+  LocalFree(group_sids);
+  for (DWORD i = 0; capability_sids && i < capability_count; ++i) LocalFree(capability_sids[i]);
+  LocalFree(capability_sids);
+  return found;
+}
+
+bool HostNetwork(net::desktop_proxy::HostNetwork* network) {
+  using Addresses = NETIO_STATUS(WINAPI*)(ADDRESS_FAMILY, PMIB_UNICASTIPADDRESS_TABLE*);
+  using Routes = NETIO_STATUS(WINAPI*)(ADDRESS_FAMILY, PMIB_IPFORWARD_TABLE2*);
+  using Free = void(WINAPI*)(PVOID);
+  static const HMODULE module = LoadLibraryExW(L"iphlpapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  const auto procedure = [](const char* name) {
+    return module ? reinterpret_cast<void*>(GetProcAddress(module, name)) : nullptr;
+  };
+  const auto addresses = reinterpret_cast<Addresses>(procedure("GetUnicastIpAddressTable"));
+  const auto routes = reinterpret_cast<Routes>(procedure("GetIpForwardTable2"));
+  const auto release = reinterpret_cast<Free>(procedure("FreeMibTable"));
+  if (!addresses || !routes || !release) return false;
+  const auto convert = [](const SOCKADDR_INET& in, net::desktop_proxy::Address* out) {
+    if (in.si_family == AF_INET) {
+      *out = {4, {}};
+      memcpy(out->bytes.data(), &in.Ipv4.sin_addr, 4);
+      return true;
+    }
+    if (in.si_family == AF_INET6) {
+      *out = {6, {}};
+      memcpy(out->bytes.data(), &in.Ipv6.sin6_addr, 16);
+      return true;
+    }
+    return false;
+  };
+  PMIB_UNICASTIPADDRESS_TABLE unicast = nullptr;
+  if (addresses(AF_UNSPEC, &unicast) != NO_ERROR || !unicast) return false;
+  for (ULONG i = 0; i < unicast->NumEntries && i < 16384; ++i) {
+    net::desktop_proxy::Address address;
+    if (convert(unicast->Table[i].Address, &address)) network->addresses.push_back(address);
+  }
+  release(unicast);
+  PMIB_IPFORWARD_TABLE2 table = nullptr;
+  if (routes(AF_UNSPEC, &table) != NO_ERROR || !table) return false;
+  for (ULONG i = 0; i < table->NumEntries && i < 16384; ++i) {
+    const auto& row = table->Table[i];
+    net::desktop_proxy::Address next_hop;
+    if (!row.DestinationPrefix.PrefixLength || !convert(row.NextHop, &next_hop) ||
+        next_hop.bytes != std::array<uint8_t, 16>{})
+      continue;
+    net::desktop_proxy::Prefix prefix;
+    if (convert(row.DestinationPrefix.Prefix, &prefix.address)) {
+      prefix.bits = row.DestinationPrefix.PrefixLength;
+      network->on_link.push_back(prefix);
+    }
+  }
+  release(table);
+  return true;
+}
+
+net::desktop_proxy::Reach ProcessReach() {
+  net::desktop_proxy::Reach reach;
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    DWORD contained = 0, size = 0;
+    if (GetTokenInformation(token, TokenIsAppContainer, &contained, sizeof(contained), &size)) {
+      if (!contained) {
+        reach.unrestricted = true;
+      } else {
+        size = 0;
+        GetTokenInformation(token, TokenCapabilities, nullptr, 0, &size);
+        std::vector<BYTE> bytes(size >= offsetof(TOKEN_GROUPS, Groups) && size <= 65536 ? size : 0);
+        if (!bytes.empty() && GetTokenInformation(token, TokenCapabilities, bytes.data(), size, &size)) {
+          const auto& groups = *reinterpret_cast<const TOKEN_GROUPS*>(bytes.data());
+          if (groups.GroupCount <= 256 &&
+              bytes.size() >= offsetof(TOKEN_GROUPS, Groups) + groups.GroupCount * sizeof(SID_AND_ATTRIBUTES)) {
+            reach.internet = TokenCapability(groups, L"gesherInternet");
+            reach.private_network = TokenCapability(groups, L"gesherLan");
+            reach.host_loopback = TokenCapability(groups, L"gesherHostLoopback");
+          }
+        }
+      }
+    }
+    CloseHandle(token);
+  }
+  for (const auto format : {ComputerNameNetBIOS, ComputerNameDnsHostname, ComputerNameDnsFullyQualified,
+                            ComputerNamePhysicalNetBIOS, ComputerNamePhysicalDnsHostname,
+                            ComputerNamePhysicalDnsFullyQualified}) {
+    wchar_t name[256];
+    DWORD length = static_cast<DWORD>(std::size(name));
+    if (GetComputerNameExW(format, name, &length) && length) reach.host_names.emplace_back(name, length);
+  }
+  reach.host_network = HostNetwork;
+  // A proxy's name is judged by the addresses it resolves to here, in the
+  // app's own AppContainer as Chromium would resolve it; all names of the
+  // settings share 1.5 seconds, after which a name is judged by the name.
+  reach.resolve = net::desktop_proxy::SystemResolver(1500);
+  return reach;
+}
+
+// In the protected runtime WebView2 runs under the private runtime account,
+// whose own Windows proxy settings are not the user's. The desktop user's
+// settings, which the authority publishes for the app (proxy.properties, also
+// Android's default proxy: WindowsProxy.java), become Chromium's switches, so
+// a protected app's WebView uses the same proxy (a local content filter's
+// included) as the user's browser. Only proxy switches are added. Outside the
+// protected runtime (no publication) nothing is added: WebView2 reads the
+// user's own settings itself. The switches are fixed when the environment is
+// created: a later change of the settings applies after the app restarts
+// (docs/webview.md).
+std::wstring DesktopProxyArguments() {
+  std::map<std::wstring, std::string> files;
+  net::desktop_resources::Failure failure;
+  // The authority republishes the desktop resources every 60 seconds and on
+  // request; during that refresh the publication is not ready, or its
+  // generation changes while it is read. Snapshot retries briefly itself; wait
+  // up to 2 seconds for the refresh to finish, as the switches are given once.
+  const ULONGLONG deadline = GetTickCount64() + 2000;
+  auto snapshot = net::desktop_resources::Snapshot({L"proxy.properties"}, &files, &failure);
+  while (snapshot == net::desktop_resources::Result::kInvalid && GetTickCount64() < deadline &&
+         (!strcmp(failure.stage, "not ready") || !strcmp(failure.stage, "generation changed") ||
+          failure.error == ERROR_SHARING_VIOLATION)) {
+    Sleep(50);
+    files.clear();
+    failure = {};
+    snapshot = net::desktop_resources::Snapshot({L"proxy.properties"}, &files, &failure);
+  }
+  if (snapshot == net::desktop_resources::Result::kAbsent) return {};
+  if (snapshot != net::desktop_resources::Result::kReady) {
+    fprintf(stderr, "gesher-webview: the desktop proxy settings could not be read (%s, error %lu); "
+            "WebView2 uses the runtime account's settings\n", failure.stage,
+            static_cast<unsigned long>(failure.error));
+    return {};
+  }
+  std::map<std::string, std::wstring> properties;
+  if (!net::desktop_resources::Properties(files[L"proxy.properties"], &properties) ||
+      !properties.contains("autoDetect") || !properties.contains("autoConfigUrl") ||
+      !properties.contains("proxy") || !properties.contains("bypass")) {
+    fprintf(stderr, "gesher-webview: the desktop proxy settings are malformed; "
+            "WebView2 uses the runtime account's settings\n");
+    return {};
+  }
+  net::desktop_proxy::Settings settings;
+  settings.auto_detect = properties["autoDetect"] == L"true";
+  settings.pac_url = properties["autoConfigUrl"];
+  settings.proxy = properties["proxy"];
+  settings.bypass = properties["bypass"];
+  // A proxy or PAC script this app's network rules block (a LAN proxy
+  // without the LAN grant, the PC's own name or address without the
+  // PC-localhost grant) gets no switches: the WebView uses the runtime
+  // account's own settings, as before (docs/webview.md).
+  std::wstring arguments;
+  const auto mode = net::desktop_proxy::ChromiumArguments(settings, ProcessReach(), &arguments);
+  fprintf(stderr, "gesher-webview: the desktop proxy settings: %s\n", net::desktop_proxy::ModeName(mode));
+  return arguments;
+}
+
 // Calls fn with the environment (or null and the error), creating it first.
 // The WebView thread.
 void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn) {
@@ -436,18 +747,30 @@ void WithEnvironment(std::function<void(ICoreWebView2Environment*, HRESULT)> fn)
   }
   g_env_waiting.push_back(std::move(fn));
   g_env_state = EnvState::kCreating;
-  std::wstring user_data, args;
+  std::wstring user_data, args, proxy;
   {
     std::lock_guard<std::mutex> lock(g_config_mutex);
     user_data = g_user_data;
     args = g_browser_args;
-    if (!g_proxy_args.empty()) args = args.empty() ? g_proxy_args : args + L" " + g_proxy_args;
+    proxy = g_proxy_args;
     g_env_started = true;
   }
+  // An app's ProxyController override comes first, as on Android; without
+  // one, the desktop user's settings in the protected runtime.
+  if (proxy.empty()) proxy = DesktopProxyArguments();
+  if (!proxy.empty()) args = args.empty() ? proxy : args + L" " + proxy;
   // Chromium stops drawing windows it thinks are covered or off the desktop
   // (tests show windows off it); an app's WebView draws whenever it is shown.
+  // Android's accessibility bridge consumes Chromium's native UIA provider.
+  // Its MSAA proxy omits heading/ARIA metadata on the AppContainer route.
+  // Explicitly request the real provider on runtimes where it is opt-in:
+  // https://chromium.googlesource.com/chromium/src/+/main/docs/accessibility/browser/uiautomation.md
   std::wstring all = L"--disable-features=CalculateNativeWinOcclusion "
-                     L"--disable-backgrounding-occluded-windows";
+                     L"--disable-backgrounding-occluded-windows "
+                     L"--enable-features=UiaProvider";
+  // UIA activates the accessibility tree when a real client requests it.
+  // Forcing complete mode globally also expands large editable values on old
+  // runtimes and can stall a real form submission before it reaches the server.
   if (!args.empty()) all += L" " + args;
   Com<ICoreWebView2EnvironmentOptions> options(new EnvironmentOptions(all), false);
   auto finish = [](HRESULT hr, ICoreWebView2Environment* env) {
@@ -494,6 +817,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
   bool failed = false;
   bool destroyed = false;
   bool closing = false;
+  // Its browser process exited (ProcessFailed): its CoreWebView2 no longer works.
+  bool browser_exited = false;
   std::vector<std::function<void(Impl*)>> pending;  // until ready
 
   Settings settings;
@@ -671,6 +996,7 @@ bool FinishDestroy(const std::shared_ptr<Impl>& impl);
 void ReadyController(const std::shared_ptr<Impl>& impl);
 void StartNetworkObserver(const std::shared_ptr<Impl>& impl);
 void StartAuthBroker(const std::shared_ptr<Impl>& impl);
+void ControllerSetupFinished(Impl* impl);
 std::shared_ptr<Impl> g_service;  // a hidden host for cookies and data, when no WebView exists
 
 // This path is reserved on every origin, including absent/stale capabilities.
@@ -718,8 +1044,11 @@ void CancelBridgeRequests(Impl* impl) {
   }
 }
 
+void ExpireAuthInstall(ULONGLONG now);
+
 void CALLBACK BridgeTimeouts(HWND, UINT, UINT_PTR, DWORD) {
   ULONGLONG now = GetTickCount64();
+  ExpireAuthInstall(now);
   for (Impl* impl : g_live) {
     if (impl->auth_setup_pending && now >= impl->auth_setup_deadline) {
       impl->auth_setup_pending = false;
@@ -996,6 +1325,7 @@ void Fail(Impl* impl, HRESULT hr, const std::wstring& what) {
   auto waiting = std::move(impl->service_waiting);
   impl->service_waiting.clear();
   for (auto& w : waiting) w(nullptr);
+  ControllerSetupFinished(impl);
 }
 
 // Runs fn on the WebView thread once the host is ready (dropped if it fails
@@ -1205,6 +1535,7 @@ class Bridge final : public IDispatch {
   }
   HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* params,
                                    VARIANT* result, EXCEPINFO*, UINT*) override {
+    ControllerCallbackScope callback;
     UINT argc = params != nullptr ? params->cArgs : 0;
     if (getenv("GESHER_WEBVIEW_DEBUG") != nullptr) {
       fprintf(stderr, "gesher-webview: bridge Invoke(dispid %ld, flags %u, %u args)%s\n",
@@ -1923,13 +2254,26 @@ bool AddHandlers(const std::shared_ptr<Impl>& shared) {
                         COREWEBVIEW2_PROCESS_FAILED_KIND kind =
                             COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
                         args->get_ProcessFailedKind(&kind);
+                        std::wstring detail = ProcessFailedDetail(args, impl->env.get());
+                        // The browser process ended with this environment: a WebView the app
+                        // creates from now on (after handling onRenderProcessGone) needs a
+                        // new environment, as WebView2's own samples recreate it after a
+                        // browser exit. Gesher itself recreates no WebView of the app's.
+                        if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+                          impl->browser_exited = true;
+                          if (g_env_state == EnvState::kReady && impl->env.get() == g_env.get()) {
+                            g_env.Reset();
+                            g_env_state = EnvState::kNone;
+                            g_env_error = S_OK;
+                          }
+                        }
                         impl->auth_ready = false;
                         impl->auth_setup_pending = false;
                         impl->listener->OnNetworkEvent(L"auth-unavailable", L"{\"reason\":\"process-failed\"}");
                         impl->network_capture = false;
                         impl->network_navigations.clear();
                         impl->listener->OnNetworkEvent(L"clear", L"{}");
-                        impl->Report(kProcessFailed, 0, static_cast<int32_t>(kind));
+                        impl->Report(kProcessFailed, 0, static_cast<int32_t>(kind), detail);
                         return S_OK;
                       })
           .get(),
@@ -2118,6 +2462,7 @@ void ReadyController(const std::shared_ptr<Impl>& impl) {
   auto waiting = std::move(impl->service_waiting);
   impl->service_waiting.clear();
   for (auto& w : waiting) w(impl->webview.get());
+  ControllerSetupFinished(impl.get());
 }
 
 void StartNetworkObserver(const std::shared_ptr<Impl>& impl) {
@@ -2174,7 +2519,11 @@ constexpr wchar_t kAuthExtensionId[] = L"njmgmkjdhpmipobhjndpkbpegchdmpge";
 enum class AuthInstall { kNone, kPending, kReady, kFailed };
 AuthInstall g_auth_install = AuthInstall::kNone;
 HRESULT g_auth_install_error = S_OK;
+ULONGLONG g_auth_install_deadline = 0;
 std::vector<std::weak_ptr<Impl>> g_auth_install_waiters;
+void NextController();
+void ScheduleControllerAdvance(bool completed);
+
 
 std::wstring AuthExtensionDirectory() {
   std::wstring executable(32768, L'\0');
@@ -2187,14 +2536,26 @@ std::wstring AuthExtensionDirectory() {
 }
 
 void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
+  ControllerCallbackScope callback;
+  TraceNavigation(0, "event=auth-installed hr=%ld state=%d callback-depth=%u",
+                  static_cast<long>(hr), static_cast<int>(g_auth_install), g_controller_callback_depth);
+  if (g_auth_install != AuthInstall::kPending) return;
   BOOL enabled = FALSE;
   CoString id;
   if (SUCCEEDED(hr) && (!extension || FAILED(extension->get_Id(id.Put()))
       || id.str() != kAuthExtensionId || FAILED(extension->get_IsEnabled(&enabled)) || !enabled)) {
     hr = E_ACCESSDENIED;
   }
+  if (FAILED(hr) && NavigationTracing()) {
+    const auto manifest = AuthExtensionDirectory() + L"\\manifest.json";
+    const DWORD attributes = GetFileAttributesW(manifest.c_str());
+    const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    TraceNavigation(0, "event=auth-extension-install hr=%ld manifest-attributes=%lu manifest-error=%lu",
+                    static_cast<long>(hr), static_cast<unsigned long>(attributes), static_cast<unsigned long>(error));
+  }
   g_auth_install = SUCCEEDED(hr) ? AuthInstall::kReady : AuthInstall::kFailed;
   g_auth_install_error = hr;
+  g_auth_install_deadline = 0;
   auto waiting = std::move(g_auth_install_waiters);
   g_auth_install_waiters.clear();
   for (auto& weak : waiting) {
@@ -2203,6 +2564,14 @@ void AuthInstalled(HRESULT hr, ICoreWebView2BrowserExtension* extension) {
       impl->Report(kAuthExtension, 0, hr, SUCCEEDED(hr) ? kAuthExtensionId : L"");
     }
   }
+  // Leave the profile mutation's completion callback before starting another
+  // controller. Closing admission still drains the already accepted queue.
+  ScheduleControllerAdvance(false);
+}
+
+void ExpireAuthInstall(ULONGLONG now) {
+  if (g_auth_install == AuthInstall::kPending && now >= g_auth_install_deadline)
+    AuthInstalled(HRESULT_FROM_WIN32(ERROR_TIMEOUT), nullptr);
 }
 
 void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
@@ -2229,6 +2598,7 @@ void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
   g_auth_install_waiters.emplace_back(impl);
   if (g_auth_install == AuthInstall::kPending) return;
   g_auth_install = AuthInstall::kPending;
+  g_auth_install_deadline = impl->auth_setup_deadline;
   Com<ICoreWebView2_13> modern;
   Com<ICoreWebView2Profile> profile;
   Com<ICoreWebView2Profile7> extensions;
@@ -2254,11 +2624,44 @@ void StartAuthBroker(const std::shared_ptr<Impl>& impl) {
 
 void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
                   ICoreWebView2Controller* controller) {
+  TraceNavigation(impl->trace_id, "event=controller-callback hr=%ld controller=%d destroyed=%d thread=%lu",
+                  static_cast<long>(hr), controller != nullptr, impl->destroyed,
+                  static_cast<unsigned long>(GetCurrentThreadId()));
   if (impl->destroyed) {
     if (controller != nullptr) controller->Close();
     return;
   }
   if (FAILED(hr) || controller == nullptr) {
+    if (NavigationTracing()) {
+      DWORD window_process = 0;
+      const DWORD window_thread = GetWindowThreadProcessId(impl->container, &window_process);
+      TraceNavigation(impl->trace_id,
+          "event=controller-failure container-valid=%d window-thread=%lu window-own-process=%d auth-install=%d",
+          IsWindow(impl->container), static_cast<unsigned long>(window_thread),
+          window_process == GetCurrentProcessId(), static_cast<int>(g_auth_install));
+      // The same factory environment is already logged at creation. Observe
+      // the real existing browser, rather than infer a profile-option mismatch
+      // or browser death from ERROR_INVALID_STATE alone. No paths or URLs.
+      unsigned observed = 0;
+      for (auto* live : g_live) {
+        if (!live->webview) continue;
+        if (observed++ == 8) break;
+        UINT32 browser = 0;
+        const HRESULT queried = live->webview->get_BrowserProcessId(&browser);
+        DWORD exit = 0, status = ERROR_SUCCESS;
+        HANDLE process = browser ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, browser) : nullptr;
+        if (!process) status = browser ? GetLastError() : ERROR_NOT_FOUND;
+        else {
+          if (!GetExitCodeProcess(process, &exit)) status = GetLastError();
+          CloseHandle(process);
+        }
+        TraceNavigation(impl->trace_id,
+            "event=controller-browser-state existing-host=%llu browser-pid=%lu query-hr=%ld process-status=%lu exit=%lu ready=%d",
+            static_cast<unsigned long long>(live->trace_id), static_cast<unsigned long>(browser),
+            static_cast<long>(queried), static_cast<unsigned long>(status),
+            static_cast<unsigned long>(exit), live->ready);
+      }
+    }
     Fail(impl.get(), FAILED(hr) ? hr : E_FAIL, L"CreateCoreWebView2Controller");
     return;
   }
@@ -2291,20 +2694,124 @@ void OnController(const std::shared_ptr<Impl>& impl, HRESULT hr,
 }
 
 // Controller creations waiting for the one in progress (the WebView thread).
-std::deque<std::function<void()>> g_controller_queue;
+std::deque<std::shared_ptr<Impl>> g_controller_queue;
 bool g_controller_busy = false;
+std::weak_ptr<Impl> g_controller_initializing;
+void ControllerSetupFinished(Impl* impl) {
+  auto active = g_controller_initializing.lock();
+  if (active && active.get() == impl) {
+    g_controller_initializing.reset();
+    ScheduleControllerAdvance(false);
+  }
+}
+void ControllerDone();
 
-void NextController() {
-  if (g_controller_busy || g_controller_queue.empty()) return;
-  std::function<void()> next = std::move(g_controller_queue.front());
+void AdvanceController() {
+  // Runtime 131 returned ERROR_INVALID_STATE for a second controller while
+  // the first controller's asynchronous extension install mutated this profile.
+  // This is the existing setup deadline, with no controller retry or fallback.
+  if (g_controller_queue.empty()) return;
+  if (g_controller_callback_depth) { ScheduleControllerAdvance(false); return; }
+  if (g_controller_busy || g_auth_install == AuthInstall::kPending) return;
+  // Extension registration can finish before its worker and DevTools setup.
+  // Serialize the complete admitted startup, through Ready/failure/cancel,
+  // rather than opening another controller during profile initialization.
+  if (!g_controller_initializing.expired()) return;
+  auto impl = std::move(g_controller_queue.front());
   g_controller_queue.pop_front();
+  g_controller_initializing = impl;
   g_controller_busy = true;
-  next();
+  if (impl->destroyed || !impl->env) {
+    ControllerSetupFinished(impl.get());
+    ControllerDone();
+    return;
+  }
+  if (NavigationTracing()) {
+    const DWORD saved_error = GetLastError();
+    HANDLE thread_token = nullptr;
+    const DWORD token_status = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &thread_token)
+        ? ERROR_SUCCESS : GetLastError();
+    if (thread_token) CloseHandle(thread_token);
+    TraceNavigation(impl->trace_id,
+        "event=controller-create queued=%llu thread=%lu callback-depth=%u same-environment=%d thread-token-status=%lu",
+        static_cast<unsigned long long>(g_controller_queue.size()),
+        static_cast<unsigned long>(GetCurrentThreadId()), g_controller_callback_depth,
+        impl->env.get() == g_env.get(), static_cast<unsigned long>(token_status));
+    SetLastError(saved_error);
+  }
+  ControllerCallbackScope creation;
+  HRESULT created = impl->env->CreateCoreWebView2Controller(
+      impl->container,
+      GESHER_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+                      [impl](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                        ControllerCallbackScope callback;
+                        OnController(impl, result, controller);
+                        ControllerDone();
+                        return S_OK;
+                      })
+          .get());
+  TraceNavigation(impl->trace_id, "event=controller-return hr=%ld", static_cast<long>(created));
+  if (FAILED(created)) {
+    Fail(impl.get(), created, L"CreateCoreWebView2Controller");
+    ControllerDone();
+  }
+}
+
+void ScheduleControllerAdvance(bool completed) {
+  // Posting alone is insufficient: an outgoing COM call in OnController can
+  // pump the STA and dispatch that message before the SDK callback unwinds.
+  if (g_controller_callback_depth) {
+    g_controller_advance_deferred = true;
+    g_controller_completion_deferred |= completed;
+    return;
+  }
+  // A synchronous COM call during setup can deliver the extension completion
+  // before the controller completion has returned. Keep its busy lease until
+  // this continuation runs, rather than creating another controller in that
+  // callback. Do not recursively enter the next creation from the completing
+  // call: CI observed ERROR_INVALID_STATE in that second creation.
+  auto task = std::make_unique<std::function<void()>>([completed] {
+    // A nested COM pump may dispatch this message even after callback depth
+    // returned to zero. Mark work only; ThreadMain drains after outer dispatch.
+    g_controller_advance_pending = true;
+    g_controller_completed_pending |= completed;
+  });
+  DWORD error = ERROR_NOT_READY;
+  {
+    std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    // This is completion of admitted work on the owner STA, not new public
+    // admission. Closing must still drain its accepted controller requests.
+    if (g_thread_ready && !g_cleanup_started) {
+      if (QueueTaskLocked(task.get())) {
+        task.release();
+        return;
+      }
+      error = GetLastError();
+    }
+  }
+  // Never fall back to creation inside the SDK callback if dispatch fails.
+  if (completed) g_controller_busy = false;
+  auto waiting = std::move(g_controller_queue);
+  g_controller_queue.clear();
+  for (auto& impl : waiting)
+    Fail(impl.get(), HRESULT_FROM_WIN32(error ? error : ERROR_NOT_READY),
+         L"Queue WebView controller continuation");
+  WakeShutdown();
 }
 
 void ControllerDone() {
-  g_controller_busy = false;
-  NextController();
+  ScheduleControllerAdvance(true);
+}
+
+void NextController() { ScheduleControllerAdvance(false); }
+
+void DrainControllerAdvance() {
+  if (!g_controller_advance_pending) return;
+  const bool completed = g_controller_completed_pending;
+  g_controller_advance_pending = g_controller_completed_pending = false;
+  if (completed) g_controller_busy = false;
+  AdvanceController();
+  WakeShutdown();
 }
 
 // The WebView thread.
@@ -2331,25 +2838,7 @@ void Start(const std::shared_ptr<Impl>& impl) {
     // One controller at a time: a second CreateCoreWebView2Controller while
     // one is pending fails with ERROR_INVALID_STATE (0x8007139f; ci run
     // 40129082164, an Activity with two WebViews).
-    g_controller_queue.push_back([impl] {
-      if (impl->destroyed || !impl->env) {
-        ControllerDone();
-        return;
-      }
-      HRESULT created = impl->env->CreateCoreWebView2Controller(
-          impl->container,
-          GESHER_CALLBACK(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
-                          [impl](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
-                            OnController(impl, result, controller);
-                            ControllerDone();
-                            return S_OK;
-                          })
-              .get());
-      if (FAILED(created)) {
-        Fail(impl.get(), created, L"CreateCoreWebView2Controller");
-        ControllerDone();
-      }
-    });
+    g_controller_queue.push_back(impl);
     NextController();
   });
 }
@@ -2357,11 +2846,24 @@ void Start(const std::shared_ptr<Impl>& impl) {
 // Calls fn with a CoreWebView2 of the process (a WebView's, or the hidden
 // service host's), or null when WebView2 is unavailable. The WebView thread.
 void WithCoreWebView(std::function<void(ICoreWebView2*)> fn) {
+  // Not a WebView whose browser process exited (one the app keeps after handling it).
   for (Impl* impl : g_live) {
-    if (impl->ready && impl->webview) {
+    if (impl->ready && impl->webview && !impl->browser_exited) {
       fn(impl->webview.get());
       return;
     }
+  }
+  // The hidden host's browser process exited too: retire it as TryShutdown does
+  // (here, outside its own ProcessFailed callback), so that a new one is created
+  // in a new environment instead of answering cookie and storage calls dead.
+  if (g_service && g_service->browser_exited && (g_service->ready || g_service->failed) &&
+      g_service->bridge_acknowledgments.empty()) {
+    g_service->closing = true;
+    g_service->bridge_guarded = false;
+    CancelBridgeRequests(g_service.get());
+    const bool cleaned = FinishDestroy(g_service);
+    g_retired_service_cleanup_ok = g_retired_service_cleanup_ok && cleaned;
+    g_service.reset();
   }
   if (!g_service) {
     g_service = std::make_shared<Impl>();
@@ -2406,16 +2908,22 @@ void Host::Configure(const std::wstring& user_data_folder, const std::wstring& b
   std::lock_guard<std::mutex> lock(g_config_mutex);
   if (g_configured) return;
   g_configured = true;
-  // Java's paths are drive-less (ADR 0010: /a/b is \a\b on the current
-  // drive); WebView2 wants a full Windows path.
+  // Java's same-drive paths are drive-less (ADR 0010); ADR 0045 spells
+  // another drive /mnt/<drive>/.... WebView2 needs the actual Windows path.
   std::wstring path = user_data_folder;
+  if (path.size() >= 6 && path.compare(0, 5, L"/mnt/") == 0 &&
+      ((path[5] >= L'a' && path[5] <= L'z') || (path[5] >= L'A' && path[5] <= L'Z')) &&
+      (path.size() == 6 || path[6] == L'/')) {
+    const wchar_t drive = path[5];
+    path = std::wstring(1, drive) + L":\\" + (path.size() > 7 ? path.substr(7) : L"");
+  }
   for (wchar_t& ch : path) {
     if (ch == L'/') ch = L'\\';
   }
   if (!path.empty()) {
-    wchar_t full[MAX_PATH * 2];
-    DWORD n = GetFullPathNameW(path.c_str(), MAX_PATH * 2, full, nullptr);
-    if (n > 0 && n < MAX_PATH * 2) path.assign(full, n);
+    wchar_t full[32768];
+    DWORD n = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
+    if (n > 0 && n < std::size(full)) path.assign(full, n);
   }
   g_user_data = path;
   g_browser_args = browser_args;
@@ -2538,7 +3046,7 @@ void TryShutdown() {
   }
   g_env.Reset();
   g_global_callback = nullptr;
-  g_owner_cleanup_ok = ok;
+  g_owner_cleanup_ok = ok && g_retired_service_cleanup_ok;
   PostQuitMessage(0);
 }
 
@@ -2618,6 +3126,7 @@ void Host::Destroy() {
     impl->document_script_waiters.clear();
     impl->document_script_in_flight = false;
     if (impl->bridge_acknowledgments.empty()) FinishDestroy(impl);
+    ControllerSetupFinished(impl.get());
     // No timer forces a controller closed with outstanding acknowledgments.
     // A vanished renderer may retain this inert controller until process exit;
     // even abrupt failure can expose only an opaque ticket, never call arguments.
@@ -2949,6 +3458,8 @@ void Host::CallDevTools(const std::wstring& method, const std::wstring& params_j
         method.c_str(), params_json.empty() ? L"{}" : params_json.c_str(),
         GESHER_CALLBACK(ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
                         [weak, callback_id](HRESULT error, LPCWSTR json) -> HRESULT {
+                          // Callback id 0: nobody waits for the result.
+                          if (callback_id == 0) return S_OK;
                           if (auto impl = weak.lock()) {
                             impl->Report(kDevToolsResult, callback_id,
                                          static_cast<int32_t>(error),
@@ -2957,7 +3468,9 @@ void Host::CallDevTools(const std::wstring& method, const std::wstring& params_j
                           return S_OK;
                         })
             .get());
-    if (FAILED(hr)) impl->Report(kDevToolsResult, callback_id, static_cast<int32_t>(hr), L"null");
+    if (FAILED(hr) && callback_id != 0) {
+      impl->Report(kDevToolsResult, callback_id, static_cast<int32_t>(hr), L"null");
+    }
   });
 }
 
@@ -2971,7 +3484,8 @@ void Host::AuthCommand(const std::wstring& session, const std::wstring& method,
         || method == L"Target.detachFromTarget" || method == L"Target.setDiscoverTargets"
         || method == L"ServiceWorker.enable" || method == L"ServiceWorker.startWorker");
     bool worker = !session.empty() && shared->auth_sessions.count(session) != 0
-        && (method == L"Runtime.enable" || method == L"Runtime.addBinding"
+        && (method == L"Runtime.runIfWaitingForDebugger" || method == L"Runtime.disable"
+            || method == L"Runtime.enable" || method == L"Runtime.addBinding"
             || method == L"Runtime.removeBinding" || method == L"Runtime.evaluate");
     if (!root && !worker) {
       shared->Report(kAuthBridge, token, E_ACCESSDENIED, method, L"", session);
@@ -3025,6 +3539,23 @@ void Host::AuthReady(bool ready) {
   });
 }
 
+// Continues a Fetch.requestPaused unchanged, by the "requestId" of its JSON.
+static void ContinuePausedRequest(Impl* impl, const std::wstring& json) {
+  if (!impl->webview) return;
+  const std::wstring key = L"\"requestId\":\"";
+  size_t at = json.find(key);
+  if (at == std::wstring::npos) return;
+  at += key.size();
+  size_t end = json.find(L'"', at);
+  if (end == std::wstring::npos) return;
+  std::wstring params = L"{\"requestId\":" + JsonString(json.substr(at, end - at)) + L"}";
+  impl->webview->CallDevToolsProtocolMethod(
+      L"Fetch.continueRequest", params.c_str(),
+      GESHER_CALLBACK(ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
+                      [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; })
+          .get());
+}
+
 void Host::ListenDevTools(const std::wstring& event) {
   std::weak_ptr<Impl> weak = impl_;
   Do(impl_, [event, weak](Impl* impl) {
@@ -3044,6 +3575,13 @@ void Host::ListenDevTools(const std::wstring& event) {
                           if (!impl) return S_OK;
                           CoString json;
                           args->get_ParameterObjectAsJson(json.Put());
+                          if (event == L"Fetch.requestPaused"
+                              && (impl->listener == nullptr || impl->destroyed || impl->closing)) {
+                            // Report drops it now: continue the request here, or it would
+                            // stay paused (a bridge call's XHR would then hold the destroy).
+                            ContinuePausedRequest(impl.get(), json.str());
+                            return S_OK;
+                          }
                           impl->Report(kDevToolsEvent, 0, 0, event, json.str());
                           return S_OK;
                         })

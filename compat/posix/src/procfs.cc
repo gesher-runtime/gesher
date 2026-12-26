@@ -55,12 +55,16 @@
 #include <vector>
 
 #include "internal.h"
+#include "usb_block_internal.h"
 #include "ofd_internal.h"
 #include "revocable_internal.h"
 #include "record_lock_descriptors.h"
 #include "system_linker.h"
+#include "mapped_file_name.h"
 
+#include <gesher/canonical_file_name.h>
 #include <gesher/process_name.h>
+#include <gesher/storage_policy.h>
 #include <gesher/ptrace_state.h>
 // The fork set (gesher/fork.h); absent where a host test compiles this file alone.
 #if __has_include(<gesher/fork.h>)
@@ -629,10 +633,9 @@ std::string Statm() {
 
 // The path of the file mapped at `address`, as a Linux path; empty if none.
 std::string MappedFile(void* address) {
-  wchar_t device_path[MAX_PATH * 4];
-  DWORD n = GetMappedFileNameW(GetCurrentProcess(), address, device_path, MAX_PATH * 4);
-  if (n == 0) return "";
-  std::wstring path(device_path, n);
+  std::wstring path = MappedNtFileName(address);
+  if (path.empty()) return "";
+  if (system_linker::IsMappedNtName(path)) return system_linker::kPath;
   // \Device\HarddiskVolumeN\... to a drive letter.
   struct DriveMapping {
     std::wstring target;
@@ -648,6 +651,34 @@ std::string MappedFile(void* address) {
       if (QueryDosDeviceW(drive, target, MAX_PATH) == 0) continue;
       result.push_back({target, drive});
     }
+    // DOS-device enumeration may be unavailable in a lowbox, leaving
+    // mapped files with raw NT names when no pair was discovered above. For
+    // a volume with no drive yet, use a drive this process can prove from a
+    // file it already holds under a DOS name: its executable (named by the
+    // kernel, not by the guest environment) and its own data directory (from
+    // the frozen launch identity, which does not wait for the protected route
+    // to be configured). The proof reopens the drive-relative name and requires
+    // the same file identity (canonical_file_name.h); a volume that cannot be
+    // proven keeps its NT name, never a guessed drive.
+    std::vector<std::wstring> anchors;
+    std::wstring executable(32768, L'\0');
+    const DWORD executable_length = GetModuleFileNameW(nullptr, executable.data(),
+                                                       static_cast<DWORD>(executable.size()));
+    if (executable_length != 0 && executable_length < executable.size()) {
+      executable.resize(executable_length);
+      anchors.push_back(std::move(executable));
+    }
+    if (std::wstring data = ExternalStorageAppDataDirectory(); !data.empty()) {
+      anchors.push_back(std::move(data));
+    }
+    for (const std::wstring& anchor : anchors) {
+      std::wstring device, drive;
+      if (!canonical_file_name::ProvenVolumeDriveForPath(anchor, &device, &drive)) continue;
+      const bool known = std::any_of(result.begin(), result.end(), [&](const DriveMapping& dm) {
+        return _wcsicmp(dm.target.c_str(), device.c_str()) == 0;
+      });
+      if (!known) result.push_back({std::move(device), std::move(drive)});
+    }
     return result;
   }();
   for (const auto& dm : drives) {
@@ -656,13 +687,22 @@ std::string MappedFile(void* address) {
       std::wstring windows = dm.drive + path.substr(t);
       // Gesher's ELF loader, by its Android name (system_linker.h).
       if (system_linker::IsFile(windows)) return system_linker::kPath;
-      // GetMappedFileNameW returns the long name even if mmap opened an 8.3
-      // alias. Native ART symbol resolvers commonly scan maps with sscanf's
-      // %s (ADR 0086), so a space in the Windows profile hides libart.so from
-      // them. Prefer the file's real, whitespace-free alias when one exists.
-      // Keep the long name if short names are unavailable: never invent a
-      // pathname that callers could not open. map_files uses this name too.
+      // Native ART symbol resolvers commonly scan maps with sscanf's %s
+      // (ADR 0086), so a space in a Windows directory hides libart.so from
+      // them. map_files uses the name chosen here too.
       if (windows.find_first_of(L" \t\r\n\v\f") != std::wstring::npos) {
+        // A protected app's data root ("Gesher Protected Android") always
+        // has a space, and its token can neither list nor open the folders
+        // above its own data. Its code cache, where the stand-in libart.so
+        // is (ADR 0098), has a whitespace-free name of its own that opens
+        // the same path (code_cache_alias.h).
+        std::string alias;
+        if (CodeCacheAliasName(LinuxPath(windows.c_str()), &alias)) return alias;
+        // Elsewhere (a Windows profile with a space): GetMappedFileNameW
+        // returns the long name even if mmap opened an 8.3 alias. Prefer the
+        // file's real, whitespace-free alias when one exists. Keep the long
+        // name if short names are unavailable: never invent a pathname that
+        // callers could not open.
         // Keep the basename: resolvers also match names longer than 8.3,
         // such as libdexfile.so, which must not become LIBDEX~1.SO.
         const size_t slash = windows.find_last_of(L'\\');
@@ -1149,6 +1189,8 @@ std::string BootId() {
 struct Node {
   unsigned type = kNone;
   std::string file;  // "cmdline", "status", ... ; "timezone"
+  std::string usb_content;
+  bool usb_namespace = false;  // Lookup admitted this name through the live USB session.
   DWORD tid = 0;
   int fd = -1;
   std::string link;  // "exe", "cwd", "fd", "map_files"
@@ -1188,6 +1230,108 @@ void Add(std::vector<procfs::Entry>* entries, const std::string& name, unsigned 
 Node Lookup(const std::wstring& name, bool list) {
   std::vector<std::string> p = Split(name);
   Node n;
+  if (p.size() >= 3 && p[0] == "sys" && p[1] == "dev" && p[2] == "block") {
+    if (!usb_block::Attached()) return n;
+    n.usb_namespace = true;
+    if (p.size() == 3) {
+      n.type = kDir;
+      if (list) for (const auto& node : usb_block::Devices()) {
+        Add(&n.entries, usb_block::DeviceNumberName(node), DT_LNK);
+      }
+    } else if (p.size() == 4) {
+      const std::string node = usb_block::NodeFromDeviceNumber(p[3]);
+      if (!node.empty() && usb_block::DeviceExists(node)) {
+        n.type = kLink;
+        n.link = "usb-alias";
+        n.usb_content = "/sys/block/sdb" + (node == "sdb" ? std::string{} : "/" + node);
+      }
+    }
+    return n;
+  }
+  if (p.size() >= 5 && p[0] == "sys" && p[1] == "devices" && p[2] == "gesher" &&
+      p[3] == "usb" && p[4] == "sdb") {
+    if (!usb_block::Attached()) return n;
+    n.usb_namespace = true;
+    if (p.size() == 5) {
+      n.type = kDir;
+      if (list) for (const char* field : {"model", "serial"}) {
+        std::string value;
+        if (usb_block::SysContent(field, &value)) Add(&n.entries, field, DT_REG);
+      }
+    } else if (p.size() == 6 && (p[5] == "model" || p[5] == "serial") &&
+        usb_block::SysContent(p[5], &n.usb_content)) n.type = kFile;
+    return n;
+  }
+  if (p.size() >= 2 && (p[0] == "dev" || p[0] == "sys") && p[1] == "block") {
+    if (!usb_block::Attached()) return n;
+    n.usb_namespace = true;
+    if (p.size() == 2) {
+      n.type = kDir;
+      if (list) {
+        if (p[0] == "dev") {
+          for (const auto& node : usb_block::Devices()) Add(&n.entries, node, DT_BLK);
+        } else Add(&n.entries, usb_block::kBlockName, DT_DIR);
+      }
+      return n;
+    }
+    if (p[0] == "dev") {
+      if (p.size() == 3 && usb_block::DeviceExists(p[2])) n.type = S_IFBLK;
+      return n;
+    }
+    if (p[2] != usb_block::kBlockName) return n;
+    if (p.size() == 3) {
+      n.type = kDir;
+      if (list) {
+        for (const char* field : {"size", "removable", "ro"}) Add(&n.entries, field, DT_REG);
+        Add(&n.entries, "device", DT_LNK);
+        Add(&n.entries, "holders", DT_DIR);
+        Add(&n.entries, "slaves", DT_DIR);
+        for (const auto& node : usb_block::Devices()) {
+          if (node != usb_block::kBlockName) Add(&n.entries, node, DT_DIR);
+        }
+      }
+      return n;
+    }
+    if (p.size() >= 4 && p[3] != usb_block::kBlockName && usb_block::DeviceExists(p[3])) {
+      if (p.size() == 4) {
+        n.type = kDir;
+        if (list) {
+          for (const char* field : {"size", "start", "partition", "ro", "removable"}) Add(&n.entries, field, DT_REG);
+          Add(&n.entries, "holders", DT_DIR);
+          Add(&n.entries, "slaves", DT_DIR);
+        }
+      } else if (p.size() == 5 && (p[4] == "size" || p[4] == "start" ||
+                                  p[4] == "partition" || p[4] == "ro" || p[4] == "removable")) {
+        std::string content;
+        if (usb_block::NodeSysContent(p[3], p[4], &content)) {
+          n.type = kFile;
+          n.usb_content = std::move(content);
+        }
+      } else if (p.size() == 5 && (p[4] == "holders" || p[4] == "slaves")) {
+        n.type = kDir;
+      }
+      return n;
+    }
+    if (p.size() == 4 && p[3] == "device") {
+      n.type = kLink;
+      n.link = "usb-alias";
+      n.usb_content = "/sys/devices/gesher/usb/sdb";
+      return n;
+    }
+    if (p.size() == 4 && (p[3] == "holders" || p[3] == "slaves")) {
+      n.type = kDir;
+      return n;
+    }
+    if ((p.size() == 4 && (p[3] == "size" || p[3] == "removable" || p[3] == "ro")) ||
+        (p.size() == 5 && p[3] == "device" && (p[4] == "model" || p[4] == "serial"))) {
+      std::string content;
+      if (usb_block::SysContent(p.back(), &content)) {
+        n.type = kFile;
+        n.usb_content = std::move(content);
+      }
+    }
+    return n;
+  }
   if (p.size() == 2 && p[0] == "etc" && p[1] == "timezone") {
     n.type = kFile;
     n.file = "timezone";
@@ -1375,6 +1519,7 @@ std::string Content(const Node& n) {
   const std::string& f = n.file;
   if (f == "net/tcp" || f == "net/tcp6") return NetSocketTable(false);
   if (f == "net/udp" || f == "net/udp6") return NetSocketTable(true);
+  if (!n.usb_content.empty()) return n.usb_content;
   if (f == "timezone") return WindowsZoneId();  // no newline: libcore reads it whole
   if (f == "cmdline") return Cmdline();
   if (f == "environ") return Environ();
@@ -1497,6 +1642,10 @@ bool FdTarget(int fd, std::string* target) {
     case FILE_TYPE_DISK: {
       unsigned type, mode;
       if (DescribeHandle(h, &type, target, &mode)) return true;  // "/proc/<pid>/maps"
+      if (system_linker::IsFileHandle(h)) {
+        *target = system_linker::kPath;
+        return true;
+      }
       wchar_t buf[32768];
       DWORD n = GetFinalPathNameByHandleW(h, buf, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
       if (n == 0) return FailWithLastError(), false;
@@ -1628,6 +1777,7 @@ bool ReadLink(const std::wstring& name, std::string* target) {
     }
     return errno = EINVAL, false;
   }
+  if (n.link == "usb-alias") { *target = n.usb_content; return true; }
   if (n.link == "map_files") {
     *target = n.target;
     return true;
@@ -1640,6 +1790,10 @@ bool ReadLink(const std::wstring& name, std::string* target) {
       // pathname as an unrestricted file. Opening this proc link is handled
       // below and retains the same revocation group.
       *target = "anon_inode:[gesher-revocable]";
+      return true;
+    }
+    if (const auto drop = DropDescriptorPath(snapshot); !drop.empty()) {
+      *target = LinuxPath(drop.c_str());
       return true;
     }
     return FdTarget(n.fd, target);
@@ -1667,6 +1821,8 @@ int Open(const std::wstring& name, int flags) {
   if ((flags & O_PATH) != 0) flags &= O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
   Node n = Lookup(name, false);
   if (n.type == kNone) return errno = (flags & O_CREAT) != 0 ? EACCES : ENOENT, -1;
+  if (n.type == S_IFBLK) return usb_block::OpenNode(
+      Narrow(name.substr(name.find_last_of(L'/') + 1).c_str()), flags);
   // /proc/self is a link on Linux (to /proc/<pid>), though it is a directory
   // here to everyone that follows it.
   const std::vector<std::string> parts = Split(name);
@@ -1685,6 +1841,9 @@ int Open(const std::wstring& name, int flags) {
       auto snapshot = CaptureDescriptor(n.fd);
       if (!snapshot) return -1;
       if (FileDescriptionIsRevocable(snapshot)) return ReopenRevocableFileDescription(snapshot, flags);
+      if (const auto drop = DropDescriptorPath(snapshot); !drop.empty()) {
+        return open(LinuxPath(drop.c_str()).c_str(), flags & ~(O_CREAT | O_EXCL), 0);
+      }
       // NPFS does not expose a fresh endpoint on this existing byte queue
       // through ReOpenFile. Fail rather than returning an alias with a
       // different access direction or shared O_NONBLOCK state.
@@ -1695,6 +1854,8 @@ int Open(const std::wstring& name, int flags) {
     return open(target.c_str(), flags & ~(O_CREAT | O_EXCL), 0);
   }
   const bool directory = n.type == kDir && !link_itself;
+  const bool usb_directory = directory && n.usb_namespace;
+  if (usb_directory && (flags & (O_DIRECT | O_APPEND)) != 0) return errno = EOPNOTSUPP, -1;
   if (link_itself) {
     // O_PATH: no access to check, nothing to read.
   } else if (directory) {
@@ -1719,15 +1880,17 @@ int Open(const std::wstring& name, int flags) {
   record_locks::DescriptorGuard descriptors;
   int fd = memfd_create("procfs", (flags & O_CLOEXEC) != 0 ? MFD_CLOEXEC : 0);
   if (fd < 0) return -1;
-  // What the fd is open on (DescribeHandle): /proc and /sys names; not
-  // /etc/timezone, which is an ordinary file on Linux.
+  // What the fd is open on (DescribeHandle): /proc, /sys and the admitted
+  // USB /dev/block directory; not /etc/timezone, an ordinary file on Linux.
+  // The USB directory remains a process-local capability below. Its tagged
+  // readonly file supplies the shared getdents64/lseek position, never disk I/O.
   const std::string linux_name =
       link_itself && self_link ? std::string("/proc/self") : LinuxName(name);
   // The mode as lstat/stat report it now (a map_files link's from its
   // mapping's file), kept for fstat.
   const unsigned tag_mode = link_itself ? (n.type == kLink && n.mode != 0 ? n.mode : 0777)
                                         : n.mode != 0 ? n.mode : DefaultMode(n.type);
-  if ((linux_name.rfind("/proc", 0) == 0 || linux_name.rfind("/sys", 0) == 0) &&
+  if ((linux_name.rfind("/proc", 0) == 0 || linux_name.rfind("/sys", 0) == 0 || usb_directory) &&
       !SetTag(HandleFromFd(fd), link_itself ? 'l' : directory ? 'd' : 'f', tag_mode, linux_name) &&
       (directory || link_itself)) {
     // The temp volume keeps no extended attributes (FAT): the file cannot
@@ -1771,10 +1934,16 @@ int Open(const std::wstring& name, int flags) {
     CloseHandle(readonly);
     return errno = saved, -1;
   }
-  if (RegisterOfd(fd, flags | ((flags & O_PATH) == 0 ? O_LARGEFILE : 0)) < 0) {
+  if (RegisterOfd(fd, flags | ((flags & O_PATH) == 0 ? O_LARGEFILE : 0)) < 0 ||
+      (usb_directory && SetDescriptorKind(fd, DescriptorKind::kUnshareable) < 0)) {
     int saved = errno;
     close(fd);
     return errno = saved, -1;
+  }
+  if (usb_directory) {
+    auto snapshot = CaptureDescriptor(fd);
+    if (!snapshot) { const int error = errno; close(fd); return errno = error, -1; }
+    snapshot->description->virtual_directory = name;
   }
   return fd;
 }

@@ -34,9 +34,14 @@ artifacts, logs and event-supplied conclusions are never executed or used as
 success evidence. Source workflow registration, run ID, attempt, repository,
 fork, branch, head, aggregate job and GitHub Actions check-suite identity are
 verified against live API data. Missing CI/approval is pending; unsuccessful
-workflows or aggregate jobs do not become green. Publication begins pending,
-rechecks evidence before writing, and revokes a success if a new attempt is
-observed immediately afterwards. API errors fail closed. A schedule and a
+workflows or aggregate jobs do not become green. A result that the bot's
+latest status for that head and context already shows is not written again:
+GitHub rejects every write beyond 1000 statuses per commit and context, which
+the schedule otherwise reaches on PRs left open for weeks. A status list that
+cannot be read never skips a write. A changed result is
+published starting with pending, rechecks evidence before writing, and revokes
+a success if a new attempt is observed immediately afterwards. API errors fail
+closed: the context is left pending. A schedule and a
 reporting-only manual dispatch recover missed events without rerunning CI.
 
 Aggregate discovery uses the named latest check in the canonical workflow
@@ -131,3 +136,10 @@ Contracts: [workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs
 [check runs](https://docs.github.com/en/rest/checks/runs),
 [commit statuses](https://docs.github.com/en/rest/commits/statuses),
 [required status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+
+## Moderation
+
+`moderation.yml` is separate from the required checks: it deletes comments,
+and closes issues, that ask readers to run a command which downloads a script
+and runs it. It uses the workflow token, not the App. See
+[moderation.md](moderation.md).

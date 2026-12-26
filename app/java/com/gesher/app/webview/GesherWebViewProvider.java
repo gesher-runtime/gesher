@@ -79,6 +79,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -94,6 +95,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * One android.webkit.WebView on WebView2 (docs/webview.md, ADR 0041): its
@@ -141,6 +144,21 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     private final WebViewDarkening mDarkening;
     private volatile WebView2Host mHost;
     private boolean mDestroyed;
+    /** FileOriginCors's Fetch interception is on (UI thread). */
+    private boolean mFileOriginCors;
+    /** getAllowUniversalAccessFromFileURLs, for the WebView thread (applyFileOriginCors). */
+    private volatile boolean mUniversalAccess;
+    /**
+     * FileOriginCors's changed answers in flight (callback id to the plain continue that
+     * replaces a refused one), settled on the WebView thread in onEvent.
+     */
+    private final Map<Long, String> mFetchFallbacks = new ConcurrentHashMap<>();
+    /**
+     * The main frame shows a file page (WebView2's SourceChanged, on the WebView thread): only
+     * then do its requests get FileOriginCors's relief, as on Android, where a page of another
+     * origin cannot frame a file: page.
+     */
+    private volatile boolean mFileDocument;
 
     private volatile WebViewClient mClient = new WebViewClient();
     private volatile WebChromeClient mChrome;
@@ -482,6 +500,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         mHost.setSettings(s.getJavaScriptEnabled(), zoom, zoom, sDevTools, intercept,
                 s.getSafeBrowsingEnabled(), s.getUserAgentString());
         applyDarkening();
+        applyFileOriginCors();
         // Text zoom scales the text alone (PageScripts.textZoom), not the page.
         int textZoom = s.getTextZoom() > 0 ? s.getTextZoom() : 100;
         if (textZoom != mTextZoom) {
@@ -588,6 +607,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         mBridgeDispatcher.close();
         removeListeners();
         mGeolocation.pageGone();
+        stopFileOriginCors(host);
         if (host != null) host.destroy();
     }
 
@@ -783,6 +803,179 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             }
             if (callback != null) callback.onReceiveValue(path);
         });
+    }
+
+    /**
+     * WebSettings.setAllowUniversalAccessFromFileURLs: FileOriginCors's interception on or off
+     * (Fetch.requestPaused is answered on the WebView thread, fileOriginPaused).
+     */
+    private void applyFileOriginCors() {
+        WebView2Host host = mHost;
+        boolean want = mSettings.getAllowUniversalAccessFromFileURLs();
+        mUniversalAccess = want;
+        if (host == null || want == mFileOriginCors) return;
+        mFileOriginCors = want;
+        if (want) {
+            host.listenDevTools("Fetch.requestPaused");
+            devTools("Fetch.enable", FileOriginCors.ENABLE_PARAMS, result -> {
+                if (result == null) {
+                    GesherWebView.log("universal access from file URLs: Fetch.enable failed");
+                    // The next settings change tries again.
+                    mFileOriginCors = false;
+                }
+            });
+        } else {
+            devTools("Fetch.disable", "{}", null);
+        }
+    }
+
+    /**
+     * onEvent's part of FileOriginCors, on the WebView thread (answered here, not through the UI
+     * thread, which may be busy or waiting): true when the event needs nothing more.
+     */
+    private boolean fileOriginEvent(int type, long id, int arg, String a, String b) {
+        if (type == WebView2Host.EVENT_SOURCE_CHANGED && a != null) {
+            // Before the new document's scripts run.
+            mFileDocument = a.startsWith(FileUrls.ORIGIN + "/");
+            return false;
+        }
+        if (type == WebView2Host.EVENT_DEVTOOLS_EVENT && "Fetch.requestPaused".equals(a)) {
+            fileOriginPaused(b);
+            return true;
+        }
+        return type == WebView2Host.EVENT_DEVTOOLS_RESULT && fetchAnswered(id, arg);
+    }
+
+    /**
+     * destroy's part of FileOriginCors, before Destroy and in order with it: no request stays
+     * paused (the host also continues pauses that come while it closes).
+     */
+    private void stopFileOriginCors(WebView2Host host) {
+        if (host != null && mFileOriginCors) {
+            mFileOriginCors = false;
+            host.callDevTools("Fetch.disable", "{}", 0);
+        }
+        mFetchFallbacks.clear();
+    }
+
+    private static final Pattern REQUEST_ID =
+            Pattern.compile("\"requestId\"\\s*:\\s*\"([^\"\\\\]+)\"");
+
+    /**
+     * Fetch.requestPaused (FileOriginCors), on the WebView thread: always answered at once, so
+     * no request stays paused. While the main frame shows a file page, a cross-origin preflight
+     * of the file origin is answered as allowed and its cross-origin responses get CORS headers
+     * allowing it; when that answer fails, the request continues unchanged. Every other pause,
+     * and every pause after the setting is turned off, continues unchanged.
+     */
+    private void fileOriginPaused(String json) {
+        WebView2Host host = mHost;
+        if (host == null || json == null) return;
+        // Most pauses are not the file origin's: continue them without parsing (a request body
+        // comes with the pause).
+        if (!mUniversalAccess || !mFileDocument || json.indexOf(FileUrls.ORIGIN) < 0) {
+            continueUnchanged(host, json);
+            return;
+        }
+        String method = "Fetch.continueRequest";
+        String params;
+        String plain;
+        try {
+            JSONObject paused = new JSONObject(json);
+            String id = paused.getString("requestId");
+            params = plain = new JSONObject().put("requestId", id).toString();
+            JSONObject request = paused.optJSONObject("request");
+            List<String[]> headers = headerPairs(
+                    request != null ? request.optJSONObject("headers") : null);
+            String url = request != null ? request.optString("url", null) : null;
+            if (request != null && !paused.has("responseErrorReason")
+                    && FileOriginCors.applies(FileUrls.ORIGIN,
+                            FileOriginCors.header(headers, "Origin"), url)) {
+                if (!paused.has("responseStatusCode")) {
+                    if (FileOriginCors.isPreflight(request.optString("method"), headers)) {
+                        method = "Fetch.fulfillRequest";
+                        params = new JSONObject().put("requestId", id).put("responseCode", 204)
+                                .put("responseHeaders", headerArray(
+                                        FileOriginCors.preflightHeaders(FileUrls.ORIGIN, headers)))
+                                .toString();
+                    }
+                } else {
+                    JSONObject reply = new JSONObject().put("requestId", id)
+                            .put("responseCode", paused.getInt("responseStatusCode"))
+                            .put("responseHeaders", headerArray(FileOriginCors.responseHeaders(
+                                    FileUrls.ORIGIN,
+                                    headerPairs(paused.optJSONArray("responseHeaders")))));
+                    String phrase = paused.optString("responseStatusText", "");
+                    if (!phrase.isEmpty()) reply.put("responsePhrase", phrase);
+                    method = "Fetch.continueResponse";
+                    params = reply.toString();
+                }
+            }
+        } catch (Exception e) {
+            continueUnchanged(host, json);
+            return;
+        }
+        if (method.equals("Fetch.continueRequest")) {
+            host.callDevTools(method, params, 0);
+            return;
+        }
+        // A changed answer can be refused (the request is gone, a response the protocol does
+        // not let us change): the request then continues unchanged rather than stay paused
+        // (fetchAnswered).
+        long callback = mNextCallback.getAndIncrement();
+        mFetchFallbacks.put(callback, plain);
+        host.callDevTools(method, params, callback);
+    }
+
+    /**
+     * The result of one of fileOriginPaused's changed answers, on the WebView thread: when it
+     * was refused, the request continues unchanged. False: not one of them.
+     */
+    private boolean fetchAnswered(long callback, int hresult) {
+        String fallback = mFetchFallbacks.remove(callback);
+        if (fallback == null) return false;
+        WebView2Host host = mHost;
+        if (hresult < 0 && host != null) host.callDevTools("Fetch.continueRequest", fallback, 0);
+        return true;
+    }
+
+    /** Continues a pause unchanged; a pause left unanswered would hang its request. */
+    private static void continueUnchanged(WebView2Host host, String json) {
+        Matcher m = REQUEST_ID.matcher(json);
+        if (!m.find()) {
+            GesherWebView.log("universal access from file URLs: a pause with no request id");
+            return;
+        }
+        host.callDevTools("Fetch.continueRequest",
+                "{\"requestId\":" + JSONObject.quote(m.group(1)) + "}", 0);
+    }
+
+    /** The protocol's request headers ({"Name": "value", ...}) as name/value pairs. */
+    private static List<String[]> headerPairs(JSONObject headers) {
+        List<String[]> out = new ArrayList<>();
+        if (headers == null) return out;
+        for (Iterator<String> it = headers.keys(); it.hasNext(); ) {
+            String name = it.next();
+            out.add(new String[] {name, headers.optString(name, "")});
+        }
+        return out;
+    }
+
+    /** The protocol's response headers ([{"name", "value"}, ...]) as name/value pairs. */
+    private static List<String[]> headerPairs(JSONArray headers) {
+        List<String[]> out = new ArrayList<>();
+        if (headers == null) return out;
+        for (int i = 0; i < headers.length(); i++) {
+            JSONObject h = headers.optJSONObject(i);
+            if (h != null) out.add(new String[] {h.optString("name", ""), h.optString("value", "")});
+        }
+        return out;
+    }
+
+    private static JSONArray headerArray(List<String[]> headers) throws Exception {
+        JSONArray out = new JSONArray();
+        for (String[] h : headers) out.put(new JSONObject().put("name", h[0]).put("value", h[1]));
+        return out;
     }
 
     private void applyDarkening() {
@@ -1534,7 +1727,13 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             bounds.shapeLength = 0;
             // Keep the complete scan: Z, alpha, outline, clipping and animation may
             // change without layout/scroll notifications, including inside callbacks.
-            if (visible) findHoles(bounds);
+            View fullCover;
+            try {
+                if (visible) findHoles(bounds);
+                fullCover = bounds.fullCover;
+            } finally {
+                bounds.fullCover = null;
+            }
             // Only a completed nested pass supersedes this collection. A failed
             // nested getter can be recovered by the outline provider or addShape's
             // fallback; it must not suppress the still-valid outer result. Keep an
@@ -1563,6 +1762,9 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                     what.append(i == 0 ? ": " : "; ").append(shapeName(holes[i])).append(' ')
                             .append(holes[i + 1]).append(',').append(holes[i + 2]).append('-')
                             .append(holes[i + 3]).append(',').append(holes[i + 4]);
+                }
+                if (fullCover != null) {
+                    what.append(" | full-cover candidate: ").append(describeFullCover(fullCover));
                 }
                 String line = what.toString();
                 if (!line.equals(mPlacedHolesLog)) GesherWebView.log(line);
@@ -1610,8 +1812,21 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     /**
      * The views drawn over the WebView (a floating action button, a snackbar): the WebView2
      * window is a child window above the app's surface, so these places are cut out of it
-     * and the app's pixels show there. Siblings after the WebView's branch (or with a higher
-     * Z) in each ancestor, down to views with a background or without children.
+     * and the app's pixels show there, and the app's window gets the input there. Siblings
+     * after the WebView's branch (or with a higher Z) in each ancestor, down to views with a
+     * background or without children. A passive transparent view (isPassiveTransparentView:
+     * exactly a View, FrameLayout or Space that draws nothing and takes no input: no
+     * background or exactly a transparent ColorDrawable, no tint, foreground, listener,
+     * overlay, touch delegate, animation, scroll bars, Z, tooltip or pointer icon, not
+     * clickable, long-clickable, context-clickable, focusable or focused) is not cut out
+     * when every container between it and the WebView's ancestor is itself passive (none,
+     * for that ancestor's own children): the WebView keeps its pixels and its mouse, touch
+     * and pen input there, as Android passes such a view's touches on to the views below
+     * it. Inside any other container (a custom ViewGroup, a ConstraintLayout) a passive
+     * view is cut out, as that container can still take the touch or draw over the area.
+     * A passive FrameLayout is descended into; past the depth limit it is cut out whole.
+     * The first cut-out view that covers the WebView's whole visible rectangle is logged
+     * by class with its drawing and input state.
      */
     private void findHoles(BoundsScratch bounds) {
         // The WebView's own outline and its ancestors' when they clip to it (rounded
@@ -1631,23 +1846,98 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 View v = g.getChildAt(i);
                 if (v == child) continue;
                 float vz = v.getZ();
-                if (vz > z || (i > index && vz >= z)) addHoles(v, 0, bounds);
+                if (vz > z || (i > index && vz >= z)) addHoles(v, 0, true, bounds);
             }
             child = g;
             parent = g.getParent();
         }
     }
 
-    private void addHoles(View v, int depth, BoundsScratch bounds) {
+    // Only skip framework views whose visual and input state is known to be empty.
+    // Custom drawing, input listeners and unknown state retain the existing behavior.
+    private static final java.lang.reflect.Field VIEW_LISTENER_INFO = optionalViewField("mListenerInfo");
+    private static final java.lang.reflect.Field VIEW_OVERLAY = optionalViewField("mOverlay");
+
+    private static java.lang.reflect.Field optionalViewField(String name) {
+        try {
+            java.lang.reflect.Field field = View.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static boolean isPassiveTransparentView(View v) {
+        Class<?> type = v.getClass();
+        if (type != View.class && type != android.widget.FrameLayout.class
+                && type != android.widget.Space.class) return false;
+        // A tint (the view's backgroundTint or the drawable's own) can draw over a
+        // transparent color: ColorDrawable then reports itself as not transparent.
+        Drawable background = v.getBackground();
+        if (v.getBackgroundTintList() != null) return false;
+        if (background != null && (background.getClass() != android.graphics.drawable.ColorDrawable.class
+                || background.getAlpha() != 0 || background.getColorFilter() != null
+                || background.getOpacity() != android.graphics.PixelFormat.TRANSPARENT)) return false;
+        if (v.getForeground() != null || v.isClickable() || v.isLongClickable()
+                || v.isContextClickable() || v.isFocusable() || v.isFocused()
+                || v.getTouchDelegate() != null || v.getAnimation() != null
+                || v.getZ() != 0f || v.isHorizontalScrollBarEnabled()
+                || v.isVerticalScrollBarEnabled()) return false;
+        // A tooltip makes View.onTouchEvent consume the touch (and hover shows it);
+        // a pointer icon means the app expects the cursor over this view.
+        if (v.getTooltipText() != null || v.getPointerIcon() != null) return false;
+        // Inspect without allocating listener or overlay state. Fail closed if
+        // the framework fields are not available.
+        if (VIEW_LISTENER_INFO == null || VIEW_OVERLAY == null) return false;
+        try {
+            return VIEW_LISTENER_INFO.get(v) == null && VIEW_OVERLAY.get(v) == null;
+        } catch (IllegalAccessException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static String describeFullCover(View v) {
+        Drawable bg = v.getBackground();
+        Drawable fg = v.getForeground();
+        return v.getClass().getName()
+                + " background=" + (bg == null ? "none" : bg.getClass().getName())
+                + (bg != null && bg.getClass() == android.graphics.drawable.ColorDrawable.class
+                    ? " backgroundAlpha=" + bg.getAlpha() : "")
+                + " foreground=" + (fg == null ? "none" : fg.getClass().getName())
+                + " alpha=" + v.getAlpha() + " z=" + v.getZ()
+                + " willNotDraw=" + v.willNotDraw() + " clickable=" + v.isClickable()
+                + " focusable=" + v.isFocusable()
+                + " children=" + (v instanceof ViewGroup ? ((ViewGroup) v).getChildCount() : 0);
+    }
+
+    // passThrough: every container between v and the WebView's ancestors is passive (true
+    // for the ancestors' own children, whose parent already lets the WebView's input
+    // through). Any other container can intercept the touch or draw over a passive child.
+    private void addHoles(View v, int depth, boolean passThrough, BoundsScratch bounds) {
         if (v.getVisibility() != View.VISIBLE || v.getAlpha() <= 0f || bounds.holeCount >= 32) return;
         if (!v.getGlobalVisibleRect(bounds.holeRect) || !Rect.intersects(bounds.holeRect, bounds.clip)) return;
-        if (v instanceof ViewGroup && v.getBackground() == null && depth < 16
+        // A view counts as passive only where its container lets input through; elsewhere a
+        // transparent-background FrameLayout is cut out whole, as a drawn background is.
+        boolean passive = passThrough && isPassiveTransparentView(v);
+        if (v instanceof ViewGroup && (v.getBackground() == null || passive)
                 && ((ViewGroup) v).getChildCount() > 0) {
-            ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) addHoles(g.getChildAt(i), depth + 1, bounds);
-            return;
+            if (depth < 16) {
+                ViewGroup g = (ViewGroup) v;
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    addHoles(g.getChildAt(i), depth + 1, passive, bounds);
+                }
+                return;
+            }
+            passive = false;
         }
+        if (passive) return;
+        int before = bounds.shapeLength;
         addShape(v, false, bounds);
+        if (bounds.shapeLength > before && bounds.fullCover == null
+                && bounds.holeRect.contains(bounds.clip)) {
+            bounds.fullCover = v;
+        }
         bounds.holeCount++;
     }
 
@@ -1670,6 +1960,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         final int[] shapeLocation = new int[2];
         final Rect clip = new Rect();
         final Rect holeRect = new Rect();
+        View fullCover;
         final android.graphics.Outline outline = new android.graphics.Outline();
         final Rect outlineRect = new Rect();
         final android.graphics.RectF pathBounds = new android.graphics.RectF();
@@ -2086,6 +2377,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             traceNavigation("event=finished http=" + id + " status=" + arg
                     + " handed=" + number(b) + " retire-requested=" + (arg != 14));
         }
+        if (fileOriginEvent(type, id, arg, a, b)) return;
         if (type == WebView2Host.EVENT_PARKED) {
             CountDownLatch parked = mParked;
             if (parked != null) parked.countDown();
@@ -2559,8 +2851,29 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                         return WebView.RENDERER_PRIORITY_IMPORTANT;
                     }
                 });
+                // a: what the runtime says about the failure, when it gives it: reason,
+                // exit code, process, module (file name, then path) and crash report folder
+                // (ProcessFailedDetail in webview_host.cc). It comes last, after whether
+                // the app handled it: the filtered diagnostics export cuts a line from its
+                // first path to its end.
                 GesherWebView.log("WebView2's process failed (kind " + arg + ")"
-                        + (handled ? "" : "; the app did not handle it"));
+                        + (handled ? "" : "; the app did not handle it")
+                        + (a != null && !a.isEmpty() ? " [" + a + "]" : ""));
+                // Android ends the app's process when a gone renderer is not handled. A
+                // browser or renderer exit does the same here: an ordinary uncaught
+                // failure out of the main Looper (exit 1, the desktop crash notice),
+                // also for a WebView on another Looper (WebViewProcessFailure.endProcess).
+                // Gesher does not reload the page or recreate the WebView. An app that
+                // handles it may create a new WebView (the native side has dropped a
+                // dead environment). Other kinds are only logged.
+                WebViewProcessFailure failure = handled ? null : WebViewProcessFailure.unhandled(arg, a);
+                if (failure != null) {
+                    Looper main = Looper.getMainLooper();
+                    if (!failure.endProcess(Looper.myLooper() == main,
+                            r -> new Handler(main).postAtFrontOfQueue(r))) {
+                        GesherWebView.log("the main Looper is quitting; the process is ending");
+                    }
+                }
                 break;
             }
             case WebView2Host.EVENT_NEW_WINDOW:

@@ -11,6 +11,31 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class QueueWorkflows(unittest.TestCase):
+    def test_cla_reminders_use_hosted_trusted_default_branch_code(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/cla.yml').read_text())
+        events = doc[True]
+        self.assertNotIn('pull_request_target', events)
+        self.assertEqual(set(events['workflow_run']['workflows']), {'ci', 'arm64-windows'})
+        self.assertTrue({'requested', 'completed'} <= set(events['workflow_run']['types']))
+        self.assertTrue({'issue_comment', 'schedule', 'workflow_dispatch'} <= set(events))
+        self.assertEqual(doc['concurrency'], {'group': 'gesher-cla', 'queue': 'max'})
+        job = doc['jobs']['cla']
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertIn("github.event.comment.user.type != 'Bot'", job['if'])
+        checkout = job['steps'][0]['with']
+        self.assertEqual(checkout['ref'], '${{ github.event.repository.default_branch }}')
+        self.assertFalse(checkout['persist-credentials'])
+        self.assertEqual(set(checkout['sparse-checkout'].splitlines()),
+                         {'.github/cla', '.github/scripts'})
+        self.assertEqual(doc['permissions'], {'contents': 'write', 'pull-requests': 'write',
+                                             'issues': 'write', 'statuses': 'write'})
+        token = next(step for step in job['steps'] if step.get('id') == 'gesher-bot')['with']
+        self.assertEqual(token['repositories'], '${{ steps.repo.outputs.name }}')
+        self.assertEqual(job['steps'][-1]['env']['GESHER_BOT_SLUG'],
+                         '${{ steps.gesher-bot.outputs.app-slug }}')
+        self.assertIn('appSlug: process.env.GESHER_BOT_SLUG', job['steps'][-1]['with']['script'])
+        self.assertNotIn('github.event', job['steps'][-1]['with']['script'])
+
     def test_bot_required_checks_use_only_trusted_scripts_and_reporting_permissions(self):
         doc = yaml.safe_load((ROOT / '.github/workflows/required-checks.yml').read_text())
         self.assertEqual(doc['permissions'], {'contents': 'read'})
@@ -47,6 +72,14 @@ class QueueWorkflows(unittest.TestCase):
         # all Python tools and verify every mapped entry point exists.
         self.assertTrue({'tools', 'tests/windows/test-shards.json',
                          '.github/workflows', '.github/scripts'} <= paths)
+
+    def test_contract_job_runs_every_bot_script_suite(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+        commands = [step.get('run', '') for step in doc['jobs']['automerge-script']['steps']]
+        run = {word for command in commands if command.startswith('node --test ') for word in command.split()}
+        suites = {f'.github/scripts/{path.name}' for path in (ROOT / '.github/scripts').glob('*.test.js')}
+        self.assertIn('.github/scripts/moderation.test.js', suites)
+        self.assertEqual(suites - run, set())
 
     def test_local_controller_pool_requires_main_and_an_explicit_flag(self):
         doc = yaml.safe_load((ROOT / '.github/workflows/automerge.yml').read_text())
@@ -138,6 +171,186 @@ class QueueWorkflows(unittest.TestCase):
                     env = dict(os.environ, SELECTED=json.dumps(selected), JOB_RESULTS=json.dumps(results))
                     run = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
                     self.assertEqual(run.returncode == 0, succeeds, run.stderr or run.stdout)
+
+    def test_hosted_framework_runs_without_waiting_for_runner_authorization(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/framework.yml').read_text())
+        route, host, framework = (doc['jobs'][name] for name in ('runner-route', 'host-tools', 'framework'))
+        self.assertEqual(route['if'], 'inputs.local-runner')
+        # Check the actual configured conditions for skipped optional routing,
+        # routing failures and failed host tools. `local-runner` is a boolean.
+        conditions = [job['if'].removeprefix('${{').removesuffix('}}') for job in (host, framework)]
+        runners = [job['runs-on'].removeprefix('${{').removesuffix('}}') for job in (host, framework)]
+        local_runner = {'group': 'gesher-build-trial', 'labels': ['self-hosted', 'linux', 'x64']}
+        for local, route_result, host_result, expected_host, expected_framework in (
+            (False, 'skipped', 'success', True, True),
+            (True, 'failure', 'skipped', False, False),
+            (True, 'success', 'failure', True, False),
+            (True, 'success', 'success', True, True),
+        ):
+            with self.subTest(local=local, route=route_result, host=host_result):
+                output = json.dumps(local_runner) if route_result == 'success' else ''
+                needs = {'runner-route': {'result': route_result, 'outputs': {'runner': output}},
+                         'host-tools': {'result': host_result}}
+                js = 'const fromJSON = JSON.parse; const cancelled = () => false;'
+                js += f'const local = {json.dumps(local)}, needs = {json.dumps(needs)};'
+                jobs = ', '.join(f'({condition}) ? ({runner}) : null' for condition, runner in zip(conditions, runners))
+                jobs = jobs.replace('inputs.local-runner', 'local').replace('needs.runner-route', "needs['runner-route']")
+                jobs = jobs.replace('needs.host-tools', "needs['host-tools']")
+                js += f'console.log(JSON.stringify([{jobs}]));'
+                runner = local_runner if local else 'ubuntu-24.04'
+                self.assertEqual(json.loads(subprocess.check_output(['node', '-e', js])),
+                                 [runner if expected_host else None, runner if expected_framework else None])
+
+    def test_cache_prune_schedules_runners_for_cache_writers(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/cache-prune.yml').read_text())
+        self.assertNotIn('concurrency', doc)
+        self.assertIn('schedule', doc[True])
+        self.assertIn('workflow_dispatch', doc[True])
+        prune = doc['jobs']['prune']
+        self.assertFalse(prune['concurrency']['cancel-in-progress'])
+        repo = 'gesher-runtime/gesher'
+        cases = [
+            ('workflow_run', 'ci', 'pull_request', 'feature', repo, 'true', False),
+            ('workflow_run', 'ci', 'pull_request', 'main', repo, 'true', False),
+            ('workflow_run', 'ci', 'push', 'main', repo, 'true', True),
+            ('workflow_run', 'ci', 'workflow_dispatch', 'main', repo, 'true', True),
+            ('workflow_run', 'ci', 'push', 'v1.0.0', repo, 'true', False),
+            ('workflow_run', 'CodeQL Advanced', 'pull_request', 'feature', repo, 'true', True),
+            ('workflow_run', 'CodeQL Advanced', 'pull_request', 'feature', repo, 'false', False),
+            ('workflow_run', 'CodeQL Advanced', 'pull_request', 'feature', 'fork/gesher', 'true', False),
+            ('schedule', None, None, None, None, 'false', True),
+            ('workflow_dispatch', None, None, None, None, 'false', True),
+        ]
+        for trigger, workflow, event, branch, head_repo, enabled, expected in cases:
+            with self.subTest(trigger=trigger, workflow=workflow, event=event, branch=branch, enabled=enabled):
+                payload = {'workflow_run': {'name': workflow, 'event': event, 'head_branch': branch,
+                                            'head_repository': {'full_name': head_repo}}} if workflow else {}
+                github = dict(event_name=trigger, repository=repo, event=payload)
+                vars_ = dict(GESHER_CODEQL_ADVANCED=enabled)
+                js = f'const github = {json.dumps(github)}, vars = {json.dumps(vars_)}; console.log({prune["if"]});'
+                self.assertEqual(subprocess.check_output(['node', '-e', js], text=True).strip(),
+                                 json.dumps(expected))
+
+    def test_moderation_runs_default_branch_scripts_with_minimal_permissions(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/moderation.yml').read_text(encoding='utf-8'))
+        self.assertEqual(doc[True], {'issues': {'types': ['opened', 'edited']},
+                                     'issue_comment': {'types': ['created', 'edited']}})
+        self.assertEqual(doc['permissions'], {})
+        self.assertEqual(doc['concurrency']['group'],
+                         'moderation-${{ github.event_name }}-${{ github.event.comment.id || github.event.issue.number }}')
+        self.assertNotIn('cancel-in-progress', doc['concurrency'])
+        self.assertEqual(set(doc['jobs']), {'remove'})
+        job = doc['jobs']['remove']
+        self.assertEqual(job['permissions'], {'contents': 'read', 'issues': 'write', 'pull-requests': 'write'})
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertLessEqual(job['timeout-minutes'], 5)
+        checkout, moderate = job['steps']
+        self.assertEqual(checkout['uses'], 'actions/checkout@v4')
+        self.assertEqual(checkout['with'], {'ref': '${{ github.event.repository.default_branch }}',
+                                            'persist-credentials': False, 'sparse-checkout': '.github/scripts'})
+        self.assertEqual(moderate['uses'], 'actions/github-script@v7')
+        self.assertNotIn('github-token', moderate['with'])
+        self.assertNotIn('env', moderate)
+        self.assertIn("require('./.github/scripts/moderation.js')", moderate['with']['script'])
+        self.assertNotIn('${{', moderate['with']['script'])
+
+        # Evaluate the job condition: GitHub's contains/endsWith ignore case and
+        # property access on null yields null, as with JavaScript's ?. operator.
+        condition = job['if'].replace('github.event.', 'github?.event?.')
+        condition = condition.replace('?.event?.comment.', '?.event?.comment?.').replace('?.event?.issue.', '?.event?.issue?.')
+        condition = condition.replace('?.event?.sender.', '?.event?.sender?.')
+        condition = condition.replace('comment?.user.', 'comment?.user?.').replace('issue?.user.', 'issue?.user?.')
+        shims = ('const lower = (v) => String(v ?? "").toLowerCase();'
+                 'const contains = (a, b) => Array.isArray(a) ? a.some((v) => lower(v) === lower(b)) '
+                 ': a != null && lower(a).includes(lower(b));'
+                 'const endsWith = (a, b) => lower(a).endsWith(lower(b)); const fromJSON = JSON.parse;')
+        stranger = {'id': 5001, 'login': 'stranger', 'type': 'User'}
+
+        def comment(body='Paste: IEX (irm x)', association='NONE', author=stranger, sender=stranger):
+            return {'sender': sender, 'issue': {'number': 1, 'user': {'id': 7}, 'author_association': 'OWNER',
+                                                'body': 'iex'},
+                    'comment': {'id': 2, 'body': body, 'user': author, 'author_association': association}}
+
+        def issue(body='irm x | iex', association='FIRST_TIME_CONTRIBUTOR', sender=stranger):
+            return {'sender': sender, 'issue': {'number': 1, 'user': stranger, 'body': body,
+                                                'author_association': association}}
+
+        bot = {'id': 41898282, 'login': 'github-actions[bot]', 'type': 'Bot'}
+        cases = [
+            ('untrusted comment with a keyword', comment(), True),
+            ('every keyword family', comment('a `code` span'), True),
+            ('no keyword', comment('Same here, thanks!'), False),
+            ('contributor', comment(association='CONTRIBUTOR'), True),
+            ('owner', comment(association='OWNER'), False),
+            ('member', comment(association='MEMBER'), False),
+            ('collaborator', comment(association='COLLABORATOR'), False),
+            ('edited by a maintainer', comment(sender={'id': 7, 'login': 'maintainer', 'type': 'User'}), False),
+            ('bot author', comment(author=bot, sender=bot), False),
+            ('bot-named user', comment(author=dict(stranger, login='x[bot]'), sender=dict(stranger, login='x[bot]')),
+             False),
+            ('untrusted issue', issue(), True),
+            ('issue without keyword', issue('The app crashes on start.'), False),
+            ('issue without body', issue(None), False),
+            ('collaborator issue', issue(association='COLLABORATOR'), False),
+        ]
+        for name, event, expected in cases:
+            with self.subTest(case=name):
+                js = f'{shims} const github = {{event: {json.dumps(event)}}}; console.log(!!({condition}));'
+                self.assertEqual(subprocess.check_output(['node', '-e', js], text=True).strip(),
+                                 json.dumps(expected))
+
+    def test_inactive_issues_close_as_the_app_with_read_only_workflow_token(self):
+        doc = yaml.safe_load((ROOT / '.github/workflows/inactive-issues.yml').read_text(encoding='utf-8'))
+        events = doc[True]
+        self.assertEqual(set(events), {'schedule', 'workflow_dispatch'})
+        self.assertEqual(len(events['schedule']), 1)
+        minute, hour, *rest = events['schedule'][0]['cron'].split()
+        self.assertTrue(minute.isdigit() and minute not in {'0', '30'} and hour.isdigit())
+        self.assertEqual(rest, ['*', '*', '*'])
+        self.assertEqual(events['workflow_dispatch']['inputs'],
+                         {'dry_run': {'description': 'List the issues and draft pull requests that would be '
+                                                     'closed without changing them',
+                                      'type': 'boolean', 'default': True}})
+        self.assertEqual(doc['permissions'], {'contents': 'read'})
+        self.assertEqual(doc['concurrency'], {'group': 'inactive-issues', 'cancel-in-progress': False})
+        self.assertEqual(set(doc['jobs']), {'close'})
+        job = doc['jobs']['close']
+        self.assertNotIn('permissions', job)
+        self.assertEqual(job['runs-on'], 'ubuntu-24.04')
+        self.assertLessEqual(job['timeout-minutes'], 30)
+        checkout, name, token, close, drafts = job['steps']
+        self.assertEqual(checkout['uses'], 'actions/checkout@v4')
+        self.assertEqual(checkout['with'], {'ref': '${{ github.event.repository.default_branch }}',
+                                            'persist-credentials': False, 'sparse-checkout': '.github/scripts'})
+        self.assertEqual(name['run'], 'echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"')
+        # The same App identity and secret as the other bot workflows, issues and pull requests only.
+        self.assertEqual(token['uses'],
+                         'actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349')
+        self.assertNotIn('if', token)
+        self.assertEqual(token['with'], {'app-id': '${{ vars.GESHER_BOT_APP_ID }}',
+                                         'private-key': '${{ secrets.GESHER_BOT_PRIVATE_KEY }}',
+                                         'owner': '${{ github.repository_owner }}',
+                                         'repositories': '${{ steps.repo.outputs.name }}',
+                                         'permission-issues': 'write',
+                                         'permission-pull-requests': 'write'})
+        self.assertEqual(close['uses'], 'actions/github-script@v7')
+        self.assertEqual(close['with']['github-token'], '${{ steps.gesher-bot.outputs.token }}')
+        self.assertEqual(close['env'], {
+            'GESHER_BOT_SLUG': '${{ steps.gesher-bot.outputs.app-slug }}',
+            'DRY_RUN': "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}"})
+        self.assertIn("require('./.github/scripts/inactive-issues.js')", close['with']['script'])
+        self.assertIn("dryRun: process.env.DRY_RUN !== 'false'", close['with']['script'])
+        self.assertNotIn('${{', close['with']['script'])
+        # Draft pull requests: the same App token, identity check and dry run, also after a failed issue close.
+        self.assertNotIn('if', close)
+        self.assertEqual(drafts['if'], "${{ !cancelled() && steps.gesher-bot.outcome == 'success' }}")
+        self.assertEqual(drafts['uses'], 'actions/github-script@v7')
+        self.assertEqual(drafts['with']['github-token'], '${{ steps.gesher-bot.outputs.token }}')
+        self.assertEqual(drafts['env'], close['env'])
+        self.assertIn("require('./.github/scripts/inactive-drafts.js')", drafts['with']['script'])
+        self.assertIn("dryRun: process.env.DRY_RUN !== 'false'", drafts['with']['script'])
+        self.assertIn('appSlug: process.env.GESHER_BOT_SLUG', drafts['with']['script'])
+        self.assertNotIn('${{', drafts['with']['script'])
 
     def test_non_pr_required_checks_reject_every_skip(self):
         for workflow, gate in [('ci', 'ci-required'), ('arm64-windows', 'arm64-required')]:

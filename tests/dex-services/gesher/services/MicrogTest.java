@@ -83,6 +83,27 @@ public final class MicrogTest {
                 require(!"user@gesher.local".equals(account.name), "dummy account leaked to microG");
             }
             System.out.println("MicrogTest: no dummy Google account with installed GmsCore");
+            // Run the same private-generation and archive checks as the
+            // installed server, using the supplied official APK offline.
+            java.nio.file.Path input = java.nio.file.Files.createTempDirectory("microg-stage-");
+            java.nio.file.Files.copy(new File(args[1]).toPath(), input.resolve("com.google.android.gms.apk"));
+            Method load = Class.forName("com.gesher.server.MicrogAddons")
+                    .getDeclaredMethod("loadPrivate", java.nio.file.Path.class, String.class);
+            load.setAccessible(true);
+            Object staged = load.invoke(null, input, "com.google.android.gms");
+            File base = new File((String) apkClass.getField("apkPath").get(staged));
+            require("base.apk".equals(base.getName()) && base.getParentFile().getName()
+                    .matches("com\\.google\\.android\\.gms-[0-9]+") && !base.canWrite()
+                    && (Boolean) apkClass.getMethod("isSystemAddon").invoke(staged),
+                    "private official addon must be an immutable package generation");
+            // Its isolation approval names the APK digest recorded as it was verified.
+            Method stagedDigest = apkClass.getDeclaredMethod("stagedAddonSha256");
+            stagedDigest.setAccessible(true);
+            String expectedDigest = java.util.HexFormat.of().formatHex(java.security.MessageDigest
+                    .getInstance("SHA-256").digest(java.nio.file.Files.readAllBytes(base.toPath())));
+            require(expectedDigest.equals(stagedDigest.invoke(staged)),
+                    "private official addon must record its verified APK digest");
+            java.nio.file.Files.delete(input);
             ServiceRecoveryTest.main(new String[] {args[1]});
         }
         if (args.length > 2 && !args[2].isEmpty()) {

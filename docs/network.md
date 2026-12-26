@@ -36,6 +36,147 @@ replies and file status. Closing a process's last local descriptor leaves any
 inherited descriptors in other processes usable. Passing a route netlink
 descriptor through descriptor transfer or addressing another process is unsupported.
 
+### Abstract AF_UNIX names (#733)
+
+A Linux abstract name (`sun_path[0] == '\0'`, [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html)),
+which `LocalServerSocket(String)` and `LocalSocketAddress(String)` use, lives in
+one namespace per Gesher environment, as on Android, where every app shares the
+kernel's one table. The environment's broker holds it, keyed by the name's
+bytes, embedded NULs included (`compat/binder/abstract_names.h`), in both
+runtimes:
+
+- `bind` of a name that is already bound gives `EADDRINUSE`, whoever asks.
+- `connect` to a name nobody bound, or whose socket does not listen, gives
+  `ECONNREFUSED`.
+- Otherwise Android's connect policy decides, with both SELinux layers: the
+  type-enforcement rule (`domain.te`: `connectto` within one domain) and the MLS
+  constraint (`mls`: equal levels unless one side is `mlstrustedsubject`). The
+  domain and level come from `seapp_contexts` for the process that bound the
+  listener and for the connecting process, from their authenticated broker role,
+  UID and trusted launch policy (`android_connect_policy.h`), never from the
+  guest. A denial gives `EACCES` and leaves the binding as it is. Processes with
+  no authenticated identity form one class that reaches only itself (a Gesher
+  choice for callers that are not apps). An authenticated app whose trusted
+  policy or UID cannot be validated is denied every connection; it never enters
+  that tooling class.
+- The name belongs to the bound socket, not to the process that bound it: it is
+  freed when no process holds that socket any more. Fork, exec and `SCM_RIGHTS`
+  (where the runtime can send the socket) keep it; the death of the binding
+  process alone does not free it.
+
+`getsockname`, `getpeername` and `accept` report the abstract form with its
+exact length. Autobind (`bind` with only `sun_family`) is not provided. Only
+`SOCK_STREAM` exists, as for pathnames: Windows AF_UNIX has no datagram or
+seqpacket sockets.
+
+**Unprotected runtime.** binderd's managed AF_UNIX stream sockets carry the
+name (`ManagedBind`, `ResolveAbstractTarget`). The broker binds the native
+Winsock transport to a hidden name of its own
+(`%LOCALAPPDATA%\Gesher\u\<device>-<digits>`), in its own security context,
+and connects to it for an authorized caller; the guest library never sends or
+receives that path. The directory grants no AppContainer access, so a sandboxed
+application cannot reach the file directly; without the AppContainer sandbox,
+other processes of the same Windows user could. The capability collector frees
+the name at the bound socket's last reference.
+
+**Protected runtime.** Its processes have no managed AF_UNIX sockets: an
+application's AF_UNIX socket is its own native Winsock socket. The protected
+broker holds the environment's table for those (`compat/binder/abstract_native.h`,
+`binder_wire.h` `kAbstractUnix`). For `bind` it duplicates the socket from the
+exact authenticated process, checks that it is a socket of the Windows socket
+driver before Winsock sees it (a pipe, file or any other handle gets `ENOTSOCK`),
+takes the name, and binds the socket natively to a transport file of its own,
+`<directory>\<broker pid>-<16 random hex digits>`. The directory is
+`%ProgramData%\Gesher Protected Android\abstract-<16 hex digits>`, named by a
+hash of the environment's data root (`compat/binder/abstract_transport.h`). The
+protected session creates it before it starts binderd, as it creates every
+protected root (owned by SYSTEM; a protected DACL of SYSTEM and Administrators,
+then the broker's account with inheritance), checks it as binderd will (a
+protected DACL included), and passes it to binderd as
+`--abstract-transport <directory>`. The directory only holds transports, so it
+never stops the device: one that fails a check (for example after Explorer's
+**Continue** added the desktop user to it) is removed with what is in it and
+made again; if a link is there or that fails too, binderd starts without
+`--abstract-transport` and abstract names are unavailable (see
+[logging.md](logging.md#the-abstract-af_unix-transport-directory)). It is
+never a guest's `TEMP`: the data root's `tmp\server` is the system_server AppContainer's own, and with the
+desktop user's SID and the profile hash in its path a transport there would not
+fit `sun_path` (108 bytes). binderd uses the directory only if it is a plain
+directory owned by SYSTEM, Administrators or its account, with a protected DACL
+that grants those three only, and if a transport in it fits `sun_path` (up to
+81 bytes of directory: a relocated `%ProgramData%` of at most 55); otherwise it
+logs `abstract AF_UNIX names unavailable: <reason>` and `bind`/`connect` of an
+abstract name fail with `EOPNOTSUPP`. No application can open or connect to a
+transport file, and no path comes from the guest. For `connect` it resolves the
+name, applies the connect policy above and only then connects the client's
+socket to that file itself, with the broker's own token. The application
+listens, accepts, sends and receives on its own socket natively. Winsock keeps
+a context for each socket handle in each process, which another handle's
+`bind` or `connect` does not update: after the broker's reply, the
+application's handle would still report the socket unbound (`listen`,
+`accept`, `getsockname`: `EINVAL`) or unconnected (`getpeername`, `shutdown`:
+`ENOTCONN`). gesher-base therefore makes a new handle of the socket with
+`WSADuplicateSocket` for its own process, whose context Winsock reads from the
+socket as it is now, in the socket's blocking mode and with the send and receive
+timeouts the old handle had (`compat/binder/abstract_handle.h`), and puts it in
+place of the old one in every descriptor of the socket in that process
+(`AdoptBrokeredSocket`). It does so in one descriptor transaction, the one
+`dup`, `dup2` and `close` take, and under the lock `F_SETFL`, `FIONBIO` and
+`SO_RCVTIMEO`/`SO_SNDTIMEO` take, so no descriptor published meanwhile keeps
+the old handle and the latest mode and timeouts reach the new one; a `bind` and
+a `connect` that overlap each replace whichever handle the descriptors hold.
+The old handles stay open, unused, until the socket's last descriptor closes,
+and are then closed once each, so a call already running on one never meets a
+closed or reused handle. **Limitation:** another process that holds the same socket
+(fork, exec or `SCM_RIGHTS`) has its own handle, which gesher-base uses as soon
+as it receives the socket. One it received after the `bind` or `connect` sees
+the socket as it is; one it received before keeps that process's earlier view,
+so there `listen` or `accept` of a socket another process bound fails with
+`EINVAL` (and `getpeername` or `shutdown` of one another process connected
+with `ENOTCONN`; bytes still flow), where Linux, whose processes share one
+socket, would succeed. A socket bound before it is passed on (the usual
+order) is not affected. If the new handle cannot be made (`EMFILE`,
+`ENOBUFS`), `bind` or `connect` reports that error, though the socket is bound
+or connected and keeps the name until it closes. A socket that
+has a native name already (a path, or an accepted socket's listener name)
+cannot bind an abstract one (`EINVAL`, as on Linux). A UID holds at most 64
+names and the environment 1024; a `bind` past either gets `ENOMEM`, Linux's
+`bind` error when it cannot take another address, and the broker logs which
+limit (at most once a minute). The broker keeps its duplicate of a bound socket;
+once that duplicate is the socket's last handle in any process, the name is
+free, and the duplicate and the file go (at the next `bind` or `connect` of that
+name, at a `bind` of a UID at its limit, or within a second). A process that
+received such a socket through fork, exec or `SCM_RIGHTS` asks the broker for
+the abstract name behind the socket's native name in
+`getsockname`/`getpeername`.
+
+**Processes no broker serves** (a process run alone, outside any environment,
+such as standalone `dalvikvm` or `gesher-exec` without a device session) are not
+in an environment and none of them is authenticated. They share one namespace
+for each data root: a hidden `gu-<hash>` socket file in `TEMP`, keyed by the data
+root and the name, with no application identity
+(`compat/posix/src/abstract_unix.cc`), held by a lock file of the binding
+process. Every such process may connect to every such name, as the broker's
+unauthenticated callers do. A process a broker serves never uses these files: if
+the broker cannot take its socket, `bind` and `connect` of an abstract name fail
+with `EOPNOTSUPP` rather than reach a namespace the rest of the environment does
+not see (`abstract_names.h` `Route`).
+
+The trusted package manager owns the shared-UID seinfo target-SDK snapshot
+for its lifetime. At boot it takes the admitted members' minimum, including
+members not yet launched; a UID first installed later uses its first admitted
+member's SDK. Adding, updating or partially removing members does not change
+that SDK until the environment restarts. Removing the last member retires the
+group; a newly admitted group starts with its first member's SDK even if its
+numeric app ID is reused. The snapshot keeps raw manifest integers: a value
+outside the transport's 16-bit range is refused at launch, without failing
+package-manager boot or an already committed installation. Ordinary, non-shared packages still use their
+current manifest SDK. This prevents a live shared UID's subsequent processes
+from selecting a different `untrusted_app*` domain solely because its installed
+membership changed. Both brokers use that authenticated policy. Verified-addon
+privilege and process-name selectors remain separate inputs, as in Android's
+`SharedUserSetting` and `seapp_contexts`.
+
 ### Android HttpEngine
 
 `android.net.http` is supplied by gesher-app.jar, including `HttpEngine.Builder`,
@@ -408,7 +549,11 @@ EACCES, which libcore reports as "Permission denied (missing INTERNET
 permission?)"); numeric addresses, AF_UNIX and loopback socketpairs are not
 affected (`<gesher/inet.h>`). The system server sets `GESHER_INET=0` for app
 processes of packages without it; gesher-app applies it in its own process
-(single process and `--system-server`).
+(single process and `--system-server`). In an AppContainer the token decides
+as well: an app process needs the `gesherInternet` capability its INTERNET
+grant adds, and the protected system server, started with Windows'
+`internetClient` and no Android grant, is admitted by that capability, so its
+App Links verifier, asset links and downloads reach the network (#964).
 
 ## Proxy and broadcasts (web3 track, ADR 0058)
 
@@ -462,7 +607,18 @@ processes of packages without it; gesher-app applies it in its own process
   It covers HTTP clients that use the system proxy or those variables. WebView pages are
   not given it: without the app's own `ProxyController` override (androidx.webkit, ADR
   0058) the process's WebView2 environment gets no proxy arguments and uses Windows'
-  settings.
+  settings. In the protected runtime those are the desktop user's settings, given to
+  WebView2 as Chromium switches when the app's WebView environment is created (a later
+  change needs an app restart; values with a quote, a backslash or a control character
+  add no switches). Their loopback proxy endpoints, and any loopback TCP port that a
+  kernel-mode redirector (a content filter, VPN or zero-trust client, or antivirus web
+  shield) sends a connection to, are reachable without the PC-localhost grant; the
+  filter or proxy then forwards by its own policy, LAN and PC destinations included. A
+  proxy or PAC script on the LAN or named by the PC's name or address (also by a name
+  that resolves to such an address) is not admitted: an isolated app without the LAN (or
+  PC-localhost) grant gets no proxy switches, and its WebView uses the private runtime
+  account's own settings, as before (usually direct, or WPAD where the network offers
+  it; docs/webview.md, docs/sandbox.md).
 - **CONNECTIVITY_ACTION**: the connectivity service provides its current sticky value
   on query, without subscribing a null receiver, and sends it to active registered
   receivers when the default
@@ -631,6 +787,15 @@ servers, waiting 5 seconds on the first and its scaled timeout (at least one
 second) on the others, so one lost or slow answer from a runner's single
 server is retried instead of failing with ETIMEDOUT. Only a completion byte uses its pollable socketpair;
 the full answer remains available until nresult consumes/closes the fd.
+Authenticated AppContainer callers submit raw DNS through a separate typed
+broker operation. The broker checks the retained caller's INTERNET grant and
+resolver quota before accepting the bounded query bytes. Only the selected
+adapter's actual configured DNS servers are eligible, including a LAN or local
+DNS server; the caller supplies no destination address or port. This grants no
+general LAN/localhost socket access and requires no native Windows network
+capability in the caller. UDP and truncated-answer TCP exchanges run under the
+broker with the requested interface binding. Cancellation closes the dedicated
+request lane, and the worker retains its quota until its sockets have retired.
 Cancellation shuts down the active query. Forced truncation/TCP fallback,
 cache transitions (including mixed Java/NDK binding) and IPv6-only default
 selection remain for net4; current assertions do not prove those cases.

@@ -92,8 +92,8 @@ is what a device does. What remains gated:
   inline hooker must do to patch it. That is the generic, behaviour-based
   activation for any ART-hooking framework.
 
-**Cost for an app that does not hook.** Once per dalvikvm build, a 12 KiB file
-under `$ANDROID_DATA/system/gesher-art/x86_64-<hash>/libart.so` (older ones
+**Cost for an app that does not hook.** Per cache, a 12 KiB file
+under `gesher-art/x86_64-<hash>/libart.so` for each distinct image (older ones
 pruned after a day, as in ADR 0086); per process, an address reservation, an
 ELF load of three pages (about a millisecond) and three `/proc/self/maps`
 lines; one atomic load in each of six ART functions. A Java-only app gets
@@ -128,22 +128,44 @@ only host-reachable code it can patch is these prologues, which exist to be
 patched. `LoadClass` keeps ADR 0086's body. The section headers put `.dynsym`
 and `.dynstr` before `.text`, as `ElfImg`'s bias rule needs.
 
-The file is in a directory every app shares
-(`$ANDROID_DATA/system/gesher-art`), named after its contents and reused
-when its bytes match. After loading it, the layer compares the mapped
+The image directory is named after its contents and reused when its bytes
+match. Protected apps use `$ANDROID_DATA/data/<package>/code_cache/gesher-art`
+for both architectures. The package and root come from the frozen launch
+identity. The app already has access to this tree; it cannot normally write
+to the shared system directory. A failure in the private cache does not
+fall back to shared storage. System processes and non-protected launches
+keep `$ANDROID_DATA/system/gesher-art`.
+
+A protected app's data root (`%ProgramData%\Gesher Protected Android`) always
+contains a space, and resolvers read the maps pathname with `%s`. Short (8.3)
+names cannot be relied on to avoid it: a volume may have none, and the app's
+AppContainer token can neither list nor open the directories above its own
+data, so it cannot look one up. Inside a protected app's processes,
+`/mnt/gesher/code_cache` is therefore a second name for that app's own code
+cache (`getCodeCacheDir()`), resolved by gesher-base's path layer
+(`compat/posix/include/gesher/code_cache_alias.h`), and `/proc/self/maps`
+(and `map_files`) names files in the code cache through it when the long
+name has whitespace: the stand-in is
+`/mnt/gesher/code_cache/gesher-art/x86_64-<hash>/libart.so`. The alias opens
+the same path with the same token and checks; it is not a directory, link or
+grant on disk, nothing new is created, no ACL changes, and `realpath` (so
+`getCanonicalPath`) returns the long name in the code cache. Other processes
+and other names are unaffected; files elsewhere still get the 8.3 spelling
+when Windows provides one.
+
+After loading it, the layer compares the mapped
 read-execute segment with the image it built and the GOT with its targets, and
 fails for good if either differs (another process could replace the file
 between the comparison and the mapping); the prologue bytes the dispatchers
 compare against are the image's, never read back from memory. Under per-app
-AppContainer isolation ([0090](0090-appcontainer-app-isolation.md)) this
-directory must be read-only to app processes, so that no app can place code
-there for another to load; the image then has to be written outside the app
-processes (today each process writes it, which isolation does not yet
-cover). The comparison covers the moment of the check only: a private view
-(`FILE_MAP_COPY`) still shows later in-place writes to the file in pages the
-process never wrote, so until that directory is read-only to app processes,
-a process with write access to it could still change the code afterwards. A
-check that fails after the object loaded is final for the process: the ELF
+AppContainer isolation ([0090](0090-appcontainer-app-isolation.md)) the shared
+directory must not be made writable by apps: no app should be able to
+publish an image for another. The comparison covers the moment of the
+check only: a private view (`FILE_MAP_COPY`) still shows later in-place writes
+to the file in pages the process never wrote. Processes belonging to the
+same app can still write to their own cache.
+
+A check that fails after the object loaded is final for the process: the ELF
 loader cannot unload it, and a retry would map a second libart.so. That
 libart.so stays visible in `/proc/self/maps` and `dl_iterate_phdr`, but it is
 never published or armed: hooks placed on it have no effect.

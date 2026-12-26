@@ -23,7 +23,8 @@ import platform
 import shlex
 import subprocess
 import tempfile
-import urllib.request
+
+import pinned_download
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "bf7c6e2f1adac284bd00971734f7b50c63d72a94"
@@ -88,7 +89,7 @@ def android_objects(folder: Path, cache: Path, cc: str, sanitize: bool) -> list[
             else:
                 source = "libc/upstream-netbsd/lib/libc/regex/" + name
             url = f"https://android.googlesource.com/platform/bionic/+/{ANDROID}/{source}?format=TEXT"
-            data = base64.b64decode(urllib.request.urlopen(url, timeout=45).read())
+            data = base64.b64decode(pinned_download.fetch(url, timeout=45, label=name))
             if sha(data) != ANDROID_HASHES[name]:
                 raise ValueError("Android download hash mismatch: " + name)
             path.write_bytes(data)

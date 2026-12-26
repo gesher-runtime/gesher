@@ -1,0 +1,277 @@
+// The production socket table, its brokered-handle swap (fd.cc
+// CurrentNativeSocket, ReplaceNativeSocket), socket.cc AdoptBrokeredSocket
+// and winsock.cc CloseSupersededSockets, with Winsock's handles, the
+// executable's descriptor transaction and the fd operations around them
+// modeled. dup and close are modeled as fd.cc runs them: the lookup and the
+// publication or removal in one DescriptorGuard, the native close after it.
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <set>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include "socket_internal.h"
+
+using SOCKET = uintptr_t;
+using HANDLE = void*;
+
+static int checks, failures;
+static void Check(bool ok, const char* message) {
+  ++checks;
+  if (!ok) { ++failures; std::fprintf(stderr, "FAIL brokered adopt: %s\n", message); }
+}
+
+// Winsock's handles in this process: each value closes once.
+static std::mutex native_mutex;
+static std::set<uintptr_t> open_handles;
+static std::map<uintptr_t, int> close_counts;
+static uintptr_t next_handle = 1000;
+static uintptr_t refresh_source = 0;
+static bool refresh_mode = false;
+static int refreshes = 0;
+static std::function<void()> refresh_hook;
+
+static uintptr_t Open(uintptr_t value) {
+  std::lock_guard<std::mutex> lock(native_mutex);
+  open_handles.insert(value);
+  return value;
+}
+static int closesocket(SOCKET socket) {
+  std::lock_guard<std::mutex> lock(native_mutex);
+  ++close_counts[socket];
+  if (open_handles.erase(socket) != 1) {
+    ++failures;
+    std::fprintf(stderr, "FAIL brokered adopt: handle %lu closed twice or never opened\n",
+                 static_cast<unsigned long>(socket));
+  }
+  return 0;
+}
+static bool CloseHandle(HANDLE) { return false; }
+
+namespace gesher {
+namespace record_locks {
+// The executable's descriptor transaction: exclusive, reentrant per thread.
+std::recursive_mutex descriptor_lock;
+class DescriptorGuard {
+ public:
+  DescriptorGuard() { descriptor_lock.lock(); }
+  ~DescriptorGuard() { descriptor_lock.unlock(); }
+  DescriptorGuard(const DescriptorGuard&) = delete;
+  DescriptorGuard& operator=(const DescriptorGuard&) = delete;
+};
+}  // namespace record_locks
+
+namespace ws {
+bool NativeNonblocking(const SocketDescription&) { return false; }
+Socket Refresh(Socket s, bool nonblocking) {
+  {
+    std::lock_guard<std::mutex> lock(native_mutex);
+    if (open_handles.count(s) != 1) {
+      ++failures;
+      std::fprintf(stderr, "FAIL brokered adopt: refreshed from a closed handle\n");
+    }
+    refresh_source = s;
+    refresh_mode = nonblocking;
+    ++refreshes;
+  }
+  if (refresh_hook) refresh_hook();
+  std::lock_guard<std::mutex> lock(native_mutex);
+  open_handles.insert(++next_handle);
+  return next_handle;
+}
+@SUPERSEDED@
+// ws::Close's order: the superseded handles, then the current one.
+int Close(Socket s, const std::shared_ptr<SocketDescription>& description, bool) {
+  if (description) CloseSupersededSockets(s, *description);
+  return closesocket(s);
+}
+}  // namespace ws
+
+namespace {
+@REGISTRY@
+}  // namespace
+@LOOKUP@
+namespace {
+@ADOPT@
+}  // namespace
+
+// dup, as fd.cc runs it: the source's lookup and the new fd's publication
+// (RegisterSocket) in one descriptor transaction.
+static std::function<void()> between_lookup_and_publish;
+int Dup(int fd, int fd2) {
+  record_locks::DescriptorGuard descriptor_guard;
+  SocketFd state;
+  if (!LookupSocket(fd, &state)) return errno = EBADF, -1;
+  if (between_lookup_and_publish) between_lookup_and_publish();
+  Insert(fd2, state);
+  return fd2;
+}
+// dup2, as fd.cc DupTo runs it: the source's lookup and the replacement in
+// one descriptor transaction, a replaced last fd's native close after it.
+int Dup2(int fd, int fd2) {
+  SocketFd source, previous;
+  bool last = false, existed;
+  {
+    record_locks::DescriptorGuard descriptor_guard;
+    if (!LookupSocket(fd, &source)) return errno = EBADF, -1;
+    existed = ReplaceSocket(fd2, &source, &previous, &last);
+  }
+  if (existed && last) ws::Close(previous.socket, previous.description, true);
+  return fd2;
+}
+// close, as fd.cc CloseDescriptor runs it: the removal in the transaction,
+// the last fd's native close after it.
+int CloseFd(int fd) {
+  SocketFd state;
+  bool last = false;
+  {
+    record_locks::DescriptorGuard descriptor_guard;
+    if (!Remove(fd, &state, &last)) return errno = EBADF, -1;
+  }
+  return last ? ws::Close(state.socket, state.description, true) : 0;
+}
+}  // namespace gesher
+
+using gesher::SocketFd;
+namespace ws = gesher::ws;
+
+static ws::Socket Held(int fd) {
+  SocketFd state;
+  return gesher::LookupSocket(fd, &state) ? state.socket : ws::kInvalidSocket;
+}
+static bool Superseded(ws::SocketDescription& description, ws::Socket socket) {
+  std::lock_guard<std::mutex> lock(description.superseded_mutex);
+  const auto& kept = description.superseded_sockets;
+  return std::find(kept.begin(), kept.end(), socket) != kept.end();
+}
+static size_t SupersededCount(ws::SocketDescription& description) {
+  std::lock_guard<std::mutex> lock(description.superseded_mutex);
+  return description.superseded_sockets.size();
+}
+// Whether `mutex` is held by another thread than the one asking.
+template <typename Mutex>
+static bool HeldElsewhere(Mutex& mutex) {
+  bool taken = false;
+  std::thread probe([&] {
+    taken = mutex.try_lock();
+    if (taken) mutex.unlock();
+  });
+  probe.join();
+  return !taken;
+}
+
+static void DescriptionMatching() {
+  auto a = std::make_shared<ws::SocketDescription>();
+  auto b = std::make_shared<ws::SocketDescription>();
+  gesher::Insert(10, {Open(100), false, a});
+  gesher::Insert(11, {100, false, a});
+  gesher::Insert(20, {Open(500), false, b});
+  a->nonblocking.store(true);
+  bool guard_held = false, status_held = false;
+  refresh_hook = [&] {
+    guard_held = HeldElsewhere(gesher::record_locks::descriptor_lock);
+    status_held = HeldElsewhere(a->status_mutex);
+  };
+  SocketFd bind_state{100, false, a};
+  SocketFd connect_state{100, false, a};  // read before the bind's swap
+  Check(gesher::AdoptBrokeredSocket(bind_state) == 0, "bind adopts a current handle");
+  refresh_hook = nullptr;
+  const ws::Socket first = bind_state.socket;
+  Check(guard_held, "the new handle is made inside the descriptor transaction");
+  Check(status_held, "the new handle is made under the description's status_mutex");
+  Check(refresh_mode, "the new handle takes the description's blocking mode");
+  Check(Held(10) == first && Held(11) == first, "every fd of the description holds the new handle");
+  Check(Superseded(*a, 100) && SupersededCount(*a) == 1, "the earlier handle is kept once");
+  Check(gesher::AdoptBrokeredSocket(connect_state) == 0,
+        "a connect that read the handle before the bind's swap still adopts (no EBADF)");
+  Check(refresh_source == first, "the connect's handle is made from the fds' current handle, not its stale one");
+  Check(connect_state.socket != first && Held(10) == connect_state.socket && Held(11) == connect_state.socket,
+        "the connect's handle replaces the bind's in every fd");
+  Check(Superseded(*a, 100) && Superseded(*a, first) && SupersededCount(*a) == 2,
+        "both earlier handles are kept, each once");
+  Check(!Superseded(*a, connect_state.socket), "the current handle is never superseded");
+  Check(Held(20) == 500 && SupersededCount(*b) == 0, "another description is untouched");
+
+  // Handles that differ between fds of one description (never published so,
+  // but matched by the description alone): each kept once.
+  auto c = std::make_shared<ws::SocketDescription>();
+  for (int fd = 40; fd < 48; ++fd) gesher::Insert(fd, {Open(800 + fd % 4), false, c});
+  const ws::Socket fresh = Open(899);
+  Check(gesher::ReplaceNativeSocket(c, fresh), "a description with fds is replaced");
+  bool all = true;
+  for (int fd = 40; fd < 48; ++fd) all = all && Held(fd) == fresh;
+  Check(all, "every fd holds the fresh handle whichever handle it held");
+  Check(SupersededCount(*c) == 4, "each distinct earlier handle is kept once");
+  Check(gesher::ReplaceNativeSocket(c, fresh) && SupersededCount(*c) == 4,
+        "replacing with the handle the fds hold keeps nothing more");
+  for (int fd = 40; fd < 48; ++fd) gesher::CloseFd(fd);
+  Check(!gesher::ReplaceNativeSocket(c, Open(898)), "no fd of the description left: not replaced");
+  ws::Close(898);
+
+  const int before = refreshes;
+  SocketFd closed{first, false, c};
+  errno = 0;
+  Check(gesher::AdoptBrokeredSocket(closed) == -1 && errno == EBADF && refreshes == before,
+        "a socket whose fds all closed is not adopted and no handle is made");
+  for (int fd : {10, 11, 20}) gesher::CloseFd(fd);
+}
+
+static void DupDuringAdopt() {
+  auto d = std::make_shared<ws::SocketDescription>();
+  gesher::Insert(30, {Open(700), false, d});
+  std::atomic<bool> looked_up{false}, adopted{false};
+  gesher::between_lookup_and_publish = [&] {
+    looked_up = true;
+    // Give an adopt that runs outside the transaction its chance to swap
+    // between this dup's lookup and its publication.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (!adopted && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+  };
+  std::thread dup([] { gesher::Dup(30, 31); });
+  while (!looked_up) std::this_thread::yield();
+  SocketFd state{700, false, d};
+  Check(gesher::AdoptBrokeredSocket(state) == 0, "adopt beside a dup");
+  adopted = true;
+  dup.join();
+  gesher::between_lookup_and_publish = nullptr;
+  Check(Held(30) == state.socket && Held(31) == state.socket,
+        "an fd dup published during the adopt holds the current handle");
+  Check(!Superseded(*d, Held(31)), "no fd holds a superseded handle");
+  Check(gesher::Dup2(31, 32) == 32 && Held(32) == state.socket, "dup2 after the adopt copies the current handle");
+  gesher::CloseFd(32);
+  // The last close closes every handle once: the superseded ones, then the
+  // current one, which is never among them.
+  gesher::CloseFd(30);
+  gesher::CloseFd(31);
+  Check(close_counts[700] == 1 && close_counts[state.socket] == 1, "each handle of the socket closes once");
+}
+
+static void SupersededClose() {
+  ws::SocketDescription e;
+  Open(900); Open(901); Open(902);
+  e.superseded_sockets = {900, 901, 900, 902, ws::kInvalidSocket};
+  ws::CloseSupersededSockets(902, e);
+  Check(close_counts[900] == 1 && close_counts[901] == 1, "superseded handles close once each");
+  Check(close_counts.count(902) == 0, "the current handle is left to its own close");
+  Check(e.superseded_sockets.empty(), "the list is emptied");
+  ws::CloseSupersededSockets(902, e);
+  Check(close_counts[900] == 1 && close_counts[901] == 1, "a retried close closes none again");
+  ws::Close(902);
+}
+
+int main() {
+  DescriptionMatching();
+  DupDuringAdopt();
+  SupersededClose();
+  Check(open_handles.empty(), "no handle leaks");
+  std::printf("brokered socket adopt: %d checks, %d failures\n", checks, failures);
+  return failures ? 1 : 0;
+}

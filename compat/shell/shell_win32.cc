@@ -17,6 +17,7 @@
 #include <string>
 
 #include "shell_win32.h"
+#include "desktop_shortcut_file.h"
 
 namespace gesher {
 namespace shell {
@@ -160,6 +161,94 @@ long CreateShortcut(const std::u16string& link_path, const std::u16string& targe
     }
   }
   return hr;
+}
+
+bool ReadShortcut(const std::u16string& link_path, ShortcutInfo* info) {
+  *info = ShortcutInfo();
+  // Only a shortcut file itself: not a directory, and not a link to another
+  // file, whose contents would be another file's.
+  DWORD attributes = GetFileAttributesW(W(link_path));
+  if (attributes == INVALID_FILE_ATTRIBUTES ||
+      (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    return false;
+  }
+  ComScope com;
+  if (!com.ok()) return false;
+  Ref<IShellLinkW> link;
+  if (FAILED(CoCreateInstance(kClsidShellLink, nullptr, CLSCTX_INPROC_SERVER, kIidShellLinkW,
+                              link.out()))) {
+    return false;
+  }
+  {
+    Ref<IPersistFile> file;
+    if (FAILED(link->QueryInterface(kIidPersistFile, file.out())) ||
+        FAILED(file->Load(W(link_path), STGM_READ))) {
+      return false;
+    }
+  }
+  // Longer than any path or command line a shortcut keeps.
+  constexpr int kChars = 32768;
+  std::wstring buffer(kChars, L'\0');
+  const auto take = [&buffer]() {
+    buffer[kChars - 1] = L'\0';
+    std::u16string value = U(buffer.c_str());
+    buffer.assign(kChars, L'\0');
+    return value;
+  };
+  // S_FALSE: a shortcut to no file system path (target stays empty).
+  if (FAILED(link->GetPath(&buffer[0], kChars, nullptr, 0))) return false;
+  info->target = take();
+  if (FAILED(link->GetArguments(&buffer[0], kChars))) return false;
+  info->arguments = take();
+  int index = 0;
+  if (SUCCEEDED(link->GetIconLocation(&buffer[0], kChars, &index))) {
+    info->icon = take();
+    if (index != 0 && !info->icon.empty()) {
+      std::string digits = std::to_string(index);
+      info->icon += u',';
+      info->icon.append(digits.begin(), digits.end());
+    }
+  }
+  Ref<IPropertyStore> store;
+  if (SUCCEEDED(link->QueryInterface(kIidPropertyStore, store.out()))) {
+    PROPVARIANT value;
+    std::memset(&value, 0, sizeof(value));
+    if (SUCCEEDED(store->GetValue(kAppUserModelId, &value))) {
+      if (value.vt == VT_LPWSTR) info->app_id = U(value.pwszVal);
+      else if (value.vt == VT_BSTR) info->app_id = U(value.bstrVal);
+      PropVariantClear(&value);
+    }
+  }
+  return true;
+}
+
+std::u16string CreateDesktopShortcut(const std::u16string& link, const std::u16string& target,
+                    const std::u16string& arguments, const std::u16string& work_dir,
+                    const std::u16string& icon, const std::u16string& description,
+                    const std::u16string& app_id) {
+  const size_t separator = link.find_last_of(u"\\/");
+  if (separator == std::u16string::npos) return {};
+  wchar_t temporary[MAX_PATH];
+  if (!GetTempFileNameW(W(link.substr(0, separator)), L"gsh", 0, temporary)) return {};
+  std::wstring receipt;
+  if (SUCCEEDED(CreateShortcut(U(temporary), target, arguments, work_dir, icon, description, app_id))) {
+    HANDLE file = CreateFileW(temporary, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+      receipt = DesktopShortcutReceipt(file);
+      // Same-volume rename with no replacement, even if another app created this name
+      // while Gesher was building the shortcut.
+      if (!receipt.empty() && !MoveFileW(temporary, W(link))) receipt.clear();
+      CloseHandle(file);
+    }
+  }
+  if (receipt.empty()) DeleteFileW(temporary);
+  else NotifyChanged(link);
+  return {receipt.begin(), receipt.end()};
+}
+
+bool CheckDesktopShortcut(const std::u16string& link, const std::u16string& digest, bool remove) {
+  return CheckDesktopShortcut(W(link), std::wstring(digest.begin(), digest.end()), remove);
 }
 
 long SetProcessAppId(const std::u16string& app_id) {
