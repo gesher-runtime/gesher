@@ -169,10 +169,11 @@ public final class WindowsBluetooth {
     public static final BluetoothBroker.Radio RADIO = new BluetoothBroker.Radio() {
         @Override
         public BluetoothBroker.AdapterInfo adapter() {
-            // This process's own natives, never the broker: in the system server adapter()'s
-            // cache; where a test runs the broker in an app-side process, a fresh reading
-            // (adapter() would ask the broker again there).
-            Adapter a = radioFromSystemServer() ? readOwnAdapter() : WindowsBluetooth.adapter(1000);
+            // This process's own natives, never the broker: in the system server a fresh
+            // reading through adapter() (which keeps it for the system server's own uses; the
+            // broker keeps its reading a second); where a test runs the broker in an app-side
+            // process, the natives themselves (adapter() would ask the broker again there).
+            Adapter a = radioFromSystemServer() ? readOwnAdapter() : WindowsBluetooth.adapter(0);
             return new BluetoothBroker.AdapterInfo(a.present, a.on, a.name, a.flags,
                     a.maxAdvertisingDataLength);
         }
@@ -220,11 +221,6 @@ public final class WindowsBluetooth {
         @Override
         public int gattNotify(long gatt, int handle, int mode) {
             return rawGattNotify(gatt, handle, mode);
-        }
-
-        @Override
-        public int gattMtu(long gatt) {
-            return rawGattMtu(gatt);
         }
 
         @Override

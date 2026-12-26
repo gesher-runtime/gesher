@@ -12,11 +12,27 @@ import java.util.concurrent.TimeUnit;
  * through a proxy that sets the calling pid and uid, runs FLAG_ONEWAY calls in order on the
  * target process's own thread (the caller does not wait), hands a local binder in the data
  * on as a proxy of the calling process, and fails with DeadObjectException once the
- * target's process has died, when its death recipients run.
+ * target's process has died, when its death recipients run. As binderd, it refuses a
+ * transaction whose data or reply is larger than {@link #transactionLimit}
+ * (TransactionTooLargeException; the target lives on), and unlinkToDeath of a link that is
+ * not there (the target died, its recipients ran) throws NoSuchElementException.
  */
 public final class HostProcess {
+    /**
+     * The largest transaction (data or reply) the harness passes: well under binder's 1 MB
+     * buffer, which a process's transactions in flight share, so that every broker
+     * transaction is checked against a size that leaves room for the others.
+     */
+    public static final int DEFAULT_TRANSACTION_LIMIT = 192 * 1024;
+    public static volatile int transactionLimit = DEFAULT_TRANSACTION_LIMIT;
+
     public final int pid;
     public final int uid;
+    /** The largest transaction this process takes (its binders' own buffer; tests lower it). */
+    public volatile int incomingLimit = Integer.MAX_VALUE;
+    /** The transactions this process has made (to any process's binder). */
+    public final java.util.concurrent.atomic.AtomicLong transactions =
+            new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean mDead;
     private final ExecutorService mOneway;
     private final List<IBinder.DeathRecipient> mRecipients = new ArrayList<>();
@@ -40,7 +56,10 @@ public final class HostProcess {
         return new Proxy(target, this, caller);
     }
 
-    /** The process dies: its binders' death recipients run (on another thread, as binderd's). */
+    /**
+     * The process dies: its binders' death recipients run (on another thread, as binderd's).
+     * What a recipient throws is thrown here (an AssertionError), after every recipient ran.
+     */
     public void kill() throws InterruptedException {
         List<IBinder.DeathRecipient> recipients;
         synchronized (mRecipients) {
@@ -48,12 +67,29 @@ public final class HostProcess {
             recipients = new ArrayList<>(mRecipients);
             mRecipients.clear();
         }
+        List<Throwable> thrown = new ArrayList<>();
         Thread t = new Thread(() -> {
-            for (IBinder.DeathRecipient r : recipients) r.binderDied();
+            for (IBinder.DeathRecipient r : recipients) {
+                try {
+                    r.binderDied();
+                } catch (Throwable x) {
+                    synchronized (thrown) {
+                        thrown.add(x);
+                    }
+                }
+            }
         }, "death:" + pid);
         t.start();
         t.join(5000);
         mOneway.shutdown();
+        synchronized (thrown) {
+            if (!thrown.isEmpty()) {
+                AssertionError e = new AssertionError("a death recipient of process " + pid + " threw",
+                        thrown.get(0));
+                for (int i = 1; i < thrown.size(); i++) e.addSuppressed(thrown.get(i));
+                throw e;
+            }
+        }
     }
 
     /** Waits until the oneway calls queued for this process so far have run. */
@@ -85,7 +121,11 @@ public final class HostProcess {
         @Override
         public boolean transact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
+            mCaller.transactions.incrementAndGet();
             if (mOwner.mDead) throw new DeadObjectException();
+            if (data.dataSize() > Math.min(transactionLimit, mOwner.incomingLimit)) {
+                throw new TransactionTooLargeException("data of " + data.dataSize() + " bytes");
+            }
             Parcel crossed = cross(data);
             if ((flags & FLAG_ONEWAY) != 0) {
                 try {
@@ -98,6 +138,9 @@ public final class HostProcess {
             Parcel answer = Parcel.obtain();
             boolean handled = call(code, crossed, answer, flags);
             if (mOwner.mDead) throw new DeadObjectException();
+            if (answer.dataSize() > transactionLimit) {
+                throw new TransactionTooLargeException("a reply of " + answer.dataSize() + " bytes");
+            }
             if (reply != null) {
                 reply.values.clear();
                 reply.values.addAll(answer.values);
@@ -124,6 +167,11 @@ public final class HostProcess {
         }
 
         @Override
+        public boolean pingBinder() {
+            return !mOwner.mDead;
+        }
+
+        @Override
         public void linkToDeath(DeathRecipient recipient, int flags) throws RemoteException {
             synchronized (mOwner.mRecipients) {
                 if (mOwner.mDead) throw new DeadObjectException();
@@ -134,7 +182,11 @@ public final class HostProcess {
         @Override
         public boolean unlinkToDeath(DeathRecipient recipient, int flags) {
             synchronized (mOwner.mRecipients) {
-                return mOwner.mRecipients.remove(recipient);
+                // As BinderProxy: a link that is not there (the target died) is an error.
+                if (!mOwner.mRecipients.remove(recipient)) {
+                    throw new java.util.NoSuchElementException("death link does not exist");
+                }
+                return true;
             }
         }
     }

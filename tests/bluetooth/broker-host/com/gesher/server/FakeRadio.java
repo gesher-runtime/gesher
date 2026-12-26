@@ -19,6 +19,28 @@ class FakeRadio implements BluetoothBroker.Radio {
     /** Holds scanStart until released (null: none). */
     volatile CountDownLatch holdScanStart;
     volatile int scanStartHr;
+    /** The scans the radio was asked to start. */
+    final java.util.concurrent.atomic.AtomicInteger scanStarts = new java.util.concurrent.atomic.AtomicInteger();
+    /** Holds every native close until released (null: none). */
+    volatile CountDownLatch holdClose;
+    /** Native closes held now, and at most at once. */
+    final java.util.concurrent.atomic.AtomicInteger closesHeld = new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger maxClosesHeld = new java.util.concurrent.atomic.AtomicInteger();
+    /** What the radio was asked to open, connect and close, in order. */
+    final java.util.List<String> log = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+
+    private void holdingClose() {
+        CountDownLatch hold = holdClose;
+        if (hold == null) return;
+        maxClosesHeld.accumulateAndGet(closesHeld.incrementAndGet(), Math::max);
+        try {
+            hold.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        } finally {
+            closesHeld.decrementAndGet();
+        }
+    }
 
     static final class Ad {
         final long address;
@@ -40,13 +62,37 @@ class FakeRadio implements BluetoothBroker.Radio {
 
     final Map<Long, Scan> scans = new ConcurrentHashMap<>();
 
+    /** Holds adapter() until released (null: none); its readings. */
+    volatile CountDownLatch holdAdapter;
+    final java.util.concurrent.atomic.AtomicInteger adapterReads = new java.util.concurrent.atomic.AtomicInteger();
+    /** What a reading of the adapter throws (null: none); the Error only once. */
+    volatile RuntimeException adapterThrows;
+    volatile Error adapterError;
+
     @Override
     public BluetoothBroker.AdapterInfo adapter() {
+        CountDownLatch hold = holdAdapter;
+        if (hold != null) {
+            try {
+                hold.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        }
+        adapterReads.incrementAndGet();
+        RuntimeException x = adapterThrows;
+        if (x != null) throw x;
+        Error error = adapterError;
+        if (error != null) {
+            adapterError = null;  // once
+            throw error;
+        }
         return adapter;
     }
 
     @Override
     public long scanStart(boolean active, int[] hr) {
+        scanStarts.incrementAndGet();
         CountDownLatch hold = holdScanStart;
         if (hold != null) {
             try {
@@ -95,6 +141,7 @@ class FakeRadio implements BluetoothBroker.Radio {
 
     @Override
     public void scanStop(long scan) {
+        holdingClose();
         Scan s = scans.get(scan);
         if (s != null) {
             s.stopped = true;
@@ -122,6 +169,10 @@ class FakeRadio implements BluetoothBroker.Radio {
         volatile int notifyMode = -1;
         /** Holds connect until released or closed. */
         volatile CountDownLatch holdConnect;
+        /** Runs in connect before it answers (null: none). */
+        volatile Runnable duringConnect;
+        /** A connect's failure (with an MTU of 99 written anyway); 0: it connects. */
+        volatile int connectHr;
 
         Gatt(long address, int addressType) {
             this.address = address;
@@ -151,6 +202,7 @@ class FakeRadio implements BluetoothBroker.Radio {
     public long gattOpen(long address, int addressType, int[] hr) {
         hr[0] = gattOpenHr;
         if (gattOpenHr < 0) return 0;
+        log.add("gatt-open " + Long.toHexString(address));
         long id = next.getAndIncrement();
         Gatt g = new Gatt(address, addressType);
         g.values.put(3, new byte[] {42});
@@ -173,15 +225,25 @@ class FakeRadio implements BluetoothBroker.Radio {
                 throw new AssertionError(e);
             }
         }
+        log.add("gatt-connect " + Long.toHexString(g.address));
+        if (g.connectHr < 0) {
+            mtu[0] = 99;
+            return g.connectHr;
+        }
+        Runnable during = g.duringConnect;
+        if (during != null) during.run();
         mtu[0] = 247;
         return 0;
     }
+
+    /** What discovery answers (DATABASE unless a test sets another). */
+    volatile String[] database = DATABASE;
 
     @Override
     public String[] gattDiscover(long handle, int[] status) {
         Gatt g = gatt(handle);
         status[0] = g == null ? BluetoothBroker.GATT_FAILURE : 0;
-        return g == null ? new String[0] : DATABASE.clone();
+        return g == null ? new String[0] : database.clone();
     }
 
     @Override
@@ -207,11 +269,6 @@ class FakeRadio implements BluetoothBroker.Radio {
         if (g == null) return BluetoothBroker.GATT_FAILURE;
         g.notifyMode = mode;
         return 0;
-    }
-
-    @Override
-    public int gattMtu(long handle) {
-        return gatt(handle) == null ? 23 : 247;
     }
 
     @Override
@@ -246,8 +303,10 @@ class FakeRadio implements BluetoothBroker.Radio {
 
     @Override
     public void gattClose(long handle) {
+        holdingClose();
         Gatt g = gatts.get(handle);
         if (g != null) {
+            log.add("gatt-close " + Long.toHexString(g.address));
             g.closed = true;
             g.events.add(new int[] {5, 0, 0});
         }
@@ -268,12 +327,17 @@ class FakeRadio implements BluetoothBroker.Radio {
         final LinkedBlockingQueue<Object> incoming = new LinkedBlockingQueue<>();
         final java.io.ByteArrayOutputStream written = new java.io.ByteArrayOutputStream();
         final java.util.concurrent.atomic.AtomicLong delivered = new java.util.concurrent.atomic.AtomicLong();
+        /** Reads running at once now, and at most (one pump reads a socket). */
+        final java.util.concurrent.atomic.AtomicInteger readers = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger maxReaders = new java.util.concurrent.atomic.AtomicInteger();
         private byte[] head;
         private int headAt;
         volatile boolean closed;
         volatile boolean connected;
         volatile CountDownLatch holdConnect;
         volatile int connectHr;
+        /** The native connects this socket was asked for. */
+        final java.util.concurrent.atomic.AtomicInteger connects = new java.util.concurrent.atomic.AtomicInteger();
 
         Socket(long remote, String uuid, int channel, boolean secure) {
             this.remote = remote;
@@ -315,6 +379,7 @@ class FakeRadio implements BluetoothBroker.Radio {
     public int rfcommConnect(long handle, int[] channel) {
         Socket s = sockets.get(handle);
         if (s == null || s.closed) return BluetoothBroker.E_ABORT;
+        s.connects.incrementAndGet();
         CountDownLatch hold = s.holdConnect;
         if (hold != null) {
             try {
@@ -335,6 +400,15 @@ class FakeRadio implements BluetoothBroker.Radio {
     public int rfcommRead(long handle, byte[] buffer, int offset, int length) {
         Socket s = sockets.get(handle);
         if (s == null) return 0;
+        s.maxReaders.accumulateAndGet(s.readers.incrementAndGet(), Math::max);
+        try {
+            return read(s, buffer, offset, length);
+        } finally {
+            s.readers.decrementAndGet();
+        }
+    }
+
+    private static int read(Socket s, byte[] buffer, int offset, int length) {
         for (;;) {
             if (s.closed) return -10004;  // WSAEINTR
             if (s.head == null) {
@@ -373,6 +447,7 @@ class FakeRadio implements BluetoothBroker.Radio {
 
     @Override
     public void rfcommClose(long handle) {
+        holdingClose();
         Socket s = sockets.get(handle);
         if (s != null) s.closed = true;
     }
@@ -396,6 +471,7 @@ class FakeRadio implements BluetoothBroker.Radio {
 
     @Override
     public long rfcommListen(String name, String uuid, boolean secure, int[] out) {
+        log.add("listen " + uuid);
         long id = next.getAndIncrement();
         servers.put(id, new Server(name, uuid, secure));
         out[0] = 0;
@@ -434,16 +510,31 @@ class FakeRadio implements BluetoothBroker.Radio {
             out[0] = s.closed ? BluetoothBroker.E_ABORT : s.ended != 0 ? s.ended : 0x8007274C;
             return 0;
         }
+        CountDownLatch hold = holdAccepted;
+        if (hold != null) {
+            acceptHeld.countDown();
+            try {
+                hold.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        }
         out[0] = 0;
         out[1] = sockets.get(id).remote;
         out[2] = 12;
         return id;
     }
 
+    /** Holds an accepted connection before accept answers it (null: none); counted down then. */
+    volatile CountDownLatch holdAccepted;
+    volatile CountDownLatch acceptHeld = new CountDownLatch(1);
+
     @Override
     public void rfcommServerClose(long handle) {
+        holdingClose();
         Server s = servers.get(handle);
         if (s != null) {
+            log.add("close-listener " + s.uuid);
             s.closed = true;
             s.pending.add(-1L);
         }

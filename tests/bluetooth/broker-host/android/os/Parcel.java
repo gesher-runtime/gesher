@@ -129,6 +129,38 @@ public final class Parcel {
         return (IBinder) v;
     }
 
+    /**
+     * The bytes this parcel would take on the wire, as android.os.Parcel lays its values out
+     * (4-byte aligned; a String as UTF-16 with its length and terminator).
+     */
+    public int dataSize() {
+        int size = 0;
+        for (Object v : values) {
+            if (v instanceof Integer || v instanceof Boolean || v == NO_EXCEPTION
+                    || v == NULL_STRING || v == NULL_BYTES) {
+                size += 4;
+            } else if (v instanceof Long) {
+                size += 8;
+            } else if (v instanceof String) {
+                size += 4 + align(2 * (((String) v).length() + 1));
+            } else if (v instanceof byte[]) {
+                size += 4 + align(((byte[]) v).length);
+            } else if (v instanceof Token) {
+                size += 12 + align(2 * (((Token) v).descriptor.length() + 1));
+            } else if (v instanceof Thrown) {
+                String m = ((Thrown) v).exception.getMessage();
+                size += 8 + align(2 * ((m == null ? 0 : m.length()) + 1));
+            } else {
+                size += 24;  // a binder object
+            }
+        }
+        return size;
+    }
+
+    private static int align(int n) {
+        return (n + 3) & ~3;
+    }
+
     /** For a test that forges a reply: append a raw value. */
     public void writeRaw(Object v) { values.add(v); }
 }

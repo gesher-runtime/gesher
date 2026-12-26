@@ -6,6 +6,7 @@ package com.gesher.server;
 
 import android.os.BadParcelableException;
 import android.os.Binder;
+import android.os.DeadObjectException;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
@@ -14,10 +15,14 @@ import android.util.Log;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -38,12 +43,18 @@ import java.util.concurrent.TimeUnit;
  * a process's handles close when it dies (the death of the sink binder it attached). A
  * process holds at most {@link #MAX_SCANS_PER_APP} scans, {@link #MAX_GATT_PER_APP} GATT
  * connections, {@link #MAX_SOCKETS_PER_APP} RFCOMM sockets and {@link #MAX_LISTENERS_PER_APP}
- * listeners.
+ * listeners; an app (its uid, all its processes) {@link #MAX_HANDLES_PER_UID} handles.
  *
  * <p><b>No waiting on binder threads.</b> The system server's binder threads serve every
- * system service, so no transaction here waits for the radio: an operation that may take
+ * system service, so no transaction here calls the radio: an operation that may take
  * long (opening a scan or a connection, a GATT request) runs on the handle's own worker, in
- * order, and the call answers a ticket at once; what the radio reports by itself
+ * order, and the call answers a ticket at once; a closed handle's native handle closes on
+ * one of a few closing threads (CLOSE answers at once; until it has closed, the handle
+ * still counts against the limits, and an opening of the same device's GATT or the same
+ * listener's UUID waits for it); the adapter is read on a worker into a cache ({@code
+ * ADAPTER} answers the last reading while a worker reads it again, and "ask again" only
+ * before the first); a GATT connection's MTU is the newest its connect and its MTU events
+ * reported. What the radio reports by itself
  * (advertisements, GATT notifications and connection events, an RFCOMM socket's bytes, a
  * listener's connections) is read by the handle's
  * own pump thread into a bounded queue (a socket's pump stops reading while the app has not
@@ -62,6 +73,7 @@ public final class BluetoothBroker extends Binder {
     static final String SINK_DESCRIPTOR = "com.gesher.server.IBluetoothBrokerSink";
     private static final String TAG = "BluetoothBroker";
 
+    /** {read (false: no reading yet, ask again), then present, on, name, flags, max advertising data}. */
     static final int ADAPTER = IBinder.FIRST_CALL_TRANSACTION;
     /** The calling process's sink: {@code RING}s go there; its death closes the process's handles. */
     static final int ATTACH = IBinder.FIRST_CALL_TRANSACTION + 1;
@@ -73,9 +85,12 @@ public final class BluetoothBroker extends Binder {
     static final int PULL = IBinder.FIRST_CALL_TRANSACTION + 4;
     /** handle: closes it (and its native handle). */
     static final int CLOSE = IBinder.FIRST_CALL_TRANSACTION + 5;
-    /** handle, operation, its arguments: {known, ticket (0: too many waiting)}. */
+    /** handle, operation, its arguments: {known, ticket (0: too many waiting or not collected)}. */
     static final int SUBMIT = IBinder.FIRST_CALL_TRANSACTION + 6;
-    /** handle, what: {known, the answer} for what the native answers at once (a GATT MTU). */
+    /**
+     * handle, what: {known, the answer} for what the service knows without the radio (a GATT
+     * connection's MTU, a socket's bytes read ahead).
+     */
     static final int QUERY = IBinder.FIRST_CALL_TRANSACTION + 7;
     static final int LAST = QUERY;
 
@@ -121,7 +136,10 @@ public final class BluetoothBroker extends Binder {
     static final int RFCOMM_BUFFER = 64 * 1024;
     /** Bytes per native read of the pump. */
     static final int RFCOMM_CHUNK = 16 * 1024;
-    /** Connections a listener accepts ahead of the app's accept(). */
+    /**
+     * Connections a listener's pump accepts ahead of the app (in the service; the app's process
+     * pulls them all, so up to {@code ACCEPT_QUEUE - 1} more wait there for accept()).
+     */
     static final int ACCEPT_QUEUE = 4;
     /** HRESULT_FROM_WIN32(WSAETIMEDOUT): an accept's wait ended. */
     static final int ACCEPT_TIMED_OUT = 0x8007274C;
@@ -130,6 +148,11 @@ public final class BluetoothBroker extends Binder {
     static final int WSAENOTCONN = -10057;
     /** Every process's handles together. */
     static final int MAX_HANDLES = 512;
+    /**
+     * An app's (one uid's) handles in all its processes, so that a multi-process app cannot
+     * take every one of {@link #MAX_HANDLES}.
+     */
+    static final int MAX_HANDLES_PER_UID = 128;
     /** Advertisements kept for a scan the app has not pulled (the oldest go), as the native queue. */
     static final int SCAN_QUEUE = 2048;
     /** Advertisements per PULL. */
@@ -143,6 +166,36 @@ public final class BluetoothBroker extends Binder {
     static final int MAX_RESULT_INTS = 4;
     /** Bytes in one transaction's data. */
     static final int MAX_TRANSFER = 64 * 1024;
+    /**
+     * Bytes of reports in one PULL's reply (advertisements' or GATT events' data, with
+     * {@link #REPORT_OVERHEAD} each), well under binder's transaction buffer; one report
+     * always goes.
+     */
+    static final int MAX_PULL_BYTES = 64 * 1024;
+    /** What a report costs in a PULL's reply besides its data. */
+    static final int REPORT_OVERHEAD = 48;
+    /**
+     * Bytes of a discovery's lines in its result, as a Parcel lays them out ({@link
+     * #wireBytes}: UTF-16 with a length and a terminator), the same bound as a PULL's; the
+     * attributes past them are cut, as those past {@link #MAX_GATT_LINES}.
+     */
+    static final int MAX_GATT_DISCOVERY_BYTES = 64 * 1024;
+    /**
+     * How long the service's reading of the adapter is fresh. An older one still answers
+     * ADAPTER while a worker reads the adapter again.
+     */
+    static final int ADAPTER_MAX_AGE_MS = 1000;
+    /** After a reading of the adapter failed, how long until a worker tries again. */
+    static final int ADAPTER_FAILED_RETRY_MS = 1000;
+    /**
+     * How long the app's process asks again while the service has no reading of the adapter
+     * yet (only before its first).
+     */
+    static final int ADAPTER_WAIT_MS = 5000;
+    /** How often the app's process asks again (the adapter, a place held by a closing handle). */
+    static final int ASK_AGAIN_MS = 10;
+    /** Threads that close native handles (a close may wait). */
+    static final int CLOSE_THREADS = 4;
     /** An attribute value (512 bytes at most in ATT, with room for a vendor's longer ones). */
     static final int MAX_GATT_VALUE = 4096;
     /** Discovered attributes, and the length of each one's line. */
@@ -157,6 +210,7 @@ public final class BluetoothBroker extends Binder {
     // GATT statuses (bluetooth.h).
     static final int GATT_FAILURE = 0x101;
     static final int GATT_MTU_DEFAULT = 23;
+    static final int EVENT_MTU = 3;
     static final int EVENT_CLOSED = 5;
 
     // HRESULTs the app's process sees where Windows' would be.
@@ -165,8 +219,22 @@ public final class BluetoothBroker extends Binder {
     static final int E_ACCESSDENIED = 0x80070005;
     /** HRESULT_FROM_WIN32(ERROR_TOO_MANY_OPEN_FILES): a process's or the service's limit. */
     static final int E_TOO_MANY = 0x80070004;
+    /**
+     * E_PENDING, OPEN's refusal when only handles still closing hold the limit's place: the
+     * app's process asks again for up to {@link #CLOSING_WAIT_MS}, then answers E_TOO_MANY.
+     */
+    static final int E_CLOSING = 0x8000000A;
+    static final int CLOSING_WAIT_MS = 1000;
+    /**
+     * How long the service's own threads wait for closed handles' native closes (an opening
+     * of the same resource, an accepted connection at the app's limit) before they give up
+     * as on a busy radio: a close the radio never ends does not hold them for good.
+     */
+    static final int CLOSES_GIVE_UP_MS = 30_000;
     /** HRESULT_FROM_WIN32(ERROR_SERVICE_NOT_ACTIVE): the system server could not be asked. */
     static final int E_NO_SERVICE = 0x80070426;
+    /** Not a UUID, as the natives answer it. */
+    static final int E_INVALIDARG = 0x80070057;
 
     static final String CONNECT = "android.permission.BLUETOOTH_CONNECT";
     static final String SCAN = "android.permission.BLUETOOTH_SCAN";
@@ -216,8 +284,6 @@ public final class BluetoothBroker extends Binder {
         int gattWrite(long gatt, int kind, int handle, byte[] value, boolean withResponse);
 
         int gattNotify(long gatt, int handle, int mode);
-
-        int gattMtu(long gatt);
 
         byte[] gattNext(long gatt, int timeoutMs, int[] meta);
 
@@ -306,14 +372,22 @@ public final class BluetoothBroker extends Binder {
             if (lines < -1 || lines > MAX_GATT_LINES) return null;
             if (lines >= 0) {
                 result.lines = new String[lines];
+                int bytes = 0;
                 for (int i = 0; i < lines; i++) {
                     String line = in.readString();
                     if (line == null || line.length() > MAX_GATT_LINE) return null;
+                    bytes += wireBytes(line);
+                    if (bytes > MAX_GATT_DISCOVERY_BYTES) return null;
                     result.lines[i] = line;
                 }
             }
             return result;
         }
+    }
+
+    /** The bytes a Parcel lays {@code s} out in: its length, UTF-16 and a terminator, aligned to 4. */
+    static int wireBytes(String s) {
+        return 4 + ((2 * (s.length() + 1) + 3) & ~3);
     }
 
     /** An operation run on a handle's worker with its native handle (0 before it is open). */
@@ -340,9 +414,17 @@ public final class BluetoothBroker extends Binder {
             drop(this, "died");
         }
 
+        /** Its open handles of the kind (guarded by mLock). */
         int count(int kind) {
             int n = 0;
             for (Entry e : entries.values()) if (e.kind == kind) n++;
+            return n;
+        }
+
+        /** Its handles of the kind still closing (guarded by mLock). */
+        int closing(int kind) {
+            int n = 0;
+            for (Entry e : mClosing) if (e.owner == this && e.kind == kind) n++;
             return n;
         }
     }
@@ -371,11 +453,29 @@ public final class BluetoothBroker extends Binder {
         // An RFCOMM socket's bytes read ahead (in reports), and how far the first is taken.
         int buffered;
         int taken;
+        /** An RFCOMM socket is connected (or accepted) and its pump runs; its channel. */
+        boolean pumping;
+        int channel;
+        /** A GATT connection's MTU, as its connect and its MTU events reported it. */
+        int mtu = GATT_MTU_DEFAULT;
+        /** The MTU events its pump took: a connect's MTU is not newer than one of them. */
+        long mtuEvents;
+        /**
+         * The radio's resource that a new opening of the same must wait for while this one
+         * closes (a GATT connection's device, a listener's UUID); null for none.
+         */
+        final String resource;
+        /**
+         * What a closed handle still waits for (its native close, its worker): while it does,
+         * it is in mClosing and counts against the limits.
+         */
+        int closing;
 
-        Entry(long handle, int kind, Owner owner) {
+        Entry(long handle, int kind, Owner owner, String resource) {
             this.handle = handle;
             this.kind = kind;
             this.owner = owner;
+            this.resource = resource;
         }
     }
 
@@ -423,10 +523,34 @@ public final class BluetoothBroker extends Binder {
     private final Object mLock = new Object();
     private final Map<Integer, Owner> mOwners = new HashMap<>();
     private final Map<Long, Entry> mEntries = new HashMap<>();
+    /**
+     * Closed handles whose native close or worker has not finished: they still count against
+     * the limits, and an opening of the same resource waits for them.
+     */
+    private final Set<Entry> mClosing = new HashSet<>();
+    /** {@link #CLOSES_GIVE_UP_MS}; tests shorten it. */
+    volatile int closesGiveUpMs = CLOSES_GIVE_UP_MS;
     private long mNextHandle = 1;
+    // The adapter as a worker last read it, and when a failed reading may be tried again
+    // (guarded by mLock).
+    private AdapterInfo mAdapter;
+    private long mAdapterAt;
+    private boolean mAdapterReading;
+    private long mAdapterRetryAt;
+    /** A handle's worker, a reading of the adapter: at most one per handle, and one reading. */
     private final ExecutorService mWorkers = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 30,
             TimeUnit.SECONDS, new SynchronousQueue<>(), r -> {
                 Thread t = new Thread(r, "gesher-bt-broker");
+                t.setDaemon(true);
+                return t;
+            });
+    /**
+     * Native closes, on {@link #CLOSE_THREADS} threads; those waiting are bounded by the
+     * handles, since a closing one still counts.
+     */
+    private final ThreadPoolExecutor mClosers = new ThreadPoolExecutor(CLOSE_THREADS,
+            CLOSE_THREADS, 30, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
+                Thread t = new Thread(r, "gesher-bt-broker-close");
                 t.setDaemon(true);
                 return t;
             });
@@ -436,6 +560,8 @@ public final class BluetoothBroker extends Binder {
         super(DESCRIPTOR);
         mRadio = radio;
         mCallers = callers;
+        mClosers.allowCoreThreadTimeOut(true);
+        mAdapterRetryAt = System.nanoTime() / 1_000_000;
     }
 
     @Override
@@ -448,10 +574,15 @@ public final class BluetoothBroker extends Binder {
         try {
             switch (code) {
                 case ADAPTER: {
-                    AdapterInfo a = mRadio.adapter();
+                    AdapterInfo a = cachedAdapter();
+                    reply.writeNoException();
+                    if (a == null) {
+                        reply.writeBoolean(false);  // being read: ask again
+                        return true;
+                    }
                     // getName() needs BLUETOOTH_CONNECT (BLUETOOTH below 31); the features none.
                     String name = mayConnect() ? a.name : "";
-                    reply.writeNoException();
+                    reply.writeBoolean(true);
                     reply.writeBoolean(a.present);
                     reply.writeBoolean(a.on);
                     reply.writeString(name.length() > MAX_NAME_CHARS
@@ -526,8 +657,12 @@ public final class BluetoothBroker extends Binder {
                         return true;
                     }
                     if (what == QUERY_GATT_MTU && e.kind == KIND_GATT) {
+                        int mtu;
+                        synchronized (mLock) {
+                            mtu = e.mtu;
+                        }
                         reply.writeBoolean(true);
-                        reply.writeInt(mRadio.gattMtu(nat));
+                        reply.writeInt(mtu);
                         return true;
                     }
                     if (what == QUERY_RFCOMM_AVAILABLE && e.kind == KIND_RFCOMM) {
@@ -548,6 +683,63 @@ public final class BluetoothBroker extends Binder {
         } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
             reply.writeException(e);
             return true;
+        }
+    }
+
+    // --- the adapter ----------------------------------------------------------------------
+
+    /**
+     * The adapter as a worker last read it, also when that reading is older than {@link
+     * #ADAPTER_MAX_AGE_MS}: then a worker reads it again (one at a time, and not within
+     * {@link #ADAPTER_FAILED_RETRY_MS} of a failed reading), so that no binder thread waits
+     * for the radio. Null only before the first reading.
+     */
+    private AdapterInfo cachedAdapter() {
+        AdapterInfo a;
+        synchronized (mLock) {
+            a = mAdapter;
+            long now = System.nanoTime() / 1_000_000;
+            if (a != null && now - mAdapterAt <= ADAPTER_MAX_AGE_MS) return a;
+            if (mAdapterReading || now - mAdapterRetryAt < 0) return a;
+            mAdapterReading = true;
+        }
+        try {
+            mWorkers.execute(this::readAdapter);
+        } catch (RuntimeException | Error x) {
+            synchronized (mLock) {
+                mAdapterReading = false;
+            }
+            throw x;
+        }
+        return a;
+    }
+
+    private void readAdapter() {
+        AdapterInfo a = null;
+        try {
+            a = mRadio.adapter();
+        } catch (RuntimeException x) {
+            Log.w(TAG, "could not read the adapter", x);
+        } finally {
+            synchronized (mLock) {
+                mAdapterReading = false;
+                long now = System.nanoTime() / 1_000_000;
+                if (a != null) {
+                    mAdapter = a;
+                    mAdapterAt = now;
+                } else {
+                    // A failed reading: the last good one (if any) still answers meanwhile.
+                    mAdapterRetryAt = now + ADAPTER_FAILED_RETRY_MS;
+                }
+            }
+        }
+    }
+
+    /** Forgets the adapter's reading (tests change their radio's). */
+    void invalidateAdapter() {
+        synchronized (mLock) {
+            mAdapter = null;
+            mAdapterRetryAt = System.nanoTime() / 1_000_000;
         }
     }
 
@@ -619,12 +811,45 @@ public final class BluetoothBroker extends Binder {
             if (mOwners.get(owner.pid) == owner) mOwners.remove(owner.pid);
             entries = new ArrayList<>(owner.entries.values());
         }
-        owner.sink.unlinkToDeath(owner, 0);
         if (!entries.isEmpty()) {
             Log.i(TAG, "process " + owner.pid + " " + why + ": closing its " + entries.size()
                     + " Bluetooth handle(s)");
         }
+        // The handles first, so that nothing keeps them open (no handle of a gone owner is
+        // made after the snapshot: open() and the accept pump check owner.gone).
         for (Entry e : entries) close(e);
+        try {
+            owner.sink.unlinkToDeath(owner, 0);
+        } catch (RuntimeException x) {
+            // NoSuchElementException: the sink died, and its link went with it.
+        }
+    }
+
+    /** Handles of the uid's processes in {@code entries} (guarded by mLock). */
+    private static int handlesOf(int uid, Iterable<Entry> entries) {
+        int n = 0;
+        for (Entry e : entries) if (e.owner.uid == uid) n++;
+        return n;
+    }
+
+    /**
+     * Whether the owner may have one more handle of the kind (guarded by mLock): 0;
+     * E_TOO_MANY when its process's, its app's (uid's) or every app's open handles are at
+     * their limit; E_CLOSING when they are only with the handles still closing, which count
+     * until their native close has finished (the place frees then).
+     */
+    private int room(Owner owner, int kind, int limit) {
+        int process = owner.count(kind);
+        int app = handlesOf(owner.uid, mEntries.values());
+        if (process >= limit || app >= MAX_HANDLES_PER_UID || mEntries.size() >= MAX_HANDLES) {
+            return E_TOO_MANY;
+        }
+        if (process + owner.closing(kind) >= limit
+                || app + handlesOf(owner.uid, mClosing) >= MAX_HANDLES_PER_UID
+                || mEntries.size() + mClosing.size() >= MAX_HANDLES) {
+            return E_CLOSING;
+        }
+        return 0;
     }
 
     /** The caller's own open handle, or null (unknown, closed, or another process's). */
@@ -646,6 +871,7 @@ public final class BluetoothBroker extends Binder {
     private long[] open(int kind, Parcel data) {
         Op opening;
         int limit;
+        String resource = null;
         switch (kind) {
             case KIND_SCAN: {
                 boolean active = data.readBoolean();
@@ -668,7 +894,11 @@ public final class BluetoothBroker extends Binder {
                 // As BluetoothDevice.connectGatt: BLUETOOTH_CONNECT, or BLUETOOTH below 31.
                 require(CONNECT, LEGACY);
                 limit = MAX_GATT_PER_APP;
+                resource = "gatt " + Long.toHexString(address);
                 opening = (e, nat) -> {
+                    // After a closing connection to the device: its session goes first.
+                    int busy = afterCloses(e, E_ABORT);
+                    if (busy != 0) return new Result(busy, 0);
                     int[] hr = new int[1];
                     long gatt = mRadio.gattOpen(address, addressType, hr);
                     return opened(e, gatt, new Result(hr[0], gatt != 0 ? 1 : 0), true);
@@ -677,7 +907,7 @@ public final class BluetoothBroker extends Binder {
             }
             case KIND_RFCOMM: {
                 long address = address(data.readLong());
-                String uuid = uuid(data.readString(), true);
+                String uuid = data.readString();
                 int channel = data.readInt();
                 boolean secure = data.readBoolean();
                 if (channel < -1 || channel > MAX_RFCOMM_CHANNEL) {
@@ -685,6 +915,8 @@ public final class BluetoothBroker extends Binder {
                 }
                 // As BluetoothSocket.connect: BLUETOOTH_CONNECT, or BLUETOOTH below 31.
                 require(CONNECT, LEGACY);
+                // As the native: a UUID it cannot parse is E_INVALIDARG (none: by channel).
+                if (uuid != null && !isUuid(uuid)) return new long[] {0, 0, E_INVALIDARG};
                 limit = MAX_SOCKETS_PER_APP;
                 opening = (e, nat) -> {
                     int[] hr = new int[1];
@@ -696,15 +928,21 @@ public final class BluetoothBroker extends Binder {
             }
             case KIND_LISTENER: {
                 String name = data.readString();
-                String uuid = uuid(data.readString(), false);
+                String uuid = data.readString();
                 boolean secure = data.readBoolean();
                 if (name == null) name = "";
                 if (name.length() > MAX_SERVICE_NAME) throw new IllegalArgumentException("name");
                 // As listenUsingRfcommWithServiceRecord: BLUETOOTH_CONNECT, or BLUETOOTH below 31.
                 require(CONNECT, LEGACY);
+                // As the native: no UUID, or one it cannot parse, is E_INVALIDARG.
+                if (uuid == null || !isUuid(uuid)) return new long[] {0, 0, E_INVALIDARG};
                 limit = MAX_LISTENERS_PER_APP;
+                resource = "listener " + uuid.toLowerCase(Locale.ROOT);
                 String serviceName = name;
                 opening = (e, nat) -> {
+                    // After a closing listener of the UUID: its SDP record goes first.
+                    int busy = afterCloses(e, E_ABORT);
+                    if (busy != 0) return new Result(busy, 0, 0);
                     int[] out = new int[2];
                     long server = mRadio.rfcommListen(serviceName, uuid, secure, out);
                     return opened(e, server, new Result(out[0], server != 0 ? 1 : 0, out[1]), true);
@@ -722,11 +960,14 @@ public final class BluetoothBroker extends Binder {
             if (owner == null || owner.uid != uid || owner.gone) {
                 throw new IllegalStateException("process " + pid + " has not attached");
             }
-            if (owner.count(kind) >= limit || mEntries.size() >= MAX_HANDLES) {
-                Log.w(TAG, "process " + pid + " has too many Bluetooth handles of kind " + kind);
+            int room = room(owner, kind, limit);
+            if (room == E_CLOSING) return new long[] {0, 0, E_CLOSING};  // the app asks again
+            if (room != 0) {
+                Log.w(TAG, "process " + pid + " (uid " + uid + ") has too many Bluetooth handles"
+                        + " (kind " + kind + ")");
                 return new long[] {0, 0, E_TOO_MANY};
             }
-            e = new Entry(mNextHandle++, kind, owner);
+            e = new Entry(mNextHandle++, kind, owner, resource);
             mEntries.put(e.handle, e);
             owner.entries.put(e.handle, e);
         }
@@ -768,8 +1009,22 @@ public final class BluetoothBroker extends Binder {
                 int timeout = Math.max(0, Math.min(data.readInt(), MAX_GATT_CONNECT_MS));
                 return (e, nat) -> {
                     if (nat == 0) return new Result(E_HANDLE, GATT_MTU_DEFAULT);
+                    // After a closing connection to the device, as its opening (a connect's
+                    // answer is an HRESULT: E_ABORT when the closes did not end).
+                    int busy = afterCloses(e, E_HANDLE);
+                    if (busy != 0) return new Result(busy, GATT_MTU_DEFAULT);
                     int[] mtu = {GATT_MTU_DEFAULT};
+                    long events;
+                    synchronized (mLock) {
+                        events = e.mtuEvents;
+                    }
                     int hr = mRadio.gattConnect(nat, timeout, mtu);
+                    if (hr >= 0) {
+                        synchronized (mLock) {
+                            // An MTU event the pump took meanwhile is newer than the connect's.
+                            if (e.mtuEvents == events) e.mtu = mtu[0];
+                        }
+                    }
                     return new Result(hr, mtu[0]);
                 };
             }
@@ -784,8 +1039,16 @@ public final class BluetoothBroker extends Binder {
                                 + MAX_GATT_LINES + " go to the app");
                         lines = java.util.Arrays.copyOf(lines, MAX_GATT_LINES);
                     }
+                    int bytes = 0;
                     for (int i = 0; i < lines.length; i++) {
                         if (lines[i] == null || lines[i].length() > MAX_GATT_LINE) lines[i] = "";
+                        bytes += wireBytes(lines[i]);
+                        if (bytes > MAX_GATT_DISCOVERY_BYTES) {
+                            Log.w(TAG, "a GATT database of " + lines.length + " attributes: the first "
+                                    + i + " fit in a reply and go to the app");
+                            lines = java.util.Arrays.copyOf(lines, i);
+                            break;
+                        }
                     }
                     return new Result(status[0]).with(lines);
                 };
@@ -836,14 +1099,23 @@ public final class BluetoothBroker extends Binder {
             case OP_RFCOMM_CONNECT:
                 return (e, nat) -> {
                     if (nat == 0) return new Result(E_ABORT, 0);
+                    synchronized (mLock) {
+                        // Connected or accepted already: S_OK and its channel, as Windows'
+                        // Connect() answers then; its one pump runs.
+                        if (e.pumping) return new Result(0, e.channel);
+                    }
                     int[] channel = new int[1];
                     int hr = mRadio.rfcommConnect(nat, channel);
                     if (hr >= 0) {
-                        boolean closed;
+                        boolean start;
                         synchronized (mLock) {
-                            closed = e.closed;
+                            start = !e.closed;
+                            if (start) {
+                                e.pumping = true;
+                                e.channel = channel[0];
+                            }
                         }
-                        if (!closed) startPump(e, nat);
+                        if (start) startPump(e, nat);
                     }
                     return new Result(hr, channel[0]);
                 };
@@ -869,38 +1141,48 @@ public final class BluetoothBroker extends Binder {
         boolean closed;
         synchronized (mLock) {
             closed = e.closed;
-            if (!closed) e.nat = nat;
+            if (closed) {
+                e.closing++;  // its native close, as close()'s (it is closing: its worker runs)
+            } else {
+                e.nat = nat;
+            }
         }
         if (closed) {
-            closeNative(e.kind, nat);
+            closeLater(e, nat);
             return result;
         }
         if (pump) startPump(e, nat);
         return result;
     }
 
-    /** A UUID's text as the natives parse it; null only where {@code optional}. */
-    private static String uuid(String text, boolean optional) {
-        if (text == null && optional) return null;
-        if (text == null || text.length() != 36) throw new IllegalArgumentException("not a UUID");
-        try {
-            java.util.UUID.fromString(text);
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("not a UUID");
+    /** Whether the natives parse {@code text} as a UUID (bt::ParseGuid: 8-4-4-4-12 hex digits). */
+    static boolean isUuid(String text) {
+        if (text.length() != 36) return false;
+        for (int i = 0; i < 36; i++) {
+            char c = text.charAt(i);
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (c != '-') return false;
+            } else if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')
+                    && !(c >= 'A' && c <= 'F')) {
+                return false;
+            }
         }
-        return text;
+        return true;
     }
 
     /**
      * Queues {@code op} on the entry's worker: its ticket; 0 when the entry already has
-     * {@link #MAX_PENDING_OPS} waiting; -1 when it is closed.
+     * {@link #MAX_PENDING_OPS} operations waiting, running or done and not collected; -1
+     * when it is closed.
      */
     private long submit(Entry e, Op op) {
         long ticket;
         boolean start;
         synchronized (mLock) {
             if (e.closed) return -1;
-            if (e.tickets.size() + (e.running != 0 ? 1 : 0) >= MAX_PENDING_OPS) return 0;
+            if (e.tickets.size() + (e.running != 0 ? 1 : 0) + e.done.size() >= MAX_PENDING_OPS) {
+                return 0;
+            }
             ticket = e.nextTicket++;
             e.tickets.add(ticket);
             e.ops.add(op);
@@ -924,6 +1206,8 @@ public final class BluetoothBroker extends Binder {
                 Long next = e.tickets.poll();
                 if (next == null) {
                     e.working = false;
+                    // A handle closed while its worker ran waited for it (close()).
+                    if (e.closed) closingDone(e);
                     return;
                 }
                 ticket = next;
@@ -985,7 +1269,11 @@ public final class BluetoothBroker extends Binder {
                 int ended;
                 synchronized (mLock) {
                     e.armed = true;
+                    int bytes = 0;
                     while (batch.size() < SCAN_BATCH && !e.reports.isEmpty()) {
+                        int size = ((Advertisement) e.reports.peek()).data.length + REPORT_OVERHEAD;
+                        if (!batch.isEmpty() && bytes + size > MAX_PULL_BYTES) break;
+                        bytes += size;
                         batch.add((Advertisement) e.reports.poll());
                     }
                     over = e.over && e.reports.isEmpty();
@@ -1009,7 +1297,11 @@ public final class BluetoothBroker extends Binder {
                 boolean over;
                 synchronized (mLock) {
                     e.armed = true;
+                    int bytes = 0;
                     while (batch.size() < GATT_BATCH && !e.reports.isEmpty()) {
+                        int size = ((GattEvent) e.reports.peek()).data.length + REPORT_OVERHEAD;
+                        if (!batch.isEmpty() && bytes + size > MAX_PULL_BYTES) break;
+                        bytes += size;
                         batch.add((GattEvent) e.reports.poll());
                     }
                     over = e.over && e.reports.isEmpty();
@@ -1086,6 +1378,14 @@ public final class BluetoothBroker extends Binder {
         }
     }
 
+    /**
+     * Closes a handle: at once for the app (no transaction knows it), and its native handle on
+     * one of {@link #mClosers}, since a native close may wait (WinRT's Close under the
+     * connection's lock, the watcher's Stop, the listener's SDP record); CLOSE answers at once.
+     * It still ends a connect or a read waiting on the native handle. Until the native close
+     * and the handle's worker have finished, it counts against the limits and an opening of
+     * the same resource waits for it.
+     */
     private void close(Entry e) {
         long nat;
         List<Entry> accepted = new ArrayList<>();
@@ -1106,10 +1406,70 @@ public final class BluetoothBroker extends Binder {
             e.reports.clear();
             e.buffered = 0;
             e.done.clear();
+            // An opening still running on its worker closes its native handle (opened()).
+            if (nat != 0) e.closing++;
+            if (e.working) e.closing++;
+            if (e.closing > 0) mClosing.add(e);
             mLock.notifyAll();
         }
-        if (nat != 0) closeNative(e.kind, nat);
+        if (nat != 0) closeLater(e, nat);
         for (Entry child : accepted) close(child);
+    }
+
+    /** Closes a closed handle's native handle on one of {@link #mClosers}, then {@link #closingDone}. */
+    private void closeLater(Entry e, long nat) {
+        int kind = e.kind;
+        mClosers.execute(() -> {
+            try {
+                closeNative(kind, nat);
+            } catch (RuntimeException x) {
+                Log.w(TAG, "a Bluetooth handle did not close", x);
+            } finally {
+                synchronized (mLock) {
+                    closingDone(e);
+                }
+            }
+        });
+    }
+
+    /** One of what a closed handle waited for has finished (with mLock held). */
+    private void closingDone(Entry e) {
+        if (--e.closing == 0 && mClosing.remove(e)) mLock.notifyAll();
+    }
+
+    /** Whether a closed handle of the resource is still closing (guarded by mLock). */
+    private boolean closing(String resource) {
+        for (Entry c : mClosing) if (resource.equals(c.resource)) return true;
+        return false;
+    }
+
+    /**
+     * On the entry's worker: waits until no closed handle of its resource is still closing,
+     * so that a listener's SDP record or a device's GATT session is gone before the same is
+     * opened again. 0 when it may go on; {@code closed} when the entry closed meanwhile;
+     * E_ABORT, as a busy radio's, when the closes have not ended within {@link
+     * #closesGiveUpMs}.
+     */
+    private int afterCloses(Entry e, int closed) {
+        if (e.resource == null) return 0;
+        long end = System.nanoTime() / 1_000_000 + closesGiveUpMs;
+        synchronized (mLock) {
+            while (!e.closed && closing(e.resource)) {
+                long left = end - System.nanoTime() / 1_000_000;
+                if (left <= 0) {
+                    Log.w(TAG, "a closed " + e.resource + " did not close within " + closesGiveUpMs
+                            + " ms: process " + e.owner.pid + "'s use of it gave up");
+                    return E_ABORT;
+                }
+                try {
+                    mLock.wait(Math.min(left, PUMP_WAIT_MS));
+                } catch (InterruptedException x) {
+                    Thread.currentThread().interrupt();
+                    return closed;
+                }
+            }
+            return e.closed ? closed : 0;
+        }
     }
 
     private void closeNative(int kind, long nat) {
@@ -1145,7 +1505,11 @@ public final class BluetoothBroker extends Binder {
             data.writeLong(e.handle);
             sink.transact(RING, data, null, IBinder.FLAG_ONEWAY);
         } catch (RemoteException x) {
-            drop(e.owner, "cannot be reached");
+            // Only its death ends the process's handles; a ring that failed otherwise is lost,
+            // and the app looks again within LOOK_AGAIN_MS.
+            if (x instanceof DeadObjectException || !sink.isBinderAlive()) {
+                drop(e.owner, "cannot be reached");
+            }
         } finally {
             data.recycle();
         }
@@ -1216,6 +1580,10 @@ public final class BluetoothBroker extends Binder {
             boolean last = meta[0] == EVENT_CLOSED;
             synchronized (mLock) {
                 if (e.closed) return;
+                if (meta[0] == EVENT_MTU) {
+                    e.mtu = meta[2];
+                    e.mtuEvents++;
+                }
                 if (e.reports.size() >= GATT_QUEUE) e.reports.poll();
                 e.reports.add(new GattEvent(meta[0], meta[1], meta[2], data == null ? new byte[0] : data));
                 if (last) e.over = true;
@@ -1291,20 +1659,50 @@ public final class BluetoothBroker extends Binder {
             }
             Entry child = null;
             boolean closed;
+            boolean gaveUp = false;
             synchronized (mLock) {
-                closed = e.closed;
-                if (!closed && e.owner.count(KIND_RFCOMM) < MAX_SOCKETS_PER_APP
-                        && mEntries.size() < MAX_HANDLES) {
-                    child = new Entry(mNextHandle++, KIND_RFCOMM, e.owner);
+                // A gone owner's handles are being closed: none is added (drop() would miss it).
+                closed = e.closed || e.owner.gone;
+                int room = closed ? E_TOO_MANY : room(e.owner, KIND_RFCOMM, MAX_SOCKETS_PER_APP);
+                // Only closing handles hold the place: wait for their closes (this pump's own
+                // thread; the peer waits meanwhile), for up to closesGiveUpMs, then refuse the
+                // connection as at the limit.
+                long end = System.nanoTime() / 1_000_000 + closesGiveUpMs;
+                while (room == E_CLOSING) {
+                    long left = end - System.nanoTime() / 1_000_000;
+                    if (left <= 0) {
+                        gaveUp = true;
+                        room = E_TOO_MANY;
+                        break;
+                    }
+                    try {
+                        mLock.wait(Math.min(left, PUMP_WAIT_MS));
+                    } catch (InterruptedException x) {
+                        Thread.currentThread().interrupt();
+                        room = E_TOO_MANY;
+                        break;
+                    }
+                    closed = e.closed || e.owner.gone;
+                    room = closed ? E_TOO_MANY : room(e.owner, KIND_RFCOMM, MAX_SOCKETS_PER_APP);
+                }
+                if (!closed && room == 0) {
+                    child = new Entry(mNextHandle++, KIND_RFCOMM, e.owner, null);
                     child.nat = socket;
+                    child.pumping = true;
+                    child.channel = (int) out[2];
                     mEntries.put(child.handle, child);
                     e.owner.entries.put(child.handle, child);
                     e.reports.add(new Accepted(child.handle, out[1], out[2]));
                 }
             }
             if (child == null) {
-                if (!closed) Log.w(TAG, "process " + e.owner.pid + " has too many RFCOMM sockets: "
-                        + "a connection was refused");
+                if (gaveUp) {
+                    Log.w(TAG, "process " + e.owner.pid + "'s closed Bluetooth handles did not close"
+                            + " within " + closesGiveUpMs + " ms: a connection was refused");
+                } else if (!closed) {
+                    Log.w(TAG, "process " + e.owner.pid + " has too many Bluetooth handles: "
+                            + "a connection was refused");
+                }
                 mRadio.rfcommClose(socket);
                 if (closed) return;
                 continue;
@@ -1395,6 +1793,25 @@ public final class BluetoothBroker extends Binder {
             if (attached) closeAll();
         }
 
+        /**
+         * A transaction failed: the service is lost only when it died. Another failure (a
+         * TransactionTooLargeException, the binder buffer full) fails that call alone, as a
+         * DeadObjectException does while the service still answers a ping (a transaction
+         * binder refused, the service alive).
+         *
+         * <p>A lost reply may leave what the call made at the service: an OPEN's handle (this
+         * process never learnt it) or a SUBMIT's result (it counts against the handle's
+         * {@link #MAX_PENDING_OPS} until the handle closes). Both go when the process dies or
+         * attaches again.
+         */
+        private static void failed(IBinder b, int code, RemoteException e) {
+            if (!b.isBinderAlive() || (e instanceof DeadObjectException && !b.pingBinder())) {
+                lost(b);
+            } else {
+                Log.w(TAG, NAME + " transaction " + code + " failed: " + e);
+            }
+        }
+
         /** Every handle of this process ends: the service is gone or replaced. */
         private static void closeAll() {
             List<Stream> streams;
@@ -1438,7 +1855,7 @@ public final class BluetoothBroker extends Binder {
                 b.transact(ATTACH, data, reply, 0);
                 reply.readException();
             } catch (RemoteException e) {
-                lost(b);
+                failed(b, ATTACH, e);
                 return null;
             } catch (RuntimeException e) {
                 Log.w(TAG, "could not attach to " + NAME + ": " + e);
@@ -1493,21 +1910,46 @@ public final class BluetoothBroker extends Binder {
             }
         }
 
-        /** Waits for a ring after {@code seen} (or a close), up to {@code ms}. */
+        /**
+         * Waits for a ring after {@code seen} (or a close), up to {@code ms}. As the natives'
+         * waits, the thread's interrupt does not end it (its callers would ask the service
+         * again at once, over and over: BluetoothGatt's close() interrupts a connect's
+         * thread); the interrupt stays set for the thread when it returns.
+         */
         private static void await(Stream s, long seen, long ms) {
             long end = System.nanoTime() / 1_000_000 + ms;
-            synchronized (s) {
-                while (s.gen == seen && !s.closed) {
-                    long left = end - System.nanoTime() / 1_000_000;
-                    if (left <= 0) return;
-                    try {
-                        s.wait(left);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
+            boolean interrupted = false;
+            try {
+                synchronized (s) {
+                    while (s.gen == seen && !s.closed) {
+                        long left = end - System.nanoTime() / 1_000_000;
+                        if (left <= 0) return;
+                        try {
+                            s.wait(left);
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        }
                     }
                 }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
             }
+        }
+
+        /** Sleeps {@code ms} as {@link #await} waits: through the thread's interrupt, kept set. */
+        private static void pause(long ms) {
+            long end = System.nanoTime() / 1_000_000 + ms;
+            boolean interrupted = false;
+            for (;;) {
+                long left = end - System.nanoTime() / 1_000_000;
+                if (left <= 0) break;
+                try {
+                    Thread.sleep(left);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
         }
 
         /** Whether this thread's last call failed because the service refused the caller. */
@@ -1538,7 +1980,7 @@ public final class BluetoothBroker extends Binder {
                 T answer = reader.read(reply);
                 return answer != null ? answer : failed;
             } catch (RemoteException e) {
-                lost(b);
+                failed(b, code, e);
                 return failed;
             } catch (SecurityException e) {
                 Log.w(TAG, NAME + " refused: " + e.getMessage());
@@ -1563,10 +2005,21 @@ public final class BluetoothBroker extends Binder {
                 hr[0] = E_NO_SERVICE;
                 return 0;
             }
-            long[] opened = call(b, OPEN, p -> {
-                p.writeInt(kind);
-                args.write(p);
-            }, r -> new long[] {r.readLong(), r.readLong(), r.readInt()}, null);
+            long end = System.nanoTime() / 1_000_000 + CLOSING_WAIT_MS;
+            long[] opened;
+            for (;;) {
+                opened = call(b, OPEN, p -> {
+                    p.writeInt(kind);
+                    args.write(p);
+                }, r -> new long[] {r.readLong(), r.readLong(), r.readInt()}, null);
+                if (opened == null || opened[2] != E_CLOSING) break;
+                // Only handles still closing hold the place: it frees once they have closed.
+                if (System.nanoTime() / 1_000_000 >= end) {
+                    opened[2] = E_TOO_MANY;
+                    break;
+                }
+                pause(ASK_AGAIN_MS);
+            }
             if (opened == null) {
                 hr[0] = sRefused.get() ? E_ACCESSDENIED : E_NO_SERVICE;
                 return 0;
@@ -1579,7 +2032,7 @@ public final class BluetoothBroker extends Binder {
             Stream s = addStream(handle);
             Result r = result(b, handle, s, opened[1]);
             if (r == null) {
-                ended(handle, s);
+                close(handle);
                 hr[0] = E_ABORT;
                 return 0;
             }
@@ -1639,19 +2092,35 @@ public final class BluetoothBroker extends Binder {
             }
         }
 
-        /** The adapter as the system server reads it; null when it could not be asked. */
+        /**
+         * The adapter as the system server reads it; null when it could not be asked, or had
+         * no reading within {@link #ADAPTER_WAIT_MS}. While the service has no reading yet
+         * this thread asks again every {@link #ASK_AGAIN_MS} (the service's binder threads
+         * do not wait).
+         */
         public static AdapterInfo adapter() {
             IBinder b = service();
             if (b == null) return null;
-            return call(b, ADAPTER, p -> { }, r -> {
-                boolean present = r.readBoolean();
-                boolean on = r.readBoolean();
-                String name = r.readString();
-                int flags = r.readInt();
-                int maxAdv = r.readInt();
-                if (name == null || name.length() > MAX_NAME_CHARS || maxAdv < 0) return null;
-                return new AdapterInfo(present, on, name, flags, maxAdv);
-            }, null);
+            long end = System.nanoTime() / 1_000_000 + ADAPTER_WAIT_MS;
+            for (;;) {
+                AdapterInfo[] got = call(b, ADAPTER, p -> { }, r -> {
+                    if (!r.readBoolean()) return new AdapterInfo[1];  // being read
+                    boolean present = r.readBoolean();
+                    boolean on = r.readBoolean();
+                    String name = r.readString();
+                    int flags = r.readInt();
+                    int maxAdv = r.readInt();
+                    if (name == null || name.length() > MAX_NAME_CHARS || maxAdv < 0) return null;
+                    return new AdapterInfo[] {new AdapterInfo(present, on, name, flags, maxAdv)};
+                }, null);
+                if (got == null) return null;
+                if (got[0] != null) return got[0];
+                if (System.nanoTime() / 1_000_000 >= end) {
+                    Log.w(TAG, NAME + " had no reading of the adapter within " + ADAPTER_WAIT_MS + " ms");
+                    return null;
+                }
+                pause(ASK_AGAIN_MS);
+            }
         }
 
         // --- LE scan ------------------------------------------------------------------------
@@ -1695,6 +2164,7 @@ public final class BluetoothBroker extends Binder {
                     int count = r.readInt();
                     if (count < 0 || count > SCAN_BATCH) return null;
                     List<Advertisement> got = new ArrayList<>(count);
+                    int bytes = 0;
                     for (int i = 0; i < count; i++) {
                         long[] m = new long[6];
                         for (int k = 0; k < 5; k++) m[k] = r.readLong();
@@ -1703,6 +2173,8 @@ public final class BluetoothBroker extends Binder {
                                 || m[0] < 0 || m[0] > 0xFFFFFFFFFFFFL) {
                             return null;
                         }
+                        bytes += data.length + REPORT_OVERHEAD;
+                        if (i > 0 && bytes > MAX_PULL_BYTES) return null;
                         got.add(new Advertisement(m, data));
                     }
                     synchronized (s) {
@@ -1715,7 +2187,7 @@ public final class BluetoothBroker extends Binder {
                     return Boolean.TRUE;
                 }, Boolean.FALSE);
                 if (!known) {
-                    ended(scan, s);
+                    close(scan);  // unknown there, or no valid answer: it ends here and there
                     continue;
                 }
                 synchronized (s) {
@@ -1882,6 +2354,7 @@ public final class BluetoothBroker extends Binder {
                     int count = r.readInt();
                     if (count < 0 || count > GATT_BATCH) return null;
                     List<GattEvent> got = new ArrayList<>(count);
+                    int bytes = 0;
                     for (int i = 0; i < count; i++) {
                         int type = r.readInt();
                         int attribute = r.readInt();
@@ -1891,6 +2364,8 @@ public final class BluetoothBroker extends Binder {
                                 || data.length > MAX_GATT_VALUE) {
                             return null;
                         }
+                        bytes += data.length + REPORT_OVERHEAD;
+                        if (i > 0 && bytes > MAX_PULL_BYTES) return null;
                         got.add(new GattEvent(type, attribute, value, data));
                     }
                     synchronized (stream) {
@@ -1900,7 +2375,7 @@ public final class BluetoothBroker extends Binder {
                     return Boolean.TRUE;
                 }, Boolean.FALSE);
                 if (!known) {
-                    ended(gatt, stream);
+                    close(gatt);
                     continue;
                 }
                 synchronized (stream) {
@@ -1987,7 +2462,7 @@ public final class BluetoothBroker extends Binder {
                     return new int[] {bytes.length};
                 }, null);
                 if (got == null || got[0] < 0) {
-                    ended(socket, s);
+                    close(socket);
                     return 0;
                 }
                 if (got[0] > 0) return got[0];
@@ -2097,7 +2572,7 @@ public final class BluetoothBroker extends Binder {
                     return Boolean.TRUE;
                 }, Boolean.FALSE);
                 if (!known) {
-                    ended(server, s);
+                    close(server);
                     continue;
                 }
                 synchronized (s) {

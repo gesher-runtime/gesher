@@ -43,6 +43,11 @@ public class Binder implements IBinder {
     }
 
     @Override
+    public boolean pingBinder() {
+        return true;
+    }
+
+    @Override
     public void linkToDeath(DeathRecipient recipient, int flags) {
     }
 

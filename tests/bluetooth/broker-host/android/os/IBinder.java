@@ -14,6 +14,9 @@ public interface IBinder {
 
     boolean isBinderAlive();
 
+    /** Whether the binder's process answers (a transaction to it): false once it died. */
+    boolean pingBinder();
+
     void linkToDeath(DeathRecipient recipient, int flags) throws RemoteException;
 
     boolean unlinkToDeath(DeathRecipient recipient, int flags);
