@@ -164,9 +164,19 @@ jstring WindowsBluetooth_adapter(JNIEnv* env, jclass) {
 }
 
 jint WindowsBluetooth_setEnabled(JNIEnv*, jclass, jboolean on) {
-  HRESULT hr = bt::Get().SetEnabled(on == JNI_TRUE);
-  ALOGI("bluetooth: turning the radio %s: HRESULT 0x%08lX", on ? "on" : "off",
-        static_cast<unsigned long>(hr));
+  bt::Backend& backend = bt::Get();
+  HRESULT hr = backend.SetEnabled(on == JNI_TRUE);
+  if (&backend != &bt::WindowsBackend()) {
+    ALOGI("bluetooth: turning the radio %s: HRESULT 0x%08lX", on ? "on" : "off",
+          static_cast<unsigned long>(hr));
+    return static_cast<jint>(hr);
+  }
+  // Windows' raw RadioAccessStatus answers and which process asked, so that a
+  // refusal reads apart from a call that failed.
+  const bt::RadioSwitchReport report = bt::LastRadioSwitch();
+  ALOGI("bluetooth: turning the radio %s: HRESULT 0x%08lX (RequestAccessAsync %d, "
+        "SetStateAsync %d, asked by %s)", on ? "on" : "off", static_cast<unsigned long>(hr),
+        report.access, report.result, report.brokered ? "gesher-media-host" : "this process");
   return static_cast<jint>(hr);
 }
 

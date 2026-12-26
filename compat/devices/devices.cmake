@@ -9,6 +9,9 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth_test.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/bluetooth_win.cc
+  # The installed device's system server reads and switches the radio through
+  # the desktop-user media host (Kind kBluetoothRadio).
+  ${CMAKE_SOURCE_DIR}/compat/devices/brokered_bluetooth_radio.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/camera_frames.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/caption_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/caption_win.cc
@@ -50,6 +53,7 @@ target_sources(framework_runtime PRIVATE
 set_property(SOURCE ${CMAKE_SOURCE_DIR}/compat/devices/winbio_win.cc
   APPEND PROPERTY COMPILE_OPTIONS -UNOGDI)
 target_link_libraries(framework_runtime PUBLIC user32 gdi32)
+target_compile_definitions(framework_runtime PRIVATE GESHER_BLUETOOTH_RADIO_BROKER_CLIENT=1)
 target_include_directories(framework_runtime PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices
   ${CMAKE_SOURCE_DIR}/compat/bionic/include  # gesher/rgba_buffers.h
   ${AOSP_DIR}/frameworks/native/include)  # android/sensor.h

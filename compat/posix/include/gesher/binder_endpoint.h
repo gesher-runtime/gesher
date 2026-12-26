@@ -225,6 +225,12 @@ HANDLE OpenClipboardBroker();
 // connection. Other processes get INVALID_HANDLE_VALUE and false.
 bool UsesBrokeredWifi();
 HANDLE OpenWifiBroker();
+// The private system server's Windows Bluetooth radio (its on/off state and
+// switch): its AppContainer has no radio control, so binderd relays
+// brokered_bluetooth_radio_wire.h's protocol to the desktop-user media host
+// over this connection. Other processes get INVALID_HANDLE_VALUE and false.
+bool UsesBrokeredBluetoothRadio();
+HANDLE OpenBluetoothRadioBroker();
 HANDLE OpenDropWorker();
 // The host retains the exact PC-local endpoint. The returned byte/half-close
 // request pipe is authenticated and owned by the caller; no socket crosses it.

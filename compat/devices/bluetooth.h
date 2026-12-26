@@ -223,6 +223,17 @@ struct WatchStatus {
 };
 WatchStatus Watching();  // bluetooth_win.cc
 
+// What the Windows backend's last SetEnabled got, for the log: the
+// RadioAccessStatus of Radio.RequestAccessAsync and of SetStateAsync (-1: not
+// reached), and whether the desktop-user media host made the calls (the
+// installed device's system server).
+struct RadioSwitchReport {
+  int access = -1;
+  int result = -1;
+  bool brokered = false;
+};
+RadioSwitchReport LastRadioSwitch();  // bluetooth_win.cc
+
 // The test radio when GESHER_BLUETOOTH_TEST=1, else Windows'.
 Backend& Get();
 Backend& WindowsBackend();  // bluetooth_win.cc

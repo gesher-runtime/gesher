@@ -1131,6 +1131,15 @@ HANDLE binder_endpoint::OpenWifiBroker() {
   return ConnectRecordRequest(wire::kWifi, true);
 }
 
+bool binder_endpoint::UsesBrokeredBluetoothRadio() {
+  return usb_storage::ProtectedRuntimeIsSystemServer() && ProtectedBinderEndpoint() != nullptr;
+}
+
+HANDLE binder_endpoint::OpenBluetoothRadioBroker() {
+  if (!UsesBrokeredBluetoothRadio()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(wire::kBluetoothRadio, true);
+}
+
 HANDLE binder_endpoint::OpenDropWorker() {
   if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
   const std::wstring name = RecordPipeName();

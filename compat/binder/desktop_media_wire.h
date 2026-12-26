@@ -20,6 +20,11 @@ enum class Kind : uint32_t {
   // info 1, no owner and no label. Its AppContainer is denied WlanOpenHandle
   // even with wiFiControl, so the desktop-user host runs wlanapi.dll calls.
   kWifi = 10,
+  // The private system server's Windows Bluetooth radio, its on/off state and
+  // switch (compat/devices/brokered_bluetooth_radio_wire.h): info 1, no owner
+  // and no label. Its AppContainer has no radio control, so the desktop-user
+  // host runs Windows.Devices.Radios' calls.
+  kBluetoothRadio = 11,
 };
 struct Request {
   uint32_t magic = kMagic, version = kVersion;

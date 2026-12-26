@@ -11,6 +11,7 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
 |---|---|
 | Backend interface | `compat/devices/bluetooth.h` (adapter, paired devices, inquiry, SDP service classes, LE scan, GATT client, RFCOMM client and listener) |
 | Windows backend | `compat/devices/bluetooth_win.cc`: Windows.Devices.Bluetooth, .Advertisement, .GenericAttributeProfile, Windows.Devices.Radios and Windows.Devices.Enumeration through their ABI (winrt.h); BluetoothApis.dll (inquiry, loaded at run time); Winsock AF_BTH (RFCOMM, WSASetService) |
+| Radio broker (installed device) | `compat/devices/brokered_bluetooth_radio.{h,cc}` and `brokered_bluetooth_radio_wire.h`: the private system server's radio state and switch through `binderd` and the desktop-user media host (`gesher-media-host.exe`, Kind `kBluetoothRadio`) |
 | Test radio | `compat/devices/bluetooth_test.cc`, chosen by `GESHER_BLUETOOTH_TEST=1` |
 | JNI | `compat/devices/bluetooth_jni.cc` (`com.gesher.server.WindowsBluetooth`, registered by `register_gesher_devices`) |
 | Java bridge | `app/java/com/gesher/server/WindowsBluetooth.java` |
@@ -29,7 +30,28 @@ Design: [0085](decisions/0085-bluetooth-host-radio.md). Tests:
   `enable()`/`disable()` ask Windows (`Radio.SetStateAsync`, after `RequestAccessAsync`);
   apps targeting API 33+ get false, as on Android. Without a Radio object (Windows.Devices.
   Radios unavailable) the state comes from BluetoothApis (a local radio is listed only
-  while it is on).
+  while it is on). The log's adapter line names where the state came from
+  (`radio state N (Windows.Devices.Radios)` or `(BluetoothApis)`), and each switch logs
+  RequestAccessAsync's and SetStateAsync's raw RadioAccessStatus (-1: not reached) and
+  which process asked Windows.
+- **Radio on the installed device**: there `system_server` runs in an AppContainer with
+  the `bluetooth` capability but no radio control, where Windows answers
+  `RequestAccessAsync`/`SetStateAsync` with `E_ACCESSDENIED` and the radio's state cannot
+  be read, so apps saw the radio off and `ACTION_REQUEST_ENABLE` always failed after the
+  user allowed it (#966). The Windows backend therefore takes only the radio's on/off
+  state and its switch from the desktop-user media host (`gesher-media-host.exe`, Kind
+  `kBluetoothRadio`): `binderd` admits only the system server (`wire::kBluetoothRadio`)
+  and relays `compat/devices/brokered_bluetooth_radio_wire.h`, whose two requests are
+  the state (`{present, on, path, RadioState, HRESULT}`) and a switch on or off
+  (`{RequestAccessAsync's and SetStateAsync's RadioAccessStatus, HRESULT}`). The host
+  runs the backend's own calls (`ReadLocalRadio`, `SwitchLocalRadio`) as the desktop
+  user and checks every request and its own answers strictly; the system server checks
+  each reply again. Every Android permission check, the API 33 rule and the user's
+  consent stay in `BluetoothManagerService` and `BluetoothRequests`. The connection
+  opens on first use and is kept while the service polls; the host ends after 30 s
+  without a request. The adapter's other properties, paired devices, LE scans and GATT
+  are still the system server's own calls. Classic inquiry (discovery) and RFCOMM are
+  not brokered and may need the same treatment on the installed device.
 - **Permissions**: BLUETOOTH_CONNECT / BLUETOOTH_SCAN for apps targeting API 31+,
   BLUETOOTH / BLUETOOTH_ADMIN below, else SecurityException. Scan results need
   ACCESS_FINE_LOCATION (API 29+, either location permission below) unless BLUETOOTH_SCAN
@@ -200,6 +222,13 @@ application class.
 - Verified on CI (both Windows runners): the backend probe (all 27 checks of the test
   radio; Windows' real calls answer "no adapter", HRESULT 0x8007048F, on runners without
   a radio); see the bluetooth track's runs.
+- The installed device's radio broker: `tools/test_bluetooth_radio_broker.py` (the
+  protocol's dispatch, request and reply checks, and the switch's outcome on the build
+  host); `tests/bluetooth/radio_broker_windows_test.cc` runs the production host's state
+  query and its refusal of an invalid switch on Windows, without switching the radio;
+  `tests/native/desktop_media_host_test.cc` checks that the host does nothing before
+  binderd's live answer. The end-to-end path (binderd, the authority's launch, the
+  AppContainer system server and a real radio) still needs a PC with a radio.
 - Built and run by ci.yml's tests: BluetoothHostTest (61-bluetooth.ps1).
 - Verified once on a PC with a real radio and paired Soundcore Liberty 4 Pro earbuds:
   `bluetooth_probe.exe --hw "<name>"` finds the adapter and the paired device and its

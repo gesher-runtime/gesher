@@ -2760,8 +2760,8 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
     }
   } wait_timer;
   const DWORD base_pause = kind == media::Kind::kCamera ? 1 : 2;
-  const DWORD idle_pause =
-      (kind == media::Kind::kClipboard || kind == media::Kind::kWifi) ? 16 : base_pause;
+  const DWORD idle_pause = (kind == media::Kind::kClipboard || kind == media::Kind::kWifi ||
+                            kind == media::Kind::kBluetoothRadio) ? 16 : base_pause;
   DWORD pause = base_pause;
   while (live() && WaitForSingleObject(helper.get(), 0) == WAIT_TIMEOUT) {
     DWORD bytes = 0;
@@ -3217,6 +3217,24 @@ void ServeWifi(HANDLE pipe, In in) {
   if (!process || process->role != peer::Role::kSystemServer || !g_desktop_media) return;
   namespace media = gesher::binder::desktop_media_wire;
   ServeDesktopMedia(pipe, media::Kind::kWifi, true, [&] { return LiveBroker(process); },
+      [](media::Check, const gesher::capture_policy::Attribution&) { return false; });
+}
+
+// The private system server's Windows Bluetooth radio. Its AppContainer has the
+// bluetooth capability but no radio control: Windows.Devices.Radios denies it
+// RequestAccessAsync/SetStateAsync (E_ACCESSDENIED) and the radio's state, so
+// the closed desktop-user media host reads and switches the radio
+// (brokered_bluetooth_radio_wire.h) and binderd hands it this connection.
+// BluetoothManagerService and BluetoothRequests keep every Android check and
+// the user's consent.
+void ServeBluetoothRadio(HANDLE pipe, In in) {
+  uint32_t version = 0, info = 0;
+  if (!in.Get(&version) || version != wire::kVersion ||
+      !in.Get(&info) || info != 1 || in.p != in.end) return;
+  const auto process = AuthenticateBroker(pipe);
+  if (!process || process->role != peer::Role::kSystemServer || !g_desktop_media) return;
+  namespace media = gesher::binder::desktop_media_wire;
+  ServeDesktopMedia(pipe, media::Kind::kBluetoothRadio, true, [&] { return LiveBroker(process); },
       [](media::Check, const gesher::capture_policy::Attribution&) { return false; });
 }
 #endif
@@ -6437,6 +6455,8 @@ void Serve(HANDLE pipe) {
         ServeClipboard(pipe, in);
       } else if (op == wire::kWifi) {
         ServeWifi(pipe, in);
+      } else if (op == wire::kBluetoothRadio) {
+        ServeBluetoothRadio(pipe, in);
 #endif
 #endif
       } else if (!g_record_only) {
@@ -6518,6 +6538,8 @@ void Serve(HANDLE pipe) {
         ServeClipboard(pipe, in);
       } else if (op == wire::kWifi) {
         ServeWifi(pipe, in);
+      } else if (op == wire::kBluetoothRadio) {
+        ServeBluetoothRadio(pipe, in);
 #endif
 #endif
 #if defined(GESHER_PROTECTED_BINDER) && defined(GESHER_RECORD_LOCK_BROKER)

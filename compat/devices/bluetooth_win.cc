@@ -9,6 +9,11 @@
 //   run time).
 // - RFCOMM: Winsock's AF_BTH sockets (SDP lookup by service class UUID, SDP
 //   registration of listeners with WSASetService).
+// - The installed device's system server (an AppContainer without radio
+//   control) reads and switches the radio through the desktop-user media host
+//   (brokered_bluetooth_radio.h) when built with
+//   GESHER_BLUETOOTH_RADIO_BROKER_CLIENT; the host makes the same calls,
+//   ReadLocalRadio and SwitchLocalRadio below.
 
 #include <winsock2.h>
 #include <ws2bth.h>
@@ -16,6 +21,7 @@
 
 #include "bluetooth.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include <map>
@@ -23,6 +29,7 @@
 #include <type_traits>
 
 #include "bluetooth_queue.h"
+#include "brokered_bluetooth_radio.h"
 #include "winrt.h"
 
 namespace gesher::devices::bluetooth {
@@ -1077,6 +1084,58 @@ bool ClassicRadioOn() {
   return true;
 }
 
+// The radio's state from the cached adapter (present): its Radio object's
+// State, or without one (Windows.Devices.Radios unavailable or denied)
+// BluetoothApis, which lists a local radio only while it is on. Holds cache.mu.
+void RadioStateLocked(AdapterCache& cache, radio_broker::State* s) {
+  s->present = true;
+  s->hr = S_OK;
+  if (cache.radio != nullptr) {
+    int state = 0;  // RadioState: 0 Unknown, 1 On, 2 Off, 3 Disabled
+    s->path = radio_broker::kPathRadios;
+    if (FAILED(cache.radio->get_State(&state)) || state < 0 ||
+        state > radio_broker::kRadioStateMax) {
+      state = 0;
+    }
+    s->radio_state = state;
+    s->on = state == radio_broker::kRadioStateOn;
+  } else {
+    s->path = radio_broker::kPathClassic;
+    s->radio_state = 0;
+    s->on = ClassicRadioOn();
+  }
+}
+
+// "radio state 1 (Windows.Devices.Radios)" or "radio on (BluetoothApis)", for Adapter::via.
+std::string RadioSource(const radio_broker::State& s) {
+  if (s.path == radio_broker::kPathRadios) {
+    return "radio state " + std::to_string(s.radio_state) + " (Windows.Devices.Radios)";
+  }
+  if (s.path == radio_broker::kPathClassic) {
+    return std::string(s.on ? "radio on" : "no radio listed") + " (BluetoothApis)";
+  }
+  return "no adapter";
+}
+
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+std::string HresultText(HRESULT hr) {
+  char text[16];
+  snprintf(text, sizeof(text), "0x%08lX", static_cast<unsigned long>(hr));
+  return text;
+}
+#endif
+
+// The last SetEnabled's answers, for LastRadioSwitch.
+std::mutex g_switch_lock;
+RadioSwitchReport g_last_switch;  // guarded by g_switch_lock
+
+void ReportSwitch(const radio_broker::Switch& s, bool brokered) {
+  std::lock_guard<std::mutex> lock(g_switch_lock);
+  g_last_switch.access = s.access;
+  g_last_switch.result = s.result;
+  g_last_switch.brokered = brokered;
+}
+
 // --- the LE scan -------------------------------------------------------------------------------
 
 struct ScanState {
@@ -2094,7 +2153,7 @@ class Windows final : public Backend {
     Adapter a;
     a.via = "Windows.Devices.Bluetooth";
     AdapterCache& cache = Cache();
-    std::lock_guard<std::mutex> lock(cache.mu);
+    std::unique_lock<std::mutex> lock(cache.mu);
     RefreshAdapterLocked(cache);
     a.hr = cache.hr;
     if (cache.adapter == nullptr) return a;
@@ -2122,46 +2181,60 @@ class Windows final : public Backend {
       if (SUCCEEDED(adapter4->get_IsLowEnergyCodedPhySupported(&flag))) a.leCodedPhy = flag != 0;
       adapter4->Release();
     }
-    int state = 0;  // RadioState: 1 On, 2 Off, 3 Disabled
-    if (cache.radio != nullptr) {
-      cache.radio->get_State(&state);
-      a.on = state == 1;
-    } else {
-      // No Radio object (Windows.Devices.Radios unavailable or denied): BluetoothApis
-      // lists a local radio only while it is on.
-      a.on = ClassicRadioOn();
-    }
     a.name = ComputerName();
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    // The installed device's system server may neither read nor switch the radio:
+    // the desktop-user media host reads it. The adapter's other properties are
+    // still this process's. The cache is not held while the host answers.
+    if (radio_broker::Brokered()) {
+      lock.unlock();
+      radio_broker::State s;
+      HRESULT failure = S_OK;
+      if (radio_broker::QueryState(&s, &failure)) {
+        a.on = s.on;
+        a.via += "; gesher-media-host: " +
+                 (s.present ? RadioSource(s) : "no adapter, " + HresultText(s.hr));
+        return a;
+      }
+      a.via += "; gesher-media-host failed (" + HresultText(failure) + "), here: ";
+      radio_broker::State here;
+      lock.lock();
+      RefreshAdapterLocked(cache);
+      if (cache.adapter == nullptr) {
+        a.via += "no adapter";
+        return a;
+      }
+      RadioStateLocked(cache, &here);
+      a.on = here.on;
+      a.via += RadioSource(here);
+      return a;
+    }
+#endif
+    radio_broker::State s;
+    RadioStateLocked(cache, &s);
+    a.on = s.on;
+    a.via += "; " + RadioSource(s);
     return a;
   }
 
   HRESULT SetEnabled(bool on) override {
-    IRadioStatics* statics = nullptr;
-    HRESULT hr = Factory(kRadioClass, IID_IRadioStatics, &statics);
-    if (FAILED(hr)) return hr;
-    IAsyncOperation<int>* access = nullptr;
-    int allowed = 0;
-    hr = statics->RequestAccessAsync(&access);
-    statics->Release();
-    if (SUCCEEDED(hr)) hr = Await(access, &allowed, 10000);
-    if (FAILED(hr)) return hr;
-    if (allowed != 1) return E_ACCESSDENIED;
-    IRadio* radio = nullptr;
-    {
-      AdapterCache& cache = Cache();
-      std::lock_guard<std::mutex> lock(cache.mu);
-      RefreshAdapterLocked(cache);
-      if (cache.radio == nullptr) return HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
-      radio = cache.radio;
-      radio->AddRef();
+#ifdef GESHER_BLUETOOTH_RADIO_BROKER_CLIENT
+    // The installed device's system server: the desktop-user media host asks
+    // Windows. Android's checks and the user's consent came before this call.
+    if (radio_broker::Brokered()) {
+      radio_broker::Switch s;
+      HRESULT failure = S_OK;
+      if (!radio_broker::RequestSwitch(on, &s, &failure)) {
+        ReportSwitch(radio_broker::Switch{}, true);
+        return failure;
+      }
+      ReportSwitch(s, true);
+      return static_cast<HRESULT>(radio_broker::SwitchOutcome(s));
     }
-    IAsyncOperation<int>* op = nullptr;
-    int result = 0;  // RadioAccessStatus
-    hr = radio->SetStateAsync(on ? 1 : 2, &op);
-    radio->Release();
-    if (SUCCEEDED(hr)) hr = Await(op, &result, 15000);
-    if (FAILED(hr)) return hr;
-    return result == 1 ? S_OK : E_ACCESSDENIED;
+#endif
+    radio_broker::Switch s = SwitchLocalRadio(on);
+    ReportSwitch(s, false);
+    return static_cast<HRESULT>(radio_broker::SwitchOutcome(s));
   }
 
   HRESULT Bonded(std::vector<Device>* out) override {
@@ -2657,6 +2730,66 @@ class Windows final : public Backend {
 };
 
 }  // namespace
+
+radio_broker::State ReadLocalRadio() {
+  radio_broker::State s;
+  AdapterCache& cache = Cache();
+  std::lock_guard<std::mutex> lock(cache.mu);
+  RefreshAdapterLocked(cache);
+  if (cache.adapter == nullptr) {
+    s.hr = FAILED(cache.hr) ? cache.hr : HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+    return s;
+  }
+  RadioStateLocked(cache, &s);
+  return s;
+}
+
+radio_broker::Switch SwitchLocalRadio(bool on) {
+  radio_broker::Switch s;
+  IRadioStatics* statics = nullptr;
+  HRESULT hr = Factory(kRadioClass, IID_IRadioStatics, &statics);
+  IAsyncOperation<int>* access = nullptr;
+  int allowed = 0;  // RadioAccessStatus
+  if (SUCCEEDED(hr)) {
+    hr = statics->RequestAccessAsync(&access);
+    statics->Release();
+  }
+  if (SUCCEEDED(hr)) hr = Await(access, &allowed, 10000);
+  if (FAILED(hr)) {
+    s.hr = hr;
+    return s;
+  }
+  s.access = allowed >= 0 && allowed <= radio_broker::kAccessMax ? allowed : 0;
+  if (s.access != radio_broker::kAccessAllowed) return s;
+  IRadio* radio = nullptr;
+  {
+    AdapterCache& cache = Cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    RefreshAdapterLocked(cache);
+    if (cache.radio == nullptr) {
+      s.hr = HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+      return s;
+    }
+    radio = cache.radio;
+    radio->AddRef();
+  }
+  IAsyncOperation<int>* op = nullptr;
+  int result = 0;  // RadioAccessStatus
+  hr = radio->SetStateAsync(on ? 1 : 2, &op);
+  radio->Release();
+  if (SUCCEEDED(hr)) hr = Await(op, &result, 15000);
+  if (FAILED(hr)) {
+    s.hr = hr;
+    return s;
+  }
+  s.result = result >= 0 && result <= radio_broker::kAccessMax ? result : 0;
+  return s;
+}
+
+RadioSwitchReport LastRadioSwitch() {
+  std::lock_guard<std::mutex> lock(g_switch_lock);
+  return g_last_switch;
+}
 
 WatchStatus Watching() {
   WatchStatus status;
