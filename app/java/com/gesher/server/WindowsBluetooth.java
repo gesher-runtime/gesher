@@ -166,7 +166,7 @@ public final class WindowsBluetooth {
     }
 
     /** The system server's radio for {@link BluetoothBroker}: this process's own natives. */
-    static final BluetoothBroker.Radio RADIO = new BluetoothBroker.Radio() {
+    public static final BluetoothBroker.Radio RADIO = new BluetoothBroker.Radio() {
         @Override
         public BluetoothBroker.AdapterInfo adapter() {
             // This process's own natives, never the broker: in the system server adapter()'s
@@ -175,6 +175,21 @@ public final class WindowsBluetooth {
             Adapter a = radioFromSystemServer() ? readOwnAdapter() : WindowsBluetooth.adapter(1000);
             return new BluetoothBroker.AdapterInfo(a.present, a.on, a.name, a.flags,
                     a.maxAdvertisingDataLength);
+        }
+
+        @Override
+        public long scanStart(boolean active, int[] hr) {
+            return rawScanStart(active, hr);
+        }
+
+        @Override
+        public byte[] scanNext(long scan, int timeoutMs, long[] meta) {
+            return rawScanNext(scan, timeoutMs, meta);
+        }
+
+        @Override
+        public void scanStop(long scan) {
+            rawScanStop(scan);
         }
     };
 
@@ -354,9 +369,32 @@ public final class WindowsBluetooth {
     static native int nativeUnpair(long address, int[] result);
     static native boolean nativeWaitForChange(int timeoutMs);
 
-    public static native long nativeScanStart(boolean active, int[] hr);
-    public static native byte[] nativeScanNext(long scan, int timeoutMs, long[] meta);
-    public static native void nativeScanStop(long scan);
+    static native long rawScanStart(boolean active, int[] hr);
+    static native byte[] rawScanNext(long scan, int timeoutMs, long[] meta);
+    static native void rawScanStop(long scan);
+
+    // --- what the android.bluetooth classes call ---------------------------------------------
+    //
+    // This process's natives; for the installed device's apps (radioFromSystemServer) the
+    // same calls run in the system server (BluetoothBroker), whose handles they then are.
+
+    public static long nativeScanStart(boolean active, int[] hr) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.scanStart(active, hr);
+        return rawScanStart(active, hr);
+    }
+
+    public static byte[] nativeScanNext(long scan, int timeoutMs, long[] meta) {
+        if (radioFromSystemServer()) return BluetoothBroker.Client.scanNext(scan, timeoutMs, meta);
+        return rawScanNext(scan, timeoutMs, meta);
+    }
+
+    public static void nativeScanStop(long scan) {
+        if (radioFromSystemServer()) {
+            BluetoothBroker.Client.scanStop(scan);
+        } else {
+            rawScanStop(scan);
+        }
+    }
 
     public static native long nativeGattOpen(long address, int addressType, int[] hr);
     public static native int nativeGattConnect(long gatt, int timeoutMs, int[] mtu);
