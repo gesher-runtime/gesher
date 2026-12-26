@@ -164,10 +164,30 @@ jstring WindowsBluetooth_adapter(JNIEnv* env, jclass) {
 }
 
 jint WindowsBluetooth_setEnabled(JNIEnv*, jclass, jboolean on) {
-  HRESULT hr = bt::Get().SetEnabled(on == JNI_TRUE);
-  ALOGI("bluetooth: turning the radio %s: HRESULT 0x%08lX", on ? "on" : "off",
-        static_cast<unsigned long>(hr));
+  bt::Backend& backend = bt::Get();
+  HRESULT hr = backend.SetEnabled(on == JNI_TRUE);
+  if (&backend != &bt::WindowsBackend()) {
+    ALOGI("bluetooth: turning the radio %s: HRESULT 0x%08lX", on ? "on" : "off",
+          static_cast<unsigned long>(hr));
+    return static_cast<jint>(hr);
+  }
+  // Windows' raw RadioAccessStatus answers and which process asked, so that a
+  // refusal reads apart from a call that failed.
+  const bt::RadioSwitchReport report = bt::LastRadioSwitch();
+  using Asker = bt::RadioSwitchReport::Asker;
+  const char* asker = "asked by this process";
+  if (report.asker == Asker::kHost) asker = "asked by gesher-media-host";
+  if (report.asker == Asker::kHostNotReached) asker = "gesher-media-host could not be reached";
+  if (report.asker == Asker::kHostTimedOut) asker = "gesher-media-host did not answer in time";
+  if (report.asker == Asker::kHostInvalidAnswer) asker = "gesher-media-host gave no valid answer";
+  ALOGI("bluetooth: turning the radio %s: HRESULT 0x%08lX (RequestAccessAsync %d, "
+        "SetStateAsync %d, %s)", on ? "on" : "off", static_cast<unsigned long>(hr),
+        report.access, report.result, asker);
   return static_cast<jint>(hr);
+}
+
+jboolean WindowsBluetooth_radioFromSystemServer(JNIEnv*, jclass) {
+  return bt::RadioFromSystemServer() ? JNI_TRUE : JNI_FALSE;
 }
 
 jobjectArray WindowsBluetooth_bonded(JNIEnv* env, jclass, jintArray hrOut) {
@@ -520,6 +540,7 @@ void WindowsBluetooth_rfcommServerClose(JNIEnv*, jclass, jlong handle) {
 const JNINativeMethod gMethods[] = {
     {"nativeAdapter", "()Ljava/lang/String;", GESHER_JNI(WindowsBluetooth_adapter)},
     {"nativeSetEnabled", "(Z)I", GESHER_JNI(WindowsBluetooth_setEnabled)},
+    {"nativeRadioFromSystemServer", "()Z", GESHER_JNI(WindowsBluetooth_radioFromSystemServer)},
     {"nativeBonded", "([I)[Ljava/lang/String;", GESHER_JNI(WindowsBluetooth_bonded)},
     {"nativeInquiry", "(I[I)[Ljava/lang/String;", GESHER_JNI(WindowsBluetooth_inquiry)},
     {"nativeInquiryCancel", "()V", GESHER_JNI(WindowsBluetooth_inquiryCancel)},

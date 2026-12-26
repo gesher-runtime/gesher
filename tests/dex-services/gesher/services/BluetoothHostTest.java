@@ -144,6 +144,7 @@ public final class BluetoothHostTest {
         permissions();
         stopWithoutScanPermission();
         servicePolicy();
+        systemServerView(service);
         App app = new App(34, "android.permission.BLUETOOTH_CONNECT",
                 "android.permission.BLUETOOTH_SCAN", "android.permission.ACCESS_FINE_LOCATION");
         BluetoothAdapter adapter = new BluetoothManager(app).getAdapter();
@@ -153,6 +154,8 @@ public final class BluetoothHostTest {
         gatt(adapter, app);
         rfcomm(adapter);
         broadcastsAndDiscovery(adapter, service, broadcasts);
+        bondedWithItsState();
+        appSide(service);
         System.out.println("BluetoothHostTest all passed: " + checks);
         System.exit(0);
     }
@@ -256,6 +259,14 @@ public final class BluetoothHostTest {
         rejected(modern, setEnabled, false, "android.permission.BLUETOOTH_CONNECT", "radio off (API 32)");
         rejected(modern, startDiscovery, null, "android.permission.BLUETOOTH_SCAN", "discovery (API 32)");
         rejected(modern, fetchUuids, HEADSET, "android.permission.BLUETOOTH_CONNECT", "SDP (API 32)");
+        final int bonded = android.os.IBinder.FIRST_CALL_TRANSACTION + 8;
+        rejected(modern, bonded, null, "android.permission.BLUETOOTH_CONNECT", "paired devices (API 32)");
+        // Below API 31 the normal BLUETOOTH permission lists them, as the module's getBondedDevices.
+        check(bondedCount(new BluetoothManagerService(sent::add,
+                new Caller(30, "android.permission.BLUETOOTH"))) >= 0,
+                "paired devices with BLUETOOTH (API 30)");
+        rejected(new BluetoothManagerService(sent::add, new Caller(30)), bonded, null,
+                "android.permission.BLUETOOTH", "paired devices (API 30)");
         // API 33+ apps may not switch the radio at all, whatever they hold.
         Caller tiramisu = new Caller(34, "android.permission.BLUETOOTH_CONNECT");
         check(!transact(new BluetoothManagerService(sent::add, tiramisu), setEnabled, false),
@@ -271,7 +282,247 @@ public final class BluetoothHostTest {
         BluetoothManagerService discovery = new BluetoothManagerService(sent::add, scanner);
         check(transact(discovery, startDiscovery, null), "BLUETOOTH_SCAN starts a discovery");
         check(transact(discovery, startDiscovery + 1, null), "and cancels it");
-        step("service policy: BLUETOOTH cannot switch the radio, API 31+ needs CONNECT/SCAN, API 33+ refused, consent asked");
+        step("service policy: BLUETOOTH cannot switch the radio, API 31+ needs CONNECT/SCAN, BLUETOOTH lists paired devices below 31, API 33+ refused, consent asked");
+    }
+
+    /**
+     * What the installed device's apps take from the system server instead of Windows
+     * (WindowsBluetooth.radioFromSystemServer): the radio's presence and state, and the
+     * paired devices as the watch last saw them.
+     */
+    private static void systemServerView(BluetoothManagerService service) throws Exception {
+        check(!WindowsBluetooth.radioFromSystemServer(), "the test radio is read in this process");
+        service.poll();
+        int[] radio = BluetoothManagerService.Client.state();
+        check(radio.length == 3 && radio[0] == BluetoothAdapter.STATE_ON && radio[2] == 1,
+                "STATE answers the radio on and present: " + Arrays.toString(radio));
+        List<WindowsBluetooth.Device> paired = BluetoothManagerService.Client.bonded();
+        Set<Long> expected = new HashSet<>();
+        for (WindowsBluetooth.Device d : WindowsBluetooth.bonded()) expected.add(d.address);
+        Set<Long> answered = new HashSet<>();
+        if (paired != null) {
+            for (WindowsBluetooth.Device d : paired) answered.add(d.address);
+        }
+        check(paired != null && !expected.isEmpty() && answered.equals(expected),
+                "BONDED answers the watch's paired devices: " + answered);
+        WindowsBluetooth.Device headset = null;
+        for (WindowsBluetooth.Device d : paired) {
+            if (WindowsBluetooth.address(d.address).equals(HEADSET)) headset = d;
+        }
+        check(headset != null && !headset.uuids.isEmpty() && !headset.name.isEmpty(),
+                "with their names and service classes");
+        step("system server view: radio on and present, " + paired.size() + " paired device(s)");
+    }
+
+    private static final int BONDED = android.os.IBinder.FIRST_CALL_TRANSACTION + 8;
+
+    /** BONDED's device count, or a SecurityException as the service refused it. */
+    private static int bondedCount(BluetoothManagerService service) throws Exception {
+        android.os.Parcel data = android.os.Parcel.obtain();
+        android.os.Parcel reply = android.os.Parcel.obtain();
+        try {
+            data.writeInterfaceToken(BluetoothManagerService.DESCRIPTOR);
+            service.transact(BONDED, data, reply, 0);
+            reply.readException();
+            return reply.readInt();
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /** BONDED's devices' addresses, as the installed device's apps read them. */
+    private static Set<String> bondedAddresses(BluetoothManagerService service) throws Exception {
+        java.lang.reflect.Method read = BluetoothManagerService.class.getDeclaredMethod(
+                "readDevices", android.os.Parcel.class);
+        read.setAccessible(true);
+        android.os.Parcel data = android.os.Parcel.obtain();
+        android.os.Parcel reply = android.os.Parcel.obtain();
+        try {
+            data.writeInterfaceToken(BluetoothManagerService.DESCRIPTOR);
+            service.transact(BONDED, data, reply, 0);
+            reply.readException();
+            @SuppressWarnings("unchecked") List<WindowsBluetooth.Device> list =
+                    (List<WindowsBluetooth.Device>) read.invoke(null, reply);
+            check(list != null, "BONDED's answer is a device list");
+            Set<String> out = new java.util.TreeSet<>();
+            for (WindowsBluetooth.Device d : list) out.add(WindowsBluetooth.address(d.address));
+            return out;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /** STATE's {state, discovering, present}. */
+    private static int[] stateOf(BluetoothManagerService service) throws Exception {
+        android.os.Parcel data = android.os.Parcel.obtain();
+        android.os.Parcel reply = android.os.Parcel.obtain();
+        try {
+            data.writeInterfaceToken(BluetoothManagerService.DESCRIPTOR);
+            service.transact(android.os.IBinder.FIRST_CALL_TRANSACTION, data, reply, 0);
+            reply.readException();
+            int state = reply.readInt();
+            int discovering = reply.readBoolean() ? 1 : 0;
+            return new int[] {state, discovering, reply.readBoolean() ? 1 : 0};
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    /**
+     * BONDED never answers with an empty list only because the watch has not looked yet,
+     * nor with the radio-off list once STATE (and ACTION_STATE_CHANGED) say ON again: the
+     * service publishes a state together with its paired devices.
+     */
+    private static void bondedWithItsState() throws Exception {
+        // Before the watch's first look: its poll lock is held here, so the watch (started by
+        // this very call) cannot set its baseline while BONDED answers.
+        BluetoothManagerService fresh = new BluetoothManagerService(intent -> { }, null);
+        java.lang.reflect.Field pollLock = BluetoothManagerService.class.getDeclaredField("mPollLock");
+        pollLock.setAccessible(true);
+        Set<String> first;
+        int[] firstState;
+        synchronized (pollLock.get(fresh)) {
+            firstState = stateOf(fresh);
+            first = bondedAddresses(fresh);
+        }
+        check(firstState[0] == BluetoothAdapter.STATE_ON && first.contains(HEADSET),
+                "the first BONDED, before the watch's baseline, lists the headset: " + first);
+        // Off and on again: what an app asks on each ACTION_STATE_CHANGED (OFF, ON) agrees.
+        List<String> seen = Collections.synchronizedList(new ArrayList<>());
+        BluetoothManagerService[] self = new BluetoothManagerService[1];
+        self[0] = new BluetoothManagerService(intent -> {
+            if (!BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) return;
+            int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
+            if (state != BluetoothAdapter.STATE_ON && state != BluetoothAdapter.STATE_OFF) return;
+            try {
+                seen.add(state + ": STATE " + stateOf(self[0])[0] + ", BONDED " + bondedAddresses(self[0]));
+            } catch (Exception | AssertionError e) {
+                seen.add(state + ": failed " + e);
+            }
+        }, null);
+        self[0].poll();  // the baseline: radio on
+        check(self[0].setEnabled(false) && self[0].setEnabled(true), "the radio off and on through the service");
+        step("bonded with its state: " + seen);
+        check(seen.size() == 2
+                && seen.get(0).equals(BluetoothAdapter.STATE_OFF + ": STATE " + BluetoothAdapter.STATE_OFF + ", BONDED []")
+                && seen.get(1).startsWith(BluetoothAdapter.STATE_ON + ": STATE " + BluetoothAdapter.STATE_ON + ", BONDED [")
+                && seen.get(1).contains(HEADSET),
+                "on OFF: STATE off, no paired devices; on ON: STATE on and the headset listed");
+        step("baseline: the first BONDED lists " + first + "; OFF and ON broadcasts read their own state and devices");
+    }
+
+    /**
+     * The installed device's apps (WindowsBluetooth.radioFromSystemServer, set here by
+     * reflection as the native predicate answers there): BluetoothHost takes the adapter's
+     * presence, the radio's state and the paired devices from gesher.bluetooth, never from
+     * Windows, and never switches the radio itself.
+     */
+    private static void appSide(BluetoothManagerService service) throws Exception {
+        java.lang.reflect.Field from = WindowsBluetooth.class.getDeclaredField("sFromSystemServer");
+        from.setAccessible(true);
+        java.lang.reflect.Field cacheField = ServiceManager.class.getDeclaredField("sCache");
+        cacheField.setAccessible(true);
+        @SuppressWarnings("unchecked") Map<String, android.os.IBinder> registry =
+                (Map<String, android.os.IBinder>) cacheField.get(null);
+        int savedFrom = from.getInt(null);
+        android.os.IBinder savedService = registry.get(BluetoothManagerService.NAME);
+        final int[] stateCalls = new int[1];
+        final int[] bondedCalls = new int[1];
+        android.os.Binder counting = new android.os.Binder() {
+            @Override protected boolean onTransact(int code, android.os.Parcel data,
+                    android.os.Parcel reply, int flags) throws android.os.RemoteException {
+                synchronized (stateCalls) {
+                    if (code == android.os.IBinder.FIRST_CALL_TRANSACTION) stateCalls[0]++;
+                    if (code == BONDED) bondedCalls[0]++;
+                }
+                return service.transact(code, data, reply, flags);
+            }
+        };
+        try {
+            from.setInt(null, 1);
+            registry.put(BluetoothManagerService.NAME, counting);
+            BluetoothManagerService.Client.forget();
+            forgetBonded();
+            check(WindowsBluetooth.radioFromSystemServer(), "the app-side branch is on");
+            App app = new App(34, "android.permission.BLUETOOTH_CONNECT");
+            BluetoothAdapter adapter = new BluetoothManager(app).getAdapter();
+            check(adapter != null && BluetoothHost.present() && adapter.isEnabled()
+                    && adapter.getState() == BluetoothAdapter.STATE_ON,
+                    "app side: present and on, from the service");
+            check(addresses(adapter.getBondedDevices()).contains(HEADSET), "app side: the headset is paired");
+            int states, bondeds;
+            synchronized (stateCalls) {
+                states = stateCalls[0];
+                bondeds = bondedCalls[0];
+            }
+            check(states > 0 && bondeds > 0, "and both came from gesher.bluetooth (STATE "
+                    + states + ", BONDED " + bondeds + ")");
+            for (int i = 0; i < 20; i++) BluetoothHost.on();
+            synchronized (stateCalls) {
+                check(stateCalls[0] - states < 20, "STATE's answer is kept briefly: "
+                        + (stateCalls[0] - states) + " transaction(s) for 20 reads");
+            }
+
+            // Off through the service (as from Windows Settings): the app reads it once
+            // STATE's short-lived answer expires.
+            check(service.setEnabled(false), "the service turns the radio off");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (adapter.isEnabled() && System.nanoTime() < deadline) Thread.sleep(20);
+            forgetBonded();
+            check(!adapter.isEnabled() && adapter.getState() == BluetoothAdapter.STATE_OFF
+                    && BluetoothHost.present() && adapter.getBondedDevices().isEmpty(),
+                    "app side: off, still present, no paired devices");
+            // On through the app's own switch (API 30): read back at once.
+            BluetoothAdapter legacy = new BluetoothManager(new App(30, "android.permission.BLUETOOTH",
+                    "android.permission.BLUETOOTH_ADMIN")).getAdapter();
+            check(legacy.enable() && legacy.isEnabled() && adapter.isEnabled(),
+                    "app side: the app's own enable() reads on at once");
+            forgetBonded();
+            check(addresses(adapter.getBondedDevices()).contains(HEADSET), "app side: the headset again");
+
+            // A caller the service refuses BLUETOOTH_CONNECT gets no paired devices.
+            registry.put(BluetoothManagerService.NAME,
+                    new BluetoothManagerService(intent -> { }, new Caller(34)));
+            BluetoothManagerService.Client.forget();
+            forgetBonded();
+            check(adapter.isEnabled() && adapter.getBondedDevices().isEmpty(),
+                    "app side: without BLUETOOTH_CONNECT at the service, no paired devices");
+            try {
+                BluetoothManagerService.Client.bonded();
+                check(false, "BONDED without BLUETOOTH_CONNECT");
+            } catch (SecurityException expected) {
+                check(expected.getMessage().contains("BLUETOOTH_CONNECT"), "BONDED names BLUETOOTH_CONNECT");
+            }
+
+            // No service: the app does not switch the radio itself.
+            registry.remove(BluetoothManagerService.NAME);
+            BluetoothManagerService.Client.forget();
+            check(!BluetoothManagerService.Client.available(), "no gesher.bluetooth");
+            check(!BluetoothManagerService.Client.setEnabled(false)
+                    && WindowsBluetooth.adapter(0).on, "app side without the service: no switch, the radio stays on");
+            step("app side: state, presence and paired devices from gesher.bluetooth (off and on), CONNECT refused: none, no service: no switch");
+        } finally {
+            from.setInt(null, savedFrom);
+            if (savedService != null) registry.put(BluetoothManagerService.NAME, savedService);
+            BluetoothManagerService.Client.forget();
+            forgetBonded();
+        }
+    }
+
+    /** Drops BluetoothHost's 2 s paired-device cache. */
+    private static void forgetBonded() throws Exception {
+        java.lang.reflect.Field at = BluetoothHost.class.getDeclaredField("sBondedAt");
+        at.setAccessible(true);
+        at.setLong(null, Long.MIN_VALUE / 2);
+    }
+
+    private static Set<String> addresses(Set<BluetoothDevice> devices) {
+        Set<String> out = new java.util.TreeSet<>();
+        for (BluetoothDevice d : devices) out.add(d.getAddress());
+        return out;
     }
 
     private static void permissions() throws Exception {

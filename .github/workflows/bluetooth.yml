@@ -67,6 +67,21 @@ jobs:
             exit 1
           fi
 
+      - name: Compile the installed device's radio broker (host and system server ends)
+        run: |
+          set -euo pipefail
+          cxx=~/toolchain/$LLVM_MINGW_NAME/bin/x86_64-w64-mingw32-clang++
+          flags=(-std=c++23 -fsyntax-only -fno-exceptions -mno-ms-bitfields
+            -Wall -Wextra -Werror -Wno-unused-parameter -Wno-non-virtual-dtor
+            -DGESHER -DUSE_MINGW -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DNOGDI
+            -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -Icompat/posix/include -Icompat/devices)
+          # gesher-media-host's Kind kBluetoothRadio (cmake/aosp/media.cmake).
+          "$cxx" "${flags[@]}" -DGESHER_BLUETOOTH_RADIO_BROKER_HOST=1 \
+            compat/devices/brokered_bluetooth_radio.cc compat/devices/bluetooth_win.cc
+          # The private system server's client (framework_runtime, compat/devices/devices.cmake).
+          "$cxx" "${flags[@]}" -DGESHER_BLUETOOTH_RADIO_BROKER_CLIENT=1 \
+            compat/devices/brokered_bluetooth_radio.cc compat/devices/bluetooth_win.cc
+
       - uses: actions/upload-artifact@v4
         with:
           name: bluetooth-probe

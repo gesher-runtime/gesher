@@ -41,9 +41,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * <p>Scanning, GATT and sockets run in the app's own process, straight on
  * {@link WindowsBluetooth} (Windows arbitrates the radio, as for cameras): only what Android
- * broadcasts as the system needs the system server. A plain Binder with its own transaction
- * codes, called by {@link Client}; the watch starts with the first call, so nothing polls
- * while no app uses Bluetooth.
+ * broadcasts as the system needs the system server. On the installed device apps also take
+ * the radio's presence and state ({@code STATE}) and the paired devices ({@code BONDED})
+ * from here ({@link WindowsBluetooth#radioFromSystemServer}): an isolated app's AppContainer
+ * has no bluetooth capability, and an unisolated one reads them here as well. A plain Binder
+ * with its own transaction codes, called by {@link Client}; the watch starts with the first
+ * call, so nothing polls while no app uses Bluetooth.
  */
 public final class BluetoothManagerService extends Binder {
     public static final String NAME = "gesher.bluetooth";
@@ -57,6 +60,11 @@ public final class BluetoothManagerService extends Binder {
     static final int FETCH_UUIDS = IBinder.FIRST_CALL_TRANSACTION + 5;
     static final int CREATE_BOND = IBinder.FIRST_CALL_TRANSACTION + 6;
     static final int REMOVE_BOND = IBinder.FIRST_CALL_TRANSACTION + 7;
+    static final int BONDED = IBinder.FIRST_CALL_TRANSACTION + 8;
+
+    /** Bounds on a BONDED reply as the app's process reads it. */
+    static final int MAX_BONDED_DEVICES = 1024;
+    static final int MAX_DEVICE_UUIDS = 256;
 
     static final UUID AUDIO_SINK = UUID.fromString("0000110b-0000-1000-8000-00805f9b34fb");
     static final UUID ADVANCED_AUDIO = UUID.fromString("0000110d-0000-1000-8000-00805f9b34fb");
@@ -133,6 +141,7 @@ public final class BluetoothManagerService extends Binder {
     private Thread mDiscovery;
     private volatile boolean mDiscovering;
     private int mState = -1;  // BluetoothAdapter.STATE_*, -1 before the first look
+    private boolean mPresent;  // whether the last look found an adapter (with mState)
     private Map<Long, WindowsBluetooth.Device> mDevices = new HashMap<>();
     /** Longest wait between looks: Windows' events (radio, connections) wake the watch earlier. */
     private long mPollMs = 10000;
@@ -158,16 +167,25 @@ public final class BluetoothManagerService extends Binder {
     @Override
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
             throws RemoteException {
-        if (code < STATE || code > REMOVE_BOND) return super.onTransact(code, data, reply, flags);
+        if (code < STATE || code > BONDED) return super.onTransact(code, data, reply, flags);
         data.enforceInterface(DESCRIPTOR);
         startWatch();
         try {
             switch (code) {
                 case STATE: {
-                    int state = state();
+                    int[] radio = radio();
                     reply.writeNoException();
-                    reply.writeInt(state);
+                    reply.writeInt(radio[0]);
                     reply.writeBoolean(mDiscovering);
+                    reply.writeBoolean(radio[1] != 0);
+                    return true;
+                }
+                case BONDED: {
+                    // As the module's getBondedDevices: BLUETOOTH_CONNECT, or BLUETOOTH below 31.
+                    enforceConnect();
+                    List<WindowsBluetooth.Device> list = pairedForApps();
+                    reply.writeNoException();
+                    writeDevices(reply, list);
                     return true;
                 }
                 case SET_ENABLED: {
@@ -418,8 +436,10 @@ public final class BluetoothManagerService extends Binder {
             mWatch.start();
         }
         // The watch initializes its own baseline. Enumerating paired devices may
-        // block in Windows; never perform that work on the app's Binder caller.
-        // state() can answer from the adapter until the first poll finishes.
+        // block in Windows, so STATE never waits for it: state() and radio() answer
+        // from the adapter until the first poll finishes. Only BONDED before that
+        // first look enumerates on the caller's thread (pairedForApps), as the app's
+        // own process otherwise would.
     }
 
     /** Looks at Windows once and broadcasts what changed. */
@@ -432,10 +452,22 @@ public final class BluetoothManagerService extends Binder {
     private void pollLocked() {
         WindowsBluetooth.Adapter adapter = WindowsBluetooth.adapter(0);
         int state = stateOf(adapter);
+        // The paired devices before anything is published: the state and its devices change
+        // together, so that an app that reads ON (STATE, or on ACTION_STATE_CHANGED) also
+        // gets ON's paired devices from BONDED, never the empty list of the radio off or of
+        // no look yet.
+        Map<Long, WindowsBluetooth.Device> now = new HashMap<>();
+        if (state == BluetoothAdapter.STATE_ON) {
+            for (WindowsBluetooth.Device d : WindowsBluetooth.bonded()) now.put(d.address, d);
+        }
         int before;
+        Map<Long, WindowsBluetooth.Device> old;
         synchronized (mLock) {
             before = mState;
             mState = state;
+            mPresent = adapter.present;
+            old = mDevices;
+            mDevices = now;
         }
         if (before == -1) {
             SystemServer.log("bluetooth: " + adapter.describe());
@@ -452,15 +484,6 @@ public final class BluetoothManagerService extends Binder {
                 }
                 broadcastState(BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF);
             }
-        }
-        Map<Long, WindowsBluetooth.Device> now = new HashMap<>();
-        if (state == BluetoothAdapter.STATE_ON) {
-            for (WindowsBluetooth.Device d : WindowsBluetooth.bonded()) now.put(d.address, d);
-        }
-        Map<Long, WindowsBluetooth.Device> old;
-        synchronized (mLock) {
-            old = mDevices;
-            mDevices = now;
         }
         if (before == -1) return;  // the first look sets the baseline
         // Bonds are compared only while the radio stays on: Android keeps them across an
@@ -494,6 +517,87 @@ public final class BluetoothManagerService extends Binder {
         synchronized (mLock) {
             return new ArrayList<>(mDevices.values());
         }
+    }
+
+    /**
+     * BONDED's answer: the paired devices the watch saw at its last look with the radio on
+     * (empty while it is off or switching, as the module's getBondedDevices), read with that
+     * look's state. Before the watch's first look Windows' own list now, with the adapter's
+     * state now (as radio() answers then), never an empty list only because the watch has
+     * not looked yet.
+     */
+    List<WindowsBluetooth.Device> pairedForApps() {
+        synchronized (mLock) {
+            if (mState != -1) {
+                return mState == BluetoothAdapter.STATE_ON ? new ArrayList<>(mDevices.values())
+                        : new ArrayList<>();
+            }
+        }
+        return stateOf(WindowsBluetooth.adapter(0)) == BluetoothAdapter.STATE_ON
+                ? WindowsBluetooth.bonded() : new ArrayList<>();
+    }
+
+    /**
+     * {BluetoothAdapter.STATE_*, present (1 or 0)} as the watch saw them last, or before its
+     * first look from the adapter now: what the installed device's apps take for theirs
+     * ({@link WindowsBluetooth#radioFromSystemServer}).
+     */
+    int[] radio() {
+        synchronized (mLock) {
+            if (mState != -1) return new int[] {mState, mPresent ? 1 : 0};
+        }
+        WindowsBluetooth.Adapter adapter = WindowsBluetooth.adapter(0);
+        return new int[] {stateOf(adapter), adapter.present ? 1 : 0};
+    }
+
+    static void writeDevices(Parcel out, List<WindowsBluetooth.Device> list) {
+        int count = Math.min(list.size(), MAX_BONDED_DEVICES);
+        out.writeInt(count);
+        for (int i = 0; i < count; i++) {
+            WindowsBluetooth.Device d = list.get(i);
+            out.writeLong(d.address);
+            out.writeInt(d.addressType);
+            out.writeInt(d.kind);
+            out.writeBoolean(d.bonded);
+            out.writeBoolean(d.connected);
+            out.writeInt(d.classOfDevice);
+            out.writeString(d.name);
+            int uuids = Math.min(d.uuids.size(), MAX_DEVICE_UUIDS);
+            out.writeInt(uuids);
+            for (int k = 0; k < uuids; k++) out.writeString(d.uuids.get(k).toString());
+        }
+    }
+
+    /** writeDevices' list; null when the reply is not one. */
+    static List<WindowsBluetooth.Device> readDevices(Parcel in) {
+        int count = in.readInt();
+        if (count < 0 || count > MAX_BONDED_DEVICES) return null;
+        List<WindowsBluetooth.Device> out = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            long address = in.readLong();
+            int addressType = in.readInt();
+            int kind = in.readInt();
+            boolean bonded = in.readBoolean();
+            boolean connected = in.readBoolean();
+            int classOfDevice = in.readInt();
+            String name = in.readString();
+            int uuids = in.readInt();
+            if (address < 0 || address > 0xFFFFFFFFFFFFL || uuids < 0 || uuids > MAX_DEVICE_UUIDS) {
+                return null;
+            }
+            List<UUID> list = new ArrayList<>(uuids);
+            for (int k = 0; k < uuids; k++) {
+                String uuid = in.readString();
+                try {
+                    if (uuid != null) list.add(UUID.fromString(uuid));
+                } catch (IllegalArgumentException e) {
+                    return null;
+                }
+            }
+            out.add(new WindowsBluetooth.Device(address, addressType, kind, bonded, connected,
+                    classOfDevice, name == null ? "" : name, list));
+        }
+        return out;
     }
 
     // --- broadcasts ----------------------------------------------------------------------
@@ -700,27 +804,81 @@ public final class BluetoothManagerService extends Binder {
 
     // --- the app side ------------------------------------------------------------------------
 
-    /** Calls the system server's service; answers "none" where there is no system server. */
+    /**
+     * Calls the system server's service; answers "none" where there is no system server.
+     *
+     * <p>The service's binder is looked up once and kept while it is alive (a call that
+     * fails with a RemoteException drops it). {@link #state} keeps its answer for
+     * {@link #STATE_TTL_MS}, so that {@code isEnabled()}, {@code present()} and the checks
+     * before sockets, scans and GATT do not each cost a transaction. An app process has no
+     * hook in its broadcast delivery (AOSP's ActivityThread) to drop the answer when
+     * {@code ACTION_STATE_CHANGED} arrives, so the answer is kept only briefly: the service
+     * publishes a new state before it broadcasts it, and a receiver of that broadcast reads
+     * the new state unless the process itself read the state less than
+     * {@link #STATE_TTL_MS} before. This process's own switch ({@link #setEnabled}) drops
+     * it at once.
+     */
     public static final class Client {
+        /** How long {@link #state}'s answer is kept. */
+        static final long STATE_TTL_MS = 100;
+
+        private static volatile IBinder sService;
+        /** {@link #state}'s last answer and when it came (System.nanoTime ms); null: none. */
+        private static volatile Kept sState;
+
+        private static final class Kept {
+            final long at;
+            final int[] answer;
+
+            Kept(long at, int[] answer) {
+                this.at = at;
+                this.answer = answer;
+            }
+        }
+
         private Client() {
         }
 
         private static IBinder service() {
+            IBinder b = sService;
+            if (b != null && b.isBinderAlive()) return b;
             try {
-                return ServiceManager.getService(NAME);
+                b = ServiceManager.getService(NAME);
             } catch (RuntimeException e) {
-                return null;
+                b = null;
             }
+            sService = b;
+            return b;
+        }
+
+        /** The service's binder died or failed a call: look it up again next time. */
+        private static void lost(IBinder b) {
+            if (sService == b) sService = null;
+            sState = null;
+        }
+
+        /** Forgets the binder and the kept state (a service replaced in this process). */
+        public static void forget() {
+            sService = null;
+            sState = null;
         }
 
         public static boolean available() {
             return service() != null;
         }
 
-        /** {state, discovering}; without the service, the radio's state from Windows. */
+        /**
+         * {state, discovering, present (1 or 0)}; without the service, the radio's state and
+         * presence from Windows.
+         */
         public static int[] state() {
+            long now = System.nanoTime() / 1_000_000;
+            Kept kept = sState;
+            if (kept != null && now - kept.at >= 0 && now - kept.at < STATE_TTL_MS) {
+                return kept.answer.clone();
+            }
             IBinder b = service();
-            if (b == null) return new int[] {stateOf(WindowsBluetooth.adapter()), 0};
+            if (b == null) return here();
             Parcel data = Parcel.obtain();
             Parcel reply = Parcel.obtain();
             try {
@@ -728,9 +886,44 @@ public final class BluetoothManagerService extends Binder {
                 b.transact(STATE, data, reply, 0);
                 reply.readException();
                 int state = reply.readInt();
-                return new int[] {state, reply.readBoolean() ? 1 : 0};
+                int discovering = reply.readBoolean() ? 1 : 0;
+                int[] answer = {state, discovering, reply.readBoolean() ? 1 : 0};
+                sState = new Kept(now, answer);
+                return answer.clone();
             } catch (RemoteException e) {
-                return new int[] {stateOf(WindowsBluetooth.adapter()), 0};
+                lost(b);
+                return here();
+            } finally {
+                data.recycle();
+                reply.recycle();
+            }
+        }
+
+        private static int[] here() {
+            WindowsBluetooth.Adapter adapter = WindowsBluetooth.adapter();
+            return new int[] {stateOf(adapter), 0, adapter.present ? 1 : 0};
+        }
+
+        /**
+         * Windows' paired devices as the system server's watch saw them last (empty while the
+         * radio is off); null when the service could not be asked or its answer was not one.
+         * Throws SecurityException without BLUETOOTH_CONNECT (BLUETOOTH below API 31).
+         */
+        public static List<WindowsBluetooth.Device> bonded() {
+            IBinder b = service();
+            if (b == null) return null;
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR);
+                b.transact(BONDED, data, reply, 0);
+                reply.readException();
+                return readDevices(reply);
+            } catch (RemoteException e) {
+                lost(b);
+                return null;
+            } catch (android.os.BadParcelableException e) {
+                return null;
             } finally {
                 data.recycle();
                 reply.recycle();
@@ -752,6 +945,7 @@ public final class BluetoothManagerService extends Binder {
                 reply.readException();
                 return reply.readBoolean();
             } catch (RemoteException e) {
+                lost(b);
                 return false;
             } finally {
                 data.recycle();
@@ -761,10 +955,17 @@ public final class BluetoothManagerService extends Binder {
 
         public static boolean setEnabled(boolean on) {
             if (service() == null) {
+                // The installed device's apps may not switch the radio themselves.
+                if (WindowsBluetooth.radioFromSystemServer()) return false;
                 // No system server (a bare runtime): straight to Windows.
                 return WindowsBluetooth.setEnabled(on) >= 0;
             }
-            return call(SET_ENABLED, on);
+            try {
+                return call(SET_ENABLED, on);
+            } finally {
+                // The service has looked at the radio again: read its new state.
+                sState = null;
+            }
         }
 
         public static boolean startDiscovery() {

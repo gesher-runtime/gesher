@@ -225,6 +225,20 @@ HANDLE OpenClipboardBroker();
 // connection. Other processes get INVALID_HANDLE_VALUE and false.
 bool UsesBrokeredWifi();
 HANDLE OpenWifiBroker();
+// The private system server's Windows Bluetooth radio (its on/off state and
+// switch): its AppContainer has no radio control, so binderd relays
+// brokered_bluetooth_radio_wire.h's protocol to the desktop-user media host
+// over this connection. Other processes get INVALID_HANDLE_VALUE and false.
+bool UsesBrokeredBluetoothRadio();
+HANDLE OpenBluetoothRadioBroker();
+// The installed device's other processes (its apps) take the radio's state,
+// paired devices and switch from the private system server's gesher.bluetooth
+// service. An isolated app's AppContainer has no bluetooth capability; an app
+// run unisolated (GESHER_ISOLATION_APPROVED) runs as the desktop user without
+// one and could ask Windows, but takes them from there too, so that every app
+// sees the radio as the system's broadcasts report it. False for the system
+// server, the developer device and portable runs.
+bool ReadsBluetoothRadioFromSystemServer();
 HANDLE OpenDropWorker();
 // The host retains the exact PC-local endpoint. The returned byte/half-close
 // request pipe is authenticated and owned by the caller; no socket crosses it.
