@@ -1429,6 +1429,7 @@ jobs:
           python3 tools/test_bluetooth_sdp_contracts.py --java-home "$JAVA_HOME"
           python3 tools/test_bluetooth_scan_contracts.py --java-home "$JAVA_HOME"
           python3 tools/test_bluetooth_watch_contracts.py --java-home "$JAVA_HOME"
+          python3 tools/test_bluetooth_broker.py --java-home "$JAVA_HOME"
           python3 tools/test_handwriting_callbacks_host.py --java-home "$JAVA_HOME"
 
       - name: Credential Manager passkey contracts (ADR 0093)

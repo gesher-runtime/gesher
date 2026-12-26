@@ -84,12 +84,15 @@ public final class BluetoothManagerService extends Binder {
      * (null for the system), its target SDK, its permissions, and the user's consent to
      * switching the PC's radio.
      */
-    public interface Policy {
+    public interface Policy extends BluetoothBroker.Callers {
         /** The calling package, or null when the system calls. */
+        @Override
         String callerPackage();
 
+        @Override
         int targetSdk(String packageName);
 
+        @Override
         boolean granted(String packageName, String permission);
 
         /**
@@ -127,6 +130,26 @@ public final class BluetoothManagerService extends Binder {
         }
 
         @Override
+        public boolean neverForLocation(String packageName) {
+            ApkPackage p = mPm.get(packageName);
+            if (p == null) return false;
+            android.content.pm.PackageInfo info = p.packageInfo(PackageManager.GET_PERMISSIONS);
+            if (info == null || info.requestedPermissions == null
+                    || info.requestedPermissionsFlags == null) {
+                return false;
+            }
+            for (int i = 0; i < info.requestedPermissions.length
+                    && i < info.requestedPermissionsFlags.length; i++) {
+                if (BluetoothBroker.SCAN.equals(info.requestedPermissions[i])) {
+                    return (info.requestedPermissionsFlags[i]
+                            & android.content.pm.PackageInfo.REQUESTED_PERMISSION_NEVER_FOR_LOCATION)
+                            != 0;
+                }
+            }
+            return false;
+        }
+
+        @Override
         public boolean confirm(String packageName, String key, Object... args) {
             return PermissionRequests.confirm(packageName,
                     com.gesher.app.locale.UiText.text(key, args));
@@ -157,6 +180,11 @@ public final class BluetoothManagerService extends Binder {
         super(DESCRIPTOR);
         mBroadcaster = broadcaster;
         mPolicy = policy;
+    }
+
+    /** Who calls, for {@link BluetoothBroker} (null: every caller is trusted). */
+    Policy policy() {
+        return mPolicy;
     }
 
     /** For tests: how often the watch looks at Windows. */

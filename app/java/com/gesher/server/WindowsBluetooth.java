@@ -139,6 +139,20 @@ public final class WindowsBluetooth {
     }
 
     private static Adapter readAdapter() {
+        if (radioFromSystemServer()) {
+            // The installed device's apps: the name and LE features as the system server reads
+            // them (its AppContainer has the bluetooth capability; an isolated app's has not).
+            BluetoothBroker.AdapterInfo a = BluetoothBroker.Client.adapter();
+            if (a != null) {
+                return new Adapter(a.present, a.on, 0, a.name, a.flags,
+                        a.maxAdvertisingDataLength, "gesher.bluetooth.broker", 0);
+            }
+            // No system server to ask: this process's own reading, as STATE's fallback.
+        }
+        return readOwnAdapter();
+    }
+
+    private static Adapter readOwnAdapter() {
         String line;
         try {
             line = nativeAdapter();
@@ -150,6 +164,19 @@ public final class WindowsBluetooth {
         return new Adapter("1".equals(f[0]), "1".equals(f[1]), Long.parseLong(f[2]), f[3],
                 Integer.parseInt(f[4]), Integer.parseInt(f[5]), f[6], (int) Long.parseLong(f[7]));
     }
+
+    /** The system server's radio for {@link BluetoothBroker}: this process's own natives. */
+    static final BluetoothBroker.Radio RADIO = new BluetoothBroker.Radio() {
+        @Override
+        public BluetoothBroker.AdapterInfo adapter() {
+            // This process's own natives, never the broker: in the system server adapter()'s
+            // cache; where a test runs the broker in an app-side process, a fresh reading
+            // (adapter() would ask the broker again there).
+            Adapter a = radioFromSystemServer() ? readOwnAdapter() : WindowsBluetooth.adapter(1000);
+            return new BluetoothBroker.AdapterInfo(a.present, a.on, a.name, a.flags,
+                    a.maxAdvertisingDataLength);
+        }
+    };
 
     /** Forgets the cached adapter (after turning the radio on or off). */
     public static void invalidate() {
